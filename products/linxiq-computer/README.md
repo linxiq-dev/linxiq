@@ -34,7 +34,7 @@ linxiq view <device> [--view-only]   that computer's screen in a window (linxiq-
 linxiq connect / devices / tools / call / screen / mcp          the controller side
 ```
 
-The Windows installer registers separate start-up entries for the background host and tray. Both start after Windows sign-in; quitting the tray leaves the background host running. On a headless Linux host, let systemd run `start` at boot.
+On macOS, 「退出灵栖」 in the menu bar stops the runtime, closes its windows and disconnects its sessions. The Windows service installation uses Windows to manage its lifecycle, with 「暂停接入」 available from the tray. On a headless Linux host, let systemd run `start` at boot.
 
 ## 远程桌面（任意两台互相看、互相控）
 
@@ -151,7 +151,7 @@ DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪
 
 ### 并存联调安装包
 
-联调安装器安装到当前用户的 `%LOCALAPPDATA%\Programs\Linxiq Lab`。从开始菜单打开「灵栖联调版」后，在独立托盘中登录测试 Remote，再从「远程桌面」选择对方设备。退出联调版托盘时会关闭它自己的运行时。
+联调安装器安装到当前用户的 `%LOCALAPPDATA%\Programs\Linxiq Lab`。从开始菜单打开「灵栖联调版」后，在独立托盘中登录测试 Remote，再从设备窗口选择对方设备。「退出联调版」会停止联调运行时并关闭其窗口和会话。
 
 联调身份、日志和驱动位于 `%LOCALAPPDATA%\linxiq-lab`。程序、托盘单实例锁、本机控制管道和卸载条目使用联调版自己的地址。联调版绑定打包时提供的 Remote 地址，以用户权限运行。正式版的浏览器接入、系统服务、开机启动和自动更新由各自的正式安装包管理。
 

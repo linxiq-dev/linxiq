@@ -1,8 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! The linxiq tray (Windows and macOS, one program): online state and who operates this
 //! computer, the account's other computers (远程桌面…, linxiq-view), the owner's switches and,
-//! on Windows, the screen HUD. It keeps the background runtime running; quitting the tray leaves
-//! the runtime running.
+//! on Windows, the screen HUD. It keeps the local runtime healthy and coordinates an explicit
+//! application shutdown. The Windows service owns its lifecycle in a system installation.
 //!
 //! The home is LINXIQ_HOME, else %LOCALAPPDATA%\linxiq (Windows) or ~/.local/share/linxiq,
 //! as for the runtime itself. On macOS the tray runs inside linxiq.app, so the runtime it starts
@@ -27,7 +27,7 @@ use std::io::{BufRead, BufReader, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -95,12 +95,26 @@ enum Runtime {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ExitState {
+    Available,
+    Waiting,
+    Finished,
+    Failed,
+}
+
 struct Shared {
     runtime: Runtime,
-    quit: bool,
+    exit: ExitState,
     status: Option<Value>,
     /// The account's other computers, including this owner's successful connection history.
     peers: Option<Value>,
+}
+
+impl Shared {
+    fn exiting(&self) -> bool {
+        matches!(self.exit, ExitState::Waiting | ExitState::Finished)
+    }
 }
 
 #[cfg(not(windows))]
@@ -128,12 +142,14 @@ fn single_instance(p: &Paths) -> bool {
 
 /// One request over the runtime's control pipe.
 fn ask(home: &Path, method: &str, params: Value) -> Option<Value> {
-    let info: Value = serde_json::from_str(&fs::read_to_string(home.join("control.json")).ok()?).ok()?;
+    let info = runtime_announcement(home)?;
     let pipe = info["pipe"].as_str()?;
     #[cfg(windows)]
     let mut file = fs::OpenOptions::new().read(true).write(true).open(pipe).ok()?;
     #[cfg(unix)]
     let mut file = std::os::unix::net::UnixStream::connect(pipe).ok()?;
+    #[cfg(unix)]
+    if method == "quit" { file.set_read_timeout(Some(Duration::from_secs(2))).ok()?; }
     writeln!(file, "{}", json!({ "id": 1, "method": method, "params": params })).ok()?;
     let mut line = String::new();
     BufReader::new(&file).read_line(&mut line).ok()?;
@@ -142,6 +158,89 @@ fn ask(home: &Path, method: &str, params: Value) -> Option<Value> {
         return None;
     }
     Some(reply["result"].clone())
+}
+
+fn runtime_announcement(home: &Path) -> Option<Value> {
+    serde_json::from_str(&fs::read_to_string(home.join("control.json")).ok()?).ok()
+}
+
+fn runtime_pid(value: &Value) -> Option<u32> {
+    u32::try_from(value["pid"].as_u64()?).ok().filter(|pid| *pid > 0)
+}
+
+#[cfg(unix)]
+fn process_exited(pid: u32) -> bool {
+    Command::new("/bin/kill").args(["-0", &pid.to_string()])
+        .stdout(Stdio::null()).stderr(Stdio::null())
+        .status().is_ok_and(|status| status.code() == Some(1))
+}
+
+#[cfg(windows)]
+fn process_exited(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() { return GetLastError() == ERROR_INVALID_PARAMETER; }
+        let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        CloseHandle(handle);
+        exited
+    }
+}
+
+fn quit_background(home: &Path) -> bool {
+    let startup = Instant::now() + Duration::from_secs(3);
+    let pid = loop {
+        if let Some(pid) = ask(home, "quit", json!({})).as_ref().and_then(runtime_pid) {
+            break pid;
+        }
+        if Instant::now() >= startup {
+            return match runtime_announcement(home) {
+                Some(info) => runtime_pid(&info).is_some_and(process_exited),
+                None => !home.join("control.json").exists(),
+            };
+        }
+        thread::sleep(Duration::from_millis(150));
+    };
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !process_exited(pid) {
+        if Instant::now() >= deadline { return false; }
+        thread::sleep(Duration::from_millis(120));
+    }
+    true
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn quit_waits_for_the_acknowledged_runtime_to_exit() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("linxiq-quit-{}-{stamp}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        let pipe = home.join("control.sock");
+        let listener = UnixListener::bind(&pipe).unwrap();
+        fs::write(home.join("control.json"), json!({ "pipe": pipe }).to_string()).unwrap();
+        let mut runtime = Command::new("/bin/sleep").arg("8").spawn().unwrap();
+        let pid = runtime.id();
+        let receiver = thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&client).read_line(&mut line).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["method"], "quit");
+            writeln!(client, "{}", json!({ "id": 1, "result": { "pid": pid } })).unwrap();
+            thread::sleep(Duration::from_millis(240));
+            runtime.kill().unwrap();
+            runtime.wait().unwrap();
+        });
+        assert!(quit_background(&home));
+        assert!(process_exited(pid));
+        receiver.join().unwrap();
+        fs::remove_dir_all(home).unwrap();
+    }
 }
 
 fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
@@ -162,7 +261,7 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
             (connected, acting)
         };
         thread::sleep(Duration::from_millis(if acting { 120 } else if connected { 700 } else { 2000 }));
-        if shared.lock().unwrap().quit {
+        if shared.lock().unwrap().exit == ExitState::Finished {
             return;
         }
         let status = ask(&p.home, "status", json!({}));
@@ -170,8 +269,8 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
             misses = 0;
         } else {
             misses += 1;
-            if !p.service && misses >= 3 && last_start.map_or(true, |t| t.elapsed() > Duration::from_secs(30)) {
-                start_background(&p);
+            if !p.service && misses >= 3 && last_start.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) &&
+                start_background_if_allowed(&p, &shared) {
                 last_start = Some(Instant::now());
                 misses = 0;
             }
@@ -202,7 +301,7 @@ fn follow_input_lock(p: Arc<Paths>, shared: Arc<Mutex<Shared>>) {
     let mut version: i64 = -1;
     let mut locked_since: Option<Instant> = None;
     loop {
-        let (quit, running) = { let s = shared.lock().unwrap(); (s.quit, s.runtime == Runtime::Running) };
+        let (quit, running) = { let s = shared.lock().unwrap(); (s.exit == ExitState::Finished, s.runtime == Runtime::Running && !s.exiting()) };
         if quit { hud::set_input_lock(false); return; }
         let reply = if running { ask(&p.home, "inputLock", json!({ "version": version, "waitMs": 5000 })) } else { None };
         let Some(reply) = reply else {
@@ -524,7 +623,7 @@ fn start_background(p: &Paths) {
         if let Ok(log) = fs::OpenOptions::new().create(true).append(true).open(p.home.join("logs/runtime.log")) {
             if let Ok(err) = log.try_clone() { command.stdout(log).stderr(err); }
         }
-        command.stdin(std::process::Stdio::null());
+        command.stdin(Stdio::null());
     }
     #[cfg(not(windows))]
     {
@@ -532,25 +631,33 @@ fn start_background(p: &Paths) {
         if let Ok(log) = fs::OpenOptions::new().create(true).append(true).open(p.home.join("logs").join("runtime.log")) {
             if let Ok(err) = log.try_clone() { command.stdout(log).stderr(err); }
         }
-        command.stdin(std::process::Stdio::null());
+        command.stdin(Stdio::null());
     }
     let _ = command.spawn();
+}
+
+fn start_background_if_allowed(p: &Paths, shared: &Mutex<Shared>) -> bool {
+    let state = shared.lock().unwrap();
+    if state.exiting() { return false; }
+    start_background(p);
+    true
 }
 
 /// Sign in or out: the background opens its account window (sign in, sign up, reset a password, or
 /// the signed-in account with 退出登录). A background without that window gets a console instead, where
 /// `linxiq login` asks the account and password and hands them over the local pipe.
-fn account_console(p: &Arc<Paths>, command: &'static str) {
+fn account_console(p: &Arc<Paths>, shared: &Arc<Mutex<Shared>>, command: &'static str) {
     let p = p.clone();
+    let shared = shared.clone();
     thread::spawn(move || {
         if !p.service && ask(&p.home, "status", json!({})).is_none() {
-            start_background(&p);
+            if !start_background_if_allowed(&p, &shared) { return; }
             for _ in 0..35 {
                 thread::sleep(Duration::from_millis(150));
                 if ask(&p.home, "status", json!({})).is_some() { break; }
             }
         }
-        if ask(&p.home, "signin", json!({})).is_some() { return; }
+        if shared.lock().unwrap().exiting() || ask(&p.home, "signin", json!({})).is_some() { return; }
         #[cfg(windows)]
         let _ = runtime_command(&p)
             .arg(command)
@@ -568,13 +675,14 @@ fn account_console(p: &Arc<Paths>, command: &'static str) {
     });
 }
 
-fn open_device_window(p: &Paths, tab: &str) {
+fn open_device_window(p: &Paths, shared: &Mutex<Shared>, tab: &str) {
+    if shared.lock().unwrap().exiting() { return; }
     if ask(&p.home, "desktopWindow", json!({ "tab": tab })).is_some() || p.service { return }
     if ask(&p.home, "status", json!({})).is_some() { return }
-    start_background(p);
+    if !start_background_if_allowed(p, shared) { return; }
     for _ in 0..30 {
         thread::sleep(Duration::from_millis(150));
-        if ask(&p.home, "desktopWindow", json!({ "tab": tab })).is_some() { return }
+        if shared.lock().unwrap().exiting() || ask(&p.home, "desktopWindow", json!({ "tab": tab })).is_some() { return }
     }
 }
 
@@ -602,7 +710,7 @@ fn main() {
         }));
     }
     let event_loop = EventLoopBuilder::<()>::with_user_event().build();
-    let shared = Arc::new(Mutex::new(Shared { runtime: Runtime::Starting, quit: false, status: None, peers: None }));
+    let shared = Arc::new(Mutex::new(Shared { runtime: Runtime::Starting, exit: ExitState::Available, status: None, peers: None }));
     {
         let (p, shared) = (p.clone(), shared.clone());
         let wake = event_loop.create_proxy();
@@ -632,9 +740,11 @@ fn main() {
     let settings_file = p.home.join("tray.json");
     let in_captures_on = fs::read_to_string(settings_file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).and_then(|v| v["hudInCaptures"].as_bool()).unwrap_or(false);
     hud::set_in_captures(in_captures_on);
-    let quit = MenuItem::new(if p.lab { "退出联调版" } else { "退出托盘" }, true, None);
+    let quit_name = if p.lab { "退出联调版" } else { "退出灵栖" };
+    let quit = MenuItem::new(quit_name, true, None);
     let menu = Menu::new();
-    let _ = menu.append_items(&[&title, &devices_item, &pause_item, &settings_item, &quit]);
+    let _ = menu.append_items(&[&title, &devices_item, &pause_item, &settings_item]);
+    if !p.service { let _ = menu.append(&quit); }
     let mut menu_structure = None;
     // macOS: a menu-bar app without a Dock icon; the tray icon exists only once the loop runs.
     #[cfg(target_os = "macos")]
@@ -654,10 +764,12 @@ fn main() {
     // Started by the installer: open the sign-in once if this computer is not signed in yet.
     let mut offer_sign_in = std::env::args().any(|arg| arg == "--sign-in");
     let menu_events = MenuEvent::receiver();
+    let wake = event_loop.create_proxy();
     #[cfg(windows)]
     let tray_events = TrayIconEvent::receiver();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(250));
+        if shared.lock().unwrap().exit == ExitState::Finished { *control_flow = ControlFlow::Exit; return; }
         if tray.is_none() {
             if !matches!(event, tao::event::Event::NewEvents(tao::event::StartCause::Init)) && cfg!(target_os = "macos") { return }
             match TrayIconBuilder::new().with_menu(Box::new(menu.clone()))
@@ -677,27 +789,34 @@ fn main() {
         while let Ok(event) = tray_events.try_recv() {
             if matches!(event, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) {
                 let p = p.clone();
-                thread::spawn(move || open_device_window(&p, "devices"));
+                let shared = shared.clone();
+                thread::spawn(move || open_device_window(&p, &shared, "devices"));
             }
         }
 
         while let Ok(event) = menu_events.try_recv() {
+            if shared.lock().unwrap().exiting() { continue; }
             let id = event.id;
             let home = p.home.clone();
-            if id == *quit.id() {
-                shared.lock().unwrap().quit = true;
-                if p.lab { let _ = ask(&home, "stopLab", json!({})); }
-                *control_flow = ControlFlow::Exit;
-                return;
+            if !p.service && id == *quit.id() {
+                shared.lock().unwrap().exit = ExitState::Waiting;
+                let shared = shared.clone();
+                let wake = wake.clone();
+                thread::spawn(move || {
+                    let done = quit_background(&home);
+                    shared.lock().unwrap().exit = if done { ExitState::Finished } else { ExitState::Failed };
+                    let _ = wake.send_event(());
+                });
             } else if id == *pause_item.id() {
                 let paused = pause_item.is_checked();
                 thread::spawn(move || ask(&home, "pause", json!({ "paused": paused })));
             } else if id == *devices_item.id() || id == *settings_item.id() || id == *connections_item.id() {
                 let tab = if id == *devices_item.id() { "devices" } else if id == *settings_item.id() { "settings" } else { "connections" };
                 let p = p.clone();
-                thread::spawn(move || open_device_window(&p, tab));
+                let shared = shared.clone();
+                thread::spawn(move || open_device_window(&p, &shared, tab));
             } else if id == *account_item.id() {
-                account_console(&p, "login");
+                account_console(&p, &shared, "login");
             } else if id == *diagnostics_item.id() {
                 let opener = if cfg!(windows) { "explorer.exe" } else { "open" };
                 let _ = Command::new(opener).arg(home.join("logs")).spawn();
@@ -714,7 +833,7 @@ fn main() {
         };
         if offer_sign_in && matches!(runtime, Runtime::SignedOut | Runtime::Running) {
             offer_sign_in = false;
-            if runtime == Runtime::SignedOut { account_console(&p, "login"); }
+            if runtime == Runtime::SignedOut { account_console(&p, &shared, "login"); }
         }
         if first { first = false; hud::debug("main loop first iteration"); }
         let model = hud_model(runtime, &status);
@@ -769,7 +888,8 @@ fn main() {
             let _ = menu.append(&PredefinedMenuItem::separator());
             if manage { let _ = menu.append(&connections_item); }
             if diagnostics { let _ = menu.append(&diagnostics_item); }
-            let _ = menu.append_items(&[&pause_item, &settings_item, &quit]);
+            let _ = menu.append_items(&[&pause_item, &settings_item]);
+            if !p.service { let _ = menu.append(&quit); }
             menu_structure = Some(structure);
         }
         if pause_item.is_enabled() != v.paused.is_some() { pause_item.set_enabled(v.paused.is_some()); }
@@ -777,9 +897,15 @@ fn main() {
         if pause_item.is_checked() != paused { pause_item.set_checked(paused); }
         let pause_label = if paused { "恢复接入" } else { "暂停接入" };
         if pause_item.text() != pause_label { pause_item.set_text(pause_label); }
-        let quit_label = if p.lab { "退出联调版" } else if status.as_ref().is_some_and(|s| s["configured"] == true && s["paused"] != true) {
-            "退出托盘（后台继续运行）"
-        } else { "退出托盘" };
-        if quit.text() != quit_label { quit.set_text(quit_label); }
+        if !p.service {
+            let exit = shared.lock().unwrap().exit;
+            let quit_label = match exit {
+                ExitState::Waiting => "正在退出…",
+                ExitState::Failed => "退出失败，点击重试",
+                _ => quit_name,
+            };
+            if quit.text() != quit_label { quit.set_text(quit_label); }
+            if quit.is_enabled() != (exit != ExitState::Waiting) { quit.set_enabled(exit != ExitState::Waiting); }
+        }
     });
 }

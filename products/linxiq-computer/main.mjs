@@ -885,11 +885,13 @@ async function start() {
   const stop = async () => {
     if (stopping) return
     stopping = true
-    closeOperations()
+    const deadline = setTimeout(() => process.exit(0), 10_000)
+    autoUpdate.stop()
     desktopWindow.close()
+    accountWindow.close()
     browsers.close()
     pet.close()
-    try { await runtime?.close() } finally { process.exit(0) }
+    try { await disconnectRemote() } finally { clearTimeout(deadline); process.exit(0) }
   }
   try { await control.start() } catch (e) {
     if (e.code === 'EADDRINUSE') { console.error('This linxiq home is already running.'); process.exit(73) }
@@ -1043,12 +1045,18 @@ async function start() {
       return { ok: true, agent: name, name: displayName, server: settings.server }
     },
   }
+  const requestQuit = () => {
+    // Reply on the owner's local control pipe before closing it with the runtime.
+    setTimeout(() => void stop(), 50)
+    return { stopping: true, pid: process.pid }
+  }
   control.desktop = {
     desktopWindow: ({ tab } = {}) => desktopWindow.show(tab),
     peers: () => viewer.peers(),
     view: async ({ deviceId, control, focusOnly }) => { const { session: _session, ...opened } = await viewer.open(deviceId, { control: control !== false, focusOnly: focusOnly === true }); return opened },
     views: () => viewer.list(),
-    ...(LAB ? { stopLab: () => { setTimeout(() => void stop(), 50); return { stopping: true } } } : {}),
+    ...(!SERVICE ? { quit: requestQuit } : {}),
+    ...(LAB ? { stopLab: requestQuit } : {}),
   }
   if (settings.server || settings.pendingLogout) {
     await changeAccount(settings.server ? async () => { await ensureController(); await connectRemote() } : () => finishLogout(settings))
