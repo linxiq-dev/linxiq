@@ -1,4 +1,4 @@
-import { asPerson, desktopSpawn } from '../../../core/shared/desktop-spawn.js'
+import { asPerson, desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 import { mkdir, readdir, readFile, stat, writeFile, rename, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { platform, hostname } from 'node:os'

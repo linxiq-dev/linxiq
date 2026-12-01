@@ -10,7 +10,7 @@
  * prompts as an administrator); `<home>/service/secure-desktop-agent.json` (administrators only) records it. Turning
  * it off needs no confirmation.
  */
-import { desktopSession, desktopSpawn } from '../../../core/shared/desktop-spawn.js'
+import { desktopSession, desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 import { screenEngineBinary, screenEnvironment } from './screen-engine.js'
 import { sendSas } from './sas.js'
 import { randomUUID } from 'node:crypto'

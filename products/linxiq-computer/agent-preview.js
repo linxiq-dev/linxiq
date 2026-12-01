@@ -2,7 +2,7 @@ import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { stepLabel } from '../../core/device-tools/step-label.js'
+import { stepLabel } from '../../core/sdk/device/step-label.js'
 
 const assets = {
   '': ['index.html', 'text/html; charset=utf-8'],

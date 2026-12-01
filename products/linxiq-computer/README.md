@@ -70,7 +70,7 @@ Windows（MSVC，在 Windows 上原生编译，不用 Docker）：`windows/build
 
 `products/linxiq-computer/macos/bundle.sh --dmg` 在当前架构的 Mac 上构建 DMG。构建机使用 Rust、Node.js、Xcode 命令行工具和 Homebrew GStreamer。DMG 包含签名后的 App、Node.js 和画面运行库，最低 macOS 版本取自打包的二进制。打开 DMG 后将 App 拖到「应用程序」。
 
-将构建好的 DMG 作为 `linxiq-macos` 资源发布。当前构建使用临时签名与包内安装说明。[发布方法](../remote-server/README.md#直接发布-linxiq-产物) · [Apple 的打开说明](https://support.apple.com/zh-cn/102445)
+将构建好的 DMG 作为 `linxiq-macos` 资源发布。当前构建使用临时签名与包内安装说明。[发布方法](https://github.com/linxiq-dev/linxiq-remote/blob/main/products/remote-server/README.md#直接发布-linxiq-产物) · [Apple 的打开说明](https://support.apple.com/zh-cn/102445)
 
 ## 给 Agent 用（Agent 插件）
 

@@ -10,7 +10,7 @@
  *                      { type: 'sync', site, from, to: [browser id …] } { type: 'closed' }
  */
 import { createInterface } from 'node:readline'
-import { desktopSpawn } from '../../core/shared/desktop-spawn.js'
+import { desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { viewBinary, viewEnvironment } from './viewer.js'
 
 /** The sites whose sign-ins the window lists by default (the person's own list replaces it: settings.browserSites). */

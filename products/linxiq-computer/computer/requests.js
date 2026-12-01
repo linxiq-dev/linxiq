@@ -6,7 +6,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
-import { imageDimensions } from '../../../core/device-tools/images.js'
+import { imageDimensions } from '../../../core/sdk/device/images.js'
 
 /** How long a finished result answers a repeated request. */
 const RESULT_TTL_MS = 120_000

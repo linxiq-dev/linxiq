@@ -1,7 +1,6 @@
 name: Build Linxiq
+# A private cross-repository SDK release needs a token with read access to linxiq-remote.
 on:
-  push:
-  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,12 +14,9 @@ jobs:
         with:
           node-version: '24'
           cache: pnpm
+      - run: node scripts/sdk-prepare.mjs
+        env:
+          GH_TOKEN: ${{ secrets.REMOTE_SDK_READ_TOKEN }}
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: pnpm build
-      - run: pnpm sdk:pack
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linxiq-dsh-sdk
-          path: .artifacts/sdk/*.tgz
-          if-no-files-found: error

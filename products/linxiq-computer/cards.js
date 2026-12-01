@@ -24,7 +24,7 @@
  * `linxiq://reply` and DivKit's own (`div-action://`): a card cannot open an address or a page on this computer.
  * (DSH checks its cards fully against the #44 contract before they come here.)
  */
-import { desktopSession, desktopSpawn } from '../../core/shared/desktop-spawn.js'
+import { desktopSession, desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import readline from 'node:readline'

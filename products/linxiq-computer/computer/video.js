@@ -1,7 +1,7 @@
 /** WebRTC media is independent of the Cua input channel and runs in the same OS user desktop. */
 import { RTCPeerConnection, RTCIceCandidate, MediaStreamTrack, useVP8 } from 'werift'
 import { spawn } from 'node:child_process'
-import { desktopSpawn } from '../../../core/shared/desktop-spawn.js'
+import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 import dgram from 'node:dgram'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'

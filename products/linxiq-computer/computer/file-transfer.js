@@ -23,7 +23,7 @@ import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, join, sep } from 'node:path'
 import { promisify } from 'node:util'
-import { asPerson, desktopSession } from '../../../core/shared/desktop-spawn.js'
+import { asPerson, desktopSession } from '../../../core/sdk/desktop/spawn.js'
 import { randomUUID } from 'node:crypto'
 
 const ACK_EVERY = 1024 * 1024

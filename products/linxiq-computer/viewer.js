@@ -23,7 +23,7 @@
  */
 import { clipJoiner, clipPieces } from './clip-chunks.js'
 import { createFileTransfer } from './view-files.js'
-import { desktopSession, desktopSpawn } from '../../core/shared/desktop-spawn.js'
+import { desktopSession, desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { existsSync, appendFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -61,7 +61,7 @@ export function viewEnvironment() {
 
 /**
  * The remote computers this one can open, and the open windows.
- * @param {{ controller: () => Promise<import('./controller.js').LinkController>, name: string, self?: () => string | undefined, log?: (line: string) => void }} options
+ * @param {{ controller: () => Promise<import('../../core/sdk/remote-controller/index.js').LinkController>, name: string, self?: () => string | undefined, log?: (line: string) => void }} options
  */
 export function createDesktopViewer({ controller, name, self = () => undefined, log = () => {} }) {
   const sessions = new Map() // device ID → session

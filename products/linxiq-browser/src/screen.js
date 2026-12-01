@@ -16,7 +16,7 @@
  * Views live in this service worker: a view's frames keep it awake, and a view that is not asked
  * for 60 s closes. The person's input goes to the page through the debugger, like the Agent's.
  */
-import { ScreenControl } from '../../../core/device-tools/control.js'
+import { ScreenControl } from '../../../core/sdk/device/control.js'
 import { withDebugger } from './cdp.js'
 import { sessionTab, show, listTabs, openTab } from './tabs.js'
 import { key as pressKey, captureTab } from './page.js'

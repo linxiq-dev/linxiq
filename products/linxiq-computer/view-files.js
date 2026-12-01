@@ -10,7 +10,7 @@
  *   { type: "transfer", direction: "up" | "down", name, done, total, finished?, where?, error? }
  *   { type: "files-downloaded", paths }   (the downloaded items, for its clipboard)
  */
-import { desktopSession, desktopSpawn } from '../../core/shared/desktop-spawn.js'
+import { desktopSession, desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { createReadStream, createWriteStream, existsSync, mkdirSync } from 'node:fs'
 import { rename, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'

@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import { MCP_PROTOCOL_VERSION } from './mcp.js'
 import { callAgentTool, describeAgentTool } from './agent-decision.js'
 import { randomUUID } from 'node:crypto'
-import { stepLabel } from '../../core/device-tools/step-label.js'
+import { stepLabel } from '../../core/sdk/device/step-label.js'
 
 const DISCOVERY_TTL_MS = 30_000
 /** The first tool list without a saved one: how long to wait for the devices before answering with what is known. */

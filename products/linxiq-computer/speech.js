@@ -4,7 +4,7 @@
  * recording after another, in the person's session (a service install plays it through the session host), so it is
  * heard there.
  */
-import { desktopSpawn } from '../../core/shared/desktop-spawn.js'
+import { desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'

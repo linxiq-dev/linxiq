@@ -23,7 +23,7 @@
  * settings.pet = { enabled, prefs } (prefs: size, reminders, where she stands — what the pet window reports).
  * The window is started like the cards' (desktopSpawn: in a service install, in the person's session).
  */
-import { desktopSession, desktopSpawn } from '../../core/shared/desktop-spawn.js'
+import { desktopSession, desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'

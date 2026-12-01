@@ -13,10 +13,10 @@
  * time and stop while a person holds the screen; reads keep working.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { apply as desktop } from '../../core/device-tools/desktop.js'
-import { apply as execution } from '../../core/device-tools/execution.js'
+import { apply as desktop } from '../../core/sdk/device/desktop.js'
+import { apply as execution } from '../../core/sdk/device/execution.js'
 import { ToolRequests } from './computer/requests.js'
-import { ScreenControl } from '../../core/device-tools/control.js'
+import { ScreenControl } from '../../core/sdk/device/control.js'
 import { desktopAction } from '../../core/sdk/desktop/index.js'
 import { managedDeviceDrivers } from './computer/drivers.js'
 import { executeCommand, fileOperation } from './computer/operations.js'

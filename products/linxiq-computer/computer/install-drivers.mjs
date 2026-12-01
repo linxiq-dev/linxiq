@@ -4,8 +4,8 @@ import { basename, join, relative } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { DEVICE_DRIVER_VERSIONS, deviceDriverDirectory, managedDeviceDrivers } from './drivers.js'
-import { transaction } from '../../../core/sdk/gateway/transaction.js'
-import { writeJson } from '../../../core/sdk/gateway/storage.js'
+import { transaction } from '../../../core/sdk/state/transaction.js'
+import { writeJson } from '../../../core/sdk/state/storage.js'
 import { packageManagerInvocation } from '../../../scripts/lib/package-manager.mjs'
 
 const files = fileURLToPath(new URL('./driver-deps', import.meta.url))

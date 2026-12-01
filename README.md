@@ -13,34 +13,32 @@ MCP 使用同一账号下授权的设备。DeepSeek Harness 用户可选装
 Use Node.js 24 and the pinned pnpm from `package.json`.
 
 ```sh
+node scripts/sdk-prepare.mjs
 pnpm install --frozen-lockfile
 pnpm check
 pnpm build
-pnpm sdk:pack
 ```
 
 `pnpm build` builds the Node computer runtime, unpacked browser extension,
-Remote server and agent bundle. Platform installers and the native streaming
+and agent bundle. Platform installers and the native streaming
 helper have separate prerequisites. See the [computer build instructions](products/linxiq-computer/README.md),
 [screen helper](products/dsh-screen/README.md) and
 [browser extension](products/linxiq-browser/README.md).
 
 ## Self-host / 自建
 
-Follow the [Remote server guide](products/remote-server/README.md) for account
+Follow the [Remote server guide](https://github.com/linxiq-dev/linxiq-remote/blob/main/products/remote-server/README.md) for account
 initialization, persistent storage, HTTPS and optional STUN/TURN. For local
 development the default server is `http://127.0.0.1:8080`. For a remote host use
 your own HTTPS origin when signing in.
 
-## Downstream SDK / 下游 SDK
-
-`pnpm sdk:pack` writes the versioned `@linxiq/dsh-sdk` source archive to
-`.artifacts/sdk/`. A downstream build can use that archive while the package
-is awaiting its first registry release. The SDK contains shared runtime and
-build sources used by linxiq-dsh. The Remote server is packaged separately.
+## Remote SDK / 通用 SDK
+`node scripts/sdk-prepare.mjs` fetches the pinned SDK release from
+[linxiq-remote](https://github.com/linxiq-dev/linxiq-remote). Sign in to GitHub
+CLI before fetching a private release, or run
+`node scripts/sdk-prepare.mjs --archive /path/to/linxiq-remote-sdk-0.1.0.tgz`.
+The archive checksum is pinned in `sdk-lock.json`.
 
 ## License / 许可
 
-Apache-2.0 for this repository and AGPL-3.0-only for
-[the Remote server](products/remote-server/LICENSE). Upstream notices are retained
-with the relevant code.
+Apache-2.0. The independently released Remote SDK carries its own upstream notices.

@@ -7,7 +7,7 @@
  */
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
-import { desktopSpawn } from '../../../core/shared/desktop-spawn.js'
+import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 
 /** What this computer can do, in the order the menu shows them. */
 export function powerActions(platform = process.platform) {

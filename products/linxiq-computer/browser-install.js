@@ -17,7 +17,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'n
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { desktopKeep, desktopSession, desktopSpawn } from '../../core/shared/desktop-spawn.js'
+import { desktopKeep, desktopSession, desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { brandName, browserId } from './browsers.js'
 

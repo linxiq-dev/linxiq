@@ -10,12 +10,11 @@
   },
   "scripts": {
     "check": "node scripts/check.mjs",
-    "build": "pnpm build:computer && pnpm build:browser && pnpm build:server && pnpm build:agent",
+    "build": "pnpm build:computer && pnpm build:browser && pnpm build:agent",
     "build:computer": "node products/linxiq-computer/build.mjs",
     "build:browser": "node products/linxiq-browser/build.mjs",
-    "build:server": "pnpm --filter @local/remote-server build",
     "build:agent": "node products/linxiq-computer/agent-plugin/build.mjs",
-    "sdk:pack": "node scripts/sdk-pack.mjs"
+    "sdk:prepare": "node scripts/sdk-prepare.mjs"
   },
   "devDependencies": {
     "esbuild": "0.25.12",

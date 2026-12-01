@@ -15,7 +15,7 @@
  * Signing up and resetting end in an ordinary sign-in with the new password, so this computer joins the
  * account as a device either way. Passwords never leave this process except to the Remote server.
  */
-import { desktopSpawn } from '../../core/shared/desktop-spawn.js'
+import { desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { createInterface } from 'node:readline'
 import { viewBinary, viewEnvironment } from './viewer.js'
 
