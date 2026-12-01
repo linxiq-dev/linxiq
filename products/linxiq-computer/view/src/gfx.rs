@@ -70,7 +70,7 @@ impl Gfx {
         };
         surface.configure(&device, &config);
         let renderer = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
-        let egui = egui_winit::State::new(ctx, egui::ViewportId::ROOT, &window, Some(window.scale_factor() as f32), None, Some(device.limits().max_texture_dimension_2d as usize));
+        let egui = egui_winit::State::new(ctx, egui::ViewportId::ROOT, &window, Some(window.scale_factor() as f32), window.theme(), Some(device.limits().max_texture_dimension_2d as usize));
         let backend = format!("{:?}", adapter.get_info().backend);
         Ok(Gfx { window, surface, device, queue, config, egui, renderer, backend })
     }

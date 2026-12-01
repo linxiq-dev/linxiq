@@ -1,0 +1,72 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { createAccountPage } from '../products/linxiq-computer/account-window.js'
+import { createDesktopWindow } from '../products/linxiq-computer/desktop-window.js'
+
+test('account operations update the embedded form without closing the panel', async () => {
+  let signedIn = false
+  const events = []
+  const provider = createAccountPage({
+    settings: () => signedIn ? { server: 'https://example.test', account: 'a@example.test' } : {},
+    defaults: () => ({ server: 'https://example.test', name: 'mac' }),
+    signedIn: () => signedIn,
+    fetch: async () => new Response(JSON.stringify({ signup: 'email-code+password', passwordReset: true })),
+    login: async ({ account }) => { signedIn = true; return { account } },
+    logout: async () => { signedIn = false; return {} },
+  })
+  const { promise: initialized, resolve } = Promise.withResolvers()
+  const panel = provider.open(event => { events.push(event); if (event.type === 'init') resolve() })
+  await initialized
+  assert.equal(events[0].signedIn, false)
+  await panel.handle({ type: 'login', account: 'a@example.test', password: 'fixture' })
+  assert.equal(events.at(-2).signedIn, true)
+  assert.equal(events.at(-1).type, 'done')
+  await panel.handle({ type: 'logout' })
+  assert.equal(events.at(-2).signedIn, false)
+  assert.equal(events.at(-1).text, '已退出登录')
+})
+
+test('account and browser navigation keep one device window',
+  { skip: process.platform === 'win32' && 'the desktop fixture uses a POSIX shebang' }, async () => {
+    const home = await mkdtemp(join(tmpdir(), 'linxiq-panels-'))
+    const binary = join(home, 'viewer')
+    const journal = join(home, 'windows')
+    const prior = process.env.LINXIQ_VIEW_BIN
+    await writeFile(binary, `#!/usr/bin/env node
+require('node:fs').appendFileSync(${JSON.stringify(journal)}, process.argv[2] + '\\n')
+const send = value => console.log(JSON.stringify(value))
+send({type:'ready'})
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const m = JSON.parse(line)
+  if (m.type === 'focus') send({type:'page',tab:m.tab,page:m.page})
+})
+`, { mode: 0o700 })
+    process.env.LINXIQ_VIEW_BIN = binary
+    const stages = []
+    const { promise: openedBrowsers, resolve: browserReady } = Promise.withResolvers()
+    const desktop = createDesktopWindow({
+      home, service: false, lab: false, viewer: { peers: async () => [] },
+      control: { status: () => ({ configured: false }), browsers: {} },
+      pages: {
+        account: () => ({ open: (_send, params) => { stages.push(['account', params.page]); return {} } }),
+        browsers: () => ({ open: () => { stages.push(['browsers']); browserReady(); return {} } }),
+      },
+    })
+    try {
+      assert.deepEqual(await desktop.show('account', { page: 'reset' }), { opened: true })
+      assert.deepEqual(await desktop.show('browsers'), { opened: false })
+      const result = await Promise.race([openedBrowsers.then(() => true), delay(5000, false, { ref: false })])
+      assert.equal(result, true)
+      assert.deepEqual(stages, [['account', 'reset'], ['browsers']])
+      assert.equal(await readFile(journal, 'utf8'), 'desktop\n')
+    } finally {
+      desktop.close()
+      if (prior === undefined) delete process.env.LINXIQ_VIEW_BIN
+      else process.env.LINXIQ_VIEW_BIN = prior
+      await rm(home, { recursive: true, force: true })
+    }
+  })

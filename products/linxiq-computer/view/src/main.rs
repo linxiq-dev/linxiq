@@ -86,10 +86,8 @@ fn main() {
     let proxy = event_loop.create_proxy();
     let result = match mode.as_str() {
         "screen" => event_loop.run_app(&mut Screen::new(proxy)),
-        "signin" => event_loop.run_app(&mut signin::SignIn::new(proxy)),
-        "browsers" => event_loop.run_app(&mut browsers::Browsers::new(proxy)),
         "desktop" => event_loop.run_app(&mut desktop::Desktop::new(proxy)),
-        _ => { eprintln!("Usage: linxiq-view screen | signin | browsers | desktop"); std::process::exit(2) }
+        _ => { eprintln!("Usage: linxiq-view screen | desktop"); std::process::exit(2) }
     };
     if let Err(error) = result { eprintln!("{error}"); std::process::exit(1) }
 }
@@ -672,6 +670,7 @@ impl ApplicationHandler<Event> for Screen {
         if self.gfx.is_some() { return }
         let ctx = egui::Context::default();
         gfx::install_fonts(&ctx);
+        ctx.set_theme(egui::ThemePreference::Dark);
         ctx.set_visuals(egui::Visuals::dark());
         let window = window(event_loop, &format!("{} · 灵栖远程", self.title), LogicalSize::new(1280.0, 760.0));
         window.set_min_inner_size(Some(LogicalSize::new(420.0, 240.0)));

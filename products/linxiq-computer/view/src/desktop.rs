@@ -1,16 +1,18 @@
 //! The native device list and settings window. The runtime owns permissions and connections.
 use crate::gfx::{self, Blank, Gfx};
 use crate::stream::emit;
+use crate::{browsers::Browsers, signin::SignIn};
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Button, Color32, Layout, RichText, Ui};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::window::{Window, WindowId};
+use winit::event::{StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::window::{Theme, Window, WindowId};
 
 const SECTIONS: [(&str, &str); 5] = [
     ("account", "账户"),
@@ -19,6 +21,59 @@ const SECTIONS: [(&str, &str); 5] = [
     ("general", "通用"),
     ("about", "关于与诊断"),
 ];
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    fn load() -> Self {
+        match crate::prefs::folder()
+            .and_then(|dir| std::fs::read_to_string(dir.join("appearance")).ok())
+            .as_deref()
+        {
+            Some("light") => Self::Light,
+            Some("dark") => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    fn save(self) -> std::io::Result<()> {
+        let dir =
+            crate::prefs::folder().ok_or_else(|| std::io::Error::other("找不到本机设置目录"))?;
+        std::fs::create_dir_all(&dir)?;
+        let pending = dir.join("appearance.tmp");
+        std::fs::write(
+            &pending,
+            match self {
+                Self::System => "system",
+                Self::Light => "light",
+                Self::Dark => "dark",
+            },
+        )?;
+        std::fs::rename(pending, dir.join("appearance"))
+    }
+
+    fn native(self) -> Option<Theme> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(Theme::Light),
+            Self::Dark => Some(Theme::Dark),
+        }
+    }
+
+    fn egui(self) -> egui::ThemePreference {
+        match self {
+            Self::System => egui::ThemePreference::System,
+            Self::Light => egui::ThemePreference::Light,
+            Self::Dark => egui::ThemePreference::Dark,
+        }
+    }
+}
 
 pub struct Desktop {
     gfx: Option<Gfx>,
@@ -34,6 +89,10 @@ pub struct Desktop {
     error: Option<String>,
     activity: Option<Vec<Value>>,
     confirm_disconnect: bool,
+    account: SignIn,
+    browsers: Browsers,
+    appearance: Appearance,
+    wake_at: Option<Instant>,
 }
 
 impl Desktop {
@@ -53,6 +112,10 @@ impl Desktop {
             error: None,
             activity: None,
             confirm_disconnect: false,
+            account: SignIn::new(),
+            browsers: Browsers::default(),
+            appearance: Appearance::load(),
+            wake_at: None,
         }
     }
 
@@ -70,12 +133,26 @@ impl Desktop {
     }
 
     fn switch_page(&mut self, page: &str) {
+        self.change_page(page, None);
+    }
+
+    fn change_page(&mut self, page: &str, form: Option<&str>) {
+        if self.page == page && form.is_none() {
+            return;
+        }
+        if self.page == "account" || page == "account" {
+            self.account = SignIn::new();
+        }
+        if page == "browsers" {
+            self.browsers = Browsers::default();
+        }
         if SECTIONS.iter().any(|(key, _)| *key == page) {
             self.settings_page = page.to_owned();
         }
         self.page = page.to_owned();
         self.error = None;
         self.confirm_disconnect = false;
+        emit(json!({ "type": "page", "tab": page, "page": form }));
         if let Some(gfx) = &self.gfx {
             gfx.window.set_title(if page == "devices" {
                 "灵栖远程"
@@ -94,7 +171,7 @@ impl Desktop {
                     } else {
                         page.to_owned()
                     };
-                    self.switch_page(&page);
+                    self.change_page(&page, message["page"].as_str());
                 }
                 if let Some(gfx) = &self.gfx {
                     gfx.window.set_minimized(false);
@@ -102,6 +179,11 @@ impl Desktop {
                 }
             }
             Some("state") => self.state = message,
+            Some("panel") if message["tab"] == self.page => match self.page.as_str() {
+                "account" => self.account.line(message["data"].clone()),
+                "browsers" => self.browsers.line(message["data"].clone()),
+                _ => {}
+            },
             Some("result") if self.pending.is_some() && message["id"].as_u64() == self.pending => {
                 self.pending = None;
                 self.error = message["error"].as_str().map(str::to_owned);
@@ -198,7 +280,7 @@ impl Desktop {
         if signed_out {
             ui.label("登录灵栖后可以查看并连接账号中的设备。");
             if ui.button("登录灵栖").clicked() {
-                self.action("signin", json!({}));
+                self.switch_page("account");
             }
         } else if let Some(error) = state["listError"].as_str() {
             ui.horizontal(|ui| {
@@ -441,7 +523,9 @@ impl Desktop {
                 for (key, label) in SECTIONS {
                     if ui
                         .selectable_label(
-                            self.page == key || (key == "access" && self.page == "connections"),
+                            self.page == key
+                                || (key == "access" && self.page == "connections")
+                                || (key == "extensions" && self.page == "browsers"),
                             label,
                         )
                         .clicked()
@@ -455,36 +539,20 @@ impl Desktop {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.add_space(4.0);
-                    let heading = SECTIONS
-                        .iter()
-                        .find(|(key, _)| *key == self.page)
-                        .map_or("管理本机连接", |(_, title)| *title);
+                    let heading = SECTIONS.iter().find(|(key, _)| *key == self.page).map_or(
+                        if self.page == "browsers" {
+                            "浏览器管理"
+                        } else {
+                            "管理本机连接"
+                        },
+                        |(_, title)| *title,
+                    );
                     ui.label(RichText::new(heading).size(20.0).strong());
                     self.notice(ui);
                     ui.add_space(10.0);
                     match self.page.as_str() {
-                        "account" => {
-                            if let Some(account) = status["account"].as_str() {
-                                ui.label(account);
-                            }
-                            if let Some(server) = status["server"].as_str() {
-                                ui.label(RichText::new(server).weak());
-                            }
-                            if ui
-                                .button(
-                                    if status["configured"] == true
-                                        && status["accountRequired"] != true
-                                    {
-                                        "管理账户"
-                                    } else {
-                                        "登录灵栖"
-                                    },
-                                )
-                                .clicked()
-                            {
-                                self.action("signin", json!({}));
-                            }
-                        }
+                        "account" => self.account.draw(ui),
+                        "browsers" => self.browsers.draw(ui),
                         "access" => {
                             self.access_row(ui, status);
                             ui.separator();
@@ -496,7 +564,10 @@ impl Desktop {
                             }
                         }
                         "extensions" => self.extensions(ui, &state),
-                        "general" => native_general(ui, &state),
+                        "general" => {
+                            self.appearance_row(ui);
+                            native_general(ui, &state);
+                        }
                         "about" => self.about(ui, status),
                         "connections" => self.connections(ui, status),
                         _ => {}
@@ -519,6 +590,32 @@ impl Desktop {
         {
             self.action("switches", json!({ "key": key, "enabled": enabled }));
         }
+    }
+
+    fn appearance_row(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("外观");
+            for (mode, label) in [
+                (Appearance::System, "跟随系统"),
+                (Appearance::Light, "浅色"),
+                (Appearance::Dark, "深色"),
+            ] {
+                if ui
+                    .selectable_label(self.appearance == mode, label)
+                    .clicked()
+                    && self.appearance != mode
+                {
+                    match mode.save() {
+                        Ok(()) => {
+                            self.appearance = mode;
+                            self.error = None;
+                        }
+                        Err(error) => self.error = Some(format!("无法保存外观：{error}")),
+                    }
+                }
+            }
+        });
+        ui.separator();
     }
 
     fn extensions(&mut self, ui: &mut Ui, state: &Value) {
@@ -546,7 +643,7 @@ impl Desktop {
             }
         }
         if state["browserAvailable"] == true && ui.button("浏览器管理").clicked() {
-            self.action("browsers", json!({}));
+            self.switch_page("browsers");
         }
         if state["lab"] != true && status["pet"].is_object() {
             ui.separator();
@@ -736,7 +833,10 @@ impl ApplicationHandler<Event> for Desktop {
         }
         let ctx = egui::Context::default();
         gfx::install_fonts(&ctx);
-        ctx.options_mut(|options| options.theme_preference = egui::ThemePreference::System);
+        ctx.options_mut(|options| {
+            options.theme_preference = self.appearance.egui();
+            options.fallback_theme = egui::Theme::Light;
+        });
         ctx.all_styles_mut(|style| {
             let dark = style.visuals.dark_mode;
             style.visuals.panel_fill = if dark {
@@ -749,6 +849,7 @@ impl ApplicationHandler<Event> for Desktop {
         });
         let attributes = Window::default_attributes()
             .with_title("灵栖远程")
+            .with_theme(self.appearance.native())
             .with_inner_size(LogicalSize::new(760.0, 480.0))
             .with_min_inner_size(LogicalSize::new(560.0, 400.0));
         let result = event_loop
@@ -768,6 +869,22 @@ impl ApplicationHandler<Event> for Desktop {
         }
     }
 
+    fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            self.wake_at = None;
+            if let Some(gfx) = &self.gfx {
+                gfx.window.request_redraw();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        event_loop.set_control_flow(
+            self.wake_at
+                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
+        );
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         let Some(gfx) = &mut self.gfx else { return };
         gfx.on_event(&event);
@@ -777,18 +894,34 @@ impl ApplicationHandler<Event> for Desktop {
                 gfx.resize(size.width, size.height);
                 gfx.window.request_redraw();
             }
-            WindowEvent::Focused(true) => gfx.window.request_redraw(),
+            WindowEvent::Focused(true) | WindowEvent::ThemeChanged(_) => {
+                gfx.window.request_redraw()
+            }
             WindowEvent::RedrawRequested => {
                 let Some(mut gfx) = self.gfx.take() else {
                     return;
                 };
+                let appearance = self.appearance;
                 let repaint = gfx.render(&mut Blank, |ui| self.draw(ui));
+                if self.appearance != appearance {
+                    gfx.window.set_theme(self.appearance.native());
+                    let system = gfx.window.theme().map(|theme| match theme {
+                        Theme::Dark => egui::Theme::Dark,
+                        Theme::Light => egui::Theme::Light,
+                    });
+                    gfx.egui.egui_input_mut().system_theme = system;
+                    gfx.egui.egui_ctx().set_theme(self.appearance.egui());
+                    gfx.window.request_redraw();
+                }
                 gfx.window.set_title(if self.page == "devices" {
                     "灵栖远程"
                 } else {
                     "灵栖远程 · 设置"
                 });
                 gfx.follow(repaint);
+                self.wake_at = repaint
+                    .filter(|delay| !delay.is_zero())
+                    .and_then(|delay| Instant::now().checked_add(delay));
                 self.gfx = Some(gfx);
             }
             _ => {}
@@ -800,6 +933,30 @@ impl ApplicationHandler<Event> for Desktop {
             Event::Line(message) => self.line(message),
             Event::StdinClosed => event_loop.exit(),
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn appearance_follows_system_changes_with_manual_overrides() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.fallback_theme = egui::Theme::Light);
+        for (mode, system_theme, expected) in [
+            (Appearance::System, None, egui::Theme::Light),
+            (Appearance::System, Some(egui::Theme::Dark), egui::Theme::Dark),
+            (Appearance::System, Some(egui::Theme::Light), egui::Theme::Light),
+            (Appearance::Light, Some(egui::Theme::Dark), egui::Theme::Light),
+            (Appearance::Dark, Some(egui::Theme::Light), egui::Theme::Dark),
+            (Appearance::System, Some(egui::Theme::Light), egui::Theme::Light),
+        ] {
+            ctx.set_theme(mode.egui());
+            let mut output = ctx.run_ui(egui::RawInput { system_theme, ..Default::default() }, |_| {});
+            output.textures_delta.clear();
+            assert_eq!(ctx.theme(), expected);
         }
     }
 }

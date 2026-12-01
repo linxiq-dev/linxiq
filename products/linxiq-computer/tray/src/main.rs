@@ -39,8 +39,6 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-#[cfg(windows)]
-const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 struct Paths {
     home: PathBuf,
@@ -643,38 +641,6 @@ fn start_background_if_allowed(p: &Paths, shared: &Mutex<Shared>) -> bool {
     true
 }
 
-/// Sign in or out: the background opens its account window (sign in, sign up, reset a password, or
-/// the signed-in account with 退出登录). A background without that window gets a console instead, where
-/// `linxiq login` asks the account and password and hands them over the local pipe.
-fn account_console(p: &Arc<Paths>, shared: &Arc<Mutex<Shared>>, command: &'static str) {
-    let p = p.clone();
-    let shared = shared.clone();
-    thread::spawn(move || {
-        if !p.service && ask(&p.home, "status", json!({})).is_none() {
-            if !start_background_if_allowed(&p, &shared) { return; }
-            for _ in 0..35 {
-                thread::sleep(Duration::from_millis(150));
-                if ask(&p.home, "status", json!({})).is_some() { break; }
-            }
-        }
-        if shared.lock().unwrap().exiting() || ask(&p.home, "signin", json!({})).is_some() { return; }
-        #[cfg(windows)]
-        let _ = runtime_command(&p)
-            .arg(command)
-            .arg("--wait-key")
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn();
-        // macOS: a Terminal window runs it (the password is typed there, never seen by the tray).
-        #[cfg(not(windows))]
-        {
-            let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
-            let line = format!("LINXIQ_HOME={} {} {} {} --wait-key; exit", quote(&p.home), quote(&p.node), quote(&p.program), command);
-            let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell", line.replace('\\', "\\\\").replace('"', "\\\""));
-            let _ = Command::new("osascript").arg("-e").arg(script).spawn();
-        }
-    });
-}
-
 fn open_device_window(p: &Paths, shared: &Mutex<Shared>, tab: &str) {
     if shared.lock().unwrap().exiting() { return; }
     if ask(&p.home, "desktopWindow", json!({ "tab": tab })).is_some() || p.service { return }
@@ -810,13 +776,14 @@ fn main() {
             } else if id == *pause_item.id() {
                 let paused = pause_item.is_checked();
                 thread::spawn(move || ask(&home, "pause", json!({ "paused": paused })));
-            } else if id == *devices_item.id() || id == *settings_item.id() || id == *connections_item.id() {
-                let tab = if id == *devices_item.id() { "devices" } else if id == *settings_item.id() { "settings" } else { "connections" };
+            } else if id == *devices_item.id() || id == *settings_item.id() || id == *connections_item.id() || id == *account_item.id() {
+                let tab = if id == *devices_item.id() { "devices" }
+                    else if id == *settings_item.id() { "settings" }
+                    else if id == *connections_item.id() { "connections" }
+                    else { "account" };
                 let p = p.clone();
                 let shared = shared.clone();
                 thread::spawn(move || open_device_window(&p, &shared, tab));
-            } else if id == *account_item.id() {
-                account_console(&p, &shared, "login");
             } else if id == *diagnostics_item.id() {
                 let opener = if cfg!(windows) { "explorer.exe" } else { "open" };
                 let _ = Command::new(opener).arg(home.join("logs")).spawn();
@@ -833,7 +800,11 @@ fn main() {
         };
         if offer_sign_in && matches!(runtime, Runtime::SignedOut | Runtime::Running) {
             offer_sign_in = false;
-            if runtime == Runtime::SignedOut { account_console(&p, &shared, "login"); }
+            if runtime == Runtime::SignedOut {
+                let p = p.clone();
+                let shared = shared.clone();
+                thread::spawn(move || open_device_window(&p, &shared, "account"));
+            }
         }
         if first { first = false; hud::debug("main loop first iteration"); }
         let model = hud_model(runtime, &status);

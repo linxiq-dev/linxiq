@@ -78,13 +78,13 @@ import { createPointers } from './pointer.js'
 import { browserHint, browserPids, checkUpload, FOREGROUND_IN_BROWSERS, withDesktop } from './browser-desktop.js'
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
-import { createBrowsersWindow, DEFAULT_SITES } from './browsers-window.js'
+import { createBrowsersPage, DEFAULT_SITES } from './browsers-window.js'
 import { desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
 import { createScreenHost } from './screen-host.js'
 import { createDesktopViewer } from './viewer.js'
 import { createDesktopRecents, createDesktopWindow } from './desktop-window.js'
 import { createAgentPreview } from './agent-preview.js'
-import { createAccountWindow } from './account-window.js'
+import { createAccountPage } from './account-window.js'
 import { InputLock } from './input-lock.js'
 import { setForegroundGuard } from '../../core/sdk/desktop/index.js'
 import { JevSettingsStore, jevConfigFile } from '../../core/sdk/device/jev-settings.js'
@@ -620,7 +620,9 @@ async function start() {
   const desktopRecents = createDesktopRecents(home, () => hostId, line => console.warn(line))
   const viewer = createDesktopViewer({ controller: desktopController, name: settings.name, self: () => hostId, log: line => console.log(line),
     recent: desktopRecents.get, onPresented: desktopRecents.record })
-  const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB, log: line => console.warn(line) })
+  let accountPage, browsersPage
+  const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
+    pages: { account: () => accountPage, browsers: () => browsersPage }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
   // window of another computer open here.
@@ -888,7 +890,6 @@ async function start() {
     const deadline = setTimeout(() => process.exit(0), 10_000)
     autoUpdate.stop()
     desktopWindow.close()
-    accountWindow.close()
     browsers.close()
     pet.close()
     try { await disconnectRemote() } finally { clearTimeout(deadline); process.exit(0) }
@@ -941,13 +942,13 @@ async function start() {
         } finally { installing.delete(id) }
       },
     }
-    // The tray's 浏览器 window: these browsers, installing the extension, 登录同步 (browsers-window.js).
-    const browsersWindow = createBrowsersWindow({ hub: browsers, list: () => control.browsers.browsers(), install: request => control.browsers.browserInstall(request),
+    // Browser management in the device panel, including extension installation and login sync.
+    browsersPage = createBrowsersPage({ hub: browsers, list: () => control.browsers.browsers(), install: request => control.browsers.browserInstall(request),
       sites: () => Array.isArray(settings.browserSites) && settings.browserSites.length ? settings.browserSites : DEFAULT_SITES, log: line => console.log(line) })
-    control.browsers.browsersWindow = () => browsersWindow.open()
+    control.browsers.browsersWindow = () => desktopWindow.show('browsers')
     // The same from the command line (`linxiq browsers signins | sync <site> <from> <to,…>`).
-    control.browsers.browserSignIns = () => browsersWindow.signIns()
-    control.browsers.browserSync = async ({ site, from, to } = {}) => ({ result: await browsersWindow.sync(String(site ?? ''), String(from ?? ''), Array.isArray(to) ? to.map(String) : []) })
+    control.browsers.browserSignIns = () => browsersPage.signIns()
+    control.browsers.browserSync = async ({ site, from, to } = {}) => ({ result: await browsersPage.sync(String(site ?? ''), String(from ?? ''), Array.isArray(to) ? to.map(String) : []) })
     // A new linxiq version brings a new extension: the folders it installed get the new files and reload.
     const newerVersion = (a, b) => {
       const parts = version => String(version ?? '').split(/[.-]/).map(part => Number.parseInt(part, 10) || 0)
@@ -988,13 +989,13 @@ async function start() {
       await disconnectRemote()
       return finishLogout(settings)
     }),
-    signin: params => accountWindow.open(params ?? {}),
+    signin: params => desktopWindow.show('account', params ?? {}),
   }
-  const accountWindow = createAccountWindow({
+  accountPage = createAccountPage({
     fixedServer: labServer,
     settings: () => settings, defaults: () => ({ server: defaultServer(settings), name: defaultName() }),
     login: credentials => control.account.login(credentials), logout: () => control.account.logout(),
-    signedIn: () => Boolean(settings.server), account: () => runtime?.hostStatus().account, log: line => console.log(line),
+    signedIn: () => Boolean(settings.server && !runtime?.hostStatus().accountRequired), account: () => runtime?.hostStatus().account, log: line => console.log(line),
   })
   process.once('SIGINT', stop); process.once('SIGTERM', stop)
   control.agents = {

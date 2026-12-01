@@ -52,15 +52,17 @@ async function recentActivity(home) {
 }
 
 /** Hosts the native device and settings window. Only its fixed, local actions are dispatched. */
-export function createDesktopWindow({ home, viewer, control, service, lab, log = () => {} }) {
+export function createDesktopWindow({ home, viewer, control, service, lab, pages = {}, log = () => {} }) {
   let current
-  const tabs = new Set(['devices', 'settings', 'account', 'access', 'extensions', 'general', 'about', 'connections'])
+  const tabs = new Set(['devices', 'settings', 'account', 'access', 'extensions', 'general', 'about', 'connections', 'browsers'])
 
-  async function show(tab = 'devices') {
+  async function show(tab = 'devices', { page } = {}) {
     if (!tabs.has(tab)) throw new Error('未知的窗口页面')
+    if (tab === 'browsers' && !control.browsers) throw new Error('浏览器管理不可用')
     if (current) {
       current.tab = tab
-      if (current.started) current.send({ type: 'focus', tab })
+      current.page = page
+      if (current.started) current.send({ type: 'focus', tab, page })
       await current.ready
       return { opened: false }
     }
@@ -70,7 +72,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, log =
     const child = desktopSpawn(binary, ['desktop'], { stdio: ['pipe', 'pipe', 'pipe'], env: viewEnvironment(), windowsHide: false })
     const { promise: ready, resolve, reject } = Promise.withResolvers()
     const send = message => { if (!child.stdin.destroyed && child.exitCode === null) child.stdin.write(JSON.stringify(message) + '\n') }
-    const opening = { child, send, ready, tab, started: false }
+    const opening = { child, send, ready, tab, page, started: false }
     current = opening
     child.stdin.on('error', () => {})
     child.stderr.on('data', bytes => log(`desktop window: ${String(bytes).trim()}`))
@@ -78,7 +80,8 @@ export function createDesktopWindow({ home, viewer, control, service, lab, log =
       reject(new Error('设备窗口启动超时'))
       child.kill()
     }, 15_000)
-    let updating = false, devices = [], account, listError, lastState, timer
+    let updating = false, devices = [], account, listError, lastState, timer, panel, panelName
+    let panelGeneration = 0
     function push() {
       const status = control.status()
       const scope = JSON.stringify([status.configured, status.accountRequired, status.account, status.server])
@@ -116,6 +119,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, log =
     function stopped() {
       clearTimeout(timeout)
       clearInterval(timer)
+      panel?.close?.()
       if (current === opening) current = undefined
     }
     child.once('error', error => { stopped(); reject(error) })
@@ -128,12 +132,28 @@ export function createDesktopWindow({ home, viewer, control, service, lab, log =
         opening.started = true
         clearTimeout(timeout)
         resolve()
-        send({ type: 'focus', tab: opening.tab })
-        timer = setInterval(() => void refresh(), 3500)
+        send({ type: 'focus', tab: opening.tab, page: opening.page })
+        timer = setInterval(() => { void refresh(); void panel?.refresh?.() }, 3500)
         void refresh()
         return
       }
-      if (!opening.started || request.type !== 'action') return
+      if (!opening.started) return
+      if (request.type === 'page') {
+        panel?.close?.()
+        const generation = ++panelGeneration
+        panelName = request.tab
+        const provider = Object.hasOwn(pages, panelName) ? pages[panelName]() : undefined
+        panel = provider?.open(data => {
+          if (current === opening && generation === panelGeneration) send({ type: 'panel', tab: request.tab, data })
+        }, { page: ['signup', 'reset'].includes(request.page) ? request.page : undefined })
+        return
+      }
+      if (request.type === 'panel-action' && request.tab === panelName) {
+        await panel?.handle(request.data)
+        push()
+        return
+      }
+      if (request.type !== 'action') return
       const run = (method, params = {}) => control.handle(method, params)
       try {
         let result
@@ -143,7 +163,6 @@ export function createDesktopWindow({ home, viewer, control, service, lab, log =
             if (typeof request.device !== 'string') throw new Error('无法识别该设备')
             await viewer.open(request.device, { control: request.control === true, focusOnly: request.focusOnly === true })
             break
-          case 'signin': await run('signin'); break
           case 'pause':
             if (typeof request.enabled !== 'boolean') throw new Error('缺少接入状态')
             await run('pause', { paused: request.enabled })
@@ -154,7 +173,6 @@ export function createDesktopWindow({ home, viewer, control, service, lab, log =
             break
           case 'disconnect': await run('disconnect'); break
           case 'unblock': await run('unblock'); break
-          case 'browsers': await run('browsersWindow'); break
           case 'pet': {
             const action = request.key
             if (lab || !['enabled', 'download', 'remove'].includes(action) ||

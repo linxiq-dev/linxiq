@@ -38,7 +38,7 @@ pub struct Prefs {
     pub scale: Scale,
 }
 
-fn folder() -> Option<PathBuf> {
+pub(crate) fn folder() -> Option<PathBuf> {
     if let Some(folder) = std::env::var_os("LINXIQ_VIEW_CONFIG_DIR") { return Some(PathBuf::from(folder)) }
     let base = if cfg!(target_os = "macos") { std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library").join("Application Support")) }
         else if cfg!(windows) { std::env::var_os("APPDATA").map(PathBuf::from) }
