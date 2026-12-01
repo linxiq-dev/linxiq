@@ -44,6 +44,10 @@ mod local;
 mod prefs;
 mod signin;
 mod browsers;
+mod desktop;
+#[path = "../../native-settings.rs"]
+#[allow(dead_code)]
+mod native_settings;
 mod stream;
 mod video;
 
@@ -84,7 +88,8 @@ fn main() {
         "screen" => event_loop.run_app(&mut Screen::new(proxy)),
         "signin" => event_loop.run_app(&mut signin::SignIn::new(proxy)),
         "browsers" => event_loop.run_app(&mut browsers::Browsers::new(proxy)),
-        _ => { eprintln!("Usage: linxiq-view screen | signin | browsers"); std::process::exit(2) }
+        "desktop" => event_loop.run_app(&mut desktop::Desktop::new(proxy)),
+        _ => { eprintln!("Usage: linxiq-view screen | signin | browsers | desktop"); std::process::exit(2) }
     };
     if let Err(error) = result { eprintln!("{error}"); std::process::exit(1) }
 }
@@ -136,6 +141,7 @@ struct Screen {
     device_id: String,
     remote_platform: String,
     control: bool,
+    input_ready: bool,
     can_control: bool,
     file_exchange: bool,
     /// Who holds the remote screen: "me", "person" (another one: `who`), "agent" (its step) or "none".
@@ -208,7 +214,7 @@ impl Screen {
             std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(2)); if proxy.send_event(Event::Tick).is_err() { return } });
         }
         Screen { proxy, gfx: None, video: None, receiver: None, slot: Arc::new(Mutex::new(None)), title: "远程桌面".into(), device_id: String::new(), remote_platform: String::new(),
-            control: false, can_control: true, file_exchange: true, holder: "none".into(), who: None, agent_step: None, phase: "正在连接…".into(), phase_frames: 0, error: None, stats: json!({}), shown: 0, generation: 0, first_presented: false, first_dequeued: false, upload_base_ns: 0, shown_base: 0,
+            control: false, input_ready: false, can_control: true, file_exchange: true, holder: "none".into(), who: None, agent_step: None, phase: "正在连接…".into(), phase_frames: 0, error: None, stats: json!({}), shown: 0, generation: 0, first_presented: false, first_dequeued: false, upload_base_ns: 0, shown_base: 0,
             last_tick: (Instant::now(), 0, 0, 0), fps: 0.0, kbps: 0.0, audio_kbps: 0.0,
             cursor: None, keys: HashSet::new(), held: HashSet::new(), swallowed: HashSet::new(), buttons: HashSet::new(), scroll: (0.0, 0.0), sized: false, cmd_as_ctrl: false,
             focused: true, remote_cursor: "default".into(), clipboard: Arc::new(Mutex::new(0)), transfers: Vec::new(), offer: None, notices: Vec::new(),
@@ -218,7 +224,14 @@ impl Screen {
 
     fn line(&mut self, message: Value) {
         match message["type"].as_str() {
+            Some("focus") => {
+                if let Some(gfx) = &self.gfx {
+                    gfx.window.set_minimized(false);
+                    gfx.window.focus_window();
+                }
+            }
             Some("init") => {
+                self.input_ready = false;
                 self.title = message["title"].as_str().unwrap_or("远程桌面").to_string();
                 self.remote_platform = message["platform"].as_str().unwrap_or("").to_string();
                 self.can_control = message["canControl"].as_bool().unwrap_or(true);
@@ -279,6 +292,9 @@ impl Screen {
                 self.quality = message["quality"].as_str().unwrap_or("balanced").to_string();
                 self.encoder = message["encoder"].as_str().map(String::from);
                 self.hardware_encoder = message["hardwareEncoder"] == true;
+            }
+            Some("input-ready") if message["generation"].as_u64() == Some(self.generation) => {
+                self.input_ready = true;
             }
             Some("state") => {
                 let control = message["control"].as_bool() == Some(true);
@@ -355,7 +371,9 @@ impl Screen {
 
     /// The pointer as a fraction of the picture, when it is over the picture.
     fn point(&self) -> Option<(f64, f64)> {
-        let (cursor, (x, y, w, h)) = (self.cursor?, self.video.as_ref()?.rect?);
+        let video = self.video.as_ref()?;
+        let (cursor, (x, y, w, h)) = (self.cursor?, video.rect?);
+        if cursor.y < f64::from(video.top_inset) { return None }
         let (fx, fy) = ((cursor.x - x as f64) / w as f64, (cursor.y - y as f64) / h as f64);
         ((0.0..=1.0).contains(&fx) && (0.0..=1.0).contains(&fy)).then_some((fx, fy))
     }
@@ -602,6 +620,11 @@ impl Screen {
     fn render(&mut self) {
         let (Some(mut gfx), Some(mut video)) = (self.gfx.take(), self.video.take()) else { return };
         let size = (gfx.config.width, gfx.config.height);
+        let window = gfx.window.clone();
+        let top_inset = if window.fullscreen().is_some() { 0 } else {
+            (f64::from(bar::TOOLBAR_HEIGHT * gfx.egui.egui_ctx().zoom_factor()) * window.scale_factor()).round() as u32
+        };
+        if video.top_inset != top_inset { video.top_inset = top_inset; video.fit(size); }
         let next = self.slot.lock().unwrap().take();
         if let Some(frame) = next {
             if !self.first_dequeued {
@@ -614,7 +637,6 @@ impl Screen {
         }
         // The 屏幕 menu's scaling.
         if video.scale != self.prefs.scale { video.scale = self.prefs.scale; video.fit(size) }
-        let window = gfx.window.clone();
         let submitted = video.submitted;
         let repaint = gfx.render(&mut video, |ui| self.draw_ui(ui.ctx(), &window));
         if video.submitted > submitted {
@@ -628,8 +650,9 @@ impl Screen {
                     self.sized = true;
                     if let (Some(monitor), Some((w, h))) = (window.current_monitor(), video.size()) {
                         let m = monitor.size();
-                        let scale = (m.width as f64 * 0.85 / w as f64).min(m.height as f64 * 0.85 / h as f64).min(1.0);
-                        let _ = window.request_inner_size(winit::dpi::PhysicalSize::new((w as f64 * scale) as u32, (h as f64 * scale) as u32));
+                        let height = (m.height as f64 * 0.85 - f64::from(top_inset)).max(1.0);
+                        let scale = (m.width as f64 * 0.85 / w as f64).min(height / h as f64).min(1.0);
+                        let _ = window.request_inner_size(winit::dpi::PhysicalSize::new((w as f64 * scale) as u32, (h as f64 * scale) as u32 + top_inset));
                     }
                 }
                 window.request_redraw();
@@ -651,6 +674,7 @@ impl ApplicationHandler<Event> for Screen {
         gfx::install_fonts(&ctx);
         ctx.set_visuals(egui::Visuals::dark());
         let window = window(event_loop, &format!("{} · 灵栖远程", self.title), LogicalSize::new(1280.0, 760.0));
+        window.set_min_inner_size(Some(LogicalSize::new(420.0, 240.0)));
         if self.prefs.on_top { window.set_window_level(WindowLevel::AlwaysOnTop) }
         match Gfx::new(window, ctx, true) {
             Ok(gfx) => { self.video = Some(video::Video::new(&gfx.device, gfx.config.format)); self.gfx = Some(gfx); capture::install(self.proxy.clone()) }

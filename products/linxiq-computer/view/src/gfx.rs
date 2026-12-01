@@ -23,6 +23,9 @@ pub trait Draw {
     fn draw(&self, _pass: &mut wgpu::RenderPass<'static>, _size: (u32, u32)) {}
 }
 
+pub struct Blank;
+impl Draw for Blank {}
+
 impl Gfx {
     /// `low_latency`: the remote screen presents without waiting for vsync on the fast GPU; a form
     /// (the account window) waits for vsync on the power-saving one.

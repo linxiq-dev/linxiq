@@ -63,7 +63,7 @@ export function viewEnvironment() {
  * The remote computers this one can open, and the open windows.
  * @param {{ controller: () => Promise<import('../../core/sdk/remote-controller/index.js').LinkController>, name: string, self?: () => string | undefined, log?: (line: string) => void }} options
  */
-export function createDesktopViewer({ controller, name, self = () => undefined, log = () => {} }) {
+export function createDesktopViewer({ controller, name, self = () => undefined, log = () => {}, recent = () => undefined, onPresented = () => {} }) {
   const sessions = new Map() // device ID → session
 
   // Windows refuses a rename onto a file another write still holds (the remote identity store's
@@ -78,18 +78,29 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     // extensions or phones and TVs.
     return devices.filter(device => device.deviceId !== own && !device.harnessVersion && ['win32', 'darwin', 'linux'].includes(device.platform))
       .map(device => ({ deviceId: device.deviceId, name: device.name, platform: device.platform, online: device.online === true,
-        organizationShare: device.organizationShare, needsUpgrade: device.needsUpgrade, ...(sessions.has(device.deviceId) ? { open: true } : {}) }))
+        organizationShare: device.organizationShare, needsUpgrade: device.needsUpgrade, recent: recent(device.deviceId),
+        ...(sessions.has(device.deviceId) ? { open: true } : {}) }))
   }
 
   /** `control: false` opens without taking the remote screen (仅查看); the toolbar can take it later. */
-  async function open(nameOrId, { control = true } = {}) {
+  async function open(nameOrId, { control = true, focusOnly = false } = {}) {
+    if (focusOnly) {
+      const existing = sessions.get(nameOrId)
+      if (!existing || existing.closed) throw new Error('此会话已关闭，请重新连接')
+      existing.send({ type: 'focus' })
+      return { deviceId: nameOrId, name: existing.device.name, already: true }
+    }
     const started = performance.now()
     const link = await controller()
     const device = await retry(() => link.resolve(nameOrId))
-    if (!device.online) throw new Error(device.needsUpgrade ? `${device.name} 需要更新 linxiq 后才能通过组织连接` : `${device.name} 不在线`)
     const existing = sessions.get(device.deviceId)
-    if (existing && !existing.closed) return { deviceId: device.deviceId, name: device.name, already: true }
-    const session = new Session({ link, device, name, log, started, control: control && process.env.LINXIQ_VIEW_ONLY !== '1', onClose: () => { if (sessions.get(device.deviceId) === session) sessions.delete(device.deviceId) } })
+    if (existing && !existing.closed) {
+      existing.send({ type: 'focus' })
+      return { deviceId: device.deviceId, name: device.name, already: true }
+    }
+    if (!device.online) throw new Error(device.needsUpgrade ? `${device.name} 需要更新 linxiq 后才能通过组织连接` : `${device.name} 不在线`)
+    const session = new Session({ link, device, name, log, started, control: control && process.env.LINXIQ_VIEW_ONLY !== '1',
+      onPresented: mode => onPresented(device.deviceId, mode), onClose: () => { if (sessions.get(device.deviceId) === session) sessions.delete(device.deviceId) } })
     sessions.set(device.deviceId, session)
     try { await session.start() } catch (error) { session.close(error.message); throw error }
     return { deviceId: device.deviceId, name: device.name, session }
@@ -104,8 +115,8 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
 }
 
 class Session {
-  constructor({ link, device, name, log, started, control, onClose }) {
-    Object.assign(this, { link, device, name, log, onClose, started })
+  constructor({ link, device, name, log, started, control, onClose, onPresented }) {
+    Object.assign(this, { link, device, name, log, onClose, onPresented, started })
     this.generation = 0
     this.stages = {}
     this.generationStart = started
@@ -134,7 +145,11 @@ class Session {
   }
 
   inputReady() {
-    if (this.videoOpen && this.control && this.channel?.readyState === 'open') this.mark('inputReady')
+    if (!this.videoOpen || !this.control || this.channel?.readyState !== 'open' || this.closed) return
+    if (!Object.hasOwn(this.stages, 'inputReady')) {
+      this.mark('inputReady')
+      this.send({ type: 'input-ready', generation: this.generation })
+    }
   }
 
   async start() {
@@ -318,6 +333,10 @@ class Session {
     if (message.generation !== undefined && message.generation !== this.generation) return
     if (message.type === 'milestone' && ['firstVideoRtp', 'receivedKeyUnit', 'decoded', 'windowFrame', 'presented'].includes(message.stage)) {
       this.mark(message.stage)
+      if (message.stage === 'presented' && this.onPresented) {
+        this.onPresented(this.autoControl && this.canControl)
+        this.onPresented = undefined
+      }
     } else if (message.type === 'ice-state') {
       if (message.state === 'connected' || message.state === 'completed') {
         clearTimeout(this.iceRecovery); this.mark('videoIce')

@@ -1,0 +1,179 @@
+import { open } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
+import { desktopSpawn } from '../../core/sdk/desktop/spawn.js'
+import { viewBinary, viewEnvironment } from './viewer.js'
+
+/** Record successful sessions per local identity. IDs for revoked devices cannot produce a menu entry. */
+export function createDesktopRecents(home, identity, log) {
+  const file = join(home, 'desktop-recents.json')
+  let entries
+  try { entries = JSON.parse(readFileSync(file, 'utf8')) }
+  catch { entries = [] }
+  if (!Array.isArray(entries)) entries = []
+  return {
+    get(device) {
+      const owner = identity()
+      const entry = owner && entries.find(row => row?.owner === owner && row?.device === device)
+      if (Number.isSafeInteger(entry?.at)) return { at: entry.at, control: entry.control === true }
+    },
+    record(device, control) {
+      const owner = identity()
+      if (!owner) return
+      entries = [{ owner, device, control, at: Date.now() },
+        ...entries.filter(entry => entry?.owner !== owner || entry?.device !== device)].slice(0, 50)
+      try { writeFileAtomic(file, JSON.stringify(entries) + '\n', 0o600) }
+      catch (error) { log(`desktop recents: ${error.message}`) }
+    },
+  }
+}
+
+async function recentActivity(home) {
+  const log = await open(join(home, 'audit.jsonl'), 'r').catch(error => {
+    if (error.code !== 'ENOENT') throw error
+  })
+  if (!log) return []
+  try {
+    const { size } = await log.stat()
+    const start = Math.max(0, size - 64 * 1024)
+    const buffer = Buffer.alloc(size - start)
+    const { bytesRead } = await log.read(buffer, 0, buffer.length, start)
+    const lines = buffer.subarray(0, bytesRead).toString('utf8').split('\n')
+    if (start) lines.shift()
+    return lines.filter(Boolean).slice(-30).reverse().flatMap(line => {
+      try {
+        const { at, peerName, event, tool, ok } = JSON.parse(line)
+        return [{ at, peerName, event, tool, ok }]
+      } catch { return [] }
+    })
+  } finally { await log.close() }
+}
+
+/** Hosts the native device and settings window. Only its fixed, local actions are dispatched. */
+export function createDesktopWindow({ home, viewer, control, service, lab, log = () => {} }) {
+  let current
+  const tabs = new Set(['devices', 'settings', 'account', 'access', 'extensions', 'general', 'about', 'connections'])
+
+  async function show(tab = 'devices') {
+    if (!tabs.has(tab)) throw new Error('未知的窗口页面')
+    if (current) {
+      current.tab = tab
+      if (current.started) current.send({ type: 'focus', tab })
+      await current.ready
+      return { opened: false }
+    }
+
+    const binary = viewBinary()
+    if (!binary) throw new Error('没有找到窗口程序 linxiq-view')
+    const child = desktopSpawn(binary, ['desktop'], { stdio: ['pipe', 'pipe', 'pipe'], env: viewEnvironment(), windowsHide: false })
+    const { promise: ready, resolve, reject } = Promise.withResolvers()
+    const send = message => { if (!child.stdin.destroyed && child.exitCode === null) child.stdin.write(JSON.stringify(message) + '\n') }
+    const opening = { child, send, ready, tab, started: false }
+    current = opening
+    child.stdin.on('error', () => {})
+    child.stderr.on('data', bytes => log(`desktop window: ${String(bytes).trim()}`))
+    const timeout = setTimeout(() => {
+      reject(new Error('设备窗口启动超时'))
+      child.kill()
+    }, 15_000)
+    let updating = false, devices = [], account, listError, lastState, timer
+    function push() {
+      const status = control.status()
+      const scope = JSON.stringify([status.configured, status.accountRequired, status.account, status.server])
+      if (scope !== account) {
+        devices = []
+        listError = undefined
+        account = scope
+      }
+      const message = {
+        type: 'state', devices, listError, loading: updating && !devices.length, service, lab, browserAvailable: !!control.browsers,
+        status: {
+          name: status.name, version: status.version, server: status.server, account: status.account, configured: status.configured,
+          accountRequired: status.accountRequired, online: status.online, reconnecting: status.reconnecting, paused: status.paused,
+          switches: status.switches, pet: status.pet, controllers: status.controllers, blocked: status.blocked,
+        },
+      }
+      const key = JSON.stringify(message)
+      if (key !== lastState) { lastState = key; send(message) }
+      return status
+    }
+    async function refresh() {
+      const status = push()
+      if (updating || !status.configured || status.accountRequired) return
+      updating = true
+      const scope = account
+      push()
+      try {
+        const peers = await viewer.peers()
+        if (scope === account) { devices = peers; listError = undefined }
+      } catch (error) {
+        if (scope === account) listError = '暂时无法刷新设备，请稍后重试'
+        log(`desktop devices: ${error.message}`)
+      } finally { updating = false; push() }
+    }
+    function stopped() {
+      clearTimeout(timeout)
+      clearInterval(timer)
+      if (current === opening) current = undefined
+    }
+    child.once('error', error => { stopped(); reject(error) })
+    child.once('close', code => { stopped(); reject(new Error(`设备窗口已退出（${code ?? '已关闭'}）`)) })
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', async line => {
+      let request
+      try { request = JSON.parse(line) } catch { return }
+      if (!request || typeof request !== 'object') return
+      if (request.type === 'ready' && !opening.started) {
+        opening.started = true
+        clearTimeout(timeout)
+        resolve()
+        send({ type: 'focus', tab: opening.tab })
+        timer = setInterval(() => void refresh(), 3500)
+        void refresh()
+        return
+      }
+      if (!opening.started || request.type !== 'action') return
+      const run = (method, params = {}) => control.handle(method, params)
+      try {
+        let result
+        switch (request.action) {
+          case 'refresh': await refresh(); break
+          case 'view':
+            if (typeof request.device !== 'string') throw new Error('无法识别该设备')
+            await viewer.open(request.device, { control: request.control === true, focusOnly: request.focusOnly === true })
+            break
+          case 'signin': await run('signin'); break
+          case 'pause':
+            if (typeof request.enabled !== 'boolean') throw new Error('缺少接入状态')
+            await run('pause', { paused: request.enabled })
+            break
+          case 'switches':
+            if (!['exec', 'files', 'lockAfterRemote', 'secureDesktop'].includes(request.key) || typeof request.enabled !== 'boolean') throw new Error('未知的权限状态')
+            await run('switches', { [request.key]: request.enabled })
+            break
+          case 'disconnect': await run('disconnect'); break
+          case 'unblock': await run('unblock'); break
+          case 'browsers': await run('browsersWindow'); break
+          case 'pet': {
+            const action = request.key
+            if (lab || !['enabled', 'download', 'remove'].includes(action) ||
+              (action === 'enabled' && typeof request.enabled !== 'boolean')) throw new Error('桌宠操作不可用')
+            await run('pet', { [action]: action === 'enabled' ? request.enabled : true })
+            break
+          }
+          case 'activity': result = await recentActivity(home); break
+          case 'logs': result = join(home, 'logs'); break
+          default: throw new Error('未知的窗口操作')
+        }
+        push()
+        send({ type: 'result', id: request.id, action: request.action, result })
+        if (request.action === 'view') void refresh()
+      } catch (error) { send({ type: 'result', id: request.id, action: request.action, error: error.message }) }
+    })
+    await ready
+    return { opened: true }
+  }
+
+  return { show, close: () => current?.child.kill() }
+}

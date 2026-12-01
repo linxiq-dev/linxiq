@@ -10,7 +10,7 @@
 //!           { "type": "signup", "email", "password", "code" | "invite", "server"?, "name"? }
 //!           { "type": "reset", "email", "code", "password", "server"?, "name"? }
 //!           { "type": "logout" }
-use crate::gfx::{self, Draw, Gfx};
+use crate::gfx::{self, Blank, Gfx};
 use crate::stream::emit;
 use crate::{window, winit, Event};
 use serde_json::{json, Value};
@@ -23,9 +23,6 @@ use winit::window::WindowId;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page { Login, Signup, Reset, Account }
-
-struct Blank;
-impl Draw for Blank {}
 
 pub struct SignIn {
     gfx: Option<Gfx>,

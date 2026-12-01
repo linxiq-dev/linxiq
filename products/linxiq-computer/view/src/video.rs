@@ -96,6 +96,7 @@ pub struct Video {
     pub scale: Scale,
     /// One to one: which part shows when the picture is larger than the window, 0–1 each way (the pointer's place).
     pub pan: (f32, f32),
+    pub top_inset: u32,
     window: (u32, u32),
     /// The visible part: the viewport and its texture coordinates (offset, size).
     visible: Option<((f32, f32, f32, f32), [f32; 4])>,
@@ -126,7 +127,7 @@ impl Video {
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let crop = device.create_buffer(&wgpu::BufferDescriptor { label: Some("crop"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Video { pipeline, layout, sampler, crop, planes: None, pending: None, uploaded: false, submitted: 0, upload_ns: 0, last: None, rect: None, scale: Scale::Fit, pan: (0.5, 0.5), window: (1, 1), visible: None }
+        Video { pipeline, layout, sampler, crop, planes: None, pending: None, uploaded: false, submitted: 0, upload_ns: 0, last: None, rect: None, scale: Scale::Fit, pan: (0.5, 0.5), top_inset: 0, window: (1, 1), visible: None }
     }
 
     pub fn size(&self) -> Option<(u32, u32)> { self.pending.as_ref().map(|f| (f.width, f.height)).or_else(|| self.planes.as_ref().map(|p| (p.width, p.height))) }
@@ -134,26 +135,33 @@ impl Video {
     /// Place the picture in a window of this size, as the scaling says.
     pub fn fit(&mut self, window: (u32, u32)) {
         self.window = (window.0.max(1), window.1.max(1));
-        let (w, h) = (self.window.0 as f32, self.window.1 as f32);
-        self.rect = self.size().map(|(vw, vh)| {
-            let (vw, vh) = (vw as f32, vh as f32);
-            match self.scale {
-                Scale::Fit => {
-                    let scale = (w / vw).min(h / vh);
-                    let (dw, dh) = ((vw * scale).round(), (vh * scale).round());
-                    (((w - dw) / 2.0).floor(), ((h - dh) / 2.0).floor(), dw, dh)
-                }
-                Scale::Stretch => (0.0, 0.0, w, h),
-                Scale::Original => {
-                    let place = |window: f32, picture: f32, pan: f32| if picture <= window { ((window - picture) / 2.0).floor() } else { -((picture - window) * pan.clamp(0.0, 1.0)).round() };
-                    (place(w, vw, self.pan.0), place(h, vh, self.pan.1), vw, vh)
-                }
-            }
-        });
+        let top = self.top_inset.min(self.window.1 - 1) as f32;
+        let (w, bottom) = (self.window.0 as f32, self.window.1 as f32);
+        self.rect = self.size().map(|frame| picture_rect(frame, (w, bottom - top), top, self.scale, self.pan));
         self.visible = self.rect.and_then(|(x, y, rw, rh)| {
-            let (left, top, right, bottom) = (x.max(0.0), y.max(0.0), (x + rw).min(w), (y + rh).min(h));
+            let (left, top, right, bottom) = (x.max(0.0), y.max(top), (x + rw).min(w), (y + rh).min(bottom));
             (right > left && bottom > top && rw > 0.0 && rh > 0.0).then(|| ((left, top, right - left, bottom - top), [(left - x) / rw, (top - y) / rh, (right - left) / rw, (bottom - top) / rh]))
         });
+    }
+}
+
+fn picture_rect(frame: (u32, u32), viewport: (f32, f32), top: f32, scale: Scale, pan: (f32, f32)) -> (f32, f32, f32, f32) {
+    let (w, h) = viewport;
+    let (vw, vh) = (frame.0 as f32, frame.1 as f32);
+    match scale {
+        Scale::Fit => {
+            let scale = (w / vw).min(h / vh);
+            let (dw, dh) = ((vw * scale).round(), (vh * scale).round());
+            (((w - dw) / 2.0).floor(), top + ((h - dh) / 2.0).floor(), dw, dh)
+        }
+        Scale::Stretch => (0.0, top, w, h),
+        Scale::Original => {
+            let place = |window: f32, picture: f32, pan: f32| {
+                if picture <= window { ((window - picture) / 2.0).floor() }
+                else { -((picture - window) * pan.clamp(0.0, 1.0)).round() }
+            };
+            (place(w, vw, pan.0), top + place(h, vh, pan.1), vw, vh)
+        }
     }
 }
 
@@ -205,6 +213,15 @@ impl Draw for Video {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolbar_reserves_space_without_distorting_or_rescaling_one_to_one() {
+        let frame = (1920, 1080);
+        let pan = (0.0, 0.0);
+        assert_eq!(picture_rect(frame, (800.0, 556.0), 44.0, Scale::Fit, pan), (0.0, 97.0, 800.0, 450.0));
+        assert_eq!(picture_rect(frame, (800.0, 556.0), 44.0, Scale::Original, pan), (0.0, 44.0, 1920.0, 1080.0));
+        assert_eq!(picture_rect(frame, (800.0, 600.0), 0.0, Scale::Original, pan), (0.0, 0.0, 1920.0, 1080.0));
+    }
 
     #[test]
     fn mapped_nv12_keeps_padded_planes_alive_for_a_screenshot() {

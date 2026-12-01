@@ -14,6 +14,13 @@ mod hud;
 #[path = "hud_other.rs"]
 mod hud;
 
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../../native-settings.rs"]
+mod native_settings;
+
+#[cfg(target_os = "macos")]
+use native_settings::privacy;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -25,8 +32,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tray_icon::menu::{CheckMenuItem, IconMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
+#[cfg(windows)]
+use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -41,20 +50,6 @@ struct Paths {
     service: bool,
     lab: bool,
 }
-
-/// The service records that Agents may operate the sign-in screen and UAC prompts, run elevated: Windows asks (UAC).
-#[cfg(windows)]
-fn allow_agents_on_secure_desktop() {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    let Some(service) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("linxiq-service.exe"))) else { return };
-    let wide = |text: &str| text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (verb, file, args) = (wide("runas"), wide(&service.display().to_string()), wide("allow-agents-on-secure-desktop"));
-    unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), args.as_ptr(), std::ptr::null(), SW_HIDE) };
-}
-
-#[cfg(not(windows))]
-fn allow_agents_on_secure_desktop() {}
 
 fn paths() -> Paths {
     let exe = std::env::current_exe().expect("own path");
@@ -104,7 +99,7 @@ struct Shared {
     runtime: Runtime,
     quit: bool,
     status: Option<Value>,
-    /// The account's other computers (the runtime's `peers`), for the 远程桌面 submenu.
+    /// The account's other computers, including this owner's successful connection history.
     peers: Option<Value>,
 }
 
@@ -350,70 +345,27 @@ fn steps(d: &Value, lead: &str) -> String {
     if parts.is_empty() { String::new() } else { format!("{lead}{}  ", parts.join(" → ")) }
 }
 
-/// A small filled circle for a menu item.
-fn dot(color: [u8; 3]) -> tray_icon::menu::Icon {
-    const N: usize = 32;
-    let mut rgba = vec![0u8; N * N * 4];
-    for y in 0..N {
-        for x in 0..N {
-            let d = ((x as f32 - 15.5).powi(2) + (y as f32 - 15.5).powi(2)).sqrt();
-            let i = (y * N + x) * 4;
-            if d <= 9.0 {
-                rgba[i..i + 3].copy_from_slice(&color);
-                rgba[i + 3] = ((9.0 - d).min(1.0) * 255.0) as u8;
-            }
-        }
-    }
-    tray_icon::menu::Icon::from_rgba(rgba, N as u32, N as u32).expect("dot")
-}
-
-#[derive(PartialEq, Eq)]
-struct RemoteDeviceItem {
+#[derive(Clone, PartialEq, Eq)]
+struct RecentDevice {
     id: String,
     label: String,
-    online: bool,
+    control: bool,
+    focus_only: bool,
 }
 
-#[derive(PartialEq, Eq)]
-enum RemoteMenu {
-    Empty(&'static str),
-    Devices(Vec<RemoteDeviceItem>),
-}
-
-impl RemoteMenu {
-    fn from_peers(runtime: Runtime, peers: Option<&Value>) -> Self {
-        let computers = peers.and_then(Value::as_array).filter(|items| !items.is_empty());
-        let Some(computers) = computers else {
-            return Self::Empty(if runtime != Runtime::Running {
-                "后台未运行或未登录"
-            } else if peers.is_none() {
-                "正在读取账号里的电脑…"
-            } else {
-                "账号里还没有其他装了 linxiq 的电脑"
-            });
-        };
-
-        Self::Devices(computers.iter().map(|computer| {
-            let online = computer["online"].as_bool() == Some(true);
-            let system = match computer["platform"].as_str().unwrap_or("") {
-                "win32" => "Windows",
-                "darwin" => "macOS",
-                "linux" => "Linux",
-                other => other,
-            };
-            let status = if online { "" } else if computer["needsUpgrade"] == true { " · 待更新" } else { " · 离线" };
-            let share = &computer["organizationShare"];
-            let organization = share["organizationName"].as_str().map(|name| {
-                let access = if share["permissions"]["mode"] == "control" { "可控制" } else { "仅查看" };
-                format!(" · {name} · {access}")
-            }).unwrap_or_default();
-            let name = computer["name"].as_str().unwrap_or("?");
-            RemoteDeviceItem {
-                id: computer["deviceId"].as_str().unwrap_or("").to_string(),
-                label: format!("{name}（{system}{organization}{status}）"),
-                online,
-            }
-        }).collect())
+impl RecentDevice {
+    fn from_peers(runtime: Runtime, peers: Option<&Value>) -> Option<Self> {
+        if runtime != Runtime::Running { return None }
+        let peer = peers?.as_array()?.iter()
+            .filter(|peer| peer["online"] == true && peer["recent"]["at"].as_u64().is_some())
+            .max_by_key(|peer| peer["recent"]["at"].as_u64().unwrap_or_default())?;
+        let id = peer["deviceId"].as_str()?.to_owned();
+        let name = peer["name"].as_str()?;
+        let focus_only = peer["open"] == true;
+        let control = peer["recent"]["control"] == true &&
+            (peer["organizationShare"].is_null() || peer["organizationShare"]["permissions"]["mode"] == "control");
+        let verb = if focus_only { "返回会话" } else if control { "连接" } else { "查看" };
+        Some(Self { id, label: format!("{verb} {name}"), control, focus_only })
     }
 }
 
@@ -613,58 +565,14 @@ fn account_console(p: &Arc<Paths>, command: &'static str) {
     });
 }
 
-fn open_path(path: &Path) {
-    #[cfg(windows)]
-    let _ = Command::new("explorer.exe").arg(path).spawn();
-    #[cfg(not(windows))]
-    let _ = Command::new("open").arg(path).spawn();
-}
-
-/// macOS: start at login with a LaunchAgent that opens this app (the Windows installer has its own entries).
-#[cfg(target_os = "macos")]
-mod login_item {
-    use std::path::PathBuf;
-    const LABEL: &str = "com.linxiq.desktop";
-    fn plist() -> PathBuf { PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/LaunchAgents").join(format!("{LABEL}.plist")) }
-    pub fn enabled() -> bool { plist().exists() }
-    pub fn set(on: bool) {
-        if !on { let _ = std::fs::remove_file(plist()); return }
-        // linxiq.app's own executable (it starts this tray), not the tray in <home>/app.
-        let Some(exe) = std::env::var_os("LINXIQ_APP").map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok()) else { return };
-        let escape = |s: String| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        let body = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n  <key>Label</key><string>{LABEL}</string>\n  <key>ProgramArguments</key><array><string>{}</string></array>\n  <key>RunAtLoad</key><true/>\n  <key>ProcessType</key><string>Interactive</string>\n</dict></plist>\n", escape(exe.display().to_string()));
-        if let Some(dir) = plist().parent() { let _ = std::fs::create_dir_all(dir); }
-        let _ = std::fs::write(plist(), body);
+fn open_device_window(p: &Paths, tab: &str) {
+    if ask(&p.home, "desktopWindow", json!({ "tab": tab })).is_some() || p.service { return }
+    if ask(&p.home, "status", json!({})).is_some() { return }
+    start_background(p);
+    for _ in 0..30 {
+        thread::sleep(Duration::from_millis(150));
+        if ask(&p.home, "desktopWindow", json!({ "tab": tab })).is_some() { return }
     }
-}
-
-/// macOS privacy permissions this computer needs to be viewed and controlled: Screen Recording
-/// (dsh-screen's capture) and Accessibility (its keyboard and mouse). Asked as linxiq, the app.
-#[cfg(target_os = "macos")]
-mod privacy {
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {
-        fn CGPreflightScreenCaptureAccess() -> bool;
-        fn CGRequestScreenCaptureAccess() -> bool;
-    }
-    #[link(name = "ApplicationServices", kind = "framework")]
-    extern "C" {
-        fn AXIsProcessTrusted() -> bool;
-    }
-    pub fn screen() -> bool { unsafe { CGPreflightScreenCaptureAccess() } }
-    pub fn input() -> bool { unsafe { AXIsProcessTrusted() } }
-    /// Shows the system's request once (and lists linxiq in Settings); later calls do nothing.
-    pub fn request_screen() { unsafe { CGRequestScreenCaptureAccess(); } }
-    pub fn open(pane: &str) {
-        let _ = std::process::Command::new("open").arg(format!("x-apple.systempreferences:com.apple.preference.security?{pane}")).spawn();
-    }
-}
-
-fn open_text(path: &Path) {
-    #[cfg(windows)]
-    let _ = Command::new("notepad.exe").arg(path).spawn();
-    #[cfg(not(windows))]
-    let _ = Command::new("open").arg("-t").arg(path).spawn();
 }
 
 fn main() {
@@ -708,64 +616,23 @@ fn main() {
     let mut activity_shown = String::from("无人操作");
     let title = MenuItem::new(&title_shown, false, None);
     let activity = MenuItem::new(&activity_shown, false, None);
-    let pause_item = CheckMenuItem::new("暂停远程控制", false, false, None);
-    let account_item = MenuItem::new("登录 Remote…", true, None);
-    // The browsers here: the linxiq extension in each, and 登录同步 (the runtime's browsers window).
-    let browsers_item = MenuItem::new("浏览器…", true, None);
-    let mut sign_in_shown = true;
-    // The desktop pet 小糯米 (the runtime's pet.js): off until switched on; its character frames download on request.
-    let pet_menu = Submenu::new("小糯米桌宠", true);
-    let pet_show = CheckMenuItem::new("显示小糯米", false, false, None);
-    let pet_frames = MenuItem::new("下载角色帧（约 61 MB）", false, None);
-    let pet_remove = MenuItem::new("删除角色帧", false, None);
-    let _ = pet_menu.append_items(&[&pet_show, &PredefinedMenuItem::separator(), &pet_frames, &pet_remove]);
-    let mut pet_shown = (String::new(), false);
-    let exec_item = CheckMenuItem::new("允许执行命令", false, false, None);
-    let files_item = CheckMenuItem::new("允许读写文件", false, false, None);
-    // A service install: Agents on the sign-in screen, the lock screen and UAC prompts, which an administrator allows.
-    let secure_item = CheckMenuItem::new("允许 AI 操作登录界面和 UAC 提示", false, false, None);
-    // Windows: lock the computer when remote control ends.
-    let lock_item = CheckMenuItem::new("远控结束后锁屏", false, false, None);
-    let disconnect_item = MenuItem::new("断开所有主控（10 分钟内拒绝重连）", false, None);
-    let unblock_item = MenuItem::new("解除阻止", false, None);
-    // The account's other computers, right in the menu: a click opens that computer's screen.
-    let remote_menu = Submenu::new("远程桌面", true);
-    let mut remote_items: Vec<(IconMenuItem, String)> = Vec::new();
-    let mut remote_shown = None;
-    #[cfg(target_os = "macos")]
-    let screen_item = MenuItem::new("授予屏幕录制权限…", true, None);
-    #[cfg(target_os = "macos")]
-    let input_item = MenuItem::new("授予辅助功能权限…", true, None);
-    #[cfg(target_os = "macos")]
-    let mut permissions_shown = (None, None);
+    let pause_item = CheckMenuItem::new("暂停接入", false, false, None);
+    let devices_item = MenuItem::new("打开设备窗口", true, None);
+    let recent_item = MenuItem::new("", true, None);
+    let settings_item = MenuItem::new("设置…", true, None);
+    let diagnostics_item = MenuItem::new("打开日志文件夹", true, None);
+    let account_item = MenuItem::new("登录灵栖…", true, None);
+    let connections_item = MenuItem::new("管理本机连接…", true, None);
+    let mut recent: Option<RecentDevice> = None;
     #[cfg(target_os = "macos")]
     if !privacy::screen() { privacy::request_screen(); }
-    let audit_item = MenuItem::new("查看操作记录", true, None);
-    let logs_item = MenuItem::new("打开日志文件夹", true, None);
     let settings_file = p.home.join("tray.json");
     let in_captures_on = fs::read_to_string(settings_file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).and_then(|v| v["hudInCaptures"].as_bool()).unwrap_or(false);
     hud::set_in_captures(in_captures_on);
-    #[cfg(target_os = "macos")]
-    let login_item = CheckMenuItem::new("登录时自动启动", true, login_item::enabled(), None);
     let quit = MenuItem::new(if p.lab { "退出联调版" } else { "退出托盘" }, true, None);
     let menu = Menu::new();
-    let _ = menu.append_items(&[
-        &title, &activity, &PredefinedMenuItem::separator(),
-        &remote_menu, &PredefinedMenuItem::separator(),
-        &account_item,
-    ]);
-    if !p.lab { let _ = menu.append_items(&[&browsers_item, &pet_menu]); }
-    let _ = menu.append_items(&[&pause_item, &exec_item, &files_item]);
-    if cfg!(windows) && !p.lab { let _ = menu.append(&lock_item); }
-    if p.service { let _ = menu.append(&secure_item); }
-    let _ = menu.append_items(&[
-        &PredefinedMenuItem::separator(),
-        &disconnect_item, &unblock_item, &PredefinedMenuItem::separator(),
-        &audit_item, &logs_item, &PredefinedMenuItem::separator(),
-    ]);
-    #[cfg(target_os = "macos")]
-    let _ = menu.append_items(&[&screen_item, &input_item, &login_item, &PredefinedMenuItem::separator()]);
-    let _ = menu.append(&quit);
+    let _ = menu.append_items(&[&title, &devices_item, &pause_item, &settings_item, &quit]);
+    let mut menu_structure = None;
     // macOS: a menu-bar app without a Dock icon; the tray icon exists only once the loop runs.
     #[cfg(target_os = "macos")]
     let mut event_loop = event_loop;
@@ -774,7 +641,6 @@ fn main() {
         use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
     }
-    let mut menu = Some(menu);
     let mut tray: Option<tray_icon::TrayIcon> = None;
     let mut first = true;
     let mut last_mode = 0u8;
@@ -782,12 +648,15 @@ fn main() {
     // Started by the installer: open the sign-in once if this computer is not signed in yet.
     let mut offer_sign_in = std::env::args().any(|arg| arg == "--sign-in");
     let menu_events = MenuEvent::receiver();
+    #[cfg(windows)]
+    let tray_events = TrayIconEvent::receiver();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(250));
         if tray.is_none() {
             if !matches!(event, tao::event::Event::NewEvents(tao::event::StartCause::Init)) && cfg!(target_os = "macos") { return }
-            let Some(menu) = menu.take() else { return };
-            match TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(brand).with_icon(icon([158, 158, 158], false)).build() {
+            match TrayIconBuilder::new().with_menu(Box::new(menu.clone()))
+                .with_menu_on_left_click(!cfg!(windows)).with_tooltip(brand)
+                .with_icon(icon([158, 158, 158], false)).build() {
                 Ok(built) => tray = Some(built),
                 Err(_) => { *control_flow = ControlFlow::Exit; return }
             }
@@ -797,6 +666,14 @@ fn main() {
             hud::debug(&format!("tray icon built, main thread {}", unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }));
         }
         let Some(tray) = tray.as_ref() else { return };
+
+        #[cfg(windows)]
+        while let Ok(event) = tray_events.try_recv() {
+            if matches!(event, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) {
+                let p = p.clone();
+                thread::spawn(move || open_device_window(&p, "devices"));
+            }
+        }
 
         while let Ok(event) = menu_events.try_recv() {
             let id = event.id;
@@ -809,55 +686,19 @@ fn main() {
             } else if id == *pause_item.id() {
                 let paused = pause_item.is_checked();
                 thread::spawn(move || ask(&home, "pause", json!({ "paused": paused })));
+            } else if id == *devices_item.id() || id == *settings_item.id() || id == *connections_item.id() {
+                let tab = if id == *devices_item.id() { "devices" } else if id == *settings_item.id() { "settings" } else { "connections" };
+                let p = p.clone();
+                thread::spawn(move || open_device_window(&p, tab));
             } else if id == *account_item.id() {
-                account_console(&p, if sign_in_shown { "login" } else { "logout" });
-            } else if id == *browsers_item.id() {
-                thread::spawn(move || ask(&home, "browsersWindow", json!({})));
-            } else if id == *pet_show.id() {
-                let on = pet_show.is_checked();
-                thread::spawn(move || ask(&home, "pet", json!({ "enabled": on })));
-            } else if id == *pet_frames.id() {
-                thread::spawn(move || ask(&home, "pet", json!({ "download": true })));
-            } else if id == *pet_remove.id() {
-                thread::spawn(move || ask(&home, "pet", json!({ "remove": true })));
-            } else if id == *exec_item.id() {
-                let on = exec_item.is_checked();
-                thread::spawn(move || ask(&home, "switches", json!({ "exec": on })));
-            } else if id == *files_item.id() {
-                let on = files_item.is_checked();
-                thread::spawn(move || ask(&home, "switches", json!({ "files": on })));
-            } else if id == *lock_item.id() {
-                let on = lock_item.is_checked();
-                thread::spawn(move || ask(&home, "switches", json!({ "lockAfterRemote": on })));
-            } else if id == *secure_item.id() {
-                // On: Windows asks for an administrator (UAC), so an Agent cannot switch it on for itself; the check
-                // follows the runtime's status once it is written. Off: at once.
-                if secure_item.is_checked() {
-                    secure_item.set_checked(false);
-                    thread::spawn(allow_agents_on_secure_desktop);
-                } else {
-                    thread::spawn(move || ask(&home, "switches", json!({ "secureDesktop": false })));
+                account_console(&p, "login");
+            } else if id == *diagnostics_item.id() {
+                let opener = if cfg!(windows) { "explorer.exe" } else { "open" };
+                let _ = Command::new(opener).arg(home.join("logs")).spawn();
+            } else if id == *recent_item.id() {
+                if let Some(recent) = recent.clone() {
+                    thread::spawn(move || ask(&home, "view", json!({ "deviceId": recent.id, "control": recent.control, "focusOnly": recent.focus_only })));
                 }
-            } else if id == *disconnect_item.id() {
-                thread::spawn(move || ask(&home, "disconnect", json!({})));
-            } else if id == *unblock_item.id() {
-                thread::spawn(move || ask(&home, "unblock", json!({})));
-            } else if cfg!(target_os = "macos") && { #[cfg(target_os = "macos")] { id == *login_item.id() } #[cfg(not(target_os = "macos"))] { false } } {
-                #[cfg(target_os = "macos")]
-                login_item::set(login_item.is_checked());
-            } else if cfg!(target_os = "macos") && { #[cfg(target_os = "macos")] { id == *screen_item.id() } #[cfg(not(target_os = "macos"))] { false } } {
-                #[cfg(target_os = "macos")]
-                privacy::open("Privacy_ScreenCapture");
-            } else if cfg!(target_os = "macos") && { #[cfg(target_os = "macos")] { id == *input_item.id() } #[cfg(not(target_os = "macos"))] { false } } {
-                #[cfg(target_os = "macos")]
-                privacy::open("Privacy_Accessibility");
-            } else if let Some((_, device)) = remote_items.iter().find(|(item, _)| *item.id() == id) {
-                let device = device.clone();
-                thread::spawn(move || ask(&home, "view", json!({ "deviceId": device })));
-            } else if id == *audit_item.id() {
-                open_text(&home.join("audit.jsonl"));
-            } else if id == *logs_item.id() {
-                open_path(&home.join("logs"));
             }
         }
 
@@ -893,100 +734,46 @@ fn main() {
         // The next event-loop wake applies the latest runtime state after the menu closes.
         if menu_is_tracking() { return }
         let peers = shared.lock().unwrap().peers.clone();
-        let listed = RemoteMenu::from_peers(runtime, peers.as_ref());
-        if remote_shown.as_ref() != Some(&listed) {
-            while remote_menu.remove_at(0).is_some() {}
-            remote_items.clear();
-            match &listed {
-                RemoteMenu::Empty(text) => {
-                    let _ = remote_menu.append(&MenuItem::new(text, false, None));
-                }
-                RemoteMenu::Devices(computers) => {
-                    for computer in computers {
-                        // Menu text has no colour: a green dot for online, grey for offline.
-                        let color = if computer.online { [52, 199, 89] } else { [160, 160, 160] };
-                        let item = IconMenuItem::with_id(MenuId::new(format!("peer:{}", computer.id)),
-                            &computer.label, computer.online, Some(dot(color)), None);
-                        let _ = remote_menu.append(&item);
-                        remote_items.push((item, computer.id.clone()));
-                    }
-                }
-            }
-            remote_shown = Some(listed);
+        let next_recent = RecentDevice::from_peers(runtime, peers.as_ref());
+        if next_recent != recent {
+            if let Some(device) = &next_recent { recent_item.set_text(&device.label); }
+            recent = next_recent;
         }
         if title_shown != v.title {
             title.set_text(&v.title);
             title_shown = v.title;
         }
+        let show_activity = v.activity != "无人操作";
         if activity_shown != v.activity {
             activity.set_text(&v.activity);
             activity_shown = v.activity;
         }
-        let sign_in = runtime == Runtime::SignedOut;
-        if sign_in != sign_in_shown {
-            account_item.set_text(if sign_in { "登录 Remote…" } else { "退出登录…" });
-            sign_in_shown = sign_in;
-        }
-        let running = runtime == Runtime::Running && status.is_some();
-        for item in [&exec_item, &files_item, &secure_item, &lock_item] {
-            if item.is_enabled() != running { item.set_enabled(running); }
-        }
-        if let Some(s) = &status {
-            let switches = &s["switches"];
-            for (item, checked) in [
-                (&exec_item, Some(switches["exec"].as_bool() == Some(true))),
-                (&files_item, Some(switches["files"].as_bool() == Some(true))),
-                (&lock_item, switches["lockAfterRemote"].as_bool()),
-                (&secure_item, switches["secureDesktop"].as_bool()),
-            ] {
-                if let Some(checked) = checked {
-                    if item.is_checked() != checked { item.set_checked(checked); }
-                }
-            }
-        }
-        // 小糯米: shown or not, and where her frames are (missing, downloading, ready, failed).
-        let pet = status.as_ref().map(|s| s["pet"].clone()).filter(|p| p.is_object());
-        let pet_state = pet.as_ref().and_then(|p| p["assets"]["state"].as_str()).unwrap_or("missing");
-        let pet_text = match pet_state {
-            "downloading" => {
-                let (received, size) = pet.as_ref().map(|p| (p["assets"]["received"].as_f64().unwrap_or(0.0), p["assets"]["size"].as_f64().unwrap_or(0.0))).unwrap_or((0.0, 0.0));
-                if size > 0.0 { format!("正在下载角色帧 {}%…", (received / size * 100.0).floor()) } else { "正在下载角色帧…".to_string() }
-            }
-            "ready" => format!("角色帧已下载（{}）", pet.as_ref().and_then(|p| p["assets"]["version"].as_str()).unwrap_or("")),
-            "error" => "角色帧下载失败，点此重试".to_string(),
-            _ => "下载角色帧（约 61 MB）".to_string(),
-        };
-        let pet_live = running && pet.is_some();
-        if pet_shown != (pet_text.clone(), pet_live) {
-            pet_frames.set_text(&pet_text);
-            pet_frames.set_enabled(pet_live && matches!(pet_state, "missing" | "error"));
-            pet_remove.set_enabled(pet_live && pet_state == "ready");
-            pet_show.set_enabled(pet_live && pet_state != "downloading");
-            pet_shown = (pet_text, pet_live);
-        }
-        let pet_on = pet.as_ref().and_then(|p| p["enabled"].as_bool()).unwrap_or(false);
-        if pet_show.is_checked() != pet_on { pet_show.set_checked(pet_on); }
-        let connected = status.as_ref().and_then(|s| s["controllers"].as_array().map(|c| !c.is_empty())).unwrap_or(false);
-        let blocked = status.as_ref().and_then(|s| s["blocked"].as_array().map(|b| !b.is_empty())).unwrap_or(false);
-        for (item, enabled) in [(&disconnect_item, running && connected), (&unblock_item, running && blocked)] {
-            if item.is_enabled() != enabled { item.set_enabled(enabled); }
+
+        let login_needed = runtime == Runtime::SignedOut || status.as_ref().is_some_and(|s| s["accountRequired"] == true);
+        let manage = status.as_ref().is_some_and(|s| ["controllers", "blocked"].iter().any(|key| s[*key].as_array().is_some_and(|items| !items.is_empty())));
+        let diagnostics = runtime == Runtime::Failed;
+        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics);
+        if menu_structure != Some(structure) {
+            while menu.remove_at(0).is_some() {}
+            let _ = menu.append(&title);
+            if show_activity { let _ = menu.append(&activity); }
+            let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &devices_item]);
+            if recent.is_some() { let _ = menu.append(&recent_item); }
+            if login_needed { let _ = menu.append(&account_item); }
+            let _ = menu.append(&PredefinedMenuItem::separator());
+            if manage { let _ = menu.append(&connections_item); }
+            if diagnostics { let _ = menu.append(&diagnostics_item); }
+            let _ = menu.append_items(&[&pause_item, &settings_item, &quit]);
+            menu_structure = Some(structure);
         }
         if pause_item.is_enabled() != v.paused.is_some() { pause_item.set_enabled(v.paused.is_some()); }
         let paused = v.paused.unwrap_or(false);
         if pause_item.is_checked() != paused { pause_item.set_checked(paused); }
-        #[cfg(target_os = "macos")]
-        {
-            let (screen, input) = (privacy::screen(), privacy::input());
-            if permissions_shown.0 != Some(screen) {
-                screen_item.set_text(if screen { "屏幕录制：已允许" } else { "授予屏幕录制权限…（别人才能看到这台 Mac）" });
-                screen_item.set_enabled(!screen);
-                permissions_shown.0 = Some(screen);
-            }
-            if permissions_shown.1 != Some(input) {
-                input_item.set_text(if input { "辅助功能：已允许" } else { "授予辅助功能权限…（别人才能控制这台 Mac）" });
-                input_item.set_enabled(!input);
-                permissions_shown.1 = Some(input);
-            }
-        }
+        let pause_label = if paused { "恢复接入" } else { "暂停接入" };
+        if pause_item.text() != pause_label { pause_item.set_text(pause_label); }
+        let quit_label = if p.lab { "退出联调版" } else if status.as_ref().is_some_and(|s| s["configured"] == true && s["paused"] != true) {
+            "退出托盘（后台继续运行）"
+        } else { "退出托盘" };
+        if quit.text() != quit_label { quit.set_text(quit_label); }
     });
 }

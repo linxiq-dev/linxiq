@@ -82,6 +82,7 @@ import { createBrowsersWindow, DEFAULT_SITES } from './browsers-window.js'
 import { desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
 import { createScreenHost } from './screen-host.js'
 import { createDesktopViewer } from './viewer.js'
+import { createDesktopRecents, createDesktopWindow } from './desktop-window.js'
 import { createAgentPreview } from './agent-preview.js'
 import { createAccountWindow } from './account-window.js'
 import { InputLock } from './input-lock.js'
@@ -616,7 +617,10 @@ async function start() {
     })().catch(error => { desktopLink = undefined; throw error })
     return desktopLink
   }
-  const viewer = createDesktopViewer({ controller: desktopController, name: settings.name, self: () => hostId, log: line => console.log(line) })
+  const desktopRecents = createDesktopRecents(home, () => hostId, line => console.warn(line))
+  const viewer = createDesktopViewer({ controller: desktopController, name: settings.name, self: () => hostId, log: line => console.log(line),
+    recent: desktopRecents.get, onPresented: desktopRecents.record })
+  const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
   // window of another computer open here.
@@ -882,6 +886,7 @@ async function start() {
     if (stopping) return
     stopping = true
     closeOperations()
+    desktopWindow.close()
     browsers.close()
     pet.close()
     try { await runtime?.close() } finally { process.exit(0) }
@@ -1039,8 +1044,9 @@ async function start() {
     },
   }
   control.desktop = {
+    desktopWindow: ({ tab } = {}) => desktopWindow.show(tab),
     peers: () => viewer.peers(),
-    view: async ({ deviceId, control }) => { const { session: _session, ...opened } = await viewer.open(deviceId, { control: control !== false }); return opened },
+    view: async ({ deviceId, control, focusOnly }) => { const { session: _session, ...opened } = await viewer.open(deviceId, { control: control !== false, focusOnly: focusOnly === true }); return opened },
     views: () => viewer.list(),
     ...(LAB ? { stopLab: () => { setTimeout(() => void stop(), 50); return { stopping: true } } } : {}),
   }

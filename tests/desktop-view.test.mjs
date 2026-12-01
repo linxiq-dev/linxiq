@@ -6,6 +6,29 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { attachFilesChannel, attachScreenInput, closeScreenStreams, detachScreenInput, openScreenStream, screenStreamInput, screenStreamOperation } from '../products/linxiq-computer/computer/screen-engine.js'
 import { createDesktopViewer } from '../products/linxiq-computer/viewer.js'
+import { createDesktopRecents } from '../products/linxiq-computer/desktop-window.js'
+
+test('recent sessions preserve viewing mode and are scoped to the local identity', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'linxiq-recents-test-'))
+  let identity = 'owner-a'
+  try {
+    const recents = createDesktopRecents(directory, () => identity, error => assert.fail(error))
+    recents.record('shared-device', false)
+    assert.equal(recents.get('shared-device').control, false)
+    identity = 'owner-b'
+    assert.equal(recents.get('shared-device'), undefined)
+    recents.record('shared-device', true)
+    const restarted = createDesktopRecents(directory, () => identity, error => assert.fail(error))
+    assert.equal(restarted.get('shared-device').control, true)
+    identity = 'owner-a'
+    assert.equal(restarted.get('shared-device').control, false)
+  } finally { await rm(directory, { recursive: true, force: true }) }
+})
+
+test('returning to a closed session never starts a new connection', async () => {
+  const viewer = createDesktopViewer({ controller: () => assert.fail('unexpected Remote connection'), name: 'lab' })
+  await assert.rejects(viewer.open('closed-device', { focusOnly: true }), /会话已关闭/)
+})
 
 test('a view-only grant never negotiates input or takes the screen; late ICE stays with its generation',
   { skip: process.platform === 'win32' && 'the protocol fixture uses a POSIX shebang' }, async () => {
@@ -40,10 +63,14 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const link = { resolve: async () => ({ name: 'lab', deviceId: 'test', online: true, organizationShare: true }),
     connections: new Map(), connect: async () => ({ client }), runtime: { linkIceServers: async () => [] } }
   const viewer = createDesktopViewer({ controller: async () => link, name: 'viewer' })
+  const waitForPresentation = async session => {
+    const deadline = performance.now() + 5_000
+    while (session.stages.presented === undefined && performance.now() < deadline) await delay(10)
+    assert.ok(session.stages.presented !== undefined)
+  }
   try {
     const { session } = await viewer.open('test', { control: true })
-    for (let n = 0; n < 200 && session.stages.presented === undefined; n++) await delay(10)
-    assert.ok(session.stages.presented !== undefined)
+    await waitForPresentation(session)
     await session.take(true)
     assert.equal(session.control, false)
     assert.equal(session.inputPeer, undefined)
@@ -55,9 +82,8 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     release({ candidates: [{ candidate: 'old', sdpMLineIndex: 0 }] })
     await poll
     await session.message({ type: 'candidate', candidate: 'stale', generation: 0 })
-    for (let n = 0; n < 200 && session.stages.presented === undefined; n++) await delay(10)
+    await waitForPresentation(session)
     assert.equal(session.generation, 1)
-    assert.ok(session.stages.presented !== undefined)
     assert.equal(messages.some(m => m.candidate === 'old'), false)
     assert.equal(calls.some(([method]) => method === 'screenInputOpen' || method === 'screenRtcCandidate'), false)
     assert.equal(calls.some(([method, req]) => method === 'screenHolder' && req.action === 'take'), false)

@@ -12,7 +12,7 @@ linxiq connects this computer and explicitly shared local services to its Remote
 | Cards | `cards.js`, `card/` (Rust + WebView2/WKWebView: `linxiq-card`, DivKit Web 33.11.0 in `core/shared/vendor/divkit`, shared with DSH's web conversation) | `show_card`: DivKit cards an Agent puts anywhere on this screen; the person's button goes back to it |
 | Desktop pet | `pet.js`, `pet/` (Rust: `linxiq-pet`; Windows a native layered window, `pet/src/native.rs` + `behavior.rs`; macOS a WKWebView with the page in `pet/page`) | 小糯米 on this screen, off until switched on in the tray; her character frames download on request (`pet/publish.sh`), not in the installers |
 | Remote desktop | `viewer.js`, `view/` (Rust: `linxiq-view`) | a remote computer's screen in a native window (hardware decoding, keyboard and mouse); the computers are listed in the tray |
-| Tray | `tray/` (Rust, Windows and macOS) | sign-in, 远程桌面 (the account's computers), pause desktop control, who operates; the desktop HUD on Windows |
+| Tray | `tray/` (Rust, Windows and macOS) | open the device window, reconnect to a recent device, pause incoming access, show activity; the desktop HUD on Windows |
 | Mac app | `macos/bundle.sh` | `linxiq.app`: tray, windows, dsh-screen and the runtime (no Docker) |
 | Installer | `windows/build.ps1` (NSIS, built natively on Windows, no Docker) | Windows, per user, no administrator rights |
 | Agent plugin | `agent-plugin/`, `controller.js`, `local-mcp.js` | any computer: `linxiq mcp --as <agent>` for Claude Code, Codex and others, each Agent its own controller identity |
@@ -38,7 +38,7 @@ The Windows installer registers separate start-up entries for the background hos
 
 ## 远程桌面（任意两台互相看、互相控）
 
-装了 linxiq 的电脑不分主控和被控：每台都以设备身份登录，运行时启动时再用这个登录给本机注册一个主控身份（`register-owned-role`，不需要再输密码，存在 `remote/<server>/client`），所以每台都能打开账号里的其他电脑。托盘菜单「远程桌面」里列出账号下的电脑（离线的置灰），点一台就打开它的画面窗口；命令行是 `linxiq view <设备>`。
+装了 linxiq 的电脑不分主控和被控：每台都以设备身份登录，运行时启动时再用这个登录给本机注册一个主控身份（`register-owned-role`，不需要再输密码，存在 `remote/<server>/client`），所以每台都能打开账号里的其他电脑。Windows 单击通知区图标打开设备窗口，macOS 从菜单栏选「打开设备窗口」。设备列表按最近成功连接排序，按设备权限提供「连接」「仅查看」或「返回会话」。命令行是 `linxiq view <设备>`。
 
 - **画面**：窗口里的 GStreamer `webrtcbin` 发 offer（H.264、TWCC、NACK/PLI、trickle ICE），对方的 dsh-screen 应答；媒体在两台之间直连（局域网、P2P，必要时走这条链接的 TURN）。解码优先硬件（macOS VideoToolbox，Windows D3D11 / NVDEC / Quick Sync），NV12 用 wgpu 画到窗口。
 - **键鼠**：输入通道是运行时开的 WebRTC 数据通道 `input`，由对方运行时应答，消息格式见 dsh-screen README。打开窗口即接管对方屏幕（对方的 Agent 写操作暂停），工具栏可交还；Mac 看 Windows / Linux 时 ⌘ 映射为 Ctrl。

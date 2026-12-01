@@ -1,11 +1,8 @@
-//! The remote window's floating menu bar, as in UU 远程: one strip at the top with the connection's state and seven
-//! menus (控制 · 屏幕 · 画质 · 键盘 · 工具 · 电脑 · 更多) and 断开. It comes out when the pointer reaches the top of
-//! the window and folds away a moment after it leaves (固定菜单栏 keeps it); in full screen it is a small ball to
-//! click. Under it: what is happening (reconnecting, the Agent's step, a file copied there, a result). Panels:
-//! 网络状态, 文件传输, 快捷键; a confirmation before signing out, restarting, shutting down or sleep.
+//! The viewer's compact toolbar, connection state, and session actions. In full screen the toolbar
+//! can fold away; windowed sessions keep their controls in a strip above the video.
 use crate::prefs::Scale;
 use crate::{emit, human, local, Screen};
-use egui::{Align2, Button, Color32, CornerRadius, Frame, Id, Margin, Order, RichText, Stroke};
+use egui::{Align2, Button, Color32, Frame, Id, Margin, Order, RichText, Stroke};
 use egui_winit::winit::window::{Fullscreen, Window, WindowLevel};
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -15,19 +12,13 @@ const AMBER: Color32 = Color32::from_rgb(240, 178, 64);
 const RED: Color32 = Color32::from_rgb(236, 98, 88);
 const GREY: Color32 = Color32::from_rgb(150, 154, 160);
 
-fn panel() -> Frame {
-    Frame::new().fill(Color32::from_rgba_unmultiplied(30, 32, 36, 240)).corner_radius(10).inner_margin(Margin::symmetric(10, 6))
-        .stroke(Stroke::new(1.0, Color32::from_gray(64)))
-}
-
 fn note(fill: Color32) -> Frame {
     Frame::new().fill(fill).corner_radius(8).inner_margin(Margin::symmetric(12, 6)).stroke(Stroke::new(1.0, Color32::from_gray(70)))
 }
 
 fn weak(text: impl Into<String>) -> RichText { RichText::new(text).color(GREY) }
 
-/// The state strip's width: the menus stay where they are while its text changes.
-const STATUS_WIDTH: f32 = 300.0;
+pub(crate) const TOOLBAR_HEIGHT: f32 = 44.0;
 
 /// Key combinations for the 键盘 menu, as the remote computer's system names them.
 fn combos(platform: &str) -> &'static [(&'static str, &'static [&'static str])] {
@@ -70,40 +61,48 @@ impl Screen {
         let pointer_y = self.cursor.map(|c| (c.y / window.scale_factor()) as f32);
         // Out: pinned, a menu or the bar under the pointer, before the first picture, the pointer at the top (in full
         // screen only at the very edge, and not while the ball is there to click), or a moment after any of those.
-        let near_top = pointer_y.is_some_and(|y| y < if full { 2.0 } else { 44.0 }) && !(full && self.prefs.ball);
-        let want = self.prefs.pinned || egui::Popup::is_any_open(ctx) || self.bar_hovered || self.shown == 0 || near_top || self.confirm.is_some();
+        let near_top = pointer_y.is_some_and(|y| y < 2.0);
+        let want = !full || self.prefs.pinned || egui::Popup::is_any_open(ctx) || self.bar_hovered ||
+            self.shown == 0 || near_top || self.confirm.is_some() || !self.phase.is_empty() || self.error.is_some();
         if want { self.bar_until = Some(now + Duration::from_millis(1500)) }
         let out = want || self.bar_until.is_some_and(|until| now < until);
         if !want { if let Some(until) = self.bar_until.filter(|until| now < *until) { ctx.request_repaint_after(until - now) } }
 
         let mut below = if full { 44.0 } else { 18.0 };
         if out {
-            let shown = egui::Area::new(Id::unique("bar")).order(Order::Foreground).anchor(Align2::CENTER_TOP, [0.0, 6.0]).show(ctx, |ui| {
-                panel().show(ui, |ui| ui.horizontal(|ui| {
-                    self.status(ui);
-                    ui.separator();
-                    self.menus(ui, window);
-                    ui.separator();
-                    if ui.add(Button::new(RichText::new("断开").color(RED))).on_hover_text("关闭远程窗口").clicked() { self.quit = true }
-                }));
-            });
+            let width = ctx.content_rect().width();
+            let shown = egui::Area::new(Id::unique("bar")).order(Order::Foreground)
+                .anchor(Align2::LEFT_TOP, [0.0, 0.0]).show(ctx, |ui| {
+                    Frame::new().fill(Color32::from_rgb(23, 26, 32)).inner_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
+                        ui.allocate_ui_with_layout(egui::vec2((width - 20.0).max(1.0), TOOLBAR_HEIGHT),
+                            egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let compact = width < 700.0;
+                            self.status(ui, if compact { (width * 0.40).clamp(80.0, 240.0) } else { 274.0 });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(Button::new(RichText::new(if self.shown == 0 { "取消" } else { "断开" }).color(RED)).frame(false))
+                                    .on_hover_text("关闭远程窗口").clicked() { self.quit = true; }
+                                self.more(ui, window, compact);
+                                if !compact {
+                                    if ui.button(self.full_label(window)).clicked() { Self::toggle_full(window); }
+                                    ui.menu_button("画质", |ui| self.quality_menu(ui));
+                                }
+                                ui.menu_button(if self.prefs.scale == Scale::Original { "1:1" } else { "缩放" }, |ui| self.scale_menu(ui));
+                                if !compact && self.displays.len() > 1 {
+                                    ui.menu_button("切屏", |ui| self.display_menu(ui));
+                                }
+                            });
+                        });
+                    });
+                });
             self.bar_hovered = shown.response.contains_pointer();
             below = shown.response.rect.bottom() + 6.0;
         } else {
             self.bar_hovered = false;
-            if full {
-                if self.prefs.ball {
-                    egui::Area::new(Id::unique("ball")).order(Order::Foreground).anchor(Align2::CENTER_TOP, [0.0, 6.0]).show(ctx, |ui| {
-                        let ball = Button::new(RichText::new("☰").size(16.0)).min_size(egui::vec2(40.0, 30.0)).corner_radius(15)
-                            .fill(Color32::from_rgba_unmultiplied(30, 32, 36, 220)).stroke(Stroke::new(1.0, Color32::from_gray(80)));
-                        if ui.add(ball).on_hover_text("菜单（Ctrl+Alt+M）").clicked() { self.bar_until = Some(now + Duration::from_secs(3)) }
-                    });
-                }
-            } else {
-                // A small tab at the top: the bar is there.
-                egui::Area::new(Id::unique("handle")).order(Order::Foreground).anchor(Align2::CENTER_TOP, [0.0, 0.0]).interactable(false).show(ctx, |ui| {
-                    Frame::new().fill(Color32::from_rgba_unmultiplied(30, 32, 36, 200)).corner_radius(CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 }).inner_margin(Margin::symmetric(14, 1))
-                        .show(ui, |ui| ui.label(RichText::new("▾").size(11.0).color(self.dot())));
+            if full && self.prefs.ball {
+                egui::Area::new(Id::unique("ball")).order(Order::Foreground).anchor(Align2::CENTER_TOP, [0.0, 6.0]).show(ctx, |ui| {
+                    let ball = Button::new("菜单").min_size(egui::vec2(44.0, 28.0)).corner_radius(8)
+                        .fill(Color32::from_rgba_unmultiplied(30, 32, 36, 220));
+                    if ui.add(ball).on_hover_text("菜单（Ctrl+Alt+M）").clicked() { self.bar_until = Some(now + Duration::from_secs(3)) }
                 });
             }
         }
@@ -117,75 +116,87 @@ impl Screen {
         if self.error.is_some() { RED } else if !self.phase.is_empty() || self.stats["relay"] == true { AMBER } else { GREEN }
     }
 
-    fn status(&mut self, ui: &mut egui::Ui) {
-        let line = if self.error.is_some() { "连接出错".to_string() } else if !self.phase.is_empty() { self.phase.clone() } else {
-            let rtt = self.stats["rttMs"].as_f64().or(self.stats["pairRttMs"].as_f64()).map(|r| format!(" · {r:.0} ms")).unwrap_or_default();
-            format!("{:.0} 帧{rtt}{}", self.fps, if self.stats["relay"] == true { " · 中继" } else { "" })
-        };
-        let (badge, color) = match self.holder.as_str() {
-            "me" => ("控制中".to_string(), GREEN), "agent" => ("AI 操作中".to_string(), AMBER),
-            "person" => (format!("{} 控制中", self.who.as_deref().unwrap_or("其他人")), AMBER), _ => ("仅查看".to_string(), GREY),
-        };
+    fn status(&mut self, ui: &mut egui::Ui, width: f32) {
+        let (badge, color) = if self.error.is_some() { ("连接出错".to_owned(), RED) }
+            else if !self.phase.is_empty() { (self.phase.clone(), AMBER) }
+            else {
+                match self.holder.as_str() {
+                    "me" if !self.input_ready => ("正在启用控制".to_owned(), AMBER),
+                    "me" => ("正在控制".to_owned(), GREEN), "agent" => ("AI 操作中".to_owned(), AMBER),
+                    "person" => ("他人控制中".to_owned(), AMBER), _ => ("仅查看".to_owned(), GREY),
+                }
+            };
         let holder = self.holder_line();
-        // A fixed width: the name and the state line are cut short rather than push the menus around.
-        ui.allocate_ui_with_layout(egui::vec2(STATUS_WIDTH, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.set_min_width(STATUS_WIDTH);
+        ui.allocate_ui_with_layout(egui::vec2(width, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add_sized([width * 0.40, ui.spacing().interact_size.y],
+                egui::Label::new(RichText::new(&self.title).strong()).truncate()).on_hover_text(&self.title);
             ui.label(RichText::new("●").color(self.dot()));
-            ui.add(egui::Label::new(RichText::new(&self.title).strong()).truncate()).on_hover_text(&self.title);
-            ui.add(egui::Label::new(RichText::new(badge).color(color).small())).on_hover_text(holder);
-            ui.add(egui::Label::new(RichText::new(line).color(GREY).small()).truncate()).on_hover_text("画质菜单里可以打开网络状态");
+            if self.can_control && self.phase.is_empty() && self.error.is_none() {
+                ui.menu_button(RichText::new(&badge).color(color), |ui| {
+                    ui.label(weak(&holder));
+                    let label = if self.control { "交还控制" } else { "接管控制" };
+                    if ui.add(Button::new(label).shortcut_text("Ctrl+Alt+H")).clicked() { self.toggle_control(); ui.close() }
+                });
+            } else {
+                ui.add(egui::Label::new(RichText::new(badge).color(color)).truncate()).on_hover_text(holder);
+            }
         });
     }
 
-    fn menus(&mut self, ui: &mut egui::Ui, window: &Window) {
+    fn display_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(200.0);
+        for (index, display) in self.displays.clone().iter().enumerate() {
+            let id = display["id"].as_str().unwrap_or("");
+            let label = format!("显示器 {}{}　{}×{}", index + 1, if display["primary"] == true { "（主）" } else { "" }, display["width"], display["height"]);
+            if ui.radio(self.display.as_deref() == Some(id), label).clicked() { self.set_display(id); ui.close() }
+        }
+        ui.label(weak("Ctrl+Alt+← / → 切换"));
+    }
+
+    fn scale_menu(&mut self, ui: &mut egui::Ui) {
+        for (scale, text) in [(Scale::Fit, "适应窗口"), (Scale::Original, "1:1 像素"), (Scale::Stretch, "铺满窗口")] {
+            if ui.radio(self.prefs.scale == scale, text).clicked() { self.prefs.scale = scale; self.prefs.save(); ui.close() }
+        }
+    }
+
+    fn full_label(&self, window: &Window) -> &'static str {
+        if window.fullscreen().is_some() { "退出全屏" } else { "全屏" }
+    }
+
+    fn toggle_full(window: &Window) {
+        window.set_fullscreen(if window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) });
+    }
+
+    fn quality_menu(&mut self, ui: &mut egui::Ui) {
+        for (quality, text, hint) in [("smooth", "流畅", "30 帧，最宽 1280，省流量"), ("balanced", "平衡", "适合文字办公，兼顾带宽"), ("sharp", "清晰", "60 帧，最高 3840 像素宽")] {
+            if ui.radio(self.quality == quality, text).on_hover_text(hint).clicked() { self.set_quality(quality); ui.close() }
+        }
+    }
+
+    fn more(&mut self, ui: &mut egui::Ui, window: &Window, compact: bool) {
+        ui.menu_button("更多", |ui| {
+            ui.set_min_width(200.0);
+            if compact {
+                if self.displays.len() > 1 { ui.menu_button("切屏", |ui| self.display_menu(ui)); }
+                ui.menu_button("画质", |ui| self.quality_menu(ui));
+                if ui.button(self.full_label(window)).clicked() { Self::toggle_full(window); ui.close(); }
+                ui.separator();
+            }
+            if ui.button("连接详情…").clicked() { self.prefs.stats = !self.prefs.stats; self.prefs.save(); ui.close(); }
+            self.secondary_tools(ui);
+            ui.separator();
+            if ui.checkbox(&mut self.prefs.pinned, "全屏时固定工具栏").changed() { self.prefs.save() }
+            if ui.checkbox(&mut self.prefs.on_top, "窗口置顶").changed() {
+                window.set_window_level(if self.prefs.on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
+                self.prefs.save();
+            }
+            if ui.checkbox(&mut self.prefs.ball, "全屏时显示菜单入口").changed() { self.prefs.save() }
+            if ui.button("快捷键…").clicked() { self.help_open = true; ui.close() }
+        });
+    }
+
+    fn secondary_tools(&mut self, ui: &mut egui::Ui) {
         let windows = self.remote_platform == "win32";
-        ui.menu_button(if self.can_control { "控制" } else { "仅查看" }, |ui| {
-            ui.set_min_width(230.0);
-            ui.label(weak(self.holder_line()));
-            ui.separator();
-            if self.control {
-                if ui.add(Button::new("交还控制").shortcut_text("Ctrl+Alt+H")).clicked() { self.toggle_control(); ui.close() }
-                ui.label(weak("交还后只看不操作，AI 可以接着做"));
-            } else if !self.can_control {
-                ui.label(weak("此组织共享权限为仅查看"));
-            } else if ui.add(Button::new("接管控制").shortcut_text("Ctrl+Alt+H")).clicked() { self.toggle_control(); ui.close() }
-        });
-
-        ui.menu_button("屏幕", |ui| {
-            ui.set_min_width(230.0);
-            let displays = self.displays.clone();
-            if displays.len() > 1 {
-                for (index, display) in displays.iter().enumerate() {
-                    let id = display["id"].as_str().unwrap_or("");
-                    let label = format!("显示器 {}{}　{}×{}", index + 1, if display["primary"] == true { "（主）" } else { "" }, display["width"], display["height"]);
-                    if ui.radio(self.display.as_deref() == Some(id), label).clicked() { self.set_display(id); ui.close() }
-                }
-                ui.label(weak("Ctrl+Alt+← / → 切换"));
-            } else {
-                ui.label(weak(if displays.is_empty() { "显示对方的主显示器" } else { "对方只有一块显示器" }));
-            }
-            ui.separator();
-            for (scale, text) in [(Scale::Fit, "适应窗口"), (Scale::Original, "原始大小（一比一）"), (Scale::Stretch, "铺满窗口")] {
-                if ui.radio(self.prefs.scale == scale, text).clicked() { self.prefs.scale = scale; self.prefs.save(); ui.close() }
-            }
-            ui.separator();
-            let full = window.fullscreen().is_some();
-            if ui.add(Button::new(if full { "退出全屏" } else { "全屏" }).shortcut_text("Ctrl+Alt+Enter")).clicked() {
-                window.set_fullscreen(if full { None } else { Some(Fullscreen::Borderless(None)) });
-                ui.close();
-            }
-        });
-
-        ui.menu_button("画质", |ui| {
-            ui.set_min_width(250.0);
-            for (quality, text, hint) in [("smooth", "流畅", "30 帧，最宽 1280，省流量"), ("balanced", "平衡", "适合文字办公，兼顾带宽"), ("sharp", "清晰", "60 帧，原始分辨率，码率最高 30 Mbps")] {
-                if ui.radio(self.quality == quality, format!("{text}　")).on_hover_text(hint).clicked() { self.set_quality(quality); ui.close() }
-                ui.label(weak(hint));
-            }
-            ui.separator();
-            if ui.checkbox(&mut self.prefs.stats, "显示网络状态").changed() { self.prefs.save() }
-        });
-
         ui.menu_button("键盘", |ui| {
             ui.set_min_width(250.0);
             if cfg!(windows) && ui.checkbox(&mut self.prefs.system_keys, "发送系统快捷键（Win、Alt+Tab…）").on_hover_text("打开时这些键发给对方电脑，不在本机生效").changed() {
@@ -245,17 +256,6 @@ impl Screen {
             });
         }
 
-        ui.menu_button("更多", |ui| {
-            ui.set_min_width(200.0);
-            if ui.checkbox(&mut self.prefs.pinned, "固定菜单栏").changed() { self.prefs.save() }
-            if ui.checkbox(&mut self.prefs.on_top, "窗口置顶").changed() {
-                window.set_window_level(if self.prefs.on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
-                self.prefs.save();
-            }
-            if ui.checkbox(&mut self.prefs.ball, "全屏时显示悬浮球").on_hover_text("关掉后，全屏时把鼠标移到屏幕最上沿或按 Ctrl+Alt+M 打开菜单").changed() { self.prefs.save() }
-            ui.separator();
-            if ui.button("快捷键…").clicked() { self.help_open = true; ui.close() }
-        });
     }
 
     /// Lines under the bar: an error, the picture coming back, the Agent working, files copied there, results.

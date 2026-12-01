@@ -7,7 +7,7 @@
 //!           { "type": "focus" }
 //!   stdout  { "type": "ready" } { "type": "refresh" } { "type": "install", "brand", "profile", "profileName" }
 //!           { "type": "sync", "site", "from", "to": [id] } { "type": "closed" }
-use crate::gfx::{self, Draw, Gfx};
+use crate::gfx::{self, Blank, Gfx};
 use crate::stream::emit;
 use crate::{window, winit, Event};
 use serde_json::{json, Value};
@@ -17,9 +17,6 @@ use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::WindowId;
-
-struct Blank;
-impl Draw for Blank {}
 
 pub struct Browsers {
     gfx: Option<Gfx>,
