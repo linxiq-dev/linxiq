@@ -105,6 +105,8 @@ export class Coordinator {
 
   /** One call of an operator begins: what it is doing and where. */
   begin(op, { label, target } = {}) {
+    op.hudEnded = false
+    if (target?.kind === 'browser' || target?.kind === 'window' && op.pointer?.window !== target.window_id) op.pointer = undefined
     op.at = this.clock(); op.calls++; op.status = 'running'
     if (label) op.step = String(label).slice(0, 120)
     if (target) op.target = target
@@ -119,7 +121,19 @@ export class Coordinator {
 
   /** A controller's connection closed: its operators let go of what they hold. */
   connectionClosed(connectionId) {
-    for (const op of this.operators.values()) if (op.connectionId === connectionId) this.release(op)
+    for (const op of this.operators.values()) if (op.connectionId === connectionId) {
+      op.connectionId = null
+      op.pointer = undefined
+      this.release(op)
+    }
+  }
+
+  endDesktopIndicators() {
+    for (const op of this.operators.values()) if (op.target?.kind !== 'browser') {
+      op.hudEnded = true
+      op.pointer = undefined
+    }
+    this.changed()
   }
 
   release(op) {
@@ -131,10 +145,19 @@ export class Coordinator {
   }
 
   /** Where an operator acts now on the screen (pointer.js), for its cursor on the HUD: { x, y, kind: click | input, window }. */
-  point(op, { x, y, kind, window }) {
-    if (!op || !Number.isFinite(x) || !Number.isFinite(y)) return
-    op.pointer = { x: Math.round(x), y: Math.round(y), kind: kind === 'click' ? 'click' : 'input', ...(Number.isSafeInteger(window) ? { window } : {}), at: this.clock(), seq: (op.pointer?.seq ?? 0) + 1 }
+  point(op, { x, y, kind, window, bounds }) {
+    if (!op || op.hudEnded || op.connectionId === null || !Number.isFinite(x) || !Number.isFinite(y)) return
+    op.pointer = { x: Math.round(x), y: Math.round(y), kind: kind === 'click' ? 'click' : 'input',
+      ...(Number.isSafeInteger(window) ? { window } : {}), ...(bounds ? { bounds } : {}), at: this.clock(), seq: (op.pointer?.seq ?? 0) + 1 }
     op.at = this.clock()
+    this.changed()
+    return op.pointer
+  }
+
+  /** A late accessibility lookup may add corners to an existing point, without replaying its click. */
+  pointerBounds(op, pointer, bounds) {
+    if (!pointer || op.pointer !== pointer || !bounds) return
+    pointer.bounds = bounds
     this.changed()
   }
 
@@ -159,7 +182,7 @@ export class Coordinator {
 
   /** For the screen (tray, overlay) and status: who operates, what, where, waiting for what. */
   snapshot() {
-    return this.active().map(op => ({ id: op.id, label: this.label(op), assistant: op.assistant, controller: op.controller, task: op.task, color: op.color,
+    return this.active().filter(op => !op.hudEnded && op.connectionId !== null).map(op => ({ id: op.id, label: this.label(op), assistant: op.assistant, controller: op.controller, task: op.task, color: op.color,
       status: op.status, ...(op.waitingFor ? { waitingFor: op.waitingFor } : {}), step: op.step, recent: op.recent.map(item => ({ ...item })), target: op.target, at: op.at, since: op.since, calls: op.calls, ...(op.pointer ? { pointer: { ...op.pointer } } : {}) }))
   }
 

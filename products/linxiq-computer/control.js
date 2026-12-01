@@ -193,8 +193,9 @@ export class OwnerControl {
       const peers = new Set([...connected.map(client => client.deviceId), ...recent])
       for (const deviceId of peers) this.ended.set(deviceId, now)
       this.screens.emit({ kind: 'state', key: 'remote-control', title: this.endedBy ? `${this.endedBy} 终止了远程控制` : '本机用户终止了远程控制', data: { state: 'remote-control-ended', peers: [...peers], ...(this.endedBy ? { by: this.endedBy } : {}) } })
-      await this.onDesktopPause?.()
       this.terminatedAt = now
+      this.coordinator?.endDesktopIndicators()
+      await this.onDesktopPause?.()
       this.audit({ at: new Date(now).toISOString(), event: this.endedBy ? 'terminated-by-controller' : 'terminated-by-owner', ...(this.endedBy ? { by: this.endedBy } : {}), peers: [...peers].map(deviceId => this.peerName(deviceId)) })
       return this.status()
     }

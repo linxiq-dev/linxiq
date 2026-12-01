@@ -10,6 +10,8 @@
 
 #[cfg(windows)]
 mod hud;
+#[cfg(any(windows, test))]
+mod hud_layout;
 #[cfg(not(windows))]
 #[path = "hud_other.rs"]
 mod hud;
@@ -345,7 +347,8 @@ fn operators(status: &Option<Value>) -> Vec<hud::ops::Operator> {
         let part = |i: usize| u8::from_str_radix(hex.get(i..i + 2).unwrap_or("80"), 16).unwrap_or(128);
         [part(0), part(2), part(4)]
     };
-    let list = d["operators"].as_array().map(|list| list.iter().map(|op| {
+    if status.as_ref().is_none_or(|s| s["paused"] == true) || d["terminated"] == true { return Vec::new(); }
+    let mut list: Vec<hud::ops::Operator> = d["operators"].as_array().map(|list| list.iter().map(|op| {
         let status = op["status"].as_str().unwrap_or("idle");
         let step = op["step"].as_str().unwrap_or("");
         let target = &op["target"];
@@ -375,9 +378,20 @@ fn operators(status: &Option<Value>) -> Vec<hud::ops::Operator> {
                 x: p.get("x")?.as_f64()? as i32, y: p.get("y")?.as_f64()? as i32,
                 click: p.get("kind").and_then(|k| k.as_str()) == Some("click"), seq: p.get("seq").and_then(|s| s.as_u64()).unwrap_or(0),
                 window: p.get("window").and_then(|w| w.as_i64()).map(|w| w as isize),
+                bounds: p.get("bounds").and_then(|r| {
+                    let number = |key: &str| i32::try_from(r.get(key)?.as_i64()?).ok();
+                    let frame = [number("x")?, number("y")?, number("w")?, number("h")?];
+                    (frame[2] > 0 && frame[3] > 0).then_some(frame)
+                }),
             })),
         }
     }).filter(|op| !op.id.is_empty()).collect()).unwrap_or_default();
+    if let Some(person) = d["heldBy"].as_str() {
+        list.insert(0, hud::ops::Operator {
+            id: "desktop:remote-person".into(), title: person.into(), status: "正在远程控制本机".into(),
+            color: [83, 215, 241], running: true, ..Default::default()
+        });
+    }
     list
 }
 
@@ -390,37 +404,37 @@ fn hud_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
         return hidden;
     }
     let d = &s["desktop"];
-    let button = |label: &str, action: &str, enabled: bool, color: [u8; 3]| hud::Button { label: label.into(), action: action.into(), enabled, color };
+    let button = |label: &str, action: &str, enabled: bool| hud::Button { label: label.into(), action: action.into(), enabled };
     // 停止 (take over here) · 暂停/继续 (the Agent waits, nobody operates) · 交还 · 终止远控 (disconnect this remote control).
     let controls = |can_stop: bool, paused: bool, can_hand_back: bool| vec![
-        button("停止", "interrupt", can_stop, [211, 47, 47]),
-        if paused { button("继续", "handback", true, [20, 150, 175]) } else { button("暂停", "hold", can_stop, [138, 79, 209]) },
-        button("交还", "handback", can_hand_back, [20, 150, 175]),
-        button("终止远控", "terminate", true, [120, 34, 34]),
+        button("停止", "interrupt", can_stop),
+        if paused { button("继续", "handback", true) } else { button("暂停", "hold", can_stop) },
+        button("交还", "handback", can_hand_back),
+        button("终止远控", "terminate", true),
     ];
-    let attention = |title: String, detail: String, buttons: Vec<hud::Button>| hud::Model { mode: hud::Mode::Attention, title, detail, buttons, running: false, watch: false };
+    let attention = |badge, title: String, detail: String, buttons: Vec<hud::Button>| hud::Model { mode: hud::Mode::Attention, badge, title, detail, buttons, running: false, watch: false };
     // Who controls: the controllers' names and the assistant of the latest step ("测试主机 的 小糯米").
     let names: Vec<&str> = d["by"].as_array().map(|list| list.iter().filter_map(|n| n.as_str()).collect()).unwrap_or_default();
     let agent = d["assistant"].as_str().unwrap_or("Agent");
     let who = if names.is_empty() { agent.to_string() } else { format!("{} 的 {agent}", names.join("、")) };
     if d["terminated"].as_bool() == Some(true) {
-        return attention("已终止远程控制".into(), "主控已断开；Agent 下次调用会被告知远控已终止".into(), Vec::new());
+        return attention("已断开", "已终止远程控制".into(), "主控已断开；Agent 下次调用会被告知远控已终止".into(), Vec::new());
     }
     if d["ownerHolds"].as_bool() == Some(true) {
-        return attention("你正在操作这台电脑".into(), format!("{who} 已停下；操作完点“交还”让它继续"), controls(false, false, true));
+        return attention("本机接管", "你正在操作这台电脑".into(), format!("{who} 已停下；操作完点“交还”让它继续"), controls(false, false, true));
     }
     if let Some(by) = d["pausedBy"].as_str() {
         let paused = if names.contains(&by) { agent.to_string() } else { who.clone() };
         let title = if by == "本机用户" { format!("你暂停了 {paused}") } else { format!("{by} 暂停了 {paused}") };
-        return attention(title, format!("{}点“继续”让它接着做", steps(d, "暂停前：")), controls(true, true, false));
+        return attention("已暂停", title, format!("{}点“继续”让它接着做", steps(d, "暂停前：")), controls(true, true, false));
     }
     if let Some(reason) = d["handoff"].as_str() {
         let detail = if reason.is_empty() { "需要你在这台电脑上完成一步，点“停止”后操作".to_string() } else { reason.to_string() };
-        return attention(format!("{who} 请你帮忙"), detail, controls(true, false, false));
+        return attention("等待接管", format!("{who} 请你帮忙"), detail, controls(true, false, false));
     }
     // Someone operates this computer remotely: watch mode (hud.rs), the person here takes over with Esc ×3.
     if let Some(by) = d["heldBy"].as_str() {
-        return hud::Model { watch: true, ..attention(format!("{by} 正在远程操作这台电脑"), String::new(), controls(true, false, false)) };
+        return hud::Model { watch: true, ..attention("远控中", format!("{by} 正在远程操作这台电脑"), String::new(), controls(true, false, false)) };
     }
     // The operators here (the runtime's scheduler): each one's task and step; several at once are listed together.
     let operators: Vec<&Value> = d["operators"].as_array().map(|list| list.iter().collect()).unwrap_or_default();
@@ -429,13 +443,13 @@ fn hud_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
         let doing = match op["status"].as_str() { Some("running") => format!("正在：{step}"), Some("waiting") => format!("等待{}", op["waitingFor"].as_str().unwrap_or("")), _ => format!("刚才：{step}") };
         format!("{}：{doing}", op["label"].as_str().unwrap_or("Agent"))
     };
-    if d["agentActive"].as_bool() == Some(true) {
+    if d["agentActive"] == true && (!d["operators"].is_array() || !operators.is_empty()) {
         if operators.len() > 1 {
-            return hud::Model { mode: hud::Mode::Agent, title: format!("{} 个 Agent 正在操作这台电脑", operators.len()), detail: operators.iter().map(|op| line(op)).collect::<Vec<_>>().join("；"), buttons: controls(true, false, false), running: d["agentRunning"].as_bool() == Some(true), watch: true };
+            return hud::Model { mode: hud::Mode::Agent, badge: "远控中", title: format!("{} 个 Agent 正在操作这台电脑", operators.len()), detail: operators.iter().map(|op| line(op)).collect::<Vec<_>>().join("；"), buttons: controls(true, false, false), running: d["agentRunning"].as_bool() == Some(true), watch: true };
         }
         let title = operators.first().and_then(|op| op["label"].as_str()).map(|label| format!("{label} 正在操作这台电脑")).unwrap_or_else(|| format!("{who} 正在操作这台电脑"));
         let detail = if d["step"].is_string() { steps(d, "") } else { String::new() };
-        return hud::Model { mode: hud::Mode::Agent, title, detail, buttons: controls(true, false, false), running: d["agentRunning"].as_bool() == Some(true), watch: true };
+        return hud::Model { mode: hud::Mode::Agent, badge: "远控中", title, detail, buttons: controls(true, false, false), running: d["agentRunning"].as_bool() == Some(true), watch: true };
     }
     // Only browsers in use: no glow around the screen (the desktop is not operated); the tab's own HUD and the
     // overlay's card show it.

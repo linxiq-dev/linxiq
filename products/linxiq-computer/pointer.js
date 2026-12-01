@@ -35,7 +35,13 @@ export function driverAnswer(reply) {
 const kindOf = tool => CLICKS.has(tool) ? 'click' : 'input'
 /** A step that says where it acts (a point, an element), unlike typing or keys that go where the focus is. */
 const aimed = args => !!args && ((Number.isFinite(args.x) && Number.isFinite(args.y)) || typeof args.element_token === 'string' || (typeof args.name === 'string' && args.name !== '') || (typeof args.role === 'string' && args.role !== ''))
-const center = frame => frame && Number.isFinite(frame.x) && Number.isFinite(frame.w) ? { x: Math.round(frame.x + frame.w / 2), y: Math.round(frame.y + frame.h / 2) } : undefined
+function boundsOf(frame) {
+  if (!frame) return
+  const { x, y } = frame, w = frame.w ?? frame.width, h = frame.h ?? frame.height
+  if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return
+  return { x: Math.round(x), y: Math.round(y), w: Math.max(1, Math.round(w)), h: Math.max(1, Math.round(h)) }
+}
+const contains = (r, p) => r && p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h
 const windowKey = (pid, windowId) => `${pid}:${windowId}`
 
 /**
@@ -45,7 +51,7 @@ const windowKey = (pid, windowId) => `${pid}:${windowId}`
  * @param point   (op, { x, y, kind, window }) the operator's cursor goes there (coordinator.point); window is the
  *                window_id acted in, so the HUD can tell when another window covers the spot
  */
-export function createPointers({ lookup, point, log = () => {} }) {
+export function createPointers({ lookup, point, refine, log = () => {} }) {
   const byOperator = new Map() // op.key → { snapshots: Map(id → { window, rows: Map(N → {role,label}) }), windows: Map(key → { bounds, scale }), last: Map(windowKey → {x,y}), pending }
 
   const state = op => {
@@ -70,33 +76,43 @@ export function createPointers({ lookup, point, log = () => {} }) {
     if (!snapshot || !Number.isSafeInteger(pid)) return
     const rows = new Map()
     for (const match of text.matchAll(ROW)) rows.set(Number(match[1]), { role: match[2], label: (match[3] ?? match[4] ?? '').replace(/\\(.)/g, '$1') })
+    for (const element of Array.isArray(data.elements) ? data.elements : []) {
+      const bounds = boundsOf(element.frame)
+      const index = element.element_index
+      if (bounds && Number.isSafeInteger(index)) {
+        const row = rows.get(index) ?? { role: element.role, label: element.label ?? '' }
+        rows.set(index, { ...row, bounds })
+      }
+    }
     if (!rows.size) return
     s.snapshots.set(snapshot, { window: { pid, window_id: windowId }, rows })
     while (s.snapshots.size > KEPT) s.snapshots.delete(s.snapshots.keys().next().value)
   }
 
-  /** The point of one step, or a promise of it (an element looked up), or undefined. */
   function target(s, tool, args, answer, window) {
-    const at = [...String(answer?.text ?? '').matchAll(AT)].at(-1)
-    if (at && CLICKS.has(tool)) return { x: Number(at[1]), y: Number(at[2]) }
-    const win = Number.isSafeInteger(args?.pid) && Number.isSafeInteger(args?.window_id) ? { pid: args.pid, window_id: args.window_id } : window
-    const placed = win ? s.windows.get(windowKey(win.pid, win.window_id)) : undefined
-    if (Number.isFinite(args?.x) && Number.isFinite(args?.y) && placed) {
-      return { x: Math.round(placed.bounds.x + args.x / placed.scale), y: Math.round(placed.bounds.y + args.y / placed.scale) }
+    const token = /^(s\d+):(\d+)$/.exec(args?.element_token ?? '')
+    const snapshot = token && s.snapshots.get(token[1])
+    const row = snapshot?.rows?.get(Number(token?.[2]))
+    const win = Number.isSafeInteger(args?.pid) && Number.isSafeInteger(args?.window_id)
+      ? { pid: args.pid, window_id: args.window_id } : snapshot?.window ?? window
+    const key = win && windowKey(win.pid, win.window_id), placed = key && s.windows.get(key)
+    const query = row ? { role: row.role, label: row.label, index: Number(token[2]) }
+      : win && (args?.name || args?.role) ? { role: args.role, ...(args.name ? { label: args.name } : {}) } : undefined
+    const at = CLICKS.has(tool) && [...String(answer?.text ?? '').matchAll(AT)].at(-1)
+    let position
+    if (at) position = { x: Number(at[1]), y: Number(at[2]) }
+    else if (placed && Number.isFinite(args?.x) && Number.isFinite(args?.y)) {
+      position = { x: Math.round(placed.bounds.x + args.x / placed.scale), y: Math.round(placed.bounds.y + args.y / placed.scale) }
+    } else if (!query && key) {
+      position = s.last.get(key)
+      if (!position && placed) position = { x: Math.round(placed.bounds.x + placed.bounds.width / 2), y: Math.round(placed.bounds.y + placed.bounds.height / 2) }
     }
-    const token = typeof args?.element_token === 'string' ? /^(s\d+):(\d+)$/.exec(args.element_token) : null
-    if (token) {
-      const snap = s.snapshots.get(token[1]), row = snap?.rows.get(Number(token[2]))
-      if (row) return lookup(snap.window, { ...row, index: Number(token[2]) }).then(center)
+    const bounds = row?.bounds
+    if (bounds && (!position || contains(bounds, position))) {
+      position ??= { x: Math.round(bounds.x + bounds.w / 2), y: Math.round(bounds.y + bounds.h / 2) }
+      return { position: { ...position, bounds }, win, key }
     }
-    // By name (and role), or the first element of a role, as the driver picks it.
-    if (win && aimed(args) && (args.name || args.role)) return lookup(win, { role: args.role, ...(args.name ? { label: args.name } : {}) }).then(center)
-    if (win) {
-      const last = s.last.get(windowKey(win.pid, win.window_id))
-      if (last) return last
-      if (placed) return { x: Math.round(placed.bounds.x + placed.bounds.width / 2), y: Math.round(placed.bounds.y + placed.bounds.height / 2) }
-    }
-    return undefined
+    return { position, win, key, locate: win && query ? () => lookup(win, query).then(boundsOf) : undefined }
   }
 
   return {
@@ -124,19 +140,31 @@ export function createPointers({ lookup, point, log = () => {} }) {
         if (!INPUT.has(tool)) return
         // Typing or keys right after a click whose element is still being looked up: that lookup places the cursor.
         if (!aimed(step) && !String(answer.text ?? '').match(AT) && s.pending) return
-        const found = target(s, tool, step, answer, window)
-        if (!found) return
-        const where = window ?? (Number.isSafeInteger(step?.pid) && Number.isSafeInteger(step?.window_id) ? { pid: step.pid, window_id: step.window_id } : undefined)
-        const kind = kindOf(tool), key = where ? windowKey(where.pid, where.window_id) : undefined
+        const { position, locate, win, key } = target(s, tool, step, answer, window)
+        const kind = kindOf(tool)
         const go = place => {
-          if (!place || !Number.isFinite(place.x)) return
           if (key) s.last.set(key, place)
-          point(op, { x: place.x, y: place.y, kind, ...(where ? { window: where.window_id } : {}) })
+          return point(op, { ...place, kind, ...(win ? { window: win.window_id } : {}) })
         }
-        if (typeof found.then !== 'function') { s.pending = undefined; go(found); return }
+        s.pending = undefined
+        const pointer = position && go(position)
+        if (!locate || (position && (!refine || !pointer))) return
+        // Show a reported click immediately. Fill its target bounds only if that same step still owns the cursor.
         const ticket = {}
         s.pending = ticket
-        found.then(place => { if (s.pending === ticket) { s.pending = undefined; go(place) } }, error => log(`pointer: ${error.message}`))
+        locate().then(bounds => {
+          if (byOperator.get(op.key) !== s || s.pending !== ticket) return
+          s.pending = undefined
+          if (!bounds) return
+          if (position) {
+            if (contains(bounds, position)) refine(op, pointer, bounds)
+          } else {
+            go({ x: Math.round(bounds.x + bounds.w / 2), y: Math.round(bounds.y + bounds.h / 2), bounds })
+          }
+        }, error => {
+          if (s.pending === ticket) s.pending = undefined
+          log('pointer: ' + error.message)
+        })
       } catch (error) { log(`pointer: ${error.message}`) }
     },
     /** An operator is gone. */

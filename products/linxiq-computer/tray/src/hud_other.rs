@@ -14,6 +14,7 @@ pub enum Mode {
 pub struct Model {
     pub mode: Mode,
     pub title: String,
+    pub badge: &'static str,
     pub detail: String,
     pub buttons: Vec<Button>,
     pub running: bool,
@@ -25,7 +26,6 @@ pub struct Button {
     pub label: String,
     pub action: String,
     pub enabled: bool,
-    pub color: [u8; 3],
 }
 
 type Ask = fn(&Path, &str, serde_json::Value) -> Option<serde_json::Value>;

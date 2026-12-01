@@ -435,6 +435,7 @@ async function start() {
   const pointers = createPointers({
     log: line => console.log(line),
     point: (op, place) => coordinator.point(op, place),
+    refine: (op, pointer, bounds) => coordinator.pointerBounds(op, pointer, bounds),
     lookup: async (window, { role, label, index }) => {
       const named = typeof label === 'string' && label !== ''
       const answer = await desktopAction({ tool: 'get_window_state', args: { ...window, tree_format: 'elements', include_screenshot: false, max_elements: named ? 80 : 300, ...(named ? { query: label.slice(0, 80) } : {}) },
