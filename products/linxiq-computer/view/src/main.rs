@@ -45,6 +45,7 @@ mod prefs;
 mod signin;
 mod browsers;
 mod desktop;
+mod panel_style;
 #[path = "../../native-settings.rs"]
 #[allow(dead_code)]
 mod native_settings;

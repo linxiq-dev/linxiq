@@ -1,9 +1,10 @@
 //! The native device list and settings window. The runtime owns permissions and connections.
 use crate::gfx::{self, Blank, Gfx};
+use crate::panel_style::{self as panel, Icon, Palette};
 use crate::stream::emit;
 use crate::{browsers::Browsers, signin::SignIn};
 use crate::{read_stdin, winit, Event};
-use egui::{Align, Button, Color32, Layout, RichText, Ui};
+use egui::{Align, Button, Layout, RichText, Ui};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
@@ -14,12 +15,12 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str); 5] = [
-    ("account", "账户"),
-    ("access", "本机接入"),
-    ("extensions", "AI 与扩展"),
-    ("general", "通用"),
-    ("about", "关于与诊断"),
+const SECTIONS: [(&str, &str, Icon); 5] = [
+    ("account", "账户", Icon::Person),
+    ("access", "本机接入", Icon::Shield),
+    ("extensions", "AI 与扩展", Icon::Extensions),
+    ("general", "通用", Icon::Settings),
+    ("about", "关于与诊断", Icon::Info),
 ];
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -83,6 +84,7 @@ pub struct Desktop {
     searching: bool,
     focus_search: bool,
     query: String,
+    offline_expanded: bool,
     row: usize,
     serial: u64,
     pending: Option<u64>,
@@ -98,6 +100,10 @@ pub struct Desktop {
 impl Desktop {
     pub fn new(proxy: EventLoopProxy<Event>) -> Self {
         read_stdin(proxy);
+        Self::model()
+    }
+
+    fn model() -> Self {
         Self {
             gfx: None,
             state: Value::Null,
@@ -106,6 +112,7 @@ impl Desktop {
             searching: false,
             focus_search: false,
             query: String::new(),
+            offline_expanded: false,
             row: 0,
             serial: 0,
             pending: None,
@@ -146,7 +153,7 @@ impl Desktop {
         if page == "browsers" {
             self.browsers = Browsers::default();
         }
-        if SECTIONS.iter().any(|(key, _)| *key == page) {
+        if SECTIONS.iter().any(|(key, _, _)| *key == page) {
             self.settings_page = page.to_owned();
         }
         self.page = page.to_owned();
@@ -209,15 +216,13 @@ impl Desktop {
     fn draw(&mut self, ui: &mut Ui) {
         ui.painter()
             .rect_filled(ui.ctx().content_rect(), 0.0, ui.visuals().panel_fill);
-        egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(22, 16))
-            .show(ui, |ui| {
-                if self.page == "devices" {
-                    self.devices(ui);
-                } else {
-                    self.settings(ui);
-                }
-            });
+        if self.page == "devices" {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(24, 18))
+                .show(ui, |ui| self.devices(ui));
+        } else {
+            self.settings(ui);
+        }
     }
 
     fn notice(&self, ui: &mut Ui) {
@@ -232,13 +237,19 @@ impl Desktop {
     fn devices(&mut self, ui: &mut Ui) {
         let state = self.state.clone();
         let status = &state["status"];
+        let colors = Palette::get(ui);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("我的设备").size(20.0).strong());
+            ui.label(
+                RichText::new("我的设备")
+                    .color(colors.ink)
+                    .size(24.0)
+                    .strong(),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("设置").clicked() {
+                if panel::icon_button(ui, Icon::Settings, "设置", false).clicked() {
                     self.switch_page(&self.settings_page.clone());
                 }
-                if ui.button("搜索").clicked() {
+                if panel::icon_button(ui, Icon::Search, "搜索设备", self.searching).clicked() {
                     self.searching = !self.searching;
                     self.focus_search = self.searching;
                     self.query.clear();
@@ -251,11 +262,13 @@ impl Desktop {
             self.focus_search = true;
         }
         if self.searching {
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.query)
                         .hint_text("搜索设备")
-                        .desired_width(244.0),
+                        .desired_width(ui.available_width().min(350.0) - 68.0)
+                        .margin(egui::Margin::symmetric(11, 8)),
                 );
                 if self.focus_search {
                     response.request_focus();
@@ -264,28 +277,25 @@ impl Desktop {
                 if response.changed() {
                     self.row = 0;
                 }
-                if ui.button("清除").clicked() {
+                if !self.query.is_empty() && panel::action(ui, "清除", false, true).clicked() {
                     self.query.clear();
                     response.request_focus();
                     self.row = 0;
                 }
             });
         }
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         self.notice(ui);
-        if state.is_null() || state["loading"] == true {
-            ui.label(RichText::new("正在读取设备…").weak());
-        }
         let signed_out = status["configured"] == false || status["accountRequired"] == true;
         if signed_out {
-            ui.label("登录灵栖后可以查看并连接账号中的设备。");
-            if ui.button("登录灵栖").clicked() {
+            ui.label("登录灵栖后可以连接账号中的设备。");
+            if panel::action(ui, "登录灵栖", true, true).clicked() {
                 self.switch_page("account");
             }
         } else if let Some(error) = state["listError"].as_str() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(error).weak());
-                if ui.button("重试").clicked() {
+                if panel::action(ui, "重试", false, self.pending.is_none()).clicked() {
                     self.action("refresh", json!({}));
                 }
             });
@@ -300,48 +310,36 @@ impl Desktop {
             .collect();
         peers.sort_by(|left, right| {
             let time = |peer: &Value| peer["recent"]["at"].as_u64().unwrap_or(0);
-            let online = |peer: &Value| peer["online"] == true;
-            time(right)
-                .cmp(&time(left))
-                .then_with(|| online(right).cmp(&online(left)))
+            is_available(right)
+                .cmp(&is_available(left))
+                .then_with(|| time(right).cmp(&time(left)))
                 .then_with(|| {
                     text(left, "name")
                         .to_lowercase()
                         .cmp(&text(right, "name").to_lowercase())
                 })
         });
-        if peers.is_empty()
-            && !signed_out
-            && !state.is_null()
-            && state["loading"] != true
-            && state["listError"].is_null()
-        {
-            ui.label(
-                RichText::new(if query.is_empty() {
-                    "在另一台电脑安装灵栖并登录同一账号，设备会显示在这里。"
-                } else {
-                    "没有匹配的设备。"
-                })
-                .weak(),
-            );
-        }
-        self.row = self.row.min(peers.len().saturating_sub(1));
-        if !peers.is_empty() && !ui.ctx().egui_wants_keyboard_input() {
+        let online = peers.partition_point(|peer| is_available(peer));
+        let offline_count = peers.len() - online;
+        let offline_shown = self.offline_expanded || !query.is_empty();
+        let visible = if offline_shown { peers.len() } else { online };
+        self.row = self.row.min(visible.saturating_sub(1));
+        if visible > 0 && !ui.ctx().egui_wants_keyboard_input() {
             if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
             {
-                self.row = (self.row + 1).min(peers.len() - 1);
+                self.row = (self.row + 1).min(visible - 1);
             }
             if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
                 self.row = self.row.saturating_sub(1);
             }
             if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                 let peer = peers[self.row];
-                if peer["online"] == true || peer["open"] == true {
+                if is_available(peer) {
                     self.open(peer, can_control(peer));
                 }
             }
         }
-        let list_height = (ui.available_height() - 48.0).max(80.0);
+        let list_height = (ui.available_height() - 56.0).max(96.0);
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), list_height),
             Layout::top_down(Align::Min),
@@ -351,106 +349,47 @@ impl Desktop {
                     .auto_shrink([false, false])
                     .max_height(list_height)
                     .show(ui, |ui| {
-                        for (index, peer) in peers.iter().enumerate() {
-                            ui.separator();
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(ui.available_width(), 48.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    let mut detail = format!(
-                                        "{} · {}",
-                                        system(peer),
-                                        if peer["online"] == true {
-                                            "在线"
-                                        } else if peer["needsUpgrade"] == true {
-                                            "待更新"
-                                        } else {
-                                            "离线"
-                                        }
-                                    );
-                                    if let Some(org) =
-                                        peer["organizationShare"]["organizationName"].as_str()
-                                    {
-                                        detail.push_str(&format!(
-                                            " · {org} · {}",
-                                            if can_control(peer) {
-                                                "可控制"
-                                            } else {
-                                                "仅查看"
-                                            }
-                                        ));
-                                    }
-                                    let label_width = (ui.available_width() - 170.0).max(80.0);
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(label_width, 40.0),
-                                        Layout::top_down(Align::Min),
-                                        |ui| {
-                                            let title = ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(text(peer, "name"))
-                                                        .size(15.0)
-                                                        .strong(),
-                                                )
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
-                                            );
-                                            if title.clicked() {
-                                                self.row = index;
-                                            }
-                                            if title.double_clicked()
-                                                && (peer["online"] == true || peer["open"] == true)
-                                            {
-                                                self.open(peer, can_control(peer));
-                                            }
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(detail).weak().size(12.0),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.add_enabled_ui(self.pending.is_none(), |ui| {
-                                            if peer["open"] == true {
-                                                if ui.button("返回会话").clicked() {
-                                                    self.open(peer, false);
-                                                }
-                                            } else if peer["online"] == true {
-                                                if ui.button("仅查看").clicked() {
-                                                    self.open(peer, false);
-                                                }
-                                                if can_control(peer) {
-                                                    let primary = index == self.row;
-                                                    let button = if primary {
-                                                        let (text, fill) = if ui.visuals().dark_mode
-                                                        {
-                                                            (
-                                                                Color32::from_rgb(23, 26, 32),
-                                                                Color32::from_rgb(122, 167, 255),
-                                                            )
-                                                        } else {
-                                                            (
-                                                                Color32::WHITE,
-                                                                Color32::from_rgb(37, 99, 235),
-                                                            )
-                                                        };
-                                                        Button::new(
-                                                            RichText::new("连接").color(text),
-                                                        )
-                                                        .fill(fill)
-                                                    } else {
-                                                        Button::new("连接").frame(false)
-                                                    };
-                                                    if ui.add(button).clicked() {
-                                                        self.open(peer, true);
-                                                    }
-                                                }
-                                            }
-                                        });
-                                    });
-                                },
-                            );
+                        if state.is_null() || state["loading"] == true {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("正在读取设备…").weak());
+                            });
+                        } else if peers.is_empty() && !signed_out && state["listError"].is_null() {
+                            let message = if query.is_empty() {
+                                "在另一台电脑安装灵栖并登录同一账号，设备会显示在这里。"
+                            } else {
+                                "没有匹配的设备。"
+                            };
+                            ui.add_space(22.0);
+                            ui.label(RichText::new(message).weak());
+                        }
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (index, peer) in peers[..online].iter().enumerate() {
+                            self.device_row(ui, peer, index);
+                        }
+                        if offline_count > 0 {
+                            ui.add_space(10.0);
+                            let arrow = if offline_shown { "▾" } else { "▸" };
+                            let label = format!("{arrow}  离线设备  {offline_count}");
+                            if query.is_empty() {
+                                if ui
+                                    .add(
+                                        Button::new(RichText::new(label).weak())
+                                            .frame(false)
+                                            .min_size(egui::vec2(0.0, 32.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.offline_expanded = !self.offline_expanded;
+                                }
+                            } else {
+                                ui.label(RichText::new(label).weak());
+                            }
+                            if offline_shown {
+                                for (offset, peer) in peers[online..].iter().enumerate() {
+                                    self.device_row(ui, peer, online + offset);
+                                }
+                            }
                         }
                     });
             },
@@ -459,239 +398,424 @@ impl Desktop {
         self.access_row(ui, status);
     }
 
+    fn device_row(&mut self, ui: &mut Ui, peer: &Value, index: usize) {
+        let colors = Palette::get(ui);
+        let online = peer["online"] == true;
+        let open = peer["open"] == true;
+        let selected = index == self.row && is_available(peer);
+        let width = ui.available_width();
+        let bounds = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 57.0));
+        if selected || ui.rect_contains_pointer(bounds) {
+            ui.painter().rect_filled(bounds, 9.0, colors.hover);
+        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 57.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_height(57.0);
+                ui.add_space(9.0);
+                let (icon, _) =
+                    ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    icon,
+                    8.0,
+                    if selected {
+                        colors.selected
+                    } else {
+                        colors.control
+                    },
+                );
+                panel::paint_icon(
+                    ui,
+                    if peer["platform"] == "darwin" {
+                        Icon::Laptop
+                    } else {
+                        Icon::Computer
+                    },
+                    icon.center(),
+                    if selected {
+                        colors.accent
+                    } else {
+                        colors.muted
+                    },
+                );
+                let label_width = (ui.available_width() - 171.0).max(90.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(label_width, 39.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.add_space(3.0);
+                        let title = ui.add(
+                            egui::Label::new(
+                                RichText::new(text(peer, "name"))
+                                    .color(if is_available(peer) {
+                                        colors.ink
+                                    } else {
+                                        colors.muted
+                                    })
+                                    .size(15.0)
+                                    .strong(),
+                            )
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                        );
+                        if title.clicked() {
+                            self.row = index;
+                        }
+                        if title.double_clicked() && is_available(peer) {
+                            self.open(peer, can_control(peer));
+                        }
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(RichText::new(system(peer)).size(12.0).weak());
+                            let (label, color) = if open {
+                                ("会话已打开", colors.success)
+                            } else if online {
+                                ("在线", colors.success)
+                            } else if peer["needsUpgrade"] == true {
+                                ("待更新", colors.warning)
+                            } else {
+                                ("离线", colors.muted)
+                            };
+                            panel::dot(ui, color);
+                            ui.label(RichText::new(label).size(12.0).color(color));
+                            if let Some(org) =
+                                peer["organizationShare"]["organizationName"].as_str()
+                            {
+                                let rights = if can_control(peer) {
+                                    "可控制"
+                                } else {
+                                    "仅查看"
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("· {org} · {rights}"))
+                                            .weak()
+                                            .size(12.0),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        });
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(9.0);
+                    let enabled = self.pending.is_none();
+                    if open {
+                        if panel::action(ui, "返回会话", selected, enabled).clicked() {
+                            self.open(peer, false);
+                        }
+                    } else if online {
+                        if panel::action(ui, "仅查看", selected && !can_control(peer), enabled)
+                            .clicked()
+                        {
+                            self.open(peer, false);
+                        }
+                        if can_control(peer)
+                            && panel::action(ui, "连接", selected, enabled).clicked()
+                        {
+                            self.open(peer, true);
+                        }
+                    }
+                });
+            },
+        );
+        ui.separator();
+    }
+
     fn open(&mut self, peer: &Value, control: bool) {
         self.action("view", json!({ "device": text(peer, "deviceId"), "control": control, "focusOnly": peer["open"] == true }));
     }
 
     fn access_row(&mut self, ui: &mut Ui, status: &Value) {
-        let label = if status.is_null() {
-            "正在启动"
+        let colors = Palette::get(ui);
+        let missing_permission =
+            cfg!(target_os = "macos") && (!native_recording() || !native_input());
+        let (label, color) = if status.is_null() {
+            ("正在启动", colors.muted)
         } else if status["accountRequired"] == true || status["configured"] == false {
-            "需要登录"
+            ("需要登录", colors.warning)
         } else if status["paused"] == true {
-            "已暂停接入"
+            ("已暂停接入", colors.warning)
         } else if status["online"] != true {
-            "后台正在重连"
-        } else if cfg!(target_os = "macos") && !native_recording() {
-            "需要屏幕录制权限"
-        } else if cfg!(target_os = "macos") && !native_input() {
-            "本机仅可查看"
+            ("后台正在重连", colors.warning)
+        } else if missing_permission {
+            (
+                if native_recording() {
+                    "本机仅可查看"
+                } else {
+                    "需要屏幕录制权限"
+                },
+                colors.warning,
+            )
         } else {
-            "本机可被控"
+            ("本机可被控", colors.success)
         };
-        ui.horizontal(|ui| {
-            ui.label(label);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if status["configured"] == true && status["accountRequired"] != true {
-                    let paused = status["paused"] == true;
-                    if ui
-                        .add_enabled(
-                            self.pending.is_none(),
-                            Button::new(if paused {
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 40.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_height(40.0);
+                panel::dot(ui, color);
+                ui.label(RichText::new(label).color(colors.ink).size(13.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if status["configured"] == true && status["accountRequired"] != true {
+                        let paused = status["paused"] == true;
+                        let enabled = self.pending.is_none();
+                        if panel::action(
+                            ui,
+                            if paused {
                                 "恢复接入"
                             } else {
                                 "暂停接入"
-                            })
-                            .frame(false),
+                            },
+                            false,
+                            enabled,
                         )
                         .clicked()
-                    {
-                        self.action("pause", json!({ "enabled": !paused }));
+                        {
+                            self.action("pause", json!({ "enabled": !paused }));
+                        }
+                        if missing_permission
+                            && self.page == "devices"
+                            && panel::action(ui, "检查权限", false, true).clicked()
+                        {
+                            self.switch_page("access");
+                        }
                     }
-                    if cfg!(target_os = "macos")
-                        && (!native_recording() || !native_input())
-                        && self.page == "devices"
-                        && ui.button("检查权限").clicked()
-                    {
-                        self.switch_page("access");
-                    }
-                }
-            });
-        });
+                });
+            },
+        );
     }
 
     fn settings(&mut self, ui: &mut Ui) {
         let state = self.state.clone();
         let status = &state["status"];
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(138.0);
-                if ui.button("返回设备").clicked() {
-                    self.switch_page("devices");
+        let colors = Palette::get(ui);
+        let area = ui.available_rect_before_wrap();
+        let width = if area.width() <= 650.0 { 146.0 } else { 174.0 };
+        let divider = area.left() + width;
+        let sidebar = egui::Rect::from_min_max(area.min, egui::pos2(divider, area.bottom()));
+        let content = egui::Rect::from_min_max(egui::pos2(divider + 1.0, area.top()), area.max);
+        ui.painter().rect_filled(sidebar, 0.0, colors.sidebar);
+        ui.painter()
+            .vline(divider, area.y_range(), egui::Stroke::new(1.0, colors.line));
+        let mut rail = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("settings_navigation")
+                .max_rect(sidebar.shrink2(egui::vec2(11.0, 17.0)))
+                .layout(Layout::top_down(Align::Min)),
+        );
+        rail.set_clip_rect(sidebar);
+        rail.spacing_mut().item_spacing.y = 3.0;
+        if panel::nav_button(&mut rail, Icon::Back, "返回设备", false).clicked() {
+            self.switch_page("devices");
+        }
+        rail.add_space(15.0);
+        for (key, label, icon) in SECTIONS {
+            let selected = self.page == key
+                || (key == "access" && self.page == "connections")
+                || (key == "extensions" && self.page == "browsers");
+            if panel::nav_button(&mut rail, icon, label, selected).clicked() {
+                self.switch_page(key);
+            }
+        }
+
+        // Each content pane needs its own vertical layout even though the sidebar sits beside it.
+        let mut body = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("settings_content")
+                .max_rect(content.shrink2(egui::vec2(24.0, 20.0)))
+                .layout(Layout::top_down(Align::Min)),
+        );
+        body.set_clip_rect(content);
+        let heading = SECTIONS
+            .iter()
+            .find(|(key, _, _)| *key == self.page)
+            .map_or(
+                if self.page == "browsers" {
+                    "浏览器管理"
+                } else {
+                    "管理本机连接"
+                },
+                |(_, title, _)| *title,
+            );
+        body.label(RichText::new(heading).color(colors.ink).size(24.0).strong());
+        self.notice(&mut body);
+        body.add_space(14.0);
+        egui::ScrollArea::vertical()
+            .id_salt(&self.page)
+            .auto_shrink([false, false])
+            .show(&mut body, |ui| match self.page.as_str() {
+                "account" => self.account.draw(ui),
+                "browsers" => self.browsers.draw(ui),
+                "access" => {
+                    self.access_row(ui, status);
+                    ui.separator();
+                    native_permissions(ui);
+                    self.setting(ui, status, "files", "允许远程读写文件");
+                    self.setting(ui, status, "lockAfterRemote", "远控结束后锁屏");
+                    setting_row(ui, "管理本机连接", |ui| {
+                        if panel::icon_button(ui, Icon::Chevron, "管理本机连接", false).clicked()
+                        {
+                            self.switch_page("connections");
+                        }
+                    });
                 }
-                ui.add_space(12.0);
-                for (key, label) in SECTIONS {
-                    if ui
-                        .selectable_label(
-                            self.page == key
-                                || (key == "access" && self.page == "connections")
-                                || (key == "extensions" && self.page == "browsers"),
-                            label,
-                        )
-                        .clicked()
-                    {
-                        self.switch_page(key);
-                    }
+                "extensions" => self.extensions(ui, &state),
+                "general" => {
+                    self.appearance_row(ui);
+                    native_general(ui, &state);
                 }
+                "about" => self.about(ui, status),
+                "connections" => self.connections(ui, status),
+                _ => {}
             });
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.add_space(4.0);
-                    let heading = SECTIONS.iter().find(|(key, _)| *key == self.page).map_or(
-                        if self.page == "browsers" {
-                            "浏览器管理"
-                        } else {
-                            "管理本机连接"
-                        },
-                        |(_, title)| *title,
-                    );
-                    ui.label(RichText::new(heading).size(20.0).strong());
-                    self.notice(ui);
-                    ui.add_space(10.0);
-                    match self.page.as_str() {
-                        "account" => self.account.draw(ui),
-                        "browsers" => self.browsers.draw(ui),
-                        "access" => {
-                            self.access_row(ui, status);
-                            ui.separator();
-                            native_permissions(ui);
-                            self.setting(ui, status, "files", "允许远程读写文件");
-                            self.setting(ui, status, "lockAfterRemote", "远控结束后锁屏");
-                            if ui.button("管理本机连接").clicked() {
-                                self.switch_page("connections");
-                            }
-                        }
-                        "extensions" => self.extensions(ui, &state),
-                        "general" => {
-                            self.appearance_row(ui);
-                            native_general(ui, &state);
-                        }
-                        "about" => self.about(ui, status),
-                        "connections" => self.connections(ui, status),
-                        _ => {}
-                    }
-                });
-        });
     }
 
     fn setting(&mut self, ui: &mut Ui, status: &Value, key: &str, label: &str) {
-        let Some(mut enabled) = status["switches"][key].as_bool() else {
+        let Some(enabled) = status["switches"][key].as_bool() else {
             return;
         };
-        ui.separator();
-        if ui
-            .add_enabled(
-                self.pending.is_none(),
-                egui::Checkbox::new(&mut enabled, label),
-            )
-            .changed()
-        {
-            self.action("switches", json!({ "key": key, "enabled": enabled }));
-        }
+        setting_row(ui, label, |ui| {
+            if panel::toggle(ui, enabled, self.pending.is_none(), label).clicked() {
+                self.action("switches", json!({ "key": key, "enabled": !enabled }));
+            }
+        });
     }
 
     fn appearance_row(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("外观");
-            for (mode, label) in [
-                (Appearance::System, "跟随系统"),
-                (Appearance::Light, "浅色"),
-                (Appearance::Dark, "深色"),
-            ] {
-                if ui
-                    .selectable_label(self.appearance == mode, label)
-                    .clicked()
-                    && self.appearance != mode
-                {
-                    match mode.save() {
-                        Ok(()) => {
-                            self.appearance = mode;
-                            self.error = None;
+        setting_row(ui, "外观", |ui| {
+            let colors = Palette::get(ui);
+            egui::Frame::new()
+                .fill(colors.control)
+                .corner_radius(9.0)
+                .inner_margin(egui::Margin::same(3))
+                .show(ui, |ui| {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for (mode, label) in [
+                            (Appearance::System, "跟随系统"),
+                            (Appearance::Light, "浅色"),
+                            (Appearance::Dark, "深色"),
+                        ] {
+                            let selected = self.appearance == mode;
+                            let caption = RichText::new(label).color(if selected {
+                                colors.accent
+                            } else {
+                                colors.muted
+                            });
+                            let button = Button::new(caption)
+                                .min_size(egui::vec2(50.0, 27.0))
+                                .corner_radius(7.0)
+                                .stroke(egui::Stroke::NONE)
+                                .fill(if selected {
+                                    colors.canvas
+                                } else {
+                                    colors.control
+                                });
+                            if ui.add(button).clicked() && !selected {
+                                match mode.save() {
+                                    Ok(()) => {
+                                        self.appearance = mode;
+                                        self.error = None;
+                                    }
+                                    Err(error) => {
+                                        self.error = Some(format!("无法保存外观：{error}"))
+                                    }
+                                }
+                            }
                         }
-                        Err(error) => self.error = Some(format!("无法保存外观：{error}")),
-                    }
-                }
-            }
+                    });
+                });
         });
-        ui.separator();
     }
 
     fn extensions(&mut self, ui: &mut Ui, state: &Value) {
         let status = &state["status"];
         self.setting(ui, status, "exec", "允许远程执行本机命令");
         #[cfg(windows)]
-        if let Some(allowed) = status["switches"]["secureDesktop"].as_bool() {
-            ui.separator();
-            let mut enabled = allowed;
-            if ui
-                .add_enabled(
-                    self.pending.is_none(),
-                    egui::Checkbox::new(&mut enabled, "允许 AI 操作登录界面和 UAC 提示"),
-                )
-                .changed()
-            {
-                if enabled {
-                    crate::native_settings::allow_agents_on_secure_desktop();
-                } else {
-                    self.action(
-                        "switches",
-                        json!({ "key": "secureDesktop", "enabled": false }),
-                    );
+        if let Some(enabled) = status["switches"]["secureDesktop"].as_bool() {
+            let label = "允许 AI 操作登录界面和 UAC 提示";
+            setting_row(ui, label, |ui| {
+                if panel::toggle(ui, enabled, self.pending.is_none(), label).clicked() {
+                    if enabled {
+                        self.action(
+                            "switches",
+                            json!({ "key": "secureDesktop", "enabled": false }),
+                        );
+                    } else {
+                        crate::native_settings::allow_agents_on_secure_desktop();
+                    }
                 }
-            }
+            });
         }
-        if state["browserAvailable"] == true && ui.button("浏览器管理").clicked() {
-            self.switch_page("browsers");
+        if state["browserAvailable"] == true {
+            setting_row(ui, "浏览器管理", |ui| {
+                if panel::icon_button(ui, Icon::Chevron, "浏览器管理", false).clicked() {
+                    self.switch_page("browsers");
+                }
+            });
         }
         if state["lab"] != true && status["pet"].is_object() {
-            ui.separator();
-            ui.label("小糯米桌宠");
-            let mut enabled = status["pet"]["enabled"] == true;
-            if ui
-                .add_enabled(
-                    self.pending.is_none(),
-                    egui::Checkbox::new(&mut enabled, "显示小糯米"),
-                )
-                .changed()
-            {
-                self.action("pet", json!({ "key": "enabled", "enabled": enabled }));
-            }
+            let enabled = status["pet"]["enabled"] == true;
+            setting_row(ui, "小糯米桌宠", |ui| {
+                if panel::toggle(ui, enabled, self.pending.is_none(), "显示小糯米").clicked() {
+                    self.action("pet", json!({ "key": "enabled", "enabled": !enabled }));
+                }
+            });
             let assets = &status["pet"]["assets"];
-            match assets["state"].as_str() {
+            setting_row(ui, "桌宠资源", |ui| match assets["state"].as_str() {
                 Some("ready") => {
-                    if ui.button("删除角色帧").clicked() {
+                    if panel::action(ui, "删除角色帧", false, self.pending.is_none()).clicked()
+                    {
                         self.action("pet", json!({ "key": "remove" }));
                     }
                 }
                 Some("downloading") => {
-                    ui.label(format!(
-                        "正在下载角色帧… {}",
-                        crate::human(assets["received"].as_f64().unwrap_or(0.0))
-                    ));
+                    ui.label(
+                        RichText::new(format!(
+                            "正在下载… {}",
+                            crate::human(assets["received"].as_f64().unwrap_or(0.0))
+                        ))
+                        .weak(),
+                    );
                 }
                 _ => {
-                    if ui.button("下载角色帧（约 61 MB）").clicked() {
+                    if panel::action(ui, "下载（约 61 MB）", false, self.pending.is_none())
+                        .clicked()
+                    {
                         self.action("pet", json!({ "key": "download" }));
                     }
                 }
-            }
+            });
         }
     }
 
     fn about(&mut self, ui: &mut Ui, status: &Value) {
-        ui.label(format!("版本 {}", text(status, "version")));
-        ui.label(if status["online"] == true {
-            "本机后台已连接"
-        } else {
-            "本机后台未连接"
+        setting_row(ui, "版本", |ui| {
+            ui.label(RichText::new(text(status, "version")).weak());
         });
-        ui.horizontal(|ui| {
-            if ui.button("活动记录").clicked() {
+        setting_row(ui, "本机后台", |ui| {
+            let connected = status["online"] == true;
+            let colors = Palette::get(ui);
+            let (label, color) = if connected {
+                ("已连接", colors.success)
+            } else {
+                ("未连接", colors.warning)
+            };
+            ui.label(RichText::new(label).color(color).size(13.0));
+            panel::dot(ui, color);
+        });
+        setting_row(ui, "活动记录", |ui| {
+            if panel::action(ui, "查看", false, self.pending.is_none()).clicked() {
                 self.action("activity", json!({}));
             }
-            if ui.button("打开日志文件夹").clicked() {
+        });
+        setting_row(ui, "日志文件夹", |ui| {
+            if panel::action(ui, "打开", false, self.pending.is_none()).clicked() {
                 self.action("logs", json!({}));
             }
         });
@@ -745,6 +869,10 @@ impl Desktop {
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("")
 }
+fn is_available(peer: &Value) -> bool {
+    peer["online"] == true || peer["open"] == true
+}
+
 fn can_control(peer: &Value) -> bool {
     peer["organizationShare"].is_null()
         || peer["organizationShare"]["permissions"]["mode"] == "control"
@@ -779,23 +907,37 @@ fn native_input() -> bool {
     }
 }
 
+fn setting_row(ui: &mut Ui, label: &str, trailing: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 47.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_height(47.0);
+            let reserve = (ui.available_width() * 0.44).max(90.0);
+            ui.add_sized([reserve, 28.0], egui::Label::new(label).truncate())
+                .on_hover_text(label);
+            ui.with_layout(Layout::right_to_left(Align::Center), trailing);
+        },
+    );
+    ui.separator();
+}
+
 fn native_permissions(ui: &mut Ui) {
     #[cfg(target_os = "macos")]
     {
-        ui.label(RichText::new("系统权限").weak());
+        ui.add_space(8.0);
+        ui.label(RichText::new("系统权限").weak().size(12.0).strong());
         for (title, allowed, pane) in [
             ("屏幕录制", native_recording(), "Privacy_ScreenCapture"),
             ("辅助功能", native_input(), "Privacy_Accessibility"),
         ] {
-            ui.horizontal(|ui| {
-                ui.label(title);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if allowed {
-                        ui.label(RichText::new("已允许").weak());
-                    } else if ui.button("去授权").clicked() {
-                        crate::native_settings::privacy::open(pane);
-                    }
-                });
+            setting_row(ui, title, |ui| {
+                if allowed {
+                    let color = Palette::get(ui).success;
+                    ui.label(RichText::new("已允许").color(color).size(13.0));
+                } else if panel::action(ui, "去授权", false, true).clicked() {
+                    crate::native_settings::privacy::open(pane);
+                }
             });
         }
     }
@@ -807,10 +949,12 @@ fn native_general(ui: &mut Ui, state: &Value) {
     #[cfg(target_os = "macos")]
     {
         use crate::native_settings::login_item;
-        let mut enabled = login_item::enabled();
-        if ui.checkbox(&mut enabled, "登录时自动启动").changed() {
-            login_item::set(enabled);
-        }
+        let enabled = login_item::enabled();
+        setting_row(ui, "登录时自动启动", |ui| {
+            if panel::toggle(ui, enabled, true, "登录时自动启动").clicked() {
+                login_item::set(!enabled);
+            }
+        });
     }
     #[cfg(windows)]
     ui.label(if state["service"] == true {
@@ -832,20 +976,11 @@ impl ApplicationHandler<Event> for Desktop {
             return;
         }
         let ctx = egui::Context::default();
-        gfx::install_fonts(&ctx);
+        gfx::install_panel_fonts(&ctx);
+        panel::configure(&ctx);
         ctx.options_mut(|options| {
             options.theme_preference = self.appearance.egui();
             options.fallback_theme = egui::Theme::Light;
-        });
-        ctx.all_styles_mut(|style| {
-            let dark = style.visuals.dark_mode;
-            style.visuals.panel_fill = if dark {
-                Color32::from_rgb(23, 26, 32)
-            } else {
-                Color32::from_rgb(248, 249, 251)
-            };
-            style.spacing.button_padding = egui::vec2(10.0, 5.0);
-            style.visuals.text_cursor.blink = false;
         });
         let attributes = Window::default_attributes()
             .with_title("灵栖远程")
@@ -947,16 +1082,82 @@ mod theme_tests {
         ctx.options_mut(|options| options.fallback_theme = egui::Theme::Light);
         for (mode, system_theme, expected) in [
             (Appearance::System, None, egui::Theme::Light),
-            (Appearance::System, Some(egui::Theme::Dark), egui::Theme::Dark),
-            (Appearance::System, Some(egui::Theme::Light), egui::Theme::Light),
-            (Appearance::Light, Some(egui::Theme::Dark), egui::Theme::Light),
-            (Appearance::Dark, Some(egui::Theme::Light), egui::Theme::Dark),
-            (Appearance::System, Some(egui::Theme::Light), egui::Theme::Light),
+            (
+                Appearance::System,
+                Some(egui::Theme::Dark),
+                egui::Theme::Dark,
+            ),
+            (
+                Appearance::System,
+                Some(egui::Theme::Light),
+                egui::Theme::Light,
+            ),
+            (
+                Appearance::Light,
+                Some(egui::Theme::Dark),
+                egui::Theme::Light,
+            ),
+            (
+                Appearance::Dark,
+                Some(egui::Theme::Light),
+                egui::Theme::Dark,
+            ),
+            (
+                Appearance::System,
+                Some(egui::Theme::Light),
+                egui::Theme::Light,
+            ),
         ] {
             ctx.set_theme(mode.egui());
-            let mut output = ctx.run_ui(egui::RawInput { system_theme, ..Default::default() }, |_| {});
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    system_theme,
+                    ..Default::default()
+                },
+                |_| {},
+            );
             output.textures_delta.clear();
             assert_eq!(ctx.theme(), expected);
         }
+    }
+
+    #[test]
+    fn settings_content_stacks_below_heading_at_minimum_width() {
+        let context = egui::Context::default();
+        panel::configure(&context);
+        context.set_theme(egui::ThemePreference::Light);
+        let mut desktop = Desktop::model();
+        desktop.page = "access".into();
+        desktop.state = json!({ "status": { "configured": true, "online": true, "switches": { "files": false } } });
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(560.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| desktop.draw(ui),
+        );
+        output.textures_delta.clear();
+        let y = |label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(text)
+                        if text.galley.text() == label && text.pos.x > 149.0 =>
+                    {
+                        Some((text.pos.y, clipped.clip_rect.contains(text.pos)))
+                    }
+                    _ => None,
+                })
+        };
+        let (heading, _) = y("本机接入").expect("content heading");
+        let (files, files_visible) = y("允许远程读写文件").expect("file access row");
+        let (connections, connections_visible) =
+            y("管理本机连接").expect("connection settings row");
+        assert!(heading < files && files < connections);
+        assert!(files_visible && connections_visible);
     }
 }

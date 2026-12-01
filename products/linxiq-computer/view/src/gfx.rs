@@ -140,16 +140,33 @@ impl Gfx {
 
 /// egui's built-in fonts have no Chinese: add the system's CJK font.
 pub fn install_fonts(ctx: &egui::Context) {
+    install_font_set(ctx, false);
+}
+
+pub fn install_panel_fonts(ctx: &egui::Context) {
+    install_font_set(ctx, true);
+}
+
+fn install_font_set(ctx: &egui::Context, system_text: bool) {
     let candidates = [
         "/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/STHeiti Medium.ttc", "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\msyh.ttf", "C:\\Windows\\Fonts\\simhei.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     ];
-    let Some(bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok()) else { return };
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert("cjk".into(), Arc::new(egui::FontData::from_owned(bytes)));
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(family).or_default().push("cjk".into());
+    if let Some(bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok()) {
+        fonts.font_data.insert("cjk".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("cjk".into());
+        }
+    }
+    if system_text {
+        let paths = ["/System/Library/Fonts/Helvetica.ttc", "C:\\Windows\\Fonts\\segoeui.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"];
+        if let Some(bytes) = paths.iter().find_map(|path| std::fs::read(path).ok()) {
+            fonts.font_data.insert("system-ui".into(), Arc::new(egui::FontData::from_owned(bytes)));
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "system-ui".into());
+        }
     }
     ctx.set_fonts(fonts);
 }
