@@ -541,6 +541,12 @@ impl Stream {
     /// Remove a viewer: unlink its branch when idle, then stop and drop its elements.
     fn remove_peer(self: &Arc<Self>, id: &str) {
         let Some(mut peer) = self.peers.lock().ok().and_then(|mut peers| peers.remove(id)) else { return };
+        #[cfg(windows)]
+        let controlled = self.input.controller().as_deref() == Some(id);
+        self.input.set_allowed(id, false);
+        #[cfg(windows)]
+        if controlled && self.input.controller().is_none() { shud::set_person(None); }
+        set_cursor(&self.pipeline, !self.input.allowed());
         if let Some((branch, pad)) = peer.audio.take() {
             let stream = self.clone();
             let slot = Mutex::new(Some(branch));
@@ -557,8 +563,6 @@ impl Stream {
                 gst::PadProbeReturn::Remove
             });
         }
-        self.input.set_allowed(id, false);
-        set_cursor(&self.pipeline, !self.input.allowed());
         let stream = self.clone();
         let finish = move |peer: Peer| {
             if let Some(media) = &peer.media { let _ = media.set_state(gst::State::Null); let _ = stream.pipeline.remove(media); }
@@ -770,6 +774,8 @@ fn run() -> Result<()> {
                 line.clear()
             }
             stream.input.set_allowed(&stream.first, false);
+            #[cfg(windows)]
+            shud::set_person(None);
             main_loop.quit();
         });
     }

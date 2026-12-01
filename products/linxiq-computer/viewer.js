@@ -68,21 +68,52 @@ export function viewEnvironment() {
  */
 export function createDesktopViewer({ controller, name, self = () => undefined, log = () => {}, recent = () => undefined, onPresented = () => {} }) {
   const sessions = new Map() // device ID → session
+  const removing = new Set()
 
   // Windows refuses a rename onto a file another write still holds (the remote identity store's
   // atomic writes right after the controller starts): such a call is tried once more.
   const retry = async run => { try { return await run() } catch (error) { if (error?.code !== 'EPERM') throw error; await new Promise(resolve => setTimeout(resolve, 300)); return run() } }
 
-  async function peers() {
-    const link = await controller()
-    const devices = await retry(() => link.listed())
+  function eligible(device) {
     const own = self()
     // Computers with a linxiq runtime only: not DSH Hosts (they report a Harness version), browser
     // extensions or phones and TVs.
-    return devices.filter(device => device.deviceId !== own && !device.harnessVersion && ['win32', 'darwin', 'linux'].includes(device.platform))
+    return (!own || (device.deviceId !== own && device.endpointId !== own)) &&
+      !device.harnessVersion && ['win32', 'darwin', 'linux'].includes(device.platform)
+  }
+
+  async function peers() {
+    const link = await controller()
+    const devices = await retry(() => link.listed())
+    return devices.filter(eligible)
       .map(device => ({ deviceId: device.deviceId, name: device.name, platform: device.platform, online: device.online === true,
         organizationShare: device.organizationShare, needsUpgrade: device.needsUpgrade, recent: recent(device.deviceId),
+        canRemove: device.online !== true && !device.organizationShare && !sessions.has(device.deviceId),
         ...(sessions.has(device.deviceId) ? { open: true } : {}) }))
+  }
+
+  async function removeOffline(deviceId) {
+    if (typeof deviceId !== 'string' || !deviceId) throw new Error('缺少设备标识')
+    if (removing.has(deviceId)) throw new Error('设备正在移除')
+    removing.add(deviceId)
+    try {
+      const link = await controller()
+      const device = (await retry(() => link.api.listDevices())).find(peer => peer.deviceId === deviceId)
+      if (!device) return
+      if (!eligible(device) || device.organizationShare) throw new Error('只能移除自己账号下的其他电脑')
+      if (device.online === true || sessions.has(deviceId) || (await link.api.presenceFor(deviceId)).online !== false) {
+        link.cache = undefined
+        throw new Error('设备已在线或已有会话，请刷新设备列表')
+      }
+      try { await link.runtime.removeDevice(deviceId) }
+      catch (error) {
+        // The write is not replayable. A missing record on reconciliation means it already took effect.
+        const fresh = await link.api.listDevices().catch(() => undefined)
+        if (!fresh || fresh.some(peer => peer.deviceId === deviceId)) throw error
+      }
+      link.cache = undefined
+      if (link.connections.has(deviceId)) link.drop(deviceId)
+    } finally { removing.delete(deviceId) }
   }
 
   /** `control: false` opens without taking the remote screen (仅查看); the toolbar can take it later. */
@@ -96,6 +127,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     const started = performance.now()
     const link = await controller()
     const device = await retry(() => link.resolve(nameOrId))
+    if (removing.has(device.deviceId)) throw new Error('设备正在移除')
     const existing = sessions.get(device.deviceId)
     if (existing && !existing.closed) {
       existing.send({ type: 'focus' })
@@ -110,7 +142,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
   }
 
   return {
-    peers, open,
+    peers, open, removeOffline,
     list: () => [...sessions.values()].map(session => ({ deviceId: session.device.deviceId, name: session.device.name, control: session.control, stats: session.stats })),
     session: deviceId => sessions.get(deviceId),
     closeAll() { for (const session of sessions.values()) session.close('closed') },
@@ -555,9 +587,9 @@ class Session {
     clearTimeout(this.iceRecovery)
     this.discardInput()
     if (this.viewId && this.remote) {
-      void this.rpc('screenHolder', { viewId: this.viewId, action: 'release' }).catch(() => {})
-        .then(() => this.rpc('screenRtcClose', { viewId: this.viewId, owner: this.videoOwner }).catch(() => {}))
-        .then(() => this.rpc('screenClose', { viewId: this.viewId }).catch(() => {}))
+      // The host clears the holder and closes the media together. A stalled encoder must not hide
+      // the disconnect from the local desktop HUD until later RPCs finish.
+      void this.rpc('screenClose', { viewId: this.viewId }).catch(() => {})
     }
     this.onClose()
     for (const waiter of this.waiters ?? []) waiter(reason)

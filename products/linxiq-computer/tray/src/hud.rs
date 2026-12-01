@@ -402,7 +402,7 @@ unsafe fn tick(hud: &mut Hud) {
     let target = m.mode != Mode::Hidden;
     if target { if let Some(g) = GLOBAL.get() { *g.showing.lock().unwrap() = m.clone(); } }
     let m = GLOBAL.get().map(|g| g.showing.lock().unwrap().clone()).unwrap_or_default();
-    hud.level = (hud.level + if target { 0.12 } else { -0.08 }).clamp(0.0, 1.0);
+    hud.level = (hud.level + if target { 0.12 } else { -0.18 }).clamp(0.0, 1.0);
     // The last fade-out frames go straight to destroying the windows (no fully transparent frame).
     if !target && hud.level < 0.05 { hud.level = 0.0; }
     if hud.level <= 0.0 {

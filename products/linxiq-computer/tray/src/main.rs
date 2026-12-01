@@ -255,7 +255,11 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
             let status = s.status.as_ref();
             let connected = status.and_then(|s| s["controllers"].as_array().map(|list| !list.is_empty())).unwrap_or(false);
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
-            let acting = status.and_then(|s| s["desktop"]["operators"].as_array()).map(|ops| ops.iter().any(|op| op["status"].as_str() != Some("idle") || now - op["at"].as_f64().unwrap_or(0.0) < 15_000.0)).unwrap_or(false);
+            let acting = status.is_some_and(|s| {
+                s["desktop"]["heldBy"].is_string() ||
+                    s["desktop"]["operators"].as_array().is_some_and(|ops| ops.iter().any(|op|
+                        op["status"].as_str() != Some("idle") || now - op["at"].as_f64().unwrap_or(0.0) < 15_000.0))
+            });
             (connected, acting)
         };
         thread::sleep(Duration::from_millis(if acting { 120 } else if connected { 700 } else { 2000 }));
@@ -283,10 +287,22 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
         drop(state);
         // Wake the UI through its event loop even if a Windows popup interrupted its timer.
         if wake.send_event(()).is_err() { return }
+    }
+}
+
+fn poll_peers(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
+    loop {
+        let (exiting, running) = {
+            let state = shared.lock().unwrap();
+            (state.exit == ExitState::Finished, state.runtime == Runtime::Running)
+        };
+        if exiting { return; }
         // The runtime asks the Server at most every 15 s; asking it here is cheap.
-        let peers = if shared.lock().unwrap().runtime == Runtime::Running { ask(&p.home, "peers", json!({})) } else { None };
+        // Keep the directory off the HUD's status poll so a network round trip cannot delay it.
+        let peers = if running { ask(&p.home, "peers", json!({})) } else { None };
         shared.lock().unwrap().peers = peers;
         if wake.send_event(()).is_err() { return }
+        thread::sleep(Duration::from_secs(2));
     }
 }
 
@@ -681,6 +697,10 @@ fn main() {
         let (p, shared) = (p.clone(), shared.clone());
         let wake = event_loop.create_proxy();
         thread::spawn(move || poll(p, shared, wake));
+    }
+    {
+        let (p, shared, wake) = (p.clone(), shared.clone(), event_loop.create_proxy());
+        thread::spawn(move || poll_peers(p, shared, wake));
     }
 
     if !p.lab {

@@ -82,7 +82,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
       child.kill()
     }, 15_000)
     let updating = false, devices = [], account, listError, lastState, timer, panel, panelName
-    let panelGeneration = 0
+    let panelGeneration = 0, listGeneration = 0
     function push() {
       const status = control.status()
       const scope = JSON.stringify([status.configured, status.accountRequired, status.account, status.server])
@@ -108,12 +108,13 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
       if (updating || !status.configured || status.accountRequired) return
       updating = true
       const scope = account
+      const generation = listGeneration
       push()
       try {
         const peers = await viewer.peers()
-        if (scope === account) { devices = peers; listError = undefined }
+        if (scope === account && generation === listGeneration) { devices = peers; listError = undefined }
       } catch (error) {
-        if (scope === account) listError = '暂时无法刷新设备，请稍后重试'
+        if (scope === account && generation === listGeneration) listError = '暂时无法刷新设备，请稍后重试'
         log(`desktop devices: ${error.message}`)
       } finally { updating = false; push() }
     }
@@ -164,6 +165,11 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
             if (typeof request.device !== 'string') throw new Error('无法识别该设备')
             await viewer.open(request.device, { control: request.control === true, focusOnly: request.focusOnly === true })
             break
+          case 'remove-device':
+            await viewer.removeOffline(request.device)
+            listGeneration++
+            devices = devices.filter(peer => peer.deviceId !== request.device)
+            break
           case 'pause':
             if (typeof request.enabled !== 'boolean') throw new Error('缺少接入状态')
             await run('pause', { paused: request.enabled })
@@ -187,7 +193,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
         }
         push()
         send({ type: 'result', id: request.id, action: request.action, result })
-        if (request.action === 'view') void refresh()
+        if (request.action === 'view' || request.action === 'remove-device') void refresh()
       } catch (error) { send({ type: 'result', id: request.id, action: request.action, error: error.message }) }
     })
     await ready

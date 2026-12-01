@@ -8,6 +8,32 @@ import { attachFilesChannel, attachScreenInput, closeScreenStreams, detachScreen
 import { createDesktopViewer } from '../products/linxiq-computer/viewer.js'
 import { createDesktopRecents } from '../products/linxiq-computer/desktop-window.js'
 
+test('only the selected offline registration is removed, regardless of duplicate names', async () => {
+  const rows = [
+    { name: 'HOME-PC', deviceId: 'new', platform: 'win32', online: true },
+    { name: 'HOME-PC', deviceId: 'old', platform: 'win32', online: false },
+    { name: 'shared', deviceId: 'shared', platform: 'win32', online: false, organizationShare: {} },
+    { name: 'this machine', deviceId: 'application', endpointId: 'self', platform: 'darwin', online: false },
+  ]
+  const removed = []
+  let online = true
+  const link = {
+    listed: async () => rows, api: { listDevices: async () => rows, presenceFor: async () => ({ online }) }, connections: new Map(),
+    runtime: { removeDevice: async id => removed.push(id) },
+  }
+  const viewer = createDesktopViewer({ controller: async () => link, name: 'viewer', self: () => 'self' })
+  const peers = await viewer.peers()
+  assert.deepEqual(peers.filter(peer => peer.canRemove).map(peer => peer.deviceId), ['old'])
+  await assert.rejects(viewer.removeOffline('new'), /已在线/)
+  await assert.rejects(viewer.removeOffline('shared'), /自己账号/)
+  await assert.rejects(viewer.removeOffline('application'), /其他电脑/)
+  await assert.rejects(viewer.removeOffline('old'), /已在线/)
+  assert.deepEqual(removed, [])
+  online = false
+  await viewer.removeOffline('old')
+  assert.deepEqual(removed, ['old'])
+})
+
 test('recent sessions preserve viewing mode and are scoped to the local identity', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'linxiq-recents-test-'))
   let identity = 'owner-a'
@@ -87,6 +113,10 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     assert.equal(messages.some(m => m.candidate === 'old'), false)
     assert.equal(calls.some(([method]) => method === 'screenInputOpen' || method === 'screenRtcCandidate'), false)
     assert.equal(calls.some(([method, req]) => method === 'screenHolder' && req.action === 'take'), false)
+    const beforeClose = calls.length
+    session.close('fixture disconnected')
+    await Promise.resolve()
+    assert.deepEqual(calls.slice(beforeClose), [['screenClose', { viewId: 'lab-view' }]])
   } finally {
     viewer.closeAll()
     wake?.()

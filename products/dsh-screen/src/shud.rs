@@ -5,7 +5,7 @@
 //! the person cannot open that desktop and shows nothing.
 use crate::winput;
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -24,16 +24,35 @@ struct Wanted {
     person: Option<String>,
     /// An Agent acted on the screen: shown until then (20 s: an Agent thinks between its steps; the bar should not blink).
     agent_until: Option<Instant>,
+    changed: bool,
 }
 
-static WANTED: Mutex<Wanted> = Mutex::new(Wanted { person: None, agent_until: None });
+static WANTED: Mutex<Wanted> = Mutex::new(Wanted { person: None, agent_until: None, changed: false });
+static CHANGED: Condvar = Condvar::new();
 static TEXT: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 
 /// A person controls the screen remotely (`who` names them), or nobody does.
-pub fn set_person(who: Option<String>) { if let Ok(mut wanted) = WANTED.lock() { wanted.person = who } }
+pub fn set_person(who: Option<String>) {
+    if let Ok(mut wanted) = WANTED.lock() {
+        if wanted.person != who {
+            wanted.person = who;
+            wanted.changed = true;
+            CHANGED.notify_one();
+        }
+    }
+}
 
 /// An Agent acted on the screen just now.
-pub fn agent_acted() { if let Ok(mut wanted) = WANTED.lock() { wanted.agent_until = Some(Instant::now() + Duration::from_secs(20)) } }
+pub fn agent_acted() {
+    if let Ok(mut wanted) = WANTED.lock() {
+        let now = Instant::now();
+        if wanted.agent_until.is_none_or(|until| until <= now) {
+            wanted.changed = true;
+            CHANGED.notify_one();
+        }
+        wanted.agent_until = Some(now + Duration::from_secs(20));
+    }
+}
 
 pub fn start() { std::thread::spawn(run); }
 
@@ -87,7 +106,10 @@ fn run() {
         loop {
             let mut message: MSG = std::mem::zeroed();
             while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 { TranslateMessage(&message); DispatchMessageW(&message); }
-            std::thread::sleep(Duration::from_millis(250));
+            let wanted = WANTED.lock().unwrap();
+            let (mut wanted, _) = CHANGED.wait_timeout_while(wanted, Duration::from_millis(250), |state| !state.changed).unwrap();
+            wanted.changed = false;
+            drop(wanted);
             let desktop = winput::input_desktop_name();
             let secure = !desktop.is_empty() && !desktop.eq_ignore_ascii_case("default");
             match wanted_text().filter(|_| secure) {

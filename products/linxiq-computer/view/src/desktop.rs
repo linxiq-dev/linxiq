@@ -1,6 +1,6 @@
 //! The native device list and settings window. The runtime owns permissions and connections.
 use crate::gfx::{self, Blank, Gfx};
-use crate::panel_style::{self as panel, Icon, Palette};
+use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
 use crate::stream::emit;
 use crate::{browsers::Browsers, signin::SignIn};
 use crate::{read_stdin, winit, Event};
@@ -82,6 +82,7 @@ pub struct Desktop {
     page: String,
     settings_page: String,
     query: String,
+    remove_target: Option<String>,
     offline_expanded: bool,
     row: usize,
     serial: u64,
@@ -108,6 +109,7 @@ impl Desktop {
             page: "devices".into(),
             settings_page: "access".into(),
             query: String::new(),
+            remove_target: None,
             offline_expanded: false,
             row: 0,
             serial: 0,
@@ -364,9 +366,11 @@ impl Desktop {
     fn device_search(&mut self, ui: &mut Ui, focus: bool) {
         let colors = Palette::get(ui);
         let width = ui.available_width().min(258.0);
+        let input = ui.make_persistent_id("device-search-input");
+        let focused = focus || ui.memory(|memory| memory.has_focus(input));
         egui::Frame::new()
-            .fill(colors.canvas)
-            .stroke(egui::Stroke::new(1.0, colors.line))
+            .fill(if focused { colors.canvas } else { colors.hover })
+            .stroke(egui::Stroke::new(1.0, if focused { colors.accent } else { colors.line }))
             .corner_radius(8.0)
             .inner_margin(egui::Margin::symmetric(9, 3))
             .show(ui, |ui| {
@@ -380,7 +384,10 @@ impl Desktop {
                     let response = ui.add_sized(
                         [(ui.available_width() - clear_width).max(60.0), 28.0],
                         egui::TextEdit::singleline(&mut self.query)
+                            .id(input)
                             .frame(egui::Frame::NONE)
+                            .align(egui::Align2::LEFT_CENTER)
+                            .margin(egui::Margin::symmetric(2, 0))
                             .hint_text("搜索设备"),
                     );
                     if focus {
@@ -447,7 +454,7 @@ impl Desktop {
                         colors.muted
                     },
                 );
-                let label_width = (ui.available_width() - 171.0).max(90.0);
+                let label_width = (ui.available_width() - 205.0).max(90.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(label_width, 39.0),
                     Layout::top_down(Align::Min),
@@ -504,6 +511,11 @@ impl Desktop {
                                     )
                                     .truncate(),
                                 );
+                            } else if !is_available(peer) {
+                                let id = text(peer, "deviceId");
+                                if let Some(suffix) = id.get(id.len().saturating_sub(8)..) {
+                                    ui.add(egui::Label::new(RichText::new(format!("· 注册 ID {suffix}")).weak().size(11.0)).truncate());
+                                }
                             }
                         });
                     },
@@ -511,20 +523,35 @@ impl Desktop {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(9.0);
                     let enabled = self.pending.is_none();
+                    let primary = if selected { ActionTone::Primary } else { ActionTone::Secondary };
                     if open {
-                        if panel::action(ui, "返回会话", selected, enabled).clicked() {
+                        if panel::device_action(ui, Icon::Computer, "返回会话", primary, enabled).clicked() {
                             self.open(peer, false);
                         }
                     } else if online {
-                        if panel::action(ui, "仅查看", selected && !can_control(peer), enabled)
-                            .clicked()
-                        {
+                        let tone = if can_control(peer) { ActionTone::Secondary } else { primary };
+                        if panel::device_action(ui, Icon::Eye, "仅查看", tone, enabled).clicked() {
                             self.open(peer, false);
                         }
                         if can_control(peer)
-                            && panel::action(ui, "连接", selected, enabled).clicked()
+                            && panel::device_action(ui, Icon::Connect, "连接", primary, enabled).clicked()
                         {
                             self.open(peer, true);
+                        }
+                    } else if peer["canRemove"] == true {
+                        let device = text(peer, "deviceId");
+                        if self.remove_target.as_deref() == Some(device) {
+                            let cancel = panel::device_action(ui, Icon::Close, "取消", ActionTone::Secondary, enabled);
+                            let confirm = panel::device_action(ui, Icon::Trash, "确认删除", ActionTone::Destructive, enabled)
+                                .on_hover_text("删除离线注册后，设备需要重新登录才能加入。");
+                            if cancel.clicked() {
+                                self.remove_target = None;
+                            } else if confirm.clicked() {
+                                self.remove_target = None;
+                                self.action("remove-device", json!({ "device": device }));
+                            }
+                        } else if panel::device_action(ui, Icon::Trash, "删除", ActionTone::Destructive, enabled).clicked() {
+                            self.remove_target = Some(device.to_owned());
                         }
                     }
                 });

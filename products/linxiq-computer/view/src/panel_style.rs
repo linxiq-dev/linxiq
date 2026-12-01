@@ -111,6 +111,10 @@ pub enum Icon {
     Info,
     Chevron,
     ChevronDown,
+    Connect,
+    Eye,
+    Trash,
+    Close,
 }
 
 pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
@@ -205,6 +209,30 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
             line(-4.4, -2.5, 0.0, 2.1);
             line(0.0, 2.1, 4.4, -2.5);
         }
+        Icon::Connect => {
+            line(-7.0, -5.8, -7.0, 5.8);
+            line(-7.0, -5.8, -2.5, -5.8);
+            line(-7.0, 5.8, -2.5, 5.8);
+            line(-3.5, 0.0, 7.5, 0.0);
+            line(7.5, 0.0, 3.2, -4.1);
+            line(7.5, 0.0, 3.2, 4.1);
+        }
+        Icon::Eye => {
+            painter.line(vec![at(-8.0, 0.0), at(-4.2, -3.8), at(0.0, -5.0), at(4.2, -3.8),
+                at(8.0, 0.0), at(4.2, 3.8), at(0.0, 5.0), at(-4.2, 3.8), at(-8.0, 0.0)], stroke);
+            painter.circle_stroke(center, 2.1, stroke);
+        }
+        Icon::Trash => {
+            line(-7.0, -4.0, 7.0, -4.0);
+            line(-2.5, -6.4, 2.5, -6.4);
+            painter.line(vec![at(-5.0, -4.0), at(-4.0, 6.5), at(4.0, 6.5), at(5.0, -4.0)], stroke);
+            line(-1.7, -1.4, -1.7, 3.7);
+            line(1.7, -1.4, 1.7, 3.7);
+        }
+        Icon::Close => {
+            line(-4.0, -4.0, 4.0, 4.0);
+            line(-4.0, 4.0, 4.0, -4.0);
+        }
     }
 }
 
@@ -296,6 +324,34 @@ pub fn action(ui: &mut Ui, label: &str, primary: bool, enabled: bool) -> Respons
         button.frame(false)
     };
     ui.add_enabled(enabled, button)
+}
+
+#[derive(Clone, Copy)]
+pub enum ActionTone { Primary, Secondary, Destructive }
+
+pub fn device_action(ui: &mut Ui, icon: Icon, label: &str, tone: ActionTone, enabled: bool) -> Response {
+    let colors = Palette::get(ui);
+    ui.add_enabled_ui(enabled, |ui| {
+        let font = FontId::proportional(13.0);
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+        let width = (galley.size().x + 42.0).max(72.0);
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 33.0), Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+        let (fill, ink, border) = match tone {
+            ActionTone::Primary => (colors.accent, colors.on_accent, colors.accent),
+            ActionTone::Secondary | ActionTone::Destructive => {
+                let color = if matches!(tone, ActionTone::Destructive) { ui.visuals().error_fg_color } else { colors.ink };
+                let fill = if response.hovered() { colors.hover } else { colors.canvas };
+                (fill, color, colors.line)
+            }
+        };
+        let border = if response.has_focus() { colors.accent } else { border };
+        ui.painter().rect(rect, 8.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        let center = rect.center().y;
+        paint_icon(ui, icon, pos2(rect.left() + 16.0, center), ink);
+        ui.painter().galley(pos2(rect.left() + 29.0, center - galley.size().y / 2.0), galley, ink);
+        response
+    }).inner
 }
 
 pub fn dot(ui: &mut Ui, color: Color32) {
