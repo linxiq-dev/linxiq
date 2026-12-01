@@ -19,8 +19,9 @@ try {
   if (lock.repository !== 'linxiq-dev/linxiq-remote' || sdk.name !== '@linxiq/remote-sdk' ||
       lock.tag !== `sdk-v${sdk.version}` || lock.asset !== `linxiq-remote-sdk-${sdk.version}.tgz` ||
       !/^[\da-f]{64}$/.test(lock.sha256)) throw new Error('Invalid Remote SDK lock')
-  const archive = args.length ? resolve(args[1]) : join(stage, lock.asset)
-  if (!args.length) {
+  const bundled = join(root, 'vendor', lock.asset)
+  const archive = args.length ? resolve(args[1]) : existsSync(bundled) ? bundled : join(stage, lock.asset)
+  if (!args.length && archive !== bundled) {
     run('gh', ['release', 'download', lock.tag, '--repo', lock.repository, '--pattern', lock.asset, '--dir', stage],
       { stdio: 'inherit' })
   }

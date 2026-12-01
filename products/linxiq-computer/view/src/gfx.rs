@@ -19,6 +19,7 @@ pub struct Gfx {
 /// Something drawn before egui in the same pass (into the whole surface).
 pub trait Draw {
     fn prepare(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue) {}
+    fn presented(&mut self) {}
     fn draw(&self, _pass: &mut wgpu::RenderPass<'static>, _size: (u32, u32)) {}
 }
 
@@ -129,6 +130,7 @@ impl Gfx {
         self.queue.submit(extra.into_iter().chain(std::iter::once(encoder.finish())));
         self.window.pre_present_notify();
         self.queue.present(frame);
+        draw.presented();
         repaint
     }
 }

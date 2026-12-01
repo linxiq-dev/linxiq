@@ -203,3 +203,18 @@ The first install moves the per-user install's sign-in into the new home (same d
 - Windows Terminal's text is not readable through UI Automation; use a screenshot.
 - Date and time inputs in pages need key presses, not `fill`.
 - The extension is not in the stores yet; development loads it unpacked (fixed ID `lomnmdndggfnkicjgnmhhpoicehmgplb`).
+
+### 桌面链路测量
+
+在已登录的独立测试主控目录运行下面的命令。每组先建新的加密控制连接，再复用它打开第二个原生窗口。两次都重新协商视频。默认仅看，`--control` 会取得该测试设备的操作权。`--exercise` 还会测试交还、换档和控制连接关闭后的重新授权。查看器使用临时偏好，关闭剪贴板同步和全局快捷键捕获。
+
+```sh
+LINXIQ_VIEW_BIN=/path/to/linxiq-view DSH_SCREEN_BIN=/path/to/dsh-screen \
+  node scripts/desktop-samples.mjs --home /path/to/lab-controller --device Lab-PC --pairs 12 --control \
+  > samples.jsonl 2> timings.log
+python3 scripts/desktop-timings.py timings.log
+```
+
+`view-timing` 使用主控进程的单调时钟。第 0 代从 `viewer.open` 发起计时，后续代另记 `generationMs`。`decoded` 为查看器收到解码帧，`windowFrame` 为窗口线程取帧，`presented` 来自实际提交该帧并调用 `queue.present` 后的通知。`inputReady` 要求数据通道已打开且本视图持有操作权。宿主进程的累计耗时单独放在 `host` 中。旧端缺失的字段和仅看会话的操作权时间在汇总中显示为 `null`。
+
+主控环境变量 `LINXIQ_OFFICE_PROFILE=1` 可在兼容的宿主上测试 2560 宽、30 fps、起始 4 Mbps 的平衡档。软件编码器回退到 1920 宽。常规平衡档为 1920 宽、60 fps。办公试验档的滚动文字边缘更清楚，首次解码尾延迟仍需按设备验证。

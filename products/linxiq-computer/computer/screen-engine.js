@@ -92,18 +92,38 @@ export const ownsScreenStream = id => streams.has(id)
 const exits = new Map()
 export const screenStreamExit = id => exits.get(id)
 
-/** File transfer with the viewer of the stream, while it controls this screen (file-transfer.js). */
-export function attachFilesChannel(id, channel) {
-  const item = streams.get(id)
+// A view can retain its input peer while replacing its display stream. A detached peer has
+// no target, so keyboard, clipboard and file operations cannot reach the preceding display.
+export function attachFilesChannel(binding, channel) {
+  const item = streams.get(binding.id)
   if (!item?.exchangeFiles) { channel.close(); return }
-  item.files = serveFiles(channel, { allowed: () => streams.get(id)?.controlAllowed === true })
+  binding.files = serveFiles(channel, { allowed: () => {
+    const current = streams.get(binding.id)
+    return current?.binding === binding && current.exchangeFiles && current.controlAllowed === true
+  } })
+  item.files = binding.files
 }
 
-/** Messages for the viewer of the stream, on its input channel (the remote cursor's shape). */
-export function attachInputSender(id, send) { const item = streams.get(id); if (item) item.inputSend = send }
+export function attachScreenInput(id, binding) {
+  const item = streams.get(id)
+  if (!item) return false
+  const replaced = detachScreenInput(id)
+  replaced?.close()
+  binding.id = id
+  item.binding = binding
+  item.inputSend = binding.send
+  item.files = binding.files
+  return true
+}
 
-/** Close `close` together with the stream (the viewer's input connection). */
-export function attachToScreenStream(id, close) { const item = streams.get(id); if (!item) { close(); throw new Error('Video session expired') } item.closers.push(close) }
+export function detachScreenInput(id) {
+  const item = streams.get(id)
+  const binding = item?.binding
+  if (!binding) return
+  binding.id = null
+  item.binding = item.inputSend = item.files = null
+  return binding
+}
 
 const write = (proc, message) => { try { proc.child.stdin.write(JSON.stringify(message) + '\n') } catch { /* exiting */ } }
 
@@ -159,8 +179,8 @@ export function screenStreamInput(id, text) {
 function stop(id) {
   const item = streams.get(id)
   if (!item) return { closed: true }
+  detachScreenInput(id)?.close()
   streams.delete(id); clearInterval(item.heartbeat)
-  for (const close of item.closers.splice(0)) { try { close() } catch { /* already closed */ } }
   const proc = item.proc
   proc.peers.delete(id)
   if (proc.multi && proc.peers.size) { write(proc, { type: 'peer-close', peer: id }); return { closed: true } }
@@ -177,8 +197,9 @@ function spawnProcess(binary, environment, key) {
   const local = desktopSession({ screen: true })?.localAppData
   const registry = local ? { GST_REGISTRY_1_0: join(local, 'linxiq', `gst-registry-${process.platform}-${process.arch}.bin`) } : {}
   const onScreenHost = desktopSession({ screen: true })?.role === 'screen'
+  const spawnAt = performance.now()
   const child = desktopSpawn(binary, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, screen: true, env: { ...process.env, ...screenEnvironment(binary), ...registry, ...environment } })
-  const proc = { child, key, binary, onScreenHost, helper: null, peers: new Set(), pending: new Map(), stats: null, error: null, stderr: '', multi: false }
+  const proc = { child, key, binary, onScreenHost, timings: {}, helper: null, peers: new Set(), pending: new Map(), stats: null, error: null, stderr: '', multi: false }
   // Settles with the first viewer's answer: a viewer arriving meanwhile waits for it to learn
   // whether it may join (0.5.0+) instead of starting a second capture of the same screen.
   proc.ready = new Promise((resolve, reject) => { proc.settle = { resolve, reject } }); proc.ready.catch(() => {})
@@ -188,7 +209,11 @@ function spawnProcess(binary, environment, key) {
   proc.handleLine = line => {
     let message; try { message = JSON.parse(line) } catch { return }
     const peer = message.peer ?? [...proc.pending.keys()][0] ?? [...proc.peers][0]
-    if (message.type === 'answer') { proc.pending.get(peer)?.resolve(message); proc.pending.delete(peer) }
+    if (message.type === 'startup') {
+      if (message.stage === 'processEntry') proc.timings.spawnToEntryMs = Math.round(performance.now() - spawnAt)
+      if (['gstInit', 'encoderSelected', 'capturePlaying', 'firstCapturedAtEncoder', 'firstKeyUnit'].includes(message.stage)) proc.timings[message.stage] = message.ms
+      if (message.stage === 'encoderSelected') Object.assign(proc.timings, { encoderSelectionMs: message.selectMs, encoderCacheHit: message.cacheHit })
+    } else if (message.type === 'answer') { proc.pending.get(peer)?.resolve(message); proc.pending.delete(peer) }
     else if (message.type === 'candidate') streams.get(peer)?.candidates.push({ candidate: message.candidate, sdpMLineIndex: message.sdpMLineIndex })
     else if (message.type === 'stats') proc.stats = message
     // The cursor's shape for the viewer in control: its own pointer takes it over the picture.
@@ -252,26 +277,30 @@ export const SCREEN_QUALITY = {
   balanced: { fps: 60, maxWidth: 1920, startKbps: 4000, maxKbps: 12000 },
   sharp: { fps: 60, maxWidth: 3840, startKbps: 8000, maxKbps: 30000 },
 }
+// Desktop viewers that request the office profile keep the same starting bitrate at 30 fps.
+// Other clients and explicit smooth/sharp presets retain their negotiated settings.
+const officeBalanced = { fps: 30, maxWidth: 2560, startKbps: 4000, maxKbps: 12000 }
 const encoderPreference = environment => (environment.DSH_SCREEN_ENCODER ?? process.env.DSH_SCREEN_ENCODER)?.trim() || undefined
 
-export async function openScreenStream({ offer, iceServers = [], environment = {}, fps: askedFps, maxWidth: askedWidth, startKbps: askedStart, minKbps = 300, maxKbps: askedMax, sourceKind = 'desktop', trickle = false, quality, display, organization = false, exchangeFiles = true } = {}, binary = screenEngineBinary()) {
+export async function openScreenStream({ offer, iceServers = [], environment = {}, fps: askedFps, maxWidth: askedWidth, startKbps: askedStart, minKbps = 300, maxKbps: askedMax, sourceKind = 'desktop', trickle = false, inlineCandidates = false, officeProfile = false, quality, display, organization = false, exchangeFiles = true } = {}, binary = screenEngineBinary()) {
   if (!binary) throw new Error('The screen streaming driver (dsh-screen) is not installed')
   if (!offer || offer.type !== 'offer' || typeof offer.sdp !== 'string' || offer.sdp.length > 100_000) throw new Error('Invalid WebRTC offer')
   if (streams.size >= LIMIT) throw new Error('Too many video streams')
   const features = screenEngineFeatures(binary)
   if (trickle && !features.trickle) throw new Error('This dsh-screen does not support trickle ICE; offer with gathered candidates')
   // One capture per display and quality: viewers of the same ones share it.
-  const preset = SCREEN_QUALITY[quality] ?? SCREEN_QUALITY.balanced
+  const office = officeProfile && (!quality || quality === 'balanced')
+  const preset = office ? officeBalanced : SCREEN_QUALITY[quality] ?? SCREEN_QUALITY.balanced
   const fps = askedFps ?? preset.fps, maxWidth = askedWidth ?? preset.maxWidth, startKbps = askedStart ?? preset.startKbps, maxKbps = askedMax ?? preset.maxKbps
   const monitor = typeof display === 'string' && display.length <= 64 ? display : undefined
-  const key = JSON.stringify([binary, sourceKind, environment.DISPLAY ?? null, monitor ?? null, fps, maxWidth, maxKbps])
+  const key = JSON.stringify([binary, sourceKind, environment.DISPLAY ?? null, monitor ?? null, fps, maxWidth, minKbps, startKbps, maxKbps, office, encoderPreference(environment) ?? null])
   const id = randomUUID()
   let proc = processes.get(key)
   if (proc) { try { await proc.ready } catch { proc = undefined } }
   const join = !!proc && proc.multi && proc.child.exitCode === null
   const source = { kind: sourceKind === 'test' ? 'test' : 'desktop', ...(environment.DISPLAY ? { display: environment.DISPLAY } : {}), ...(monitor ? { monitor } : {}) }
   if (!join) { proc = spawnProcess(binary, environment, key); processes.set(key, proc) }
-  const item = { proc, seen: Date.now(), error: null, heartbeat: null, closers: [], candidates: [], organization, exchangeFiles }
+  const item = { proc, seen: Date.now(), error: null, heartbeat: null, candidates: [], organization, exchangeFiles }
   streams.set(id, item); proc.peers.add(id)
   item.heartbeat = setInterval(() => { if (Date.now() - item.seen > IDLE_MS) stop(id) }, 10_000); item.heartbeat.unref()
   try {
@@ -281,7 +310,7 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
       if (join) write(proc, { type: 'peer', peer: id, offer: { sdp: offer.sdp }, iceServers, trickle })
       // Encoder: hardware first (NVENC, Quick Sync, AMF, VA-API, VideoToolbox), then x264;
       // DSH_SCREEN_ENCODER=software|hardware|nvenc|qsv|amf|va|vtenc|x264|openh264 narrows the choice.
-      else write(proc, { offer: { sdp: offer.sdp }, source, fps, maxWidth, startKbps, minKbps, maxKbps, iceServers, peer: id, trickle, ...(proc.onScreenHost ? { clipboard: false } : {}), ...(encoderPreference(environment) ? { encoder: encoderPreference(environment) } : {}) })
+      else write(proc, { offer: { sdp: offer.sdp }, source, fps, maxWidth, startKbps, minKbps, maxKbps, iceServers, peer: id, trickle, ...(office ? { softwareMaxWidth: 1920 } : {}), ...(proc.onScreenHost ? { clipboard: false } : {}), ...(encoderPreference(environment) ? { encoder: encoderPreference(environment) } : {}) })
     })
     if (!join) {
       proc.displays = Array.isArray(answer.displays) ? answer.displays.slice(0, 16) : []
@@ -291,7 +320,7 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
       if (!proc.multi && processes.get(key) === proc) processes.delete(key)
     }
     // Live input: 0.4.1+ takes it on stdin (relayed from the viewer's input connection).
-    return { id, answer: { type: 'answer', sdp: answer.sdp }, codec: 'H264', encoder: answer.encoder, hardwareEncoder: answer.hardwareEncoder === true, ...(proc.encoderFallback ? { encoderFallback: proc.encoderFallback.failed } : {}), transport: 'webrtc', engine: 'dsh-screen', source: 'desktop', input: answer.stdinInput === true, trickle: answer.trickle === true, shared: join,
+    return { id, ...(trickle && inlineCandidates ? { candidates: item.candidates.splice(0) } : {}), ...('gpuPipeline' in answer ? { gpuPipeline: answer.gpuPipeline === true } : {}), timings: { ...proc.timings }, answer: { type: 'answer', sdp: answer.sdp }, codec: 'H264', encoder: answer.encoder, hardwareEncoder: answer.hardwareEncoder === true, ...(proc.encoderFallback ? { encoderFallback: proc.encoderFallback.failed } : {}), transport: 'webrtc', engine: 'dsh-screen', source: 'desktop', input: answer.stdinInput === true, trickle: answer.trickle === true, shared: join,
       displays: proc.displays ?? [], ...(proc.display ? { display: proc.display } : {}), quality: SCREEN_QUALITY[quality] ? quality : 'balanced' }
   } catch (error) {
     if (!join) { proc.settle.reject(error); if (processes.get(key) === proc) processes.delete(key) }
@@ -299,7 +328,7 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
   }
 }
 
-export function screenStreamOperation({ action, id, allow, candidate, who } = {}) {
+export function screenStreamOperation({ action, id, allow, candidate, who, requestKeyframe } = {}) {
   if (action === 'close') return stop(id)
   const item = streams.get(id)
   if (!item) throw new Error('Video session expired')
@@ -321,8 +350,12 @@ export function screenStreamOperation({ action, id, allow, candidate, who } = {}
     if (!candidate || typeof candidate.candidate !== 'string' || candidate.candidate.length > 1000) throw new Error('Invalid ICE candidate')
     write(item.proc, { type: 'candidate', peer: id, candidate: candidate.candidate, sdpMLineIndex: Number(candidate.sdpMLineIndex) || 0 }); return { added: true }
   }
+  if (action === 'keepalive' && requestKeyframe && Date.now() - (item.proc.keyframeAt ?? 0) >= 1000) {
+    item.proc.keyframeAt = Date.now()
+    write(item.proc, { type: 'keyframe', peer: id })
+  }
   const candidates = item.candidates.splice(0)
-  return { active: true, connected: mine?.connection ?? stats?.connection ?? 'new', bitrateKbps: mine?.bitrateKbps ?? stats?.bitrateKbps ?? null, error: item.error, input: stats?.input ?? null, audio: stats?.audio ?? null, viewers: item.proc.peers.size, ...(candidates.length ? { candidates } : {}) }
+  return { active: true, timings: item.proc.timings, connected: mine?.connection ?? stats?.connection ?? 'new', bitrateKbps: mine?.bitrateKbps ?? stats?.bitrateKbps ?? null, error: item.error, input: stats?.input ?? null, audio: stats?.audio ?? null, viewers: item.proc.peers.size, ...(candidates.length ? { candidates } : {}) }
 }
 
 export function closeScreenStreams() { for (const id of [...streams.keys()]) stop(id) }

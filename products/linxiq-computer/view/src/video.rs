@@ -5,27 +5,46 @@
 use crate::gfx::Draw;
 use crate::prefs::Scale;
 use egui_wgpu::wgpu;
+use gst_video::VideoFrameExt;
 
-/// One decoded frame, planes packed with their strides.
+/// Keep the decoder buffer mapped until the upload or screenshot has read its NV12 planes.
 pub struct Frame {
     pub width: u32,
     pub height: u32,
-    pub y: Vec<u8>,
+    mapped: gst_video::VideoFrame<gst_video::video_frame::Readable>,
     pub y_stride: u32,
-    pub uv: Vec<u8>,
     pub uv_stride: u32,
 }
 
 impl Frame {
+    pub fn map(buffer: gst::Buffer, info: &gst_video::VideoInfo) -> Option<Self> {
+        let mapped = gst_video::VideoFrame::from_buffer_readable(buffer, info).ok()?;
+        let (width, height) = (mapped.width(), mapped.height());
+        let stride = |plane: usize, row_bytes: u32, rows: u32| -> Option<u32> {
+            let stride = u32::try_from(*mapped.plane_stride().get(plane)?).ok()?;
+            let len = stride.checked_mul(rows)? as usize;
+            (stride >= row_bytes && mapped.plane_data(plane as u32).ok()?.len() >= len).then_some(stride)
+        };
+        let y_stride = stride(0, width, height)?;
+        let uv_stride = stride(1, width.div_ceil(2).checked_mul(2)?, height.div_ceil(2))?;
+        Some(Frame { width, height, mapped, y_stride, uv_stride })
+    }
+
+    fn plane(&self, index: u32) -> &[u8] {
+        self.mapped.plane_data(index).expect("validated NV12 plane")
+    }
+
+
     /// The frame as RGB (8 bits a channel), for a screenshot.
     pub fn rgb(&self) -> Vec<u8> {
         let (w, h) = (self.width as usize, self.height as usize);
         let mut out = Vec::with_capacity(w * h * 3);
+        let (luma, chroma) = (self.plane(0), self.plane(1));
         for row in 0..h {
             for col in 0..w {
-                let y = (self.y[row * self.y_stride as usize + col] as f32 - 16.0) * 1.1644;
+                let y = (luma[row * self.y_stride as usize + col] as f32 - 16.0) * 1.1644;
                 let at = (row / 2) * self.uv_stride as usize + (col / 2) * 2;
-                let (u, v) = (self.uv[at] as f32 - 128.0, self.uv[at + 1] as f32 - 128.0);
+                let (u, v) = (chroma[at] as f32 - 128.0, chroma[at + 1] as f32 - 128.0);
                 out.push((y + 1.7927 * v).clamp(0.0, 255.0) as u8);
                 out.push((y - 0.2132 * u - 0.5329 * v).clamp(0.0, 255.0) as u8);
                 out.push((y + 2.1124 * u).clamp(0.0, 255.0) as u8);
@@ -67,6 +86,9 @@ pub struct Video {
     crop: wgpu::Buffer,
     planes: Option<Planes>,
     pub pending: Option<Frame>,
+    uploaded: bool,
+    pub submitted: u64,
+    pub upload_ns: u64,
     /// The last frame shown (a screenshot saves it).
     pub last: Option<Frame>,
     /// Where the whole picture is, in physical pixels: x, y, width, height (beyond the window when one to one).
@@ -104,10 +126,10 @@ impl Video {
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let crop = device.create_buffer(&wgpu::BufferDescriptor { label: Some("crop"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Video { pipeline, layout, sampler, crop, planes: None, pending: None, last: None, rect: None, scale: Scale::Fit, pan: (0.5, 0.5), window: (1, 1), visible: None }
+        Video { pipeline, layout, sampler, crop, planes: None, pending: None, uploaded: false, submitted: 0, upload_ns: 0, last: None, rect: None, scale: Scale::Fit, pan: (0.5, 0.5), window: (1, 1), visible: None }
     }
 
-    pub fn size(&self) -> Option<(u32, u32)> { self.planes.as_ref().map(|p| (p.width, p.height)).or(self.pending.as_ref().map(|f| (f.width, f.height))) }
+    pub fn size(&self) -> Option<(u32, u32)> { self.pending.as_ref().map(|f| (f.width, f.height)).or_else(|| self.planes.as_ref().map(|p| (p.width, p.height))) }
 
     /// Place the picture in a window of this size, as the scaling says.
     pub fn fit(&mut self, window: (u32, u32)) {
@@ -159,9 +181,16 @@ impl Draw for Video {
             wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             data, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(h) },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
-        write(&planes.y, &frame.y, frame.y_stride, frame.width, frame.height);
-        write(&planes.uv, &frame.uv, frame.uv_stride, frame.width.div_ceil(2), frame.height.div_ceil(2));
+        let start = std::time::Instant::now();
+        write(&planes.y, frame.plane(0), frame.y_stride, frame.width, frame.height);
+        write(&planes.uv, frame.plane(1), frame.uv_stride, frame.width.div_ceil(2), frame.height.div_ceil(2));
+        self.upload_ns += start.elapsed().as_nanos() as u64;
+        self.uploaded = true;
         self.last = Some(frame);
+    }
+
+    fn presented(&mut self) {
+        if std::mem::take(&mut self.uploaded) && self.visible.is_some() { self.submitted += 1 }
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'static>, _size: (u32, u32)) {
@@ -170,5 +199,31 @@ impl Draw for Video {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &planes.bind, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapped_nv12_keeps_padded_planes_alive_for_a_screenshot() {
+        gst::init().unwrap();
+        let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, 6, 4).build().unwrap();
+        let mut buffer = gst::Buffer::with_size(info.size()).unwrap();
+        {
+            let mut bytes = buffer.get_mut().unwrap().map_writable().unwrap();
+            bytes.fill(128);
+            for row in 0..4 {
+                let at = info.offset()[0] + row * info.stride()[0] as usize;
+                bytes[at..at + 6].fill(if row % 2 == 0 { 16 } else { 235 });
+            }
+        }
+        let frame = Frame::map(buffer, &info).unwrap();
+        assert!(frame.y_stride > frame.width);
+        let rgb = frame.rgb();
+        for (row, pixels) in rgb.chunks_exact(6 * 3).enumerate() {
+            assert!(pixels.iter().all(|&v| if row % 2 == 0 { v == 0 } else { v >= 254 }));
+        }
     }
 }

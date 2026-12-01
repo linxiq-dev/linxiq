@@ -39,6 +39,7 @@ pub struct Encoder {
     /// GPU (set by self_test when that path works here).
     pub d3d11: bool,
     element: String,
+    property_choices: Vec<Option<usize>>,
     /// Profiles still to try, most compatible first (None = no profile constraint).
     profiles: Vec<Option<&'static str>>,
 }
@@ -100,18 +101,20 @@ fn specs(fps: u32, kbps: u32) -> Vec<Spec> {
     list
 }
 
-/// "name=value" for each wanted property the element has and accepts (first accepted value).
-fn properties(factory: &str, wanted: &[(&'static str, Vec<String>)]) -> Result<String> {
-    let element = gst::ElementFactory::make(factory).build().map_err(|_| anyhow!("{factory} cannot be created"))?;
-    let mut out = Vec::new();
-    for (name, values) in wanted {
-        let Some(spec) = element.find_property(name) else { continue };
-        if !spec.flags().contains(gst::glib::ParamFlags::WRITABLE) { continue }
-        if let Some(value) = values.iter().find(|value| gst::glib::Value::deserialize(value, spec.value_type()).is_ok()) {
-            out.push(format!("{name}={value}"));
+/// Cache indices into the built-in property alternatives. Values passed to GStreamer
+/// always come from the current spec, including the current frame rate and bitrate.
+fn property_choices(spec: &Spec, cached: Option<&serde_json::Value>) -> Option<Vec<Option<usize>>> {
+    if let Some(indices) = cached.and_then(|v| serde_json::from_value::<Vec<Option<usize>>>(v.clone()).ok()) {
+        if indices.len() == spec.props.len() && indices.iter().zip(&spec.props).all(|(i, (_, values))| i.is_none_or(|i| i < values.len())) {
+            return Some(indices)
         }
     }
-    Ok(out.join(" "))
+    let element = gst::ElementFactory::make(spec.factory).build().ok()?;
+    Some(spec.props.iter().map(|(name, values)| {
+        let property = element.find_property(name)?;
+        if !property.flags().contains(gst::glib::ParamFlags::WRITABLE) { return None }
+        values.iter().position(|v| gst::glib::Value::deserialize(v, property.value_type()).is_ok())
+    }).collect())
 }
 
 /// H.264 profiles to try, most compatible first: browsers decode all of them, but constrained
@@ -128,22 +131,28 @@ fn profiles(factory: &str) -> Vec<Option<&'static str>> {
 
 /// Candidates available here, in order. `preferred`: a label ("nvenc", "x264"…) or element name
 /// keeps only that one; "software" keeps x264 and OpenH264; "auto" or none keeps all.
-pub fn candidates(preferred: Option<&str>, fps: u32, kbps: u32) -> Vec<Encoder> {
+fn available(preferred: Option<&str>, fps: u32, kbps: u32) -> impl Iterator<Item = Spec> + '_ {
     let preferred = preferred.filter(|p| !p.is_empty() && *p != "auto");
     specs(fps, kbps).into_iter()
-        .filter(|s| match preferred { None => true, Some("software") => !s.hardware, Some("hardware") => s.hardware, Some(p) => p == s.label || p == s.factory })
+        .filter(move |s| match preferred { None => true, Some("software") => !s.hardware, Some("hardware") => s.hardware, Some(p) => p == s.label || p == s.factory })
         .filter(|s| gst::ElementFactory::find(s.factory).is_some())
-        .filter_map(|s| {
-            let props = properties(s.factory, &s.props).ok()?;
-            let element = format!("{} name=enc {props}", s.factory);
-            // VideoToolbox lists no profiles and refuses constrained baseline: start with baseline.
-            let mut profiles = profiles(s.factory);
-            if let Some(first) = s.first_profile { profiles.retain(|p| *p != Some(first)); profiles.insert(0, Some(first)) }
-            let mut encoder = Encoder { label: s.label, factory: s.factory, hardware: s.hardware, format: s.format, unit: s.unit, d3d11: false, launch: String::new(), element, profiles };
-            encoder.with_profile(encoder.profiles[0]);
-            Some(encoder)
-        })
-        .collect()
+}
+
+fn candidate(spec: Spec, choices: Option<&serde_json::Value>) -> Option<Encoder> {
+    let property_choices = property_choices(&spec, choices)?;
+    let props = spec.props.iter().zip(&property_choices).filter_map(|((name, values), choice)|
+        choice.map(|index| format!("{name}={}", values[index]))).collect::<Vec<_>>().join(" ");
+    let element = format!("{} name=enc {props}", spec.factory);
+    let mut profiles = profiles(spec.factory);
+    if let Some(first) = spec.first_profile { profiles.retain(|p| *p != Some(first)); profiles.insert(0, Some(first)) }
+    let mut encoder = Encoder { label: spec.label, factory: spec.factory, hardware: spec.hardware, format: spec.format,
+        unit: spec.unit, d3d11: false, launch: String::new(), element, profiles, property_choices };
+    encoder.with_profile(encoder.profiles[0]);
+    Some(encoder)
+}
+
+pub fn candidates(preferred: Option<&str>, fps: u32, kbps: u32) -> impl Iterator<Item = Encoder> + '_ {
+    available(preferred, fps, kbps).filter_map(|spec| candidate(spec, None))
 }
 
 /// Encode a few small frames with this encoder, trying its profiles in order; on success the
@@ -201,16 +210,21 @@ fn encode_frames(encoder: &Encoder, fps: u32, d3d11: bool) -> Result<()> {
 // not pay for a test encode (VideoToolbox and NVENC sessions take ~0.1–0.2 s to set up) every
 // time. An encoder that fails while streaming is forgotten and tested again next time.
 const CACHE_DAYS: u64 = 7;
-/// Bumped whenever an entry gains a field a reader depends on (2: d3d11), so entries written by an
+/// Bumped whenever an entry gains a field a reader depends on (3: property choices), so entries written by an
 /// older build of the same version are not trusted.
-const CACHE_SCHEMA: u32 = 2;
+const CACHE_SCHEMA: u32 = 3;
 fn cache_file() -> std::path::PathBuf { std::env::temp_dir().join(format!("dsh-screen-{}-encoders-v{CACHE_SCHEMA}.json", env!("CARGO_PKG_VERSION"))) }
 fn read_cache() -> serde_json::Map<String, serde_json::Value> {
     std::fs::read_to_string(cache_file()).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
-fn write_cache(cache: &serde_json::Map<String, serde_json::Value>) { let _ = std::fs::write(cache_file(), serde_json::Value::Object(cache.clone()).to_string()); }
+fn write_cache(cache: &serde_json::Map<String, serde_json::Value>) {
+    let file = cache_file();
+    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, serde_json::Value::Object(cache.clone()).to_string()).is_ok() && std::fs::rename(&tmp, file).is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
 fn now_secs() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
-fn cache_key(encoder: &Encoder) -> String { format!("{}|{}", encoder.factory, gst::version_string()) }
 
 /// Forget a cached encoder (it failed while streaming).
 pub fn forget(factory: &str) {
@@ -221,25 +235,26 @@ pub fn forget(factory: &str) {
 }
 
 /// The first candidate that works here (cached or test-encoded), with the reasons earlier ones failed.
-pub fn choose(preferred: Option<&str>, fps: u32, kbps: u32) -> Result<(Encoder, Vec<String>)> {
+pub fn choose(preferred: Option<&str>, fps: u32, kbps: u32) -> Result<(Encoder, Vec<String>, bool)> {
     let mut failures = Vec::new();
     let mut cache = read_cache();
-    for mut encoder in candidates(preferred, fps, kbps) {
-        let key = cache_key(&encoder);
+    for spec in available(preferred, fps, kbps) {
+        let key = format!("{}|{}", spec.factory, gst::version_string());
         let cached = cache.get(&key).filter(|entry| entry["at"].as_u64().is_some_and(|at| now_secs().saturating_sub(at) < CACHE_DAYS * 86_400));
+        let Some(mut encoder) = candidate(spec, cached.and_then(|v| v.get("choices"))) else { continue };
         if let Some(entry) = cached {
             let profile = entry["profile"].as_str();
-            if let Some(found) = encoder.profiles.iter().copied().find(|p| *p == profile.and_then(|want| ["constrained-baseline", "baseline", "main", "high"].into_iter().find(|p| *p == want))) {
+            if let Some(found) = encoder.profiles.iter().copied().find(|p| *p == profile) {
                 encoder.with_profile(found); encoder.profiles = vec![found];
                 encoder.d3d11 = entry["d3d11"] == true;
-                return Ok((encoder, failures))
+                return Ok((encoder, failures, true))
             }
         }
         match self_test(&mut encoder, fps) {
             Ok(_) => {
-                cache.insert(key, serde_json::json!({ "profile": encoder.profiles[0], "d3d11": encoder.d3d11, "at": now_secs() }));
+                cache.insert(key, serde_json::json!({ "profile": encoder.profiles[0], "d3d11": encoder.d3d11, "choices": encoder.property_choices, "at": now_secs() }));
                 write_cache(&cache);
-                return Ok((encoder, failures))
+                return Ok((encoder, failures, false))
             }
             Err(error) => { cache.remove(&key); failures.push(format!("{error:#}")) }
         }

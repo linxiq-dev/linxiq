@@ -4,7 +4,6 @@
 use crate::video::Frame;
 use anyhow::{anyhow, Context, Result};
 use gst::prelude::*;
-use gst_video::prelude::*;
 use serde_json::{json, Value};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +23,7 @@ pub fn emit(value: Value) {
 #[derive(Default)]
 pub struct Counters {
     pub frames: AtomicU64,
+    pub plane_ns: AtomicU64,
     pub bytes: AtomicU64,
     /// The remote computer's sound received (RTP bytes).
     pub audio_bytes: AtomicU64,
@@ -80,7 +80,7 @@ fn configure_ice(webrtc: &gst::Element, servers: &Value) {
 
 impl Receiver {
     /// Build the pipeline and start gathering; `offer` is called once with the complete offer SDP.
-    pub fn start(ice_servers: &Value, trickle: bool, on_frame: impl Fn(Frame) + Send + Sync + 'static, offer: impl Fn(String) + Send + Sync + 'static) -> Result<Receiver> {
+    pub fn start(ice_servers: &Value, trickle: bool, generation: u64, on_frame: impl Fn(Frame) + Send + Sync + 'static, offer: impl Fn(String) + Send + Sync + 'static) -> Result<Receiver> {
         let pipeline = gst::Pipeline::new();
         let webrtc = gst::ElementFactory::make("webrtcbin").name("w").build().context("webrtcbin")?;
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
@@ -155,15 +155,16 @@ impl Receiver {
                     let first_frame = first_frame.clone();
                     sink.set_callbacks(gst_app::AppSinkCallbacks::builder().new_sample(move |sink| {
                         let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        let (Some(buffer), Some(caps)) = (sample.buffer(), sample.caps()) else { return Ok(gst::FlowSuccess::Ok) };
+                        let (Some(buffer), Some(caps)) = (sample.buffer_owned(), sample.caps()) else { return Ok(gst::FlowSuccess::Ok) };
                         let Ok(info) = gst_video::VideoInfo::from_caps(caps) else { return Ok(gst::FlowSuccess::Ok) };
-                        let Ok(frame) = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info) else { return Ok(gst::FlowSuccess::Ok) };
-                        let (w, h) = (info.width(), info.height());
-                        let (ys, uvs) = (frame.plane_stride()[0] as u32, frame.plane_stride()[1] as u32);
-                        let y = frame.plane_data(0).map(|d| d[..(ys * h) as usize].to_vec()).unwrap_or_default();
-                        let uv = frame.plane_data(1).map(|d| d[..(uvs * h.div_ceil(2)) as usize].to_vec()).unwrap_or_default();
-                        if frame_counters.frames.fetch_add(1, Ordering::Relaxed) == 0 { *first_frame.lock().unwrap() = Some(started.elapsed()) }
-                        on_frame(Frame { width: w, height: h, y, y_stride: ys, uv, uv_stride: uvs });
+                        let copy_start = Instant::now();
+                        let Some(frame) = Frame::map(buffer, &info) else { return Ok(gst::FlowSuccess::Ok) };
+                        frame_counters.plane_ns.fetch_add(copy_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        if frame_counters.frames.fetch_add(1, Ordering::Relaxed) == 0 {
+                            *first_frame.lock().unwrap() = Some(started.elapsed());
+                            emit(json!({ "type": "milestone", "stage": "decoded", "generation": generation }));
+                        }
+                        on_frame(frame);
                         Ok(gst::FlowSuccess::Ok)
                     }).build());
                     let sink = sink.upcast::<gst::Element>();
@@ -186,9 +187,9 @@ impl Receiver {
         // Trickle: the offer goes out at once and each candidate after it. Otherwise the offer goes out
         // complete (all candidates), once gathering finishes or after 3 s.
         if trickle {
-            webrtc.connect("on-ice-candidate", false, |values| {
+            webrtc.connect("on-ice-candidate", false, move |values| {
                 let mline = values[1].get::<u32>().unwrap_or(0);
-                if let Ok(candidate) = values[2].get::<String>() { if useful(&candidate) { emit(json!({ "type": "candidate", "sdpMLineIndex": mline, "candidate": candidate })) } }
+                if let Ok(candidate) = values[2].get::<String>() { if useful(&candidate) { emit(json!({ "type": "candidate", "generation": generation, "sdpMLineIndex": mline, "candidate": candidate })) } }
                 None
             });
         }
@@ -229,6 +230,10 @@ impl Receiver {
             });
             values[0].get::<gst::Element>().unwrap().emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
             None
+        });
+        webrtc.connect_notify(Some("ice-connection-state"), move |w, _| {
+            let state = w.property::<gst_webrtc::WebRTCICEConnectionState>("ice-connection-state");
+            emit(json!({ "type": "ice-state", "generation": generation, "state": format!("{state:?}").to_lowercase() }));
         });
         pipeline.set_state(gst::State::Playing).context("starting the pipeline")?;
         Ok(Receiver { pipeline, webrtc, audio, muted, counters, decoder: decoder_name, first_frame })

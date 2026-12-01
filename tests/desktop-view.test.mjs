@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { attachFilesChannel, attachScreenInput, closeScreenStreams, detachScreenInput, openScreenStream, screenStreamInput, screenStreamOperation } from '../products/linxiq-computer/computer/screen-engine.js'
+import { createDesktopViewer } from '../products/linxiq-computer/viewer.js'
+
+test('a view-only grant never negotiates input or takes the screen; late ICE stays with its generation',
+  { skip: process.platform === 'win32' && 'the protocol fixture uses a POSIX shebang' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'linxiq-view-test-'))
+  const binary = join(dir, 'view')
+  await writeFile(binary, `#!/usr/bin/env node
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const m = JSON.parse(line)
+  if (m.type === 'init') console.log(JSON.stringify({type:'offer',generation:m.generation,sdp:'test'}))
+  if (m.type === 'answer') console.log(JSON.stringify({type:'milestone',stage:'presented',generation:m.generation}))
+})
+`, { mode: 0o700 })
+  const previous = process.env.LINXIQ_VIEW_BIN
+  process.env.LINXIQ_VIEW_BIN = binary
+  let release, wake
+  const calls = []
+  const client = { getStats: () => ({ mode: 'LAN' }), onClose: () => () => {},
+    async rpc(raw, { request }) {
+      const method = raw.split('/')[1]
+      calls.push([method, request])
+      switch (method) {
+        case 'screenOpen': return { id: 'lab-view', video: true, canControl: false, fileExchange: false }
+        case 'screenRtcFeatures': return { trickle: false }
+        case 'screenRtcOpen': return { answer: { sdp: 'test' }, input: false }
+        case 'screenRtcKeepalive': return new Promise(r => { release = r })
+        case 'screenHolder':
+          if (request.version !== undefined) await new Promise(r => { wake = r })
+          return { version: 1, holder: 'none' }
+        default: return {}
+      }
+    } }
+  const link = { resolve: async () => ({ name: 'lab', deviceId: 'test', online: true, organizationShare: true }),
+    connections: new Map(), connect: async () => ({ client }), runtime: { linkIceServers: async () => [] } }
+  const viewer = createDesktopViewer({ controller: async () => link, name: 'viewer' })
+  try {
+    const { session } = await viewer.open('test', { control: true })
+    for (let n = 0; n < 200 && session.stages.presented === undefined; n++) await delay(10)
+    assert.ok(session.stages.presented !== undefined)
+    await session.take(true)
+    assert.equal(session.control, false)
+    assert.equal(session.inputPeer, undefined)
+    const messages = []
+    const send = session.send.bind(session)
+    session.send = message => { messages.push(message); send(message) }
+    const poll = session.videoKeepalive(0)
+    await session.restartVideo('test receiver replacement')
+    release({ candidates: [{ candidate: 'old', sdpMLineIndex: 0 }] })
+    await poll
+    await session.message({ type: 'candidate', candidate: 'stale', generation: 0 })
+    for (let n = 0; n < 200 && session.stages.presented === undefined; n++) await delay(10)
+    assert.equal(session.generation, 1)
+    assert.ok(session.stages.presented !== undefined)
+    assert.equal(messages.some(m => m.candidate === 'old'), false)
+    assert.equal(calls.some(([method]) => method === 'screenInputOpen' || method === 'screenRtcCandidate'), false)
+    assert.equal(calls.some(([method, req]) => method === 'screenHolder' && req.action === 'take'), false)
+  } finally {
+    viewer.closeAll()
+    wake?.()
+    if (previous === undefined) delete process.env.LINXIQ_VIEW_BIN
+    else process.env.LINXIQ_VIEW_BIN = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('retained organization input has no target during replacement and requires a grant on the new stream',
+  { skip: process.platform === 'win32' && 'the helper fixture uses a POSIX shebang' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'linxiq-input-test-'))
+  const file = join(dir, 'received'), binary = join(dir, 'screen')
+  await writeFile(file, '')
+  await writeFile(binary, `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('dsh-screen 0.11.2');process.exit() }
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const m=JSON.parse(line)
+  if (m.offer) console.log(JSON.stringify({type:'answer',peer:m.peer,sdp:'test',stdinInput:true}))
+  if (m.type==='input') require('node:fs').appendFileSync(process.env.INPUT_RECORD,m.data+String.fromCharCode(10))
+})
+`, { mode: 0o700 })
+  const open = quality => openScreenStream({ offer: { type: 'offer', sdp: 'test' }, quality, sourceKind: 'test',
+    organization: true, exchangeFiles: false, environment: { INPUT_RECORD: file } }, binary)
+  try {
+    const a = await open('smooth'), b = await open('balanced')
+    let closed = 0
+    const input = { close: () => { closed++ }, send() {} }
+    assert.ok(attachScreenInput(a.id, input))
+    let filesClosed = false
+    attachFilesChannel(input, { close: () => { filesClosed = true } })
+    assert.equal(filesClosed, true)
+    const send = n => screenStreamInput(input.id, JSON.stringify({ t: 'm', x: n, y: n }))
+    screenStreamOperation({ action: 'input', id: a.id, allow: true })
+    send(1)
+    assert.equal(detachScreenInput(a.id), input)
+    send(2)
+    screenStreamOperation({ action: 'close', id: a.id })
+    assert.equal(closed, 0)
+    assert.ok(attachScreenInput(b.id, input))
+    send(3)
+    screenStreamOperation({ action: 'input', id: b.id, allow: true })
+    send(4)
+    screenStreamOperation({ action: 'input', id: b.id, allow: false })
+    send(5)
+    let received = []
+    for (let n = 0; n < 100; n++) {
+      received = (await readFile(file, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line).x).sort()
+      if (received.length >= 2) break
+      await delay(10)
+    }
+    assert.deepEqual(received, [1, 4])
+    screenStreamOperation({ action: 'close', id: b.id })
+    assert.equal(closed, 1)
+    assert.equal(input.id, null)
+  } finally {
+    closeScreenStreams()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

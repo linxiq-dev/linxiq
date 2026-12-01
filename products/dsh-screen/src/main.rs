@@ -66,6 +66,8 @@ struct Request {
     fps: u32,
     #[serde(default = "default_max_width")]
     max_width: u32,
+    #[serde(default)]
+    software_max_width: Option<u32>,
     #[serde(default = "default_start_kbps")]
     start_kbps: u32,
     #[serde(default = "default_min_kbps")]
@@ -298,7 +300,7 @@ impl Stream {
 
     fn request_keyframe(&self) {
         if let Some(enc) = self.encoder() {
-            let event = gst::event::CustomUpstream::new(gst::Structure::builder("GstForceKeyUnit").field("all-headers", true).build());
+            let event = gst_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build();
             enc.send_event(event);
         }
     }
@@ -314,6 +316,14 @@ impl Stream {
         let webrtc = gst::ElementFactory::make("webrtcbin").name(format!("w-{id}")).build().context("webrtcbin (gst-plugins-bad webrtc)")?;
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
         configure_ice(&webrtc, ice_servers);
+        // An IDR made when creating the answer can precede DTLS and never reach this peer.
+        let stream = Arc::downgrade(self);
+        webrtc.connect_notify(Some("connection-state"), move |w, _| {
+            if w.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state") == gst_webrtc::WebRTCPeerConnectionState::Connected {
+                let stream = stream.clone();
+                glib::idle_add_once(move || { if let Some(stream) = stream.upgrade() { stream.request_keyframe() } });
+            }
+        });
         if !self.local_addresses.is_empty() {
             let agent = webrtc.property::<gst::glib::Object>("ice-agent");
             for address in &self.local_addresses { let _ = agent.emit_by_name::<bool>("add-local-ip-address", &[address]); }
@@ -587,7 +597,10 @@ impl Stream {
 }
 
 fn run() -> Result<()> {
+    let start = std::time::Instant::now();
+    emit(json!({ "type": "startup", "stage": "processEntry", "ms": 0 }));
     gst::init()?;
+    emit(json!({ "type": "startup", "stage": "gstInit", "ms": start.elapsed().as_millis() as u64 }));
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line).context("reading the request")?;
     #[allow(unused_mut)]
@@ -603,7 +616,13 @@ fn run() -> Result<()> {
     } else { json!({ "displays": [], "display": null }) };
     #[cfg(not(windows))]
     let screens = json!({ "displays": [], "display": null });
-    let (encoder, encoder_fallbacks) = encoders::choose(request.encoder.as_deref(), request.fps, request.start_kbps)?;
+    let select_start = std::time::Instant::now();
+    let (encoder, encoder_fallbacks, cache_hit) = encoders::choose(request.encoder.as_deref(), request.fps, request.start_kbps)?;
+    emit(json!({ "type": "startup", "stage": "encoderSelected", "ms": start.elapsed().as_millis() as u64,
+        "selectMs": select_start.elapsed().as_millis() as u64, "cacheHit": cache_hit }));
+    if !encoder.hardware {
+        if let Some(cap) = request.software_max_width { request.max_width = request.max_width.min(cap.max(16)); }
+    }
     if !encoder_fallbacks.is_empty() { emit(json!({ "type": "encoder-fallback", "encoder": encoder.factory, "failed": encoder_fallbacks })) }
     // macOS desktop: ScreenCaptureKit, scaled to the encoder's size by the system (sck.rs).
     #[cfg(target_os = "macos")]
@@ -616,6 +635,19 @@ fn run() -> Result<()> {
     let chain = format!("{} ! tee name=t allow-not-linked=true", encoders::chain(&source, gpu_capture(&request.source, request.fps).as_deref(), &encoder, request.max_width));
     let pipeline = gst::parse::launch(&chain).context("building the capture and encoder chain")?.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline"))?;
     let tee = pipeline.by_name("t").context("tee")?;
+    if let Some(enc) = pipeline.by_name("enc") {
+        for (pad_name, stage) in [("sink", "firstCapturedAtEncoder"), ("src", "firstKeyUnit")] {
+            if let Some(pad) = enc.static_pad(pad_name) {
+                pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                    if pad_name == "src" && info.buffer().is_none_or(|b| b.flags().contains(gst::BufferFlags::DELTA_UNIT) || b.pts().is_none()) {
+                        return gst::PadProbeReturn::Ok
+                    }
+                    emit(json!({ "type": "startup", "stage": stage, "ms": start.elapsed().as_millis() as u64 }));
+                    gst::PadProbeReturn::Remove
+                });
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
     if let Some(capture) = &capture {
         capture.feed(pipeline.by_name("sck").context("capture source")?.downcast::<gst_app::AppSrc>().map_err(|_| anyhow!("capture source is not an appsrc"))?);
@@ -662,6 +694,7 @@ fn run() -> Result<()> {
         glib::ControlFlow::Continue
     })?;
     pipeline.set_state(gst::State::Playing).context("starting the capture and encoder")?;
+    emit(json!({ "type": "startup", "stage": "capturePlaying", "ms": start.elapsed().as_millis() as u64 }));
     #[cfg(windows)]
     shud::start();
     let clipboard = request.clipboard.then(|| clip::Clip::start(stream.input.clone()));
@@ -700,6 +733,7 @@ fn run() -> Result<()> {
                 if let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) {
                     let peer = stream.peer_id(&message);
                     match message["type"].as_str() {
+                        Some("keyframe") => stream.request_keyframe(),
                         Some("input") => if let Some(data) = message["data"].as_str() { stream.input.receive(&peer, data) },
                         // Only from the viewer in control; decoding a picture does not hold up the input.
                         Some("clipboard") => if let Some(clipboard) = clipboard.clone().filter(|_| stream.input.controller().as_deref() == Some(peer.as_str())) {

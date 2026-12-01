@@ -67,7 +67,7 @@ enum Event {
     StdinClosed,
     Frame,
     Tick,
-    Stats(Value),
+    Stats(u64, Value),
     /// A key the keyboard hook took (capture.rs, Windows): its KeyboardEvent.code, down or up.
     #[cfg_attr(not(windows), allow(dead_code))]
     Key(&'static str, bool),
@@ -148,6 +148,11 @@ struct Screen {
     error: Option<String>,
     stats: Value,
     shown: u64,
+    generation: u64,
+    first_presented: bool,
+    first_dequeued: bool,
+    upload_base_ns: u64,
+    shown_base: u64,
     last_tick: (Instant, u64, u64, u64),
     fps: f64,
     kbps: f64,
@@ -203,7 +208,7 @@ impl Screen {
             std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(2)); if proxy.send_event(Event::Tick).is_err() { return } });
         }
         Screen { proxy, gfx: None, video: None, receiver: None, slot: Arc::new(Mutex::new(None)), title: "远程桌面".into(), device_id: String::new(), remote_platform: String::new(),
-            control: false, can_control: true, file_exchange: true, holder: "none".into(), who: None, agent_step: None, phase: "正在连接…".into(), phase_frames: 0, error: None, stats: json!({}), shown: 0,
+            control: false, can_control: true, file_exchange: true, holder: "none".into(), who: None, agent_step: None, phase: "正在连接…".into(), phase_frames: 0, error: None, stats: json!({}), shown: 0, generation: 0, first_presented: false, first_dequeued: false, upload_base_ns: 0, shown_base: 0,
             last_tick: (Instant::now(), 0, 0, 0), fps: 0.0, kbps: 0.0, audio_kbps: 0.0,
             cursor: None, keys: HashSet::new(), held: HashSet::new(), swallowed: HashSet::new(), buttons: HashSet::new(), scroll: (0.0, 0.0), sized: false, cmd_as_ctrl: false,
             focused: true, remote_cursor: "default".into(), clipboard: Arc::new(Mutex::new(0)), transfers: Vec::new(), offer: None, notices: Vec::new(),
@@ -230,22 +235,31 @@ impl Screen {
                 if let Err(error) = gst::init() { self.fail(format!("GStreamer: {error}")); return }
                 // Again (the remote stream restarted: its screen moved to another Windows session, or another display or
                 // preset was chosen): a new receiver.
-                if let Some(old) = self.receiver.take() { old.stop() }
+                self.stop_receiver();
                 self.error = None;
                 if self.phase.is_empty() { self.set_phase("正在连接…") }
+                let generation = message["generation"].as_u64().unwrap_or(0);
+                self.generation = generation;
+                self.first_presented = false;
+                self.first_dequeued = false;
+                self.shown_base = self.shown;
+                self.last_tick = (Instant::now(), 0, 0, 0);
+                if let Some(video) = &mut self.video { video.pending = None; self.upload_base_ns = video.upload_ns }
+                self.slot = Arc::new(Mutex::new(None));
                 let slot = self.slot.clone();
                 let proxy = self.proxy.clone();
                 let (display, quality) = (self.prefs.display.clone(), self.prefs.quality.clone());
-                let started = Receiver::start(&message["iceServers"], message["trickle"].as_bool() == Some(true), move |frame| {
+                let started = Receiver::start(&message["iceServers"], message["trickle"].as_bool() == Some(true), generation, move |frame| {
                     *slot.lock().unwrap() = Some(frame);
                     let _ = proxy.send_event(Event::Frame);
-                }, move |sdp| emit(json!({ "type": "offer", "sdp": sdp, "display": display, "quality": quality })));
+                }, move |sdp| emit(json!({ "type": "offer", "generation": generation, "sdp": sdp, "display": display, "quality": quality })));
                 match started {
                     Ok(receiver) => { receiver.set_muted(self.prefs.muted); self.receiver = Some(receiver) }
                     Err(error) => self.fail(format!("{error:#}")),
                 }
             }
             Some("answer") => {
+                if message["generation"].as_u64().is_some_and(|g| g != self.generation) { return }
                 if let (Some(receiver), Some(sdp)) = (&self.receiver, message["sdp"].as_str()) {
                     if let Err(error) = receiver.answer(sdp) { self.fail(format!("{error:#}")) }
                     if self.phase == "正在连接…" { self.set_phase("正在建立画面…") }
@@ -256,6 +270,7 @@ impl Screen {
                 if let Some(gfx) = &self.gfx { gfx.window.set_title(&format!("{} · 灵栖远程", self.title)) }
             }
             Some("candidate") => {
+                if message["generation"].as_u64().is_some_and(|g| g != self.generation) { return }
                 if let (Some(receiver), Some(candidate)) = (&self.receiver, message["candidate"].as_str()) { receiver.candidate(message["sdpMLineIndex"].as_u64().unwrap_or(0) as u32, candidate) }
             }
             Some("video-info") => {
@@ -538,6 +553,13 @@ impl Screen {
         });
     }
 
+    fn stop_receiver(&mut self) {
+        self.slot.lock().unwrap().take();
+        if let Some(video) = &mut self.video { video.pending = None; video.last = None }
+        if let Some(receiver) = self.receiver.take() { receiver.stop() }
+        self.slot.lock().unwrap().take();
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
         let before = self.notices.len();
@@ -553,13 +575,17 @@ impl Screen {
         self.audio_kbps = audio.saturating_sub(a0) as f64 * 8.0 / 1000.0 / seconds;
         self.last_tick = (now, frames, bytes, audio);
         let proxy = self.proxy.clone();
-        receiver.stats(move |stats| { let _ = proxy.send_event(Event::Stats(stats)); });
+        let generation = self.generation;
+        receiver.stats(move |stats| { let _ = proxy.send_event(Event::Stats(generation, stats)); });
     }
 
     fn report(&mut self, stats: Value) {
         let receiver = self.receiver.as_ref();
         let size = self.video.as_ref().and_then(|v| v.size());
-        let mut out = json!({ "type": "stats", "fps": (self.fps * 10.0).round() / 10.0, "kbps": self.kbps.round(), "framesShown": self.shown,
+        let average_us = |ns: u64, count: u64| (count > 0).then(|| ns as f64 / (count as f64 * 1000.0));
+        let mut out = json!({ "type": "stats", "generation": self.generation, "generationFramesShown": self.shown - self.shown_base,
+            "planePrepareUs": receiver.and_then(|r| average_us(r.counters.plane_ns.load(std::sync::atomic::Ordering::Relaxed), r.counters.frames.load(std::sync::atomic::Ordering::Relaxed))),
+            "uploadSubmitUs": self.video.as_ref().and_then(|v| average_us(v.upload_ns - self.upload_base_ns, self.shown - self.shown_base)), "fps": (self.fps * 10.0).round() / 10.0, "kbps": self.kbps.round(), "framesShown": self.shown,
             "decoder": receiver.map(|r| r.decoder.lock().unwrap().clone()), "width": size.map(|s| s.0), "height": size.map(|s| s.1),
             "firstFrameMs": receiver.and_then(|r| r.first_frame.lock().unwrap().map(|d| d.as_millis() as u64)),
             "renderer": self.gfx.as_ref().map(|g| g.backend.clone()), "control": self.control,
@@ -576,25 +602,39 @@ impl Screen {
     fn render(&mut self) {
         let (Some(mut gfx), Some(mut video)) = (self.gfx.take(), self.video.take()) else { return };
         let size = (gfx.config.width, gfx.config.height);
-        if let Some(frame) = self.slot.lock().unwrap().take() {
-            if !self.sized {
-                // The first picture sets the window's shape (within 85% of the screen).
-                self.sized = true;
-                if let Some(monitor) = gfx.window.current_monitor() {
-                    let m = monitor.size();
-                    let scale = (m.width as f64 * 0.85 / frame.width as f64).min(m.height as f64 * 0.85 / frame.height as f64).min(1.0);
-                    let _ = gfx.window.request_inner_size(winit::dpi::PhysicalSize::new((frame.width as f64 * scale) as u32, (frame.height as f64 * scale) as u32));
-                }
+        let next = self.slot.lock().unwrap().take();
+        if let Some(frame) = next {
+            if !self.first_dequeued {
+                self.first_dequeued = true;
+                emit(json!({ "type": "milestone", "stage": "windowFrame", "generation": self.generation }));
             }
             let resized = video.size() != Some((frame.width, frame.height));
             video.pending = Some(frame);
-            self.shown += 1;
             if resized || video.rect.is_none() { video.fit(size) }
         }
         // The 屏幕 menu's scaling.
         if video.scale != self.prefs.scale { video.scale = self.prefs.scale; video.fit(size) }
         let window = gfx.window.clone();
+        let submitted = video.submitted;
         let repaint = gfx.render(&mut video, |ui| self.draw_ui(ui.ctx(), &window));
+        if video.submitted > submitted {
+            self.shown += 1;
+            if !self.first_presented {
+                self.first_presented = true;
+                self.phase.clear();
+                emit(json!({ "type": "milestone", "stage": "presented", "generation": self.generation }));
+                // Submit into the existing surface before a resize can invalidate the first drawable.
+                if !self.sized {
+                    self.sized = true;
+                    if let (Some(monitor), Some((w, h))) = (window.current_monitor(), video.size()) {
+                        let m = monitor.size();
+                        let scale = (m.width as f64 * 0.85 / w as f64).min(m.height as f64 * 0.85 / h as f64).min(1.0);
+                        let _ = window.request_inner_size(winit::dpi::PhysicalSize::new((w as f64 * scale) as u32, (h as f64 * scale) as u32));
+                    }
+                }
+                window.request_redraw();
+            }
+        }
         gfx.follow(repaint);
         self.wake_at = repaint.filter(|d| !d.is_zero() && *d < Duration::from_secs(30)).map(|d| Instant::now() + d);
         self.gfx = Some(gfx);
@@ -666,14 +706,14 @@ impl ApplicationHandler<Event> for Screen {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         match event {
             Event::Line(message) => self.line(message),
-            Event::StdinClosed => { if let Some(r) = &self.receiver { r.stop() } event_loop.exit() }
+            Event::StdinClosed => { self.stop_receiver(); event_loop.exit() }
             Event::Frame => self.redraw(),
             Event::Tick => self.tick(),
-            Event::Stats(stats) => self.report(stats),
+            Event::Stats(generation, stats) => { if generation == self.generation { self.report(stats) } },
             Event::Key(code, down) => self.on_key(code.to_string(), down),
             Event::Notice(text, error) => self.notice(&text, error),
         }
     }
 
-    fn exiting(&mut self, _: &ActiveEventLoop) { capture::set_active(false); if let Some(r) = &self.receiver { r.stop() } }
+    fn exiting(&mut self, _: &ActiveEventLoop) { capture::set_active(false); self.stop_receiver(); }
 }

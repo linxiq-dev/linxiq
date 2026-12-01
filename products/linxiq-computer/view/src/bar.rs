@@ -178,7 +178,7 @@ impl Screen {
 
         ui.menu_button("画质", |ui| {
             ui.set_min_width(250.0);
-            for (quality, text, hint) in [("smooth", "流畅", "30 帧，最宽 1280，省流量"), ("balanced", "平衡", "60 帧，最宽 1920（推荐）"), ("sharp", "清晰", "60 帧，原始分辨率，码率最高 30 Mbps")] {
+            for (quality, text, hint) in [("smooth", "流畅", "30 帧，最宽 1280，省流量"), ("balanced", "平衡", "适合文字办公，兼顾带宽"), ("sharp", "清晰", "60 帧，原始分辨率，码率最高 30 Mbps")] {
                 if ui.radio(self.quality == quality, format!("{text}　")).on_hover_text(hint).clicked() { self.set_quality(quality); ui.close() }
                 ui.label(weak(hint));
             }

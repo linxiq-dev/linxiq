@@ -82,10 +82,11 @@ function desktopUnavailable(error) {
  * "input"), answered here rather than by dsh-screen: GStreamer's data channels proved unreliable
  * (Windows 1.28: an SCTP packet with nowhere to go stops the whole stream).
  */
-export async function openInputPeer({ offer, iceServers, onMessage, onFiles }) {
+export async function openInputPeer({ offer, iceServers, fastLan = false, onMessage, onFiles }) {
   let input = null
   if (!offer || offer.type !== 'offer' || typeof offer.sdp !== 'string' || offer.sdp.length > 50_000) throw new Error('Invalid input offer')
   const pc = new RTCPeerConnection({ iceServers: validateIceServers(iceServers || []), iceUseIpv4: true, iceUseIpv6: false,
+    ...(fastLan ? { iceStunGatherTimeout: iceServers?.length ? 1 : 0.25 } : {}),
     ...(process.env.DSH_DEVICE_ICE_ADDRESSES ? { iceAdditionalHostAddresses: process.env.DSH_DEVICE_ICE_ADDRESSES.split(',').map(s => s.trim()).filter(Boolean) } : {}) })
   pc.onDataChannel.subscribe(channel => {
     // "files": file transfer while the viewer controls this screen (file-transfer.js).

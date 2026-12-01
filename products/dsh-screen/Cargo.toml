@@ -8,6 +8,7 @@ description = "Screen streaming engine for DSH device tools: capture, low-latenc
 [dependencies]
 gst = { package = "gstreamer", version = "0.25" }
 gst-webrtc = { package = "gstreamer-webrtc", version = "0.25", features = ["v1_20"] }
+gst-video = { package = "gstreamer-video", version = "0.25" }
 gst-sdp = { package = "gstreamer-sdp", version = "0.25" }
 gst-rtp = { package = "gstreamer-rtp", version = "0.25", features = ["v1_20"] }
 gst-app = { package = "gstreamer-app", version = "0.25" }

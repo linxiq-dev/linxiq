@@ -18,7 +18,7 @@
 import { PreviewManager } from './computer/previews.js'
 import { desktopPreview } from './computer/desktop-preview.js'
 import { deviceOperation } from './computer/operations.js'
-import { screenEngineBinary } from './computer/screen-engine.js'
+import { attachScreenInput, detachScreenInput, screenEngineBinary } from './computer/screen-engine.js'
 import { powerActions, runPower } from './computer/power.js'
 import { RpcError } from 'linxiq-remote'
 
@@ -39,6 +39,7 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
   /** The screen a view shows, as the arbitration names it. */
   const screenOf = viewId => previews.view(viewId).source
   const video = new Map()    // view ID → { id, send, input, allowed, base }
+  const retained = new Map() // view ID → input peer with no current stream
   const owners = new Map()   // view ID → owner of its video session
   const opener = new Map()   // view ID → connection ID it was opened on
   const viewer = new Map()   // view ID → device ID of the controller watching
@@ -67,11 +68,17 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
   }
   screens.subscribe(() => { for (const viewId of video.keys()) void syncInput(viewId) })
 
-  async function rtcClose(viewId) {
+  async function rtcClose(viewId, keepInput = false) {
     owners.delete(viewId)
+    retained.get(viewId)?.close()
+    retained.delete(viewId)
     const entry = video.get(viewId)
     if (!entry) return { closed: true }
     video.delete(viewId)
+    if (keepInput) {
+      const binding = detachScreenInput(entry.id)
+      if (binding) retained.set(viewId, binding)
+    }
     try { return await entry.send({ action: 'close', id: entry.id }) } catch { return { closed: true } }
   }
 
@@ -139,7 +146,7 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
       return result
     },
 
-    async screenRtcFeatures() { return { trickle: (await send({ action: 'features', source: 'desktop' }).catch(() => ({})))?.trickle === true } },
+    async screenRtcFeatures() { return { retainInput: true, trickle: (await send({ action: 'features', source: 'desktop' }).catch(() => ({})))?.trickle === true } },
     async screenRtcOpen(request, peer) {
       const { viewId, offer, owner = `${Date.now()}:${Math.random()}`, iceServers = [], trickle = false, display, quality } = request ?? {}
       if (typeof owner !== 'string' || owner.length > 120) throw new Error('Invalid video owner')
@@ -147,17 +154,29 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
       // The video connection carries just media. The separate, authorized input connection handles data channels.
       if (permissions && typeof offer?.sdp === 'string' && /(?:^|[\r\n])[ \t]*m=application(?:[ \t]|$)/i.test(offer.sdp)) throw new Error('组织共享的画面连接只接受音视频')
       const exchangeFiles = !permissions || sharedFileViews.has(viewId)
-      await rtcClose(viewId)
-      if (!previews.views.has(viewId)) throw new Error('The view was closed')
+      const keepInput = typeof request.previousOwner === 'string' && request.previousOwner === owners.get(viewId)
+        && (!permissions || permissions.mode === 'control')
+      const closing = rtcClose(viewId, keepInput)
       owners.set(viewId, owner)
+      await closing
+      if (!previews.views.has(viewId) || owners.get(viewId) !== owner) throw new Error('The view was closed')
       // The remote window's 屏幕 and 画质 menus: which display, and the quality preset (screen-engine.js SCREEN_QUALITY).
-      const opened = await send({ action: 'open', offer, iceServers, trickle: trickle === true, source: 'desktop', environment: {},
-        ...(permissions ? { organization: true, exchangeFiles } : {}), ...(typeof display === 'string' ? { display: display.slice(0, 64) } : {}), ...(typeof quality === 'string' ? { quality: quality.slice(0, 16) } : {}) })
-      if (!previews.views.has(viewId) || owners.get(viewId) !== owner) { await send({ action: 'close', id: opened.id }).catch(() => {}); throw new Error('The view was closed') }
-      const input = opened.input === true && (!permissions || permissions.mode === 'control')
-      video.set(viewId, { id: opened.id, send, input })
-      void syncInput(viewId)
-      return { ...opened, input, owner }
+      try {
+        const opened = await send({ action: 'open', offer, iceServers, trickle: trickle === true, inlineCandidates: request.inlineCandidates === true, officeProfile: request.officeProfile === true, source: 'desktop', environment: {},
+          ...(permissions ? { organization: true, exchangeFiles } : {}), ...(typeof display === 'string' ? { display: display.slice(0, 64) } : {}), ...(typeof quality === 'string' ? { quality: quality.slice(0, 16) } : {}) })
+        if (!previews.views.has(viewId) || owners.get(viewId) !== owner) { await send({ action: 'close', id: opened.id }).catch(() => {}); throw new Error('The view was closed') }
+        const input = opened.input === true && (!permissions || permissions.mode === 'control')
+        const binding = retained.get(viewId)
+        retained.delete(viewId)
+        const inputReused = !!binding && input && attachScreenInput(opened.id, binding)
+        if (binding && !inputReused) binding.close()
+        video.set(viewId, { id: opened.id, send, input })
+        await syncInput(viewId)
+        return { ...opened, input, inputReused, owner }
+      } catch (error) {
+        if (owners.get(viewId) === owner) await rtcClose(viewId)
+        throw error
+      }
     },
     screenRtcCandidate(request) {
       const { viewId, owner, candidate } = request ?? {}
@@ -172,7 +191,7 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
       previews.view(viewId)
       const entry = video.get(viewId)
       if (!entry?.input) throw new Error('This view has no live input; use the frame-based view')
-      const result = await entry.send({ action: 'input-open', id: entry.id, offer, iceServers })
+      const result = await entry.send({ action: 'input-open', id: entry.id, offer, iceServers, fastLan: request.fastLan === true })
       entry.allowed = undefined
       void syncInput(viewId)
       return result
@@ -183,7 +202,7 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
       if (owner && owners.get(viewId) !== owner) throw new Error('The video session was replaced')
       const entry = video.get(viewId)
       if (!entry) throw new Error('The video session ended')
-      return entry.send({ action: 'keepalive', id: entry.id })
+      return entry.send({ action: 'keepalive', id: entry.id, requestKeyframe: request.requestKeyframe === true })
     },
     screenRtcClose(request) {
       const { viewId, owner } = request ?? {}
