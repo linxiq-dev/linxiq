@@ -17,6 +17,11 @@ if (args.length && (args.length !== 2 || args[0] !== '--out')) throw new Error('
 const outfile = resolve(args[1] ?? join(root, '.artifacts/linxiq/linxiq.mjs'))
 mkdirSync(dirname(outfile), { recursive: true })
 const version = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8')).version
+const server = new URL(process.env.LINXIQ_DEFAULT_SERVER || 'http://127.0.0.1:8080')
+if (server.username || server.password || server.search || server.hash || server.pathname !== '/'
+    || (server.protocol !== 'https:' && !(server.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(server.hostname)))) {
+  throw new Error('LINXIQ_DEFAULT_SERVER must be an HTTPS origin or a loopback HTTP origin')
+}
 
 const remote = `
   export {
@@ -39,7 +44,7 @@ const result = await build({
   entryPoints: [join(here, 'main.mjs')],
   outfile, bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof',
   write: false, metafile: true,
-  define: { __LINXIQ_VERSION__: JSON.stringify(version) },
+  define: { __LINXIQ_VERSION__: JSON.stringify(version), __LINXIQ_DEFAULT_SERVER__: JSON.stringify(server.origin) },
   // Native WebRTC is optional (werift is bundled).
   external: ['@roamhq/wrtc'],
   banner: { js: "// linxiq runtime (linxiq). Built file; source: products/linxiq-computer/main.mjs.\nimport{createRequire as __createRequire}from'node:module';const require=__createRequire(import.meta.url);" },

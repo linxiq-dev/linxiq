@@ -94,7 +94,7 @@ import driverPackage from './computer/driver-deps/package.json' with { type: 'js
 import driverLock from './computer/driver-deps/package-lock.json' with { type: 'json' }
 
 const VERSION = typeof __LINXIQ_VERSION__ === 'string' ? __LINXIQ_VERSION__ : 'dev'
-const DEFAULT_SERVER = 'http://127.0.0.1:8080'
+const DEFAULT_SERVER = typeof __LINXIQ_DEFAULT_SERVER__ === 'string' ? __LINXIQ_DEFAULT_SERVER__ : 'http://127.0.0.1:8080'
 /** A Windows service install: this runtime is SYSTEM in session 0; the person's desktop is reached through the session host. */
 const SERVICE = process.platform === 'win32' && process.env.LINXIQ_MODE === 'service'
 const LAB = process.platform === 'win32' && process.env.LINXIQ_MODE === 'lab'

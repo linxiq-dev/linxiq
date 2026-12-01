@@ -37,12 +37,18 @@ await build({
 
 const manifest = JSON.parse(readFileSync(join(here, 'manifest.json'), 'utf8'))
 if (!store) {
-  const keyFile = join(root, '.local/linxiq-browser/dev-key.pem')
-  if (!existsSync(keyFile)) {
-    mkdirSync(dirname(keyFile), { recursive: true, mode: 0o700 })
-    writeFileSync(keyFile, generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 })
+  const installedKey = process.env.LINXIQ_BROWSER_PUBLIC_KEY?.trim()
+  if (installedKey) {
+    const publicKey = createPublicKey({ key: Buffer.from(installedKey, 'base64'), type: 'spki', format: 'der' })
+    manifest.key = publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
+  } else {
+    const keyFile = join(root, '.local/linxiq-browser/dev-key.pem')
+    if (!existsSync(keyFile)) {
+      mkdirSync(dirname(keyFile), { recursive: true, mode: 0o700 })
+      writeFileSync(keyFile, generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 })
+    }
+    manifest.key = createPublicKey(createPrivateKey(readFileSync(keyFile))).export({ type: 'spki', format: 'der' }).toString('base64')
   }
-  manifest.key = createPublicKey(createPrivateKey(readFileSync(keyFile))).export({ type: 'spki', format: 'der' }).toString('base64')
 }
 writeFileSync(join(out, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
 for (const file of ['popup.html', 'popup.js']) copyFileSync(join(here, file), join(out, file))
