@@ -149,6 +149,16 @@ DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪
 
 ## Windows installer
 
+### 并存联调安装包
+
+联调安装器安装到当前用户的 `%LOCALAPPDATA%\Programs\Linxiq Lab`。从开始菜单打开「灵栖联调版」后，在独立托盘中登录测试 Remote，再从「远程桌面」选择对方设备。退出联调版托盘时会关闭它自己的运行时。
+
+联调身份、日志和驱动位于 `%LOCALAPPDATA%\linxiq-lab`。程序、托盘单实例锁、本机控制管道和卸载条目使用联调版自己的地址。联调版绑定打包时提供的 Remote 地址，以用户权限运行。正式版的浏览器接入、系统服务、开机启动和自动更新由各自的正式安装包管理。
+
+先构建 `linxiq.mjs`。在 Windows 上运行 `windows/build-lab.ps1`，传入运行时、含 `node/`、`linxiq-view.exe` 和 `device-drivers/` 的原生支持目录、测试 Remote 网址、许可证文件和空输出目录。脚本重新编译托盘并生成带 `-lab-setup.exe` 后缀的 NSIS 安装包。
+
+### 常规 Windows 安装包
+
 ```
 powershell -ExecutionPolicy Bypass -File products\linxiq-computer\windows\build.ps1   # → .artifacts\linxiq\linxiq-setup-<version>.exe
 ```

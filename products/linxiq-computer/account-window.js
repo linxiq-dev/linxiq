@@ -38,7 +38,7 @@ const message = error => TEXT[error?.code] ?? error?.message ?? String(error)
  * @param {{ settings: () => object, defaults: () => { server: string, name: string }, login: (credentials: object) => Promise<object>,
  *           logout: () => Promise<object>, signedIn: () => boolean, account?: () => string | undefined, log?: (line: string) => void, fetch?: typeof fetch }} options
  */
-export function createAccountWindow({ settings, defaults, login, logout, signedIn, account: currentAccount = () => undefined, log = () => {}, fetch: request = fetch }) {
+export function createAccountWindow({ settings, defaults, login, logout, signedIn, fixedServer, account: currentAccount = () => undefined, log = () => {}, fetch: request = fetch }) {
   let current = null
 
   async function api(server, path, body) {
@@ -75,7 +75,7 @@ export function createAccountWindow({ settings, defaults, login, logout, signedI
     })
     started.finally(() => clearTimeout(slow)).catch(() => {})
     const now = settings() ?? {}, fallback = defaults()
-    const server = now.server || fallback.server
+    const server = fixedServer || now.server || fallback.server
     const init = methods => send({ type: 'init', signedIn: signedIn(), ...(['signup', 'reset'].includes(page) ? { page } : {}), ...((currentAccount() ?? now.account) ? { account: currentAccount() ?? now.account } : {}), server, name: now.name || fallback.name, methods })
     api(server, '/api/v1/auth/methods').then(init, () => init({ signup: 'invite+password', passwordReset: false }))
 
@@ -89,6 +89,9 @@ export function createAccountWindow({ settings, defaults, login, logout, signedI
       const target = typeof m.server === 'string' && m.server.trim() ? m.server.trim() : server
       const name = typeof m.name === 'string' && m.name.trim() ? m.name.trim() : (settings()?.name || fallback.name)
       try {
+        if (fixedServer && m.type !== 'logout' && new URL(target).origin !== fixedServer) {
+          throw new Error('联调版只连接安装包指定的 Remote 地址')
+        }
         if (m.type === 'code') {
           const sent = await api(target, '/api/v1/auth/email-code', { purpose: m.purpose, email: m.email })
           send({ type: 'sent', resendAfterSeconds: sent.resendAfterSeconds ?? 60 })

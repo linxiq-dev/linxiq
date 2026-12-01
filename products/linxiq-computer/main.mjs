@@ -97,6 +97,8 @@ const VERSION = typeof __LINXIQ_VERSION__ === 'string' ? __LINXIQ_VERSION__ : 'd
 const DEFAULT_SERVER = 'http://127.0.0.1:8080'
 /** A Windows service install: this runtime is SYSTEM in session 0; the person's desktop is reached through the session host. */
 const SERVICE = process.platform === 'win32' && process.env.LINXIQ_MODE === 'service'
+const LAB = process.platform === 'win32' && process.env.LINXIQ_MODE === 'lab'
+const labServer = LAB ? new URL(process.env.LINXIQ_SERVER).origin : undefined
 const baseHome = process.env.LINXIQ_HOME || join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME || join(homedir(), '.local/share'), 'linxiq')
 // An Agent's own identity (`--as claude`, `--as codex`): its own controller sign-in in <home>/agents/<name>,
 // apart from the person's linxiq on this computer and from other Agents.
@@ -117,7 +119,7 @@ const jevEnvironment = { DSH_HOME: process.env.DSH_HOME, DSH_JEV_CONFIG: process
 process.env.DSH_HOME = home
 // The UIAccess desktop worker, when installed (Program Files, signed): the desktop driver runs in it so
 // the foreground lock does not refuse it and elevated windows can be driven (core/sdk/desktop/worker.mjs).
-if (process.platform === 'win32' && !process.env.DSH_CUA_UIA) {
+if (process.platform === 'win32' && !LAB && !process.env.DSH_CUA_UIA) {
   const uia = join(process.env.ProgramFiles || 'C:\\Program Files', 'linxiq UIA', 'linxiq-uia.exe')
   if (existsSync(uia)) process.env.DSH_CUA_UIA = uia
 }
@@ -149,7 +151,7 @@ async function password() {
 }
 
 const identities = settings => new IdentityStore({ directory: serverStorageDirectory(join(home, 'remote'), settings.server, 'host') })
-const defaultServer = settings => settings.server || settings.lastServer || process.env.LINXIQ_SERVER || DEFAULT_SERVER
+const defaultServer = settings => labServer || settings.server || settings.lastServer || process.env.LINXIQ_SERVER || DEFAULT_SERVER
 const defaultName = () => hostname()
 
 /** A Windows service install's home, when this computer has one: its runtime serves the person's terminal and Agents too. */
@@ -315,8 +317,10 @@ async function authorize({ account, password: secret, server, name, previous }) 
   }
   let endpoint
   try { endpoint = new URL(server.trim()) } catch { throw new RpcError('INVALID_SERVER', '请输入有效的 Remote HTTPS 地址') }
+  if (LAB && endpoint.origin !== labServer) throw new RpcError('INVALID_SERVER', '联调版只连接安装包指定的 Remote 地址')
+  const localHttp = endpoint.protocol === 'http:' && (endpoint.origin === labServer || ['127.0.0.1', '[::1]'].includes(endpoint.hostname))
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/' ||
-      (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(endpoint.hostname)))) throw new RpcError('INVALID_SERVER', '请输入有效的 Remote HTTPS 地址')
+      (endpoint.protocol !== 'https:' && !localHttp)) throw new RpcError('INVALID_SERVER', '请输入有效的 Remote HTTPS 地址')
   if (previous.server && endpoint.origin !== new URL(previous.server).origin) throw new RpcError('ALREADY_SIGNED_IN', '切换 Remote 服务前请先退出登录')
   const settings = { ...previous, version: 1, server: endpoint.origin, name: name.trim(), machineId: previous.machineId ?? randomUUID(), connectors: previous.connectors ?? { computer: { exec: false, files: false } } }
   const store = identities(settings)
@@ -619,7 +623,7 @@ async function start() {
   sessions?.onControl((method, params) => control.handle(method, params))
   const autoUpdate = createAutoUpdate({
     home, version: VERSION, server: () => defaultServer(settings), log: line => console.log(line), ...(install ? { run: install } : {}),
-    enabled: () => settings.autoUpdate !== false && process.env.LINXIQ_AUTO_UPDATE !== '0',
+    enabled: () => !LAB && settings.autoUpdate !== false && process.env.LINXIQ_AUTO_UPDATE !== '0',
     busy: () => {
       const now = control.status()
       return now.active || now.desktop?.agentActive || now.desktop?.agentRunning || now.screen?.holder === 'human' || screenHost.views().length > 0 || viewer.list().length > 0
@@ -886,79 +890,81 @@ async function start() {
     if (e.code === 'EADDRINUSE') { console.error('This linxiq home is already running.'); process.exit(73) }
     throw e
   }
-  // The browser extension here learns which computer it is on (the account tags the browser with it). When none of the
-  // usual loopback ports can be used (reserved by the system), the port goes into each extension folder's link.json.
-  let loopbackPort
-  const syncLinkPorts = () => {
-    try {
-      for (const browser of scanBrowsers()) for (const profile of browser.profiles) {
-        if (!profile.byLinxiq || !profile.path) continue
-        try { if (linkPort(profile.path, loopbackPort)) console.log(`browsers: ${browser.name} ${profile.dir}: loopback port ${loopbackPort ?? 'usual'} in link.json`) }
-        catch (error) { console.warn(`browsers: could not write the port for ${profile.id}: ${error.message}`) }
-      }
-    } catch (error) { console.warn(`browsers: ${error.message}`) }
-  }
-  serveComputerId(async () => settings.server ? { deviceId: (await identities(settings).loadOrCreate(settings.name)).deviceId, name: settings.name } : null,
-    line => console.log(line), { upgrade: (request, socket, head) => browsers.upgrade(request, socket, head),
-      onPort: port => { loopbackPort = COMPUTER_PORTS.includes(port) ? undefined : port; syncLinkPorts() } })
-  // The person's folders appear when they sign in (a service starts before that): look again now and then.
-  setInterval(syncLinkPorts, 60_000).unref?.()
-  // The tray's 浏览器 page: the browsers here, the extension in each profile, connected or not; install into one.
-  const installing = new Set()
-  control.browsers = {
-    browsers: () => {
-      const connected = new Map(browsers.list().map(item => [item.id, item]))
-      return { browsers: scanBrowsers().map(browser => ({ ...browser, profiles: browser.profiles.map(profile => ({ ...profile, connected: connected.has(profile.id), ...(connected.get(profile.id)?.version ? { version: connected.get(profile.id).version } : {}), installing: installing.has(profile.id) })) })),
-        shipped: (() => { try { return JSON.parse(readFileSync(join(extensionSource(), 'manifest.json'), 'utf8')).version } catch { return null } })() }
-    },
-    /** An unpacked extension already loaded from `folder` (a development install): give it linxiq's files and link.json. */
-    browserAdopt: async ({ brand, profile = 'Default', profileName, folder } = {}) => {
-      if (typeof brand !== 'string' || !/^[a-z]{2,16}$/.test(brand) || typeof folder !== 'string' || !folder) throw new Error('Name the browser (brand) and the extension folder')
-      const done = prepareExtension({ home, token: browsers.token(), brand, profile, profileName, folder, port: loopbackPort })
-      return { ...done, connected: await browsers.waitFor(done.id, 0) }
-    },
-    browserInstall: async ({ brand, profile = 'Default', profileName } = {}) => {
-      if (typeof brand !== 'string' || !/^[a-z]{2,16}$/.test(brand)) throw new Error('Name the browser (brand: edge, chrome …)')
-      const id = `${brand}-${profile}`.toLowerCase().replace(/[^a-z0-9]+/g, '-')
-      if (installing.has(id)) throw new Error('Already installing into this browser profile')
-      installing.add(id)
+  if (!LAB) {
+    // The browser extension here learns which computer it is on (the account tags the browser with it). When none of the
+    // usual loopback ports can be used (reserved by the system), the port goes into each extension folder's link.json.
+    let loopbackPort
+    const syncLinkPorts = () => {
       try {
-        const sdk = process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop
-        const desktop = async (tool, args) => desktopAction({ tool, args, sdk, session: 'linxiq-install' })
-        return await installExtension({ desktop, connected: (which, ms) => browsers.waitFor(which, ms), home, token: browsers.token(), brand, profile, profileName, port: loopbackPort, log: line => console.log(line) })
-      } finally { installing.delete(id) }
-    },
-  }
-  // The tray's 浏览器 window: these browsers, installing the extension, 登录同步 (browsers-window.js).
-  const browsersWindow = createBrowsersWindow({ hub: browsers, list: () => control.browsers.browsers(), install: request => control.browsers.browserInstall(request),
-    sites: () => Array.isArray(settings.browserSites) && settings.browserSites.length ? settings.browserSites : DEFAULT_SITES, log: line => console.log(line) })
-  control.browsers.browsersWindow = () => browsersWindow.open()
-  // The same from the command line (`linxiq browsers signins | sync <site> <from> <to,…>`).
-  control.browsers.browserSignIns = () => browsersWindow.signIns()
-  control.browsers.browserSync = async ({ site, from, to } = {}) => ({ result: await browsersWindow.sync(String(site ?? ''), String(from ?? ''), Array.isArray(to) ? to.map(String) : []) })
-  // A new linxiq version brings a new extension: the folders it installed get the new files and reload.
-  const newerVersion = (a, b) => {
-    const parts = version => String(version ?? '').split(/[.-]/).map(part => Number.parseInt(part, 10) || 0)
-    const [x, y] = [parts(a), parts(b)]
-    for (let index = 0; index < Math.max(x.length, y.length); index++) if ((x[index] ?? 0) !== (y[index] ?? 0)) return (x[index] ?? 0) > (y[index] ?? 0)
-    return false
-  }
-  const refreshExtensions = () => {
-    let shipped
-    try { shipped = JSON.parse(readFileSync(join(extensionSource(), 'manifest.json'), 'utf8')).version } catch { return }
-    for (const browser of scanBrowsers()) for (const profile of browser.profiles) {
-      if (!profile.byLinxiq || profile.path !== extensionFolder(home, profile.id)) continue
-      try {
-        const current = JSON.parse(readFileSync(join(profile.path, 'manifest.json'), 'utf8')).version
-        // Only a newer extension replaces the one there (one updated on its own stays until linxiq ships a newer one).
-        if (!newerVersion(shipped, current)) continue
-        prepareExtension({ home, token: browsers.token(), brand: browser.brand, profile: profile.dir, profileName: profile.name, folder: profile.path, port: loopbackPort })
-        console.log(`browsers: ${browser.name} ${profile.dir}: extension ${current} → ${shipped}`)
-        void browsers.call(profile.id, 'link.reload', {}, null).catch(() => {})
-      } catch (error) { console.warn(`browsers: could not refresh ${profile.id}: ${error.message}`) }
+        for (const browser of scanBrowsers()) for (const profile of browser.profiles) {
+          if (!profile.byLinxiq || !profile.path) continue
+          try { if (linkPort(profile.path, loopbackPort)) console.log(`browsers: ${browser.name} ${profile.dir}: loopback port ${loopbackPort ?? 'usual'} in link.json`) }
+          catch (error) { console.warn(`browsers: could not write the port for ${profile.id}: ${error.message}`) }
+        }
+      } catch (error) { console.warn(`browsers: ${error.message}`) }
     }
+    serveComputerId(async () => settings.server ? { deviceId: (await identities(settings).loadOrCreate(settings.name)).deviceId, name: settings.name } : null,
+      line => console.log(line), { upgrade: (request, socket, head) => browsers.upgrade(request, socket, head),
+        onPort: port => { loopbackPort = COMPUTER_PORTS.includes(port) ? undefined : port; syncLinkPorts() } })
+    // The person's folders appear when they sign in (a service starts before that): look again now and then.
+    setInterval(syncLinkPorts, 60_000).unref?.()
+    // The tray's 浏览器 page: the browsers here, the extension in each profile, connected or not; install into one.
+    const installing = new Set()
+    control.browsers = {
+      browsers: () => {
+        const connected = new Map(browsers.list().map(item => [item.id, item]))
+        return { browsers: scanBrowsers().map(browser => ({ ...browser, profiles: browser.profiles.map(profile => ({ ...profile, connected: connected.has(profile.id), ...(connected.get(profile.id)?.version ? { version: connected.get(profile.id).version } : {}), installing: installing.has(profile.id) })) })),
+          shipped: (() => { try { return JSON.parse(readFileSync(join(extensionSource(), 'manifest.json'), 'utf8')).version } catch { return null } })() }
+      },
+      /** An unpacked extension already loaded from `folder` (a development install): give it linxiq's files and link.json. */
+      browserAdopt: async ({ brand, profile = 'Default', profileName, folder } = {}) => {
+        if (typeof brand !== 'string' || !/^[a-z]{2,16}$/.test(brand) || typeof folder !== 'string' || !folder) throw new Error('Name the browser (brand) and the extension folder')
+        const done = prepareExtension({ home, token: browsers.token(), brand, profile, profileName, folder, port: loopbackPort })
+        return { ...done, connected: await browsers.waitFor(done.id, 0) }
+      },
+      browserInstall: async ({ brand, profile = 'Default', profileName } = {}) => {
+        if (typeof brand !== 'string' || !/^[a-z]{2,16}$/.test(brand)) throw new Error('Name the browser (brand: edge, chrome …)')
+        const id = `${brand}-${profile}`.toLowerCase().replace(/[^a-z0-9]+/g, '-')
+        if (installing.has(id)) throw new Error('Already installing into this browser profile')
+        installing.add(id)
+        try {
+          const sdk = process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop
+          const desktop = async (tool, args) => desktopAction({ tool, args, sdk, session: 'linxiq-install' })
+          return await installExtension({ desktop, connected: (which, ms) => browsers.waitFor(which, ms), home, token: browsers.token(), brand, profile, profileName, port: loopbackPort, log: line => console.log(line) })
+        } finally { installing.delete(id) }
+      },
+    }
+    // The tray's 浏览器 window: these browsers, installing the extension, 登录同步 (browsers-window.js).
+    const browsersWindow = createBrowsersWindow({ hub: browsers, list: () => control.browsers.browsers(), install: request => control.browsers.browserInstall(request),
+      sites: () => Array.isArray(settings.browserSites) && settings.browserSites.length ? settings.browserSites : DEFAULT_SITES, log: line => console.log(line) })
+    control.browsers.browsersWindow = () => browsersWindow.open()
+    // The same from the command line (`linxiq browsers signins | sync <site> <from> <to,…>`).
+    control.browsers.browserSignIns = () => browsersWindow.signIns()
+    control.browsers.browserSync = async ({ site, from, to } = {}) => ({ result: await browsersWindow.sync(String(site ?? ''), String(from ?? ''), Array.isArray(to) ? to.map(String) : []) })
+    // A new linxiq version brings a new extension: the folders it installed get the new files and reload.
+    const newerVersion = (a, b) => {
+      const parts = version => String(version ?? '').split(/[.-]/).map(part => Number.parseInt(part, 10) || 0)
+      const [x, y] = [parts(a), parts(b)]
+      for (let index = 0; index < Math.max(x.length, y.length); index++) if ((x[index] ?? 0) !== (y[index] ?? 0)) return (x[index] ?? 0) > (y[index] ?? 0)
+      return false
+    }
+    const refreshExtensions = () => {
+      let shipped
+      try { shipped = JSON.parse(readFileSync(join(extensionSource(), 'manifest.json'), 'utf8')).version } catch { return }
+      for (const browser of scanBrowsers()) for (const profile of browser.profiles) {
+        if (!profile.byLinxiq || profile.path !== extensionFolder(home, profile.id)) continue
+        try {
+          const current = JSON.parse(readFileSync(join(profile.path, 'manifest.json'), 'utf8')).version
+          // Only a newer extension replaces the one there (one updated on its own stays until linxiq ships a newer one).
+          if (!newerVersion(shipped, current)) continue
+          prepareExtension({ home, token: browsers.token(), brand: browser.brand, profile: profile.dir, profileName: profile.name, folder: profile.path, port: loopbackPort })
+          console.log(`browsers: ${browser.name} ${profile.dir}: extension ${current} → ${shipped}`)
+          void browsers.call(profile.id, 'link.reload', {}, null).catch(() => {})
+        } catch (error) { console.warn(`browsers: could not refresh ${profile.id}: ${error.message}`) }
+      }
+    }
+    setTimeout(refreshExtensions, 5_000).unref?.()
   }
-  setTimeout(refreshExtensions, 5_000).unref?.()
   control.account = {
     login: ({ account, password: secret, server, name }) => changeAccount(async () => {
       if (settings.server && runtime && !runtime.hostStatus().accountRequired) throw new RpcError('ALREADY_SIGNED_IN', '当前已登录 Remote，请先退出再切换账号')
@@ -978,6 +984,7 @@ async function start() {
     signin: params => accountWindow.open(params ?? {}),
   }
   const accountWindow = createAccountWindow({
+    fixedServer: labServer,
     settings: () => settings, defaults: () => ({ server: defaultServer(settings), name: defaultName() }),
     login: credentials => control.account.login(credentials), logout: () => control.account.logout(),
     signedIn: () => Boolean(settings.server), account: () => runtime?.hostStatus().account, log: line => console.log(line),
@@ -1035,6 +1042,7 @@ async function start() {
     peers: () => viewer.peers(),
     view: async ({ deviceId, control }) => { const { session: _session, ...opened } = await viewer.open(deviceId, { control: control !== false }); return opened },
     views: () => viewer.list(),
+    ...(LAB ? { stopLab: () => { setTimeout(() => void stop(), 50); return { stopping: true } } } : {}),
   }
   if (settings.server || settings.pendingLogout) {
     await changeAccount(settings.server ? async () => { await ensureController(); await connectRemote() } : () => finishLogout(settings))

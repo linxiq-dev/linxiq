@@ -39,6 +39,7 @@ struct Paths {
     program: PathBuf,
     /// A service install (windows/service): the service keeps the runtime running, the tray only shows it.
     service: bool,
+    lab: bool,
 }
 
 /// The service records that Agents may operate the sign-in screen and UAC prompts, run elevated: Windows asks (UAC).
@@ -58,6 +59,12 @@ fn allow_agents_on_secure_desktop() {}
 fn paths() -> Paths {
     let exe = std::env::current_exe().expect("own path");
     let install = exe.parent().expect("installation folder").to_path_buf();
+    let lab = cfg!(windows) && exe.file_stem().and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("linxiq-lab"));
+    if lab {
+        let home = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA")).join("linxiq-lab");
+        return Paths { node: install.join("node/node.exe"), program: install.join("linxiq.mjs"), home, service: false, lab };
+    }
     // A service install keeps its home in %ProgramData%\linxiq (marked by install.json there), whoever starts the tray.
     let service_home = std::env::var_os("ProgramData").map(|data| PathBuf::from(data).join("linxiq")).filter(|h| cfg!(windows) && h.join("install.json").exists());
     let service = std::env::var("LINXIQ_MODE").as_deref() == Ok("service") || service_home.is_some();
@@ -82,7 +89,7 @@ fn paths() -> Paths {
         let program = env("LINXIQ_PROGRAM").or_else(|| programs.into_iter().find(|p| p.is_file())).unwrap_or_else(|| resources.join("linxiq.mjs"));
         (node, program)
     };
-    Paths { node, program, home, service }
+    Paths { node, program, home, service, lab }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -102,7 +109,8 @@ struct Shared {
 }
 
 #[cfg(not(windows))]
-fn single_instance(home: &Path) -> bool {
+fn single_instance(p: &Paths) -> bool {
+    let home = &p.home;
     // Held while the tray runs: a second tray for the same home finds it locked.
     let _ = fs::create_dir_all(home);
     let Ok(file) = fs::OpenOptions::new().create(true).write(true).truncate(false).open(home.join("tray.lock")) else { return true };
@@ -112,10 +120,11 @@ fn single_instance(home: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn single_instance(_home: &Path) -> bool {
+fn single_instance(p: &Paths) -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = "Local\\LinxiqTray\0".encode_utf16().collect();
+    let name = if p.lab { "Local\\LinxiqLabTray\0" } else { "Local\\LinxiqTray\0" };
+    let name: Vec<u16> = name.encode_utf16().collect();
     unsafe {
         CreateMutexW(std::ptr::null(), 1, name.as_ptr());
         GetLastError() != ERROR_ALREADY_EXISTS
@@ -519,9 +528,26 @@ fn view(runtime: Runtime, status: &Option<Value>) -> View {
     }
 }
 
-fn start_background(p: &Paths) {
+fn runtime_command(p: &Paths) -> Command {
     let mut command = Command::new(&p.node);
-    command.arg(&p.program).arg("daemon").env("LINXIQ_HOME", &p.home);
+    command.arg(&p.program).env("LINXIQ_HOME", &p.home);
+    if p.lab {
+        let install = p.program.parent().expect("installation folder");
+        let server = fs::read_to_string(install.join("lab-server.txt")).unwrap_or_default();
+        command.env("LINXIQ_MODE", "lab")
+            .env("LINXIQ_SERVER", server.trim())
+            .env("LINXIQ_VIEW_BIN", install.join("linxiq-view.exe"))
+            .env("LINXIQ_CARD_BIN", install.join("linxiq-card.exe"))
+            .env("DSH_SCREEN_BIN", p.home.join("device-drivers/screen/dsh-screen.exe"))
+            .env_remove("DSH_CUA_SDK")
+            .env_remove("DSH_CUA_UIA");
+    }
+    command
+}
+
+fn start_background(p: &Paths) {
+    let mut command = runtime_command(p);
+    command.arg(if p.lab { "start" } else { "daemon" });
     // The window programs and screen streamer use the same installation as the runtime.
     #[cfg(not(windows))]
     if let Some(install) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
@@ -538,6 +564,13 @@ fn start_background(p: &Paths) {
     }
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
+    if p.lab {
+        let _ = fs::create_dir_all(p.home.join("logs"));
+        if let Ok(log) = fs::OpenOptions::new().create(true).append(true).open(p.home.join("logs/runtime.log")) {
+            if let Ok(err) = log.try_clone() { command.stdout(log).stderr(err); }
+        }
+        command.stdin(std::process::Stdio::null());
+    }
     #[cfg(not(windows))]
     {
         let _ = fs::create_dir_all(p.home.join("logs"));
@@ -564,11 +597,9 @@ fn account_console(p: &Arc<Paths>, command: &'static str) {
         }
         if ask(&p.home, "signin", json!({})).is_some() { return; }
         #[cfg(windows)]
-        let _ = Command::new(&p.node)
-            .arg(&p.program)
+        let _ = runtime_command(&p)
             .arg(command)
             .arg("--wait-key")
-            .env("LINXIQ_HOME", &p.home)
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn();
         // macOS: a Terminal window runs it (the password is typed there, never seen by the tray).
@@ -643,10 +674,11 @@ fn main() {
         if !p.service { start_background(&p); }
         return;
     }
-    if !single_instance(&paths().home) {
+    let paths = paths();
+    if !single_instance(&paths) {
         return;
     }
-    let p = Arc::new(paths());
+    let p = Arc::new(paths);
     let _ = fs::create_dir_all(&p.home);
     // A panic aborts (panic = "abort"); record it first.
     {
@@ -666,12 +698,13 @@ fn main() {
         thread::spawn(move || poll(p, shared, wake));
     }
 
-    {
+    if !p.lab {
         let (p, shared) = (p.clone(), shared.clone());
         thread::spawn(move || follow_input_lock(p, shared));
     }
 
-    let mut title_shown = String::from("灵栖 linxiq · 正在启动");
+    let brand = if p.lab { "灵栖联调版" } else { "灵栖 linxiq" };
+    let mut title_shown = format!("{brand} · 正在启动");
     let mut activity_shown = String::from("无人操作");
     let title = MenuItem::new(&title_shown, false, None);
     let activity = MenuItem::new(&activity_shown, false, None);
@@ -714,14 +747,16 @@ fn main() {
     hud::set_in_captures(in_captures_on);
     #[cfg(target_os = "macos")]
     let login_item = CheckMenuItem::new("登录时自动启动", true, login_item::enabled(), None);
-    let quit = MenuItem::new("退出托盘", true, None);
+    let quit = MenuItem::new(if p.lab { "退出联调版" } else { "退出托盘" }, true, None);
     let menu = Menu::new();
     let _ = menu.append_items(&[
         &title, &activity, &PredefinedMenuItem::separator(),
         &remote_menu, &PredefinedMenuItem::separator(),
-        &account_item, &browsers_item, &pet_menu, &pause_item, &exec_item, &files_item,
+        &account_item,
     ]);
-    if cfg!(windows) { let _ = menu.append(&lock_item); }
+    if !p.lab { let _ = menu.append_items(&[&browsers_item, &pet_menu]); }
+    let _ = menu.append_items(&[&pause_item, &exec_item, &files_item]);
+    if cfg!(windows) && !p.lab { let _ = menu.append(&lock_item); }
     if p.service { let _ = menu.append(&secure_item); }
     let _ = menu.append_items(&[
         &PredefinedMenuItem::separator(),
@@ -752,7 +787,7 @@ fn main() {
         if tray.is_none() {
             if !matches!(event, tao::event::Event::NewEvents(tao::event::StartCause::Init)) && cfg!(target_os = "macos") { return }
             let Some(menu) = menu.take() else { return };
-            match TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("灵栖 linxiq").with_icon(icon([158, 158, 158], false)).build() {
+            match TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(brand).with_icon(icon([158, 158, 158], false)).build() {
                 Ok(built) => tray = Some(built),
                 Err(_) => { *control_flow = ControlFlow::Exit; return }
             }
@@ -768,6 +803,7 @@ fn main() {
             let home = p.home.clone();
             if id == *quit.id() {
                 shared.lock().unwrap().quit = true;
+                if p.lab { let _ = ask(&home, "stopLab", json!({})); }
                 *control_flow = ControlFlow::Exit;
                 return;
             } else if id == *pause_item.id() {
@@ -839,7 +875,11 @@ fn main() {
         hud::set(model);
         #[cfg(windows)]
         hud::ops::set(operators(&status));
-        let v = view(runtime, &status);
+        let mut v = view(runtime, &status);
+        if p.lab {
+            v.tooltip = v.tooltip.replacen("灵栖 linxiq", brand, 1);
+            v.title = v.title.replacen("灵栖 linxiq", brand, 1);
+        }
         if shown.0 != v.tooltip {
             let _ = tray.set_tooltip(Some(&v.tooltip));
             shown.0 = v.tooltip;
