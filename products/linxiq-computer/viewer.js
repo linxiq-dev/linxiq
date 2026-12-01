@@ -316,7 +316,7 @@ class Session {
 
   async message(message) {
     if (message.generation !== undefined && message.generation !== this.generation) return
-    if (message.type === 'milestone' && ['decoded', 'windowFrame', 'presented'].includes(message.stage)) {
+    if (message.type === 'milestone' && ['firstVideoRtp', 'receivedKeyUnit', 'decoded', 'windowFrame', 'presented'].includes(message.stage)) {
       this.mark(message.stage)
     } else if (message.type === 'ice-state') {
       if (message.state === 'connected' || message.state === 'completed') {

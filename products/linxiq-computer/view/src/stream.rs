@@ -144,6 +144,14 @@ impl Receiver {
                 let built = (|| -> Result<()> {
                     let depay = gst::ElementFactory::make("rtph264depay").property("request-keyframe", true).property("wait-for-keyframe", true).build()?;
                     let parse = gst::ElementFactory::make("h264parse").build()?;
+                    if let Some(src) = parse.static_pad("src") {
+                        src.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                            if info.buffer().is_some_and(|b| b.pts().is_some() && !b.flags().contains(gst::BufferFlags::DELTA_UNIT)) {
+                                emit(json!({ "type": "milestone", "stage": "receivedKeyUnit", "generation": generation }));
+                                gst::PadProbeReturn::Remove
+                            } else { gst::PadProbeReturn::Ok }
+                        });
+                    }
                     let dec = decoder()?;
                     *decoder_name.lock().unwrap() = dec.factory().map(|f| f.name().to_string()).unwrap_or_default();
                     let convert = gst::ElementFactory::make("videoconvert").build()?;
@@ -174,7 +182,12 @@ impl Receiver {
                     // Received bytes, for the bitrate.
                     let counters = counters.clone();
                     pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                        if let Some(buffer) = info.buffer() { counters.bytes.fetch_add(buffer.size() as u64, Ordering::Relaxed); }
+                        if let Some(buffer) = info.buffer() {
+                            let bytes = buffer.size() as u64;
+                            if bytes != 0 && counters.bytes.fetch_add(bytes, Ordering::Relaxed) == 0 {
+                                emit(json!({ "type": "milestone", "stage": "firstVideoRtp", "generation": generation }));
+                            }
+                        }
                         gst::PadProbeReturn::Ok
                     });
                     pad.link(&depay.static_pad("sink").unwrap())?;
@@ -258,44 +271,51 @@ impl Receiver {
         let state = format!("{:?}", self.webrtc.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state")).to_lowercase();
         let promise = gst::Promise::with_change_func(move |reply| {
             let mut out = json!({ "connection": state });
-            // The candidates' types by id, and the pair in use: relayed (TURN) or direct.
-            let (mut types, mut pair) = (std::collections::HashMap::<String, String>::new(), None::<(String, String)>);
-            if let Ok(Some(reply)) = &reply {
+            if let Ok(Some(reply)) = reply {
+                let mut inbound = Vec::new();
+                let mut pairs = Vec::new();
+                let mut selected_pair = None;
+                let mut local_types = Vec::new();
                 for (_, value) in reply.iter() {
                     let Ok(s) = value.get::<gst::Structure>() else { continue };
                     match s.get::<gst_webrtc::WebRTCStatsType>("type").ok() {
-                        Some(gst_webrtc::WebRTCStatsType::LocalCandidate) | Some(gst_webrtc::WebRTCStatsType::RemoteCandidate) => {
-                            if let (Ok(id), Ok(t)) = (s.get::<String>("id"), s.get::<String>("candidate-type")) { types.insert(id, t); }
-                        }
-                        Some(gst_webrtc::WebRTCStatsType::CandidatePair) => {
-                            if let (Ok(local), Ok(remote)) = (s.get::<String>("local-candidate-id"), s.get::<String>("remote-candidate-id")) { pair = Some((local, remote)) }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if let Some((local, remote)) = pair {
-                let (l, r) = (types.get(&local).cloned(), types.get(&remote).cloned());
-                if let (Some(l), Some(r)) = (&l, &r) { out["relay"] = json!(l == "relay" || r == "relay"); out["localType"] = json!(l); out["remoteType"] = json!(r) }
-            }
-            if let Ok(Some(reply)) = reply {
-                for (_, value) in reply.iter() {
-                    let Ok(s) = value.get::<gst::Structure>() else { continue };
-                    let kind = s.get::<gst_webrtc::WebRTCStatsType>("type").ok();
-                    match kind {
-                        Some(gst_webrtc::WebRTCStatsType::InboundRtp) => {
-                            if let Ok(lost) = s.get::<i64>("packets-lost") { out["packetsLost"] = json!(lost) }
-                            if let Ok(jitter) = s.get::<f64>("jitter") { out["jitterMs"] = json!((jitter * 1000.0).round()) }
-                        }
+                        Some(gst_webrtc::WebRTCStatsType::InboundRtp) => inbound.push(s),
                         Some(gst_webrtc::WebRTCStatsType::RemoteOutboundRtp) | Some(gst_webrtc::WebRTCStatsType::RemoteInboundRtp) => {
                             if let Ok(rtt) = s.get::<f64>("round-trip-time") { if rtt > 0.0 { out["rttMs"] = json!((rtt * 1000.0).round()) } }
                         }
-                        Some(gst_webrtc::WebRTCStatsType::LocalCandidate) => { if let Ok(t) = s.get::<String>("candidate-type") { out["localCandidates"].as_array_mut().map(|a| a.push(json!(t))).unwrap_or_else(|| out["localCandidates"] = json!([t])) } }
-                        Some(gst_webrtc::WebRTCStatsType::CandidatePair) => {
-                            if let Ok(rtt) = s.get::<f64>("current-round-trip-time") { if rtt > 0.0 { out["pairRttMs"] = json!((rtt * 1000.0).round()) } }
+                        Some(gst_webrtc::WebRTCStatsType::LocalCandidate) => {
+                            if let Ok(kind) = s.get::<String>("candidate-type") { local_types.push(kind) }
                         }
+                        Some(gst_webrtc::WebRTCStatsType::Transport) => {
+                            if let Ok(id) = s.get::<String>("selected-candidate-pair-id") { selected_pair = Some(id) }
+                        }
+                        Some(gst_webrtc::WebRTCStatsType::CandidatePair) => pairs.push(s),
                         _ => {}
                     }
+                }
+                if !local_types.is_empty() { out["localCandidates"] = json!(local_types) }
+                // A bundled audio report must never replace the picture's jitter and loss.
+                let picture = inbound.iter().filter(|s| s.get::<String>("kind").ok().as_deref() == Some("video"))
+                    .max_by_key(|s| s.get::<u64>("packets-received").unwrap_or(0))
+                    .or_else(|| inbound.first().filter(|s| inbound.len() == 1 && !s.has_field("kind")));
+                if let Some(s) = picture {
+                    if let Ok(lost) = s.get::<i64>("packets-lost") { out["packetsLost"] = json!(lost) }
+                    if let Ok(jitter) = s.get::<f64>("jitter") { out["jitterMs"] = json!((jitter * 1000.0).round()) }
+                    if let Ok(pli) = s.get::<u32>("pli-count") { out["videoPliCount"] = json!(pli) }
+                    if let Ok(nack) = s.get::<u32>("nack-count") { out["videoNackCount"] = json!(nack) }
+                }
+                // This receiver uses max-bundle. Older versions can expose just the one pair.
+                let pair = selected_pair.as_ref().and_then(|id| reply.get::<gst::Structure>(id.as_str()).ok())
+                    .or_else(|| (pairs.len() == 1).then(|| pairs.remove(0)));
+                if let Some(pair) = pair {
+                    let kind = |key| pair.get::<String>(key).ok().and_then(|id| reply.get::<gst::Structure>(id.as_str()).ok())
+                        .and_then(|candidate| candidate.get::<String>("candidate-type").ok());
+                    if let (Some(local), Some(remote)) = (kind("local-candidate-id"), kind("remote-candidate-id")) {
+                        out["relay"] = json!(local == "relay" || remote == "relay");
+                        out["localType"] = json!(local);
+                        out["remoteType"] = json!(remote);
+                    }
+                    if let Ok(rtt) = pair.get::<f64>("current-round-trip-time") { if rtt > 0.0 { out["pairRttMs"] = json!((rtt * 1000.0).round()) } }
                 }
             }
             if let Some(done) = done.lock().unwrap().take() { done(out) }

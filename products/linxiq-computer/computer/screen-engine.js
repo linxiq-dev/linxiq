@@ -289,8 +289,9 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
   const features = screenEngineFeatures(binary)
   if (trickle && !features.trickle) throw new Error('This dsh-screen does not support trickle ICE; offer with gathered candidates')
   // One capture per display and quality: viewers of the same ones share it.
-  const office = officeProfile && (!quality || quality === 'balanced')
-  const preset = office ? officeBalanced : SCREEN_QUALITY[quality] ?? SCREEN_QUALITY.balanced
+  const presetName = Object.hasOwn(SCREEN_QUALITY, quality) ? quality : 'balanced'
+  const office = officeProfile && presetName === 'balanced'
+  const preset = office ? officeBalanced : SCREEN_QUALITY[presetName]
   const fps = askedFps ?? preset.fps, maxWidth = askedWidth ?? preset.maxWidth, startKbps = askedStart ?? preset.startKbps, maxKbps = askedMax ?? preset.maxKbps
   const monitor = typeof display === 'string' && display.length <= 64 ? display : undefined
   const key = JSON.stringify([binary, sourceKind, environment.DISPLAY ?? null, monitor ?? null, fps, maxWidth, minKbps, startKbps, maxKbps, office, encoderPreference(environment) ?? null])
@@ -321,7 +322,7 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
     }
     // Live input: 0.4.1+ takes it on stdin (relayed from the viewer's input connection).
     return { id, ...(trickle && inlineCandidates ? { candidates: item.candidates.splice(0) } : {}), ...('gpuPipeline' in answer ? { gpuPipeline: answer.gpuPipeline === true } : {}), timings: { ...proc.timings }, answer: { type: 'answer', sdp: answer.sdp }, codec: 'H264', encoder: answer.encoder, hardwareEncoder: answer.hardwareEncoder === true, ...(proc.encoderFallback ? { encoderFallback: proc.encoderFallback.failed } : {}), transport: 'webrtc', engine: 'dsh-screen', source: 'desktop', input: answer.stdinInput === true, trickle: answer.trickle === true, shared: join,
-      displays: proc.displays ?? [], ...(proc.display ? { display: proc.display } : {}), quality: SCREEN_QUALITY[quality] ? quality : 'balanced' }
+      displays: proc.displays ?? [], ...(proc.display ? { display: proc.display } : {}), quality: presetName }
   } catch (error) {
     if (!join) { proc.settle.reject(error); if (processes.get(key) === proc) processes.delete(key) }
     stop(id); throw error
