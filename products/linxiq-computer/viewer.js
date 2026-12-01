@@ -43,6 +43,9 @@ export function viewBinary(env = process.env) {
   const candidates = [join(program, EXE), join(here, EXE),
     join(here, 'view', 'target', 'release', EXE), join(here, 'view', 'target', 'debug', EXE),
     join(program, '..', '..', 'products', 'linxiq-computer', 'view', 'target', 'release', EXE)]
+  if (process.platform === 'darwin') {
+    candidates.unshift(join(program, '..', 'Helpers', 'linxiq-view.app', 'Contents', 'MacOS', EXE))
+  }
   return candidates.find(file => existsSync(file))
 }
 

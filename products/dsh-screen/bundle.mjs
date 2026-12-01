@@ -21,7 +21,7 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { bundleEnvironment } from '../linxiq-computer/computer/screen-engine.js'
 
@@ -33,6 +33,7 @@ const exe = platform === 'win32' ? '.exe' : ''
 const out = resolve(option('--out') || join(here, 'dist', `dsh-screen-${platform}-${process.arch}`))
 const binary = resolve(option('--binary') || join(here, 'target', 'release', `dsh-screen${exe}`))
 const viewer = option('--viewer-binary')
+const viewerOut = resolve(option('--viewer-out') || join(out, 'linxiq-view'))
 const version = /^version = "([^"]+)"/m.exec(readFileSync(join(here, 'Cargo.toml'), 'utf8'))[1]
 
 // Plugins: required ones fail the bundle when missing; optional ones are added when present.
@@ -135,6 +136,7 @@ const where = locations()
 if (!regular(binary)) throw new Error(`${binary} not found; build it with cargo build --release`)
 if (!where.scanner || !regular(where.scanner)) throw new Error('gst-plugin-scanner not found')
 if (viewer && (platform !== 'darwin' || !regular(viewer))) throw new Error('--viewer-binary needs a built macOS linxiq-view')
+if (option('--viewer-out') && !viewer) throw new Error('--viewer-out requires --viewer-binary')
 rmSync(out, { recursive: true, force: true })
 const libDir = platform === 'win32' ? out : join(out, 'lib')
 const pluginOut = join(out, 'plugins'), scannerOut = platform === 'win32' ? out : join(out, 'libexec')
@@ -151,14 +153,17 @@ if (!plugins.some(p => p.name === 'x264' || p.name === 'openh264') && platform !
 
 const roots = [
   { source: realpathSync(binary), target: join(out, `dsh-screen${exe}`) },
-  ...(viewer ? [{ source: realpathSync(viewer), target: join(out, 'linxiq-view') }] : []),
+  ...(viewer ? [{ source: realpathSync(viewer), target: viewerOut }] : []),
   { source: realpathSync(where.scanner), target: join(scannerOut, basename(where.scanner)) },
   ...plugins.map(p => ({ source: p.source, target: join(pluginOut, basename(p.source)) })),
 ]
 const copy = (source, target) => { copyFileSync(source, target); chmodSync(target, 0o755) }
 const libraries = new Map() // bundled name -> source
 const queue = [...roots]
-for (const item of roots) copy(item.source, item.target)
+for (const item of roots) {
+  mkdirSync(dirname(item.target), { recursive: true })
+  copy(item.source, item.target)
+}
 
 if (platform === 'darwin') {
   const rewrites = new Map() // target -> [{ ref, name }]
@@ -174,7 +179,8 @@ if (platform === 'darwin') {
     }
   }
   for (const [target, deps] of rewrites) {
-    const prefix = target.startsWith(libDir + '/') ? '@loader_path/' : dirname(target) === out ? '@loader_path/lib/' : '@loader_path/../lib/'
+    const libraryPath = relative(dirname(target), libDir)
+    const prefix = libraryPath ? `@loader_path/${libraryPath}/` : '@loader_path/'
     const argv = deps.flatMap(d => ['-change', d.ref, prefix + d.name])
     if (target.startsWith(libDir + '/') || target.startsWith(pluginOut + '/')) argv.push('-id', `@rpath/${basename(target)}`)
     if (argv.length) sh('install_name_tool', [...argv, target])
@@ -212,7 +218,9 @@ const allowMissing = (option('--allow-missing') || '').split(',').filter(Boolean
 const missing = (report.missing || []).filter(name => !allowMissing.includes(name))
 if (missing.length || !report.encoder || outside.length) throw new Error(`Bundle probe failed: missing ${missing.join(', ') || (report.encoder ? 'none' : 'an H.264 encoder')}; loaded outside the bundle: ${outside.map(([n, p]) => `${n} (${p})`).join(', ') || 'none'}`)
 if (platform === 'darwin') {
-  const leaks = [...rewritesTargets(out)].filter(f => sh('otool', ['-L', f]).includes(sh('brew', ['--prefix']).trim()))
+  const binaries = new Set([...rewritesTargets(out), ...(viewer ? [viewerOut] : [])])
+  const brew = sh('brew', ['--prefix']).trim()
+  const leaks = [...binaries].filter(f => sh('otool', ['-L', f]).includes(brew))
   if (leaks.length) throw new Error(`Still linked to Homebrew: ${leaks.map(f => basename(f)).join(', ')}`)
 }
 function* rewritesTargets(dir) { for (const entry of readdirSync(dir, { withFileTypes: true })) { const p = join(dir, entry.name); if (entry.isDirectory()) yield* rewritesTargets(p); else if (/\.dylib$|dsh-screen$|linxiq-view$|gst-plugin-scanner$/.test(entry.name)) yield p } }

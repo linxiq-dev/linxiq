@@ -52,10 +52,12 @@ fi
 
 macos="$app/Contents/MacOS"
 resources="$app/Contents/Resources"
+viewer_app="$app/Contents/Helpers/linxiq-view.app/Contents"
+viewer_binary="$viewer_app/MacOS/linxiq-view"
 rm -rf "$app"
-mkdir -p "$resources"
+mkdir -p "$resources" "$viewer_app/MacOS"
 if [ "$mode" = --dmg ]; then
-  node "$root/products/dsh-screen/bundle.mjs" --out "$macos" --binary "$screen" --viewer-binary "$view"
+  node "$root/products/dsh-screen/bundle.mjs" --out "$macos" --binary "$screen" --viewer-binary "$view" --viewer-out "$viewer_binary"
 
   case "$(uname -m)" in
     arm64) arch=arm64; chip='Apple 芯片' ;;
@@ -86,9 +88,26 @@ if [ "$mode" = --dmg ]; then
 
 else
   mkdir -p "$macos"
-  cp "$view" "$screen" "$macos/"
+  cp "$view" "$viewer_binary"
+  cp "$screen" "$macos/"
 fi
 cp "$tray/linxiq-app" "$tray/linxiq-tray" "$card" "$macos/"
+# Give the device and remote windows their own application identity so LaunchServices can
+# launch the menu bar app even when a window is already open.
+cat > "$viewer_app/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>linxiq-view</string>
+  <key>CFBundleDisplayName</key><string>灵栖远程</string>
+  <key>CFBundleIdentifier</key><string>com.linxiq.desktop.viewer</string>
+  <key>CFBundleExecutable</key><string>linxiq-view</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+PLIST
 # 小糯米 is an app of her own inside linxiq.app (as browsers' helpers are): in Contents/MacOS her process counted as
 # linxiq itself, and while she ran (the runtime keeps her when the app quits, e.g. for a permission change) opening
 # linxiq only brought her forward instead of starting it.
@@ -117,7 +136,7 @@ if [ "$mode" = --dmg ]; then
       printf '%s\n' "$minimum"
       while IFS= read -r -d '' binary; do
         vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }'
-      done < <(find "$macos" "$resources/node/bin" -type f -perm -100 -print0)
+      done < <(find "$macos" "$viewer_app/MacOS" "$resources/node/bin" -type f -perm -100 -print0)
     } | sort -t . -k1,1n -k2,2n -k3,3n | tail -1
   )
 fi

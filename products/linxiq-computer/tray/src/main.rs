@@ -509,7 +509,10 @@ fn start_background(p: &Paths) {
             if portable { files.swap(0, 1); }
             files.into_iter().find(|f| f.is_file())
         };
-        if let (Some(view), None) = (pick("linxiq-view"), std::env::var_os("LINXIQ_VIEW_BIN")) { command.env("LINXIQ_VIEW_BIN", view); }
+        let helper = install.join("../Helpers/linxiq-view.app/Contents/MacOS/linxiq-view");
+        let bundled = helper.is_file().then_some(helper);
+        let view = if portable { bundled.or_else(|| pick("linxiq-view")) } else { pick("linxiq-view").or(bundled) };
+        if let (Some(view), None) = (view, std::env::var_os("LINXIQ_VIEW_BIN")) { command.env("LINXIQ_VIEW_BIN", view); }
         if let (Some(screen), None) = (pick("dsh-screen"), std::env::var_os("DSH_SCREEN_BIN")) { command.env("DSH_SCREEN_BIN", screen); }
         if let (Some(card), None) = (pick("linxiq-card"), std::env::var_os("LINXIQ_CARD_BIN")) { command.env("LINXIQ_CARD_BIN", card); }
         if let (Some(pet), None) = (pick("linxiq-pet"), std::env::var_os("LINXIQ_PET_BIN")) { command.env("LINXIQ_PET_BIN", pet); }
@@ -639,7 +642,10 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+        use objc2_foundation::{NSProcessInfo, NSString};
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
+        // A status item has no ordinary window, but the tray is still serving the user.
+        unsafe { NSProcessInfo::processInfo().disableAutomaticTermination(&NSString::from_str("Linxiq menu bar")); }
     }
     let mut tray: Option<tray_icon::TrayIcon> = None;
     let mut first = true;
@@ -658,7 +664,7 @@ fn main() {
                 .with_menu_on_left_click(!cfg!(windows)).with_tooltip(brand)
                 .with_icon(icon([158, 158, 158], false)).build() {
                 Ok(built) => tray = Some(built),
-                Err(_) => { *control_flow = ControlFlow::Exit; return }
+                Err(error) => { eprintln!("Linxiq tray: {error}"); *control_flow = ControlFlow::Exit; return }
             }
             // Only now: tao has set the process DPI mode, which must happen before any window exists.
             hud::start(p.home.clone(), ask);
