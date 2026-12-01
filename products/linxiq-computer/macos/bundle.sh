@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Build linxiq.app for local development, update its development components, or make a distribution DMG.
+#   bundle.sh              -> .artifacts/linxiq/linxiq.app
+#   bundle.sh --update     -> <LINXIQ_HOME>/app
+#   bundle.sh --dmg        -> linxiq-<version>-macos-<arch>.dmg (self-contained, signed ad hoc; LINXIQ_NODE_DIR reuses
+#                             an installed linxiq.app's Node instead of downloading it)
+# Set LINXIQ_MACOS_OUT to choose the output directory.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+mode=${1:-}
+case "$#" in
+  0) mode= ;;
+  1) case "$mode" in --update|--dmg) ;; *) echo "Usage: $0 [--update|--dmg]" >&2; exit 2 ;; esac ;;
+  *) echo "Usage: $0 [--update|--dmg]" >&2; exit 2 ;;
+esac
+out=${LINXIQ_MACOS_OUT:-$root/.artifacts/linxiq}
+mkdir -p "$out"
+out=$(cd "$out" && pwd -P)
+version=$(node -p 'require(process.argv[1]).version' "$root/products/linxiq-computer/package.json")
+runtime="$out/linxiq.mjs"
+app="$out/linxiq.app"
+minimum=12.0
+if [ "$mode" = --dmg ]; then
+  stage=$(mktemp -d "$out/macos-build.XXXXXX")
+  trap 'rm -rf "$stage"' EXIT
+  disk="$stage/image"
+  app="$disk/linxiq.app"
+  runtime="$stage/linxiq.mjs"
+fi
+
+node "$root/products/linxiq-computer/build.mjs" --out "$runtime" >/dev/null
+# The browser extension linxiq installs into the browsers here (browser-install.js), next to the runtime.
+extension="$out/browser-extension"
+node "$root/products/linxiq-browser/build.mjs" --out "$extension" >/dev/null
+for crate in products/linxiq-computer/tray products/linxiq-computer/view products/linxiq-computer/card products/linxiq-computer/pet products/dsh-screen; do
+  cargo build --locked --release --manifest-path "$root/$crate/Cargo.toml" --target-dir "$root/$crate/target"
+done
+tray="$root/products/linxiq-computer/tray/target/release"
+view="$root/products/linxiq-computer/view/target/release/linxiq-view"
+card="$root/products/linxiq-computer/card/target/release/linxiq-card"
+# The desktop pet's window (pet.js); its character frames are not bundled, they download when switched on.
+pet="$root/products/linxiq-computer/pet/target/release/linxiq-pet"
+screen="$root/products/dsh-screen/target/release/dsh-screen"
+if [ "$mode" = --update ]; then
+  dest="${LINXIQ_HOME:-$HOME/.local/share/linxiq}/app"
+  mkdir -p "$dest"
+  cp "$runtime" "$tray/linxiq-tray" "$view" "$card" "$pet" "$screen" "$dest/"
+  rm -rf "$dest/browser-extension" && cp -R "$extension" "$dest/browser-extension"
+  echo "$dest (restart linxiq to load the update)"
+  exit 0
+fi
+
+macos="$app/Contents/MacOS"
+resources="$app/Contents/Resources"
+rm -rf "$app"
+mkdir -p "$resources"
+if [ "$mode" = --dmg ]; then
+  node "$root/products/dsh-screen/bundle.mjs" --out "$macos" --binary "$screen" --viewer-binary "$view"
+
+  case "$(uname -m)" in
+    arm64) arch=arm64; chip='Apple 芯片' ;;
+    x86_64) arch=x64; chip='Intel 芯片' ;;
+    *) echo 'Unsupported macOS architecture' >&2; exit 2 ;;
+  esac
+  node_version=v22.23.5
+  node_dist=node-$node_version-darwin-$arch
+  mkdir -p "$resources/node/bin"
+  # LINXIQ_NODE_DIR: a folder with bin/node and LICENSE of this version (an installed linxiq.app's Contents/Resources/node)
+  # instead of downloading Node (about 48 MB) again.
+  if [ -n "${LINXIQ_NODE_DIR:-}" ]; then
+    [ "$("$LINXIQ_NODE_DIR/bin/node" --version)" = "$node_version" ] || { echo "LINXIQ_NODE_DIR is not Node $node_version" >&2; exit 2; }
+    cp "$LINXIQ_NODE_DIR/bin/node" "$resources/node/bin/"
+    cp "$LINXIQ_NODE_DIR/LICENSE" "$resources/node/"
+  else
+    node_url=https://nodejs.org/dist/$node_version
+    curl -fsSL --retry 3 --max-time 120 "$node_url/$node_dist.tar.gz" -o "$stage/$node_dist.tar.gz"
+    curl -fsSL --retry 3 --max-time 25 "$node_url/SHASUMS256.txt" -o "$stage/SHASUMS256.txt"
+    (
+      cd "$stage"
+      awk -v file="$node_dist.tar.gz" '$2 == file { print; matched=1 } END { if (!matched) exit 1 }' SHASUMS256.txt | shasum -a 256 -c -
+      tar -xzf "$node_dist.tar.gz" "$node_dist/bin/node" "$node_dist/LICENSE"
+    )
+    cp "$stage/$node_dist/bin/node" "$resources/node/bin/"
+    cp "$stage/$node_dist/LICENSE" "$resources/node/"
+  fi
+
+else
+  mkdir -p "$macos"
+  cp "$view" "$screen" "$macos/"
+fi
+cp "$tray/linxiq-app" "$tray/linxiq-tray" "$card" "$macos/"
+# 小糯米 is an app of her own inside linxiq.app (as browsers' helpers are): in Contents/MacOS her process counted as
+# linxiq itself, and while she ran (the runtime keeps her when the app quits, e.g. for a permission change) opening
+# linxiq only brought her forward instead of starting it.
+helper="$app/Contents/Helpers/linxiq-pet.app"
+mkdir -p "$helper/Contents/MacOS"
+cp "$pet" "$helper/Contents/MacOS/"
+cat > "$helper/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>小糯米</string>
+  <key>CFBundleDisplayName</key><string>小糯米</string>
+  <key>CFBundleIdentifier</key><string>com.linxiq.desktop.pet</string>
+  <key>CFBundleExecutable</key><string>linxiq-pet</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+PLIST
+cp "$runtime" "$resources/linxiq.mjs"
+cp -R "$extension" "$resources/browser-extension"
+if [ "$mode" = --dmg ]; then
+  minimum=$(
+    {
+      printf '%s\n' "$minimum"
+      while IFS= read -r -d '' binary; do
+        vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }'
+      done < <(find "$macos" "$resources/node/bin" -type f -perm -100 -print0)
+    } | sort -t . -k1,1n -k2,2n -k3,3n | tail -1
+  )
+fi
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>linxiq</string>
+  <key>CFBundleDisplayName</key><string>灵栖 linxiq</string>
+  <key>CFBundleIdentifier</key><string>com.linxiq.desktop</string>
+  <key>CFBundleExecutable</key><string>linxiq-app</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>$minimum</string>
+  <key>LSUIElement</key><true/>
+  <key>NSScreenCaptureUsageDescription</key><string>让账号里的其他电脑远程查看这台 Mac 的屏幕。</string>
+  <key>NSAppleEventsUsageDescription</key><string>在终端里登录 Remote 账号。</string>
+</dict></plist>
+PLIST
+codesign --force --deep --sign - "$app" >/dev/null
+codesign --verify --deep --strict "$app"
+
+if [ "$mode" = --dmg ]; then
+  ln -s /Applications "$disk/Applications"
+  cat > "$disk/安装说明.txt" <<INSTRUCTIONS
+linxiq $version
+适用于 $chip 的 Mac，系统版本为 macOS $minimum 或更新版本。
+
+将 linxiq.app 拖到 Applications（应用程序）中，然后打开。菜单栏里的 linxiq 图标提供登录和远程桌面。
+这台 Mac 要作为被控端时，请在菜单栏中按需授予屏幕录制和辅助功能权限。
+
+这个安装包使用临时签名，尚未经过 Apple 公证。首次打开若遇到系统提示，可核对官网来源与校验和后参考 Apple 的说明。
+https://support.apple.com/zh-cn/102445
+INSTRUCTIONS
+  final="$out/linxiq-$version-macos-$arch.dmg"
+  hdiutil create -quiet -volname 'linxiq' -srcfolder "$disk" -format UDZO "$stage/linxiq.dmg"
+  mv -f "$stage/linxiq.dmg" "$final"
+  echo "$final"
+else
+  echo "$app"
+fi

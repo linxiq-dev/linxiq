@@ -1,0 +1,56 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>/*DIVKIT_CSS*/</style>
+<style>
+  /* The window is the card: no margin around it, one light surface (DivKit cards are made for light;
+     Windows 11 rounds the window's corners). */
+  html, body { margin: 0; padding: 0; background: #ffffff; color: #1f2329; overflow: hidden; }
+  body { font-family: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif; }
+  #card { margin: 0; background: #ffffff; }
+  header { display: flex; align-items: center; gap: 6px; padding: 6px 8px 4px 12px; font-size: 12px; color: #6b7480; user-select: none; }
+  header #origin { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  header button { border: 0; background: transparent; color: inherit; font-size: 16px; line-height: 1; width: 24px; height: 24px; border-radius: 6px; cursor: pointer; }
+  header button:hover { background: rgba(127,127,127,.18); }
+  #root { min-height: 8px; }
+</style>
+</head>
+<body>
+<div id="card">
+  <header><span id="origin"></span><button id="close" title="关闭">×</button></header>
+  <div id="root"></div>
+</div>
+<script>/*DIVKIT_JS*/</script>
+<script>
+(function () {
+  // The window host (linxiq-card, main.rs) and this page talk in JSON: linxiq.show(data, origin) in, and
+  // { t: "ready" | "size" | "action" | "close" | "error" } out. Every action goes to the host: no protocol is
+  // built in (builtinProtocols: []), so a card cannot open an address here.
+  const post = message => window.ipc.postMessage(JSON.stringify(message));
+  const root = document.getElementById('root');
+  let instance = null, last = 0;
+  const measure = () => {
+    const height = Math.ceil(document.getElementById('card').getBoundingClientRect().height);
+    if (height !== last) { last = height; post({ t: 'size', h: height }); }
+  };
+  window.linxiq = {
+    show(data, origin) {
+      document.getElementById('origin').textContent = origin ? '来自 ' + origin : '';
+      if (instance && instance.$destroy) instance.$destroy();
+      root.innerHTML = '';
+      instance = window.Ya.DivKit.render({
+        id: 'linxiq-card', target: root, json: data, builtinProtocols: [], theme: 'light',
+        onCustomAction(action) { post({ t: 'action', url: String(action && action.url || '') }); },
+        onError(details) { post({ t: 'error', message: String(details && details.error || 'DivKit error') }); },
+      });
+      requestAnimationFrame(measure);
+    },
+  };
+  new ResizeObserver(measure).observe(document.getElementById('card'));
+  document.getElementById('close').addEventListener('click', () => post({ t: 'close' }));
+  post({ t: 'ready' });
+})();
+</script>
+</body>
+</html>

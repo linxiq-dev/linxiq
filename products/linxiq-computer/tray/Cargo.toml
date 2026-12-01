@@ -1,0 +1,29 @@
+[package]
+name = "linxiq-tray"
+version = "0.5.0"
+edition = "2021"
+description = "linxiq tray (Windows, macOS): keeps the runtime running, shows who operates the computer, opens the account's other computers."
+publish = false
+
+[[bin]]
+name = "linxiq-tray"
+path = "src/main.rs"
+
+# macOS: the executable of linxiq.app, which only starts the tray (see the file).
+[[bin]]
+name = "linxiq-app"
+path = "src/bin/linxiq-app.rs"
+
+[dependencies]
+tray-icon = "0.19"
+tao = "0.30"
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_UI_Shell"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

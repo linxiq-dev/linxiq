@@ -1,0 +1,1347 @@
+/**
+ * linxiq runtime: signs this computer in to the Remote account as a device host and offers its
+ * computer connector to the account's controllers, as an MCP server reached end to
+ * end through the gateway. It runs no DSH and no model. See docs/device-connectors.md.
+ *
+ *   linxiq login [--server <url>] [--account <email>] [--name <device name>]
+ *   linxiq logout
+ *   linxiq start
+ *   linxiq status
+ *   linxiq drivers                                             install or repair the desktop driver
+ *   linxiq control [status | pause | resume | disconnect | switches <json>]   the running runtime, as the tray sees it
+ *
+ * The same program controls the account's devices from a computer without DSH (docs/device-connectors.md, 9.3):
+ *
+ *   linxiq connect [--server <url>] [--account <email>]      sign in as the account's controller
+ *   linxiq devices [--describe]                               the account's devices (and their connectors)
+ *   linxiq tools <device> <connector>                          the connector's MCP tools
+ *   linxiq call <device> <connector> <tool> [<json arguments>] [--out <dir>]
+ *                                                                one tool call; screenshots are saved to --out
+ *   linxiq screen <device> take|release|state [--hold <seconds>]
+ *                                                                a person's control of a screen (held while connected)
+ *   linxiq update <device> <linxiq-setup.exe | C:\\…\\linxiq-setup-x.y.z.exe>
+ *                                                                update a Windows computer: upload (files switch on) or a path there,
+ *                                                                then wait until it is back with the new version
+ *   linxiq view <device>                                       that computer's screen in a window (keyboard and mouse)
+ *   linxiq mcp                                                 stdio MCP server for Claude Code, Codex and others
+ *
+ * Data (identity, Server credentials, settings) lives in LINXIQ_HOME, by default
+ * %LOCALAPPDATA%\linxiq on Windows and ~/.local/share/linxiq elsewhere. A Windows service install
+ * (windows/service; LINXIQ_MODE=service) runs `start` as SYSTEM with its home in %ProgramData%\linxiq, and
+ * `session-host` in the signed-in person's session for what needs their desktop (session-link.js). The password is asked
+ * in the terminal (LINXIQ_PASSWORD or LINXIQ_PASSWORD_FILE for scripted test accounts) and never stored.
+ */
+import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, renameSync } from 'node:fs'
+import { supervise } from './daemon.js'
+import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
+import { tmpdir } from 'node:os'
+import { hostname, homedir, platform } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  ClientServerApi,
+  DEVICE_HOST_CONNECTIONS_PER_PEER,
+  DeviceHostRouter,
+  HostPluginRuntime,
+  HostServerApi,
+  IdentityStore,
+  LEGACY_CLIENT_VERSION,
+  loadNodeRtcFactory,
+  RpcError,
+  SafeLogger,
+  ServerCredentialStore,
+  serverStorageDirectory,
+} from 'linxiq-remote'
+import { ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
+import { createConnectors } from './connectors.js'
+import { localCapabilities } from './computer/capabilities.js'
+import { closeOperations } from './computer/operations.js'
+import { mcpServer, MCP_PROTOCOL_VERSION } from './mcp.js'
+import { LinkController } from './controller.js'
+import { createUpdater, createAutoUpdate } from './update.js'
+import { createCards } from './cards.js'
+import { createPet } from './pet.js'
+import { playSpeech } from './speech.js'
+import { serveLocalMcp } from './local-mcp.js'
+import { OwnerControl, controlPath } from './control.js'
+import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './session-link.js'
+import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/shared/desktop-spawn.js'
+import { AGENT_AUTH_LOST, healing } from './agent-auth.js'
+import { localFileOperation } from './computer/operations.js'
+import { desktop as desktopFolder, readableFiles } from './computer/file-transfer.js'
+import { createSecureDesktop } from './computer/secure-desktop.js'
+import { COMPUTER_PORTS, serveComputerId } from './computer-id.js'
+import { BrowserHub, BrowserError, browsersFile } from './browsers.js'
+import { Coordinator, CoordinationError } from './coordinator.js'
+import { createPointers } from './pointer.js'
+import { browserHint, browserPids, checkUpload, FOREGROUND_IN_BROWSERS, withDesktop } from './browser-desktop.js'
+import { stepLabel } from '../../core/device-tools/step-label.js'
+import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
+import { createBrowsersWindow, DEFAULT_SITES } from './browsers-window.js'
+import { desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
+import { createScreenHost } from './screen-host.js'
+import { createDesktopViewer } from './viewer.js'
+import { createAgentPreview } from './agent-preview.js'
+import { createAccountWindow } from './account-window.js'
+import { InputLock } from './input-lock.js'
+import { setForegroundGuard } from '../../core/sdk/desktop/index.js'
+import { JevSettingsStore, jevConfigFile } from '../../core/device-tools/jev-settings.js'
+import { connect as connectSocket } from 'node:net'
+import { managedDeviceDrivers, DEVICE_DRIVER_VERSIONS } from './computer/drivers.js'
+import { installManagedDeviceDrivers } from './computer/install-drivers.mjs'
+import driverPackage from './computer/driver-deps/package.json' with { type: 'json' }
+import driverLock from './computer/driver-deps/package-lock.json' with { type: 'json' }
+
+const VERSION = typeof __LINXIQ_VERSION__ === 'string' ? __LINXIQ_VERSION__ : 'dev'
+const DEFAULT_SERVER = 'http://127.0.0.1:8080'
+/** A Windows service install: this runtime is SYSTEM in session 0; the person's desktop is reached through the session host. */
+const SERVICE = process.platform === 'win32' && process.env.LINXIQ_MODE === 'service'
+const baseHome = process.env.LINXIQ_HOME || join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME || join(homedir(), '.local/share'), 'linxiq')
+// An Agent's own identity (`--as claude`, `--as codex`): its own controller sign-in in <home>/agents/<name>,
+// apart from the person's linxiq on this computer and from other Agents.
+const AGENT_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/
+function linkConnectionSource(agent) {
+  if (agent === 'codex' || agent === 'claude-code') return agent
+  return agent ? 'linxiq-agent' : 'linxiq'
+}
+const agentName = (() => { const i = process.argv.indexOf('--as'); return i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined })()
+if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--as takes a short lowercase name, such as claude or codex'); process.exit(2) }
+const AGENT_COMMANDS = ['connect', 'mcp', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update']
+if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.join(', ')}`); process.exit(2) }
+const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
+// Keep the user's decision config environment before switching driver state to this runtime's home.
+const jevEnvironment = { DSH_HOME: process.env.DSH_HOME, DSH_JEV_CONFIG: process.env.DSH_JEV_CONFIG }
+// The device tools keep drivers and settings under DSH_HOME; a runtime keeps them in its own home,
+// apart from any DSH on this computer.
+process.env.DSH_HOME = home
+// The UIAccess desktop worker, when installed (Program Files, signed): the desktop driver runs in it so
+// the foreground lock does not refuse it and elevated windows can be driven (core/sdk/desktop/worker.mjs).
+if (process.platform === 'win32' && !process.env.DSH_CUA_UIA) {
+  const uia = join(process.env.ProgramFiles || 'C:\\Program Files', 'linxiq UIA', 'linxiq-uia.exe')
+  if (existsSync(uia)) process.env.DSH_CUA_UIA = uia
+}
+const settingsFile = join(home, 'settings.json')
+
+const fail = message => { console.error(message); process.exit(1) }
+const option = (name, args = process.argv.slice(3)) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined }
+
+function readSettings() {
+  try { return JSON.parse(readFileSync(settingsFile, 'utf8')) } catch { return null }
+}
+function writeSettings(settings) {
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  writeFileAtomic(settingsFile, JSON.stringify(settings, null, 2) + '\n', 0o600)
+}
+
+function ask(question, { hidden = false } = {}) {
+  if (!process.stdin.isTTY) fail('Signing in needs an interactive terminal (or LINXIQ_PASSWORD for a test account)')
+  const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true })
+  if (hidden) rl._writeToOutput = text => { if (!rl.line) rl.output.write(text) }
+  return new Promise(done => rl.question(question, answer => { if (hidden) process.stdout.write('\n'); rl.close(); done(answer.trim()) }))
+}
+
+/** The password: asked in the terminal, or for scripted test accounts LINXIQ_PASSWORD / LINXIQ_PASSWORD_FILE (read once). */
+async function password() {
+  if (process.env.LINXIQ_PASSWORD) return process.env.LINXIQ_PASSWORD
+  if (process.env.LINXIQ_PASSWORD_FILE) return readFileSync(process.env.LINXIQ_PASSWORD_FILE, 'utf8').trim()
+  return ask('Password: ', { hidden: true })
+}
+
+const identities = settings => new IdentityStore({ directory: serverStorageDirectory(join(home, 'remote'), settings.server, 'host') })
+const defaultServer = settings => settings.server || settings.lastServer || process.env.LINXIQ_SERVER || DEFAULT_SERVER
+const defaultName = () => hostname()
+
+/** A Windows service install's home, when this computer has one: its runtime serves the person's terminal and Agents too. */
+function serviceHome() {
+  const at = process.platform === 'win32' && process.env.ProgramData ? join(process.env.ProgramData, 'linxiq') : null
+  return at && at !== home && existsSync(join(at, 'install.json')) ? at : null
+}
+
+/**
+ * The running runtime's control pipe: the one it announced (a service install's is the session host's), else its own.
+ * From the person's own folder (a terminal, an Agent) on a service install, the service's: a control.json the per-user
+ * install left there names a pipe nobody serves any more.
+ */
+function announcedPipe(at) {
+  for (const dir of (process.env.LINXIQ_HOME ? [at] : [serviceHome(), at]).filter(Boolean)) {
+    try { const pipe = JSON.parse(readFileSync(join(dir, 'control.json'), 'utf8')).pipe; if (typeof pipe === 'string' && pipe) return pipe } catch { /* not running */ }
+  }
+  return controlPath(at)
+}
+
+/** One request to the running runtime over its local control pipe; null when it is not running. */
+function requestControl(method, params, at = home, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const socket = connectSocket(announcedPipe(at))
+    if (timeoutMs) socket.setTimeout(timeoutMs, () => { socket.destroy(); resolve(null) })
+    socket.once('error', error => ['ENOENT', 'ECONNREFUSED'].includes(error.code) ? resolve(null) : reject(error))
+    socket.once('close', () => resolve(null))
+    socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
+    // The socket's error settles the promise above; readline re-emits it and must not throw.
+    createInterface({ input: socket }).on('error', () => {}).once('line', line => {
+      socket.destroy()
+      try {
+        const reply = JSON.parse(line)
+        if (reply.error) reject(new Error(reply.error)); else resolve(reply.result)
+      } catch (error) { reject(error) }
+    })
+  })
+}
+
+async function login() {
+  const previous = readSettings() ?? {}
+  const server = option('--server') || defaultServer(previous)
+  // Not the bare computer name: a DSH Host on the same computer is usually listed under it already.
+  const name = option('--name') || previous.name || defaultName()
+  const account = option('--account') || await ask('Account (email): ')
+  const secret = await password()
+  const credentials = { account, password: secret, server, name }
+  try {
+    let result = await requestControl('login', credentials)
+    if (!result) {
+      await finishLogout(previous)
+      const next = await authorize({ ...credentials, previous })
+      result = { account: next.settings.account, server: next.settings.server, name: next.settings.name }
+    }
+    console.log(`已登录 ${result.server}（${result.account}），设备名称为「${result.name}」。`)
+  } catch (error) { console.error(`登录失败：${error.message}`); process.exitCode = 1 }
+}
+
+async function logout() {
+  try {
+    let result = await requestControl('logout', {})
+    if (!result) {
+      const settings = readSettings() ?? {}
+      beginLogout(settings)
+      result = await finishLogout(settings)
+    }
+    console.log(result.warning ?? '已退出 Remote。')
+  } catch (error) { console.error(`退出登录失败：${error.message}`); process.exitCode = 1 }
+}
+
+function beginLogout(settings) {
+  if (!settings.server) return
+  const { server, account: _account, ...local } = settings
+  const next = { ...local, lastServer: server, pendingLogout: server }
+  // Publish the signed-out state first so an interrupted exit cannot reconnect on startup.
+  writeSettings(next)
+  Object.assign(settings, next)
+  delete settings.server
+  delete settings.account
+}
+
+async function finishLogout(settings) {
+  if (!settings.pendingLogout) return { ok: true }
+  const server = settings.pendingLogout
+  const store = identities({ server })
+  const api = new HostServerApi(server, new ServerCredentialStore(store.directory))
+  let warning
+  try {
+    api.bindIdentity(await store.loadOrCreate(settings.name || defaultName()))
+    await api.revokeCurrentDevice()
+  } catch {
+    warning = '已退出本机。Remote 暂未确认移除此设备，可在账号的设备列表中核对。'
+  } finally { api.close() }
+  await store.reset(settings.name || defaultName())
+  // This computer's controller role goes with it.
+  const clients = new IdentityStore({ directory: serverStorageDirectory(join(home, 'remote'), server, 'client') })
+  if (existsSync(join(clients.directory, 'device.json'))) {
+    const clientApi = new ClientServerApi(server, new ServerCredentialStore(clients.directory))
+    try { clientApi.bindIdentity(await clients.loadOrCreate(settings.name || defaultName())); await clientApi.revokeCurrentDevice() } catch { /* removed with the account's device list */ }
+    finally { clientApi.close() }
+    await clients.reset(settings.name || defaultName())
+  }
+  const { pendingLogout: _pending, ...next } = settings
+  writeSettings(next)
+  delete settings.pendingLogout
+  return { ok: true, ...(warning ? { warning } : {}) }
+}
+
+/**
+ * Every linxiq computer also opens the account's other computers (viewer.js): a controller role
+ * registered once from this computer's own host sign-in (register-owned-role), so no second password.
+ * Called only while the host runtime is not running (startup, right after sign-in), so the host's
+ * stored tokens are never refreshed by two processes at once.
+ */
+async function ensureControllerRole(settings) {
+  if (!settings.server) return false
+  const directory = serverStorageDirectory(join(home, 'remote'), settings.server, 'client')
+  const clients = new IdentityStore({ directory })
+  const client = await clients.loadOrCreate(settings.name)
+  const clientApi = new ClientServerApi(settings.server, new ServerCredentialStore(directory))
+  clientApi.connectionSource = 'linxiq'
+  clientApi.bindIdentity(client)
+  try {
+    if (await clientApi.hasStoredAuthorization()) return true
+    const hosts = identities(settings)
+    const hostApi = new HostServerApi(settings.server, new ServerCredentialStore(hosts.directory))
+    try {
+      const credentials = await hostApi.authenticate(await hosts.loadOrCreate(settings.name))
+      await clientApi.authorizeOwnedRole(client, credentials.accessToken, settings.account)
+    } finally { hostApi.close() }
+    return true
+  } finally { clientApi.close() }
+}
+
+async function joinAccount() {
+  const previous = readSettings() ?? {}
+  if (previous?.server) fail('This linxiq home already has a Remote identity')
+  const path = option('--code-file')
+  if (!path) fail('Usage: linxiq join --code-file <private file> [--server <url>] [--name <name>]')
+  const code = readFileSync(path, 'utf8').trim()
+  if (!/^[A-Z0-9-]{6,60}$/i.test(code)) fail('Invalid Remote join code')
+  const endpoint = new URL(option('--server') || process.env.LINXIQ_SERVER || DEFAULT_SERVER)
+  if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/') fail('Joining needs a Remote HTTPS origin')
+  const name = option('--name') || previous.name || defaultName()
+  if (!name.trim() || name.length > 80) fail('The device name must be 1–80 characters')
+  await finishLogout(previous)
+  const settings = { ...previous, version: 1, server: endpoint.origin, name, machineId: previous?.machineId ?? randomUUID(),
+    connectors: { computer: { exec: false, files: false } } }
+  const store = identities(settings)
+  const host = await store.loadOrCreate(name)
+  const api = new HostServerApi(settings.server, new ServerCredentialStore(store.directory))
+  api.connectionSource = 'linxiq'
+  try { await api.authorizeHostWithCode(host, code) } catch (e) {
+    fail('Remote did not authorize the join code (' + (e.code || 'connection') + ')')
+  } finally { api.close() }
+  writeSettings(settings)
+  console.log(`Joined Remote as "${name}" (${host.deviceId}).`)
+}
+
+async function authorize({ account, password: secret, server, name, previous }) {
+  if (![account, secret, server, name].every(v => typeof v === 'string' && v.trim()) || name.trim().length > 80) {
+    throw new RpcError('INVALID_LOGIN', '请填写 Remote 地址、设备名称、账号和密码，设备名称最多 80 个字符')
+  }
+  let endpoint
+  try { endpoint = new URL(server.trim()) } catch { throw new RpcError('INVALID_SERVER', '请输入有效的 Remote HTTPS 地址') }
+  if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/' ||
+      (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(endpoint.hostname)))) throw new RpcError('INVALID_SERVER', '请输入有效的 Remote HTTPS 地址')
+  if (previous.server && endpoint.origin !== new URL(previous.server).origin) throw new RpcError('ALREADY_SIGNED_IN', '切换 Remote 服务前请先退出登录')
+  const settings = { ...previous, version: 1, server: endpoint.origin, name: name.trim(), machineId: previous.machineId ?? randomUUID(), connectors: previous.connectors ?? { computer: { exec: false, files: false } } }
+  const store = identities(settings)
+  let host = await store.loadOrCreate(settings.name)
+  const api = new HostServerApi(settings.server, new ServerCredentialStore(store.directory))
+  api.connectionSource = 'linxiq'
+  const clientDirectory = serverStorageDirectory(join(home, 'remote'), settings.server, 'client')
+  const clientIdentity = await new IdentityStore({ directory: clientDirectory }).loadOrCreate(settings.name)
+  const clientApi = new ClientServerApi(settings.server, new ServerCredentialStore(clientDirectory))
+  clientApi.connectionSource = 'linxiq'
+  try {
+    const authorized = await api.authorizeWithAccount(host, account, secret, async () => (host = await store.reset(settings.name)),
+      { api: clientApi, identity: clientIdentity })
+    settings.account = authorized.account
+  } catch (error) {
+    if (error.code === 'AUTH_INVALID') throw new RpcError('AUTH_INVALID', '账号或密码不正确')
+    throw error
+  } finally { api.close(); clientApi.close() }
+  writeSettings(settings)
+  return { settings, host }
+}
+
+const ORGANIZATION_SCREEN_METHODS = new Set([
+  'screenOpen', 'screenFrame', 'screenKeepalive', 'screenClose', 'screenHolder', 'screenInputOpen',
+  'screenRtcFeatures', 'screenRtcOpen', 'screenRtcCandidate', 'screenRtcKeepalive', 'screenRtcClose',
+])
+
+function organizationTool(name, permissions) {
+  return (name === 'computer' && permissions.agents) || (name === 'files' && permissions.files) || (name === 'command' && permissions.commands)
+}
+
+/** A browser's screen journal event as this computer's: its screen named browser:<id>/<session>. */
+function browserEvent(id, event, name) {
+  const screen = typeof event?.data?.screen === 'string' ? event.data.screen.replace(/^browser:/, `browser:${id}/`) : `browser:${id}`
+  return { kind: String(event?.kind ?? 'takeover'), key: `local|${screen}`, title: `${name()} · ${String(event?.title ?? '')}`.slice(0, 200),
+    ...(event?.body ? { body: String(event.body).slice(0, 2000) } : {}), data: { ...(event?.data ?? {}), screen, browser: id } }
+}
+/** browser:<id>/<session>: a session of one of this computer's browsers. */
+const BROWSER_SCREEN = /^browser:([a-z0-9-]{1,48})\/([A-Za-z0-9_.-]{1,64})$/
+/** How long to wait for a browser's tool call: two minutes, or its own wait plus a margin. */
+function browserCallMs(message) {
+  const args = message?.params?.arguments ?? {}
+  const own = Math.max(Number(args.timeoutMs) || 0, Number(args.waitMs) || 0)
+  return Math.min(10 * 60_000, Math.max(120_000, own + 30_000))
+}
+
+function describe(settings, connectors, organization, browsers) {
+  if (organization) {
+    const tools = [...connectors.connectors.get('computer').tools.keys()].filter(name => organizationTool(name, organization.permissions))
+    return { kind: 'device', product: 'linxiq', appVersion: VERSION, platform: platform(),
+      capabilities: ['device.host.v1', ...(tools.length ? ['link.mcp.v1'] : [])],
+      connectors: tools.length ? [{ type: 'computer', name: settings.name, tools }] : [] }
+  }
+  return {
+    kind: 'device',
+    product: 'linxiq',
+    appVersion: VERSION,
+    capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1'],
+    machineId: settings.machineId,
+    platform: platform(),
+    mcp: { protocolVersion: MCP_PROTOCOL_VERSION },
+    connectors: [...connectors.connectors.values()].map(({ type, tools }) => ({ type, name: `${settings.name}`, tools: [...tools.keys()] })),
+    // The browsers here with the linxiq extension (browsers.js): one connector each, browser:<id>.
+    browsers: (browsers?.list() ?? []).map(({ id, brand, profile, profileName, name, version }) => ({ id, connector: `browser:${id}`, brand, profile, ...(profileName ? { profileName } : {}), name, ...(version ? { version } : {}), tools: ['browser'] })),
+    // Profiles with the extension installed whose browser is not running: controllers can start them (link.browserOpen).
+    browsersClosed: closedBrowsers(browsers),
+  }
+}
+
+/** The browser profiles here with the extension linxiq installed and no connection now (looked up at most every 30 s). */
+let closedCache = { at: 0, value: [] }
+function closedBrowsers(browsers) {
+  if (!browsers) return []
+  if (Date.now() - closedCache.at > 30_000) {
+    try {
+      const connected = new Set(browsers.list().map(item => item.id))
+      closedCache = { at: Date.now(), value: scanBrowsers().flatMap(browser => browser.profiles.filter(profile => profile.installed && profile.byLinxiq)
+        .map(profile => ({ id: profile.id, brand: browser.brand, profile: profile.dir, profileName: profile.name, name: browser.profiles.length > 1 ? `${browser.name}（${profile.name}）` : browser.name }))) .filter(item => !connected.has(item.id)) }
+    } catch { closedCache = { at: Date.now(), value: [] } }
+  }
+  const connected = new Set(browsers.list().map(item => item.id))
+  return closedCache.value.filter(item => !connected.has(item.id))
+}
+
+/** The device tools label their results `local`; a controller sees this device's name instead. */
+function labelled(value, name) {
+  try { const parsed = JSON.parse(value.text); if (parsed?.device === 'local') return { ...value, text: JSON.stringify({ ...parsed, device: name }) } } catch {}
+  return value
+}
+
+async function start() {
+  const settings = readSettings() ?? { name: defaultName(), connectors: { computer: { exec: false, files: false } } }
+  mkdirSync(home, { recursive: true, mode: 0o700 })
+  if (!managedDeviceDrivers().desktop) console.warn('The desktop driver is not installed; run linxiq drivers. Until then the computer connector reports that it is unavailable.')
+  const logger = new SafeLogger({ debug: () => {}, info: line => console.log(line), warn: line => console.warn(line), error: line => console.error(line) }, process.env.LINXIQ_LOG_LEVEL || 'info', 'dsh-remote')
+  // Cards Agents show on this screen (show_card, cards.js); in screen captures only with the HUD's setting.
+  const cards = createCards({ home, log: line => console.log(line) })
+  // Agents on the sign-in screen, the lock screen and UAC prompts (computer/secure-desktop.js): the owner's switch, which
+  // an administrator turns on (the service writes it, confirmed by UAC: linxiq-service.exe allow-agents-on-secure-desktop).
+  const secureSwitchFile = join(home, 'service', 'secure-desktop-agents.json')
+  const secureSwitch = SERVICE ? {
+    allowed: () => { try { return JSON.parse(readFileSync(secureSwitchFile, 'utf8')).allowed === true } catch { return false } },
+    revoke: () => rmSync(secureSwitchFile, { force: true }),
+  } : null
+  const secureDesktop = secureSwitch ? createSecureDesktop({ allowed: secureSwitch.allowed, log: line => console.warn(line) }) : null
+  // One scheduler for this computer's desktop and browsers (coordinator.js): who operates, what each one holds.
+  const coordinator = new Coordinator()
+  // Where each operator acts, for its cursor on the HUD (pointer.js): an element's place is read in the HUD's own driver
+  // session (the Agent's element tokens stay valid), on the same driver worker as the computer tool (environment {}).
+  const pointers = createPointers({
+    log: line => console.log(line),
+    point: (op, place) => coordinator.point(op, place),
+    lookup: async (window, { role, label, index }) => {
+      const named = typeof label === 'string' && label !== ''
+      const answer = await desktopAction({ tool: 'get_window_state', args: { ...window, tree_format: 'elements', include_screenshot: false, max_elements: named ? 80 : 300, ...(named ? { query: label.slice(0, 80) } : {}) },
+        sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' }).catch(() => undefined)
+      const elements = Array.isArray(answer?.data?.elements) ? answer.data.elements : []
+      const alike = elements.filter(item => (label === undefined || (item.label ?? '') === label) && (!role || item.role === role))
+      const found = alike.find(item => item.element_index === index) ?? alike[0] ?? (named ? elements.find(item => item.label === label) : undefined)
+      return found?.frame
+    },
+  })
+  const connectors = createConnectors({ ...settings.connectors?.computer, cards, secureDesktop, coordinator })
+  // The browsers here (browsers.js): each connects its extension over loopback and is a connector of this computer.
+  // Their screen journal (takeovers, handbacks, handoff requests) joins this computer's, named by browser.
+  // An extension that runs older code than its folder (linxiq was updated while the browser was closed or not yet
+  // connected) reloads itself from the folder: once per version and browser, so a folder it does not load from cannot loop.
+  const reloaded = new Map()
+  const reloadOutdated = entry => {
+    let onDisk; try { onDisk = JSON.parse(readFileSync(join(extensionFolder(home, entry.id), 'manifest.json'), 'utf8')).version } catch { return }
+    if (!onDisk || onDisk === entry.version || reloaded.get(entry.id) === onDisk) return
+    reloaded.set(entry.id, onDisk)
+    console.log(`browsers: ${entry.id} runs ${entry.version ?? '?'}, its folder has ${onDisk}: reloading it`)
+    setTimeout(() => { void browsers.call(entry.id, 'link.reload', {}, null).catch(() => {}) }, 1_000).unref?.()
+  }
+  const browsers = new BrowserHub({ file: browsersFile(home), log: line => console.log(line), computer: () => ({ name: settings.name }), onConnect: reloadOutdated,
+    onEvent: (id, event) => connectors.screens.emit(browserEvent(id, event, () => browsers.list().find(item => item.id === id)?.name ?? id)) })
+  const servers = new Map([...connectors.connectors.values()].map(entry => [entry.type, mcpServer({
+    name: `linxiq-${entry.type}`, version: VERSION, connector: entry.type,
+    tools: () => entry.tools.values(),
+    call: async (name, args, options) => labelled(await connectors.call(entry.type, name, args, options), settings.name),
+  })]))
+  let runtime, desktopLifetime = new AbortController()
+  // Live view and takeover of the desktop, over the screen methods another DSH device answers.
+  // The owner's "lock when remote control ends" (Windows): the person's session locks once the last remote view closes.
+  const lockAfterRemote = () => {
+    if (process.platform !== 'win32' || settings.lockAfterRemote !== true) return
+    const child = desktopSpawn(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'rundll32.exe'), ['user32.dll,LockWorkStation'], { stdio: 'ignore', windowsHide: true })
+    child.on('error', error => console.warn(`lock after remote control: ${error.message}`))
+    control.audit({ at: new Date().toISOString(), event: 'locked-after-remote-control' })
+  }
+  const screenHost = createScreenHost({ screens: connectors.screens, name: settings.name, filesAllowed: () => settings.connectors?.computer?.files === true, onRemoteEnded: () => lockAfterRemote(),
+    onPower: ({ action, viewer, from }) => control.audit({ at: new Date().toISOString(), event: `power-${action}`, peer: viewer, ...(from ? { peerName: String(from) } : {}) }) })
+  // The Agent's real (foreground) keyboard and mouse input holds the person's input back meanwhile.
+  const inputLock = new InputLock({ screens: connectors.screens })
+  setForegroundGuard(run => coordinator.foreground(() => inputLock.hold(run)))
+  // A service install: the session host in the person's session starts what needs their desktop, and serves the tray.
+  const sessions = SERVICE ? await createSessionLink({ linkFile: join(home, 'service', 'session-link.json'), log: line => console.log(line) }) : null
+  if (sessions) useDesktopLauncher({ spawn: sessions.spawn, session: options => sessions.host(options), call: sessions.call })
+  // What it opens for the person to keep (a browser window): the service starts it, outside the session host's job, so it
+  // stays open when linxiq restarts (windows/service: home\service\launch). The service picks it up within 2 s.
+  if (sessions) useKeptLauncher((file, args) => {
+    const dir = join(home, 'service', 'launch'), name = `${Date.now()}-${randomUUID()}`
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, `${name}.tmp`), JSON.stringify({ file, args, at: Date.now() }))
+    renameSync(join(dir, `${name}.tmp`), join(dir, `${name}.json`))
+  })
+  // The installer stops this service: the service runs it, outside the job it stops (windows/service).
+  const install = SERVICE ? file => writeFileSync(join(home, 'service', 'install-request.json'), JSON.stringify({ file, at: Date.now() })) : undefined
+  const updater = createUpdater({ home, version: VERSION, filesAllowed: () => settings.connectors?.computer?.files === true, ...(install ? { run: install } : {}) })
+  const control = new OwnerControl({ home, version: VERSION, settings, writeSettings, runtime: () => runtime, screens: connectors.screens, views: () => screenHost.views(), inputLock,
+    onSwitches(switches) { connectors.switches(switches); if (!switches.files) screenHost.restrictOrganizationFiles() },
+    secureDesktop: secureSwitch, ...(sessions ? { publicPipe: SESSION_CONTROL_PIPE } : {}), onDesktopPause: () => {
+    desktopLifetime.abort(); desktopLifetime = new AbortController()
+    screenHost.pauseDesktop()
+  } })
+  control.coordinator = coordinator
+  const ownerAllows = peer => {
+    try { control.check(peer) } catch (error) {
+      if (error.code === 'PAUSED') throw new RpcError('PAUSED', 'The owner of this computer paused remote control.')
+      throw new RpcError(error.code, `The owner of this computer disconnected you; refused until ${new Date(error.until).toISOString()}.`)
+    }
+  }
+  const toRpcError = error => {
+    if (error?.code === 'PAUSED') return new RpcError('PAUSED', 'The owner of this computer paused remote control. Do not retry until they resume it.')
+    if (error?.code === 'DISCONNECTED_BY_OWNER') return new RpcError('DISCONNECTED_BY_OWNER', `The owner of this computer disconnected you; calls are refused until ${new Date(error.until).toISOString()}. Do not retry before then.`)
+    if (error?.code === 'ENDED_BY_OWNER') return new RpcError('ENDED_BY_OWNER', `${error.by ? `${error.by} (from its screen dock)` : 'The person at this computer (终止远控 on the screen)'} ended your remote control at ${new Date(error.at).toISOString()}; this call was not run. Tell your user, and do not continue on this computer unless they ask you to. Calls work again from the next one.`)
+    return error
+  }
+  const peerOf = peer => ({ deviceId: peer.deviceId, connectionId: peer.connectionId, name: control.peerName(peer.deviceId) })
+  // Browser and desktop hand over (browser-desktop.js): the desktop driver's windows of a browser, and what was said.
+  const listWindows = app => connectors.call('computer', 'computer', { action: 'list_windows', args: { app } })
+  const hinted = new Set()
+  const isBrowserPid = browserPids(() => connectors.call('computer', 'computer', { action: 'list_windows', args: {} }))
+  const refused = (message, text) => ({ message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: false, error: text }) }], isError: true } } })
+  const fromBrowser = error => error instanceof BrowserError ? new RpcError(error.code, error.message) : error
+  /**
+   * One tool call of an operator (coordinator.js): who it is, what this step does and where, its turn for what it
+   * needs, and a note about the other operators here when that changed. Other MCP messages pass as they are.
+   */
+  async function operated(peer, message, target, run) {
+    if (message?.method !== 'tools/call') return run()
+    const meta = message.params?._meta ?? {}
+    const op = coordinator.operator(peer, control.peerName(peer.deviceId), meta['linxiq.com/operator'])
+    const label = typeof meta['linxiq.com/step']?.label === 'string' && meta['linxiq.com/step'].label ? meta['linxiq.com/step'].label : stepLabel(message.params?.arguments ?? {})
+    return coordinator.run(op, async () => {
+      coordinator.begin(op, { label, target })
+      pet.notice(op)
+      let ok = false
+      try {
+        const reply = await run(op)
+        ok = !reply?.message?.error && reply?.message?.result?.isError !== true
+        const note = coordinator.othersNote(op)
+        if (note && Array.isArray(reply?.message?.result?.content)) reply.message.result.content.push({ type: 'text', text: `[linxiq] ${note}` })
+        return reply
+      } catch (error) {
+        // Not its turn after waiting: a tool result that says who holds what, not a failure of the link.
+        if (error instanceof CoordinationError) return { message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: error.message }], isError: true } } }
+        throw error
+      } finally { coordinator.end(op, ok) }
+    })
+  }
+  /**
+   * A browser session's screen through this computer (live view and takeover of its tab): opened by its source
+   * browser:<id>/<session>, then named by the view; the browser answers with its own methods
+   * (products/linxiq-browser/src/screen.js). Undefined when the request is not about a browser.
+   */
+  async function browserScreen(name, request, peer) {
+    const owner = typeof request?.viewId === 'string' ? browsers.views.get(request.viewId) : undefined
+    const match = typeof request?.source === 'string' ? BROWSER_SCREEN.exec(request.source) : null
+    if (!owner && !match && name !== 'screenSessions' && name !== 'screenStart') return undefined
+    if (peer.organization) throw new RpcError('PERMISSION_DENIED', '此操作超出组织共享权限')
+    const call = (id, method, sent) => browsers.call(id, `deviceTools/${method}`, { request: sent }, peerOf(peer)).catch(error => { throw fromBrowser(error) })
+    if (name === 'screenSessions') {
+      const lists = await Promise.all(browsers.list().map(async browser => (await call(browser.id, 'screenSessions', {}).catch(() => []))
+        .map(item => ({ ...item, source: `browser:${browser.id}/${item.session}`, browser: browser.id, browserName: browser.name }))))
+      return lists.flat()
+    }
+    if (name === 'screenStart') {
+      const id = typeof request?.browser === 'string' && request.browser ? request.browser : browsers.list()[0]?.id
+      if (!id) throw new RpcError('BROWSER_NOT_CONNECTED', 'No browser with the linxiq extension is connected to this computer')
+      const { browser: _browser, ...rest } = request ?? {}
+      const started = await call(id, 'screenStart', rest)
+      return { ...started, source: `browser:${id}/${started.session}`, browser: id }
+    }
+    if (match) {
+      const [, id, session] = match
+      const opened = await call(id, name, { ...request, source: `browser:${session}` })
+      if (name === 'screenOpen' && opened?.id) browsers.views.set(opened.id, id)
+      const browserName = browsers.list().find(item => item.id === id)?.name ?? id
+      return { ...opened, ...(opened?.source ? { source: request.source } : {}), ...(name === 'screenOpen' ? { name: `${settings.name} · ${browserName} · ${session}`, browser: id } : {}) }
+    }
+    const result = await call(owner, name, request)
+    if (name === 'screenClose') browsers.views.delete(request.viewId)
+    return result
+  }
+  const screenMethods = Object.fromEntries(Object.entries(screenHost.methods).map(([name, handler]) => [`deviceTools/${name}`,
+    // Closing and keepalives always work; opening, video, input and takeover need the owner's consent.
+    async (params, peer) => {
+      let request = params?.request
+      const permissions = peer.organization?.permissions
+      if (permissions) {
+        if (!ORGANIZATION_SCREEN_METHODS.has(name)
+          || (permissions.mode !== 'control' && (name === 'screenInputOpen' || (name === 'screenHolder' && request?.action === 'take')))) {
+          throw new RpcError('PERMISSION_DENIED', '此操作超出组织共享权限')
+        }
+        if (name !== 'screenOpen' && name !== 'screenRtcFeatures') screenHost.assertView(request?.viewId, peer.connectionId)
+        if (name === 'screenHolder' && request?.action === 'take') request = { ...request, from: control.peerName(peer.deviceId) }
+      }
+      if (!['screenClose', 'screenRtcClose', 'screenKeepalive', 'screenRtcKeepalive'].includes(name)) ownerAllows(peer)
+      // A browser session's screen goes to that browser.
+      const routed = await browserScreen(name, request, peer)
+      if (routed !== undefined) return routed
+      // The viewer sees why (a view that expired), not a generic failure.
+      try {
+        const result = await handler(request, peer)
+        if (permissions && name === 'screenFrame') return { ...result, control: false }
+        if (permissions && name === 'screenHolder') {
+          const { holder, version, arbitrated, viewer, human, agent } = result
+          return { holder, version, arbitrated, viewer, ...(human?.viewer === viewer ? { human: { viewer } } : {}), ...(agent?.active ? { agent: { active: true } } : {}) }
+        }
+        return result
+      } catch (error) { throw error instanceof RpcError ? error : new RpcError('SCREEN_FAILED', String(error?.message ?? error)) }
+    }]))
+  // The account's other computers, opened from here (viewer.js) with this computer's controller role.
+  let desktopLink, hostId
+  const desktopController = () => {
+    if (!settings.server) return Promise.reject(new Error('请先登录 Remote'))
+    desktopLink ??= (async () => {
+      const link = new LinkController({ home, server: settings.server, name: settings.name, logger })
+      await link.start()
+      return link
+    })().catch(error => { desktopLink = undefined; throw error })
+    return desktopLink
+  }
+  const viewer = createDesktopViewer({ controller: desktopController, name: settings.name, self: () => hostId, log: line => console.log(line) })
+  // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
+  // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
+  // window of another computer open here.
+  sessions?.onControl((method, params) => control.handle(method, params))
+  const autoUpdate = createAutoUpdate({
+    home, version: VERSION, server: () => defaultServer(settings), log: line => console.log(line), ...(install ? { run: install } : {}),
+    enabled: () => settings.autoUpdate !== false && process.env.LINXIQ_AUTO_UPDATE !== '0',
+    busy: () => {
+      const now = control.status()
+      return now.active || now.desktop?.agentActive || now.desktop?.agentRunning || now.screen?.holder === 'human' || screenHost.views().length > 0 || viewer.list().length > 0
+    },
+  })
+  control.updates = autoUpdate
+  // The desktop pet 小糯米 (pet.js): off until the person switches it on in the tray; its frames download on demand.
+  // They are read openly or with this computer's device sign-in (a credential of its own, like the sign-in check).
+  const petAuthorization = async () => {
+    if (!settings.server) throw new Error('This computer is not signed in to Remote, and the server does not publish the character frames openly: sign in first')
+    const store = identities(settings)
+    const api = new HostServerApi(settings.server, new ServerCredentialStore(store.directory))
+    api.connectionSource = 'linxiq'
+    try { return (await api.authenticate(await store.loadOrCreate(settings.name))).accessToken } finally { api.close() }
+  }
+  const pet = createPet({ home, settings, writeSettings, server: () => defaultServer(settings), authorization: petAuthorization, log: line => console.log(line) })
+  control.pet = pet
+  pet.start()
+  // In a service install the person's session host connects a few seconds after the runtime starts (and again after
+  // they sign in): only then can she be started there.
+  sessions?.onChange(host => { if (host?.role === 'person') pet.desktopReady() })
+  const closeDesktopController = async () => {
+    viewer.closeAll()
+    const pending = desktopLink
+    desktopLink = undefined
+    await pending?.then(link => link.close()).catch(() => {})
+  }
+  const ensureController = async () => {
+    try {
+      await ensureControllerRole(settings)
+      hostId = (await identities(settings).loadOrCreate(settings.name)).deviceId
+    } catch (error) { console.warn(`The controller role is not ready (${error?.code ?? error?.message}); other computers cannot be opened from here.`) }
+  }
+  let accountBusy = false, stopping = false
+  async function changeAccount(operation) {
+    if (accountBusy || stopping) throw new RpcError('ACCOUNT_BUSY', '正在处理账号操作，请稍后重试')
+    accountBusy = true
+    try { return await operation() } finally { accountBusy = false }
+  }
+  async function disconnectRemote() {
+    const previous = runtime
+    runtime = undefined
+    desktopLifetime.abort()
+    desktopLifetime = new AbortController()
+    control.resetConnections()
+    screenHost.pauseDesktop()
+    closeOperations()
+    await closeDesktopController()
+    await previous?.close()
+  }
+  async function connectRemote() {
+    const groupServers = new Map()
+    const deviceHost = {
+      connectionSource: 'linxiq',
+      describe: peer => describe(settings, connectors, peer.organization, browsers),
+      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
+      // A person's control ends with the connection it was taken on (the view closed or the network dropped).
+      onPeerClosed: peer => { groupServers.delete(peer.connectionId); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId) },
+      methods: {
+        ...screenMethods,
+        // The browsers' sessions (tabs of their linxiq group) and a person's own session in one of them.
+        ...Object.fromEntries(['screenSessions', 'screenStart'].map(name => [`deviceTools/${name}`, async (params, peer) => {
+          ownerAllows(peer)
+          return browserScreen(name, params?.request, peer)
+        }])),
+        /** What controllers list for this device (device_list): its connectors and whether their drivers are ready. */
+        'deviceTools/capabilities': () => {
+          const local = localCapabilities(process.env), switches = settings.connectors?.computer ?? {}
+          return { platform: local.platform, appVersion: VERSION, product: 'linxiq', shell: switches.exec === true, files: switches.files === true,
+            computer: local.computer === true, browser: browsers.list().length > 0, browsers: browsers.list().map(({ id, name }) => ({ id, name })), ...(local.unavailable ? { unavailable: local.unavailable } : {}) }
+        },
+        /** One MCP message for one connector: `{ connector, message }` → the JSON-RPC response (null for a notification). */
+        'link.mcp': async (params, peer) => {
+          const connector = params?.connector, message = params?.message
+          // A browser here (browser:<id>): the same owner switches, pause and record as the desktop.
+          if (typeof connector === 'string' && connector.startsWith('browser:')) {
+            if (peer.organization) throw new RpcError('PERMISSION_DENIED', '此连接只开放已授权的电脑工具')
+            const id = connector.slice('browser:'.length)
+            const session = message?.params?.arguments?.session
+            const target = { kind: 'browser', browser: id, name: browsers.list().find(item => item.id === id)?.name ?? id, ...(typeof session === 'string' ? { session } : {}) }
+            try {
+              return await operated(peer, message, target, async op => {
+                const args = message?.params?.arguments ?? {}, calling = message?.method === 'tools/call'
+                // Files of this computer into a page: only when its owner allows files, and only files the person here can read.
+                if (calling && args.action === 'upload') {
+                  const checked = await checkUpload(args.files, { filesAllowed: settings.connectors?.computer?.files === true, readable: paths => asPerson('readable', paths, readableFiles) })
+                  if (checked instanceof Error) return refused(message, checked.message)
+                }
+                // The browser is told who the operator is (its tab group and toolbar badge: name and colour).
+                const sent = op ? { ...message, params: { ...message.params, _meta: { ...message.params?._meta, 'linxiq.com/operator': coordinator.browserMeta(op, message.params?._meta?.['linxiq.com/operator']) } } } : message
+                const closing = args.action === 'close'
+                const reply = await control.guard(peer, connector, sent, () => coordinator.browserSession(id, session,
+                  () => browsers.call(id, 'link.mcp', { connector: 'browser', message: sent }, peerOf(peer), { timeoutMs: browserCallMs(message) }), { closing }))
+                // What only the desktop reaches goes with the browser window for link_computer.
+                return calling ? withDesktop(reply, { brand: browsers.list().find(item => item.id === id)?.brand, computer: settings.name, listWindows }) : reply
+              })
+            } catch (error) { throw toRpcError(fromBrowser(error)) }
+          }
+          let server = servers.get(connector)
+          if (peer.organization) {
+            if (connector !== 'computer') throw new RpcError('PERMISSION_DENIED', '此连接只开放已授权的电脑工具')
+            const { permissions, grantId } = peer.organization
+            if (message?.method === 'tools/call' && !organizationTool(message.params?.name, permissions)) throw new RpcError('PERMISSION_DENIED', '此工具未获组织授权')
+            server = groupServers.get(peer.connectionId)
+            if (!server) {
+              server = mcpServer({ name: 'linxiq-computer', version: VERSION, connector,
+                tools: () => [...connectors.connectors.get(connector).tools.values()].filter(tool => organizationTool(tool.name, permissions)),
+                call: async (name, args, options) => labelled(await connectors.call(connector, name, args, { ...options, organizationGrantId: grantId }), settings.name),
+              })
+              groupServers.set(peer.connectionId, server)
+            }
+          }
+          if (!server) throw Object.assign(new Error(`This device has no ${connector} connector`), { code: 'CONNECTOR_NOT_FOUND' })
+          // Refused while the owner paused remote control; every tool call goes into the local record.
+          const signal = peer.organization ? AbortSignal.any([desktopLifetime.signal, peer.signal]) : desktopLifetime.signal
+          const inner = message?.params?.arguments?.args
+          const target = message?.params?.name === 'computer' && Number.isSafeInteger(inner?.window_id) ? { kind: 'window', pid: inner.pid, window_id: inner.window_id } : { kind: 'computer' }
+          try {
+            return await operated(peer, message, target, async op => {
+              // The desktop driver session of this operator: its element tokens and screenshots are its own.
+              let sent = op && message.params?.name === 'computer' ? { ...message, params: { ...message.params, arguments: { ...message.params.arguments, session: coordinator.driverSession(op) } } } : message
+              // An action naming only an element_token goes to the window that token was read from.
+              let driverArgs = sent.params?.arguments?.args
+              if (sent.params?.name === 'computer' && driverArgs && typeof driverArgs === 'object' && typeof driverArgs.element_token === 'string' && !Number.isSafeInteger(driverArgs.pid)) {
+                const known = tokenWindow(sent.params.arguments.session ?? 'dsh', driverArgs.element_token)
+                if (known) { driverArgs = { ...driverArgs, ...known }; sent = { ...sent, params: { ...sent.params, arguments: { ...sent.params.arguments, args: driverArgs } } } }
+              }
+              // Input to a browser's window goes in the foreground: Chromium drops posted input on its own controls.
+              if (sent.params?.name === 'computer' && FOREGROUND_IN_BROWSERS.has(sent.params.arguments?.action) && driverArgs && typeof driverArgs === 'object' && driverArgs.delivery_mode === undefined
+                  && Number.isSafeInteger(driverArgs.pid) && await isBrowserPid(driverArgs.pid)) {
+                sent = { ...sent, params: { ...sent.params, arguments: { ...sent.params.arguments, args: { ...driverArgs, delivery_mode: 'foreground' } } } }
+              }
+              const reply = await control.guard(peer, connector, sent, async () => ({ message: await server(sent, { signal, caller: { deviceId: peer.deviceId, name: control.peerName(peer.deviceId) } }) }))
+              // Where this step acted: the operator's cursor on the HUD moves there (pointer.js).
+              if (op && message.params?.name === 'computer') pointers.seen(op, sent.params.arguments, reply)
+              // A read of a browser window: its page is better operated with the browser tool (once per operator and window).
+              return op && message.params?.name === 'computer' && message.params.arguments?.action === 'get_window_state' ? browserHint(reply, { browsers: browsers.list(), computer: settings.name, operator: op.id, seen: hinted }) : reply
+            })
+          }
+          // The controller (and its Agent) is told what the owner did (paused, disconnected, ended), not that something failed.
+          catch (error) { throw toRpcError(error) }
+        },
+        /** What the owner's tray shows, for a controller's device card: online, paused, who operates. Read-only. */
+        'link.status': () => {
+          const status = control.status()
+          return { version: status.version, name: status.name, paused: status.paused, switches: status.switches, active: status.active,
+            controllers: status.controllers.map(({ name, active, lastCallAt, lastTool }) => ({ name, active, lastCallAt, lastTool })),
+            blocked: status.blocked, screen: status.screen, views: status.views, browsers: browsers.list() }
+        },
+        /**
+         * Events of this computer after a cursor (takeovers, handbacks, 终止远控): `{ after, boot, waitMs }` →
+         * `{ boot, cursor, events }`, waiting up to 25 s for one. Read-only; a controller wakes the conversation
+         * that waits for a handback here (docs/device-connectors.md 7.2, issue #41).
+         */
+        'link.events': params => connectors.screens.events({ after: params?.after, boot: params?.boot, waitMs: params?.waitMs }),
+        /**
+         * Say something aloud on this computer (the Agent's `say` naming it): `{ text, audioBase64 }`, a WAV recording the
+         * home synthesized. Refused while the owner paused remote control; it goes into the local record like a tool call.
+         */
+        'link.say': async (params, peer) => {
+          const text = typeof params?.text === 'string' ? params.text.slice(0, 2000) : ''
+          const record = { jsonrpc: '2.0', method: 'tools/call', params: { name: 'say', arguments: { text } } }
+          try { return await control.guard(peer, 'speech', record, async () => playSpeech(params?.audioBase64, { log: line => console.warn(line) })) }
+          catch (error) { throw toRpcError(error) }
+        },
+        /** Update this computer from a controller (products/linxiq-computer/update.js): upload, then the installer runs after the answer. */
+        'link.update': async (params, peer) => {
+          const record = { jsonrpc: '2.0', method: 'tools/call', params: { name: 'update', arguments: { action: params?.stage } } }
+          try { return await control.guard(peer, 'update', record, async () => updater(params)) }
+          catch (error) { throw toRpcError(error) }
+        },
+        /**
+         * A person's control of one screen of this computer: take, release or state (state waits up to
+         * waitMs for a change after `version`). While a person holds a screen, Agent writes on it stop.
+         */
+        'link.screen': async (params, peer) => {
+          const { action = 'state', screen = 'desktop', from, version, waitMs, paused = false } = params ?? {}
+          const session = typeof screen === 'string' ? BROWSER_SCREEN.exec(screen) : null
+          if (session) {
+            const [, id, name] = session
+            const answer = await browsers.call(id, 'link.screen', { ...params, screen: `browser:${name}` }, peerOf(peer)).catch(error => { throw fromBrowser(error) })
+            return { ...answer, screen }
+          }
+          if (screen !== 'desktop') throw Object.assign(new Error('Unknown screen'), { code: 'INVALID_ARGUMENT' })
+          // A pause (暂停) belongs to the controlling device, not to one connection: it resumes after a reconnect.
+          const screens = connectors.screens, viewer = paused ? `pause:${peer.deviceId}` : peer.connectionId, label = typeof from === 'string' && from ? from : peer.deviceId
+          if (action === 'take') return { ...await screens.take('local', screen, { viewer, from: label, paused }), screen }
+          if (action === 'release') return { ...screens.release('local', screen, { viewer }), screen }
+          if (action !== 'state') throw Object.assign(new Error('Unknown screen action'), { code: 'INVALID_ARGUMENT' })
+          if (Number.isSafeInteger(version)) await screens.wait(version, Math.min(Number(waitMs) || 0, 25_000))
+          return { ...screens.status('local', screen), screen }
+        },
+        /**
+         * 终止 from a controller ends the desktop views and any takeover, then notifies the next desktop call.
+         */
+        'link.end': async (params, peer) => {
+          const by = typeof params?.from === 'string' && params.from ? params.from.slice(0, 80) : control.peerName(peer.deviceId)
+          // 终止 from one browser's screen dock: that browser only.
+          if (typeof params?.browser === 'string' && params.browser) return browsers.call(params.browser, 'link.end', { from: by }, peerOf(peer)).catch(error => { throw fromBrowser(error) })
+          // The browsers here end their takeovers too: one 终止 for the whole computer.
+          await Promise.all(browsers.list().map(browser => browsers.call(browser.id, 'link.end', { from: by }, peerOf(peer)).catch(() => {})))
+          return control.handle('terminate', { by })
+        },
+        /**
+         * An operator of this controller is done (`{ action: 'end', session }`: its Agent's plugin closed): it lets go of
+         * the browser sessions and windows it held and leaves the screen (coordinator.js).
+         */
+        'link.operator': (params, peer) => {
+          if (params?.action !== 'end' || typeof params.session !== 'string') throw new RpcError('INVALID_ARGUMENT', 'link.operator takes { action: "end", session }')
+          const gone = coordinator.find(peer.deviceId, params.session)
+          if (gone) pointers.forget(gone)
+          return { ended: coordinator.forget(gone) }
+        },
+        /** Start a browser here that has the extension but is not running: `{ browser }` (an ID from browsersClosed). */
+        'link.browserOpen': async (params, peer) => {
+          ownerAllows(peer)
+          const entry = closedBrowsers(browsers).find(item => item.id === params?.browser) ?? (browsers.list().find(item => item.id === params?.browser) ? { running: true } : null)
+          if (!entry) throw new RpcError('BROWSER_NOT_FOUND', `No browser ${params?.browser} with the linxiq extension on this computer`)
+          if (entry.running) return { opened: false, connected: true }
+          openBrowser(entry.brand, entry.profile, 'about:blank')
+          return { opened: true, connected: await browsers.waitFor(entry.id, 30_000) }
+        },
+        /** Reload a browser's extension from its files (after linxiq put a new version there): `{ browser }`. */
+        'link.reload': async (params, peer) => {
+          ownerAllows(peer)
+          const id = typeof params?.browser === 'string' ? params.browser : ''
+          return browsers.call(id, 'link.reload', {}, peerOf(peer)).catch(error => { throw fromBrowser(error) })
+        },
+      },
+    }
+    const methods = Object.fromEntries(Object.entries(deviceHost.methods).map(([name, handler]) => [name, (params, peer) => {
+      if (runtime !== current) throw new RpcError('AUTH_REQUIRED', '此设备的 Remote 连接已关闭')
+      if (peer.organization && !name.startsWith('deviceTools/screen') && name !== 'link.mcp') throw new RpcError('PERMISSION_DENIED', '此操作超出组织共享权限')
+      return handler(params, peer)
+    }]))
+    const current = new HostPluginRuntime({
+      enabled: true, serverUrl: settings.server, deviceName: settings.name, forceRelay: process.env.LINXIQ_FORCE_RELAY === '1',
+      rotatePinnedPeerKey: false, logLevel: 'info', reconnect: { enabled: true, initialDelayMs: 1000, maxDelayMs: 30_000, jitter: 0.2 },
+      hostControl: { enabled: true },
+    }, identities(settings), logger, {
+      clientVersion: LEGACY_CLIENT_VERSION,
+      connectionSource: deviceHost.connectionSource,
+      connectionsPerPeer: DEVICE_HOST_CONNECTIONS_PER_PEER,
+      capabilities: deviceHost.capabilities,
+      createPeerRouter: context => new DeviceHostRouter({ ...deviceHost, methods }, context, logger),
+      rtcFactoryProvider: options => loadNodeRtcFactory({ ...options, nativeNodeHint: process.env.DSH_REMOTE_NODE }),
+    })
+    runtime = current
+    try { await current.start() } catch (e) {
+      runtime = undefined
+      await current.close().catch(() => {})
+      throw e
+    }
+  }
+  const stop = async () => {
+    if (stopping) return
+    stopping = true
+    closeOperations()
+    browsers.close()
+    pet.close()
+    try { await runtime?.close() } finally { process.exit(0) }
+  }
+  try { await control.start() } catch (e) {
+    if (e.code === 'EADDRINUSE') { console.error('This linxiq home is already running.'); process.exit(73) }
+    throw e
+  }
+  // The browser extension here learns which computer it is on (the account tags the browser with it). When none of the
+  // usual loopback ports can be used (reserved by the system), the port goes into each extension folder's link.json.
+  let loopbackPort
+  const syncLinkPorts = () => {
+    try {
+      for (const browser of scanBrowsers()) for (const profile of browser.profiles) {
+        if (!profile.byLinxiq || !profile.path) continue
+        try { if (linkPort(profile.path, loopbackPort)) console.log(`browsers: ${browser.name} ${profile.dir}: loopback port ${loopbackPort ?? 'usual'} in link.json`) }
+        catch (error) { console.warn(`browsers: could not write the port for ${profile.id}: ${error.message}`) }
+      }
+    } catch (error) { console.warn(`browsers: ${error.message}`) }
+  }
+  serveComputerId(async () => settings.server ? { deviceId: (await identities(settings).loadOrCreate(settings.name)).deviceId, name: settings.name } : null,
+    line => console.log(line), { upgrade: (request, socket, head) => browsers.upgrade(request, socket, head),
+      onPort: port => { loopbackPort = COMPUTER_PORTS.includes(port) ? undefined : port; syncLinkPorts() } })
+  // The person's folders appear when they sign in (a service starts before that): look again now and then.
+  setInterval(syncLinkPorts, 60_000).unref?.()
+  // The tray's 浏览器 page: the browsers here, the extension in each profile, connected or not; install into one.
+  const installing = new Set()
+  control.browsers = {
+    browsers: () => {
+      const connected = new Map(browsers.list().map(item => [item.id, item]))
+      return { browsers: scanBrowsers().map(browser => ({ ...browser, profiles: browser.profiles.map(profile => ({ ...profile, connected: connected.has(profile.id), ...(connected.get(profile.id)?.version ? { version: connected.get(profile.id).version } : {}), installing: installing.has(profile.id) })) })),
+        shipped: (() => { try { return JSON.parse(readFileSync(join(extensionSource(), 'manifest.json'), 'utf8')).version } catch { return null } })() }
+    },
+    /** An unpacked extension already loaded from `folder` (a development install): give it linxiq's files and link.json. */
+    browserAdopt: async ({ brand, profile = 'Default', profileName, folder } = {}) => {
+      if (typeof brand !== 'string' || !/^[a-z]{2,16}$/.test(brand) || typeof folder !== 'string' || !folder) throw new Error('Name the browser (brand) and the extension folder')
+      const done = prepareExtension({ home, token: browsers.token(), brand, profile, profileName, folder, port: loopbackPort })
+      return { ...done, connected: await browsers.waitFor(done.id, 0) }
+    },
+    browserInstall: async ({ brand, profile = 'Default', profileName } = {}) => {
+      if (typeof brand !== 'string' || !/^[a-z]{2,16}$/.test(brand)) throw new Error('Name the browser (brand: edge, chrome …)')
+      const id = `${brand}-${profile}`.toLowerCase().replace(/[^a-z0-9]+/g, '-')
+      if (installing.has(id)) throw new Error('Already installing into this browser profile')
+      installing.add(id)
+      try {
+        const sdk = process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop
+        const desktop = async (tool, args) => desktopAction({ tool, args, sdk, session: 'linxiq-install' })
+        return await installExtension({ desktop, connected: (which, ms) => browsers.waitFor(which, ms), home, token: browsers.token(), brand, profile, profileName, port: loopbackPort, log: line => console.log(line) })
+      } finally { installing.delete(id) }
+    },
+  }
+  // The tray's 浏览器 window: these browsers, installing the extension, 登录同步 (browsers-window.js).
+  const browsersWindow = createBrowsersWindow({ hub: browsers, list: () => control.browsers.browsers(), install: request => control.browsers.browserInstall(request),
+    sites: () => Array.isArray(settings.browserSites) && settings.browserSites.length ? settings.browserSites : DEFAULT_SITES, log: line => console.log(line) })
+  control.browsers.browsersWindow = () => browsersWindow.open()
+  // The same from the command line (`linxiq browsers signins | sync <site> <from> <to,…>`).
+  control.browsers.browserSignIns = () => browsersWindow.signIns()
+  control.browsers.browserSync = async ({ site, from, to } = {}) => ({ result: await browsersWindow.sync(String(site ?? ''), String(from ?? ''), Array.isArray(to) ? to.map(String) : []) })
+  // A new linxiq version brings a new extension: the folders it installed get the new files and reload.
+  const newerVersion = (a, b) => {
+    const parts = version => String(version ?? '').split(/[.-]/).map(part => Number.parseInt(part, 10) || 0)
+    const [x, y] = [parts(a), parts(b)]
+    for (let index = 0; index < Math.max(x.length, y.length); index++) if ((x[index] ?? 0) !== (y[index] ?? 0)) return (x[index] ?? 0) > (y[index] ?? 0)
+    return false
+  }
+  const refreshExtensions = () => {
+    let shipped
+    try { shipped = JSON.parse(readFileSync(join(extensionSource(), 'manifest.json'), 'utf8')).version } catch { return }
+    for (const browser of scanBrowsers()) for (const profile of browser.profiles) {
+      if (!profile.byLinxiq || profile.path !== extensionFolder(home, profile.id)) continue
+      try {
+        const current = JSON.parse(readFileSync(join(profile.path, 'manifest.json'), 'utf8')).version
+        // Only a newer extension replaces the one there (one updated on its own stays until linxiq ships a newer one).
+        if (!newerVersion(shipped, current)) continue
+        prepareExtension({ home, token: browsers.token(), brand: browser.brand, profile: profile.dir, profileName: profile.name, folder: profile.path, port: loopbackPort })
+        console.log(`browsers: ${browser.name} ${profile.dir}: extension ${current} → ${shipped}`)
+        void browsers.call(profile.id, 'link.reload', {}, null).catch(() => {})
+      } catch (error) { console.warn(`browsers: could not refresh ${profile.id}: ${error.message}`) }
+    }
+  }
+  setTimeout(refreshExtensions, 5_000).unref?.()
+  control.account = {
+    login: ({ account, password: secret, server, name }) => changeAccount(async () => {
+      if (settings.server && runtime && !runtime.hostStatus().accountRequired) throw new RpcError('ALREADY_SIGNED_IN', '当前已登录 Remote，请先退出再切换账号')
+      await finishLogout(settings)
+      const next = await authorize({ account, password: secret, server, name, previous: settings })
+      if (runtime) await disconnectRemote()
+      Object.assign(settings, next.settings)
+      await ensureController()
+      await connectRemote()
+      return { ok: true, account: settings.account, server: settings.server, name: settings.name }
+    }),
+    logout: () => changeAccount(async () => {
+      beginLogout(settings)
+      await disconnectRemote()
+      return finishLogout(settings)
+    }),
+    signin: params => accountWindow.open(params ?? {}),
+  }
+  const accountWindow = createAccountWindow({
+    settings: () => settings, defaults: () => ({ server: defaultServer(settings), name: defaultName() }),
+    login: credentials => control.account.login(credentials), logout: () => control.account.logout(),
+    signedIn: () => Boolean(settings.server), account: () => runtime?.hostStatus().account, log: line => console.log(line),
+  })
+  process.once('SIGINT', stop); process.once('SIGTERM', stop)
+  control.agents = {
+    /**
+     * An Agent on this computer (`linxiq mcp --as <name>`) signs in with this computer's own sign-in, no
+     * password: a controller role of its own, registered with register-owned-role into <home>/agents/<name>.
+     * This computer's tokens stay in this process; the Agent gets only its own identity and credentials.
+     */
+    signIn: async ({ name, renew = false } = {}) => {
+      if (typeof name !== 'string' || !AGENT_NAME.test(name)) throw new RpcError('INVALID_AGENT', 'An Agent name is a short lowercase name, such as claude-code or codex')
+      if (!settings.server || !runtime) throw new RpcError('NOT_SIGNED_IN', 'linxiq on this computer is not signed in to Remote')
+      // A service install's runtime is SYSTEM; the Agent runs as the person, so its sign-in goes in their own folder.
+      const person = SERVICE ? desktopSession()?.localAppData : null
+      const agentHome = join(person ? join(person, 'linxiq') : home, 'agents', name), agentSettingsFile = join(agentHome, 'settings.json')
+      let agentSettings = {}
+      try { agentSettings = JSON.parse(readFileSync(agentSettingsFile, 'utf8')) } catch {}
+      const displayName = agentSettings.controller?.server === settings.server && agentSettings.controller?.name || `${hostname()}-${name}`
+      const directory = serverStorageDirectory(join(agentHome, 'remote'), settings.server, 'client')
+      const clientApi = new ClientServerApi(settings.server, new ServerCredentialStore(directory))
+      clientApi.connectionSource = linkConnectionSource(name)
+      try {
+        const identities = new IdentityStore({ directory })
+        let identity = await identities.loadOrCreate(displayName)
+        clientApi.bindIdentity(identity)
+        // renew: the Agent's calls are refused although it has a sign-in. Ask the Server with it; when the Server
+        // no longer takes it (removed, revoked, past its 30 days), drop it and sign the Agent in again below.
+        if (renew === true && await clientApi.hasStoredAuthorization()) {
+          try { await clientApi.readIdentity() }
+          catch (error) { if (!AGENT_AUTH_LOST.has(error?.code)) throw error; await clientApi.clearAuthorization() }
+        }
+        if (!await clientApi.hasStoredAuthorization()) {
+          const access = await runtime.hostAccessToken()
+          try {
+            await clientApi.authorizeOwnedRole(identity, access, settings.account)
+          } catch (error) {
+            // An Agent removed on the Server (device management) cannot come back under its old identity: start a
+            // new one, as a password sign-in does.
+            if (error?.code !== 'DEVICE_REVOKED') throw error
+            identity = await identities.reset(displayName)
+            clientApi.bindIdentity(identity)
+            await clientApi.authorizeOwnedRole(identity, access, settings.account)
+          }
+        }
+      } finally { clientApi.close() }
+      mkdirSync(agentHome, { recursive: true, mode: 0o700 })
+      writeFileAtomic(agentSettingsFile, JSON.stringify({ ...agentSettings, version: 1, controller: { server: settings.server, name: displayName } }, null, 2) + '\n', 0o600)
+      console.log(`Agent ${name} signed in with this computer's account as "${displayName}".`)
+      return { ok: true, agent: name, name: displayName, server: settings.server }
+    },
+  }
+  control.desktop = {
+    peers: () => viewer.peers(),
+    view: async ({ deviceId, control }) => { const { session: _session, ...opened } = await viewer.open(deviceId, { control: control !== false }); return opened },
+    views: () => viewer.list(),
+  }
+  if (settings.server || settings.pendingLogout) {
+    await changeAccount(settings.server ? async () => { await ensureController(); await connectRemote() } : () => finishLogout(settings))
+      .catch(() => console.warn('Remote account state needs attention: run linxiq login.'))
+  }
+  autoUpdate.start()
+
+}
+
+/** Install or repair the pinned desktop driver (Cua) in this runtime's home. */
+/**
+ * `session-host`: started by the linxiq service in the signed-in person's session, as that person (windows/service),
+ * with the runtime's link in LINXIQ_SESSION_PORT and LINXIQ_SESSION_TOKEN. It starts the runtime's desktop
+ * programs here, answers file access with the person's rights, serves the tray's control pipe and starts the tray.
+ */
+async function sessionHost() {
+  const port = Number(process.env.LINXIQ_SESSION_PORT), token = process.env.LINXIQ_SESSION_TOKEN
+  // Not handed on to the programs it starts.
+  delete process.env.LINXIQ_SESSION_TOKEN; delete process.env.LINXIQ_SESSION_PORT
+  if (!Number.isSafeInteger(port) || !token) { console.error('session-host is started by the linxiq service'); process.exit(2) }
+  // The screen host (SYSTEM in the session on the screen) runs only the screen streamer: no tray, no files.
+  const role = process.env.LINXIQ_HOST_ROLE === 'screen' ? 'screen' : 'person'
+  delete process.env.LINXIQ_HOST_ROLE
+  const user = role === 'screen' ? 'SYSTEM' : [process.env.USERDOMAIN, process.env.USERNAME].filter(Boolean).join('\\') || null
+  const tray = role === 'person' ? process.env.LINXIQ_TRAY : null
+  await runSessionHost({
+    port, token, role, session: Number(process.env.LINXIQ_SESSION_ID) || null, user,
+    folders: role === 'screen' ? {} : { profile: homedir(), desktop: await desktopFolder().catch(() => null) },
+    handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles },
+    log: line => console.log(line),
+    // The tray, once per session (it refuses a second copy of itself).
+    onReady: () => { if (tray && existsSync(tray)) spawnDetached(tray).catch(error => console.warn(`tray: ${error.message}`)) },
+  })
+  process.exit(0)
+}
+
+function spawnDetached(file, args = []) {
+  return import('node:child_process').then(({ spawn }) => spawn(file, args, { detached: true, stdio: 'ignore', windowsHide: false }).unref())
+}
+
+async function drivers() {
+  const manifests = join(home, 'device-drivers', 'manifests')
+  mkdirSync(manifests, { recursive: true })
+  writeFileSync(join(manifests, 'package.json'), JSON.stringify(driverPackage, null, 2))
+  writeFileSync(join(manifests, 'package-lock.json'), JSON.stringify(driverLock, null, 2))
+  const result = await installManagedDeviceDrivers({ home, files: manifests })
+  console.log(JSON.stringify({ desktop: result.desktop, reused: result.reused === true }, null, 2))
+}
+
+async function status() {
+  const settings = readSettings()
+  const store = settings?.server ? identities(settings) : null
+  const identity = store && existsSync(join(store.directory, 'device.json')) ? await store.loadOrCreate(settings.name) : null
+  const installed = managedDeviceDrivers()
+  console.log(JSON.stringify({ device: settings?.server ? { server: settings.server, name: settings.name, deviceId: identity?.deviceId ?? null, machineId: settings.machineId, connectors: settings.connectors } : 'not signed in (linxiq login)',
+    controller: settings?.controller ?? 'not signed in (linxiq connect)', home,
+    drivers: installed.desktop ? { desktop: installed.desktopVersion } : `not installed (linxiq drivers installs Cua ${DEVICE_DRIVER_VERSIONS.desktop})`,
+    // dsh-screen comes with the installer (screen video); without it the live view falls back to screenshots.
+    screen: (() => { try { return JSON.parse(readFileSync(join(home, 'device-drivers', 'screen', 'screen.json'), 'utf8')).version } catch { return 'not installed (comes with the installer)' } })() }, null, 2))
+}
+
+/** Commands print only errors; LINXIQ_VERBOSE=1 shows the connection log on stderr. */
+const quietLogger = () => process.env.LINXIQ_VERBOSE === '1'
+  ? new SafeLogger({ debug: line => console.error(`${new Date().toISOString().slice(17, 23)} ${line}`), info: line => console.error(`${new Date().toISOString().slice(17, 23)} ${line}`), warn: line => console.error(line), error: line => console.error(line) }, 'debug', 'dsh-remote')
+  : new SafeLogger({ debug: () => {}, info: () => {}, warn: () => {}, error: line => console.error(line) }, 'warn', 'dsh-remote')
+
+async function controller() {
+  const settings = readSettings() ?? {}
+  const role = settings.controller
+  if (!role?.server) fail(`Sign in as a controller first: linxiq connect${agentName ? ` --as ${agentName}` : ''}`)
+  const link = new LinkController({ home, server: role.server, name: role.name ?? hostname(), logger: quietLogger(), connectionSource: linkConnectionSource(agentName) })
+  await link.start()
+  return link
+}
+
+/** This Agent's controller sign-in through this computer's running, signed-in linxiq; null when it is not running. */
+function signInThroughLinxiq({ renew = false } = {}) {
+  return requestControl('agentSignIn', { name: agentName, ...(renew ? { renew: true } : {}) }, baseHome)
+}
+
+async function connect() {
+  // An Agent on a computer whose linxiq is signed in takes that sign-in (no password), unless an account is named.
+  if (agentName && !option('--account') && !option('--server')) {
+    const through = await signInThroughLinxiq().catch(error => { console.error(`linxiq on this computer did not sign the Agent in: ${error.message}`); return null })
+    if (through) { console.log(`Signed in with this computer's linxiq account as "${through.name}".`); return }
+  }
+  const settings = readSettings() ?? {}
+  const server = new URL(option('--server') || settings.controller?.server || settings.server || process.env.LINXIQ_SERVER || DEFAULT_SERVER).origin
+  const account = option('--account') || await ask('Account (email): ')
+  const secret = await password()
+  if (!account || !secret) fail('An account and a password are required')
+  const name = option('--name') || settings.controller?.name || `${hostname()}-${agentName ?? 'controller'}`
+  writeSettings({ ...settings, version: 1, controller: { server, name } })
+  const link = await controller()
+  try { await link.signIn(account, secret) } catch (error) { fail(`Sign-in failed: ${error.message}`) }
+  console.log(`Signed in to ${server} as ${account}; controller "${name}".`)
+  await link.close()
+}
+
+/** LINXIQ_TIMING=1 prints how long each step of a command took (stderr). */
+const started = Date.now()
+const timing = label => { if (process.env.LINXIQ_TIMING === '1') console.error(`[${((Date.now() - started) / 1000).toFixed(2)}s] ${label}`) }
+
+async function withController(fn) {
+  const link = await controller()
+  timing('controller started')
+  try { await fn(link) } catch (error) { console.error(error.message); process.exitCode = 1 } finally { await link.close() }
+  process.exit(process.exitCode ?? 0)
+}
+
+const positional = process.argv.slice(3).filter((value, i, all) => !value.startsWith('--') && !(i > 0 && all[i - 1].startsWith('--')))
+
+/** A device, or a browser on a computer (<computer>/<browser>): the device to call and the connector there. */
+async function target(link, device, connector) {
+  if (!String(device).includes('/')) return { target: await link.resolve(device), connector }
+  const { computer, browser } = await link.resolveBrowser(device)
+  return { target: computer, connector: browser.connector }
+}
+const command = process.argv[2]
+if (command === 'login' || command === 'logout') {
+  await (command === 'login' ? login() : logout())
+  // Opened from the tray in its own console window: keep the result on screen until a key.
+  if (process.argv.includes('--wait-key')) { await ask('按回车键关闭此窗口…'); process.exit() }
+}
+else if (command === 'join') await joinAccount()
+else if (command === 'start') await start()
+else if (command === 'session-host') await sessionHost()
+else if (command === 'status') await status()
+else if (command === 'daemon') await supervise({ home, args: process.argv.slice(3) })
+else if (command === 'drivers') await drivers()
+else if (command === 'control') {
+  // The tray's requests from a terminal: status | pause | resume | disconnect | switches '{"exec":true}' | checkUpdate.
+  const [method = 'status', json] = positional
+  const request = method === 'resume' ? ['pause', { paused: false }] : method === 'pause' ? ['pause', { paused: true }] : [method, json ? JSON.parse(json) : {}]
+  const socket = connectSocket(announcedPipe(home))
+  socket.on('error', error => fail(`The runtime is not running (${error.code ?? error.message})`))
+  socket.write(JSON.stringify({ id: 1, method: request[0], params: request[1] }) + '\n')
+  createInterface({ input: socket }).once('line', line => { const reply = JSON.parse(line); console.log(JSON.stringify(reply.result ?? { error: reply.error }, null, 2)); process.exit(reply.error ? 1 : 0) })
+}
+else if (command === 'connect') await connect()
+else if (command === 'browsers') {
+  // The browsers on this computer (the running runtime answers): list, or install the extension into one profile.
+  const [action, brand, profile] = positional
+  try {
+    const reply = action === 'install' ? await requestControl('browserInstall', { brand, profile: profile || 'Default' }, home, 180_000)
+      : action === 'adopt' ? await requestControl('browserAdopt', { brand, profile: profile || 'Default', folder: positional[3] }, home, 30_000)
+      : action === 'signins' ? await requestControl('browserSignIns', {}, home, 30_000)
+      : action === 'sync' ? await requestControl('browserSync', { site: positional[1], from: positional[2], to: String(positional[3] ?? '').split(',').filter(Boolean) }, home, 60_000)
+      : await requestControl('browsers', {}, home, 10_000)
+    if (reply === null) fail('linxiq is not running on this computer')
+    console.log(JSON.stringify(reply, null, 2))
+  } catch (error) { fail(error.message) }
+}
+else if (command === 'mcp') {
+  // This Agent's own controller identity (--as), one connection per device for this process. Devices keep
+  // several connections of one identity, so the Agent's other sessions (other processes) do not knock it off.
+  // Signing in is the person's step in a terminal: until then every tool answers with the exact command.
+  const quoted = [process.execPath, process.argv[1]].map(part => /[\s"']/.test(part) ? `"${part}"` : part)
+  // PowerShell runs a quoted program only after the call operator.
+  const signIn = `${process.platform === 'win32' && quoted[0].startsWith('"') ? '& ' : ''}${quoted.join(' ')} connect${agentName ? ` --as ${agentName}` : ''}`
+  let link = null, opening = null
+  const signedIn = () => {
+    if (link) return Promise.resolve(link)
+    opening ??= (async () => {
+      // Not signed in yet: with linxiq signed in on this computer, the Agent signs in through it (no password).
+      if (!readSettings()?.controller?.server) {
+        const through = agentName ? await signInThroughLinxiq().catch(error => error) : null
+        if (!readSettings()?.controller?.server) {
+          const why = through instanceof Error ? ` (linxiq on this computer: ${through.message})` : ''
+          throw new Error(`This Agent is not signed in to linxiq yet${why}. Ask the person to sign in linxiq on this computer, or to run this in a terminal (it asks for the account and password there), then try again:\n${signIn}`)
+        }
+      }
+      return (link = await controller())
+    })().catch(error => { opening = null; throw error })
+    return opening
+  }
+  // A running process can lose its sign-in (agent-auth.js): a refused call signs the Agent in again through linxiq
+  // Link on this computer and is tried once more on a new connection.
+  const healed = healing({
+    open: signedIn,
+    drop: async stale => { if (link === stale) { link = null; opening = null } await stale?.close().catch(() => {}) },
+    signInAgain: () => agentName ? signInThroughLinxiq({ renew: true }) : Promise.resolve(null),
+    help: `Ask the person to sign in linxiq on this computer, or to run this in a terminal (it asks for the account and password there), then try again:\n${signIn}`,
+  })
+  const preview = createAgentPreview({
+    controller: signedIn, name: agentName ?? 'Agent',
+    canUseDesktop: async device => {
+      const local = await requestControl('status', {}, baseHome, 1000)
+      if (!local?.online || local.server !== (await signedIn()).status().serverUrl) return false
+      const peers = await requestControl('peers', {}, baseHome, 2000)
+      return Array.isArray(peers) && peers.some(peer => peer.deviceId === device.deviceId && peer.online === true)
+    },
+    openDesktop: device => requestControl('view', { deviceId: device.deviceId, control: false }, baseHome, 35_000),
+    log: line => { if (process.env.LINXIQ_VERBOSE === '1') console.error(line) },
+  })
+  const openJevSettings = () => new JevSettingsStore(jevConfigFile(jevEnvironment))
+  try {
+    await serveLocalMcp({ version: VERSION, preview, openJevSettings, controller: {
+      home,
+      devices: healed((link, options) => link.devices(options)),
+      resolve: healed((link, name) => link.resolve(name)),
+      resolveBrowser: healed((link, name) => link.resolveBrowser(name)),
+      tools: healed((link, deviceId, connector) => link.tools(deviceId, connector)),
+      call: healed((link, deviceId, connector, name, args, options) => link.call(deviceId, connector, name, args, options)),
+    } })
+  } finally {
+    preview?.close()
+    await link?.close()
+  }
+  process.exit(0)
+}
+else if (command === 'devices') await withController(async link => {
+  for (const device of await link.devices({ describe: process.argv.includes('--describe') })) {
+    const connectors = device.describe?.connectors?.map(c => `${c.type}(${c.tools.join(',')})`).join(' ') ?? ''
+    console.log([device.online ? '●' : '○', device.name, device.deviceId, device.platform, device.describe?.product ?? '', connectors, device.describeError ? `(${device.describeError})` : ''].filter(Boolean).join('  '))
+    // The browsers on it (the linxiq extension, reached through the computer): <computer>/<browser>.
+    for (const browser of device.describe?.browsers ?? []) console.log(['  ●', `${device.name}/${browser.name}`, browser.connector, browser.version ?? ''].filter(Boolean).join('  '))
+  }
+})
+else if (command === 'tools') await withController(async link => {
+  const [device, connector] = positional
+  const routed = await target(link, device, connector)
+  for (const tool of (await link.tools(routed.target.deviceId, routed.connector)).tools) console.log(`${tool.name}: ${tool.description.slice(0, 160)}…`)
+})
+else if (command === 'call') await withController(async link => {
+  const [device, connector, name, json] = positional
+  const routed = await target(link, device, connector)
+  timing('device resolved')
+  await link.connect(routed.target.deviceId)
+  timing('connected')
+  const result = await link.call(routed.target.deviceId, routed.connector, name, json ? JSON.parse(json) : {})
+  timing('called')
+  const out = option('--out') || join(tmpdir(), 'linxiq')
+  for (const item of result.content ?? []) {
+    if (item.type === 'text') console.log(item.text)
+    else if (item.type === 'image') {
+      mkdirSync(out, { recursive: true })
+      const file = join(out, `${Date.now()}-${randomUUID().slice(0, 6)}.${item.mimeType === 'image/jpeg' ? 'jpg' : 'png'}`)
+      writeFileSync(file, Buffer.from(item.data, 'base64'))
+      console.log(`[image] ${file}`)
+    }
+  }
+  if (result.isError) process.exitCode = 1
+})
+else if (command === 'screen') await withController(async link => {
+  const [device, action = 'state'] = positional
+  const target = await link.resolve(device)
+  const screen = option('--screen') || 'desktop'
+  console.log(JSON.stringify(await link.screen(target.deviceId, { action, screen, from: link.name })))
+  const hold = Number(option('--hold') || 0)
+  if (action === 'take' && hold > 0) {
+    await new Promise(done => setTimeout(done, hold * 1000))
+    console.log(JSON.stringify(await link.screen(target.deviceId, { action: 'release', screen })))
+  }
+})
+else if (command === 'view') await withController(async link => {
+  const [device] = positional
+  if (!device) throw new Error('Usage: linxiq view <device> [--view-only]')
+  const viewer = createDesktopViewer({ controller: async () => link, name: link.name, log: line => console.error(line) })
+  // --view-only: watch without taking control (the person there keeps their keyboard and mouse).
+  const { session } = await viewer.open(device, { control: !process.argv.includes('--view-only') })
+  console.error(`closed: ${await session.done()}`)
+})
+else if (command === 'update') await withController(async link => {
+  const [device, installer] = positional
+  if (!device || !installer) throw new Error('Usage: linxiq update <device> <setup.exe on this computer | absolute path on that computer>')
+  const target = await link.resolve(device)
+  const before = await link.linkStatus(target.deviceId)
+  const boot = async () => (await link.events(target.deviceId, { waitMs: 0 })).boot
+  const bootBefore = await boot()
+  let started
+  if (existsSync(installer)) {
+    const bytes = readFileSync(installer), sha256 = createHash('sha256').update(bytes).digest('hex')
+    await link.update(target.deviceId, { stage: 'begin', size: bytes.length, sha256 })
+    const CHUNK = 1024 * 1024
+    for (let offset = 0; offset < bytes.length; offset += CHUNK) {
+      await link.update(target.deviceId, { stage: 'chunk', offset, data: bytes.subarray(offset, offset + CHUNK).toString('base64') })
+      process.stdout.write(`\ruploaded ${Math.min(offset + CHUNK, bytes.length)} / ${bytes.length}`)
+    }
+    process.stdout.write('\n')
+    started = await link.update(target.deviceId, { stage: 'install', sha256 })
+  } else started = await link.update(target.deviceId, { stage: 'install', path: installer })
+  console.log(`${target.name}: installer started (was ${started.from}); waiting for it to come back…`)
+  const deadline = Date.now() + 5 * 60_000
+  await new Promise(done => setTimeout(done, 15_000))
+  while (Date.now() < deadline) {
+    try {
+      link.drop(target.deviceId)
+      if (await boot() !== bootBefore) { console.log(`${target.name}: ${before.version} → ${(await link.linkStatus(target.deviceId)).version}`); return }
+    } catch { /* still restarting */ }
+    await new Promise(done => setTimeout(done, 5_000))
+  }
+  console.log(`${target.name}: not back within 5 minutes; check the computer`); process.exitCode = 1
+})
+else if (command === 'reload') await withController(async link => {
+  const [device] = positional
+  if (!device) throw new Error('Usage: linxiq reload <computer>/<browser>')
+  const { computer, browser } = await link.resolveBrowser(device)
+  await link.reload(computer.deviceId, browser.id)
+  const deadline = Date.now() + 60_000
+  while (Date.now() < deadline) {
+    await new Promise(done => setTimeout(done, 3_000))
+    try {
+      const now = ((await link.describe(computer.deviceId)).browsers ?? []).find(item => item.id === browser.id)
+      if (now && now.version) { console.log(`${computer.name}/${now.name}: reloaded, ${now.version}`); return }
+    } catch { /* the computer is busy; ask again */ }
+  }
+  console.log(`${computer.name}/${browser.name}: not back within a minute`); process.exitCode = 1
+})
+else { console.log('Usage: linxiq login | logout | join | start | daemon | status | drivers | connect | devices [--describe] | tools <device> <connector> | call <device> <connector> <tool> [<json>] [--out <dir>] | screen <device> take|release|state [--screen <screen>] [--hold <seconds>] | update <device> <setup.exe> | reload <computer>/<browser> | browsers [install <brand> [profile] | adopt <brand> <profile> <folder> | signins | sync <site> <from> <to,…>]'); process.exitCode = command ? 1 : 0 }

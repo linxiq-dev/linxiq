@@ -1,0 +1,25 @@
+{
+  "name": "linxiq-workspace",
+  "version": "0.6.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@11.28.5",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "scripts": {
+    "check": "node scripts/check.mjs",
+    "build": "pnpm build:computer && pnpm build:browser && pnpm build:server && pnpm build:agent",
+    "build:computer": "node products/linxiq-computer/build.mjs",
+    "build:browser": "node products/linxiq-browser/build.mjs",
+    "build:server": "pnpm --filter @local/remote-server build",
+    "build:agent": "node products/linxiq-computer/agent-plugin/build.mjs",
+    "sdk:pack": "node scripts/sdk-pack.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "typescript": "5.9.3",
+    "werift": "0.26.0"
+  }
+}

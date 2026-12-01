@@ -1,0 +1,192 @@
+# linxiq（灵栖）
+
+linxiq connects this computer and explicitly shared local services to its Remote account. Desktop control uses the `computer` connector. Browsers are devices of their own, through the linxiq browser extension (`products/linxiq-browser`), not part of this runtime. The design is in [`docs/device-connectors.md`](../../docs/device-connectors.md); this file covers using, building and testing it.
+
+## Parts
+
+| Part | File | Runs on |
+| --- | --- | --- |
+| Runtime | `main.mjs` → `.artifacts/linxiq/linxiq.mjs` (one file, `node build.mjs`) | every linxiq computer, signed in as a device host and, from that sign-in, as a controller of the account's other computers |
+| Connectors | `connectors.js`, `mcp.js` | inside the runtime: one MCP server per connector, reached over `link.mcp` |
+| Owner control and record | `control.js` | inside the runtime: control pipe for the tray, `audit.jsonl` |
+| Cards | `cards.js`, `card/` (Rust + WebView2/WKWebView: `linxiq-card`, DivKit Web 33.11.0 in `core/shared/vendor/divkit`, shared with DSH's web conversation) | `show_card`: DivKit cards an Agent puts anywhere on this screen; the person's button goes back to it |
+| Desktop pet | `pet.js`, `pet/` (Rust: `linxiq-pet`; Windows a native layered window, `pet/src/native.rs` + `behavior.rs`; macOS a WKWebView with the page in `pet/page`) | 小糯米 on this screen, off until switched on in the tray; her character frames download on request (`pet/publish.sh`), not in the installers |
+| Remote desktop | `viewer.js`, `view/` (Rust: `linxiq-view`) | a remote computer's screen in a native window (hardware decoding, keyboard and mouse); the computers are listed in the tray |
+| Tray | `tray/` (Rust, Windows and macOS) | sign-in, 远程桌面 (the account's computers), pause desktop control, who operates; the desktop HUD on Windows |
+| Mac app | `macos/bundle.sh` | `linxiq.app`: tray, windows, dsh-screen and the runtime (no Docker) |
+| Installer | `windows/build.ps1` (NSIS, built natively on Windows, no Docker) | Windows, per user, no administrator rights |
+| Agent plugin | `agent-plugin/`, `controller.js`, `local-mcp.js` | any computer: `linxiq mcp --as <agent>` for Claude Code, Codex and others, each Agent its own controller identity |
+
+DSH controls linxiq computers through the device-tools plugin (`device_desktop`, `device_exec`, `device_files` forward to `link.mcp`). Intents, `find` and goals are decided in DSH, which observes and acts through the same computer connector.
+
+## Commands
+
+```
+linxiq login [--server <url>] [--account <email>] [--name <name>]   sign this computer in (default server: the production Remote)
+linxiq logout                        sign this computer out of Remote
+linxiq join --code-file <path>       register a new headless host with a one-time Remote join code
+linxiq start                         run the background host
+linxiq daemon                        supervise the host independently of the Windows tray
+linxiq status                        sign-in, connectors, drivers
+linxiq drivers                       install or repair the pinned desktop driver
+linxiq control [status | pause | resume | disconnect | switches <json>]
+linxiq view <device> [--view-only]   that computer's screen in a window (linxiq-view)
+linxiq connect / devices / tools / call / screen / mcp          the controller side
+```
+
+The Windows installer registers separate start-up entries for the background host and tray. Both start after Windows sign-in; quitting the tray leaves the background host running. On a headless Linux host, let systemd run `start` at boot.
+
+## 远程桌面（任意两台互相看、互相控）
+
+装了 linxiq 的电脑不分主控和被控：每台都以设备身份登录，运行时启动时再用这个登录给本机注册一个主控身份（`register-owned-role`，不需要再输密码，存在 `remote/<server>/client`），所以每台都能打开账号里的其他电脑。托盘菜单「远程桌面」里列出账号下的电脑（离线的置灰），点一台就打开它的画面窗口；命令行是 `linxiq view <设备>`。
+
+- **画面**：窗口里的 GStreamer `webrtcbin` 发 offer（H.264、TWCC、NACK/PLI、trickle ICE），对方的 dsh-screen 应答；媒体在两台之间直连（局域网、P2P，必要时走这条链接的 TURN）。解码优先硬件（macOS VideoToolbox，Windows D3D11 / NVDEC / Quick Sync），NV12 用 wgpu 画到窗口。
+- **键鼠**：输入通道是运行时开的 WebRTC 数据通道 `input`，由对方运行时应答，消息格式见 dsh-screen README。打开窗口即接管对方屏幕（对方的 Agent 写操作暂停），工具栏可交还；Mac 看 Windows / Linux 时 ⌘ 映射为 Ctrl。
+- **键鼠**（0.5.5 起）：被控端是 Windows 时按扫描码注入，用对方自己的键盘布局和输入法，所有按键可用；Windows 上远程窗口有焦点且在控制时，Win、Alt+Tab、Alt+F4、Ctrl+Esc、Alt+Esc、Alt+Space、PrintScreen 和 Alt 发给对方（Ctrl+Alt+Del 仍归本机）；侧键；滚轮按 1/120 格传；画面上本机光标显示对方光标的形状；Ctrl+Alt+Enter 切换全屏。
+- **剪贴板**（0.5.6 起）：控制对方时双向同步文字和图片（PNG）。本机复制的内容在接管或回到窗口时发过去；对方复制的内容立即发回来。只在控制时同步，仅查看不同步。经同一条输入数据通道分块传（`clip-chunks.js`），两端读写在 Rust 里（dsh-screen `src/clipdata.rs`）。
+- **文件**（0.5.7 起）：控制对方时，把文件或文件夹拖进远程窗口，就传到对方桌面（重名自动加“(1)”）；在对方的资源管理器里复制文件（Ctrl+C），工具栏出现“下载对方复制的…”，点一下下载到本机「下载」文件夹，同时放进本机剪贴板（可直接粘贴）并在访达或资源管理器里显示。走输入连接上的第二条数据通道 `files`（控制端 `view-files.js`，被控端 `computer/file-transfer.js`），按确认推进，未确认的最多 4 MB；只在控制时可用，与给 Agent 的“允许读写文件”开关无关。
+- **菜单栏**（0.8.0 起，照 UU 远程做，`view/src/bar.rs`）：鼠标移到窗口顶部时出现一条悬浮菜单栏，离开 1.5 秒后收起（「更多 → 固定菜单栏」可常驻）；全屏时收成顶部一个小悬浮球，点开就是菜单栏。左边是状态（设备名、控制中 / 仅查看 / AI 操作中 / 谁在控制、帧率和延迟、中继），后面七个菜单和「断开」：
+  - 控制：接管或交还，说明此刻谁在控制、AI 在做哪一步；
+  - 屏幕：对方有多块显示器时逐块切换（Windows 被控端，dsh-screen 0.11.0 按显示器采集，键鼠落在所选显示器上）；适应窗口、原始大小（一比一，画面跟着指针平移）、铺满窗口；全屏；
+  - 画质：流畅（30 帧，最宽 1280）、平衡（60 帧，最宽 1920，默认）、清晰（60 帧，原始分辨率到 3840 宽，码率到 30 Mbps）；切换显示器或画质时窗口重新发 offer，约 1–2 秒画面回来；网络状态面板（帧率、码率、抖动、丢包、直连或中继、分辨率、对方编码器、本机解码器、声音）；
+  - 键盘：发送系统快捷键开关（Windows 主控，关掉后 Win、Alt+Tab 留在本机）；Mac 主控时「把 ⌘ 当作 Ctrl」；常用组合键（Ctrl+Alt+Del、Win、Alt+Tab、任务管理器、显示桌面、资源管理器、运行、Alt+F4、PrtSc；被控端是 Mac 时换成 ⌘Tab 等），接管后才能点；
+  - 工具：文件传输面板（选择文件发送、对方复制的文件下载、每次传输的进度和结果、打开下载文件夹）、同步剪贴板开关、对方声音开关、截图保存到本机桌面；
+  - 电脑：锁定、注销、重启、关机、睡眠（Windows 五项；Mac 被控端为锁定和睡眠），除锁定外先弹确认框，只有此刻持有控制权的人能用（`screenPower`，`computer/power.js`，记入被控端 `audit.jsonl`）；
+  - 更多：固定菜单栏、窗口置顶、全屏时显示悬浮球、快捷键说明。
+  本机快捷键（不发给对方）：Ctrl+Alt+H 接管或交还、Ctrl+Alt+← / → 切换显示器、Ctrl+Alt+End 发送 Ctrl+Alt+Del、Ctrl+Alt+Enter 全屏、Ctrl+Alt+M 显示菜单栏。菜单栏下方显示正在发生的事：重新连接、AI 正在做的步骤（带「接管」）、对方复制了文件（带「下载」）、传输进度、操作结果。这些选择记在本人的 `linxiq/view.json`（Application Support、%APPDATA% 或 ~/.config）：窗口习惯全局一份，显示器、画质、缩放按设备记。
+- **窗口程序**：`LINXIQ_VIEW_BIN`，否则运行时程序旁的 `linxiq-view[.exe]`。Windows 上用本机 dsh-screen 包里的 GStreamer；服务版以本人身份起窗口，GStreamer 的插件注册表放在本人的 `%LOCALAPPDATA%\linxiq`（否则每次打开窗口都要重新扫描插件，约 2 秒）。
+- **控制管道**：`peers`、`view { deviceId, control? }`（`control: false` 为仅查看）、`views`（`linxiq control peers` 可在终端里试）。
+
+### 构建
+
+```
+cd products/linxiq-computer/view && cargo build --release          # macOS / Linux：系统 GStreamer（Homebrew / apt）
+products/linxiq-computer/macos/bundle.sh                            # → .artifacts/linxiq/linxiq.app
+```
+
+Windows（MSVC，在 Windows 上原生编译，不用 Docker）：`windows/build.ps1` 一并完成。GStreamer 的导入库用 MSVC 的 `dumpbin` / `lib` 从 dsh-screen Windows 包里的 DLL 生成，再用 system-deps 的环境变量指过去（`SYSTEM_DEPS_<库>_NO_PKG_CONFIG=1`、`_LIB`、`_SEARCH_NATIVE`）。`linxiq-view.exe` 与 `linxiq-tray.exe` 装在安装目录（`linxiq.mjs` 旁）。
+
+### macOS 安装包
+
+`products/linxiq-computer/macos/bundle.sh --dmg` 在当前架构的 Mac 上构建 DMG。构建机使用 Rust、Node.js、Xcode 命令行工具和 Homebrew GStreamer。DMG 包含签名后的 App、Node.js 和画面运行库，最低 macOS 版本取自打包的二进制。打开 DMG 后将 App 拖到「应用程序」。
+
+将构建好的 DMG 作为 `linxiq-macos` 资源发布。当前构建使用临时签名与包内安装说明。[发布方法](../remote-server/README.md#直接发布-linxiq-产物) · [Apple 的打开说明](https://support.apple.com/zh-cn/102445)
+
+## 给 Agent 用（Agent 插件）
+
+Agent 通过 [Agent 插件](agent-plugin/README.md) 使用 linxiq：插件自带这个运行时，以 `linxiq mcp --as <名称>` 作为这个 Agent 自己的主控身份，经 Remote 控制账号里的每台设备，包括本机。linxiq 不替任何 Agent 改配置，也不在本机提供 MCP 服务；安装提示词在插件 README 里。
+
+登录：本机 linxiq 已登录时，Agent 第一次调用就经控制管道（`agentSignIn`）免密取得自己的主控身份；否则由用户本人在终端运行 `linxiq connect --as <名称>`，未登录时工具会回答这条命令。命令行里的 `devices`、`tools`、`call`、`screen`、`status` 同样可以带 `--as <名称>`。
+
+工具：`link_devices` 列出账号里的 linxiq 电脑和装了扩展的浏览器；`link_computer`、`link_command`、`link_files`、`link_browser` 的 `device` 参数写设备名。
+
+- **连接**：每台设备一条端到端连接，进程活着就一直复用，单次调用约 0.2–0.3 秒（`linxiq call` 每次重新建连约 4 秒）。
+- **工具列表**：上次的列表存在主控目录的 `mcp-catalog.json`，Agent 启动时立即拿到（约 0.1 秒），后台再刷新；没有缓存时最多等 5 秒先回答，列表变化时发 `tools/list_changed`。设备刚重启、一时没回应时沿用上次的描述，仍可调用。
+- **取消**：Agent 发 `notifications/cancelled` 时本次调用立即结束，并转告设备，设备上的工具随之停止（命令行的命令被结束）。
+- **返回内容**：桌面读取结果里与文字重复的界面树（`tree_markdown`）和旧格式窗口列表在这里去掉，设备端保留给 DSH 的决策服务用。
+- **报错**：设备名写错时列出账号里的设备；重名时列出设备 ID。
+
+## 卡片（`show_card`）
+
+Agent 可以在被控电脑屏幕的任意位置放一张 DivKit 卡片：通知、进度、请人确认或选择、填一小段表单。与 DSH 的 `show_card` 同名同参（`id`、`card`、`patch`、`close`），`target` 写 `"screen:<电脑>"`，另有：
+
+- `placement`：`{ x, y }` 是屏幕上的点（0–1 的比例），`anchor` 是卡片的哪一点放在那里（`top-left` … `bottom-right`、`center`，默认右下角），`width` 为逻辑像素（200–1200，默认 380）；高度随内容。
+- 按钮：`linxiq://card-action?name=<名>&<参数>=<值>` 或 `linxiq://reply?text=<话>`（#44 的语义），点下后交回给放卡片的 Agent；`wait`（秒，最多 600）等人点按钮或关闭。每个按钮带序号 `seq` 并在这台电脑上保留最近 20 个：`{ id, wait, after }` 返回 `after` 之后的第一个（不给 `after` 时从上次答过的之后），回复在路上丢了也能再取。
+- `dismissAfter`：几秒后卡片自行消失（0–86400），从这次调用起算，再次调用会重新计时，给 0 改为一直留着；不给就留到 Agent 关闭或人点 ×。到时关闭时，`wait` 返回 `{ closed: true, closedBy: "timeout" }`。是否自动消失、多久消失由 Agent 决定。
+- 图片：`image_url` 可以直接写 `https://` 地址（或 `data:`），由这台电脑的卡片窗口自己加载，不用先下载转存；网址只能用来显示图片，按钮仍然打不开网址。
+- `from`：放卡片的是某个 DSH 的助手时写助手名，卡片显示「来自 <助手> · <主控名>」；主控名总会显示。
+- DSH 的助手用同一个 `show_card`（`target: "screen:<电脑>"`）：家按 #44 校验后发过来，并在后台等按钮，按 #44 第 8.2 节以 `[card-action] {...}` 或那句话回到放卡片的对话（`plugins/linxiq-home/views/pages/computer-cards.js`，#44 第 10.1 节）。
+- 卡片顶部写明来自哪个 Agent，人可以 × 关掉；和普通窗口一样出现在截图和远程画面里（Agent 和远程观看的人看到的与本机一致，只有 HUD 光圈和观看模式的遮罩不进截图）；观看模式下照样能点、能输入。
+- 被控端先检查：不超过 256 KB；没有密码输入框；动作只有 `linxiq://card-action`、`linxiq://reply` 和 DivKit 自己的 `div-action://`，卡片打不开任何网址。卡片 id 归放它的 Agent。
+
+每张卡片一个置顶窗口，由 `linxiq-card` 显示（Windows 上 WebView2，macOS 上 WKWebView），内置 DivKit Web；只有卡片里的 https 图片会联网。设备工具里是电脑连接器的 `show_card`；插件的 MCP 里就叫 `show_card`。
+
+## 说话（`link.say`）
+
+DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪和 linxiq 电脑能被点名说话），家把这句话合成成 WAV，经 `link.say { text, audioBase64 }` 发过来，这里用系统自己的播放器一句接一句地放（Windows 是 PowerShell 的 `SoundPlayer`，macOS 是 `afplay`，Linux 是 `paplay`；`speech.js`）。linxiq 跑在登录用户的会话里，所以人在电脑前听得到。远控暂停时拒绝；和工具调用一样记进本机记录（`speech/say`）。需要 0.5.15 以上。
+
+## Remote 账号
+
+在托盘点「登录 Remote…」打开账号窗口（`account-window.js` + `linxiq-view signin`）：登录、注册（服务器开放注册时用邮箱验证码，否则用邀请码）、忘记密码（邮箱验证码重设）；已登录时显示账号和「退出登录」。窗口只收集输入，请求 Remote 服务器和登录都在后台运行时里完成，注册或重设密码后直接用新密码登录。控制管道方法 `signin { page?: "signup" | "reset" }`。旧版后台没有这个方法时，托盘退回控制台窗口里的 `linxiq login`。命令行 `linxiq login` / `logout` 照旧可用：后台在运行时经本机控制管道交给后台，立即生效；后台没在运行时在本进程里完成。
+
+退出会关闭电脑控制连接、清除设备凭据，并请求 Remote 移除此设备。本机设备名称与开关设置会保留；重新登录后，这台电脑以新设备身份上线。设备离线时仍可完成本机退出。
+
+## 小糯米桌宠（`pet.js`、`pet/`）
+
+主助理小糯米可以站在这台电脑的屏幕底边上：发呆、东张西望、走来走去、坐下、睡觉，单击摸头或戳她、双击打招呼、按住拖起来松手会掉下去，右键是她自己的菜单（说说话、跳舞、散步、坐下、睡觉、喝水和活动提醒、大小、再见）。Agent 开始操作这台电脑时，她冒个气泡说是谁在做什么（每个操作者一分钟一次）。
+
+- **默认关闭**。托盘「小糯米桌宠」子菜单里打开「显示小糯米」；关掉或在她的菜单里点「再见」就收起，下次启动保持关闭。开关和她的大小、提醒、站的位置记在 `settings.json` 的 `pet` 里。
+- 打开着的时候，linxiq 重启、更新或本人重新登录后她自己回来（服务版要等本人会话里的 session host 连上才启动得了）；窗口意外退出会自动再拉起，10 分钟内最多 3 次。单击、拖拽她不会抢走本人正在用的窗口的焦点（Windows），右键菜单除外。
+- 气泡：Agent 操作时说「谁 正在 任务」（助手名 + 它的任务，不报步骤），最多三行。角色帧只把最近用过的 12 个动作留在内存里。
+- **角色帧按需下载**，不在安装包里（约 61 MB）。第一次打开时运行时从 Remote 服务器的资源托管下载：`linxiq-pet/current/release.json`（`{ version, file, sha256, size }`）指向 `linxiq-pet/<version>/nuomi-<version>.tar`（只含 `clips.json` 和 `clips/<动作>/<帧>.webp`），核对 SHA-256、检查文件名后解到 `<home>/pet/<version>/`，旧版本删掉。服务器把 `linxiq-pet` 列进 `DSH_SERVER_PUBLIC_RESOURCES` 时公开下载，否则用这台电脑的设备登录下载。托盘里能看到下载进度，也能「删除角色帧」。
+- **发布角色帧**：`pet/publish.sh <帧目录> <版本>`（帧目录是 nuomi-pet 仓库的 `pet/assets`），和 Windows 安装包一样在服务器上用 SSH 上传，发布令牌不离开服务器；`--pack` 只打包不上传。
+- **窗口**（`linxiq-pet`）：透明、置顶、不进任务栏，只有点到角色身上才接收鼠标，其余点击穿透到桌面；拖拽、下落和走路由窗口按工作区（不含菜单栏、程序坞 / 任务栏）移动自己。
+  - 两端都是原生绘制，不用 WebView：动作状态机 `pet/src/behavior.rs`，帧与气泡外形 `pet/src/art.rs`（帧按她的大小解码缩放、预乘透明度，缓存时去掉透明像素再 LZ4 压缩，按字节预算保留几个动作，当前姿势的待机动作常驻）。
+  - **Windows**（`native.rs`）：每像素透明的分层窗口，透明像素系统自己穿透点击；帧用 image-webp 解码、面积平均缩放；气泡是另一个完全穿透的分层窗口（GDI 抗锯齿文字）。example-pc 实测约 28 MB、待机约一核 0.4%（WebView2 版私有 227 MB / 7 个进程）。
+  - **macOS**（`mac.rs`）：tao 窗口 + Core Animation 图层；帧由 ImageIO 解码、Core Graphics 缩放（比 image-webp 快约 2.6 倍），写进两块轮换的 IOSurface 直接显示（无拷贝、无颜色转换：窗口设为 sRGB）；朝左用图层翻转；光标在她附近时按当前帧透明度决定窗口收不收鼠标；点她后把前台还给原来的程序；气泡外形同 Windows，文字用系统标签（最多三行）。本机 Retina 实测独占约 46–51 MB，坐着不动约一核 2.3%，切新动作时解码会短暂升高。
+
+## 托盘
+
+在线状态与正在被谁操作；登录 / 退出登录；暂停远程控制；允许执行命令、允许读写文件（默认关闭）；断开所有主控（10 分钟内拒绝重连）、解除阻止；查看操作记录、打开日志文件夹。后台意外退出时托盘会自动把它重新拉起。
+
+## Files in the home
+
+`LINXIQ_HOME`, else `%LOCALAPPDATA%\linxiq` (Windows) or `~/.local/share/linxiq`:
+
+- `settings.json`: server, name, switches (`connectors.computer.exec` / `files`, off by default), `paused`
+- `remote/`: device identity and Server credentials (never copy them elsewhere)
+- `device-drivers/`: the pinned Cua desktop driver (`current.json`) and dsh-screen (`screen/`), both installed by the installer
+- `audit.jsonl`: one line per tool call (when, who, tool, action, outcome, duration; never arguments or results)
+- `logs/runtime.log` is written by the Windows supervisor. Linux services use the systemd journal.
+
+## 部署
+
+### Linux 无桌面部署
+
+将构建产物 `linxiq.mjs` 安装到 `/opt/linxiq`，安装 Node 22+。创建无登录权限的 `linxiq` 系统用户和同名组，安装 [systemd 模板](linux/linxiq.service) 并运行 `sudo systemctl enable --now linxiq`。状态目录由 systemd 管理，部署时可通过 unit override 替换路径和用户。
+
+从自己的电脑用现有 SSH 运维通道转发 **同一个**本机管理端口，例如 `ssh -N -L 127.0.0.1:17783:127.0.0.1:17783 <server>`。在服务器上以运行时账号执行 `sudo -u linxiq env LINXIQ_HOME=/var/lib/linxiq node /opt/linxiq/linxiq.mjs manage --url` 并自己在浏览器打开一次。这个地址里的启动凭据只供本机管理，不可发送到公开渠道。
+
+## Windows installer
+
+```
+powershell -ExecutionPolicy Bypass -File products\linxiq-computer\windows\build.ps1   # → .artifacts\linxiq\linxiq-setup-<version>.exe
+```
+
+Built natively on Windows (no Docker): Visual Studio C++ build tools, Rust (MSVC), Node 22+ with npm, NSIS, and `gh` for the dsh-screen download. `-Runtime <linxiq.mjs>` takes an already built runtime instead of running `build.mjs` (which needs the repository's dependencies installed); `-ScreenArchive <dsh-screen-win32-x64.tar.gz>` (with `SHA256SUMS` next to it) or `-ScreenVersion` instead of the release named by `products/dsh-screen/Cargo.toml`. About 42 MB.
+
+The installer carries everything a computer needs: the runtime and its own Node, the tray, the remote desktop window (`linxiq-view.exe`), the pinned Cua driver and dsh-screen (checked against its `SHA256SUMS`; its GStreamer is also the window's). Nothing is installed afterwards; `linxiq drivers` only repairs the Cua driver. The installer is not code-signed yet: SmartScreen warns on first run ("More info" → "Run anyway"). `/S` installs silently and starts the background host and tray afterwards (an upgrade run from linxiq itself).
+
+Release: build the installer on a Windows computer with `build.ps1` (the development flow uses example-pc), then from a computer with SSH to the Remote server `products/linxiq-computer/windows/publish.sh .artifacts/linxiq/linxiq-setup-<version>.exe`. It writes `linxiq-windows/<version>/` (installer, `SHA256SUMS`) and then `linxiq-windows/current/release.json` on the server's resource hosting; the upload runs on the server over SSH, so the publish token never leaves it. Raise `version` in `package.json` first: only a newer version is published. Downloading without sign-in needs `linxiq-windows` in the server's `DSH_SERVER_PUBLIC_RESOURCES`. The GitHub workflow `linxiq.yml` is not used for releases now.
+
+**System service (0.6.0, owner 2026-11-21: like UU 远程, starts at boot and keeps watch around the clock).** The installer needs administrator rights once and installs to `%ProgramFiles%\linxiq`, its home in `%ProgramData%\linxiq`. `linxiq-service.exe` (`service/`, LocalSystem, automatic start, restarted on failure):
+
+- runs the runtime in session 0 as SYSTEM, so the computer is online from boot, before anyone signs in;
+- starts the session host (`linxiq session-host`, `session-link.js`) and the tray in the session on the screen, as the person signed in there. Everything that needs their desktop runs through it: the desktop driver, card and account windows, the remote desktop window, commands, speech, and file access (with the person's rights, not SYSTEM's: also which copied files a remote person may download). It also serves the tray's control pipe `\\.\pipe\linxiq-control`;
+- starts the screen host (the same program, `LINXIQ_HOST_ROLE=screen`, log `logs\screen-host.log`) as SYSTEM in the session on the screen, whether or not anybody is signed in there, and moves it with the screen to another session. dsh-screen runs there: its capture and its injected keyboard and mouse follow the screen onto the sign-in screen, the lock screen and UAC prompts (the secure desktop), so a remote person can sign in or answer a UAC prompt, like UU 远程 (owner, 2026-11-21). When the screen moves to another session (Remote Desktop disconnecting, the session put back, switching users) the stream stops; the remote desktop window (`viewer.js`) offers again and is back within seconds, trying every 3 s for two minutes, while the device runs no screen program as the person for up to 30 s after its screen host left (`session-link.js`), so the new stream follows the screen onto the secure desktop again. The clipboard shared with the viewer in control is the person's, out of SYSTEM's reach: `dsh-screen --clipboard` runs for it in their session (none while nobody is signed in);
+- puts the owner's session (the person who ran the first install, `service\owner.json`) back on the screen with `tscon` when Remote Desktop left it disconnected and the screen shows the sign-in. Remote Desktop (mstsc) closing its window would otherwise leave no desktop to capture. `"keepOnConsole": false` in `settings.json` turns this off; on, the physical screen shows the unlocked desktop;
+- keeps the computer from sleeping (`"keepAwake": false` turns it off);
+- runs the installer an update asks for (`service\install-request.json`) outside the job it stops.
+
+The first install moves the per-user install's sign-in into the new home (same device ID) and removes the old program and its autostart. From the person's own terminal (`linxiq control …`) and from an Agent signing in through linxiq (`linxiq connect --as <name>`), the CLI finds the service by `install.json` and talks to its pipe; an Agent's sign-in is written into the person's own `%LOCALAPPDATA%\linxiq\agents\<name>`, where their Agent reads it. The identity, settings, session link token and local record are SYSTEM's and the administrators'; people signed in can read the drivers, `install.json` (the tray finds the home by it), `control.json` and the logs (`logs\service.log`, `runtime.log`, `session-host.log`). With nobody signed in, the remote desktop window shows and operates the sign-in screen. Ctrl+Alt+Del: the window's button (Windows computers, while in control) and an allowed Agent's hotkey ["ctrl","alt","delete"] make the runtime run `linxiq-service.exe send-sas` (`computer/sas.js`): Windows sends it only for a service in session 0 and where the software SAS policy allows services, which the installer sets (`SoftwareSASGeneration` 1, or 3 where Ease of Access apps had it; the value found first is restored on uninstall).
+
+**On the secure desktop** nothing of the tray's shows; dsh-screen (SYSTEM) puts its own click-through banner "正在被远程控制 · <who>" at the top while a person controls the screen or an Agent works on it there (`who` comes with `control` from `screen-host.js`).
+
+**Sound**: the remote desktop window offers an Opus audio track and plays what the remote computer plays (dsh-screen 0.10.0 captures it on Windows with WASAPI loopback, also on the secure desktop); its toolbar mutes it. The Windows bundle is built from the official GStreamer 1.28.8 with the audio plugins.
+
+**Lock when remote control ends** (tray 远控结束后锁屏, `lockAfterRemote`, off unless the owner turns it on): the person's session locks when the last remote desktop view closes after someone controlled the screen through one (`screen-host.js`), and the service locks a session it put back on the screen after Remote Desktop.
+
+**Agents on the sign-in screen, the lock screen and UAC prompts** (`computer/secure-desktop.js`, owner 2026-11-21): off unless the computer's owner turns on 允许 AI 操作登录界面和 UAC 提示 in the tray. Turning it on runs `linxiq-service.exe allow-agents-on-secure-desktop` through UAC, which writes `service\secure-desktop-agents.json` (administrators only): an Agent with commands or the desktop cannot switch it on for itself and then answer UAC prompts as an administrator. Turning it off needs no confirmation (`switches { secureDesktop: false }`). While the screen shows the secure desktop (or nobody is signed in), link_computer's desktop actions go to `dsh-screen --desktop` on the screen host instead of the Cua driver: get_desktop_state gives a screenshot, and click / double_click / right_click {x, y} (pixels of the latest screenshot), type_text, press_key, hotkey, scroll and run_steps of these act on it; there is no window tree. With the switch off they fail with SECURE_DESKTOP_NOT_ALLOWED, screenshots included. A person's remote desktop window is not affected by the switch.
+
+**Self-update** (`update.js`, `createAutoUpdate`): a Windows runtime checks `current/release.json` on its Remote server a minute after it starts and every 10 minutes. A newer release is downloaded into `<home>/updates`, checked against its SHA-256, and installed silently once nobody operates the computer (no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop window open on it); the installer restarts the tray and the runtime. `linxiq control checkUpdate` checks at once; `linxiq control status` shows the state under `update`. Off with `"autoUpdate": false` in `settings.json` or `LINXIQ_AUTO_UPDATE=0`. A controller can still push an installer itself with `linxiq update <device> <setup.exe>`.
+
+## Checks
+
+
+## Known limits
+
+- Windows windows running as administrator (UAC-elevated, e.g. diskpart) refuse input from the runtime (UIPI); the driver reports it.
+- Windows-key shortcuts are refused; apps open with `launch_app`.
+- Windows Terminal's text is not readable through UI Automation; use a screenshot.
+- Date and time inputs in pages need key presses, not `fill`.
+- The extension is not in the stores yet; development loads it unpacked (fixed ID `lomnmdndggfnkicjgnmhhpoicehmgplb`).

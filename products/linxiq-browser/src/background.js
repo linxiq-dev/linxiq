@@ -1,0 +1,41 @@
+/**
+ * linxiq browser extension, service worker. This browser is part of its computer's linxiq (link.js): linxiq
+ * installed the extension here and controllers reach the browser through that computer, with its owner switches,
+ * pause, record and screen arbitration. No sign-in of its own. The popup shows the connection.
+ *
+ * MV3 stops an idle worker after about 30 s; the connection's pings keep it running (Chrome 116+), and an alarm every
+ * minute connects again after the worker was stopped.
+ *
+ * Nothing of the extension goes into a page: who operates a tab shows on the toolbar button and in the popup (hud.js).
+ */
+import { device, pressHud } from './device.js'
+import { list as operatedTabs } from './hud.js'
+import { startLink, connect, linkStatus, peerName, send } from './link.js'
+import { screens } from './screen.js'
+
+const methods = device(() => ({ name: linkStatus().id ?? 'browser' }), peerName)
+// This browser's screen journal (takeovers, handbacks, handoff requests) joins its computer's.
+const emit = screens.emit.bind(screens)
+screens.emit = event => { emit(event); send({ type: 'event', event: { kind: event.kind, key: event.key, title: event.title, body: event.body, data: event.data } }) }
+let starting = startLink(methods).catch(error => { console.error('linxiq: start failed', error); return linkStatus() })
+
+chrome.alarms.create('linxiq-keepalive', { periodInMinutes: 1 })
+chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'linxiq-keepalive') starting = starting.then(() => connect()) })
+chrome.runtime.onStartup.addListener(() => {})
+
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(''))) return false // only the extension's own pages
+  const run = async () => {
+    await starting
+    switch (message?.type) {
+      case 'status': return linkStatus()
+      case 'reconnect': return connect()
+      // The popup: the tabs an assistant operates, and the person's buttons for one of them.
+      case 'operated': return operatedTabs()
+      case 'press': return pressHud(Number(message.tabId), String(message.action))
+      default: throw new Error('Unknown request')
+    }
+  }
+  run().then(result => respond({ ok: true, result }), error => respond({ ok: false, error: error?.message ?? String(error) }))
+  return true
+})

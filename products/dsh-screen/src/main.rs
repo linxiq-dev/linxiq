@@ -1,0 +1,826 @@
+//! dsh-screen: one viewer's screen stream for DSH device tools.
+//!
+//! Protocol (JSON lines):
+//!   stdin, first line   { "offer": { "sdp": "..." }, "source": { "kind": "desktop" | "test" | "raw", ... },
+//!                         "fps": 30, "maxWidth": 1920, "startKbps": 3000, "minKbps": 300, "maxKbps": 8000,
+//!                         (Windows desktop: "source": { "monitor": "\\.\DISPLAY2" } picks a display)
+//!                         "iceServers": [{ "urls": [...], "username": "...", "credential": "..." }],
+//!                         "encoder": "auto" | "software" | "hardware" | "nvenc" | "qsv" | "amf" | "va" | "vtenc"
+//!                                    | "x264" | "openh264" | an element name (optional), "relayOnly": false }
+//!   stdout              { "type": "answer", "sdp": "...", "encoder": "...", "hardwareEncoder": true, "payloadType": 108,
+//!                         "displays": [{ "id", "x", "y", "width", "height", "primary" }], "display": "<id streamed>" }
+//!                       { "type": "encoder-fallback", "encoder": "x264enc", "failed": ["nvd3d11h264enc: ..."] }
+//!                       { "type": "stats", "bitrateKbps": 2800, "connection": "connected" } every 2 s
+//!                       { "type": "error", "message": "..." }
+//!                       { "type": "cursor", "peer", "shape" }  the cursor's shape for the viewer in control (Windows)
+//!                       { "type": "clipboard", "peer", "kind", "data" }  copied here, for the viewer in control (clip.rs)
+//!   stdin, later lines  { "type": "control", "allow": true | false }  grant or withdraw input
+//!                       { "type": "input", "data": "<input message>" }  one viewer input message
+//!                       { "type": "clipboard", "kind": "text" | "png", "data" }  the controlling viewer's copy
+//!                         (relayed by the device tools from the viewer's own input connection)
+//!   Closing stdin stops the stream. "raw" reads I420 frames from fd 3 (benchmarks).
+//!
+//! Input: when the offer carries a data channel labelled "input", the viewer's keyboard and
+//! mouse arrive on it (see input.rs) and are injected only while control is granted. Stats then
+//! include { "input": { "allowed", "clicks", "keys", "characters", "scrolls" } }.
+//!
+//! Pipeline: native capture -> NV12 / I420 -> low-latency H.264 (hardware first, encoders.rs) -> rtph264pay (+TWCC) -> webrtcbin, with
+//! rtpgccbwe (Google Congestion Control) driving the encoder bitrate from the viewer's feedback.
+mod bench;
+mod encoders;
+mod frames;
+mod focus;
+mod clip;
+mod clipdata;
+mod input;
+mod keymap;
+#[cfg(windows)]
+mod winput;
+#[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
+mod shud;
+#[cfg(target_os = "macos")]
+mod sck;
+
+use anyhow::{anyhow, bail, Context, Result};
+use gst::glib;
+use gst::prelude::*;
+use gst_rtp::prelude::*;
+use serde::Deserialize;
+use serde_json::json;
+use std::io::{BufRead, Write};
+use std::sync::atomic::Ordering;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+
+const TWCC_URI: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Request {
+    offer: Sdp,
+    #[serde(default)]
+    source: Source,
+    #[serde(default = "default_fps")]
+    fps: u32,
+    #[serde(default = "default_max_width")]
+    max_width: u32,
+    #[serde(default = "default_start_kbps")]
+    start_kbps: u32,
+    #[serde(default = "default_min_kbps")]
+    min_kbps: u32,
+    #[serde(default = "default_max_kbps")]
+    max_kbps: u32,
+    #[serde(default)]
+    ice_servers: Vec<IceServer>,
+    #[serde(default)]
+    encoder: Option<String>,
+    #[serde(default)]
+    relay_only: bool,
+    #[serde(default = "default_true")]
+    congestion_control: bool,
+    /// Restrict ICE to these local addresses (benchmarks and pinned interfaces); empty = all.
+    #[serde(default)]
+    local_addresses: Vec<String>,
+    /// This first viewer's id (later viewers join with { "type": "peer" }).
+    #[serde(default)]
+    peer: Option<String>,
+    /// Answer at once and exchange ICE candidates as they appear.
+    #[serde(default)]
+    trickle: bool,
+    /// Share this computer's clipboard with the viewer in control. Off where this process cannot reach the person's
+    /// clipboard (SYSTEM, linxiq's screen host): a `--clipboard` helper in their session does it.
+    #[serde(default = "default_true")]
+    clipboard: bool,
+}
+fn default_true() -> bool { true }
+fn default_fps() -> u32 { 30 }
+fn default_max_width() -> u32 { 1920 }
+fn default_start_kbps() -> u32 { 3000 }
+fn default_min_kbps() -> u32 { 300 }
+fn default_max_kbps() -> u32 { 8000 }
+
+#[derive(Deserialize)]
+struct Sdp { sdp: String }
+
+#[derive(Deserialize, Default)]
+struct Source {
+    #[serde(default)]
+    kind: String,
+    display: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    /// "frames": loopback TCP port delivering JPEG frames, each prefixed by its u32 big-endian length.
+    port: Option<u16>,
+    /// Windows desktop: the display to capture, by its device name ("\\.\DISPLAY2"; the answer lists them). The
+    /// primary one when absent or no longer there.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    monitor: Option<String>,
+    /// Its handle in this process, found from `monitor`.
+    #[serde(skip)]
+    handle: Option<usize>,
+}
+
+#[derive(Deserialize, Clone)]
+struct IceServer { urls: Urls, username: Option<String>, credential: Option<String> }
+
+#[derive(Deserialize, Clone)]
+#[serde(untagged)]
+enum Urls { One(String), Many(Vec<String>) }
+
+fn emit(value: serde_json::Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{value}");
+    let _ = out.flush();
+}
+
+/// The viewer's H.264 payload type (packetization-mode=1, constrained baseline preferred) and
+/// the transport-wide congestion control header extension id, from its offer.
+struct OfferInfo { payload_type: u32, twcc_id: Option<u32>, video_mline: u32, audio: Option<(u32, u32)> }
+
+/// This computer's sound can be captured (Windows, with the bundle's wasapi2 and opus plugins).
+fn audio_source_available() -> bool {
+    ["wasapi2src", "opusenc", "rtpopuspay", "audioconvert", "audioresample"].iter().all(|name| gst::ElementFactory::find(name).is_some())
+}
+
+fn read_offer(sdp: &str) -> Result<OfferInfo> {
+    let mut in_video = false;
+    let mut h264 = Vec::new();
+    // The viewer's audio (0.10.0): the Opus payload type of its first audio m-line, and the m-lines' order.
+    let (mut mline, mut video_mline, mut audio_mline, mut in_audio, mut opus) = (-1i32, None, None, false, None);
+    for line in sdp.lines() {
+        if let Some(rest) = line.strip_prefix("m=") {
+            mline += 1;
+            in_audio = rest.starts_with("audio") && audio_mline.is_none();
+            if in_audio { audio_mline = Some(mline as u32) }
+            if rest.starts_with("video") && video_mline.is_none() { video_mline = Some(mline as u32) }
+            continue
+        }
+        if in_audio && opus.is_none() {
+            if let Some((pt, codec)) = line.strip_prefix("a=rtpmap:").and_then(|rest| rest.split_once(' ')) {
+                if codec.to_ascii_uppercase().starts_with("OPUS/48000") { opus = pt.parse::<u32>().ok() }
+            }
+        }
+    }
+    let mut fmtp = std::collections::HashMap::new();
+    let mut twcc_id = None;
+    for line in sdp.lines() {
+        if let Some(rest) = line.strip_prefix("m=") { in_video = rest.starts_with("video"); continue }
+        if !in_video { continue }
+        if let Some(rest) = line.strip_prefix("a=rtpmap:") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(pt), Some(codec)) = (parts.next(), parts.next()) {
+                if codec.to_ascii_uppercase().starts_with("H264/") { h264.push(pt.parse::<u32>()?) }
+            }
+        } else if let Some(rest) = line.strip_prefix("a=fmtp:") {
+            if let Some((pt, params)) = rest.split_once(' ') { fmtp.insert(pt.parse::<u32>()?, params.to_ascii_lowercase()); }
+        } else if let Some(rest) = line.strip_prefix("a=extmap:") {
+            if let Some((id, uri)) = rest.split_once(' ') {
+                if uri.trim() == TWCC_URI { twcc_id = id.split('/').next().and_then(|v| v.parse().ok()) }
+            }
+        }
+    }
+    let score = |pt: &u32| {
+        let params = fmtp.get(pt).map(String::as_str).unwrap_or("");
+        if !params.contains("packetization-mode=1") { return 0 }
+        if params.contains("profile-level-id=42e01f") { 4 } else if params.contains("profile-level-id=42001f") { 3 } else if params.contains("profile-level-id=42") { 2 } else { 1 }
+    };
+    let payload_type = h264.iter().copied().filter(|pt| score(pt) > 0).max_by_key(|pt| score(pt))
+        .ok_or_else(|| anyhow!("the viewer offered no H.264 with packetization-mode=1"))?;
+    Ok(OfferInfo { payload_type, twcc_id, video_mline: video_mline.unwrap_or(0), audio: opus.zip(audio_mline) })
+}
+
+fn source_launch(source: &Source, fps: u32, format: &str) -> Result<String> {
+    Ok(match source.kind.as_str() {
+        "test" => "videotestsrc is-live=true pattern=ball".to_string(),
+        // Browser pages (CDP screencast) and other pushed pictures: JPEG frames from frames.rs.
+        "frames" => "appsrc name=frames is-live=true do-timestamp=true format=time caps=image/jpeg,framerate=30/1 ! jpegdec name=decode ! videocrop name=even".to_string(),
+        "raw" => {
+            let (w, h) = (source.width.context("raw source needs width")?, source.height.context("raw source needs height")?);
+            format!("fdsrc fd=3 do-timestamp=true ! rawvideoparse width={w} height={h} format=i420 framerate={fps}/1")
+        }
+        "" | "desktop" => {
+            if cfg!(target_os = "macos") { format!("avfvideosrc name=capture capture-screen=true capture-screen-cursor=true ! video/x-raw,framerate={fps}/1") }
+            // Colour conversion on the GPU: the CPU only copies the finished frame, already in the
+            // encoder's format (NV12 for hardware encoders, I420 for x264).
+            else if cfg!(target_os = "windows") { format!("d3d11screencapturesrc name=capture{} show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate={fps}/1 ! d3d11convert ! video/x-raw(memory:D3D11Memory),format={format} ! d3d11download", monitor_handle(source)) }
+            else {
+                let display = source.display.as_deref().map(|d| format!(" display-name={d}")).unwrap_or_default();
+                format!("ximagesrc name=capture use-damage=false show-pointer=true{display} ! video/x-raw,framerate={fps}/1")
+            }
+        }
+        other => bail!("unknown source kind {other}"),
+    })
+}
+
+/// Windows desktop capture left in D3D11 textures, for encoders that take them (encoders::chain).
+pub(crate) fn gpu_capture(source: &Source, fps: u32) -> Option<String> {
+    (cfg!(target_os = "windows") && matches!(source.kind.as_str(), "" | "desktop"))
+        .then(|| format!("d3d11screencapturesrc name=capture{} show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate={fps}/1", monitor_handle(source)))
+}
+
+fn monitor_handle(source: &Source) -> String { source.handle.map(|handle| format!(" monitor-handle={handle}")).unwrap_or_default() }
+
+fn percent(value: &str) -> String {
+    value.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn configure_ice(webrtc: &gst::Element, servers: &[IceServer]) {
+    let mut stun_set = false;
+    for server in servers {
+        let urls = match &server.urls { Urls::One(u) => vec![u.clone()], Urls::Many(v) => v.clone() };
+        for url in urls {
+            if let Some(rest) = url.strip_prefix("stun:") {
+                if !stun_set { webrtc.set_property("stun-server", format!("stun://{}", rest.split('?').next().unwrap_or(rest))); stun_set = true }
+            } else if let Some((scheme, rest)) = url.split_once(':').filter(|(s, _)| *s == "turn" || *s == "turns") {
+                let user = server.username.as_deref().map(percent).unwrap_or_default();
+                let pass = server.credential.as_deref().map(percent).unwrap_or_default();
+                let turn = format!("{scheme}://{user}:{pass}@{rest}");
+                let _ = webrtc.emit_by_name::<bool>("add-turn-server", &[&turn]);
+            }
+        }
+    }
+    if !stun_set { webrtc.set_property("stun-server", None::<String>) }
+}
+
+
+/// One stream process: capture and encode once, then one payloader and webrtcbin per viewer.
+struct Stream {
+    pipeline: gst::Pipeline,
+    tee: gst::Element,
+    encoder_unit: encoders::BitrateUnit,
+    encoder_name: &'static str,
+    encoder_hardware: bool,
+    encoder_gpu: bool,
+    min_bps: u32,
+    max_bps: u32,
+    start_bps: u32,
+    congestion_control: bool,
+    relay_only: bool,
+    local_addresses: Vec<String>,
+    input: Arc<input::Input>,
+    peers: Mutex<std::collections::HashMap<String, Peer>>,
+    /// The first viewer: messages without a peer id (older device tools) mean this one.
+    first: String,
+    /// This computer's sound (what it plays), Opus-encoded, for the viewers that asked for audio: made for the first.
+    audio: Mutex<Option<gst::Element>>,
+    /// Its source and the encoded buffers so far (stats), or why it stopped.
+    audio_state: Arc<Mutex<(String, u64, Option<String>)>>,
+    /// This computer's displays and the one streamed, for the viewers' screen menu: { "displays": [...], "display" }.
+    screens: serde_json::Value,
+}
+
+struct Peer {
+    /// Its audio branch and the audio tee's pad feeding it.
+    audio: Option<(gst::Bin, gst::Pad)>,
+    webrtc: gst::Element,
+    media: Option<gst::Bin>,
+    tee_pad: Option<gst::Pad>,
+    bps: u32,
+}
+
+fn new_ssrc() -> u32 {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    ((nanos as u64 ^ ((std::process::id() as u64) << 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 | 1
+}
+
+impl Stream {
+    fn encoder(&self) -> Option<gst::Element> { self.pipeline.by_name("enc") }
+
+    /// The encoder follows the slowest viewer's congestion estimate.
+    fn apply_bitrate(&self) {
+        let lowest = self.peers.lock().ok().and_then(|peers| peers.values().map(|p| p.bps).min()).unwrap_or(self.start_bps);
+        if let Some(enc) = self.encoder() { encoders::set_bitrate(&enc, self.encoder_unit, lowest.clamp(self.min_bps, self.max_bps)) }
+    }
+
+    fn current_bitrate(&self) -> u32 { self.peers.lock().ok().and_then(|peers| peers.values().map(|p| p.bps).min()).unwrap_or(self.start_bps) }
+
+    fn request_keyframe(&self) {
+        if let Some(enc) = self.encoder() {
+            let event = gst::event::CustomUpstream::new(gst::Structure::builder("GstForceKeyUnit").field("all-headers", true).build());
+            enc.send_event(event);
+        }
+    }
+
+    fn peer_id(&self, message: &serde_json::Value) -> String { message["peer"].as_str().map(str::to_string).unwrap_or_else(|| self.first.clone()) }
+
+    /// Add a viewer: its webrtcbin answers the offer; the shared H.264 is payloaded for it.
+    fn add_peer(self: &Arc<Self>, id: String, offer_sdp: &str, ice_servers: &[IceServer], trickle: bool) -> Result<()> {
+        let offer = read_offer(offer_sdp)?;
+        let (pt, twcc_id, ssrc) = (offer.payload_type, offer.twcc_id, new_ssrc());
+        let with_audio = offer.audio.is_some() && audio_source_available();
+        let rtp_caps = format!("application/x-rtp,media=video,encoding-name=H264,payload={pt},clock-rate=90000,packetization-mode=(string)1,ssrc=(uint){ssrc}");
+        let webrtc = gst::ElementFactory::make("webrtcbin").name(format!("w-{id}")).build().context("webrtcbin (gst-plugins-bad webrtc)")?;
+        webrtc.set_property_from_str("bundle-policy", "max-bundle");
+        configure_ice(&webrtc, ice_servers);
+        if !self.local_addresses.is_empty() {
+            let agent = webrtc.property::<gst::glib::Object>("ice-agent");
+            for address in &self.local_addresses { let _ = agent.emit_by_name::<bool>("add-local-ip-address", &[address]); }
+        }
+        if self.relay_only { webrtc.set_property_from_str("ice-transport-policy", "relay") }
+        // Congestion control per viewer (GCC from its TWCC feedback); the encoder takes the lowest.
+        {
+            let stream = Arc::downgrade(self);
+            let peer = id.clone();
+            let (congestion_control, min_bps, max_bps, start_bps) = (self.congestion_control, self.min_bps, self.max_bps, self.start_bps);
+            webrtc.connect("request-aux-sender", false, move |_| {
+                if !congestion_control { return Some(None::<gst::Element>.to_value()) }
+                let Ok(gcc) = gst::ElementFactory::make("rtpgccbwe")
+                    .property("min-bitrate", min_bps).property("max-bitrate", max_bps).property("estimated-bitrate", start_bps)
+                    .build() else { return Some(None::<gst::Element>.to_value()) };
+                let stream = stream.clone();
+                let peer = peer.clone();
+                gcc.connect_notify(Some("estimated-bitrate"), move |gcc, _| {
+                    let bps = gcc.property::<u32>("estimated-bitrate").clamp(min_bps, max_bps);
+                    let Some(stream) = stream.upgrade() else { return };
+                    if let Ok(mut peers) = stream.peers.lock() { if let Some(p) = peers.get_mut(&peer) { p.bps = bps } }
+                    stream.apply_bitrate();
+                });
+                Some(gcc.to_value())
+            });
+        }
+        if trickle {
+            let peer = id.clone();
+            webrtc.connect("on-ice-candidate", false, move |values| {
+                let mline = values[1].get::<u32>().unwrap_or(0);
+                if let Ok(candidate) = values[2].get::<String>() { emit(json!({ "type": "candidate", "peer": peer, "sdpMLineIndex": mline, "candidate": candidate })) }
+                None
+            });
+        }
+        self.pipeline.add(&webrtc)?;
+        if let Ok(mut peers) = self.peers.lock() { peers.insert(id.clone(), Peer { audio: None, webrtc: webrtc.clone(), media: None, tee_pad: None, bps: self.start_bps }); }
+        webrtc.sync_state_with_parent()?;
+
+        // Answer when gathering completes (or after 3 s); with trickle, at once.
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let send_answer = {
+            let webrtc = webrtc.clone();
+            let answered = answered.clone();
+            let peer = id.clone();
+            let encoder_name = self.encoder_name;
+            let encoder_hardware = self.encoder_hardware;
+            let encoder_gpu = self.encoder_gpu;
+            let screens = self.screens.clone();
+            // `created`: the answer as webrtcbin made it (trickle: candidates follow; its local description may not be
+            // set yet), else the local description with the candidates gathered.
+            move |created: Option<gst_webrtc::WebRTCSessionDescription>| {
+                if answered.swap(true, Ordering::SeqCst) { return }
+                let Some(local) = created.or_else(|| webrtc.property::<Option<gst_webrtc::WebRTCSessionDescription>>("local-description")) else { answered.store(false, Ordering::SeqCst); return };
+                let gathering = format!("{:?}", webrtc.property::<gst_webrtc::WebRTCICEGatheringState>("ice-gathering-state")).to_lowercase();
+                match local.sdp().as_text() {
+                    Ok(sdp) => emit(json!({ "type": "answer", "peer": peer, "sdp": sdp, "encoder": encoder_name, "hardwareEncoder": encoder_hardware, "gpuPipeline": encoder_gpu, "payloadType": pt, "gathering": gathering,
+                        "congestionControl": gst::ElementFactory::find("rtpgccbwe").is_some(), "input": false, "stdinInput": true, "multiPeer": true, "trickle": trickle, "audio": with_audio,
+                        "displays": screens["displays"], "display": screens["display"] })),
+                    Err(e) => emit(json!({ "type": "error", "peer": peer, "message": format!("answer: {e}") })),
+                }
+            }
+        };
+        if !trickle {
+            let send = send_answer.clone();
+            webrtc.connect_notify(Some("ice-gathering-state"), move |webrtc, _| {
+                if webrtc.property::<gst_webrtc::WebRTCICEGatheringState>("ice-gathering-state") == gst_webrtc::WebRTCICEGatheringState::Complete {
+                    let send = send.clone();
+                    glib::idle_add_once(move || send(None));
+                }
+            });
+        }
+        // Create the send-only transceiver before applying the offer: GStreamer 1.24 only creates
+        // transceivers for a remote offer while answering, 1.28 while applying it.
+        let own_transceiver = webrtc.emit_by_name::<gst_webrtc::WebRTCRTPTransceiver>("add-transceiver", &[
+            &gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly, &gst::Caps::from_str(&rtp_caps).context("RTP caps")?,
+        ]);
+        // The viewer asked for this computer's sound too, and it can be captured here.
+        let audio_caps = offer.audio.filter(|_| audio_source_available()).map(|(apt, _)| format!("application/x-rtp,media=audio,encoding-name=OPUS,payload={apt},clock-rate=48000,encoding-params=(string)2,ssrc=(uint){}", new_ssrc()));
+        if let Some(caps) = &audio_caps {
+            webrtc.emit_by_name::<gst_webrtc::WebRTCRTPTransceiver>("add-transceiver", &[&gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly, &gst::Caps::from_str(caps).context("audio RTP caps")?]);
+        }
+        let (video_mline, audio) = (offer.video_mline, offer.audio);
+        let sdp = gst_sdp::SDPMessage::parse_buffer(offer_sdp.as_bytes()).context("parsing the offer")?;
+        let remote = gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Offer, sdp);
+        let stream = self.clone();
+        let peer = id.clone();
+        let webrtc_for_answer = webrtc.clone();
+        let on_remote = gst::Promise::with_change_func(move |reply| {
+            let webrtc = webrtc_for_answer.clone();
+            if let Ok(Some(reply)) = reply {
+                if let Ok(error) = reply.value("error") { emit(json!({ "type": "error", "peer": peer, "message": format!("applying the offer: {error:?}") })); return }
+            }
+            // The branches are linked to the shared tee only once the answer is made: data reaching webrtcbin before
+            // then gives its sink pad caps (the encoder's own profile-level-id) that it intersects with the offer, and a
+            // browser offering only 42e01f then has its video rejected (seen when attaching the sound took a moment).
+            let attach = || -> Result<Vec<(gst::Pad, gst::Pad)>> {
+                let mut links = Vec::new();
+                let transceiver = webrtc.emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&(video_mline as i32)]).unwrap_or_else(|| own_transceiver.clone());
+                transceiver.set_property("direction", gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly);
+                // Answer the viewer's NACKs with retransmissions (RTX).
+                transceiver.set_property("do-nack", true);
+                let mut preferences = rtp_caps.clone();
+                if let Some(id) = twcc_id { preferences.push_str(&format!(",extmap-{id}=(string)\"{TWCC_URI}\"")) }
+                transceiver.set_property("codec-preferences", gst::Caps::from_str(&preferences).context("codec preferences")?);
+                let media = gst::parse::bin_from_description(&format!(
+                    "queue max-size-buffers=4 leaky=downstream ! rtph264pay name=pay pt={pt} ssrc={ssrc} config-interval=-1 aggregate-mode=zero-latency mtu=1200 ! capsfilter caps=\"{rtp_caps}\""), true)
+                    .context("building the viewer's payloader")?;
+                stream.pipeline.add(&media)?;
+                if let Some(id) = twcc_id {
+                    let pay = media.by_name("pay").context("payloader")?;
+                    let ext = gst_rtp::RTPHeaderExtension::create_from_uri(TWCC_URI).context("TWCC header extension (rtpmanager)")?;
+                    ext.set_id(id);
+                    pay.emit_by_name::<()>("add-extension", &[&ext]);
+                }
+                let sink = webrtc.request_pad_simple(&format!("sink_{video_mline}")).context("webrtcbin video sink")?;
+                media.static_pad("src").context("payloader output")?.link(&sink)?;
+                media.sync_state_with_parent()?;
+                let tee_pad = stream.tee.request_pad_simple("src_%u").context("tee output")?;
+                links.push((tee_pad.clone(), media.static_pad("sink").context("payloader input")?));
+                if let Ok(mut peers) = stream.peers.lock() { if let Some(p) = peers.get_mut(&peer) { p.media = Some(media); p.tee_pad = Some(tee_pad) } }
+                // This computer's sound, on the viewer's audio m-line.
+                if let (Some(caps), Some((_, audio_mline))) = (&audio_caps, audio) {
+                    let attached = (|| -> Result<(gst::Bin, gst::Pad)> {
+                        if let Some(transceiver) = webrtc.emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&(audio_mline as i32)]) {
+                            transceiver.set_property("direction", gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly);
+                            transceiver.set_property("codec-preferences", gst::Caps::from_str(caps).context("audio codec preferences")?);
+                        }
+                        let tee = stream.audio_tee()?;
+                        let branch = gst::parse::bin_from_description(&format!("queue max-size-time=200000000 leaky=downstream ! rtpopuspay dtx=true ! capsfilter caps=\"{caps}\""), true).context("the viewer's audio payloader")?;
+                        stream.pipeline.add(&branch)?;
+                        branch.static_pad("src").context("audio payloader output")?.link(&webrtc.request_pad_simple(&format!("sink_{audio_mline}")).context("webrtcbin audio sink")?)?;
+                        branch.sync_state_with_parent()?;
+                        let pad = tee.request_pad_simple("src_%u").context("audio tee output")?;
+                        links.push((pad.clone(), branch.static_pad("sink").context("audio payloader input")?));
+                        Ok((branch, pad))
+                    })();
+                    match attached {
+                        Ok(branch) => if let Ok(mut peers) = stream.peers.lock() { if let Some(p) = peers.get_mut(&peer) { p.audio = Some(branch) } },
+                        // Without sound the picture still goes.
+                        Err(error) => emit(json!({ "type": "audio-error", "peer": peer, "message": format!("{error:#}") })),
+                    }
+                }
+                Ok(links)
+            };
+            let links = match attach() { Ok(links) => links, Err(error) => { emit(json!({ "type": "error", "peer": peer, "message": format!("{error:#}") })); return } };
+            let stream_for_links = stream.clone();
+            let send = send_answer.clone();
+            let webrtc_for_local = webrtc.clone();
+            let peer_for_answer = peer.clone();
+            let on_answer = gst::Promise::with_change_func(move |reply| {
+                let answer = match reply { Ok(Some(reply)) => reply.value("answer").ok().and_then(|v| v.get::<gst_webrtc::WebRTCSessionDescription>().ok()), _ => None };
+                let Some(answer) = answer else { emit(json!({ "type": "error", "peer": peer_for_answer, "message": "webrtcbin produced no answer" })); return };
+                webrtc_for_local.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
+                for (source, sink) in &links { if let Err(error) = source.link(sink) { emit(json!({ "type": "error", "peer": peer_for_answer, "message": format!("linking the viewer's stream: {error:?}") })) } }
+                // A new viewer starts decoding at the next keyframe: ask for one now.
+                stream_for_links.request_keyframe();
+                // Trickle: at once, from here (the main loop may be busy); otherwise once gathered or after 3 s.
+                if trickle { send(Some(answer)) }
+                else { glib::timeout_add_once(std::time::Duration::from_secs(3), move || send(None)); }
+            });
+            webrtc.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &on_answer]);
+        });
+        webrtc.emit_by_name::<()>("set-remote-description", &[&remote, &on_remote]);
+        Ok(())
+    }
+
+    /// This computer's sound for the viewers: the system's mix (WASAPI loopback), Opus at 48 kHz, made once.
+    fn audio_tee(&self) -> Result<gst::Element> {
+        let mut audio = self.audio.lock().map_err(|_| anyhow!("audio lock"))?;
+        if let Some(tee) = audio.as_ref() { return Ok(tee.clone()) }
+        // The classic WASAPI source (MMDevice) works for a SYSTEM process in the person's session; wasapi2 (WinRT) as
+        // the fallback, or chosen with DSH_SCREEN_AUDIO=wasapi2.
+        let source = match std::env::var("DSH_SCREEN_AUDIO").ok().as_deref() {
+            Some("wasapi2") => "wasapi2src",
+            _ if gst::ElementFactory::find("wasapisrc").is_some() => "wasapisrc",
+            _ => "wasapi2src",
+        };
+        // Capture and encode in the "audio" bin (its errors stop only the sound); the tee beside the viewers' branches.
+        let bin = gst::parse::bin_from_description(&format!(
+            "{source} loopback=true low-latency=true ! queue max-size-time=200000000 leaky=downstream ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
+             ! opusenc name=opus bitrate=96000 bitrate-type=vbr frame-size=20 dtx=true"), true).context("capturing this computer's sound (wasapi, opus)")?;
+        bin.set_property("name", "audio");
+        let tee = gst::ElementFactory::make("tee").name("audio-tee").property("allow-not-linked", true).build().context("audio tee")?;
+        if let Ok(mut state) = self.audio_state.lock() { *state = (source.to_string(), 0, None) }
+        let counter = self.audio_state.clone();
+        tee.static_pad("sink").context("audio tee input")?.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            if let Ok(mut state) = counter.lock() { state.1 += 1 }
+            gst::PadProbeReturn::Ok
+        });
+        // Silence is not sent: after half a second below -60 dBFS the encoder gets nothing until sound comes back (the
+        // viewer's decoder fills the gap). Opus DTX alone does not apply to music-mode encoding.
+        let quiet_since: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+        bin.by_name("opus").context("opus encoder")?.static_pad("sink").context("opus input")?.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let Some(buffer) = info.buffer() else { return gst::PadProbeReturn::Ok };
+            let Ok(map) = buffer.map_readable() else { return gst::PadProbeReturn::Ok };
+            let peak = map.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
+            let Ok(mut quiet) = quiet_since.lock() else { return gst::PadProbeReturn::Ok };
+            if peak > 33 { *quiet = None; return gst::PadProbeReturn::Ok }
+            if quiet.get_or_insert_with(std::time::Instant::now).elapsed() > std::time::Duration::from_millis(500) { gst::PadProbeReturn::Drop } else { gst::PadProbeReturn::Ok }
+        });
+        self.pipeline.add_many([bin.upcast_ref::<gst::Element>(), &tee])?;
+        bin.link(&tee).context("linking the sound to its tee")?;
+        tee.sync_state_with_parent()?;
+        bin.sync_state_with_parent()?;
+        *audio = Some(tee.clone());
+        Ok(tee)
+    }
+
+    /// A viewer's ICE candidate (trickle).
+    fn add_candidate(&self, id: &str, mline: u32, candidate: &str) {
+        let webrtc = self.peers.lock().ok().and_then(|peers| peers.get(id).map(|p| p.webrtc.clone()));
+        if let Some(webrtc) = webrtc { if !candidate.is_empty() { webrtc.emit_by_name::<()>("add-ice-candidate", &[&mline, &candidate]) } }
+    }
+
+    /// Remove a viewer: unlink its branch when idle, then stop and drop its elements.
+    fn remove_peer(self: &Arc<Self>, id: &str) {
+        let Some(mut peer) = self.peers.lock().ok().and_then(|mut peers| peers.remove(id)) else { return };
+        if let Some((branch, pad)) = peer.audio.take() {
+            let stream = self.clone();
+            let slot = Mutex::new(Some(branch));
+            pad.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
+                if let Some(peer_pad) = pad.peer() { let _ = pad.unlink(&peer_pad); }
+                if let Some(branch) = slot.lock().ok().and_then(|mut s| s.take()) {
+                    let (stream, pad) = (stream.clone(), pad.clone());
+                    std::thread::spawn(move || {
+                        let _ = branch.set_state(gst::State::Null);
+                        let _ = stream.pipeline.remove(&branch);
+                        if let Some(tee) = pad.parent_element() { tee.release_request_pad(&pad) }
+                    });
+                }
+                gst::PadProbeReturn::Remove
+            });
+        }
+        self.input.set_allowed(id, false);
+        set_cursor(&self.pipeline, !self.input.allowed());
+        let stream = self.clone();
+        let finish = move |peer: Peer| {
+            if let Some(media) = &peer.media { let _ = media.set_state(gst::State::Null); let _ = stream.pipeline.remove(media); }
+            let _ = peer.webrtc.set_state(gst::State::Null);
+            let _ = stream.pipeline.remove(&peer.webrtc);
+            if let Some(pad) = &peer.tee_pad { stream.tee.release_request_pad(pad) }
+            stream.apply_bitrate();
+        };
+        match peer.tee_pad.clone() {
+            Some(pad) => {
+                let slot = Mutex::new(Some((peer, finish)));
+                pad.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
+                    if let Some(peer_pad) = pad.peer() { let _ = pad.unlink(&peer_pad); }
+                    // Off the main loop: a webrtcbin whose viewer is gone can take long to stop (its ICE and DTLS),
+                    // and a new viewer's answer must not wait for it.
+                    if let Some((peer, finish)) = slot.lock().ok().and_then(|mut s| s.take()) { std::thread::spawn(move || finish(peer)); }
+                    gst::PadProbeReturn::Remove
+                });
+            }
+            None => { std::thread::spawn(move || finish(peer)); }
+        }
+        emit(json!({ "type": "closed", "peer": id }));
+    }
+
+    fn stats(&self) -> serde_json::Value {
+        let peers: serde_json::Map<String, serde_json::Value> = self.peers.lock().map(|peers| peers.iter().map(|(id, p)| {
+            let state = p.webrtc.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state");
+            let ice = p.webrtc.property::<gst_webrtc::WebRTCICEConnectionState>("ice-connection-state");
+            (id.clone(), json!({ "connection": format!("{state:?}").to_lowercase(), "ice": format!("{ice:?}").to_lowercase(), "bitrateKbps": p.bps / 1000 }))
+        }).collect()).unwrap_or_default();
+        let first = peers.get(&self.first).cloned().unwrap_or(json!({}));
+        // Top-level connection/ice describe the first viewer (device tools before 0.5.0 read these).
+        json!({ "type": "stats", "bitrateKbps": self.current_bitrate() / 1000, "connection": first["connection"], "ice": first["ice"], "peers": peers, "input": self.input.stats(),
+            "audio": self.audio_state.lock().ok().filter(|state| !state.0.is_empty()).map(|state| json!({ "source": state.0, "buffers": state.1, "error": state.2 })) })
+    }
+}
+
+fn run() -> Result<()> {
+    gst::init()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).context("reading the request")?;
+    #[allow(unused_mut)]
+    let mut request: Request = serde_json::from_str(&line).context("parsing the request")?;
+    // Windows desktop: the display asked for (the primary one by default); input goes to it.
+    #[cfg(windows)]
+    let screens = if matches!(request.source.kind.as_str(), "" | "desktop") {
+        winput::dpi_aware();
+        let monitors = winput::monitors();
+        let chosen = request.source.monitor.as_deref().and_then(|id| monitors.iter().find(|m| m.id == id)).or(monitors.first()).cloned();
+        if let Some(monitor) = &chosen { winput::set_target(monitor); request.source.handle = Some(monitor.handle) }
+        json!({ "displays": monitors, "display": chosen.map(|m| m.id) })
+    } else { json!({ "displays": [], "display": null }) };
+    #[cfg(not(windows))]
+    let screens = json!({ "displays": [], "display": null });
+    let (encoder, encoder_fallbacks) = encoders::choose(request.encoder.as_deref(), request.fps, request.start_kbps)?;
+    if !encoder_fallbacks.is_empty() { emit(json!({ "type": "encoder-fallback", "encoder": encoder.factory, "failed": encoder_fallbacks })) }
+    // macOS desktop: ScreenCaptureKit, scaled to the encoder's size by the system (sck.rs).
+    #[cfg(target_os = "macos")]
+    let capture = if matches!(request.source.kind.as_str(), "" | "desktop") { Some(sck::Capture::open(request.fps, request.max_width)?) } else { None };
+    #[cfg(target_os = "macos")]
+    let source = match &capture { Some(capture) => capture.launch(), None => source_launch(&request.source, request.fps, encoder.format)? };
+    #[cfg(not(target_os = "macos"))]
+    let source = source_launch(&request.source, request.fps, encoder.format)?;
+    // Capture and encode once; each viewer gets its own branch of the tee.
+    let chain = format!("{} ! tee name=t allow-not-linked=true", encoders::chain(&source, gpu_capture(&request.source, request.fps).as_deref(), &encoder, request.max_width));
+    let pipeline = gst::parse::launch(&chain).context("building the capture and encoder chain")?.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline"))?;
+    let tee = pipeline.by_name("t").context("tee")?;
+    #[cfg(target_os = "macos")]
+    if let Some(capture) = &capture {
+        capture.feed(pipeline.by_name("sck").context("capture source")?.downcast::<gst_app::AppSrc>().map_err(|_| anyhow!("capture source is not an appsrc"))?);
+    }
+    if request.source.kind == "frames" {
+        let port = request.source.port.context("the frames source needs a port")?;
+        let appsrc = pipeline.by_name("frames").context("frames source")?.downcast::<gst_app::AppSrc>().map_err(|_| anyhow!("frames source is not an appsrc"))?;
+        if let (Some(decoder), Some(crop)) = (pipeline.by_name("decode"), pipeline.by_name("even")) { frames::keep_even(&decoder, &crop) }
+        frames::feed(appsrc, port)?;
+    }
+    let first = request.peer.clone().unwrap_or_else(|| "0".to_string());
+    let stream = Arc::new(Stream {
+        pipeline: pipeline.clone(), tee, encoder_unit: encoder.unit, encoder_name: encoder.factory, encoder_hardware: encoder.hardware, encoder_gpu: encoder.d3d11 && gpu_capture(&request.source, request.fps).is_some(),
+        min_bps: request.min_kbps * 1000, max_bps: request.max_kbps * 1000, start_bps: request.start_kbps * 1000,
+        congestion_control: request.congestion_control, relay_only: request.relay_only, local_addresses: request.local_addresses.clone(),
+        input: input::Input::start(), peers: Mutex::new(Default::default()), first: first.clone(), audio: Mutex::new(None), audio_state: Arc::new(Mutex::new((String::new(), 0, None))),
+        screens,
+    });
+
+    let main_loop = glib::MainLoop::new(None, false);
+    let bus = pipeline.bus().context("bus")?;
+    let loop_for_bus = main_loop.clone();
+    let encoder_factory = encoder.factory;
+    let audio_state = stream.audio_state.clone();
+    let _watch = bus.add_watch(move |_, message| {
+        match message.view() {
+            // The sound failing (no device, no access) leaves the picture going: its elements stop, the viewers keep video.
+            gst::MessageView::Error(err) if err.src().is_some_and(|src| src.path_string().contains(":audio/")) => {
+                let text = format!("{} ({:?})", err.error(), err.debug());
+                if let Ok(mut state) = audio_state.lock() { state.2 = Some(text.clone()) }
+                emit(json!({ "type": "audio-error", "message": text }));
+                if let Some(bin) = err.src().and_then(|src| { let mut at = src.clone(); while let Some(parent) = at.parent() { if parent.name() == "audio" { return parent.downcast::<gst::Element>().ok() } at = parent } None }) {
+                    glib::idle_add_once(move || { let _ = bin.set_state(gst::State::Null); });
+                }
+            }
+            gst::MessageView::Error(err) => {
+                // An encoder failing mid-stream is tested again (and maybe skipped) next time.
+                if err.src().is_some_and(|src| src.name() == "enc") { encoders::forget(encoder_factory) }
+                emit(json!({ "type": "error", "message": format!("{} ({:?})", err.error(), err.debug()) })); loop_for_bus.quit()
+            }
+            gst::MessageView::Eos(_) => loop_for_bus.quit(),
+            _ => {}
+        }
+        glib::ControlFlow::Continue
+    })?;
+    pipeline.set_state(gst::State::Playing).context("starting the capture and encoder")?;
+    #[cfg(windows)]
+    shud::start();
+    let clipboard = request.clipboard.then(|| clip::Clip::start(stream.input.clone()));
+    stream.add_peer(first, &request.offer.sdp, &request.ice_servers, request.trickle)?;
+
+    // Stats every 2 s; stdin closing ends the stream.
+    {
+        let stream = stream.clone();
+        glib::timeout_add_seconds(2, move || { emit(stream.stats()); glib::ControlFlow::Continue });
+    }
+    // The cursor's shape for the viewer in control, which shows its own pointer over the picture in that
+    // shape: { "type": "cursor", "peer", "shape" } on each change (Windows).
+    #[cfg(windows)]
+    {
+        let stream = stream.clone();
+        std::thread::spawn(move || {
+            let mut last: Option<(String, &'static str)> = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let Some(peer) = stream.input.controller() else { last = None; continue };
+                winput::follow_input_desktop();
+                let shape = winput::cursor_shape();
+                if last.as_ref().is_some_and(|(p, s)| *p == peer && *s == shape) { continue }
+                emit(json!({ "type": "cursor", "peer": peer, "shape": shape }));
+                last = Some((peer, shape));
+            }
+        });
+    }
+    {
+        let main_loop = main_loop.clone();
+        let stream = stream.clone();
+        let clipboard = clipboard.clone();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while std::io::stdin().lock().read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+                if let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) {
+                    let peer = stream.peer_id(&message);
+                    match message["type"].as_str() {
+                        Some("input") => if let Some(data) = message["data"].as_str() { stream.input.receive(&peer, data) },
+                        // Only from the viewer in control; decoding a picture does not hold up the input.
+                        Some("clipboard") => if let Some(clipboard) = clipboard.clone().filter(|_| stream.input.controller().as_deref() == Some(peer.as_str())) {
+                            let (kind, data) = (message["kind"].as_str().unwrap_or("").to_string(), message["data"].as_str().unwrap_or("").to_string());
+                            std::thread::spawn(move || clipboard.set(&kind, &data));
+                        },
+                        Some("control") => {
+                            stream.input.set_allowed(&peer, message["allow"] == true);
+                            // The banner on the secure desktop names who controls (the runtime's label for them).
+                            #[cfg(windows)]
+                            shud::set_person(stream.input.controller().map(|_| message["who"].as_str().unwrap_or("").chars().take(40).collect()));
+                            // The person in control sees their own (instant) cursor; watchers see the
+                            // remote one in the picture. Only where the source can change it live.
+                            set_cursor(&stream.pipeline, !stream.input.allowed());
+                        }
+                        Some("candidate") => {
+                            let stream = stream.clone();
+                            let (mline, candidate) = (message["sdpMLineIndex"].as_u64().unwrap_or(0) as u32, message["candidate"].as_str().unwrap_or("").to_string());
+                            glib::MainContext::default().invoke(move || stream.add_candidate(&peer, mline, &candidate));
+                        }
+                        Some("peer") => {
+                            let stream = stream.clone();
+                            let offer = message["offer"]["sdp"].as_str().unwrap_or("").to_string();
+                            let servers: Vec<IceServer> = serde_json::from_value(message["iceServers"].clone()).unwrap_or_default();
+                            let trickle = message["trickle"] == true;
+                            glib::MainContext::default().invoke(move || {
+                                if let Err(error) = stream.add_peer(peer.clone(), &offer, &servers, trickle) { emit(json!({ "type": "error", "peer": peer, "message": format!("{error:#}") })) }
+                            });
+                        }
+                        Some("peer-close") => { let stream = stream.clone(); glib::MainContext::default().invoke(move || stream.remove_peer(&peer)); }
+                        _ => {}
+                    }
+                }
+                line.clear()
+            }
+            stream.input.set_allowed(&stream.first, false);
+            main_loop.quit();
+        });
+    }
+    main_loop.run();
+    pipeline.set_state(gst::State::Null)?;
+    Ok(())
+}
+
+fn set_cursor(pipeline: &gst::Pipeline, visible: bool) {
+    let Some(capture) = pipeline.by_name("capture") else { return };
+    for name in ["show-cursor", "show-pointer"] {
+        if let Some(spec) = capture.find_property(name) {
+            if spec.flags().contains(glib::ParamFlags::WRITABLE) && spec.flags().contains(gst::PARAM_FLAG_MUTABLE_PLAYING) { capture.set_property(name, visible) }
+        }
+    }
+}
+
+/// Elements dsh-screen needs (`--probe`): the stream cannot start without the required ones.
+/// Capture sources are per platform; encoders need at least one; GCC is optional.
+fn probe() -> Result<bool> {
+    gst::init()?;
+    let capture = if cfg!(target_os = "macos") { "avfvideosrc" } else if cfg!(target_os = "windows") { "d3d11screencapturesrc" } else { "ximagesrc" };
+    let required = ["queue", "capsfilter", "fdsrc", "videotestsrc", "rawvideoparse", "videoconvert", "videoscale", "h264parse", "rtph264pay",
+        "webrtcbin", "rtpbin", "rtpfunnel", "dtlssrtpenc", "dtlssrtpdec", "srtpenc", "srtpdec", "nicesrc", "nicesink", capture];
+    // The computer's sound (Windows) and, for linxiq's remote window on this GStreamer, playing one.
+    let optional = ["rtpgccbwe", "sctpenc", "sctpdec", "appsrc", "jpegdec", "videocrop", "wasapi2src", "audioconvert", "audioresample", "opusenc", "rtpopuspay", "rtpopusdepay", "opusdec", "volume", "autoaudiosink"];
+    let locate = |name: &str| gst::ElementFactory::find(name).map(|factory| {
+        factory.plugin().and_then(|plugin| plugin.filename()).map(|path| path.display().to_string()).unwrap_or_default()
+    });
+    let mut elements = serde_json::Map::new();
+    for name in required.iter().chain(optional.iter()) { elements.insert(name.to_string(), json!(locate(name))); }
+    let missing: Vec<&str> = required.iter().copied().filter(|name| locate(name).is_none()).collect();
+    // Every encoder present here, each test-encoded: the first that works is the one streams use.
+    let tested: Vec<serde_json::Value> = encoders::candidates(None, 30, 3000).into_iter().map(|mut e| {
+        let result = encoders::self_test(&mut e, 30);
+        json!({ "encoder": e.factory, "family": e.label, "hardware": e.hardware, "ok": result.is_ok(), "ms": result.as_ref().map(|d| d.as_millis() as u64).ok(), "d3d11": e.d3d11, "error": result.err().map(|err| format!("{err:#}")), "launch": e.launch, "plugin": locate(e.factory) })
+    }).collect();
+    let encoder = tested.iter().find(|t| t["ok"] == true).and_then(|t| t["encoder"].as_str()).map(str::to_string);
+    let ok = missing.is_empty() && encoder.is_some();
+    emit(json!({ "type": "probe", "ok": ok, "gstreamer": gst::version_string().to_string(), "missing": missing, "encoder": encoder,
+        "hardwareEncoder": tested.iter().find(|t| t["ok"] == true).map(|t| t["hardware"] == true).unwrap_or(false), "encoders": tested,
+        "congestionControl": locate("rtpgccbwe").is_some(), "audio": audio_source_available(), "input": locate("sctpenc").is_some(), "frames": locate("appsrc").is_some() && locate("jpegdec").is_some() && locate("videocrop").is_some(), "elements": elements }));
+    Ok(ok)
+}
+
+/// `--clipboard`: only the clipboard shared with the viewer in control, run as the person signed in here when the
+/// stream itself runs where their clipboard is out of reach (SYSTEM). stdin: { "type": "control", "peer", "allow" }
+/// and { "type": "clipboard", "peer", "kind", "data" }; stdout: clipboard, clipboard-files and clipboard-error (clip.rs).
+fn clipboard_only() {
+    let input = input::Input::start();
+    let clipboard = clip::Clip::start(input.clone());
+    let mut line = String::new();
+    while std::io::stdin().lock().read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+        if let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) {
+            let peer = message["peer"].as_str().unwrap_or("0").to_string();
+            match message["type"].as_str() {
+                Some("control") => input.set_allowed(&peer, message["allow"] == true),
+                Some("clipboard") if input.controller().as_deref() == Some(peer.as_str()) => {
+                    let (clipboard, kind, data) = (clipboard.clone(), message["kind"].as_str().unwrap_or("").to_string(), message["data"].as_str().unwrap_or("").to_string());
+                    std::thread::spawn(move || clipboard.set(&kind, &data));
+                }
+                _ => {}
+            }
+        }
+        line.clear();
+    }
+}
+
+fn main() {
+    if std::env::args().any(|arg| arg == "--probe") {
+        match probe() {
+            Ok(ok) => std::process::exit(if ok { 0 } else { 2 }),
+            Err(error) => { emit(json!({ "type": "error", "message": format!("{error:#}") })); std::process::exit(1) }
+        }
+    }
+    if std::env::args().any(|arg| arg == "--version") { println!("dsh-screen {}", env!("CARGO_PKG_VERSION")); return }
+    if std::env::args().any(|arg| arg == "--clipboard") { clipboard_only(); return }
+    #[cfg(windows)]
+    if std::env::args().any(|arg| arg == "--desktop") { desktop::run(); return }
+    if std::env::args().any(|arg| arg == "--bench") {
+        if let Err(error) = bench::run(std::env::args().collect()) { emit(json!({ "type": "error", "message": format!("{error:#}") })); std::process::exit(1) }
+        return
+    }
+    if let Err(error) = run() {
+        emit(json!({ "type": "error", "message": format!("{error:#}") }));
+        std::process::exit(1);
+    }
+}

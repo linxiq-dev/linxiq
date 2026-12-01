@@ -1,0 +1,10 @@
+Linxiq
+
+This source tree includes upstream software under its original license.
+The Remote server, Remote runtime and Remote SDK directories retain their
+LICENSE.upstream notices. The decision browser code retains LICENSE.jev-browser.
+DivKit retains its upstream license in core/shared/vendor/divkit.
+
+New Linxiq code is licensed under Apache-2.0 except the Remote server under
+products/remote-server, which is distributed as AGPL-3.0-only. The MIT upstream
+notice for the Remote server is retained alongside that license.

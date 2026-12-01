@@ -1,0 +1,135 @@
+/**
+ * What controllers reach on this browser, through the linxiq of its computer (link.js, products/linxiq-computer/browsers.js):
+ * link.mcp with one connector, `browser`, the screen methods of its sessions and the device-tools capability answer.
+ * Each call names the controller (peer: device ID, connection ID, name). A retried call (same request ID) gets its
+ * first result.
+ */
+import { DESCRIPTION, SCHEMA, runTool } from './tool.js'
+import { RpcError } from './link.js'
+import { cookies } from './cookies.js'
+import { screens, screenMethods, peerClosed, TARGET } from './screen.js'
+import * as hud from './hud.js'
+import { claim, operatorOf } from './tabs.js'
+
+export const VERSION = chrome.runtime.getManifest().version
+const MCP_PROTOCOL_VERSION = '2025-06-18'
+const family = () => /Edg\//.test(navigator.userAgent) ? 'edge' : /OPR\//.test(navigator.userAgent) ? 'opera' : 'chrome'
+
+/**
+ * 终止 from a controller's screen dock: every takeover or pause on this browser ends, and each controller's next
+ * tool call is told the remote control was ended (once, within ENDED_NOTICE_MS), as on a linxiq computer.
+ */
+const ENDED_NOTICE_MS = 60 * 60_000
+let ended = null // { at, by (who, for the controllers' next calls), told: Set of controller device IDs }
+
+/** 终止: every takeover or pause on this browser ends; `by` says who in the controllers' next calls, `name` in the journal. */
+function terminate(by, name) {
+  for (const [key, state] of screens.screens) if (state.holder === 'human') { const [target, screen] = key.split('|'); screens.release(target, screen, { reason: 'terminated' }) }
+  ended = { at: Date.now(), by, told: new Set() }
+  screens.emit({ kind: 'state', key: 'remote-control', title: `${name} 终止了远程控制`, data: { state: 'remote-control-ended', by: name } })
+  void hud.remoteControlEnded()
+  return { ended: true, at: ended.at }
+}
+
+/** A button of the popup for an operated tab (background.js): the person at this browser. */
+export const pressHud = (tabId, action) => hud.press(tabId, action, () => terminate('The person at this browser (终止远控 in the extension)', hud.LOCAL_PERSON))
+
+const recent = new Map() // request ID → result promise (the last 64)
+function once(id, run) {
+  if (!id) return run()
+  if (!recent.has(id)) { recent.set(id, run()); if (recent.size > 64) recent.delete(recent.keys().next().value) }
+  return recent.get(id)
+}
+
+async function callTool(params, by) {
+  if (params?.name !== 'browser') return { content: [{ type: 'text', text: `Unknown tool ${params?.name}` }], isError: true }
+  // The HUD on the session's tab: who (the controller and the assistant the call names) and the step.
+  const args = params.arguments ?? {}, step = params._meta?.['linxiq.com/step'] ?? {}
+  const session = typeof args.session === 'string' ? args.session : undefined
+  const label = typeof step.label === 'string' && step.label ? step.label.slice(0, 80) : args.action
+  // The operator (linxiq's scheduler names it): its tab group, its name and colour on the HUD.
+  const operator = operatorOf(params._meta?.['linxiq.com/operator'])
+  if (session) await claim(session, operator).catch(() => {})
+  if (session) await hud.begin(session, { by, assistant: typeof step.assistant === 'string' ? step.assistant.slice(0, 40) : undefined, label, who: operator?.label, color: operator?.color }).catch(() => {})
+  let ok = false
+  try {
+    const { text, images = [] } = await runTool(args, label)
+    try { ok = JSON.parse(text)?.success !== false } catch { ok = true }
+    if (!images.length) return { content: [{ type: 'text', text }] }
+    // Images go with an ID the text names; a controller stores each and puts its own attachment ID there
+    // (the convention of linxiq computers, core/device-tools/devices.js forwardToLink).
+    const ids = images.map((_, index) => `browser-image-${Date.now()}-${index + 1}`)
+    let body = text
+    try { body = JSON.stringify({ ...JSON.parse(text), screenshot: ids.length === 1 ? ids[0] : ids }) } catch { /* not JSON: leave it */ }
+    return { content: [{ type: 'text', text: body }, ...images.map(image => ({ type: 'image', data: image.data, mimeType: image.mimeType }))],
+      _meta: { 'linxiq.com/images': ids.map((attachmentId, index) => ({ attachmentId, mediaType: images[index].mimeType })) } }
+  } catch (error) {
+    return { content: [{ type: 'text', text: JSON.stringify({ success: false, error: error?.message ?? String(error) }) }], isError: true }
+  } finally {
+    if (session) await hud.end(session, ok).catch(() => {})
+  }
+}
+
+async function mcp(message, peer, peerName) {
+  const { id, method, params } = message ?? {}
+  const reply = result => ({ jsonrpc: '2.0', id, result })
+  if (method === 'initialize') return reply({ protocolVersion: params?.protocolVersion ?? MCP_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'linxiq-browser', version: VERSION } })
+  if (method === 'tools/list') return reply({ tools: [{ name: 'browser', description: DESCRIPTION, inputSchema: SCHEMA }] })
+  if (method === 'tools/call') {
+    if (ended && Date.now() - ended.at < ENDED_NOTICE_MS && peer?.deviceId && !ended.told.has(peer.deviceId)) {
+      ended.told.add(peer.deviceId)
+      return reply({ content: [{ type: 'text', text: JSON.stringify({ success: false, code: 'ENDED_BY_OWNER', error: `${ended.by ?? 'The user'} ended the remote control of this browser; nothing was run. Stop and tell your user.` }) }], isError: true })
+    }
+    return reply(await once(params?._meta?.['linxiq.com/requestId'], () => callTool(params, peerName(peer?.deviceId))))
+  }
+  if (id === undefined) return null
+  return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } }
+}
+
+/**
+ * @param {() => { name?: string }} identity  this browser's name on its computer (Edge, Chrome（个人）…)
+ * @param {(deviceId: string) => string} peerName a controller's name, as linxiq says with each call
+ */
+export function device(identity, peerName = deviceId => String(deviceId ?? '').slice(0, 8)) {
+  return {
+    // A view (and any control taken from it) ends with the connection it was opened on.
+    onPeerClosed: peer => peerClosed(peer.connectionId),
+    methods: {
+      // Live view and takeover of a session's tab, as on a linxiq computer.
+      ...Object.fromEntries(Object.entries(screenMethods(() => identity().name ?? 'browser')).map(([name, handler]) => [`deviceTools/${name}`, async (params, peer) => {
+        // The viewer sees why (a closed session, a view that expired), not a generic failure.
+        try { return await handler(params?.request, peer) } catch (error) { throw error instanceof RpcError ? error : new RpcError('SCREEN_FAILED', String(error?.message ?? error)) }
+      }])),
+      /** Takeovers, handbacks and handoff requests after a cursor, for a controller that wakes a waiting conversation. */
+      'link.events': params => screens.events({ after: params?.after, boot: params?.boot, waitMs: params?.waitMs }),
+      'deviceTools/capabilities': () => ({ platform: 'browser', appVersion: VERSION, product: 'linxiq-browser', browser: true, computer: false, shell: false, files: false }),
+      'link.status': () => ({ version: VERSION, name: identity().name, browser: family() }),
+      /** Sign-ins of sites here, for linxiq's 登录同步 (cookies.js); only linxiq on this computer calls it. */
+      'link.cookies': params => cookies(params),
+      /** Reload the extension from its files (an unpacked development install takes a new version this way). */
+      'link.reload': () => { setTimeout(() => chrome.runtime.reload(), 300); return { reloading: true, version: VERSION } },
+      'link.mcp': async (params, peer) => {
+        if (params?.connector !== 'browser') throw new RpcError('CONNECTOR_NOT_FOUND', `This device has no ${params?.connector} connector`)
+        return { message: await mcp(params.message, peer, peerName) }
+      },
+      /**
+       * A controller's take, release or state of one session's screen (browser:<session>) without a view: the
+       * screen dock's 暂停 (paused: the Agent stops until it resumes) and its state, as on a linxiq computer.
+       */
+      'link.screen': async (params, peer) => {
+        const { action = 'state', screen, from, paused = false } = params ?? {}
+        if (typeof screen !== 'string' || !/^browser:[A-Za-z0-9_.-]{1,64}$/.test(screen)) throw new RpcError('INVALID_ARGUMENT', 'Name a session screen (browser:<session>)')
+        const viewer = paused ? `pause:${peer?.deviceId}` : peer?.connectionId, label = typeof from === 'string' && from ? from.slice(0, 80) : peer?.deviceId
+        if (action === 'take') return { ...await screens.take(TARGET, screen, { viewer, from: label, paused }), screen }
+        if (action === 'release') return { ...screens.release(TARGET, screen, { viewer }), screen }
+        if (action !== 'state') throw new RpcError('INVALID_ARGUMENT', 'Unknown screen action')
+        return { ...screens.status(TARGET, screen), screen }
+      },
+      /** 终止 from a controller's screen dock: every hold on this browser ends; each controller's next call learns it. */
+      'link.end': (params, peer) => {
+        const name = typeof params?.from === 'string' && params.from ? params.from.slice(0, 80) : peerName(peer?.deviceId)
+        return terminate(`${name} (from its screen dock)`, name)
+      },
+    },
+  }
+}

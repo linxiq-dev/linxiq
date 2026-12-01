@@ -1,0 +1,514 @@
+/**
+ * One tab, every frame of it: reading goes through the content script (content.js) in each frame and
+ * needs no debugger; real input (mouse and keyboard events) goes through the debugger at the element's
+ * point in the tab's viewport, which is attached only for that (cdp.js). Screenshots of the visible
+ * part come from the tab itself; only a full-page screenshot uses the debugger.
+ *
+ * References: e<n> in the top frame, f<k>e<n> in another frame (k numbers the tab's frames).
+ */
+import { withDebugger, nextEvent, DialogUnseen } from './cdp.js'
+
+const frameNumbers = new Map() // tabId → { next, byK: Map(k → frameId), byFrame: Map(frameId → k) }
+const inputFrames = new Map() // tabId → latest viewport screenshot that can ground input
+function numbering(tabId) {
+  let entry = frameNumbers.get(tabId)
+  if (!entry) frameNumbers.set(tabId, entry = { next: 1, byK: new Map(), byFrame: new Map() })
+  return entry
+}
+const frameK = (tabId, frameId) => {
+  const entry = numbering(tabId)
+  if (!entry.byFrame.has(frameId)) { const k = entry.next++; entry.byFrame.set(frameId, k); entry.byK.set(k, frameId) }
+  return entry.byFrame.get(frameId)
+}
+chrome.tabs.onRemoved.addListener(tabId => { frameNumbers.delete(tabId); inputFrames.delete(tabId) })
+
+/** The frame and the frame's own reference of a reference. */
+function parse(tabId, ref) {
+  const match = /^@?(?:f(\d+))?(e\d+)$/.exec(String(ref ?? ''))
+  if (!match) throw new Error(`Not a reference: ${ref} (refs look like @e12 or @f1e3, from snapshot or find)`)
+  if (!match[1]) return { frameId: 0, local: match[2] }
+  const frameId = frameNumbers.get(tabId)?.byK.get(Number(match[1]))
+  if (frameId === undefined) throw new Error(`Unknown frame in reference ${ref}: take a snapshot again`)
+  return { frameId, local: match[2] }
+}
+const prefixed = (text, k) => k ? text.replace(/ref=e(\d+)/g, `ref=f${k}e$1`) : text
+
+/** Settle within `ms` or fail: a frame that never answers must not hold the whole call. */
+function within(ms, promise, what) {
+  let timer
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} did not answer within ${ms / 1000} s (the page may be busy or loading); try again`)), ms) })]).finally(() => clearTimeout(timer))
+}
+
+/**
+ * The content script into the frames that hold a page, at once: allFrames would also wait for
+ * frames that never finish loading (javascript: and about: placeholders, long polls).
+ */
+async function inject(tabId, frameIds) {
+  if (!frameIds) frameIds = (await frames(tabId)).list.map(frame => frame.frameId)
+  const run = chrome.scripting.executeScript({ target: { tabId, frameIds }, files: ['content.js'], injectImmediately: true }).catch(error => {
+    if (/Cannot access|chrome:\/\/|edge:\/\/|extensions gallery|webstore/i.test(String(error?.message))) throw new Error('The extension may not work on this page (a browser page or a store page): open a website')
+    throw error
+  })
+  await within(10_000, run, 'The page')
+}
+
+/** One request to the content script of one frame (injecting it when it is not there yet). */
+async function ask(tabId, frameId, message) {
+  const send = () => within(20_000, chrome.tabs.sendMessage(tabId, message, { frameId }), 'The page')
+  let reply
+  try { reply = await send() }
+  catch (error) {
+    if (!/Receiving end does not exist|Could not establish connection/i.test(String(error?.message))) throw error
+    await inject(tabId, [frameId])
+    reply = await send()
+  }
+  if (!reply) throw new Error('The page did not answer (it may be loading); try again')
+  if (!reply.ok) throw new Error(reply.error)
+  return reply.value
+}
+
+/** The tab's frames that hold a page, parents before children. */
+async function frames(tabId) {
+  const all = (await chrome.webNavigation.getAllFrames({ tabId })) ?? []
+  const pages = all.filter(frame => frame.frameId === 0 || (/^https?:/.test(frame.url) && !frame.errorOccurred))
+  const ordered = [], visit = parent => { for (const frame of pages.filter(item => item.parentFrameId === parent)) { ordered.push(frame); visit(frame.frameId) } }
+  ordered.push(...pages.filter(frame => frame.frameId === 0)); visit(0)
+  return { list: ordered, byId: new Map(all.map(frame => [frame.frameId, frame])) }
+}
+
+/** The snapshot text of the whole tab: the top page, then each frame (its refs carry the frame). */
+export async function snapshot(tabId) {
+  const { list } = await frames(tabId)
+  await inject(tabId, list.map(frame => frame.frameId))
+  const sections = []
+  for (const frame of list) {
+    let shot
+    try { shot = await ask(tabId, frame.frameId, { linxiq: 'snapshot' }) }
+    catch { if (frame.frameId === 0) throw new Error('The page did not answer (it may be loading); try again'); continue }
+    const k = frame.frameId === 0 ? 0 : frameK(tabId, frame.frameId)
+    if (!k) sections.push(...(shot.lines.length ? shot.lines : ['(no controls)']))
+    else if (shot.lines.length) sections.push(`- frame ${JSON.stringify(shot.title || new URL(shot.url).host)} (f${k}, ${new URL(shot.url).host}):`, ...shot.lines.map(line => `  ${prefixed(line, k)}`))
+    if (shot.truncated) sections.push(`${k ? '  ' : ''}- (more controls than listed: use find with words of the one you need)`)
+  }
+  return sections.join('\n') || '(no controls on this page)'
+}
+
+/** Elements whose label or text contains every word of `query`, in every frame. */
+export async function find(tabId, query) {
+  const { list } = await frames(tabId)
+  await inject(tabId, list.map(frame => frame.frameId))
+  const found = []
+  for (const frame of list) {
+    let matches
+    try { matches = await ask(tabId, frame.frameId, { linxiq: 'find', query }) } catch (error) { if (frame.frameId === 0) throw error; continue }
+    const k = frame.frameId === 0 ? 0 : frameK(tabId, frame.frameId)
+    for (const match of matches) found.push({ ...match, ref: `@${k ? `f${k}` : ''}${match.ref}`, ...(k ? { frame: `f${k}` } : {}) })
+  }
+  return found.slice(0, 20)
+}
+
+/** The element's center in the tab's viewport: its frame's point plus each frame's offset in its parent. */
+async function point(tabId, ref, { scroll = true } = {}) {
+  const { frameId, local } = parse(tabId, ref)
+  const at = await ask(tabId, frameId, { linxiq: 'rect', ref: local, scroll })
+  let x = at.x, y = at.y, child = frameId
+  if (child !== 0) {
+    const { byId } = await frames(tabId)
+    while (child !== 0) {
+      const parent = byId.get(child)?.parentFrameId
+      if (parent === undefined || parent < 0) throw new Error('The frame of this reference is gone; take a snapshot again')
+      const token = crypto.randomUUID()
+      await ask(tabId, child, { linxiq: 'announce', token })
+      const offset = await ask(tabId, parent, { linxiq: 'frameOffset', token })
+      x += offset.x; y += offset.y; child = parent
+    }
+  }
+  return { x, y, covered: at.covered }
+}
+
+/**
+ * The file field at `path` (element positions from <html>, { shadow } steps into a shadow root) in the debugger's
+ * DOM: in the top document, or in the one frame document at `url` (frames of the same process are in the tree).
+ */
+function fileFieldNode(root, top, url, path) {
+  const documents = []
+  const collect = node => {
+    if (node.contentDocument) { if (!top && node.contentDocument.documentURL === url) documents.push(node.contentDocument); collect(node.contentDocument) }
+    for (const child of [...(node.shadowRoots ?? []), ...(node.children ?? [])]) collect(child)
+  }
+  if (top) documents.push(root); else collect(root)
+  const found = documents.map(document => {
+    let node = (document.children ?? []).find(child => child.nodeType === 1)
+    for (const step of path) {
+      if (!node) return undefined
+      const list = step.shadow ? (node.shadowRoots ?? []).find(shadow => shadow.shadowRootType !== 'user-agent')?.children : node.children
+      node = (list ?? []).filter(child => child.nodeType === 1)[step.index]
+    }
+    const attributes = node?.attributes ?? [] // [name, value, name, value, …]
+    const type = attributes.find((name, index) => index % 2 === 0 && name.toLowerCase() === 'type' && String(attributes[index + 1]).toLowerCase() === 'file')
+    return node?.nodeName === 'INPUT' && type ? node.nodeId : undefined
+  }).filter(Boolean)
+  return found.length === 1 ? found[0] : undefined
+}
+
+/**
+ * Files into a file field of the page without the system's file dialog (paths on this computer; linxiq checked
+ * that the person here may read them and that its owner allows files). `ref` is the field itself (the snapshot lists
+ * the page's file fields, hidden ones too) or a control that opens the file picker, such as an "Upload" button: the
+ * picker is intercepted and the files go into its field. → { files: [{ name, size }], via: "field" | "picker" }, or
+ * { picker: false } when clicking opened no picker the page lets the debugger take (a picker of its own, or none).
+ */
+export async function upload(tabId, ref, files) {
+  const { frameId, local } = parse(tabId, ref)
+  const field = await ask(tabId, frameId, { linxiq: 'fileInput', ref: local })
+  if (field.fileInput) {
+    if (!field.multiple && files.length > 1) throw new Error('This file field takes one file')
+    if (!field.path) throw new Error('The file field is not part of the page; take a snapshot again')
+    const done = () => ask(tabId, frameId, { linxiq: 'fileInputDone', token: field.token })
+    try {
+      await withDebugger(tabId, async send => {
+        const { root } = await send('DOM.getDocument', { depth: -1, pierce: true })
+        const nodeId = fileFieldNode(root, frameId === 0, field.url, field.path)
+        if (!nodeId) throw new Error('The file field is in a part of the page the debugger cannot reach (another site\'s frame); upload with the page\'s upload button instead')
+        await send('DOM.setFileInputFiles', { files, nodeId })
+      })
+    } catch (error) { await done().catch(() => {}); throw error }
+    return { files: await done(), via: 'field' }
+  }
+  // A control that opens the picker: intercept the picker, click the control, put the files into the picker's field.
+  const at = await point(tabId, ref)
+  if (at.covered) throw new Error(`Another element covers the target (${at.covered}); nothing was clicked. Close it first, then upload again`)
+  return withDebugger(tabId, async send => {
+    await send('Page.setInterceptFileChooserDialog', { enabled: true })
+    const opened = nextEvent(tabId, 'Page.fileChooserOpened', 6_000)
+    try {
+      await mouseClick(tabId, at)
+      const chooser = await opened.promise
+      if (!chooser) return { picker: false }
+      if (chooser.mode === 'selectSingle' && files.length > 1) throw new Error('The page\'s file picker takes one file')
+      if (chooser.backendNodeId === undefined) return { picker: false }
+      await send('DOM.setFileInputFiles', { files, backendNodeId: chooser.backendNodeId })
+      return { files: files.map(path => ({ name: path.split(/[\\/]/).pop() })), via: 'picker' }
+    } finally {
+      opened.cancel()
+      await send('Page.setInterceptFileChooserDialog', { enabled: false }).catch(() => {})
+    }
+  })
+}
+
+/**
+ * Input that opens a dialog of the page (alert, confirm, prompt) does not answer until the dialog is answered: it counts
+ * as done once the dialog shows (tool.js then reports the dialog; dialog answers it).
+ */
+async function untilDialog(tabId, work) {
+  const dialog = nextEvent(tabId, 'Page.javascriptDialogOpening', 120_000)
+  const done = work()
+  done.catch(() => {})
+  try { await Promise.race([done, dialog.promise.then(params => params ? undefined : done)]) }
+  finally { dialog.cancel() }
+}
+
+async function mouseClick(tabId, { x, y }, { clickCount = 1, button = 'left' } = {}) {
+  await untilDialog(tabId, () => withDebugger(tabId, async send => {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
+    for (let count = 1; count <= clickCount; count++) {
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: count })
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: count })
+    }
+  }))
+}
+
+/** What a dialog opening says, for the tool's answer. */
+const dialogOf = params => ({ type: params.type, message: String(params.message ?? '').slice(0, 500), ...(params.type === 'prompt' ? { defaultPrompt: String(params.defaultPrompt ?? '') } : {}) })
+
+/** The tab's removal (chrome.tabs.onRemoved), within `ms`: { promise → true | false, cancel }. */
+function removal(tabId, ms) {
+  let listener, timer
+  const promise = new Promise(resolve => {
+    listener = id => { if (id === tabId) resolve(true) }
+    chrome.tabs.onRemoved.addListener(listener)
+    timer = setTimeout(() => resolve(false), ms)
+  })
+  const cancel = () => { chrome.tabs.onRemoved.removeListener(listener); clearTimeout(timer) }
+  return { promise: promise.finally(cancel), cancel }
+}
+
+/**
+ * Close a tab, watching for the page's "Leave site?": the browser shows it and waits for the answer before the tab
+ * goes (chrome.tabs.remove does not answer meanwhile), so the debugger is attached first and the dialog is answered
+ * with dialog. → { closed: true } | { dialog } (the tab stays until it is answered) | { closed: false } (not gone in
+ * time) | { unseen: true } (a dialog opened earlier, while the extension was not watching, holds the page).
+ */
+export async function closeTab(tabId, ms = 8000) {
+  const gone = removal(tabId, ms)
+  let watched = false
+  try {
+    return await withDebugger(tabId, async () => {
+      watched = true
+      const dialog = nextEvent(tabId, 'Page.javascriptDialogOpening', ms)
+      chrome.tabs.remove(tabId).catch(() => {})
+      try { return await Promise.race([gone.promise.then(closed => ({ closed })), dialog.promise.then(params => params ? { dialog: dialogOf(params) } : { closed: false })]) }
+      finally { dialog.cancel() }
+    })
+  } catch (error) {
+    if (error instanceof DialogUnseen) return { unseen: true }
+    if (watched) throw error
+    // The debugger cannot attach here (a browser page, DevTools open): close without watching.
+    chrome.tabs.remove(tabId).catch(() => {})
+    return { closed: await gone.promise }
+  } finally { gone.cancel() }
+}
+
+/**
+ * Leaving the page (open another address in the tab, back, forward, reload) while watching for its "Leave site?":
+ * `work` runs with the debugger attached, and when the dialog shows the answer is { dialog } at once (dialog answers
+ * it; leaving goes on after accept). A tab the debugger cannot attach to leaves unwatched.
+ */
+export async function leaving(tabId, work) {
+  let watched = false
+  try {
+    return await withDebugger(tabId, async () => {
+      watched = true
+      const dialog = nextEvent(tabId, 'Page.javascriptDialogOpening', 120_000)
+      const done = work()
+      done.catch(() => {})
+      try { return await Promise.race([done, dialog.promise.then(params => params ? { dialog: dialogOf(params) } : done)]) }
+      finally { dialog.cancel() }
+    })
+  } catch (error) {
+    if (watched || error instanceof DialogUnseen) throw error
+    return work()
+  }
+}
+
+/** Whether a dialog that opened while the extension was not watching holds the tab (the debugger tells within 4 s). */
+export async function heldByDialog(tabId) {
+  try { await withDebugger(tabId, async () => {}); return false }
+  catch (error) { return error instanceof DialogUnseen }
+}
+
+/** Answer the page's own dialog: accept (OK) or not (Cancel), with text for a prompt. */
+export function answerDialog(tabId, accept = true, text) {
+  return withDebugger(tabId, send => send('Page.handleJavaScriptDialog', { accept: accept !== false, ...(typeof text === 'string' ? { promptText: text } : {}) }))
+}
+
+/** A click on a covered target is not sent: it would land on what covers it (another day of a date picker, a modal). */
+export async function click(tabId, ref) {
+  const at = await point(tabId, ref)
+  if (at.covered) throw new Error(`Another element covers the target (${at.covered}); nothing was clicked. Close it first (press Escape or click its close button), then click again`)
+  await mouseClick(tabId, at)
+  return {}
+}
+export async function hover(tabId, ref) {
+  const { x, y } = await point(tabId, ref)
+  await withDebugger(tabId, send => send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }))
+}
+
+/** A drag is one gesture in a single viewport, with no scrolling between its endpoints. */
+export async function drag(tabId, ref, toRef) {
+  if (!ref || !toRef || ref === toRef) throw new Error('drag needs distinct source and destination refs')
+  const from = await point(tabId, ref, { scroll: false })
+  const to = await point(tabId, toRef, { scroll: false })
+  if (from.covered || to.covered) throw new Error('A drag target is covered; no drag was sent')
+  await dragPoints(tabId, from, to)
+}
+
+async function dragPoints(tabId, from, to) {
+  await withDebugger(tabId, async send => {
+    const { cssVisualViewport: view } = await send('Page.getLayoutMetrics')
+    if (!view || [from, to].some(p => !(p.x >= 0 && p.x < view.clientWidth && p.y >= 0 && p.y < view.clientHeight))) {
+      throw new Error('Both drag targets must be visible in the same viewport')
+    }
+    const mouse = (type, x, y, extra = {}) => send('Input.dispatchMouseEvent', { type, x, y, ...extra })
+    await mouse('mouseMoved', from.x, from.y)
+    await mouse('mousePressed', from.x, from.y, { button: 'left', buttons: 1, clickCount: 1 })
+    let x = from.x, y = from.y
+    let moved = false
+    try {
+      for (let step = 1; step <= 8; step++) {
+        x = from.x + (to.x - from.x) * step / 8
+        y = from.y + (to.y - from.y) * step / 8
+        await mouse('mouseMoved', x, y, { button: 'left', buttons: 1 })
+      }
+      moved = true
+    } finally {
+      const release = mouse('mouseReleased', x, y, { button: 'left', buttons: 0, clickCount: 1 })
+      if (moved) await release
+      else await release.catch(() => {})
+    }
+  })
+}
+
+/** Replace the field's text (append: add to it) by typing, as a person would; the value is read back (secrets hidden). */
+export async function fill(tabId, ref, text, { append = false } = {}) {
+  const { frameId, local } = parse(tabId, ref)
+  const at = await point(tabId, ref)
+  if (at.covered) throw new Error(`Another element covers the field (${at.covered}); nothing was filled`)
+  const typed = await ask(tabId, frameId, { linxiq: 'fillTyped', ref: local, text, append })
+  if (typed.handled) return typed.value
+  await mouseClick(tabId, at)
+  await ask(tabId, frameId, { linxiq: 'prepareFill', ref: local, append })
+  await withDebugger(tabId, async send => {
+    if (text) {
+      await send('Input.insertText', { text })
+      // Widgets that react to typing on key events (12306's station search) see a key go up too.
+      await keyEvents(send, 'End')
+    } else if (!append) await keyEvents(send, 'Delete')
+  })
+  return ask(tabId, frameId, { linxiq: 'value', ref: local })
+}
+
+export async function setChecked(tabId, ref, wanted) {
+  const { frameId, local } = parse(tabId, ref)
+  const read = () => ask(tabId, frameId, { linxiq: 'checked', ref: local })
+  if (await read() !== wanted) {
+    await click(tabId, ref)
+    if (await read() !== wanted) throw new Error('The checkbox state was not confirmed; read it before retrying')
+  }
+  return wanted
+}
+export function select(tabId, ref, option) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'select', ref: local, option: Array.isArray(option) ? option : String(option ?? '') }) }
+export function focus(tabId, ref) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'focus', ref: local }) }
+export function selectText(tabId, ref, text) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'selectText', ref: local, text }) }
+export function readValue(tabId, ref) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'value', ref: local }) }
+export function readText(tabId, ref) {
+  if (!ref) return ask(tabId, 0, { linxiq: 'text' })
+  const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'text', ref: local })
+}
+export function scroll(tabId, direction, { ref, amount } = {}) {
+  const frame = ref ? parse(tabId, ref) : { frameId: 0 }
+  return ask(tabId, frame.frameId, { linxiq: 'scroll', direction, amount, ref: frame.local })
+}
+export function key(tabId, combination) { return untilDialog(tabId, () => withDebugger(tabId, send => keyEvents(send, combination))) }
+
+/** Wait for text on the page, a URL fragment, a CSS selector, or the load; at most `ms`. */
+export async function waitFor(tabId, condition, ms = 10_000) {
+  const wanted = Object.fromEntries(Object.entries(condition ?? {}).filter(([, value]) => value !== undefined).slice(0, 1))
+  if (!Object.keys(wanted).length) throw new Error('waitFor takes one of text, url, selector, load')
+  const deadline = Date.now() + Math.min(Math.max(ms, 0), 30_000)
+  while (Date.now() < deadline) {
+    // A navigation replaces the page (and its content script) meanwhile: keep asking.
+    if (await ask(tabId, 0, { linxiq: 'test', condition: wanted }).catch(() => false)) return true
+    await new Promise(resolve => setTimeout(resolve, 250))
+  }
+  return false
+}
+
+const CAPTURE_MS = 4_000
+
+/**
+ * The visible part of the tab (the shown tab of its window) as a JPEG data URL. A window covered by others is not
+ * drawn on Windows, and the browser's capture then never answers: after a moment the debugger captures the page
+ * itself, so a call never waits forever (nor the session's calls after it).
+ */
+export async function captureTab(tab, quality = 70) {
+  let timer
+  const late = new Promise(resolve => { timer = setTimeout(() => resolve(null), CAPTURE_MS) })
+  const url = await Promise.race([chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality }).catch(() => null), late]).finally(() => clearTimeout(timer))
+  if (url) return url
+  let data
+  try { data = await within(CAPTURE_MS, withDebugger(tab.id, async send => (await send('Page.captureScreenshot', { format: 'jpeg', quality, fromSurface: true })).data), 'The capture') }
+  catch { throw new Error('The browser draws nothing for this tab now (its window is covered by other windows or minimized), so it cannot be captured; snapshot and text still read the page. Ask the user to bring the browser window forward if you need to see it.') }
+  return `data:image/jpeg;base64,${data}`
+}
+
+/** The visible part of the tab (it must be the shown tab of its window), or with fullPage the whole page through the debugger. */
+export async function screenshot(tab, { fullPage = false } = {}) {
+  if (fullPage) return withDebugger(tab.id, async send => (await send('Page.captureScreenshot', { format: 'jpeg', quality: 70, captureBeyondViewport: true, fromSurface: true })).data)
+  const url = await captureTab(tab, 70)
+  return url.slice(url.indexOf(',') + 1)
+}
+
+const viewport = tabId => ask(tabId, 0, { linxiq: 'viewport' })
+const sameViewport = (a, b) => Object.keys(a).every(key => a[key] === b[key])
+const INPUT_FRAME_MS = 30_000
+const CAPTURE_ATTEMPTS = 3
+
+/** Target the tab itself, so a change of the active window cannot substitute another tab's pixels. */
+export async function captureInputFrame(tabId) {
+  inputFrames.delete(tabId)
+  const state = await viewport(tabId)
+  if (!(state.width > 0 && state.height > 0) || state.scale !== 1 || state.offsetX !== 0 || state.offsetY !== 0) {
+    throw new Error('A viewport screenshot for input needs a visible, unpinched tab')
+  }
+  // A page still scrolling or settling (smooth scroll, a banner sliding in) moves under the capture: wait a
+  // moment and take it again, a few times, before giving up.
+  let before = state
+  for (let attempt = 1; ; attempt++) {
+    const { data } = await within(CAPTURE_MS, withDebugger(tabId, send =>
+      send('Page.captureScreenshot', { format: 'jpeg', quality: 80, fromSurface: true, captureBeyondViewport: false })), 'The capture')
+    const after = await viewport(tabId)
+    if (data && sameViewport(before, after)) {
+      const captureId = crypto.randomUUID()
+      inputFrames.set(tabId, { captureId, time: Date.now(), state: before })
+      return { data, captureId, width: before.width, height: before.height }
+    }
+    if (attempt >= CAPTURE_ATTEMPTS) throw new Error('The page kept moving during capture. Wait for it to settle, then take another viewport screenshot.')
+    await new Promise(resolve => setTimeout(resolve, 400))
+    before = await viewport(tabId)
+    if (!(before.width > 0 && before.height > 0) || before.scale !== 1 || before.offsetX !== 0 || before.offsetY !== 0) {
+      throw new Error('A viewport screenshot for input needs a visible, unpinched tab')
+    }
+  }
+}
+
+/** A frame can ground one gesture on its own tab, document and viewport. */
+export async function actOnFrame(tabId, captureId, from, to) {
+  const frame = inputFrames.get(tabId)
+  if (!frame || frame.captureId !== captureId || Date.now() - frame.time > INPUT_FRAME_MS) {
+    throw new Error('The input screenshot expired or was already used. Take another viewport screenshot.')
+  }
+  const pointFrom = point => {
+    if (!point || ![point.x, point.y].every(value => Number.isFinite(value) && value >= 0 && value < 1)) {
+      throw new Error('Point coordinates must be fractions in [0, 1) of the viewport screenshot')
+    }
+    return { x: point.x * frame.state.width, y: point.y * frame.state.height }
+  }
+  const start = pointFrom(from), end = to === undefined ? undefined : pointFrom(to)
+  if (!sameViewport(frame.state, await viewport(tabId)) || inputFrames.get(tabId) !== frame) {
+    throw new Error('The tab, page position or viewport changed. Take another viewport screenshot.')
+  }
+  inputFrames.delete(tabId)
+  if (end) await dragPoints(tabId, start, end)
+  else await mouseClick(tabId, start)
+}
+
+const KEYS = {
+  enter: ['Enter', 'Enter', 13, '\r'], tab: ['Tab', 'Tab', 9], escape: ['Escape', 'Escape', 27], esc: ['Escape', 'Escape', 27], backspace: ['Backspace', 'Backspace', 8], delete: ['Delete', 'Delete', 46],
+  arrowup: ['ArrowUp', 'ArrowUp', 38], arrowdown: ['ArrowDown', 'ArrowDown', 40], arrowleft: ['ArrowLeft', 'ArrowLeft', 37], arrowright: ['ArrowRight', 'ArrowRight', 39],
+  up: ['ArrowUp', 'ArrowUp', 38], down: ['ArrowDown', 'ArrowDown', 40], left: ['ArrowLeft', 'ArrowLeft', 37], right: ['ArrowRight', 'ArrowRight', 39],
+  home: ['Home', 'Home', 36], end: ['End', 'End', 35], pageup: ['PageUp', 'PageUp', 33], pagedown: ['PageDown', 'PageDown', 34], space: [' ', 'Space', 32, ' '],
+}
+const MODIFIERS = { alt: 1, ctrl: 2, control: 2, meta: 4, cmd: 4, command: 4, shift: 8 }
+const MODIFIER_KEYS = { alt: ['Alt', 'AltLeft', 18], ctrl: ['Control', 'ControlLeft', 17], control: ['Control', 'ControlLeft', 17], shift: ['Shift', 'ShiftLeft', 16], meta: ['Meta', 'MetaLeft', 91], cmd: ['Meta', 'MetaLeft', 91], command: ['Meta', 'MetaLeft', 91] }
+// Editing shortcuts are browser commands: a key event alone does not run them.
+const COMMANDS = { a: 'selectAll', c: 'copy', x: 'cut', v: 'paste', z: 'undo', y: 'redo' }
+
+/** A key or combination such as Enter, ctrl+a, shift+Tab, or a modifier alone. */
+async function keyEvents(send, combination) {
+  const parts = String(combination ?? '').split('+').map(part => part.trim()).filter(Boolean)
+  if (!parts.length) throw new Error('press needs a key, for example Enter or ctrl+a')
+  const last = parts.at(-1)
+  if (parts.length === 1 && MODIFIER_KEYS[last.toLowerCase()]) {
+    const [key, code, keyCode] = MODIFIER_KEYS[last.toLowerCase()]
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: keyCode })
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: keyCode })
+    return
+  }
+  let modifiers = 0
+  for (const part of parts.slice(0, -1)) {
+    const bit = MODIFIERS[part.toLowerCase()]
+    if (!bit) throw new Error(`Unknown modifier ${part}`)
+    modifiers |= bit
+  }
+  const named = KEYS[last.toLowerCase()]
+  let key, code, keyCode, text
+  if (named) [key, code, keyCode, text] = named
+  else if (last.length === 1) { key = last; const upper = last.toUpperCase(); code = /[A-Z]/.test(upper) ? `Key${upper}` : /[0-9]/.test(last) ? `Digit${last}` : undefined; keyCode = upper.charCodeAt(0); text = last }
+  else if (/^f([1-9]|1[0-2])$/i.test(last)) { key = last.toUpperCase(); code = key; keyCode = 111 + Number(last.slice(1)) }
+  else throw new Error(`Unknown key ${last}`)
+  const typed = text !== undefined && (modifiers & ~8) === 0
+  const command = (modifiers & (2 | 4)) && last.length === 1 ? COMMANDS[last.toLowerCase()] : undefined
+  await send('Input.dispatchKeyEvent', { type: typed ? 'keyDown' : 'rawKeyDown', key, code, windowsVirtualKeyCode: keyCode, modifiers, ...(typed ? { text, unmodifiedText: text } : {}), ...(command ? { commands: [command] } : {}) })
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: keyCode, modifiers })
+}

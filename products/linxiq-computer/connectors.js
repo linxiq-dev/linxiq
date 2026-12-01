@@ -1,0 +1,137 @@
+/**
+ * linxiq connectors: what this runtime offers the account's controllers, each as one MCP server.
+ *
+ *   computer  the desktop (Cua): screenshots, windows, UI elements, pointer and keyboard;
+ *             commands and files only when switched on here (off by default)
+ *
+ * Browsers are not a connector of this runtime: the linxiq browser extension is a device of its own.
+ *
+ * The tools reuse the device-tools definitions and run on this computer's own driver (computer/). Each call
+ * runs once per request ID: a repeated request returns the first result instead of running twice.
+ *
+ * Screen arbitration lives here, on the controlled computer: Agent writes on the desktop run one at a
+ * time and stop while a person holds the screen; reads keep working.
+ */
+import { createHash, randomUUID } from 'node:crypto'
+import { apply as desktop } from '../../core/device-tools/desktop.js'
+import { apply as execution } from '../../core/device-tools/execution.js'
+import { ToolRequests } from './computer/requests.js'
+import { ScreenControl } from '../../core/device-tools/control.js'
+import { desktopAction } from '../../core/sdk/desktop/index.js'
+import { managedDeviceDrivers } from './computer/drivers.js'
+import { executeCommand, fileOperation } from './computer/operations.js'
+import { SHOW_CARD } from './cards.js'
+
+
+/** Parameters a controller never sends to a connector: the device is the connector's own. */
+const ROUTING = ['device', 'target', 'connection', 'sshConfigFile']
+
+/** DSH-only parameters and actions: they need DSH's decision service, which a runtime does not have. */
+const DSH_ONLY = { parameters: ['goals', 'intent'], actions: ['goals', 'find'], stepFields: ['intent', 'query', 'visual'] }
+/** Whether a desktop call names controls by intent (args.intent, or in a run_steps step). */
+const desktopIntent = args => {
+  let inner = args?.args
+  if (typeof inner === 'string') { try { inner = JSON.parse(inner) } catch { return false } }
+  const named = value => (typeof value?.intent === 'string' || value?.visual === true) && !value.element_token
+  return named(inner) || Array.isArray(inner?.steps) && inner.steps.some(step => named(step?.args ?? Object.values(step ?? {})[0]))
+}
+
+function schemaWithout(schema, names, actions = []) {
+  if (!schema || typeof schema !== 'object' || !schema.properties) return schema
+  const properties = Object.fromEntries(Object.entries(schema.properties).filter(([name]) => !names.includes(name)))
+  if (Array.isArray(properties.action?.enum)) properties.action = { ...properties.action, enum: properties.action.enum.filter(action => !actions.includes(action)) }
+  // Steps act by ref only here: intents and visual clicks need DSH's decision service.
+  const items = properties.steps?.items
+  if (items?.properties) properties.steps = { ...properties.steps, items: { ...items, properties: Object.fromEntries(Object.entries(items.properties).filter(([name]) => !DSH_ONLY.stepFields.includes(name))) } }
+  const required = Array.isArray(schema.required) ? schema.required.filter(name => !names.includes(name)) : undefined
+  return { ...schema, properties, ...(required ? { required } : {}) }
+}
+
+/** What an Agent outside DSH reads: this computer's own tools, without DSH's device list or decision service. */
+const DESCRIPTIONS = {
+  computer: [
+    'Fastest first: what a command or a file operation can do (when this computer offers them) and anything inside a web page (the browser connector, when the browser runs the linxiq extension) needs no desktop at all; on the desktop, put every step you already know into one run_steps, which also answers with what changed.',
+    'Operate the desktop of this computer (Windows UI Automation through the Cua driver). action is a driver tool and args its arguments, exactly as the driver documents them (action describe with args {tool} shows a schema; get_guide with args {topic: overview | batching | menus | drag} the driver\'s own guidance).',
+    'Loop: list_windows (args {app}) gives pid and window_id; launch_app (args {name} or {path}; it opens apps in the background) when the app is not open. Read one window with get_window_state {pid, window_id, query: "Save"}: a query returns the matching rows (about 2K characters where a whole tree is 40K); widen only when the target is missing. Re-read with since: "latest" for what changed. Row [N] of a read is element_token "<snapshot_id>:N"; a newer read of the window replaces older tokens.',
+    'Act by element_token. Prefer run_steps {pid, window_id, steps: [{tool, args}, …]} even for one step: it runs the steps in order, stops at the first failure and returns what changed (one bounded read of the window; observe: false leaves it out). Steps may target {role, name} instead of a token. Use set_value to replace a field\'s text, type_text to type into the focused field, hotkey {keys: ["ctrl","s"]} or press_key {key}, scroll, drag. Menus: in a modern app (Notepad, Settings and other WinUI/XAML windows) click the menu item by {role: "MenuItem", name} in run_steps, then the item that opens; invoke_menu {path: ["File","Save as"]} is only for a classic menu bar and is called on its own, never inside run_steps. x and y are pixels of the window\'s latest screenshot, only for surfaces the tree does not reach (canvas, images).',
+    'Input goes to the window in the background, without moving the person\'s pointer; when the window refuses background input, the same action runs in the foreground by itself (the window comes to the front, the person\'s keyboard and mouse wait meanwhile) and the result shows delivery.fallback. Do not pass delivery_mode: background input runs side by side with other Agents on this computer and leaves the person\'s keyboard and mouse alone, while real (foreground) input waits its turn and takes them over; the fallback picks it when it is needed.',
+    'An effect of "unverifiable" is not success: read the window again before repeating an action, and check the result at the end (verify_state or a read). A window with a dialog of its own open (a browser\'s "Leave site?", a Save prompt) is disabled behind it: input to it answers dialog_in_front with the dialog\'s pid, window_id and controls; act on that window. A click on a window\'s close button can report ok while the window stays open: confirm with list_windows. Windows-key shortcuts are refused: open apps with launch_app and switch windows with bring_to_front. call {tool, args} runs any other driver tool from tools.',
+    'While this computer shows its sign-in screen, the lock screen or a UAC prompt (the secure desktop), windows cannot be read: if its owner allows Agents there, get_desktop_state gives a screenshot and click / double_click / right_click {x, y} (pixels of that screenshot), type_text, press_key, hotkey and scroll act on it, and hotkey ["ctrl","alt","delete"] sends Ctrl+Alt+Del; otherwise actions fail saying so. Never guess a password: ask your user.',
+    'A person may take over this screen: then writes fail without running and reads still work. control {waitMs} (max 40000) waits for the handback, which arrives with a summary; observe again before continuing. handoff {reason} asks a person to do a step only they should do, such as a login, captcha or payment. handoff is never for a failing or slow tool (timeouts, errors, a page that does not load): report the error to your user as it is and stop; do not ask the person to refresh or retry for you.',
+  ].join(' '),
+  command: 'Run a shell command on this computer in the signed-in user\'s session (PowerShell on Windows, sh elsewhere) and return its exit code, stdout and stderr. timeoutMs is 30000 by default and at most 3600000: to wait for a long job, run one command that polls and returns as soon as the job is done, instead of many calls that sleep. Only available when the computer\'s owner switched commands on.',
+  files: 'Read, write and list files on this computer in the signed-in user\'s session. Only available when the computer\'s owner switched files on.',
+}
+
+/**
+ * @param {{ exec?: boolean, files?: boolean, cards?: object, secureDesktop?: object }} switches  local switches of the computer connector, the
+ *   card host and, in a Windows service install, the Agent on the secure desktop (computer/secure-desktop.js)
+ * @returns {Map<string, { type: string, tools: Map<string, { name: string, description: string, inputSchema: object, tool: string }> }>}
+ */
+export function createConnectors({ exec = false, files = false, cards, secureDesktop, coordinator } = {}) {
+  const executor = new ToolRequests()
+  const ctx = {
+    tools: { register(definition) { executor.definitions.set(definition.name, definition) } },
+    get: name => name === 'attachments' ? executor.attachments(undefined) : undefined,
+    effect: () => {},
+  }
+  const screens = new ScreenControl()
+  // A write step: its window first (one operator at a time, coordinator.js), then this screen's one-step-at-a-time.
+  const control = { screens, coordinate: async (target, action, screen = 'desktop', label, input) => {
+    const step = () => screens.agent(target || 'local', screen, action, label)
+    const result = coordinator && Number.isSafeInteger(input?.window_id) ? await coordinator.window({ pid: input.pid, window_id: input.window_id }, step) : await step()
+    // Input the driver says landed in another window (read as a dialog it opened) that is another operator's: it
+    // went to the wrong window, which the caller is told rather than "landed".
+    const landed = result?.data?.effect === 'opened_window' ? result.data.window : undefined
+    const other = landed && coordinator?.holderOf(landed.window_id)
+    if (other) return { ok: false, tool: result.tool, errorCode: 'landed_elsewhere', text: `The input went to another operator's window ("${landed.title ?? ''}", window_id ${landed.window_id}, used by ${coordinator.label(other)}), not to yours. Your window was not in front; read it again and retry.` }
+    return result
+  } }
+  execution(ctx, { exec: (request, signal) => executeCommand(request, { signal }), files: fileOperation })
+  desktop(ctx, {
+    ...control,
+    // ToolRequests already captures the screenshot for the controller's inline response.
+    persistImages: false,
+    // On the sign-in screen and UAC prompts the screen host acts instead of the driver (computer/secure-desktop.js).
+    local: { desktopAction: secureDesktop ? request => secureDesktop.desktopAction(request, desktopAction) : desktopAction, get sdk() { return process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined } },
+  })
+  const tool = (name, deviceTool) => {
+    const definition = executor.definitions.get(deviceTool)
+    if (!definition) throw new Error(`${deviceTool} is not available`)
+    const hidden = name === 'computer' ? [...ROUTING, ...DSH_ONLY.parameters, 'session'] : [...ROUTING, ...DSH_ONLY.parameters]
+    return [name, { name, description: DESCRIPTIONS[name], inputSchema: schemaWithout(definition.parameters, hidden, DSH_ONLY.actions), tool: deviceTool }]
+  }
+  const computer = new Map([tool('computer', 'device_desktop')])
+  // DivKit cards on this screen (cards.js), run by the runtime itself rather than a driver tool.
+  if (cards) computer.set('show_card', { name: 'show_card', description: SHOW_CARD.description, inputSchema: SHOW_CARD.inputSchema, own: args => cards.call(args.args, args.options) })
+  const command = tool('command', 'device_exec'), file = tool('files', 'device_files')
+  function switches({ exec, files }) {
+    if (exec) computer.set(...command); else computer.delete('command')
+    if (files) computer.set(...file); else computer.delete('files')
+  }
+  switches({ exec, files })
+  const connectors = new Map([
+    ['computer', { type: 'computer', tools: computer }],
+  ])
+  return {
+    connectors,
+    screens, switches,
+    /** Run one connector tool. `requestId` makes a retried call return its first result. */
+    async call(connector, name, args, { requestId = randomUUID().replaceAll('-', ''), signal, caller, organizationGrantId } = {}) {
+      const entry = connectors.get(connector)?.tools.get(name)
+      if (!entry) throw new Error(`Unknown tool ${connector}/${name}`)
+      if (entry.own) return entry.own({ args: args ?? {}, options: { caller, signal } })
+      for (const key of ROUTING) if (args && Object.hasOwn(args, key)) throw new Error(`${key} is not a parameter of ${name}: the connector runs on this device`)
+      for (const key of DSH_ONLY.parameters) if (args && Object.hasOwn(args, key)) throw new Error(`${key} is not available on a linxiq computer`)
+      if (DSH_ONLY.actions.includes(args?.action)) throw new Error(`${args.action} is not available on a linxiq computer`)
+      if (Array.isArray(args?.steps) && args.steps.some(step => DSH_ONLY.stepFields.some(key => step && Object.hasOwn(step, key)))) throw new Error('Steps act by ref here; intents and visual clicks need a controller with a decision service')
+      if (entry.tool === 'device_desktop' && desktopIntent(args)) throw new Error('Intents need a controller with a decision service; read the window and act by element_token or {role, name}')
+      // An organization member may only retry its own request for this tool and grant.
+      if (organizationGrantId) {
+        if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(requestId)) throw new Error('A requestId is required')
+        requestId = createHash('sha256').update(JSON.stringify([organizationGrantId, caller.deviceId, name, requestId])).digest('base64url')
+      }
+      return executor.run({ requestId, tool: entry.tool, arguments: args ?? {} }, signal)
+    },
+  }
+}

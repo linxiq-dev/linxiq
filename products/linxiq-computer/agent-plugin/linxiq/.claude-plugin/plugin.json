@@ -1,0 +1,8 @@
+{
+  "name": "linxiq",
+  "version": "0.0.0",
+  "description": "Operate the computers and browsers of your linxiq account, this computer included. Signs in once as its own controller (Claude Code), apart from the person's linxiq and other Agents.",
+  "author": {
+    "name": "linxiq"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "linxiq-drivers",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pinned native drivers of the linxiq computer runtime",
+  "dependencies": {
+    "@trycua/cua-driver": "0.38.0"
+  }
+}

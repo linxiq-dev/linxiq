@@ -1,0 +1,63 @@
+import { asPerson, desktopSpawn } from '../../../core/shared/desktop-spawn.js'
+import { mkdir, readdir, readFile, stat, writeFile, rename, rm } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { platform, hostname } from 'node:os'
+import { randomUUID } from 'node:crypto'
+import { desktopAction, closeDesktopWorkers } from '../../../core/sdk/desktop/index.js'
+import { managedDeviceDrivers } from './drivers.js'
+import { videoOperation, closeVideo } from './video-client.js'
+
+export function executeCommand({ command, cwd, timeoutMs = 30_000, shell = 'default' } = {}, { signal } = {}) {
+  if (typeof command !== 'string' || !command.trim() || command.includes('\0') || command.length > 262144) throw new Error('Supply a command')
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000) throw new Error('Invalid command timeout')
+  if (cwd !== undefined && (typeof cwd !== 'string' || !cwd || cwd.includes('\0'))) throw new Error('Invalid command directory')
+  if (!['default', 'powershell', 'sh'].includes(shell) || shell === 'powershell' && process.platform !== 'win32' || shell === 'sh' && process.platform === 'win32') throw new Error('Unsupported shell on this device')
+  const win = process.platform === 'win32', exe = win ? 'powershell.exe' : '/bin/sh'
+  // Progress records would reach stderr as CLIXML noise; commands that need them can turn them back on.
+  const script = win ? "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; $ProgressPreference = 'SilentlyContinue';\n" + command : command
+  const args = win ? ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')] : ['-c', script]
+  return new Promise((done, reject) => {
+    signal?.throwIfAborted(); const child = desktopSpawn(exe, args, { cwd, windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'] })
+    const output = { stdout: [], stderr: [] }; let bytes = 0, truncated = false, reason = null
+    const cancel = value => { reason ||= value; try { if (win) child.kill(); else process.kill(-child.pid, 'SIGTERM') } catch {} }
+    const timer = setTimeout(() => cancel('timeout'), timeoutMs), abort = () => cancel('cancelled')
+    signal?.addEventListener('abort', abort, { once: true }); const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort) }
+    for (const name of ['stdout', 'stderr']) child[name].on('data', data => { const n = Math.min(data.length, Math.max(0, 1_048_576 - bytes)); if (n < data.length) truncated = true; bytes += n; output[name].push(data.subarray(0, n)) })
+    child.once('error', e => { cleanup(); reject(e) }); child.once('close', (exitCode, signal) => { cleanup(); done({ exitCode, signal, reason, truncated, stdout: Buffer.concat(output.stdout).toString('utf8'), stderr: Buffer.concat(output.stderr).toString('utf8') }) })
+  })
+}
+/** A file operation with the person's rights: in their session in a service install (the runtime there is SYSTEM). */
+export function fileOperation(request = {}) { return asPerson('files', request, localFileOperation) }
+
+export async function localFileOperation({ action, path, data, encoding = 'utf8', overwrite = false } = {}) {
+  if (typeof path !== 'string' || !path || path.includes('\0') || !['list', 'read', 'write', 'stat', 'mkdir'].includes(action)) throw new Error('Supply a file operation and path')
+  const file = resolve(path)
+  if (action === 'list') { const entries = await readdir(file, { withFileTypes: true }); return { path: file, entries: entries.slice(0, 1000).map(e => ({ name: e.name, directory: e.isDirectory(), symlink: e.isSymbolicLink() })), truncated: entries.length > 1000 } }
+  if (action === 'stat') { const s = await stat(file); return { path: file, directory: s.isDirectory(), bytes: s.size, modifiedAt: s.mtimeMs } }
+  if (action === 'mkdir') { await mkdir(file, { recursive: true }); return { path: file, created: true } }
+  if (!['utf8', 'base64'].includes(encoding)) throw new Error('Use utf8 or base64 encoding')
+  if (action === 'read') { const s = await stat(file); if (!s.isFile() || s.size > 1_048_576) throw new Error('Read requires a regular file at most 1 MiB'); return { path: file, encoding, data: (await readFile(file)).toString(encoding) } }
+  if (typeof data !== 'string' || Buffer.byteLength(data) > 1_400_000) throw new Error('Write requires at most 1 MiB of data')
+  const bytes = Buffer.from(data, encoding); if (bytes.length > 1_048_576) throw new Error('File too large')
+  // A new file in a folder that is not there yet: make the folders, as a person saving it would.
+  await mkdir(dirname(file), { recursive: true })
+  if (!overwrite) {
+    try { await writeFile(file, bytes, { flag: 'wx', mode: 0o600 }) }
+    catch (error) { if (error?.code === 'EEXIST') throw new Error(`${file} already exists; pass overwrite: true to replace it`); throw error }
+    return { path: file, bytes: bytes.length }
+  }
+  const temporary = join(dirname(file), `.dsh-write-${randomUUID()}`)
+  try { await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 }); await rename(temporary, file) } finally { await rm(temporary, { force: true }) }
+  return { path: file, bytes: bytes.length }
+}
+export async function deviceOperation(op, args = {}, { signal } = {}) {
+  if (!args || Array.isArray(args) || typeof args !== 'object') throw new Error('Invalid device arguments')
+  const drivers = managedDeviceDrivers()
+  if (op === 'health') return { version: 1, name: hostname(), platform: platform(), capabilities: { exec: true, files: true, desktop: !!drivers.desktop }, drivers: { desktop: drivers.desktopVersion ?? null } }
+  if (op === 'exec') return executeCommand(args, { signal })
+  if (op === 'files') return fileOperation(args)
+  if (op === 'video') return videoOperation(args, { signal })
+  if (op === 'desktop') return desktopAction({ ...args, sdk: args.sdk || process.env.DSH_CUA_SDK || drivers.desktop, signal })
+  throw new Error('Unknown device capability')
+}
+export const closeOperations = () => { closeVideo(); closeDesktopWorkers() }

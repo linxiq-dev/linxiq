@@ -1,0 +1,36 @@
+[package]
+name = "linxiq-pet"
+version = "0.1.0"
+edition = "2021"
+description = "linxiq desktop pet (小糯米): a transparent on-top window on this computer's screen (native: layered windows on Windows, Core Animation layers on macOS; no WebView), started and fed by the linxiq runtime (pet.js). The character frames are downloaded on demand, not shipped."
+publish = false
+
+[dependencies]
+serde_json = "1"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "safe-encode"] }
+
+# macOS: tao for the windows and the event loop, Core Animation layers for what she shows, muda for her menu.
+[target.'cfg(target_os = "macos")'.dependencies]
+tao = "0.30"
+muda = "0.15"
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFData", "CFString"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage", "CGColorSpace", "CGDataProvider", "CGColor", "CGContext", "CGBitmapContext"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSEnumerator", "NSGeometry", "NSObject", "NSDictionary", "NSValue", "objc2-core-foundation"] }
+objc2-io-surface = "0.3"
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CATransaction", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "NSApplication", "NSResponder", "NSView", "NSWindow", "NSScreen", "NSGraphics", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSTextField", "NSControl", "NSCell", "NSText", "NSParagraphStyle", "NSFont", "NSColor", "NSLayoutConstraint", "NSWorkspace", "NSRunningApplication", "NSColorSpace", "libc"] }
+
+# Windows: native layered windows.
+[target.'cfg(windows)'.dependencies]
+image-webp = "0.2"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader"] }
+
+[dev-dependencies]
+# To compare the macOS decoder (ImageIO + Core Graphics) with the one Windows uses.
+image-webp = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

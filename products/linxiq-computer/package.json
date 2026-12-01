@@ -1,0 +1,15 @@
+{
+  "name": "linxiq",
+  "version": "0.10.10",
+  "private": true,
+  "description": "linxiq runtime: offers this computer's connector (computer) to the Remote account as an MCP server.",
+  "type": "module",
+  "bin": {
+    "linxiq": "./main.mjs"
+  },
+  "dependencies": {
+    "jpeg-js": "0.4.4",
+    "pngjs": "7.0.0",
+    "ws": "8.21.3"
+  }
+}

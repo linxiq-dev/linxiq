@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>linxiq · 实时预览</title>
+    <link rel="stylesheet" href="./preview.css">
+    <script type="module" src="./preview.js"></script>
+  </head>
+  <body>
+    <header>
+      <span class="mark" aria-hidden="true"></span>
+      <h1 id="device">linxiq</h1>
+      <span class="badge">仅查看</span>
+      <span id="connection" role="status">正在连接</span>
+    </header>
+    <main>
+      <video autoplay muted playsinline aria-label="远程桌面实时画面"></video>
+      <p id="message">正在连接远程桌面…</p>
+    </main>
+    <footer>
+      <span id="operation-status">等待操作</span>
+      <span id="operation" aria-live="polite"></span>
+    </footer>
+  </body>
+</html>

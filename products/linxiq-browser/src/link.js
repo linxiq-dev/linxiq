@@ -1,0 +1,123 @@
+/**
+ * This browser's connection to the linxiq on its computer (products/linxiq-computer/browsers.js): a WebSocket on
+ * loopback, the first of three ports that answers. The browser is a connector of that computer, reached through it;
+ * it has no sign-in or identity of its own. linxiq installed this extension into this browser profile and wrote
+ * link.json next to it: the token it checks, which browser and profile this is, and the port linxiq listens on when
+ * the system reserved the usual three (computer-id.js). It is read again before each attempt, since linxiq rewrites
+ * the port when it starts again.
+ *
+ *   here → linxiq   { type: 'hello', token, brand, profile, profileName, version }, then answers and events
+ *   linxiq → here   { type: 'welcome', id, computer }, then calls { id, method, params, peer }, peerClosed, ping
+ *
+ * The worker stays up while the socket has traffic (Chrome 116+): both ends ping every 20 s, and an alarm every
+ * minute connects again after the browser stopped the worker.
+ */
+const PORTS = [47821, 47822, 47823]
+const PATH = '/linxiq/browser'
+const PING_MS = 20_000
+const OPEN_MS = 3_000
+
+export class RpcError extends Error {
+  constructor(code, message) { super(message); this.code = code }
+}
+
+const state = { connected: false, id: null, computer: null, error: null, since: null }
+const peerNames = new Map() // controller device ID → its name, as linxiq says with each call
+let socket = null, connecting = null, device = null, retry = 1_000, config, pinger
+
+/** What the popup shows: connected or not, to which computer, as which browser. */
+export const linkStatus = () => ({ ...state, brand: config?.brand, profile: config?.profile, profileName: config?.profileName, version: chrome.runtime.getManifest().version })
+export const peerName = deviceId => peerNames.get(deviceId) ?? String(deviceId ?? '').slice(0, 8)
+
+async function readConfig() {
+  try {
+    const response = await fetch(chrome.runtime.getURL('link.json'), { cache: 'no-store' })
+    if (!response.ok) return null
+    const value = await response.json()
+    return typeof value?.token === 'string' && value.token ? value : null
+  } catch { return null }
+}
+
+/** Send one message to linxiq; false when not connected. */
+export function send(message) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return false
+  try { socket.send(JSON.stringify(message)); return true } catch { return false }
+}
+
+/** One port: open, say hello, wait for the welcome. */
+function open(port) {
+  return new Promise(resolve => {
+    let ws
+    try { ws = new WebSocket(`ws://127.0.0.1:${port}${PATH}`) } catch { resolve(null); return }
+    const timer = setTimeout(() => { try { ws.close() } catch {} resolve(null) }, OPEN_MS)
+    ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', token: config.token, brand: config.brand, profile: config.profile, profileName: config.profileName, version: chrome.runtime.getManifest().version }))
+    ws.onmessage = event => {
+      let message
+      try { message = JSON.parse(event.data) } catch { return }
+      if (message?.type !== 'welcome') return
+      clearTimeout(timer)
+      ws.onmessage = null
+      resolve({ ws, welcome: message })
+    }
+    ws.onclose = event => { clearTimeout(timer); resolve(event.code === 4003 ? { refused: true } : null) }
+    ws.onerror = () => {}
+  })
+}
+
+async function dispatch(message) {
+  const { id, method, params, peer } = message
+  if (peer?.deviceId && peer.name) peerNames.set(peer.deviceId, String(peer.name).slice(0, 80))
+  try {
+    const handler = device.methods[method]
+    if (!handler) throw new RpcError('METHOD_NOT_FOUND', `Method not found: ${method}`)
+    send({ id, result: (await handler(params ?? {}, peer ?? {})) ?? null })
+  } catch (error) {
+    send({ id, error: { code: error?.code ?? 'BROWSER_FAILED', message: String(error?.message ?? error) } })
+  }
+}
+
+/** Connect when not connected (at start, from the minute alarm, after a drop). */
+export function connect() {
+  if (socket?.readyState === WebSocket.OPEN) return Promise.resolve(linkStatus())
+  connecting ??= (async () => {
+    config = await readConfig() ?? config
+    if (!config) { Object.assign(state, { connected: false, error: 'not-installed' }); return linkStatus() }
+    let refused = false
+    const given = Number.isInteger(config.port) && config.port > 0 && config.port < 65536 ? [config.port] : []
+    for (const port of [...given, ...PORTS.filter(port => !given.includes(port))]) {
+      const opened = await open(port)
+      if (opened?.refused) refused = true
+      if (!opened?.ws) continue
+      socket = opened.ws
+      Object.assign(state, { connected: true, id: opened.welcome.id ?? null, computer: opened.welcome.computer ?? null, error: null, since: Date.now() })
+      retry = 1_000
+      socket.onmessage = event => {
+        let message
+        try { message = JSON.parse(event.data) } catch { return }
+        if (message?.type === 'ping') { send({ type: 'pong' }); return }
+        if (message?.type === 'pong') return
+        if (message?.type === 'peerClosed') { device.onPeerClosed?.({ connectionId: message.connectionId }); return }
+        if (message?.id !== undefined && typeof message.method === 'string') void dispatch(message)
+      }
+      socket.onclose = () => {
+        socket = null
+        clearInterval(pinger)
+        Object.assign(state, { connected: false, error: 'disconnected' })
+        setTimeout(() => { void connect() }, retry)
+        retry = Math.min(retry * 2, 30_000)
+      }
+      clearInterval(pinger)
+      pinger = setInterval(() => send({ type: 'ping' }), PING_MS)
+      return linkStatus()
+    }
+    Object.assign(state, { connected: false, error: refused ? 'refused' : 'no-linxiq' })
+    return linkStatus()
+  })().finally(() => { connecting = null })
+  return connecting
+}
+
+/** Start serving `methods` (device.js) to the computer's linxiq. */
+export function startLink(methods) {
+  device = methods
+  return connect()
+}

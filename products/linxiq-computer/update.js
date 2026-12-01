@@ -1,0 +1,163 @@
+/**
+ * Updating a linxiq computer from a controller (`link.update`, `linxiq update <device> <setup.exe>`).
+ *
+ * Running the installer from the computer connector (launch_app with /S) never answers: the installer
+ * stops this runtime first, so the call times out and its outcome is unknown. Here the runtime answers
+ * "started" first and runs the installer a moment later; the controller then waits for the computer to
+ * come back with the new version.
+ *
+ *   { stage: 'begin', size, sha256 }        start an upload (needs the files switch: it writes a file here)
+ *   { stage: 'chunk', offset, data }        base64 bytes at offset, in order
+ *   { stage: 'install', sha256 }            run the uploaded installer once its size and SHA-256 match
+ *   { stage: 'install', path }              or an installer already on this computer (linxiq-setup-*.exe)
+ *
+ * Installing is the same power as launch_app of a program already on this computer; uploading is the
+ * same as the files connector, so it follows the files switch.
+ */
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, isAbsolute, join } from 'node:path'
+
+const MAX_SIZE = 200 * 1024 * 1024
+const INSTALLER = /^linxiq-setup-[\w.-]+\.exe$/i
+const START_DELAY_MS = 800
+
+export function createUpdater({ home, version, filesAllowed, platform = process.platform, run = defaultRun }) {
+  const dir = join(home, 'updates'), part = join(dir, 'linxiq-setup.exe.part')
+  let upload = null
+
+  function installer(path) {
+    if (typeof path !== 'string' || !isAbsolute(path) || !INSTALLER.test(basename(path))) throw new Error('path must be the absolute path of a linxiq-setup-<version>.exe on this computer')
+    if (!existsSync(path) || !statSync(path).isFile()) throw new Error(`No installer at ${path}`)
+    return path
+  }
+
+  return function update(params = {}) {
+    if (platform !== 'win32') throw new Error('Updating from a controller is only available for the Windows installer')
+    const { stage } = params
+    if (stage === 'begin' || stage === 'chunk') {
+      if (!filesAllowed()) throw Object.assign(new Error('Uploading an installer needs the files switch of this computer on; or put the installer on this computer and install it by path'), { code: 'FILES_OFF' })
+    }
+    if (stage === 'begin') {
+      const size = Number(params.size), sha256 = String(params.sha256 ?? '').toLowerCase()
+      if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_SIZE || !/^[0-9a-f]{64}$/.test(sha256)) throw new Error('begin needs size (bytes) and sha256 (hex)')
+      mkdirSync(dir, { recursive: true }); writeFileSync(part, Buffer.alloc(0))
+      upload = { size, sha256, received: 0 }
+      return { ok: true, version }
+    }
+    if (stage === 'chunk') {
+      if (!upload) throw new Error('No upload started: begin first')
+      if (Number(params.offset) !== upload.received) throw new Error(`Expected offset ${upload.received}`)
+      const data = Buffer.from(String(params.data ?? ''), 'base64')
+      if (!data.length || upload.received + data.length > upload.size) throw new Error('The chunk is empty or goes past the announced size')
+      appendFileSync(part, data); upload.received += data.length
+      return { ok: true, received: upload.received }
+    }
+    if (stage === 'install') {
+      let file
+      if (params.path !== undefined) file = installer(params.path)
+      else {
+        if (!upload || upload.received !== upload.size) throw new Error('The upload is not complete')
+        const digest = createHash('sha256').update(readFileSync(part)).digest('hex')
+        if (digest !== String(params.sha256 ?? upload.sha256).toLowerCase() || digest !== upload.sha256) { upload = null; rmSync(part, { force: true }); throw new Error('The uploaded installer does not match its SHA-256; upload it again') }
+        file = join(dir, 'linxiq-setup-update.exe'); rmSync(file, { force: true }); renameSync(part, file); upload = null
+      }
+      // Answer first: the installer stops this runtime, then starts the tray (and this runtime) again.
+      setTimeout(() => run(file), START_DELAY_MS).unref?.()
+      return { started: true, from: version, installer: basename(file) }
+    }
+    throw new Error('stage must be begin, chunk or install')
+  }
+}
+
+function defaultRun(file) {
+  spawn(file, ['/S'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+}
+
+/**
+ * Self-update from the Remote server's resource hosting (the Windows installer, published by windows/publish.sh):
+ * linxiq-windows/current/release.json names the newest release ({ version, installer, sha256 }). A newer one
+ * is downloaded into <home>/updates, checked against its SHA-256 and installed silently (/S) once nobody operates
+ * this computer; the installer restarts the tray and this runtime. Off with settings.autoUpdate false or
+ * LINXIQ_AUTO_UPDATE=0.
+ *
+ *   createAutoUpdate({ home, version, server, enabled, busy, log }) → { start, check, status, stop }
+ */
+const FIRST_CHECK_MS = 60_000
+const CHECK_EVERY_MS = 10 * 60_000
+const BUSY_RETRY_MS = 2 * 60_000
+const RELEASES = 'linxiq-windows'
+
+/** a newer than b, comparing major.minor.patch. */
+export function newerVersion(a, b) {
+  const parts = value => String(value).split(/[.+-]/).slice(0, 3).map(n => Number.parseInt(n, 10) || 0)
+  const [x, y] = [parts(a), parts(b)]
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]
+  return false
+}
+
+export function createAutoUpdate({ home, version, server, enabled = () => true, busy = () => false, log = () => {}, platform = process.platform, run = defaultRun, fetch: request = globalThis.fetch }) {
+  const dir = join(home, 'updates')
+  let state = { state: 'idle' }, checking = null, ready = null, timers = []
+  const later = (ms, fn) => { const timer = setTimeout(fn, ms); timer.unref?.(); timers.push(timer) }
+
+  async function download(base, release) {
+    const file = join(dir, release.installer)
+    if (existsSync(file) && createHash('sha256').update(readFileSync(file)).digest('hex') === release.sha256) return file
+    log(`auto-update: downloading ${release.version}`)
+    state = { state: 'downloading', version: release.version }
+    const response = await request(new URL(`/api/v1/resources/${RELEASES}/${encodeURIComponent(release.version)}/${encodeURIComponent(release.installer)}`, base), { signal: AbortSignal.timeout(15 * 60_000) })
+    if (!response.ok) throw new Error(`downloading ${release.installer}: HTTP ${response.status}`)
+    const bytes = Buffer.from(await response.arrayBuffer())
+    if (bytes.length > MAX_SIZE) throw new Error(`${release.installer} is larger than ${MAX_SIZE} bytes`)
+    if (createHash('sha256').update(bytes).digest('hex') !== release.sha256) throw new Error(`${release.installer} does not match the published SHA-256`)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(`${file}.part`, bytes); rmSync(file, { force: true }); renameSync(`${file}.part`, file)
+    return file
+  }
+
+  async function once() {
+    if (platform !== 'win32') { state = { state: 'unsupported', reason: 'Self-update is for the Windows installer' }; return state }
+    if (!enabled()) { state = { state: 'off' }; return state }
+    try {
+      if (!ready) {
+        const base = server()
+        const response = await request(new URL(`/api/v1/resources/${RELEASES}/current/release.json`, base), { signal: AbortSignal.timeout(30_000) })
+        if (!response.ok) throw new Error(`release.json: HTTP ${response.status}`)
+        const release = await response.json()
+        if (typeof release?.version !== 'string' || !newerVersion(release.version, version)) { state = { state: 'current', version, published: release?.version ?? null, at: new Date().toISOString() }; return state }
+        if (!INSTALLER.test(String(release.installer)) || !/^[0-9a-f]{64}$/.test(String(release.sha256))) throw new Error('release.json names no valid installer')
+        ready = { version: release.version, file: await download(base, release) }
+      }
+      if (busy()) {
+        state = { state: 'waiting', version: ready.version, reason: 'Someone is operating this computer' }
+        log(`auto-update: ${ready.version} waits until nobody operates this computer`)
+        later(BUSY_RETRY_MS, check)
+        return state
+      }
+      log(`auto-update: installing ${ready.version} (from ${version})`)
+      state = { state: 'installing', version: ready.version }
+      setTimeout(() => run(ready.file), START_DELAY_MS).unref?.()
+      return state
+    } catch (error) {
+      state = { state: 'error', error: error.message, at: new Date().toISOString() }
+      log(`auto-update: ${error.message}`)
+      return state
+    }
+  }
+
+  /** Check now (one check at a time): the release, a download, the install when idle. */
+  function check() { checking ??= once().finally(() => { checking = null }); return checking }
+
+  return {
+    start() {
+      if (platform !== 'win32') return
+      later(FIRST_CHECK_MS, check)
+      const every = setInterval(check, CHECK_EVERY_MS); every.unref?.(); timers.push(every)
+    },
+    check,
+    status: () => ({ version, ...state }),
+    stop() { for (const timer of timers) { clearTimeout(timer); clearInterval(timer) } timers = [] },
+  }
+}

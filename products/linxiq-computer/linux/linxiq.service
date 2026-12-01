@@ -1,0 +1,21 @@
+[Unit]
+Description=linxiq background service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=linxiq
+Group=linxiq
+StateDirectory=linxiq
+Environment=LINXIQ_HOME=/var/lib/linxiq
+Environment=LINXIQ_MANAGEMENT_PORT=17783
+ExecStart=/usr/bin/node /opt/linxiq/linxiq.mjs start
+Restart=on-failure
+RestartSec=3
+RestartPreventExitStatus=73
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,37 @@
+//! The on-screen HUD outside Windows: not drawn yet (the tray icon and menu show who operates).
+//! Same interface as hud.rs, so the tray's logic is one piece of code.
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Mode {
+    #[default]
+    Hidden,
+    Agent,
+    Attention,
+}
+
+#[derive(Clone, PartialEq, Default)]
+pub struct Model {
+    pub mode: Mode,
+    pub title: String,
+    pub detail: String,
+    pub buttons: Vec<Button>,
+    pub running: bool,
+    pub watch: bool,
+}
+
+#[derive(Clone, PartialEq, Default)]
+pub struct Button {
+    pub label: String,
+    pub action: String,
+    pub enabled: bool,
+    pub color: [u8; 3],
+}
+
+type Ask = fn(&Path, &str, serde_json::Value) -> Option<serde_json::Value>;
+
+pub fn set_input_lock(_on: bool) {}
+pub fn set_in_captures(_on: bool) {}
+pub fn set(_model: Model) {}
+pub fn debug(_line: &str) {}
+pub fn start(_home: PathBuf, _ask: Ask) {}

@@ -1,0 +1,33 @@
+[package]
+name = "linxiq-view"
+version = "0.6.0"
+edition = "2021"
+description = "linxiq desktop windows: the account's computers and a remote computer's screen (GStreamer WebRTC, hardware decoding, wgpu)."
+publish = false
+
+[dependencies]
+gst = { package = "gstreamer", version = "0.25" }
+gst-webrtc = { package = "gstreamer-webrtc", version = "0.25", features = ["v1_20"] }
+gst-sdp = { package = "gstreamer-sdp", version = "0.25" }
+gst-app = { package = "gstreamer-app", version = "0.25" }
+gst-video = { package = "gstreamer-video", version = "0.25" }
+egui = "0.37"
+egui-wgpu = { version = "0.37", default-features = false, features = ["winit"] }
+egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "links"] }
+wgpu = "30"
+pollster = "0.4"
+serde_json = "1"
+anyhow = "1"
+arboard = "3.7"
+png = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_UI_Controls_Dialogs", "Win32_System_SystemInformation"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

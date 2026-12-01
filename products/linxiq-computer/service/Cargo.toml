@@ -1,0 +1,21 @@
+[package]
+name = "linxiq-service"
+version = "0.8.3"
+edition = "2021"
+description = "linxiq Windows service: starts at boot, keeps the runtime running as SYSTEM and its session host in the signed-in person's session."
+publish = false
+
+[[bin]]
+name = "linxiq-service"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Services", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_Power", "Win32_Security", "Win32_System_LibraryLoader"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

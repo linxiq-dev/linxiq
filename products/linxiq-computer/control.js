@@ -1,0 +1,283 @@
+/**
+ * The owner's side of a running runtime: what the tray shows and what it can do, plus the local
+ * record of every connector call.
+ *
+ *   control pipe   JSON lines { id, method, params } → { id, result } | { id, error }:
+ *                  status · pause { paused } · disconnect · unblock · switches { exec, files, lockAfterRemote, secureDesktop: false }
+ *                  interrupt · hold · handback · terminate                       (the HUD's buttons)
+ *                  inputLock { version, waitMs } · inputLockAck { version }   (input-lock.js)
+ *                  peers · view { deviceId, control? } · views   other computers (viewer.js)
+ *                  pet { enabled?, download?, remove? }      the desktop pet 小糯米 (pet.js)
+ *   control.json   in the home: the pipe's path and this process, for the tray to find it
+ *   audit.jsonl    one line per tool call: when, who, which tool and action, outcome, duration;
+ *                  never arguments or results (no typed text, no page content)
+ *
+ * Pausing stops desktop control without dropping unrelated shared-service connections.
+ * Disconnecting drops the current controllers and refuses their calls for BLOCK_MS (a controller
+ * reconnects by itself, so dropping alone would change nothing); unblock or resuming lifts it.
+ * Changing a switch updates the owner settings and the live tool map.
+ */
+import { createServer, connect as connectSocket } from 'node:net'
+import { createHash } from 'node:crypto'
+import { appendFileSync, existsSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+
+/** The viewer name of the person at this computer when they take the desktop from the HUD. */
+const OWNER_VIEWER = 'owner:local'
+/** How long after its last step an Agent counts as operating the desktop (the HUD stays up). */
+const AGENT_WINDOW_MS = 30_000
+/** How long a controller's next call is still told that the person here ended its remote control. */
+const ENDED_NOTICE_MS = 60 * 60_000
+export const RESTART_EXIT = 75
+export const SIGNED_OUT_EXIT = 2
+const AUDIT_LIMIT = 5 * 1024 * 1024
+const ACTIVE_MS = 15_000
+export const BLOCK_MS = 10 * 60_000
+
+export function controlPath(home) {
+  return process.platform === 'win32'
+    ? `\\\\.\\pipe\\linxiq-control-${createHash('sha256').update(home.toLowerCase()).digest('hex').slice(0, 16)}`
+    : join(home, 'control.sock')
+}
+
+export class OwnerControl {
+  /** @param {{ home: string, version: string, settings: object, writeSettings: (s: object) => void, runtime: () => any, screens?: any }} options */
+  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onDesktopPause, onSwitches, publicPipe, secureDesktop }) {
+    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onDesktopPause, onSwitches, publicPipe, secureDesktop })
+    this.paused = settings.paused === true
+    this.activity = new Map()  // peer device ID → { name, at, tool, action, calls }
+    this.blocked = new Map()   // peer device ID → { name, until }
+    this.ended = new Map()     // peer device ID → when the person here ended its remote control (told once)
+    this.auditFile = join(home, 'audit.jsonl')
+  }
+
+  peerName(deviceId) {
+    return this.runtime()?.hostStatus().connectedClients.find(client => client.deviceId === deviceId)?.name || this.activity.get(deviceId)?.name || deviceId.slice(0, 8)
+  }
+
+  /** Throws while remote control is paused or this controller is blocked. */
+  check(peer) {
+    if (this.paused) throw Object.assign(new Error('The owner of this computer paused remote control'), { code: 'PAUSED' })
+    const block = this.blocked.get(peer.deviceId)
+    if (block && block.until > Date.now()) throw Object.assign(new Error('The owner of this computer disconnected you'), { code: 'DISCONNECTED_BY_OWNER', until: block.until })
+  }
+
+  /** Refuse while paused; otherwise run the call and record it. */
+  async guard(peer, connector, message, run) {
+    const call = message?.method === 'tools/call' ? message.params ?? {} : null
+    this.check(peer)
+    if (!call) return run()
+    // After 终止远控 the controller's next call is not run: its Agent learns that the person here
+    // ended the remote control, not that something failed. Calls after that work again.
+    const ended = this.ended.get(peer.deviceId)
+    if (ended !== undefined) {
+      this.ended.delete(peer.deviceId)
+      if (Date.now() - ended < ENDED_NOTICE_MS) throw Object.assign(new Error(this.endedBy ? `${this.endedBy} ended the remote control of this computer` : 'The person at this computer ended the remote control'), { code: 'ENDED_BY_OWNER', at: ended, ...(this.endedBy ? { by: this.endedBy } : {}) })
+    }
+    const started = Date.now(), name = this.peerName(peer.deviceId)
+    const entry = this.activity.get(peer.deviceId) ?? { name, calls: 0 }
+    // What the controller says it is doing (linxiq.com/step: its own label and, when known, its assistant), for the HUD.
+    const step = call._meta?.['linxiq.com/step']
+    Object.assign(entry, { name, at: started, tool: `${connector}/${call.name}`, action: typeof call.arguments?.action === 'string' ? call.arguments.action : undefined, calls: entry.calls + 1,
+      ...(step && typeof step === 'object' ? { step: typeof step.label === 'string' ? step.label.slice(0, 120) : undefined, assistant: typeof step.assistant === 'string' ? step.assistant.slice(0, 60) : undefined } : {}) })
+    this.activity.set(peer.deviceId, entry)
+    let ok = false
+    try { const reply = await run(); ok = !reply?.message?.error && reply?.message?.result?.isError !== true; return reply }
+    finally { this.audit({ at: new Date(started).toISOString(), peer: peer.deviceId, peerName: name, connector, tool: call.name, action: entry.action ?? null, ok, ms: Date.now() - started }) }
+  }
+
+  audit(record) {
+    try {
+      if (existsSync(this.auditFile) && statSync(this.auditFile).size > AUDIT_LIMIT) renameSync(this.auditFile, join(this.home, 'audit.1.jsonl'))
+      appendFileSync(this.auditFile, JSON.stringify(record) + '\n')
+    } catch { /* the record must never break a call */ }
+  }
+
+  status() {
+    const host = this.runtime()?.hostStatus()
+    const now = Date.now()
+    const controllers = (host?.connectedClients ?? []).map(client => {
+      const entry = this.activity.get(client.deviceId)
+      return { deviceId: client.deviceId, name: client.name || client.deviceId.slice(0, 8), mode: client.mode, lastCallAt: entry?.at, lastTool: entry?.tool, lastAction: entry?.action, calls: entry?.calls ?? 0, active: entry ? now - entry.at < ACTIVE_MS : false }
+    })
+    const screen = this.screens?.status('local', 'desktop')
+    return {
+      version: this.version, name: this.settings.name, server: this.settings.server, account: host?.account,
+      ...(this.updates ? { update: this.updates.status() } : {}),
+      ...(this.pet ? { pet: this.pet.status() } : {}),
+      online: host?.online === true, reconnecting: host?.reconnecting === true, accountRequired: host?.accountRequired === true, error: host?.error,
+      configured: !!this.settings.server, paused: this.paused, switches: { exec: this.settings.connectors?.computer?.exec === true, files: this.settings.connectors?.computer?.files === true, ...(this.secureDesktop ? { secureDesktop: this.secureDesktop.allowed() } : {}), ...(process.platform === 'win32' ? { lockAfterRemote: this.settings.lockAfterRemote === true } : {}) },
+      controllers, active: controllers.some(controller => controller.active),
+      screen: screen ? { holder: screen.holder, ...(screen.human ? { human: screen.human.from } : {}) } : undefined,
+      // What the on-screen HUD shows: an Agent operating the desktop, who, its current step, and
+      // whether the person here took it over (interrupt) or is asked to do something (handoff).
+      desktop: screen ? {
+        agentActive: screen.agent.active, agentRunning: screen.agent.running, ...(screen.agent.step ? { step: screen.agent.step } : screen.agent.recent.at(-1)?.label ? { step: screen.agent.recent.at(-1).label } : {}),
+        // Who: every controller that called in the Agent's active window, connected now or not (a
+        // command-line controller connects for one call).
+        by: [...new Set([...this.activity.values()].filter(entry => now - entry.at < AGENT_WINDOW_MS).map(entry => entry.name))],
+        ownerHolds: screen.holder === 'human' && screen.human?.viewer === OWNER_VIEWER,
+        ...(screen.holder === 'human' && screen.human?.viewer !== OWNER_VIEWER ? { heldBy: screen.human.from ?? 'a viewer' } : {}),
+        ...(screen.human?.paused ? { pausedBy: screen.human.from ?? 'a controller' } : {}),
+        // Each operator here (coordinator.js: one per controller session, with its task), else each controller.
+        steps: this.coordinator
+          ? this.coordinator.snapshot().filter(op => op.step && (op.status !== 'idle' || now - op.at < AGENT_WINDOW_MS)).map(op => ({ by: op.label, step: op.status === 'waiting' ? `等待${op.waitingFor ?? ''}` : op.step, color: op.color }))
+          : [...this.activity.values()].filter(entry => now - entry.at < AGENT_WINDOW_MS && entry.step).map(entry => ({ by: entry.name, ...(entry.assistant ? { assistant: entry.assistant } : {}), step: entry.step })),
+        ...(this.coordinator ? { operators: this.coordinator.snapshot() } : {}),
+        recent: screen.agent.recent.slice(-3).map(step => ({ label: step.label, ok: step.ok })),
+        ...(() => { const active = [...this.activity.values()].filter(entry => now - entry.at < AGENT_WINDOW_MS && entry.assistant).sort((a, b) => b.at - a.at)[0]; return active ? { assistant: active.assistant } : {} })(),
+        ...(screen.handoff ? { handoff: screen.handoff.reason ?? '' } : {}),
+        ...(this.terminatedAt && now - this.terminatedAt < AGENT_WINDOW_MS ? { terminated: true } : {}),
+      } : undefined,
+      views: (this.views?.() ?? []).map(view => ({ name: controllers.find(controller => controller.deviceId === view.deviceId)?.name ?? String(view.deviceId ?? '').slice(0, 8), source: view.source })),
+      blocked: [...this.blocked.values()].filter(block => block.until > now).map(block => ({ name: block.name, until: block.until })),
+    }
+  }
+
+  async disconnect() {
+    const runtime = this.runtime()
+    const peers = runtime?.hostStatus().connectedClients ?? []
+    const until = Date.now() + BLOCK_MS
+    for (const peer of peers) this.blocked.set(peer.deviceId, { name: peer.name || peer.deviceId.slice(0, 8), until })
+    for (const peer of peers) await runtime.connections.revoke(peer.deviceId).catch(() => {})
+    for (const peer of peers) this.audit({ at: new Date().toISOString(), event: 'disconnected-by-owner', peer: peer.deviceId, peerName: peer.name, blockedUntil: new Date(until).toISOString() })
+    return { disconnected: peers.length, blockedUntil: until }
+  }
+
+  resetConnections() {
+    this.screens?.release('local', 'desktop', { reason: 'signed-out' })
+    this.activity.clear()
+    this.blocked.clear()
+    this.ended.clear()
+    this.terminatedAt = undefined
+    this.endedBy = undefined
+  }
+
+  async handle(method, params = {}) {
+    if (method === 'status') return this.status()
+    // Self-update (update.js createAutoUpdate): check the Remote server's hosting now; installs when nobody operates.
+    if (method === 'checkUpdate') return this.updates ? this.updates.check() : { state: 'unsupported' }
+    if (method === 'pause') {
+      this.paused = params.paused === true
+      this.settings.paused = this.paused
+      this.writeSettings(this.settings)
+      this.audit({ at: new Date().toISOString(), event: this.paused ? 'paused-by-owner' : 'resumed-by-owner' })
+      if (this.paused) await this.onDesktopPause?.()
+      else this.blocked.clear()
+      return this.status()
+    }
+    if (method === 'disconnect') return this.disconnect()
+    // The tray follows the input lock (the Agent's foreground input) and confirms each change.
+    if (method === 'inputLock') return this.inputLock ? this.inputLock.watch(params) : { locked: false, version: 0 }
+    if (method === 'inputLockAck') return this.inputLock ? this.inputLock.ack(params) : { acked: 0 }
+    // The HUD's buttons: the person at this computer takes the desktop (the running Agent step
+    // finishes first, then Agent writes stop) and hands it back.
+    if (method === 'interrupt') {
+      await this.screens.take('local', 'desktop', { viewer: OWNER_VIEWER, from: '本机用户' })
+      this.audit({ at: new Date().toISOString(), event: 'interrupted-by-owner' })
+      return this.status()
+    }
+    // The HUD's 终止远控 ends desktop views and pending desktop input; shared services retain their channels.
+    // Not a block: the controllers may connect again, and the next call of each is told that the
+    // person here ended it (also controllers that connect for single calls, by their recent calls).
+    // The event wakes conversations that waited for a handback here (issue #41).
+    if (method === 'terminate') {
+      // Whoever holds the desktop (the person here, a viewer, a pause) lets go with it.
+      this.screens.release('local', 'desktop', { reason: 'terminated' })
+      this.endedBy = typeof params.by === 'string' && params.by ? params.by : undefined
+      const now = Date.now(), runtime = this.runtime()
+      const connected = runtime?.hostStatus().connectedClients ?? []
+      const recent = [...this.activity.entries()].filter(([, entry]) => now - entry.at < AGENT_WINDOW_MS).map(([deviceId]) => deviceId)
+      const peers = new Set([...connected.map(client => client.deviceId), ...recent])
+      for (const deviceId of peers) this.ended.set(deviceId, now)
+      this.screens.emit({ kind: 'state', key: 'remote-control', title: this.endedBy ? `${this.endedBy} 终止了远程控制` : '本机用户终止了远程控制', data: { state: 'remote-control-ended', peers: [...peers], ...(this.endedBy ? { by: this.endedBy } : {}) } })
+      await this.onDesktopPause?.()
+      this.terminatedAt = now
+      this.audit({ at: new Date(now).toISOString(), event: this.endedBy ? 'terminated-by-controller' : 'terminated-by-owner', ...(this.endedBy ? { by: this.endedBy } : {}), peers: [...peers].map(deviceId => this.peerName(deviceId)) })
+      return this.status()
+    }
+    if (method === 'hold') {
+      await this.screens.take('local', 'desktop', { viewer: 'owner:pause', from: '本机用户', paused: true })
+      this.audit({ at: new Date().toISOString(), event: 'paused-agent-by-owner' })
+      return this.status()
+    }
+    if (method === 'handback') {
+      // The HUD's 交还 also resumes a pause set from a controller's screen dock.
+      this.screens.release('local', 'desktop', {})
+      this.audit({ at: new Date().toISOString(), event: 'handed-back-by-owner' })
+      return this.status()
+    }
+    // Sign-in from `linxiq login` / `logout` on this computer while the runtime runs (the pipe is local to the user).
+    // signin opens the account window (account-window.js): sign in, sign up, reset a password, or sign out.
+    if (method === 'login' || method === 'logout' || method === 'signin') {
+      if (!this.account) throw new Error('Account changes are not available')
+      return this.account[method](params)
+    }
+    // The browsers here (the tray's 浏览器 window, `linxiq browsers`): browsers, browserInstall { brand, profile }, browsersWindow.
+    if (['browsers', 'browserInstall', 'browserAdopt', 'browsersWindow', 'browserSignIns', 'browserSync'].includes(method)) {
+      if (!this.browsers) throw new Error('Browsers are not available')
+      return this.browsers[method](params)
+    }
+    // The desktop pet 小糯米 (pet.js): pet { enabled?, download?, remove? } — the tray's 小糯米 menu.
+    if (method === 'pet') {
+      if (!this.pet) throw new Error('The desktop pet is not available')
+      return this.pet.control(params ?? {})
+    }
+    // An Agent on this computer signs in with this computer's account, as its own controller (agentSignIn { name }).
+    if (method === 'agentSignIn') {
+      if (!this.agents) throw new Error('Agent sign-in is not available')
+      const signedIn = await this.agents.signIn(params)
+      this.audit({ at: new Date().toISOString(), event: 'agent-signed-in', agent: signedIn.agent, name: signedIn.name })
+      return signedIn
+    }
+    // The account's other computers, opened from this one (viewer.js): peers · view { deviceId, control? } · views · window { kind }.
+    if (this.desktop && Object.hasOwn(this.desktop, method)) return this.desktop[method](params)
+    if (method === 'unblock') { this.blocked.clear(); this.audit({ at: new Date().toISOString(), event: 'unblocked-by-owner' }); return this.status() }
+    if (method === 'switches') {
+      // Agents on the sign-in screen and UAC prompts: on only through the tray's UAC-confirmed step, off from here.
+      if (params.secureDesktop === true) throw new Error('Allowing Agents on the sign-in screen and UAC prompts needs an administrator: turn it on from the tray, which asks Windows to confirm')
+      if (params.secureDesktop === false && this.secureDesktop?.allowed()) { this.secureDesktop.revoke(); this.audit({ at: new Date().toISOString(), event: 'secure-desktop-agents-off' }) }
+      // Lock this computer when remote control ends (the last remote view closes; the service also locks a session it
+      // brings back to the screen after Remote Desktop).
+      if (typeof params.lockAfterRemote === 'boolean' && params.lockAfterRemote !== (this.settings.lockAfterRemote === true)) {
+        this.settings.lockAfterRemote = params.lockAfterRemote
+        this.writeSettings(this.settings)
+        this.audit({ at: new Date().toISOString(), event: 'switches-changed', switches: { lockAfterRemote: params.lockAfterRemote } })
+      }
+      const computer = { ...this.settings.connectors?.computer }
+      for (const key of ['exec', 'files']) if (typeof params[key] === 'boolean') computer[key] = params[key]
+      this.settings.connectors = { ...this.settings.connectors, computer }
+      this.writeSettings(this.settings)
+      this.audit({ at: new Date().toISOString(), event: 'switches-changed', switches: computer })
+      this.onSwitches?.(computer)
+      return this.status()
+    }
+    throw new Error(`Unknown method ${method}`)
+  }
+
+  async start() {
+    const path = controlPath(this.home)
+    if (process.platform !== 'win32' && existsSync(path)) {
+      // Unlink a socket left by a crashed process only after checking there is no listener.
+      await new Promise((resolve, reject) => {
+        const socket = connectSocket(path)
+        socket.once('connect', () => { socket.destroy(); reject(Object.assign(new Error('Already running'), { code: 'EADDRINUSE' })) })
+        socket.once('error', error => { if (error.code === 'ECONNREFUSED' || error.code === 'ENOENT') resolve(); else reject(error) })
+      })
+      rmSync(path, { force: true })
+    }
+    this.server = createServer(socket => {
+      socket.on('error', () => {})
+      createInterface({ input: socket, crlfDelay: Infinity }).on('line', async line => {
+        let request
+        try { request = JSON.parse(line) } catch { return }
+        try { socket.write(JSON.stringify({ id: request.id, result: await this.handle(request.method, request.params) }) + '\n') }
+        catch (error) { socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error) }) + '\n') }
+      })
+    })
+    await new Promise((resolve, reject) => { this.server.once('error', reject); this.server.listen(path, resolve) })
+    // The tray's pipe: this one, or in a service install the session host's in the person's session (session-link.js).
+    writeFileSync(join(this.home, 'control.json'), JSON.stringify({ pipe: this.publicPipe ?? path, pid: process.pid, version: this.version }))
+  }
+}

@@ -1,0 +1,203 @@
+/**
+ * The browsers on this computer (2026-11-27: the extension is part of linxiq, no sign-in of its own). Each browser
+ * profile with the linxiq extension connects here over loopback (the computer-id ports, WebSocket
+ * /linxiq/browser) and becomes a connector of this computer: `browser:<id>`, such as browser:edge-default.
+ * Controllers reach it through this computer like its desktop, under the same owner switches, pause, record and
+ * screen arbitration.
+ *
+ * Who may connect: an extension linxiq installed. Installing copies the extension into a folder per browser
+ * profile with link.json { token, brand, profile, profileName }; the extension presents the token in its hello.
+ * Web pages cannot open this socket (their Origin is not chrome-extension://) and cannot read the token.
+ *
+ * Messages, JSON over the socket:
+ *   extension → here   { type: 'hello', token, brand, profile, profileName?, version }   first, within 5 s
+ *   here → extension   { id, method, params, peer: { deviceId, connectionId, name } }      a controller's call
+ *   extension → here   { id, result } | { id, error: { code, message } }
+ *   here → extension   { type: 'peerClosed', connectionId }                               a controller left
+ *   extension → here   { type: 'event', event }                                           its screen journal (takeovers …)
+ *   both               { type: 'ping' } / { type: 'pong' }                                every 20 s (keeps its worker up)
+ */
+import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { mkdirSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { WebSocketServer } from 'ws'
+import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
+
+export const BROWSER_PATH = '/linxiq/browser'
+const HELLO_MS = 5_000
+const PING_MS = 20_000
+const CALL_MS = 120_000
+const MAX_MESSAGE = 64 * 1024 * 1024
+const BRANDS = { chrome: 'Chrome', edge: 'Edge', brave: 'Brave', opera: 'Opera', vivaldi: 'Vivaldi', chromium: 'Chromium' }
+
+export const brandName = brand => BRANDS[brand] ?? (brand ? brand[0].toUpperCase() + brand.slice(1) : 'Browser')
+/** A browser profile's connector ID: brand and profile folder, lowercase letters, digits and dashes. */
+export const browserId = (brand, profile) => `${brand}-${profile}`.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || 'browser'
+
+export class BrowserError extends Error {
+  constructor(code, message) { super(message); this.code = code }
+}
+
+export class BrowserHub {
+  /**
+   * @param {{ file: string, log?: (line: string) => void, onChange?: () => void, onEvent?: (id: string, event: object) => void, onConnect?: (entry: object) => void, computer?: () => object | null }} options
+   *   file: where the token is kept (the runtime's home); onChange: the set of browsers changed; onEvent: a browser's
+   *   screen journal event (takeover, handback …) for this computer's journal; computer: who this computer is, told to
+   *   each browser that connects (its popup shows it); onConnect: a browser connected ({ id, brand, profile, version }).
+   */
+  constructor({ file, log = () => {}, onChange = () => {}, onEvent = () => {}, onConnect = () => {}, computer = () => null }) {
+    this.onConnect = onConnect
+    this.file = file
+    this.computer = computer
+    this.log = log
+    this.onChange = onChange
+    this.onEvent = onEvent
+    this.browsers = new Map() // id → { id, brand, profile, profileName, version, socket, pending, connectedAt }
+    this.views = new Map() // view ID → browser ID (a view's later calls name only the view)
+    this.next = 1
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE })
+  }
+
+  /** The secret linxiq writes into the extension folders it installs (created once, kept in `file`). */
+  token() {
+    if (this.secret) return this.secret
+    let saved = {}
+    try { saved = JSON.parse(readFileSync(this.file, 'utf8')) } catch {}
+    if (typeof saved.token !== 'string' || saved.token.length < 32) {
+      saved = { ...saved, version: 1, token: randomBytes(32).toString('base64url') }
+      mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 })
+      writeFileAtomic(this.file, JSON.stringify(saved, null, 2) + '\n', 0o600)
+    }
+    return (this.secret = saved.token)
+  }
+
+  /** An HTTP upgrade on the loopback server: true when it was this socket's (handled), false otherwise. */
+  upgrade(request, socket, head) {
+    if (new URL(request.url ?? '/', 'http://127.0.0.1').pathname !== BROWSER_PATH) return false
+    const origin = String(request.headers.origin ?? '')
+    if (!origin.startsWith('chrome-extension://')) { socket.destroy(); return true }
+    this.wss.handleUpgrade(request, socket, head, ws => this.accept(ws))
+    return true
+  }
+
+  accept(ws) {
+    let entry = null
+    const hello = setTimeout(() => ws.close(4001, 'hello expected'), HELLO_MS)
+    ws.on('message', data => {
+      let message
+      try { message = JSON.parse(String(data)) } catch { return }
+      if (!entry) {
+        clearTimeout(hello)
+        entry = this.register(ws, message)
+        if (!entry) ws.close(4003, 'not installed by linxiq')
+        return
+      }
+      this.receive(entry, message)
+    })
+    ws.on('close', () => { clearTimeout(hello); if (entry) this.unregister(entry) })
+    ws.on('error', () => {})
+  }
+
+  register(ws, hello) {
+    if (hello?.type !== 'hello' || typeof hello.token !== 'string') return null
+    const expected = Buffer.from(this.token()), given = Buffer.from(hello.token)
+    if (given.length !== expected.length || !timingSafeEqual(given, expected)) { this.log('browsers: a connection with a wrong token was refused'); return null }
+    const brand = /^[a-z]{2,16}$/.test(hello.brand) ? hello.brand : 'chrome'
+    const profile = typeof hello.profile === 'string' && hello.profile ? hello.profile.slice(0, 64) : 'Default'
+    const id = browserId(brand, profile)
+    // The same profile again (its worker restarted): the new socket replaces the old one.
+    const old = this.browsers.get(id)
+    if (old) { this.unregister(old); old.socket.close(4000, 'replaced') }
+    const entry = { id, brand, profile, profileName: typeof hello.profileName === 'string' ? hello.profileName.slice(0, 64) : undefined,
+      version: typeof hello.version === 'string' ? hello.version.slice(0, 32) : undefined, socket: ws, pending: new Map(), connectedAt: Date.now() }
+    entry.ping = setInterval(() => this.send(entry, { type: 'ping' }), PING_MS)
+    this.browsers.set(id, entry)
+    this.send(entry, { type: 'welcome', id, computer: this.computer() })
+    this.log(`browsers: ${this.name(entry)} connected (${id}, ${entry.version ?? '?'})`)
+    this.onChange()
+    try { this.onConnect(entry) } catch (error) { this.log(`browsers: ${error.message}`) }
+    return entry
+  }
+
+  unregister(entry) {
+    clearInterval(entry.ping)
+    if (this.browsers.get(entry.id) !== entry) return
+    this.browsers.delete(entry.id)
+    for (const { reject, timer } of entry.pending.values()) { clearTimeout(timer); reject(new BrowserError('BROWSER_GONE', `${this.name(entry)} disconnected (the browser closed or its extension restarted)`)) }
+    entry.pending.clear()
+    for (const [view, owner] of this.views) if (owner === entry.id) this.views.delete(view)
+    this.log(`browsers: ${this.name(entry)} disconnected`)
+    this.onChange()
+  }
+
+  receive(entry, message) {
+    if (message?.type === 'ping') { this.send(entry, { type: 'pong' }); return }
+    if (message?.type === 'pong') return
+    if (message?.type === 'event' && message.event && typeof message.event === 'object') { this.onEvent(entry.id, message.event); return }
+    const waiting = message?.id !== undefined ? entry.pending.get(message.id) : undefined
+    if (!waiting) return
+    entry.pending.delete(message.id)
+    clearTimeout(waiting.timer)
+    if (message.error) waiting.reject(new BrowserError(String(message.error.code ?? 'BROWSER_FAILED'), String(message.error.message ?? 'The browser call failed')))
+    else waiting.resolve(message.result)
+  }
+
+  send(entry, message) {
+    try { entry.socket.send(JSON.stringify(message)); return true } catch { return false }
+  }
+
+  /** The connected browsers, with display names that tell several profiles of one browser apart. */
+  list() {
+    return [...this.browsers.values()].map(entry => ({ id: entry.id, brand: entry.brand, profile: entry.profile, profileName: entry.profileName,
+      name: this.name(entry), version: entry.version, connectedAt: entry.connectedAt }))
+  }
+
+  /** "Edge", or "Edge（个人）" when this computer has more than one profile of Edge connected. */
+  name(entry) {
+    const brand = brandName(entry.brand)
+    const several = [...this.browsers.values()].filter(other => other.brand === entry.brand).length > 1
+    return several ? `${brand}（${entry.profileName || entry.profile}）` : brand
+  }
+
+  get(id) {
+    const entry = this.browsers.get(id)
+    if (!entry) throw new BrowserError('BROWSER_NOT_CONNECTED', `No browser ${id} is connected to this computer now (open it, or install the linxiq extension in it from the tray)`)
+    return entry
+  }
+
+  /** One call to a browser: the extension's method with the calling controller. */
+  call(id, method, params, peer, { timeoutMs = CALL_MS } = {}) {
+    let entry
+    try { entry = this.get(id) } catch (error) { return Promise.reject(error) }
+    const requestId = this.next++
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { entry.pending.delete(requestId); reject(new BrowserError('BROWSER_TIMEOUT', `${this.name(entry)} did not answer ${method} within ${Math.round(timeoutMs / 1000)} s`)) }, timeoutMs)
+      entry.pending.set(requestId, { resolve, reject, timer })
+      const sent = this.send(entry, { id: requestId, method, params: params ?? {}, peer: peer ? { deviceId: peer.deviceId, connectionId: peer.connectionId, name: peer.name } : undefined })
+      if (!sent) { entry.pending.delete(requestId); clearTimeout(timer); reject(new BrowserError('BROWSER_GONE', `${this.name(entry)} is not reachable`)) }
+    })
+  }
+
+  /** Resolves true when browser `id` is connected (now or within `ms`), false otherwise. */
+  waitFor(id, ms) {
+    if (this.browsers.has(id)) return Promise.resolve(true)
+    return new Promise(resolve => {
+      const done = value => { clearTimeout(timer); clearInterval(check); resolve(value) }
+      const timer = setTimeout(() => done(false), ms)
+      const check = setInterval(() => { if (this.browsers.has(id)) done(true) }, 250)
+    })
+  }
+
+  /** A controller's connection closed: each browser ends what it opened (views, takeovers). */
+  peerClosed(connectionId) {
+    for (const entry of this.browsers.values()) this.send(entry, { type: 'peerClosed', connectionId })
+  }
+
+  close() {
+    for (const entry of [...this.browsers.values()]) { this.unregister(entry); entry.socket.close(1001, 'linxiq is stopping') }
+    this.wss.close()
+  }
+}
+
+/** The token file in a runtime home. */
+export const browsersFile = home => join(home, 'browsers.json')

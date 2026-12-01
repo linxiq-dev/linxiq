@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "linxiq": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/linxiq.mjs", "mcp", "--as", "claude-code"]
+    }
+  }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "linxiq-card"
+version = "0.5.1"
+edition = "2021"
+description = "linxiq cards: the DivKit cards an Agent shows on this computer's screen (show_card), each in its own window on top (WebView2 on Windows, WKWebView on macOS)."
+publish = false
+
+[dependencies]
+tao = "0.30"
+wry = "0.53"
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Dwm"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

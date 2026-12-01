@@ -1,0 +1,85 @@
+/**
+ * Build the linxiq runtime into one file that runs with plain Node (no DSH, no install step):
+ *
+ *   node products/linxiq-computer/build.mjs [--out <file>]     default .artifacts/linxiq/linxiq.mjs
+ *
+ * It bundles the Remote runtime (core/runtime sources), the Remote SDKs and the device-tools
+ * connector implementations. Drivers (Cua, dsh-screen) stay separate installs.
+ */
+import { build } from 'esbuild'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const here = dirname(fileURLToPath(import.meta.url)), root = resolve(here, '../..')
+const args = process.argv.slice(2)
+if (args.length && (args.length !== 2 || args[0] !== '--out')) throw new Error('Usage: node products/linxiq-computer/build.mjs [--out <file>]')
+const outfile = resolve(args[1] ?? join(root, '.artifacts/linxiq/linxiq.mjs'))
+mkdirSync(dirname(outfile), { recursive: true })
+const version = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8')).version
+
+const remote = `
+  export {
+    ClientModeRuntime, ClientServerApi, DEVICE_HOST_CONNECTIONS_PER_PEER, DeviceHostRouter,
+    HostPluginRuntime, HostServerApi, IdentityStore, LEGACY_CLIENT_VERSION, loadNodeRtcFactory,
+    RpcError, SafeLogger, ServerCredentialStore, serverStorageDirectory,
+  } from '@local/linxiq-runtime'
+`
+// Workspace packages from source, so a fresh checkout needs no build of their dist first.
+const workspace = {
+  '@local/linxiq-runtime': 'core/runtime/src/index.ts',
+  '@local/remote-crypto': 'core/sdk/remote-crypto/src/index.ts',
+  '@local/remote-protocol': 'core/sdk/remote-protocol/src/index.ts',
+  '@local/remote-webrtc': 'core/sdk/remote-webrtc/src/index.ts',
+  '@local/remote-client-core': 'core/sdk/remote-client-core/src/index.ts',
+}
+
+const result = await build({
+  absWorkingDir: root,
+  entryPoints: [join(here, 'main.mjs')],
+  outfile, bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof',
+  write: false, metafile: true,
+  define: { __LINXIQ_VERSION__: JSON.stringify(version) },
+  // Native WebRTC is optional (werift is bundled).
+  external: ['@roamhq/wrtc'],
+  banner: { js: "// linxiq runtime (linxiq). Built file; source: products/linxiq-computer/main.mjs.\nimport{createRequire as __createRequire}from'node:module';const require=__createRequire(import.meta.url);" },
+  plugins: [{ name: 'linxiq-sources', setup(builder) {
+    builder.onResolve({ filter: /^linxiq-remote$/ }, () => ({ path: 'linxiq-remote', namespace: 'linxiq' }))
+    builder.onLoad({ filter: /.*/, namespace: 'linxiq' }, () => ({ contents: remote, loader: 'ts', resolveDir: join(root, 'core/runtime') }))
+    builder.onResolve({ filter: /^@local\/(?:remote-(?:crypto|protocol|webrtc|client-core)|linxiq-runtime)$/ }, args => ({ path: join(root, workspace[args.path]) }))
+    // Text files a module reads next to itself at load time (the Cua worker source) are inlined.
+    builder.onLoad({ filter: /sdk[\\/]desktop[\\/]index\.js$/ }, args => {
+      const text = readFileSync(args.path, 'utf8')
+      const inlined = text.replace(/readFileSync\(new URL\('\.\/([\w.-]+)', import\.meta\.url\), 'utf8'\)/g, (_, file) => JSON.stringify(readFileSync(join(dirname(args.path), file), 'utf8')))
+      if (inlined === text) throw new Error('core/sdk/desktop/index.js no longer reads its worker the expected way; update products/linxiq-computer/build.mjs')
+      return { contents: inlined, loader: 'js', resolveDir: dirname(args.path) }
+    })
+  } }],
+})
+
+// Check resolved inputs as well as emitted imports. A DSH-only import is a boundary violation
+// even if tree shaking would remove all of its code from this particular output.
+const modules = new Set()
+for (const [path, input] of Object.entries(result.metafile.inputs)) {
+  modules.add(path)
+  for (const dependency of input.imports) {
+    modules.add(dependency.path)
+    if (dependency.original) modules.add(dependency.original)
+  }
+}
+for (const output of Object.values(result.metafile.outputs)) {
+  for (const path of Object.keys(output.inputs)) modules.add(path)
+  for (const dependency of output.imports) modules.add(dependency.path)
+}
+const dshSources = /(?:^|[/:])core\/(?:remote\/|sdk\/remote-resources\/dsh-access\.js$)/
+const dshPackages = /(?:^|[/:])(?:@deepseek-ai[/+]|@local[/+]dsh-)/
+const legacyClients = /(?:^|\/)remote-client-core\/(?:src|dist)\/(?:remote-gateway|harness-alpha-client|harness-questions)\.[cm]?[jt]s$/
+const forbidden = [...modules].map(path => path.replaceAll('\\', '/')).filter(path =>
+  dshSources.test(path) || dshPackages.test(path) || legacyClients.test(path))
+if (forbidden.length) throw new Error(`DSH dependencies in the linxiq computer build:\n${forbidden.join('\n')}`)
+
+for (const file of result.outputFiles) writeFileSync(file.path, file.contents)
+if (process.env.LINXIQ_BUILD_METAFILE) {
+  writeFileSync(resolve(process.env.LINXIQ_BUILD_METAFILE), JSON.stringify(result.metafile, null, 2) + '\n')
+}
+console.log(outfile)

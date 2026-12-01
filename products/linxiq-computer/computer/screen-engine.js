@@ -1,0 +1,328 @@
+/**
+ * Desktop video through the native dsh-screen helper (products/dsh-screen): GStreamer capture,
+ * low-latency H.264 and WebRTC with congestion control. From 0.5.0 one helper process per screen
+ * serves every viewer of it (one capture and encoding); older helpers serve one viewer each. A
+ * helper exits when its stdin closes.
+ *
+ * The helper is found at DSH_SCREEN_BIN or <DSH_HOME>/device-drivers/screen/dsh-screen[.exe]
+ * (installed as an optional driver). Without it, video falls back to the werift engine.
+ */
+import { serveFiles } from './file-transfer.js'
+import { sendSas } from './sas.js'
+import { clipJoiner, clipPieces } from '../clip-chunks.js'
+import { spawnSync } from 'node:child_process'
+import { desktopSession, desktopSpawn } from '../../../core/shared/desktop-spawn.js'
+import { randomUUID } from 'node:crypto'
+import { existsSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import readline from 'node:readline'
+
+const streams = new Map(), LIMIT = 8, OPEN_TIMEOUT_MS = 20_000, IDLE_MS = 60_000
+
+export function screenEngineBinary(env = process.env) {
+  if (env.DSH_SCREEN_BIN && existsSync(env.DSH_SCREEN_BIN)) return env.DSH_SCREEN_BIN
+  const file = join(env.DSH_HOME || join(homedir(), '.dsh'), 'device-drivers', 'screen', process.platform === 'win32' ? 'dsh-screen.exe' : 'dsh-screen')
+  return existsSync(file) ? file : undefined
+}
+
+/**
+ * Windows: the GStreamer runtime is found through the official installer's environment variable
+ * or its usual folders, and its bin directory is put first on the helper's PATH, so nobody has
+ * to edit PATH by hand. Elsewhere the system libraries are used as they are.
+ */
+export function gstreamerEnvironment(env = process.env, platform = process.platform) {
+  if (platform !== 'win32') return {}
+  const roots = [env.GSTREAMER_1_0_ROOT_MSVC_X86_64, env.GSTREAMER_1_0_ROOT_X86_64,
+    join(env.ProgramFiles || 'C:\\Program Files', 'gstreamer', '1.0', 'msvc_x86_64'), 'C:\\gstreamer\\1.0\\msvc_x86_64',
+    env.LOCALAPPDATA && join(env.LOCALAPPDATA, 'Programs', 'gstreamer', '1.0', 'msvc_x86_64')].filter(Boolean)
+  const root = roots.find(dir => existsSync(join(dir, 'bin', 'gstreamer-1.0-0.dll')))
+  if (!root) return {}
+  const key = Object.keys(env).find(name => name.toUpperCase() === 'PATH') || 'Path'
+  return { [key]: `${join(root, 'bin')};${env[key] || ''}` }
+}
+
+/**
+ * Environment for a self-contained bundle (products/dsh-screen/bundle.mjs): GStreamer uses only the
+ * bundle's plugins, scanner, registry and libraries, never a system installation. {} when the
+ * directory holds a bare binary.
+ */
+export function bundleEnvironment(root, platform = process.platform, env = process.env) {
+  const plugins = join(root, 'plugins')
+  if (!existsSync(plugins)) return {}
+  const win = platform === 'win32'
+  const result = {
+    GST_PLUGIN_SYSTEM_PATH_1_0: plugins, GST_PLUGIN_PATH_1_0: '', GST_PLUGIN_PATH: '', GST_PLUGIN_SYSTEM_PATH: '',
+    GST_PLUGIN_SCANNER_1_0: win ? join(root, 'gst-plugin-scanner.exe') : join(root, 'libexec', 'gst-plugin-scanner'),
+    GST_REGISTRY_1_0: join(platform === 'darwin' && env.LINXIQ_HOME ? env.LINXIQ_HOME : root, `registry-${platform}-${process.arch}.bin`),
+    GIO_MODULE_DIR: join(root, 'gio-modules'), GIO_USE_VFS: 'local',
+  }
+  if (platform === 'linux') result.LD_LIBRARY_PATH = [join(root, 'lib'), env.LD_LIBRARY_PATH].filter(Boolean).join(':')
+  if (win) { const key = Object.keys(env).find(name => name.toUpperCase() === 'PATH') || 'Path'; result[key] = `${root};${env[key] || ''}` }
+  return result
+}
+
+/** A bundle uses its own GStreamer; a bare binary uses the system's (found on Windows). */
+export const screenEnvironment = binary => { const bundle = bundleEnvironment(dirname(binary)); return Object.keys(bundle).length ? bundle : gstreamerEnvironment() }
+
+/**
+ * dsh-screen's version, from `--version` (cached per file): 0.5.0 adds several viewers per process
+ * (shared capture and encoding) and trickle ICE.
+ */
+const versions = new Map()
+export function screenEngineVersion(binary = screenEngineBinary()) {
+  if (!binary) return undefined
+  let stamp; try { stamp = `${binary}:${statSync(binary).mtimeMs}` } catch { return undefined }
+  if (!versions.has(stamp)) {
+    const result = spawnSync(binary, ['--version'], { encoding: 'utf8', timeout: 10_000, windowsHide: true, env: { ...process.env, ...screenEnvironment(binary) } })
+    versions.set(stamp, /dsh-screen (\d+)\.(\d+)\.(\d+)/.exec(result.stdout || '')?.slice(1).map(Number))
+  }
+  return versions.get(stamp)
+}
+const atLeast = (version, [a, b, c]) => !!version && (version[0] - a || version[1] - b || version[2] - c) >= 0
+/** What this device's desktop streaming supports, for a viewer before it offers. */
+export function screenEngineFeatures(binary = screenEngineBinary()) { const version = screenEngineVersion(binary); return { trickle: atLeast(version, [0, 5, 0]) } }
+
+// One process per screen (desktop + display) with 0.5.0+, one per viewer before. A stream id is a
+// viewer; it is also the viewer's peer id inside the process.
+const processes = new Map()
+export const ownsScreenStream = id => streams.has(id)
+
+// Why recent streams ended, so a viewer learns the reason instead of "session expired".
+const exits = new Map()
+export const screenStreamExit = id => exits.get(id)
+
+/** File transfer with the viewer of the stream, while it controls this screen (file-transfer.js). */
+export function attachFilesChannel(id, channel) {
+  const item = streams.get(id)
+  if (!item?.exchangeFiles) { channel.close(); return }
+  item.files = serveFiles(channel, { allowed: () => streams.get(id)?.controlAllowed === true })
+}
+
+/** Messages for the viewer of the stream, on its input channel (the remote cursor's shape). */
+export function attachInputSender(id, send) { const item = streams.get(id); if (item) item.inputSend = send }
+
+/** Close `close` together with the stream (the viewer's input connection). */
+export function attachToScreenStream(id, close) { const item = streams.get(id); if (!item) { close(); throw new Error('Video session expired') } item.closers.push(close) }
+
+const write = (proc, message) => { try { proc.child.stdin.write(JSON.stringify(message) + '\n') } catch { /* exiting */ } }
+
+/**
+ * The clipboard shared with the viewer in control, for a stream on the screen host: that process is SYSTEM and cannot
+ * reach the person's clipboard, so `dsh-screen --clipboard` runs in their session for it (none while nobody is signed
+ * in). Started when a viewer takes control, ended with the stream.
+ */
+function clipboardHelper(proc) {
+  if (!proc.onScreenHost) return null
+  if (proc.helper && proc.helper.exitCode === null && proc.helper.signalCode === null) return proc.helper
+  const child = desktopSpawn(proc.binary, ['--clipboard'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, ...screenEnvironment(proc.binary) } })
+  child.stdin.on('error', () => {})
+  child.on('error', () => {})
+  child.stderr.on('data', () => {})
+  readline.createInterface({ input: child.stdout }).on('line', line => {
+    let message; try { message = JSON.parse(line) } catch { return }
+    if (typeof message?.type === 'string' && message.type.startsWith('clipboard')) proc.handleLine(line)
+  })
+  child.once('exit', () => { if (proc.helper === child) proc.helper = null })
+  proc.helper = child
+  return child
+}
+const toClipboard = (proc, message) => {
+  const helper = proc.onScreenHost ? proc.helper : proc.child
+  try { helper?.stdin.write(JSON.stringify(message) + '\n') } catch { /* exiting */ }
+}
+
+/**
+ * One message from the viewer: input, injected by dsh-screen only while control is granted; or a piece of
+ * the viewer's clipboard (clip-chunks.js), put on this computer's clipboard by dsh-screen when complete.
+ */
+export function screenStreamInput(id, text) {
+  const item = streams.get(id); if (!item) return
+  if (item.organization && !item.controlAllowed) return
+  if (!item.exchangeFiles) {
+    if (text.length > 8192) return
+    let message; try { message = JSON.parse(text) } catch { return }
+    if (!['m', 'b', 'w', 'k', 'x', 'sas'].includes(message?.t)) return
+  }
+  if (text.startsWith('{"t":"clip"')) {
+    let message; try { message = JSON.parse(text) } catch { return }
+    item.clipboardIn ??= clipJoiner(({ kind, data }) => toClipboard(item.proc, { type: 'clipboard', peer: id, kind, data }))
+    item.clipboardIn(message)
+    return
+  }
+  if (text.length > 8192) return
+  // Ctrl+Alt+Del from the viewer in control (its button): the service sends it, not dsh-screen.
+  if (text === '{"t":"sas"}') { if (item.controlAllowed) void sendSas().catch(error => console.warn(error.message)); return }
+  write(item.proc, { type: 'input', peer: id, data: text })
+}
+
+function stop(id) {
+  const item = streams.get(id)
+  if (!item) return { closed: true }
+  streams.delete(id); clearInterval(item.heartbeat)
+  for (const close of item.closers.splice(0)) { try { close() } catch { /* already closed */ } }
+  const proc = item.proc
+  proc.peers.delete(id)
+  if (proc.multi && proc.peers.size) { write(proc, { type: 'peer-close', peer: id }); return { closed: true } }
+  if (processes.get(proc.key) === proc) processes.delete(proc.key)
+  try { proc.child.stdin.end() } catch { /* already closed */ }
+  setTimeout(() => { if (proc.child.exitCode === null) proc.child.kill() }, 2000).unref()
+  return { closed: true }
+}
+
+function spawnProcess(binary, environment, key) {
+  // A service install runs it on its screen host (SYSTEM in the session on the screen, so it follows the screen onto
+  // the sign-in screen and UAC prompts), or as the person, who cannot write the drivers folder: GStreamer keeps its
+  // plugin registry in that account's own folders (otherwise it rescans every plugin at each start).
+  const local = desktopSession({ screen: true })?.localAppData
+  const registry = local ? { GST_REGISTRY_1_0: join(local, 'linxiq', `gst-registry-${process.platform}-${process.arch}.bin`) } : {}
+  const onScreenHost = desktopSession({ screen: true })?.role === 'screen'
+  const child = desktopSpawn(binary, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, screen: true, env: { ...process.env, ...screenEnvironment(binary), ...registry, ...environment } })
+  const proc = { child, key, binary, onScreenHost, helper: null, peers: new Set(), pending: new Map(), stats: null, error: null, stderr: '', multi: false }
+  // Settles with the first viewer's answer: a viewer arriving meanwhile waits for it to learn
+  // whether it may join (0.5.0+) instead of starting a second capture of the same screen.
+  proc.ready = new Promise((resolve, reject) => { proc.settle = { resolve, reject } }); proc.ready.catch(() => {})
+  child.stderr.on('data', bytes => { proc.stderr = (proc.stderr + bytes.toString('utf8')).slice(-800); if (process.env.DSH_SCREEN_DEBUG) process.stderr.write(bytes) })
+  child.stdin.on('error', () => {})
+  const fail = error => { for (const { reject } of proc.pending.values()) reject(error); proc.pending.clear() }
+  proc.handleLine = line => {
+    let message; try { message = JSON.parse(line) } catch { return }
+    const peer = message.peer ?? [...proc.pending.keys()][0] ?? [...proc.peers][0]
+    if (message.type === 'answer') { proc.pending.get(peer)?.resolve(message); proc.pending.delete(peer) }
+    else if (message.type === 'candidate') streams.get(peer)?.candidates.push({ candidate: message.candidate, sdpMLineIndex: message.sdpMLineIndex })
+    else if (message.type === 'stats') proc.stats = message
+    // The cursor's shape for the viewer in control: its own pointer takes it over the picture.
+    else if (message.type === 'cursor') streams.get(peer)?.inputSend?.(JSON.stringify({ t: 'cursor', shape: String(message.shape ?? 'default').slice(0, 32) }))
+    else if (message.type === 'text-focus') {
+      const item = streams.get(peer)
+      if (item?.proc === proc && item.controlAllowed && typeof message.id === 'string' && /^[a-zA-Z0-9-]{1,48}$/.test(message.id)) {
+        item.inputSend?.(JSON.stringify({ t: 'text-focus', id: message.id, editable: message.editable === true }))
+      }
+    }
+    // Copied here while the viewer controls: to the viewer, in pieces.
+    else if (message.type === 'clipboard') {
+      const item = streams.get(peer)
+      if (item?.exchangeFiles && (!item.organization || item.controlAllowed) && item.inputSend) for (const piece of clipPieces(message)) item.inputSend(piece)
+    }
+    // Files copied here while the viewer controls: offered to it (it downloads them on the files channel).
+    else if (message.type === 'clipboard-files') {
+      const item = streams.get(peer), paths = Array.isArray(message.paths) ? message.paths.filter(path => typeof path === 'string').slice(0, 500) : []
+      if (item?.files && item.inputSend && paths.length) void item.files.offer(paths).then(offer => { if (offer.files.length) item.inputSend(JSON.stringify(offer)) }, error => console.warn(`copied files not offered: ${error.message}`))
+    }
+    else if (message.type === 'debug') console.warn(`dsh-screen: ${String(message.message ?? '').slice(0, 300)}`)
+    // This computer's sound could not be captured (the picture goes on without it).
+    else if (message.type === 'audio-error') console.warn(`dsh-screen sound: ${String(message.message ?? '').slice(0, 300)}`)
+    // This computer's clipboard could not be read or written (the copied files stay unoffered).
+    else if (message.type === 'clipboard-error') console.warn(`dsh-screen clipboard: ${String(message.message ?? '').slice(0, 200)}`)
+    // A hardware encoder present here failed its test encode; the helper went on with the next one.
+    else if (message.type === 'encoder-fallback') proc.encoderFallback = message
+    else if (message.type === 'error') {
+      if (message.peer && proc.pending.has(message.peer)) { proc.pending.get(message.peer).reject(new Error(message.message)); proc.pending.delete(message.peer) }
+      else if (message.peer) { const item = streams.get(message.peer); if (item) item.error = message.message }
+      else { proc.error = message.message; fail(new Error(message.message)) }
+    }
+  }
+  readline.createInterface({ input: child.stdout }).on('line', proc.handleLine)
+  child.once('error', error => fail(error))
+  child.once('exit', code => {
+    try { proc.helper?.stdin.end() } catch { /* gone */ }
+    if (processes.get(key) === proc) processes.delete(key)
+    const reason = proc.error || proc.stderr.trim().split('\n').filter(line => !/rtp_session_on_timeout/.test(line)).pop() || `exit code ${code}`
+    fail(new Error(`The screen streaming driver exited (${code}): ${reason.slice(0, 300)}`))
+    const running = [...proc.peers]
+    if (running.length) process.emitWarning(`dsh-screen stopped unexpectedly (${code}): ${reason.slice(0, 300)}`)
+    for (const id of running) { exits.set(id, { code, reason: reason.slice(0, 300), at: Date.now() }); stop(id) }
+    while (exits.size > 32) exits.delete(exits.keys().next().value)
+  })
+  return proc
+}
+
+/**
+ * Open one viewer's stream. sourceKind 'test' streams a test pattern (checks without a desktop).
+ * 60 fps: pointer motion and scrolling look smooth; congestion control lowers the bitrate (not the
+ * frame rate) on slow links, and a still desktop costs little. With `trickle` the answer comes at
+ * once and ICE candidates are exchanged through `candidate` and keepalive (0.5.0+).
+ */
+/**
+ * The remote window's quality presets (its 画质 menu): frame rate, the widest picture and the bitrate range. Without
+ * one the stream is 平衡. 清晰 stays within 3840 wide, the most hardware H.264 encoders take.
+ */
+export const SCREEN_QUALITY = {
+  smooth: { fps: 30, maxWidth: 1280, startKbps: 2000, maxKbps: 4000 },
+  balanced: { fps: 60, maxWidth: 1920, startKbps: 4000, maxKbps: 12000 },
+  sharp: { fps: 60, maxWidth: 3840, startKbps: 8000, maxKbps: 30000 },
+}
+const encoderPreference = environment => (environment.DSH_SCREEN_ENCODER ?? process.env.DSH_SCREEN_ENCODER)?.trim() || undefined
+
+export async function openScreenStream({ offer, iceServers = [], environment = {}, fps: askedFps, maxWidth: askedWidth, startKbps: askedStart, minKbps = 300, maxKbps: askedMax, sourceKind = 'desktop', trickle = false, quality, display, organization = false, exchangeFiles = true } = {}, binary = screenEngineBinary()) {
+  if (!binary) throw new Error('The screen streaming driver (dsh-screen) is not installed')
+  if (!offer || offer.type !== 'offer' || typeof offer.sdp !== 'string' || offer.sdp.length > 100_000) throw new Error('Invalid WebRTC offer')
+  if (streams.size >= LIMIT) throw new Error('Too many video streams')
+  const features = screenEngineFeatures(binary)
+  if (trickle && !features.trickle) throw new Error('This dsh-screen does not support trickle ICE; offer with gathered candidates')
+  // One capture per display and quality: viewers of the same ones share it.
+  const preset = SCREEN_QUALITY[quality] ?? SCREEN_QUALITY.balanced
+  const fps = askedFps ?? preset.fps, maxWidth = askedWidth ?? preset.maxWidth, startKbps = askedStart ?? preset.startKbps, maxKbps = askedMax ?? preset.maxKbps
+  const monitor = typeof display === 'string' && display.length <= 64 ? display : undefined
+  const key = JSON.stringify([binary, sourceKind, environment.DISPLAY ?? null, monitor ?? null, fps, maxWidth, maxKbps])
+  const id = randomUUID()
+  let proc = processes.get(key)
+  if (proc) { try { await proc.ready } catch { proc = undefined } }
+  const join = !!proc && proc.multi && proc.child.exitCode === null
+  const source = { kind: sourceKind === 'test' ? 'test' : 'desktop', ...(environment.DISPLAY ? { display: environment.DISPLAY } : {}), ...(monitor ? { monitor } : {}) }
+  if (!join) { proc = spawnProcess(binary, environment, key); processes.set(key, proc) }
+  const item = { proc, seen: Date.now(), error: null, heartbeat: null, closers: [], candidates: [], organization, exchangeFiles }
+  streams.set(id, item); proc.peers.add(id)
+  item.heartbeat = setInterval(() => { if (Date.now() - item.seen > IDLE_MS) stop(id) }, 10_000); item.heartbeat.unref()
+  try {
+    const answer = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`The screen streaming driver did not answer in time${proc.stderr?.trim() ? ` (${proc.stderr.trim().split('\n').slice(-3).join(' ')})` : ''}`)), OPEN_TIMEOUT_MS)
+      proc.pending.set(id, { resolve: value => { clearTimeout(timer); resolve(value) }, reject: error => { clearTimeout(timer); reject(error) } })
+      if (join) write(proc, { type: 'peer', peer: id, offer: { sdp: offer.sdp }, iceServers, trickle })
+      // Encoder: hardware first (NVENC, Quick Sync, AMF, VA-API, VideoToolbox), then x264;
+      // DSH_SCREEN_ENCODER=software|hardware|nvenc|qsv|amf|va|vtenc|x264|openh264 narrows the choice.
+      else write(proc, { offer: { sdp: offer.sdp }, source, fps, maxWidth, startKbps, minKbps, maxKbps, iceServers, peer: id, trickle, ...(proc.onScreenHost ? { clipboard: false } : {}), ...(encoderPreference(environment) ? { encoder: encoderPreference(environment) } : {}) })
+    })
+    if (!join) {
+      proc.displays = Array.isArray(answer.displays) ? answer.displays.slice(0, 16) : []
+      proc.display = typeof answer.display === 'string' ? answer.display : undefined
+      proc.multi = answer.multiPeer === true
+      proc.settle.resolve()
+      if (!proc.multi && processes.get(key) === proc) processes.delete(key)
+    }
+    // Live input: 0.4.1+ takes it on stdin (relayed from the viewer's input connection).
+    return { id, answer: { type: 'answer', sdp: answer.sdp }, codec: 'H264', encoder: answer.encoder, hardwareEncoder: answer.hardwareEncoder === true, ...(proc.encoderFallback ? { encoderFallback: proc.encoderFallback.failed } : {}), transport: 'webrtc', engine: 'dsh-screen', source: 'desktop', input: answer.stdinInput === true, trickle: answer.trickle === true, shared: join,
+      displays: proc.displays ?? [], ...(proc.display ? { display: proc.display } : {}), quality: SCREEN_QUALITY[quality] ? quality : 'balanced' }
+  } catch (error) {
+    if (!join) { proc.settle.reject(error); if (processes.get(key) === proc) processes.delete(key) }
+    stop(id); throw error
+  }
+}
+
+export function screenStreamOperation({ action, id, allow, candidate, who } = {}) {
+  if (action === 'close') return stop(id)
+  const item = streams.get(id)
+  if (!item) throw new Error('Video session expired')
+  item.seen = Date.now()
+  const stats = item.proc.stats, mine = stats?.peers?.[id]
+  // Grant or withdraw the viewer's keyboard and mouse (it holds control of the screen or not).
+  if (action === 'input') {
+    item.controlAllowed = allow === true
+    // `who` controls: dsh-screen names them on the sign-in screen and UAC prompts (its own banner there).
+    write(item.proc, { type: 'control', peer: id, allow: allow === true, ...(typeof who === 'string' ? { who: who.slice(0, 40) } : {}) })
+    // The person's clipboard follows the same control (a stream on the screen host).
+    if (!allow && item.organization) item.clipboardIn = undefined
+    const helper = item.exchangeFiles ? (allow === true ? clipboardHelper(item.proc) : item.proc.helper) : null
+    if (helper) try { helper.stdin.write(JSON.stringify({ type: 'control', peer: id, allow: allow === true }) + '\n') } catch { /* exiting */ }
+    return { input: stats?.input ?? null }
+  }
+  // A viewer's ICE candidate (trickle).
+  if (action === 'candidate') {
+    if (!candidate || typeof candidate.candidate !== 'string' || candidate.candidate.length > 1000) throw new Error('Invalid ICE candidate')
+    write(item.proc, { type: 'candidate', peer: id, candidate: candidate.candidate, sdpMLineIndex: Number(candidate.sdpMLineIndex) || 0 }); return { added: true }
+  }
+  const candidates = item.candidates.splice(0)
+  return { active: true, connected: mine?.connection ?? stats?.connection ?? 'new', bitrateKbps: mine?.bitrateKbps ?? stats?.bitrateKbps ?? null, error: item.error, input: stats?.input ?? null, audio: stats?.audio ?? null, viewers: item.proc.peers.size, ...(candidates.length ? { candidates } : {}) }
+}
+
+export function closeScreenStreams() { for (const id of [...streams.keys()]) stop(id) }
