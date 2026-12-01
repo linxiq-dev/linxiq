@@ -92,6 +92,7 @@ else
   cp "$screen" "$macos/"
 fi
 cp "$tray/linxiq-app" "$tray/linxiq-tray" "$card" "$macos/"
+swiftc -O -target "$(uname -m)-apple-macos${minimum}" "$root/products/linxiq-computer/macos/device-key.swift" -o "$macos/linxiq-device-key"
 # Give the device and remote windows their own application identity so LaunchServices can
 # launch the menu bar app even when a window is already open.
 cat > "$viewer_app/Info.plist" <<PLIST

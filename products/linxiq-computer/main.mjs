@@ -85,6 +85,7 @@ import { createDesktopViewer } from './viewer.js'
 import { createDesktopRecents, createDesktopWindow } from './desktop-window.js'
 import { createAgentPreview } from './agent-preview.js'
 import { createAccountPage } from './account-window.js'
+import { bindDeviceContinuity } from './device-continuity.js'
 import { InputLock } from './input-lock.js'
 import { setForegroundGuard } from '../../core/sdk/desktop/index.js'
 import { JevSettingsStore, jevConfigFile } from '../../core/sdk/device/jev-settings.js'
@@ -664,6 +665,40 @@ async function start() {
     } catch (error) { console.warn(`The controller role is not ready (${error?.code ?? error?.message}); other computers cannot be opened from here.`) }
   }
   let accountBusy = false, stopping = false
+  let continuity, continuityPending
+  control.deviceContinuity = () => continuity
+  async function syncDeviceContinuity(options = {}) {
+    if (LAB || !runtime || !settings.server) throw new Error('本机尚未登录支持设备身份的 Remote 服务')
+    if (continuityPending) {
+      if (!options.replace) return continuityPending
+      await continuityPending.catch(() => {})
+    }
+    const server = settings.server, signal = desktopLifetime.signal
+    const store = identities(settings)
+    const api = new HostServerApi(server, new ServerCredentialStore(store.directory))
+    const pending = (async () => {
+      try {
+        const { accessToken } = await api.authenticate(await store.loadOrCreate(settings.name))
+        signal.throwIfAborted()
+        const binding = await bindDeviceContinuity({ home, server, accessToken, signal, ...options })
+        if (!signal.aborted) continuity = { state: 'bound', ...binding }
+        return binding
+      } finally { api.close() }
+    })()
+    continuityPending = pending
+    try { return await pending } finally { if (continuityPending === pending) continuityPending = undefined }
+  }
+
+  function checkDeviceContinuity(current) {
+    if (LAB || runtime !== current) return
+    void syncDeviceContinuity().catch(error => {
+      if (runtime !== current) return
+      continuity = { state: 'pending', code: typeof error.code === 'string' ? error.code : 'DEVICE_KEY_UNAVAILABLE' }
+      if (![404, 403].includes(error.status) && !['DEVICE_KEY_CHANGED', 'REQUEST_CONFLICT'].includes(error.code)) {
+        setTimeout(() => checkDeviceContinuity(current), 60_000).unref?.()
+      }
+    })
+  }
   async function changeAccount(operation) {
     if (accountBusy || stopping) throw new RpcError('ACCOUNT_BUSY', '正在处理账号操作，请稍后重试')
     accountBusy = true
@@ -672,6 +707,8 @@ async function start() {
   async function disconnectRemote() {
     const previous = runtime
     runtime = undefined
+    continuity = undefined
+    continuityPending = undefined
     desktopLifetime.abort()
     desktopLifetime = new AbortController()
     control.resetConnections()
@@ -883,6 +920,7 @@ async function start() {
       await current.close().catch(() => {})
       throw e
     }
+    checkDeviceContinuity(current)
   }
   const stop = async () => {
     if (stopping) return
@@ -1054,6 +1092,20 @@ async function start() {
   control.desktop = {
     desktopWindow: ({ tab } = {}) => desktopWindow.show(tab),
     peers: () => viewer.peers(),
+    replaceDevice: ({ deviceId, password: secret } = {}) => changeAccount(async () => {
+      if (typeof deviceId !== 'string' || !deviceId || deviceId.length > 256 || typeof secret !== 'string' || !secret || secret.length > 1024) {
+        throw new Error('请选择要替换的离线设备并输入当前账号密码')
+      }
+      try { return await syncDeviceContinuity({ replace: deviceId, password: secret }) }
+      catch (error) {
+        throw new Error({
+          DEVICE_STILL_ONLINE: '目标设备仍在线，离线后才可替换',
+          DEVICE_NOT_FOUND: '找不到同账号下的目标设备',
+          AUTH_INVALID: '当前账号密码不正确',
+          REQUEST_CONFLICT: '设备身份冲突，无法替换这条记录',
+        }[error.code] ?? '暂时无法完成设备替换')
+      }
+    }),
     view: async ({ deviceId, control, focusOnly }) => { const { session: _session, ...opened } = await viewer.open(deviceId, { control: control !== false, focusOnly: focusOnly === true }); return opened },
     views: () => viewer.list(),
     ...(!SERVICE ? { quit: requestQuit } : {}),
@@ -1183,6 +1235,13 @@ if (command === 'login' || command === 'logout') {
   if (process.argv.includes('--wait-key')) { await ask('按回车键关闭此窗口…'); process.exit() }
 }
 else if (command === 'join') await joinAccount()
+else if (command === 'replace-device') {
+  const [deviceId] = positional
+  if (!deviceId) fail('请提供要替换的离线注册 ID')
+  const result = await requestControl('replaceDevice', { deviceId, password: await password() }, home, 35_000)
+  if (!result) fail('请先启动本机的 Linxiq')
+  console.log('已将本机绑定到设备 ' + result.physicalDeviceId)
+}
 else if (command === 'start') await start()
 else if (command === 'session-host') await sessionHost()
 else if (command === 'status') await status()
@@ -1367,4 +1426,4 @@ else if (command === 'reload') await withController(async link => {
   }
   console.log(`${computer.name}/${browser.name}: not back within a minute`); process.exitCode = 1
 })
-else { console.log('Usage: linxiq login | logout | join | start | daemon | status | drivers | connect | devices [--describe] | tools <device> <connector> | call <device> <connector> <tool> [<json>] [--out <dir>] | screen <device> take|release|state [--screen <screen>] [--hold <seconds>] | update <device> <setup.exe> | reload <computer>/<browser> | browsers [install <brand> [profile] | adopt <brand> <profile> <folder> | signins | sync <site> <from> <to,…>]'); process.exitCode = command ? 1 : 0 }
+else { console.log('Usage: linxiq login | logout | join | replace-device <offline-registration-id> | start | daemon | status | drivers | connect | devices [--describe] | tools <device> <connector> | call <device> <connector> <tool> [<json>] [--out <dir>] | screen <device> take|release|state [--screen <screen>] [--hold <seconds>] | update <device> <setup.exe> | reload <computer>/<browser> | browsers [install <brand> [profile] | adopt <brand> <profile> <folder> | signins | sync <site> <from> <to,…>]'); process.exitCode = command ? 1 : 0 }

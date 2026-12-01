@@ -16,7 +16,14 @@
 //! The Service Control Manager starts it with no arguments; `--console` runs the same loop in a console for testing.
 
 #[cfg(windows)]
+mod device_key;
+
+#[cfg(windows)]
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--device-key") {
+        std::process::exit(device_key::run(&args[1..]));
+    }
     win::main()
 }
 

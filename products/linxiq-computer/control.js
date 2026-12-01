@@ -106,6 +106,7 @@ export class OwnerControl {
       version: this.version, name: this.settings.name, server: this.settings.server, account: host?.account,
       ...(this.updates ? { update: this.updates.status() } : {}),
       ...(this.pet ? { pet: this.pet.status() } : {}),
+      ...(this.deviceContinuity?.() ? { deviceContinuity: this.deviceContinuity() } : {}),
       online: host?.online === true, reconnecting: host?.reconnecting === true, accountRequired: host?.accountRequired === true, error: host?.error,
       configured: !!this.settings.server, paused: this.paused, switches: { exec: this.settings.connectors?.computer?.exec === true, files: this.settings.connectors?.computer?.files === true, ...(this.secureDesktop ? { secureDesktop: this.secureDesktop.allowed() } : {}), ...(process.platform === 'win32' ? { lockAfterRemote: this.settings.lockAfterRemote === true } : {}) },
       controllers, active: controllers.some(controller => controller.active),

@@ -83,6 +83,8 @@ pub struct Desktop {
     settings_page: String,
     query: String,
     remove_target: Option<String>,
+    replace_target: Option<String>,
+    replace_password: String,
     offline_expanded: bool,
     row: usize,
     serial: u64,
@@ -110,6 +112,8 @@ impl Desktop {
             settings_page: "access".into(),
             query: String::new(),
             remove_target: None,
+            replace_target: None,
+            replace_password: String::new(),
             offline_expanded: false,
             row: 0,
             serial: 0,
@@ -156,6 +160,8 @@ impl Desktop {
         }
         self.page = page.to_owned();
         self.error = None;
+        self.replace_target = None;
+        self.replace_password.clear();
         self.confirm_disconnect = false;
         emit(json!({ "type": "page", "tab": page, "page": form }));
         if let Some(gfx) = &self.gfx {
@@ -418,6 +424,14 @@ impl Desktop {
         let online = peer["online"] == true;
         let open = peer["open"] == true;
         let selected = index == self.row && is_available(peer);
+        let local_platform = match std::env::consts::OS {
+            "macos" => "darwin",
+            "windows" => "win32",
+            other => other,
+        };
+        let can_replace = peer["canRemove"] == true && peer["platform"] == local_platform
+            && matches!(self.state["status"]["deviceContinuity"]["state"].as_str(), Some("bound") | Some("pending"))
+            && self.state["status"]["deviceContinuity"]["code"] != "METHOD_NOT_FOUND";
         let width = ui.available_width();
         let bounds = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 57.0));
         if selected || ui.rect_contains_pointer(bounds) {
@@ -511,10 +525,15 @@ impl Desktop {
                                     )
                                     .truncate(),
                                 );
-                            } else if !is_available(peer) {
-                                let id = text(peer, "deviceId");
+                            } else if peer["physicalDeviceId"].is_string() || !is_available(peer) {
+                                let (field, label) = if peer["physicalDeviceId"].is_string() {
+                                    ("physicalDeviceId", "设备 ID")
+                                } else {
+                                    ("deviceId", "注册 ID")
+                                };
+                                let id = text(peer, field);
                                 if let Some(suffix) = id.get(id.len().saturating_sub(8)..) {
-                                    ui.add(egui::Label::new(RichText::new(format!("· 注册 ID {suffix}")).weak().size(11.0)).truncate());
+                                    ui.add(egui::Label::new(RichText::new(format!("· {label} {suffix}")).weak().size(11.0)).truncate());
                                 }
                             }
                         });
@@ -550,13 +569,40 @@ impl Desktop {
                                 self.remove_target = None;
                                 self.action("remove-device", json!({ "device": device }));
                             }
-                        } else if panel::device_action(ui, Icon::Trash, "删除", ActionTone::Destructive, enabled).clicked() {
-                            self.remove_target = Some(device.to_owned());
+                        } else {
+                            if panel::device_action(ui, Icon::Trash, "删除", ActionTone::Destructive, enabled).clicked() {
+                                self.remove_target = Some(device.to_owned());
+                                self.replace_target = None;
+                                self.replace_password.clear();
+                            }
+                            if can_replace && panel::device_action(ui, Icon::Connect, "替换为本机", ActionTone::Secondary, enabled).clicked() {
+                                self.replace_target = Some(device.to_owned());
+                                self.replace_password.clear();
+                            }
                         }
                     }
                 });
             },
         );
+        if can_replace && self.replace_target.as_deref() == peer["deviceId"].as_str() {
+            ui.indent(("replace-device", text(peer, "deviceId")), |ui| {
+                ui.label("用本机接替这条设备记录。确认后，旧注册将失效。");
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.replace_password).password(true)
+                        .hint_text("当前账号密码").desired_width(160.0));
+                    let enabled = !self.replace_password.is_empty() && self.pending.is_none();
+                    if panel::device_action(ui, Icon::Connect, "确认替换", ActionTone::Primary, enabled).clicked() {
+                        let password = std::mem::take(&mut self.replace_password);
+                        self.replace_target = None;
+                        self.action("replace-device", json!({ "device": text(peer, "deviceId"), "password": password }));
+                    }
+                    if panel::device_action(ui, Icon::Close, "取消", ActionTone::Secondary, true).clicked() {
+                        self.replace_target = None;
+                        self.replace_password.clear();
+                    }
+                });
+            });
+        }
         ui.separator();
     }
 

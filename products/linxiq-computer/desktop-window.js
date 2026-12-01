@@ -97,6 +97,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
           name: status.name, version: status.version, server: status.server, account: status.account, configured: status.configured,
           accountRequired: status.accountRequired, online: status.online, reconnecting: status.reconnecting, paused: status.paused,
           switches: status.switches, pet: status.pet, controllers: status.controllers, blocked: status.blocked,
+          deviceContinuity: status.deviceContinuity,
         },
       }
       const key = JSON.stringify(message)
@@ -170,6 +171,12 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
             listGeneration++
             devices = devices.filter(peer => peer.deviceId !== request.device)
             break
+          case 'replace-device':
+            await run('replaceDevice', { deviceId: request.device, password: request.password })
+            await viewer.invalidatePeers().catch(() => {})
+            listGeneration++
+            devices = devices.filter(peer => peer.deviceId !== request.device)
+            break
           case 'pause':
             if (typeof request.enabled !== 'boolean') throw new Error('缺少接入状态')
             await run('pause', { paused: request.enabled })
@@ -193,7 +200,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
         }
         push()
         send({ type: 'result', id: request.id, action: request.action, result })
-        if (request.action === 'view' || request.action === 'remove-device') void refresh()
+        if (['view', 'remove-device', 'replace-device'].includes(request.action)) void refresh()
       } catch (error) { send({ type: 'result', id: request.id, action: request.action, error: error.message }) }
     })
     await ready

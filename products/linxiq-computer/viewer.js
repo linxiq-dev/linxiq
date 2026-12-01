@@ -87,7 +87,8 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     const devices = await retry(() => link.listed())
     return devices.filter(eligible)
       .map(device => ({ deviceId: device.deviceId, name: device.name, platform: device.platform, online: device.online === true,
-        organizationShare: device.organizationShare, needsUpgrade: device.needsUpgrade, recent: recent(device.deviceId),
+        organizationShare: device.organizationShare, needsUpgrade: device.needsUpgrade, physicalDeviceId: device.physicalDeviceId,
+        recent: recent(device.physicalDeviceId ?? device.deviceId) ?? recent(device.deviceId),
         canRemove: device.online !== true && !device.organizationShare && !sessions.has(device.deviceId),
         ...(sessions.has(device.deviceId) ? { open: true } : {}) }))
   }
@@ -135,7 +136,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     }
     if (!device.online) throw new Error(device.needsUpgrade ? `${device.name} 需要更新 linxiq 后才能通过组织连接` : `${device.name} 不在线`)
     const session = new Session({ link, device, name, log, started, control: control && process.env.LINXIQ_VIEW_ONLY !== '1',
-      onPresented: mode => onPresented(device.deviceId, mode), onClose: () => { if (sessions.get(device.deviceId) === session) sessions.delete(device.deviceId) } })
+      onPresented: mode => onPresented(device.physicalDeviceId ?? device.deviceId, mode), onClose: () => { if (sessions.get(device.deviceId) === session) sessions.delete(device.deviceId) } })
     sessions.set(device.deviceId, session)
     try { await session.start() } catch (error) { session.close(error.message); throw error }
     return { deviceId: device.deviceId, name: device.name, session }
@@ -143,6 +144,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
 
   return {
     peers, open, removeOffline,
+    async invalidatePeers() { (await controller()).cache = undefined },
     list: () => [...sessions.values()].map(session => ({ deviceId: session.device.deviceId, name: session.device.name, control: session.control, stats: session.stats })),
     session: deviceId => sessions.get(deviceId),
     closeAll() { for (const session of sessions.values()) session.close('closed') },
