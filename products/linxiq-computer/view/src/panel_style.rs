@@ -110,6 +110,7 @@ pub enum Icon {
     Extensions,
     Info,
     Chevron,
+    ChevronDown,
 }
 
 pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
@@ -199,6 +200,10 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
             line(-2.5, -4.4, 2.1, 0.0);
             line(2.1, 0.0, -2.5, 4.4);
         }
+        Icon::ChevronDown => {
+            line(-4.4, -2.5, 0.0, 2.1);
+            line(0.0, 2.1, 4.4, -2.5);
+        }
     }
 }
 
@@ -249,7 +254,7 @@ pub fn nav_button(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Respo
     } else if response.hovered() {
         colors.hover
     } else {
-        colors.sidebar
+        Color32::TRANSPARENT
     };
     ui.painter().rect(
         rect,

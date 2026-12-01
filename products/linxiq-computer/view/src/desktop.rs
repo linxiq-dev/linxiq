@@ -369,17 +369,14 @@ impl Desktop {
                         }
                         if offline_count > 0 {
                             ui.add_space(10.0);
-                            let arrow = if offline_shown { "▾" } else { "▸" };
-                            let label = format!("{arrow}  离线设备  {offline_count}");
+                            let label = format!("离线设备 · {offline_count}");
                             if query.is_empty() {
-                                if ui
-                                    .add(
-                                        Button::new(RichText::new(label).weak())
-                                            .frame(false)
-                                            .min_size(egui::vec2(0.0, 32.0)),
-                                    )
-                                    .clicked()
-                                {
+                                let icon = if offline_shown {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::Chevron
+                                };
+                                if panel::nav_button(ui, icon, &label, false).clicked() {
                                     self.offline_expanded = !self.offline_expanded;
                                 }
                             } else {
@@ -694,6 +691,7 @@ impl Desktop {
                 .corner_radius(9.0)
                 .inner_margin(egui::Margin::same(3))
                 .show(ui, |ui| {
+                    ui.set_width(184.0);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         for (mode, label) in [
@@ -908,18 +906,30 @@ fn native_input() -> bool {
 }
 
 fn setting_row(ui: &mut Ui, label: &str, trailing: impl FnOnce(&mut Ui)) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(ui.available_width(), 47.0),
+    let row = ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 48.0),
         Layout::left_to_right(Align::Center),
         |ui| {
-            ui.set_min_height(47.0);
+            ui.set_min_height(48.0);
             let reserve = (ui.available_width() * 0.44).max(90.0);
-            ui.add_sized([reserve, 28.0], egui::Label::new(label).truncate())
-                .on_hover_text(label);
+            ui.allocate_ui_with_layout(
+                egui::vec2(reserve, 30.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_width(reserve);
+                    ui.add(egui::Label::new(label).truncate())
+                        .on_hover_text(label);
+                },
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), trailing);
         },
     );
-    ui.separator();
+    let bounds = row.response.rect;
+    ui.painter().hline(
+        bounds.x_range(),
+        bounds.bottom(),
+        egui::Stroke::new(1.0, Palette::get(ui).line),
+    );
 }
 
 fn native_permissions(ui: &mut Ui) {
@@ -935,8 +945,14 @@ fn native_permissions(ui: &mut Ui) {
                 if allowed {
                     let color = Palette::get(ui).success;
                     ui.label(RichText::new("已允许").color(color).size(13.0));
-                } else if panel::action(ui, "去授权", false, true).clicked() {
-                    crate::native_settings::privacy::open(pane);
+                } else {
+                    let button =
+                        Button::new(RichText::new("去授权").color(Palette::get(ui).accent))
+                            .frame(false)
+                            .min_size(egui::vec2(66.0, 32.0));
+                    if ui.add(button).clicked() {
+                        crate::native_settings::privacy::open(pane);
+                    }
                 }
             });
         }
@@ -1140,7 +1156,7 @@ mod theme_tests {
             |ui| desktop.draw(ui),
         );
         output.textures_delta.clear();
-        let y = |label| {
+        let position = |label| {
             output
                 .shapes
                 .iter()
@@ -1148,16 +1164,17 @@ mod theme_tests {
                     egui::epaint::Shape::Text(text)
                         if text.galley.text() == label && text.pos.x > 149.0 =>
                     {
-                        Some((text.pos.y, clipped.clip_rect.contains(text.pos)))
+                        Some((text.pos, clipped.clip_rect.contains(text.pos)))
                     }
                     _ => None,
                 })
         };
-        let (heading, _) = y("本机接入").expect("content heading");
-        let (files, files_visible) = y("允许远程读写文件").expect("file access row");
+        let (heading, _) = position("本机接入").expect("content heading");
+        let (files, files_visible) = position("允许远程读写文件").expect("file access row");
         let (connections, connections_visible) =
-            y("管理本机连接").expect("connection settings row");
-        assert!(heading < files && files < connections);
+            position("管理本机连接").expect("connection settings row");
+        assert!(heading.y < files.y && files.y < connections.y);
+        assert!((heading.x - files.x).abs() < 2.0 && (files.x - connections.x).abs() < 2.0);
         assert!(files_visible && connections_visible);
     }
 }
