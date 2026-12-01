@@ -54,9 +54,10 @@ async function recentActivity(home) {
 /** Hosts the native device and settings window. Only its fixed, local actions are dispatched. */
 export function createDesktopWindow({ home, viewer, control, service, lab, pages = {}, log = () => {} }) {
   let current
-  const tabs = new Set(['devices', 'settings', 'account', 'access', 'extensions', 'general', 'about', 'connections', 'browsers'])
+  const tabs = new Set(['devices', 'settings', 'account', 'access', 'general', 'about', 'connections', 'browsers'])
 
   async function show(tab = 'devices', { page } = {}) {
+    if (tab === 'extensions') tab = control.browsers ? 'browsers' : 'access'
     if (!tabs.has(tab)) throw new Error('未知的窗口页面')
     if (tab === 'browsers' && !control.browsers) throw new Error('浏览器管理不可用')
     if (current) {

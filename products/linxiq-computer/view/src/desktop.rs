@@ -18,7 +18,7 @@ use winit::window::{Theme, Window, WindowId};
 const SECTIONS: [(&str, &str, Icon); 5] = [
     ("account", "账户", Icon::Person),
     ("access", "本机接入", Icon::Shield),
-    ("extensions", "AI 与扩展", Icon::Extensions),
+    ("browsers", "浏览器管理", Icon::Browser),
     ("general", "通用", Icon::Settings),
     ("about", "关于与诊断", Icon::Info),
 ];
@@ -81,8 +81,6 @@ pub struct Desktop {
     state: Value,
     page: String,
     settings_page: String,
-    searching: bool,
-    focus_search: bool,
     query: String,
     offline_expanded: bool,
     row: usize,
@@ -109,8 +107,6 @@ impl Desktop {
             state: Value::Null,
             page: "devices".into(),
             settings_page: "access".into(),
-            searching: false,
-            focus_search: false,
             query: String::new(),
             offline_expanded: false,
             row: 0,
@@ -238,6 +234,8 @@ impl Desktop {
         let state = self.state.clone();
         let status = &state["status"];
         let colors = Palette::get(ui);
+        let focus_search =
+            ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("我的设备")
@@ -249,41 +247,9 @@ impl Desktop {
                 if panel::icon_button(ui, Icon::Settings, "设置", false).clicked() {
                     self.switch_page(&self.settings_page.clone());
                 }
-                if panel::icon_button(ui, Icon::Search, "搜索设备", self.searching).clicked() {
-                    self.searching = !self.searching;
-                    self.focus_search = self.searching;
-                    self.query.clear();
-                    self.row = 0;
-                }
+                self.device_search(ui, focus_search);
             });
         });
-        if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-            self.searching = true;
-            self.focus_search = true;
-        }
-        if self.searching {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("搜索设备")
-                        .desired_width(ui.available_width().min(350.0) - 68.0)
-                        .margin(egui::Margin::symmetric(11, 8)),
-                );
-                if self.focus_search {
-                    response.request_focus();
-                    self.focus_search = false;
-                }
-                if response.changed() {
-                    self.row = 0;
-                }
-                if !self.query.is_empty() && panel::action(ui, "清除", false, true).clicked() {
-                    self.query.clear();
-                    response.request_focus();
-                    self.row = 0;
-                }
-            });
-        }
         ui.add_space(12.0);
         self.notice(ui);
         let signed_out = status["configured"] == false || status["accountRequired"] == true;
@@ -393,6 +359,51 @@ impl Desktop {
         );
         ui.separator();
         self.access_row(ui, status);
+    }
+
+    fn device_search(&mut self, ui: &mut Ui, focus: bool) {
+        let colors = Palette::get(ui);
+        let width = ui.available_width().min(258.0);
+        egui::Frame::new()
+            .fill(colors.canvas)
+            .stroke(egui::Stroke::new(1.0, colors.line))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(9, 3))
+            .show(ui, |ui| {
+                ui.set_width((width - 20.0).max(120.0));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.set_min_height(28.0);
+                    let (icon, _) =
+                        ui.allocate_exact_size(egui::vec2(17.0, 24.0), egui::Sense::hover());
+                    panel::paint_icon(ui, Icon::Search, icon.center(), colors.muted);
+                    let clear_width = if self.query.is_empty() { 0.0 } else { 46.0 };
+                    let response = ui.add_sized(
+                        [(ui.available_width() - clear_width).max(60.0), 28.0],
+                        egui::TextEdit::singleline(&mut self.query)
+                            .frame(egui::Frame::NONE)
+                            .hint_text("搜索设备"),
+                    );
+                    if focus {
+                        response.request_focus();
+                    }
+                    if response.changed() {
+                        self.row = 0;
+                    }
+                    if clear_width > 0.0
+                        && ui
+                            .add(
+                                Button::new(RichText::new("清除").weak())
+                                    .frame(false)
+                                    .small(),
+                            )
+                            .clicked()
+                    {
+                        self.query.clear();
+                        self.row = 0;
+                        response.request_focus();
+                    }
+                });
+            });
     }
 
     fn device_row(&mut self, ui: &mut Ui, peer: &Value, index: usize) {
@@ -537,7 +548,7 @@ impl Desktop {
         } else if status["paused"] == true {
             ("已暂停接入", colors.warning)
         } else if status["online"] != true {
-            ("后台正在重连", colors.warning)
+            ("正在重连", colors.warning)
         } else if missing_permission {
             (
                 if native_recording() {
@@ -612,9 +623,10 @@ impl Desktop {
         }
         rail.add_space(15.0);
         for (key, label, icon) in SECTIONS {
-            let selected = self.page == key
-                || (key == "access" && self.page == "connections")
-                || (key == "extensions" && self.page == "browsers");
+            if key == "browsers" && state["browserAvailable"] != true {
+                continue;
+            }
+            let selected = self.page == key || (key == "access" && self.page == "connections");
             if panel::nav_button(&mut rail, icon, label, selected).clicked() {
                 self.switch_page(key);
             }
@@ -631,14 +643,7 @@ impl Desktop {
         let heading = SECTIONS
             .iter()
             .find(|(key, _, _)| *key == self.page)
-            .map_or(
-                if self.page == "browsers" {
-                    "浏览器管理"
-                } else {
-                    "管理本机连接"
-                },
-                |(_, title, _)| *title,
-            );
+            .map_or("管理本机连接", |(_, title, _)| *title);
         body.label(RichText::new(heading).color(colors.ink).size(24.0).strong());
         self.notice(&mut body);
         body.add_space(14.0);
@@ -653,7 +658,10 @@ impl Desktop {
                     ui.separator();
                     native_permissions(ui);
                     self.setting(ui, status, "files", "允许远程读写文件");
+                    self.setting(ui, status, "exec", "允许终端");
                     self.setting(ui, status, "lockAfterRemote", "远控结束后锁屏");
+                    #[cfg(windows)]
+                    self.secure_desktop_setting(ui, status);
                     setting_row(ui, "管理本机连接", |ui| {
                         if panel::icon_button(ui, Icon::Chevron, "管理本机连接", false).clicked()
                         {
@@ -661,10 +669,10 @@ impl Desktop {
                         }
                     });
                 }
-                "extensions" => self.extensions(ui, &state),
                 "general" => {
                     self.appearance_row(ui);
                     native_general(ui, &state);
+                    self.pet_settings(ui, &state);
                 }
                 "about" => self.about(ui, status),
                 "connections" => self.connections(ui, status),
@@ -731,10 +739,8 @@ impl Desktop {
         });
     }
 
-    fn extensions(&mut self, ui: &mut Ui, state: &Value) {
-        let status = &state["status"];
-        self.setting(ui, status, "exec", "允许远程执行本机命令");
-        #[cfg(windows)]
+    #[cfg(windows)]
+    fn secure_desktop_setting(&mut self, ui: &mut Ui, status: &Value) {
         if let Some(enabled) = status["switches"]["secureDesktop"].as_bool() {
             let label = "允许 AI 操作登录界面和 UAC 提示";
             setting_row(ui, label, |ui| {
@@ -750,13 +756,10 @@ impl Desktop {
                 }
             });
         }
-        if state["browserAvailable"] == true {
-            setting_row(ui, "浏览器管理", |ui| {
-                if panel::icon_button(ui, Icon::Chevron, "浏览器管理", false).clicked() {
-                    self.switch_page("browsers");
-                }
-            });
-        }
+    }
+
+    fn pet_settings(&mut self, ui: &mut Ui, state: &Value) {
+        let status = &state["status"];
         if state["lab"] != true && status["pet"].is_object() {
             let enabled = status["pet"]["enabled"] == true;
             setting_row(ui, "小糯米桌宠", |ui| {
@@ -795,17 +798,6 @@ impl Desktop {
     fn about(&mut self, ui: &mut Ui, status: &Value) {
         setting_row(ui, "版本", |ui| {
             ui.label(RichText::new(text(status, "version")).weak());
-        });
-        setting_row(ui, "本机后台", |ui| {
-            let connected = status["online"] == true;
-            let colors = Palette::get(ui);
-            let (label, color) = if connected {
-                ("已连接", colors.success)
-            } else {
-                ("未连接", colors.warning)
-            };
-            ui.label(RichText::new(label).color(color).size(13.0));
-            panel::dot(ui, color);
         });
         setting_row(ui, "活动记录", |ui| {
             if panel::action(ui, "查看", false, self.pending.is_none()).clicked() {
@@ -1137,14 +1129,10 @@ mod theme_tests {
         }
     }
 
-    #[test]
-    fn settings_content_stacks_below_heading_at_minimum_width() {
+    fn draw_at_minimum_width(desktop: &mut Desktop) -> egui::FullOutput {
         let context = egui::Context::default();
         panel::configure(&context);
         context.set_theme(egui::ThemePreference::Light);
-        let mut desktop = Desktop::model();
-        desktop.page = "access".into();
-        desktop.state = json!({ "status": { "configured": true, "online": true, "switches": { "files": false } } });
         let mut output = context.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -1156,6 +1144,34 @@ mod theme_tests {
             |ui| desktop.draw(ui),
         );
         output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn device_search_is_visible_beside_the_heading_at_minimum_width() {
+        let output = draw_at_minimum_width(&mut Desktop::model());
+        let position = |label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                        Some((text.pos, clipped.clip_rect.contains(text.pos)))
+                    }
+                    _ => None,
+                })
+        };
+        let (heading, _) = position("我的设备").expect("devices heading");
+        let (search, visible) = position("搜索设备").expect("visible search field");
+        assert!(visible && search.x > heading.x && (search.y - heading.y).abs() < 14.0);
+    }
+
+    #[test]
+    fn settings_content_stacks_below_heading_at_minimum_width() {
+        let mut desktop = Desktop::model();
+        desktop.page = "access".into();
+        desktop.state = json!({ "status": { "configured": true, "online": true, "switches": { "files": false, "exec": false } } });
+        let output = draw_at_minimum_width(&mut desktop);
         let position = |label| {
             output
                 .shapes
@@ -1171,10 +1187,9 @@ mod theme_tests {
         };
         let (heading, _) = position("本机接入").expect("content heading");
         let (files, files_visible) = position("允许远程读写文件").expect("file access row");
-        let (connections, connections_visible) =
-            position("管理本机连接").expect("connection settings row");
-        assert!(heading.y < files.y && files.y < connections.y);
-        assert!((heading.x - files.x).abs() < 2.0 && (files.x - connections.x).abs() < 2.0);
-        assert!(files_visible && connections_visible);
+        let (terminal, terminal_visible) = position("允许终端").expect("terminal access row");
+        assert!(heading.y < files.y && files.y < terminal.y);
+        assert!((heading.x - files.x).abs() < 2.0 && (files.x - terminal.x).abs() < 2.0);
+        assert!(files_visible && terminal_visible);
     }
 }

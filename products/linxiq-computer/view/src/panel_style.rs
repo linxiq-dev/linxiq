@@ -107,7 +107,7 @@ pub enum Icon {
     Back,
     Person,
     Shield,
-    Extensions,
+    Browser,
     Info,
     Chevron,
     ChevronDown,
@@ -186,10 +186,11 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
             );
             painter.line(vec![at(-2.7, 0.0), at(-0.7, 2.1), at(3.0, -2.0)], stroke);
         }
-        Icon::Extensions => {
-            for (x, y) in [(-7.0, -7.0), (1.0, -7.0), (-7.0, 1.0), (1.0, 1.0)] {
-                rect(x, y, 6.0, 6.0, 1.4);
-            }
+        Icon::Browser => {
+            rect(-8.0, -6.5, 16.0, 13.0, 2.0);
+            line(-8.0, -2.5, 8.0, -2.5);
+            painter.circle_filled(at(-5.2, -4.5), 0.65, color);
+            painter.circle_filled(at(-3.0, -4.5), 0.65, color);
         }
         Icon::Info => {
             painter.circle_stroke(center, 7.3, stroke);
