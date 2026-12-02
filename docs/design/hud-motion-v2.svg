@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720"
+     role="img" aria-labelledby="title description">
+  <title id="title">灵栖远程 HUD 动效方案二</title>
+  <desc id="description">连接后出现操作者和控制条。指针移至素材，角标定位并闪亮。断开后退出远控提示。</desc>
+  <defs>
+    <linearGradient id="glass" x2="0.14" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#193746" stop-opacity=".73"/>
+      <stop offset=".52" stop-color="#142636" stop-opacity=".78"/>
+      <stop offset="1" stop-color="#0b1826" stop-opacity=".83"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="1" y2="1">
+      <stop stop-color="#a7f2ff" stop-opacity=".94"/>
+      <stop offset=".5" stop-color="#5997ac" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#69d4e9" stop-opacity=".68"/>
+    </linearGradient>
+    <linearGradient id="signal">
+      <stop stop-color="#42daff" stop-opacity="0"/>
+      <stop offset=".55" stop-color="#67ddf8"/>
+      <stop offset="1" stop-color="#ecffff"/>
+    </linearGradient>
+    <linearGradient id="end-glass" x2="0" y2="1">
+      <stop stop-color="#4b332f" stop-opacity=".90"/>
+      <stop offset="1" stop-color="#261d24" stop-opacity=".91"/>
+    </linearGradient>
+    <path id="bracket" d="M0 15V5L5 0H15"/>
+    <path id="key" d="M8 0h81l7 7v29l-8 8H7l-7-7V8Z"/>
+  </defs>
+  <style>
+    text{font-family:"Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif}
+    .label{fill:#ecf8fc;font-size:15px;font-weight:600}
+    .detail{fill:#a6cad6;font-size:12px}
+    .outline{fill:url(#glass);stroke:url(#rim);stroke-width:1}
+    .glyph{fill:none;stroke:#c9eff6;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+  </style>
+
+  <!-- One pass at entry. The arc sits still between input events. -->
+  <g id="operator" opacity="0">
+    <animate attributeName="opacity" dur="6s" repeatCount="indefinite"
+      keyTimes="0;.025;.090;.667;.727;1" values="0;0;1;1;0;0"/>
+    <animateTransform attributeName="transform" type="translate" dur="6s" repeatCount="indefinite"
+      keyTimes="0;.025;.09;.667;.727;1" values="12 -4;12 -4;0 0;0 0;12 -4;12 -4" calcMode="spline"
+      keySplines="0 0 1 1;.22 .8 .2 1;0 0 1 1;.4 0 .6 1;0 0 1 1"/>
+    <g transform="translate(952 85)">
+      <path d="M27 3h213l13 13v34l-16 16H92l-14-9H13L1 45V16L14 3Z"
+        fill="#040e18" fill-opacity=".26" transform="translate(0 4)"/>
+      <path class="outline" d="M27 0h213l13 13v34l-16 16H92l-14-9H13L1 42V13L14 0Z"/>
+      <path d="M85 0h68M228 63h9l16-16" fill="none" stroke="#b3f0fc" stroke-opacity=".87"/>
+      <path d="M74 12v32l8 8" fill="none" stroke="#7aafbe" stroke-opacity=".47"/>
+      <path d="M16 13h9m-9 28h7m33-28h7m-5 28h5" fill="none" stroke="#79bfd3" stroke-opacity=".57"/>
+      <circle cx="39" cy="29" r="19" fill="none" stroke="#487c90" stroke-opacity=".76" stroke-dasharray="90 30"/>
+      <path d="M22 22a18 18 0 0 1 20-11m14 24a18 18 0 0 1-20 12" fill="none"
+        stroke="#9ceeff" stroke-width="1.4" stroke-linecap="round"/>
+      <g opacity="0">
+        <animate attributeName="opacity" dur="6s" repeatCount="indefinite"
+          keyTimes="0;.031;.061;.108;.136;.277;.294;.339;.376;1" values="0;0;1;1;0;0;1;1;0;0"/>
+        <animateTransform attributeName="transform" type="rotate" dur="6s" repeatCount="indefinite"
+          keyTimes="0;.031;.136;.277;.376;1" values="-112 39 29;-112 39 29;67 39 29;-116 39 29;78 39 29;78 39 29"/>
+        <circle cx="39" cy="29" r="22" fill="none" stroke="#76e6ff" stroke-width="2"
+          stroke-linecap="round" stroke-dasharray="25 114" transform="rotate(-127 39 29)"/>
+        <circle cx="17" cy="29" r="2.8" fill="#e0faff"/>
+      </g>
+      <path class="glyph" d="m34 23 13 6-6 2-2 6Z"/>
+      <text x="90" y="25" class="label" font-size="18">Codex</text>
+      <circle cx="227" cy="19" r="3" fill="#80e9f9"/>
+      <text x="90" y="46" class="detail">正在整理素材
+        <animate attributeName="opacity" dur="6s" repeatCount="indefinite" keyTimes="0;.286;.306;1" values="1;1;0;0"/>
+      </text>
+      <text x="90" y="46" class="detail" opacity="0">已选中素材
+        <animate attributeName="opacity" dur="6s" repeatCount="indefinite" keyTimes="0;.294;.321;1" values="0;0;1;1"/>
+      </text>
+    </g>
+  </g>
+
+  <g id="target" opacity="0">
+    <animate attributeName="opacity" dur="6s" repeatCount="indefinite"
+      keyTimes="0;.238;.278;.662;.691;1" values="0;0;1;1;0;0"/>
+    <animateTransform attributeName="transform" type="translate" dur="6s" repeatCount="indefinite"
+      keyTimes="0;.238;.278;1" values="-7 -5;-7 -5;0 0;0 0" calcMode="spline"
+      keySplines="0 0 1 1;.16 .9 .27 1;0 0 1 1"/>
+    <g transform="translate(74 184)" fill="none" stroke-linejoin="round">
+      <rect x=".5" y=".5" width="130" height="88" rx="5" stroke="#65dcf7" stroke-opacity=".35"/>
+      <g stroke="#092a3c" stroke-width="3.5">
+        <use href="#bracket"/><use href="#bracket" transform="translate(131 0) scale(-1 1)"/>
+        <use href="#bracket" transform="translate(0 89) scale(1 -1)"/><use href="#bracket" transform="translate(131 89) scale(-1 -1)"/>
+      </g>
+      <g stroke="#99f1ff" stroke-width="1.8">
+        <use href="#bracket"/><use href="#bracket" transform="translate(131 0) scale(-1 1)"/>
+        <use href="#bracket" transform="translate(0 89) scale(1 -1)"/><use href="#bracket" transform="translate(131 89) scale(-1 -1)"/>
+      </g>
+      <rect width="131" height="89" rx="5" fill="#b5f6ff" opacity="0">
+        <animate attributeName="opacity" dur="6s" repeatCount="indefinite"
+          keyTimes="0;.282;.294;.338;1" values="0;0;.21;0;0"/>
+      </rect>
+    </g>
+  </g>
+
+  <g id="click" transform="translate(189 250)" opacity="0">
+    <animate attributeName="opacity" dur="6s" repeatCount="indefinite"
+      keyTimes="0;.281;.29;.326;.375;1" values="0;0;1;.54;0;0"/>
+    <g fill="none" stroke="#9cecff" stroke-linecap="round">
+      <circle id="click-arc-shadow" r="24" stroke="#183b4b" stroke-opacity=".56" stroke-width="3.1" stroke-dasharray="31 19">
+        <animate attributeName="r" dur="6s" repeatCount="indefinite" keyTimes="0;.281;.327;.375;1" values="6;6;26;37;37"/>
+      </circle>
+      <circle r="24" stroke-width="1.5" stroke-dasharray="31 19">
+        <animate attributeName="r" dur="6s" repeatCount="indefinite" keyTimes="0;.281;.327;.375;1" values="6;6;26;37;37"/>
+      </circle>
+      <circle r="13" stroke-opacity=".58" stroke-width="1">
+        <animate attributeName="r" dur="6s" repeatCount="indefinite" keyTimes="0;.29;.375;1" values="4;4;24;24"/>
+      </circle>
+    </g>
+  </g>
+
+  <g id="pointer" opacity="0">
+    <animate attributeName="opacity" dur="6s" repeatCount="indefinite" keyTimes="0;.157;.185;.662;.695;1" values="0;0;1;1;0;0"/>
+    <animateTransform attributeName="transform" type="translate" dur="6s" repeatCount="indefinite"
+      keyTimes="0;.157;.202;.249;.288;.667;1" values="434 352;434 352;335 298;233 267;189 250;189 250;189 250"
+      calcMode="spline" keySplines="0 0 1 1;.33 .2 .69 .77;.31 .42 .68 .82;.28 .56 .2 1;0 0 1 1;0 0 1 1"/>
+    <path d="m0 0 22 10-9 3 4 8-4 2-4-8-5 6Z" fill="#102634" stroke="#bdf6ff" stroke-width="1.6" stroke-linejoin="round"/>
+    <path d="m20 19 10 9h8" fill="none" stroke="#75cfe1"/>
+    <path d="M43 17h51l6 6v9l-5 5H37V23Z" class="outline"/>
+    <text x="47" y="31" fill="#ecf8fc" font-size="12" font-weight="600">Codex</text>
+  </g>
+
+  <g id="controls" opacity="0">
+    <animate attributeName="opacity" dur="6s" repeatCount="indefinite"
+      keyTimes="0;.015;.075;.690;.735;1" values="0;0;1;1;0;0"/>
+    <animateTransform attributeName="transform" type="translate" dur="6s" repeatCount="indefinite"
+      keyTimes="0;.015;.075;.69;.735;1" values="0 9;0 9;0 0;0 0;0 8;0 8" calcMode="spline"
+      keySplines="0 0 1 1;.22 .84 .28 1;0 0 1 1;.4 0 .6 1;0 0 1 1"/>
+    <g transform="translate(305 614)">
+      <path d="M9 0h209l8 8v29l-8 8H8l-8-8V9Z" class="outline"/>
+      <path d="M0 20V9l9-9h27M204 45h14l8-8" fill="none" stroke="#a8f0fa"/>
+      <text x="15" y="20" fill="#f0fbff" font-style="italic" font-size="18" font-weight="700">linxiq</text>
+      <path d="M78 10v12" stroke="#598496"/>
+      <circle cx="94" cy="15.5" r="3.4" fill="#75e3e8"/>
+      <text x="105" y="20" fill="#e4f5fb" font-size="14" font-weight="600">远控中</text>
+      <text x="15" y="36" class="detail">连按 3 次 Esc 接管</text>
+      <g transform="translate(235 0)">
+        <use class="outline" href="#key"/>
+        <path class="glyph" d="M17 16h13v12H17z"/>
+        <text x="39" y="28" class="label">接管</text>
+      </g>
+      <g transform="translate(339 0)">
+        <use class="outline" href="#key"/>
+        <path class="glyph" d="M21 16v12m7-12v12"/>
+        <text x="39" y="28" class="label">暂停</text>
+      </g>
+      <g transform="translate(443 0)" opacity=".60">
+        <title>交还，当前不可用</title>
+        <use class="outline" href="#key"/>
+        <path class="glyph" d="M29 26a6 6 0 0 0-9-8m0-4-3 4 4 4"/>
+        <text x="39" y="28" class="label">交还</text>
+      </g>
+      <g transform="translate(555 0)">
+        <path d="M8 0h98l8 8v28l-9 9H8l-8-8V8Z" fill="url(#end-glass)" stroke="#e79982" stroke-opacity=".9"/>
+        <path d="M8 0h24m73 45 9-9" fill="none" stroke="#ffc6ae"/>
+        <path class="glyph" style="stroke:#ffc1a5" d="m17 15 12 14m-3-14-3 3m-2 5-4 4m13-8 2-2a3 3 0 0 0-4-4m-12 9-2 2a3 3 0 0 0 4 4"/>
+        <text x="39" y="28" fill="#ffd1bc" font-size="15" font-weight="600">终止远控</text>
+        <path d="M8 0h98l8 8v28l-9 9H8l-8-8V8Z" fill="#ffb098" opacity="0">
+          <animate attributeName="opacity" dur="6s" repeatCount="indefinite" keyTimes="0;.658;.672;.702;1" values="0;0;.28;0;0"/>
+        </path>
+      </g>
+      <path d="M13 51H463l7-5h58m40 5h91" fill="none" stroke="#6aafc2" stroke-opacity=".55"/>
+      <path d="M18 51h90" pathLength="100" stroke="url(#signal)" stroke-width="2" stroke-dasharray="26 100" stroke-dashoffset="26">
+        <animate attributeName="stroke-dashoffset" dur="6s" repeatCount="indefinite" keyTimes="0;.021;.124;1" values="26;26;-100;-100"/>
+      </path>
+    </g>
+  </g>
+
+  <g id="disconnected" opacity="0">
+    <animate attributeName="opacity" dur="6s" repeatCount="indefinite"
+      keyTimes="0;.71;.758;.926;.971;1" values="0;0;1;1;0;0"/>
+    <g transform="translate(548 615)">
+      <path class="outline" d="M8 0h170l8 8v27l-8 8H8l-8-8V8Z"/>
+      <path d="M23 15v13" fill="none" stroke="#899eaa" stroke-width="1.6"/>
+      <circle cx="23" cy="21.5" r="7" fill="none" stroke="#a3b8c3" stroke-dasharray="32 12"/>
+      <text x="46" y="27" fill="#e3eff3" font-size="15" font-weight="600">远控已断开</text>
+    </g>
+  </g>
+</svg>
