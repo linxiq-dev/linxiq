@@ -87,6 +87,7 @@ coverage/
 /core/sdk/remote-webrtc/package.json
 /core/sdk/remote-webrtc/src/adaptive-transport.ts
 /core/sdk/remote-webrtc/src/control-lease.ts
+/core/sdk/remote-webrtc/src/data-handshake.ts
 /core/sdk/remote-webrtc/src/index.ts
 /core/sdk/remote-webrtc/src/rtc-adapter.ts
 /core/sdk/remote-webrtc/src/rtc-chunking.ts

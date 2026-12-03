@@ -1,6 +1,6 @@
 {
   "name": "@linxiq/remote-sdk",
-  "version": "0.1.1-rc.4",
+  "version": "0.1.1-rc.5",
   "files": [
     "core/runtime/LICENSE.upstream",
     "core/runtime/README.md",
@@ -75,6 +75,7 @@
     "core/sdk/remote-webrtc/package.json",
     "core/sdk/remote-webrtc/src/adaptive-transport.ts",
     "core/sdk/remote-webrtc/src/control-lease.ts",
+    "core/sdk/remote-webrtc/src/data-handshake.ts",
     "core/sdk/remote-webrtc/src/index.ts",
     "core/sdk/remote-webrtc/src/rtc-adapter.ts",
     "core/sdk/remote-webrtc/src/rtc-chunking.ts",
