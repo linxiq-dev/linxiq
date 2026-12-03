@@ -199,7 +199,7 @@ function spawnProcess(binary, environment, key) {
   const onScreenHost = desktopSession({ screen: true })?.role === 'screen'
   const spawnAt = performance.now()
   const child = desktopSpawn(binary, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, screen: true, env: { ...process.env, ...screenEnvironment(binary), ...registry, ...environment } })
-  const proc = { child, key, binary, onScreenHost, timings: {}, helper: null, peers: new Set(), pending: new Map(), stats: null, error: null, stderr: '', multi: false }
+  const proc = { child, key, binary, onScreenHost, timings: {}, helper: null, peers: new Set(), pending: new Map(), stats: null, error: null, stderr: '', multi: false, standby: key === null }
   // Settles with the first viewer's answer: a viewer arriving meanwhile waits for it to learn
   // whether it may join (0.5.0+) instead of starting a second capture of the same screen.
   proc.ready = new Promise((resolve, reject) => { proc.settle = { resolve, reject } }); proc.ready.catch(() => {})
@@ -210,8 +210,13 @@ function spawnProcess(binary, environment, key) {
     let message; try { message = JSON.parse(line) } catch { return }
     const peer = message.peer ?? [...proc.pending.keys()][0] ?? [...proc.peers][0]
     if (message.type === 'startup') {
+      // A standby process started long before its request: its stages count from the request, what the viewer waited.
+      if (message.stage === 'request') proc.requestMs = message.ms
+      if (message.stage === 'preloaded') proc.preloaded = true
+      if (proc.standby && proc.requestMs === undefined) return
+      const ms = proc.standby ? message.ms - proc.requestMs : message.ms
       if (message.stage === 'processEntry') proc.timings.spawnToEntryMs = Math.round(performance.now() - spawnAt)
-      if (['gstInit', 'encoderSelected', 'capturePlaying', 'firstCapturedAtEncoder', 'firstKeyUnit'].includes(message.stage)) proc.timings[message.stage] = message.ms
+      if (['gstInit', 'encoderSelected', 'capturePlaying', 'firstCapturedAtEncoder', 'firstKeyUnit'].includes(message.stage)) proc.timings[message.stage] = ms
       if (message.stage === 'encoderSelected') Object.assign(proc.timings, { encoderSelectionMs: message.selectMs, encoderCacheHit: message.cacheHit })
     } else if (message.type === 'answer') { proc.pending.get(peer)?.resolve(message); proc.pending.delete(peer) }
     else if (message.type === 'candidate') streams.get(peer)?.candidates.push({ candidate: message.candidate, sdpMLineIndex: message.sdpMLineIndex })
@@ -251,7 +256,8 @@ function spawnProcess(binary, environment, key) {
   child.once('error', error => fail(error))
   child.once('exit', code => {
     try { proc.helper?.stdin.end() } catch { /* gone */ }
-    if (processes.get(key) === proc) processes.delete(key)
+    if (standby?.proc === proc) standby = null
+    if (processes.get(proc.key) === proc) processes.delete(proc.key)
     const reason = proc.error || proc.stderr.trim().split('\n').filter(line => !/rtp_session_on_timeout/.test(line)).pop() || `exit code ${code}`
     fail(new Error(`The screen streaming driver exited (${code}): ${reason.slice(0, 300)}`))
     const running = [...proc.peers]
@@ -260,6 +266,66 @@ function spawnProcess(binary, environment, key) {
     while (exits.size > 32) exits.delete(exits.keys().next().value)
   })
   return proc
+}
+
+/**
+ * A dsh-screen started ahead and left waiting for its request, with its plugins loaded (0.11.2+ loads them before it
+ * reads the request): the next stream takes it instead of starting one. Loading the plugins was most of a cold start
+ * (Windows: about 1 s of the 1.3 s before the capture played). One at a time, for the default environment and the
+ * desktop session it was started in; started again a few seconds after it is taken, once that stream is up.
+ */
+let standby = null
+let standbyTimer = null
+const STANDBY_REFILL_MS = 5_000
+const sessionKey = () => JSON.stringify(desktopSession({ screen: true }) ?? null)
+
+/** Start the standby now (on a host, at start and when a viewer asks what video it supports). Never throws. */
+export function warmScreenStandby(binary = screenEngineBinary()) {
+  if (!binary || process.env.LINXIQ_SCREEN_STANDBY === '0') return false
+  if (standby) {
+    // One started before the desktop session changed (or before a service's screen host came up) is replaced.
+    if (standby.binary === binary && standby.session === sessionKey() && standby.proc.child.exitCode === null) return false
+    closeScreenStandby()
+  }
+  try {
+    const proc = spawnProcess(binary, {}, null)
+    standby = { proc, binary, session: sessionKey(), at: Date.now() }
+    proc.child.once('error', () => { if (standby?.proc === proc) standby = null })
+    return true
+  } catch { return false }
+}
+
+function refillStandby(binary) {
+  clearTimeout(standbyTimer)
+  standbyTimer = setTimeout(() => warmScreenStandby(binary), STANDBY_REFILL_MS)
+  standbyTimer.unref?.()
+}
+
+/** The standby for this stream, or undefined (then the caller starts a process as before). */
+function takeStandby(binary, environment, key) {
+  if (Object.keys(environment).length) return undefined
+  const ready = standby
+  standby = null
+  refillStandby(binary)
+  if (!ready) return undefined
+  const proc = ready.proc
+  if (proc.child.exitCode !== null || proc.child.signalCode || ready.binary !== binary || ready.session !== sessionKey()) {
+    try { proc.child.kill() } catch { /* gone */ }
+    return undefined
+  }
+  proc.key = key
+  proc.timings.standby = true
+  proc.timings.standbyAgeMs = Date.now() - ready.at
+  if (proc.preloaded) proc.timings.standbyPreloaded = true
+  return proc
+}
+
+/** Stop the standby (the runtime is closing, or video is switched off). */
+export function closeScreenStandby() {
+  clearTimeout(standbyTimer)
+  const ready = standby
+  standby = null
+  try { ready?.proc.child.stdin.end() } catch { /* gone */ }
 }
 
 /**
@@ -300,7 +366,7 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
   if (proc) { try { await proc.ready } catch { proc = undefined } }
   const join = !!proc && proc.multi && proc.child.exitCode === null
   const source = { kind: sourceKind === 'test' ? 'test' : 'desktop', ...(environment.DISPLAY ? { display: environment.DISPLAY } : {}), ...(monitor ? { monitor } : {}) }
-  if (!join) { proc = spawnProcess(binary, environment, key); processes.set(key, proc) }
+  if (!join) { proc = (sourceKind === 'desktop' ? takeStandby(binary, environment, key) : undefined) ?? spawnProcess(binary, environment, key); processes.set(key, proc) }
   const item = { proc, seen: Date.now(), error: null, heartbeat: null, candidates: [], organization, exchangeFiles }
   streams.set(id, item); proc.peers.add(id)
   item.heartbeat = setInterval(() => { if (Date.now() - item.seen > IDLE_MS) stop(id) }, 10_000); item.heartbeat.unref()
@@ -359,4 +425,4 @@ export function screenStreamOperation({ action, id, allow, candidate, who, reque
   return { active: true, timings: item.proc.timings, connected: mine?.connection ?? stats?.connection ?? 'new', bitrateKbps: mine?.bitrateKbps ?? stats?.bitrateKbps ?? null, error: item.error, input: stats?.input ?? null, audio: stats?.audio ?? null, viewers: item.proc.peers.size, ...(candidates.length ? { candidates } : {}) }
 }
 
-export function closeScreenStreams() { for (const id of [...streams.keys()]) stop(id) }
+export function closeScreenStreams() { for (const id of [...streams.keys()]) stop(id); closeScreenStandby() }

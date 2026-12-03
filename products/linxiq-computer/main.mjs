@@ -57,6 +57,7 @@ import { ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
 import { createConnectors } from './connectors.js'
 import { localCapabilities } from './computer/capabilities.js'
 import { closeOperations } from './computer/operations.js'
+import { warmScreenStandby } from './computer/screen-engine.js'
 import { mcpServer, MCP_PROTOCOL_VERSION } from './mcp.js'
 import { LinkController } from '../../core/sdk/remote-controller/index.js'
 import { TaskCards } from './task-cards.js'
@@ -498,6 +499,9 @@ async function start() {
   // A service install: the session host in the person's session starts what needs their desktop, and serves the tray.
   const sessions = SERVICE ? await createSessionLink({ linkFile: join(home, 'service', 'session-link.json'), log: line => console.log(line) }) : null
   if (sessions) useDesktopLauncher({ spawn: sessions.spawn, session: options => sessions.host(options), call: sessions.call })
+  // A screen helper started ahead with its plugins loaded, so a viewer need not wait for them (screen-engine.js). Tried
+  // again later: a service's screen host comes up a few seconds after the runtime.
+  for (const delay of [3_000, 15_000, 60_000]) setTimeout(() => warmScreenStandby(), delay).unref()
   // What it opens for the person to keep (a browser window): the service starts it, outside the session host's job, so it
   // stays open when linxiq restarts (windows/service: home\service\launch). The service picks it up within 2 s.
   if (sessions) useKeptLauncher((file, args) => {

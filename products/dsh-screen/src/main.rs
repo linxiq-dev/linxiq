@@ -600,13 +600,36 @@ impl Stream {
     }
 }
 
+/// Load the plugins a desktop stream uses before the request arrives. Loading them is most of a cold start (Windows:
+/// d3d11 about 0.8 s, enumerating the adapters; nvcodec about 0.25 s, probing CUDA and NVENC), so the runtime starts a
+/// process ahead and leaves it waiting for its request with them loaded. Factories missing here are skipped.
+fn preload_plugins() {
+    let names: &[&str] = if cfg!(target_os = "windows") {
+        &["d3d11screencapturesrc", "d3d11convert", "d3d11download", "nvd3d11h264enc", "qsvh264enc", "amfh264enc", "mfh264enc", "x264enc",
+          "wasapisrc", "wasapi2src"]
+    } else if cfg!(target_os = "macos") {
+        &["vtenc_h264_hw", "vtenc_h264", "x264enc", "videoconvert", "videoscale", "appsrc"]
+    } else {
+        &["ximagesrc", "vah264enc", "vaapih264enc", "x264enc", "videoconvert", "videoscale"]
+    };
+    let common = ["h264parse", "tee", "queue", "capsfilter", "webrtcbin", "rtph264pay", "rtpgccbwe", "nicesrc", "nicesink", "dtlssrtpenc", "dtlssrtpdec",
+        "srtpenc", "srtpdec", "rtpbin", "opusenc", "rtpopuspay", "audioconvert", "audioresample"];
+    for name in names.iter().chain(common.iter()) {
+        if let Some(factory) = gst::ElementFactory::find(name) { let _ = factory.load(); }
+    }
+}
+
 fn run() -> Result<()> {
     let start = std::time::Instant::now();
     emit(json!({ "type": "startup", "stage": "processEntry", "ms": 0 }));
     gst::init()?;
     emit(json!({ "type": "startup", "stage": "gstInit", "ms": start.elapsed().as_millis() as u64 }));
+    preload_plugins();
+    emit(json!({ "type": "startup", "stage": "preloaded", "ms": start.elapsed().as_millis() as u64 }));
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line).context("reading the request")?;
+    // A process the runtime started ahead (its standby) has waited here; stages after this one are what a viewer waits for.
+    emit(json!({ "type": "startup", "stage": "request", "ms": start.elapsed().as_millis() as u64 }));
     #[allow(unused_mut)]
     let mut request: Request = serde_json::from_str(&line).context("parsing the request")?;
     // Windows desktop: the display asked for (the primary one by default); input goes to it.

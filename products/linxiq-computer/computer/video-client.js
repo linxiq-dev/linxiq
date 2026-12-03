@@ -1,5 +1,5 @@
 /** This computer's screen video: dsh-screen when installed, else the werift engine (loaded on first use). */
-import { attachFilesChannel, attachScreenInput, closeScreenStreams, openScreenStream, ownsScreenStream, screenEngineBinary, screenEngineFeatures, screenStreamExit, screenStreamInput, screenStreamOperation } from './screen-engine.js'
+import { attachFilesChannel, attachScreenInput, closeScreenStreams, openScreenStream, ownsScreenStream, screenEngineBinary, screenEngineFeatures, screenStreamExit, screenStreamInput, screenStreamOperation, warmScreenStandby } from './screen-engine.js'
 let media
 async function implementation() { return media ||= import('./video.js') }
 /**
@@ -8,7 +8,8 @@ async function implementation() { return media ||= import('./video.js') }
  */
 export const videoOperation = async (args, options) => {
   // Asked before the viewer offers: trickle ICE needs dsh-screen 0.5.0+ (werift supports it).
-  if (args?.action === 'features') { const binary = (args.source ?? 'desktop') === 'desktop' && screenEngineBinary(); return binary ? screenEngineFeatures(binary) : { trickle: true } }
+  // A viewer is about to open the screen: have a standby ready for the next one if there is none (warmScreenStandby).
+  if (args?.action === 'features') { const binary = (args.source ?? 'desktop') === 'desktop' && screenEngineBinary(); if (binary) warmScreenStandby(binary); return binary ? screenEngineFeatures(binary) : { trickle: true } }
   // The viewer's input connection for a dsh-screen stream (see openInputPeer).
   if (args?.action === 'input-open') {
     if (!args.id || !ownsScreenStream(args.id)) throw new Error('Live input needs a running dsh-screen stream')
