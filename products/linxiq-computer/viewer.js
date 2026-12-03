@@ -265,12 +265,14 @@ class Session {
       return
     }
     // Trickle ICE (dsh-screen 0.5.0+): the offer goes out before gathering ends; candidates follow.
-    const [iceServers, features] = await Promise.all([
+    const [iceServers, features, addresses] = await Promise.all([
       ice,
       this.rpc('screenRtcFeatures', { viewId: this.viewId }).catch(() => ({})),
+      ice.then(servers => this.addressesFor(servers)),
     ])
     if (this.closed) return
     this.iceServers = iceServers
+    this.addresses = addresses
     this.retainInput = features?.retainInput === true
     this.trickle = features?.trickle === true
     this.pending = []
@@ -289,12 +291,15 @@ class Session {
     if (!this.previousOwner && this.canControl && (this.restarting ? this.control : this.autoControl)) this.prepareInput().catch(() => {})
   }
 
+  // The window's video gathers on this computer's physical interfaces only (main.mjs: ice-addresses.js). Otherwise it
+  // also pairs every tunnel and IPv6 address with the remote ones and checks them in turn, and where a proxy's TUN
+  // interface holds the default route its STUN answers never come back. None: every interface.
+  async addressesFor(iceServers) {
+    try { return ((await this.localAddresses(iceServers)) ?? []).filter(address => typeof address === 'string').slice(0, 4) } catch { return [] }
+  }
+
   initMessage() {
-    // The window's video gathers on this computer's physical interfaces only (read again at each restart: the network
-    // may have changed). Otherwise it also pairs every tunnel and IPv6 address with the remote ones and checks them in
-    // turn, and where a proxy's TUN interface holds the default route its STUN answers never come back.
-    let localAddresses = []
-    try { localAddresses = (this.localAddresses() ?? []).filter(address => typeof address === 'string').slice(0, 4) } catch { /* every interface */ }
+    const localAddresses = this.addresses ?? []
     return { type: 'init', generation: this.generation, title: this.device.name, deviceId: this.device.deviceId, platform: this.device.platform, iceServers: this.iceServers,
       trickle: this.trickle, power: this.power ?? [], canControl: this.canControl, fileExchange: this.fileExchange, ...(localAddresses.length ? { localAddresses } : {}) }
   }
@@ -346,6 +351,9 @@ class Session {
     this.send({ type: 'state', ...this.holderState, control: this.control, text })
     this.videoOpen = false; this.pending = []
     if (!this.previousOwner) this.discardInput()
+    // Read again: the network may have changed.
+    this.addresses = await this.addressesFor(this.iceServers)
+    if (this.closed) return
     this.beginVideo()
   }
 

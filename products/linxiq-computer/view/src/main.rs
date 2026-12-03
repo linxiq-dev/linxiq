@@ -95,16 +95,42 @@ fn main() {
     if let Err(error) = result { eprintln!("{error}"); std::process::exit(1) }
 }
 
-/// The runtime's JSON lines, read on their own thread.
-fn read_stdin(proxy: EventLoopProxy<Event>) {
+/// The runtime's JSON lines, read on their own thread. `prestart` (the remote screen): the first init's receiver is
+/// started here as soon as it arrives.
+fn read_stdin(proxy: EventLoopProxy<Event>, prestart: bool) {
     std::thread::spawn(move || {
         use std::io::BufRead;
+        let mut prestart = prestart;
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            if let Ok(value) = serde_json::from_str::<Value>(&line) { if proxy.send_event(Event::Line(value)).is_err() { return } }
+            let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
+            if prestart && value["type"] == "init" { prestart = false; prestart_receiver(&value, &proxy) }
+            if proxy.send_event(Event::Line(value)).is_err() { return }
         }
         let _ = proxy.send_event(Event::StdinClosed);
     });
+}
+
+/// The first init's receiver, started on the stdin thread: its offer goes out while the window and its graphics are
+/// still being set up (about 80 ms on a Mac), and the window's thread takes it up when it reads that init.
+struct Prestarted { generation: u64, receiver: Receiver, slot: Arc<Mutex<Option<video::Frame>>> }
+static PRESTARTED: Mutex<Option<Prestarted>> = Mutex::new(None);
+
+fn prestart_receiver(message: &Value, proxy: &EventLoopProxy<Event>) {
+    if gst::init().is_err() { return }
+    let mut prefs = Prefs::load();
+    if let Some(id) = message["deviceId"].as_str() { prefs.for_device(id) }
+    let generation = message["generation"].as_u64().unwrap_or(0);
+    let slot = Arc::new(Mutex::new(None));
+    let (frames, proxy) = (slot.clone(), proxy.clone());
+    let (display, quality) = (prefs.display.clone(), prefs.quality.clone());
+    // Failing here, the window's thread starts it again and shows why.
+    if let Ok(receiver) = Receiver::start(&message["iceServers"], &message["localAddresses"], message["trickle"].as_bool() == Some(true), generation, move |frame| {
+        *frames.lock().unwrap() = Some(frame);
+        let _ = proxy.send_event(Event::Frame);
+    }, move |sdp| emit(json!({ "type": "offer", "generation": generation, "sdp": sdp, "display": display, "quality": quality }))) {
+        *PRESTARTED.lock().unwrap() = Some(Prestarted { generation, receiver, slot });
+    }
 }
 
 fn window(event_loop: &ActiveEventLoop, title: &str, size: LogicalSize<f64>) -> Arc<Window> {
@@ -210,7 +236,7 @@ struct Screen {
 
 impl Screen {
     fn new(proxy: EventLoopProxy<Event>) -> Self {
-        read_stdin(proxy.clone());
+        read_stdin(proxy.clone(), true);
         // GStreamer loads its registry while the window opens and the link is set up.
         std::thread::spawn(|| { let _ = gst::init(); });
         {
@@ -262,14 +288,20 @@ impl Screen {
                 self.shown_base = self.shown;
                 self.last_tick = (Instant::now(), 0, 0, 0);
                 if let Some(video) = &mut self.video { video.pending = None; self.upload_base_ns = video.upload_ns }
-                self.slot = Arc::new(Mutex::new(None));
-                let slot = self.slot.clone();
-                let proxy = self.proxy.clone();
-                let (display, quality) = (self.prefs.display.clone(), self.prefs.quality.clone());
-                let started = Receiver::start(&message["iceServers"], &message["localAddresses"], message["trickle"].as_bool() == Some(true), generation, move |frame| {
-                    *slot.lock().unwrap() = Some(frame);
-                    let _ = proxy.send_event(Event::Frame);
-                }, move |sdp| emit(json!({ "type": "offer", "generation": generation, "sdp": sdp, "display": display, "quality": quality })));
+                let prestarted = PRESTARTED.lock().unwrap().take().filter(|prestarted| prestarted.generation == generation);
+                let started = if let Some(Prestarted { receiver, slot, .. }) = prestarted {
+                    self.slot = slot;
+                    Ok(receiver)
+                } else {
+                    self.slot = Arc::new(Mutex::new(None));
+                    let slot = self.slot.clone();
+                    let proxy = self.proxy.clone();
+                    let (display, quality) = (self.prefs.display.clone(), self.prefs.quality.clone());
+                    Receiver::start(&message["iceServers"], &message["localAddresses"], message["trickle"].as_bool() == Some(true), generation, move |frame| {
+                        *slot.lock().unwrap() = Some(frame);
+                        let _ = proxy.send_event(Event::Frame);
+                    }, move |sdp| emit(json!({ "type": "offer", "generation": generation, "sdp": sdp, "display": display, "quality": quality })))
+                };
                 match started {
                     Ok(receiver) => { receiver.set_muted(self.prefs.muted); self.receiver = Some(receiver) }
                     Err(error) => self.fail(format!("{error:#}")),

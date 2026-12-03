@@ -76,6 +76,18 @@ fn configure_ice(webrtc: &gst::Element, servers: &Value) {
             }
         }
     }
+    pace_checks(&webrtc.property::<gst::glib::Object>("ice-agent"));
+}
+
+/// libnice sends one connectivity check per Ta tick (20 ms by default, about 30 ms seen on macOS) and nominates on
+/// later ticks: the LAN pair, checked after two tunnel pairs, was nominated about 190 ms after the answer. 5 ms is the
+/// smallest Ta RFC 8445 allows. dsh-screen paces its side the same way.
+fn pace_checks(ice: &gst::glib::Object) {
+    use gst::glib::ParamFlags;
+    if !ice.find_property("agent").is_some_and(|spec| spec.flags().contains(ParamFlags::READABLE)) { return }
+    let agent = ice.property::<gst::glib::Object>("agent");
+    let writable = |spec: gst::glib::ParamSpec| spec.flags().contains(ParamFlags::WRITABLE) && !spec.flags().contains(ParamFlags::CONSTRUCT_ONLY);
+    if agent.find_property("stun-pacing-timer").is_some_and(writable) { agent.set_property("stun-pacing-timer", 5u32) }
 }
 
 impl Receiver {
@@ -91,6 +103,10 @@ impl Receiver {
         // IPv6 address paired with the remote ones and checked in turn.
         let addresses: Vec<&str> = local_addresses.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if !addresses.is_empty() {
+            // Windows: libnice parses the address with getaddrinfo, which fails before Winsock is started in this
+            // process ("Failed to initialize NiceAddress") and then gathers on every interface. A std socket starts it.
+            #[cfg(windows)]
+            drop(std::net::UdpSocket::bind(("127.0.0.1", 0)));
             let agent = webrtc.property::<gst::glib::Object>("ice-agent");
             for address in addresses { let _ = agent.emit_by_name::<bool>("add-local-ip-address", &[&address]); }
         }

@@ -35,7 +35,7 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, renameSync 
 import { supervise } from './daemon.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { tmpdir } from 'node:os'
-import { hostname, homedir, networkInterfaces, platform } from 'node:os'
+import { hostname, homedir, platform } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { createHash, randomUUID } from 'node:crypto'
@@ -60,6 +60,7 @@ import { createConnectors } from './connectors.js'
 import { localCapabilities } from './computer/capabilities.js'
 import { closeOperations } from './computer/operations.js'
 import { setScreenAddresses, warmScreenStandby } from './computer/screen-engine.js'
+import { createIceAddresses } from './ice-addresses.js'
 import { mcpServer, MCP_PROTOCOL_VERSION } from './mcp.js'
 import { LinkController } from '../../core/sdk/remote-controller/index.js'
 import { TaskCards } from './task-cards.js'
@@ -134,25 +135,9 @@ if (process.platform === 'win32' && !LAB && !process.env.DSH_CUA_UIA) {
 const settingsFile = join(home, 'settings.json')
 
 const fail = message => { console.error(message); process.exit(1) }
-// The remote desktop window's video gathers on these (viewer.js initMessage): the physical IPv4 interfaces, as the
-// control link does. Windows names its interfaces by locale and lists Hyper-V and VPN adapters among them: there the
-// window keeps every interface.
-const viewerAddresses = () => process.platform === 'win32' ? [] : detectHostIpv4Candidates(networkInterfaces())
-// This computer's screen video (dsh-screen) gathers on the address that reaches the ICE servers (not a proxy's TUN,
-// 198.18.0.0/15) and the other physical IPv4 interfaces. Windows names interfaces by locale: there the private IPv4
-// addresses of the adapters not named as virtual ones (Hyper-V, WSL, VMware, VPN tunnels) are kept, the LAN path
-// with a full-tunnel VPN among them. None found: every interface, as before.
-const VIRTUAL_WINDOWS_ADAPTER = /vEthernet|Hyper-V|WSL|VMware|VirtualBox|Docker|Loopback|Tailscale|ZeroTier|WireGuard|OpenVPN|TAP-|Wintun|Clash|Mihomo|Npcap|Bluetooth|蓝牙/i
-const PRIVATE_IPV4 = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/
-setScreenAddresses(async (iceServers = []) => {
-  const targets = iceServers.flatMap(server => [server?.urls].flat()).filter(url => typeof url === 'string')
-    .map(url => /^(?:stun|turns?):([^:?[\]]+):(\d+)/.exec(url)).filter(Boolean).map(([, host, port]) => `udp://${host}:${port}`)
-  const routed = (await detectRouteHostIpv4Candidates([...new Set(targets)].slice(0, 2), 200)).filter(ip => !/^198\.1[89]\./.test(ip))
-  if (process.platform !== 'win32') return detectHostIpv4Candidates(networkInterfaces(), routed).slice(0, 3)
-  const lan = Object.entries(networkInterfaces()).filter(([name]) => !VIRTUAL_WINDOWS_ADAPTER.test(name))
-    .flatMap(([, addresses]) => addresses ?? []).filter(address => !address.internal && address.family === 'IPv4' && PRIVATE_IPV4.test(address.address))
-  return [...new Set([...routed.slice(0, 1), ...lan.map(address => address.address)])].slice(0, 3)
-})
+// The ICE addresses of this computer's video, both ways (ice-addresses.js): the remote desktop window's and this computer's screen.
+const iceAddresses = createIceAddresses({ detectHostIpv4Candidates, detectRouteHostIpv4Candidates })
+setScreenAddresses(iceAddresses)
 const option = (name, args = process.argv.slice(3)) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined }
 
 function readSettings(file = settingsFile) {
@@ -680,7 +665,7 @@ async function start() {
   }
   const desktopRecents = createDesktopRecents(home, () => hostId, line => console.warn(line))
   const viewer = createDesktopViewer({ controller: desktopController, name: settings.name, self: () => hostId, log: line => console.log(line),
-    recent: desktopRecents.get, onPresented: desktopRecents.record, localAddresses: viewerAddresses })
+    recent: desktopRecents.get, onPresented: desktopRecents.record, localAddresses: iceAddresses })
   let accountPage, browsersPage
   const taskAction = async (id,event,side) => {
     const result = await taskCards.interact(id,event,side)
@@ -1525,7 +1510,7 @@ else if (command === 'screen') await withController(async link => {
 else if (command === 'view') await withController(async link => {
   const [device] = positional
   if (!device) throw new Error('Usage: linxiq view <device> [--view-only]')
-  const viewer = createDesktopViewer({ controller: async () => link, name: link.name, log: line => console.error(line), localAddresses: viewerAddresses })
+  const viewer = createDesktopViewer({ controller: async () => link, name: link.name, log: line => console.error(line), localAddresses: iceAddresses })
   // --view-only: watch without taking control (the person there keeps their keyboard and mouse).
   const { session } = await viewer.open(device, { control: !process.argv.includes('--view-only') })
   console.error(`closed: ${await session.done()}`)

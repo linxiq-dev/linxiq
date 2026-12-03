@@ -244,6 +244,17 @@ fn configure_ice(webrtc: &gst::Element, servers: &[IceServer]) {
         }
     }
     if !stun_set { webrtc.set_property("stun-server", None::<String>) }
+    pace_checks(&webrtc.property::<glib::Object>("ice-agent"));
+}
+
+/// libnice sends one connectivity check per Ta tick (20 ms by default) and answers the viewer's checks with its own
+/// on later ticks: a LAN pair behind tunnel pairs took about 190 ms. 5 ms is the smallest Ta RFC 8445 allows; the
+/// viewer (linxiq-view) paces its side the same way.
+fn pace_checks(ice: &glib::Object) {
+    if !ice.find_property("agent").is_some_and(|spec| spec.flags().contains(glib::ParamFlags::READABLE)) { return }
+    let agent = ice.property::<glib::Object>("agent");
+    let writable = |spec: glib::ParamSpec| spec.flags().contains(glib::ParamFlags::WRITABLE) && !spec.flags().contains(glib::ParamFlags::CONSTRUCT_ONLY);
+    if agent.find_property("stun-pacing-timer").is_some_and(writable) { agent.set_property("stun-pacing-timer", 5u32) }
 }
 
 

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { networkInterfaces, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -26,15 +26,16 @@ try {
   process.env.LINXIQ_VIEW_CONFIG_DIR = stage
   await writeFile(join(stage, 'view.json'), JSON.stringify({ window: { clipboard: false, systemKeys: false, muted: true } }))
   await build({ stdin: { resolveDir: root, contents:
-    "export { LinkController } from './core/sdk/remote-controller/index.js'; export { createDesktopViewer } from './products/linxiq-computer/viewer.js'; export { detectHostIpv4Candidates } from '@local/linxiq-runtime'" },
+    "export { LinkController } from './core/sdk/remote-controller/index.js'; export { createDesktopViewer } from './products/linxiq-computer/viewer.js'; export { createIceAddresses } from './products/linxiq-computer/ice-addresses.js'; export { detectHostIpv4Candidates, detectRouteHostIpv4Candidates } from '@local/linxiq-runtime'" },
     absWorkingDir: root, outfile: bundle, platform: 'node', format: 'esm', bundle: true,
     external: ['@roamhq/wrtc'], banner: { js: "import { createRequire } from 'node:module';const require=createRequire(import.meta.url);" },
     alias: Object.fromEntries(['linxiq-runtime', 'remote-crypto', 'remote-protocol', 'remote-webrtc', 'remote-client-core'].map(name =>
       ['@local/' + name, join(root, name === 'linxiq-runtime' ? 'core/runtime' : 'core/sdk/' + name, 'src/index.ts')])),
   })
-  const { LinkController, createDesktopViewer, detectHostIpv4Candidates } = await import(pathToFileURL(bundle))
-  // As the app does (main.mjs viewerAddresses); LINXIQ_VIEW_ALL_INTERFACES=1 measures the window gathering on every one.
-  const localAddresses = () => process.platform === 'win32' || process.env.LINXIQ_VIEW_ALL_INTERFACES === '1' ? [] : detectHostIpv4Candidates(networkInterfaces())
+  const { LinkController, createDesktopViewer, createIceAddresses, detectHostIpv4Candidates, detectRouteHostIpv4Candidates } = await import(pathToFileURL(bundle))
+  // As the app does (main.mjs, ice-addresses.js); LINXIQ_VIEW_ALL_INTERFACES=1 measures the window gathering on every one.
+  const iceAddresses = createIceAddresses({ detectHostIpv4Candidates, detectRouteHostIpv4Candidates })
+  const localAddresses = servers => process.env.LINXIQ_VIEW_ALL_INTERFACES === '1' ? [] : iceAddresses(servers)
   for (let pair = 1; pair <= pairs; pair++) {
     const link = new LinkController({ home: args.home, server: controller.server, name: controller.name, logger: quiet, connectionSource: args.source })
     const viewer = createDesktopViewer({ controller: async () => link, name: controller.name, log: line => console.error(line), localAddresses })

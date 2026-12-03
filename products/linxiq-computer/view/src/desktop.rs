@@ -100,7 +100,7 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn new(proxy: EventLoopProxy<Event>) -> Self {
-        read_stdin(proxy);
+        read_stdin(proxy, false);
         Self::model()
     }
 
