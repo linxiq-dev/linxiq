@@ -355,30 +355,16 @@ fn operators(status: &Option<Value>) -> Vec<hud::ops::Operator> {
         [part(0), part(2), part(4)]
     };
     if status.as_ref().is_none_or(|s| s["paused"] == true) || d["terminated"] == true { return Vec::new(); }
-    let mut list: Vec<hud::ops::Operator> = d["operators"].as_array().map(|list| list.iter().map(|op| {
+    d["operators"].as_array().map(|list| list.iter().map(|op| {
         let status = op["status"].as_str().unwrap_or("idle");
         let step = op["step"].as_str().unwrap_or("");
         let target = &op["target"];
-        let place = match target["kind"].as_str() {
-            Some("browser") => format!("浏览器 {}{}", target["name"].as_str().or(target["browser"].as_str()).unwrap_or(""), target["session"].as_str().map(|s| format!(" · 会话 {s}")).unwrap_or_default()),
-            Some("window") => "桌面上的窗口（已框出）".to_string(),
-            _ => "桌面".to_string(),
-        };
-        let minutes = ((now - op["since"].as_f64().unwrap_or(now)) / 60_000.0).max(0.0);
-        let recent: Vec<String> = op["recent"].as_array().map(|items| {
-            let take: Vec<&Value> = items.iter().collect();
-            let end = if status == "running" { take.len() } else { take.len().saturating_sub(1) };
-            take[end.saturating_sub(3)..end].iter().map(|item| format!("{} {}", if item["ok"].as_bool() == Some(false) { "×" } else { "√" }, item["label"].as_str().unwrap_or(""))).collect()
-        }).unwrap_or_default();
         hud::ops::Operator {
             id: op["id"].as_str().unwrap_or("").to_string(),
             color: color(op["color"].as_str().unwrap_or("#22a6c8")),
             title: op["label"].as_str().unwrap_or("Agent").to_string(),
             status: match status { "running" => format!("正在：{step}"), "waiting" => format!("等待{}", op["waitingFor"].as_str().unwrap_or("")), _ if !step.is_empty() => format!("刚才：{step}"), _ => "准备中".to_string() },
-            waiting: status == "waiting",
             running: status == "running",
-            place: format!("{place} · 已 {} 步 · {}", op["calls"].as_u64().unwrap_or(0), if minutes < 1.0 { "不到 1 分钟".to_string() } else { format!("{} 分钟", minutes.round()) }),
-            recent: recent.join("   "),
             window: if target["kind"].as_str() == Some("window") { target["window_id"].as_i64().map(|id| id as isize) } else { None },
             quiet: status == "idle" && now - op["at"].as_f64().unwrap_or(now) > 15_000.0,
             pointer: op["pointer"].as_object().and_then(|p| Some(hud::ops::Pointer {
@@ -392,14 +378,7 @@ fn operators(status: &Option<Value>) -> Vec<hud::ops::Operator> {
                 }),
             })),
         }
-    }).filter(|op| !op.id.is_empty()).collect()).unwrap_or_default();
-    if let Some(person) = d["heldBy"].as_str() {
-        list.insert(0, hud::ops::Operator {
-            id: "desktop:remote-person".into(), title: person.into(), status: "正在远程控制本机".into(),
-            color: [83, 215, 241], running: true, ..Default::default()
-        });
-    }
-    list
+    }).filter(|op| !op.id.is_empty()).collect()).unwrap_or_default()
 }
 
 /// Scope a click to the help that was visible, including an ordinary takeover with no help.
@@ -414,23 +393,30 @@ fn owner_params(method: &str, help: &Value) -> Value {
     }
 }
 
-fn desktop_watchers(status: &Value) -> impl Iterator<Item = &Value> {
+fn desktop_views(status: &Value) -> impl Iterator<Item = &Value> {
     status["views"].as_array().into_iter().flatten()
-        .filter(|view| view["source"] == "desktop" && view["mode"] == "view")
+        .filter(|view| view["source"] == "desktop")
+}
+
+fn desktop_watchers(status: &Value) -> impl Iterator<Item = &Value> {
+    desktop_views(status).filter(|view| view["mode"] == "view")
 }
 
 /// Offer one takeover for the current help or for ordinary use of the desktop.
 fn hud_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
     let mut model = hud_state_model(runtime, status);
-    if model.mode == hud::Mode::Ended { return model; }
+    if matches!(model.mode, hud::Mode::Hidden | hud::Mode::Ended) { return model; }
     if let Some(s) = status {
         let desktop = &s["desktop"];
         let help = &desktop["assistance"];
+        let controller = desktop["heldBy"].as_str().map(|name| {
+            let view = desktop_views(s).find(|view| view["mode"] == "control");
+            json!({"name":name,"deviceId":view.and_then(|view| view["deviceId"].as_str())})
+        });
         model.context = json!({
             "device": s["name"], "master": help["master"].as_str().or(desktop["master"].as_str()).or(desktop["heldBy"].as_str()).or_else(|| desktop["by"][0].as_str()),
-            "operator": if desktop["ownerHolds"] == true { Some("本机用户") } else { desktop["heldBy"].as_str().or(help["assistant"].as_str()).or(desktop["assistant"].as_str()) },
             "taskCards": s["taskCards"], "conversations": desktop["conversations"], "help": help, "local": desktop["ownerHolds"],
-            "remoteHuman": desktop["heldBy"],
+            "remoteHuman": desktop["heldBy"], "remoteController":controller,
             "watchers": desktop_watchers(s).collect::<Vec<_>>(),
         });
     }
@@ -548,6 +534,27 @@ fn only_viewing_shows_a_passive_hud_without_takeover() {
     assert_eq!(model.buttons.len(), 1);
     assert_eq!(model.buttons[0].action, "terminate");
     assert_eq!(model.context["watchers"].as_array().unwrap().len(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn human_control_and_viewing_share_the_same_hud_device() {
+    let mut status = json!({
+        "desktop":{"heldBy":"HOME-PC"},
+        "views":[
+            {"deviceId":"home","name":"HOME-PC","source":"desktop","mode":"control"},
+            {"deviceId":"home","name":"HOME-PC","source":"desktop","mode":"view"}
+        ]
+    });
+    let remote = hud_model(Runtime::Running, &Some(status.clone()));
+    assert_eq!(remote.context["remoteController"], json!({"deviceId":"home","name":"HOME-PC"}));
+    assert_eq!(remote.context["watchers"][0]["deviceId"], "home");
+    status["desktop"] = json!({"ownerHolds":true});
+    status["views"][0]["mode"] = json!("view");
+    let local = hud_model(Runtime::Running, &Some(status));
+    assert_eq!(local.context["local"], true);
+    assert!(local.context["remoteController"].is_null());
+    assert_eq!(local.context["watchers"].as_array().unwrap().len(), 2);
 }
 
 /// The HUD's step bar: the two steps before and the current one, oldest first ("打开记事本 → ✗ 点击 → 正在：输入").

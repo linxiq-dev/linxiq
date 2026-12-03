@@ -109,9 +109,9 @@ Agent 可以在被控电脑屏幕的任意位置放一张 DivKit 卡片：通知
 
 每张卡片一个置顶窗口，由 `linxiq-card` 显示（Windows 上 WebView2，macOS 上 WKWebView），内置 DivKit Web；只有卡片里的 https 图片会联网。设备工具里是电脑连接器的 `show_card`；插件的 MCP 里就叫 `show_card`。
 
-Windows HUD 将 WebView2 的 DirectComposition 视觉树挂到托盘的控制条窗口。客户端内置 `@masterdeepak15/jarvis-ui`。默认显示设备与远控状态、对话摘要与底部控制。概览、对话、任务卡和查看者详情可通过「查看详情」展开。原生分层窗口绘制 56 逻辑像素宽的呼吸光晕。面板使用半透明背景，展示内容允许桌面鼠标穿透，可用按钮由独立的原生命中区处理。
+Windows HUD 将 WebView2 的 DirectComposition 视觉树挂到托盘的控制条窗口。客户端内置 `@masterdeepak15/jarvis-ui`。默认显示设备与远控状态、右上角会话摘要与底部控制。人工远控、Agent 对话和仅查看会话共用右上角面板，按主控设备归组。原生分层窗口绘制 56 逻辑像素宽的呼吸光晕。面板使用半透明背景，展示内容允许桌面鼠标穿透，可用按钮由独立的原生命中区处理。
 
-本机可在「操作电脑」和「操作 HUD」之间切换。远控独占键鼠时，实体鼠标自动进入 HUD 模式，移动独立的看板指针并浏览详情，系统指针留给远控。用户可以点击「接管」取回桌面控制。远控释放键鼠后，自动进入的 HUD 模式会退出。用户手动进入的 HUD 模式可用「切到电脑」或 Esc 退出。
+本机输入由实际的控制权决定。远控独占键鼠时，实体鼠标操作 HUD，原生 HUD 指针独立移动。点击「接管」或连按三次 Esc 可取回桌面控制。远控释放键鼠后，本机直接操作电脑。仅查看和后台 Agent 操作期间，本机仍持有桌面键鼠。
 
 在进行中的个人 Agent 会话或远控观看会话中，Agent 用 `component` 指定客户端注册的组件类型和数据。三种模板的版本均为 `1`。提示使用 `JAlert`（`jarvis.notice`，`state` 可选 `active/success/warning/error`），进度使用 `JProgress`（`jarvis.progress`，`variant` 可选 `bar/ticks`），确认使用 `JAlert` 和 `JButton`（`jarvis.confirm`）。提示与确认使用 `JHudFrameCard`，进度独立显示在左下，三者位于同一个 HUD 窗口内，并遵从 HUD 的录屏可见性设置。接收到该次更新的页面绘制回执后，调用返回 `shown: true`、`surface: "hud"` 和 `renderer: "jarvis-ui"`。
 

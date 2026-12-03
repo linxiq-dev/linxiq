@@ -118,7 +118,6 @@ pub fn operator_color(c: [u8; 3]) -> u32 {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Type {
     Brand,
-    Heading,
     Button,
     Body,
     Caption,
@@ -317,7 +316,6 @@ impl Surface {
         }
         let (family, height, flags) = match style {
             Type::Brand => ("Segoe UI", 18.0, gp::FontStyleBoldItalic),
-            Type::Heading => ("Microsoft YaHei UI", 16.0, gp::FontStyleBold),
             Type::Body => ("Microsoft YaHei UI", 13.0, gp::FontStyleRegular),
             Type::Button => ("Microsoft YaHei UI", 14.0, gp::FontStyleBold),
             Type::Caption => ("Microsoft YaHei UI", 11.0, gp::FontStyleRegular),

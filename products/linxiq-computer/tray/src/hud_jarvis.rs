@@ -84,9 +84,6 @@ pub struct JarvisHud {
     task_epoch: String,
     task_buttons: Vec<(crate::hud_layout::Plate, super::OwnerAction)>,
     task_shown: Vec<String>,
-    dashboard_epoch: String,
-    dashboard_buttons: Vec<(crate::hud_layout::Plate, super::OwnerAction)>,
-    dashboard_input: Option<Value>,
     painted: Option<(String, Value)>,
     failed: bool,
     card_painted: Option<(String, Value)>,
@@ -120,7 +117,6 @@ impl JarvisHud {
             navigated: false,
             ready: false,
             rail_painted: false, task_epoch:String::new(),task_buttons:Vec::new(),task_shown:Vec::new(),
-            dashboard_epoch: String::new(), dashboard_buttons: Vec::new(), dashboard_input: None,
             painted: None,
             failed: false,
             card_painted: None,
@@ -257,28 +253,6 @@ impl JarvisHud {
         match event["event"].as_str() {
             Some("ready") => self.ready = true,
             Some("rail-painted") => self.rail_painted = scene.is_some(),
-            Some("dashboard-layout") => {
-                let Some(scene) = scene else { return };
-                let Some(epoch) = scene["dashboard"]["epoch"].as_str() else { return };
-                if event["epoch"].as_str() != Some(epoch) { return; }
-                let Some(revision) = event["revision"].as_u64() else { return };
-                self.dashboard_epoch = epoch.to_owned();
-                self.dashboard_buttons.clear();
-                for item in event["buttons"].as_array().into_iter().flatten().take(30) {
-                    let Some(action) = item["action"].as_str() else { continue };
-                    let fixed = matches!(action, "inspect:toggle" | "tab:overview" | "tab:conversations" | "tab:cards" | "tab:watchers" |
-                        "page:up" | "page:down" | "mode:hud" | "mode:desktop");
-                    let card = action.strip_prefix("card:").is_some_and(|id| {
-                        scene["session"]["taskCards"].as_array().is_some_and(|cards| cards.iter().any(|card| card["instance"] == id))
-                    });
-                    if !fixed && !card { continue; }
-                    if let Some(plate) = clipped_plate(&item["rect"], &scene["dashboard"]["inspector"]) {
-                        self.dashboard_buttons.push((plate, super::OwnerAction {
-                            method: "hudNavigate".into(), params: json!({"action":action,"revision":revision,"epoch":epoch}),
-                        }));
-                    }
-                }
-            }
             Some("tree-layout") => {
                 let Some(scene) = scene.filter(|v| v["taskEpoch"] == event["epoch"] && v["perimeter"] == true && v["session"]["local"] != true) else { return };
                 let Some(cards) = scene["session"]["taskCards"].as_array() else { return };
@@ -378,9 +352,6 @@ impl JarvisHud {
             self.rail_painted = false;
             self.card_painted = None;
             self.task_buttons.clear();self.task_epoch.clear();self.task_shown.clear();
-            self.dashboard_buttons.clear();
-            self.dashboard_epoch.clear();
-            self.dashboard_input = None;
             self.sent = None;
             return Ok(());
         };
@@ -414,25 +385,11 @@ impl JarvisHud {
     pub(super) fn task_buttons(&self, scene:&Value) -> &[(crate::hud_layout::Plate,super::OwnerAction)] {
         if scene["taskEpoch"].as_str()==Some(self.task_epoch.as_str()) { &self.task_buttons } else { &[] }
     }
-    pub(super) fn dashboard_buttons(&self, scene: &Value) -> &[(crate::hud_layout::Plate, super::OwnerAction)] {
-        if scene["dashboard"]["epoch"].as_str() == Some(self.dashboard_epoch.as_str()) { &self.dashboard_buttons } else { &[] }
-    }
-    pub(super) fn navigate_dashboard(&self, params: &Value) {
-        if !self.dashboard_buttons.iter().any(|(_, action)| action.params == *params) { return; }
-        if let Some(browser) = &self.browser {
-            let message = HSTRING::from(json!({"hudNavigation": params}).to_string());
-            unsafe { let _ = browser.web.PostWebMessageAsJson(&message); }
-        }
-    }
-    pub(super) fn dashboard_input(&mut self, available: bool, active: bool, exclusive: bool, pointer: Option<(f32, f32)>, wheel: i32) {
+    pub(super) fn scroll_at(&self, x: f32, y: f32, delta: i32) {
         if !self.ready || self.bounds.is_none() { return; }
-        let state = json!({"available":available,"active":active,"exclusive":exclusive,"pointer":pointer});
-        if wheel == 0 && self.dashboard_input.as_ref() == Some(&state) { return; }
         if let Some(browser) = &self.browser {
-            let data = HSTRING::from(json!({"hudInput":state,"wheel":wheel}).to_string());
-            if unsafe { browser.web.PostWebMessageAsJson(&data) }.is_ok() {
-                self.dashboard_input = Some(state);
-            }
+            let message = HSTRING::from(json!({"hudScroll":{"x":x,"y":y,"delta":delta}}).to_string());
+            unsafe { let _ = browser.web.PostWebMessageAsJson(&message); }
         }
     }
     pub fn rail_painted(&self) -> bool {

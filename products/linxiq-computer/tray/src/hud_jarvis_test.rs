@@ -262,70 +262,64 @@ fn composed_jarvis_button_dispatches_through_webview_mouse_input() {
         let decision=until(&mut view,&scene,||events.try_recv().ok());
         assert_eq!(decision["method"],"taskUiAction");assert_eq!(decision["payload"]["node"],"keep");
         scene["session"]["conversations"] = json!([]);
+        scene["session"]["remoteController"] = json!({"deviceId":"home","name":"HOME-PC"});
         scene["session"]["watchers"] = json!([
-            {"deviceId":"mac","source":"desktop","name":"MacBook","mode":"view"},
-            {"deviceId":"mac","source":"desktop","name":"MacBook","mode":"view"}
+            {"deviceId":"home","source":"desktop","name":"HOME-PC","mode":"view"}
         ]);
-        let read_watchers = "(()=>{const p=document.querySelector('.conversation-watchers');return p&&{passive:getComputedStyle(p).pointerEvents,text:p.textContent,rows:p.querySelectorAll('.conversation-viewer').length,heading:document.querySelector('.conversation-panel-heading strong').textContent};})()";
+        let read_panel = "(()=>{const p=document.querySelector('.conversation-panel');return p&&{passive:getComputedStyle(p).pointerEvents,text:p.textContent,devices:p.querySelectorAll('.conversation-device').length,frame:!!p.querySelector('.j-hfc-alpha')};})()";
         let deadline = Instant::now() + Duration::from_secs(5);
-        let watchers = loop {
-            let value = evaluate(&mut view, &scene, read_watchers);
-            if !value.is_null() { break value; }
-            assert!(Instant::now() < deadline, "view-only scene did not render");
-        };
-        assert_eq!(watchers["passive"], "none");
-        assert_eq!(watchers["heading"], "远程查看");
-        assert_eq!(watchers["rows"], 1);
-        let watcher_text = watchers["text"].as_str().unwrap();
-        assert!(watcher_text.contains("MacBook") && watcher_text.contains("2 个会话") && watcher_text.contains("仅查看"));
-        println!("Jarvis view-only badge shows who watches and remains mouse transparent");
-        scene["work"] = json!({"x":0,"y":0,"w":648,"h":216});
-        scene["dashboard"] = json!({
-            "epoch":"dashboard-test",
-            "inspector":{"x":150,"y":12,"w":450,"h":197}
+        loop {
+            let panel = evaluate(&mut view, &scene, read_panel);
+            if panel["text"].as_str().is_some_and(|text| text.contains("人工远控")) {
+                assert_eq!(panel["passive"], "none");
+                assert_eq!(panel["devices"], 1);
+                assert_eq!(panel["frame"], true);
+                assert!(panel["text"].as_str().unwrap().contains("仅查看"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "human control did not use the shared panel");
+        }
+        evaluate(&mut view, &scene, "window.sharedHudPanel=document.querySelector('.conversation-panel');true");
+        scene["session"]["remoteController"] = Value::Null;
+        scene["session"]["local"] = json!(true);
+        scene["session"]["watchers"] = json!([
+            {"deviceId":"home","source":"desktop","name":"HOME-PC","mode":"view"},
+            {"deviceId":"home","source":"desktop","name":"HOME-PC","mode":"view"}
+        ]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let panel = evaluate(&mut view, &scene, read_panel);
+            if panel["text"].as_str().is_some_and(|text| text.contains("仅查看 ×2")) {
+                assert_eq!(panel["devices"], 1);
+                assert!(!panel["text"].as_str().unwrap().contains("人工远控"));
+                assert_eq!(evaluate(&mut view,&scene,"window.sharedHudPanel===document.querySelector('.conversation-panel')"), true);
+                break;
+            }
+            assert!(Instant::now() < deadline, "local takeover did not keep the shared panel");
+        }
+        assert_eq!(evaluate(&mut view,&scene,"![...document.querySelectorAll('button')].some(b=>/查看详情|切到 HUD|切到电脑/.test(b.textContent))"),true);
+        println!("Jarvis uses one passive session panel for Agent, human control and view-only");
+
+        scene["session"]["local"] = json!(false);
+        scene["session"]["taskCards"][0]["token"] = json!("scroll-token");
+        scene["session"]["taskCards"][0]["tree"]["slot"] = json!("workbench");
+        scene["session"]["taskCards"][0]["tree"]["root"] = json!({
+            "id":"long","type":"stack","props":{},"children":(0..30).map(|index| json!({
+                "id":format!("scroll-{index}"),"type":"text","props":{"text":format!("工作台第 {index} 行")}
+            })).collect::<Vec<_>>()
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let toggle = loop {
-            if let Some((_, action)) = view.dashboard_buttons(&scene).iter().find(|(_, action)| action.params["action"] == "inspect:toggle") {
-                break action.params.clone();
-            }
-            assert!(Instant::now() < deadline, "compact dashboard did not publish its button");
-            evaluate(&mut view,&scene,"!!document.querySelector('.dashboard-top')");
-        };
-        assert_eq!(evaluate(&mut view,&scene,"!!document.querySelector('.dashboard-content')"),false);
-        view.dashboard_input(true,true,true,Some((350.0,85.0)),0);
-        view.navigate_dashboard(&toggle);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let navigation = loop {
-            if let Some((_, action)) = view.dashboard_buttons(&scene).iter().find(|(_, action)| action.params["action"] == "tab:watchers") {
-                break action.params.clone();
-            }
-            assert!(Instant::now() < deadline, "dashboard buttons did not become available");
-            evaluate(&mut view, &scene, "!!document.querySelector('.dashboard-inspector')");
-        };
-        view.navigate_dashboard(&navigation);
+        scene["taskSlots"] = json!({"workbench":{"x":0,"y":0,"w":275,"h":135}});
+        scene["taskEpoch"] = json!("fixture-workbench");
+        let receipt=until(&mut view,&scene,||events.try_recv().ok());
+        assert_eq!(receipt["method"],"taskUiPaint");
+        let area=evaluate(&mut view,&scene,"(()=>{const r=document.querySelector('.dock-workbench .tree-content').getBoundingClientRect();return [r.x+10,r.y+10];})()");
+        view.scroll_at(area[0].as_f64().unwrap() as f32,area[1].as_f64().unwrap() as f32,-120);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let details = evaluate(&mut view, &scene,
-                "(()=>{const root=document.querySelector('.dashboard-inspector');return [root.querySelector('h3').textContent,root.querySelector('.dashboard-content').textContent,document.querySelector('.dashboard-pointer').hidden];})()");
-            if details[0] == "操作 HUD" && details[1].as_str().is_some_and(|text| text.contains("MacBook") && text.contains("仅查看会话")) {
-                assert_eq!(details[2], false);
-                break;
-            }
-            assert!(Instant::now() < deadline, "HUD cursor or viewer tab did not render");
+            if evaluate(&mut view,&scene,"document.querySelector('.dock-workbench .tree-content').scrollTop").as_f64().is_some_and(|v|v>0.0) { break; }
+            assert!(Instant::now() < deadline, "HUD scroll did not move the workbench");
         }
-        view.dashboard_input(true,false,false,None,0);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let details = evaluate(&mut view, &scene,
-                "[document.querySelector('[data-dashboard-action=\"mode:hud\"] button')?.textContent,document.querySelector('.dashboard-pointer').hidden]");
-            if details[0] == "切到 HUD" {
-                assert_eq!(details[1], true);
-                break;
-            }
-            assert!(Instant::now() < deadline, "local desktop mode was not restored");
-        }
-        println!("Jarvis dashboard routes native navigation in HUD mode and restores desktop mode");
+        println!("Native HUD wheel scrolls an Agent workbench without dashboard controls");
         scene["taskEpoch"]=json!("new-layout");
         assert!(view.task_buttons(&scene).is_empty());
         println!("Task UI measured button and stale layout rejection: {decision}");

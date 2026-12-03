@@ -1,4 +1,4 @@
-//! Non-activating operator cards, target corners and per-operator cursors on the local desktop.
+//! Non-activating target corners and per-operator cursors on the local desktop.
 use super::graphics::{opacity, Surface, Type, CYAN, SOFT, WHITE};
 use super::{scene, wide, IN_CAPTURES, WDA_EXCLUDEFROMCAPTURE};
 use crate::hud_layout::Plate;
@@ -20,10 +20,7 @@ pub struct Operator {
     pub color: [u8; 3],
     pub title: String,
     pub status: String,
-    pub waiting: bool,
     pub running: bool,
-    pub place: String,
-    pub recent: String,
     pub window: Option<isize>,
     pub quiet: bool,
     pub pointer: Option<Pointer>,
@@ -53,7 +50,6 @@ pub fn set(operators: Vec<Operator>) {
 
 #[derive(Clone, PartialEq)]
 enum Face {
-    Card(Operator),
     Tag(String),
     Corner(usize, [u8; 3]),
     Arrow([u8; 3]),
@@ -61,16 +57,15 @@ enum Face {
     Ripple(u8),
 }
 
-const CLASS: &str = "LinxiqOperatorCard";
+const CLASS: &str = "LinxiqOperatorMarker";
 
-/// One retained transparent HWND. Movement doesn't repaint text; the scan only touches a cached layer.
+/// One retained transparent HWND. Moving it does not repaint the cached artwork.
 struct Placed {
     hwnd: HWND,
     rect: (i32, i32, i32, i32),
     alpha: u8,
     shown: bool,
     face: Option<Face>,
-    phase: Option<u64>,
     surface: Option<Surface>,
 }
 impl Placed {
@@ -91,7 +86,7 @@ impl Placed {
             null(),
         );
         let placed =
-            Self { hwnd, rect: (0, 0, 0, 0), alpha: 0, shown: false, face: None, phase: None, surface: None };
+            Self { hwnd, rect: (0, 0, 0, 0), alpha: 0, shown: false, face: None, surface: None };
         placed.affinity(IN_CAPTURES.load(Ordering::Relaxed));
         placed
     }
@@ -110,7 +105,6 @@ impl Placed {
         rect: (i32, i32, i32, i32),
         scale: f32,
         alpha: u8,
-        phase: Option<u64>,
         raise: bool,
     ) {
         let (x, y, w, h) = rect;
@@ -130,12 +124,6 @@ impl Placed {
         let changed = resized || self.face.as_ref() != Some(&face);
         if changed {
             match &face {
-                Face::Card(op) => {
-                    scene::card(s, op);
-                    if phase.is_some() {
-                        s.remember();
-                    }
-                }
                 Face::Tag(value) => {
                     s.clear();
                     let r = Plate { x: 1.0, y: 1.0, w: s.width() - 2.0, h: s.height() - 2.0 };
@@ -149,13 +137,7 @@ impl Placed {
                 Face::Ripple(t) => scene::ripple(s, *t as f32 / 255.0),
             }
         }
-        if let Some(frame) = phase {
-            if changed || self.phase != phase {
-                s.restore();
-                scene::scan(s, frame as f32 / 48.0);
-            }
-        }
-        if changed || phase != self.phase || self.alpha != alpha || !self.shown {
+        if changed || self.alpha != alpha || !self.shown {
             if !s.present(self.hwnd, x, y, alpha) {
                 self.hide();
                 return;
@@ -177,7 +159,6 @@ impl Placed {
         self.rect = rect;
         self.face = Some(face);
         self.alpha = alpha;
-        self.phase = phase;
         self.shown = true;
     }
 }
@@ -225,17 +206,15 @@ struct Ripple {
 }
 struct Ops {
     class: Vec<u16>,
-    cards: Vec<(String, Placed)>,
     frames: Vec<Frame>,
     cursors: Vec<Cursor>,
     ripples: Vec<Ripple>,
     in_captures: bool,
     raised: Instant,
-    clock: Instant,
 }
 thread_local! { static OPS: RefCell<Option<Ops>> = const { RefCell::new(None) }; }
 
-pub unsafe fn tick(show_operator_cards: bool) -> bool {
+pub unsafe fn tick() -> bool {
     OPS.with(|cell| {
         let Ok(mut cell) = cell.try_borrow_mut() else { return false };
         let ops = cell.get_or_insert_with(|| {
@@ -247,13 +226,11 @@ pub unsafe fn tick(show_operator_cards: bool) -> bool {
             RegisterClassW(&definition);
             Ops {
                 class,
-                cards: Vec::new(),
                 frames: Vec::new(),
                 cursors: Vec::new(),
                 ripples: Vec::new(),
                 in_captures: IN_CAPTURES.load(Ordering::Relaxed),
                 raised: Instant::now(),
-                clock: Instant::now(),
             }
         });
         let operators = {
@@ -261,26 +238,22 @@ pub unsafe fn tick(show_operator_cards: bool) -> bool {
             shared.clone()
         };
         if operators.is_empty() {
-            ops.cards.clear();
             ops.frames.clear();
             ops.cursors.clear();
             ops.ripples.clear();
             return false;
         }
-        ops.tick(&operators, show_operator_cards);
+        ops.tick(&operators);
         !ops.ripples.is_empty() || operators.iter().any(|op| op.running || op.pointer.is_some() && !op.quiet)
     })
 }
 
 impl Ops {
-    unsafe fn tick(&mut self, operators: &[Operator], show_operator_cards: bool) {
+    unsafe fn tick(&mut self, operators: &[Operator]) {
         let scale = GetDpiForSystem().max(96) as f32 / 96.0;
         let captures = IN_CAPTURES.load(Ordering::Relaxed);
         if captures != self.in_captures {
             self.in_captures = captures;
-            for (_, card) in &self.cards {
-                card.affinity(captures);
-            }
             for f in &self.frames {
                 for layer in f.corners.iter().chain([&f.tag]) {
                     layer.affinity(captures);
@@ -298,11 +271,6 @@ impl Ops {
         if raise {
             self.raised = Instant::now();
         }
-        if show_operator_cards {
-            self.cards(operators, scale, raise);
-        } else {
-            self.cards.clear();
-        }
         self.frames(operators, scale, raise);
         self.cursors(operators, scale, raise);
         let size = (68.0 * scale).ceil() as i32;
@@ -316,44 +284,10 @@ impl Ops {
                 (r.x - size / 2, r.y - size / 2, size, size),
                 scale,
                 255,
-                None,
                 false,
             );
             true
         });
-    }
-
-    unsafe fn cards(&mut self, operators: &[Operator], scale: f32, raise: bool) {
-        self.cards.retain(|(id, _)| operators.iter().any(|op| &op.id == id));
-        let mut work: RECT = std::mem::zeroed();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as _, 0);
-        let px = |v: f32| (v * scale).round() as i32;
-        let w = px(346.0).min(work.right - work.left - px(18.0));
-        let gap = px(5.0);
-        let clock = (self.clock.elapsed().as_millis() / 75 % 48) as u64;
-        let mut y = work.top + px(54.0);
-        for op in operators {
-            if !self.cards.iter().any(|(id, _)| *id == op.id) {
-                self.cards.push((op.id.clone(), Placed::new(&self.class)));
-            }
-            let card = &mut self.cards.iter_mut().find(|(id, _)| *id == op.id).unwrap().1;
-            let h = px(if op.recent.is_empty() { 101.0 } else { 108.0 });
-            if y + h > work.bottom - px(65.0) {
-                card.hide();
-                continue;
-            }
-            // Pointer movement has no effect on the pixels in a card.
-            let face = Operator { pointer: None, window: None, ..op.clone() };
-            card.draw(
-                Face::Card(face),
-                (work.right - px(16.0) - w, y, w, h),
-                scale,
-                if op.quiet { 170 } else { 255 },
-                (op.running && !op.quiet).then_some(clock),
-                raise,
-            );
-            y += h + gap;
-        }
     }
 
     unsafe fn cursors(&mut self, operators: &[Operator], scale: f32, raise: bool) {
@@ -405,7 +339,6 @@ impl Ops {
                 (x - px(3.0), y - px(3.0), px(31.0), px(32.0)),
                 scale,
                 255,
-                None,
                 raise,
             );
             if c.pulse && c.start.elapsed().as_millis() >= 280 && self.ripples.len() < 8 {
@@ -434,7 +367,6 @@ impl Ops {
                 (bx, by, w, h),
                 scale,
                 255,
-                None,
                 raise,
             );
         }
@@ -485,7 +417,6 @@ impl Ops {
                     (x, y, size, size),
                     scale,
                     if element { 255 } else { 180 },
-                    None,
                     raise,
                 );
             }
@@ -505,7 +436,7 @@ impl Ops {
             let w = (r.right - r.left).min((370.0 * scale) as i32);
             let top = work_at(r.left, r.top).top;
             let y = if r.top - h - 2 >= top { r.top - h - 2 } else { r.top + 3 };
-            f.tag.draw(Face::Tag(text), (r.left + 4, y, w, h), scale, 229, None, raise);
+            f.tag.draw(Face::Tag(text), (r.left + 4, y, w, h), scale, 229, raise);
         }
     }
 }

@@ -61,7 +61,6 @@ impl Drawing {
     pub fn label(&self, text: &str, r: Plate, style: Type, color: u32, centered: bool) {
         let (size, weight, slant) = match style {
             Type::Brand => (18, 700, "italic"),
-            Type::Heading => (16, 700, "normal"),
             Type::Button => (14, 700, "normal"),
             Type::Body => (13, 400, "normal"),
             Type::Caption => (11, 400, "normal"),

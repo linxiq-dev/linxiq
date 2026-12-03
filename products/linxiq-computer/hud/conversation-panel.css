@@ -8,10 +8,11 @@
 .conversation-panel-heading,.conversation-device h3,.conversation-row-heading { display:flex; align-items:center; justify-content:space-between; gap:7px; }
 .conversation-panel-heading { height:22px; color:#f0faff; white-space:nowrap; }
 .conversation-panel-heading strong { font-size:15px; }
-.conversation-panel-heading span,.conversation-device h3 span { color:#abc3ce; font-size:11px; font-weight:400; flex:none; }
+.conversation-panel-heading span { color:#abc3ce; font-size:11px; font-weight:400; }
 .conversation-device { margin-top:7px; }
 .conversation-device + .conversation-device { padding-top:6px; border-top:1px solid #33515e; }
 .conversation-device h3 { height:18px; margin:0; color:#effaff; font-size:14px; }
+.conversation-device-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .conversation-agent { margin-left:6px; padding-left:8px; border-left:1px solid #31515e; }
 .conversation-agent h4 { height:17px; line-height:17px; margin:0; color:#b9d2de; font-size:11.5px; }
 .conversation-agent ul { list-style:none; margin:0; padding:0; display:grid; gap:3px; }
@@ -34,11 +35,3 @@
 }
 .conversation-extra,.conversation-hidden { color:#b4cdd9; font-size:10.5px; }
 .conversation-hidden { margin-top:5px; }
-.conversation-watchers { margin-top:6px; }
-.conversation-watchers.alongside { padding-top:5px; border-top:1px solid #33515e; }
-.conversation-watchers h3 { margin:0; color:#b9d2de; font-size:11.5px; line-height:17px; }
-.conversation-watchers ul { margin:0; padding:0; list-style:none; }
-.conversation-viewer { display:flex; justify-content:space-between; align-items:center; gap:8px; min-height:24px; }
-.conversation-viewer-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#e8f7fd; }
-.conversation-viewer-name small { color:#abc3ce; }
-.conversation-viewer .conversation-badge { flex:none; }

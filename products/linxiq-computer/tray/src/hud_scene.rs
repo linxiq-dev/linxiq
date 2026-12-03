@@ -1,6 +1,5 @@
 //! The user's approved remote-session HUD. Geometry is independent of the desktop beneath it.
 use super::graphics::{opacity, operator_color, Surface, Type, AMBER, CORAL, CYAN, ICE, MUTED, SOFT, WHITE};
-use super::ops::Operator;
 use super::{Mode, Model};
 use crate::hud_layout::{Plate, Rail};
 
@@ -13,7 +12,6 @@ pub fn rail(
     layout: &Rail,
     model: &Model,
     hint: &str,
-    nudged: bool,
     hover: Option<usize>,
     pressed: Option<&str>,
 ) {
@@ -48,7 +46,7 @@ pub fn rail(
             hint,
             rect(state.x + 10.0, state.y + head_h - 1.0, state.w - state.bevel() - 14.0, state.h - head_h),
             Type::Caption,
-            if nudged { AMBER } else { SOFT },
+            SOFT,
             false,
         );
     }
@@ -161,104 +159,6 @@ pub fn rail_pulse(surface: &Surface, layout: &Rail, phase: f32) {
     surface.line(&[(x - 3.0, y), (x + 4.0, y)], ICE, 1.2);
 }
 
-const RING: (f32, f32) = (49.0, 48.0);
-fn polar(r: f32, degrees: f32) -> (f32, f32) {
-    let (sin, cos) = degrees.to_radians().sin_cos();
-    (RING.0 + r * cos, RING.1 + r * sin)
-}
-
-pub fn card(surface: &mut Surface, op: &Operator) {
-    surface.clear();
-    // A transparent three-plane dial. Luminance keylines keep the arcs visible on white documents.
-    for (radius, start, sweep, weight, tint) in [
-        (45.0, 146.0, 155.0, 0.8, CYAN),
-        (38.0, -119.0, 81.0, 1.8, ICE),
-        (38.0, 8.0, 124.0, 1.8, ICE),
-        (33.5, 93.0, 129.0, 1.1, CYAN),
-        (32.0, -82.0, 79.0, 1.0, SOFT),
-    ] {
-        surface.arc(RING, radius, start, sweep, 0xac102632, weight + 1.8);
-        surface.arc(RING, radius, start, sweep, opacity(tint, 42), weight + 3.0);
-        surface.arc(RING, radius, start, sweep, tint, weight);
-    }
-    for index in 0..36 {
-        let angle = 148.0 + index as f32 * 4.7;
-        let long = index % 5 == 0;
-        surface.line(
-            &[polar(if long { 41.0 } else { 43.0 }, angle), polar(45.0, angle)],
-            opacity(ICE, if long { 225 } else { 135 }),
-            0.85,
-        );
-    }
-    for column in 0..3 {
-        for row in 0..2 {
-            surface.dot(24.0 + column as f32 * 2.8, 52.0 + row as f32 * 2.8, 0.85, opacity(ICE, 200));
-        }
-    }
-    surface.line(&[(87.0, 45.0), (98.0, 45.0), (109.0, 30.0), (120.0, 30.0)], 0x98132734, 3.2);
-    surface.line(&[(87.0, 45.0), (98.0, 45.0), (109.0, 30.0), (120.0, 30.0)], ICE, 1.1);
-
-    let w = surface.width();
-    let heading = rect(117.0, 14.0, w - 123.0, 27.0);
-    let activity = rect(110.0, 44.0, w - 116.0, 25.0);
-    surface.plate(heading, ICE, 207, 135);
-    surface.plate(activity, CYAN, 153, 135);
-    let (name, task) = op.title.split_once(" · ").unwrap_or((&op.title, ""));
-    surface.label(
-        name,
-        rect(heading.x + 11.0, heading.y, heading.w - 23.0, heading.h),
-        Type::Heading,
-        WHITE,
-        false,
-    );
-    surface.dot(heading.x + heading.w - 13.0, heading.y + heading.h / 2.0, 2.0, operator_color(op.color));
-    surface.label(
-        if task.is_empty() || op.waiting { &op.status } else { task },
-        rect(activity.x + 10.0, activity.y, activity.w - 21.0, activity.h),
-        Type::Body,
-        if op.waiting { AMBER } else { WHITE },
-        false,
-    );
-
-    // Existing location/step history is still visible when supplied by the runtime.
-    let context = if !task.is_empty() && !op.status.is_empty() && !op.waiting {
-        if op.place.is_empty() {
-            op.status.clone()
-        } else {
-            format!("{} · {}", op.status, op.place)
-        }
-    } else {
-        op.place.clone()
-    };
-    if !context.is_empty() || !op.recent.is_empty() {
-        let r = rect(108.0, 74.0, w - 116.0, if op.recent.is_empty() { 16.0 } else { 30.0 });
-        surface.plate(r, SOFT, 62, 137);
-        surface.label(&context, rect(r.x + 7.0, r.y, r.w - 16.0, 16.0), Type::Caption, SOFT, false);
-        if !op.recent.is_empty() {
-            surface.label(
-                &op.recent,
-                rect(r.x + 7.0, r.y + 14.0, r.w - 16.0, 15.0),
-                Type::Caption,
-                SOFT,
-                false,
-            );
-        }
-    }
-    for i in 0..4 {
-        let x = 15.0 + i as f32 * 9.0;
-        surface.line(&[(x, 96.0), (x + 6.0, 96.0)], opacity(CYAN, if op.quiet { 85 } else { 166 }), 1.5);
-    }
-}
-
-pub fn scan(surface: &Surface, phase: f32) {
-    let degrees = phase * 360.0 - 64.0;
-    surface.arc(RING, 41.0, degrees - 26.0, 26.0, opacity(AMBER, 105), 3.0);
-    surface.arc(RING, 41.0, degrees - 17.0, 17.0, AMBER, 1.0);
-    let (x, y) = polar(41.0, degrees);
-    surface.dot(x, y, 4.2, opacity(AMBER, 51));
-    surface.dot(x, y, 2.1, AMBER);
-}
-
 pub fn badge(surface: &mut Surface, label: &str, color: [u8; 3], leftward: bool) {
     surface.clear();
     let (w, h) = (surface.width(), surface.height());
@@ -350,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn native_pixels_have_transparent_gaps_legible_ink_and_a_reversible_scan() {
+    fn native_pixels_have_transparent_gaps_and_legible_ink() {
         unsafe {
             let _gdiplus = GraphicsRuntime::start().expect("GDI+");
             let scale = 1.5;
@@ -380,7 +280,7 @@ mod tests {
                 .collect(),
                 ..Default::default()
             };
-            rail(&mut bar, &layout, &model, "点接管或连按 3 次 Esc", false, None, None);
+            rail(&mut bar, &layout, &model, "点接管或连按 3 次 Esc", None, None);
             let base = bar.pixels().to_vec();
             assert_eq!(base[3], 0, "outside the rail");
             let width = bar.dib.width as usize;
@@ -420,43 +320,23 @@ mod tests {
             assert!(presented);
             assert_eq!((actual.left, actual.top, actual.right - actual.left), (18, 22, bar.dib.width));
 
-            let op = Operator {
-                title: "Codex · 正在整理素材".into(),
-                status: "正在选取照片".into(),
-                color: [80, 207, 221],
-                running: true,
-                ..Default::default()
-            };
-            let mut card_layer = Surface::new(519, 154, scale).unwrap();
-            card(&mut card_layer, &op);
-            assert_eq!(card_layer.pixels()[4 * (72 * 519 + 74) + 3], 0, "dial center remains clear");
-            card_layer.remember();
-            scan(&card_layer, 0.07);
-            capture("operator", &mut card_layer);
-            let frame = card_layer.pixels().to_vec();
-            card_layer.restore();
-            scan(&card_layer, 0.56);
-            assert!(frame != card_layer.pixels(), "scan must move");
-
+            let operator_color = [80, 207, 221];
             let mut pointer = Surface::new(48, 48, scale).unwrap();
-            arrow(&mut pointer, op.color);
+            arrow(&mut pointer, operator_color);
             capture("pointer", &mut pointer);
             let mut name = Surface::new(145, 40, scale).unwrap();
-            badge(&mut name, "Codex", op.color, false);
+            badge(&mut name, "Codex", operator_color, false);
             capture("label", &mut name);
             let mut pulse = Surface::new(102, 102, scale).unwrap();
             ripple(&mut pulse, 0.42);
             capture("click", &mut pulse);
             for side in 0..4 {
                 let mut mark = Surface::new(26, 26, scale).unwrap();
-                corner(&mut mark, side, op.color);
+                corner(&mut mark, side, operator_color);
                 capture(&format!("corner-{side}"), &mut mark);
             }
             if std::env::var_os("LINXIQ_HUD_RENDER_ANIMATION").is_some() {
                 for index in 0..48 {
-                    card_layer.restore();
-                    scan(&card_layer, index as f32 / 48.0);
-                    capture(&format!("frame-card-{index:02}"), &mut card_layer);
                     bar.restore();
                     rail_pulse(&bar, &layout, (index % 40) as f32 / 39.0);
                     capture(&format!("frame-rail-{index:02}"), &mut bar);
@@ -478,7 +358,7 @@ mod tests {
                     scale,
                 )
                 .unwrap();
-                rail(&mut end, &end_layout, &stopped, &stopped.title, false, None, None);
+                rail(&mut end, &end_layout, &stopped, &stopped.title, None, None);
                 capture("ended", &mut end);
             }
         }

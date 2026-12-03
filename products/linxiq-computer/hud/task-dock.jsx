@@ -8,7 +8,7 @@ function clipped(r,a){
  return right>x && bottom>y?{x,y,w:right-x,h:bottom-y}:null
 }
 function box(r){return {left:r.x,top:r.y,right:r.x+r.w,bottom:r.y+r.h}}
-export function TaskDock({scene,send,hideMain}){
+export function TaskDock({scene,bridge,send}){
  const host=useRef(null),cards=scene.session?.taskCards??[],epoch=scene.taskEpoch
  useLayoutEffect(()=>{
    if(!host.current||!epoch)return
@@ -37,13 +37,27 @@ export function TaskDock({scene,send,hideMain}){
    for(const el of host.current.querySelectorAll('.task-dock,.tree-content,[data-task-instance],[data-task-node],button,img'))observer.observe(el)
    const contents=host.current.querySelectorAll('.tree-content')
    for(const content of contents)content.addEventListener('scroll',queue,{passive:true})
+   const scrollWorkbench=({data})=>{
+     const scroll=data?.hudScroll
+     if(!scroll)return
+     const {x,y,delta}=scroll
+     for(const content of host.current?.querySelectorAll('.dock-workbench .tree-content')??[]){
+       const r=content.getBoundingClientRect()
+       if(x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom){
+         content.scrollTop-=delta*0.85
+         break
+       }
+     }
+   }
+   bridge.addEventListener('message',scrollWorkbench)
    queue();return()=>{
+     bridge.removeEventListener('message',scrollWorkbench)
      for(const content of contents)content.removeEventListener('scroll',queue)
      observer.disconnect();cancelAnimationFrame(frame);cancelAnimationFrame(second)
    }
- },[epoch,hideMain])
+ },[bridge,epoch,send])
  if(!cards.length||scene.session?.local||!scene.perimeter)return null
- return <div ref={host}>{(hideMain?['panel']:['panel','progress','workbench']).map(slot=>{
+ return <div ref={host}>{['panel','progress','workbench'].map(slot=>{
    const area=scene.taskSlots?.[slot],items=cards.filter(c=>c.tree.slot===slot)
    if(!area||!items.length||area.h<35)return null
    return <aside key={slot} className={'task-dock dock-'+slot} style={rect(area)}>{items.map(c=>

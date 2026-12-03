@@ -2,34 +2,39 @@ import React from 'react'
 import { JBadge, JHudFrameCard } from '@masterdeepak15/jarvis-ui'
 import './conversation-panel.css'
 
-function selectRows(rows, height) {
-  const selected = new Set(), devices = new Set(), agents = new Set()
-  let remaining = height - 66
-  // Fit the conversation using the keyboard first, without reordering the visible rows.
-  const keyboard = row => row.activities?.some(item => item.mode === 'keyboard')
-  const candidates = [...rows.filter(keyboard), ...rows.filter(row => !keyboard(row))]
-  for (const row of candidates) {
-    if (selected.size >= 6) break
-    const agent = JSON.stringify([row.deviceId, row.agent])
-    const cost = 46 + (devices.has(row.deviceId) ? 0 : 26) + (agents.has(agent) ? 0 : 19)
+const keyboard = row => row.activities?.some(item => item.mode === 'keyboard')
+
+function visibleDevices(rows, watchers, controller, height) {
+  const devices = new Map()
+  const keyOf = entry => entry.deviceId || 'name:' + (entry.name || entry.master)
+  let remaining = Math.max(29, height - 57)
+  let visible = 0
+  const entries = [
+    ...(controller ? [{ entry: controller, type: 'control' }] : []),
+    ...rows.filter(keyboard).map(entry => ({ entry, type: 'agent' })),
+    ...watchers.map(entry => ({ entry, type: 'view' })),
+    ...rows.filter(row => !keyboard(row)).map(entry => ({ entry, type: 'agent' })),
+  ]
+  for (const { entry, type } of entries) {
+    const key = keyOf(entry)
+    let device = devices.get(key)
+    const cost = (device ? 0 : 29) +
+      (type === 'agent' ? 44 + (device?.agents.has(entry.agent) ? 0 : 17) : 0)
     if (cost > remaining) continue
     remaining -= cost
-    selected.add(row.id)
-    devices.add(row.deviceId)
-    agents.add(agent)
+    visible++
+    if (!device) {
+      device = { name: entry.name || entry.master || '主控端', control: false, watchers: 0, agents: new Map() }
+      devices.set(key, device)
+    }
+    if (type === 'control') device.control = true
+    else if (type === 'view') device.watchers++
+    else {
+      if (!device.agents.has(entry.agent)) device.agents.set(entry.agent, [])
+      device.agents.get(entry.agent).push(entry)
+    }
   }
-  return rows.filter(row => selected.has(row.id))
-}
-
-function groupRows(rows) {
-  const devices = new Map()
-  for (const row of rows) {
-    if (!devices.has(row.deviceId)) devices.set(row.deviceId, { name: row.master, agents: new Map() })
-    const agents = devices.get(row.deviceId).agents
-    if (!agents.has(row.agent)) agents.set(row.agent, [])
-    agents.get(row.agent).push(row)
-  }
-  return devices
+  return { devices, hidden: entries.length - visible, total: entries.length }
 }
 
 function OperationBadges({ row }) {
@@ -59,56 +64,28 @@ function ConversationRow({ row }) {
   </li>
 }
 
-function groupWatchers(watchers) {
-  const devices = new Map()
-  for (const watcher of watchers) {
-    const key = watcher.deviceId || watcher.name
-    if (!devices.has(key)) devices.set(key, { name: watcher.name || '主控', count: 0 })
-    devices.get(key).count++
-  }
-  return [...devices.entries()]
-}
-
-export function ConversationPanel({ rows, watchers, area }) {
-  const watching = groupWatchers(watchers)
-  const maxWatchers = rows.length ? (area.h >= 220 ? 2 : 1) : 6
-  let shownWatchers = watching.slice(0, Math.max(0, Math.min(maxWatchers, Math.floor((area.h - 56) / 24))))
-  const viewerSpace = shownWatchers.length ? 28 + shownWatchers.length * 24 : 0
-  let visible = selectRows(rows, area.h - viewerSpace)
-  if (rows.length && !visible.length) {
-    visible = selectRows(rows, area.h)
-    if (visible.length) shownWatchers = []
-  }
-  const devices = groupRows(visible)
-  const totals = new Map()
-  for (const row of rows) totals.set(row.deviceId, (totals.get(row.deviceId) ?? 0) + 1)
-  const hidden = rows.length - visible.length
-  const label = rows.length ? '远控任务' : '远程查看'
-  const heading = <div className="conversation-panel-heading">
-    <strong>{label}</strong>
-    <span>{rows.length > 0 && `${rows.length} 个对话${shownWatchers.length || !watchers.length ? ` · ${totals.size} 台主控` : ' · '}`}
-      {(!rows.length || !shownWatchers.length) && watchers.length > 0 && `${watchers.length} 个仅查看`}</span>
-  </div>
-  return <aside aria-label={label} className="conversation-panel"
+export function ConversationPanel({ rows, watchers, controller, area }) {
+  const { devices, hidden, total } = visibleDevices(rows, watchers, controller, area.h)
+  return <aside aria-label="远程会话" className="conversation-panel"
     style={{ left: area.x, top: area.y, width: area.w, maxHeight: area.h }}>
     <JHudFrameCard color="cyan" frameStyle="Alpha" height="auto">
-      {heading}
+      <div className="conversation-panel-heading"><strong>远程会话</strong><span>{total} 个会话</span></div>
       {[...devices].map(([id, device]) => <section className="conversation-device" key={id}>
-        <h3>{device.name}<span>{totals.get(id)} 个对话</span></h3>
+        <h3>
+          <span className="conversation-device-name">{device.name}</span>
+          <span className="conversation-badges">
+            {device.control && <span className="conversation-badge keyboard"><JBadge shape="pill" size="xs" color="cyan">人工远控</JBadge></span>}
+            {device.watchers > 0 && <span className="conversation-badge readonly"><JBadge shape="pill" size="xs" color="ghost">
+              {device.watchers > 1 ? `仅查看 ×${device.watchers}` : '仅查看'}
+            </JBadge></span>}
+          </span>
+        </h3>
         {[...device.agents].map(([agent, conversations]) => <div className="conversation-agent" key={agent}>
           <h4>{agent}</h4>
           <ul>{conversations.map(row => <ConversationRow key={row.id} row={row} />)}</ul>
         </div>)}
       </section>)}
-      {visible.length > 0 && hidden > 0 && <div className="conversation-hidden">另有 {hidden} 个对话</div>}
-      {shownWatchers.length > 0 && <section className={'conversation-watchers' + (rows.length ? ' alongside' : '')} aria-label="查看画面">
-        {rows.length > 0 && <h3>查看画面</h3>}
-        <ul>{shownWatchers.map(([id, watcher]) => <li className="conversation-viewer" key={id}>
-          <span className="conversation-viewer-name">{watcher.name}{watcher.count > 1 && <small> · {watcher.count} 个会话</small>}</span>
-          <span className="conversation-badge readonly"><JBadge shape="pill" size="xs" color="ghost">仅查看</JBadge></span>
-        </li>)}</ul>
-        {watching.length > shownWatchers.length && <div className="conversation-hidden">另有 {watching.length - shownWatchers.length} 台主控在查看</div>}
-      </section>}
+      {hidden > 0 && <div className="conversation-hidden">另有 {hidden} 个会话</div>}
     </JHudFrameCard>
   </aside>
 }

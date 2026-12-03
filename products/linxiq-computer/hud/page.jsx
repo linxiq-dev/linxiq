@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useState } from 'react'
+import React, { useLayoutEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import { JAlert, JButton, JHudBar, JHudFrame, JHudFrameCard, JProgress } from '@masterdeepak15/jarvis-ui'
 import { BorderOutlined, ControlOutlined, RollbackOutlined, WarningOutlined } from '@ant-design/icons'
@@ -6,7 +6,6 @@ import '@masterdeepak15/jarvis-ui/styles'
 import './page.css'
 import { TaskDock } from './task-dock.jsx'
 import { ConversationPanel } from './conversation-panel.jsx'
-import { Dashboard } from './dashboard.jsx'
 
 const bridge = window.chrome.webview
 const send = message => bridge.postMessage(JSON.stringify(message))
@@ -58,15 +57,15 @@ function Help({ help, area }) {
   </section>
 }
 
-function SessionHeader({ session, owner, hasConversations, width }) {
+function SessionHeader({ session, owner, hasSessions, width }) {
   const compact = Number.isFinite(width) && width < 720
   return <header className="session-header">
     <JHudBar position="top" systemLabel="灵栖 LINXIQ" showDots showTicks={!compact}
       tickCount={12} tickActive={owner.running ? 12 : 7}>
       <div className="session-info">
         <div className="device"><b>被控端</b><span>{session.device || '本机'}</span></div>
-        {!hasConversations && session.master && <div className="master"><b>主控端</b><span>{session.master}</span></div>}
-        {(!hasConversations || owner.attention || session.remoteHuman) && <div className="activity" title={owner.hint}>{owner.badge}{session.operator && <span> · {session.operator}</span>}</div>}
+        {!hasSessions && session.master && <div className="master"><b>主控端</b><span>{session.master}</span></div>}
+        <div className="activity" title={owner.hint}>{owner.badge}</div>
       </div>
     </JHudBar>
   </header>
@@ -87,11 +86,10 @@ function OwnerControls({ owner, perimeter, needsHelp }) {
 }
 
 function Scene({ scene }) {
-  const [inspectOpen, setInspectOpen] = useState(false)
   const session = scene.session ?? {}
   const conversations = Array.isArray(session.conversations) ? session.conversations : []
   const watchers = Array.isArray(session.watchers) ? session.watchers : []
-  const hasConversations = !!scene.conversationPanel && (conversations.length > 0 || watchers.length > 0)
+  const hasSessions = !!scene.conversationPanel && (conversations.length > 0 || watchers.length > 0 || !!session.remoteController)
   const help = session.help?.id ? session.help : null
   const progress = scene.card?.type === 'jarvis.progress'
   const cardArea = progress ? scene.progress ?? (!help ? scene.panel : null) : scene.panel
@@ -100,13 +98,12 @@ function Scene({ scene }) {
       <div className="edge-frame" aria-hidden="true">
         <JHudFrame showTop={false} contentPadding="0px" />
       </div>
-      {scene.dashboard && <Dashboard scene={scene} bridge={bridge} send={send} open={inspectOpen} setOpen={setInspectOpen} />}
       <div className="work-area" style={scene.work && rect(scene.work)}>
-        <SessionHeader session={session} owner={scene.owner} hasConversations={hasConversations} width={scene.work?.w} />
+        <SessionHeader session={session} owner={scene.owner} hasSessions={hasSessions} width={scene.work?.w} />
       </div>
     </>}
-    {hasConversations && <ConversationPanel rows={conversations} watchers={watchers} area={scene.conversationPanel} />}
-    <TaskDock scene={scene} send={send} hideMain={!!scene.dashboard && inspectOpen} />
+    {hasSessions && <ConversationPanel rows={conversations} watchers={watchers} controller={session.remoteController} area={scene.conversationPanel} />}
+    <TaskDock scene={scene} bridge={bridge} send={send} />
     <OwnerControls owner={scene.owner} perimeter={scene.perimeter} needsHelp={help?.phase === 'pending'} />
     {cardArea && scene.card && (!help || progress) && <Card area={cardArea} card={scene.card} compact={!!scene.progress} confirmation={scene.confirmation} />}
     {help && scene.panel && <Help key={help.id + ':' + help.revision} help={help} area={scene.panel} />}
@@ -115,7 +112,7 @@ function Scene({ scene }) {
 
 const root = createRoot(document.getElementById('hud'))
 bridge.addEventListener('message', ({ data }) => {
-  if (data?.hudNavigation || data?.hudInput) return
+  if (data?.hudScroll) return
   root.render(data?.owner ? <Scene scene={data} /> : null)
 })
 send({ event: 'ready' })

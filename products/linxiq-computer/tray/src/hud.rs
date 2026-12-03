@@ -1,13 +1,15 @@
 //! Windows HUD for desk control. The WebView and edge windows only paint. A separate
 //! non-activating layered window has a native region made up of the actual enabled buttons.
-//! The low-level mouse hook lets injected clicks and scrolling through those buttons.
-//! It never consumes desktop mouse events. Keyboard ownership and Esc ×3 use the existing
+//! The low-level mouse hook keeps local input in the HUD during foreground ownership.
+//! Keyboard ownership and Esc ×3 use the existing
 //! remote control state and the runtime's short foreground guard.
 
 #[path = "hud_graphics.rs"]
 mod graphics;
 #[path = "hud_jarvis.rs"]
 mod jarvis;
+#[path = "hud_pointer.rs"]
+mod pointer;
 #[path = "hud_scene.rs"]
 mod scene;
 use crate::hud_layout::{Plate, Rail};
@@ -26,8 +28,6 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
-use windows_sys::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, RAWINPUT, RAWINPUTDEVICE,
-    RAWINPUTHEADER, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -52,7 +52,7 @@ pub struct Model {
     pub buttons: Vec<Button>,
     /// A step is running right now: the glow pulses stronger.
     pub running: bool,
-    /// Someone operates this computer remotely: watch mode (see the module notes).
+    /// Use the remote-control colours while someone operates this computer.
     pub watch: bool,
     pub context: serde_json::Value,
 }
@@ -81,61 +81,21 @@ static IN_CAPTURES: AtomicBool = AtomicBool::new(false);
 static INPUT_LOCK: AtomicBool = AtomicBool::new(false);
 static REMOTE_ENDED: AtomicBool = AtomicBool::new(false);
 static LOCKED_CLICK: Mutex<Option<OwnerAction>> = Mutex::new(None);
-static DASHBOARD_NAV: Mutex<Option<serde_json::Value>> = Mutex::new(None);
 static RAW_MOUSE: AtomicBool = AtomicBool::new(false);
-static DASHBOARD_INPUT: AtomicBool = AtomicBool::new(false);
-static HUD_MODE: AtomicBool = AtomicBool::new(false);
 static LOCAL_DESKTOP: AtomicBool = AtomicBool::new(false);
 static REMOTE_DESKTOP: AtomicBool = AtomicBool::new(false);
 static HUD_WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static SUPPRESSED_BUTTONS: AtomicU32 = AtomicU32::new(0);
-static HUD_POINTER: Mutex<Option<(POINT, RECT)>> = Mutex::new(None);
 
 fn desktop_exclusive() -> bool {
-    !REMOTE_ENDED.load(Ordering::Relaxed) && (INPUT_LOCK.load(Ordering::Relaxed) ||
-        (!LOCAL_DESKTOP.load(Ordering::Relaxed) && REMOTE_DESKTOP.load(Ordering::Relaxed)))
+    !REMOTE_ENDED.load(Ordering::Relaxed) && !LOCAL_DESKTOP.load(Ordering::Relaxed) &&
+        (INPUT_LOCK.load(Ordering::Relaxed) || REMOTE_DESKTOP.load(Ordering::Relaxed))
 }
 
 fn hud_input() -> bool {
-    RAW_MOUSE.load(Ordering::Relaxed) && !REMOTE_ENDED.load(Ordering::Relaxed) &&
-        (desktop_exclusive() || (DASHBOARD_INPUT.load(Ordering::Relaxed) && HUD_MODE.load(Ordering::Relaxed)))
+    RAW_MOUSE.load(Ordering::Relaxed) && desktop_exclusive()
 }
 
-fn clamp_pointer(point: POINT, bounds: RECT) -> POINT {
-    POINT {
-        x: point.x.clamp(bounds.left, (bounds.right - 1).max(bounds.left)),
-        y: point.y.clamp(bounds.top, (bounds.bottom - 1).max(bounds.top)),
-    }
-}
-
-unsafe fn raw_pointer(lparam: LPARAM) {
-    if !hud_input() { return; }
-    let mut packet: RAWINPUT = std::mem::zeroed();
-    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
-    let header = std::mem::size_of::<RAWINPUTHEADER>() as u32;
-    let read = GetRawInputData(lparam as _, RID_INPUT, (&mut packet as *mut RAWINPUT).cast(), &mut size, header);
-    if read != size || read < header || packet.header.dwType != RIM_TYPEMOUSE || packet.header.hDevice.is_null() { return; }
-    let mouse = packet.data.mouse;
-    let mut cursor = HUD_POINTER.lock().unwrap();
-    let Some((point, bounds)) = cursor.as_mut() else { return; };
-    let next = if mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0 {
-        let virtual_desktop = mouse.usFlags & MOUSE_VIRTUAL_DESKTOP != 0;
-        let (left, top, width, height) = if virtual_desktop {
-            (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
-             GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
-        } else { (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        let scale = |value: i32, span: i32| ((value.clamp(0,65535) as i64 * (span-1).max(0) as i64) / 65535) as i32;
-        POINT { x:left+scale(mouse.lLastX,width), y:top+scale(mouse.lLastY,height) }
-    } else {
-        POINT { x:point.x.saturating_add(mouse.lLastX), y:point.y.saturating_add(mouse.lLastY) }
-    };
-    *point = clamp_pointer(next, *bounds);
-}
-
-unsafe extern "system" fn raw_mouse_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if message == WM_INPUT { raw_pointer(lparam); }
-    DefWindowProcW(hwnd, message, wparam, lparam)
-}
 const SYNC_HIT_WINDOW: u32 = WM_APP + 1;
 #[derive(Clone, PartialEq)]
 struct OwnerAction {
@@ -256,45 +216,19 @@ fn action_at(x: i32, y: i32) -> Option<OwnerAction> {
     HITS.lock().ok()?.as_ref()?.at(x, y).cloned()
 }
 
-/// Watch state governs the local keyboard and its takeover shortcut.
-static WATCH: AtomicBool = AtomicBool::new(false);
-/// The person here took over: their keyboard input passes until the watch state ends.
-static TAKEN: AtomicBool = AtomicBool::new(false);
 /// Esc presses toward a takeover (key downs, not auto-repeat), and whether Esc is down now.
 static ESCAPES: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
 static ESC_DOWN: AtomicBool = AtomicBool::new(false);
-/// When the person last tried to type during remote control.
-static NUDGED: Mutex<Option<Instant>> = Mutex::new(None);
 const TAKEOVER_PRESSES: usize = 3;
 const TAKEOVER_WITHIN_MS: u128 = 1500;
-
-/// When the tray last confirmed the watch state: a lock nobody refreshes (the tray's loop stuck) lapses.
-static WATCH_AT: Mutex<Option<Instant>> = Mutex::new(None);
-const WATCH_FRESH_MS: u128 = 3000;
-
-fn watching() -> bool {
-    WATCH.load(Ordering::Relaxed) && !TAKEN.load(Ordering::Relaxed)
-        && WATCH_AT.lock().ok().and_then(|at| *at).is_some_and(|at| at.elapsed().as_millis() < WATCH_FRESH_MS)
-}
-
-fn nudge() { if let Ok(mut at) = NUDGED.lock() { *at = Some(Instant::now()); } }
-
-/// A card an Agent shows on this screen (linxiq-card, show_card): its windows' class is "linxiq-card" (the card
-/// program's CLASS). Watch mode lets a person use it (click its buttons, type in its fields).
-unsafe fn is_card(window: HWND) -> bool {
-    if window.is_null() { return false }
-    let root = GetAncestor(window, GA_ROOT);
-    let mut class = [0u16; 32];
-    let length = GetClassNameW(root, class.as_mut_ptr(), class.len() as i32);
-    length > 0 && String::from_utf16_lossy(&class[..length as usize]) == "linxiq-card"
-}
 
 /// Prepare the overlay for foreground hit tests before acknowledging the runtime's request.
 pub fn set_input_lock(on: bool) {
     if INPUT_LOCK.swap(on, Ordering::Relaxed) != on {
+        if !hud_input() { pointer::clear(); }
         wake();
         let hit = HIT_WINDOW.load(Ordering::Relaxed) as HWND;
-        if on && !hit.is_null() {
+        if desktop_exclusive() && !hit.is_null() {
             unsafe { SendMessageTimeoutW(hit, SYNC_HIT_WINDOW, 0, 0, SMTO_ABORTIFHUNG, 200, null_mut()); }
         }
         debug(&format!("input lock {on}"));
@@ -312,16 +246,12 @@ const ORANGE: [u8; 3] = [245, 124, 0];
 const EDGE_GLOW_WIDTH: f32 = 56.0;
 const BREATH_SECONDS: f32 = 3.2;
 
-/// What the HUD shows; Mode::Hidden fades it out. The model's watch flag switches watch mode; when the
-/// operation ends (no watch), a takeover is forgotten, so the next remote operation locks again.
+/// Update the HUD and the desktop ownership reported by the runtime.
 pub fn set(model: Model) {
     REMOTE_ENDED.store(model.mode == Mode::Ended, Ordering::Relaxed);
     LOCAL_DESKTOP.store(model.context["local"] == true, Ordering::Relaxed);
     REMOTE_DESKTOP.store(model.context["remoteHuman"].is_string(), Ordering::Relaxed);
-    let watch = model.watch && matches!(model.mode, Mode::Agent | Mode::Attention);
-    if WATCH.swap(watch, Ordering::Relaxed) != watch { debug(&format!("watch {watch}")); }
-    if !watch { TAKEN.store(false, Ordering::Relaxed); }
-    if let Ok(mut at) = WATCH_AT.lock() { *at = Some(Instant::now()); }
+    if !hud_input() { pointer::clear(); }
     if let Some(g) = GLOBAL.get() {
         let mut current = g.model.lock().unwrap();
         if *current != model { *current = model; drop(current); wake(); }
@@ -371,7 +301,6 @@ fn wide(text: &str) -> Vec<u16> {
 struct RailState {
     model: Model,
     hint: String,
-    nudged: bool,
     hover: Option<usize>,
     busy: Option<String>,
     card: Option<HudCard>,
@@ -466,15 +395,6 @@ unsafe fn run() {
     class.hCursor = LoadCursorW(null_mut(), IDC_HAND);
     class.hbrBackground = GetStockObject(BLACK_BRUSH) as HBRUSH;
     RegisterClassW(&class);
-    let raw_class = wide("LinxiqHudRawMouse");
-    let mut raw_definition: WNDCLASSW = std::mem::zeroed();
-    raw_definition.lpfnWndProc = Some(raw_mouse_proc);
-    raw_definition.hInstance = instance;
-    raw_definition.lpszClassName = raw_class.as_ptr();
-    RegisterClassW(&raw_definition);
-    let raw_window = CreateWindowExW(0, raw_class.as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), instance, null());
-    let raw_device = RAWINPUTDEVICE { usUsagePage:1, usUsage:2, dwFlags:RIDEV_INPUTSINK, hwndTarget:raw_window };
-    RAW_MOUSE.store(!raw_window.is_null() && RegisterRawInputDevices(&raw_device, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) != 0, Ordering::Relaxed);
     HUD.with(|hud| {
         *hud.borrow_mut() = Some(Hud {
             edges: Vec::new(), bar: null_mut(), shown: false, level: 0.0, energy: 0.0, color: [0; 3], dibs: Vec::new(), frames: Vec::new(),
@@ -489,18 +409,19 @@ unsafe fn run() {
     let mut interval = 250;
     let mut timer = SetTimer(null_mut(), 0, interval, None);
     HUD_THREAD.store(windows_sys::Win32::System::Threading::GetCurrentThreadId(), Ordering::Release);
+    pointer::start();
     debug(&format!("hud thread {} ready", windows_sys::Win32::System::Threading::GetCurrentThreadId()));
     let mut message: MSG = std::mem::zeroed();
     while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
         if message.hwnd.is_null() && (message.message == WM_TIMER || message.message == HUD_CHANGED) {
             if message.message == HUD_CHANGED { WAKE_PENDING.store(false, Ordering::Release); }
-            let (rail, conversation_panel) = HUD.with(|hud| {
-                let Ok(mut slot) = hud.try_borrow_mut() else { return (false, false) };
-                let Some(hud) = slot.as_mut() else { return (false, false) };
+            let rail = HUD.with(|hud| {
+                let Ok(mut slot) = hud.try_borrow_mut() else { return false };
+                let Some(hud) = slot.as_mut() else { return false };
                 tick(hud);
-                (hud.shown, hud.web_scene["conversationPanel"].is_object())
+                hud.shown
             });
-            let operators = ops::tick(!conversation_panel);
+            let operators = ops::tick();
             let next = if rail || operators { 33 } else { 250 };
             if next != interval {
                 KillTimer(null_mut(), timer);
@@ -515,7 +436,7 @@ unsafe fn run() {
     HUD_THREAD.store(0, Ordering::Release);
     KillTimer(null_mut(), timer);
     HUD.with(|slot| { slot.borrow_mut().take(); });
-    if !raw_window.is_null() { DestroyWindow(raw_window); }
+    pointer::stop();
     if com.is_ok() { windows::Win32::System::Com::CoUninitialize(); }
 }
 
@@ -537,11 +458,8 @@ unsafe fn create_windows(hud: &mut Hud) {
 }
 
 unsafe fn destroy_windows(hud: &mut Hud) {
-    DASHBOARD_INPUT.store(false, Ordering::Relaxed);
-    HUD_MODE.store(false, Ordering::Relaxed);
-    *HUD_POINTER.lock().unwrap() = None;
+    pointer::clear();
     HUD_WHEEL.store(0, Ordering::Relaxed);
-    *DASHBOARD_NAV.lock().unwrap() = None;
     hud.jarvis = None;
     hud.web_scene = serde_json::Value::Null;
     hud.web_failed = false;
@@ -713,6 +631,7 @@ unsafe fn tick(hud: &mut Hud) {
         hud.shown = true;
         debug("hud shown");
     }
+    if target { pointer::sync(hud.bar_rect, hud.scale, in_captures); } else { pointer::clear(); }
     let new_card = card.as_ref().is_some_and(|c| hud.failed_token.as_ref() != Some(&c.token));
     if target && hud.jarvis.is_none() && (!hud.web_failed || new_card) {
         if let Some(g) = GLOBAL.get() { hud.jarvis = Some(jarvis::JarvisHud::new(hud.bar, &g.home, g.ask)); }
@@ -720,26 +639,14 @@ unsafe fn tick(hud: &mut Hud) {
     if let Some(web) = &mut hud.jarvis {
         let r = hud.bar_rect;
         web.update(target.then_some(&hud.web_scene), (r.right - r.left, r.bottom - r.top));
-        let available = target && RAW_MOUSE.load(Ordering::Relaxed) && !web.dashboard_buttons(&hud.web_scene).is_empty();
-        DASHBOARD_INPUT.store(available, Ordering::Relaxed);
-        let active = hud_input();
-        let mut cursor = HUD_POINTER.lock().unwrap();
-        let pointer = if active {
-            let mut start: POINT = std::mem::zeroed();
-            if let Some((previous,_)) = *cursor { start = previous; } else { GetCursorPos(&mut start); }
-            let point = clamp_pointer(start, r);
-            *cursor = Some((point,r));
-            Some(((point.x-r.left) as f32 / hud.scale,(point.y-r.top) as f32 / hud.scale))
-        } else { *cursor = None; None };
-        drop(cursor);
+        let active = target && hud_input();
+        let wheel = HUD_WHEEL.swap(0, Ordering::Relaxed);
+        let wheel_at = if wheel != 0 && active {
+            pointer::position().map(|point| ((point.x-r.left) as f32 / hud.scale, (point.y-r.top) as f32 / hud.scale))
+        } else { None };
         if active { set_hit_clickable(hud.hit, false); }
-        web.dashboard_input(available, active, desktop_exclusive(), pointer, HUD_WHEEL.swap(0, Ordering::Relaxed));
-        let navigation = DASHBOARD_NAV.lock().unwrap().take();
-        if target {
-            if let Some(params) = navigation { web.navigate_dashboard(&params); }
-        }
+        if let Some((x, y)) = wheel_at { web.scroll_at(x, y, wheel); }
         if web.failed() {
-            DASHBOARD_INPUT.store(false, Ordering::Relaxed);
             hud.web_failed = true;
             if let Some(card) = &card {
                 hud.failed_token = Some(card.token.clone());
@@ -769,28 +676,27 @@ fn scene_for_web(rail: &Rail, state: &RailState) -> serde_json::Value {
     let panel_x = work.x + work.w - panel_width - 18.0;
     let left = work.x + 16.0;
     let mut panel = Plate { x:panel_x,y:top,w:panel_width,h:(rail.card.map_or(row_y,|p|p.y)-top-10.0).max(0.0) };
-    let has_task_panel = ["conversations", "watchers"].iter().any(|&key|
-        state.model.context[key].as_array().is_some_and(|rows| !rows.is_empty()));
-    let conversation_panel = if rail.perimeter && panel.h >= 41.0 && has_task_panel {
+    let context = &state.model.context;
+    let has_rows = |key: &str| context[key].as_array().is_some_and(|rows| !rows.is_empty());
+    let has_people = context["remoteController"].is_object() || has_rows("watchers");
+    let min_height = if has_people { 70.0 } else { 120.0 };
+    let conversation_panel = if rail.perimeter && panel.h >= min_height && (has_people || has_rows("conversations")) {
         let has_panel_cards = state.model.context["taskCards"].as_array().is_some_and(|cards|
             cards.iter().any(|card| card["tree"]["slot"] == "panel"));
-        let available = if has_panel_cards { (panel.h * 0.55).max(41.0).min(panel.h) } else { panel.h };
+        let available = if has_panel_cards { (panel.h * 0.55).max(min_height).min(panel.h) } else { panel.h };
         let height = available.min(220.0);
         let reserved = Plate { h: height, ..panel };
         panel.y += height + 8.0;
         panel.h = (panel.h - height - 8.0).max(0.0);
         Some(reserved)
     } else { None };
-    let progress = Plate { x:left,y:top+38.0,w:(panel_x-left-10.0).clamp(1.0,270.0),h:(rail.progress.map_or(row_y,|p|p.y)-top-46.0).max(0.0) };
+    let progress = Plate { x:left,y:top,w:(panel_x-left-10.0).clamp(1.0,270.0),h:(rail.progress.map_or(row_y,|p|p.y)-top-8.0).max(0.0) };
     let right = rail.card.map_or(panel_x, |p| p.x.min(panel_x));
     let bottom = rail.progress.map_or(row_y, |p| p.y.min(row_y));
-    let inspector = Plate { x:left,y:top,w:(right-left-12.0).max(1.0),h:(bottom-top-10.0).max(0.0) };
-    let dashboard = (rail.perimeter && inspector.w >= 195.0 && inspector.h >= 160.0)
-        .then(|| json!({"inspector":bounds(inspector),"epoch":bounds(inspector).to_string()}));
     let has_progress = state.model.context["taskCards"].as_array().is_some_and(|cards|
         cards.iter().any(|card| card["tree"]["slot"] == "progress"));
     let bench_x = if has_progress { progress.x+progress.w+10.0 } else { left };
-    let workbench = Plate { x:bench_x,y:top+38.0,w:(right-bench_x-12.0).max(1.0),h:(bottom-top-48.0).max(0.0) };
+    let workbench = Plate { x:bench_x,y:top,w:(right-bench_x-12.0).max(1.0),h:(bottom-top-10.0).max(0.0) };
     let slots = json!({"panel":bounds(panel),"progress":bounds(progress),"workbench":bounds(workbench)});
     let tokens: Vec<_> = state.model.context["taskCards"].as_array().into_iter().flatten().map(|c| &c["token"]).collect();
     let epoch = json!([slots,tokens,state.model.context["local"],rail.perimeter]).to_string();
@@ -798,17 +704,14 @@ fn scene_for_web(rail: &Rail, state: &RailState) -> serde_json::Value {
         "owner": {"badge":state.model.badge, "hint":state.hint, "running":state.model.running, "attention":state.model.mode == Mode::Attention && !state.model.watch,
             "status":bounds(rail.status), "buttons":buttons},
         "taskSlots":slots,"taskEpoch":epoch,"perimeter":rail.perimeter, "work":bounds(rail.work), "session":state.model.context, "panel":rail.card.map(bounds), "progress":rail.progress.map(bounds), "confirmation":confirmation.map(bounds), "card":state.card.as_ref().map(|c| &c.payload),
-        "conversationPanel":conversation_panel.map(bounds), "dashboard":dashboard
+        "conversationPanel":conversation_panel.map(bounds)
     })
 }
 
 unsafe fn draw_rail(hud: &mut Hud, m: &Model, target: bool, card: Option<&HudCard>) {
     let Some(surface) = hud.layer.as_mut() else { return };
     let r = hud.bar_rect;
-    let watch = m.watch && watching();
-    let nudged = watch && NUDGED.lock().ok().and_then(|t| *t).is_some_and(|at| at.elapsed().as_millis() < 1200);
-    let hint = if watch { if nudged { "键盘由远控使用 · 连按 3 次 Esc 接管" } else { "点“接管”或连按 3 次 Esc" } }
-        else if INPUT_LOCK.load(Ordering::Relaxed) && m.mode == Mode::Agent { "前台操作中 · 可接管" }
+    let hint = if desktop_exclusive() { "远控持有键鼠 · 点“接管”或连按 3 次 Esc" }
         else if m.detail.is_empty() { &m.title } else { &m.detail };
     let mut cursor: POINT = std::mem::zeroed();
     GetCursorPos(&mut cursor);
@@ -820,14 +723,14 @@ unsafe fn draw_rail(hud: &mut Hud, m: &Model, target: bool, card: Option<&HudCar
         })
     } else { None };
     let busy = GLOBAL.get().and_then(|g| g.pressed.lock().ok()?.clone()).filter(|(_, at)| at.elapsed().as_secs() < 4).map(|(action, _)| action.method);
-    let state = RailState { model: m.clone(), hint: hint.to_owned(), nudged, hover, busy, card: card.cloned(), web_rail };
+    let state = RailState { model: m.clone(), hint: hint.to_owned(), hover, busy, card: card.cloned(), web_rail };
     let changed = hud.last_rail.as_ref() != Some(&state);
     let has_tasks = |model: &Model| model.context["taskCards"].as_array().is_some_and(|cards| !cards.is_empty());
     let mut layout_changed = false;
     if changed {
         let scene = scene_for_web(&hud.rail, &state);
         layout_changed = hud.web_scene["conversationPanel"] != scene["conversationPanel"] ||
-            hud.web_scene["taskSlots"] != scene["taskSlots"] || hud.web_scene["dashboard"] != scene["dashboard"];
+            hud.web_scene["taskSlots"] != scene["taskSlots"];
         hud.web_scene = scene;
     }
     let repaint = changed && (!web_rail || layout_changed || hud.last_rail.as_ref().is_none_or(|s| !s.web_rail || has_tasks(&s.model) != has_tasks(m)));
@@ -841,7 +744,6 @@ unsafe fn draw_rail(hud: &mut Hud, m: &Model, target: bool, card: Option<&HudCar
                     surface.web_backdrop(Plate { x:size("x"), y:size("y"), w:size("w"), h:size("h") });
                 }
             };
-            draw_backdrop(&hud.web_scene["dashboard"]["inspector"]);
             for p in std::iter::once(&hud.rail.status).chain(hud.rail.buttons.iter()) {
                 surface.web_backdrop(*p);
             }
@@ -856,7 +758,7 @@ unsafe fn draw_rail(hud: &mut Hud, m: &Model, target: bool, card: Option<&HudCar
             let p = hud.rail.work;
             if hud.rail.perimeter { surface.web_backdrop(Plate { h: 68.0_f32.min(p.h), ..p }); }
         } else {
-            scene::rail(surface, &hud.rail, m, &state.hint, nudged, hover, state.busy.as_deref());
+            scene::rail(surface, &hud.rail, m, &state.hint, hover, state.busy.as_deref());
         }
         if hud.rail.perimeter {
             let (w,h) = (hud.rail.width,hud.rail.height);
@@ -896,9 +798,6 @@ unsafe fn draw_rail(hud: &mut Hud, m: &Model, target: bool, card: Option<&HudCar
         }
         if let Some(web) = &hud.jarvis {
             for (plate,action) in web.task_buttons(&hud.web_scene) {
-                hits.buttons.push(HitButton { plate:*plate,action:action.clone(),rounded:true });
-            }
-            for (plate,action) in web.dashboard_buttons(&hud.web_scene) {
                 hits.buttons.push(HitButton { plate:*plate,action:action.clone(),rounded:true });
             }
         }
@@ -942,16 +841,6 @@ fn card_event(token: &str, action: &str) {
 }
 
 fn press(action: OwnerAction) {
-    if action.method == "hudNavigate" {
-        match action.params["action"].as_str() {
-            Some("mode:hud") if DASHBOARD_INPUT.load(Ordering::Relaxed) => HUD_MODE.store(true, Ordering::Relaxed),
-            Some("mode:desktop") if !desktop_exclusive() => HUD_MODE.store(false, Ordering::Relaxed),
-            Some("mode:hud" | "mode:desktop") => return,
-            _ => { *DASHBOARD_NAV.lock().unwrap() = Some(action.params); }
-        }
-        wake();
-        return;
-    }
     let Some(g) = GLOBAL.get() else { return };
     let started = Instant::now();
     {
@@ -962,9 +851,12 @@ fn press(action: OwnerAction) {
     let (home, ask) = (g.home.clone(), g.ask);
     std::thread::spawn(move || {
         let result = ask(&home, &action.method, action.params);
-        if action.method == "interrupt" && result.is_some_and(|s| s["desktop"]["ownerHolds"] == true) {
-            HUD_MODE.store(false, Ordering::Relaxed);
-            if watching() { TAKEN.store(true, Ordering::Relaxed); }
+        if let Some(status) = result.filter(|s| s["desktop"]["ownerHolds"].is_boolean()) {
+            let desktop = &status["desktop"];
+            LOCAL_DESKTOP.store(desktop["ownerHolds"] == true, Ordering::Relaxed);
+            REMOTE_DESKTOP.store(desktop["heldBy"].is_string(), Ordering::Relaxed);
+            REMOTE_ENDED.store(desktop["terminated"] == true, Ordering::Relaxed);
+            if !hud_input() { pointer::clear(); }
             wake();
         }
         let mut pressed = g.pressed.lock().unwrap();
@@ -1058,21 +950,20 @@ fn suppressed_release(message: u32, mouse_data: u32, suppress: bool) -> bool {
     }
 }
 
-/// Local mouse input stays in the HUD during exclusive control, even without a dashboard layout.
+/// Local mouse input stays in the HUD while the desktop belongs to remote input.
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let info = &*(lparam as *const MSLLHOOKSTRUCT);
         let physical = info.flags & LLMHF_INJECTED == 0;
         let message = wparam as u32;
-        let dashboard = hud_input();
-        let locked = desktop_exclusive() || dashboard;
-        let point = if physical && dashboard {
-            HUD_POINTER.lock().ok().and_then(|state| state.as_ref().map(|(point,_)| *point)).unwrap_or(info.pt)
+        let locked = desktop_exclusive();
+        let point = if physical && locked && matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
+            pointer::position().unwrap_or(info.pt)
         } else { info.pt };
         let captured = physical && suppressed_release(message, info.mouseData, locked);
         let control = guarded_mouse_action(physical, locked, message, point);
-        if physical && dashboard && message == WM_MOUSEWHEEL {
-            HUD_WHEEL.fetch_add(i32::from((info.mouseData >> 16) as i16), Ordering::Relaxed);
+        if physical && locked && message == WM_MOUSEWHEEL {
+            if HUD_WHEEL.fetch_add(i32::from((info.mouseData >> 16) as i16), Ordering::Relaxed) == 0 { wake(); }
         }
         if control || captured || physical && locked {
             set_hit_clickable(HIT_WINDOW.load(Ordering::Relaxed) as HWND, false);
@@ -1088,8 +979,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     CallNextHookEx(null_mut(), code, wparam, lparam)
 }
 
-/// Under the input lock or in watch mode a person's key presses are dropped; releases pass, so no key
-/// stays down. In watch mode three quick Esc presses take over.
+/// While the desktop is remote-controlled, key presses are held and Esc ×3 takes over.
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let info = &*(lparam as *const KBDLLHOOKSTRUCT);
@@ -1099,13 +989,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             // Auto-repeat of a held Esc is not a new press.
             let first = key_down && !ESC_DOWN.swap(key_down, Ordering::Relaxed);
             if !key_down { ESC_DOWN.store(false, Ordering::Relaxed); }
-            if first && hud_input() && !desktop_exclusive() {
-                HUD_MODE.store(false, Ordering::Relaxed);
-                wake();
-                debug("hud manual mode ended with Esc");
-                return 1;
-            }
-            if first && (watching() || desktop_exclusive()) && escape_takes_over() {
+            if first && desktop_exclusive() && escape_takes_over() {
                 if let Some(action) = HITS.lock().ok().and_then(|hits| hits.as_ref()?.buttons.iter()
                     .find(|button| button.action.method == "interrupt").map(|button| button.action.clone())) {
                     press(action);
@@ -1113,8 +997,6 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 return 1;
             }
         }
-        if !injected && key_down && hud_input() { return 1; }
-        if !injected && key_down && watching() && !DASHBOARD_INPUT.load(Ordering::Relaxed) && !is_card(GetForegroundWindow()) { nudge(); return 1; }
         if !injected && key_down && desktop_exclusive() { return 1; }
     }
     CallNextHookEx(null_mut(), code, wparam, lparam)
@@ -1135,29 +1017,35 @@ mod action_tests {
     use std::time::Duration;
 
     #[test]
-    fn hud_pointer_stays_on_its_monitor_and_a_suppressed_release_does_not_leak() {
-        let bounds = RECT { left:-1200, top:5, right:0, bottom:805 };
-        let point = clamp_pointer(POINT {x:80,y:-20}, bounds);
-        assert_eq!((point.x,point.y), (-1,5));
+    fn a_suppressed_release_does_not_leak() {
         assert!(suppressed_release(WM_LBUTTONDOWN,0,true));
         assert!(suppressed_release(WM_LBUTTONUP,0,false));
         assert!(!suppressed_release(WM_LBUTTONUP,0,false));
     }
 
     #[test]
-    fn escape_leaves_manual_hud_mode_even_without_a_moving_pointer() {
+    fn input_mode_follows_desktop_ownership() {
         RAW_MOUSE.store(true, Ordering::Relaxed);
-        DASHBOARD_INPUT.store(true, Ordering::Relaxed);
-        HUD_MODE.store(true, Ordering::Relaxed);
-        let key = KBDLLHOOKSTRUCT { vkCode:0x1b, scanCode:0, flags:0, time:0, dwExtraInfo:0 };
-        let result = unsafe { keyboard_hook(0, WM_KEYDOWN as usize, &key as *const _ as isize) };
-        let active = hud_input();
-        RAW_MOUSE.store(false, Ordering::Relaxed);
-        DASHBOARD_INPUT.store(false, Ordering::Relaxed);
-        HUD_MODE.store(false, Ordering::Relaxed);
-        ESC_DOWN.store(false, Ordering::Relaxed);
-        assert_eq!(result, 1);
-        assert!(!active);
+        let cases = [
+            (false, false, false, false, false), // idle, view-only, or Agent background
+            (false, true, false, false, true),   // a remote person owns the desktop
+            (false, false, true, false, true),   // an Agent holds the foreground guard
+            (true, false, true, false, false),   // local takeover wins even before the guard releases
+            (true, true, true, false, false),
+            (false, true, true, true, false),    // ended sessions never hold input
+        ];
+        for (local, remote, guard, ended, exclusive) in cases {
+            LOCAL_DESKTOP.store(local, Ordering::Relaxed);
+            REMOTE_DESKTOP.store(remote, Ordering::Relaxed);
+            INPUT_LOCK.store(guard, Ordering::Relaxed);
+            REMOTE_ENDED.store(ended, Ordering::Relaxed);
+            let key = KBDLLHOOKSTRUCT { vkCode: 0x41, scanCode: 0, flags: 0, time: 0, dwExtraInfo: 0 };
+            assert_eq!(hud_input(), exclusive);
+            assert_eq!(unsafe { keyboard_hook(0, WM_KEYDOWN as usize, &key as *const _ as isize) }, exclusive as isize);
+        }
+        for flag in [&RAW_MOUSE, &LOCAL_DESKTOP, &REMOTE_DESKTOP, &INPUT_LOCK, &REMOTE_ENDED] {
+            flag.store(false, Ordering::Relaxed);
+        }
     }
 
     #[test]

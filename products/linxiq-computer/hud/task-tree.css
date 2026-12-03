@@ -6,7 +6,7 @@
 .task-dock .tree-card .j-hfc,.task-dock .tree-card .j-card {--j-bg-card:rgba(9,26,38,.64)}
 .dock-workbench .tree-card {background:transparent;border:0;padding:0}
 .dock-workbench .tree-card header {background:rgba(9,26,38,.57);padding:5px 8px;margin:0}
-.tree-content,.task-board article,.dashboard-card-preview {container-type:inline-size}
+.tree-content,.task-board article {container-type:inline-size}
 @container (max-width:610px) {
   .tree-grid {grid-template-columns:repeat(min(var(--tree-columns,2),2),minmax(0,1fr))}
 }
