@@ -212,14 +212,21 @@ function spawnProcess(binary, environment, key) {
     if (message.type === 'startup') {
       // A standby process started long before its request: its stages count from the request, what the viewer waited.
       if (message.stage === 'request') proc.requestMs = message.ms
+      // How long the stream waited for a standby still loading its plugins (0: it was ready).
+      if (message.stage === 'request' && proc.takenAt !== undefined) proc.timings.standbyWaitMs = Math.round(performance.now() - proc.takenAt)
       if (message.stage === 'preloaded') proc.preloaded = true
+      // The stream this standby became is up: start the next standby now, ready for a viewer coming back.
+      if (message.stage === 'firstKeyUnit' && proc.onStreamUp) { const up = proc.onStreamUp; proc.onStreamUp = undefined; up() }
       if (proc.standby && proc.requestMs === undefined) return
       const ms = proc.standby ? message.ms - proc.requestMs : message.ms
       if (message.stage === 'processEntry') proc.timings.spawnToEntryMs = Math.round(performance.now() - spawnAt)
       if (['gstInit', 'encoderSelected', 'capturePlaying', 'firstCapturedAtEncoder', 'firstKeyUnit'].includes(message.stage)) proc.timings[message.stage] = ms
       if (message.stage === 'encoderSelected') Object.assign(proc.timings, { encoderSelectionMs: message.selectMs, encoderCacheHit: message.cacheHit })
     } else if (message.type === 'answer') { proc.pending.get(peer)?.resolve(message); proc.pending.delete(peer) }
-    else if (message.type === 'candidate') streams.get(peer)?.candidates.push({ candidate: message.candidate, sdpMLineIndex: message.sdpMLineIndex })
+    else if (message.type === 'candidate') {
+      const item = streams.get(peer)
+      if (item) { item.candidates.push({ candidate: message.candidate, sdpMLineIndex: message.sdpMLineIndex }); item.onCandidate?.() }
+    }
     else if (message.type === 'stats') proc.stats = message
     // The cursor's shape for the viewer in control: its own pointer takes it over the picture.
     else if (message.type === 'cursor') streams.get(peer)?.inputSend?.(JSON.stringify({ t: 'cursor', shape: String(message.shape ?? 'default').slice(0, 32) }))
@@ -272,11 +279,13 @@ function spawnProcess(binary, environment, key) {
  * A dsh-screen started ahead and left waiting for its request, with its plugins loaded (0.11.2+ loads them before it
  * reads the request): the next stream takes it instead of starting one. Loading the plugins was most of a cold start
  * (Windows: about 1 s of the 1.3 s before the capture played). One at a time, for the default environment and the
- * desktop session it was started in; started again a few seconds after it is taken, once that stream is up.
+ * desktop session it was started in; started again once the stream that took it is up (its first key unit), or
+ * STANDBY_REFILL_MS after it was taken (a viewer that found none starts its own process meanwhile).
  */
 let standby = null
 let standbyTimer = null
-const STANDBY_REFILL_MS = 5_000
+let standbyEpoch = 0 // closeScreenStandby cancels the refills planned before it
+const STANDBY_REFILL_MS = 1_500
 const sessionKey = () => JSON.stringify(desktopSession({ screen: true }) ?? null)
 
 /** Start the standby now (on a host, at start and when a viewer asks what video it supports). Never throws. */
@@ -295,10 +304,13 @@ export function warmScreenStandby(binary = screenEngineBinary()) {
   } catch { return false }
 }
 
-function refillStandby(binary) {
+function refillStandby(binary, taken) {
   clearTimeout(standbyTimer)
-  standbyTimer = setTimeout(() => warmScreenStandby(binary), STANDBY_REFILL_MS)
+  const epoch = standbyEpoch
+  const refill = () => { if (epoch !== standbyEpoch) return; clearTimeout(standbyTimer); warmScreenStandby(binary) }
+  standbyTimer = setTimeout(refill, STANDBY_REFILL_MS)
   standbyTimer.unref?.()
+  if (taken) taken.onStreamUp = refill
 }
 
 /** The standby for this stream, or undefined (then the caller starts a process as before). */
@@ -306,14 +318,15 @@ function takeStandby(binary, environment, key) {
   if (Object.keys(environment).length) return undefined
   const ready = standby
   standby = null
-  refillStandby(binary)
-  if (!ready) return undefined
-  const proc = ready.proc
-  if (proc.child.exitCode !== null || proc.child.signalCode || ready.binary !== binary || ready.session !== sessionKey()) {
-    try { proc.child.kill() } catch { /* gone */ }
+  const proc = ready?.proc
+  const usable = proc && proc.child.exitCode === null && !proc.child.signalCode && ready.binary === binary && ready.session === sessionKey()
+  refillStandby(binary, usable ? proc : undefined)
+  if (!usable) {
+    try { proc?.child.kill() } catch { /* gone */ }
     return undefined
   }
   proc.key = key
+  proc.takenAt = performance.now()
   proc.timings.standby = true
   proc.timings.standbyAgeMs = Date.now() - ready.at
   if (proc.preloaded) proc.timings.standbyPreloaded = true
@@ -322,6 +335,7 @@ function takeStandby(binary, environment, key) {
 
 /** Stop the standby (the runtime is closing, or video is switched off). */
 export function closeScreenStandby() {
+  standbyEpoch++
   clearTimeout(standbyTimer)
   const ready = standby
   standby = null
@@ -367,6 +381,8 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
   const join = !!proc && proc.multi && proc.child.exitCode === null
   const source = { kind: sourceKind === 'test' ? 'test' : 'desktop', ...(environment.DISPLAY ? { display: environment.DISPLAY } : {}), ...(monitor ? { monitor } : {}) }
   if (!join) { proc = (sourceKind === 'desktop' ? takeStandby(binary, environment, key) : undefined) ?? spawnProcess(binary, environment, key); processes.set(key, proc) }
+  // For the process's viewers (later ones join its ICE settings); a few ms (one route lookup).
+  const localAddresses = join ? [] : await addressesFor(iceServers)
   const item = { proc, seen: Date.now(), error: null, heartbeat: null, candidates: [], organization, exchangeFiles }
   streams.set(id, item); proc.peers.add(id)
   item.heartbeat = setInterval(() => { if (Date.now() - item.seen > IDLE_MS) stop(id) }, 10_000); item.heartbeat.unref()
@@ -377,7 +393,7 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
       if (join) write(proc, { type: 'peer', peer: id, offer: { sdp: offer.sdp }, iceServers, trickle })
       // Encoder: hardware first (NVENC, Quick Sync, AMF, VA-API, VideoToolbox), then x264;
       // DSH_SCREEN_ENCODER=software|hardware|nvenc|qsv|amf|va|vtenc|x264|openh264 narrows the choice.
-      else write(proc, { offer: { sdp: offer.sdp }, source, fps, maxWidth, startKbps, minKbps, maxKbps, iceServers, peer: id, trickle, ...(office ? { softwareMaxWidth: 1920 } : {}), ...(proc.onScreenHost ? { clipboard: false } : {}), ...(encoderPreference(environment) ? { encoder: encoderPreference(environment) } : {}) })
+      else write(proc, { offer: { sdp: offer.sdp }, source, fps, maxWidth, startKbps, minKbps, maxKbps, iceServers, peer: id, trickle, ...(localAddresses.length ? { localAddresses } : {}), ...(office ? { softwareMaxWidth: 1920 } : {}), ...(proc.onScreenHost ? { clipboard: false } : {}), ...(encoderPreference(environment) ? { encoder: encoderPreference(environment) } : {}) })
     })
     if (!join) {
       proc.displays = Array.isArray(answer.displays) ? answer.displays.slice(0, 16) : []
@@ -386,6 +402,9 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
       proc.settle.resolve()
       if (!proc.multi && processes.get(key) === proc) processes.delete(key)
     }
+    // Trickle: dsh-screen answers before it gathers, and this computer's candidates follow a few ms later. The viewer
+    // starts its checks once it has them: return the first ones with the answer rather than at its next keepalive.
+    if (trickle && inlineCandidates) await firstCandidates(item)
     // Live input: 0.4.1+ takes it on stdin (relayed from the viewer's input connection).
     return { id, ...(trickle && inlineCandidates ? { candidates: item.candidates.splice(0) } : {}), ...('gpuPipeline' in answer ? { gpuPipeline: answer.gpuPipeline === true } : {}), timings: { ...proc.timings }, answer: { type: 'answer', sdp: answer.sdp }, codec: 'H264', encoder: answer.encoder, hardwareEncoder: answer.hardwareEncoder === true, ...(proc.encoderFallback ? { encoderFallback: proc.encoderFallback.failed } : {}), transport: 'webrtc', engine: 'dsh-screen', source: 'desktop', input: answer.stdinInput === true, trickle: answer.trickle === true, shared: join,
       displays: proc.displays ?? [], ...(proc.display ? { display: proc.display } : {}), quality: presetName }
@@ -393,6 +412,32 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
     if (!join) { proc.settle.reject(error); if (processes.get(key) === proc) processes.delete(key) }
     stop(id); throw error
   }
+}
+
+/**
+ * The local addresses dsh-screen gathers on (main.mjs sets the provider). Gathering on every Hyper-V, VMware, VPN and
+ * IPv6 address made 55 candidates on a Windows host and its sockets about 250 ms before the first one.
+ * LINXIQ_SCREEN_ALL_INTERFACES=1 gathers on every interface again.
+ */
+let screenAddresses = async () => []
+export function setScreenAddresses(provider) { screenAddresses = provider }
+async function addressesFor(iceServers) {
+  if (process.env.LINXIQ_SCREEN_ALL_INTERFACES === '1') return []
+  try { return (await screenAddresses(iceServers) ?? []).filter(address => typeof address === 'string' && /^\d{1,3}(\.\d{1,3}){3}$/.test(address)).slice(0, 4) }
+  catch { return [] }
+}
+
+/** Until the stream's first candidates are in (those of each interface come together), at most FIRST_CANDIDATES_MS. */
+const FIRST_CANDIDATES_MS = 120, CANDIDATE_BURST_MS = 15
+async function firstCandidates(item) {
+  if (!item.candidates.length) {
+    await new Promise(resolve => {
+      const timer = setTimeout(done, FIRST_CANDIDATES_MS)
+      function done() { clearTimeout(timer); item.onCandidate = undefined; resolve() }
+      item.onCandidate = done
+    })
+  }
+  if (item.candidates.length) await new Promise(resolve => setTimeout(resolve, CANDIDATE_BURST_MS))
 }
 
 export function screenStreamOperation({ action, id, allow, candidate, who, requestKeyframe } = {}) {

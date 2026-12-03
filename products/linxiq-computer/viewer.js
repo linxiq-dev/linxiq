@@ -66,7 +66,7 @@ export function viewEnvironment() {
  * The remote computers this one can open, and the open windows.
  * @param {{ controller: () => Promise<import('../../core/sdk/remote-controller/index.js').LinkController>, name: string, self?: () => string | undefined, log?: (line: string) => void }} options
  */
-export function createDesktopViewer({ controller, name, self = () => undefined, log = () => {}, recent = () => undefined, onPresented = () => {} }) {
+export function createDesktopViewer({ controller, name, self = () => undefined, log = () => {}, recent = () => undefined, onPresented = () => {}, localAddresses = () => [] }) {
   const sessions = new Map() // device ID → session
   const removing = new Set()
 
@@ -136,7 +136,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
       return { deviceId: device.deviceId, name: device.name, already: true }
     }
     if (!device.online) throw new Error(device.needsUpgrade ? `${device.name} 需要更新 linxiq 后才能通过组织连接` : `${device.name} 不在线`)
-    const session = new Session({ link, device, name, log, started, control: control && process.env.LINXIQ_VIEW_ONLY !== '1',
+    const session = new Session({ link, device, name, log, started, localAddresses, control: control && process.env.LINXIQ_VIEW_ONLY !== '1',
       onPresented: mode => onPresented(device.physicalDeviceId ?? device.deviceId, mode), onClose: () => { if (sessions.get(device.deviceId) === session) sessions.delete(device.deviceId) } })
     sessions.set(device.deviceId, session)
     if (assistance) session.offerHelp(assistance)
@@ -154,8 +154,8 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
 }
 
 class Session {
-  constructor({ link, device, name, log, started, control, onClose, onPresented }) {
-    Object.assign(this, { link, device, name, log, onClose, onPresented, started })
+  constructor({ link, device, name, log, started, control, onClose, onPresented, localAddresses = () => [] }) {
+    Object.assign(this, { link, device, name, log, onClose, onPresented, started, localAddresses })
     this.generation = 0
     this.stages = {}
     this.generationStart = started
@@ -290,8 +290,13 @@ class Session {
   }
 
   initMessage() {
+    // The window's video gathers on this computer's physical interfaces only (read again at each restart: the network
+    // may have changed). Otherwise it also pairs every tunnel and IPv6 address with the remote ones and checks them in
+    // turn, and where a proxy's TUN interface holds the default route its STUN answers never come back.
+    let localAddresses = []
+    try { localAddresses = (this.localAddresses() ?? []).filter(address => typeof address === 'string').slice(0, 4) } catch { /* every interface */ }
     return { type: 'init', generation: this.generation, title: this.device.name, deviceId: this.device.deviceId, platform: this.device.platform, iceServers: this.iceServers,
-      trickle: this.trickle, power: this.power ?? [], canControl: this.canControl, fileExchange: this.fileExchange }
+      trickle: this.trickle, power: this.power ?? [], canControl: this.canControl, fileExchange: this.fileExchange, ...(localAddresses.length ? { localAddresses } : {}) }
   }
 
   /** Keeps the remote stream; its answer carries the remote candidates gathered since (trickle). */
@@ -316,6 +321,7 @@ class Session {
     })
     if (this.closed || generation !== this.generation) return
     if (reply?.timings?.firstKeyUnit !== undefined) this.mark('hostTimings', { host: reply.timings })
+    if (reply?.candidates?.length && this.stages.remoteCandidates === undefined) this.mark('remoteCandidates', { count: reply.candidates.length })
     for (const candidate of reply?.candidates ?? []) this.send({ type: 'candidate', generation, candidate: candidate.candidate, sdpMLineIndex: candidate.sdpMLineIndex ?? 0 })
     return reply
   }
@@ -361,12 +367,14 @@ class Session {
     this.send({ type: 'video-info', displays: this.displays, display: opened.display ?? null, quality: opened.quality ?? 'balanced',
       encoder: opened.encoder ?? null, hardwareEncoder: opened.hardwareEncoder === true, shared: opened.shared === true })
     this.send({ type: 'answer', generation, sdp: opened.answer.sdp })
+    if (opened.candidates?.length) this.mark('remoteCandidates', { count: opened.candidates.length, withAnswer: true })
     for (const candidate of opened.candidates ?? []) this.send({ type: 'candidate', generation, ...candidate })
     for (const candidate of this.pending.splice(0)) void this.rpc('screenRtcCandidate', { viewId: this.viewId, owner: this.videoOwner, candidate }).catch(() => {})
     // The remote candidates arrive with keepalives: ask often until the picture is there.
     if (this.trickle) {
       const until = Date.now() + 12000
-      const poll = async () => { while (!stale() && Date.now() < until && this.stages.presented === undefined && !(this.stats?.generation === undefined && this.stats?.framesShown > (this.legacyFrameBase ?? 0))) { await this.videoKeepalive(generation); await new Promise(resolve => setTimeout(resolve, 150)) } }
+      // Every 40 ms until the video's ICE connects (each wait there is the picture's), then every 150 ms.
+      const poll = async () => { while (!stale() && Date.now() < until && this.stages.presented === undefined && !(this.stats?.generation === undefined && this.stats?.framesShown > (this.legacyFrameBase ?? 0))) { await this.videoKeepalive(generation); await new Promise(resolve => setTimeout(resolve, this.stages.videoIce === undefined ? 40 : 150)) } }
       void poll()
     }
     this.log(`view ${this.device.name}: answer at ${Math.round(performance.now() - this.started)} ms, encoder ${opened.encoder ?? '?'}${opened.hardwareEncoder ? ' (hardware)' : ''}`)

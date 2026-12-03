@@ -325,8 +325,14 @@ impl Stream {
             }
         });
         if !self.local_addresses.is_empty() {
+            // Windows: libnice parses the address with getaddrinfo, which fails before Winsock is started in this
+            // process ("Failed to initialize NiceAddress") and then gathers on every interface. A std socket starts it.
+            #[cfg(windows)]
+            drop(std::net::UdpSocket::bind(("127.0.0.1", 0)));
             let agent = webrtc.property::<gst::glib::Object>("ice-agent");
-            for address in &self.local_addresses { let _ = agent.emit_by_name::<bool>("add-local-ip-address", &[address]); }
+            for address in &self.local_addresses {
+                if !agent.emit_by_name::<bool>("add-local-ip-address", &[address]) { emit(json!({ "type": "debug", "message": format!("ICE address {address} not used") })) }
+            }
         }
         if self.relay_only { webrtc.set_property_from_str("ice-transport-policy", "relay") }
         // Congestion control per viewer (GCC from its TWCC feedback); the encoder takes the lowest.

@@ -26,7 +26,7 @@ if (server.username || server.password || server.search || server.hash || server
 
 const remote = `
   export {
-    ClientModeRuntime, ClientServerApi, DEVICE_HOST_CONNECTIONS_PER_PEER, DeviceHostRouter,
+    ClientModeRuntime, ClientServerApi, detectHostIpv4Candidates, detectRouteHostIpv4Candidates, DEVICE_HOST_CONNECTIONS_PER_PEER, DeviceHostRouter,
     HostPluginRuntime, HostServerApi, IdentityStore, LEGACY_CLIENT_VERSION, loadNodeRtcFactory,
     RpcError, SafeLogger, ServerCredentialStore, serverStorageDirectory,
   } from '@local/linxiq-runtime'

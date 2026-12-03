@@ -80,13 +80,20 @@ fn configure_ice(webrtc: &gst::Element, servers: &Value) {
 
 impl Receiver {
     /// Build the pipeline and start gathering; `offer` is called once with the complete offer SDP.
-    pub fn start(ice_servers: &Value, trickle: bool, generation: u64, on_frame: impl Fn(Frame) + Send + Sync + 'static, offer: impl Fn(String) + Send + Sync + 'static) -> Result<Receiver> {
+    pub fn start(ice_servers: &Value, local_addresses: &Value, trickle: bool, generation: u64, on_frame: impl Fn(Frame) + Send + Sync + 'static, offer: impl Fn(String) + Send + Sync + 'static) -> Result<Receiver> {
         let pipeline = gst::Pipeline::new();
         let webrtc = gst::ElementFactory::make("webrtcbin").name("w").build().context("webrtcbin")?;
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
         // Frames are shown as they arrive: a small jitter buffer only reorders and recovers losses.
         webrtc.set_property("latency", 30u32);
         configure_ice(&webrtc, ice_servers);
+        // Only these local addresses (the physical interfaces the runtime picked), when given: not every tunnel and
+        // IPv6 address paired with the remote ones and checked in turn.
+        let addresses: Vec<&str> = local_addresses.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if !addresses.is_empty() {
+            let agent = webrtc.property::<gst::glib::Object>("ice-agent");
+            for address in addresses { let _ = agent.emit_by_name::<bool>("add-local-ip-address", &[&address]); }
+        }
         pipeline.add(&webrtc)?;
 
         let caps = gst::Caps::from_str(&format!(
