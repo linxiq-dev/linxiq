@@ -1,6 +1,11 @@
 name: Build Linxiq
-# A private cross-repository SDK release needs a token with read access to linxiq-remote.
+# A private Remote source checkout needs a token with read access to linxiq-remote.
 on:
+  push:
+    branches: [develop]
+    tags: ['v*']
+  pull_request:
+    branches: [develop, main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -9,11 +14,39 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate formal release tag
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          stable='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "$RELEASE_TAG" =~ $stable ]]; then
+            echo "Expected a stable release tag"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "Release tag must point to a commit on main"
+            exit 1
+          fi
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
           cache: pnpm
+      - name: Match release and package versions
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          version=$(node -p 'require("./products/linxiq-computer/package.json").version')
+          if [[ "${RELEASE_TAG##*v}" != "$version" ]]; then
+            echo "Release tag does not match the package version"
+            exit 1
+          fi
       - run: node scripts/sdk-prepare.mjs
         env:
           GH_TOKEN: ${{ secrets.REMOTE_SDK_READ_TOKEN }}

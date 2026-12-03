@@ -89,12 +89,41 @@ const CHECK_EVERY_MS = 10 * 60_000
 const BUSY_RETRY_MS = 2 * 60_000
 const RELEASES = 'linxiq-windows'
 
-/** a newer than b, comparing major.minor.patch. */
+const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+
+/** A stable version follows its prereleases; compare rc.10 and rc.2 numerically. */
 export function newerVersion(a, b) {
-  const parts = value => String(value).split(/[.+-]/).slice(0, 3).map(n => Number.parseInt(n, 10) || 0)
-  const [x, y] = [parts(a), parts(b)]
-  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]
-  return false
+  const [x, y] = [versionPattern.exec(String(a)), versionPattern.exec(String(b))]
+  if (!x || !y) return false
+  for (let i = 1; i <= 3; i++) {
+    if (x[i] !== y[i]) return BigInt(x[i]) > BigInt(y[i])
+  }
+  if (!x[4] || !y[4]) return !x[4] && !!y[4]
+  const [next, current] = [x[4].split('.'), y[4].split('.')]
+  for (let i = 0; i < Math.min(next.length, current.length); i++) {
+    if (next[i] === current[i]) continue
+    const numeric = /^\d+$/
+    const [n, c] = [numeric.test(next[i]), numeric.test(current[i])]
+    if (n && c) {
+      if (BigInt(next[i]) === BigInt(current[i])) continue
+      return BigInt(next[i]) > BigInt(current[i])
+    }
+    if (n !== c) return c
+    return next[i] > current[i]
+  }
+  return next.length > current.length
+}
+
+function installerUrl(base, release) {
+  const local = new URL(`/api/v1/resources/${RELEASES}/${encodeURIComponent(release.version)}/${encodeURIComponent(release.installer)}`, base)
+  if (release.url === undefined || release.url === local.href || release.url === local.pathname) return local
+  if (typeof release.url !== 'string' || !/^\d+\.\d+\.\d+$/.test(release.version) ||
+      release.installer !== `linxiq-setup-${release.version}.exe`) {
+    throw new Error('Expected a stable GitHub release installer')
+  }
+  const expected = `https://github.com/linxiq-dev/linxiq/releases/download/v${release.version}/${release.installer}`
+  if (release.url !== expected) throw new Error('Release installer URL does not match the official GitHub tag')
+  return new URL(release.url)
 }
 
 export function createAutoUpdate({ home, version, server, enabled = () => true, busy = () => false, log = () => {}, platform = process.platform, run = defaultRun, fetch: request = globalThis.fetch }) {
@@ -103,11 +132,12 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
   const later = (ms, fn) => { const timer = setTimeout(fn, ms); timer.unref?.(); timers.push(timer) }
 
   async function download(base, release) {
+    const source = installerUrl(base, release)
     const file = join(dir, release.installer)
     if (existsSync(file) && createHash('sha256').update(readFileSync(file)).digest('hex') === release.sha256) return file
     log(`auto-update: downloading ${release.version}`)
     state = { state: 'downloading', version: release.version }
-    const response = await request(new URL(`/api/v1/resources/${RELEASES}/${encodeURIComponent(release.version)}/${encodeURIComponent(release.installer)}`, base), { signal: AbortSignal.timeout(15 * 60_000) })
+    const response = await request(source, { signal: AbortSignal.timeout(15 * 60_000) })
     if (!response.ok) throw new Error(`downloading ${release.installer}: HTTP ${response.status}`)
     const bytes = Buffer.from(await response.arrayBuffer())
     if (bytes.length > MAX_SIZE) throw new Error(`${release.installer} is larger than ${MAX_SIZE} bytes`)

@@ -33,11 +33,11 @@ development the default server is `http://127.0.0.1:8080`. For a remote host use
 your own HTTPS origin when signing in.
 
 ## Remote SDK / 通用 SDK
-`node scripts/sdk-prepare.mjs` uses the checksum-pinned SDK in `vendor/` when present and otherwise fetches the release from
-[linxiq-remote](https://github.com/linxiq-dev/linxiq-remote). Sign in to GitHub
-CLI before fetching a private release, or run
-`node scripts/sdk-prepare.mjs --archive /path/to/linxiq-remote-sdk-0.1.1-rc.1.tgz`.
-The archive checksum is pinned in `sdk-lock.json`.
+`node scripts/sdk-prepare.mjs` fetches the exact Git commit in `sdk-lock.json` from
+[linxiq-remote](https://github.com/linxiq-dev/linxiq-remote) and copies the shared files listed in `sdk-files.json`.
+For a private checkout, configure Git access or provide a GitHub CLI read token through `GH_TOKEN`.
+Use `--checkout /path/to/linxiq-remote` to read the pinned commit from an existing clone.
+The checksum-pinned legacy archive is available through `--archive /path/to/linxiq-remote-sdk.tgz`.
 
 ## License / 许可
 
