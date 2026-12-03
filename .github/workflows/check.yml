@@ -2,11 +2,7 @@ name: Build Linxiq
 # A private Remote source checkout needs a token with read access to linxiq-remote.
 on:
   push:
-    branches: [develop]
     tags: ['v*']
-  pull_request:
-    branches: [develop, main]
-  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -17,7 +13,6 @@ jobs:
         with:
           fetch-depth: 0
       - name: Validate formal release tag
-        if: github.ref_type == 'tag'
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         shell: bash
@@ -37,7 +32,6 @@ jobs:
           node-version: '24'
           cache: pnpm
       - name: Match release and package versions
-        if: github.ref_type == 'tag'
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         shell: bash
