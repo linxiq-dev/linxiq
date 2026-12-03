@@ -91,6 +91,9 @@ struct Request {
     /// Answer at once and exchange ICE candidates as they appear.
     #[serde(default)]
     trickle: bool,
+    /// ICE-TCP candidates too (false: the viewer reached this computer over UDP).
+    #[serde(default = "default_true")]
+    ice_tcp: bool,
     /// Share this computer's clipboard with the viewer in control. Off where this process cannot reach the person's
     /// clipboard (SYSTEM, linxiq's screen host): a `--clipboard` helper in their session does it.
     #[serde(default = "default_true")]
@@ -228,7 +231,7 @@ fn percent(value: &str) -> String {
     value.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-fn configure_ice(webrtc: &gst::Element, servers: &[IceServer]) {
+fn configure_ice(webrtc: &gst::Element, servers: &[IceServer], ice_tcp: bool) {
     let mut stun_set = false;
     for server in servers {
         let urls = match &server.urls { Urls::One(u) => vec![u.clone()], Urls::Many(v) => v.clone() };
@@ -244,17 +247,26 @@ fn configure_ice(webrtc: &gst::Element, servers: &[IceServer]) {
         }
     }
     if !stun_set { webrtc.set_property("stun-server", None::<String>) }
-    pace_checks(&webrtc.property::<glib::Object>("ice-agent"));
+    let ice = webrtc.property::<glib::Object>("ice-agent");
+    pace_checks(&ice);
+    // The viewer reached this computer over UDP already (its link is on the LAN): no ICE-TCP. Its three host
+    // candidates per address cost libnice a Windows adapter listing each (GetAdaptersAddresses, 3 to 5 ms) before the
+    // first candidate goes out, and their pairs take check ticks.
+    if !ice_tcp && ice.find_property("ice-tcp").is_some_and(writable) { ice.set_property("ice-tcp", false) }
 }
 
-/// libnice sends one connectivity check per Ta tick (20 ms by default) and answers the viewer's checks with its own
-/// on later ticks: a LAN pair behind tunnel pairs took about 190 ms. 5 ms is the smallest Ta RFC 8445 allows; the
-/// viewer (linxiq-view) paces its side the same way.
+fn writable(spec: glib::ParamSpec) -> bool { spec.flags().contains(glib::ParamFlags::WRITABLE) && !spec.flags().contains(glib::ParamFlags::CONSTRUCT_ONLY) }
+
+/// libnice sends one connectivity check per Ta tick (20 ms by default) and nominates on later ticks: three ticks at
+/// least from the viewer's answer to a nominated pair (its first check, the nomination, the check that carries it),
+/// and a timer here fires a little late. 2 ms, below RFC 8445's 5 ms: both ends are ours, on a few pairs, and
+/// retransmissions keep their own 500 ms. DSH_SCREEN_ICE_TA_MS overrides it, to measure. The viewer (linxiq-view)
+/// paces its side the same way.
 fn pace_checks(ice: &glib::Object) {
     if !ice.find_property("agent").is_some_and(|spec| spec.flags().contains(glib::ParamFlags::READABLE)) { return }
     let agent = ice.property::<glib::Object>("agent");
-    let writable = |spec: glib::ParamSpec| spec.flags().contains(glib::ParamFlags::WRITABLE) && !spec.flags().contains(glib::ParamFlags::CONSTRUCT_ONLY);
-    if agent.find_property("stun-pacing-timer").is_some_and(writable) { agent.set_property("stun-pacing-timer", 5u32) }
+    let ta = std::env::var("DSH_SCREEN_ICE_TA_MS").ok().and_then(|ms| ms.parse::<u32>().ok()).unwrap_or(2).clamp(1, 50);
+    if agent.find_property("stun-pacing-timer").is_some_and(writable) { agent.set_property("stun-pacing-timer", ta) }
 }
 
 
@@ -282,6 +294,102 @@ struct Stream {
     audio_state: Arc<Mutex<(String, u64, Option<String>)>>,
     /// This computer's displays and the one streamed, for the viewers' screen menu: { "displays": [...], "display" }.
     screens: serde_json::Value,
+    /// The encoder made its first key unit (a viewer's keyframe is asked for from then on).
+    encoded: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// When a viewer's video goes into its branch (add_peer): from a keyframe, the frames after it kept whole while ICE and
+/// DTLS connect. webrtcbin holds the branch's first RTP packet until DTLS is up; the branch's queue (4 buffers, leaky)
+/// keeps EARLY_FRAMES more behind it, and past those the stream waits for DTLS and a new keyframe as before.
+#[derive(Default)]
+struct Gate(Mutex<GateState>);
+
+#[derive(Default)]
+struct GateState { phase: Phase, after_key: u8, dtls: bool }
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Phase { #[default] Closed, Key, Early, Held, Open }
+
+const EARLY_FRAMES: u8 = 3;
+
+#[cfg(test)]
+mod gate_tests {
+    use super::Gate;
+
+    #[test]
+    fn an_early_keyframe_waits_for_dtls_with_the_frames_after_it() {
+        let gate = Gate::default();
+        assert!(!gate.pass(true), "nothing before the answer");
+        assert!(gate.answered());
+        assert!(!gate.pass(false), "not from a delta frame");
+        assert!(gate.pass(true));
+        assert!(gate.pass(false) && gate.pass(false) && gate.pass(false));
+        assert!(!gate.connected(), "the keyframe is on its way: none asked for");
+        assert!(gate.pass(false));
+    }
+
+    #[test]
+    fn past_the_queue_room_it_waits_for_dtls_and_a_new_keyframe() {
+        let gate = Gate::default();
+        gate.answered();
+        assert!(gate.pass(true));
+        for _ in 0..3 { assert!(gate.pass(false)) }
+        assert!(!gate.pass(false) && !gate.pass(true), "held until DTLS");
+        assert!(gate.connected(), "a new keyframe is asked for");
+        assert!(!gate.pass(false));
+        assert!(gate.pass(true) && gate.pass(false));
+    }
+
+    #[test]
+    fn a_keyframe_after_dtls_opens_it() {
+        let gate = Gate::default();
+        gate.answered();
+        assert!(gate.connected(), "none came: asked for again");
+        assert!(!gate.pass(false));
+        assert!(gate.pass(true) && gate.pass(false) && gate.pass(false) && gate.pass(false) && gate.pass(false));
+    }
+}
+
+impl Gate {
+    fn state(&self) -> std::sync::MutexGuard<'_, GateState> { self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
+
+    /// The answer is out and the branch linked: from the next keyframe. True the first time.
+    fn answered(&self) -> bool {
+        let mut gate = self.state();
+        if gate.phase != Phase::Closed { return false }
+        gate.phase = Phase::Key;
+        true
+    }
+
+    /// DTLS is up. True when a keyframe should be asked for: none is on its way to the viewer.
+    fn connected(&self) -> bool {
+        let mut gate = self.state();
+        gate.dtls = true;
+        match gate.phase {
+            Phase::Early => { gate.phase = Phase::Open; false }
+            Phase::Open => false,
+            Phase::Closed | Phase::Held | Phase::Key => { gate.phase = Phase::Key; true }
+        }
+    }
+
+    /// Everything goes (a second after DTLS, keyframe or not).
+    fn open(&self) { self.state().phase = Phase::Open }
+
+    /// Whether a buffer (a keyframe or not) goes on.
+    fn pass(&self, key: bool) -> bool {
+        let mut gate = self.state();
+        match gate.phase {
+            Phase::Open => true,
+            Phase::Key if key => {
+                gate.phase = if gate.dtls { Phase::Open } else { Phase::Early };
+                gate.after_key = 0;
+                true
+            }
+            Phase::Early if gate.after_key < EARLY_FRAMES => { gate.after_key += 1; true }
+            Phase::Early => { gate.phase = Phase::Held; false }
+            _ => false,
+        }
+    }
 }
 
 struct Peer {
@@ -319,20 +427,22 @@ impl Stream {
     fn peer_id(&self, message: &serde_json::Value) -> String { message["peer"].as_str().map(str::to_string).unwrap_or_else(|| self.first.clone()) }
 
     /// Add a viewer: its webrtcbin answers the offer; the shared H.264 is payloaded for it.
-    fn add_peer(self: &Arc<Self>, id: String, offer_sdp: &str, ice_servers: &[IceServer], trickle: bool) -> Result<()> {
+    fn add_peer(self: &Arc<Self>, id: String, offer_sdp: &str, ice_servers: &[IceServer], trickle: bool, ice_tcp: bool) -> Result<()> {
         let offer = read_offer(offer_sdp)?;
         let (pt, twcc_id, ssrc) = (offer.payload_type, offer.twcc_id, new_ssrc());
         let with_audio = offer.audio.is_some() && audio_source_available();
+        // The sound's capture (WASAPI) starts alongside: made while the offer is applied it held the answer, and the
+        // gathering after it, about 7 ms. Its branch takes the tee once it is there.
+        if with_audio { let stream = self.clone(); std::thread::spawn(move || { let _ = stream.audio_tee(); }); }
         let rtp_caps = format!("application/x-rtp,media=video,encoding-name=H264,payload={pt},clock-rate=90000,packetization-mode=(string)1,ssrc=(uint){ssrc}");
         let webrtc = gst::ElementFactory::make("webrtcbin").name(format!("w-{id}")).build().context("webrtcbin (gst-plugins-bad webrtc)")?;
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
-        configure_ice(&webrtc, ice_servers);
-        // This viewer's video starts at a keyframe made once DTLS is up. Before, webrtcbin holds the first RTP packet
-        // and the queue drops what follows, so the viewer got stale delta frames first, dropped them and asked for a
-        // keyframe (about 65 ms more). Nothing goes to it until DTLS (gate 0), then from the next keyframe (gate 1),
-        // asked for already when ICE connects (DTLS takes a few ms more), again when DTLS is up, and taken as it comes
-        // after a second whatever it is (the viewer asks for one itself then).
-        let gate = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        configure_ice(&webrtc, ice_servers, ice_tcp);
+        // This viewer's video starts at a keyframe (Gate). The one asked for with the answer goes into its branch at
+        // once and waits there, with the frames after it, while ICE and DTLS connect: webrtcbin holds the first RTP
+        // packet until DTLS is up, then sends them together. Waiting for DTLS to ask for one cost a capture and an
+        // encode (about 25 ms) after it.
+        let gate = Arc::new(Gate::default());
         let stream = Arc::downgrade(self);
         let keyframe = move || {
             let stream = stream.clone();
@@ -340,20 +450,15 @@ impl Stream {
         };
         {
             let (gate, keyframe) = (gate.clone(), keyframe.clone());
+            let connected = std::sync::atomic::AtomicBool::new(false);
             webrtc.connect_notify(Some("connection-state"), move |w, _| {
                 if w.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state") == gst_webrtc::WebRTCPeerConnectionState::Connected
-                    && gate.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    keyframe();
+                    && !connected.swap(true, Ordering::AcqRel) {
+                    if gate.connected() { keyframe() }
+                    // After a second it goes whatever it is (the viewer asks for a keyframe itself then).
                     let gate = gate.clone();
-                    glib::timeout_add_once(std::time::Duration::from_secs(1), move || gate.store(2, Ordering::Release));
+                    glib::timeout_add_once(std::time::Duration::from_secs(1), move || gate.open());
                 }
-            });
-        }
-        {
-            let asked = std::sync::atomic::AtomicBool::new(false);
-            webrtc.connect_notify(Some("ice-connection-state"), move |w, _| {
-                use gst_webrtc::WebRTCICEConnectionState::{Completed, Connected};
-                if matches!(w.property::<gst_webrtc::WebRTCICEConnectionState>("ice-connection-state"), Connected | Completed) && !asked.swap(true, Ordering::AcqRel) { keyframe() }
             });
         }
         if !self.local_addresses.is_empty() {
@@ -449,6 +554,7 @@ impl Stream {
         let stream = self.clone();
         let peer = id.clone();
         let webrtc_for_answer = webrtc.clone();
+        let (keyframe_for_answer, encoded) = (keyframe.clone(), self.encoded.clone());
         let on_remote = gst::Promise::with_change_func(move |reply| {
             let webrtc = webrtc_for_answer.clone();
             if let Ok(Some(reply)) = reply {
@@ -472,10 +578,9 @@ impl Stream {
                 stream.pipeline.add(&media)?;
                 {
                     let gate = gate.clone();
-                    media.static_pad("sink").context("payloader input")?.add_probe(gst::PadProbeType::BUFFER, move |_, info| match gate.load(Ordering::Acquire) {
-                        2 => gst::PadProbeReturn::Ok,
-                        1 if info.buffer().is_some_and(|buffer| !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)) => { gate.store(2, Ordering::Release); gst::PadProbeReturn::Ok }
-                        _ => gst::PadProbeReturn::Drop,
+                    media.static_pad("sink").context("payloader input")?.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                        let key = info.buffer().is_some_and(|buffer| !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT));
+                        if gate.pass(key) { gst::PadProbeReturn::Ok } else { gst::PadProbeReturn::Drop }
                     });
                 }
                 if let Some(id) = twcc_id {
@@ -523,6 +628,9 @@ impl Stream {
                 let Some(answer) = answer else { emit(json!({ "type": "error", "peer": peer_for_answer, "message": "webrtcbin produced no answer" })); return };
                 webrtc_for_local.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
                 for (source, sink) in &links { if let Err(error) = source.link(sink) { emit(json!({ "type": "error", "peer": peer_for_answer, "message": format!("linking the viewer's stream: {error:?}") })) } }
+                // Its first keyframe: asked for now (a new encoder's first frame is one anyway), and waiting in the
+                // branch for DTLS.
+                if gate.answered() && encoded.load(Ordering::Acquire) { keyframe_for_answer() }
                 // Trickle: at once, from here (the main loop may be busy); otherwise once gathered or after 3 s.
                 if trickle { send(Some(answer)) }
                 else { glib::timeout_add_once(std::time::Duration::from_secs(3), move || send(None)); }
@@ -738,13 +846,16 @@ fn run() -> Result<()> {
     let pipeline = gst::parse::launch(&chain).context("building the capture and encoder chain")?.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline"))?;
     let tee = pipeline.by_name("t").context("tee")?;
     if let Some(context) = warm.as_ref().and_then(shared_device) { pipeline.set_context(&context) }
+    let encoded = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if let Some(enc) = pipeline.by_name("enc") {
         for (pad_name, stage) in [("sink", "firstCapturedAtEncoder"), ("src", "firstKeyUnit")] {
             if let Some(pad) = enc.static_pad(pad_name) {
+                let encoded = encoded.clone();
                 pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                     if pad_name == "src" && info.buffer().is_none_or(|b| b.flags().contains(gst::BufferFlags::DELTA_UNIT) || b.pts().is_none()) {
                         return gst::PadProbeReturn::Ok
                     }
+                    if pad_name == "src" { encoded.store(true, Ordering::Release) }
                     emit(json!({ "type": "startup", "stage": stage, "ms": start.elapsed().as_millis() as u64 }));
                     gst::PadProbeReturn::Remove
                 });
@@ -767,7 +878,7 @@ fn run() -> Result<()> {
         min_bps: request.min_kbps * 1000, max_bps: request.max_kbps * 1000, start_bps: request.start_kbps * 1000,
         congestion_control: request.congestion_control, relay_only: request.relay_only, local_addresses: request.local_addresses.clone(),
         input: input::Input::start(), peers: Mutex::new(Default::default()), first: first.clone(), audio: Mutex::new(None), audio_state: Arc::new(Mutex::new((String::new(), 0, None))),
-        screens,
+        screens, encoded,
     });
 
     let main_loop = glib::MainLoop::new(None, false);
@@ -803,7 +914,7 @@ fn run() -> Result<()> {
     #[cfg(windows)]
     shud::start();
     let clipboard = request.clipboard.then(|| clip::Clip::start(stream.input.clone()));
-    stream.add_peer(first, &request.offer.sdp, &request.ice_servers, request.trickle)?;
+    stream.add_peer(first, &request.offer.sdp, &request.ice_servers, request.trickle, request.ice_tcp)?;
 
     // Stats every 2 s; stdin closing ends the stream.
     {
@@ -863,9 +974,9 @@ fn run() -> Result<()> {
                             let stream = stream.clone();
                             let offer = message["offer"]["sdp"].as_str().unwrap_or("").to_string();
                             let servers: Vec<IceServer> = serde_json::from_value(message["iceServers"].clone()).unwrap_or_default();
-                            let trickle = message["trickle"] == true;
+                            let (trickle, ice_tcp) = (message["trickle"] == true, message["iceTcp"] != false);
                             glib::MainContext::default().invoke(move || {
-                                if let Err(error) = stream.add_peer(peer.clone(), &offer, &servers, trickle) { emit(json!({ "type": "error", "peer": peer, "message": format!("{error:#}") })) }
+                                if let Err(error) = stream.add_peer(peer.clone(), &offer, &servers, trickle, ice_tcp) { emit(json!({ "type": "error", "peer": peer, "message": format!("{error:#}") })) }
                             });
                         }
                         Some("peer-close") => { let stream = stream.clone(); glib::MainContext::default().invoke(move || stream.remove_peer(&peer)); }

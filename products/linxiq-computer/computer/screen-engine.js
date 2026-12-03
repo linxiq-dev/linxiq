@@ -362,7 +362,7 @@ export const SCREEN_QUALITY = {
 const officeBalanced = { fps: 30, maxWidth: 2560, startKbps: 4000, maxKbps: 12000 }
 const encoderPreference = environment => (environment.DSH_SCREEN_ENCODER ?? process.env.DSH_SCREEN_ENCODER)?.trim() || undefined
 
-export async function openScreenStream({ offer, iceServers = [], environment = {}, fps: askedFps, maxWidth: askedWidth, startKbps: askedStart, minKbps = 300, maxKbps: askedMax, sourceKind = 'desktop', trickle = false, inlineCandidates = false, officeProfile = false, quality, display, organization = false, exchangeFiles = true } = {}, binary = screenEngineBinary()) {
+export async function openScreenStream({ offer, iceServers = [], environment = {}, fps: askedFps, maxWidth: askedWidth, startKbps: askedStart, minKbps = 300, maxKbps: askedMax, sourceKind = 'desktop', trickle = false, inlineCandidates = false, officeProfile = false, quality, display, organization = false, exchangeFiles = true, iceTcp = true } = {}, binary = screenEngineBinary()) {
   if (!binary) throw new Error('The screen streaming driver (dsh-screen) is not installed')
   if (!offer || offer.type !== 'offer' || typeof offer.sdp !== 'string' || offer.sdp.length > 100_000) throw new Error('Invalid WebRTC offer')
   if (streams.size >= LIMIT) throw new Error('Too many video streams')
@@ -392,10 +392,12 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
     const answer = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`The screen streaming driver did not answer in time${proc.stderr?.trim() ? ` (${proc.stderr.trim().split('\n').slice(-3).join(' ')})` : ''}`)), OPEN_TIMEOUT_MS)
       proc.pending.set(id, { resolve: value => { clearTimeout(timer); resolve(value) }, reject: error => { clearTimeout(timer); reject(error) } })
-      if (join) write(proc, { type: 'peer', peer: id, offer: { sdp: offer.sdp }, iceServers, trickle })
+      // iceTcp false: the viewer reached this computer over UDP (its link is on the LAN), so no ICE-TCP candidates.
+      const tcp = iceTcp === false ? { iceTcp: false } : {}
+      if (join) write(proc, { type: 'peer', peer: id, offer: { sdp: offer.sdp }, iceServers, trickle, ...tcp })
       // Encoder: hardware first (NVENC, Quick Sync, AMF, VA-API, VideoToolbox), then x264;
       // DSH_SCREEN_ENCODER=software|hardware|nvenc|qsv|amf|va|vtenc|x264|openh264 narrows the choice.
-      else write(proc, { offer: { sdp: offer.sdp }, source, fps, maxWidth, startKbps, minKbps, maxKbps, iceServers, peer: id, trickle, ...(localAddresses.length ? { localAddresses } : {}), ...(office ? { softwareMaxWidth: 1920 } : {}), ...(proc.onScreenHost ? { clipboard: false } : {}), ...(encoderPreference(environment) ? { encoder: encoderPreference(environment) } : {}) })
+      else write(proc, { offer: { sdp: offer.sdp }, source, fps, maxWidth, startKbps, minKbps, maxKbps, iceServers, peer: id, trickle, ...tcp, ...(localAddresses.length ? { localAddresses } : {}), ...(office ? { softwareMaxWidth: 1920 } : {}), ...(proc.onScreenHost ? { clipboard: false } : {}), ...(encoderPreference(environment) ? { encoder: encoderPreference(environment) } : {}) })
     })
     steps.answered = since()
     if (!join) {
@@ -424,11 +426,30 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
  * LINXIQ_SCREEN_ALL_INTERFACES=1 gathers on every interface again.
  */
 let screenAddresses = async () => []
-export function setScreenAddresses(provider) { screenAddresses = provider }
-async function addressesFor(iceServers) {
-  if (process.env.LINXIQ_SCREEN_ALL_INTERFACES === '1') return []
+export function setScreenAddresses(provider) { screenAddresses = provider; recentAddresses = undefined }
+async function lookUpAddresses(iceServers) {
   try { return (await screenAddresses(iceServers) ?? []).filter(address => typeof address === 'string' && /^\d{1,3}(\.\d{1,3}){3}$/.test(address)).slice(0, 4) }
   catch { return [] }
+}
+/**
+ * The lookup (a route lookup and the interface list: 6 to 8 ms on Windows) is made when a viewer asks for the video's
+ * features, just before it offers (warmScreenAddresses), for the ICE servers of the stream before; a stream opened within
+ * ADDRESSES_REUSE_MS of a lookup for its ICE servers takes that one. A video restarted later, maybe on another network,
+ * looks them up again.
+ */
+const ADDRESSES_REUSE_MS = 2_000
+let recentAddresses // { key, at, iceServers, addresses }
+const addressesKey = iceServers => JSON.stringify((Array.isArray(iceServers) ? iceServers : []).map(server => server?.urls ?? null))
+async function addressesFor(iceServers) {
+  if (process.env.LINXIQ_SCREEN_ALL_INTERFACES === '1') return []
+  const key = addressesKey(iceServers)
+  if (recentAddresses?.key !== key || performance.now() - recentAddresses.at > ADDRESSES_REUSE_MS) recentAddresses = { key, at: performance.now(), iceServers, addresses: lookUpAddresses(iceServers) }
+  return recentAddresses.addresses
+}
+export function warmScreenAddresses() {
+  if (process.env.LINXIQ_SCREEN_ALL_INTERFACES === '1' || !recentAddresses || performance.now() - recentAddresses.at < 200) return
+  const { key, iceServers } = recentAddresses
+  recentAddresses = { key, at: performance.now(), iceServers, addresses: lookUpAddresses(iceServers) }
 }
 
 /**

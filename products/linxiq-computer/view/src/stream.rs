@@ -105,7 +105,7 @@ pub fn warm_decoder() {
     }); });
 }
 
-fn configure_ice(webrtc: &gst::Element, servers: &Value) {
+fn configure_ice(webrtc: &gst::Element, servers: &Value, ice_tcp: bool) {
     let percent = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
     let mut stun = false;
     for server in servers.as_array().into_iter().flatten() {
@@ -120,18 +120,29 @@ fn configure_ice(webrtc: &gst::Element, servers: &Value) {
             }
         }
     }
-    pace_checks(&webrtc.property::<gst::glib::Object>("ice-agent"));
+    let ice = webrtc.property::<gst::glib::Object>("ice-agent");
+    pace_checks(&ice);
+    // The link to the other computer is on the LAN, over UDP: no ICE-TCP candidates or pairs (dsh-screen leaves them
+    // out too, saving a Windows adapter listing per candidate there).
+    if !ice_tcp && ice.find_property("ice-tcp").is_some_and(writable) { ice.set_property("ice-tcp", false) }
 }
 
-/// libnice sends one connectivity check per Ta tick (20 ms by default, about 30 ms seen on macOS) and nominates on
-/// later ticks: the LAN pair, checked after two tunnel pairs, was nominated about 190 ms after the answer. 5 ms is the
-/// smallest Ta RFC 8445 allows. dsh-screen paces its side the same way.
+fn writable(spec: gst::glib::ParamSpec) -> bool {
+    use gst::glib::ParamFlags;
+    spec.flags().contains(ParamFlags::WRITABLE) && !spec.flags().contains(ParamFlags::CONSTRUCT_ONLY)
+}
+
+/// libnice sends one connectivity check per Ta tick (20 ms by default) and nominates on later ticks: three ticks at
+/// least from the answer to a nominated pair (the first check, the nomination, the check that carries it), each about
+/// 2.5 ms late on macOS (5 ms ticked every 7.5 ms). 2 ms, below RFC 8445's 5 ms: both ends are ours, on a few pairs,
+/// and retransmissions keep their own 500 ms. LINXIQ_VIEW_ICE_TA_MS overrides it, to measure. dsh-screen paces its
+/// side the same way.
 fn pace_checks(ice: &gst::glib::Object) {
     use gst::glib::ParamFlags;
     if !ice.find_property("agent").is_some_and(|spec| spec.flags().contains(ParamFlags::READABLE)) { return }
     let agent = ice.property::<gst::glib::Object>("agent");
-    let writable = |spec: gst::glib::ParamSpec| spec.flags().contains(ParamFlags::WRITABLE) && !spec.flags().contains(ParamFlags::CONSTRUCT_ONLY);
-    if agent.find_property("stun-pacing-timer").is_some_and(writable) { agent.set_property("stun-pacing-timer", 5u32) }
+    let ta = std::env::var("LINXIQ_VIEW_ICE_TA_MS").ok().and_then(|ms| ms.parse::<u32>().ok()).unwrap_or(2).clamp(1, 50);
+    if agent.find_property("stun-pacing-timer").is_some_and(writable) { agent.set_property("stun-pacing-timer", ta) }
 }
 
 /// Where the remote computer's answer and candidates go: a receiver's webrtcbin.
@@ -153,7 +164,7 @@ impl Signaling {
 }
 
 impl Receiver {
-    /// Build the pipeline for the runtime's init message (`iceServers`, `localAddresses`, `trickle`, `jitterMs`) and start
+    /// Build the pipeline for the runtime's init message (`iceServers`, `localAddresses`, `trickle`, `jitterMs`, `iceTcp`) and start
     /// gathering; `offer` is called once with the complete offer SDP.
     pub fn start(init: &Value, generation: u64, on_frame: impl Fn(Frame) + Send + Sync + 'static, offer: impl Fn(String) + Send + Sync + 'static) -> Result<Receiver> {
         let (ice_servers, local_addresses, trickle) = (&init["iceServers"], &init["localAddresses"], init["trickle"].as_bool() == Some(true));
@@ -166,7 +177,7 @@ impl Receiver {
         let jitter = std::env::var("LINXIQ_VIEW_JITTER_MS").ok().and_then(|ms| ms.parse::<u64>().ok())
             .or_else(|| init["jitterMs"].as_u64()).unwrap_or(30).min(1000) as u32;
         webrtc.set_property("latency", jitter);
-        configure_ice(&webrtc, ice_servers);
+        configure_ice(&webrtc, ice_servers, init["iceTcp"] != false);
         // Only these local addresses (the physical interfaces the runtime picked), when given: not every tunnel and
         // IPv6 address paired with the remote ones and checked in turn.
         let addresses: Vec<&str> = local_addresses.as_array().into_iter().flatten().filter_map(Value::as_str).collect();

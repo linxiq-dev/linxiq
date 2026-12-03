@@ -403,8 +403,12 @@ class Session {
     let mode
     try { mode = this.remote?.client.getStats().mode } catch { /* not connected */ }
     const jitterMs = mode === 'LAN' ? 10 : 30
+    // That link reached the other computer over UDP on the LAN: the video gathers no ICE-TCP candidates, here or there
+    // (screenRtcOpen), where each cost a Windows host an adapter listing before its first candidate went out.
+    this.videoUdp = mode === 'LAN'
     return { type: 'init', generation: this.generation, title: this.device.name, deviceId: this.device.deviceId, platform: this.device.platform, iceServers: this.iceServers,
-      trickle: this.trickle, power: this.power ?? [], canControl: this.canControl, fileExchange: this.fileExchange, jitterMs, ...(localAddresses.length ? { localAddresses } : {}) }
+      trickle: this.trickle, power: this.power ?? [], canControl: this.canControl, fileExchange: this.fileExchange, jitterMs, ...(localAddresses.length ? { localAddresses } : {}),
+      ...(this.videoUdp ? { iceTcp: false } : {}) }
   }
 
   /** Keeps the remote stream; its answer carries the remote candidates gathered since (trickle). */
@@ -464,6 +468,7 @@ class Session {
   async openVideo(sdp, generation, { display, quality } = {}) {
     const stale = () => generation !== (this.generation ?? 0) || this.closed
     const opened = await this.rpc('screenRtcOpen', { viewId: this.viewId, offer: { type: 'offer', sdp }, owner: this.videoOwner, previousOwner: this.previousOwner, iceServers: this.iceServers, trickle: this.trickle, inlineCandidates: true, officeProfile: process.env.LINXIQ_OFFICE_PROFILE === '1',
+      ...(this.videoUdp ? { iceTcp: false } : {}),
       ...(typeof display === 'string' ? { display } : {}), ...(typeof quality === 'string' ? { quality } : {}) })
     if (stale()) return
     if (this.previousOwner) {
