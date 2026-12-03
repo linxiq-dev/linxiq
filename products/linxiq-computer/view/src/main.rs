@@ -64,8 +64,10 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId, WindowLevel};
+
+const MIN_VIEW_SIZE: LogicalSize<f64> = LogicalSize::new(420.0, 240.0);
 
 enum Event {
     Line(Value),
@@ -147,6 +149,8 @@ struct Screen {
     holder: String,
     who: Option<String>,
     agent_step: Option<String>,
+    assistance: Value,
+    takeover_blocked: bool,
     /// Connecting, switching display or quality, reconnecting: shown until the picture is back.
     phase: String,
     phase_frames: u64,
@@ -167,6 +171,7 @@ struct Screen {
     keys: HashSet<String>,
     /// Keys held here (for the window's own Ctrl+Alt shortcuts), and the shortcut keys not sent.
     held: HashSet<String>,
+    modifiers: ModifiersState,
     swallowed: HashSet<String>,
     buttons: HashSet<&'static str>,
     scroll: (f64, f64),
@@ -213,9 +218,9 @@ impl Screen {
             std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(2)); if proxy.send_event(Event::Tick).is_err() { return } });
         }
         Screen { proxy, gfx: None, video: None, receiver: None, slot: Arc::new(Mutex::new(None)), title: "远程桌面".into(), device_id: String::new(), remote_platform: String::new(),
-            control: false, input_ready: false, can_control: true, file_exchange: true, holder: "none".into(), who: None, agent_step: None, phase: "正在连接…".into(), phase_frames: 0, error: None, stats: json!({}), shown: 0, generation: 0, first_presented: false, first_dequeued: false, upload_base_ns: 0, shown_base: 0,
+            control: false, input_ready: false, can_control: true, file_exchange: true, holder: "none".into(), who: None, agent_step: None, assistance: Value::Null, takeover_blocked: false, phase: "正在连接…".into(), phase_frames: 0, error: None, stats: json!({}), shown: 0, generation: 0, first_presented: false, first_dequeued: false, upload_base_ns: 0, shown_base: 0,
             last_tick: (Instant::now(), 0, 0, 0), fps: 0.0, kbps: 0.0, audio_kbps: 0.0,
-            cursor: None, keys: HashSet::new(), held: HashSet::new(), swallowed: HashSet::new(), buttons: HashSet::new(), scroll: (0.0, 0.0), sized: false, cmd_as_ctrl: false,
+            cursor: None, keys: HashSet::new(), held: HashSet::new(), modifiers: ModifiersState::empty(), swallowed: HashSet::new(), buttons: HashSet::new(), scroll: (0.0, 0.0), sized: false, cmd_as_ctrl: false,
             focused: true, remote_cursor: "default".into(), clipboard: Arc::new(Mutex::new(0)), transfers: Vec::new(), offer: None, notices: Vec::new(),
             prefs: Prefs::load(), power: Vec::new(), displays: Vec::new(), display: None, quality: "balanced".into(), encoder: None, hardware_encoder: false,
             files_open: false, help_open: false, confirm: None, bar_until: None, bar_hovered: false, want_screenshot: false, wake_at: None, quit: false }
@@ -303,6 +308,8 @@ impl Screen {
                 self.holder = message["holder"].as_str().unwrap_or(if control { "me" } else { "none" }).to_string();
                 self.who = message["who"].as_str().map(String::from);
                 self.agent_step = message["agentStep"].as_str().map(String::from);
+                self.assistance = message["assistance"].clone();
+                self.takeover_blocked = message["takeoverBlocked"] == true;
                 // Taking control is coming back to this window: the copy made here before goes along.
                 if gained { self.send_clipboard() }
                 self.sync_capture();
@@ -421,7 +428,9 @@ impl Screen {
     /// first, everything else to the remote computer while in control.
     fn on_key(&mut self, name: String, down: bool) {
         let name = if self.cmd_as_ctrl { name.replace("Meta", "Control") } else { name };
-        if down { self.held.insert(name.clone()); } else { self.held.remove(&name); }
+        if down {
+            if !self.held.insert(name.clone()) { return; }
+        } else { self.held.remove(&name); }
         if down && self.shortcut(&name) { self.swallowed.insert(name); return }
         if !down && self.swallowed.remove(&name) { return }
         self.key(name, down);
@@ -431,7 +440,8 @@ impl Screen {
     /// screen) or M (the menu bar). True when the key was one of them (it is not sent).
     fn shortcut(&mut self, name: &str) -> bool {
         let held = |a: &str, b: &str| self.held.contains(a) || self.held.contains(b);
-        if !(held("ControlLeft", "ControlRight") && held("AltLeft", "AltRight")) { return false }
+        if !(self.modifiers.control_key() || held("ControlLeft", "ControlRight")) ||
+            !(self.modifiers.alt_key() || held("AltLeft", "AltRight")) { return false }
         match name {
             "KeyH" => self.toggle_control(),
             "ArrowRight" => self.next_display(1),
@@ -459,9 +469,28 @@ impl Screen {
         for code in codes.iter().rev() { self.send(json!({ "t": "k", "c": code, "d": 0 })) }
     }
 
+    fn wants_takeover(&self) -> bool {
+        !self.control || self.assistance["phase"] == "pending"
+    }
+
+    fn can_toggle_control(&self) -> bool {
+        if !self.can_control || self.assistance["claiming"] == true { return false; }
+        match self.assistance["phase"].as_str() {
+            Some("pending") => self.assistance["canClaim"] == true,
+            Some("preparing") => false,
+            Some("claimed") => self.control,
+            _ => self.control || !self.takeover_blocked,
+        }
+    }
+
     fn toggle_control(&mut self) {
-        if !self.can_control { return }
-        if self.control { self.release_all(); emit(json!({ "type": "control", "take": false })) } else { emit(json!({ "type": "control", "take": true })) }
+        if !self.can_toggle_control() { return; }
+        let take = self.wants_takeover();
+        let assistance = if self.assistance["id"].is_string() {
+            json!({"id": self.assistance["id"], "revision": self.assistance["revision"]})
+        } else { Value::Null };
+        if !take { self.release_all(); }
+        emit(json!({"type":"control", "take":take, "assistance":assistance}));
     }
 
     fn toggle_fullscreen(&self) {
@@ -651,7 +680,12 @@ impl Screen {
                         let m = monitor.size();
                         let height = (m.height as f64 * 0.85 - f64::from(top_inset)).max(1.0);
                         let scale = (m.width as f64 * 0.85 / w as f64).min(height / h as f64).min(1.0);
-                        let _ = window.request_inner_size(winit::dpi::PhysicalSize::new((w as f64 * scale) as u32, (h as f64 * scale) as u32 + top_inset));
+                        // Programmatic first-frame sizing can bypass the OS minimum on macOS.
+                        // Keep room for takeover even when the encoded picture is very small.
+                        let min = MIN_VIEW_SIZE.to_physical::<u32>(window.scale_factor());
+                        let width = ((w as f64 * scale) as u32).max(min.width).min(m.width);
+                        let height = ((h as f64 * scale) as u32 + top_inset).max(min.height).min(m.height);
+                        let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
                     }
                 }
                 window.request_redraw();
@@ -674,7 +708,7 @@ impl ApplicationHandler<Event> for Screen {
         ctx.set_theme(egui::ThemePreference::Dark);
         ctx.set_visuals(egui::Visuals::dark());
         let window = window(event_loop, &format!("{} · 灵栖远程", self.title), LogicalSize::new(1280.0, 760.0));
-        window.set_min_inner_size(Some(LogicalSize::new(420.0, 240.0)));
+        window.set_min_inner_size(Some(MIN_VIEW_SIZE));
         if self.prefs.on_top { window.set_window_level(WindowLevel::AlwaysOnTop) }
         match Gfx::new(window, ctx, true) {
             Ok(gfx) => { self.video = Some(video::Video::new(&gfx.device, gfx.config.format)); self.gfx = Some(gfx); capture::install(self.proxy.clone()) }
@@ -715,7 +749,8 @@ impl ApplicationHandler<Event> for Screen {
                 }
             }
             WindowEvent::CursorLeft { .. } => self.cursor = None,
-            WindowEvent::Focused(focused) => { self.focused = *focused; self.sync_capture(); if *focused { self.send_clipboard() } else { self.held.clear(); self.swallowed.clear() } }
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::Focused(focused) => { self.focused = *focused; self.sync_capture(); if *focused { self.send_clipboard() } else { self.held.clear(); self.swallowed.clear(); self.modifiers = ModifiersState::empty(); } }
             // Dropped files and folders go to the remote desktop (the runtime sends them, while in control).
             WindowEvent::DroppedFile(path) => emit(json!({ "type": "drop", "paths": [path.to_string_lossy()] })),
             WindowEvent::KeyboardInput { event, .. } => {

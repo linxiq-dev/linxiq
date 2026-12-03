@@ -20,7 +20,7 @@ function render(status) {
   $('reconnect').hidden = status.connected
 }
 
-/** The tabs an assistant operates, each with the person's buttons (停止, 暂停/继续, 交还, 终止远控). */
+/** The tabs an assistant operates, each with the person's buttons (接管, 交还给 AI, 结束远控). */
 function renderOps(ops) {
   $('ops').replaceChildren(...ops.map(op => {
     const item = document.createElement('div')

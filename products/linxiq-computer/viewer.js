@@ -118,7 +118,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
   }
 
   /** `control: false` opens without taking the remote screen (仅查看); the toolbar can take it later. */
-  async function open(nameOrId, { control = true, focusOnly = false } = {}) {
+  async function open(nameOrId, { control = true, focusOnly = false, assistance } = {}) {
     if (focusOnly) {
       const existing = sessions.get(nameOrId)
       if (!existing || existing.closed) throw new Error('此会话已关闭，请重新连接')
@@ -131,6 +131,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     if (removing.has(device.deviceId)) throw new Error('设备正在移除')
     const existing = sessions.get(device.deviceId)
     if (existing && !existing.closed) {
+      if (assistance) existing.offerHelp(assistance)
       existing.send({ type: 'focus' })
       return { deviceId: device.deviceId, name: device.name, already: true }
     }
@@ -138,6 +139,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     const session = new Session({ link, device, name, log, started, control: control && process.env.LINXIQ_VIEW_ONLY !== '1',
       onPresented: mode => onPresented(device.physicalDeviceId ?? device.deviceId, mode), onClose: () => { if (sessions.get(device.deviceId) === session) sessions.delete(device.deviceId) } })
     sessions.set(device.deviceId, session)
+    if (assistance) session.offerHelp(assistance)
     try { await session.start() } catch (error) { session.close(error.message); throw error }
     return { deviceId: device.deviceId, name: device.name, session }
   }
@@ -166,6 +168,18 @@ class Session {
   }
 
   get videoOwner() { return `${this.owner}:${this.generation}` }
+
+  offerHelp(invitation) {
+    if (invitation.phase === 'cancelled') {
+      if (this.invitation?.phase !== 'preparing' || this.invitation.deliveryId !== invitation.deliveryId) return
+      this.invitation = null
+    } else {
+      if (invitation.phase === 'preparing' && this.lastHolderStatus?.handoff?.id && this.lastHolderStatus.handoff.id === this.invitation?.id) return
+      this.autoControl = false
+      this.invitation = invitation
+    }
+    if (this.lastHolderStatus) this.state(this.lastHolderStatus)
+  }
 
   rpc(method, request, timeoutMs = RPC_MS) {
     return this.remote.client.rpc(`deviceTools/${method}`, { request }, undefined, { timeoutMs })
@@ -240,7 +254,16 @@ class Session {
     this.power = Array.isArray(opened.power) ? opened.power.filter(action => typeof action === 'string') : []
     at('screenOpen')
     this.mark('screenOpen')
-    if (!opened.video) throw new Error(`${this.device.name} 没有安装屏幕视频组件（dsh-screen），只能用截图预览`)
+    if (this.invitation) {
+      // Deliver the request in viewer chrome immediately; the video/input connection can take seconds.
+      this.state(await this.rpc('screenHolder', { viewId: this.viewId, action: 'state' }))
+      if (!this.following) { this.following = true; void this.follow() }
+    }
+    if (!opened.video) {
+      if (!this.invitation) throw new Error(`${this.device.name} 没有安装屏幕视频组件（dsh-screen），只能用截图预览`)
+      this.send({ type: 'notice', text: '目标电脑的视频组件不可用，仍可在目标电脑本机处理求助。' })
+      return
+    }
     // Trickle ICE (dsh-screen 0.5.0+): the offer goes out before gathering ends; candidates follow.
     const [iceServers, features] = await Promise.all([
       ice,
@@ -431,7 +454,18 @@ class Session {
       if (this.channel?.readyState === 'open') for (const piece of pieces) this.channel.send(piece)
       else this.pendingClipboard = pieces
     } else if (message.type === 'control') {
-      await this.take(message.take === true)
+      const active = this.lastHolderStatus?.handoff
+      // Legacy toolbar and keyboard messages omit the field. Resolve those from the
+      // invitation of this view only. New controls explicitly mark ordinary clicks as null.
+      const help = Object.hasOwn(message, 'assistance') ? message.assistance
+        : active?.id && active.id === this.invitation?.id && (message.take || active.phase === 'claimed') ? active : null
+      if (help && this.claiming?.id === help.id && this.claiming?.revision === help.revision) return
+      if (help) { this.claiming = help; if (this.lastHolderStatus) this.state(this.lastHolderStatus) }
+      try { await this.take(message.take === true, help) }
+      catch (error) { this.send({ type: 'notice', error: true, text: error.message }) }
+      finally {
+        if (help && this.claiming === help) { this.claiming = null; if (this.lastHolderStatus) this.state(this.lastHolderStatus) }
+      }
     } else if (message.type === 'video') {
       // Keep the latest selection if another menu click arrives during negotiation.
       if (typeof message.display === 'string') this.selection = { ...this.selection, display: message.display }
@@ -537,30 +571,51 @@ class Session {
     }
   }
 
-  async take(take) {
+  async take(take, assistance) {
     if (take && !this.canControl) { this.send({ type: 'notice', text: '此组织共享仅允许查看' }); return }
-    this.autoControl = take
+    const active = this.lastHolderStatus?.handoff
+    if (assistance && (assistance.id !== this.invitation?.id || active?.id !== assistance.id || active.revision !== assistance.revision)) throw new Error('求助已更新，请查看当前状态')
+    if (!assistance && (take && (active?.phase || this.invitation?.phase === 'preparing') ||
+        !take && this.control && active?.phase === 'claimed')) throw new Error('求助已更新，请查看当前状态')
+    const ticket = this.invitation?.ticket
+    this.autoControl = take && !assistance
     const intent = this.intent = (this.intent ?? 0) + 1
     const generation = this.generation
     if (take) {
       if (!this.videoOpen) return
       await this.ensureInput()
+      if (assistance) {
+        const deadline = Date.now() + 8000
+        while (!this.closed && this.generation === generation && this.intent === intent && this.channel?.readyState !== 'open' && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 80))
+        }
+        if (this.channel?.readyState !== 'open') throw new Error('输入通道尚未就绪，请重试接手')
+      }
       if (this.closed || this.generation !== generation || this.intent !== intent) return
     }
-    const result = await this.rpc('screenHolder', { viewId: this.viewId, action: take ? 'take' : 'release', from: this.name })
+    const result = await this.rpc('screenHolder', { viewId: this.viewId, action: take ? 'take' : 'release', from: this.name,
+      ...(assistance ? { assistance: { id: assistance.id, revision: assistance.revision, ticket } } : {}) })
     if (!this.closed && intent === this.intent) this.state(result)
   }
 
   state(status) {
+    if (Number.isSafeInteger(status.version) && status.version < this.lastHolderStatus?.version) return
+    this.lastHolderStatus = status
     const control = status?.holder === 'human' && status?.human?.viewer === this.viewId
     this.control = control
     if (control) { this.mark('holder'); this.inputReady() }
     // Who holds the screen, for the window's 控制 menu: a person (this window or another), the Agent and its step, or nobody.
     this.holderState = { holder: control ? 'me' : status?.holder === 'human' ? 'person' : status?.agent?.active ? 'agent' : 'none',
       ...(status?.holder === 'human' && !control ? { who: String(status.human?.from ?? '其他人').slice(0, 60) } : {}),
-      ...(status?.agent?.step ? { agentStep: String(status.agent.step).slice(0, 120) } : {}), ...(status?.human?.paused ? { paused: true } : {}) }
+      ...(status?.agent?.step ? { agentStep: String(status.agent.step).slice(0, 120) } : {}) }
     const text = control ? '' : status?.holder === 'human' ? `${status.human?.from ?? '其他人'} 正在控制` : status?.agent?.active ? `AI 正在操作${status.agent.step ? `：${String(status.agent.step).slice(0, 60)}` : ''}，点“接管”可以打断` : '仅查看'
-    this.send({ type: 'state', control, text, ...this.holderState })
+    const help = this.invitation?.phase === 'preparing' ? { phase: 'preparing', reason: this.invitation.reason }
+      : this.invitation?.id && status?.handoff?.id === this.invitation.id ? status.handoff : null
+    const localBusy = status.human?.viewer === 'owner:local'
+    this.send({ type: 'state', control, text, ...this.holderState, takeoverBlocked: localBusy || Boolean(status.handoff?.phase && !help), assistance: help ? { ...help,
+      claiming: Boolean(this.claiming && this.claiming.id === help.id && this.claiming.revision === help.revision),
+      localBusy,
+      canClaim: Boolean(this.videoOpen) && this.canControl && help.phase === 'pending' && (!status.human || status.human.viewer === this.viewId) } : null })
   }
 
   /** Follow who holds the remote screen (someone there may take it back). */

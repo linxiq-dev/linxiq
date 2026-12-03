@@ -1,8 +1,6 @@
 /**
- * The input lock: the Agent's foreground input and Windows coordinate hit tests hold back the
- * person's own keyboard and mouse clicks. The tray opens its watch shield to the hit test and
- * enforces it with low-level hooks (hud.rs): physical key presses and clicks are dropped, except
- * clicks on the HUD bar, so 停止 / 终止远控 always work; pointer movement and key releases pass.
+ * The input lock covers foreground steps. The Windows tray routes physical mouse input to
+ * the HUD, holds local key presses, and lets the Agent's injected input reach the desktop.
  *
  * The tray follows the lock over the control pipe (inputLock, a long poll) and confirms each
  * change (inputLockAck): a guarded step waits briefly for that confirmation, and goes ahead
@@ -46,7 +44,7 @@ export class InputLock {
     })
   }
 
-  /** Run one guarded input step with the person's input held back. */
+  /** Run one foreground step while the keyboard guard is active. */
   async hold(run) {
     // A person driving the desktop through a remote view: their input, not the Agent's.
     if (this.screens?.status('local', 'desktop')?.holder === 'human') return run()

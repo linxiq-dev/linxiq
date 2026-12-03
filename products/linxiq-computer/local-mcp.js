@@ -16,6 +16,9 @@ import { readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { MCP_PROTOCOL_VERSION } from './mcp.js'
 import { callAgentTool, describeAgentTool } from './agent-decision.js'
+import { SHOW_CARD as cardDefinition } from './cards.js'
+import { treeArguments } from './task-tree.js'
+import { jarvisComponentSchema, validateJarvisComponent } from './jarvis-cards.js'
 import { randomUUID } from 'node:crypto'
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 
@@ -36,6 +39,23 @@ const PREFIX = 'link_'
  * its task, shown on the operated computer's screen next to each step.
  */
 const TASK = { type: 'string', maxLength: 80, description: '一句话说明你正在做的整件事，会显示在被操作电脑的屏幕上（例如「上传第 3 期视频到抖音草稿箱」）。第一次调用时写，任务变了再写；不写就沿用上一次的。' }
+const TASK_CONTEXT = {
+  task: TASK,
+  conversation: {
+    type: 'object', additionalProperties: false, required: ['id'],
+    properties: {
+      id: { type: 'string', pattern: '^[a-zA-Z0-9_.:-]{1,96}$', description: '同一对话及其协作代理复用的稳定标识。' },
+      title: { type: 'string', maxLength: 80, description: '用户可识别的对话标题。' },
+      goal: { type: 'string', maxLength: 80, description: '整条对话使用目标电脑要完成的任务。' },
+    },
+  },
+  plannedApps: { type: 'array', maxItems: 8, items: { type: 'string', maxLength: 42 }, description: '这条对话计划在目标电脑使用的应用。传空数组清空。实际使用状态由目标电脑判定。' },
+}
+function conversationInfo(value) {
+  if (typeof value?.id !== 'string' || !/^[\w.:-]{1,96}$/.test(value.id)) return undefined
+  const text = key => typeof value[key] === 'string' ? value[key].trim().slice(0, 80) : undefined
+  return { id: value.id, title: text('title'), goal: text('goal') }
+}
 const ASSISTANTS = { 'claude-code': 'Claude Code', 'claude-ai': 'Claude', 'codex-mcp-client': 'Codex', codex: 'Codex', antigravity: 'Antigravity' }
 const PREVIEW = 'link_preview'
 const previewAddress = url => `linxiq 实时预览 ${url}\n在 Codex 桌面端可用内置浏览器打开此地址，后续操作复用同一个标签页。无法使用内置浏览器时，把链接显示给用户。`
@@ -88,18 +108,32 @@ function writeCatalog(file, catalog) {
   } catch {}
 }
 
-export function serveLocalMcp({ controller, version, preview, openJevSettings, input = process.stdin, output = process.stdout }) {
+export function serveLocalMcp({ controller, version, preview, openJevSettings, offerHelp, offerTask, masterName, masterId, authorizeDevice, input = process.stdin, output = process.stdout }) {
   const write = message => output.write(JSON.stringify(message) + '\n')
   const cacheFile = controller.home ? join(controller.home, 'mcp-catalog.json') : null
   let catalog = cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() }, sent = null, inflight = null, lastLookup = 0, lastError = null
   const signatureOf = tools => [...tools].map(([name, entry]) => `${name}:${entry.devices.join(',')}:${entry.version ?? ''}`).join(';')
   // Tool calls in flight by the Agent's request id, for notifications/cancelled.
   const calls = new Map()
-  const operator = { session: `agent-${randomUUID().slice(0, 8)}`, assistant: undefined, task: undefined }
-  // The computers this operator acted on: told it is done when this plugin closes (they let go of its tabs and windows).
-  const used = new Set()
+  const operators = new Map()
+  let assistant, clientConversation
+  function operatorFor(conversation) {
+    const id = conversation?.id ?? ''
+    let operator = operators.get(id)
+    if (!operator) {
+      operator = { session: `agent-${randomUUID()}`, targets: new Map() }
+      operators.set(id, operator)
+    }
+    if (conversation) {
+      const { title, goal } = operator.conversation ?? {}
+      operator.conversation = { id, title: conversation.title || title, goal: conversation.goal || goal }
+    }
+    return operator
+  }
+  // Each logical conversation lets go of the tabs and windows it used when this plugin exits.
   const farewell = () => Promise.race([
-    Promise.all([...used].map(deviceId => controller.endOperator?.(deviceId, operator.session).catch(() => {}))),
+    Promise.all([...operators.values()].flatMap(operator =>
+      [...operator.targets.keys()].map(deviceId => controller.endOperator?.(deviceId, operator.session).catch(() => {})))),
     new Promise(resolve => setTimeout(resolve, 2_500).unref?.()),
   ])
 
@@ -132,6 +166,11 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, i
       catch { return { device, connector, offered: null } }
     })))
     for (const { device, connector, offered } of lists) {
+      if (connector.type === 'computer') {
+        device.hudCards = offered
+          ? device.platform === 'win32' && offered.some(tool => tool.name === SHOW_CARD && tool.inputSchema?.properties?.component)
+          : known.get(device.deviceId)?.hudCards
+      }
       if (!offered) {
         // Its tools as last seen, when the device does not answer the list now.
         for (const [name, entry] of catalog.tools) {
@@ -160,22 +199,25 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, i
   }
 
   function listTools() {
+    // Consent and host connector discovery can race on a cold start. The local
+    // declaration stays discoverable. Calls still check the selected host and grant.
+    const card = catalog.tools.get(SHOW_CARD) ?? {tool: cardDefinition, devices: []}
     return [
       { name: `${PREFIX}devices`, description: 'List the devices of the linxiq account and the connectors each offers: computer on a linxiq computer, and browser on each of its browsers with the linxiq extension, named <computer>/<browser> (example-pc/Edge). Pass a device name to the other link_* tools.', inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Look again now instead of using the list from the last 30 seconds.' } }, additionalProperties: false } },
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，或返回可在 Codex 内置浏览器打开的预览地址。',
         inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' } }, required: ['device'], additionalProperties: false } }] : []),
-      ...[...catalog.tools].filter(([name]) => name === SHOW_CARD).map(([, { tool, devices }]) => ({
+      ...[card].map(({ tool, devices }) => ({
         name: SHOW_CARD,
-        description: `On a linxiq computer (${devices.join(', ') || 'none online now'}): ${tool.description}`,
-        inputSchema: { ...tool.inputSchema, properties: { target: { type: 'string', description: `"screen:<device>"${devices.length ? `: ${devices.map(d => `screen:${d}`).join(', ')}` : ''}` }, ...(tool.inputSchema?.properties ?? {}) }, required: ['target', ...(tool.inputSchema?.required ?? [])] },
+        description: `On a linxiq computer (${devices.join(', ') || 'use link_devices to choose a target'}): ${tool.description}`,
+        inputSchema: { ...tool.inputSchema, properties: { target: { type: 'string', description: `"screen:<device>"${devices.length ? `: ${devices.map(d => `screen:${d}`).join(', ')}` : ''}` }, ...(tool.inputSchema?.properties ?? {}), component: jarvisComponentSchema, ...treeArguments, ...TASK_CONTEXT }, required: ['target', ...(tool.inputSchema?.required ?? [])] },
       })),
       ...[...catalog.tools].filter(([name]) => name !== SHOW_CARD).map(([name, entry]) => {
         const { devices } = entry
         const tool = describeAgentTool(entry.tool)
         return {
           name: `${PREFIX}${name}`,
-          description: `On a linxiq device (${devices.join(', ') || 'none online now'}): ${tool.description}`,
-          inputSchema: { ...tool.inputSchema, properties: { device: { type: 'string', description: devices.length ? `Device name: ${devices.join(', ')}` : 'Device name (none online now; link_devices lists them)' }, ...(tool.inputSchema?.properties ?? {}), task: TASK }, required: ['device', ...(tool.inputSchema?.required ?? [])] },
+          description: `On a linxiq device (${devices.join(', ') || 'use link_devices to choose a target'}): ${tool.description}`,
+          inputSchema: { ...tool.inputSchema, properties: { device: { type: 'string', description: devices.length ? `Device name: ${devices.join(', ')}` : 'Device name (none online now; link_devices lists them)' }, ...(tool.inputSchema?.properties ?? {}), ...TASK_CONTEXT }, required: ['device', ...(tool.inputSchema?.required ?? [])] },
         }
       }),
     ]
@@ -195,10 +237,11 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, i
     return controller.resolve(name)
   }
 
-  async function callTool(name, args = {}, signal) {
+  async function callTool(name, args = {}, signal, context) {
     if (name === PREVIEW && preview) {
       if (typeof args.device !== 'string' || !args.device) throw new Error('请指定要预览的电脑')
       const device = await controller.resolve(args.device)
+      await authorizeDevice?.(device, signal)
       if (device.harnessVersion || !['darwin', 'win32', 'linux'].includes(device.platform)) throw new Error('请选择装有 linxiq 的电脑')
       if (signal.aborted) throw signal.reason
       const opened = await preview.open(device)
@@ -214,14 +257,19 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, i
         return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\nLast seen (whether they are online now is unknown):\n${seen.join('\n')}` : ''}` }], isError: true }
       }
       const text = devices.length
-        ? devices.map(device => `${device.name} (${device.platform}, ${device.online ? 'online' : 'offline'}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`).join('\n')
+        ? devices.map(device => `${device.name} (${device.platform}, ${device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`).join('\n')
         : 'No linxiq device is online in this account.'
       return { content: [{ type: 'text', text }] }
     }
     if (name === SHOW_CARD) {
-      const { target, ...rest } = args
+      const { target, component, ...rest } = args
       if (typeof target !== 'string' || !target.startsWith('screen:') || target.length <= 7) return { content: [{ type: 'text', text: 'target is "screen:<device>", a linxiq computer of the account (link_devices lists them)' }], isError: true }
-      args = { device: target.slice(7), ...rest }
+      if (component !== undefined) {
+        if (rest.card !== undefined || rest.patch !== undefined || rest.close === true) throw new Error('component 不能与 card、patch 或 close 同时使用')
+        validateJarvisComponent(component)
+        rest.component = component
+      }
+      args = { ...rest, device: target.slice(7) }
     } else if (!name.startsWith(PREFIX)) throw new Error(`Unknown tool ${name}`)
     const toolName = name === SHOW_CARD ? SHOW_CARD : name.slice(PREFIX.length)
     let entry = (await discover().catch(() => catalog)).tools.get(toolName)
@@ -229,31 +277,86 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, i
     // A known tool goes ahead without the list (it may be unavailable for a moment); the device answers for itself.
     if (!entry && CONNECTOR_OF[toolName]) entry = { connector: CONNECTOR_OF[toolName], devices: [] }
     if (!entry) return { content: [{ type: 'text', text: `No online device offers ${toolName}.` }], isError: true }
-    const { device, task, ...rest } = args
+    const { device, task, conversation, plannedApps, ...rest } = args
+    const operator = operatorFor(conversationInfo(conversation) ?? conversationInfo(context) ?? clientConversation)
     if (typeof task === 'string' && task.trim()) operator.task = task.trim().slice(0, 80)
     if (typeof device !== 'string' || !device) return { content: [{ type: 'text', text: `device is required: ${entry.devices.join(', ')}` }], isError: true }
     const target = await resolveDevice(device)
+    await authorizeDevice?.(target.browser ? (catalog.devices.find(d => !d.browser && d.deviceId === target.deviceId) ?? target) : target, signal)
     // A tool the device does not offer (commands and files are off until its owner switches them on in the tray).
     const known = target.browser ? target : catalog.devices.find(row => row.deviceId === target.deviceId && !row.browser)
+    if (toolName === SHOW_CARD && (rest.tree || rest.treePatch || rest.catalog || rest.inspect) && known?.describe && known.describe.taskUiVersion !== 1) {
+      throw Error('目标设备尚未开放任务组件树，请更新客户端或使用已注册的旧卡片')
+    }
+    if (toolName === SHOW_CARD && rest.component && (known?.hudCards === false || target.browser)) {
+      throw new Error(`${target.name ?? device} 不支持原生 HUD 卡片，需要安装支持该组件的 Windows 客户端`)
+    }
     const offered = known?.describe?.connectors?.flatMap(connector => connector.tools ?? [])
     if (offered?.length && !offered.includes(toolName)) {
       const off = toolName === 'command' || toolName === 'files' ? ` (its owner has not switched ${toolName === 'command' ? 'commands' : 'files'} on in linxiq on that computer)` : ''
       return { content: [{ type: 'text', text: `${target.name ?? device} does not offer ${toolName}${off}. It offers: ${offered.join(', ')}.` }], isError: true }
     }
-    const operation = toolName === 'computer' && !signal.aborted ? preview?.begin(target, rest) : undefined
+    const helping = toolName === 'computer' && rest.action === 'handoff'
+    const reason = helping && (typeof rest.args === 'string' ? JSON.parse(rest.args) : rest.args)?.reason
+    const deliveryId = randomUUID()
+    // Start notifying the initiating desktop first. Publishing at the target never waits on the master UI.
+    const preparing = known?.describe?.desktopAssistance === 1 && typeof reason === 'string' && reason.trim() && reason.length <= 500 && offerHelp
+      ? offerHelp(target, { phase: 'preparing', deliveryId, reason }).catch(() => null) : null
+    const operation = toolName === 'computer' && !helping && !signal.aborted ? preview?.begin(target, rest) : undefined
+    const clearPreparing = async () => {
+      if (preparing) { await preparing; await offerHelp(target, { phase: 'cancelled', deliveryId }).catch(() => {}) }
+    }
     try {
       const connector = target.browser ? target.describe.connectors[0].connector : entry.connector
-      const meta = { 'linxiq.com/operator': { session: operator.session, ...(operator.task ? { task: operator.task } : {}), ...(operator.assistant ? { assistant: operator.assistant } : {}) },
-        'linxiq.com/step': { label: stepLabel(toolName === 'command' ? { action: 'command', command: [String(rest.command ?? '').slice(0, 60)] } : toolName === 'files' ? { action: rest.action ?? 'files', name: rest.path } : rest), ...(operator.assistant ? { assistant: operator.assistant } : {}) } }
-      used.add(target.deviceId)
+      const apps = Array.isArray(plannedApps)
+        ? plannedApps.slice(0, 8).filter(app => typeof app === 'string').map(app => app.trim().slice(0, 42)).filter(Boolean)
+        : operator.targets.get(target.deviceId)
+      operator.targets.set(target.deviceId, apps)
+      const meta = {
+        'linxiq.com/operator': {
+          session: operator.session, master: masterName, masterId, task: operator.task, assistant,
+          conversation: operator.conversation, plannedApps: apps,
+        },
+        'linxiq.com/step': { label: stepLabel(toolName === 'command' ? { action: 'command', command: [String(rest.command ?? '').slice(0, 60)] } : toolName === 'files' ? { action: rest.action ?? 'files', name: rest.path } : rest), assistant },
+      }
       const invoke = input => controller.call(target.deviceId, connector, toolName, input, { signal, meta })
-      const result = await callAgentTool({ toolName, args: rest, target, invoke, openJevSettings, signal })
+      // Notify the master before waiting: the person there may answer this very call.
+      const waitForTask = toolName === SHOW_CARD && (rest.tree !== undefined || rest.treePatch !== undefined) && rest.wait > 0
+      const input = waitForTask ? { ...rest, wait: 0 } : rest
+      const result = await callAgentTool({ toolName, args: input, target, invoke, openJevSettings, signal })
       operation?.finish(signal.aborted ? 'cancelled' : result.isError ? 'failed' : 'returned')
       const content = compactResult(result.content)
+      const taskView=result._meta?.['linxiq.com/task-view']
+      if(!result.isError&&taskView){
+        try {
+          const shown=await offerTask?.(target,taskView,operator.session)
+          if(shown?.url)content.push({type:'text',text:'主控任务工作区（只读链接）：'+shown.url})
+          else content.push({type:'text',text:'主控工作区暂未连接；可用同一 id 的 inspect 或 wait 跟进。'})
+        }catch{content.push({type:'text',text:'目标已接收，主控工作区暂不可用。更新主控客户端后用 inspect 重新同步。'})}
+      }
+      if (waitForTask && !result.isError) {
+        const publication=JSON.parse(content[0].text)
+        const response=await invoke({id:publication.id,wait:rest.wait,after:rest.after??publication.seq,...(rest.waitFor?{waitFor:rest.waitFor}:{})})
+        if(response.isError)return response
+        content[0]={type:'text',text:JSON.stringify({...publication,...JSON.parse(response.content[0].text)})}
+      }
+      const invitation = result._meta?.['linxiq.com/handoff']
+      if (!result.isError && helping && invitation) {
+        let surface
+        try {
+          await preparing
+          surface = (await offerHelp?.(target, { ...invitation, deliveryId }))?.surface
+        } catch {
+          await clearPreparing()
+        }
+        content.push({ type: 'text', text: surface === 'viewer' ? '已通知主控端查看器，目标电脑的 HUD 也可以接手。'
+          : surface === 'local' ? '主控与目标为同一设备，求助已合并到本机。' : '主控端查看器暂不可用，用户仍可从目标电脑本机接手。' })
+      } else await clearPreparing()
       const url = signal.aborted ? undefined : await operation?.link()
       if (url) content.push({ type: 'text', text: previewAddress(url) })
       return { content, ...(result.isError ? { isError: true } : {}) }
     } catch (error) {
+      await clearPreparing()
       operation?.finish(signal.aborted ? 'cancelled' : 'failed')
       throw error
     }
@@ -269,7 +372,8 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, i
       if (method === 'initialize') {
         void discover().catch(() => {})
         const client = String(params?.clientInfo?.name ?? '').trim()
-        if (client) operator.assistant = ASSISTANTS[client.toLowerCase()] ?? client.slice(0, 40)
+        if (client) assistant = ASSISTANTS[client.toLowerCase()] ?? client.slice(0, 40)
+        clientConversation = conversationInfo(params._meta?.['linxiq.com/conversation'])
         const instructions = 'linxiq: operate the computers and browsers of your account. Call link_devices first.'
           + (preview ? ' 开始桌面操作前调用 link_preview。如果返回本地预览地址，Codex 桌面端可以用内置浏览器打开并复用同一个标签页。' : '')
         return write({ jsonrpc: '2.0', id, result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : MCP_PROTOCOL_VERSION, capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'linxiq', version }, instructions } })
@@ -286,7 +390,7 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, i
       if (method === 'tools/call') {
         const cancel = new AbortController()
         calls.set(id, cancel)
-        try { return write({ jsonrpc: '2.0', id, result: await callTool(params.name, params.arguments ?? {}, cancel.signal) }) }
+        try { return write({ jsonrpc: '2.0', id, result: await callTool(params.name, params.arguments ?? {}, cancel.signal, params._meta?.['linxiq.com/conversation']) }) }
         catch (error) { return write({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: cancel.signal.aborted ? `Cancelled: ${cancel.signal.reason?.message ?? ''}` : String(error?.message ?? error) }], isError: true } }) }
         finally { calls.delete(id) }
       }

@@ -30,7 +30,9 @@ export function toolContent(value) {
       { type: 'text', text: typeof value?.text === 'string' ? value.text : JSON.stringify(value ?? {}) },
       ...images.map(image => ({ type: 'image', data: image.dataBase64, mimeType: image.mediaType })),
     ],
-    _meta: { 'linxiq.com/images': images.map(({ attachmentId, mediaType, name, width, height }) => ({ attachmentId, mediaType, name, width, height })) },
+    _meta: { 'linxiq.com/images': images.map(({ attachmentId, mediaType, name, width, height }) => ({ attachmentId, mediaType, name, width, height })),
+      ...(value?.taskView ? { 'linxiq.com/task-view': value.taskView } : {}),
+      ...(value?.invitation ? { 'linxiq.com/handoff': value.invitation } : {}) },
   }
 }
 

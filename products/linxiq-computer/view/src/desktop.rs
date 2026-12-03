@@ -260,6 +260,27 @@ impl Desktop {
         });
         ui.add_space(12.0);
         self.notice(ui);
+        if status["taskCount"].as_u64().unwrap_or(0)>0 && panel::action(ui,"任务工作区",false,self.pending.is_none()).clicked(){
+            self.action("taskWorkspace",json!({}));
+        }
+        let desktop = &status["desktop"];
+        let help = &desktop["assistance"];
+        let pending = help["phase"] == "pending";
+        let local = desktop["ownerHolds"] == true;
+        if help.is_object() {
+            ui.group(|ui| {
+                ui.strong(if pending { "AI 请求协助" } else if help["side"] == "target" { "你已接管这一步" } else { "主控端已接管这一步" });
+                ui.label(help["reason"].as_str().unwrap_or(""));
+            });
+        }
+        let active = help.is_object() || desktop["agentActive"] == true || desktop["heldBy"].is_string();
+        if (pending || (active && !local)) && panel::action(ui, "接管", true, self.pending.is_none()).clicked() {
+            self.action("interrupt", json!({"requestId": help["id"], "revision": help["revision"]}));
+        }
+        if local && panel::action(ui, "交还给 AI", false, self.pending.is_none()).clicked() {
+            let request = if help["side"] == "target" { json!({"requestId":help["id"],"revision":help["revision"]}) } else { json!({"requestId":null}) };
+            self.action("handback", request);
+        }
         let signed_out = status["configured"] == false || status["accountRequired"] == true;
         if signed_out {
             ui.label("登录灵栖后可以连接账号中的设备。");
@@ -729,6 +750,11 @@ impl Desktop {
                 "access" => {
                     self.access_row(ui, status);
                     ui.separator();
+                    if let Some(server) = status["server"].as_str() {
+                        setting_row(ui, "允许 AI 操作我账号下的设备", |ui| {
+                            ui.hyperlink_to("管理账号授权", format!("{}/app/remote", server.trim_end_matches('/')));
+                        });
+                    }
                     native_permissions(ui);
                     self.setting(ui, status, "files", "允许远程读写文件");
                     self.setting(ui, status, "exec", "允许终端");

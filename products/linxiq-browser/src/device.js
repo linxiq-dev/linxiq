@@ -114,13 +114,14 @@ export function device(identity, peerName = deviceId => String(deviceId ?? '').s
       },
       /**
        * A controller's take, release or state of one session's screen (browser:<session>) without a view: the
-       * screen dock's 暂停 (paused: the Agent stops until it resumes) and its state, as on a linxiq computer.
+       * screen dock's take, release and state actions, as on a linxiq computer.
        */
       'link.screen': async (params, peer) => {
-        const { action = 'state', screen, from, paused = false } = params ?? {}
+        const { action = 'state', screen, from } = params ?? {}
+        if (params?.paused === true) throw new RpcError('INVALID_ARGUMENT', '远控支持接管和交还')
         if (typeof screen !== 'string' || !/^browser:[A-Za-z0-9_.-]{1,64}$/.test(screen)) throw new RpcError('INVALID_ARGUMENT', 'Name a session screen (browser:<session>)')
-        const viewer = paused ? `pause:${peer?.deviceId}` : peer?.connectionId, label = typeof from === 'string' && from ? from.slice(0, 80) : peer?.deviceId
-        if (action === 'take') return { ...await screens.take(TARGET, screen, { viewer, from: label, paused }), screen }
+        const viewer = peer?.connectionId, label = typeof from === 'string' && from ? from.slice(0, 80) : peer?.deviceId
+        if (action === 'take') return { ...await screens.take(TARGET, screen, { viewer, from: label }), screen }
         if (action === 'release') return { ...screens.release(TARGET, screen, { viewer }), screen }
         if (action !== 'state') throw new RpcError('INVALID_ARGUMENT', 'Unknown screen action')
         return { ...screens.status(TARGET, screen), screen }

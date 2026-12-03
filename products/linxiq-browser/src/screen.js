@@ -206,6 +206,7 @@ export function screenMethods(name) {
     /** take | release | state (state waits up to waitMs for a change after `version`). */
     async screenHolder(request) {
       const { viewId, action = 'state', from, version, waitMs } = request ?? {}
+      if (request?.paused === true) throw new Error('远控支持接管和交还')
       const entry = view(viewId)
       if (action === 'take') return { ...await screens.take(TARGET, entry.source, { viewer: viewId, from }), arbitrated: true, viewer: viewId }
       if (action === 'release') return { ...screens.release(TARGET, entry.source, { viewer: viewId }), arbitrated: true, viewer: viewId }

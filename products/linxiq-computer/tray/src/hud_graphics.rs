@@ -287,6 +287,12 @@ impl Surface {
             gp::GdipDrawPolygon(self.graphics, self.pen, points.as_ptr(), N as i32);
         }
     }
+    /// Nearly transparent backing for a WebView2 visual in a per-pixel-alpha window.
+    pub fn web_backdrop(&self, p: Plate) {
+        self.polygon([(p.x, p.y), (p.x + p.w, p.y), (p.x + p.w, p.y + p.h), (p.x, p.y + p.h)],
+            0x01000000, 0x01000000, 1.0);
+    }
+
     pub fn plate(&self, r: Plate, tint: u32, strength: u8, fill_alpha: u8) {
         let b = r.bevel();
         let (l, t, right, bottom) = (r.x, r.y, r.x + r.w, r.y + r.h);

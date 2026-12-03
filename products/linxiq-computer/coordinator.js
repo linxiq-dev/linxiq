@@ -22,6 +22,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
+import { appLabel } from './application-activity.js'
 
 const LINGER_MS = 2_500
 /** The hold after a step while other operators wait their turn: short, so turns go round quickly. */
@@ -40,6 +41,8 @@ const POLL_MS = 200
 export const COLORS = ['#b284ff', '#f784aa', '#60daae', '#f4b242', '#4ccce0', '#dd71ec', '#e85262', '#b8dc36', '#507eec']
 
 const short = value => createHash('sha256').update(String(value)).digest('hex').slice(0, 8)
+const labelText = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : ''
+const stableId = value => typeof value === 'string' && /^[\w.:-]{1,96}$/.test(value) ? value : undefined
 
 export class CoordinationError extends Error {
   constructor(message, details) { super(message); this.code = 'BUSY_ELSEWHERE'; this.details = details }
@@ -84,6 +87,18 @@ export class Coordinator {
     op.connectionId = peer?.connectionId ?? op.connectionId
     if (typeof meta.assistant === 'string' && meta.assistant.trim()) op.assistant = meta.assistant.trim().slice(0, 40)
     if (typeof meta.task === 'string' && meta.task.trim()) op.task = meta.task.trim().slice(0, 80)
+    op.master = labelText(meta.master, 80) || op.master
+    op.masterId = stableId(meta.masterId) ?? op.masterId
+    if (stableId(meta.conversation?.id)) {
+      if (op.conversationId !== meta.conversation.id) {
+        op.conversationTitle = undefined
+        op.conversationGoal = undefined
+      }
+      op.conversationId = meta.conversation.id
+      op.conversationTitle = labelText(meta.conversation.title, 80) || op.conversationTitle
+      op.conversationGoal = labelText(meta.conversation.goal, 80) || op.conversationGoal
+    }
+    if (Array.isArray(meta.plannedApps)) op.plannedApps = [...new Set(meta.plannedApps.slice(0, 8).map(appLabel).filter(Boolean))]
     return op
   }
 
@@ -102,6 +117,56 @@ export class Coordinator {
   /** Run `work` as `op`: what it does inside (foreground, windows) is counted as this operator's. */
   run(op, work) { return this.als.run(op, work) }
   current() { return this.als.getStore() }
+
+  /** Record an actual dispatch, after any window/foreground queue. No activity survives the dispatch. */
+  async usingApp(app, mode, work) {
+    const op = this.current()
+    if (!op) return work()
+    const keyboard = mode === 'desktop' && this.foregroundHolder?.key === op.key && this.foregroundHolder.running
+    const activity = { app, mode: keyboard ? 'keyboard' : 'background' }
+    if (keyboard) this.foregroundHolder.app = app
+    const activities = op.appActivities ??= new Set()
+    activities.add(activity)
+    try { return await work() }
+    finally { activities.delete(activity) }
+  }
+
+  /** The passive HUD groups on conversation metadata, independent of the input leases and cursors. */
+  conversations({ human = false, keyboardLocked = false } = {}) {
+    const rows = new Map()
+    for (const op of this.active()) {
+      if (!op.hudAdmitted || op.hudEnded || op.connectionId === null || !(op.task || op.conversationTitle || op.conversationGoal || op.appActivities?.size)) continue
+      const master = op.master || op.controller
+      const deviceId = op.masterId || op.deviceId || op.key
+      const agent = op.assistant || 'Agent'
+      const key = JSON.stringify([deviceId, agent, op.conversationId || op.key])
+      let row = rows.get(key)
+      if (!row) {
+        row = { id: short(key), deviceId, master, agent, title: '', goal: '', activities: [], plannedApps: [], at: -1 }
+        rows.set(key, row)
+      }
+      if (op.at >= row.at) {
+        row.title = op.conversationTitle || row.title
+        row.goal = op.conversationGoal || row.conversationGoal || op.task || row.goal
+        row.at = op.at
+        if (op.plannedApps) row.plannedApps = op.plannedApps
+      }
+      if (op.conversationGoal) {
+        row.conversationGoal = op.conversationGoal
+        row.goal = op.conversationGoal
+      }
+      for (const activity of op.appActivities ?? []) {
+        // A keyboard step losing ownership must never be labelled as background.
+        if (human && activity.mode === 'keyboard') continue
+        if (!row.activities.some(item => item.app === activity.app && item.mode === activity.mode)) row.activities.push(activity)
+      }
+      const holder = this.foregroundHolder
+      if (!human && keyboardLocked && holder?.key === op.key && !row.activities.some(item => item.mode === 'keyboard')) {
+        row.activities.push({ app: holder.app, mode: 'keyboard' })
+      }
+    }
+    return [...rows.values()].map(({ conversationGoal: _goal, at: _at, ...row }) => row)
+  }
 
   /** One call of an operator begins: what it is doing and where. */
   begin(op, { label, target } = {}) {
@@ -274,7 +339,7 @@ export class Coordinator {
     finally {
       if (this.foregroundHolder?.key === op.key) {
         const ended = this.clock()
-        this.foregroundHolder = { key: op.key, until: ended + LINGER_MS, ended, running: false }
+        this.foregroundHolder = { ...this.foregroundHolder, until: ended + LINGER_MS, ended, running: false }
         this.changed()
         // The turn passes the moment the short hold ends, when others wait: they are woken then.
         setTimeout(() => { if (this.foregroundHolder?.ended === ended && this.waiters.size) this.changed() }, LINGER_BUSY_MS + 1).unref?.()

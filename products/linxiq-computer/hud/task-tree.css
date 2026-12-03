@@ -1,0 +1,39 @@
+.tree-stack,.tree-list,.tree-section,.tree-field {display:grid;gap:7px;min-width:0}
+.tree-row {display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.tree-grid {display:grid;grid-template-columns:repeat(var(--tree-columns,2),minmax(0,1fr));gap:7px;min-width:0}
+.tree-card {color:#ecfaff;background:rgba(11,30,39,.71);border:1px solid #477781;border-radius:6px;padding:9px 12px;font:14px/1.45 "Segoe UI","Microsoft YaHei UI",sans-serif;overflow-wrap:anywhere}
+.task-dock .tree-card {text-shadow:0 1px 2px #051923}
+.task-dock .tree-card .j-hfc,.task-dock .tree-card .j-card {--j-bg-card:rgba(9,26,38,.64)}
+.dock-workbench .tree-card {background:transparent;border:0;padding:0}
+.dock-workbench .tree-card header {background:rgba(9,26,38,.57);padding:5px 8px;margin:0}
+.tree-content,.task-board article,.dashboard-card-preview {container-type:inline-size}
+@container (max-width:610px) {
+  .tree-grid {grid-template-columns:repeat(min(var(--tree-columns,2),2),minmax(0,1fr))}
+}
+@container (max-width:405px) {
+  .tree-grid {grid-template-columns:minmax(0,1fr)}
+}
+.tree-heatmap {overflow:hidden}
+.tree-card header {display:flex;align-items:center;justify-content:space-between;gap:8px;color:#8de4eb;margin-bottom:7px}
+.tree-card h3,.tree-card p,.tree-card figure,.tree-card ol {margin:0}
+.tree-card figure img,.tree-card figure video {max-width:100%;max-height:150px;object-fit:contain}
+.tree-card figure svg {width:100%;height:45px;color:#59cfde}
+.tree-card .tree-diff {display:grid;gap:4px}.tree-diff del {color:#ffb6a9}.tree-diff ins {color:#acf1c4}
+.tree-control {display:inline-flex;max-width:100%}
+.tree-card button,.tree-card select,.tree-card input,.task-board button {font:inherit;color:#e4f8ff;background:#17333e;border:1px solid #4e8792;border-radius:5px;padding:4px 8px}
+.tree-card button:disabled {opacity:.5}
+.task-dock {overflow:hidden;position:absolute;display:flex;flex-direction:column;justify-content:flex-end;gap:6px;pointer-events:none}
+.task-dock.dock-workbench {justify-content:flex-start}
+.task-dock .tree-card {min-height:0;overflow:hidden;display:flex;flex-direction:column}
+.task-dock .tree-content {min-height:0;overflow:hidden}
+.dock-workbench .tree-content {overflow:auto;scrollbar-width:none;overscroll-behavior:contain}
+.dock-workbench .tree-content::-webkit-scrollbar {display:none}
+.task-dock [data-task-node],.task-dock [data-task-expand] {pointer-events:auto}
+.task-dock header {flex:none}
+.task-board {color:#e1f2f4;background:#0c1c26;min-height:100vh;padding:22px;font:15px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif}
+.task-board h1 {margin:0 0 5px;font-size:24px}
+.task-board section {margin:16px 0}
+.task-board h2 {font-size:17px;color:#87dce6}
+.task-board article {max-width:760px;margin:8px 0}
+.task-board .events {color:#bbd4d7;font-size:13px}
+.task-board [aria-disabled=true] {pointer-events:none;opacity:.8}

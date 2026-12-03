@@ -63,7 +63,7 @@ impl Screen {
         // screen only at the very edge, and not while the ball is there to click), or a moment after any of those.
         let near_top = pointer_y.is_some_and(|y| y < 2.0);
         let want = !full || self.prefs.pinned || egui::Popup::is_any_open(ctx) || self.bar_hovered ||
-            self.shown == 0 || near_top || self.confirm.is_some() || !self.phase.is_empty() || self.error.is_some();
+            self.shown == 0 || near_top || self.confirm.is_some() || self.assistance.is_object() || !self.phase.is_empty() || self.error.is_some();
         if want { self.bar_until = Some(now + Duration::from_millis(1500)) }
         let out = want || self.bar_until.is_some_and(|until| now < until);
         if !want { if let Some(until) = self.bar_until.filter(|until| now < *until) { ctx.request_repaint_after(until - now) } }
@@ -71,22 +71,24 @@ impl Screen {
         let mut below = if full { 44.0 } else { 18.0 };
         if out {
             let width = ctx.content_rect().width();
+            let minimal = width < 340.0;
             let shown = egui::Area::new(Id::unique("bar")).order(Order::Foreground)
                 .anchor(Align2::LEFT_TOP, [0.0, 0.0]).show(ctx, |ui| {
                     Frame::new().fill(Color32::from_rgb(23, 26, 32)).inner_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
                         ui.allocate_ui_with_layout(egui::vec2((width - 20.0).max(1.0), TOOLBAR_HEIGHT),
                             egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             let compact = width < 700.0;
-                            self.status(ui, if compact { (width * 0.40).clamp(80.0, 240.0) } else { 274.0 });
+                            self.status(ui, if minimal { (width - 68.0).max(40.0) }
+                                else if compact { (width * 0.42).clamp(145.0, 255.0) } else { 274.0 }, minimal);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.add(Button::new(RichText::new(if self.shown == 0 { "取消" } else { "断开" }).color(RED)).frame(false))
+                                if !minimal && ui.add(Button::new(RichText::new(if self.shown == 0 { "取消" } else { "断开" }).color(RED)).frame(false))
                                     .on_hover_text("关闭远程窗口").clicked() { self.quit = true; }
-                                self.more(ui, window, compact);
+                                self.more(ui, window, compact, minimal);
                                 if !compact {
                                     if ui.button(self.full_label(window)).clicked() { Self::toggle_full(window); }
                                     ui.menu_button("画质", |ui| self.quality_menu(ui));
                                 }
-                                ui.menu_button(if self.prefs.scale == Scale::Original { "1:1" } else { "缩放" }, |ui| self.scale_menu(ui));
+                                if !minimal { ui.menu_button(if self.prefs.scale == Scale::Original { "1:1" } else { "缩放" }, |ui| self.scale_menu(ui)); }
                                 if !compact && self.displays.len() > 1 {
                                     ui.menu_button("切屏", |ui| self.display_menu(ui));
                                 }
@@ -107,6 +109,30 @@ impl Screen {
             }
         }
         self.notes(ctx, below, out);
+        if self.assistance.is_object() {
+            let margin = if ctx.content_rect().width() < 340.0 { 6.0 } else { 16.0 };
+            egui::Area::new(Id::unique("agent-assistance")).order(Order::Foreground).constrain(false)
+                .anchor(Align2::RIGHT_TOP, [-margin, below + 9.0]).show(ctx, |ui| {
+                    Frame::new().fill(Color32::from_rgb(26, 29, 30)).stroke(Stroke::new(1.0, AMBER))
+                        .corner_radius(8).inner_margin(Margin::same(14)).show(ui, |ui| {
+                        ui.set_max_width((ctx.content_rect().width() - 2.0 * margin - 30.0).clamp(60.0, 340.0));
+                        let room = (ctx.content_rect().height() - below - 44.0).max(22.0);
+                        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+                            let title = if self.assistance["phase"] == "preparing" { "正在发起人工求助" } else if self.assistance["phase"] == "claimed" {
+                                if self.control { "你已接管这一步" } else { "被控端已接管这一步" }
+                            } else if self.assistance["localBusy"] == true { "等待本机用户交还" } else { "AI 请求协助" };
+                            ui.label(RichText::new(title).color(AMBER).strong().size(17.0));
+                            ui.label(format!("目标设备  {}", self.title));
+                            ui.label(self.assistance["reason"].as_str().unwrap_or(""));
+                            if self.assistance["claiming"] == true {
+                                ui.label("正在准备远程输入…");
+                            } else if self.assistance["phase"] == "pending" && self.assistance["localBusy"] != true {
+                                ui.label("点工具栏的「接管」，完成后交还给 AI。");
+                            }
+                        });
+                    });
+                });
+        }
         self.panels(ctx);
         self.confirmation(ctx);
     }
@@ -116,29 +142,31 @@ impl Screen {
         if self.error.is_some() { RED } else if !self.phase.is_empty() || self.stats["relay"] == true { AMBER } else { GREEN }
     }
 
-    fn status(&mut self, ui: &mut egui::Ui, width: f32) {
+    fn status(&mut self, ui: &mut egui::Ui, width: f32, minimal: bool) {
         let (badge, color) = if self.error.is_some() { ("连接出错".to_owned(), RED) }
             else if !self.phase.is_empty() { (self.phase.clone(), AMBER) }
             else {
                 match self.holder.as_str() {
                     "me" if !self.input_ready => ("正在启用控制".to_owned(), AMBER),
                     "me" => ("正在控制".to_owned(), GREEN), "agent" => ("AI 操作中".to_owned(), AMBER),
+                    "person" if self.who.as_deref() == Some("本机用户") => ("被控端已接管".to_owned(), AMBER),
                     "person" => ("他人控制中".to_owned(), AMBER), _ => ("仅查看".to_owned(), GREY),
                 }
             };
         let holder = self.holder_line();
         ui.allocate_ui_with_layout(egui::vec2(width, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.add_sized([width * 0.40, ui.spacing().interact_size.y],
-                egui::Label::new(RichText::new(&self.title).strong()).truncate()).on_hover_text(&self.title);
-            ui.label(RichText::new("●").color(self.dot()));
+            if !minimal {
+                ui.add_sized([width * 0.40, ui.spacing().interact_size.y],
+                    egui::Label::new(RichText::new(&self.title).strong()).truncate()).on_hover_text(&self.title);
+                ui.label(RichText::new("●").color(self.dot()));
+            }
+            if (!minimal && width >= 190.0) || !self.can_control || !self.phase.is_empty() || self.error.is_some() {
+                ui.add(egui::Label::new(RichText::new(badge).color(color)).truncate()).on_hover_text(&holder);
+            }
             if self.can_control && self.phase.is_empty() && self.error.is_none() {
-                ui.menu_button(RichText::new(&badge).color(color), |ui| {
-                    ui.label(weak(&holder));
-                    let label = if self.control { "交还控制" } else { "接管控制" };
-                    if ui.add(Button::new(label).shortcut_text("Ctrl+Alt+H")).clicked() { self.toggle_control(); ui.close() }
-                });
-            } else {
-                ui.add(egui::Label::new(RichText::new(badge).color(color)).truncate()).on_hover_text(holder);
+                let label = if self.wants_takeover() { "接管" } else { "交还给 AI" };
+                if ui.add_enabled(self.can_toggle_control(), Button::new(label))
+                    .on_hover_text(format!("{holder}（Ctrl+Alt+H）")).clicked() { self.toggle_control(); }
             }
         });
     }
@@ -173,9 +201,19 @@ impl Screen {
         }
     }
 
-    fn more(&mut self, ui: &mut egui::Ui, window: &Window, compact: bool) {
+    fn more(&mut self, ui: &mut egui::Ui, window: &Window, compact: bool, minimal: bool) {
         ui.menu_button("更多", |ui| {
-            ui.set_min_width(200.0);
+            ui.set_min_width(if minimal { 120.0 } else { 200.0 });
+            if minimal {
+                if ui.button(if self.shown == 0 { "取消连接" } else { "断开连接" }).clicked() { self.quit = true; ui.close(); }
+                ui.menu_button("缩放", |ui| self.scale_menu(ui));
+            }
+            // Give back an existing ordinary hold without accepting a request that arrived later.
+            if self.control && self.assistance["phase"] == "pending" && ui.button("交还给 AI").clicked() {
+                self.release_all();
+                emit(json!({"type":"control","take":false,"assistance":null}));
+                ui.close();
+            }
             if compact {
                 if self.displays.len() > 1 { ui.menu_button("切屏", |ui| self.display_menu(ui)); }
                 ui.menu_button("画质", |ui| self.quality_menu(ui));
@@ -274,7 +312,6 @@ impl Screen {
                 if agent {
                     note(Color32::from_rgba_unmultiplied(70, 52, 20, 235)).show(ui, |ui| ui.horizontal(|ui| {
                         ui.label(RichText::new(self.holder_line()).color(Color32::WHITE));
-                        if self.can_control && ui.button("接管").on_hover_text("让 AI 停下，由你来操作（Ctrl+Alt+H）").clicked() { emit(json!({ "type": "control", "take": true })) }
                     }));
                 }
                 if let Some((id, label)) = offer {

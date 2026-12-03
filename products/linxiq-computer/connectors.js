@@ -16,11 +16,12 @@ import { createHash, randomUUID } from 'node:crypto'
 import { apply as desktop } from '../../core/sdk/device/desktop.js'
 import { apply as execution } from '../../core/sdk/device/execution.js'
 import { ToolRequests } from './computer/requests.js'
-import { ScreenControl } from '../../core/sdk/device/control.js'
+import { DesktopControl } from './desktop-assistance.js'
 import { desktopAction } from '../../core/sdk/desktop/index.js'
 import { managedDeviceDrivers } from './computer/drivers.js'
 import { executeCommand, fileOperation } from './computer/operations.js'
 import { SHOW_CARD } from './cards.js'
+import { createApplicationLookup } from './application-activity.js'
 
 
 /** Parameters a controller never sends to a connector: the device is the connector's own. */
@@ -75,10 +76,11 @@ export function createConnectors({ exec = false, files = false, cards, secureDes
     get: name => name === 'attachments' ? executor.attachments(undefined) : undefined,
     effect: () => {},
   }
-  const screens = new ScreenControl()
+  const screens = new DesktopControl()
   // A write step: its window first (one operator at a time, coordinator.js), then this screen's one-step-at-a-time.
   const control = { screens, coordinate: async (target, action, screen = 'desktop', label, input) => {
-    const step = () => screens.agent(target || 'local', screen, action, label)
+    const lifetime = screens.writeLifetime.signal
+    const step = () => { lifetime.throwIfAborted(); return screens.agent(target || 'local', screen, action, label) }
     const result = coordinator && Number.isSafeInteger(input?.window_id) ? await coordinator.window({ pid: input.pid, window_id: input.window_id }, step) : await step()
     // Input the driver says landed in another window (read as a dialog it opened) that is another operator's: it
     // went to the wrong window, which the caller is told rather than "landed".
@@ -88,12 +90,27 @@ export function createConnectors({ exec = false, files = false, cards, secureDes
     return result
   } }
   execution(ctx, { exec: (request, signal) => executeCommand(request, { signal }), files: fileOperation })
+  const desktopSdk = () => process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined
+  const applicationFor = createApplicationLookup(async () => {
+    const result = await desktopAction({ tool: 'list_windows', sdk: desktopSdk(), signal: AbortSignal.timeout(450) })
+    return result?.data?.windows
+  })
+  const drive = request => desktopAction({
+    ...request,
+    ...(coordinator?.current() ? {
+      aroundOperation: async (tool, args, send) => {
+        const app = await applicationFor(tool, args) ?? await applicationFor(request.tool, request.args ?? {})
+        request.signal?.throwIfAborted()
+        return coordinator.usingApp(app, 'desktop', send)
+      },
+    } : {}),
+  })
   desktop(ctx, {
     ...control,
     // ToolRequests already captures the screenshot for the controller's inline response.
     persistImages: false,
     // On the sign-in screen and UAC prompts the screen host acts instead of the driver (computer/secure-desktop.js).
-    local: { desktopAction: secureDesktop ? request => secureDesktop.desktopAction(request, desktopAction) : desktopAction, get sdk() { return process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined } },
+    local: { desktopAction: secureDesktop ? request => secureDesktop.desktopAction(request, drive) : drive, get sdk() { return desktopSdk() } },
   })
   const tool = (name, deviceTool) => {
     const definition = executor.definitions.get(deviceTool)
@@ -120,7 +137,17 @@ export function createConnectors({ exec = false, files = false, cards, secureDes
     async call(connector, name, args, { requestId = randomUUID().replaceAll('-', ''), signal, caller, organizationGrantId } = {}) {
       const entry = connectors.get(connector)?.tools.get(name)
       if (!entry) throw new Error(`Unknown tool ${connector}/${name}`)
-      if (entry.own) return entry.own({ args: args ?? {}, options: { caller, signal } })
+      if (entry.own) return entry.own({ args: args ?? {}, options: { caller, signal, requestId } })
+      if (name === 'computer' && !organizationGrantId && caller && (args?.action === 'handoff' || args?.action === 'control')) {
+        const input = typeof args.args === 'string' ? JSON.parse(args.args) : args.args ?? {}
+        if (args.action === 'handoff') {
+          const { ticket, ...state } = screens.requestHelp(input.reason, caller, requestId)
+          return { text: JSON.stringify({ device: 'local', screen: 'desktop', ...state,
+            note: '用户可以在主控查看器或本机接手。用 control 的 requestId 等待交还，核实目标后继续原任务。' }),
+            ...(ticket ? { invitation: { id: state.requestId, ticket } } : {}) }
+        }
+        return { text: JSON.stringify({ device: 'local', screen: 'desktop', ...await screens.helpState(input.requestId, input.waitMs, caller, signal) }) }
+      }
       for (const key of ROUTING) if (args && Object.hasOwn(args, key)) throw new Error(`${key} is not a parameter of ${name}: the connector runs on this device`)
       for (const key of DSH_ONLY.parameters) if (args && Object.hasOwn(args, key)) throw new Error(`${key} is not available on a linxiq computer`)
       if (DSH_ONLY.actions.includes(args?.action)) throw new Error(`${args.action} is not available on a linxiq computer`)
@@ -131,7 +158,9 @@ export function createConnectors({ exec = false, files = false, cards, secureDes
         if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(requestId)) throw new Error('A requestId is required')
         requestId = createHash('sha256').update(JSON.stringify([organizationGrantId, caller.deviceId, name, requestId])).digest('base64url')
       }
-      return executor.run({ requestId, tool: entry.tool, arguments: args ?? {} }, signal)
+      const lifetime = entry.tool === 'device_desktop' ? screens.writeLifetime.signal : undefined
+      const callSignal = lifetime && signal ? AbortSignal.any([signal, lifetime]) : lifetime ?? signal
+      return executor.run({ requestId, tool: entry.tool, arguments: args ?? {} }, callSignal)
     },
   }
 }

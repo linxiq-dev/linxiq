@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 pub enum Mode {
     #[default]
     Hidden,
+    Ended,
     Agent,
     Attention,
 }
@@ -19,6 +20,7 @@ pub struct Model {
     pub buttons: Vec<Button>,
     pub running: bool,
     pub watch: bool,
+    pub context: serde_json::Value,
 }
 
 #[derive(Clone, PartialEq, Default)]

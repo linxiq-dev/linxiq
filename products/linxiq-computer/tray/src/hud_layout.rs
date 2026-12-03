@@ -12,6 +12,14 @@ impl Plate {
         (self.h * 0.31).min(self.w / 5.0)
     }
 
+    pub fn rounded_contains(self, x: f32, y: f32, radius: f32) -> bool {
+        if x < self.x || x >= self.x+self.w || y < self.y || y >= self.y+self.h { return false; }
+        let r = radius.min(self.w*0.5).min(self.h*0.5);
+        let dx = x - x.clamp(self.x+r, self.x+self.w-r);
+        let dy = y - y.clamp(self.y+r, self.y+self.h-r);
+        dx*dx + dy*dy <= r*r
+    }
+
     pub fn contains(self, x: f32, y: f32) -> bool {
         if y < self.y || y >= self.y + self.h {
             return false;
@@ -26,8 +34,12 @@ impl Plate {
 pub struct Rail {
     pub width: f32,
     pub height: f32,
+    pub work: Plate,
     pub status: Plate,
     pub buttons: Vec<Plate>,
+    pub card: Option<Plate>,
+    pub progress: Option<Plate>,
+    pub perimeter: bool,
 }
 
 impl Rail {
@@ -57,7 +69,75 @@ impl Rail {
         }
         let last = buttons.last().unwrap_or(&status);
         let height = last.y + last.h + 9.0;
-        Self { width, height, status, buttons }
+        Self { width, height, work: Plate { x: 0.0, y: 0.0, w: width, h: height }, status, buttons, card: None, progress: None, perimeter: false }
+    }
+
+    /// The transparent desktop HUD owns only the edge controls. Desktop windows remain in place.
+    pub fn desktop(width: f32, height: f32, count: usize, panel: bool, progress: bool) -> Self {
+        let margin = if width < 850.0 { 16.0 } else { 32.0 };
+        let gap = 8.0;
+        let h = if height < 480.0 { 36.0 } else { 48.0 };
+        let w = ((width - margin * 2.0 - gap * count.saturating_sub(1) as f32) / count.max(1) as f32).clamp(1.0, 146.0);
+        let row = w * count as f32 + gap * count.saturating_sub(1) as f32;
+        let x = (width - row) * 0.5;
+        let y = (height - h - 18.0).max(0.0);
+        let buttons = (0..count).map(|i| Plate { x: x + i as f32 * (w + gap), y, w, h }).collect();
+        let panel_margin = margin.min(18.0);
+        let panel_w = (width - 2.0 * panel_margin).clamp(1.0, 376.0);
+        let panel_h = (height * 0.38).clamp(1.0, 174.0);
+        let panel_y = (y - if height > 650.0 { 40.0 } else { 12.0 } - panel_h).max(48.0);
+        let left_space = x - margin - gap;
+        let beside_panel = width - panel_margin - panel_w - margin - gap;
+        let (progress_y, progress_w) = if left_space >= 158.0 {
+            (y, left_space.min(300.0))
+        } else if panel && beside_panel >= 158.0 {
+            (y - h - gap, beside_panel.min(300.0))
+        } else {
+            (if panel { panel_y - h - gap } else { y - h - gap }, panel_w.min(300.0))
+        };
+        Self { width, height, work: Plate { x: 0.0, y: 0.0, w: width, h: height }, perimeter: true, buttons,
+            status: Plate { x: margin, y: 12.0, w: (width * 0.53).clamp(1.0, 480.0), h: 38.0 },
+            card: panel.then_some(Plate { x: width - panel_margin - panel_w, y: panel_y, w: panel_w, h: panel_h }),
+            progress: progress.then_some(Plate { x: margin, y: progress_y.max(0.0), w: progress_w, h }),
+        }
+    }
+
+    /// Paint the frame on the whole monitor while keeping controls inside the usable work area.
+    pub fn in_monitor(mut self, width: f32, height: f32, left: f32, top: f32) -> Self {
+        self.width = width;
+        self.height = height;
+        for area in std::iter::once(&mut self.work).chain(std::iter::once(&mut self.status))
+            .chain(self.buttons.iter_mut()).chain(self.card.iter_mut()).chain(self.progress.iter_mut()) {
+            area.x += left;
+            area.y += top;
+        }
+        self
+    }
+
+    /// Grow upwards from the anchored bottom edge, so the owner's controls do not move on screen.
+    pub fn with_card(mut self) -> Self {
+        let width = (self.width - 10.0).clamp(1.0, 484.0);
+        let panel = Plate { x: (self.width - width) / 2.0, y: 4.0, w: width, h: 152.0 };
+        self.card = Some(panel);
+        let offset = panel.y + panel.h + 4.0;
+        self.height += offset;
+        self.work.h = self.height;
+        self.status.y += offset;
+        for button in &mut self.buttons {
+            button.y += offset;
+        }
+        self
+    }
+
+    /// Shared by the visual and the native hit region for a requested confirmation.
+    pub fn confirmation_button(&self) -> Option<Plate> {
+        let panel = self.card.filter(|panel| panel.w >= 72.0 && panel.h >= 88.0)?;
+        Some(Plate {
+            x: panel.x + 16.0,
+            y: panel.y + panel.h - 46.0,
+            w: (panel.w - 32.0).min(128.0),
+            h: 34.0,
+        })
     }
 }
 
@@ -66,10 +146,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frame_uses_the_monitor_while_buttons_leave_each_taskbar_position_free() {
+        for work in [
+            Plate { x: 0.0, y: 0.0, w: 1920.0, h: 1032.0 },
+            Plate { x: 0.0, y: 48.0, w: 1920.0, h: 1032.0 },
+            Plate { x: 48.0, y: 0.0, w: 1872.0, h: 1080.0 },
+            Plate { x: 0.0, y: 0.0, w: 1872.0, h: 1080.0 },
+        ] {
+            let rail = Rail::desktop(work.w, work.h, 2, true, true).in_monitor(1920.0, 1080.0, work.x, work.y);
+            assert_eq!((rail.width, rail.height, rail.work), (1920.0, 1080.0, work));
+            for area in rail.buttons.iter().chain(rail.card.iter()).chain(rail.progress.iter()) {
+                assert!(area.x >= work.x && area.x + area.w <= work.x + work.w);
+                assert!(area.y >= work.y && area.y + area.h <= work.y + work.h);
+            }
+        }
+    }
+
+    #[test]
+    fn perimeter_controls_stay_still_while_help_and_progress_coexist() {
+        for (w,h) in [(1920.0,1080.0),(1093.0,614.0),(781.0,600.0),(533.0,500.0)] {
+            let empty=Rail::desktop(w,h,3,false,false);
+            let full=Rail::desktop(w,h,3,true,true);
+            assert!(full.perimeter);
+            assert_eq!(empty.buttons,full.buttons);
+            let help=full.card.unwrap();
+            let progress=full.progress.unwrap();
+            if w == 781.0 { assert!(progress.y >= h - 2.0 * progress.h - 26.0); }
+            assert!(progress.x+progress.w<=help.x || progress.y+progress.h<=help.y || help.y+help.h<=progress.y);
+            for cell in full.buttons.iter().chain([&help,&progress]) {
+                assert!(cell.x>=0.0 && cell.y>=0.0 && cell.x+cell.w<=w && cell.y+cell.h<=h);
+            }
+            assert!(help.y+help.h<full.buttons[0].y);
+            assert!(!full.buttons[0].rounded_contains(full.buttons[0].x,full.buttons[0].y,5.0));
+        }
+    }
+
+    #[test]
     fn control_shapes_and_hits_stay_aligned_at_desktop_widths() {
         for width in [280.0, 360.0, 490.0, 500.0, 640.0, 1920.0] {
             for count in [0, 3, 4] {
                 let rail = Rail::new(width, count);
+                let expanded = rail.clone().with_card();
+                let card = expanded.card.unwrap();
+                assert!(card.y + card.h < expanded.status.y);
+                assert_eq!(rail.height - rail.status.y, expanded.height - expanded.status.y);
+                for (before, after) in rail.buttons.iter().zip(&expanded.buttons) {
+                    assert_eq!((before.x, rail.height - before.y), (after.x, expanded.height - after.y));
+                }
                 assert!(rail.width <= width && rail.status.w > 0.0);
                 for button in &rail.buttons {
                     assert!(button.x + button.w <= rail.width + 0.01);

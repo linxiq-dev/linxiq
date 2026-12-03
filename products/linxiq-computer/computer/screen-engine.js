@@ -158,7 +158,7 @@ const toClipboard = (proc, message) => {
  */
 export function screenStreamInput(id, text) {
   const item = streams.get(id); if (!item) return
-  if (item.organization && !item.controlAllowed) return
+  if (!item.controlAllowed) return
   if (!item.exchangeFiles) {
     if (text.length > 8192) return
     let message; try { message = JSON.parse(text) } catch { return }

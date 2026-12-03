@@ -235,7 +235,7 @@ struct Ops {
 }
 thread_local! { static OPS: RefCell<Option<Ops>> = const { RefCell::new(None) }; }
 
-pub unsafe fn tick() -> bool {
+pub unsafe fn tick(show_operator_cards: bool) -> bool {
     OPS.with(|cell| {
         let Ok(mut cell) = cell.try_borrow_mut() else { return false };
         let ops = cell.get_or_insert_with(|| {
@@ -267,13 +267,13 @@ pub unsafe fn tick() -> bool {
             ops.ripples.clear();
             return false;
         }
-        ops.tick(&operators);
+        ops.tick(&operators, show_operator_cards);
         !ops.ripples.is_empty() || operators.iter().any(|op| op.running || op.pointer.is_some() && !op.quiet)
     })
 }
 
 impl Ops {
-    unsafe fn tick(&mut self, operators: &[Operator]) {
+    unsafe fn tick(&mut self, operators: &[Operator], show_operator_cards: bool) {
         let scale = GetDpiForSystem().max(96) as f32 / 96.0;
         let captures = IN_CAPTURES.load(Ordering::Relaxed);
         if captures != self.in_captures {
@@ -298,7 +298,11 @@ impl Ops {
         if raise {
             self.raised = Instant::now();
         }
-        self.cards(operators, scale, raise);
+        if show_operator_cards {
+            self.cards(operators, scale, raise);
+        } else {
+            self.cards.clear();
+        }
         self.frames(operators, scale, raise);
         self.cursors(operators, scale, raise);
         let size = (68.0 * scale).ceil() as i32;
@@ -569,11 +573,9 @@ unsafe fn covers(window: isize, x: i32, y: i32) -> bool {
     if hit.is_null() {
         return false;
     }
-    // Watch mode puts the tray's own shield above the desktop. For drawing only, look through our
-    // overlay to the first actual visible window containing the point. Input routing is untouched.
-    if hit == super::SHIELD.load(Ordering::Relaxed) as HWND
-        || hit == super::BAR.load(Ordering::Relaxed) as HWND
-    {
+    // The HUD's action window is above the desktop. Ignore it when drawing the operator's cursor.
+    let buttons = super::HIT_WINDOW.load(Ordering::Relaxed) as HWND;
+    if hit == buttons {
         hit = GetWindow(hit, GW_HWNDNEXT);
         while !hit.is_null() {
             if hit == root {
@@ -583,8 +585,7 @@ unsafe fn covers(window: isize, x: i32, y: i32) -> bool {
             if !transparent
                 && window_rect(hit as isize)
                     .is_some_and(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-                && hit != super::SHIELD.load(Ordering::Relaxed) as HWND
-                && hit != super::BAR.load(Ordering::Relaxed) as HWND
+                && hit != buttons
             {
                 break;
             }

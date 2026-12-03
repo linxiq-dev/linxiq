@@ -30,7 +30,7 @@ const counted = input => Object.fromEntries(['clicks', 'keys', 'characters', 'sc
  * [onRemoteEnded] is called when the last view closes after someone controlled the screen through one (the owner's
  * "lock when remote control ends"); [onPower] after a remote window's 电脑 menu locked, restarted… this computer.
  */
-export function createScreenHost({ screens, name, filesAllowed = () => false, onRemoteEnded = () => {}, onPower = () => {} }) {
+export function createScreenHost({ screens, name, filesAllowed = () => false, onRemoteEnded = () => {}, onPower = () => {}, checkHelpGrant }) {
   const device = { local: true, name, deviceId: 'linxiq', revision: 1, desktop: {} }
   const previews = new PreviewManager({ resolve(id, source) {
     if (id !== DEVICE || !SOURCE.test(source)) throw new Error('Only the desktop of this computer can be viewed')
@@ -62,7 +62,15 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
     const state = screens.status('local', 'desktop'), allow = state.holder === 'human' && state.human?.viewer === viewId
     if (entry.allowed === allow) return
     entry.allowed = allow
-    const result = await entry.send({ action: 'input', id: entry.id, allow, ...(allow && state.human?.from ? { who: String(state.human.from) } : {}) }).catch(() => undefined), now = counted(result?.input)
+    const revision = entry.inputRevision = (entry.inputRevision ?? 0) + 1
+    let result
+    try { result = await entry.send({ action: 'input', id: entry.id, allow, ...(allow && state.human?.from ? { who: String(state.human.from) } : {}) }) }
+    catch {
+      if (video.get(viewId) === entry && entry.inputRevision === revision) close(viewId, '输入通道未确认控制权变更')
+      return
+    }
+    if (video.get(viewId) !== entry || entry.inputRevision !== revision) return
+    const now = counted(result?.input)
     if (allow) entry.base = now
     else if (entry.base) { const base = entry.base; entry.base = undefined; screens.addInput('local', 'desktop', Object.fromEntries(Object.entries(now).map(([key, value]) => [key, Math.max(0, value - base[key])]))) }
   }
@@ -114,14 +122,39 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
     screenClose(request) { return close(request?.viewId) },
 
     /** take | release | state (state waits up to waitMs for a change after `version`). */
-    async screenHolder(request) {
+    async screenHolder(request, peer) {
       const { viewId, action = 'state', from, version, waitMs } = request ?? {}
       const screen = screenOf(viewId)
+      if (request?.paused === true) throw new Error('远控支持接管和交还')
+      if (action === 'take' && request.assistance) {
+        if (peer?.organization || opener.get(viewId) !== peer?.connectionId || !screens.help) throw new Error('这条求助已结束或查看器不匹配')
+        await checkHelpGrant(screens.help.deviceId)
+        return { ...await screens.claim(request.assistance, { viewer: viewId, from }), arbitrated: true, viewer: viewId }
+      }
       if (action === 'take') return { ...await screens.take('local', screen, { viewer: viewId, from }), arbitrated: true, viewer: viewId }
       if (action === 'release') {
+        const original = screens.state(screens.key('local', screen)).human
+        if (screens.help?.viewer === viewId && !request.assistance) throw new Error('请按当前求助交还控制')
+        if (request.assistance) {
+          if (peer?.organization || opener.get(viewId) !== peer?.connectionId || screens.help?.ticket !== request.assistance.ticket) throw new Error('此查看器未领取该求助')
+          screens.checkReturn(request.assistance, viewId)
+        }
         // Withdraw live input first, so its counts are part of the handback.
         const entry = video.get(viewId)
-        if (entry?.allowed) { entry.allowed = undefined; const result = await entry.send({ action: 'input', id: entry.id, allow: false }).catch(() => undefined); if (entry.base) { const now = counted(result?.input), base = entry.base; entry.base = undefined; screens.addInput('local', 'desktop', Object.fromEntries(Object.entries(now).map(([key, value]) => [key, Math.max(0, value - base[key])]))) } entry.allowed = false }
+        if (entry?.allowed) {
+          entry.allowed = false
+          entry.inputRevision = (entry.inputRevision ?? 0) + 1
+          let result
+          try { result = await entry.send({ action: 'input', id: entry.id, allow: false }) }
+          catch { close(viewId, '输入通道未确认交还'); throw new Error('输入通道已关闭，请重新确认求助状态') }
+          if (entry.base && screens.state(screens.key('local', screen)).human === original && original?.viewer === viewId) {
+            const now = counted(result?.input), base = entry.base
+            entry.base = undefined
+            screens.addInput('local', 'desktop', Object.fromEntries(Object.entries(now).map(([key, value]) => [key, Math.max(0, value - base[key])])))
+          }
+        }
+        if (request.assistance) screens.checkReturn(request.assistance, viewId)
+        if (screens.state(screens.key('local', screen)).human !== original) return { ...screens.status('local', screen), arbitrated: true, viewer: viewId }
         return { ...screens.release('local', screen, { viewer: viewId }), arbitrated: true, viewer: viewId }
       }
       if (action !== 'state') throw new Error('Unknown screen control action')
@@ -220,10 +253,16 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
     },
     restrictOrganizationFiles() { for (const id of sharedFileViews) close(id, '设备所有者关闭了文件共享') },
     /** The views (and any control) opened on a connection end with it. */
-    pauseDesktop() { for (const viewId of [...opener.keys()]) close(viewId, 'The owner paused desktop control') },
+    closeDesktopViews(reason) { for (const viewId of [...opener.keys()]) close(viewId, reason) },
     peerClosed(connectionId) { for (const [viewId, owner] of opener) if (owner === connectionId) close(viewId, 'The controller disconnected') },
-    /** Who is looking, for the tray: one entry per open view (controller device and what it shows). */
-    views() { return [...opener.keys()].filter(viewId => previews.views.has(viewId)).map(viewId => ({ deviceId: viewer.get(viewId), source: previews.views.get(viewId).source })) },
+    /** An open view only controls the desktop while the arbiter gives it the human holder. */
+    views() {
+      const state = screens.status('local', 'desktop')
+      return [...opener.keys()].filter(id => previews.views.has(id)).map(id => ({
+        deviceId: viewer.get(id), source: previews.views.get(id).source,
+        mode: state.holder === 'human' && state.human?.viewer === id ? 'control' : 'view',
+      }))
+    },
     dispose() { for (const viewId of [...opener.keys()]) close(viewId); previews.dispose() },
   }
 }

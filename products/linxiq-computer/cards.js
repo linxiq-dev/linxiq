@@ -28,6 +28,9 @@ import { desktopSession, desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import readline from 'node:readline'
+import { randomUUID } from 'node:crypto'
+import { treeArguments } from './task-tree.js'
+import { jarvisComponentSchema, validateJarvisComponent } from './jarvis-cards.js'
 
 const MAX_BYTES = 256 * 1024
 const WAIT_MAX_S = 600
@@ -37,6 +40,8 @@ const EXE = process.platform === 'win32' ? 'linxiq-card.exe' : 'linxiq-card'
 export const SHOW_CARD = {
   description: [
     'Show a DivKit card anywhere on this computer\'s screen, on top of everything (a notice, progress, a choice or a short form for the person here); the person\'s button comes back to you.',
+    'On a Windows computer in an active Agent or remote viewing session, component shows a Jarvis UI notice, progress or confirmation inside the HUD. Use the same id to update it. The reply has surface: "hud" after presentation.',
+    'For a composed task interface first call {target,catalog:true}, then publish {target,id,tree:{version:1,title,slot,root},task}. Use treePatch with revision for atomic edits, inspect to recover values, wait with after/waitFor for user actions, close when finished. The master task workspace URL is returned after publication.',
     'card: DivKit data { templates?, card: { log_id, variables?, states } } (or its JSON string); patch: { changes: [{ id, items }] } changes elements of an open card by id; close: true with id closes it.',
     'placement: { x, y } fractions of the screen (0–1), anchor: which point of the card goes there (top-left … bottom-right, center; default bottom-right corner), width in pixels (200–1200, default 380). The height follows the content.',
     'Buttons: action url "linxiq://card-action?name=<name>&<param>=<value>" or "linxiq://reply?text=<text>"; no other address opens. wait: seconds (max 600) to wait for the person\'s button or ×; without wait the call returns at once and { id, wait } waits later.',
@@ -50,6 +55,8 @@ export const SHOW_CARD = {
       title: { type: 'string', maxLength: 200 },
       from: { type: 'string', maxLength: 40, description: 'Who the card is from, shown before your own name (an assistant\'s name).' },
       card: { type: ['object', 'string'], description: 'DivKit payload { templates?, card: { log_id, variables?, states } } or its JSON string.' },
+      component: jarvisComponentSchema,
+      ...treeArguments,
       patch: { type: ['object', 'string'], description: 'DivKit patch { changes: [{ id, items }] } for an open card.' },
       placement: {
         type: 'object', additionalProperties: false,
@@ -134,10 +141,28 @@ export function cardBinary(env = process.env) {
  * The cards of this computer. They are in screen captures like any window (the Agent and a remote viewer see
  * what the person sees).
  */
-export function createCards({ home, log = () => {} }) {
+export function createCards({ home, taskCards, hudSession = () => null, log = () => {} }) {
   const cards = new Map()   // key (caller + id) → { id, caller, origin, data, placement, actions: [], waiters: Set, rect }
   let host = null, starting = null
+  let hud = null
   const key = (caller, id) => `${caller?.deviceId ?? 'local'}\u0000${id}`
+  const sender = caller => caller?.operator ?? caller?.connectionId ?? caller?.deviceId ?? 'local'
+
+  function origin(args, caller) {
+    const name = caller?.name ?? 'Agent'
+    const from = typeof args.from === 'string' ? args.from.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 40) : ''
+    return from ? `${from} · ${name}` : name
+  }
+
+  function setDismissal(card, seconds) {
+    if (seconds === undefined) return
+    clearTimeout(card.dismissTimer)
+    card.dismissAfter = Math.min(Math.max(Number(seconds) || 0, 0), 86400)
+    if (card.dismissAfter > 0) {
+      card.dismissTimer = setTimeout(() => closeCard(card, 'timeout'), card.dismissAfter * 1000)
+      card.dismissTimer.unref?.()
+    }
+  }
 
   function hostProcess() {
     if (host && host.exitCode === null) return Promise.resolve(host)
@@ -153,8 +178,10 @@ export function createCards({ home, log = () => {} }) {
       child.once('exit', () => {
         if (host === child) host = null
         // Its windows went with it: whoever waits hears that the card is gone.
-        for (const card of cards.values()) settle(card, { closed: true, closedBy: 'host-exit' })
-        cards.clear()
+        for (const card of cards.values()) if (!card.hud) {
+          cards.delete(card.key)
+          settle(card, { closed: true, closedBy: 'host-exit' })
+        }
       })
       readline.createInterface({ input: child.stdout }).on('line', line => {
         let message; try { message = JSON.parse(line) } catch { return }
@@ -184,8 +211,59 @@ export function createCards({ home, log = () => {} }) {
   function closeCard(card, closedBy) {
     if (cards.get(card.key) !== card) return
     cards.delete(card.key)
-    if (host) send(host, { type: 'close', id: card.hostId })
+    if (card.hud) {
+      if (hud === card) hud = null
+      card.hudReady?.(false)
+    } else if (host) send(host, { type: 'close', id: card.hostId })
     settle(card, { closed: true, closedBy })
+  }
+
+  function currentHud() {
+    if (hud && hud.session !== hudSession(hud.caller)) closeCard(hud, 'session-ended')
+    return hud
+  }
+
+  async function showHud(args, caller, signal, id, k, previous) {
+    signal?.throwIfAborted()
+    const payload = validateJarvisComponent(args.component)
+    const session = hudSession(caller)
+    if (!session) throw new Error('HUD 卡片需要可用的 Windows Agent 会话或观看模式，请先交还本机键鼠')
+    if (previous && !previous.hud) throw new Error('该 ID 已用于独立卡片')
+    if (hud && hud.owner !== sender(caller)) throw new Error('HUD 正在显示其他会话的卡片')
+    const card = previous ?? { id, key: k, actions: [], waiters: new Set(), seq: 0, read: 0, hud: true, owner: sender(caller) }
+    if (hud && hud !== card) closeCard(hud, 'replaced')
+    card.hudReady?.(false)
+    if (card.payload?.type === 'jarvis.confirm' &&
+        (payload.type !== 'jarvis.confirm' || payload.title !== card.payload.title || payload.detail !== card.payload.detail)) {
+      for (const waiter of [...card.waiters]) waiter.end({ id, closed: true, closedBy: 'replaced' })
+      card.actions.length = 0
+      card.read = card.seq
+    }
+    card.session = session
+    card.caller = caller
+    card.connectionId = caller?.connectionId
+    const answered = payload.type === 'jarvis.confirm' && card.payload?.type === payload.type &&
+      payload.title === card.payload.title && payload.detail === card.payload.detail && card.payload.answered
+    card.payload = { ...payload, token: randomUUID(), origin: origin(args, caller), answered: Boolean(answered) }
+    cards.set(k, card)
+    hud = card
+    const token = card.payload.token
+    setDismissal(card, args.dismissAfter)
+    const shown = await new Promise(resolve => {
+      const done = value => { clearTimeout(timer); signal?.removeEventListener('abort', abort); resolve(value) }
+      const abort = () => done(false)
+      const timer = setTimeout(abort, 12000)
+      card.hudReady = done
+      if (signal?.aborted) abort()
+      else signal?.addEventListener('abort', abort, { once: true })
+    })
+    if (!shown || currentHud() !== card || card.payload.token !== token) {
+      if (card.payload.token === token) closeCard(card, 'not-shown')
+      throw new Error('HUD 未显示该卡片，或它已被更新')
+    }
+    const result = { id, shown: true, surface: 'hud', renderer: 'jarvis-ui' }
+    if (Number(args.wait) > 0) Object.assign(result, await waitFor(card, Number(args.wait), signal, args.after))
+    return { text: JSON.stringify(result) }
   }
 
   function waitFor(card, seconds, signal, after) {
@@ -193,6 +271,7 @@ export function createCards({ home, log = () => {} }) {
     const answer = entry => { card.read = Math.max(card.read, entry.seq); return { id: card.id, ...entry } }
     const ready = card.actions.find(entry => entry.seq > from)
     if (ready) return Promise.resolve(answer(ready))
+    if (signal?.aborted) return Promise.resolve({ id: card.id, cancelled: true })
     return new Promise(resolve => {
       const done = value => { clearTimeout(timer); signal?.removeEventListener('abort', aborted); card.waiters.delete(waiter); resolve(value) }
       const waiter = { offer: entry => { if (entry.seq > from) done(answer(entry)) }, end: done }
@@ -211,11 +290,48 @@ export function createCards({ home, log = () => {} }) {
   }
 
   return {
+    hudState() { return currentHud()?.payload },
+    hudEvent({ token, action, renderer } = {}) {
+      const card = currentHud()
+      if (!card || card.payload.token !== token || renderer !== 'jarvis-ui') return { accepted: false }
+      if (action === 'shown') { card.hudReady?.(true); card.hudReady = null }
+      else if (action === 'failed') closeCard(card, 'renderer-failed')
+      else if (action === 'dismiss') closeCard(card, 'person')
+      else if (action === 'continue' && card.payload.type === 'jarvis.confirm' && !card.payload.answered) {
+        card.payload = { ...card.payload, answered: true }
+        deliver(card, { action: { name: 'continue', params: {} } })
+      } else return { accepted: false }
+      return { accepted: true }
+    },
+    taskStates: () => taskCards?.visible() ?? [],
+    closeHud(reason = 'session-ended') { if (hud) closeCard(hud, reason) },
+    peerClosed(id) { taskCards?.detach(id); if (hud && hud.connectionId === id) closeCard(hud, 'sender-disconnected') },
+    operatorClosed(owner) { taskCards?.end(owner); if (hud && hud.owner === owner) closeCard(hud, 'sender-disconnected') },
     /** The show_card tool: `caller` is { deviceId, name } of the controller that calls. */
-    async call(args = {}, { caller, signal } = {}) {
+    async call(args = {}, { caller, signal, requestId } = {}) {
+      if (args.card!==undefined) {
+        const envelope=json(args.card,'card')
+        if(envelope?.format==='linxiq.task-ui'){
+          const {format,...op}=envelope
+          if(Object.keys(op).some(k=>!Object.hasOwn(treeArguments,k)))throw Error('无效的任务卡信封')
+          const {card,...base}=args;args={...base,...op}
+        }
+      }
+      const treeCall=args.catalog || args.inspect || args.tree!==undefined || args.treePatch!==undefined
+      if (treeCall || taskCards?.has(caller,args.id)) {
+        if (!taskCards) throw new Error('设备尚未安装任务组件目录')
+        if (args.id && cards.has(key(caller,args.id))) throw new Error('该 id 已用于其他卡片类型')
+        return taskCards.call(args,{caller,signal,requestId})
+      }
       const id = typeof args.id === 'string' && args.id.trim() ? args.id.trim().slice(0, 128) : `card_${Math.random().toString(36).slice(2, 10)}`
       const k = key(caller, id)
+      currentHud()
       let card = cards.get(k)
+      if (card?.hud && card.owner !== sender(caller)) throw new Error('这张 HUD 卡片属于其他会话')
+      if (args.component !== undefined) {
+        if (args.card !== undefined || args.patch !== undefined || args.close === true) throw new Error('component 不能与 card、patch 或 close 同时使用')
+        return showHud(args, caller, signal, id, k, card)
+      }
       if (args.close === true) {
         if (!card) return { text: JSON.stringify({ id, closed: false }) }
         closeCard(card, 'agent')
@@ -223,6 +339,7 @@ export function createCards({ home, log = () => {} }) {
       }
       const data = args.card !== undefined ? json(args.card, 'card') : undefined
       const patch = args.patch !== undefined ? json(args.patch, 'patch') : undefined
+      if (card?.hud && (data !== undefined || patch !== undefined)) throw new Error('请用 component 更新 HUD 卡片')
       if (data === undefined && patch === undefined) {
         if (!card) throw new Error(`No open card "${id}"`)
         if (!(Number(args.wait) > 0)) throw new Error('show_card needs card, patch, close or wait')
@@ -234,23 +351,17 @@ export function createCards({ home, log = () => {} }) {
       checkCard(next)
       if (!card) card = { id, key: k, hostId: `${k.length}-${Buffer.from(k).toString('base64url')}`, caller, actions: [], waiters: new Set(), seq: 0, read: 0 }
       // The controller's own name always shows; `from` (an assistant of that DSH) only goes before it.
-      const from = typeof args.from === 'string' ? args.from.replace(/[\u0000-\u001f]/g, '').trim().slice(0, 40) : ''
-      card.origin = from ? `${from} · ${caller?.name ?? 'Agent'}` : caller?.name ?? 'Agent'
+      card.origin = origin(args, caller)
       card.data = next
       if (args.placement !== undefined) card.placement = args.placement
       cards.set(k, card)
       // The Agent decides whether and when the card goes by itself; each call that says so counts anew.
-      if (args.dismissAfter !== undefined) {
-        clearTimeout(card.dismissTimer)
-        const seconds = Math.min(Math.max(Number(args.dismissAfter) || 0, 0), 86400)
-        card.dismissAfter = seconds
-        if (seconds > 0) { card.dismissTimer = setTimeout(() => closeCard(card, 'timeout'), seconds * 1000); card.dismissTimer.unref?.() }
-      }
+      setDismissal(card, args.dismissAfter)
       await show(card)
       const result = { id, [data !== undefined ? 'shown' : 'patched']: true, ...(card.rect ? { rect: card.rect } : {}), ...(card.dismissAfter ? { dismissAfter: card.dismissAfter } : {}) }
       if (Number(args.wait) > 0) Object.assign(result, await waitFor(card, Number(args.wait), signal, args.after))
       return { text: JSON.stringify(result) }
     },
-    close() { host?.stdin.end(); host = null },
+    close() { if (hud) closeCard(hud, 'runtime-exit'); host?.stdin.end(); host = null },
   }
 }

@@ -10,6 +10,7 @@ import { build } from 'esbuild'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { buildHudPage } from './hud/build.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url)), root = resolve(here, '../..')
 const args = process.argv.slice(2)
@@ -44,7 +45,8 @@ const result = await build({
   entryPoints: [join(here, 'main.mjs')],
   outfile, bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof',
   write: false, metafile: true,
-  define: { __LINXIQ_VERSION__: JSON.stringify(version), __LINXIQ_DEFAULT_SERVER__: JSON.stringify(server.origin) },
+  define: { __LINXIQ_VERSION__: JSON.stringify(version), __LINXIQ_DEFAULT_SERVER__: JSON.stringify(server.origin),
+    __LINXIQ_HUD_PAGE__: JSON.stringify(await buildHudPage()), __LINXIQ_TASK_PAGE__: JSON.stringify(await buildHudPage(true)) },
   // Native WebRTC is optional (werift is bundled).
   external: ['@roamhq/wrtc'],
   banner: { js: "// linxiq runtime (linxiq). Built file; source: products/linxiq-computer/main.mjs.\nimport{createRequire as __createRequire}from'node:module';const require=__createRequire(import.meta.url);" },

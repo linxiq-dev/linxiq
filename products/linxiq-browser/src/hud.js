@@ -3,9 +3,8 @@
  * operator's colour, "!" when the person is asked or holds the tab; its tooltip says who and the last steps) and
  * its popup, which lists the operated tabs with the person's buttons:
  *
- *   停止       the person takes the tab over: the Agent's writes on it are refused until 交还
- *   暂停/继续  the Agent waits and nobody operates (the same pause as a controller's screen dock)
- *   交还       give the tab back to the Agent (it is woken)
+ *   接管        the person takes this tab and its pending help step
+ *   交还给 AI   give the tab back to the Agent
  *   终止远控   end this remote control: every hold ends and each controller's next call is told (device.js)
  *
  * Nothing is put into the page: no element, attribute or style of the extension (sites such as Google Flow count a
@@ -17,7 +16,6 @@ import { sessionTab, sessionOfTab } from './tabs.js'
 const SHOW_MS = 30_000 // after the last step, as on a computer (core/device-tools/control.js AGENT_ACTIVE_MS)
 const ENDED_SHOW_MS = 8_000
 export const OWNER = 'owner:local'
-export const OWNER_PAUSE = 'owner:pause'
 export const LOCAL_PERSON = '本机用户'
 
 const sessions = new Map() // session → { by, assistant, at, running: label?, last: { label, ok, at }?, tabId (shown on) }
@@ -42,27 +40,20 @@ export function model(session, status, entry, now = Date.now()) {
   // The operator's name from linxiq's scheduler (assistant · task), else the controller and its assistant.
   const who = entry?.who ?? (entry?.by ? `${entry.by} 的 ${entry.assistant ?? 'Agent'}` : entry?.assistant ?? 'Agent')
   const button = (label, action, enabled, color) => ({ label, action, enabled, color })
-  const controls = ({ stop, paused, handBack }) => [
-    button('停止', 'interrupt', stop, '#d32f2f'),
-    paused ? button('继续', 'handback', true, '#1496af') : button('暂停', 'hold', stop, '#8a4fd1'),
-    button('交还', 'handback', handBack, '#1496af'),
-    button('终止远控', 'terminate', true, '#782222'),
+  const controls = (local = false) => [
+    local ? button('交还给 AI', 'handback', true, '#1496af') : button('接管', 'interrupt', true, '#1496af'),
+    button('结束远控', 'terminate', true, '#782222'),
   ]
   const shown = (fields, until = now + 24 * 3600_000) => ({ session, ...fields, ...(entry?.color ? { color: entry.color } : {}), until })
   // After 终止, until a new call of the Agent (its first is told; the one after works again).
   if (ended && now - ended.at < ENDED_SHOW_MS && entry && !entry.running && (entry.at ?? 0) < ended.at) return shown({ attention: true, title: '已终止远程控制', detail: '主控已断开；Agent 下次调用会被告知远控已终止', buttons: [] }, ended.at + ENDED_SHOW_MS)
   const human = status.holder === 'human' ? status.human : undefined
-  if (human?.viewer === OWNER) return shown({ attention: true, title: '你正在操作这个标签页', detail: `${who} 已停下；操作完点“交还”让它继续`, buttons: controls({ stop: false, paused: false, handBack: true }) })
-  if (human?.paused) {
-    const paused = entry?.by && human.from === entry.by ? entry.assistant ?? 'Agent' : who
-    const title = human.from === LOCAL_PERSON ? `你暂停了 ${paused}` : `${human.from ?? '主控'} 暂停了 ${paused}`
-    return shown({ attention: true, title, detail: `${steps(status, entry, '暂停前：')}${steps(status, entry, '') ? '  ' : ''}点“继续”让它接着做`, buttons: controls({ stop: true, paused: true, handBack: false }) })
-  }
-  if (status.handoff) return shown({ attention: true, title: `${who} 请你帮忙`, detail: status.handoff.reason || '需要你在这个标签页上完成一步，点“停止”后操作', buttons: controls({ stop: true, paused: false, handBack: false }) })
-  if (human) return shown({ attention: true, title: `${human.from ?? '有人'} 正在远程操作这个标签页`, detail: '点“停止”收回控制', buttons: controls({ stop: true, paused: false, handBack: false }) })
+  if (human?.viewer === OWNER) return shown({ attention: true, title: '你正在操作这个标签页', detail: `${who} 已停下；操作完点“交还给 AI”让它继续`, buttons: controls(true) })
+  if (status.handoff) return shown({ attention: true, title: `${who} 请你帮忙`, detail: status.handoff.reason || '需要你在这个标签页上完成一步，点“接管”后操作', buttons: controls() })
+  if (human) return shown({ attention: true, title: `${human.from ?? '有人'} 正在远程操作这个标签页`, detail: '点“接管”收回控制', buttons: controls() })
   const last = Math.max(entry?.at ?? 0, status.agent.lastStepAt ?? 0)
   if (entry?.running || status.agent.running || now - last < SHOW_MS) {
-    return shown({ attention: false, running: Boolean(entry?.running || status.agent.running), title: `${who} 正在操作这个标签页`, detail: steps(status, entry, '') || '操作期间请先不要动这个标签页', buttons: controls({ stop: true, paused: false, handBack: false }) }, entry?.running || status.agent.running ? now + 24 * 3600_000 : last + SHOW_MS)
+    return shown({ attention: false, running: Boolean(entry?.running || status.agent.running), title: `${who} 正在操作这个标签页`, detail: steps(status, entry, '') || '操作期间请先不要动这个标签页', buttons: controls() }, entry?.running || status.agent.running ? now + 24 * 3600_000 : last + SHOW_MS)
   }
   return null
 }
@@ -141,15 +132,14 @@ export async function press(tabId, action, terminate) {
   if (!session || sessions.get(session)?.tabId !== tabId) throw new Error('这个标签页现在没有助手在操作')
   const screen = screenOf(session)
   if (action === 'interrupt') await screens.take(TARGET, screen, { viewer: OWNER, from: LOCAL_PERSON })
-  else if (action === 'hold') await screens.take(TARGET, screen, { viewer: OWNER_PAUSE, from: LOCAL_PERSON, paused: true })
-  else if (action === 'handback') screens.release(TARGET, screen, {})
+  else if (action === 'handback') screens.release(TARGET, screen, { viewer: OWNER })
   else if (action === 'terminate') await terminate()
   else throw new Error('Unknown HUD action')
   await refresh(session)
   return { done: action }
 }
 
-// Any change of the arbitration (a controller's pause, a takeover from a view, a handback) shows the new state.
+// Any change of the arbitration (a takeover from a view or a handback) shows the new state.
 void (async () => {
   for (;;) {
     const version = screens.version

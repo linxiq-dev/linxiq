@@ -86,6 +86,14 @@ Agent 通过 [Agent 插件](agent-plugin/README.md) 使用 linxiq：插件自带
 - **返回内容**：桌面读取结果里与文字重复的界面树（`tree_markdown`）和旧格式窗口列表在这里去掉，设备端保留给 DSH 的决策服务用。
 - **报错**：设备名写错时列出账号里的设备；重名时列出设备 ID。
 
+## 个人设备预授权与人工接管
+
+Remote 的“我的设备”提供账号级开关 **允许 AI 操作我账号下的设备**。默认关闭，只有登录账号的用户能更改。桌面客户端的“设置 → 本机接入 → 管理账号授权”打开同一个页面。开启一次即可使用本账号已绑定且在线的设备，各设备的系统权限、文件和终端开关继续生效。关闭后服务端撤销个人 Agent 的现有连接和后续接入。新版个人 Agent 与被控客户端需配套支持该开关的 Remote。
+
+Agent 使用 `link_computer {device, action:"handoff", args:{reason}}` 发出一个请求。主控查看器和被控端 HUD 展示同一条求助，同机只提示一次。两端都用 **接管** 和 **交还给 AI**。有求助时，接管即领取当前步骤，明确交还后才返回完成。没有求助时，接管用于临时操作目标电脑。两端同时领取只生效一次。本机用户看到主控已接管后，仍可接续同一步，旧版请求和旧持有者的交还都会失效。主控端领取步骤需要可用的输入通道。发起任务用 `link_computer {device, action:"control", args:{requestId,waitMs}}` 取得交还摘要，重新观察后续做。业务确认单独回传给发卡任务，键鼠通过「交还给 AI」释放。
+
+Windows 的透明 HUD 将设备与操作者放在顶部、任务进度放在左下、求助或业务卡放在右下，本机控制位于底部。中央显示实际桌面。macOS 主控在查看器内应答；作为目标时由本机设备窗口和托盘菜单提供接手、暂用和交还。
+
 ## 卡片（`show_card`）
 
 Agent 可以在被控电脑屏幕的任意位置放一张 DivKit 卡片：通知、进度、请人确认或选择、填一小段表单。与 DSH 的 `show_card` 同名同参（`id`、`card`、`patch`、`close`），`target` 写 `"screen:<电脑>"`，另有：
@@ -101,9 +109,52 @@ Agent 可以在被控电脑屏幕的任意位置放一张 DivKit 卡片：通知
 
 每张卡片一个置顶窗口，由 `linxiq-card` 显示（Windows 上 WebView2，macOS 上 WKWebView），内置 DivKit Web；只有卡片里的 https 图片会联网。设备工具里是电脑连接器的 `show_card`；插件的 MCP 里就叫 `show_card`。
 
+Windows HUD 将 WebView2 的 DirectComposition 视觉树挂到托盘的控制条窗口。客户端内置 `@masterdeepak15/jarvis-ui`。默认显示设备与远控状态、对话摘要与底部控制。概览、对话、任务卡和查看者详情可通过「查看详情」展开。原生分层窗口绘制 56 逻辑像素宽的呼吸光晕。面板使用半透明背景，展示内容允许桌面鼠标穿透，可用按钮由独立的原生命中区处理。
+
+本机可在「操作电脑」和「操作 HUD」之间切换。远控独占键鼠时，实体鼠标自动进入 HUD 模式，移动独立的看板指针并浏览详情，系统指针留给远控。用户可以点击「接管」取回桌面控制。远控释放键鼠后，自动进入的 HUD 模式会退出。用户手动进入的 HUD 模式可用「切到电脑」或 Esc 退出。
+
+在进行中的个人 Agent 会话或远控观看会话中，Agent 用 `component` 指定客户端注册的组件类型和数据。三种模板的版本均为 `1`。提示使用 `JAlert`（`jarvis.notice`，`state` 可选 `active/success/warning/error`），进度使用 `JProgress`（`jarvis.progress`，`variant` 可选 `bar/ticks`），确认使用 `JAlert` 和 `JButton`（`jarvis.confirm`）。提示与确认使用 `JHudFrameCard`，进度独立显示在左下，三者位于同一个 HUD 窗口内，并遵从 HUD 的录屏可见性设置。接收到该次更新的页面绘制回执后，调用返回 `shown: true`、`surface: "hud"` 和 `renderer: "jarvis-ui"`。
+
+```json
+{
+  "target": "screen:HOME-PC",
+  "id": "asset-scan",
+  "component": {
+    "type": "jarvis.progress",
+    "version": 1,
+    "props": { "title": "正在整理素材", "detail": "已处理 4 项，共 10 项", "progress": 40 }
+  }
+}
+```
+
+同一发卡会话用相同 `id` 可原地更新组件。Agent 同时显示一张业务卡。任务进度可与系统求助并排显示，系统求助优先占用右下角。确认卡接受 `title` 和可选的 `detail`，本机点击「继续」会向发卡会话返回一次 `continue`，可用 `id`、`wait` 和 `after` 等待。释放观看会话、本机接管或发卡者断开后，卡片自动收起。
+
+### 动态任务组件与工作台
+
+`show_card.tree` 接收版本化的 `linxiq.task-ui` JSON 树。JarvisUI 提供边框、动效、图表和通用控件；Linxiq 定义可远程配置的属性、插槽、布局和权限。Windows HUD 与主控任务工作区共享同一个树渲染器。Windows HUD 中可直接点业务按钮和复选框；文本、单选和视频进入任务工作区。系统接管、交还和结束由原生控制区负责。
+
+| 展示位置 | 适合的内容 |
+| --- | --- |
+| `panel` | 右侧提示、证据卡或短确认 |
+| `progress` | 左侧简短进度与阶段状态 |
+| `workbench` | 可滚动的多列指标、证据和复核表单，HUD 独立指针悬停在内容区时可以滚动 |
+
+Agent 先用 `catalog:true` 查询目标设备支持的插槽和类型，再按需查询 `catalog:{"types":["JHeatmap","button"]}`。查询 `catalog:{"templates":["task-overview","file-review","batch-health"]}` 可取回可编辑树。模板依次提供指标与台账、文件对照与复核、批量任务进展与重试。填入当前任务的数据后，通过 `show_card.tree` 发布。同一张卡用 `treePatch` 加已有的 `revision` 按节点更新。用户选择由目标端回报，已填写的兼容字段在更新时保留。未提供 `workbench` 的旧端可以使用目录中可用的插槽与组件。
+
+组件扩展时同时核对安装版本的类型声明、节点校验、默认桌面穿透、两个渲染位置和局部更新。Agent 可以用 `business.*` 在卡内复用声明式组合；新节点可以提供 `fallback`。DivKit 的部分节点可转译为相同的任务树。动态组件依照参数和事件工作，通过 `show_card` 接收业务名与字段值。
+
+| 扩展对象 | 适配方式 |
+| --- | --- |
+| 指标、表格、热图、时间线和动效 | 接入上游组件的可序列化属性。图表内容由 Agent 填入实际结果，装饰动效与任务状态分别定义。 |
+| 表单、审核、批准与重试 | 使用 Linxiq 的字段和动作协议。点击回传业务动作和字段快照，由发卡会话处理。 |
+| 标签页、折叠区和翻页 | 适合由宿主管理局部展示状态。新增此类组件时核对滚动、遮挡与可见按钮的原生命中区。 |
+| 文件导航、浮窗、命令面板 | 运行在任务工作区。涉及访问文件或驱动桌面时走现有工具授权。 |
+
+对照 DivKit，现阶段已具备组件树、局部更新、受限模板、字段和动作回执。面向更复杂界面，优先补模板的版本与类型化参数、标签页和折叠区的本地状态，以及一份可在 HUD 与工作区共同验证的组件样例。参考 [JarvisUI 集成文档](https://github.com/masterdeepak15/jarvis-ui/blob/main/INTEGRATION.md) 与 [DivKit 模板](https://divkit.tech/docs/en/concepts/templates)。
+
 ## 说话（`link.say`）
 
-DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪和 linxiq 电脑能被点名说话），家把这句话合成成 WAV，经 `link.say { text, audioBase64 }` 发过来，这里用系统自己的播放器一句接一句地放（Windows 是 PowerShell 的 `SoundPlayer`，macOS 是 `afplay`，Linux 是 `paplay`；`speech.js`）。linxiq 跑在登录用户的会话里，所以人在电脑前听得到。远控暂停时拒绝；和工具调用一样记进本机记录（`speech/say`）。需要 0.5.15 以上。
+DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪和 linxiq 电脑能被点名说话），家把这句话合成成 WAV，经 `link.say { text, audioBase64 }` 发过来，这里用系统自己的播放器一句接一句地放（Windows 是 PowerShell 的 `SoundPlayer`，macOS 是 `afplay`，Linux 是 `paplay`；`speech.js`）。linxiq 跑在登录用户的会话里，所以人在电脑前听得到。设备关闭接入时拒绝；和工具调用一样记进本机记录（`speech/say`）。需要 0.5.15 以上。
 
 ## Remote 账号
 
@@ -127,7 +178,7 @@ DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪
 
 ## 托盘
 
-在线状态与正在被谁操作；登录 / 退出登录；暂停远程控制；允许执行命令、允许读写文件（默认关闭）；断开所有主控（10 分钟内拒绝重连）、解除阻止；查看操作记录、打开日志文件夹。后台意外退出时托盘会自动把它重新拉起。
+在线状态与正在被谁操作；登录 / 退出登录；管理本机接入；允许执行命令、允许读写文件（默认关闭）；断开所有主控（10 分钟内拒绝重连）、解除阻止；查看操作记录、打开日志文件夹。后台意外退出时托盘会自动把它重新拉起。
 
 ## Files in the home
 
@@ -218,3 +269,11 @@ python3 scripts/desktop-timings.py timings.log
 `view-timing` 使用主控进程的单调时钟。第 0 代从 `viewer.open` 发起计时，后续代另记 `generationMs`。`decoded` 为查看器收到解码帧，`windowFrame` 为窗口线程取帧，`presented` 来自实际提交该帧并调用 `queue.present` 后的通知。`inputReady` 要求数据通道已打开且本视图持有操作权。宿主进程的累计耗时单独放在 `host` 中。旧端缺失的字段和仅看会话的操作权时间在汇总中显示为 `null`。
 
 主控环境变量 `LINXIQ_OFFICE_PROFILE=1` 可在兼容的宿主上测试 2560 宽、30 fps、起始 4 Mbps 的平衡档。软件编码器回退到 1920 宽。常规平衡档为 1920 宽、60 fps。办公试验档的滚动文字边缘更清楚，首次解码尾延迟仍需按设备验证。
+
+### Agent 任务卡与双端工作区
+
+`show_card` 可以把 JarvisUI、任务控件、媒体和业务模板组合成一棵声明式树。每个节点使用稳定的 `id`，宿主校验类型、版本和属性。Windows 被控端的 HUD 将进度与任务面板分列在桌面两侧，图文和图表让鼠标穿过，按钮仅在可见范围内接收点击。文字编辑、选项与视频可从 HUD 展开到工作区。主控工作区按目标设备聚合，同一选择在两端同步。
+
+可通过 `tree.definitions` 声明 `business.*` 组合和参数绑定。内嵌 `divkit` 支持容器、文本、图片、输入、分隔线和业务按钮。完整独立 DivKit 卡保留 `card` 入口。组件版本不匹配时可提供 `fallback`。每台设备最多同时接受 12 张任务卡，每棵树最多 96 个节点、10 层和 192 KiB。
+
+设备记录最近 64 个事件。临时断连后，同一 Agent 会话有两分钟重新连接并用 `inspect` 恢复状态。主动结束会话会回收任务卡；卡片最迟于 24 小时后到期，也支持较短的 `dismissAfter`。工作区链接仅在发起端本机有效。Agent 调用示例见 agent-plugin/README.md。

@@ -1,0 +1,47 @@
+html, body, #hud { width:100%; height:100%; margin:0; overflow:hidden; background:transparent; }
+* { box-sizing:border-box; }
+#hud { color:#effaff; font-family:"Segoe UI","Microsoft YaHei UI",sans-serif; pointer-events:none; }
+.edge-frame { position:absolute; inset:0; pointer-events:none; animation:hud-edge-breathe 3.2s ease-in-out infinite; }
+.edge-frame .j-hud-frame { height:100%; background:transparent; }
+.edge-frame .j-hud-bar-bot { padding:3px 10px; }
+@keyframes hud-edge-breathe { 0%, 100% { opacity:.55; } 50% { opacity:1; } }
+.work-area { position:absolute; inset:0; }
+.session-header { position:absolute; top:9px; left:clamp(12px,1.25vw,25px); right:clamp(12px,1.25vw,25px); }
+.session-header .j-hud-bar-top { min-height:36px; background-color:rgba(6,18,28,.66); }
+.session-header .j-hud-bar-top > :is(.j-text-xs,.j-dot-seq,.j-tick-row) { order:-1; }
+.session-header .j-text-xs { flex:none; font-size:12px; }
+.session-info,.session-info .device,.session-info .master,.session-info .activity { display:flex; align-items:center; gap:9px; min-width:0; white-space:nowrap; }
+.session-info { font-size:13px; color:#e9fbff; }
+.device b,.master b { color:#89dce8; flex:none; }
+.device span,.master span,.activity span { overflow:hidden; text-overflow:ellipsis; }
+.session-info .activity { border-left:1px solid var(--j-border-dim); padding-left:8px; }
+.compact-status .j-hud-bar-bot { position:static; width:100%; height:100%; padding:6px 10px; background:#10232d; }
+.owner-button button:enabled,.confirmation-action button:enabled { pointer-events:auto; }
+#hud .owner-button button,#hud .confirmation-action button { width:100%; height:100%; color:#edfaff; background:rgba(7,25,34,.95); border:1px solid #72cdd9; border-radius:5px; padding:0 9px; clip-path:none; font-family:inherit; }
+#hud .owner-button .j-btn-label,#hud .confirmation-action .j-btn-label { display:flex; align-items:center; justify-content:center; gap:6px; font:600 14px "Segoe UI","Microsoft YaHei UI",sans-serif; letter-spacing:0; }
+.owner-button .j-btn-label .anticon { font-size:16px; }
+#hud .help-takeover button,#hud .confirmation-action button { background:#f6b74f; border-color:#f9c977; }
+#hud .help-takeover .j-btn-label,#hud .confirmation-action .j-btn-label { color:#182024; }
+.handoff .takeover-hint { color:#c0cccd; font-size:13px; }
+
+#hud .owner-button button:disabled,#hud .confirmation-action button:disabled { opacity:.55; }
+#hud .owner-button.is-hovered button:enabled { filter:brightness(1.24); }
+#hud .owner-button .j-btn-top-line,#hud .owner-button .j-btn-bot-line,#hud .owner-button .j-btn-c,#hud .confirmation-action .j-btn-c { display:none; }
+.message-card { color:#f8f6ef; }
+.message-card .j-hfc { --j-bg-card:rgba(16,28,36,.72); font-family:inherit; text-shadow:0 1px 2px #071923; }
+.message-card.handoff .j-hfc { --j-bg-card:rgba(31,32,30,.76); }
+.message-card .j-hfc-title { max-width:calc(100% - 50px); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px; }
+.message-card main { position:absolute; inset:30px 17px 12px; display:flex; flex-direction:column; justify-content:safe center; gap:8px; overflow:hidden; }
+.handoff main { inset:15px 21px; }
+.message-card.with-confirmation main { bottom:53px; }
+.message-card main > * { flex-shrink:0; }
+.message-card h2,.message-card p { margin:0; }
+.message-card h2 { display:flex; align-items:center; gap:9px; font-size:18px; font-weight:650; color:#ffd184; }
+.message-card p { font-size:14px; line-height:1.4; overflow-wrap:anywhere; }
+.handoff h2 { font-size:clamp(18px,1.4vw,23px); color:#ffbf64; }
+.handoff p { font-size:clamp(14px,1.03vw,16px); }
+.task-progress { padding:7px 13px; background:rgba(6,24,35,.70); border-bottom:1px solid #37aabf; border-radius:3px; color:#ecfbff; }
+.task-progress>div>div:first-child { font:600 13px "Segoe UI","Microsoft YaHei UI",sans-serif!important; color:#cceff5!important; }
+@media(max-width:720px) { .session-info { font-size:12px; gap:6px; } .session-info .master { display:none; } }
+@media(max-width:470px) { .session-header .j-dot-seq { display:none; } .session-info .activity span { display:none; } }
+@media(prefers-reduced-motion:reduce) { #hud *,#hud *::before,#hud *::after { animation:none!important; transition:none!important; } }

@@ -65,3 +65,28 @@ Claude Code 和 Codex 的 linxiq 主控都可以用 Jev。主控观察目标窗�
 ```
 
 启用 Jev 后，意图定位或目标执行会将相应的控件信息发送给配置的决策服务。桌面截图定位会发送窗口截图。
+
+## 用 show_card 参与任务
+
+右上角的远控任务面板按来源设备、Agent 和对话展示。第一次操作时可带上 `conversation: { id, title, goal }` 和 `plannedApps: ["微信", "Edge 浏览器"]`。同一对话派出的协作代理复用相同的 `conversation.id`。Agent 客户端也可在 MCP 初始化或调用的 `_meta["linxiq.com/conversation"]` 提供对话信息。
+
+沿用 `task` 写整件事的目标即可兼容旧调用。目标端根据实际操作反映键鼠或后台状态。应用计划按目标设备保存，传空数组即可清空。
+
+先调用 `link_devices` 选择同账号的目标电脑。目标的 `task-ui v1` 表示支持任务卡。保持这一项任务在同一个 MCP 会话中，每次调用都使用同一个 `target` 和卡片 `id`。以下每一行都是一次 `show_card` 的参数。
+
+```jsonl
+{"target":"screen:HOME-PC","catalog":true}
+{"target":"screen:HOME-PC","catalog":{"types":["JBarChart","button","checkbox"]}}
+{"target":"screen:HOME-PC","catalog":{"templates":["task-overview","file-review","batch-health"]}}
+{"target":"screen:HOME-PC","task":"旅行素材归档","id":"collision","tree":{"version":1,"title":"处理同名照片","root":{"id":"body","type":"stack","children":[{"id":"file","type":"heading","props":{"text":"海岸_01.jpg"}},{"id":"all","type":"checkbox","props":{"label":"应用到同组文件"}},{"id":"keep","type":"button","props":{"label":"保留两份","action":"keep","params":{"fileId":17}}}]}}}
+{"target":"screen:HOME-PC","id":"collision","treePatch":{"revision":1,"changes":[{"id":"file","props":{"text":"海岸_01.jpg · 已核对尺寸"}}]}}
+{"target":"screen:HOME-PC","id":"collision","wait":120,"waitFor":"keep","after":0}
+{"target":"screen:HOME-PC","id":"collision","inspect":true}
+{"target":"screen:HOME-PC","id":"collision","close":true}
+```
+
+首次用 `catalog:true` 读取设备实际支持的类型和展示位置。按需查询某几个类型即可拿到完整属性定义。发布回执的 `published` 表示设备已经存下任务，`shown` 表示目标端已经回报绘制。主控桌面自动打开可交互工作区，工具返回的链接供 Agent 查看自己的任务。
+
+工作台模板以 `templates[名称].tree` 返回可编辑的树。把标题、示例数据和动作改成当前任务的内容，再用同一张卡的 `id` 发布和增量更新。简短内容优先用 `panel` 或 `progress`，需要多列指标、复核材料或批量处理状态时用 `workbench`。组件目录的 `interaction` 标明展示、业务动作、HUD 内字段、展开工作区和 DivKit 转译。Agent 应根据目标设备查询结果选择组件，为新节点提供 `fallback`。
+
+业务选择返回 `action.name`、`action.params`、`fields`、`nodeId`、`device`、`side` 和 `seq`。保存已处理的 `seq`，下一次用它作为 `after`；漏收时沿用上一个游标可以重读。互斥按钮指定相同的 `group`。字段编辑发出 `change`。需要人在桌面完成一步时，调用 `link_computer` 的 `handoff`。选择卡上的业务按钮不会占用键盘和鼠标的远控权。

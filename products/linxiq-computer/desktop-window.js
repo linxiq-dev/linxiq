@@ -96,7 +96,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
         status: {
           name: status.name, version: status.version, server: status.server, account: status.account, configured: status.configured,
           accountRequired: status.accountRequired, online: status.online, reconnecting: status.reconnecting, paused: status.paused,
-          switches: status.switches, pet: status.pet, controllers: status.controllers, blocked: status.blocked,
+          desktop:status.desktop, taskCount:status.taskCount, switches: status.switches, pet: status.pet, controllers: status.controllers, blocked: status.blocked,
           deviceContinuity: status.deviceContinuity,
         },
       }
@@ -186,6 +186,11 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
             await run('switches', { [request.key]: request.enabled })
             break
           case 'disconnect': await run('disconnect'); break
+          case 'taskWorkspace': await run('taskUiOpen',{}); break
+          case 'assistHere': await run('assistHere', { id: request.requestId, revision: request.revision }); break
+          case 'interrupt': case 'handback':
+            await run(request.action, Object.hasOwn(request, 'requestId') ? { id: request.requestId, revision: request.revision } : {})
+            break
           case 'unblock': await run('unblock'); break
           case 'pet': {
             const action = request.key

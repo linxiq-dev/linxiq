@@ -94,7 +94,7 @@ pub fn rail(
         let group_w = if icon { 23.0 } else { 0.0 } + (label.chars().count() as f32 * 14.0 + 4.0);
         let x = cell.x + (cell.w - group_w).max(3.0) / 2.0;
         if icon {
-            control_icon(surface, &button.action, &button.label, (x + 10.0, cell.y + cell.h / 2.0), ink);
+            control_icon(surface, &button.action, (x + 10.0, cell.y + cell.h / 2.0), ink);
         }
         let tx = if icon { x + 23.0 } else { cell.x };
         let tw = if icon { cell.x + cell.w - tx - 3.0 } else { cell.w };
@@ -117,10 +117,10 @@ pub fn rail(
 }
 
 /// Each icon is vector geometry, including the two open halves of the disconnect link.
-fn control_icon(s: &Surface, action: &str, label: &str, (x, y): (f32, f32), color: u32) {
+fn control_icon(s: &Surface, action: &str, (x, y): (f32, f32), color: u32) {
     let stroke = 1.65;
-    match (action, label) {
-        ("interrupt", _) => s.line(
+    match action {
+        "interrupt" => s.line(
             &[
                 (x - 6.5, y - 6.5),
                 (x + 6.5, y - 6.5),
@@ -131,19 +131,11 @@ fn control_icon(s: &Surface, action: &str, label: &str, (x, y): (f32, f32), colo
             color,
             stroke,
         ),
-        ("hold", _) => {
-            for dx in [-3.7, 3.7] {
-                s.line(&[(x + dx, y - 7.0), (x + dx, y + 7.0)], color, 2.05);
-            }
-        }
-        ("handback", "继续") => {
-            s.line(&[(x - 4.5, y - 7.0), (x + 7.0, y), (x - 4.5, y + 7.0), (x - 4.5, y - 7.0)], color, stroke)
-        }
-        ("handback", _) => {
+        "handback" => {
             s.arc((x, y + 1.0), 6.0, -94.0, 287.0, color, stroke);
             s.line(&[(x - 3.6, y - 8.4), (x - 0.4, y - 4.8), (x + 3.3, y - 8.1)], color, stroke);
         }
-        ("terminate", _) => {
+        "terminate" => {
             let rotate = |u: f32, v: f32| {
                 (x + (u + v) * std::f32::consts::FRAC_1_SQRT_2, y + (v - u) * std::f32::consts::FRAC_1_SQRT_2)
             };
@@ -362,7 +354,7 @@ mod tests {
         unsafe {
             let _gdiplus = GraphicsRuntime::start().expect("GDI+");
             let scale = 1.5;
-            let layout = Rail::new(1100.0, 4);
+            let layout = Rail::new(1100.0, 3);
             let mut bar = Surface::new(
                 (layout.width * scale).ceil() as i32,
                 (layout.height * scale).ceil() as i32,
@@ -375,10 +367,9 @@ mod tests {
                 watch: true,
                 running: true,
                 buttons: [
-                    ("停止", "interrupt", true),
-                    ("暂停", "hold", true),
-                    ("交还", "handback", false),
-                    ("终止远控", "terminate", true),
+                    ("接管", "interrupt", true),
+                    ("交还给 AI", "handback", false),
+                    ("结束远控", "terminate", true),
                 ]
                 .into_iter()
                 .map(|(label, action, enabled)| Button {
@@ -389,7 +380,7 @@ mod tests {
                 .collect(),
                 ..Default::default()
             };
-            rail(&mut bar, &layout, &model, "停止或连按 3 次 Esc 接管", false, None, None);
+            rail(&mut bar, &layout, &model, "点接管或连按 3 次 Esc", false, None, None);
             let base = bar.pixels().to_vec();
             assert_eq!(base[3], 0, "outside the rail");
             let width = bar.dib.width as usize;

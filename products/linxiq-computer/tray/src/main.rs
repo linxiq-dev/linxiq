@@ -252,23 +252,30 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
     loop {
         // Faster while a controller is connected, so the HUD follows the Agent closely; fastest while an operator is
         // acting (its cursor follows each step; the status is a cheap in-memory read).
-        let (connected, acting) = {
+        let (connected, acting, hud_end_version) = {
             let s = shared.lock().unwrap();
             let status = s.status.as_ref();
             let connected = status.and_then(|s| s["controllers"].as_array().map(|list| !list.is_empty())).unwrap_or(false);
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
             let acting = status.is_some_and(|s| {
-                s["desktop"]["heldBy"].is_string() ||
+                s["desktop"]["heldBy"].is_string() || s["views"].as_array().is_some_and(|views| !views.is_empty()) ||
                     s["desktop"]["operators"].as_array().is_some_and(|ops| ops.iter().any(|op|
                         op["status"].as_str() != Some("idle") || now - op["at"].as_f64().unwrap_or(0.0) < 15_000.0))
             });
-            (connected, acting)
+            (connected, acting, status.and_then(|s| s["hudEndVersion"].as_u64()))
         };
-        thread::sleep(Duration::from_millis(if acting { 120 } else if connected { 700 } else { 2000 }));
+        let interval = if acting { 120 } else if connected { 700 } else { 2000 };
+        let params = if let Some(version) = hud_end_version {
+            // Wake the status read on an explicit end instead of waiting out the polling interval.
+            json!({ "hudEndVersion": version, "waitMs": interval })
+        } else {
+            thread::sleep(Duration::from_millis(interval));
+            json!({})
+        };
         if shared.lock().unwrap().exit == ExitState::Finished {
             return;
         }
-        let status = ask(&p.home, "status", json!({}));
+        let status = ask(&p.home, "status", params);
         if status.is_some() {
             misses = 0;
         } else {
@@ -395,46 +402,80 @@ fn operators(status: &Option<Value>) -> Vec<hud::ops::Operator> {
     list
 }
 
-/// What the on-screen HUD shows for the runtime's status (see hud.rs): always the three controls
-/// 停止 / 交还 / 终止远控, those not possible in the current state greyed out.
+/// Scope a click to the help that was visible, including an ordinary takeover with no help.
+fn owner_params(method: &str, help: &Value) -> Value {
+    let returning_help = method == "handback" && help["side"] == "target" && help["phase"] == "claimed";
+    if (method == "interrupt" || returning_help) && help["id"].is_string() {
+        json!({"id": help["id"], "revision": help["revision"]})
+    } else if method == "interrupt" || method == "handback" {
+        json!({"id": null})
+    } else {
+        json!({})
+    }
+}
+
+fn desktop_watchers(status: &Value) -> impl Iterator<Item = &Value> {
+    status["views"].as_array().into_iter().flatten()
+        .filter(|view| view["source"] == "desktop" && view["mode"] == "view")
+}
+
+/// Offer one takeover for the current help or for ordinary use of the desktop.
 fn hud_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
+    let mut model = hud_state_model(runtime, status);
+    if model.mode == hud::Mode::Ended { return model; }
+    if let Some(s) = status {
+        let desktop = &s["desktop"];
+        let help = &desktop["assistance"];
+        model.context = json!({
+            "device": s["name"], "master": help["master"].as_str().or(desktop["master"].as_str()).or(desktop["heldBy"].as_str()).or_else(|| desktop["by"][0].as_str()),
+            "operator": if desktop["ownerHolds"] == true { Some("本机用户") } else { desktop["heldBy"].as_str().or(help["assistant"].as_str()).or(desktop["assistant"].as_str()) },
+            "taskCards": s["taskCards"], "conversations": desktop["conversations"], "help": help, "local": desktop["ownerHolds"],
+            "remoteHuman": desktop["heldBy"],
+            "watchers": desktop_watchers(s).collect::<Vec<_>>(),
+        });
+    }
+    model
+}
+
+fn hud_state_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
     let hidden = hud::Model::default();
     let Some(s) = status else { return hidden };
-    if runtime != Runtime::Running || s["paused"].as_bool() == Some(true) {
+    if runtime != Runtime::Running {
         return hidden;
     }
     let d = &s["desktop"];
+    if d["terminated"] == true || s["paused"] == true {
+        return hud::Model { mode: hud::Mode::Ended, ..hidden };
+    }
     let button = |label: &str, action: &str, enabled: bool| hud::Button { label: label.into(), action: action.into(), enabled };
-    // 停止 (take over here) · 暂停/继续 (the Agent waits, nobody operates) · 交还 · 终止远控 (disconnect this remote control).
-    let controls = |can_stop: bool, paused: bool, can_hand_back: bool| vec![
-        button("停止", "interrupt", can_stop),
-        if paused { button("继续", "handback", true) } else { button("暂停", "hold", can_stop) },
-        button("交还", "handback", can_hand_back),
-        button("终止远控", "terminate", true),
-    ];
-    let attention = |badge, title: String, detail: String, buttons: Vec<hud::Button>| hud::Model { mode: hud::Mode::Attention, badge, title, detail, buttons, running: false, watch: false };
+    let controls = || {
+        let local = d["ownerHolds"] == true;
+        let mut buttons = Vec::new();
+        if !local || d["assistance"]["phase"] == "pending" {
+            buttons.push(button("接管", "interrupt", true));
+        }
+        if local {
+            buttons.push(button("交还给 AI", "handback", true));
+        }
+        buttons.push(button("结束远控", "terminate", true));
+        buttons
+    };
+    let attention = |badge, title: String, detail: String, buttons: Vec<hud::Button>| hud::Model { mode: hud::Mode::Attention, badge, title, detail, buttons, ..Default::default() };
     // Who controls: the controllers' names and the assistant of the latest step ("测试主机 的 小糯米").
     let names: Vec<&str> = d["by"].as_array().map(|list| list.iter().filter_map(|n| n.as_str()).collect()).unwrap_or_default();
     let agent = d["assistant"].as_str().unwrap_or("Agent");
     let who = if names.is_empty() { agent.to_string() } else { format!("{} 的 {agent}", names.join("、")) };
-    if d["terminated"].as_bool() == Some(true) {
-        return attention("已断开", "已终止远程控制".into(), "主控已断开；Agent 下次调用会被告知远控已终止".into(), Vec::new());
-    }
     if d["ownerHolds"].as_bool() == Some(true) {
-        return attention("本机接管", "你正在操作这台电脑".into(), format!("{who} 已停下；操作完点“交还”让它继续"), controls(false, false, true));
+        return attention("本机接管", "你正在操作这台电脑".into(), format!("{who} 已停下。操作完点“交还给 AI”让它继续"), controls());
     }
-    if let Some(by) = d["pausedBy"].as_str() {
-        let paused = if names.contains(&by) { agent.to_string() } else { who.clone() };
-        let title = if by == "本机用户" { format!("你暂停了 {paused}") } else { format!("{by} 暂停了 {paused}") };
-        return attention("已暂停", title, format!("{}点“继续”让它接着做", steps(d, "暂停前：")), controls(true, true, false));
-    }
-    if let Some(reason) = d["handoff"].as_str() {
-        let detail = if reason.is_empty() { "需要你在这台电脑上完成一步，点“停止”后操作".to_string() } else { reason.to_string() };
-        return attention("等待接管", format!("{who} 请你帮忙"), detail, controls(true, false, false));
+    if let Some(reason) = d["handoff"].as_str().filter(|_| d["assistance"]["phase"] != "claimed") {
+        let detail = if reason.is_empty() { "需要你在这台电脑上完成一步".to_string() } else { reason.to_string() };
+        return hud::Model { watch: d["heldBy"].is_string() || d["agentRunning"] == true,
+            ..attention("等待协助", format!("{who} 请你帮忙"), detail, controls()) };
     }
     // Someone operates this computer remotely: watch mode (hud.rs), the person here takes over with Esc ×3.
     if let Some(by) = d["heldBy"].as_str() {
-        return hud::Model { watch: true, ..attention("远控中", format!("{by} 正在远程操作这台电脑"), String::new(), controls(true, false, false)) };
+        return hud::Model { watch: true, ..attention("远控中", format!("{by} 正在远程操作这台电脑"), String::new(), controls()) };
     }
     // The operators here (the runtime's scheduler): each one's task and step; several at once are listed together.
     let operators: Vec<&Value> = d["operators"].as_array().map(|list| list.iter().collect()).unwrap_or_default();
@@ -445,15 +486,68 @@ fn hud_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
     };
     if d["agentActive"] == true && (!d["operators"].is_array() || !operators.is_empty()) {
         if operators.len() > 1 {
-            return hud::Model { mode: hud::Mode::Agent, badge: "远控中", title: format!("{} 个 Agent 正在操作这台电脑", operators.len()), detail: operators.iter().map(|op| line(op)).collect::<Vec<_>>().join("；"), buttons: controls(true, false, false), running: d["agentRunning"].as_bool() == Some(true), watch: true };
+            return hud::Model { mode: hud::Mode::Agent, badge: "远控中", title: format!("{} 个 Agent 正在操作这台电脑", operators.len()), detail: operators.iter().map(|op| line(op)).collect::<Vec<_>>().join("；"), buttons: controls(), running: d["agentRunning"].as_bool() == Some(true), watch: true, ..Default::default() };
         }
         let title = operators.first().and_then(|op| op["label"].as_str()).map(|label| format!("{label} 正在操作这台电脑")).unwrap_or_else(|| format!("{who} 正在操作这台电脑"));
         let detail = if d["step"].is_string() { steps(d, "") } else { String::new() };
-        return hud::Model { mode: hud::Mode::Agent, badge: "远控中", title, detail, buttons: controls(true, false, false), running: d["agentRunning"].as_bool() == Some(true), watch: true };
+        return hud::Model { mode: hud::Mode::Agent, badge: "远控中", title, detail, buttons: controls(), running: d["agentRunning"].as_bool() == Some(true), watch: true, ..Default::default() };
+    }
+    if s["taskCards"].as_array().is_some_and(|cards| !cards.is_empty()) || s["hudCard"].is_object() ||
+        d["conversations"].as_array().is_some_and(|rows| !rows.is_empty()) ||
+        operators.iter().any(|op| op["assistant"].is_string() || op["task"].is_string()) {
+        let running = operators.iter().any(|op| op["status"] == "running");
+        return hud::Model { mode: hud::Mode::Agent, badge: if running { "AI 操作中" } else { "AI 任务" }, title: who,
+            buttons: controls(), running, ..Default::default() };
+    }
+    if desktop_watchers(s).next().is_some() {
+        return hud::Model {
+            mode: hud::Mode::Agent,
+            badge: "仅查看",
+            title: "有人正在查看桌面".into(),
+            buttons: vec![button("结束远控", "terminate", true)],
+            ..Default::default()
+        };
     }
     // Only browsers in use: no glow around the screen (the desktop is not operated); the tab's own HUD and the
     // overlay's card show it.
     hidden
+}
+
+#[cfg(test)]
+#[test]
+fn ended_desktop_has_no_hud_even_with_stale_tasks_and_views() {
+    let status = Some(json!({
+        "desktop": {
+            "terminated": true,
+            "agentActive": true,
+            "agentRunning": true,
+            "heldBy": "Earlier viewer",
+            "assistance": { "phase": "pending" },
+        },
+        "taskCards": [{ "id": "earlier-card" }],
+    }));
+    let model = hud_model(Runtime::Running, &status);
+    assert!(model.mode == hud::Mode::Ended);
+    assert!(model.buttons.is_empty());
+    assert!(!model.watch);
+    assert!(model.context.is_null());
+}
+
+#[cfg(test)]
+#[test]
+fn only_viewing_shows_a_passive_hud_without_takeover() {
+    let status = Some(json!({
+        "views": [
+            {"deviceId":"mac", "name":"MacBook", "source":"desktop", "mode":"view"},
+            {"deviceId":"other", "name":"其他设备", "source":"browser:abc", "mode":"view"}
+        ],
+    }));
+    let model = hud_model(Runtime::Running, &status);
+    assert_eq!(model.badge, "仅查看");
+    assert!(!model.watch);
+    assert_eq!(model.buttons.len(), 1);
+    assert_eq!(model.buttons[0].action, "terminate");
+    assert_eq!(model.context["watchers"].as_array().unwrap().len(), 1);
 }
 
 /// The HUD's step bar: the two steps before and the current one, oldest first ("打开记事本 → ✗ 点击 → 正在：输入").
@@ -558,7 +652,7 @@ fn view(runtime: Runtime, status: &Option<Value>) -> View {
             let mut v = if s["accountRequired"].as_bool() == Some(true) {
                 base("需要重新登录", [211, 47, 47])
             } else if paused {
-                base(&format!("已暂停远程控制（{name}）"), [120, 120, 120])
+                base(&format!("已暂停设备接入（{name}）"), [120, 120, 120])
             } else if s["online"].as_bool() == Some(true) {
                 base(&format!("在线（{name}）"), [20, 160, 180])
             } else {
@@ -727,6 +821,8 @@ fn main() {
     let mut activity_shown = String::from("无人操作");
     let title = MenuItem::new(&title_shown, false, None);
     let activity = MenuItem::new(&activity_shown, false, None);
+    let take_item = MenuItem::new("接管", true, None);
+    let return_item = MenuItem::new("交还给 AI", true, None);
     let pause_item = CheckMenuItem::new("暂停接入", false, false, None);
     let devices_item = MenuItem::new("打开设备窗口", true, None);
     let recent_item = MenuItem::new("", true, None);
@@ -746,6 +842,7 @@ fn main() {
     let _ = menu.append_items(&[&title, &devices_item, &pause_item, &settings_item]);
     if !p.service { let _ = menu.append(&quit); }
     let mut menu_structure = None;
+    let mut menu_help = Value::Null;
     // macOS: a menu-bar app without a Dock icon; the tray icon exists only once the loop runs.
     #[cfg(target_os = "macos")]
     let mut event_loop = event_loop;
@@ -764,6 +861,8 @@ fn main() {
     // Started by the installer: open the sign-in once if this computer is not signed in yet.
     let mut offer_sign_in = std::env::args().any(|arg| arg == "--sign-in");
     let menu_events = MenuEvent::receiver();
+    #[cfg(not(windows))]
+    let mut notified_help: Option<String> = None;
     let wake = event_loop.create_proxy();
     #[cfg(windows)]
     let tray_events = TrayIconEvent::receiver();
@@ -807,6 +906,10 @@ fn main() {
                     shared.lock().unwrap().exit = if done { ExitState::Finished } else { ExitState::Failed };
                     let _ = wake.send_event(());
                 });
+            } else if id == *take_item.id() || id == *return_item.id() {
+                let method = if id == *take_item.id() { "interrupt" } else { "handback" };
+                let params = owner_params(method, &menu_help);
+                thread::spawn(move || ask(&home, method, params));
             } else if id == *pause_item.id() {
                 let paused = pause_item.is_checked();
                 thread::spawn(move || ask(&home, "pause", json!({ "paused": paused })));
@@ -842,10 +945,24 @@ fn main() {
         }
         if first { first = false; hud::debug("main loop first iteration"); }
         let model = hud_model(runtime, &status);
+        #[cfg(not(windows))]
+        {
+            let pending = status.as_ref().and_then(|s| {
+                let h = &s["desktop"]["assistance"];
+                (h["phase"] == "pending").then(|| h["id"].as_str()).flatten()
+            }).map(str::to_owned);
+            if pending.is_some() && pending != notified_help {
+                let p = p.clone(); let shared = shared.clone();
+                thread::spawn(move || open_device_window(&p, &shared, "devices"));
+            }
+            notified_help = pending;
+        }
         if model.mode as u8 != last_mode { last_mode = model.mode as u8; hud::debug(&format!("hud mode {last_mode}: {}", model.title)); }
-        hud::set(model);
         #[cfg(windows)]
         hud::ops::set(operators(&status));
+        #[cfg(windows)]
+        hud::set_card(status.as_ref().and_then(hud::HudCard::from_status));
+        hud::set(model);
         let mut v = view(runtime, &status);
         if p.lab {
             v.tooltip = v.tooltip.replacen("灵栖 linxiq", brand, 1);
@@ -882,11 +999,17 @@ fn main() {
         let login_needed = runtime == Runtime::SignedOut || status.as_ref().is_some_and(|s| s["accountRequired"] == true);
         let manage = status.as_ref().is_some_and(|s| ["controllers", "blocked"].iter().any(|key| s[*key].as_array().is_some_and(|items| !items.is_empty())));
         let diagnostics = runtime == Runtime::Failed;
-        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics);
+        menu_help = status.as_ref().map(|s| s["desktop"]["assistance"].clone()).unwrap_or(Value::Null);
+        let pending_help = menu_help["phase"] == "pending";
+        let local_holds = status.as_ref().is_some_and(|s| s["desktop"]["ownerHolds"] == true);
+        let desktop_active = status.as_ref().is_some_and(|s| s["desktop"]["agentActive"] == true || s["desktop"]["heldBy"].is_string() || s["hudCard"].is_object()) || pending_help;
+        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active);
         if menu_structure != Some(structure) {
             while menu.remove_at(0).is_some() {}
             let _ = menu.append(&title);
             if show_activity { let _ = menu.append(&activity); }
+            if pending_help || (desktop_active && !local_holds) { let _ = menu.append(&take_item); }
+            if local_holds { let _ = menu.append(&return_item); }
             let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &devices_item]);
             if recent.is_some() { let _ = menu.append(&recent_item); }
             if login_needed { let _ = menu.append(&account_item); }

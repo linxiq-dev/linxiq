@@ -1,0 +1,44 @@
+.conversation-panel { position:absolute; overflow:hidden; pointer-events:none; user-select:none; }
+#hud .conversation-panel .j-hfc {
+  --j-bg-card:rgba(9,27,37,.71);
+  text-shadow:0 1px 2px #051923;
+  font:13px/1.25 "Segoe UI","Microsoft YaHei UI",sans-serif;
+}
+.conversation-panel .j-hfc-body { height:auto; padding:9px 11px; }
+.conversation-panel-heading,.conversation-device h3,.conversation-row-heading { display:flex; align-items:center; justify-content:space-between; gap:7px; }
+.conversation-panel-heading { height:22px; color:#f0faff; white-space:nowrap; }
+.conversation-panel-heading strong { font-size:15px; }
+.conversation-panel-heading span,.conversation-device h3 span { color:#abc3ce; font-size:11px; font-weight:400; flex:none; }
+.conversation-device { margin-top:7px; }
+.conversation-device + .conversation-device { padding-top:6px; border-top:1px solid #33515e; }
+.conversation-device h3 { height:18px; margin:0; color:#effaff; font-size:14px; }
+.conversation-agent { margin-left:6px; padding-left:8px; border-left:1px solid #31515e; }
+.conversation-agent h4 { height:17px; line-height:17px; margin:0; color:#b9d2de; font-size:11.5px; }
+.conversation-agent ul { list-style:none; margin:0; padding:0; display:grid; gap:3px; }
+.conversation-row { padding:4px 6px; border:1px solid #304c59; border-radius:4px; background:#142b37; transition:background-color 180ms ease,border-color 180ms ease; }
+.conversation-row.keyboard { border-color:#568496; background:#1a3a48; }
+.conversation-row-heading { height:17px; }
+.conversation-title,.conversation-goal { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.conversation-title { color:#b4cdd9; font-size:11px; }
+.conversation-goal { display:block; margin-top:1px; color:#f0faff; font-size:13px; font-weight:600; line-height:17px; }
+.conversation-badges { display:flex; justify-content:flex-end; align-items:center; gap:4px; max-width:77%; min-width:0; white-space:nowrap; }
+.conversation-badge { min-width:0; overflow:hidden; --conversation-color:#b9cbd6; }
+.conversation-badge.keyboard { --conversation-color:#9ce8fa; }
+.conversation-badge.background { --conversation-color:#a9e2c5; }
+.keyboard-indicator { width:5px; height:5px; flex:none; border-radius:50%; background:currentColor; animation:j-pulse var(--j-dur-pulse) ease-in-out infinite; }
+.conversation-app { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+#hud .conversation-badge > span {
+  display:flex!important; gap:2px; padding:1px 4px!important;
+  font:500 11px/13px "Segoe UI","Microsoft YaHei UI",sans-serif!important;
+  letter-spacing:0!important; text-transform:none!important; color:var(--conversation-color)!important;
+}
+.conversation-extra,.conversation-hidden { color:#b4cdd9; font-size:10.5px; }
+.conversation-hidden { margin-top:5px; }
+.conversation-watchers { margin-top:6px; }
+.conversation-watchers.alongside { padding-top:5px; border-top:1px solid #33515e; }
+.conversation-watchers h3 { margin:0; color:#b9d2de; font-size:11.5px; line-height:17px; }
+.conversation-watchers ul { margin:0; padding:0; list-style:none; }
+.conversation-viewer { display:flex; justify-content:space-between; align-items:center; gap:8px; min-height:24px; }
+.conversation-viewer-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#e8f7fd; }
+.conversation-viewer-name small { color:#abc3ce; }
+.conversation-viewer .conversation-badge { flex:none; }

@@ -2,3 +2,4 @@ Linxiq
 
 The DivKit upstream license is preserved in core/shared/vendor/divkit.
 The Remote SDK is distributed separately and carries its own notices.
+The Windows HUD embeds Jarvis UI, Ant Design Icons, React, React DOM and Scheduler. Bundled license texts are included in the packaged HUD page.

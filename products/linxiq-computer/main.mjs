@@ -59,8 +59,11 @@ import { localCapabilities } from './computer/capabilities.js'
 import { closeOperations } from './computer/operations.js'
 import { mcpServer, MCP_PROTOCOL_VERSION } from './mcp.js'
 import { LinkController } from '../../core/sdk/remote-controller/index.js'
+import { TaskCards } from './task-cards.js'
+import { TaskBoard } from './task-board.js'
 import { createUpdater, createAutoUpdate } from './update.js'
 import { createCards } from './cards.js'
+import { readAccountAI, requireAccountAI } from './account-ai-control.js'
 import { createPet } from './pet.js'
 import { playSpeech } from './speech.js'
 import { serveLocalMcp } from './local-mcp.js'
@@ -99,7 +102,7 @@ const VERSION = typeof __LINXIQ_VERSION__ === 'string' ? __LINXIQ_VERSION__ : 'd
 const DEFAULT_SERVER = typeof __LINXIQ_DEFAULT_SERVER__ === 'string' ? __LINXIQ_DEFAULT_SERVER__ : 'http://127.0.0.1:8080'
 /** A Windows service install: this runtime is SYSTEM in session 0; the person's desktop is reached through the session host. */
 const SERVICE = process.platform === 'win32' && process.env.LINXIQ_MODE === 'service'
-const LAB = process.platform === 'win32' && process.env.LINXIQ_MODE === 'lab'
+const LAB = process.env.LINXIQ_MODE === 'lab'
 const labServer = LAB ? new URL(process.env.LINXIQ_SERVER).origin : undefined
 const baseHome = process.env.LINXIQ_HOME || join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME || join(homedir(), '.local/share'), 'linxiq')
 // An Agent's own identity (`--as claude`, `--as codex`): its own controller sign-in in <home>/agents/<name>,
@@ -130,8 +133,8 @@ const settingsFile = join(home, 'settings.json')
 const fail = message => { console.error(message); process.exit(1) }
 const option = (name, args = process.argv.slice(3)) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined }
 
-function readSettings() {
-  try { return JSON.parse(readFileSync(settingsFile, 'utf8')) } catch { return null }
+function readSettings(file = settingsFile) {
+  try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return null }
 }
 function writeSettings(settings) {
   mkdirSync(home, { recursive: true, mode: 0o700 })
@@ -380,6 +383,7 @@ function describe(settings, connectors, organization, browsers) {
     kind: 'device',
     product: 'linxiq',
     appVersion: VERSION,
+    desktopAssistance: 1, taskUiVersion: 1,
     capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1'],
     machineId: settings.machineId,
     platform: platform(),
@@ -419,7 +423,18 @@ async function start() {
   if (!managedDeviceDrivers().desktop) console.warn('The desktop driver is not installed; run linxiq drivers. Until then the computer connector reports that it is unavailable.')
   const logger = new SafeLogger({ debug: () => {}, info: line => console.log(line), warn: line => console.warn(line), error: line => console.error(line) }, process.env.LINXIQ_LOG_LEVEL || 'info', 'dsh-remote')
   // Cards Agents show on this screen (show_card, cards.js); in screen captures only with the HUD's setting.
-  const cards = createCards({ home, log: line => console.log(line) })
+  const taskScope = JSON.stringify([settings.server,settings.account,settings.machineId])
+  const taskCards = new TaskCards({
+    file:join(home,'remote','task-cards.json'),scope:taskScope,device:()=>settings.name,windows:process.platform==='win32',
+    checkGrant:async sender=>{ if(control.paused)throw Error('设备已关闭接入');requireAccountAI(await accountAI(sender)) },
+    openLocal:instance=>taskBoard.open(instance),
+  })
+  const cards = createCards({ home, taskCards, log: line => console.log(line), hudSession: caller => {
+    if (process.platform !== 'win32' || control.paused) return null
+    const { holder, human } = connectors.screens.status('local', 'desktop')
+    if (holder === 'human') return human?.viewer && human.viewer !== 'owner:local' ? JSON.stringify([human.viewer, human.since]) : null
+    return caller?.connectionId ? `agent:${caller.connectionId}` : null
+  } })
   // Agents on the sign-in screen, the lock screen and UAC prompts (computer/secure-desktop.js): the owner's switch, which
   // an administrator turns on (the service writes it, confirmed by UAC: linxiq-service.exe allow-agents-on-secure-desktop).
   const secureSwitchFile = join(home, 'service', 'secure-desktop-agents.json')
@@ -476,6 +491,7 @@ async function start() {
     control.audit({ at: new Date().toISOString(), event: 'locked-after-remote-control' })
   }
   const screenHost = createScreenHost({ screens: connectors.screens, name: settings.name, filesAllowed: () => settings.connectors?.computer?.files === true, onRemoteEnded: () => lockAfterRemote(),
+    checkHelpGrant: id => control.checkHelpGrant(id),
     onPower: ({ action, viewer, from }) => control.audit({ at: new Date().toISOString(), event: `power-${action}`, peer: viewer, ...(from ? { peerName: String(from) } : {}) }) })
   // The Agent's real (foreground) keyboard and mouse input holds the person's input back meanwhile.
   const inputLock = new InputLock({ screens: connectors.screens })
@@ -496,19 +512,34 @@ async function start() {
   const updater = createUpdater({ home, version: VERSION, filesAllowed: () => settings.connectors?.computer?.files === true, ...(install ? { run: install } : {}) })
   const control = new OwnerControl({ home, version: VERSION, settings, writeSettings, runtime: () => runtime, screens: connectors.screens, views: () => screenHost.views(), inputLock,
     onSwitches(switches) { connectors.switches(switches); if (!switches.files) screenHost.restrictOrganizationFiles() },
-    secureDesktop: secureSwitch, ...(sessions ? { publicPipe: SESSION_CONTROL_PIPE } : {}), onDesktopPause: () => {
+    secureDesktop: secureSwitch, ...(sessions ? { publicPipe: SESSION_CONTROL_PIPE } : {}), onCloseDesktopViews: reason => {
     desktopLifetime.abort(); desktopLifetime = new AbortController()
-    screenHost.pauseDesktop()
+    screenHost.closeDesktopViews(reason)
+    cards.closeHud()
+    taskCards.clear('session-ended');taskBoard.clear()
   } })
+  control.hudCards = cards
+  async function accountAI(peerId, signal) {
+    if (!settings.server || !runtime) throw new Error('请先登录 Linxiq 账号')
+    return readAccountAI(settings.server, await runtime.hostAccessToken(), { clientId: peerId, signal })
+  }
+  control.checkAccountAgent = async (peer, call) => {
+    const policy = await accountAI(peer.deviceId, peer.signal)
+    if (policy.agent || call.name !== 'files' || call._meta?.['linxiq.com/operator']) requireAccountAI(policy)
+  }
+  control.checkHelpGrant = async id => {
+    if ((await accountAI(id)).enabled !== true) { connectors.screens.endHelp('authorization-revoked'); throw new Error('账号 AI 授权已关闭') }
+  }
+  connectors.screens.subscribe(() => cards.hudState())
   control.coordinator = coordinator
   const ownerAllows = peer => {
     try { control.check(peer) } catch (error) {
-      if (error.code === 'PAUSED') throw new RpcError('PAUSED', 'The owner of this computer paused remote control.')
+      if (error.code === 'PAUSED') throw new RpcError('PAUSED', '本机已暂停设备接入。')
       throw new RpcError(error.code, `The owner of this computer disconnected you; refused until ${new Date(error.until).toISOString()}.`)
     }
   }
   const toRpcError = error => {
-    if (error?.code === 'PAUSED') return new RpcError('PAUSED', 'The owner of this computer paused remote control. Do not retry until they resume it.')
+    if (error?.code === 'PAUSED') return new RpcError('PAUSED', '本机已暂停设备接入。恢复接入后才可再次连接。')
     if (error?.code === 'DISCONNECTED_BY_OWNER') return new RpcError('DISCONNECTED_BY_OWNER', `The owner of this computer disconnected you; calls are refused until ${new Date(error.until).toISOString()}. Do not retry before then.`)
     if (error?.code === 'ENDED_BY_OWNER') return new RpcError('ENDED_BY_OWNER', `${error.by ? `${error.by} (from its screen dock)` : 'The person at this computer (终止远控 on the screen)'} ended your remote control at ${new Date(error.at).toISOString()}; this call was not run. Tell your user, and do not continue on this computer unless they ask you to. Calls work again from the next one.`)
     return error
@@ -595,10 +626,19 @@ async function start() {
       }
       if (!['screenClose', 'screenRtcClose', 'screenKeepalive', 'screenRtcKeepalive'].includes(name)) ownerAllows(peer)
       // A browser session's screen goes to that browser.
+      const lifetime = desktopLifetime.signal
       const routed = await browserScreen(name, request, peer)
       if (routed !== undefined) return routed
       // The viewer sees why (a view that expired), not a generic failure.
       try {
+        // A desktop view opened after an earlier stop starts a new viewing session.
+        // Old requests still resolving their route cannot recreate the HUD.
+        if (name === 'screenOpen') {
+          lifetime.throwIfAborted()
+          const opened = handler(request, peer)
+          control.setDesktopEnded(false)
+          return opened
+        }
         const result = await handler(request, peer)
         if (permissions && name === 'screenFrame') return { ...result, control: false }
         if (permissions && name === 'screenHolder') {
@@ -623,6 +663,55 @@ async function start() {
   const viewer = createDesktopViewer({ controller: desktopController, name: settings.name, self: () => hostId, log: line => console.log(line),
     recent: desktopRecents.get, onPresented: desktopRecents.record })
   let accountPage, browsersPage
+  const taskAction = async (id,event,side) => {
+    const result = await taskCards.interact(id,event,side)
+    const current = taskCards.entry(id)?.[1]
+    return {...result,token:current?.token,used:current?.used ?? []}
+  }
+  const taskViewRpc = async params => {
+    if(params?.mode==='snapshot'){
+      if(!Array.isArray(params.items)||params.items.length>128)throw Error('无效的任务工作区查询')
+      const snapshots=params.items.map(ref=>taskCards.snapshot(ref.instance,ref.ticket)).filter(Boolean)
+      const help = connectors.screens.help
+      const sameOperator = help && snapshots.some(card => {
+        const record = taskCards.entry(card.instance)?.[1]
+        return record && JSON.stringify([record.sender ?? 'local', record.operator ?? record.connectionId ?? 'local']) === help.owner
+      })
+      return {cards:snapshots,help:sameOperator ? connectors.screens.publicHelp() : undefined}
+    }
+    const card=taskCards.snapshot(params?.instance,params?.ticket)
+    if(!card||params.mode!=='action')throw Error('任务视图邀请已失效')
+    return taskAction(card.instance,params.event,'controller')
+  }
+  const taskBoard = new TaskBoard({
+    scope:taskScope,file:join(home,'remote','task-views.json'),
+    page:async()=>typeof __LINXIQ_TASK_PAGE__==='string'?__LINXIQ_TASK_PAGE__:(await import('./hud/build.mjs')).buildHudPage(true),
+    localState:async()=>{
+      const rows=taskCards.visible()
+      if(rows.length){if(control.paused)throw Error('设备已关闭接入');requireAccountAI(await accountAI())}
+      return rows.map(c=>({...c,events:taskCards.entry(c.instance)[1].events.slice(-8)}))
+    },
+    localPaint:(id,token)=>taskCards.painted(id,token,'workspace'),
+    localAction:(id,event)=>taskAction(id,event,'target'),
+    remote:async(id,params)=>{
+      if(id===hostId||id===continuity?.physicalDeviceId){requireAccountAI(await accountAI());return taskViewRpc(params)}
+      const peer=await (await desktopController()).connect(id)
+      return peer.client.rpc('link.taskUi',params,undefined,{timeoutMs:5000})
+    },
+    view:id=>viewer.open(id,{control:false}),
+    launch:async url=>{
+      if(LAB){
+        if(process.env.LINXIQ_TASK_BROWSER_BIN)desktopSpawn(process.env.LINXIQ_TASK_BROWSER_BIN,[url],{stdio:'ignore'})
+        return
+      }
+      const [app,args]=process.platform==='win32'?[join(process.env.SystemRoot,'System32','rundll32.exe'),['url.dll,FileProtocolHandler',url]]:
+        process.platform==='darwin'?['/usr/bin/open',[url]]:['xdg-open',[url]]
+      const child=desktopSpawn(app,args,{stdio:'ignore',windowsHide:true})
+      child.on('error',e=>console.warn('任务工作区打开失败：'+e.message))
+    }
+  })
+
+  control.taskCount = () => taskCards.visible().length + taskBoard.refs.size
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
     pages: { account: () => accountPage, browsers: () => browsersPage }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
@@ -706,6 +795,7 @@ async function start() {
     try { return await operation() } finally { accountBusy = false }
   }
   async function disconnectRemote() {
+    if(!stopping){taskCards.clear('signed-out');taskBoard.clear()}
     const previous = runtime
     runtime = undefined
     continuity = undefined
@@ -713,7 +803,7 @@ async function start() {
     desktopLifetime.abort()
     desktopLifetime = new AbortController()
     control.resetConnections()
-    screenHost.pauseDesktop()
+    screenHost.closeDesktopViews('设备已断开账号连接')
     closeOperations()
     await closeDesktopController()
     await previous?.close()
@@ -725,7 +815,7 @@ async function start() {
       describe: peer => describe(settings, connectors, peer.organization, browsers),
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
-      onPeerClosed: peer => { groupServers.delete(peer.connectionId); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId) },
+      onPeerClosed: peer => { groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
       methods: {
         ...screenMethods,
         // The browsers' sessions (tabs of their linxiq group) and a person's own session in one of them.
@@ -747,7 +837,8 @@ async function start() {
             if (peer.organization) throw new RpcError('PERMISSION_DENIED', '此连接只开放已授权的电脑工具')
             const id = connector.slice('browser:'.length)
             const session = message?.params?.arguments?.session
-            const target = { kind: 'browser', browser: id, name: browsers.list().find(item => item.id === id)?.name ?? id, ...(typeof session === 'string' ? { session } : {}) }
+          const browser = browsers.list().find(item => item.id === id)
+          const target = { kind: 'browser', browser: id, name: browser?.name ?? id, ...(typeof session === 'string' ? { session } : {}) }
             try {
               return await operated(peer, message, target, async op => {
                 const args = message?.params?.arguments ?? {}, calling = message?.method === 'tools/call'
@@ -759,8 +850,10 @@ async function start() {
                 // The browser is told who the operator is (its tab group and toolbar badge: name and colour).
                 const sent = op ? { ...message, params: { ...message.params, _meta: { ...message.params?._meta, 'linxiq.com/operator': coordinator.browserMeta(op, message.params?._meta?.['linxiq.com/operator']) } } } : message
                 const closing = args.action === 'close'
+                const app = { edge: 'Edge 浏览器', chrome: 'Chrome 浏览器', brave: 'Brave 浏览器', firefox: 'Firefox 浏览器' }[browser?.brand] ?? '浏览器'
+                const invoke = () => browsers.call(id, 'link.mcp', { connector: 'browser', message: sent }, peerOf(peer), { timeoutMs: browserCallMs(message) })
                 const reply = await control.guard(peer, connector, sent, () => coordinator.browserSession(id, session,
-                  () => browsers.call(id, 'link.mcp', { connector: 'browser', message: sent }, peerOf(peer), { timeoutMs: browserCallMs(message) }), { closing }))
+                  () => calling ? coordinator.usingApp(app, 'browser', invoke) : invoke(), { closing }))
                 // What only the desktop reaches goes with the browser window for link_computer.
                 return calling ? withDesktop(reply, { brand: browsers.list().find(item => item.id === id)?.brand, computer: settings.name, listWindows }) : reply
               })
@@ -782,7 +875,7 @@ async function start() {
           }
           if (!server) throw Object.assign(new Error(`This device has no ${connector} connector`), { code: 'CONNECTOR_NOT_FOUND' })
           // Refused while the owner paused remote control; every tool call goes into the local record.
-          const signal = peer.organization ? AbortSignal.any([desktopLifetime.signal, peer.signal]) : desktopLifetime.signal
+          const signal = AbortSignal.any([desktopLifetime.signal, peer.signal])
           const inner = message?.params?.arguments?.args
           const target = message?.params?.name === 'computer' && Number.isSafeInteger(inner?.window_id) ? { kind: 'window', pid: inner.pid, window_id: inner.window_id } : { kind: 'computer' }
           try {
@@ -800,9 +893,10 @@ async function start() {
                   && Number.isSafeInteger(driverArgs.pid) && await isBrowserPid(driverArgs.pid)) {
                 sent = { ...sent, params: { ...sent.params, arguments: { ...sent.params.arguments, args: { ...driverArgs, delivery_mode: 'foreground' } } } }
               }
-              const reply = await control.guard(peer, connector, sent, async () => ({ message: await server(sent, { signal, caller: { deviceId: peer.deviceId, name: control.peerName(peer.deviceId) } }) }))
+              const reply = await control.guard(peer, connector, sent, async () => ({ message: await server(sent, { signal, caller: { ...peerOf(peer), operator: op?.key,
+                assistant: op?.assistant, task: op?.task, master: String(sent.params?._meta?.['linxiq.com/operator']?.master ?? '').slice(0, 80) } }) }), signal)
               // Where this step acted: the operator's cursor on the HUD moves there (pointer.js).
-              if (op && message.params?.name === 'computer') pointers.seen(op, sent.params.arguments, reply)
+              if (op && !signal.aborted && message.params?.name === 'computer') pointers.seen(op, sent.params.arguments, reply)
               // A read of a browser window: its page is better operated with the browser tool (once per operator and window).
               return op && message.params?.name === 'computer' && message.params.arguments?.action === 'get_window_state' ? browserHint(reply, { browsers: browsers.list(), computer: settings.name, operator: op.id, seen: hinted }) : reply
             })
@@ -811,6 +905,13 @@ async function start() {
           catch (error) { throw toRpcError(error) }
         },
         /** What the owner's tray shows, for a controller's device card: online, paused, who operates. Read-only. */
+        'link.taskUi': async (params,peer) => {
+          control.check(peer)
+          const policy=await accountAI(peer.deviceId,peer.signal)
+          if(policy.agent||peer.organization)throw new RpcError('PERMISSION_DENIED','任务交互需要个人查看器')
+          requireAccountAI(policy)
+          return taskViewRpc(params)
+        },
         'link.status': () => {
           const status = control.status()
           return { version: status.version, name: status.name, paused: status.paused, switches: status.switches, active: status.active,
@@ -844,19 +945,19 @@ async function start() {
          * waitMs for a change after `version`). While a person holds a screen, Agent writes on it stop.
          */
         'link.screen': async (params, peer) => {
-          const { action = 'state', screen = 'desktop', from, version, waitMs, paused = false } = params ?? {}
+          const { action = 'state', screen = 'desktop', from, version, waitMs } = params ?? {}
+          if (params?.paused === true) throw new RpcError('INVALID_ARGUMENT', '远控支持接管和交还')
           const session = typeof screen === 'string' ? BROWSER_SCREEN.exec(screen) : null
           if (session) {
             const [, id, name] = session
             const answer = await browsers.call(id, 'link.screen', { ...params, screen: `browser:${name}` }, peerOf(peer)).catch(error => { throw fromBrowser(error) })
             return { ...answer, screen }
           }
-          if (screen !== 'desktop') throw Object.assign(new Error('Unknown screen'), { code: 'INVALID_ARGUMENT' })
-          // A pause (暂停) belongs to the controlling device, not to one connection: it resumes after a reconnect.
-          const screens = connectors.screens, viewer = paused ? `pause:${peer.deviceId}` : peer.connectionId, label = typeof from === 'string' && from ? from : peer.deviceId
-          if (action === 'take') return { ...await screens.take('local', screen, { viewer, from: label, paused }), screen }
+          if (screen !== 'desktop') throw new RpcError('INVALID_ARGUMENT', 'Unknown screen')
+          const screens = connectors.screens, viewer = peer.connectionId, label = typeof from === 'string' && from ? from : peer.deviceId
+          if (action === 'take') return { ...await screens.take('local', screen, { viewer, from: label }), screen }
           if (action === 'release') return { ...screens.release('local', screen, { viewer }), screen }
-          if (action !== 'state') throw Object.assign(new Error('Unknown screen action'), { code: 'INVALID_ARGUMENT' })
+          if (action !== 'state') throw new RpcError('INVALID_ARGUMENT', 'Unknown screen action')
           if (Number.isSafeInteger(version)) await screens.wait(version, Math.min(Number(waitMs) || 0, 25_000))
           return { ...screens.status('local', screen), screen }
         },
@@ -868,8 +969,11 @@ async function start() {
           // 终止 from one browser's screen dock: that browser only.
           if (typeof params?.browser === 'string' && params.browser) return browsers.call(params.browser, 'link.end', { from: by }, peerOf(peer)).catch(error => { throw fromBrowser(error) })
           // The browsers here end their takeovers too: one 终止 for the whole computer.
-          await Promise.all(browsers.list().map(browser => browsers.call(browser.id, 'link.end', { from: by }, peerOf(peer)).catch(() => {})))
-          return control.handle('terminate', { by })
+          const [status] = await Promise.all([
+            control.handle('terminate', { by }),
+            ...browsers.list().map(browser => browsers.call(browser.id, 'link.end', { from: by }, peerOf(peer)).catch(() => {})),
+          ])
+          return status
         },
         /**
          * An operator of this controller is done (`{ action: 'end', session }`: its Agent's plugin closed): it lets go of
@@ -878,7 +982,7 @@ async function start() {
         'link.operator': (params, peer) => {
           if (params?.action !== 'end' || typeof params.session !== 'string') throw new RpcError('INVALID_ARGUMENT', 'link.operator takes { action: "end", session }')
           const gone = coordinator.find(peer.deviceId, params.session)
-          if (gone) pointers.forget(gone)
+          if (gone) { pointers.forget(gone); cards.operatorClosed(gone.key); connectors.screens.senderClosed({ deviceId: peer.deviceId, operator: gone.key }) }
           return { ended: coordinator.forget(gone) }
         },
         /** Start a browser here that has the extension but is not running: `{ browser }` (an ID from browsersClosed). */
@@ -928,6 +1032,8 @@ async function start() {
     stopping = true
     const deadline = setTimeout(() => process.exit(0), 10_000)
     autoUpdate.stop()
+    cards.close()
+    taskBoard.close()
     desktopWindow.close()
     browsers.close()
     pet.close()
@@ -1091,6 +1197,23 @@ async function start() {
     return { stopping: true, pid: process.pid }
   }
   control.desktop = {
+    offerTask: ({deviceId,invitation,group}) => taskBoard.offer(deviceId,invitation,group),
+    taskUiOpen: async ({instance,token,node}={})=>{
+      if(instance){const card=taskCards.entry(instance)?.[1];if(!card||card.token!==token)throw Error('任务卡已更新');await taskCards.checkGrant(card.sender)}
+      return taskBoard.open(instance,node)
+    },
+    taskUiAction: ({instance,...event}) => taskCards.interact(instance,event,'target'),
+    taskUiPaint: ({instance,token}) => ({accepted:taskCards.painted(instance,token)}),
+    offerHelp: async ({ deviceId, endpointId, physicalDeviceId, invitation }) => {
+      const uuid = v => typeof v === 'string' && /^[a-f\d-]{36}$/i.test(v)
+      if (typeof deviceId !== 'string' || !deviceId || !invitation || !(invitation.phase
+        ? ['preparing','cancelled'].includes(invitation.phase) && uuid(invitation.deliveryId)
+        : uuid(invitation.id) && uuid(invitation.ticket))) throw new Error('无效的人工求助')
+      if (deviceId === hostId || endpointId === hostId || (physicalDeviceId && physicalDeviceId === continuity?.physicalDeviceId)) return { surface: 'local' }
+      if (invitation.phase === 'cancelled') { viewer.session(deviceId)?.offerHelp(invitation); return { surface: 'viewer' } }
+      await viewer.open(deviceId, { control: false, assistance: invitation })
+      return { surface: 'viewer' }
+    },
     desktopWindow: ({ tab } = {}) => desktopWindow.show(tab),
     peers: () => viewer.peers(),
     replaceDevice: ({ deviceId, password: secret } = {}) => changeAccount(async () => {
@@ -1315,13 +1438,26 @@ else if (command === 'mcp') {
   })
   const openJevSettings = () => new JevSettingsStore(jevConfigFile(jevEnvironment))
   try {
-    await serveLocalMcp({ version: VERSION, preview, openJevSettings, controller: {
+    const local = await requestControl('status', {}, baseHome, 750).catch(() => null)
+    const localSettings = readSettings(join(baseHome, 'settings.json'))
+    await serveLocalMcp({ version: VERSION, preview, openJevSettings,
+      masterName: local?.name || localSettings?.name || hostname(),
+      masterId: local?.machineId || localSettings?.machineId,
+      authorizeDevice: async (device, signal) => {
+        if (device.organizationShare) return
+        const link = await signedIn()
+        requireAccountAI(await readAccountAI(link.status().serverUrl, (await link.api.authenticate()).accessToken, { signal }))
+      },
+      offerTask: (device, invitation, group) => requestControl('offerTask', { deviceId:device.deviceId, invitation, group },baseHome,10000),
+      offerHelp: (device, invitation) => requestControl('offerHelp', { deviceId: device.deviceId, endpointId: device.endpointId, physicalDeviceId: device.physicalDeviceId, invitation }, baseHome, 35000),
+      controller: {
       home,
       devices: healed((link, options) => link.devices(options)),
       resolve: healed((link, name) => link.resolve(name)),
       resolveBrowser: healed((link, name) => link.resolveBrowser(name)),
       tools: healed((link, deviceId, connector) => link.tools(deviceId, connector)),
       call: healed((link, deviceId, connector, name, args, options) => link.call(deviceId, connector, name, args, options)),
+      endOperator: healed((link, deviceId, session) => link.endOperator(deviceId, session)),
     } })
   } finally {
     preview?.close()
