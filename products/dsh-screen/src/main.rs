@@ -327,14 +327,35 @@ impl Stream {
         let webrtc = gst::ElementFactory::make("webrtcbin").name(format!("w-{id}")).build().context("webrtcbin (gst-plugins-bad webrtc)")?;
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
         configure_ice(&webrtc, ice_servers);
-        // An IDR made when creating the answer can precede DTLS and never reach this peer.
+        // This viewer's video starts at a keyframe made once DTLS is up. Before, webrtcbin holds the first RTP packet
+        // and the queue drops what follows, so the viewer got stale delta frames first, dropped them and asked for a
+        // keyframe (about 65 ms more). Nothing goes to it until DTLS (gate 0), then from the next keyframe (gate 1),
+        // asked for already when ICE connects (DTLS takes a few ms more), again when DTLS is up, and taken as it comes
+        // after a second whatever it is (the viewer asks for one itself then).
+        let gate = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let stream = Arc::downgrade(self);
-        webrtc.connect_notify(Some("connection-state"), move |w, _| {
-            if w.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state") == gst_webrtc::WebRTCPeerConnectionState::Connected {
-                let stream = stream.clone();
-                glib::idle_add_once(move || { if let Some(stream) = stream.upgrade() { stream.request_keyframe() } });
-            }
-        });
+        let keyframe = move || {
+            let stream = stream.clone();
+            glib::idle_add_once(move || { if let Some(stream) = stream.upgrade() { stream.request_keyframe() } });
+        };
+        {
+            let (gate, keyframe) = (gate.clone(), keyframe.clone());
+            webrtc.connect_notify(Some("connection-state"), move |w, _| {
+                if w.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state") == gst_webrtc::WebRTCPeerConnectionState::Connected
+                    && gate.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    keyframe();
+                    let gate = gate.clone();
+                    glib::timeout_add_once(std::time::Duration::from_secs(1), move || gate.store(2, Ordering::Release));
+                }
+            });
+        }
+        {
+            let asked = std::sync::atomic::AtomicBool::new(false);
+            webrtc.connect_notify(Some("ice-connection-state"), move |w, _| {
+                use gst_webrtc::WebRTCICEConnectionState::{Completed, Connected};
+                if matches!(w.property::<gst_webrtc::WebRTCICEConnectionState>("ice-connection-state"), Connected | Completed) && !asked.swap(true, Ordering::AcqRel) { keyframe() }
+            });
+        }
         if !self.local_addresses.is_empty() {
             // Windows: libnice parses the address with getaddrinfo, which fails before Winsock is started in this
             // process ("Failed to initialize NiceAddress") and then gathers on every interface. A std socket starts it.
@@ -449,6 +470,14 @@ impl Stream {
                     "queue max-size-buffers=4 leaky=downstream ! rtph264pay name=pay pt={pt} ssrc={ssrc} config-interval=-1 aggregate-mode=zero-latency mtu=1200 ! capsfilter caps=\"{rtp_caps}\""), true)
                     .context("building the viewer's payloader")?;
                 stream.pipeline.add(&media)?;
+                {
+                    let gate = gate.clone();
+                    media.static_pad("sink").context("payloader input")?.add_probe(gst::PadProbeType::BUFFER, move |_, info| match gate.load(Ordering::Acquire) {
+                        2 => gst::PadProbeReturn::Ok,
+                        1 if info.buffer().is_some_and(|buffer| !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)) => { gate.store(2, Ordering::Release); gst::PadProbeReturn::Ok }
+                        _ => gst::PadProbeReturn::Drop,
+                    });
+                }
                 if let Some(id) = twcc_id {
                     let pay = media.by_name("pay").context("payloader")?;
                     let ext = gst_rtp::RTPHeaderExtension::create_from_uri(TWCC_URI).context("TWCC header extension (rtpmanager)")?;
@@ -486,7 +515,6 @@ impl Stream {
                 Ok(links)
             };
             let links = match attach() { Ok(links) => links, Err(error) => { emit(json!({ "type": "error", "peer": peer, "message": format!("{error:#}") })); return } };
-            let stream_for_links = stream.clone();
             let send = send_answer.clone();
             let webrtc_for_local = webrtc.clone();
             let peer_for_answer = peer.clone();
@@ -495,8 +523,6 @@ impl Stream {
                 let Some(answer) = answer else { emit(json!({ "type": "error", "peer": peer_for_answer, "message": "webrtcbin produced no answer" })); return };
                 webrtc_for_local.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
                 for (source, sink) in &links { if let Err(error) = source.link(sink) { emit(json!({ "type": "error", "peer": peer_for_answer, "message": format!("linking the viewer's stream: {error:?}") })) } }
-                // A new viewer starts decoding at the next keyframe: ask for one now.
-                stream_for_links.request_keyframe();
                 // Trickle: at once, from here (the main loop may be busy); otherwise once gathered or after 3 s.
                 if trickle { send(Some(answer)) }
                 else { glib::timeout_add_once(std::time::Duration::from_secs(3), move || send(None)); }

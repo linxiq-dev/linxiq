@@ -3,7 +3,7 @@
 //! computers are listed in the tray's 远程桌面 menu; a click there makes the runtime start:
 //!
 //!   linxiq-view screen     one remote computer's screen, JSON lines:
-//!     stdin   { "type": "init", "title", "deviceId", "platform", "iceServers", "localAddresses"?, "trickle", "power" }   then { "type": "answer", "sdp" }
+//!     stdin   { "type": "init", "title", "deviceId", "platform", "iceServers", "localAddresses"?, "jitterMs"?, "trickle", "power" }   then { "type": "answer", "sdp" }
 //!             { "type": "candidate", "candidate", "sdpMLineIndex" }    the remote computer's (trickle)
 //!             { "type": "video-info", "displays", "display", "quality", "encoder", "hardwareEncoder" }  what the stream shows
 //!             { "type": "state", "control": bool, "holder", "who"?, "agentStep"?, "text"? }  who controls the remote screen
@@ -125,7 +125,7 @@ fn prestart_receiver(message: &Value, proxy: &EventLoopProxy<Event>) {
     let (frames, proxy) = (slot.clone(), proxy.clone());
     let (display, quality) = (prefs.display.clone(), prefs.quality.clone());
     // Failing here, the window's thread starts it again and shows why.
-    if let Ok(receiver) = Receiver::start(&message["iceServers"], &message["localAddresses"], message["trickle"].as_bool() == Some(true), generation, move |frame| {
+    if let Ok(receiver) = Receiver::start(message, generation, move |frame| {
         *frames.lock().unwrap() = Some(frame);
         let _ = proxy.send_event(Event::Frame);
     }, move |sdp| emit(json!({ "type": "offer", "generation": generation, "sdp": sdp, "display": display, "quality": quality }))) {
@@ -297,7 +297,7 @@ impl Screen {
                     let slot = self.slot.clone();
                     let proxy = self.proxy.clone();
                     let (display, quality) = (self.prefs.display.clone(), self.prefs.quality.clone());
-                    Receiver::start(&message["iceServers"], &message["localAddresses"], message["trickle"].as_bool() == Some(true), generation, move |frame| {
+                    Receiver::start(&message, generation, move |frame| {
                         *slot.lock().unwrap() = Some(frame);
                         let _ = proxy.send_event(Event::Frame);
                     }, move |sdp| emit(json!({ "type": "offer", "generation": generation, "sdp": sdp, "display": display, "quality": quality })))

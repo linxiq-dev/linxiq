@@ -300,8 +300,13 @@ class Session {
 
   initMessage() {
     const localAddresses = this.addresses ?? []
+    // The window's jitter buffer holds every packet this long to reorder and recover losses: 10 ms where the control
+    // link found the other computer on the LAN (a retransmission there takes a few ms), else 30 ms.
+    let mode
+    try { mode = this.remote?.client.getStats().mode } catch { /* not connected */ }
+    const jitterMs = mode === 'LAN' ? 10 : 30
     return { type: 'init', generation: this.generation, title: this.device.name, deviceId: this.device.deviceId, platform: this.device.platform, iceServers: this.iceServers,
-      trickle: this.trickle, power: this.power ?? [], canControl: this.canControl, fileExchange: this.fileExchange, ...(localAddresses.length ? { localAddresses } : {}) }
+      trickle: this.trickle, power: this.power ?? [], canControl: this.canControl, fileExchange: this.fileExchange, jitterMs, ...(localAddresses.length ? { localAddresses } : {}) }
   }
 
   /** Keeps the remote stream; its answer carries the remote candidates gathered since (trickle). */

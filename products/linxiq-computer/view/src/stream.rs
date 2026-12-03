@@ -91,13 +91,19 @@ fn pace_checks(ice: &gst::glib::Object) {
 }
 
 impl Receiver {
-    /// Build the pipeline and start gathering; `offer` is called once with the complete offer SDP.
-    pub fn start(ice_servers: &Value, local_addresses: &Value, trickle: bool, generation: u64, on_frame: impl Fn(Frame) + Send + Sync + 'static, offer: impl Fn(String) + Send + Sync + 'static) -> Result<Receiver> {
+    /// Build the pipeline for the runtime's init message (`iceServers`, `localAddresses`, `trickle`, `jitterMs`) and start
+    /// gathering; `offer` is called once with the complete offer SDP.
+    pub fn start(init: &Value, generation: u64, on_frame: impl Fn(Frame) + Send + Sync + 'static, offer: impl Fn(String) + Send + Sync + 'static) -> Result<Receiver> {
+        let (ice_servers, local_addresses, trickle) = (&init["iceServers"], &init["localAddresses"], init["trickle"].as_bool() == Some(true));
         let pipeline = gst::Pipeline::new();
         let webrtc = gst::ElementFactory::make("webrtcbin").name("w").build().context("webrtcbin")?;
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
-        // Frames are shown as they arrive: a small jitter buffer only reorders and recovers losses.
-        webrtc.set_property("latency", 30u32);
+        // Frames are shown as they arrive: a small jitter buffer only reorders and recovers losses (NACK). It holds
+        // every packet this long, so the runtime asks for less where the other computer is on the LAN (a retransmission
+        // there takes a few ms). LINXIQ_VIEW_JITTER_MS overrides it, to measure.
+        let jitter = std::env::var("LINXIQ_VIEW_JITTER_MS").ok().and_then(|ms| ms.parse::<u64>().ok())
+            .or_else(|| init["jitterMs"].as_u64()).unwrap_or(30).min(1000) as u32;
+        webrtc.set_property("latency", jitter);
         configure_ice(&webrtc, ice_servers);
         // Only these local addresses (the physical interfaces the runtime picked), when given: not every tunnel and
         // IPv6 address paired with the remote ones and checked in turn.

@@ -428,7 +428,7 @@ async function addressesFor(iceServers) {
 }
 
 /** Until the stream's first candidates are in (those of each interface come together), at most FIRST_CANDIDATES_MS. */
-const FIRST_CANDIDATES_MS = 120, CANDIDATE_BURST_MS = 15
+const FIRST_CANDIDATES_MS = 120, CANDIDATE_BURST_MS = 5
 async function firstCandidates(item) {
   if (!item.candidates.length) {
     await new Promise(resolve => {
