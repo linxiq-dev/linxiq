@@ -63,7 +63,7 @@ import { TaskCards } from './task-cards.js'
 import { TaskBoard } from './task-board.js'
 import { createUpdater, createAutoUpdate } from './update.js'
 import { createCards } from './cards.js'
-import { readAccountAI, requireAccountAI } from './account-ai-control.js'
+import { readPeerKind } from './peer-kind.js'
 import { createPet } from './pet.js'
 import { playSpeech } from './speech.js'
 import { serveLocalMcp } from './local-mcp.js'
@@ -426,7 +426,7 @@ async function start() {
   const taskScope = JSON.stringify([settings.server,settings.account,settings.machineId])
   const taskCards = new TaskCards({
     file:join(home,'remote','task-cards.json'),scope:taskScope,device:()=>settings.name,windows:process.platform==='win32',
-    checkGrant:async sender=>{ if(control.paused)throw Error('设备已关闭接入');requireAccountAI(await accountAI(sender)) },
+    checkGrant:async()=>{ if(control.paused)throw Error('设备已关闭接入') },
     openLocal:instance=>taskBoard.open(instance),
   })
   const cards = createCards({ home, taskCards, log: line => console.log(line), hudSession: caller => {
@@ -491,7 +491,6 @@ async function start() {
     control.audit({ at: new Date().toISOString(), event: 'locked-after-remote-control' })
   }
   const screenHost = createScreenHost({ screens: connectors.screens, name: settings.name, filesAllowed: () => settings.connectors?.computer?.files === true, onRemoteEnded: () => lockAfterRemote(),
-    checkHelpGrant: id => control.checkHelpGrant(id),
     onPower: ({ action, viewer, from }) => control.audit({ at: new Date().toISOString(), event: `power-${action}`, peer: viewer, ...(from ? { peerName: String(from) } : {}) }) })
   // The Agent's real (foreground) keyboard and mouse input holds the person's input back meanwhile.
   const inputLock = new InputLock({ screens: connectors.screens })
@@ -519,16 +518,11 @@ async function start() {
     taskCards.clear('session-ended');taskBoard.clear()
   } })
   control.hudCards = cards
-  async function accountAI(peerId, signal) {
+  // Devices of one account trust each other: people and Agents may operate this computer without an account switch.
+  // The Remote server still says whether a peer is an Agent, for the human-only task interaction below.
+  async function peerKind(peerId, signal) {
     if (!settings.server || !runtime) throw new Error('请先登录 Linxiq 账号')
-    return readAccountAI(settings.server, await runtime.hostAccessToken(), { clientId: peerId, signal })
-  }
-  control.checkAccountAgent = async (peer, call) => {
-    const policy = await accountAI(peer.deviceId, peer.signal)
-    if (policy.agent || call.name !== 'files' || call._meta?.['linxiq.com/operator']) requireAccountAI(policy)
-  }
-  control.checkHelpGrant = async id => {
-    if ((await accountAI(id)).enabled !== true) { connectors.screens.endHelp('authorization-revoked'); throw new Error('账号 AI 授权已关闭') }
+    return readPeerKind(settings.server, await runtime.hostAccessToken(), { clientId: peerId, signal })
   }
   connectors.screens.subscribe(() => cards.hudState())
   control.coordinator = coordinator
@@ -688,13 +682,13 @@ async function start() {
     page:async()=>typeof __LINXIQ_TASK_PAGE__==='string'?__LINXIQ_TASK_PAGE__:(await import('./hud/build.mjs')).buildHudPage(true),
     localState:async()=>{
       const rows=taskCards.visible()
-      if(rows.length){if(control.paused)throw Error('设备已关闭接入');requireAccountAI(await accountAI())}
+      if(rows.length&&control.paused)throw Error('设备已关闭接入')
       return rows.map(c=>({...c,events:taskCards.entry(c.instance)[1].events.slice(-8)}))
     },
     localPaint:(id,token)=>taskCards.painted(id,token,'workspace'),
     localAction:(id,event)=>taskAction(id,event,'target'),
     remote:async(id,params)=>{
-      if(id===hostId||id===continuity?.physicalDeviceId){requireAccountAI(await accountAI());return taskViewRpc(params)}
+      if(id===hostId||id===continuity?.physicalDeviceId)return taskViewRpc(params)
       const peer=await (await desktopController()).connect(id)
       return peer.client.rpc('link.taskUi',params,undefined,{timeoutMs:5000})
     },
@@ -907,9 +901,8 @@ async function start() {
         /** What the owner's tray shows, for a controller's device card: online, paused, who operates. Read-only. */
         'link.taskUi': async (params,peer) => {
           control.check(peer)
-          const policy=await accountAI(peer.deviceId,peer.signal)
+          const policy=await peerKind(peer.deviceId,peer.signal)
           if(policy.agent||peer.organization)throw new RpcError('PERMISSION_DENIED','任务交互需要个人查看器')
-          requireAccountAI(policy)
           return taskViewRpc(params)
         },
         'link.status': () => {
@@ -1443,11 +1436,6 @@ else if (command === 'mcp') {
     await serveLocalMcp({ version: VERSION, preview, openJevSettings,
       masterName: local?.name || localSettings?.name || hostname(),
       masterId: local?.machineId || localSettings?.machineId,
-      authorizeDevice: async (device, signal) => {
-        if (device.organizationShare) return
-        const link = await signedIn()
-        requireAccountAI(await readAccountAI(link.status().serverUrl, (await link.api.authenticate()).accessToken, { signal }))
-      },
       offerTask: (device, invitation, group) => requestControl('offerTask', { deviceId:device.deviceId, invitation, group },baseHome,10000),
       offerHelp: (device, invitation) => requestControl('offerHelp', { deviceId: device.deviceId, endpointId: device.endpointId, physicalDeviceId: device.physicalDeviceId, invitation }, baseHome, 35000),
       controller: {

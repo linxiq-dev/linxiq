@@ -39,7 +39,6 @@ for (const [first, second] of [[local, remote], [remote, local]]) {
 function ownerPipe(screens) {
   const owner = new OwnerControl({ home: '.', settings: {}, runtime: () => null, screens })
   owner.audit = () => {}
-  owner.checkHelpGrant = async id => assert.equal(id, sender.deviceId)
   return owner
 }
 

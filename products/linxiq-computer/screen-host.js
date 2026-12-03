@@ -30,7 +30,7 @@ const counted = input => Object.fromEntries(['clicks', 'keys', 'characters', 'sc
  * [onRemoteEnded] is called when the last view closes after someone controlled the screen through one (the owner's
  * "lock when remote control ends"); [onPower] after a remote window's 电脑 menu locked, restarted… this computer.
  */
-export function createScreenHost({ screens, name, filesAllowed = () => false, onRemoteEnded = () => {}, onPower = () => {}, checkHelpGrant }) {
+export function createScreenHost({ screens, name, filesAllowed = () => false, onRemoteEnded = () => {}, onPower = () => {} }) {
   const device = { local: true, name, deviceId: 'linxiq', revision: 1, desktop: {} }
   const previews = new PreviewManager({ resolve(id, source) {
     if (id !== DEVICE || !SOURCE.test(source)) throw new Error('Only the desktop of this computer can be viewed')
@@ -128,7 +128,6 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
       if (request?.paused === true) throw new Error('远控支持接管和交还')
       if (action === 'take' && request.assistance) {
         if (peer?.organization || opener.get(viewId) !== peer?.connectionId || !screens.help) throw new Error('这条求助已结束或查看器不匹配')
-        await checkHelpGrant(screens.help.deviceId)
         return { ...await screens.claim(request.assistance, { viewer: viewId, from }), arbitrated: true, viewer: viewId }
       }
       if (action === 'take') return { ...await screens.take('local', screen, { viewer: viewId, from }), arbitrated: true, viewer: viewId }

@@ -107,7 +107,6 @@ export class OwnerControl {
     const call = message?.method === 'tools/call' ? message.params ?? {} : null
     this.check(peer)
     if (!call) return run()
-    if (!peer.organization && this.checkAccountAgent) await this.checkAccountAgent({ ...peer, signal }, call)
     signal?.throwIfAborted()
     this.check(peer)
     // After 终止远控 the controller's next call is not run: its Agent learns that the person here
@@ -248,7 +247,6 @@ export class OwnerControl {
       let result
       if (expected?.id) {
         if (this.paused || help?.id !== expected.id) throw new Error('求助已更新，请查看当前状态')
-        await this.checkHelpGrant?.(help.deviceId)
         result = await this.screens.claim({ id: expected.id, revision: expected.revision }, owner)
       } else {
         if (help || method === 'assistHere') throw new Error('求助已更新，请查看当前状态')

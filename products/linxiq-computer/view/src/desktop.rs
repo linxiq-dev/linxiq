@@ -750,11 +750,6 @@ impl Desktop {
                 "access" => {
                     self.access_row(ui, status);
                     ui.separator();
-                    if let Some(server) = status["server"].as_str() {
-                        setting_row(ui, "允许 AI 操作我账号下的设备", |ui| {
-                            ui.hyperlink_to("管理账号授权", format!("{}/app/remote", server.trim_end_matches('/')));
-                        });
-                    }
                     native_permissions(ui);
                     self.setting(ui, status, "files", "允许远程读写文件");
                     self.setting(ui, status, "exec", "允许终端");
