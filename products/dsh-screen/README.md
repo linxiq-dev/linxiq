@@ -63,6 +63,7 @@ linxiq 电脑的屏幕推流程序（设备控制方案第 2 阶段；方案已�
 - **profile**：依次尝试 constrained-baseline、baseline、main、high，用第一个可用的（VideoToolbox 不支持 constrained-baseline，用 baseline）。浏览器都能解码；不用 B 帧，所以 main/high 也没有重排序延迟。
 - **码率**：拥塞控制在推流中调整码率，各编码器都按自己的单位和类型设置。
 - **指定编码器**：请求里的 `encoder`，或设备工具的环境变量 `DSH_SCREEN_ENCODER`：`software`（只用 x264 / OpenH264）、`hardware`、`nvenc`、`qsv`、`amf`、`va`、`vtenc`、`x264`、`openh264` 或元件名。`answer` 里的 `encoder`、`hardwareEncoder` 是实际使用的。
+- **提前打开（Windows）**：读请求之前先加载插件，并把缓存里选定的硬件编码器打开到 READY（`preloaded` 阶段的 `warmEncoder`）。推流管线直接沿用它的 D3D11 设备，不再新建设备：NVENC 上从收到请求到开始采集由约 175 ms 降到约 7 ms。运行时会提前启动一个这样的进程等请求。`DSH_SCREEN_NO_WARM=1` 关闭。
 
 `dsh-screen --probe` 会列出本机每个编码器的测试结果（`encoders`），`encoder` 是推流会用的那个。
 

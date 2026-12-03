@@ -625,13 +625,40 @@ fn preload_plugins() {
     }
 }
 
+/// The hardware encoder this computer streams with (the cached choice for the default preset), opened ahead and held in
+/// READY. On Windows that makes the D3D11 device for the encoder's adapter: about 160 ms of the stream's start, the
+/// first device of the process. The stream's pipeline gets that device (shared_device) and makes none. Skipped with
+/// DSH_SCREEN_NO_WARM, without a hardware encoder, or when none is cached yet and testing one would take long.
+fn warm_encoder() -> Option<gst::Element> {
+    if std::env::var_os("DSH_SCREEN_NO_WARM").is_some() || !cfg!(windows) { return None }
+    let preferred = std::env::var("DSH_SCREEN_ENCODER").ok().filter(|value| !value.trim().is_empty());
+    let skip = |why: String| { emit(json!({ "type": "debug", "message": format!("encoder not warmed: {why}") })); None };
+    let (encoder, _, cached) = encoders::choose(preferred.as_deref(), 60, 4000).ok()?;
+    if !encoder.hardware || !cached { return None }
+    // Its launch line ends in the profile caps, which need an element after them.
+    let warm = match gst::parse::launch(&format!("{} ! fakesink", encoder.launch)) { Ok(warm) => warm, Err(error) => return skip(format!("{}: {error}", encoder.launch)) };
+    if let Err(error) = warm.set_state(gst::State::Ready) { let _ = warm.set_state(gst::State::Null); return skip(format!("{}: {error}", encoder.factory)) }
+    Some(warm)
+}
+
+/// The warmed encoder's D3D11 device, for the stream's pipeline (its elements take it instead of making their own when
+/// it is on their adapter).
+fn shared_device(warm: &gst::Element) -> Option<gst::Context> {
+    // Asked of the encoder's own pad: an element query would go to the peer of its (unlinked) input.
+    let pad = warm.downcast_ref::<gst::Bin>()?.by_name("enc")?.static_pad("src")?;
+    let mut query = gst::query::Context::new("gst.d3d11.device.handle");
+    if !pad.query(&mut query) { return None }
+    query.context_owned()
+}
+
 fn run() -> Result<()> {
     let start = std::time::Instant::now();
     emit(json!({ "type": "startup", "stage": "processEntry", "ms": 0 }));
     gst::init()?;
     emit(json!({ "type": "startup", "stage": "gstInit", "ms": start.elapsed().as_millis() as u64 }));
     preload_plugins();
-    emit(json!({ "type": "startup", "stage": "preloaded", "ms": start.elapsed().as_millis() as u64 }));
+    let warm = warm_encoder();
+    emit(json!({ "type": "startup", "stage": "preloaded", "ms": start.elapsed().as_millis() as u64, "warmEncoder": warm.is_some() }));
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line).context("reading the request")?;
     // A process the runtime started ahead (its standby) has waited here; stages after this one are what a viewer waits for.
@@ -668,6 +695,7 @@ fn run() -> Result<()> {
     let chain = format!("{} ! tee name=t allow-not-linked=true", encoders::chain(&source, gpu_capture(&request.source, request.fps).as_deref(), &encoder, request.max_width));
     let pipeline = gst::parse::launch(&chain).context("building the capture and encoder chain")?.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline"))?;
     let tee = pipeline.by_name("t").context("tee")?;
+    if let Some(context) = warm.as_ref().and_then(shared_device) { pipeline.set_context(&context) }
     if let Some(enc) = pipeline.by_name("enc") {
         for (pad_name, stage) in [("sink", "firstCapturedAtEncoder"), ("src", "firstKeyUnit")] {
             if let Some(pad) = enc.static_pad(pad_name) {
@@ -728,6 +756,8 @@ fn run() -> Result<()> {
     })?;
     pipeline.set_state(gst::State::Playing).context("starting the capture and encoder")?;
     emit(json!({ "type": "startup", "stage": "capturePlaying", "ms": start.elapsed().as_millis() as u64 }));
+    // The stream holds its own reference to the shared device now.
+    if let Some(warm) = warm { std::thread::spawn(move || { let _ = warm.set_state(gst::State::Null); }); }
     #[cfg(windows)]
     shud::start();
     let clipboard = request.clipboard.then(|| clip::Clip::start(stream.input.clone()));
