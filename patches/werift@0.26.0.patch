@@ -1,0 +1,97 @@
+diff --git a/lib/ice/src/ice.js b/lib/ice/src/ice.js
+index 814782e3f4a6cc1e733549b5d5c36d4e58ec7198..7ac892838f91db1eb42a81a623ddc85ac6e39068 100644
+--- a/lib/ice/src/ice.js
++++ b/lib/ice/src/ice.js
+@@ -371,6 +371,13 @@ class Connection {
+             writable: true,
+             value: new WeakMap()
+         });
++        // linxiq: data received before a DTLS transport listens (RTCDtlsTransport's IceTransport takes it).
++        Object.defineProperty(this, "earlyData", {
++            enumerable: true,
++            configurable: true,
++            writable: true,
++            value: []
++        });
+         Object.defineProperty(this, "onData", {
+             enumerable: true,
+             configurable: true,
+@@ -1394,6 +1401,7 @@ class Connection {
+                     activePair.packetsReceived++;
+                     activePair.bytesReceived += data.length;
+                 }
++                if (this.earlyData !== undefined && this.earlyData.length < 32) this.earlyData.push(data);
+                 this.onData.execute(data);
+             }
+             catch (error) {
+diff --git a/lib/index.mjs b/lib/index.mjs
+index 22fe4751597f6f99016108a540cf0c86e4b806ea..83a7d785e84cbd19eff182711e62054b4df7d8a8 100644
+--- a/lib/index.mjs
++++ b/lib/index.mjs
+@@ -12875,6 +12875,8 @@ var Connection = class {
+   /** Last server-reflexive candidate each UDP socket advertised. */
+   reflexiveBySocket = /* @__PURE__ */ new WeakMap();
+   onData = new Event2();
++  // linxiq: data received before a DTLS transport listens (RTCDtlsTransport's IceTransport takes it).
++  earlyData = [];
+   stateChanged = new Event2();
+   onIceCandidate = new Event2();
+   /**
+@@ -13507,6 +13509,7 @@ var Connection = class {
+           activePair.packetsReceived++;
+           activePair.bytesReceived += data.length;
+         }
++        if (this.earlyData !== void 0 && this.earlyData.length < 32) this.earlyData.push(data);
+         this.onData.execute(data);
+       } catch (error) {
+         log24("dataReceived", error);
+@@ -17849,7 +17852,7 @@ var RTCDtlsTransport = class _RTCDtlsTransport {
+         f(error);
+       });
+       if (this.dtls instanceof DtlsClient) {
+-        await setTimeout6(100);
++        // linxiq: no 100 ms wait for the peer's DTLS server; its ICE connection keeps what arrives before it listens.
+         this.dtls.connect().catch((error) => {
+           this.setState("failed");
+           log27("dtls connect failed", error);
+@@ -18196,6 +18199,13 @@ var IceTransport = class {
+         }
+       }
+     });
++    // linxiq: DTLS records that came before this transport (the peer's DTLS client started first), once the DTLS
++    // socket built on it listens.
++    const early = ice.earlyData;
++    ice.earlyData = void 0;
++    if (early?.length) queueMicrotask(() => {
++      for (const buf of early) if (isDtls(buf) && this.onData) this.onData(buf);
++    });
+   }
+   ice;
+   closed = false;
+diff --git a/lib/webrtc/src/transport/dtls.js b/lib/webrtc/src/transport/dtls.js
+index 25f3da5cc35a5988855d316996fea34279b0c666..cc0ba083ccecc75e2e28c3f926d3e2698903d8e1 100644
+--- a/lib/webrtc/src/transport/dtls.js
++++ b/lib/webrtc/src/transport/dtls.js
+@@ -313,7 +313,7 @@ class RTCDtlsTransport {
+                 f(error);
+             });
+             if (this.dtls instanceof dtls_1.DtlsClient) {
+-                await (0, promises_1.setTimeout)(100);
++                // linxiq: no 100 ms wait for the peer's DTLS server; its ICE connection keeps what arrives before it listens.
+                 this.dtls.connect().catch((error) => {
+                     this.setState("failed");
+                     log("dtls connect failed", error);
+@@ -726,6 +726,13 @@ class IceTransport {
+                 }
+             }
+         });
++        // linxiq: DTLS records that came before this transport (the peer's DTLS client started first), once the DTLS
++        // socket built on it listens.
++        const early = ice.earlyData;
++        ice.earlyData = undefined;
++        if (early?.length) queueMicrotask(() => {
++            for (const buf of early) if ((0, utils_1.isDtls)(buf) && this.onData) this.onData(buf);
++        });
+     }
+     get address() {
+         return {};

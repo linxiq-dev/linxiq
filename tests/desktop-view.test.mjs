@@ -177,3 +177,57 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('opening a computer takes the standby window instead of starting one; another is readied when it closes',
+  { skip: process.platform === 'win32' && 'the protocol fixture uses a POSIX shebang' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'linxiq-view-test-'))
+  const binary = join(dir, 'view'), starts = join(dir, 'starts')
+  await writeFile(binary, `#!/usr/bin/env node
+require('node:fs').appendFileSync(${JSON.stringify(starts)}, process.argv.slice(2).join(' ') + '\\n')
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const m = JSON.parse(line)
+  if (m.type === 'init') console.log(JSON.stringify({type:'offer',generation:m.generation,sdp:'test'}))
+  if (m.type === 'answer') console.log(JSON.stringify({type:'milestone',stage:'presented',generation:m.generation}))
+})
+`, { mode: 0o700 })
+  const previous = process.env.LINXIQ_VIEW_BIN
+  process.env.LINXIQ_VIEW_BIN = binary
+  const client = { getStats: () => ({ mode: 'LAN' }), onClose: () => () => {},
+    async rpc(raw, { request }) {
+      switch (raw.split('/')[1]) {
+        case 'screenOpen': return { id: 'lab-view', video: true, canControl: false, fileExchange: false }
+        case 'screenRtcFeatures': return { trickle: false }
+        case 'screenRtcOpen': return { answer: { sdp: 'test' }, input: false }
+        case 'screenRtcKeepalive': return new Promise(() => {})
+        case 'screenHolder': return request.version === undefined ? { version: 1, holder: 'none' } : new Promise(() => {})
+        default: return {}
+      }
+    } }
+  const link = { resolve: async () => ({ name: 'lab', deviceId: 'test', online: true }), listed: async () => [],
+    connections: new Map(), connect: async () => ({ client }), runtime: { linkIceServers: async () => [] } }
+  const viewer = createDesktopViewer({ controller: async () => link, name: 'viewer' })
+  const started = async count => {
+    const deadline = performance.now() + 5_000
+    for (;;) {
+      const lines = (await readFile(starts, 'utf8').catch(() => '')).split('\n').filter(Boolean)
+      if (lines.length >= count || performance.now() > deadline) return lines
+      await delay(10)
+    }
+  }
+  try {
+    await viewer.peers()
+    assert.deepEqual(await started(1), ['screen --standby'])
+    const { session } = await viewer.open('test', { control: false })
+    const deadline = performance.now() + 5_000
+    while (session.stages.presented === undefined && performance.now() < deadline) await delay(10)
+    assert.ok(session.stages.presented !== undefined)
+    assert.deepEqual(await started(1), ['screen --standby'])
+    session.close('fixture closed')
+    assert.deepEqual(await started(2), ['screen --standby', 'screen --standby'])
+  } finally {
+    viewer.closeAll()
+    if (previous === undefined) delete process.env.LINXIQ_VIEW_BIN
+    else process.env.LINXIQ_VIEW_BIN = previous
+    await rm(dir, { recursive: true, force: true })
+  }
+})

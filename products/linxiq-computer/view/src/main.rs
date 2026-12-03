@@ -88,7 +88,7 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let result = match mode.as_str() {
-        "screen" => event_loop.run_app(&mut Screen::new(proxy)),
+        "screen" => event_loop.run_app(&mut Screen::new(proxy, std::env::args().any(|arg| arg == "--standby"))),
         "desktop" => event_loop.run_app(&mut desktop::Desktop::new(proxy)),
         _ => { eprintln!("Usage: linxiq-view screen | desktop"); std::process::exit(2) }
     };
@@ -148,10 +148,6 @@ fn prestart_receiver(message: &Value, proxy: &EventLoopProxy<Event>) -> Option<(
         return Some((generation, signaling))
     }
     None
-}
-
-fn window(event_loop: &ActiveEventLoop, title: &str, size: LogicalSize<f64>) -> Arc<Window> {
-    Arc::new(event_loop.create_window(Window::default_attributes().with_title(title).with_inner_size(size)).expect("window"))
 }
 
 /// Bytes as people read them: 812 KB, 23.4 MB, 1.2 GB.
@@ -249,14 +245,18 @@ struct Screen {
     /// egui asked to draw again then (the bar folding away).
     wake_at: Option<Instant>,
     quit: bool,
+    /// A standby window not yet given its computer (Screen::new).
+    hidden: bool,
 }
 
 impl Screen {
-    fn new(proxy: EventLoopProxy<Event>) -> Self {
+    /// `standby`: started ahead by the runtime (viewer.js), the window made but hidden and the hardware decoder warmed,
+    /// until the runtime gives it a computer to show (its first title, init or focus).
+    fn new(proxy: EventLoopProxy<Event>, standby: bool) -> Self {
         read_stdin(proxy.clone(), true);
         // GStreamer loads its registry while the window opens and the link is set up, then the plugins the offer needs:
         // webrtcbin loads them as it makes the offer otherwise (about 50 ms of loading libraries on a Mac).
-        std::thread::spawn(|| { if gst::init().is_ok() { stream::preload() } });
+        std::thread::spawn(move || { if gst::init().is_ok() { stream::preload(); if standby { stream::warm_decoder() } } });
         {
             let proxy = proxy.clone();
             std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(2)); if proxy.send_event(Event::Tick).is_err() { return } });
@@ -267,10 +267,22 @@ impl Screen {
             cursor: None, keys: HashSet::new(), held: HashSet::new(), modifiers: ModifiersState::empty(), swallowed: HashSet::new(), buttons: HashSet::new(), scroll: (0.0, 0.0), sized: false, cmd_as_ctrl: false,
             focused: true, remote_cursor: "default".into(), clipboard: Arc::new(Mutex::new(0)), transfers: Vec::new(), offer: None, notices: Vec::new(),
             prefs: Prefs::load(), power: Vec::new(), displays: Vec::new(), display: None, quality: "balanced".into(), encoder: None, hardware_encoder: false,
-            files_open: false, help_open: false, confirm: None, bar_until: None, bar_hovered: false, want_screenshot: false, wake_at: None, quit: false }
+            files_open: false, help_open: false, confirm: None, bar_until: None, bar_hovered: false, want_screenshot: false, wake_at: None, quit: false, hidden: standby }
+    }
+
+    /// A standby window given its computer: shown and brought forward, and its keyboard taken while it has focus.
+    fn reveal(&mut self) {
+        self.hidden = false;
+        if let Some(gfx) = &self.gfx {
+            capture::install(self.proxy.clone());
+            gfx.window.set_visible(true);
+            gfx.window.focus_window();
+            gfx.window.request_redraw();
+        }
     }
 
     fn line(&mut self, message: Value) {
+        if self.hidden && matches!(message["type"].as_str(), Some("title" | "init" | "focus")) { self.reveal() }
         match message["type"].as_str() {
             Some("focus") => {
                 if let Some(gfx) = &self.gfx {
@@ -757,11 +769,16 @@ impl ApplicationHandler<Event> for Screen {
         gfx::install_fonts(&ctx);
         ctx.set_theme(egui::ThemePreference::Dark);
         ctx.set_visuals(egui::Visuals::dark());
-        let window = window(event_loop, &format!("{} · 灵栖远程", self.title), LogicalSize::new(1280.0, 760.0));
-        window.set_min_inner_size(Some(MIN_VIEW_SIZE));
+        let attributes = Window::default_attributes().with_title(format!("{} · 灵栖远程", self.title)).with_inner_size(LogicalSize::new(1280.0, 760.0))
+            .with_min_inner_size(MIN_VIEW_SIZE).with_visible(!self.hidden);
+        let window = Arc::new(event_loop.create_window(attributes).expect("window"));
         if self.prefs.on_top { window.set_window_level(WindowLevel::AlwaysOnTop) }
         match Gfx::new(window, ctx, true) {
-            Ok(gfx) => { self.video = Some(video::Video::new(&gfx.device, gfx.config.format)); self.gfx = Some(gfx); capture::install(self.proxy.clone()) }
+            Ok(gfx) => {
+                self.video = Some(video::Video::new(&gfx.device, gfx.config.format));
+                self.gfx = Some(gfx);
+                if !self.hidden { capture::install(self.proxy.clone()) }
+            }
             Err(error) => { emit(json!({ "type": "error", "message": format!("graphics: {error:#}") })); event_loop.exit() }
         }
     }

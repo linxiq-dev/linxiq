@@ -36,7 +36,33 @@ const RPC_MS = 30_000
 // The account's device list is fetched at most every 15 s (LinkController). Opening a computer still listed online in
 // a list up to this old connects at once and fetches the list again alongside, rather than first (about 200 ms).
 const LISTED_ONLINE_MS = 5 * 60_000
+// A window started ahead (linxiq-view screen --standby): GStreamer, the offer's plugins and the hardware decoder loaded,
+// the window made but hidden. Opening a computer takes it, so the offer goes out a few ms after the link rather than
+// once a new process has started (about 150 ms). One is kept for this long after the last sign someone may open a
+// computer (the device list read, a remote window closed); it holds about 150 MB while it waits.
+// LINXIQ_VIEW_STANDBY=0 starts every window when it is opened.
+const STANDBY_MS = 5 * 60_000
 const KEEPALIVE_MS = 10_000
+// The video's ICE servers: the server's STUN and TURN credentials made out to this computer, valid an hour. Fetched
+// on an open, they are used at once by the opens of the next 10 minutes and fetched again alongside after 2 (the
+// request held each offer about 60 ms).
+const VIDEO_ICE_REUSE_MS = 10 * 60_000
+const VIDEO_ICE_REFRESH_MS = 2 * 60_000
+const videoIce = new WeakMap() // runtime → { at, servers }
+
+const running = child => child.exitCode === null && child.signalCode === null
+
+function videoIceServers(runtime, remote) {
+  const fetch = () => runtime.linkIceServers(remote).then(servers => {
+    if (servers.length) videoIce.set(runtime, { at: Date.now(), servers })
+    return servers
+  })
+  const cached = videoIce.get(runtime)
+  const age = cached ? Date.now() - cached.at : Infinity
+  if (age > VIDEO_ICE_REUSE_MS) return fetch()
+  if (age > VIDEO_ICE_REFRESH_MS) fetch().catch(() => {})
+  return Promise.resolve(cached.servers)
+}
 
 export function viewBinary(env = process.env) {
   if (env.LINXIQ_VIEW_BIN && existsSync(env.LINXIQ_VIEW_BIN)) return env.LINXIQ_VIEW_BIN
@@ -72,6 +98,42 @@ export function viewEnvironment() {
 export function createDesktopViewer({ controller, name, self = () => undefined, log = () => {}, recent = () => undefined, onPresented = () => {}, localAddresses = () => [] }) {
   const sessions = new Map() // device ID → session
   const removing = new Set()
+  let standby // { child, timer, exited }
+  let closingAll = false
+
+  function prepareWindow() {
+    if (closingAll || process.env.LINXIQ_VIEW_STANDBY === '0') return
+    if (standby && running(standby.child)) { standby.timer.refresh(); return }
+    const binary = viewBinary()
+    if (!binary) return
+    let child
+    try { child = desktopSpawn(binary, ['screen', '--standby'], { stdio: ['pipe', 'pipe', 'pipe'], env: viewEnvironment(), windowsHide: false }) }
+    catch { return }
+    child.stdin.on('error', () => {})
+    child.on('error', () => {})
+    const entry = { child, timer: setTimeout(() => dropWindow(entry), STANDBY_MS), exited: () => { if (standby === entry) { clearTimeout(entry.timer); standby = undefined } } }
+    entry.timer.unref?.()
+    child.once('exit', entry.exited)
+    dropWindow(standby)
+    standby = entry
+  }
+
+  function dropWindow(entry = standby) {
+    if (!entry) return
+    clearTimeout(entry.timer)
+    if (standby === entry) standby = undefined
+    try { entry.child.stdin.end() } catch {}
+  }
+
+  /** The standby window, if it is still running: the caller owns it from here. */
+  function takeWindow() {
+    const entry = standby
+    standby = undefined
+    if (!entry) return
+    clearTimeout(entry.timer)
+    entry.child.off('exit', entry.exited)
+    return running(entry.child) ? entry.child : undefined
+  }
 
   // Windows refuses a rename onto a file another write still holds (the remote identity store's
   // atomic writes right after the controller starts): such a call is tried once more.
@@ -86,6 +148,8 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
   }
 
   async function peers() {
+    // The device list is read: a computer may be opened from it.
+    prepareWindow()
     const link = await controller()
     const devices = await retry(() => link.listed())
     return devices.filter(eligible)
@@ -150,8 +214,13 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
       return { deviceId: device.deviceId, name: device.name, already: true }
     }
     if (!device.online) throw new Error(device.needsUpgrade ? `${device.name} 需要更新 linxiq 后才能通过组织连接` : `${device.name} 不在线`)
-    const session = new Session({ link, device, name, log, started, localAddresses, control: control && process.env.LINXIQ_VIEW_ONLY !== '1',
-      onPresented: mode => onPresented(device.physicalDeviceId ?? device.deviceId, mode), onClose: () => { if (sessions.get(device.deviceId) === session) sessions.delete(device.deviceId) } })
+    const session = new Session({ link, device, name, log, started, localAddresses, control: control && process.env.LINXIQ_VIEW_ONLY !== '1', takeWindow,
+      onPresented: mode => onPresented(device.physicalDeviceId ?? device.deviceId, mode),
+      onClose: () => {
+        if (sessions.get(device.deviceId) === session) sessions.delete(device.deviceId)
+        // It may be opened again soon.
+        prepareWindow()
+      } })
     sessions.set(device.deviceId, session)
     if (assistance) session.offerHelp(assistance)
     try { await session.start() } catch (error) { session.close(error.message); throw error }
@@ -163,13 +232,18 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     async invalidatePeers() { (await controller()).cache = undefined },
     list: () => [...sessions.values()].map(session => ({ deviceId: session.device.deviceId, name: session.device.name, control: session.control, stats: session.stats })),
     session: deviceId => sessions.get(deviceId),
-    closeAll() { for (const session of sessions.values()) session.close('closed') },
+    closeAll() {
+      closingAll = true
+      try { for (const session of sessions.values()) session.close('closed') } finally { closingAll = false }
+      dropWindow()
+    },
+    prepareWindow,
   }
 }
 
 class Session {
-  constructor({ link, device, name, log, started, control, onClose, onPresented, localAddresses = () => [] }) {
-    Object.assign(this, { link, device, name, log, onClose, onPresented, started, localAddresses })
+  constructor({ link, device, name, log, started, control, onClose, onPresented, localAddresses = () => [], takeWindow = () => undefined }) {
+    Object.assign(this, { link, device, name, log, onClose, onPresented, started, localAddresses, takeWindow })
     this.generation = 0
     this.stages = {}
     this.generationStart = started
@@ -223,8 +297,8 @@ class Session {
     const started = this.started
     this.mark('resolved')
     const at = label => this.log(`view ${this.device.name}: ${label} at ${Math.round(performance.now() - started)} ms`)
-    // The window first: it shows 正在连接… while the link and the remote stream are set up.
-    this.child = desktopSpawn(binary, ['screen'], { stdio: ['pipe', 'pipe', 'pipe'], env: viewEnvironment(), windowsHide: false })
+    // The window first: it shows 正在连接… while the link and the remote stream are set up. A standby one is shown at once.
+    this.child = this.takeWindow() ?? desktopSpawn(binary, ['screen'], { stdio: ['pipe', 'pipe', 'pipe'], env: viewEnvironment(), windowsHide: false })
     this.child.stdin.on('error', () => {})
     this.child.stderr.on('data', bytes => this.log(`view ${this.device.name} stderr: ${bytes.toString('utf8').trim().slice(0, 500)}`))
     this.child.once('exit', code => this.close(`window closed (${code})`))
@@ -247,7 +321,7 @@ class Session {
       if (this.closed) return
       const mode = this.remote.client.getStats().mode
       const timeout = attempt ? RPC_MS : cached && mode === 'LAN' ? 1800 : 8000
-      ice = this.link.runtime.linkIceServers(this.remote).catch(() => [])
+      ice = videoIceServers(this.link.runtime, this.remote).catch(() => [])
       try {
         opened = await this.rpc('screenOpen', { source: 'desktop', from: this.name }, timeout)
         this.mark('link', { cached, attempt, mode, ...(cached ? {} : { connection: this.remote.timings }) }, linkAt)

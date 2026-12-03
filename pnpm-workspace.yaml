@@ -5,3 +5,6 @@ packages:
 
 allowBuilds:
   esbuild: true
+
+patchedDependencies:
+  werift@0.26.0: patches/werift@0.26.0.patch
