@@ -27,7 +27,9 @@ export async function buildHudPage(board = false) {
   const css = result.outputFiles.find(file => file.path.endsWith('.css')).text
   const js = result.outputFiles.find(file => file.path.endsWith('.js')).text.replace(/<\/script/gi, '<\\/script')
   const licenses = bundledLicenses(result.metafile.outputs)
-  return '<!doctype html><html lang="zh-CN" data-jarvis-theme="cyan"><head><meta charset="utf-8">' +
+  // The title names the window: without it WebView2 titles the HUD with the whole data: address, which every
+  // Agent listing this computer's windows would read (several kilobytes).
+  return '<!doctype html><html lang="zh-CN" data-jarvis-theme="cyan"><head><meta charset="utf-8"><title>' + (board ? '灵栖任务面板' : '灵栖 HUD') + '</title>' +
     '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; '+(board ? "connect-src 'self'; " : '')+'img-src data: https:; media-src data: https:">' +
     '<meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1"><style>' + css + '</style></head>' +
     '<body><div id="hud"></div><script>' + js + '</script></body></html>\n<!--' + licenses.replaceAll('-->', '--&gt;') + '-->'
