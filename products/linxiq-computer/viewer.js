@@ -43,24 +43,34 @@ const LISTED_ONLINE_MS = 5 * 60_000
 // LINXIQ_VIEW_STANDBY=0 starts every window when it is opened.
 const STANDBY_MS = 5 * 60_000
 const KEEPALIVE_MS = 10_000
-// The video's ICE servers: the server's STUN and TURN credentials made out to this computer, valid an hour. Fetched
-// on an open, they are used at once by the opens of the next 10 minutes and fetched again alongside after 2 (the
-// request held each offer about 60 ms).
+// The video's ICE servers: the server's STUN and TURN credentials made out to this computer, valid an hour (their
+// username names the expiry, `<unix seconds>:<device>`). Fetched on an open, they are used at once by later opens while
+// half an hour of them is left (a relayed picture refreshes its allocation with them), STUN servers alone however old,
+// credentials that name no expiry for 10 minutes; fetched again alongside after 2 (the request held each offer about
+// 60 ms).
+const VIDEO_ICE_LEFT_MS = 30 * 60_000
 const VIDEO_ICE_REUSE_MS = 10 * 60_000
 const VIDEO_ICE_REFRESH_MS = 2 * 60_000
-const videoIce = new WeakMap() // runtime → { at, servers }
+const videoIce = new WeakMap() // runtime → { at, until, servers }
+
+export function videoIceReusableUntil(servers, at = Date.now()) {
+  const credentials = servers.filter(server => typeof server?.username === 'string' || typeof server?.credential === 'string')
+  if (!credentials.length) return Infinity
+  const expiries = credentials.map(server => /^(\d{9,11})(?::|$)/.exec(server.username ?? '')?.[1])
+  if (expiries.some(expiry => expiry === undefined)) return at + VIDEO_ICE_REUSE_MS
+  return Math.min(...expiries.map(Number)) * 1000 - VIDEO_ICE_LEFT_MS
+}
 
 const running = child => child.exitCode === null && child.signalCode === null
 
 function videoIceServers(runtime, remote) {
   const fetch = () => runtime.linkIceServers(remote).then(servers => {
-    if (servers.length) videoIce.set(runtime, { at: Date.now(), servers })
+    if (servers.length) videoIce.set(runtime, { at: Date.now(), until: videoIceReusableUntil(servers), servers })
     return servers
   })
   const cached = videoIce.get(runtime)
-  const age = cached ? Date.now() - cached.at : Infinity
-  if (age > VIDEO_ICE_REUSE_MS) return fetch()
-  if (age > VIDEO_ICE_REFRESH_MS) fetch().catch(() => {})
+  if (!cached || Date.now() > cached.until) return fetch()
+  if (Date.now() - cached.at > VIDEO_ICE_REFRESH_MS) fetch().catch(() => {})
   return Promise.resolve(cached.servers)
 }
 

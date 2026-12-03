@@ -231,3 +231,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('the video ICE servers are reused while their TURN credentials have half an hour left, STUN servers however old', async () => {
+  const { videoIceReusableUntil } = await import('../products/linxiq-computer/viewer.js')
+  const now = 1_800_000_000_000, expiry = now / 1000 + 3600
+  assert.equal(videoIceReusableUntil([{ urls: ['stun:203.0.113.7:3478'] }], now), Infinity)
+  assert.equal(videoIceReusableUntil([{ urls: ['stun:203.0.113.7:3478'] }, { urls: ['turn:203.0.113.7:3478'], username: `${expiry}:device`, credential: 'c' }], now), now + 30 * 60_000)
+  assert.equal(videoIceReusableUntil([{ urls: ['turn:203.0.113.7:3478'], username: 'someone', credential: 'c' }], now), now + 10 * 60_000)
+})

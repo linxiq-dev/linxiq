@@ -431,8 +431,13 @@ async function addressesFor(iceServers) {
   catch { return [] }
 }
 
-/** Until the stream's first candidates are in (those of each interface come together), at most FIRST_CANDIDATES_MS. */
-const FIRST_CANDIDATES_MS = 120, CANDIDATE_BURST_MS = 5
+/**
+ * Until the stream's first candidates are in, at most FIRST_CANDIDATES_MS. Those of each interface come together: the
+ * reads of dsh-screen's output until two turns of the event loop bring none (a timer would wait a whole 15.6 ms clock
+ * tick on Windows).
+ */
+const FIRST_CANDIDATES_MS = 120
+const turn = () => new Promise(resolve => setImmediate(resolve))
 async function firstCandidates(item) {
   if (!item.candidates.length) {
     await new Promise(resolve => {
@@ -441,7 +446,11 @@ async function firstCandidates(item) {
       item.onCandidate = done
     })
   }
-  if (item.candidates.length) await new Promise(resolve => setTimeout(resolve, CANDIDATE_BURST_MS))
+  for (let quiet = 0, seen = item.candidates.length, turns = 0; seen && quiet < 2 && turns < 50; turns++) {
+    await turn()
+    if (item.candidates.length === seen) quiet++
+    else { seen = item.candidates.length; quiet = 0 }
+  }
 }
 
 export function screenStreamOperation({ action, id, allow, candidate, who, requestKeyframe } = {}) {

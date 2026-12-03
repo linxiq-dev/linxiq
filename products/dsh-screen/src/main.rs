@@ -700,6 +700,11 @@ fn run() -> Result<()> {
     std::io::stdin().lock().read_line(&mut line).context("reading the request")?;
     // A process the runtime started ahead (its standby) has waited here; stages after this one are what a viewer waits for.
     emit(json!({ "type": "startup", "stage": "request", "ms": start.elapsed().as_millis() as u64 }));
+    // Windows wakes a process's timers on its 15.6 ms clock tick unless the process asks for a finer one: libnice's
+    // checks (every 20 ms) and GLib's and GStreamer's short timeouts then wait up to a tick longer each. While this
+    // process streams it asks for 1 ms (its exit gives it back; a standby waiting above has not asked).
+    #[cfg(windows)]
+    unsafe { windows_sys::Win32::Media::timeBeginPeriod(1); }
     #[allow(unused_mut)]
     let mut request: Request = serde_json::from_str(&line).context("parsing the request")?;
     // Windows desktop: the display asked for (the primary one by default); input goes to it.

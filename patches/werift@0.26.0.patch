@@ -1,5 +1,5 @@
 diff --git a/lib/ice/src/ice.js b/lib/ice/src/ice.js
-index 814782e3f4a6cc1e733549b5d5c36d4e58ec7198..7ac892838f91db1eb42a81a623ddc85ac6e39068 100644
+index 814782e3f4a6cc1e733549b5d5c36d4e58ec7198..138f9478c69547984293934fadfa7f2072c4da25 100644
 --- a/lib/ice/src/ice.js
 +++ b/lib/ice/src/ice.js
 @@ -371,6 +371,13 @@ class Connection {
@@ -24,8 +24,60 @@ index 814782e3f4a6cc1e733549b5d5c36d4e58ec7198..7ac892838f91db1eb42a81a623ddc85a
                  this.onData.execute(data);
              }
              catch (error) {
+@@ -1505,6 +1513,8 @@ class Connection {
+                     }
+                 }
+             });
++        // linxiq: the host candidates of this gathering (an answer starts its checks once they are out).
++        this.hostGathered = Promise.allSettled(localStunPromises);
+         if (!gatherRelayOnly) {
+             candidatePromises.push(...localStunPromises.map((localPromise) => localPromise.then((protocol) => protocol?.localCandidate)));
+         }
+@@ -1717,9 +1727,24 @@ class Connection {
+         for (;;) {
+             if (this.state === "closed")
+                 break;
++            // linxiq: one ordinary check per Ta (20 ms) as before, but a pair added while none was due starts at once, and a
++            // completed checklist ends the wait at once (the DTLS handshake waits on it).
++            const due = this.checkList.some((pair) => pair.state === iceBase_1.CandidatePairState.WAITING ||
++                pair.state === iceBase_1.CandidatePairState.FROZEN);
+             if (!this.schedulingChecks())
+                 break;
+-            await timers.setTimeout(20);
++            if (this.checkListDone)
++                break;
++            await new Promise((resolve) => {
++                const wake = () => {
++                    clearTimeout(timer);
++                    this.wakeChecks = undefined;
++                    resolve();
++                };
++                const timer = setTimeout(wake, 20);
++                this.wakeChecks = wake;
++                this.wakeOnPair = !due;
++            });
+         }
+         // # wait for completion
+         let res = iceBase_1.ICE_FAILED;
+@@ -2048,6 +2073,7 @@ class Connection {
+                     log("ICE completed");
+                     this.checkListState.put(new Promise((r) => r(iceBase_1.ICE_COMPLETED)));
+                     this.checkListDone = true;
++                    this.wakeChecks?.();
+                 }
+                 return;
+             }
+@@ -2192,6 +2218,8 @@ class Connection {
+     addPair(pair) {
+         this.checkList.push(pair);
+         this.sortCheckList();
++        if (this.wakeOnPair)
++            this.wakeChecks?.();
+     }
+     // 7.2.  STUN Server Procedures
+     // 7.2.1.3、7.2.1.4、および7.2.1.5
 diff --git a/lib/index.mjs b/lib/index.mjs
-index 22fe4751597f6f99016108a540cf0c86e4b806ea..83a7d785e84cbd19eff182711e62054b4df7d8a8 100644
+index 22fe4751597f6f99016108a540cf0c86e4b806ea..a76ce0a0c08a17cb7b3d2f66b7dd69ed27759a86 100644
 --- a/lib/index.mjs
 +++ b/lib/index.mjs
 @@ -12875,6 +12875,8 @@ var Connection = class {
@@ -45,7 +97,55 @@ index 22fe4751597f6f99016108a540cf0c86e4b806ea..83a7d785e84cbd19eff182711e62054b
          this.onData.execute(data);
        } catch (error) {
          log24("dataReceived", error);
-@@ -17849,7 +17852,7 @@ var RTCDtlsTransport = class _RTCDtlsTransport {
+@@ -13616,6 +13619,8 @@ var Connection = class {
+         }
+       }
+     });
++    // linxiq: the host candidates of this gathering (an answer starts its checks once they are out).
++    this.hostGathered = Promise.allSettled(localStunPromises);
+     if (!gatherRelayOnly) {
+       candidatePromises.push(
+         ...localStunPromises.map(
+@@ -13855,8 +13860,21 @@ var Connection = class {
+     }
+     for (; ; ) {
+       if (this.state === "closed") break;
++      // linxiq: one ordinary check per Ta (20 ms) as before, but a pair added while none was due starts at once, and a
++      // completed checklist ends the wait at once (the DTLS handshake waits on it).
++      const due = this.checkList.some((pair) => pair.state === 1 /* WAITING */ || pair.state === 0 /* FROZEN */);
+       if (!this.schedulingChecks()) break;
+-      await timers.setTimeout(20);
++      if (this.checkListDone) break;
++      await new Promise((resolve) => {
++        const wake = () => {
++          clearTimeout(timer);
++          this.wakeChecks = void 0;
++          resolve();
++        };
++        const timer = setTimeout(wake, 20);
++        this.wakeChecks = wake;
++        this.wakeOnPair = !due;
++      });
+     }
+     let res = ICE_FAILED;
+     while (this.checkList.length > 0 && res === ICE_FAILED) {
+@@ -14290,6 +14308,7 @@ var Connection = class {
+           log24("ICE completed");
+           this.checkListState.put(new Promise((r) => r(ICE_COMPLETED)));
+           this.checkListDone = true;
++          this.wakeChecks?.();
+         }
+         return;
+       }
+@@ -14559,6 +14578,7 @@ var Connection = class {
+   addPair(pair) {
+     this.checkList.push(pair);
+     this.sortCheckList();
++    if (this.wakeOnPair) this.wakeChecks?.();
+   }
+   // 7.2.  STUN Server Procedures
+   // 7.2.1.3、7.2.1.4、および7.2.1.5
+@@ -17849,7 +17869,7 @@ var RTCDtlsTransport = class _RTCDtlsTransport {
          f(error);
        });
        if (this.dtls instanceof DtlsClient) {
@@ -54,7 +154,7 @@ index 22fe4751597f6f99016108a540cf0c86e4b806ea..83a7d785e84cbd19eff182711e62054b
          this.dtls.connect().catch((error) => {
            this.setState("failed");
            log27("dtls connect failed", error);
-@@ -18196,6 +18199,13 @@ var IceTransport = class {
+@@ -18196,6 +18216,13 @@ var IceTransport = class {
          }
        }
      });
@@ -68,6 +168,50 @@ index 22fe4751597f6f99016108a540cf0c86e4b806ea..83a7d785e84cbd19eff182711e62054b
    }
    ice;
    closed = false;
+@@ -28031,9 +28058,17 @@ var RTCPeerConnection = class extends EventTarget {
+         this.completeEndedCurrentGenerations();
+       }
+       this.markDescriptionApplied();
+-      await this.gatherCandidates().catch((e) => {
++      // linxiq: an offer or answer settles once its host candidates are out (an answer starts its checks then, and
++      // the remote answer to an offer need not wait); server reflexive and relay candidates (a STUN or TURN round
++      // trip) trickle and join the checks as they come.
++      const gathering = this.gatherCandidates().catch((e) => {
+         log39("gatherCandidates failed", e);
+       });
++      if (description.type === "pranswer") await gathering;
++      else await Promise.race([
++        gathering,
++        Promise.all(this.secureManager.iceTransports.map((t) => t.connection.hostGathered ?? gathering))
++      ]);
+       this.assertOpenAfterYield();
+       if (description.type === "answer" || description.type === "pranswer") {
+         if (description.type === "pranswer") {
+diff --git a/lib/webrtc/src/peerConnection.js b/lib/webrtc/src/peerConnection.js
+index 6dc9cfa3e5c671d2a9a9604d6ac742539cdb4006..8a0ce19773597570b2bd003f30a305215602c1f4 100644
+--- a/lib/webrtc/src/peerConnection.js
++++ b/lib/webrtc/src/peerConnection.js
+@@ -1230,9 +1230,19 @@ class RTCPeerConnection extends helper_1.EventTarget {
+             // The description is in place: a queued addIceCandidate need not wait
+             // for the gathering below.
+             this.markDescriptionApplied();
+-            await this.gatherCandidates().catch((e) => {
++            // linxiq: an offer or answer settles once its host candidates are out (an answer starts its checks then,
++            // and the remote answer to an offer need not wait); server reflexive and relay candidates (a STUN or TURN
++            // round trip) trickle and join the checks as they come.
++            const gathering = this.gatherCandidates().catch((e) => {
+                 log("gatherCandidates failed", e);
+             });
++            if (description.type === "pranswer")
++                await gathering;
++            else
++                await Promise.race([
++                    gathering,
++                    Promise.all(this.secureManager.iceTransports.map((t) => t.connection.hostGathered ?? gathering)),
++                ]);
+             this.assertOpenAfterYield();
+             // connect transports
+             if (description.type === "answer" || description.type === "pranswer") {
 diff --git a/lib/webrtc/src/transport/dtls.js b/lib/webrtc/src/transport/dtls.js
 index 25f3da5cc35a5988855d316996fea34279b0c666..cc0ba083ccecc75e2e28c3f926d3e2698903d8e1 100644
 --- a/lib/webrtc/src/transport/dtls.js
