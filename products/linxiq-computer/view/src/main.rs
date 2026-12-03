@@ -96,15 +96,29 @@ fn main() {
 }
 
 /// The runtime's JSON lines, read on their own thread. `prestart` (the remote screen): the first init's receiver is
-/// started here as soon as it arrives.
+/// started here as soon as it arrives, and its answer and candidates are applied here too (marked `applied` for the
+/// window's thread): that thread is still setting up the window and its graphics when they come.
 fn read_stdin(proxy: EventLoopProxy<Event>, prestart: bool) {
     std::thread::spawn(move || {
         use std::io::BufRead;
         let mut prestart = prestart;
+        let mut early: Option<(u64, stream::Signaling)> = None;
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
-            if prestart && value["type"] == "init" { prestart = false; prestart_receiver(&value, &proxy) }
+            let Ok(mut value) = serde_json::from_str::<Value>(&line) else { continue };
+            match value["type"].as_str() {
+                Some("init") => { early = if prestart { prestart_receiver(&value, &proxy) } else { None }; prestart = false }
+                Some(kind @ ("answer" | "candidate")) => if let Some((generation, signaling)) = &early {
+                    if value["generation"].as_u64().is_none_or(|g| g == *generation) {
+                        let applied = if kind == "answer" { value["sdp"].as_str().is_some_and(|sdp| signaling.answer(sdp).is_ok()) } else {
+                            if let Some(candidate) = value["candidate"].as_str() { signaling.candidate(value["sdpMLineIndex"].as_u64().unwrap_or(0) as u32, candidate) }
+                            true
+                        };
+                        if applied { value["applied"] = Value::Bool(true) }
+                    }
+                }
+                _ => {}
+            }
             if proxy.send_event(Event::Line(value)).is_err() { return }
         }
         let _ = proxy.send_event(Event::StdinClosed);
@@ -116,8 +130,8 @@ fn read_stdin(proxy: EventLoopProxy<Event>, prestart: bool) {
 struct Prestarted { generation: u64, receiver: Receiver, slot: Arc<Mutex<Option<video::Frame>>> }
 static PRESTARTED: Mutex<Option<Prestarted>> = Mutex::new(None);
 
-fn prestart_receiver(message: &Value, proxy: &EventLoopProxy<Event>) {
-    if gst::init().is_err() { return }
+fn prestart_receiver(message: &Value, proxy: &EventLoopProxy<Event>) -> Option<(u64, stream::Signaling)> {
+    gst::init().ok()?;
     let mut prefs = Prefs::load();
     if let Some(id) = message["deviceId"].as_str() { prefs.for_device(id) }
     let generation = message["generation"].as_u64().unwrap_or(0);
@@ -129,8 +143,11 @@ fn prestart_receiver(message: &Value, proxy: &EventLoopProxy<Event>) {
         *frames.lock().unwrap() = Some(frame);
         let _ = proxy.send_event(Event::Frame);
     }, move |sdp| emit(json!({ "type": "offer", "generation": generation, "sdp": sdp, "display": display, "quality": quality }))) {
+        let signaling = receiver.signaling();
         *PRESTARTED.lock().unwrap() = Some(Prestarted { generation, receiver, slot });
+        return Some((generation, signaling))
     }
+    None
 }
 
 fn window(event_loop: &ActiveEventLoop, title: &str, size: LogicalSize<f64>) -> Arc<Window> {
@@ -237,8 +254,9 @@ struct Screen {
 impl Screen {
     fn new(proxy: EventLoopProxy<Event>) -> Self {
         read_stdin(proxy.clone(), true);
-        // GStreamer loads its registry while the window opens and the link is set up.
-        std::thread::spawn(|| { let _ = gst::init(); });
+        // GStreamer loads its registry while the window opens and the link is set up, then the plugins the offer needs:
+        // webrtcbin loads them as it makes the offer otherwise (about 50 ms of loading libraries on a Mac).
+        std::thread::spawn(|| { if gst::init().is_ok() { stream::preload() } });
         {
             let proxy = proxy.clone();
             std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(2)); if proxy.send_event(Event::Tick).is_err() { return } });
@@ -310,7 +328,7 @@ impl Screen {
             Some("answer") => {
                 if message["generation"].as_u64().is_some_and(|g| g != self.generation) { return }
                 if let (Some(receiver), Some(sdp)) = (&self.receiver, message["sdp"].as_str()) {
-                    if let Err(error) = receiver.answer(sdp) { self.fail(format!("{error:#}")) }
+                    if message["applied"] != true { if let Err(error) = receiver.answer(sdp) { self.fail(format!("{error:#}")) } }
                     if self.phase == "正在连接…" { self.set_phase("正在建立画面…") }
                 }
             }
@@ -319,7 +337,7 @@ impl Screen {
                 if let Some(gfx) = &self.gfx { gfx.window.set_title(&format!("{} · 灵栖远程", self.title)) }
             }
             Some("candidate") => {
-                if message["generation"].as_u64().is_some_and(|g| g != self.generation) { return }
+                if message["generation"].as_u64().is_some_and(|g| g != self.generation) || message["applied"] == true { return }
                 if let (Some(receiver), Some(candidate)) = (&self.receiver, message["candidate"].as_str()) { receiver.candidate(message["sdpMLineIndex"].as_u64().unwrap_or(0) as u32, candidate) }
             }
             Some("video-info") => {

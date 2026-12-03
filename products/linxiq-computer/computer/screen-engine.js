@@ -382,7 +382,9 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
   const source = { kind: sourceKind === 'test' ? 'test' : 'desktop', ...(environment.DISPLAY ? { display: environment.DISPLAY } : {}), ...(monitor ? { monitor } : {}) }
   if (!join) { proc = (sourceKind === 'desktop' ? takeStandby(binary, environment, key) : undefined) ?? spawnProcess(binary, environment, key); processes.set(key, proc) }
   // For the process's viewers (later ones join its ICE settings); a few ms (one route lookup).
+  const openedAt = performance.now(), since = () => Math.round(performance.now() - openedAt)
   const localAddresses = join ? [] : await addressesFor(iceServers)
+  const steps = { addresses: since() }
   const item = { proc, seen: Date.now(), error: null, heartbeat: null, candidates: [], organization, exchangeFiles }
   streams.set(id, item); proc.peers.add(id)
   item.heartbeat = setInterval(() => { if (Date.now() - item.seen > IDLE_MS) stop(id) }, 10_000); item.heartbeat.unref()
@@ -395,6 +397,7 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
       // DSH_SCREEN_ENCODER=software|hardware|nvenc|qsv|amf|va|vtenc|x264|openh264 narrows the choice.
       else write(proc, { offer: { sdp: offer.sdp }, source, fps, maxWidth, startKbps, minKbps, maxKbps, iceServers, peer: id, trickle, ...(localAddresses.length ? { localAddresses } : {}), ...(office ? { softwareMaxWidth: 1920 } : {}), ...(proc.onScreenHost ? { clipboard: false } : {}), ...(encoderPreference(environment) ? { encoder: encoderPreference(environment) } : {}) })
     })
+    steps.answered = since()
     if (!join) {
       proc.displays = Array.isArray(answer.displays) ? answer.displays.slice(0, 16) : []
       proc.display = typeof answer.display === 'string' ? answer.display : undefined
@@ -405,8 +408,9 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
     // Trickle: dsh-screen answers before it gathers, and this computer's candidates follow a few ms later. The viewer
     // starts its checks once it has them: return the first ones with the answer rather than at its next keepalive.
     if (trickle && inlineCandidates) await firstCandidates(item)
+    steps.candidates = since()
     // Live input: 0.4.1+ takes it on stdin (relayed from the viewer's input connection).
-    return { id, ...(trickle && inlineCandidates ? { candidates: item.candidates.splice(0) } : {}), ...('gpuPipeline' in answer ? { gpuPipeline: answer.gpuPipeline === true } : {}), timings: { ...proc.timings }, answer: { type: 'answer', sdp: answer.sdp }, codec: 'H264', encoder: answer.encoder, hardwareEncoder: answer.hardwareEncoder === true, ...(proc.encoderFallback ? { encoderFallback: proc.encoderFallback.failed } : {}), transport: 'webrtc', engine: 'dsh-screen', source: 'desktop', input: answer.stdinInput === true, trickle: answer.trickle === true, shared: join,
+    return { id, ...(trickle && inlineCandidates ? { candidates: item.candidates.splice(0) } : {}), ...('gpuPipeline' in answer ? { gpuPipeline: answer.gpuPipeline === true } : {}), timings: { ...proc.timings, open: steps }, answer: { type: 'answer', sdp: answer.sdp }, codec: 'H264', encoder: answer.encoder, hardwareEncoder: answer.hardwareEncoder === true, ...(proc.encoderFallback ? { encoderFallback: proc.encoderFallback.failed } : {}), transport: 'webrtc', engine: 'dsh-screen', source: 'desktop', input: answer.stdinInput === true, trickle: answer.trickle === true, shared: join,
       displays: proc.displays ?? [], ...(proc.display ? { display: proc.display } : {}), quality: presetName }
   } catch (error) {
     if (!join) { proc.settle.reject(error); if (processes.get(key) === proc) processes.delete(key) }

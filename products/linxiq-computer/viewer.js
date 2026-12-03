@@ -33,6 +33,9 @@ import { bundleEnvironment, gstreamerEnvironment, screenEngineBinary } from './c
 
 const EXE = process.platform === 'win32' ? 'linxiq-view.exe' : 'linxiq-view'
 const RPC_MS = 30_000
+// The account's device list is fetched at most every 15 s (LinkController). Opening a computer still listed online in
+// a list up to this old connects at once and fetches the list again alongside, rather than first (about 200 ms).
+const LISTED_ONLINE_MS = 5 * 60_000
 const KEEPALIVE_MS = 10_000
 
 export function viewBinary(env = process.env) {
@@ -117,6 +120,17 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     } finally { removing.delete(deviceId) }
   }
 
+  /** The one computer named so in the last list fetched, online then and not long ago (LISTED_ONLINE_MS). */
+  function listedOnline(link, nameOrId) {
+    const cache = link.cache
+    const age = cache ? Date.now() - cache.at : Infinity
+    if (!Array.isArray(cache?.devices) || age > LISTED_ONLINE_MS) return
+    const found = cache.devices.filter(device => (device.deviceId === nameOrId || device.endpointId === nameOrId || device.name === nameOrId) && eligible(device))
+    if (found.length !== 1 || found[0].online !== true) return
+    if (age > 15_000) void link.listed().catch(() => {})
+    return found[0]
+  }
+
   /** `control: false` opens without taking the remote screen (仅查看); the toolbar can take it later. */
   async function open(nameOrId, { control = true, focusOnly = false, assistance } = {}) {
     if (focusOnly) {
@@ -127,7 +141,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     }
     const started = performance.now()
     const link = await controller()
-    const device = await retry(() => link.resolve(nameOrId))
+    const device = listedOnline(link, nameOrId) ?? await retry(() => link.resolve(nameOrId))
     if (removing.has(device.deviceId)) throw new Error('设备正在移除')
     const existing = sessions.get(device.deviceId)
     if (existing && !existing.closed) {

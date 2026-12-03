@@ -61,6 +61,50 @@ fn decoder() -> Result<gst::Element> {
     Err(anyhow!("no H.264 decoder in this GStreamer"))
 }
 
+/// The plugins webrtcbin loads as it makes the offer, in that order.
+pub fn preload() {
+    for name in ["webrtc", "rtpmanager", "coreelements", "dtls", "srtp", "nice", "rtp"] { let _ = gst::Plugin::load_by_name(name); }
+}
+
+/// The hardware decoder's first session in a process takes 70–100 ms to make (VideoToolbox starts its decoder service,
+/// D3D11 its device), and the first keyframe waited for it. Made once ahead of the picture, on this 64×64 black frame
+/// (constrained baseline, like the stream), the first real one decodes in about 10 ms. Runs on its own thread, while
+/// the answer and the connectivity checks come.
+const WARM_IDR: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1f, 0xdc, 0x42, 0x6c, 0x04, 0x40, 0x00, 0x00, 0x03,
+    0x00, 0x40, 0x00, 0x00, 0x0c, 0xa3, 0xc6, 0x0c, 0xe0, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x0f,
+    0xc8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x3a, 0x26, 0x28, 0x00, 0x09, 0x02, 0xc9, 0xc9, 0xc9,
+    0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xe0,
+];
+
+pub fn warm_decoder() {
+    static WARMED: std::sync::Once = std::sync::Once::new();
+    WARMED.call_once(|| { std::thread::spawn(|| {
+        let warmed = (|| -> Result<()> {
+            let pipeline = gst::Pipeline::new();
+            let src = gst_app::AppSrc::builder().caps(&gst::Caps::builder("video/x-h264").field("stream-format", "byte-stream").field("alignment", "au").build())
+                .format(gst::Format::Time).build();
+            let parse = gst::ElementFactory::make("h264parse").build()?;
+            let dec = decoder()?;
+            let convert = gst::ElementFactory::make("videoconvert").build()?;
+            let sink = gst_app::AppSink::builder().caps(&gst::Caps::builder("video/x-raw").field("format", "NV12").build()).sync(false).build();
+            let src_element = src.clone().upcast::<gst::Element>();
+            let sink_element = sink.upcast::<gst::Element>();
+            pipeline.add_many([&src_element, &parse, &dec, &convert, &sink_element])?;
+            gst::Element::link_many([&src_element, &parse, &dec, &convert, &sink_element])?;
+            pipeline.set_state(gst::State::Playing)?;
+            let mut buffer = gst::Buffer::from_slice(WARM_IDR);
+            if let Some(buffer) = buffer.get_mut() { buffer.set_pts(gst::ClockTime::ZERO) }
+            let _ = src.push_buffer(buffer);
+            let _ = src.end_of_stream();
+            if let Some(bus) = pipeline.bus() { bus.timed_pop_filtered(gst::ClockTime::from_seconds(2), &[gst::MessageType::Eos, gst::MessageType::Error]); }
+            pipeline.set_state(gst::State::Null)?;
+            Ok(())
+        })();
+        if let Err(error) = warmed { eprintln!("warming the decoder: {error:#}") }
+    }); });
+}
+
 fn configure_ice(webrtc: &gst::Element, servers: &Value) {
     let percent = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
     let mut stun = false;
@@ -88,6 +132,24 @@ fn pace_checks(ice: &gst::glib::Object) {
     let agent = ice.property::<gst::glib::Object>("agent");
     let writable = |spec: gst::glib::ParamSpec| spec.flags().contains(ParamFlags::WRITABLE) && !spec.flags().contains(ParamFlags::CONSTRUCT_ONLY);
     if agent.find_property("stun-pacing-timer").is_some_and(writable) { agent.set_property("stun-pacing-timer", 5u32) }
+}
+
+/// Where the remote computer's answer and candidates go: a receiver's webrtcbin.
+#[derive(Clone)]
+pub struct Signaling(gst::Element);
+
+impl Signaling {
+    pub fn answer(&self, sdp: &str) -> Result<()> {
+        let message = gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes()).context("parsing the answer")?;
+        let answer = gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Answer, message);
+        self.0.emit_by_name::<()>("set-remote-description", &[&answer, &None::<gst::Promise>]);
+        Ok(())
+    }
+
+    pub fn candidate(&self, mline: u32, candidate: &str) {
+        if candidate.is_empty() { return }
+        self.0.emit_by_name::<()>("add-ice-candidate", &[&mline, &candidate]);
+    }
 }
 
 impl Receiver {
@@ -236,7 +298,8 @@ impl Receiver {
             });
         }
         let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let offer = Arc::new(offer);
+        // Once the offer is out: loading the decoder's frameworks alongside held the offer up by about 40 ms.
+        let offer = Arc::new(move |sdp: String| { offer(sdp); warm_decoder() });
         let send_offer = {
             let webrtc = webrtc.clone();
             let sent = sent.clone();
@@ -281,18 +344,13 @@ impl Receiver {
         Ok(Receiver { pipeline, webrtc, audio, muted, counters, decoder: decoder_name, first_frame })
     }
 
-    pub fn answer(&self, sdp: &str) -> Result<()> {
-        let message = gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes()).context("parsing the answer")?;
-        let answer = gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Answer, message);
-        self.webrtc.emit_by_name::<()>("set-remote-description", &[&answer, &None::<gst::Promise>]);
-        Ok(())
-    }
+    pub fn answer(&self, sdp: &str) -> Result<()> { self.signaling().answer(sdp) }
 
     /// A candidate of the remote computer (trickle).
-    pub fn candidate(&self, mline: u32, candidate: &str) {
-        if candidate.is_empty() { return }
-        self.webrtc.emit_by_name::<()>("add-ice-candidate", &[&mline, &candidate]);
-    }
+    pub fn candidate(&self, mline: u32, candidate: &str) { self.signaling().candidate(mline, candidate) }
+
+    /// The answer and candidates, from another thread (main.rs: the first receiver's, before the window's thread is free).
+    pub fn signaling(&self) -> Signaling { Signaling(self.webrtc.clone()) }
 
     /// Connection details from webrtcbin's statistics: state, round trip, losses, candidate types.
     pub fn stats(&self, done: impl FnOnce(Value) + Send + 'static) {
