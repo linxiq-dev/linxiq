@@ -772,6 +772,33 @@ fn start_background_if_allowed(p: &Paths, shared: &Mutex<Shared>) -> bool {
     true
 }
 
+/// Whether Explorer's taskbar is up to take the tray's icon.
+#[cfg(windows)]
+fn taskbar_ready() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let class: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+    unsafe { !FindWindowW(class.as_ptr(), std::ptr::null()).is_null() }
+}
+#[cfg(not(windows))]
+fn taskbar_ready() -> bool { true }
+
+/// tray-icon keeps the hidden window of an icon the taskbar refused, and that window adds its icon when the taskbar
+/// starts (TaskbarCreated): each refused try left one more, a row of icons. Called while this thread has no icon, so
+/// every such window of the thread is one of those.
+#[cfg(windows)]
+fn close_refused_icons() {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, EnumThreadWindows, GetClassNameW};
+    unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> BOOL {
+        let mut class = [0u16; 32];
+        let length = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+        if String::from_utf16_lossy(&class[..length]) == "tray_icon_app" { DestroyWindow(hwnd); }
+        1
+    }
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(each), 0); }
+}
+
 fn open_device_window(p: &Paths, shared: &Mutex<Shared>, tab: &str) {
     if shared.lock().unwrap().exiting() { return; }
     if ask(&p.home, "desktopWindow", json!({ "tab": tab })).is_some() || p.service { return }
@@ -862,8 +889,9 @@ fn main() {
         unsafe { NSProcessInfo::processInfo().disableAutomaticTermination(&NSString::from_str("Linxiq menu bar")); }
     }
     let mut tray: Option<tray_icon::TrayIcon> = None;
-    // When the taskbar first refused the icon (Windows).
-    let mut icon_refused: Option<Instant> = None;
+    // Started with the person's sign-in (the service starts it with the session host), the tray can come before
+    // Explorer's taskbar: on Windows the icon waits for the taskbar, then is tried each second, for three minutes.
+    let tray_since = Instant::now();
     let mut first = true;
     let mut last_mode = 0u8;
     let mut shown = (String::new(), [0u8; 3], false);
@@ -880,20 +908,23 @@ fn main() {
         if shared.lock().unwrap().exit == ExitState::Finished { *control_flow = ControlFlow::Exit; return; }
         if tray.is_none() {
             if !matches!(event, tao::event::Event::NewEvents(tao::event::StartCause::Init)) && cfg!(target_os = "macos") { return }
+            let waiting = cfg!(windows) && tray_since.elapsed() < Duration::from_secs(180);
+            if waiting && !taskbar_ready() {
+                *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(1));
+                return
+            }
             match TrayIconBuilder::new().with_menu(Box::new(menu.clone()))
                 .with_menu_on_left_click(!cfg!(windows)).with_tooltip(brand)
                 .with_icon(icon([158, 158, 158], false)).build() {
                 Ok(built) => tray = Some(built),
                 Err(error) => {
-                    // Started with the person's sign-in (the service starts it with the session host), the tray can
-                    // come before Explorer's taskbar takes icons: the icon is tried again each second for two minutes.
-                    // It had ended at once, and the computer was left without its tray until linxiq restarted.
-                    let refused = *icon_refused.get_or_insert_with(|| { eprintln!("Linxiq tray: {error}; trying again"); Instant::now() });
-                    if cfg!(windows) && refused.elapsed() < Duration::from_secs(120) {
+                    eprintln!("Linxiq tray: {error}");
+                    #[cfg(windows)]
+                    close_refused_icons();
+                    if waiting {
                         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(1));
                         return
                     }
-                    eprintln!("Linxiq tray: {error}");
                     *control_flow = ControlFlow::Exit;
                     return
                 }
