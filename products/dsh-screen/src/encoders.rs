@@ -285,10 +285,19 @@ pub fn set_bitrate(encoder: &gst::Element, unit: BitrateUnit, bps: u32) {
 /// D3D11 textures, the desktop never leaves the GPU: captured, scaled and converted to NV12 by
 /// d3d11convert. Otherwise frames are scaled and converted on the CPU.
 pub fn chain(source: &str, gpu_source: Option<&str>, encoder: &Encoder, max_width: u32) -> String {
+    let room = encoder_room(encoder.factory);
     match gpu_source.filter(|_| encoder.d3d11) {
-        Some(capture) => format!("{capture} ! queue max-size-buffers=1 leaky=downstream ! d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12,width=(int)[16,{max_width}],pixel-aspect-ratio=1/1 \
-            ! queue max-size-buffers=1 leaky=downstream ! {} ! h264parse", encoder.launch),
-        None => format!("{source} ! queue max-size-buffers=1 leaky=downstream ! videoscale ! video/x-raw,width=(int)[16,{max_width}],pixel-aspect-ratio=1/1 \
-            ! videoconvert ! video/x-raw,format={} ! queue max-size-buffers=1 leaky=downstream ! {} ! h264parse", encoder.format, encoder.launch),
+        Some(capture) => format!("{capture} ! queue name=capq max-size-buffers=1 leaky=downstream ! d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12,width=(int)[16,{max_width}],pixel-aspect-ratio=1/1 \
+            ! queue name=encq max-size-buffers={room} leaky=downstream ! {} ! h264parse", encoder.launch),
+        None => format!("{source} ! queue name=capq max-size-buffers=1 leaky=downstream ! videoscale ! video/x-raw,width=(int)[16,{max_width}],pixel-aspect-ratio=1/1 \
+            ! videoconvert ! video/x-raw,format={} ! queue name=encq max-size-buffers={room} leaky=downstream ! {} ! h264parse", encoder.format, encoder.launch),
     }
+}
+
+/// Pictures that may wait for the encoder before the oldest is dropped (DSH_SCREEN_ENCODER_QUEUE overrides). One keeps
+/// the delay lowest where the encoder takes each at once; VideoToolbox, some 40 ms from picture to bitstream, at times
+/// holds one longer than a frame, and with room for one the next picture was dropped: a stutter.
+fn encoder_room(factory: &str) -> u32 {
+    std::env::var("DSH_SCREEN_ENCODER_QUEUE").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| (1..=8).contains(n))
+        .unwrap_or(if factory.starts_with("vtenc") { 3 } else { 1 })
 }

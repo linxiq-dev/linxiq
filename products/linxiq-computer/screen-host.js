@@ -202,6 +202,8 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
       try {
         const opened = await send({ action: 'open', offer, iceServers, trickle: trickle === true, inlineCandidates: request.inlineCandidates === true, officeProfile: request.officeProfile === true, source: 'desktop', environment: {},
           ...(request.iceTcp === false ? { iceTcp: false } : {}),
+          // On the LAN (viewers before lan said so with iceTcp: false alone): the stream starts at its ceiling.
+          ...(request.lan === true || request.iceTcp === false ? { lan: true } : {}),
           ...(permissions ? { organization: true, exchangeFiles } : {}), ...(typeof display === 'string' ? { display: display.slice(0, 64) } : {}), ...(typeof quality === 'string' ? { quality: quality.slice(0, 16) } : {}) })
         if (!previews.views.has(viewId) || owners.get(viewId) !== owner) { await send({ action: 'close', id: opened.id }).catch(() => {}); throw new Error('The view was closed') }
         // The input channel: control for whoever may control; for someone only watching it carries just the pointer to

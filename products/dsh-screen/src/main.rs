@@ -304,6 +304,8 @@ struct Stream {
     encoded: Arc<std::sync::atomic::AtomicBool>,
     /// A webrtcbin made ahead (spare_webrtc), for the first viewer.
     spare: Mutex<Option<gst::Element>>,
+    /// Pictures captured, given to the encoder and encoded, and the encoder's bitrate changes, so far (stats "flow").
+    flow: Arc<Flow>,
 }
 
 /// When a viewer's video goes into its branch (add_peer): from a keyframe, the frames after it kept whole while ICE and
@@ -320,12 +322,34 @@ enum Phase { #[default] Closed, Key, Early, Held, Open }
 
 const EARLY_FRAMES: u8 = 3;
 
+/// Where pictures go between the capture and the encoder (the queues before both drop the oldest when full).
+#[derive(Default)]
+struct Flow { captured: std::sync::atomic::AtomicU64, queued: std::sync::atomic::AtomicU64, to_encoder: std::sync::atomic::AtomicU64, encoded: std::sync::atomic::AtomicU64, bitrate_sets: std::sync::atomic::AtomicU64 }
+
+impl Flow {
+    /// Counts the buffers through the capture queue, the encoder's queue and the encoder.
+    fn watch(self: &Arc<Self>, pipeline: &gst::Pipeline) {
+        let count = |element: &str, pad: &str, field: fn(&Flow) -> &std::sync::atomic::AtomicU64| {
+            let Some(pad) = pipeline.by_name(element).and_then(|e| e.static_pad(pad)) else { return };
+            let flow = self.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| { field(&flow).fetch_add(1, Ordering::Relaxed); gst::PadProbeReturn::Ok });
+        };
+        count("capq", "sink", |f| &f.captured);
+        count("encq", "sink", |f| &f.queued);
+        count("enc", "sink", |f| &f.to_encoder);
+        count("enc", "src", |f| &f.encoded);
+    }
+}
+
 /// How far above the encoder's ceiling congestion control may estimate (and pace): DSH_SCREEN_PACING overrides it.
 const PACING: f64 = 2.5;
 
-/// Whether `next` differs from the bitrate the encoder has by a tenth or more (apply_bitrate).
-fn bitrate_step(applied: u32, next: u32) -> bool {
-    applied == 0 || u64::from(applied.abs_diff(next)) * 10 >= u64::from(applied)
+/// Whether the encoder takes `next` (apply_bitrate): a drop of a tenth or more at once (congestion), a rise of a quarter
+/// or more, or the last step up to the ceiling. Each change stalls VideoToolbox and drops 2 to 5 pictures.
+fn bitrate_step(applied: u32, next: u32, ceiling: u32) -> bool {
+    let (applied, next) = (u64::from(applied), u64::from(next));
+    applied == 0 || (next < applied && (applied - next) * 10 >= applied)
+        || (next > applied && ((next - applied) * 4 >= applied || (next >= u64::from(ceiling) && (next - applied) * 10 >= applied)))
 }
 
 #[cfg(test)]
@@ -333,12 +357,14 @@ mod bitrate_tests {
     use super::bitrate_step;
 
     #[test]
-    fn the_encoder_follows_congestion_control_in_steps_of_a_tenth() {
-        assert!(!bitrate_step(30_000_000, 30_000_000), "the same estimate at the ceiling");
-        assert!(!bitrate_step(30_000_000, 28_000_000) && !bitrate_step(8_000_000, 8_700_000));
-        assert!(bitrate_step(30_000_000, 27_000_000) && bitrate_step(30_000_000, 2_400_000), "a drop of a tenth or more at once");
-        assert!(bitrate_step(8_000_000, 8_800_000));
-        assert!(bitrate_step(0, 4_000_000));
+    fn the_encoder_drops_at_once_and_rises_in_large_steps() {
+        let max = 30_000_000;
+        assert!(!bitrate_step(30_000_000, 30_000_000, max), "the same estimate at the ceiling");
+        assert!(!bitrate_step(30_000_000, 28_000_000, max), "less than a tenth down");
+        assert!(bitrate_step(30_000_000, 27_000_000, max) && bitrate_step(30_000_000, 2_400_000, max), "a tenth or more down at once");
+        assert!(!bitrate_step(8_000_000, 9_600_000, max) && bitrate_step(8_000_000, 10_000_000, max), "a quarter up");
+        assert!(bitrate_step(26_000_000, 30_000_000, max) && !bitrate_step(29_000_000, 30_000_000, max), "the last step to the ceiling");
+        assert!(bitrate_step(0, 4_000_000, max));
     }
 }
 
@@ -446,10 +472,11 @@ impl Stream {
     fn apply_bitrate(&self) {
         let lowest = self.peers.lock().ok().and_then(|peers| peers.values().map(|p| p.bps).min()).unwrap_or(self.start_bps);
         let target = lowest.clamp(self.min_bps, self.max_bps);
-        if !bitrate_step(self.applied_bps.load(Ordering::Relaxed), target) { return }
+        if !bitrate_step(self.applied_bps.load(Ordering::Relaxed), target, self.max_bps) { return }
         if let Some(enc) = self.encoder() {
             encoders::set_bitrate(&enc, self.encoder_unit, target);
             self.applied_bps.store(target, Ordering::Relaxed);
+            self.flow.bitrate_sets.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -817,7 +844,9 @@ impl Stream {
         }).collect()).unwrap_or_default();
         let first = peers.get(&self.first).cloned().unwrap_or(json!({}));
         // Top-level connection/ice describe the first viewer (device tools before 0.5.0 read these).
+        let flow = |n: &std::sync::atomic::AtomicU64| n.load(Ordering::Relaxed);
         json!({ "type": "stats", "bitrateKbps": self.current_bitrate() / 1000, "connection": first["connection"], "ice": first["ice"], "peers": peers, "input": self.input.stats(),
+            "flow": { "captured": flow(&self.flow.captured), "queued": flow(&self.flow.queued), "toEncoder": flow(&self.flow.to_encoder), "encoded": flow(&self.flow.encoded), "bitrateSets": flow(&self.flow.bitrate_sets) },
             "audio": self.audio_state.lock().ok().filter(|state| !state.0.is_empty()).map(|state| json!({ "source": state.0, "buffers": state.1, "error": state.2 })) })
     }
 }
@@ -974,6 +1003,8 @@ fn run() -> Result<()> {
     let tee = pipeline.by_name("t").context("tee")?;
     if let Some(context) = warm.as_ref().and_then(shared_device) { pipeline.set_context(&context) }
     let encoded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flow = Arc::new(Flow::default());
+    flow.watch(&pipeline);
     if let Some(enc) = pipeline.by_name("enc") {
         for (pad_name, stage) in [("sink", "firstCapturedAtEncoder"), ("src", "firstKeyUnit")] {
             if let Some(pad) = enc.static_pad(pad_name) {
@@ -1006,7 +1037,7 @@ fn run() -> Result<()> {
         applied_bps: std::sync::atomic::AtomicU32::new(request.start_kbps * 1000),
         congestion_control: request.congestion_control, relay_only: request.relay_only, local_addresses: request.local_addresses.clone(),
         input: input::Input::start(), peers: Mutex::new(Default::default()), first: first.clone(), audio: Mutex::new(None), audio_state: Arc::new(Mutex::new((String::new(), 0, None))),
-        screens, encoded, spare: Mutex::new(spare),
+        screens, encoded, spare: Mutex::new(spare), flow: flow.clone(),
     });
 
     let main_loop = glib::MainLoop::new(None, false);

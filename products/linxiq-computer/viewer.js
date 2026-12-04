@@ -529,7 +529,7 @@ class Session {
   async openVideo(sdp, generation, { display, quality } = {}) {
     const stale = () => generation !== (this.generation ?? 0) || this.closed
     const opened = await this.rpc('screenRtcOpen', { viewId: this.viewId, offer: { type: 'offer', sdp }, owner: this.videoOwner, previousOwner: this.previousOwner, iceServers: this.iceServers, trickle: this.trickle, inlineCandidates: true, officeProfile: process.env.LINXIQ_OFFICE_PROFILE === '1',
-      ...(this.videoUdp ? { iceTcp: false } : {}),
+      ...(this.videoUdp ? { iceTcp: false, lan: true } : {}),
       ...(typeof display === 'string' ? { display } : {}), ...(typeof quality === 'string' ? { quality } : {}) })
     if (stale()) return
     if (this.previousOwner) {

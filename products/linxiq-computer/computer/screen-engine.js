@@ -409,7 +409,7 @@ export const SCREEN_QUALITY = {
 const officeBalanced = { fps: 30, maxWidth: 2560, startKbps: 4000, maxKbps: 12000 }
 const encoderPreference = environment => (environment.DSH_SCREEN_ENCODER ?? process.env.DSH_SCREEN_ENCODER)?.trim() || undefined
 
-export async function openScreenStream({ offer, iceServers = [], environment = {}, fps: askedFps, maxWidth: askedWidth, startKbps: askedStart, minKbps = 300, maxKbps: askedMax, sourceKind = 'desktop', trickle = false, inlineCandidates = false, officeProfile = false, quality, display, organization = false, exchangeFiles = true, iceTcp = true } = {}, binary = screenEngineBinary()) {
+export async function openScreenStream({ offer, iceServers = [], environment = {}, fps: askedFps, maxWidth: askedWidth, startKbps: askedStart, minKbps = 300, maxKbps: askedMax, sourceKind = 'desktop', trickle = false, inlineCandidates = false, officeProfile = false, quality, display, organization = false, exchangeFiles = true, iceTcp = true, lan = false } = {}, binary = screenEngineBinary()) {
   if (!binary) throw new Error('The screen streaming driver (dsh-screen) is not installed')
   if (!offer || offer.type !== 'offer' || typeof offer.sdp !== 'string' || offer.sdp.length > 100_000) throw new Error('Invalid WebRTC offer')
   if (streams.size >= LIMIT) throw new Error('Too many video streams')
@@ -419,7 +419,11 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
   const presetName = Object.hasOwn(SCREEN_QUALITY, quality) ? quality : 'balanced'
   const office = officeProfile && presetName === 'balanced'
   const preset = office ? officeBalanced : SCREEN_QUALITY[presetName]
-  const fps = askedFps ?? preset.fps, maxWidth = askedWidth ?? preset.maxWidth, startKbps = askedStart ?? preset.startKbps, maxKbps = askedMax ?? preset.maxKbps
+  // A viewer on the LAN starts at the ceiling: climbing there from the preset's start took a dozen bitrate changes,
+  // and each stalls VideoToolbox (vtenc reconfigures its session; 2 to 5 pictures dropped, a visible stutter).
+  // Congestion control still lowers it where the LAN cannot carry it.
+  const fps = askedFps ?? preset.fps, maxWidth = askedWidth ?? preset.maxWidth, maxKbps = askedMax ?? preset.maxKbps
+  const startKbps = askedStart ?? (lan ? maxKbps : preset.startKbps)
   const monitor = typeof display === 'string' && display.length <= 64 ? display : undefined
   const key = JSON.stringify([binary, sourceKind, environment.DISPLAY ?? null, monitor ?? null, fps, maxWidth, minKbps, startKbps, maxKbps, office, encoderPreference(environment) ?? null])
   const id = randomUUID()
