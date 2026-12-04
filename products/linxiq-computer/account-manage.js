@@ -32,7 +32,8 @@ export const SOURCES = {
 const SYSTEMS = { win32: 'Windows', darwin: 'macOS', linux: 'Linux', ios: 'iOS', android: 'Android', browser: '浏览器' }
 /** A client's label: its kind, and for an Agent the name after the computer's (HOME-PC-antigravity → Agent · antigravity). */
 function clientLabel(item, computer) {
-  const kind = SOURCES[item.connectionSource] ?? '客户端'
+  // Registrations from before clients declared their source: a browser's is its extension.
+  const kind = SOURCES[item.connectionSource] ?? (item.platform === 'browser' ? SOURCES['linxiq-browser'] : '客户端')
   const name = item.displayName || item.name || ''
   if (item.connectionSource === 'linxiq-agent' && computer && name.startsWith(`${computer}-`)) return `${kind} · ${name.slice(computer.length + 1)}`
   if (['codex', 'claude-code', 'linxiq', 'dsh'].includes(item.connectionSource)) return kind

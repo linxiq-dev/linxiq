@@ -44,6 +44,9 @@ test('设备与客户端：按电脑归并客户端，标出本机，本机的�
   assert.equal(devices[1].share.deviceId, 'home')
   assert.deepEqual(devices[1].share.organizations.map(g => g.organizationName), ['设计组'])
   assert.equal(devices[2].share, undefined)
+  // A browser registered before clients declared their source is still its extension.
+  const [edge] = devicesOf([{ deviceId: 'e', role: 'host', name: 'Edge', platform: 'browser', online: false }])
+  assert.deepEqual(edge.clients.map(c => c.label), ['浏览器扩展'])
 })
 
 test('组织邀请：链接和邀请码都认', () => {
