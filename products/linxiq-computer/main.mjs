@@ -31,7 +31,7 @@
  * `session-host` in the signed-in person's session for what needs their desktop (session-link.js). The password is asked
  * in the terminal (LINXIQ_PASSWORD or LINXIQ_PASSWORD_FILE for scripted test accounts) and never stored.
  */
-import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, renameSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync, renameSync } from 'node:fs'
 import { supervise } from './daemon.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { tmpdir } from 'node:os'
@@ -94,6 +94,8 @@ import { createDesktopRecents, createDesktopWindow } from './desktop-window.js'
 import { createAgentPreview } from './agent-preview.js'
 import { createAccountPage } from './account-window.js'
 import { createAccountManage } from './account-manage.js'
+import { createAssistHost } from './assist.js'
+import { assistCredentials, assistMessage, endAssist, incomingInvites, redeemAssist } from './assist-client.js'
 import { bindDeviceContinuity } from './device-continuity.js'
 import { InputLock } from './input-lock.js'
 import { setForegroundGuard } from '../../core/sdk/desktop/index.js'
@@ -484,6 +486,12 @@ async function start() {
     call: async (name, args, options) => labelled(await connectors.call(entry.type, name, args, options), settings.name),
   })]))
   let runtime, desktopLifetime = new AbortController()
+  // Signed in to no account, this computer still reaches Remote, as a guest of its own (an identity in <home>/guest,
+  // apart from any account's), for remote assistance: its device code, and connecting to others with theirs.
+  let guest
+  const remoteServer = () => settings.server ?? guest?.server
+  const remoteHome = () => settings.server ? home : join(home, 'guest')
+  const hostIdentities = () => new IdentityStore({ directory: serverStorageDirectory(join(remoteHome(), 'remote'), remoteServer(), 'host') })
   // Live view and takeover of the desktop, over the screen methods another DSH device answers.
   // The owner's "lock when remote control ends" (Windows): the person's session locks once the last remote view closes.
   const lockAfterRemote = () => {
@@ -526,8 +534,8 @@ async function start() {
   // Devices of one account trust each other: people and Agents may operate this computer without an account switch.
   // The Remote server still says whether a peer is an Agent, for the human-only task interaction below.
   async function peerKind(peerId, signal) {
-    if (!settings.server || !runtime) throw new Error('请先登录 Linxiq 账号')
-    return readPeerKind(settings.server, await runtime.hostAccessToken(), { clientId: peerId, signal })
+    if (!remoteServer() || !runtime) throw new Error('请先登录 Linxiq 账号')
+    return readPeerKind(remoteServer(), await runtime.hostAccessToken(), { clientId: peerId, signal })
   }
   connectors.screens.subscribe(() => cards.hudState())
   control.coordinator = coordinator
@@ -650,9 +658,9 @@ async function start() {
   // The account's other computers, opened from here (viewer.js) with this computer's controller role.
   let desktopLink, hostId
   const desktopController = () => {
-    if (!settings.server) return Promise.reject(new Error('请先登录 Remote'))
+    if (!remoteServer()) return Promise.reject(new Error('请先登录 Remote'))
     desktopLink ??= (async () => {
-      const link = new LinkController({ home, server: settings.server, name: settings.name, logger })
+      const link = new LinkController({ home: remoteHome(), server: remoteServer(), name: settings.name || defaultName(), logger })
       await link.start()
       return link
     })().catch(error => { desktopLink = undefined; throw error })
@@ -719,9 +727,16 @@ async function start() {
     log: line => console.log(line),
   })
   control.invitesAvailable = () => accountManage.invitesAvailable()
+  // Remote assistance here (assist.js): the device code, the temporary password, invites, who assists now.
+  let assistChanged = () => {}
+  const assistHost = createAssistHost({ home, server: () => runtime ? remoteServer() : undefined,
+    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')),
+    log: line => console.log(line), onChange: state => assistChanged(state) })
+  control.assist = assistHost
+  control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
     pages: { account: () => accountPage, browsers: () => browsersPage, clients: () => accountManage.clients,
-      organizations: () => accountManage.organizations, invites: () => accountManage.invites }, log: line => console.warn(line) })
+      organizations: () => accountManage.organizations, invites: () => accountManage.invites, assist: () => assistHost.page }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
   // window of another computer open here.
@@ -806,6 +821,7 @@ async function start() {
     if(!stopping){taskCards.clear('signed-out');taskBoard.clear()}
     const previous = runtime
     runtime = undefined
+    assistHost.stop()
     continuity = undefined
     continuityPending = undefined
     desktopLifetime.abort()
@@ -816,6 +832,7 @@ async function start() {
     await closeDesktopController()
     await previous?.close()
   }
+  const assistGrants = new Set()
   async function connectRemote() {
     const groupServers = new Map()
     const deviceHost = {
@@ -823,7 +840,7 @@ async function start() {
       describe: peer => describe(settings, connectors, peerGrant(peer), browsers),
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
-      onPeerClosed: peer => { groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
+      onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
       methods: {
         ...screenMethods,
         // The browsers' sessions (tabs of their linxiq group) and a person's own session in one of them.
@@ -1016,13 +1033,15 @@ async function start() {
       if (runtime !== current) throw new RpcError('AUTH_REQUIRED', '此设备的 Remote 连接已关闭')
       const grant = peerGrant(peer)
       if (grant && !foreignMethodAllowed(name, grant)) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
+      // A new assistance came in: its password is spent, and the page and the screen show who assists.
+      if (grant?.kind === 'assist' && !assistGrants.has(grant.grantId)) { assistGrants.add(grant.grantId); void assistHost.refresh(true) }
       return handler(params, peer)
     }]))
     const current = new HostPluginRuntime({
-      enabled: true, serverUrl: settings.server, deviceName: settings.name, forceRelay: process.env.LINXIQ_FORCE_RELAY === '1',
+      enabled: true, serverUrl: remoteServer(), deviceName: settings.name || defaultName(), forceRelay: process.env.LINXIQ_FORCE_RELAY === '1',
       rotatePinnedPeerKey: false, logLevel: 'info', reconnect: { enabled: true, initialDelayMs: 1000, maxDelayMs: 30_000, jitter: 0.2 },
       hostControl: { enabled: true },
-    }, identities(settings), logger, {
+    }, hostIdentities(), logger, {
       clientVersion: LEGACY_CLIENT_VERSION,
       connectionSource: deviceHost.connectionSource,
       connectionsPerPeer: DEVICE_HOST_CONNECTIONS_PER_PEER,
@@ -1036,7 +1055,72 @@ async function start() {
       await current.close().catch(() => {})
       throw e
     }
-    checkDeviceContinuity(current)
+    if (settings.server) checkDeviceContinuity(current)
+    void assistHost.start()
+  }
+  /**
+   * Signed in to no account: enroll (or renew) this computer's guest and connect as it. Nothing when the Server takes
+   * no guests (an earlier Server, or one that does not).
+   */
+  async function connectGuest() {
+    if (settings.server || settings.pendingLogout || LAB || runtime) return
+    const server = defaultServer(settings)
+    const methods = await fetch(new URL('/api/v1/auth/methods', server), { signal: AbortSignal.timeout(10_000) })
+      .then(response => response.ok ? response.json() : undefined).catch(() => undefined)
+    if (methods?.guests !== true) { console.log('assist: this Remote takes no guests; sign in for remote assistance'); return }
+    const name = settings.name || defaultName(), base = join(home, 'guest', 'remote')
+    const hosts = new IdentityStore({ directory: serverStorageDirectory(base, server, 'host') })
+    const clients = new IdentityStore({ directory: serverStorageDirectory(base, server, 'client') })
+    const hostApi = new HostServerApi(server, new ServerCredentialStore(hosts.directory))
+    const clientApi = new ClientServerApi(server, new ServerCredentialStore(clients.directory))
+    hostApi.connectionSource = 'linxiq'; clientApi.connectionSource = 'linxiq'
+    let host
+    try {
+      host = await hosts.loadOrCreate(name)
+      let client = await clients.loadOrCreate(name)
+      const stored = await Promise.all([[hosts, host], [clients, client]].map(([store, identity]) => new ServerCredentialStore(store.directory).load(hostApi.baseUrl, identity.deviceId)))
+      // A guest sign-in lasts 30 days from its enrollment: it is renewed when it would run out within three.
+      if (stored.some(credentials => !credentials || credentials.refreshTokenExpiresAt - Date.now() < 3 * 86_400_000)) {
+        const enroll = () => hostApi.enrollGuest(host, { api: clientApi, identity: client }, assistHost.machineSecret())
+        try { await enroll() } catch (error) {
+          // The Server no longer takes these keys (removed there): this computer starts a new guest sign-in.
+          if (!['DEVICE_REVOKED', 'PEER_IDENTITY_MISMATCH', 'REQUEST_CONFLICT'].includes(error?.code)) throw error
+          host = await hosts.reset(name); client = await clients.reset(name)
+          await enroll()
+        }
+        console.log('assist: signed in to no account; this computer is a guest for remote assistance')
+      }
+    } finally { hostApi.close(); clientApi.close() }
+    if (settings.server || runtime) return
+    guest = { server }
+    hostId = host.deviceId
+    await connectRemote()
+  }
+  let guestPending
+  const startGuest = () => {
+    guestPending ??= connectGuest().catch(error => console.warn(`assist: the guest sign-in did not start (${error?.code ?? error?.message})`))
+      .finally(() => { guestPending = undefined })
+    return guestPending
+  }
+  /** Signed in to an account now: the Agents that signed in here as the guest sign in again, with the account. */
+  async function retireGuestAgents(server) {
+    const person = SERVICE ? desktopSession()?.localAppData : null
+    const base = join(person ? join(person, 'linxiq') : home, 'agents')
+    let names = []
+    try { names = readdirSync(base) } catch { return }
+    for (const name of names) {
+      const file = join(base, name, 'settings.json')
+      let agent
+      try { agent = JSON.parse(readFileSync(file, 'utf8')) } catch { continue }
+      if (agent.controller?.guest !== true || agent.controller.server !== server) continue
+      const directory = serverStorageDirectory(join(base, name, 'remote'), server, 'client')
+      const api = new ClientServerApi(server, new ServerCredentialStore(directory))
+      try { api.bindIdentity(await new IdentityStore({ directory }).loadOrCreate(agent.controller.name)); await api.revokeCurrentDevice() }
+      catch (error) { console.warn(`assist: Agent ${name} kept its guest sign-in (${error?.code ?? error?.message})`) }
+      finally { api.close() }
+      const { guest: _guest, ...controller } = agent.controller
+      writeFileAtomic(file, JSON.stringify({ ...agent, controller }, null, 2) + '\n', 0o600)
+    }
   }
   const stop = async () => {
     if (stopping) return
@@ -1132,19 +1216,27 @@ async function start() {
   control.account = {
     login: ({ account, password: secret, server, name }) => changeAccount(async () => {
       if (settings.server && runtime && !runtime.hostStatus().accountRequired) throw new RpcError('ALREADY_SIGNED_IN', '当前已登录 Remote，请先退出再切换账号')
+      await guestPending
       await finishLogout(settings)
       const next = await authorize({ account, password: secret, server, name, previous: settings })
+      // The guest steps aside (its assistances end); the device code stays with this computer.
+      const wasGuest = guest?.server
       if (runtime) await disconnectRemote()
+      guest = undefined
       Object.assign(settings, next.settings)
       await ensureController()
       await connectRemote()
+      if (wasGuest) void retireGuestAgents(wasGuest)
       return { ok: true, account: settings.account, server: settings.server, name: settings.name }
     }),
     logout: () => changeAccount(async () => {
       accountManage.forget()
       beginLogout(settings)
       await disconnectRemote()
-      return finishLogout(settings)
+      const result = await finishLogout(settings)
+      // Signed out, the computer keeps its device code as a guest.
+      void startGuest()
+      return result
     }),
     signin: params => desktopWindow.show('account', params ?? {}),
   }
@@ -1163,15 +1255,16 @@ async function start() {
      */
     signIn: async ({ name, renew = false } = {}) => {
       if (typeof name !== 'string' || !AGENT_NAME.test(name)) throw new RpcError('INVALID_AGENT', 'An Agent name is a short lowercase name, such as claude-code or codex')
-      if (!settings.server || !runtime) throw new RpcError('NOT_SIGNED_IN', 'linxiq on this computer is not signed in to Remote')
+      const server = remoteServer()
+      if (!server || !runtime) throw new RpcError('NOT_SIGNED_IN', 'linxiq on this computer is not signed in to Remote')
       // A service install's runtime is SYSTEM; the Agent runs as the person, so its sign-in goes in their own folder.
       const person = SERVICE ? desktopSession()?.localAppData : null
       const agentHome = join(person ? join(person, 'linxiq') : home, 'agents', name), agentSettingsFile = join(agentHome, 'settings.json')
       let agentSettings = {}
       try { agentSettings = JSON.parse(readFileSync(agentSettingsFile, 'utf8')) } catch {}
-      const displayName = agentSettings.controller?.server === settings.server && agentSettings.controller?.name || `${hostname()}-${name}`
-      const directory = serverStorageDirectory(join(agentHome, 'remote'), settings.server, 'client')
-      const clientApi = new ClientServerApi(settings.server, new ServerCredentialStore(directory))
+      const displayName = agentSettings.controller?.server === server && agentSettings.controller?.name || `${hostname()}-${name}`
+      const directory = serverStorageDirectory(join(agentHome, 'remote'), server, 'client')
+      const clientApi = new ClientServerApi(server, new ServerCredentialStore(directory))
       clientApi.connectionSource = linkConnectionSource(name)
       try {
         const identities = new IdentityStore({ directory })
@@ -1188,9 +1281,9 @@ async function start() {
           try {
             await clientApi.authorizeOwnedRole(identity, access, settings.account)
           } catch (error) {
-            // An Agent removed on the Server (device management) cannot come back under its old identity: start a
-            // new one, as a password sign-in does.
-            if (error?.code !== 'DEVICE_REVOKED') throw error
+            // An Agent removed on the Server (device management), or signed in before as this computer's guest, cannot
+            // come back under its old identity: start a new one, as a password sign-in does.
+            if (!['DEVICE_REVOKED', 'PEER_IDENTITY_MISMATCH'].includes(error?.code)) throw error
             identity = await identities.reset(displayName)
             clientApi.bindIdentity(identity)
             await clientApi.authorizeOwnedRole(identity, access, settings.account)
@@ -1198,9 +1291,9 @@ async function start() {
         }
       } finally { clientApi.close() }
       mkdirSync(agentHome, { recursive: true, mode: 0o700 })
-      writeFileAtomic(agentSettingsFile, JSON.stringify({ ...agentSettings, version: 1, controller: { server: settings.server, name: displayName } }, null, 2) + '\n', 0o600)
-      console.log(`Agent ${name} signed in with this computer's account as "${displayName}".`)
-      return { ok: true, agent: name, name: displayName, server: settings.server }
+      writeFileAtomic(agentSettingsFile, JSON.stringify({ ...agentSettings, version: 1, controller: { server, name: displayName, ...(settings.server ? {} : { guest: true }) } }, null, 2) + '\n', 0o600)
+      console.log(`Agent ${name} signed in with this computer's ${settings.server ? 'account' : 'guest sign-in'} as "${displayName}".`)
+      return { ok: true, agent: name, name: displayName, server }
     },
   }
   const requestQuit = () => {
@@ -1243,6 +1336,22 @@ async function start() {
       }
     }),
     view: async ({ deviceId, control, focusOnly }) => { const { session: _session, ...opened } = await viewer.open(deviceId, { control: control !== false, focusOnly: focusOnly === true }); return opened },
+    /**
+     * Help someone (remote assistance): their device code and temporary password, or an invite code; or an invite made
+     * for this account (`inviteId`). The computer opens in the remote window, controlled when the assistance allows.
+     */
+    assistConnect: async ({ code, password, inviteId, control: wantControl, onWaiting } = {}) => {
+      const link = await desktopController()
+      let redeemed
+      try { redeemed = await redeemAssist(link, inviteId ? { inviteId } : assistCredentials(code, password), { onWaiting }) }
+      catch (error) { throw Object.assign(new Error(assistMessage(error)), { code: error?.code }) }
+      const { session: _session, ...opened } = await viewer.open(redeemed.device.deviceId, { control: wantControl !== false && redeemed.permissions?.mode === 'control' })
+      return { ...redeemed, ...opened }
+    },
+    /** Invites made for this account, to take from the device list. */
+    assistIncoming: async () => settings.server ? incomingInvites(await desktopController()) : [],
+    /** End an assistance this computer gives someone else (its remote window closes with it). */
+    assistEndRemote: async ({ grantId }) => { await endAssist(await desktopController(), grantId); return { ended: true } },
     views: () => viewer.list(),
     ...(!SERVICE ? { quit: requestQuit } : {}),
     ...(LAB ? { stopLab: requestQuit } : {}),
@@ -1251,6 +1360,8 @@ async function start() {
     await changeAccount(settings.server ? async () => { await ensureController(); await connectRemote() } : () => finishLogout(settings))
       .catch(() => console.warn('Remote account state needs attention: run linxiq login.'))
   }
+  // Signed in to no account: a guest, so the device code works and others can be helped.
+  if (!settings.server) void startGuest()
   autoUpdate.start()
 
 }

@@ -145,7 +145,12 @@ export class OwnerControl {
     const now = Date.now()
     const controllers = (host?.connectedClients ?? []).map(client => {
       const entry = this.activity.get(client.deviceId)
-      return { deviceId: client.deviceId, name: client.name || client.deviceId.slice(0, 8), mode: client.mode, lastCallAt: entry?.at, lastTool: entry?.tool, lastAction: entry?.action, calls: entry?.calls ?? 0, active: entry ? now - entry.at < ACTIVE_MS : false }
+      return { deviceId: client.deviceId, name: client.assist?.controller.name || client.name || client.deviceId.slice(0, 8), mode: client.mode, lastCallAt: entry?.at, lastTool: entry?.tool, lastAction: entry?.action, calls: entry?.calls ?? 0, active: entry ? now - entry.at < ACTIVE_MS : false,
+        // From outside the account: an organization member, or someone the owner let in once (remote assistance).
+        ...(client.authorization && client.authorization !== 'account' ? { authorization: client.authorization } : {}),
+        ...(client.assist ? { assist: { grantId: client.assist.grantId, kind: client.assist.controller.kind, guest: client.assist.controller.guest,
+          ...(client.assist.controller.account ? { account: client.assist.controller.account } : {}), permissions: client.assist.permissions, endsAt: client.assist.endsAt } } : {}),
+        ...(client.organization ? { organization: client.organization.organizationName } : {}) }
     })
     const screen = this.screens?.status('local', 'desktop')
     return {
@@ -154,7 +159,7 @@ export class OwnerControl {
       ...(this.pet ? { pet: this.pet.status() } : {}),
       ...(this.deviceContinuity?.() ? { deviceContinuity: this.deviceContinuity() } : {}),
       online: host?.online === true, reconnecting: host?.reconnecting === true, accountRequired: host?.accountRequired === true, error: host?.error,
-      configured: !!this.settings.server, paused: this.paused, switches: { exec: this.settings.connectors?.computer?.exec === true, files: this.settings.connectors?.computer?.files === true, ...(this.secureDesktop ? { secureDesktop: this.secureDesktop.allowed() } : {}), ...(process.platform === 'win32' ? { lockAfterRemote: this.settings.lockAfterRemote === true } : {}) },
+      configured: !!this.settings.server, ...(this.guest?.() ? { guest: true } : {}), ...(this.assist ? { assist: this.assist.status() } : {}), paused: this.paused, switches: { exec: this.settings.connectors?.computer?.exec === true, files: this.settings.connectors?.computer?.files === true, ...(this.secureDesktop ? { secureDesktop: this.secureDesktop.allowed() } : {}), ...(process.platform === 'win32' ? { lockAfterRemote: this.settings.lockAfterRemote === true } : {}) },
       controllers, active: controllers.some(controller => controller.active), hudEndVersion: this.hudEndVersion,
       screen: screen ? { holder: screen.holder, ...(screen.human ? { human: screen.human.from } : {}) } : undefined,
       // What the on-screen HUD shows: an Agent operating the desktop, who, its current step, and
@@ -192,6 +197,8 @@ export class OwnerControl {
   }
 
   async disconnect() {
+    // Assistances end with it: once the block runs out they could otherwise come back.
+    await this.assist?.actions.end().catch(() => {})
     const runtime = this.runtime()
     const peers = runtime?.hostStatus().connectedClients ?? []
     const until = Date.now() + BLOCK_MS
@@ -234,6 +241,24 @@ export class OwnerControl {
       return this.status()
     }
     if (method === 'disconnect') return this.disconnect()
+    // Remote assistance here (assist.js): assist { password? } · assistSettings { enabled?, confirm?, permissions? } ·
+    // assistPassword (a new one) · assistInvite { preset | permissions, recipient?, redeemMinutes?, sessionMinutes? } ·
+    // assistInviteWithdraw { id } · assistEnd { grantId? } (every assistance without one) · assistDecide { requestId, allow }.
+    if (method.startsWith('assist') && ['assist', 'assistSettings', 'assistPassword', 'assistInvite', 'assistInviteWithdraw', 'assistEnd', 'assistDecide'].includes(method)) {
+      if (!this.assist) throw new Error('Remote assistance is not available')
+      const actions = this.assist.actions
+      const done = async result => { this.audit({ at: new Date().toISOString(), event: `assist-${method.slice(6).toLowerCase() || 'status'}` }); return result }
+      if (method === 'assist') {
+        if (params.password === true) { await actions.show(); return { ...this.assist.status(), passwordText: this.assist.password() ?? '' } }
+        return this.assist.refresh(params.refresh === true)
+      }
+      if (method === 'assistSettings') return done(await actions.settings(params))
+      if (method === 'assistPassword') return done(await actions.rotate())
+      if (method === 'assistInvite') return done(await actions.invite(params))
+      if (method === 'assistInviteWithdraw') return done(await actions.withdraw(params))
+      if (method === 'assistEnd') return done(await actions.end(params))
+      return done(await actions.decide(params))
+    }
     // The tray follows the input lock (the Agent's foreground input) and confirms each change.
     if (method === 'inputLock') return this.inputLock ? this.inputLock.watch(params) : { locked: false, version: 0 }
     if (method === 'inputLockAck') return this.inputLock ? this.inputLock.ack(params) : { acked: 0 }
