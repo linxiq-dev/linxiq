@@ -70,7 +70,7 @@ struct Placed {
 }
 impl Placed {
     unsafe fn new(class: &[u16]) -> Self {
-        let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | super::graphics::COMPOSED;
         let hwnd = CreateWindowExW(
             style,
             class.as_ptr(),
@@ -85,6 +85,7 @@ impl Placed {
             GetModuleHandleW(null()),
             null(),
         );
+        super::graphics::prepare(hwnd);
         let placed =
             Self { hwnd, rect: (0, 0, 0, 0), alpha: 0, shown: false, face: None, surface: None };
         placed.affinity(IN_CAPTURES.load(Ordering::Relaxed));

@@ -132,9 +132,11 @@ struct Sprite {
 
 impl Sprite {
     unsafe fn new() -> Option<Self> {
-        let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | super::graphics::COMPOSED;
+        let window = create_window("LinxiqHudPointer", Some(sprite_proc), style, null_mut())?;
+        super::graphics::prepare(window.0);
         Some(Self {
-            window: create_window("LinxiqHudPointer", Some(sprite_proc), style, null_mut())?,
+            window,
             shown: None,
             image: None,
         })

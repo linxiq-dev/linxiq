@@ -1,14 +1,24 @@
 //! Windows layered windows with premultiplied BGRA. GDI+ paints text and paths directly into
 //! the reusable DIB. Transparent gaps let the actual desktop show through without capturing it.
+//! The pixels reach the screen through DirectComposition (see [composed]).
 use super::wide;
 #[cfg(test)]
 #[path = "hud_svg.rs"]
 mod svg;
 use crate::hud_layout::Plate;
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::{Gdi::*, GdiPlus as gp};
-use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+use windows_sys::Win32::UI::WindowsAndMessaging::{SetLayeredWindowAttributes, LWA_ALPHA, WS_EX_NOREDIRECTIONBITMAP};
+
+/// Extended style a HUD window adds to WS_EX_LAYERED | WS_EX_TRANSPARENT: it draws through DirectComposition.
+pub const COMPOSED: u32 = WS_EX_NOREDIRECTIONBITMAP;
+
+/// Ready a HUD window made with [COMPOSED], right after it is made: a layered window needs its attributes before
+/// SetWindowDisplayAffinity takes on Windows 10.
+pub unsafe fn prepare(hwnd: HWND) {
+    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+}
 
 pub struct GraphicsRuntime(usize);
 impl GraphicsRuntime {
@@ -76,17 +86,120 @@ impl Dib {
         unsafe { std::slice::from_raw_parts_mut(self.bits, (self.width * self.height * 4) as usize) }
     }
 
+    /// Show the pixels in `hwnd`, placed at (x, y) and sized to them, at `alpha`.
     pub unsafe fn present(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) -> bool {
-        let at = POINT { x, y };
-        let origin = POINT { x: 0, y: 0 };
-        let size = SIZE { cx: self.width, cy: self.height };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: alpha,
-            AlphaFormat: AC_SRC_ALPHA as u8,
+        GdiFlush();
+        composed::present(hwnd, x, y, self.width, self.height, self.bits, alpha)
+    }
+}
+
+/// The HUD's windows show their pixels through DirectComposition, not UpdateLayeredWindow: Windows 10 cannot keep a
+/// window drawn with UpdateLayeredWindow out of screen captures (SetWindowDisplayAffinity fails with error 8, and remote
+/// desktops and the Agent's screenshots showed the HUD), while it can for a layered window with attributes
+/// ([prepare]) that draws through DirectComposition ([COMPOSED]). Windows 11 takes either.
+mod composed {
+    use std::{cell::RefCell, collections::HashMap, ffi::c_void};
+    use windows::core::Interface;
+    use windows::Win32::Foundation::{HMODULE, HWND as Window, POINT};
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::DirectComposition::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
+    use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    struct Device {
+        context: ID3D11DeviceContext,
+        composition: IDCompositionDesktopDevice,
+        _d3d: ID3D11Device,
+    }
+    /// One window's content: its own target and visual, and a surface the size of its pixels.
+    struct Layer {
+        token: usize,
+        _target: IDCompositionTarget,
+        visual: IDCompositionVisual2,
+        surface: Option<(IDCompositionSurface, i32, i32)>,
+    }
+    thread_local! {
+        // Per thread: the HUD and the pointer each present from their own.
+        static DEVICE: RefCell<Option<Device>> = const { RefCell::new(None) };
+        static LAYERS: RefCell<HashMap<usize, Layer>> = RefCell::new(HashMap::new());
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    const PROP: &str = "LinxiqComposedLayer";
+
+    unsafe fn device() -> windows::core::Result<Device> {
+        let mut failure = None;
+        for kind in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+            let (mut d3d, mut context) = (None, None);
+            match D3D11CreateDevice(None::<&IDXGIAdapter>, kind, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None,
+                D3D11_SDK_VERSION, Some(&mut d3d), None, Some(&mut context)) {
+                Ok(()) => {
+                    let (Some(d3d), Some(context)) = (d3d, context) else { continue };
+                    let dxgi: IDXGIDevice = d3d.cast()?;
+                    let composition: IDCompositionDesktopDevice = DCompositionCreateDevice2(&dxgi)?;
+                    return Ok(Device { context, composition, _d3d: d3d });
+                }
+                Err(error) => failure = Some(error),
+            }
+        }
+        Err(failure.unwrap_or_else(windows::core::Error::empty))
+    }
+
+    unsafe fn draw(device: &Device, layers: &mut HashMap<usize, Layer>, hwnd: HWND, width: i32, height: i32, pixels: *const u8,
+        alpha: u8) -> windows::core::Result<()> {
+        let prop = super::wide(PROP);
+        // Windows that are gone, or whose handle a new window took, give up their layer.
+        layers.retain(|&window, layer| IsWindow(window as HWND) != 0 && GetPropW(window as HWND, prop.as_ptr()) as usize == layer.token);
+        let layer = match layers.entry(hwnd as usize) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let target = device.composition.CreateTargetForHwnd(Window(hwnd), false)?;
+                let visual = device.composition.CreateVisual()?;
+                target.SetRoot(&visual)?;
+                let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                SetPropW(hwnd, prop.as_ptr(), token as _);
+                entry.insert(Layer { token, _target: target, visual, surface: None })
+            }
         };
-        UpdateLayeredWindow(hwnd, null_mut(), &at, &size, self.dc, &origin, 0, &blend, ULW_ALPHA) != 0
+        if layer.surface.as_ref().is_none_or(|(_, w, h)| (*w, *h) != (width, height)) {
+            let surface = device.composition.CreateSurface(width as u32, height as u32, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+            layer.visual.SetContent(&surface)?;
+            layer.surface = Some((surface, width, height));
+        }
+        let (surface, _, _) = layer.surface.as_ref().expect("surface made above");
+        let mut offset = POINT::default();
+        let texture: ID3D11Texture2D = surface.BeginDraw(None, &mut offset)?;
+        let area = D3D11_BOX { left: offset.x as u32, top: offset.y as u32, front: 0, right: (offset.x + width) as u32, bottom: (offset.y + height) as u32, back: 1 };
+        device.context.UpdateSubresource(&texture, 0, Some(&area), pixels as *const c_void, width as u32 * 4, 0);
+        surface.EndDraw()?;
+        layer.visual.cast::<IDCompositionVisual3>()?.SetOpacity2(f32::from(alpha) / 255.0)?;
+        device.composition.Commit()
+    }
+
+    /// Show `pixels` (premultiplied BGRA, top-down, `width`×`height`) in `hwnd`, moved to (x, y) and sized to them.
+    pub unsafe fn present(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, pixels: *const u8, alpha: u8) -> bool {
+        if hwnd.is_null() || pixels.is_null() || width <= 0 || height <= 0 { return false }
+        let drawn = DEVICE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() { *slot = device().ok(); }
+            let Some(device) = slot.as_ref() else { return false };
+            let drawn = LAYERS.with(|layers| draw(device, &mut layers.borrow_mut(), hwnd, width, height, pixels, alpha));
+            if drawn.is_err() {
+                // A lost device (a driver update, a GPU reset) is made again for the next frame.
+                *slot = None;
+                LAYERS.with(|layers| layers.borrow_mut().clear());
+            }
+            drawn.is_ok()
+        });
+        if !drawn { return false }
+        let mut rect: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut rect);
+        if (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top) != (x, y, width, height) {
+            SetWindowPos(hwnd, std::ptr::null_mut(), x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+        }
+        true
     }
 }
 impl Drop for Dib {
@@ -398,6 +511,54 @@ impl Drop for Surface {
             if !self.bitmap.is_null() {
                 gp::GdipDisposeImage(self.bitmap.cast());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod composed_tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    /// The HUD's glow and bar windows keep out of screen captures on Windows 10 too, where a window drawn with
+    /// UpdateLayeredWindow could not (SetWindowDisplayAffinity failed, error 8).
+    #[test]
+    fn a_composed_hud_window_shows_its_pixels_where_asked_and_keeps_out_of_captures() {
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class = wide("LinxiqComposedTest");
+            let mut definition: WNDCLASSW = std::mem::zeroed();
+            definition.lpfnWndProc = Some(DefWindowProcW);
+            definition.hInstance = instance;
+            definition.lpszClassName = class.as_ptr();
+            RegisterClassW(&definition);
+            let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | COMPOSED;
+            let window = CreateWindowExW(style, class.as_ptr(), std::ptr::null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), instance, std::ptr::null());
+            assert!(!window.is_null());
+            prepare(window);
+            let mut dib = Dib::new(120, 40).unwrap();
+            for pixel in dib.pixels().chunks_exact_mut(4) { pixel.copy_from_slice(&[0x40, 0x30, 0x00, 0x80]); }
+            assert!(dib.present(window, -30_000, -30_000, 200));
+            // Presented again at another alpha and place: the same layer, moved.
+            assert!(dib.present(window, -29_000, -30_000, 90));
+            let mut rect: RECT = std::mem::zeroed();
+            GetWindowRect(window, &mut rect);
+            assert_eq!((rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top), (-29_000, -30_000, 120, 40));
+            assert_ne!(SetWindowDisplayAffinity(window, 0x11), 0, "excluding the window from captures failed: {}",
+                windows_sys::Win32::Foundation::GetLastError());
+            let mut affinity = 0;
+            GetWindowDisplayAffinity(window, &mut affinity);
+            assert_eq!(affinity, 0x11);
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+            assert!(dib.present(window, -29_000, -30_000, 255));
+            DestroyWindow(window);
+            // A new window that happens to get the same handle gets a layer of its own.
+            let again = CreateWindowExW(style, class.as_ptr(), std::ptr::null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), instance, std::ptr::null());
+            prepare(again);
+            assert!(dib.present(again, -30_000, -29_000, 255));
+            DestroyWindow(again);
         }
     }
 }

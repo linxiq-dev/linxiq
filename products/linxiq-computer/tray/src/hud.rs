@@ -445,8 +445,10 @@ unsafe fn run() {
 unsafe fn create_windows(hud: &mut Hud) {
     let instance = GetModuleHandleW(null());
     let glow = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    hud.edges = hud.frames.iter().map(|_| CreateWindowExW(glow, hud.edge_class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), instance, null())).collect();
-    hud.bar = CreateWindowExW(glow, hud.bar_class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), instance, null());
+    let composed = glow | graphics::COMPOSED;
+    hud.edges = hud.frames.iter().map(|_| CreateWindowExW(composed, hud.edge_class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), instance, null())).collect();
+    hud.bar = CreateWindowExW(composed, hud.bar_class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), instance, null());
+    for window in hud.edges.iter().chain([&hud.bar]) { graphics::prepare(*window); }
     hud.hit = CreateWindowExW(glow, hud.hit_class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), instance, null());
     if !hud.hit.is_null() && SetLayeredWindowAttributes(hud.hit, 0, 1, LWA_ALPHA) == 0 {
         DestroyWindow(hud.hit);
