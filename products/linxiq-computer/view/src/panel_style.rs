@@ -125,6 +125,8 @@ pub enum Icon {
     More,
     Pointer,
     HandBack,
+    Copy,
+    Check,
 }
 
 pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
@@ -286,6 +288,13 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
         }
         Icon::Pointer => {
             painter.line(vec![at(-4.5, -7.5), at(-4.5, 5.0), at(-1.4, 2.2), at(0.9, 7.2), at(3.0, 6.3), at(0.8, 1.4), at(4.8, 1.4), at(-4.5, -7.5)], stroke);
+        }
+        Icon::Copy => {
+            rect(-4.5, -2.5, 10.5, 10.5, 2.0);
+            painter.line(vec![at(-6.5, 3.5), at(-6.5, -6.0), at(3.0, -6.0)], stroke);
+        }
+        Icon::Check => {
+            painter.line(vec![at(-5.5, 0.2), at(-1.8, 3.9), at(5.5, -3.8)], Stroke::new(1.8, color));
         }
         Icon::HandBack => {
             painter.line(vec![at(-6.0, -2.0), at(4.0, -2.0), at(7.0, 1.0), at(4.0, 4.0), at(-1.0, 4.0)], stroke);
@@ -479,6 +488,30 @@ pub fn chip(ui: &mut Ui, text: &str, tone: Tone) -> Response {
     ui.painter().rect_filled(rect, 10.5, fill);
     ui.painter().galley(pos2(rect.left() + 7.0, rect.center().y - galley.size().y / 2.0), galley, ink);
     response
+}
+
+/// Copies `text` when clicked; for a moment after, shows a check mark and 已复制 (`label` otherwise, beside a copy icon).
+/// `size` is the label's text size.
+pub fn copy_action(ui: &mut Ui, label: &str, text: &str, size: f32, ink: Color32) -> Response {
+    let colors = Palette::get(ui);
+    let id = ui.next_auto_id().with("copied");
+    let now = ui.input(|input| input.time);
+    let copied = ui.data(|data| data.get_temp::<f64>(id)).is_some_and(|at| now - at < 1.6);
+    if copied { ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)); }
+    let (shown, color) = if copied { ("已复制", colors.success) } else { (label, ink) };
+    let galley = ui.painter().layout_no_wrap(shown.to_owned(), FontId::proportional(size), color);
+    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 38.0, (galley.size().y + 10.0).max(28.0)), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect(rect, 7.0, colors.hover, if response.has_focus() { Stroke::new(1.0, colors.accent) } else { Stroke::NONE }, StrokeKind::Inside);
+    }
+    ui.painter().galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0), galley, color);
+    paint_icon(ui, if copied { Icon::Check } else { Icon::Copy }, pos2(rect.right() - 15.0, rect.center().y), if copied { colors.success } else { colors.muted });
+    if response.clicked() {
+        ui.ctx().copy_text(text.to_owned());
+        ui.data_mut(|data| data.insert_temp(id, now));
+    }
+    response.on_hover_text("复制")
 }
 
 /// A quiet action inside a row: text that tints on hover (退出登录, 作废, 刷新), red when it removes something.

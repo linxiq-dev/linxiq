@@ -316,7 +316,7 @@ export class OwnerControl {
       return this.account[method](params)
     }
     // The browsers here (the tray's 浏览器 window, `linxiq browsers`): browsers, browserInstall { brand, profile }, browsersWindow.
-    if (['browsers', 'browserInstall', 'browserAdopt', 'browsersWindow', 'browserSignIns', 'browserSync'].includes(method)) {
+    if (['browsers', 'browserInstall', 'browserAdopt', 'browsersWindow'].includes(method)) {
       if (!this.browsers) throw new Error('Browsers are not available')
       return this.browsers[method](params)
     }

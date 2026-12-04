@@ -32,7 +32,7 @@
 //! remembered (prefs.rs).
 //!
 //!   linxiq-view signin     the account window: sign in, sign up, reset a password, sign out (signin.rs)
-//!   linxiq-view browsers   the browsers window: the extension in each browser here, 登录同步 (browsers.rs)
+//!   linxiq-view browsers   the browsers window: the extension in each browser here (browsers.rs)
 //!   linxiq-view banner     remote assistance above the other windows: a request to allow, who assists (banner.rs)
 mod bar;
 mod capture;

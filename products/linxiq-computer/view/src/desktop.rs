@@ -104,6 +104,9 @@ pub struct Desktop {
     /// The 连接协助 card: someone else's device code (or an invite code) and its password.
     assist_code: String,
     assist_password: String,
+    /// The 连接协助 popover is open; a connection made closes it.
+    connect_open: bool,
+    connect_done: bool,
     appearance: Appearance,
     wake_at: Option<Instant>,
 }
@@ -137,6 +140,8 @@ impl Desktop {
             assist: Assist::default(),
             assist_code: String::new(),
             assist_password: String::new(),
+            connect_open: false,
+            connect_done: false,
             appearance: Appearance::load(),
             wake_at: None,
         }
@@ -231,6 +236,7 @@ impl Desktop {
                         Some("assist-connect") => {
                             self.assist_code.clear();
                             self.assist_password.clear();
+                            self.connect_done = true;
                         }
                         _ => {}
                     }
@@ -270,18 +276,39 @@ impl Desktop {
         let colors = Palette::get(ui);
         let focus_search =
             ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+        let signed_out = status["configured"] == false || status["accountRequired"] == true;
+        let guest = status["guest"] == true;
+        let assist = status["assist"]["available"] == true && (!signed_out || guest);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("我的设备")
-                    .color(colors.ink)
-                    .size(24.0)
-                    .strong(),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if panel::icon_button(ui, Icon::Settings, "设置", false).clicked() {
-                    self.switch_page(&self.settings_page.clone());
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("我的设备")
+                        .color(colors.ink)
+                        .size(24.0)
+                        .strong(),
+                );
+                // This computer's device code, for whoever helps it: a click copies it.
+                if let Some(code) = status["assist"]["code"].as_str().filter(|_| assist) {
+                    let digits: String = code.chars().filter(char::is_ascii_digit).collect();
+                    ui.add_space(-4.0);
+                    ui.horizontal(|ui| {
+                        // Its text in line with the heading (the hover background reaches out to the left).
+                        ui.add_space(-8.0);
+                        panel::copy_action(ui, &format!("本机设备码 {code}"), &digits, 13.0, colors.muted);
+                    });
                 }
-                self.device_search(ui, focus_search);
+            });
+            // The controls in one row beside the heading, whatever the subtitle under it.
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
+                    if panel::icon_button(ui, Icon::Settings, "设置", false).clicked() {
+                        self.switch_page(&self.settings_page.clone());
+                    }
+                    if assist {
+                        self.connect_button(ui);
+                    }
+                    self.device_search(ui, focus_search);
+                });
             });
         });
         ui.add_space(12.0);
@@ -307,23 +334,16 @@ impl Desktop {
             let request = if help["side"] == "target" { json!({"requestId":help["id"],"revision":help["revision"]}) } else { json!({"requestId":null}) };
             self.action("handback", request);
         }
-        let signed_out = status["configured"] == false || status["accountRequired"] == true;
-        let guest = status["guest"] == true;
         if signed_out {
-            line(ui, 34.0, |ui| {
-                ui.label(if guest { "未登录也能用设备码帮别人连接，或把本机设备码告诉帮你的人。登录后可以连接自己账号里的设备。" } else { "登录灵栖后可以连接账号中的设备。" });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if panel::action(ui, "登录灵栖", !guest, true).clicked() {
-                        self.switch_page("account");
-                    }
-                });
+            // Signed out (or a guest, who can still help and be helped with the device code above).
+            ui.add_space(48.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("登录后显示你账号里的设备").color(colors.muted).size(14.0));
+                ui.add_space(8.0);
+                if panel::action(ui, "登录灵栖", true, true).clicked() {
+                    self.switch_page("account");
+                }
             });
-        }
-        if (!signed_out || guest) && status["assist"]["available"] == true {
-            self.connect_card(ui, status);
-            ui.add_space(8.0);
-        }
-        if signed_out {
         } else if let Some(error) = state["listError"].as_str() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(error).weak());
@@ -396,13 +416,8 @@ impl Desktop {
                             && !signed_out
                             && state["listError"].is_null()
                         {
-                            let message = if query.is_empty() {
-                                "在另一台电脑安装灵栖并登录同一账号，设备会显示在这里。"
-                            } else {
-                                "没有匹配的设备。"
-                            };
                             ui.add_space(22.0);
-                            ui.label(RichText::new(message).weak());
+                            ui.label(RichText::new(if query.is_empty() { "还没有其他设备" } else { "没有匹配的设备" }).weak());
                         }
                         ui.spacing_mut().item_spacing.y = 0.0;
                         if !assisted.is_empty() {
@@ -724,43 +739,44 @@ impl Desktop {
         ui.separator();
     }
 
-    /// 连接协助: someone else's device code and temporary password, or the one-time code they sent.
-    fn connect_card(&mut self, ui: &mut Ui, status: &Value) {
-        let colors = Palette::get(ui);
-        let pending = self.pending.is_some();
-        let digits: String = self.assist_code.chars().filter(char::is_ascii_digit).collect();
-        let by_code = !self.assist_code.contains('-') || digits.len() == self.assist_code.trim().len();
-        panel::card(ui, false, |ui| {
-            line(ui, 26.0, |ui| {
-                ui.label(RichText::new("连接协助").color(colors.ink).size(14.0).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(code) = status["assist"]["code"].as_str() {
-                        if panel::link_action(ui, &format!("本机 {code}"), ActionTone::Secondary, true)
-                            .on_hover_text("本机的设备码和临时密码在「远程协助」里")
-                            .clicked()
-                        {
-                            self.switch_page("assist");
-                        }
-                    }
-                });
-            });
-            ui.label(RichText::new("帮别人：输入对方屏幕上的设备码和临时密码，或对方发来的一次性协助码。").weak().size(12.0));
-            ui.add_space(2.0);
+    /// 连接协助, beside the search: someone else's device code and temporary password, or the one-time code they sent,
+    /// in a small popover. The password field shows only for a device code (digits); a one-time code needs none.
+    fn connect_button(&mut self, ui: &mut Ui) {
+        let button = panel::icon_button(ui, Icon::Connect, "连接协助", self.connect_open);
+        let popup = egui::Popup::from_toggle_button_response(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(6.0);
+        let id = popup.get_id();
+        if std::mem::take(&mut self.connect_done) { egui::Popup::close_id(ui.ctx(), id) }
+        let opened = !egui::Popup::is_id_open(ui.ctx(), id);
+        popup.show(|ui| {
+            let colors = Palette::get(ui);
+            let pending = self.pending.is_some();
+            ui.set_width(268.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(RichText::new("连接协助").color(colors.ink).size(14.0).strong());
+            let digits: String = self.assist_code.chars().filter(char::is_ascii_digit).collect();
+            let by_code = digits.len() == self.assist_code.chars().filter(|c| !c.is_whitespace()).count();
+            let code = panel::field(ui, &mut self.assist_code, "设备码或协助码", 268.0, false, !pending);
+            if opened { code.request_focus() }
+            let mut enter = code.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if by_code {
+                let password = panel::field(ui, &mut self.assist_password, "临时密码", 268.0, false, !pending);
+                enter |= password.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            }
+            let ready = !self.assist_code.trim().is_empty() && (!by_code || self.assist_password.trim().len() == 6);
             ui.horizontal(|ui| {
-                let width = ((ui.available_width() - 150.0) / 2.0).clamp(120.0, 230.0);
-                panel::field(ui, &mut self.assist_code, "设备码 / 协助码", width, false, !pending);
-                if by_code {
-                    panel::field(ui, &mut self.assist_password, "临时密码", (width * 0.7).max(110.0), false, !pending);
-                }
-                let ready = !self.assist_code.trim().is_empty() && (!by_code || self.assist_password.trim().len() == 6);
-                if panel::device_action(ui, Icon::Connect, "连接", ActionTone::Primary, ready && !pending).clicked() {
+                if (panel::device_action(ui, Icon::Connect, "连接", ActionTone::Primary, ready && !pending).clicked() || enter) && ready && !pending {
                     self.action("assist-connect", json!({ "code": self.assist_code.trim(), "password": if by_code { self.assist_password.trim() } else { "" } }));
                 }
+                if pending {
+                    ui.spinner();
+                    ui.label(RichText::new("正在连接…").weak().size(12.0));
+                }
             });
-            if pending && self.state["status"]["assist"].is_object() {
-                ui.label(RichText::new("正在连接…对方如果打开了「连接前需要我确认」，要等他点允许。").weak().size(12.0));
-            }
         });
+        self.connect_open = egui::Popup::is_id_open(ui.ctx(), id);
     }
 
     /// Invites someone made for this account: taken from here, once.
@@ -935,7 +951,10 @@ impl Desktop {
                         });
                     }
                 }
-                "clients" | "organizations" | "invites" => self.manage.draw(ui),
+                "clients" | "organizations" | "invites" => {
+                    self.manage.draw(ui);
+                    if let Some(page) = self.manage.goto.take() { self.switch_page(page) }
+                }
                 "assist" => self.assist.draw(ui),
                 "browsers" => self.browsers.draw(ui),
                 "access" => {
@@ -1113,7 +1132,7 @@ impl Desktop {
     fn connections(&mut self, ui: &mut Ui, status: &Value) {
         let empty = |key: &str| status[key].as_array().is_none_or(Vec::is_empty);
         if empty("controllers") && empty("blocked") {
-            ui.label("当前没有已连接或临时阻止的主控。");
+            ui.label(RichText::new("暂无连接").weak());
         }
         for peer in status["controllers"].as_array().into_iter().flatten() {
             ui.label(format!("{} · 已连接", text(peer, "name")));
@@ -1273,18 +1292,14 @@ fn native_general(ui: &mut Ui, state: &Value) {
             }
         });
     }
-    #[cfg(windows)]
-    ui.label(if state["service"] == true {
-        "Windows 服务版随系统启动。"
-    } else if state["lab"] == true {
-        "从开始菜单启动灵栖联调版。"
-    } else {
-        "由 Windows 管理启动项。"
-    });
-    #[cfg(not(windows))]
+    // Elsewhere the system starts it: the Windows service with Windows, the lab build from Start.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let how = if state["service"] == true { "随系统启动" } else if state["lab"] == true { "从开始菜单启动" } else { "由系统管理" };
+        setting_row(ui, "自动启动", |ui| { ui.label(RichText::new(how).weak()); });
+    }
+    #[cfg(target_os = "macos")]
     let _ = state;
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    ui.label("由系统管理启动项。");
 }
 
 impl ApplicationHandler<Event> for Desktop {
@@ -1500,8 +1515,8 @@ mod theme_tests {
         let studio = y("STUDIO-PC").expect("shared computer");
         assert!(own < section && section < lab && lab < lab_mac && lab_mac < design && design < studio);
         assert!(y("· 仅查看").is_some() && y("· 可控制").is_some());
-        // The account's own list does not tell people to install linxiq when it has a computer.
-        assert!(y("在另一台电脑安装灵栖并登录同一账号，设备会显示在这里。").is_none());
+        // The account's own list shows no empty state when it has a computer.
+        assert!(y("还没有其他设备").is_none());
     }
 
     #[test]
@@ -1615,6 +1630,12 @@ mod ui_preview {
     }
 
     fn render_with(name: &str, page: &str, dark: bool, size: egui::Vec2, prepare: impl FnOnce(&mut Desktop)) {
+        render_clicking(name, page, dark, size, prepare, None)
+    }
+
+    /// As render_with, after clicking the control labelled `click` (a popover, a menu).
+    fn render_clicking(name: &str, page: &str, dark: bool, size: egui::Vec2, prepare: impl FnOnce(&mut Desktop), click: Option<&str>) {
+        use egui_kittest::kittest::Queryable;
         let Some(folder) = std::env::var_os("LINXIQ_UI_PREVIEW") else { return };
         let mut desktop = Desktop::model();
         desktop.page = page.into();
@@ -1647,6 +1668,10 @@ mod ui_preview {
                 desktop.draw(ui)
             });
         harness.run_steps(4);
+        if let Some(label) = click {
+            harness.get_by_label(label).click();
+            harness.run_steps(4);
+        }
         let image = harness.render().expect("render");
         let path = std::path::Path::new(&folder).join(format!("{name}-{}.png", if dark { "dark" } else { "light" }));
         image.save(&path).expect("save");
@@ -1673,6 +1698,7 @@ mod ui_preview {
                     "permissions": { "mode": "control", "files": true, "commands": true, "agents": true }, "redeemBy": now + hour, "sessionMinutes": 60 }]);
             };
             render_with("devices-assist", "devices", dark, egui::vec2(760.0, 640.0), assisting);
+            render_clicking("devices-connect", "devices", dark, egui::vec2(760.0, 480.0), assisting, Some("连接协助"));
             render_with("devices-assist-narrow", "devices", dark, egui::vec2(560.0, 640.0), assisting);
             // Signed in to no account: a guest, who can still help and be helped.
             render_with("devices-guest", "devices", dark, egui::vec2(760.0, 480.0), |desktop| {

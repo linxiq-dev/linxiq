@@ -125,7 +125,6 @@ impl Assist {
 
     /// The device code and its password, large enough to read out over the phone.
     fn code(&mut self, ui: &mut Ui, state: &Value, busy: bool) {
-        let colors = Palette::get(ui);
         let enabled = state["enabled"] != false;
         panel::card(ui, true, |ui| {
             // Side by side in a wide window, one under the other in a narrow one.
@@ -139,17 +138,10 @@ impl Assist {
                 ui.add_space(6.0);
                 self.password_block(ui, state, busy, enabled);
             }
-            ui.add_space(4.0);
-            let note = if !enabled {
-                ("已关闭设备码连接：别人现在不能用设备码和密码连进来，一次性协助码照常可用。", colors.warning)
-            } else if state["confirm"] == true {
-                ("对方输入设备码和临时密码后，要你在这台电脑上点「允许」才能连上。密码用过一次就自动更换。", colors.muted)
-            } else {
-                ("对方在灵栖里输入设备码和临时密码就能连上，不需要登录账号。密码用过一次就自动更换。", colors.muted)
-            };
-            ui.label(RichText::new(note.0).color(note.1).size(12.0));
-            ui.label(RichText::new("只告诉你信任的人。有人自称客服、警察或银行，在电话、短信里要你的设备码和密码，都是诈骗。")
-                .color(colors.warning).size(12.0));
+            if !enabled {
+                ui.add_space(4.0);
+                panel::chip(ui, "设备码连接已关闭", panel::Tone::Warning);
+            }
         });
     }
 
@@ -164,9 +156,8 @@ impl Assist {
                 if panel::link_action(ui, if self.reveal { "隐藏" } else { "显示" }, ActionTone::Secondary, true).clicked() {
                     self.reveal = !self.reveal;
                 }
-                if panel::link_action(ui, "复制", ActionTone::Secondary, true).clicked() {
-                    ui.ctx().copy_text(password.to_owned());
-                }
+                panel::copy_action(ui, "复制", password, 13.0, colors.muted)
+                    .on_hover_text("只发给你信任的人：自称客服、警察、银行来要密码的都是诈骗");
             }
             if panel::link_action(ui, "换一个", ActionTone::Secondary, !busy).clicked() {
                 self.send(json!({ "type": "rotate" }));
@@ -200,11 +191,8 @@ impl Assist {
     fn sessions(&mut self, ui: &mut Ui, state: &Value, busy: bool) {
         let colors = Palette::get(ui);
         let sessions = state["sessions"].as_array().cloned().unwrap_or_default();
+        if sessions.is_empty() { return }
         panel::section(ui, &format!("正在协助 · {}", sessions.len()));
-        if sessions.is_empty() {
-            ui.label(RichText::new("现在没有人在协助这台电脑。").weak().size(12.0));
-            return;
-        }
         for session in &sessions {
             let id = text(session, "grantId").to_owned();
             line(ui, 44.0, |ui| {
@@ -257,7 +245,6 @@ impl Assist {
             egui::Frame::new().fill(colors.sidebar).corner_radius(8.0).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 editing.edit(ui);
-                ui.label(RichText::new("终端和 AI 操作能直接改动这台电脑，只在需要时打开。一次性协助码另外选权限。").weak().size(12.0));
                 ui.horizontal(|ui| {
                     if panel::device_action(ui, Icon::Shield, "保存", ActionTone::Primary, !busy).clicked() {
                         self.send(json!({ "type": "settings", "permissions": editing.json() }));
@@ -277,9 +264,6 @@ impl Assist {
         let colors = Palette::get(ui);
         panel::section(ui, "一次性协助码");
         panel::card(ui, false, |ui| {
-            ui.label(RichText::new("生成一个只能用一次的协助码发给对方，不用告诉他密码；也可以发给 AI（如 Claude Code、Codex），让它连上来帮你排查问题。")
-                .weak().size(12.0));
-            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("权限").weak().size(12.0));
                 for (key, label, _) in PRESETS {
@@ -292,11 +276,11 @@ impl Assist {
             } else if let Some((_, _, preset)) = PRESETS.iter().find(|(key, _, _)| *key == self.preset) {
                 ui.label(RichText::new(rights(&preset.json())).weak().size(12.0));
             }
-            panel::field(ui, &mut self.recipient, "只给这个账号用（对方的邮箱，可选）", fit(ui, 0.0, 320.0), false, !busy);
+            panel::field(ui, &mut self.recipient, "对方邮箱（可选，只给这个账号用）", fit(ui, 0.0, 320.0), false, !busy);
             ui.horizontal(|ui| {
-                choose(ui, "redeem", "内有效", &mut self.redeem, &REDEEM);
-                ui.add_space(6.0);
-                choose(ui, "session", "后自动结束", &mut self.session, &SESSION);
+                choose(ui, "redeem", "有效期", &mut self.redeem, &REDEEM);
+                ui.add_space(10.0);
+                choose(ui, "session", "最长连接", &mut self.session, &SESSION);
             });
             if panel::device_action(ui, Icon::Ticket, "生成协助码", ActionTone::Primary, !busy).clicked() {
                 let permissions = if self.preset == "custom" { self.custom } else {
@@ -314,21 +298,17 @@ impl Assist {
                 let code = text(created, "code");
                 ui.label(RichText::new(code).monospace().size(20.0).strong().color(colors.ink));
                 line(ui, 30.0, |ui| {
-                    if panel::link_action(ui, "复制", ActionTone::Primary, true).clicked() {
-                        ui.ctx().copy_text(code.to_owned());
-                    }
-                    if panel::link_action(ui, "复制给 AI 的话", ActionTone::Secondary, true).clicked() {
-                        ui.ctx().copy_text(format!("请用灵栖的 link_assist 工具，以一次性协助码 {code} 连接我的电脑，帮我排查问题。"));
-                    }
+                    panel::copy_action(ui, "复制", code, 13.0, colors.accent);
+                    panel::copy_action(ui, "复制给 AI", &format!("请用灵栖的 link_assist 工具，以一次性协助码 {code} 连接我的电脑，帮我排查问题。"), 13.0, colors.muted)
+                        .on_hover_text("复制一句话，贴给 Claude Code、Codex 等 AI");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if panel::link_action(ui, "关闭", ActionTone::Secondary, true).clicked() {
                             self.send(json!({ "type": "dismiss" }));
                         }
                     });
                 });
-                let only = created["recipient"].as_str().map(|email| format!("只能由 {email} 的灵栖使用，对方在「我的设备」里能直接看到；")).unwrap_or_default();
-                ui.label(RichText::new(format!("只显示这一次。{only}对方在灵栖「我的设备 → 连接协助」里填写，或交给 AI 用；{}，连上后最长 {} 分钟。",
-                    until(created["redeemBy"].as_u64()), created["sessionMinutes"].as_u64().unwrap_or(120))).weak().size(12.0));
+                let only = created["recipient"].as_str().map(|email| format!(" · 仅 {email}")).unwrap_or_default();
+                ui.label(RichText::new(format!("{}{only} · 只显示这一次", until(created["redeemBy"].as_u64()))).weak().size(12.0));
             });
         }
     }
@@ -336,10 +316,8 @@ impl Assist {
     fn invites(&mut self, ui: &mut Ui, state: &Value, busy: bool) {
         let colors = Palette::get(ui);
         let invites = state["invites"].as_array().cloned().unwrap_or_default();
+        if invites.is_empty() { return }
         panel::section(ui, &format!("未使用的协助码 · {}", invites.len()));
-        if invites.is_empty() {
-            ui.label(RichText::new("没有未使用的协助码。").weak().size(12.0));
-        }
         for invite in &invites {
             let id = text(invite, "id").to_owned();
             line(ui, 44.0, |ui| {
@@ -372,9 +350,7 @@ fn code_block(ui: &mut Ui, state: &Value) {
     line(ui, 40.0, |ui| {
         let code = text(state, "codeText");
         ui.label(RichText::new(code).monospace().size(26.0).strong().color(colors.ink));
-        if panel::link_action(ui, "复制", ActionTone::Secondary, true).clicked() {
-            ui.ctx().copy_text(code.replace(' ', ""));
-        }
+        panel::copy_action(ui, "复制", &code.replace(' ', ""), 13.0, colors.muted);
     });
 }
 
@@ -418,11 +394,14 @@ fn text_block(ui: &mut Ui, reserve: f32, title: RichText, detail: RichText) {
 /// A choice of minutes, read with its label after it (“1 小时 内有效”).
 fn choose(ui: &mut Ui, id: &str, label: &str, value: &mut u32, options: &[(u32, &str)]) {
     let selected = options.iter().find(|(minutes, _)| minutes == value).map_or("", |(_, text)| text);
-    egui::ComboBox::new(("assist-choose", id), RichText::new(label).weak().size(12.0)).selected_text(selected).width(80.0).show_ui(ui, |ui| {
+    ui.label(RichText::new(label).weak().size(12.0));
+    let shown = egui::ComboBox::from_id_salt(("assist-choose", id)).selected_text(selected).width(80.0).show_ui(ui, |ui| {
         for (minutes, text) in options {
             ui.selectable_value(value, *minutes, *text);
         }
     });
+    let name = format!("{label} {selected}");
+    shown.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &name));
 }
 
 /// A setting: its label on the left, its control on the right.
@@ -466,7 +445,7 @@ mod tests {
             "created": { "code": "abcde-fghjk-mnpqr-stuvw", "redeemBy": now + 3_600_000, "sessionMinutes": 120 } });
         let texts = texts(state, 560.0);
         for expected in ["482 913 576", "••••••", "MacBook（未登录） 请求连接这台电脑", "允许", "拒绝", "HOME-PC-claude-code（AI）",
-            "结束协助", "连接前需要我确认", "abcde-fghjk-mnpqr-stuvw", "复制给 AI 的话", "bob@example.test"] {
+            "结束协助", "连接前需要我确认", "abcde-fghjk-mnpqr-stuvw", "复制给 AI", "只显示这一次", "bob@example.test"] {
             assert!(texts.iter().any(|text| text.contains(expected)), "{expected} missing in {texts:?}");
         }
         assert!(!texts.iter().any(|text| text.contains("k7m2px")), "the password shows only when asked");

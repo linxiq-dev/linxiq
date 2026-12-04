@@ -31,11 +31,13 @@ pub struct Manage {
     /// The client, invite or organization a second click confirms (退出登录、作废、退出组织).
     confirm: Option<String>,
     share: Option<Share>,
+    /// A page to go to (共享到组织 with no organization yet → 组织; this computer's 退出登录 → 账户), taken by the window.
+    pub goto: Option<&'static str>,
 }
 
 impl Manage {
     pub fn new(tab: &'static str) -> Self {
-        Self { tab, state: None, password: String::new(), account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None }
+        Self { tab, state: None, password: String::new(), account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None, goto: None }
     }
 
     pub fn line(&mut self, message: Value) {
@@ -90,8 +92,7 @@ impl Manage {
                 panel::paint_icon(ui, Icon::Shield, rect.center(), colors.accent);
                 ui.label(RichText::new("确认账号密码").color(colors.ink).size(15.0).strong());
             });
-            ui.label(RichText::new("修改账号、组织或共享前需要确认密码。确认后 8 小时内不再询问，密码不会保存在这台电脑上。").weak().size(12.0));
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             if email {
                 panel::field(ui, &mut self.account, "账号邮箱", fit(ui, 0.0, 260.0), false, !busy);
             }
@@ -161,7 +162,11 @@ impl Manage {
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let open = self.share.as_ref().is_some_and(|open| open.device == device_id);
-                            if !organizations.is_empty() && !open {
+                            if organizations.is_empty() {
+                                if panel::link_action(ui, "共享到组织", ActionTone::Primary, !busy).clicked() {
+                                    self.goto = Some("organizations");
+                                }
+                            } else if !open {
                                 let label = if grants.is_empty() { "共享到组织" } else { "管理共享" };
                                 if panel::link_action(ui, label, ActionTone::Primary, !busy).clicked() {
                                     let first = grants.first().map(|grant| text(grant, "organizationId").to_owned())
@@ -186,9 +191,6 @@ impl Manage {
             });
             ui.add_space(10.0);
         }
-        if organizations.is_empty() && !devices.is_empty() {
-            ui.label(RichText::new("还没有加入组织。要把电脑共享给别人，先在「组织」里创建或加入一个组织。").weak().size(12.0));
-        }
     }
 
     /// One client on a device: its kind, presence and version; 退出登录 on the right.
@@ -199,7 +201,10 @@ impl Manage {
             ui.add_space(42.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if client["own"] == true {
-                    ui.label(RichText::new("在「账户」里退出").weak().size(12.0));
+                    // This computer's own linxiq signs out where it signed in.
+                    if panel::link_action(ui, "退出登录", ActionTone::Secondary, !busy).clicked() {
+                        self.goto = Some("account");
+                    }
                 } else if self.confirm.as_deref() == Some(id.as_str()) {
                     if panel::link_action(ui, "取消", ActionTone::Secondary, true).clicked() {
                         self.confirm = None;
@@ -278,7 +283,6 @@ impl Manage {
                     ui.checkbox(&mut open.agents, "Agent 操作");
                 }
             });
-            ui.label(RichText::new("组织里的其他成员会在他们的设备列表里看到这台电脑，按这里的权限连接。").weak().size(12.0));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let shared = grants.iter().any(|grant| grant["organizationId"] == open.organization.as_str());
@@ -329,8 +333,6 @@ impl Manage {
             });
         });
         if organizations.is_empty() {
-            ui.add_space(8.0);
-            ui.label(RichText::new("还没有加入任何组织。可以创建一个，或者用别人发来的邀请链接加入。").weak());
             return;
         }
         panel::section(ui, "我的组织");
@@ -388,7 +390,7 @@ impl Manage {
             panel::section(ui, "共享的设备");
             let devices = detail["devices"].as_array().cloned().unwrap_or_default();
             if devices.is_empty() {
-                ui.label(RichText::new("还没有成员共享设备。").weak().size(12.0));
+                ui.label(RichText::new("暂无").weak().size(12.0));
             }
             for device in &devices {
                 line(ui, 32.0, |ui| {
@@ -448,13 +450,11 @@ impl Manage {
                         line(ui, 26.0, |ui| {
                             ui.add(egui::Label::new(RichText::new(text(link, "url")).monospace().size(12.0)).truncate());
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if panel::link_action(ui, "复制", ActionTone::Primary, true).clicked() {
-                                    ui.ctx().copy_text(text(link, "url").to_owned());
-                                }
+                                panel::copy_action(ui, "复制", text(link, "url"), 13.0, colors.accent);
                             });
                         });
                     });
-                    ui.label(RichText::new(format!("对方在灵栖客户端「组织」里粘贴这个链接加入；{}。", until(link["expiresAt"].as_u64()))).weak().size(12.0));
+                    ui.label(RichText::new(until(link["expiresAt"].as_u64())).weak().size(12.0));
                 }
             }
         });
@@ -471,8 +471,6 @@ impl Manage {
         };
         self.heading(ui, &count, busy);
         panel::card(ui, false, |ui| {
-            ui.label(RichText::new("邀请码只能用一次。对方用它注册自己的灵栖账号；要一起使用组织共享的电脑，注册后再到「组织」里加入。").weak().size(12.0));
-            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 panel::field(ui, &mut self.email, "限定邮箱（可选）", fit(ui, 250.0, 260.0), false, !busy && !full);
                 ui.label(RichText::new("有效").weak().size(12.0));
@@ -483,7 +481,7 @@ impl Manage {
                 }
             });
             if full {
-                ui.label(RichText::new(format!("未使用的邀请码最多 {} 个，作废不用的或等对方注册后可以再生成。", limit.unwrap_or(0))).color(colors.warning).size(12.0));
+                ui.label(RichText::new(format!("已有 {} 个未使用的邀请码，作废一个后才能再生成", limit.unwrap_or(0))).color(colors.warning).size(12.0));
             }
         });
         let issued = &state["issued"];
@@ -493,20 +491,22 @@ impl Manage {
                 line(ui, 34.0, |ui| {
                     ui.label(RichText::new(text(issued, "code")).monospace().size(20.0).strong().color(colors.ink));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if panel::link_action(ui, "复制", ActionTone::Primary, true).clicked() {
-                            ui.ctx().copy_text(text(issued, "code").to_owned());
-                        }
+                        panel::copy_action(ui, "复制", text(issued, "code"), 13.0, colors.accent);
                     });
                 });
-                let only = issued["email"].as_str().map(|email| format!("，只能用 {email} 注册")).unwrap_or_default();
-                ui.label(RichText::new(format!("只显示这一次。对方在灵栖客户端「账户 → 注册」里填写，或打开 {} 注册{only}；{}。",
-                    text(state, "signupUrl"), until(issued["expiresAt"].as_u64()))).weak().size(12.0));
+                line(ui, 28.0, |ui| {
+                    let only = issued["email"].as_str().map(|email| format!(" · 仅 {email}")).unwrap_or_default();
+                    ui.label(RichText::new(format!("{}{only} · 只显示这一次", until(issued["expiresAt"].as_u64()))).weak().size(12.0));
+                    if let Some(url) = state["signupUrl"].as_str() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            panel::copy_action(ui, "复制注册链接", url, 12.0, colors.muted).on_hover_text(url);
+                        });
+                    }
+                });
             });
         }
+        if invites.is_empty() { return }
         panel::section(ui, "我发出的邀请");
-        if invites.is_empty() {
-            ui.label(RichText::new("没有未使用的邀请。").weak().size(12.0));
-        }
         for invite in &invites {
             let id = text(invite, "inviteId").to_owned();
             let row = ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 40.0), Layout::left_to_right(Align::Center), |ui| {
@@ -666,11 +666,11 @@ mod tests {
                   "share": { "deviceId": "h", "organizations": [{ "organizationId": "org", "organizationName": "设计组",
                     "permissions": { "mode": "control", "files": true, "commands": false, "agents": false } }] } }] });
         let shown = texts(state, "clients", 520.0);
-        for expected in ["2 台设备 · 3 个客户端", "MacBook", "本机", "Codex", "HOME-PC", "设计组 · 可控制", "确认账号密码", "退出登录", "共享到组织", "在「账户」里退出"] {
+        for expected in ["2 台设备 · 3 个客户端", "MacBook", "本机", "Codex", "HOME-PC", "设计组 · 可控制", "确认账号密码", "退出登录", "共享到组织"] {
             assert!(shown.iter().any(|text| text == expected), "missing {expected}: {shown:?}");
         }
-        // This computer's own linxiq signs out from the account page, not here: one 退出登录 for Codex, one for HOME-PC.
-        assert_eq!(shown.iter().filter(|text| *text == "退出登录").count(), 2);
+        // Codex and HOME-PC sign out here; this computer's own linxiq goes to the account page to sign out.
+        assert_eq!(shown.iter().filter(|text| *text == "退出登录").count(), 3);
     }
 
     #[test]

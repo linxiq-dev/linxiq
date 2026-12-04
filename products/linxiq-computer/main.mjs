@@ -86,7 +86,7 @@ import { createPointers } from './pointer.js'
 import { browserHint, browserPids, checkUpload, FOREGROUND_IN_BROWSERS, withDesktop } from './browser-desktop.js'
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
-import { createBrowsersPage, DEFAULT_SITES } from './browsers-window.js'
+import { createBrowsersPage } from './browsers-window.js'
 import { desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
 import { createScreenHost } from './screen-host.js'
 import { createDesktopViewer } from './viewer.js'
@@ -1188,13 +1188,9 @@ async function start() {
         } finally { installing.delete(id) }
       },
     }
-    // Browser management in the device panel, including extension installation and login sync.
-    browsersPage = createBrowsersPage({ hub: browsers, list: () => control.browsers.browsers(), install: request => control.browsers.browserInstall(request),
-      sites: () => Array.isArray(settings.browserSites) && settings.browserSites.length ? settings.browserSites : DEFAULT_SITES, log: line => console.log(line) })
+    // Browser management in the device panel: the extension in each browser.
+    browsersPage = createBrowsersPage({ list: () => control.browsers.browsers(), install: request => control.browsers.browserInstall(request), log: line => console.log(line) })
     control.browsers.browsersWindow = () => desktopWindow.show('browsers')
-    // The same from the command line (`linxiq browsers signins | sync <site> <from> <to,…>`).
-    control.browsers.browserSignIns = () => browsersPage.signIns()
-    control.browsers.browserSync = async ({ site, from, to } = {}) => ({ result: await browsersPage.sync(String(site ?? ''), String(from ?? ''), Array.isArray(to) ? to.map(String) : []) })
     // A new linxiq version brings a new extension: the folders it installed get the new files and reload.
     const newerVersion = (a, b) => {
       const parts = version => String(version ?? '').split(/[.-]/).map(part => Number.parseInt(part, 10) || 0)
@@ -1533,8 +1529,6 @@ else if (command === 'browsers') {
   try {
     const reply = action === 'install' ? await requestControl('browserInstall', { brand, profile: profile || 'Default' }, home, 180_000)
       : action === 'adopt' ? await requestControl('browserAdopt', { brand, profile: profile || 'Default', folder: positional[3] }, home, 30_000)
-      : action === 'signins' ? await requestControl('browserSignIns', {}, home, 30_000)
-      : action === 'sync' ? await requestControl('browserSync', { site: positional[1], from: positional[2], to: String(positional[3] ?? '').split(',').filter(Boolean) }, home, 60_000)
       : await requestControl('browsers', {}, home, 10_000)
     if (reply === null) fail('linxiq is not running on this computer')
     console.log(JSON.stringify(reply, null, 2))
@@ -1711,4 +1705,4 @@ else if (command === 'reload') await withController(async link => {
   }
   console.log(`${computer.name}/${browser.name}: not back within a minute`); process.exitCode = 1
 })
-else { console.log('Usage: linxiq login | logout | join | replace-device <offline-registration-id> | assist [<code> [<password>]] | start | daemon | status | drivers | connect | devices [--describe] | tools <device> <connector> | call <device> <connector> <tool> [<json>] [--out <dir>] | screen <device> take|release|state [--screen <screen>] [--hold <seconds>] | update <device> <setup.exe> | reload <computer>/<browser> | browsers [install <brand> [profile] | adopt <brand> <profile> <folder> | signins | sync <site> <from> <to,…>]'); process.exitCode = command ? 1 : 0 }
+else { console.log('Usage: linxiq login | logout | join | replace-device <offline-registration-id> | assist [<code> [<password>]] | start | daemon | status | drivers | connect | devices [--describe] | tools <device> <connector> | call <device> <connector> <tool> [<json>] [--out <dir>] | screen <device> take|release|state [--screen <screen>] [--hold <seconds>] | update <device> <setup.exe> | reload <computer>/<browser> | browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]'); process.exitCode = command ? 1 : 0 }

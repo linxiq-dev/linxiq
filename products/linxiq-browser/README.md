@@ -7,7 +7,7 @@ example-pc/Edge), under the computer's owner switches, pause, record and screen 
 
 - `src/link.js`: the local connection to linxiq (WebSocket on loopback, products/linxiq-computer/browsers.js), with the
   token from the link.json linxiq wrote next to the extension; calls in, answers and screen events out.
-- `src/cookies.js`: sign-ins of sites (cookies) for linxiq's 登录同步; only linxiq on this computer calls it.
+- `src/cookies.js`: sign-ins of sites (cookies), once for linxiq's 登录同步 (removed in linxiq 0.10.21); nothing calls it now: remove it and the `cookies` permission with the next extension version.
 - `src/device.js`: the methods controllers call (`link.mcp`, `deviceTools/capabilities`, `link.status`).
 - `src/tool.js`: the `browser` tool, with `device_browser`'s actions and `@e` references; sessions are
   tabs. Each operator (an Agent session, named by linxiq's scheduler with each call) has a tab group of
