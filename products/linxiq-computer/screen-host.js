@@ -21,6 +21,7 @@ import { deviceOperation } from './computer/operations.js'
 import { attachScreenInput, detachScreenInput, screenEngineBinary } from './computer/screen-engine.js'
 import { powerActions, runPower } from './computer/power.js'
 import { RpcError } from 'linxiq-remote'
+import { peerGrant } from './peer-grant.js'
 
 const DEVICE = 'computer:linxiq'
 const SOURCE = /^desktop$/
@@ -43,7 +44,7 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
   const owners = new Map()   // view ID → owner of its video session
   const opener = new Map()   // view ID → connection ID it was opened on
   const viewer = new Map()   // view ID → device ID of the controller watching
-  const sharedFileViews = new Set()
+  const sharedFileViews = new Map()
   let controlled = false     // someone took the screen through a view since the views were last all closed
   screens.subscribe(() => { const state = screens.status('local', 'desktop'); if (state.holder === 'human' && opener.has(state.human?.viewer)) controlled = true })
   /** After a view closed: the remote control is over when none is left. */
@@ -106,9 +107,10 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
       const view = previews.open({ device: DEVICE, source })
       opener.set(view.id, peer.connectionId)
       viewer.set(view.id, peer.deviceId)
-      const permissions = peer.organization?.permissions
-      const fileExchange = permissions?.files === true && filesAllowed()
-      if (fileExchange) sharedFileViews.add(view.id)
+      const grant = peerGrant(peer), permissions = grant?.permissions
+      // An organization share follows the owner's files switch too; an assistance only its own grant.
+      const fileExchange = permissions?.files === true && (grant.kind === 'assist' || filesAllowed())
+      if (fileExchange) sharedFileViews.set(view.id, grant.kind)
       // Live video for the desktop (dsh-screen).
       return { id: view.id, source, kind: view.kind, name: source === 'desktop' ? name : view.name, intervalMs: view.intervalMs,
         actions: permissions ? [] : view.actions, video: source === 'desktop' && Boolean(screenEngineBinary()), platform: process.platform,
@@ -127,7 +129,7 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
       const screen = screenOf(viewId)
       if (request?.paused === true) throw new Error('远控支持接管和交还')
       if (action === 'take' && request.assistance) {
-        if (peer?.organization || opener.get(viewId) !== peer?.connectionId || !screens.help) throw new Error('这条求助已结束或查看器不匹配')
+        if (peerGrant(peer) || opener.get(viewId) !== peer?.connectionId || !screens.help) throw new Error('这条求助已结束或查看器不匹配')
         return { ...await screens.claim(request.assistance, { viewer: viewId, from }), arbitrated: true, viewer: viewId }
       }
       if (action === 'take') return { ...await screens.take('local', screen, { viewer: viewId, from }), arbitrated: true, viewer: viewId }
@@ -135,7 +137,7 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
         const original = screens.state(screens.key('local', screen)).human
         if (screens.help?.viewer === viewId && !request.assistance) throw new Error('请按当前求助交还控制')
         if (request.assistance) {
-          if (peer?.organization || opener.get(viewId) !== peer?.connectionId || screens.help?.ticket !== request.assistance.ticket) throw new Error('此查看器未领取该求助')
+          if (peerGrant(peer) || opener.get(viewId) !== peer?.connectionId || screens.help?.ticket !== request.assistance.ticket) throw new Error('此查看器未领取该求助')
           screens.checkReturn(request.assistance, viewId)
         }
         // Withdraw live input first, so its counts are part of the handback.
@@ -182,7 +184,7 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
     async screenRtcOpen(request, peer) {
       const { viewId, offer, owner = `${Date.now()}:${Math.random()}`, iceServers = [], trickle = false, display, quality } = request ?? {}
       if (typeof owner !== 'string' || owner.length > 120) throw new Error('Invalid video owner')
-      const permissions = peer.organization?.permissions
+      const permissions = peerGrant(peer)?.permissions
       // The video connection carries just media. The separate, authorized input connection handles data channels.
       if (permissions && typeof offer?.sdp === 'string' && /(?:^|[\r\n])[ \t]*m=application(?:[ \t]|$)/i.test(offer.sdp)) throw new Error('组织共享的画面连接只接受音视频')
       const exchangeFiles = !permissions || sharedFileViews.has(viewId)
@@ -251,7 +253,8 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
     assertView(viewId, connectionId) {
       if (opener.get(viewId) !== connectionId) throw new RpcError('SCREEN_FAILED', '这次远程画面已结束')
     },
-    restrictOrganizationFiles() { for (const id of sharedFileViews) close(id, '设备所有者关闭了文件共享') },
+    /** The owner turned files off: organization views that exchanged files close (an assistance keeps its grant). */
+    restrictOrganizationFiles() { for (const [id, kind] of sharedFileViews) if (kind === 'organization') close(id, '设备所有者关闭了文件共享') },
     /** The views (and any control) opened on a connection end with it. */
     closeDesktopViews(reason) { for (const viewId of [...opener.keys()]) close(viewId, reason) },
     peerClosed(connectionId) { for (const [viewId, owner] of opener) if (owner === connectionId) close(viewId, 'The controller disconnected') },

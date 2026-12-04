@@ -55,7 +55,8 @@ import {
   ServerCredentialStore,
   serverStorageDirectory,
 } from 'linxiq-remote'
-import { ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
+import { ASSIST_CAPABILITY, ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
+import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, grantedTool, peerGrant } from './peer-grant.js'
 import { createConnectors } from './connectors.js'
 import { localCapabilities } from './computer/capabilities.js'
 import { closeOperations } from './computer/operations.js'
@@ -356,15 +357,6 @@ async function authorize({ account, password: secret, server, name, previous }) 
   return { settings, host }
 }
 
-const ORGANIZATION_SCREEN_METHODS = new Set([
-  'screenOpen', 'screenFrame', 'screenKeepalive', 'screenClose', 'screenHolder', 'screenInputOpen',
-  'screenRtcFeatures', 'screenRtcOpen', 'screenRtcCandidate', 'screenRtcKeepalive', 'screenRtcClose',
-])
-
-function organizationTool(name, permissions) {
-  return (name === 'computer' && permissions.agents) || (name === 'files' && permissions.files) || (name === 'command' && permissions.commands)
-}
-
 /** A browser's screen journal event as this computer's: its screen named browser:<id>/<session>. */
 function browserEvent(id, event, name) {
   const screen = typeof event?.data?.screen === 'string' ? event.data.screen.replace(/^browser:/, `browser:${id}/`) : `browser:${id}`
@@ -380,12 +372,14 @@ function browserCallMs(message) {
   return Math.min(10 * 60_000, Math.max(120_000, own + 30_000))
 }
 
-function describe(settings, connectors, organization, browsers) {
-  if (organization) {
-    const tools = [...connectors.connectors.get('computer').tools.keys()].filter(name => organizationTool(name, organization.permissions))
+function describe(settings, connectors, grant, browsers) {
+  // Someone from outside the account sees the computer tools it was granted and nothing else.
+  if (grant) {
+    const tools = connectors.toolsFor(grant)
     return { kind: 'device', product: 'linxiq', appVersion: VERSION, platform: platform(),
       capabilities: ['device.host.v1', ...(tools.length ? ['link.mcp.v1'] : [])],
-      connectors: tools.length ? [{ type: 'computer', name: settings.name, tools }] : [] }
+      connectors: tools.length ? [{ type: 'computer', name: settings.name, tools }] : [],
+      ...(grant.kind === 'assist' ? { assist: { endsAt: grant.assist.endsAt, permissions: grant.permissions } } : {}) }
   }
   return {
     kind: 'device',
@@ -591,7 +585,7 @@ async function start() {
     const owner = typeof request?.viewId === 'string' ? browsers.views.get(request.viewId) : undefined
     const match = typeof request?.source === 'string' ? BROWSER_SCREEN.exec(request.source) : null
     if (!owner && !match && name !== 'screenSessions' && name !== 'screenStart') return undefined
-    if (peer.organization) throw new RpcError('PERMISSION_DENIED', '此操作超出组织共享权限')
+    if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', deniedText(peerGrant(peer)))
     const call = (id, method, sent) => browsers.call(id, `deviceTools/${method}`, { request: sent }, peerOf(peer)).catch(error => { throw fromBrowser(error) })
     if (name === 'screenSessions') {
       const lists = await Promise.all(browsers.list().map(async browser => (await call(browser.id, 'screenSessions', {}).catch(() => []))
@@ -620,11 +614,11 @@ async function start() {
     // Closing and keepalives always work; opening, video, input and takeover need the owner's consent.
     async (params, peer) => {
       let request = params?.request
-      const permissions = peer.organization?.permissions
+      const grant = peerGrant(peer), permissions = grant?.permissions
       if (permissions) {
-        if (!ORGANIZATION_SCREEN_METHODS.has(name)
+        if (!FOREIGN_SCREEN_METHODS.has(name)
           || (permissions.mode !== 'control' && (name === 'screenInputOpen' || (name === 'screenHolder' && request?.action === 'take')))) {
-          throw new RpcError('PERMISSION_DENIED', '此操作超出组织共享权限')
+          throw new RpcError('PERMISSION_DENIED', deniedText(grant))
         }
         if (name !== 'screenOpen' && name !== 'screenRtcFeatures') screenHost.assertView(request?.viewId, peer.connectionId)
         if (name === 'screenHolder' && request?.action === 'take') request = { ...request, from: control.peerName(peer.deviceId) }
@@ -826,8 +820,8 @@ async function start() {
     const groupServers = new Map()
     const deviceHost = {
       connectionSource: 'linxiq',
-      describe: peer => describe(settings, connectors, peer.organization, browsers),
-      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
+      describe: peer => describe(settings, connectors, peerGrant(peer), browsers),
+      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
       methods: {
@@ -848,7 +842,7 @@ async function start() {
           const connector = params?.connector, message = params?.message
           // A browser here (browser:<id>): the same owner switches, pause and record as the desktop.
           if (typeof connector === 'string' && connector.startsWith('browser:')) {
-            if (peer.organization) throw new RpcError('PERMISSION_DENIED', '此连接只开放已授权的电脑工具')
+            if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接只开放已授权的电脑工具')
             const id = connector.slice('browser:'.length)
             const session = message?.params?.arguments?.session
           const browser = browsers.list().find(item => item.id === id)
@@ -874,15 +868,17 @@ async function start() {
             } catch (error) { throw toRpcError(fromBrowser(error)) }
           }
           let server = servers.get(connector)
-          if (peer.organization) {
+          const grant = peerGrant(peer)
+          if (grant) {
             if (connector !== 'computer') throw new RpcError('PERMISSION_DENIED', '此连接只开放已授权的电脑工具')
-            const { permissions, grantId } = peer.organization
-            if (message?.method === 'tools/call' && !organizationTool(message.params?.name, permissions)) throw new RpcError('PERMISSION_DENIED', '此工具未获组织授权')
+            if (message?.method === 'tools/call' && !grantedTool(message.params?.name, grant.permissions)) {
+              throw new RpcError('PERMISSION_DENIED', grant.kind === 'assist' ? '此工具不在本次协助的权限内' : '此工具未获组织授权')
+            }
             server = groupServers.get(peer.connectionId)
             if (!server) {
               server = mcpServer({ name: 'linxiq-computer', version: VERSION, connector,
-                tools: () => [...connectors.connectors.get(connector).tools.values()].filter(tool => organizationTool(tool.name, permissions)),
-                call: async (name, args, options) => labelled(await connectors.call(connector, name, args, { ...options, organizationGrantId: grantId }), settings.name),
+                tools: () => connectors.toolEntries(grant),
+                call: async (name, args, options) => labelled(await connectors.call(connector, name, args, { ...options, grantId: grant.grantId, grantKind: grant.kind }), settings.name),
               })
               groupServers.set(peer.connectionId, server)
             }
@@ -921,8 +917,9 @@ async function start() {
         /** What the owner's tray shows, for a controller's device card: online, paused, who operates. Read-only. */
         'link.taskUi': async (params,peer) => {
           control.check(peer)
+          if(peerGrant(peer))throw new RpcError('PERMISSION_DENIED','任务交互需要个人查看器')
           const policy=await peerKind(peer.deviceId,peer.signal)
-          if(policy.agent||peer.organization)throw new RpcError('PERMISSION_DENIED','任务交互需要个人查看器')
+          if(policy.agent)throw new RpcError('PERMISSION_DENIED','任务交互需要个人查看器')
           return taskViewRpc(params)
         },
         'link.status': () => {
@@ -1017,7 +1014,8 @@ async function start() {
     }
     const methods = Object.fromEntries(Object.entries(deviceHost.methods).map(([name, handler]) => [name, (params, peer) => {
       if (runtime !== current) throw new RpcError('AUTH_REQUIRED', '此设备的 Remote 连接已关闭')
-      if (peer.organization && !name.startsWith('deviceTools/screen') && name !== 'link.mcp') throw new RpcError('PERMISSION_DENIED', '此操作超出组织共享权限')
+      const grant = peerGrant(peer)
+      if (grant && !foreignMethodAllowed(name, grant)) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
       return handler(params, peer)
     }]))
     const current = new HostPluginRuntime({

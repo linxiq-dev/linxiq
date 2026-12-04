@@ -22,6 +22,7 @@ import { managedDeviceDrivers } from './computer/drivers.js'
 import { executeCommand, fileOperation } from './computer/operations.js'
 import { SHOW_CARD } from './cards.js'
 import { createApplicationLookup } from './application-activity.js'
+import { grantedTool } from './peer-grant.js'
 
 
 /** Parameters a controller never sends to a connector: the device is the connector's own. */
@@ -122,6 +123,8 @@ export function createConnectors({ exec = false, files = false, cards, secureDes
   // DivKit cards on this screen (cards.js), run by the runtime itself rather than a driver tool.
   if (cards) computer.set('show_card', { name: 'show_card', description: SHOW_CARD.description, inputSchema: SHOW_CARD.inputSchema, own: args => cards.call(args.args, args.options) })
   const command = tool('command', 'device_exec'), file = tool('files', 'device_files')
+  /** Terminal and files: the owner's switches add them for the account; an assistance gets them when it was granted them. */
+  const optional = new Map([command, file])
   function switches({ exec, files }) {
     if (exec) computer.set(...command); else computer.delete('command')
     if (files) computer.set(...file); else computer.delete('files')
@@ -130,15 +133,26 @@ export function createConnectors({ exec = false, files = false, cards, secureDes
   const connectors = new Map([
     ['computer', { type: 'computer', tools: computer }],
   ])
+  /**
+   * The computer tools someone from outside the account reaches. An organization share: those the owner's switches
+   * offer, as its permissions allow. An assistance: what it was granted (the assistance page decides, not the switches).
+   */
+  function toolEntries(grant) {
+    const granted = name => grantedTool(name, grant.permissions)
+    if (grant.kind === 'assist') return [computer.get('computer'), ...optional.values()].filter(entry => entry && granted(entry.name))
+    return [...computer.values()].filter(entry => granted(entry.name))
+  }
   return {
     connectors,
-    screens, switches,
+    screens, switches, toolEntries,
+    toolsFor: grant => toolEntries(grant).map(entry => entry.name),
     /** Run one connector tool. `requestId` makes a retried call return its first result. */
-    async call(connector, name, args, { requestId = randomUUID().replaceAll('-', ''), signal, caller, organizationGrantId } = {}) {
-      const entry = connectors.get(connector)?.tools.get(name)
+    async call(connector, name, args, { requestId = randomUUID().replaceAll('-', ''), signal, caller, grantId, grantKind } = {}) {
+      const entry = connectors.get(connector)?.tools.get(name) ?? (grantKind === 'assist' && connector === 'computer' ? optional.get(name) : undefined)
       if (!entry) throw new Error(`Unknown tool ${connector}/${name}`)
+      if (entry.own && grantId) throw new Error(`${name} is not available to this connection`)
       if (entry.own) return entry.own({ args: args ?? {}, options: { caller, signal, requestId } })
-      if (name === 'computer' && !organizationGrantId && caller && (args?.action === 'handoff' || args?.action === 'control')) {
+      if (name === 'computer' && !grantId && caller && (args?.action === 'handoff' || args?.action === 'control')) {
         const input = typeof args.args === 'string' ? JSON.parse(args.args) : args.args ?? {}
         if (args.action === 'handoff') {
           const { ticket, ...state } = screens.requestHelp(input.reason, caller, requestId)
@@ -153,10 +167,11 @@ export function createConnectors({ exec = false, files = false, cards, secureDes
       if (DSH_ONLY.actions.includes(args?.action)) throw new Error(`${args.action} is not available on a linxiq computer`)
       if (Array.isArray(args?.steps) && args.steps.some(step => DSH_ONLY.stepFields.some(key => step && Object.hasOwn(step, key)))) throw new Error('Steps act by ref here; intents and visual clicks need a controller with a decision service')
       if (entry.tool === 'device_desktop' && desktopIntent(args)) throw new Error('Intents need a controller with a decision service; read the window and act by element_token or {role, name}')
-      // An organization member may only retry its own request for this tool and grant.
-      if (organizationGrantId) {
+      // Someone from outside the account (an organization member, an assistance) may only retry its own request for
+      // this tool and grant: another's requestId reads nothing.
+      if (grantId) {
         if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(requestId)) throw new Error('A requestId is required')
-        requestId = createHash('sha256').update(JSON.stringify([organizationGrantId, caller.deviceId, name, requestId])).digest('base64url')
+        requestId = createHash('sha256').update(JSON.stringify([grantId, caller.deviceId, name, requestId])).digest('base64url')
       }
       const lifetime = entry.tool === 'device_desktop' ? screens.writeLifetime.signal : undefined
       const callSignal = lifetime && signal ? AbortSignal.any([signal, lifetime]) : lifetime ?? signal
