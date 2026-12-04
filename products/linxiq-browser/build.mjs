@@ -5,14 +5,14 @@
  *
  * The service worker bundles the screen arbitration (core/device-tools/control.js) from source; its one Node import
  * (node:crypto randomUUID) maps to the browser's crypto. linxiq installs the build into each browser profile and
- * writes link.json beside it (products/linxiq-computer/browsers.js). A development build carries a fixed public
- * key (.local/linxiq-browser/dev-key.pem, created once) so the unpacked extension keeps one ID; store
- * builds (--store) leave it out, since each store assigns its own.
+ * writes link.json beside it (products/linxiq-computer/browsers.js). An unpacked build carries the published public
+ * key (public-key.txt, or LINXIQ_BROWSER_PUBLIC_KEY), so every build, wherever it is made, keeps the ID linxiq looks
+ * for (browser-install.js EXTENSION_ID); store builds (--store) leave it out, since each store assigns its own.
  */
 import { build } from 'esbuild'
 import { execFileSync } from 'node:child_process'
-import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createPublicKey } from 'node:crypto'
+import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -37,18 +37,8 @@ await build({
 
 const manifest = JSON.parse(readFileSync(join(here, 'manifest.json'), 'utf8'))
 if (!store) {
-  const installedKey = process.env.LINXIQ_BROWSER_PUBLIC_KEY?.trim()
-  if (installedKey) {
-    const publicKey = createPublicKey({ key: Buffer.from(installedKey, 'base64'), type: 'spki', format: 'der' })
-    manifest.key = publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
-  } else {
-    const keyFile = join(root, '.local/linxiq-browser/dev-key.pem')
-    if (!existsSync(keyFile)) {
-      mkdirSync(dirname(keyFile), { recursive: true, mode: 0o700 })
-      writeFileSync(keyFile, generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 })
-    }
-    manifest.key = createPublicKey(createPrivateKey(readFileSync(keyFile))).export({ type: 'spki', format: 'der' }).toString('base64')
-  }
+  const key = process.env.LINXIQ_BROWSER_PUBLIC_KEY?.trim() || readFileSync(join(here, 'public-key.txt'), 'utf8').trim()
+  manifest.key = createPublicKey({ key: Buffer.from(key, 'base64'), type: 'spki', format: 'der' }).export({ type: 'spki', format: 'der' }).toString('base64')
 }
 writeFileSync(join(out, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
 for (const file of ['popup.html', 'popup.js']) copyFileSync(join(here, file), join(out, file))

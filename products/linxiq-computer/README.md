@@ -211,7 +211,7 @@ DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪
 ### 常规 Windows 安装包
 
 Set `LINXIQ_DEFAULT_SERVER` when building the runtime for a deployment with a fixed HTTPS Remote origin.
-Set `LINXIQ_BROWSER_PUBLIC_KEY` to the previous unpacked extension's public manifest key to preserve its identifier.
+The browser extension keeps its published identifier from `products/linxiq-browser/public-key.txt`; `LINXIQ_BROWSER_PUBLIC_KEY` overrides it.
 
 ```
 powershell -ExecutionPolicy Bypass -File products\linxiq-computer\windows\build.ps1   # → .artifacts\linxiq\linxiq-setup-<version>.exe

@@ -22,9 +22,9 @@ example-pc/Edge), under the computer's owner switches, pause, record and screen 
 - `src/cdp.js`: `chrome.debugger` attached only while acting and detached a few seconds later, so the
   "started debugging this browser" bar shows only then. A policy-installed (store) build shows none.
 
-Build: `node products/linxiq-browser/build.mjs [--out <dir>]` → `.artifacts/linxiq-browser/extension`; the development key in
-`.local/linxiq-browser/dev-key.pem` keeps its ID (mfacepnecfamadkniiklkokeihlijbba, browser-install.js EXTENSION_ID), so
-build it where that key is (the Mac) and hand the folder to the Windows build (build.ps1 -Extension).
+Build: `node products/linxiq-browser/build.mjs [--out <dir>]` → `.artifacts/linxiq-browser/extension`; the published public
+key in `public-key.txt` keeps its ID (mfacepnecfamadkniiklkokeihlijbba, browser-install.js EXTENSION_ID) on any machine, so the
+Mac and Windows builds ship the same extension. Unpacked extensions need no private key.
 
 SVG 文本和可见图形的快照带有引用与视口位置（`bounds=x:y:width:height`，单位为 CSS 像素）。
 重绘后重新读取快照，使用新引用。拖拽使用 `drag`，传入同时可见的 `ref` 和 `toRef`。
