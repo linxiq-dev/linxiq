@@ -130,7 +130,11 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
       headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password }) })
     const data = await response.json().catch(() => ({}))
     if (!response.ok || typeof data.token !== 'string') throw Object.assign(new Error(data?.error?.message ?? `HTTP ${response.status}`), { code: data?.error?.code })
-    session = { token: data.token, expiresAt: Number(data.expiresAt) || now() + 8 * 3600_000, server: origin, account: email }
+    // How long the session lasts, by the Server's own clock (its Date header), counted on this computer's clock:
+    // a computer whose clock is hours off took a fresh session for an ended one and asked for the password again.
+    const issued = Date.parse(response.headers.get('date') ?? '')
+    const lasts = Number.isFinite(issued) && Number(data.expiresAt) > issued ? Number(data.expiresAt) - issued : 8 * 3600_000
+    session = { token: data.token, expiresAt: now() + Math.min(lasts, 8 * 3600_000), server: origin, account: email }
     log('account manage: account session confirmed')
   }
 
@@ -188,7 +192,16 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
           if (busy) return
           if (m?.type === 'unlock') {
             busy = '正在确认密码…'; error = undefined; publish()
-            try { await unlock(m.password, m.email); busy = null; const next = pending; pending = undefined; if (next) await run(next); else publish() }
+            try {
+              await unlock(m.password, m.email)
+              busy = null
+              const next = pending; pending = undefined
+              if (next) {
+                await run(next)
+                // Refused again right after the password was confirmed: say so rather than ask again and again.
+                if (pending) { pending = undefined; error = 'Remote 没有接受刚确认的账号会话，请稍后再试'; publish() }
+              } else publish()
+            }
             catch (problem) { busy = null; error = problem?.code === 'AUTH_INVALID' ? TEXT.AUTH_INVALID : message(problem); publish() }
             return
           }

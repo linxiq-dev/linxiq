@@ -157,3 +157,27 @@ test('不知道账号邮箱的电脑：照样能看，确认密码时连邮箱�
   await panel.handle({ type: 'unlock', password: 'pw', email: ' me@example.test ' })
   assert.equal(states.at(-1).issued.code, 'ABCD-EFGH-IJKL-MNOP')
 })
+
+test('这台电脑的时钟差了几个小时，确认密码后照样能共享', async () => {
+  const serverNow = Date.UTC(2026, 11, 4, 9, 0, 0)
+  const requests = []
+  const fetch = async (url, init = {}) => {
+    const { pathname } = new URL(url)
+    requests.push(`${init.method ?? 'GET'} ${pathname} ${init.headers?.authorization ?? ''}`)
+    const reply = (status, data) => new Response(JSON.stringify(data), { status, headers: { date: new Date(serverNow).toUTCString() } })
+    if (pathname === '/api/v1/auth/login') return reply(200, { token: 'session', expiresAt: serverNow + 8 * 3600_000 })
+    if (init.method === 'PUT') return init.headers.authorization === 'Bearer session' ? reply(200, { status: 'shared' }) : reply(401, { error: { code: 'ACCOUNT_AUTH_REQUIRED' } })
+    return reply(200, { items: [] })
+  }
+  // This computer's clock runs eight hours ahead of the Server's.
+  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device',
+    fetch, now: () => serverNow + 8 * 3600_000 + 5 * 60_000 })
+  const states = []
+  const panel = manage.clients.open(state => states.push(state))
+  await panel.handle({ type: 'share', deviceId: 'mac', organizationId: 'org', permissions: { mode: 'view' } })
+  assert.deepEqual(states.at(-1).password, { action: 'share' })
+  await panel.handle({ type: 'unlock', password: 'pw' })
+  assert.ok(requests.some(line => line === 'PUT /api/v1/organizations/org/devices/mac Bearer session'), requests.join('\n'))
+  assert.equal(states.at(-1).notice, '已共享')
+  assert.equal(states.at(-1).password, undefined)
+})
