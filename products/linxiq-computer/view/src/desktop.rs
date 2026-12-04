@@ -1301,6 +1301,7 @@ impl ApplicationHandler<Event> for Desktop {
         });
         let attributes = Window::default_attributes()
             .with_title("灵栖远程")
+            .with_window_icon(gfx::window_icon())
             .with_theme(self.appearance.native())
             .with_inner_size(LogicalSize::new(760.0, 480.0))
             .with_min_inner_size(LogicalSize::new(560.0, 400.0));

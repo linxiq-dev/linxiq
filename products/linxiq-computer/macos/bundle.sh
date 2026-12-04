@@ -59,7 +59,10 @@ resources="$app/Contents/Resources"
 viewer_app="$app/Contents/Helpers/linxiq-view.app/Contents"
 viewer_binary="$viewer_app/MacOS/linxiq-view"
 rm -rf "$app"
-mkdir -p "$resources" "$viewer_app/MacOS"
+mkdir -p "$resources" "$viewer_app/MacOS" "$viewer_app/Resources"
+# linxiq's icon (brand/, make-icons.py), for the app and its remote window (Finder, Spotlight, the privacy panes).
+cp "$root/products/linxiq-computer/brand/generated/AppIcon.icns" "$resources/AppIcon.icns"
+cp "$root/products/linxiq-computer/brand/generated/AppIcon.icns" "$viewer_app/Resources/AppIcon.icns"
 if [ "$mode" = --dmg ]; then
   node "$root/products/dsh-screen/bundle.mjs" --out "$macos" --binary "$screen" --viewer-binary "$view" --viewer-out "$viewer_binary"
 
@@ -107,6 +110,7 @@ cat > "$viewer_app/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>灵栖远程</string>
   <key>CFBundleIdentifier</key><string>com.linxiq.desktop.viewer</string>
   <key>CFBundleExecutable</key><string>linxiq-view</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
@@ -153,6 +157,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>灵栖 linxiq</string>
   <key>CFBundleIdentifier</key><string>com.linxiq.desktop</string>
   <key>CFBundleExecutable</key><string>linxiq-app</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>

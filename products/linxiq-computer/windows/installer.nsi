@@ -13,6 +13,9 @@
 
 Unicode true
 !include "MUI2.nsh"
+; linxiq's icon (brand/, make-icons.py) for the installer and the uninstaller.
+!define MUI_ICON "${__FILEDIR__}\..\brand\generated\linxiq.ico"
+!define MUI_UNICON "${__FILEDIR__}\..\brand\generated\linxiq.ico"
 
 Name "灵栖 linxiq"
 OutFile "${OUTFILE}"

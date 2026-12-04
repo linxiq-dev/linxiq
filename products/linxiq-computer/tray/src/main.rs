@@ -16,6 +16,7 @@ mod hud_layout;
 #[path = "hud_other.rs"]
 mod hud;
 
+mod mark;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
 #[path = "../../native-settings.rs"]
@@ -23,6 +24,7 @@ mod native_settings;
 
 #[cfg(target_os = "macos")]
 use native_settings::privacy;
+use mark::Mark;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -653,61 +655,46 @@ fn menu_is_tracking() -> bool {
 #[cfg(not(windows))]
 fn menu_is_tracking() -> bool { false }
 
-fn icon(color: [u8; 3], dot: bool) -> Icon {
-    const N: usize = 32;
-    let mut rgba = vec![0u8; N * N * 4];
-    for y in 0..N {
-        for x in 0..N {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            let d = (dx * dx + dy * dy).sqrt();
-            let i = (y * N + x) * 4;
-            if d <= 14.0 {
-                let alpha = ((14.0 - d).min(1.0) * 255.0) as u8;
-                let c = if dot && d <= 5.5 { [255, 255, 255] } else { color };
-                rgba[i..i + 3].copy_from_slice(&c);
-                rgba[i + 3] = alpha;
-            }
-        }
-    }
-    Icon::from_rgba(rgba, N as u32, N as u32).expect("icon")
+/// The tray's picture for a state (mark.rs).
+fn icon(mark: Mark) -> Icon {
+    let size = mark::size();
+    Icon::from_rgba(mark::rgba(mark, size, mark.template()), size, size).expect("icon")
 }
 
 struct View {
     title: String,
     activity: String,
     tooltip: String,
-    color: [u8; 3],
-    dot: bool,
+    mark: Mark,
     paused: Option<bool>,
 }
 
 fn view(runtime: Runtime, status: &Option<Value>) -> View {
-    let base = |title: &str, color: [u8; 3]| View {
+    let base = |title: &str, mark: Mark| View {
         title: format!("灵栖 linxiq · {title}"),
         activity: String::from("无人操作"),
         tooltip: format!("灵栖 linxiq · {title}"),
-        color,
-        dot: false,
+        mark,
         paused: None,
     };
     match (runtime, status) {
-        (Runtime::SignedOut, _) => base("未登录（在菜单里登录）", [211, 47, 47]),
-        (Runtime::Failed, _) => base("后台尚未运行", [211, 47, 47]),
-        (Runtime::Starting, _) | (Runtime::Running, None) => base("正在启动", [158, 158, 158]),
+        (Runtime::SignedOut, _) => base("未登录（在菜单里登录）", Mark::Alert),
+        (Runtime::Failed, _) => base("后台尚未运行", Mark::Alert),
+        (Runtime::Starting, _) | (Runtime::Running, None) => base("正在启动", Mark::Idle),
         (Runtime::Running, Some(s)) => {
             let name = s["name"].as_str().unwrap_or("");
             let paused = s["paused"].as_bool() == Some(true);
             let mut v = if s["guest"] == true {
                 let code = s["assist"]["codeText"].as_str().map(|code| format!(" · 设备码 {code}")).unwrap_or_default();
-                if s["online"].as_bool() == Some(true) { base(&format!("未登录{code}"), [20, 160, 180]) } else { base("未登录，正在连接", [158, 158, 158]) }
+                if s["online"].as_bool() == Some(true) { base(&format!("未登录{code}"), Mark::Online) } else { base("未登录，正在连接", Mark::Idle) }
             } else if s["accountRequired"].as_bool() == Some(true) {
-                base("需要重新登录", [211, 47, 47])
+                base("需要重新登录", Mark::Alert)
             } else if paused {
-                base(&format!("已暂停设备接入（{name}）"), [120, 120, 120])
+                base(&format!("已暂停设备接入（{name}）"), Mark::Idle)
             } else if s["online"].as_bool() == Some(true) {
-                base(&format!("在线（{name}）"), [20, 160, 180])
+                base(&format!("在线（{name}）"), Mark::Online)
             } else {
-                base(&format!("离线，正在重连（{name}）"), [158, 158, 158])
+                base(&format!("离线，正在重连（{name}）"), Mark::Idle)
             };
             let mut active: Vec<&str> = s["controllers"].as_array().map(|list| {
                 list.iter().filter(|c| c["active"].as_bool() == Some(true)).filter_map(|c| c["name"].as_str()).collect()
@@ -723,8 +710,7 @@ fn view(runtime: Runtime, status: &Option<Value>) -> View {
             if !active.is_empty() && !paused {
                 v.activity = format!("正在被 {} 操作", active.join("、"));
                 v.tooltip = format!("灵栖 linxiq · {}", v.activity);
-                v.color = [245, 124, 0];
-                v.dot = true;
+                v.mark = Mark::Busy;
             } else if connected > 0 {
                 v.activity = format!("{connected} 个主控已连接，当前无操作");
             }
@@ -741,7 +727,7 @@ fn view(runtime: Runtime, status: &Option<Value>) -> View {
                 names.dedup();
                 v.activity = format!("{} · {} 正在看画面", v.activity, names.join("、"));
                 v.tooltip = format!("灵栖 linxiq · {}", v.activity);
-                v.dot = true;
+                if v.mark == Mark::Online { v.mark = Mark::Watched }
             }
             if let Some(human) = s["screen"]["human"].as_str() {
                 v.activity = format!("{} · 屏幕由 {human} 接管中", v.activity);
@@ -751,7 +737,7 @@ fn view(runtime: Runtime, status: &Option<Value>) -> View {
             if !assisting.is_empty() && !paused {
                 v.activity = format!("{} 正在远程协助 · {}", assisting.join("、"), v.activity);
                 v.tooltip = format!("灵栖 linxiq · {}", v.activity);
-                v.dot = true;
+                if v.mark == Mark::Online { v.mark = Mark::Watched }
             }
             v.paused = Some(paused);
             v
@@ -947,7 +933,7 @@ fn main() {
     let tray_since = Instant::now();
     let mut first = true;
     let mut last_mode = 0u8;
-    let mut shown = (String::new(), [0u8; 3], false);
+    let mut shown = (String::new(), Mark::Idle);
     // Started by the installer: open the sign-in once if this computer is not signed in yet.
     let mut offer_sign_in = std::env::args().any(|arg| arg == "--sign-in");
     let menu_events = MenuEvent::receiver();
@@ -968,7 +954,7 @@ fn main() {
             }
             match TrayIconBuilder::new().with_menu(Box::new(menu.clone()))
                 .with_menu_on_left_click(!cfg!(windows)).with_tooltip(brand)
-                .with_icon(icon([158, 158, 158], false)).build() {
+                .with_icon(icon(Mark::Idle)).with_icon_as_template(Mark::Idle.template()).build() {
                 Ok(built) => tray = Some(built),
                 Err(error) => {
                     eprintln!("Linxiq tray: {error}");
@@ -1080,9 +1066,12 @@ fn main() {
             let _ = tray.set_tooltip(Some(&v.tooltip));
             shown.0 = v.tooltip;
         }
-        if shown.1 != v.color || shown.2 != v.dot {
-            let _ = tray.set_icon(Some(icon(v.color, v.dot)));
-            (shown.1, shown.2) = (v.color, v.dot);
+        if shown.1 != v.mark {
+            #[cfg(target_os = "macos")]
+            let _ = tray.set_icon_with_as_template(Some(icon(v.mark)), v.mark.template());
+            #[cfg(not(target_os = "macos"))]
+            let _ = tray.set_icon(Some(icon(v.mark)));
+            shown.1 = v.mark;
         }
 
         // Changes to a live Windows popup can reset the hover and repaint the open submenu.

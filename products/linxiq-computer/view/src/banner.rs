@@ -154,6 +154,7 @@ impl ApplicationHandler<Event> for Banner {
         panel::configure(&ctx);
         let mut attributes = Window::default_attributes()
             .with_title("灵栖 · 远程协助")
+            .with_window_icon(gfx::window_icon())
             .with_inner_size(LogicalSize::new(WIDTH, self.height()))
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop);

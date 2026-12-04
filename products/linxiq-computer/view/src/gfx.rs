@@ -160,6 +160,16 @@ impl Gfx {
     }
 }
 
+/// linxiq's icon for a window's title bar and taskbar button (Windows; macOS shows the app's own icon).
+pub fn window_icon() -> Option<egui_winit::winit::window::Icon> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(include_bytes!("../../brand/generated/app-64.png"))).read_info().ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight { return None }
+    pixels.truncate(info.buffer_size());
+    egui_winit::winit::window::Icon::from_rgba(pixels, info.width, info.height).ok()
+}
+
 /// egui's built-in fonts have no Chinese: add the system's CJK font.
 pub fn install_fonts(ctx: &egui::Context) {
     install_font_set(ctx, false);
@@ -191,4 +201,12 @@ fn install_font_set(ctx: &egui::Context, system_text: bool) {
         }
     }
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_window_icon_decodes() {
+        assert!(super::window_icon().is_some());
+    }
 }

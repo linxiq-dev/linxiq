@@ -25,6 +25,10 @@ png = "0.18"
 # Renders the windows to images for reviewing their look (desktop.rs ui_preview, run on demand).
 egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }
 
+[target.'cfg(windows)'.build-dependencies]
+# The program's icon (build.rs).
+embed-resource = "3"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_UI_Controls_Dialogs", "Win32_System_SystemInformation", "Win32_UI_Shell"] }
 

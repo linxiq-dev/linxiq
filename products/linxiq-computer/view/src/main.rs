@@ -819,7 +819,7 @@ impl ApplicationHandler<Event> for Screen {
         ctx.set_theme(egui::ThemePreference::Dark);
         ctx.set_visuals(egui::Visuals::dark());
         bar::style(&ctx);
-        let attributes = Window::default_attributes().with_title(format!("{} · 灵栖远程", self.title)).with_inner_size(LogicalSize::new(1280.0, 760.0))
+        let attributes = Window::default_attributes().with_title(format!("{} · 灵栖远程", self.title)).with_window_icon(gfx::window_icon()).with_inner_size(LogicalSize::new(1280.0, 760.0))
             .with_min_inner_size(MIN_VIEW_SIZE).with_visible(!self.hidden);
         let window = Arc::new(event_loop.create_window(attributes).expect("window"));
         if self.prefs.on_top { window.set_window_level(WindowLevel::AlwaysOnTop) }
