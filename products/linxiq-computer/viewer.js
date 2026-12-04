@@ -459,7 +459,10 @@ class Session {
     // link found the other computer on the LAN (a retransmission there takes a few ms), else 30 ms.
     let mode
     try { mode = this.remote?.client.getStats().mode } catch { /* not connected */ }
-    const jitterMs = mode === 'LAN' ? 10 : 30
+    // On the LAN too a picture's packets come paced over some 10 ms or more (congestion control's leaky bucket, a
+    // Retina picture of 60 KB and up): with 10 ms the tail of many came after its deadline, the picture was lost and
+    // the window stalled. 25 ms kept a 3024-wide stream at 60 fps (10 ms: 48 with drops to 38).
+    const jitterMs = mode === 'LAN' ? 25 : 30
     // That link reached the other computer over UDP on the LAN: the video gathers no ICE-TCP candidates, here or there
     // (screenRtcOpen), where each cost a Windows host an adapter listing before its first candidate went out.
     this.videoUdp = mode === 'LAN'

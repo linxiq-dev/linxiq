@@ -26,8 +26,24 @@ pub trait Draw {
 pub struct Blank;
 impl Draw for Blank {}
 
+/// The remote screen's present mode: mailbox (the newest picture at the next refresh, never waiting for one) where
+/// the platform has it, else vsync. Immediate (AutoNoVsync's first choice) put a picture on the display mid-scan: what
+/// moved sideways tore into steps, a maximized window on Windows the most. LINXIQ_VIEW_PRESENT (immediate, mailbox,
+/// fifo) overrides it, to compare.
+fn present_mode(low_latency: bool, available: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    use wgpu::PresentMode::{AutoVsync, Fifo, Immediate, Mailbox};
+    let asked = std::env::var("LINXIQ_VIEW_PRESENT").ok().and_then(|mode| match mode.as_str() {
+        "immediate" => Some(Immediate), "mailbox" => Some(Mailbox), "fifo" => Some(Fifo), _ => None,
+    });
+    match asked {
+        Some(mode) if available.contains(&mode) => mode,
+        _ if low_latency && available.contains(&Mailbox) => Mailbox,
+        _ => AutoVsync,
+    }
+}
+
 impl Gfx {
-    /// `low_latency`: the remote screen presents without waiting for vsync on the fast GPU; a form
+    /// `low_latency`: the remote screen presents at once (mailbox) on the fast GPU; a form
     /// (the account window) waits for vsync on the power-saving one.
     pub fn new(window: Arc<Window>, ctx: egui::Context, low_latency: bool) -> Result<Self> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
@@ -68,8 +84,7 @@ impl Gfx {
             format,
             width: size.width.max(1),
             height: size.height.max(1),
-            // Lowest latency the platform offers (immediate / mailbox), else vsync.
-            present_mode: if low_latency { wgpu::PresentMode::AutoNoVsync } else { wgpu::PresentMode::AutoVsync },
+            present_mode: present_mode(low_latency, &caps.present_modes),
             desired_maximum_frame_latency: 1,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],

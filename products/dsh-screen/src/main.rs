@@ -320,6 +320,9 @@ enum Phase { #[default] Closed, Key, Early, Held, Open }
 
 const EARLY_FRAMES: u8 = 3;
 
+/// How far above the encoder's ceiling congestion control may estimate (and pace): DSH_SCREEN_PACING overrides it.
+const PACING: f64 = 2.5;
+
 /// Whether `next` differs from the bitrate the encoder has by a tenth or more (apply_bitrate).
 fn bitrate_step(applied: u32, next: u32) -> bool {
     applied == 0 || u64::from(applied.abs_diff(next)) * 10 >= u64::from(applied)
@@ -516,8 +519,12 @@ impl Stream {
             let (congestion_control, min_bps, max_bps, start_bps) = (self.congestion_control, self.min_bps, self.max_bps, self.start_bps);
             webrtc.connect("request-aux-sender", false, move |_| {
                 if !congestion_control { return Some(None::<gst::Element>.to_value()) }
+                // rtpgccbwe paces at its estimate: capped at the encoder's ceiling, a picture's packets left over its whole
+                // frame interval (or longer) and their tail came after the viewer's jitter buffer gave up on it. Its
+                // estimate may go above the ceiling (at most 1.5 times what arrives), so the encoder's output drains faster.
+                let pacing = std::env::var("DSH_SCREEN_PACING").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(PACING).clamp(1.0, 4.0);
                 let Ok(gcc) = gst::ElementFactory::make("rtpgccbwe")
-                    .property("min-bitrate", min_bps).property("max-bitrate", max_bps).property("estimated-bitrate", start_bps)
+                    .property("min-bitrate", min_bps).property("max-bitrate", (f64::from(max_bps) * pacing) as u32).property("estimated-bitrate", start_bps)
                     .build() else { return Some(None::<gst::Element>.to_value()) };
                 let stream = stream.clone();
                 let peer = peer.clone();
