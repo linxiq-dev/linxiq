@@ -42,6 +42,12 @@ const LISTED_ONLINE_MS = 5 * 60_000
 // computer (the device list read, a remote window closed); it holds about 150 MB while it waits.
 // LINXIQ_VIEW_STANDBY=0 starts every window when it is opened.
 const STANDBY_MS = 5 * 60_000
+// Links opened as the device list is read, to the computers most likely opened next: this account's own ones online, the
+// most recently viewed first. Opening one then skips the link (some 200–300 ms on a LAN, more over the Internet): the
+// Host shows nothing for a link alone, and links are kept once open anyway. A failed one is tried again a minute later.
+// LINXIQ_VIEW_LINK_AHEAD=0 opens a link only when a computer is opened.
+const LINK_AHEAD = 3
+const LINK_AHEAD_RETRY_MS = 60_000
 const KEEPALIVE_MS = 10_000
 // The video's ICE servers: the server's STUN and TURN credentials made out to this computer, valid an hour (their
 // username names the expiry, `<unix seconds>:<device>`). Fetched on an open, they are used at once by later opens while
@@ -157,11 +163,32 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
       !device.harnessVersion && ['win32', 'darwin', 'linux'].includes(device.platform)
   }
 
+  const aheadFailed = new Map() // device ID → when its link opened ahead last failed
+  let iceAhead // the runtime whose video ICE servers are being fetched ahead
+  function linkAhead(link, devices) {
+    if (process.env.LINXIQ_VIEW_LINK_AHEAD === '0' || typeof link.connect !== 'function' || !link.connections) return
+    const seen = device => (recent(device.physicalDeviceId ?? device.deviceId) ?? recent(device.deviceId))?.at ?? 0
+    const likely = devices.filter(device => device.online === true && !device.organizationShare && !device.needsUpgrade && !sessions.has(device.deviceId))
+      .sort((a, b) => seen(b) - seen(a)).slice(0, LINK_AHEAD)
+    for (const device of likely) {
+      if (link.connections.has(device.deviceId) || Date.now() - (aheadFailed.get(device.deviceId) ?? -Infinity) < LINK_AHEAD_RETRY_MS) continue
+      void link.connect(device.deviceId).then(remote => {
+        aheadFailed.delete(device.deviceId)
+        // The video's ICE servers too (this computer's, for any computer it opens): fetched once, then reused.
+        if (link.runtime?.linkIceServers && !videoIce.has(link.runtime) && iceAhead !== link.runtime) {
+          iceAhead = link.runtime
+          videoIceServers(link.runtime, remote).catch(() => {}).finally(() => { iceAhead = undefined })
+        }
+      }, () => aheadFailed.set(device.deviceId, Date.now()))
+    }
+  }
+
   async function peers() {
     // The device list is read: a computer may be opened from it.
     prepareWindow()
     const link = await controller()
     const devices = await retry(() => link.listed())
+    linkAhead(link, devices.filter(eligible))
     return devices.filter(eligible)
       .map(device => ({ deviceId: device.deviceId, name: device.name, platform: device.platform, online: device.online === true,
         organizationShare: device.organizationShare, needsUpgrade: device.needsUpgrade, physicalDeviceId: device.physicalDeviceId,

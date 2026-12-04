@@ -12,6 +12,8 @@ const { values: args } = parseArgs({ options: {
   home: { type: 'string' }, device: { type: 'string' }, pairs: { type: 'string', default: '5' },
   control: { type: 'boolean', default: false }, exercise: { type: 'boolean', default: false },
   source: { type: 'string', default: 'linxiq' }, seconds: { type: 'string', default: '4' },
+  // The device list read this many ms before the cold open, as a person picks a computer from it (links ahead, viewer.js).
+  ahead: { type: 'string' },
 } })
 const pairs = Number(args.pairs), seconds = Number(args.seconds)
 if (!args.home || !['codex', 'linxiq'].includes(args.source) || (args.exercise && !args.control) || !args.device || !Number.isInteger(pairs) || pairs < 1 || pairs > 100 || !Number.isFinite(seconds) || seconds < 0 || seconds > 300) {
@@ -46,6 +48,7 @@ try {
         const events = {}
         const record = { pair, cohort, control: args.control, stages: events }
         try {
+          if (cohort === 'cold' && args.ahead !== undefined) { await viewer.peers(); await delay(Number(args.ahead)) }
           const opened = await viewer.open(args.device, { control: args.control })
           session = opened.session
           const deadline = performance.now() + 45000

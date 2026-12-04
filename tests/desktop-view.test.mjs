@@ -34,6 +34,47 @@ test('only the selected offline registration is removed, regardless of duplicate
   assert.deepEqual(removed, ['old'])
 })
 
+test('reading the list links ahead to the three own computers online most recently viewed, a failed one a minute later', async () => {
+  const rows = [
+    { name: 'old', deviceId: 'old', platform: 'win32', online: true },
+    { name: 'offline', deviceId: 'offline', platform: 'win32', online: false },
+    { name: 'shared', deviceId: 'shared', platform: 'win32', online: true, organizationShare: {} },
+    { name: 'upgrade', deviceId: 'upgrade', platform: 'win32', online: true, needsUpgrade: true },
+    { name: 'phone', deviceId: 'phone', platform: 'android', online: true },
+    { name: 'self', deviceId: 'self', platform: 'darwin', online: true },
+    { name: 'newest', deviceId: 'newest', platform: 'darwin', online: true },
+    { name: 'newer', deviceId: 'newer', platform: 'linux', online: true },
+    { name: 'never', deviceId: 'never', platform: 'win32', online: true },
+    { name: 'failing', deviceId: 'failing', platform: 'win32', online: true },
+  ]
+  const seen = { newest: 300, newer: 200, failing: 250, old: 100 }
+  const attempts = []
+  const link = {
+    listed: async () => rows, connections: new Map(),
+    connect(deviceId) {
+      attempts.push(deviceId)
+      if (deviceId === 'failing') return Promise.reject(new Error('unreachable'))
+      const pending = Promise.resolve({ client: {} })
+      this.connections.set(deviceId, pending)
+      return pending
+    },
+  }
+  const viewer = createDesktopViewer({ controller: async () => link, name: 'viewer', self: () => 'self', recent: id => seen[id] ? { at: seen[id] } : undefined })
+  const previous = process.env.LINXIQ_VIEW_STANDBY
+  process.env.LINXIQ_VIEW_STANDBY = '0'
+  try {
+    await viewer.peers()
+    assert.deepEqual(attempts, ['newest', 'failing', 'newer'])
+    await delay(0)
+    await viewer.peers()
+    // Those linked are not opened again, and the failed one waits a minute.
+    assert.deepEqual(attempts, ['newest', 'failing', 'newer'])
+  } finally {
+    if (previous === undefined) delete process.env.LINXIQ_VIEW_STANDBY
+    else process.env.LINXIQ_VIEW_STANDBY = previous
+  }
+})
+
 test('recent sessions preserve viewing mode and are scoped to the local identity', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'linxiq-recents-test-'))
   let identity = 'owner-a'
