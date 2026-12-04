@@ -160,6 +160,10 @@ Section "linxiq"
   Pop $0
   nsExec::Exec `sc.exe failure ${SERVICE} reset= 86400 actions= restart/5000/restart/10000/restart/30000`
   Pop $0
+  ; The person signed in here (interactive users) may start and stop it: the tray's 退出灵栖 stops it, opening linxiq
+  ; starts it again. System and administrators keep full control; services and others only read it.
+  nsExec::Exec `sc.exe sdset ${SERVICE} "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"`
+  Pop $0
   nsExec::Exec `sc.exe start ${SERVICE}`
   Pop $0
 

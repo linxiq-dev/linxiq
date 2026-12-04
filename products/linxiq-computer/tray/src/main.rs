@@ -17,6 +17,8 @@ mod hud_layout;
 mod hud;
 
 mod mark;
+#[cfg(windows)]
+mod service_control;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
 #[path = "../../native-settings.rs"]
@@ -251,6 +253,8 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
     // runtime refuses a home that is already running (exit 73) and its supervisor then stops.
     let mut misses = 0u32;
     let mut last_start: Option<Instant> = None;
+    // A service install whose service is stopped (退出灵栖 before, or stopped by hand): opening linxiq starts it.
+    if p.service && start_background_if_allowed(&p, &shared) { last_start = Some(Instant::now()) }
     loop {
         // Faster while a controller is connected, so the HUD follows the Agent closely; fastest while an operator is
         // acting (its cursor follows each step; the status is a cheap in-memory read).
@@ -282,7 +286,7 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
             misses = 0;
         } else {
             misses += 1;
-            if !p.service && misses >= 3 && last_start.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) &&
+            if misses >= 3 && last_start.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) &&
                 start_background_if_allowed(&p, &shared) {
                 last_start = Some(Instant::now());
                 misses = 0;
@@ -802,9 +806,17 @@ fn start_background(p: &Paths) {
     let _ = command.spawn();
 }
 
+/// Start the runtime: the tray's own, or in a service install the service, when it is stopped (the service restarts
+/// a runtime of its own that ends). False while the tray is quitting or nothing was started.
 fn start_background_if_allowed(p: &Paths, shared: &Mutex<Shared>) -> bool {
     let state = shared.lock().unwrap();
     if state.exiting() { return false; }
+    if p.service {
+        #[cfg(windows)]
+        return service_control::start_if_stopped();
+        #[cfg(not(windows))]
+        return false;
+    }
     start_background(p);
     true
 }
@@ -838,7 +850,7 @@ fn close_refused_icons() {
 
 fn open_device_window(p: &Paths, shared: &Mutex<Shared>, tab: &str) {
     if shared.lock().unwrap().exiting() { return; }
-    if ask(&p.home, "desktopWindow", json!({ "tab": tab })).is_some() || p.service { return }
+    if ask(&p.home, "desktopWindow", json!({ "tab": tab })).is_some() { return }
     if ask(&p.home, "status", json!({})).is_some() { return }
     if !start_background_if_allowed(p, shared) { return; }
     for _ in 0..30 {
@@ -849,9 +861,11 @@ fn open_device_window(p: &Paths, shared: &Mutex<Shared>, tab: &str) {
 
 fn main() {
     if std::env::args().any(|arg| arg == "--background") {
-        // A service install's runtime is the service's.
+        // A service install's runtime is the service's: start the service if it is stopped.
         let p = paths();
         if !p.service { start_background(&p); }
+        #[cfg(windows)]
+        if p.service { service_control::start_if_stopped(); }
         return;
     }
     let paths = paths();
@@ -912,8 +926,7 @@ fn main() {
     let quit_name = if p.lab { "退出联调版" } else { "退出灵栖" };
     let quit = MenuItem::new(quit_name, true, None);
     let menu = Menu::new();
-    let _ = menu.append_items(&[&title, &devices_item, &pause_item, &settings_item]);
-    if !p.service { let _ = menu.append(&quit); }
+    let _ = menu.append_items(&[&title, &devices_item, &pause_item, &settings_item, &quit]);
     let mut menu_structure = None;
     let mut menu_help = Value::Null;
     // macOS: a menu-bar app without a Dock icon; the tray icon exists only once the loop runs.
@@ -988,12 +1001,18 @@ fn main() {
             if shared.lock().unwrap().exiting() { continue; }
             let id = event.id;
             let home = p.home.clone();
-            if !p.service && id == *quit.id() {
+            if id == *quit.id() {
                 shared.lock().unwrap().exit = ExitState::Waiting;
                 let shared = shared.clone();
                 let wake = wake.clone();
+                let service = p.service;
                 thread::spawn(move || {
-                    let done = quit_background(&home);
+                    // A service install quits by stopping the service (it starts again at boot, or when linxiq is
+                    // opened from Start); otherwise the tray's runtime quits.
+                    #[cfg(windows)]
+                    let done = if service { service_control::stop() } else { quit_background(&home) };
+                    #[cfg(not(windows))]
+                    let done = { let _ = service; quit_background(&home) };
                     shared.lock().unwrap().exit = if done { ExitState::Finished } else { ExitState::Failed };
                     let _ = wake.send_event(());
                 });
@@ -1117,8 +1136,7 @@ fn main() {
             if assist_available { let _ = menu.append(&assist_item); }
             if manage { let _ = menu.append(&connections_item); }
             if diagnostics { let _ = menu.append(&diagnostics_item); }
-            let _ = menu.append_items(&[&pause_item, &settings_item]);
-            if !p.service { let _ = menu.append(&quit); }
+            let _ = menu.append_items(&[&pause_item, &settings_item, &quit]);
             menu_structure = Some(structure);
         }
         if pause_item.is_enabled() != v.paused.is_some() { pause_item.set_enabled(v.paused.is_some()); }
@@ -1126,7 +1144,7 @@ fn main() {
         if pause_item.is_checked() != paused { pause_item.set_checked(paused); }
         let pause_label = if paused { "恢复接入" } else { "暂停接入" };
         if pause_item.text() != pause_label { pause_item.set_text(pause_label); }
-        if !p.service {
+        {
             let exit = shared.lock().unwrap().exit;
             let quit_label = match exit {
                 ExitState::Waiting => "正在退出…",

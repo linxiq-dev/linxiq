@@ -34,7 +34,7 @@ linxiq view <device> [--view-only]   that computer's screen in a window (linxiq-
 linxiq connect / devices / tools / call / screen / mcp          the controller side
 ```
 
-On macOS, 「退出灵栖」 in the menu bar stops the runtime, closes its windows and disconnects its sessions. The Windows service installation uses Windows to manage its lifecycle, with 「暂停接入」 available from the tray. On a headless Linux host, let systemd run `start` at boot.
+On macOS, 「退出灵栖」 in the menu bar stops the runtime, closes its windows and disconnects its sessions. In the Windows service installation, 「退出灵栖」 in the tray stops the service (the installer lets interactive users start and stop it; an older install asks through UAC); it starts again at boot, or when linxiq is opened from Start: the tray starts a stopped service, at once and whenever the runtime stays unreachable. 「暂停接入」 keeps it running but refuses connections. On a headless Linux host, let systemd run `start` at boot.
 
 ## 远程桌面（任意两台互相看、互相控）
 
