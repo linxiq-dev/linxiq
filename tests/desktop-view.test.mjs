@@ -34,7 +34,7 @@ test('only the selected offline registration is removed, regardless of duplicate
   assert.deepEqual(removed, ['old'])
 })
 
-test('reading the list links ahead to the three own computers online most recently viewed, a failed one a minute later', async () => {
+test('reading the list links ahead to the three own computers online most recently viewed, each at most once a minute', async () => {
   const rows = [
     { name: 'old', deviceId: 'old', platform: 'win32', online: true },
     { name: 'offline', deviceId: 'offline', platform: 'win32', online: false },
@@ -69,6 +69,53 @@ test('reading the list links ahead to the three own computers online most recent
     await viewer.peers()
     // Those linked are not opened again, and the failed one waits a minute.
     assert.deepEqual(attempts, ['newest', 'failing', 'newer'])
+  } finally {
+    if (previous === undefined) delete process.env.LINXIQ_VIEW_STANDBY
+    else process.env.LINXIQ_VIEW_STANDBY = previous
+  }
+})
+
+test('a kept link that does not answer as the list is read is linked again; one that answers, even with an error, is kept', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const rows = [{ name: 'pc', deviceId: 'pc', platform: 'win32', online: true }]
+  const answers = [
+    () => Promise.reject(Object.assign(new Error('RPC link.alive timed out after 1500ms'), { code: 'RPC_TIMEOUT' })),
+    () => Promise.reject(Object.assign(new Error('The requested method does not exist.'), { code: 'METHOD_NOT_FOUND' })),
+  ]
+  const opened = [], checks = []
+  const link = {
+    listed: async () => rows, connections: new Map(),
+    connect(deviceId) {
+      const answer = answers[opened.length]
+      const pending = Promise.resolve({ client: { rpc: (method, params, signal, options) => { checks.push([method, options.timeoutMs]); return answer() } } })
+      opened.push(pending)
+      this.connections.set(deviceId, pending)
+      return pending
+    },
+    drop(deviceId, expected) { if (this.connections.get(deviceId) === expected) this.connections.delete(deviceId) },
+  }
+  const viewer = createDesktopViewer({ controller: async () => link, name: 'viewer' })
+  const previous = process.env.LINXIQ_VIEW_STANDBY
+  process.env.LINXIQ_VIEW_STANDBY = '0'
+  try {
+    await viewer.peers()
+    assert.equal(opened.length, 1)
+    // Read again within the check interval: nothing is asked.
+    await viewer.peers()
+    assert.deepEqual(checks, [])
+    // A minute on (a computer is linked ahead at most once a minute): the link does not answer, and is replaced.
+    t.mock.timers.setTime(1_061_000)
+    await viewer.peers()
+    for (let turn = 0; turn < 5; turn++) await delay(0)
+    assert.deepEqual(checks, [['link.alive', 1500]])
+    assert.equal(opened.length, 2)
+    assert.equal(link.connections.get('pc'), opened[1])
+    t.mock.timers.setTime(1_067_000)
+    await viewer.peers()
+    for (let turn = 0; turn < 5; turn++) await delay(0)
+    assert.equal(checks.length, 2)
+    assert.equal(opened.length, 2)
+    assert.equal(link.connections.get('pc'), opened[1])
   } finally {
     if (previous === undefined) delete process.env.LINXIQ_VIEW_STANDBY
     else process.env.LINXIQ_VIEW_STANDBY = previous

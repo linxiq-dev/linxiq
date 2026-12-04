@@ -44,10 +44,16 @@ const LISTED_ONLINE_MS = 5 * 60_000
 const STANDBY_MS = 5 * 60_000
 // Links opened as the device list is read, to the computers most likely opened next: this account's own ones online, the
 // most recently viewed first. Opening one then skips the link (some 200–300 ms on a LAN, more over the Internet): the
-// Host shows nothing for a link alone, and links are kept once open anyway. A failed one is tried again a minute later.
+// Host shows nothing for a link alone, and links are kept once open anyway. A computer is linked ahead at most once a
+// minute (one whose links fail or are closed is not tried over and over).
 // LINXIQ_VIEW_LINK_AHEAD=0 opens a link only when a computer is opened.
 const LINK_AHEAD = 3
 const LINK_AHEAD_RETRY_MS = 60_000
+// A kept link can be dead (the Host restarted, the network changed) and an open on it waits 1.8 s before linking again:
+// those of the likely computers are checked as the list is read (the tray reads it every 2 s), at most this often.
+const LINK_CHECK_MS = 5_000
+const LINK_CHECK_TIMEOUT_MS = 1_500
+const LINK_DEAD = new Set(['RPC_TIMEOUT', 'TRANSPORT_CLOSED', 'CLIENT_CLOSED'])
 const KEEPALIVE_MS = 10_000
 // The video's ICE servers: the server's STUN and TURN credentials made out to this computer, valid an hour (their
 // username names the expiry, `<unix seconds>:<device>`). Fetched on an open, they are used at once by later opens while
@@ -163,24 +169,43 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
       !device.harnessVersion && ['win32', 'darwin', 'linux'].includes(device.platform)
   }
 
-  const aheadFailed = new Map() // device ID → when its link opened ahead last failed
+  const aheadAt = new Map() // device ID → when it was last linked ahead
+  const checked = new Map() // device ID → when its kept link was last checked
   let iceAhead // the runtime whose video ICE servers are being fetched ahead
   function linkAhead(link, devices) {
     if (process.env.LINXIQ_VIEW_LINK_AHEAD === '0' || typeof link.connect !== 'function' || !link.connections) return
     const seen = device => (recent(device.physicalDeviceId ?? device.deviceId) ?? recent(device.deviceId))?.at ?? 0
     const likely = devices.filter(device => device.online === true && !device.organizationShare && !device.needsUpgrade && !sessions.has(device.deviceId))
       .sort((a, b) => seen(b) - seen(a)).slice(0, LINK_AHEAD)
-    for (const device of likely) {
-      if (link.connections.has(device.deviceId) || Date.now() - (aheadFailed.get(device.deviceId) ?? -Infinity) < LINK_AHEAD_RETRY_MS) continue
-      void link.connect(device.deviceId).then(remote => {
-        aheadFailed.delete(device.deviceId)
-        // The video's ICE servers too (this computer's, for any computer it opens): fetched once, then reused.
-        if (link.runtime?.linkIceServers && !videoIce.has(link.runtime) && iceAhead !== link.runtime) {
-          iceAhead = link.runtime
-          videoIceServers(link.runtime, remote).catch(() => {}).finally(() => { iceAhead = undefined })
-        }
-      }, () => aheadFailed.set(device.deviceId, Date.now()))
+    for (const { deviceId } of likely) {
+      const kept = link.connections.get(deviceId)
+      if (kept) checkLink(link, deviceId, kept)
+      else connectAhead(link, deviceId)
     }
+  }
+
+  function connectAhead(link, deviceId) {
+    if (Date.now() - (aheadAt.get(deviceId) ?? -Infinity) < LINK_AHEAD_RETRY_MS) return
+    aheadAt.set(deviceId, Date.now())
+    checked.set(deviceId, Date.now())
+    void link.connect(deviceId).then(remote => {
+      // The video's ICE servers too (this computer's, for any computer it opens): fetched once, then reused.
+      if (link.runtime?.linkIceServers && !videoIce.has(link.runtime) && iceAhead !== link.runtime) {
+        iceAhead = link.runtime
+        videoIceServers(link.runtime, remote).catch(() => {}).finally(() => { iceAhead = undefined })
+      }
+    }, () => {})
+  }
+
+  function checkLink(link, deviceId, kept) {
+    if (Date.now() - (checked.get(deviceId) ?? -Infinity) < LINK_CHECK_MS) return
+    checked.set(deviceId, Date.now())
+    // Any answer shows it alive: no Host has this method, and one answers METHOD_NOT_FOUND at once, without work or log.
+    void kept.then(remote => remote.client.rpc('link.alive', {}, undefined, { timeoutMs: LINK_CHECK_TIMEOUT_MS })).catch(error => {
+      if (!LINK_DEAD.has(error?.code) || sessions.has(deviceId) || link.connections.get(deviceId) !== kept) return
+      link.drop(deviceId, kept)
+      connectAhead(link, deviceId)
+    })
   }
 
   async function peers() {
