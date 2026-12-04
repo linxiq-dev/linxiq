@@ -30,7 +30,14 @@ impl Gfx {
     /// `low_latency`: the remote screen presents without waiting for vsync on the fast GPU; a form
     /// (the account window) waits for vsync on the power-saving one.
     pub fn new(window: Arc<Window>, ctx: egui::Context, low_latency: bool) -> Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        // Windows draws with Direct3D 12, else OpenGL. Vulkan only when asked for (WGPU_BACKEND): looking for Vulkan
+        // adapters loads every installed Vulkan driver, and an old one (a 2015 Quadro driver) crashed the window at
+        // once (0xC0000005) where Direct3D 12 and OpenGL drew fine.
+        if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
+            descriptor.backends = wgpu::Backends::DX12 | wgpu::Backends::GL;
+        }
+        let instance = wgpu::Instance::new(descriptor);
         let surface = instance.create_surface(window.clone())?;
         let open = |fallback: bool| -> Result<(wgpu::Adapter, (wgpu::Device, wgpu::Queue))> {
             let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
