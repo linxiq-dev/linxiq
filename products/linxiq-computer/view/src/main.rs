@@ -250,13 +250,15 @@ struct Screen {
 }
 
 impl Screen {
-    /// `standby`: started ahead by the runtime (viewer.js), the window made but hidden and the hardware decoder warmed,
-    /// until the runtime gives it a computer to show (its first title, init or focus).
+    /// `standby`: started ahead by the runtime (viewer.js), the window made but hidden (the hardware decoder warmed, as
+    /// in any window), until the runtime gives it a computer to show (its first title, init or focus).
     fn new(proxy: EventLoopProxy<Event>, standby: bool) -> Self {
         read_stdin(proxy.clone(), true);
         // GStreamer loads its registry while the window opens and the link is set up, then the plugins the offer needs:
-        // webrtcbin loads them as it makes the offer otherwise (about 50 ms of loading libraries on a Mac).
-        std::thread::spawn(move || { if gst::init().is_ok() { stream::preload(); if standby { stream::warm_decoder() } } });
+        // webrtcbin loads them as it makes the offer otherwise (about 50 ms of loading libraries on a Mac). Then the
+        // hardware decoder's first session (70–100 ms): made at the offer, it was still being made when the first
+        // keyframe came (40–70 ms more to the picture), the link set up first taking some 300 ms.
+        std::thread::spawn(move || { if gst::init().is_ok() { stream::preload(); stream::warm_decoder() } });
         {
             let proxy = proxy.clone();
             std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(2)); if proxy.send_event(Event::Tick).is_err() { return } });

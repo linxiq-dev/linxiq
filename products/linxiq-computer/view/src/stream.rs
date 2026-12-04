@@ -180,6 +180,17 @@ impl Receiver {
         let jitter = std::env::var("LINXIQ_VIEW_JITTER_MS").ok().and_then(|ms| ms.parse::<u64>().ok())
             .or_else(|| init["jitterMs"].as_u64()).unwrap_or(30).min(1000) as u32;
         webrtc.set_property("latency", jitter);
+        // The first packet waited that long too (its deadline) before anything went on: each jitter buffer starts once
+        // two packets in a row are in (the first keyframe comes as a burst). LINXIQ_VIEW_FASTSTART=0 turns it off.
+        let faststart = std::env::var("LINXIQ_VIEW_FASTSTART").ok().and_then(|n| n.parse::<u32>().ok()).unwrap_or(2);
+        if let Some(rtpbin) = webrtc.downcast_ref::<gst::Bin>().and_then(|bin| bin.by_name("rtpbin")).filter(|_| faststart > 0) {
+            rtpbin.connect("new-jitterbuffer", false, move |values| {
+                if let Some(buffer) = values.get(1).and_then(|value| value.get::<gst::Element>().ok()) {
+                    if buffer.find_property("faststart-min-packets").is_some() { buffer.set_property("faststart-min-packets", faststart) }
+                }
+                None
+            });
+        }
         configure_ice(&webrtc, ice_servers, init["iceTcp"] != false);
         // Only these local addresses (the physical interfaces the runtime picked), when given: not every tunnel and
         // IPv6 address paired with the remote ones and checked in turn.
@@ -312,7 +323,8 @@ impl Receiver {
             });
         }
         let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // Once the offer is out: loading the decoder's frameworks alongside held the offer up by about 40 ms.
+        // The decoder is warmed as the window starts (main.rs); here at the latest, once the offer is out (loading the
+        // decoder's frameworks alongside held the offer up by about 40 ms).
         let offer = Arc::new(move |sdp: String| { offer(sdp); warm_decoder() });
         let send_offer = {
             let webrtc = webrtc.clone();

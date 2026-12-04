@@ -321,7 +321,7 @@ class Session {
     this.send({ type: 'title', title: this.device.name })
     // A kept connection can be dead (the other runtime restarted, the network changed): the first
     // request has a short timeout, and on a timeout or closed transport the link is opened again.
-    let opened, ice
+    let opened, ice, features
     for (let attempt = 0; ; attempt++) {
       const cached = this.link.connections.has(this.device.deviceId)
       const connecting = this.link.connect(this.device.deviceId)
@@ -332,6 +332,8 @@ class Session {
       const mode = this.remote.client.getStats().mode
       const timeout = attempt ? RPC_MS : cached && mode === 'LAN' ? 1800 : 8000
       ice = videoIceServers(this.link.runtime, this.remote).catch(() => [])
+      // Asked alongside the view (the screen host answers it without one): a round trip less before the offer.
+      features = this.rpc('screenRtcFeatures', {}).catch(() => ({}))
       try {
         opened = await this.rpc('screenOpen', { source: 'desktop', from: this.name }, timeout)
         this.mark('link', { cached, attempt, mode, ...(cached ? {} : { connection: this.remote.timings }) }, linkAt)
@@ -363,16 +365,12 @@ class Session {
       return
     }
     // Trickle ICE (dsh-screen 0.5.0+): the offer goes out before gathering ends; candidates follow.
-    const [iceServers, features, addresses] = await Promise.all([
-      ice,
-      this.rpc('screenRtcFeatures', { viewId: this.viewId }).catch(() => ({})),
-      ice.then(servers => this.addressesFor(servers)),
-    ])
+    const [iceServers, rtcFeatures, addresses] = await Promise.all([ice, features, ice.then(servers => this.addressesFor(servers))])
     if (this.closed) return
     this.iceServers = iceServers
     this.addresses = addresses
-    this.retainInput = features?.retainInput === true
-    this.trickle = features?.trickle === true
+    this.retainInput = rtcFeatures?.retainInput === true
+    this.trickle = rtcFeatures?.trickle === true
     this.pending = []
     at(`ICE servers (${iceServers.length}) and features`)
     this.mark('iceAndFeatures')
