@@ -676,9 +676,11 @@ impl Screen {
     }
 
     /// The remote pointer over the picture (remote_pointer.rs), once there is a picture.
-    pub(crate) fn paint_pointer(&mut self, ctx: &egui::Context) {
+    /// The remote pointer over the picture: `picture` is where the picture is in the window and its own size, taken
+    /// before the frame is drawn (the video is out of `self` meanwhile).
+    pub(crate) fn paint_pointer(&mut self, ctx: &egui::Context, picture: Option<((f32, f32, f32, f32), (u32, u32))>) {
         if !self.first_presented { return }
-        let Some((rect, frame)) = self.video.as_ref().and_then(|video| video.rect.zip(video.size())) else { return };
+        let Some((rect, frame)) = picture else { return };
         self.remote.paint(ctx, rect, frame, self.control);
     }
 
@@ -749,7 +751,8 @@ impl Screen {
         // The 屏幕 menu's scaling.
         if video.scale != self.prefs.scale { video.scale = self.prefs.scale; video.fit(size) }
         let submitted = video.submitted;
-        let repaint = gfx.render(&mut video, |ui| self.draw_ui(ui.ctx(), &window));
+        let picture = video.rect.zip(video.size());
+        let repaint = gfx.render(&mut video, |ui| { self.paint_pointer(ui.ctx(), picture); self.draw_ui(ui.ctx(), &window) });
         if video.submitted > submitted {
             self.shown += 1;
             if !self.first_presented {
