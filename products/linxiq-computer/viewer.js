@@ -332,10 +332,12 @@ class Session {
       const mode = this.remote.client.getStats().mode
       const timeout = attempt ? RPC_MS : cached && mode === 'LAN' ? 1800 : 8000
       ice = videoIceServers(this.link.runtime, this.remote).catch(() => [])
-      // Asked alongside the view (the screen host answers it without one): a round trip less before the offer.
-      features = this.rpc('screenRtcFeatures', {}).catch(() => ({}))
       try {
-        opened = await this.rpc('screenOpen', { source: 'desktop', from: this.name }, timeout)
+        const opening = this.rpc('screenOpen', { source: 'desktop', from: this.name }, timeout)
+        // Asked right after the view (the screen host answers it without one): a round trip less before the offer. Not
+        // before it: the host warms its next stream as it answers, and the view would wait for that (some 8 ms).
+        features = this.rpc('screenRtcFeatures', {}).catch(() => ({}))
+        opened = await opening
         this.mark('link', { cached, attempt, mode, ...(cached ? {} : { connection: this.remote.timings }) }, linkAt)
         break
       } catch (error) {
