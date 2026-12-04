@@ -729,8 +729,8 @@ async function start() {
   })
   control.invitesAvailable = () => accountManage.invitesAvailable()
   // Remote assistance here (assist.js): the device code, the temporary password, invites, who assists now.
-  // Above the other windows while someone asks to connect or assists here (assist-banner.js); not in the lab build.
-  const assistBanner = LAB ? undefined : createAssistBanner({ log: line => console.warn(line),
+  // Above the other windows while someone asks to connect or assists here (assist-banner.js).
+  const assistBanner = createAssistBanner({ log: line => console.warn(line),
     decide: (requestId, allow) => assistHost.actions.decide({ requestId, allow }),
     end: grantId => assistHost.actions.end(grantId ? { grantId } : {}) })
   const assistChanged = state => assistBanner?.show(state)
@@ -1068,7 +1068,7 @@ async function start() {
    * no guests (an earlier Server, or one that does not).
    */
   async function connectGuest() {
-    if (settings.server || settings.pendingLogout || LAB || runtime) return
+    if (settings.server || settings.pendingLogout || runtime) return
     const server = defaultServer(settings)
     const methods = await fetch(new URL('/api/v1/auth/methods', server), { signal: AbortSignal.timeout(10_000) })
       .then(response => response.ok ? response.json() : undefined).catch(() => undefined)
