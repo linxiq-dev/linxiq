@@ -117,6 +117,14 @@ pub enum Icon {
     Close,
     People,
     Ticket,
+    // The remote window's toolbar (bar.rs).
+    Keyboard,
+    Folder,
+    Expand,
+    Compress,
+    More,
+    Pointer,
+    HandBack,
 }
 
 pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
@@ -247,6 +255,41 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
             for y in [-3.0, -0.6, 1.8] {
                 line(-1.2, y, -1.2, y + 1.2);
             }
+        }
+        Icon::Keyboard => {
+            rect(-8.0, -5.5, 16.0, 11.0, 2.0);
+            for y in [-2.4, 0.4] {
+                for x in [-4.8, -1.6, 1.6, 4.8] {
+                    painter.circle_filled(at(x, y), 0.8, color);
+                }
+            }
+            line(-3.4, 3.2, 3.4, 3.2);
+        }
+        Icon::Folder => {
+            painter.line(vec![at(-8.0, -5.6), at(-3.2, -5.6), at(-1.6, -3.8), at(8.0, -3.8), at(8.0, 6.0), at(-8.0, 6.0), at(-8.0, -5.6)], stroke);
+            line(-8.0, -1.2, 8.0, -1.2);
+        }
+        Icon::Expand => {
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                painter.line(vec![at(7.0 * sx, 2.6 * sy), at(7.0 * sx, 7.0 * sy), at(2.6 * sx, 7.0 * sy)], stroke);
+            }
+        }
+        Icon::Compress => {
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                painter.line(vec![at(7.0 * sx, 2.8 * sy), at(2.8 * sx, 2.8 * sy), at(2.8 * sx, 7.0 * sy)], stroke);
+            }
+        }
+        Icon::More => {
+            for x in [-5.0, 0.0, 5.0] {
+                painter.circle_filled(at(x, 0.0), 1.5, color);
+            }
+        }
+        Icon::Pointer => {
+            painter.line(vec![at(-4.5, -7.5), at(-4.5, 5.0), at(-1.4, 2.2), at(0.9, 7.2), at(3.0, 6.3), at(0.8, 1.4), at(4.8, 1.4), at(-4.5, -7.5)], stroke);
+        }
+        Icon::HandBack => {
+            painter.line(vec![at(-6.0, -2.0), at(4.0, -2.0), at(7.0, 1.0), at(4.0, 4.0), at(-1.0, 4.0)], stroke);
+            painter.line(vec![at(-2.8, -5.4), at(-6.2, -2.0), at(-2.8, 1.4)], stroke);
         }
     }
 }

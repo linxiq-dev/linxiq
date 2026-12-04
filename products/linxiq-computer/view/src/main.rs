@@ -27,8 +27,9 @@
 //!             { "type": "stats", ... } every 2 s, { "type": "error", "message" }
 //!   Closing stdin closes the window; closing the window ends the process.
 //!
-//! The window's floating menu bar (bar.rs): 控制 · 屏幕 · 画质 · 键盘 · 工具 · 电脑 · 更多 and 断开; in full screen
-//! it folds into a small ball. Its choices are remembered (prefs.rs).
+//! The window's toolbar (bar.rs): a capsule floating at the top centre of the picture (接管, 画面, 键盘, 文件, 全屏,
+//! 更多, 断开), out while the pointer is at the top edge there, folded into a small handle otherwise. Its choices are
+//! remembered (prefs.rs).
 //!
 //!   linxiq-view signin     the account window: sign in, sign up, reset a password, sign out (signin.rs)
 //!   linxiq-view browsers   the browsers window: the extension in each browser here, 登录同步 (browsers.rs)
@@ -177,8 +178,15 @@ struct Transfer {
 /// A line under the menu bar for a while: a result, a failure.
 struct Notice { text: String, error: bool, until: Instant }
 
+/// What the toolbar asks of the window, done once the frame is drawn (the toolbar itself does not hold the window).
+enum WindowOp {
+    ToggleFullscreen,
+    OnTop(bool),
+}
+
 struct Screen {
-    proxy: EventLoopProxy<Event>,
+    /// None only in the look review (bar.rs ui_preview), where no event loop runs.
+    proxy: Option<EventLoopProxy<Event>>,
     gfx: Option<Gfx>,
     video: Option<video::Video>,
     receiver: Option<Receiver>,
@@ -246,9 +254,13 @@ struct Screen {
     files_open: bool,
     help_open: bool,
     confirm: Option<&'static str>,
-    /// The bar stays out until then (the pointer left it a moment ago, the ball was clicked).
+    /// The toolbar stays out until then (the pointer left it a moment ago, its handle was clicked, Ctrl+Alt+M).
     bar_until: Option<Instant>,
     bar_hovered: bool,
+    handle_hovered: bool,
+    /// The toolbar's last width: the top edge over it brings it out.
+    bar_width: f32,
+    window_ops: Vec<WindowOp>,
     want_screenshot: bool,
     /// egui asked to draw again then (the bar folding away).
     wake_at: Option<Instant>,
@@ -271,20 +283,24 @@ impl Screen {
             let proxy = proxy.clone();
             std::thread::spawn(move || loop { std::thread::sleep(Duration::from_secs(2)); if proxy.send_event(Event::Tick).is_err() { return } });
         }
+        Screen::blank(Some(proxy), Prefs::load(), standby)
+    }
+
+    fn blank(proxy: Option<EventLoopProxy<Event>>, prefs: Prefs, standby: bool) -> Self {
         Screen { proxy, gfx: None, video: None, receiver: None, slot: Arc::new(Mutex::new(None)), title: "远程桌面".into(), device_id: String::new(), remote_platform: String::new(),
             control: false, input_ready: false, can_control: true, file_exchange: true, holder: "none".into(), who: None, agent_step: None, assistance: Value::Null, takeover_blocked: false, phase: "正在连接…".into(), phase_frames: 0, error: None, stats: json!({}), shown: 0, generation: 0, first_presented: false, first_dequeued: false, upload_base_ns: 0, shown_base: 0,
             last_tick: (Instant::now(), 0, 0, 0), fps: 0.0, kbps: 0.0, audio_kbps: 0.0,
             cursor: None, keys: HashSet::new(), held: HashSet::new(), modifiers: ModifiersState::empty(), swallowed: HashSet::new(), buttons: HashSet::new(), scroll: (0.0, 0.0), sized: false, cmd_as_ctrl: false,
             focused: true, remote_cursor: "default".into(), remote: Default::default(), clipboard: Arc::new(Mutex::new(0)), transfers: Vec::new(), offer: None, notices: Vec::new(),
-            prefs: Prefs::load(), power: Vec::new(), displays: Vec::new(), display: None, quality: "balanced".into(), encoder: None, hardware_encoder: false,
-            files_open: false, help_open: false, confirm: None, bar_until: None, bar_hovered: false, want_screenshot: false, wake_at: None, quit: false, hidden: standby }
+            prefs, power: Vec::new(), displays: Vec::new(), display: None, quality: "balanced".into(), encoder: None, hardware_encoder: false,
+            files_open: false, help_open: false, confirm: None, bar_until: None, bar_hovered: false, handle_hovered: false, bar_width: 0.0, window_ops: Vec::new(), want_screenshot: false, wake_at: None, quit: false, hidden: standby }
     }
 
     /// A standby window given its computer: shown and brought forward, and its keyboard taken while it has focus.
     fn reveal(&mut self) {
         self.hidden = false;
         if let Some(gfx) = &self.gfx {
-            capture::install(self.proxy.clone());
+            if let Some(proxy) = &self.proxy { capture::install(proxy.clone()) }
             gfx.window.set_visible(true);
             gfx.window.focus_window();
             gfx.window.request_redraw();
@@ -340,7 +356,7 @@ impl Screen {
                     let (display, quality) = (self.prefs.display.clone(), self.prefs.quality.clone());
                     Receiver::start(&message, generation, move |frame| {
                         *slot.lock().unwrap() = Some(frame);
-                        let _ = proxy.send_event(Event::Frame);
+                        if let Some(proxy) = &proxy { let _ = proxy.send_event(Event::Frame); }
                     }, move |sdp| emit(json!({ "type": "offer", "generation": generation, "sdp": sdp, "display": display, "quality": quality })))
                 };
                 match started {
@@ -651,7 +667,7 @@ impl Screen {
                 Ok(path) => Event::Notice(format!("截图已保存：{}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), false),
                 Err(error) => Event::Notice(format!("截图没有保存：{error}"), true),
             };
-            let _ = proxy.send_event(event);
+            if let Some(proxy) = proxy { let _ = proxy.send_event(event); }
         });
     }
 
@@ -705,9 +721,8 @@ impl Screen {
         self.kbps = bytes.saturating_sub(b0) as f64 * 8.0 / 1000.0 / seconds;
         self.audio_kbps = audio.saturating_sub(a0) as f64 * 8.0 / 1000.0 / seconds;
         self.last_tick = (now, frames, bytes, audio);
-        let proxy = self.proxy.clone();
-        let generation = self.generation;
-        receiver.stats(move |stats| { let _ = proxy.send_event(Event::Stats(generation, stats)); });
+        let (proxy, generation) = (self.proxy.clone(), self.generation);
+        receiver.stats(move |stats| { if let Some(proxy) = &proxy { let _ = proxy.send_event(Event::Stats(generation, stats)); } });
     }
 
     fn report(&mut self, stats: Value) {
@@ -734,8 +749,10 @@ impl Screen {
         let (Some(mut gfx), Some(mut video)) = (self.gfx.take(), self.video.take()) else { return };
         let size = (gfx.config.width, gfx.config.height);
         let window = gfx.window.clone();
-        let top_inset = if window.fullscreen().is_some() { 0 } else {
-            (f64::from(bar::TOOLBAR_HEIGHT * gfx.egui.egui_ctx().zoom_factor()) * window.scale_factor()).round() as u32
+        let full = window.fullscreen().is_some();
+        // The toolbar floats over the picture and folds away; pinned in a window, the picture starts below it.
+        let top_inset = if full || !self.prefs.pinned { 0 } else {
+            (f64::from(bar::PINNED_INSET * gfx.egui.egui_ctx().zoom_factor()) * window.scale_factor()).round() as u32
         };
         if video.top_inset != top_inset { video.top_inset = top_inset; video.fit(size); }
         let next = self.slot.lock().unwrap().take();
@@ -752,12 +769,20 @@ impl Screen {
         if video.scale != self.prefs.scale { video.scale = self.prefs.scale; video.fit(size) }
         let submitted = video.submitted;
         let picture = video.rect.zip(video.size());
-        let repaint = gfx.render(&mut video, |ui| { self.paint_pointer(ui.ctx(), picture); self.draw_ui(ui.ctx(), &window) });
+        let repaint = gfx.render(&mut video, |ui| { self.paint_pointer(ui.ctx(), picture); self.draw_ui(ui.ctx(), full) });
+        for op in std::mem::take(&mut self.window_ops) {
+            match op {
+                WindowOp::ToggleFullscreen => window.set_fullscreen(if window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) }),
+                WindowOp::OnTop(on) => window.set_window_level(if on { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }),
+            }
+        }
         if video.submitted > submitted {
             self.shown += 1;
             if !self.first_presented {
                 self.first_presented = true;
                 self.phase.clear();
+                // The toolbar stays out a moment once the picture is there, so the person sees where it lives.
+                self.bar_until = Some(Instant::now() + Duration::from_secs(3));
                 emit(json!({ "type": "milestone", "stage": "presented", "generation": self.generation }));
                 // Submit into the existing surface before a resize can invalidate the first drawable.
                 if !self.sized {
@@ -793,6 +818,7 @@ impl ApplicationHandler<Event> for Screen {
         gfx::install_fonts(&ctx);
         ctx.set_theme(egui::ThemePreference::Dark);
         ctx.set_visuals(egui::Visuals::dark());
+        bar::style(&ctx);
         let attributes = Window::default_attributes().with_title(format!("{} · 灵栖远程", self.title)).with_inner_size(LogicalSize::new(1280.0, 760.0))
             .with_min_inner_size(MIN_VIEW_SIZE).with_visible(!self.hidden);
         let window = Arc::new(event_loop.create_window(attributes).expect("window"));
@@ -801,7 +827,7 @@ impl ApplicationHandler<Event> for Screen {
             Ok(gfx) => {
                 self.video = Some(video::Video::new(&gfx.device, gfx.config.format));
                 self.gfx = Some(gfx);
-                if !self.hidden { capture::install(self.proxy.clone()) }
+                if let Some(proxy) = self.proxy.clone().filter(|_| !self.hidden) { capture::install(proxy) }
             }
             Err(error) => { emit(json!({ "type": "error", "message": format!("graphics: {error:#}") })); event_loop.exit() }
         }
@@ -827,10 +853,8 @@ impl ApplicationHandler<Event> for Screen {
                 return;
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let band = 48.0 * gfx.window.scale_factor();
-                let was_top = self.cursor.map(|c| c.y < band);
+                // egui asks for a frame on every move: the toolbar follows the pointer at the top edge.
                 self.cursor = Some(*position);
-                if was_top != Some(position.y < band) { gfx.window.request_redraw() }
                 // One to one: the picture follows the pointer where it is larger than the window.
                 if let Some(video) = self.video.as_mut().filter(|v| v.scale == Scale::Original) {
                     let (w, h) = (gfx.config.width.max(1) as f64, gfx.config.height.max(1) as f64);

@@ -27,7 +27,6 @@ pub struct Prefs {
     // The window's habits.
     pub pinned: bool,
     pub on_top: bool,
-    pub ball: bool,
     pub system_keys: bool,
     pub clipboard: bool,
     pub muted: bool,
@@ -52,9 +51,16 @@ impl Prefs {
         let all = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
         let window = &all["window"];
         let flag = |name: &str, default: bool| window[name].as_bool().unwrap_or(default);
-        Prefs { pinned: flag("pinned", false), on_top: flag("onTop", false), ball: flag("ball", true), system_keys: flag("systemKeys", true),
+        Prefs { pinned: flag("pinned", false), on_top: flag("onTop", false), system_keys: flag("systemKeys", true),
             clipboard: flag("clipboard", true), muted: flag("muted", false), stats: flag("stats", false),
             quality: "balanced".into(), display: None, scale: Scale::Fit, device: String::new(), file, all }
+    }
+
+    /// The defaults, kept nowhere (the look review).
+    #[cfg(test)]
+    pub fn blank() -> Prefs {
+        Prefs { pinned: false, on_top: false, system_keys: true, clipboard: true, muted: false, stats: false,
+            quality: "balanced".into(), display: None, scale: Scale::Fit, device: String::new(), file: None, all: json!({}) }
     }
 
     /// The computer the window shows (its device ID): its own choices apply.
@@ -68,7 +74,7 @@ impl Prefs {
 
     /// Written at once (off this thread): small, and the window may be closed any time.
     pub fn save(&mut self) {
-        self.all["window"] = json!({ "pinned": self.pinned, "onTop": self.on_top, "ball": self.ball, "systemKeys": self.system_keys,
+        self.all["window"] = json!({ "pinned": self.pinned, "onTop": self.on_top, "systemKeys": self.system_keys,
             "clipboard": self.clipboard, "muted": self.muted, "stats": self.stats });
         if !self.device.is_empty() {
             if !self.all["devices"].is_object() { self.all["devices"] = json!({}) }
