@@ -725,3 +725,54 @@ mod ui_preview {
         render("confirm", wide, true, false, |s| { s.control = true; s.holder = "me".into(); s.confirm = Some("restart") }, None);
     }
 }
+
+/// The toolbar comes out at the top edge over it and folds away after the pointer leaves (no picture needed).
+#[cfg(test)]
+mod auto_hide {
+    use super::*;
+    use crate::prefs::Prefs;
+    use egui_kittest::kittest::Queryable;
+
+    fn harness() -> egui_kittest::Harness<'static, Screen> {
+        let mut screen = Screen::blank(None, Prefs::blank(), false);
+        screen.phase.clear();
+        screen.shown = 10;
+        egui_kittest::Harness::builder().with_size(vec2(1000.0, 600.0)).allow_missing_glyphs()
+            .build_ui_state(|ui, screen: &mut Screen| screen.draw_ui(ui.ctx(), false), screen)
+    }
+
+    fn out(harness: &egui_kittest::Harness<'static, Screen>) -> bool { harness.query_by_label("接管").is_some() }
+
+    #[test]
+    fn the_top_edge_brings_the_toolbar_out_and_it_folds_away_after() {
+        let mut harness = harness();
+        harness.run_steps(3);
+        assert!(!out(&harness), "folded at first, the handle only");
+        assert!(harness.query_by_label("工具栏").is_some());
+        // The top edge away from the toolbar's span does nothing.
+        harness.hover_at(pos2(40.0, 2.0));
+        harness.run_steps(3);
+        assert!(!out(&harness));
+        harness.hover_at(pos2(500.0, 2.0));
+        harness.run_steps(3);
+        assert!(out(&harness), "out at the top edge over it");
+        harness.hover_at(pos2(500.0, 400.0));
+        harness.run_steps(3);
+        assert!(out(&harness), "stays a moment after the pointer left");
+        std::thread::sleep(LINGER + Duration::from_millis(100));
+        harness.run_steps(12);
+        assert!(!out(&harness), "folded once the moment passed");
+    }
+
+    #[test]
+    fn what_needs_the_person_keeps_it_out() {
+        let mut harness = harness();
+        harness.state_mut().error = Some("画面中断".into());
+        harness.run_steps(3);
+        assert!(harness.query_by_label("断开连接").is_some());
+        harness.state_mut().error = None;
+        harness.state_mut().prefs.pinned = true;
+        harness.run_steps(3);
+        assert!(out(&harness), "pinned");
+    }
+}
