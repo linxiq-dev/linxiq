@@ -35,6 +35,8 @@ mod clipdata;
 mod input;
 mod keymap;
 #[cfg(windows)]
+mod adapters;
+#[cfg(windows)]
 mod winput;
 #[cfg(windows)]
 mod desktop;
@@ -296,6 +298,8 @@ struct Stream {
     screens: serde_json::Value,
     /// The encoder made its first key unit (a viewer's keyframe is asked for from then on).
     encoded: Arc<std::sync::atomic::AtomicBool>,
+    /// A webrtcbin made ahead (spare_webrtc), for the first viewer.
+    spare: Mutex<Option<gst::Element>>,
 }
 
 /// When a viewer's video goes into its branch (add_peer): from a keyframe, the frames after it kept whole while ICE and
@@ -393,8 +397,8 @@ impl Gate {
 }
 
 struct Peer {
-    /// Its audio branch and the audio tee's pad feeding it.
-    audio: Option<(gst::Bin, gst::Pad)>,
+    /// Its audio branch and the audio tee's pad feeding it (none until link_audio linked it).
+    audio: Option<(gst::Bin, Option<gst::Pad>)>,
     webrtc: gst::Element,
     media: Option<gst::Bin>,
     tee_pad: Option<gst::Pad>,
@@ -435,7 +439,9 @@ impl Stream {
         // gathering after it, about 7 ms. Its branch takes the tee once it is there.
         if with_audio { let stream = self.clone(); std::thread::spawn(move || { let _ = stream.audio_tee(); }); }
         let rtp_caps = format!("application/x-rtp,media=video,encoding-name=H264,payload={pt},clock-rate=90000,packetization-mode=(string)1,ssrc=(uint){ssrc}");
-        let webrtc = gst::ElementFactory::make("webrtcbin").name(format!("w-{id}")).build().context("webrtcbin (gst-plugins-bad webrtc)")?;
+        let spare = self.spare.lock().ok().and_then(|mut spare| spare.take());
+        let webrtc = match spare { Some(webrtc) => { webrtc.set_property("name", format!("w-{id}")); webrtc }
+            None => gst::ElementFactory::make("webrtcbin").name(format!("w-{id}")).build().context("webrtcbin (gst-plugins-bad webrtc)")? };
         webrtc.set_property_from_str("bundle-policy", "max-bundle");
         configure_ice(&webrtc, ice_servers, ice_tcp);
         // This viewer's video starts at a keyframe (Gate). The one asked for with the answer goes into its branch at
@@ -597,22 +603,20 @@ impl Stream {
                 if let Ok(mut peers) = stream.peers.lock() { if let Some(p) = peers.get_mut(&peer) { p.media = Some(media); p.tee_pad = Some(tee_pad) } }
                 // This computer's sound, on the viewer's audio m-line.
                 if let (Some(caps), Some((_, audio_mline))) = (&audio_caps, audio) {
-                    let attached = (|| -> Result<(gst::Bin, gst::Pad)> {
+                    let attached = (|| -> Result<gst::Bin> {
                         if let Some(transceiver) = webrtc.emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&(audio_mline as i32)]) {
                             transceiver.set_property("direction", gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly);
                             transceiver.set_property("codec-preferences", gst::Caps::from_str(caps).context("audio codec preferences")?);
                         }
-                        let tee = stream.audio_tee()?;
                         let branch = gst::parse::bin_from_description(&format!("queue max-size-time=200000000 leaky=downstream ! rtpopuspay dtx=true ! capsfilter caps=\"{caps}\""), true).context("the viewer's audio payloader")?;
                         stream.pipeline.add(&branch)?;
                         branch.static_pad("src").context("audio payloader output")?.link(&webrtc.request_pad_simple(&format!("sink_{audio_mline}")).context("webrtcbin audio sink")?)?;
                         branch.sync_state_with_parent()?;
-                        let pad = tee.request_pad_simple("src_%u").context("audio tee output")?;
-                        links.push((pad.clone(), branch.static_pad("sink").context("audio payloader input")?));
-                        Ok((branch, pad))
+                        Ok(branch)
                     })();
                     match attached {
-                        Ok(branch) => if let Ok(mut peers) = stream.peers.lock() { if let Some(p) = peers.get_mut(&peer) { p.audio = Some(branch) } },
+                        // Fed from the sound's tee once the answer is made (link_audio).
+                        Ok(branch) => if let Ok(mut peers) = stream.peers.lock() { if let Some(p) = peers.get_mut(&peer) { p.audio = Some((branch, None)) } },
                         // Without sound the picture still goes.
                         Err(error) => emit(json!({ "type": "audio-error", "peer": peer, "message": format!("{error:#}") })),
                     }
@@ -621,6 +625,7 @@ impl Stream {
             };
             let links = match attach() { Ok(links) => links, Err(error) => { emit(json!({ "type": "error", "peer": peer, "message": format!("{error:#}") })); return } };
             let send = send_answer.clone();
+            let stream_for_audio = stream.clone();
             let webrtc_for_local = webrtc.clone();
             let peer_for_answer = peer.clone();
             let on_answer = gst::Promise::with_change_func(move |reply| {
@@ -628,6 +633,13 @@ impl Stream {
                 let Some(answer) = answer else { emit(json!({ "type": "error", "peer": peer_for_answer, "message": "webrtcbin produced no answer" })); return };
                 webrtc_for_local.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
                 for (source, sink) in &links { if let Err(error) = source.link(sink) { emit(json!({ "type": "error", "peer": peer_for_answer, "message": format!("linking the viewer's stream: {error:?}") })) } }
+                // Its sound: the capture may still be starting (8–10 ms, WASAPI), which the answer does not wait for.
+                let branch = stream_for_audio.peers.lock().ok().and_then(|peers| peers.get(&peer_for_answer)
+                    .and_then(|p| p.audio.as_ref().filter(|(_, pad)| pad.is_none()).map(|(branch, _)| branch.clone())));
+                if let Some(branch) = branch {
+                    let (stream, peer) = (stream_for_audio.clone(), peer_for_answer.clone());
+                    std::thread::spawn(move || stream.link_audio(&peer, branch));
+                }
                 // Its first keyframe: asked for now (a new encoder's first frame is one anyway), and waiting in the
                 // branch for DTLS.
                 if gate.answered() && encoded.load(Ordering::Acquire) { keyframe_for_answer() }
@@ -639,6 +651,22 @@ impl Stream {
         });
         webrtc.emit_by_name::<()>("set-remote-description", &[&remote, &on_remote]);
         Ok(())
+    }
+
+    /// Feeds a viewer's audio branch (on its webrtcbin since its answer) from the sound's tee, once that is made.
+    fn link_audio(&self, peer: &str, branch: gst::Bin) {
+        let linked = (|| -> Result<()> {
+            let tee = self.audio_tee()?;
+            let sink = branch.static_pad("sink").context("audio payloader input")?;
+            let mut peers = self.peers.lock().map_err(|_| anyhow!("peers lock"))?;
+            // Gone meanwhile: remove_peer took its branch away.
+            let Some(entry) = peers.get_mut(peer).and_then(|p| p.audio.as_mut()).filter(|(b, _)| *b == branch) else { return Ok(()) };
+            let pad = tee.request_pad_simple("src_%u").context("audio tee output")?;
+            if let Err(error) = pad.link(&sink) { tee.release_request_pad(&pad); bail!("linking the viewer's sound: {error:?}") }
+            entry.1 = Some(pad);
+            Ok(())
+        })();
+        if let Err(error) = linked { emit(json!({ "type": "audio-error", "peer": peer, "message": format!("{error:#}") })) }
     }
 
     /// This computer's sound for the viewers: the system's mix (WASAPI loopback), Opus at 48 kHz, made once.
@@ -698,7 +726,13 @@ impl Stream {
         #[cfg(windows)]
         if controlled && self.input.controller().is_none() { shud::set_person(None); }
         set_cursor(&self.pipeline, !self.input.allowed());
-        if let Some((branch, pad)) = peer.audio.take() {
+        if let Some((branch, None)) = &peer.audio {
+            // Not fed from the tee yet (link_audio).
+            let (stream, branch) = (self.clone(), branch.clone());
+            peer.audio = None;
+            std::thread::spawn(move || { let _ = branch.set_state(gst::State::Null); let _ = stream.pipeline.remove(&branch); });
+        }
+        if let Some((branch, Some(pad))) = peer.audio.take() {
             let stream = self.clone();
             let slot = Mutex::new(Some(branch));
             pad.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
@@ -768,6 +802,22 @@ fn preload_plugins() {
     for name in names.iter().chain(common.iter()) {
         if let Some(factory) = gst::ElementFactory::find(name) { let _ = factory.load(); }
     }
+    // The DTLS certificate: the first dtlsdec of a process generates it (about 8 ms, HOME-PC) and every later one
+    // shares it. Made here, applying the offer does not wait for it.
+    let _ = gst::ElementFactory::make("dtlsdec").build();
+}
+
+/// A webrtcbin for the first viewer, made ahead with what setting one up uses first: on Windows Winsock and libnice's
+/// address parsing (about 2 ms with the first local address), and webrtcbin's own making (about 1 ms).
+fn spare_webrtc() -> Option<gst::Element> {
+    #[cfg(windows)]
+    {
+        drop(std::net::UdpSocket::bind(("127.0.0.1", 0)));
+        if let Ok(warm) = gst::ElementFactory::make("webrtcbin").build() {
+            let _ = warm.property::<gst::glib::Object>("ice-agent").emit_by_name::<bool>("add-local-ip-address", &[&"127.0.0.1"]);
+        }
+    }
+    gst::ElementFactory::make("webrtcbin").build().ok()
 }
 
 /// The hardware encoder this computer streams with (the cached choice for the default preset), opened ahead and held in
@@ -783,7 +833,32 @@ fn warm_encoder() -> Option<gst::Element> {
     // Its launch line ends in the profile caps, which need an element after them.
     let warm = match gst::parse::launch(&format!("{} ! fakesink", encoder.launch)) { Ok(warm) => warm, Err(error) => return skip(format!("{}: {error}", encoder.launch)) };
     if let Err(error) = warm.set_state(gst::State::Ready) { let _ = warm.set_state(gst::State::Null); return skip(format!("{}: {error}", encoder.factory)) }
+    if std::env::var("DSH_SCREEN_WARM_SESSION").map_or(true, |value| value != "0") {
+        let started = std::time::Instant::now();
+        let result = warm_session(&encoder, shared_device(&warm).as_ref());
+        emit(json!({ "type": "debug", "message": format!("encoder session warmed in {} ms: {}", started.elapsed().as_millis(), result.err().map_or("ok".into(), |e| e.to_string())) }));
+    }
     Some(warm)
+}
+
+/// Encodes two small frames on the warmed encoder's device and closes again. A stream's capture takes its first frame
+/// only once the encoder has opened its session (the caps reach it first), and NVENC's first session in a process takes
+/// about 45 ms to open (HOME-PC); the ones after it open faster.
+fn warm_session(encoder: &encoders::Encoder, device: Option<&gst::Context>) -> Result<()> {
+    let upload = if encoder.d3d11 { "d3d11upload ! video/x-raw(memory:D3D11Memory),format=NV12 ! " } else { "" };
+    let launch = format!("videotestsrc num-buffers=2 ! video/x-raw,format=NV12,width=640,height=360,framerate=30/1 ! {upload}{} ! fakesink", encoder.launch);
+    let pipeline = gst::parse::launch(&launch)?.downcast::<gst::Pipeline>().map_err(|_| anyhow!("not a pipeline"))?;
+    if let Some(device) = device { pipeline.set_context(device) }
+    let bus = pipeline.bus().context("bus")?;
+    let result = match pipeline.set_state(gst::State::Playing) {
+        Err(error) => Err(anyhow!("{error}")),
+        Ok(_) => match bus.timed_pop_filtered(gst::ClockTime::from_seconds(3), &[gst::MessageType::Eos, gst::MessageType::Error]) {
+            Some(message) => match message.view() { gst::MessageView::Error(err) => Err(anyhow!("{}", err.error())), _ => Ok(()) },
+            None => Err(anyhow!("timed out")),
+        },
+    };
+    let _ = pipeline.set_state(gst::State::Null);
+    result
 }
 
 /// The warmed encoder's D3D11 device, for the stream's pipeline (its elements take it instead of making their own when
@@ -802,12 +877,18 @@ fn run() -> Result<()> {
     gst::init()?;
     emit(json!({ "type": "startup", "stage": "gstInit", "ms": start.elapsed().as_millis() as u64 }));
     preload_plugins();
+    #[cfg(windows)]
+    let adapters = adapters::install();
+    let spare = spare_webrtc();
     let warm = warm_encoder();
     emit(json!({ "type": "startup", "stage": "preloaded", "ms": start.elapsed().as_millis() as u64, "warmEncoder": warm.is_some() }));
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line).context("reading the request")?;
     // A process the runtime started ahead (its standby) has waited here; stages after this one are what a viewer waits for.
     emit(json!({ "type": "startup", "stage": "request", "ms": start.elapsed().as_millis() as u64 }));
+    // The network adapters, for libnice's gathering in some 15 ms (adapters.rs).
+    #[cfg(windows)]
+    if adapters { adapters::refresh() }
     // Windows wakes a process's timers on its 15.6 ms clock tick unless the process asks for a finer one: libnice's
     // checks (every 20 ms) and GLib's and GStreamer's short timeouts then wait up to a tick longer each. While this
     // process streams it asks for 1 ms (its exit gives it back; a standby waiting above has not asked).
@@ -878,7 +959,7 @@ fn run() -> Result<()> {
         min_bps: request.min_kbps * 1000, max_bps: request.max_kbps * 1000, start_bps: request.start_kbps * 1000,
         congestion_control: request.congestion_control, relay_only: request.relay_only, local_addresses: request.local_addresses.clone(),
         input: input::Input::start(), peers: Mutex::new(Default::default()), first: first.clone(), audio: Mutex::new(None), audio_state: Arc::new(Mutex::new((String::new(), 0, None))),
-        screens, encoded,
+        screens, encoded, spare: Mutex::new(spare),
     });
 
     let main_loop = glib::MainLoop::new(None, false);
@@ -907,6 +988,9 @@ fn run() -> Result<()> {
         }
         glib::ControlFlow::Continue
     })?;
+    // The capture starts before the first viewer's offer is applied. Applied first (the pipeline in READY), the answer
+    // came 5 ms sooner but the capture waited 30–65 ms for webrtcbin (its lock, held while gathering), and the keyframe
+    // with it.
     pipeline.set_state(gst::State::Playing).context("starting the capture and encoder")?;
     emit(json!({ "type": "startup", "stage": "capturePlaying", "ms": start.elapsed().as_millis() as u64 }));
     // The stream holds its own reference to the shared device now.

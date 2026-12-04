@@ -64,6 +64,9 @@ fn decoder() -> Result<gst::Element> {
 /// The plugins webrtcbin loads as it makes the offer, in that order.
 pub fn preload() {
     for name in ["webrtc", "rtpmanager", "coreelements", "dtls", "srtp", "nice", "rtp"] { let _ = gst::Plugin::load_by_name(name); }
+    // The DTLS certificate: the first dtlsdec of a process generates it and every later one shares it (making the
+    // offer waits for it otherwise).
+    let _ = gst::ElementFactory::make("dtlsdec").build();
 }
 
 /// The hardware decoder's first session in a process takes 70–100 ms to make (VideoToolbox starts its decoder service,
