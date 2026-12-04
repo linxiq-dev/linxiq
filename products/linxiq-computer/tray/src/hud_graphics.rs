@@ -561,4 +561,55 @@ mod composed_tests {
             DestroyWindow(again);
         }
     }
+
+    /// What a screen capture reads at (x, y), as 0xRRGGBB.
+    unsafe fn captured(x: i32, y: i32) -> u32 {
+        let screen = GetDC(null_mut());
+        let memory = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, 1, 1);
+        let old = SelectObject(memory, bitmap as _);
+        BitBlt(memory, 0, 0, 1, 1, screen, x, y, SRCCOPY | CAPTUREBLT);
+        let color = GetPixel(memory, 0, 0);
+        SelectObject(memory, old);
+        DeleteObject(bitmap as _);
+        DeleteDC(memory);
+        ReleaseDC(null_mut(), screen);
+        ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff)
+    }
+
+    /// On the signed-in desktop: the window's pixels are on screen (in a capture while allowed there), and gone from
+    /// captures once excluded. Briefly shows a magenta square in the top left corner.
+    #[test]
+    #[ignore = "requires a signed-in Windows desktop; shows a square on screen for a moment"]
+    fn a_composed_window_is_drawn_and_its_exclusion_from_captures_takes() {
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class = wide("LinxiqComposedCaptureTest");
+            let mut definition: WNDCLASSW = std::mem::zeroed();
+            definition.lpfnWndProc = Some(DefWindowProcW);
+            definition.hInstance = instance;
+            definition.lpszClassName = class.as_ptr();
+            RegisterClassW(&definition);
+            let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | COMPOSED;
+            let window = CreateWindowExW(style, class.as_ptr(), std::ptr::null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), instance, std::ptr::null());
+            prepare(window);
+            let mut dib = Dib::new(80, 80).unwrap();
+            for pixel in dib.pixels().chunks_exact_mut(4) { pixel.copy_from_slice(&[0xff, 0x00, 0xff, 0xff]); }
+            let (x, y) = (120, 120);
+            let before = captured(x + 40, y + 40);
+            assert!(dib.present(window, x, y, 255));
+            SetWindowDisplayAffinity(window, 0);
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+            let settle = || { for _ in 0..10 { windows_sys::Win32::Graphics::Dwm::DwmFlush(); } std::thread::sleep(std::time::Duration::from_millis(150)); };
+            settle();
+            let drawn = captured(x + 40, y + 40);
+            assert_ne!(SetWindowDisplayAffinity(window, 0x11), 0, "exclusion refused: {}", windows_sys::Win32::Foundation::GetLastError());
+            settle();
+            let excluded = captured(x + 40, y + 40);
+            DestroyWindow(window);
+            eprintln!("before {before:06x}, drawn {drawn:06x}, excluded {excluded:06x}");
+            assert_eq!(drawn, 0xff00ff, "the window's pixels are not on screen");
+            assert_ne!(excluded, 0xff00ff, "the window still shows in captures");
+        }
+    }
 }
