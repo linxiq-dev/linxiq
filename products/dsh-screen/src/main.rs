@@ -322,9 +322,62 @@ enum Phase { #[default] Closed, Key, Early, Held, Open }
 
 const EARLY_FRAMES: u8 = 3;
 
+/// The H.264 NAL units of `data` without filler data (type 12), or None when it has none. `length`: AVC's NAL length
+/// size (bytes before each unit), None for Annex B start codes. A constant-bitrate encoder pads each picture to its
+/// share of the bitrate: VideoToolbox filled a still Retina picture repeated twice a second to 1.8 MB at 30 Mbps, almost
+/// all filler. Decoders drop it; sent, it was a burst of a thousand packets twice a second while nothing moved.
+fn strip_filler(data: &[u8], length: Option<usize>) -> Option<Vec<u8>> {
+    let units: Vec<(usize, usize)> = match length {
+        Some(n) if (1..=4).contains(&n) => {
+            let mut units = Vec::new();
+            let mut at = 0;
+            while at + n <= data.len() {
+                let size = data[at..at + n].iter().fold(0usize, |v, b| (v << 8) | usize::from(*b));
+                if size == 0 || at + n + size > data.len() { return None }
+                units.push((at, at + n + size));
+                at += n + size;
+            }
+            if at != data.len() { return None }
+            units
+        }
+        Some(_) => return None,
+        None => {
+            let mut starts = Vec::new();
+            let mut i = 0;
+            while i + 3 <= data.len() {
+                if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 { starts.push(if i > 0 && data[i - 1] == 0 { i - 1 } else { i }); i += 3 } else { i += 1 }
+            }
+            starts.iter().enumerate().map(|(k, &s)| (s, starts.get(k + 1).copied().unwrap_or(data.len()))).collect()
+        }
+    };
+    let header = |(from, _): &(usize, usize)| -> Option<u8> {
+        let skip = match length { Some(n) => n, None => if data.get(from + 2) == Some(&1) { 3 } else { 4 } };
+        data.get(from + skip).map(|b| b & 0x1f)
+    };
+    if !units.iter().any(|u| header(u) == Some(12)) { return None }
+    Some(units.iter().filter(|u| header(u) != Some(12)).flat_map(|&(from, to)| data[from..to].iter().copied()).collect())
+}
+
+#[cfg(test)]
+mod filler_tests {
+    use super::strip_filler;
+
+    #[test]
+    fn filler_data_goes_and_the_picture_stays() {
+        // AVC, 4-byte lengths: a slice, filler, a slice.
+        let avc = [0, 0, 0, 2, 0x41, 0xaa, 0, 0, 0, 3, 0x0c, 0xff, 0xff, 0, 0, 0, 1, 0x41];
+        assert_eq!(strip_filler(&avc, Some(4)).unwrap(), vec![0, 0, 0, 2, 0x41, 0xaa, 0, 0, 0, 1, 0x41]);
+        assert!(strip_filler(&avc[..6], Some(4)).is_none(), "nothing to strip");
+        assert!(strip_filler(&avc[..8], Some(4)).is_none(), "a cut unit is left alone");
+        // Annex B: access unit delimiter, slice, filler.
+        let annexb = [0, 0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x65, 0x88, 0, 0, 0, 1, 0x0c, 0xff, 0xff];
+        assert_eq!(strip_filler(&annexb, None).unwrap(), vec![0, 0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x65, 0x88]);
+    }
+}
+
 /// Where pictures go between the capture and the encoder (the queues before both drop the oldest when full).
 #[derive(Default)]
-struct Flow { captured: std::sync::atomic::AtomicU64, queued: std::sync::atomic::AtomicU64, to_encoder: std::sync::atomic::AtomicU64, encoded: std::sync::atomic::AtomicU64, bitrate_sets: std::sync::atomic::AtomicU64 }
+struct Flow { filler_bytes: std::sync::atomic::AtomicU64, captured: std::sync::atomic::AtomicU64, queued: std::sync::atomic::AtomicU64, to_encoder: std::sync::atomic::AtomicU64, encoded: std::sync::atomic::AtomicU64, bitrate_sets: std::sync::atomic::AtomicU64 }
 
 impl Flow {
     /// Counts the buffers through the capture queue, the encoder's queue and the encoder.
@@ -338,6 +391,30 @@ impl Flow {
         count("encq", "sink", |f| &f.queued);
         count("enc", "sink", |f| &f.to_encoder);
         count("enc", "src", |f| &f.encoded);
+        if let Some(pad) = pipeline.by_name("enc").and_then(|e| e.static_pad("src")) {
+            let flow = self.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                // AVC (VideoToolbox, NVENC): the NAL length size is in codec_data; else Annex B.
+                let length = pad.current_caps().and_then(|caps| {
+                    let s = caps.structure(0)?;
+                    if s.get::<&str>("stream-format").ok()? != "avc" { return Some(None) }
+                    let data = s.get::<gst::Buffer>("codec_data").ok()?;
+                    let map = data.map_readable().ok()?;
+                    Some(Some(usize::from(map.get(4)? & 3) + 1))
+                }).unwrap_or(None);
+                if let Some(gst::PadProbeData::Buffer(ref mut buffer)) = info.data {
+                    let stripped = buffer.map_readable().ok().and_then(|map| strip_filler(&map, length).map(|kept| (map.len() - kept.len(), kept)));
+                    if let Some((removed, kept)) = stripped {
+                        let mut out = gst::Buffer::from_mut_slice(kept);
+                        if buffer.copy_into(out.get_mut().unwrap(), gst::BufferCopyFlags::FLAGS | gst::BufferCopyFlags::TIMESTAMPS | gst::BufferCopyFlags::META, ..).is_ok() {
+                            *buffer = out;
+                            flow.filler_bytes.fetch_add(removed as u64, Ordering::Relaxed);
+                        }
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
     }
 }
 
@@ -846,7 +923,7 @@ impl Stream {
         // Top-level connection/ice describe the first viewer (device tools before 0.5.0 read these).
         let flow = |n: &std::sync::atomic::AtomicU64| n.load(Ordering::Relaxed);
         json!({ "type": "stats", "bitrateKbps": self.current_bitrate() / 1000, "connection": first["connection"], "ice": first["ice"], "peers": peers, "input": self.input.stats(),
-            "flow": { "captured": flow(&self.flow.captured), "queued": flow(&self.flow.queued), "toEncoder": flow(&self.flow.to_encoder), "encoded": flow(&self.flow.encoded), "bitrateSets": flow(&self.flow.bitrate_sets) },
+            "flow": { "captured": flow(&self.flow.captured), "queued": flow(&self.flow.queued), "toEncoder": flow(&self.flow.to_encoder), "encoded": flow(&self.flow.encoded), "bitrateSets": flow(&self.flow.bitrate_sets), "fillerKB": flow(&self.flow.filler_bytes) / 1024 },
             "audio": self.audio_state.lock().ok().filter(|state| !state.0.is_empty()).map(|state| json!({ "source": state.0, "buffers": state.1, "error": state.2 })) })
     }
 }
