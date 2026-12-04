@@ -2,7 +2,7 @@
 use crate::gfx::{self, Blank, Gfx};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
 use crate::stream::emit;
-use crate::{browsers::Browsers, signin::SignIn};
+use crate::{browsers::Browsers, manage::Manage, signin::SignIn};
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Button, Layout, RichText, Ui};
 use serde_json::{json, Value};
@@ -15,8 +15,11 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 5] = [
+const SECTIONS: [(&str, &str, Icon); 8] = [
     ("account", "账户", Icon::Person),
+    ("clients", "设备与客户端", Icon::Computer),
+    ("organizations", "组织", Icon::People),
+    ("invites", "邀请注册", Icon::Ticket),
     ("access", "本机接入", Icon::Shield),
     ("browsers", "浏览器管理", Icon::Browser),
     ("general", "通用", Icon::Settings),
@@ -94,6 +97,8 @@ pub struct Desktop {
     confirm_disconnect: bool,
     account: SignIn,
     browsers: Browsers,
+    /// 设备与客户端、组织、邀请注册 (whichever of them is open).
+    manage: Manage,
     appearance: Appearance,
     wake_at: Option<Instant>,
 }
@@ -123,6 +128,7 @@ impl Desktop {
             confirm_disconnect: false,
             account: SignIn::new(),
             browsers: Browsers::default(),
+            manage: Manage::new("clients"),
             appearance: Appearance::load(),
             wake_at: None,
         }
@@ -151,6 +157,9 @@ impl Desktop {
         }
         if self.page == "account" || page == "account" {
             self.account = SignIn::new();
+        }
+        if let Some(tab) = ACCOUNT_PAGES.iter().find(|tab| **tab == page) {
+            self.manage = Manage::new(tab);
         }
         if page == "browsers" {
             self.browsers = Browsers::default();
@@ -193,6 +202,7 @@ impl Desktop {
             Some("panel") if message["tab"] == self.page => match self.page.as_str() {
                 "account" => self.account.line(message["data"].clone()),
                 "browsers" => self.browsers.line(message["data"].clone()),
+                "clients" | "organizations" | "invites" => self.manage.line(message["data"].clone()),
                 _ => {}
             },
             Some("result") if self.pending.is_some() && message["id"].as_u64() == self.pending => {
@@ -750,6 +760,9 @@ impl Desktop {
             if key == "browsers" && state["browserAvailable"] != true {
                 continue;
             }
+            if ACCOUNT_PAGES.contains(&key) && !signed_in(status) {
+                continue;
+            }
             let selected = self.page == key || (key == "access" && self.page == "connections");
             if panel::nav_button(&mut rail, icon, label, selected).clicked() {
                 self.switch_page(key);
@@ -775,7 +788,19 @@ impl Desktop {
             .id_salt(&self.page)
             .auto_shrink([false, false])
             .show(&mut body, |ui| match self.page.as_str() {
-                "account" => self.account.draw(ui),
+                "account" => {
+                    self.account.draw(ui);
+                    if signed_in(status) {
+                        ui.add_space(18.0);
+                        ui.separator();
+                        setting_row(ui, "邀请别人注册灵栖", |ui| {
+                            if panel::icon_button(ui, Icon::Chevron, "邀请注册", false).clicked() {
+                                self.switch_page("invites");
+                            }
+                        });
+                    }
+                }
+                "clients" | "organizations" | "invites" => self.manage.draw(ui),
                 "browsers" => self.browsers.draw(ui),
                 "access" => {
                     self.access_row(ui, status);
@@ -978,6 +1003,12 @@ impl Desktop {
             self.action("unblock", json!({}));
         }
     }
+}
+
+/// The pages of the account (account-manage.js): only while this computer is signed in.
+const ACCOUNT_PAGES: [&str; 3] = ["clients", "organizations", "invites"];
+fn signed_in(status: &Value) -> bool {
+    status["configured"] == true && status["accountRequired"] != true
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {

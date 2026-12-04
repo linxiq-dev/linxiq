@@ -92,6 +92,7 @@ import { createDesktopViewer } from './viewer.js'
 import { createDesktopRecents, createDesktopWindow } from './desktop-window.js'
 import { createAgentPreview } from './agent-preview.js'
 import { createAccountPage } from './account-window.js'
+import { createAccountManage } from './account-manage.js'
 import { bindDeviceContinuity } from './device-continuity.js'
 import { InputLock } from './input-lock.js'
 import { setForegroundGuard } from '../../core/sdk/desktop/index.js'
@@ -716,8 +717,16 @@ async function start() {
   })
 
   control.taskCount = () => taskCards.visible().length + taskBoard.refs.size
+  // The account's devices and clients, organizations and signup invites, read with this computer's own credentials;
+  // a change asks for the account password once (account-manage.js).
+  const accountManage = createAccountManage({
+    server: () => settings.server, account: () => settings.account ?? runtime?.hostStatus().account, self: () => hostId,
+    deviceToken: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')),
+    log: line => console.log(line),
+  })
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
-    pages: { account: () => accountPage, browsers: () => browsersPage }, log: line => console.warn(line) })
+    pages: { account: () => accountPage, browsers: () => browsersPage, clients: () => accountManage.clients,
+      organizations: () => accountManage.organizations, invites: () => accountManage.invites }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
   // window of another computer open here.
@@ -1133,6 +1142,7 @@ async function start() {
       return { ok: true, account: settings.account, server: settings.server, name: settings.name }
     }),
     logout: () => changeAccount(async () => {
+      accountManage.forget()
       beginLogout(settings)
       await disconnectRemote()
       return finishLogout(settings)

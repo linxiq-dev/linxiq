@@ -1,0 +1,135 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createAccountManage, devicesOf, invitationCode } from '../products/linxiq-computer/account-manage.js'
+
+const SERVER = 'https://remote.example.test'
+const ITEMS = [
+  { deviceId: 'mac', endpointId: 'mac-host', role: 'host', name: 'MacBook', platform: 'darwin', connectionSource: 'linxiq', online: true, lastSeenAt: 5,
+    deviceGroup: { id: 'g-mac', name: 'MacBook' }, shareable: true, organizationShares: [] },
+  { deviceId: 'mac-codex', role: 'client', name: 'MacBook-codex', platform: 'darwin', connectionSource: 'codex', online: false, lastSeenAt: 3, deviceGroup: { id: 'g-mac', name: 'MacBook' } },
+  { deviceId: 'home', endpointId: 'home-host', role: 'host', name: 'HOME-PC', platform: 'win32', connectionSource: 'linxiq', online: true, lastSeenAt: 9,
+    deviceGroup: { id: 'g-home', name: 'HOME-PC' }, shareable: true,
+    organizationShares: [{ organizationId: 'org', organizationName: '设计组', grantId: 'x', permissions: { mode: 'control', files: true, commands: false, agents: false } }] },
+  { deviceId: 'home-ag', role: 'client', name: 'HOME-PC-antigravity', platform: 'win32', connectionSource: 'linxiq-agent', online: true, lastSeenAt: 8, deviceGroup: { id: 'g-home', name: 'HOME-PC' } },
+  { deviceId: 'home-dsh', role: 'host', name: 'Home-WSL', platform: 'linux', connectionSource: 'dsh', harnessVersion: '1', online: true, lastSeenAt: 7, deviceGroup: { id: 'g-home', name: 'HOME-PC' } },
+  { deviceId: 'phone', role: 'client', name: 'iPhone', platform: 'ios', connectionSource: 'linxiq-mobile', online: false, lastSeenAt: 1 },
+]
+
+/** A Remote stand-in: the requests it got, answering from `routes[method path]`. */
+function server(routes) {
+  const requests = []
+  const fetch = async (url, init = {}) => {
+    const { pathname, search } = new URL(url)
+    const key = `${init.method ?? 'GET'} ${pathname}${search}`
+    const token = init.headers?.authorization?.replace('Bearer ', '')
+    const body = init.body ? JSON.parse(init.body) : undefined
+    requests.push({ key, token, body })
+    const route = routes[key] ?? routes[`${init.method ?? 'GET'} ${pathname}`]
+    const [status, data] = route ? await route({ token, body }) : [404, { error: { code: 'METHOD_NOT_FOUND' } }]
+    return new Response(JSON.stringify(data), { status })
+  }
+  return { fetch, requests }
+}
+
+test('设备与客户端：按电脑归并客户端，标出本机，本机的灵栖不在这里退出', () => {
+  const devices = devicesOf(ITEMS, item => item.endpointId === 'mac-host')
+  assert.deepEqual(devices.map(({ name, self, online, clients }) => [name, self, online, clients.map(c => c.label)]), [
+    ['MacBook', true, true, ['灵栖', 'Codex']],
+    ['HOME-PC', false, true, ['灵栖', 'Agent · antigravity', 'DSH']],
+    ['iPhone', false, false, ['灵栖 App']],
+  ])
+  assert.equal(devices[0].clients.find(c => c.label === '灵栖').own, true)
+  assert.equal(devices[0].clients.find(c => c.label === 'Codex').own, false)
+  // A computer shares through its linxiq Host, with the grants it has.
+  assert.equal(devices[1].share.deviceId, 'home')
+  assert.deepEqual(devices[1].share.organizations.map(g => g.organizationName), ['设计组'])
+  assert.equal(devices[2].share, undefined)
+})
+
+test('组织邀请：链接和邀请码都认', () => {
+  const code = 'a'.repeat(21) + '_-' + 'B'.repeat(20)
+  assert.equal(invitationCode(`${SERVER}/app/organizations#invite=${code}`), code)
+  assert.equal(invitationCode(`  ${code} `), code)
+})
+
+test('查看用本机凭据；修改先要密码，确认后用账号会话补做，会话失效时再要', async () => {
+  let sessions = 0
+  const live = new Set()
+  const remote = server({
+    'GET /api/v1/account/devices?identity=application': ({ token }) => [token === 'device' ? 200 : 401, { items: ITEMS }],
+    'GET /api/v1/organizations': ({ token }) => [token === 'device' ? 200 : 401, { items: [{ id: 'org', name: '设计组', role: 'admin', memberCount: 2, deviceCount: 1 }] }],
+    'POST /api/v1/auth/login': ({ body }) => {
+      if (body.password !== 'right-password' || body.email !== 'me@example.test') return [401, { error: { code: 'AUTH_INVALID' } }]
+      const token = `session-${++sessions}`
+      live.add(token)
+      return [200, { token, expiresAt: Date.now() + 8 * 3600_000 }]
+    },
+    'PUT /api/v1/organizations/org/devices/mac': ({ token }) => live.has(token) ? [200, { status: 'shared' }] : [401, { error: { code: 'ACCOUNT_AUTH_REQUIRED' } }],
+  })
+  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device',
+    self: () => 'mac-host', fetch: remote.fetch })
+  const states = []
+  const panel = manage.clients.open(state => states.push(state))
+  await panel.handle({ type: 'refresh' })
+  const loaded = states.at(-1)
+  assert.equal(loaded.deviceCount, 3); assert.equal(loaded.clientCount, 6)
+  assert.deepEqual(loaded.organizations, [{ id: 'org', name: '设计组' }])
+  assert.equal(loaded.unlocked, false)
+  assert.ok(remote.requests.filter(r => r.key.startsWith('GET')).every(r => r.token === 'device'))
+
+  // A change without the session asks for the password and keeps the change waiting.
+  const share = { type: 'share', deviceId: 'mac', organizationId: 'org', permissions: { mode: 'control', files: true, commands: false, agents: false } }
+  await panel.handle(share)
+  assert.deepEqual(states.at(-1).password, { action: 'share' })
+  assert.equal(remote.requests.some(r => r.key.startsWith('PUT')), false)
+
+  await panel.handle({ type: 'unlock', password: 'wrong' })
+  assert.equal(states.at(-1).error, '密码不正确')
+  assert.deepEqual(states.at(-1).password, { action: 'share' })
+
+  await panel.handle({ type: 'unlock', password: 'right-password' })
+  const put = remote.requests.find(r => r.key.startsWith('PUT'))
+  assert.equal(put.token, 'session-1')
+  assert.deepEqual(put.body, { mode: 'control', files: true, commands: false, agents: false })
+  assert.equal(states.at(-1).notice, '已共享')
+  assert.equal(states.at(-1).password, undefined)
+  assert.equal(states.at(-1).unlocked, true)
+
+  // The Server dropped the session (a restart): the next change asks again.
+  live.clear()
+  remote.requests.length = 0
+  await panel.handle({ ...share, permissions: { mode: 'view' } })
+  const refused = remote.requests.find(r => r.key.startsWith('PUT'))
+  assert.equal(refused.token, 'session-1')
+  assert.deepEqual(states.at(-1).password, { action: 'share' })
+  assert.equal(states.at(-1).unlocked, false)
+})
+
+test('邀请注册与组织：生成的邀请只显示一次，加入组织从链接里取邀请码', async () => {
+  const code = 'c'.repeat(43)
+  const remote = server({
+    'POST /api/v1/auth/login': () => [200, { token: 'session', expiresAt: Date.now() + 3600_000 }],
+    'GET /api/v1/account/invites': () => [200, { items: [], limit: 10 }],
+    'POST /api/v1/account/invites': ({ body }) => [200, { inviteId: 'i1', code: 'ABCD-EFGH-IJKL-MNOP', expiresAt: 1, ...body }],
+    'GET /api/v1/organizations': () => [200, { items: [] }],
+    'GET /api/v1/account/devices?identity=application': () => [200, { items: [] }],
+    'POST /api/v1/organizations/join': ({ body }) => body.code === code ? [200, { id: 'org', name: '设计组' }] : [400, { error: { code: 'ORGANIZATION_INVITE_INVALID' } }],
+  })
+  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device', fetch: remote.fetch })
+  await manage.unlock('pw')
+
+  const invites = []
+  const invitePanel = manage.invites.open(state => invites.push(state))
+  await invitePanel.handle({ type: 'create', email: ' friend@example.test ', days: 99 })
+  const created = remote.requests.find(r => r.key === 'POST /api/v1/account/invites')
+  assert.deepEqual(created.body, { email: 'friend@example.test', days: 30 })
+  assert.equal(invites.at(-1).issued.code, 'ABCD-EFGH-IJKL-MNOP')
+  assert.equal(invites.at(-1).signupUrl, `${SERVER}/app/signup`)
+
+  const orgs = []
+  const orgPanel = manage.organizations.open(state => orgs.push(state))
+  await orgPanel.handle({ type: 'join', code: `${SERVER}/app/organizations#invite=${code}` })
+  assert.equal(orgs.at(-1).notice, '已加入组织「设计组」')
+  await orgPanel.handle({ type: 'join', code: 'not-a-code' })
+  assert.equal(orgs.at(-1).error, '组织邀请无效、已过期或已用过')
+})

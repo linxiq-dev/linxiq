@@ -115,6 +115,8 @@ pub enum Icon {
     Eye,
     Trash,
     Close,
+    People,
+    Ticket,
 }
 
 pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
@@ -232,6 +234,19 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
         Icon::Close => {
             line(-4.0, -4.0, 4.0, 4.0);
             line(-4.0, 4.0, 4.0, -4.0);
+        }
+        Icon::People => {
+            painter.circle_stroke(at(-2.6, -3.6), 2.6, stroke);
+            painter.line(vec![at(-8.0, 6.4), at(-7.2, 3.2), at(-5.0, 1.6), at(-0.2, 1.6), at(2.0, 3.2), at(2.8, 6.4), at(-8.0, 6.4)], stroke);
+            painter.circle_stroke(at(4.4, -2.6), 2.1, stroke);
+            painter.line(vec![at(4.4, 2.0), at(6.6, 2.4), at(7.8, 3.8), at(8.2, 6.4), at(4.8, 6.4)], stroke);
+        }
+        Icon::Ticket => {
+            painter.line(vec![at(-8.0, -5.0), at(8.0, -5.0), at(8.0, -1.8), at(6.2, 0.0), at(8.0, 1.8), at(8.0, 5.0),
+                at(-8.0, 5.0), at(-8.0, 1.8), at(-6.2, 0.0), at(-8.0, -1.8), at(-8.0, -5.0)], stroke);
+            for y in [-3.0, -0.6, 1.8] {
+                line(-1.2, y, -1.2, y + 1.2);
+            }
         }
     }
 }

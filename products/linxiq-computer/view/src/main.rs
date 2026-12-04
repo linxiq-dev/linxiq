@@ -44,6 +44,7 @@ mod local;
 mod prefs;
 mod signin;
 mod browsers;
+mod manage;
 mod desktop;
 mod panel_style;
 #[path = "../../native-settings.rs"]
