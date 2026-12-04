@@ -91,14 +91,15 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
   /** The account session for changes: { token, expiresAt, server, account }. */
   let session
 
+  /** The session for this Server and account (a computer that never learned its account's email takes any of its Server). */
   function sessionFor(origin, email) {
-    if (session && (session.server !== origin || session.account !== email || session.expiresAt - 60_000 <= now())) session = undefined
+    if (session && (session.server !== origin || (email && session.account !== email) || session.expiresAt - 60_000 <= now())) session = undefined
     return session
   }
 
   async function call(path, { method = 'GET', body, as = 'device' } = {}) {
     const origin = server(), email = account()
-    if (!origin || !email) throw Object.assign(new Error('请先登录灵栖'), { code: 'NOT_SIGNED_IN' })
+    if (!origin) throw Object.assign(new Error('请先登录灵栖'), { code: 'NOT_SIGNED_IN' })
     let token
     if (as === 'session') {
       token = sessionFor(origin, email)?.token
@@ -118,9 +119,11 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
   }
   const change = (path, method, body) => call(path, { method, body, as: 'session' })
 
-  async function unlock(password) {
-    const origin = server(), email = account()
-    if (!origin || !email) throw Object.assign(new Error('请先登录灵栖'), { code: 'NOT_SIGNED_IN' })
+  /** An account session from the password; `typed` is the account's email when this computer does not know it. */
+  async function unlock(password, typed) {
+    const origin = server(), email = account() ?? (typeof typed === 'string' && typed.trim() ? typed.trim() : undefined)
+    if (!origin) throw Object.assign(new Error('请先登录灵栖'), { code: 'NOT_SIGNED_IN' })
+    if (!email) throw new Error('请填写账号邮箱')
     if (typeof password !== 'string' || !password) throw new Error('请输入账号密码')
     const response = await request(new URL('/api/v1/auth/login', origin), { method: 'POST', signal: AbortSignal.timeout(10_000),
       headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password }) })
@@ -149,7 +152,8 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
       open(send) {
         let data, busy = null, notice, error, pending, extra = {}, loadedAt = 0, loading
         const publish = () => send({ type: 'state', ...data, ...extra, busy, notice, error,
-          ...(pending ? { password: { action: pending.type } } : {}), unlocked: Boolean(sessionFor(server(), account())) })
+          ...(pending ? { password: { action: pending.type, ...(account() ? {} : { email: true }) } } : {}),
+          unlocked: Boolean(sessionFor(server(), account())) })
         async function refresh(force = false) {
           // A read under way is waited for; one asked for by a change (force) runs again after it, for what changed.
           if (loading) { await loading; if (!force) return }
@@ -183,7 +187,7 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
           if (busy) return
           if (m?.type === 'unlock') {
             busy = '正在确认密码…'; error = undefined; publish()
-            try { await unlock(m.password); busy = null; const next = pending; pending = undefined; if (next) await run(next); else publish() }
+            try { await unlock(m.password, m.email); busy = null; const next = pending; pending = undefined; if (next) await run(next); else publish() }
             catch (problem) { busy = null; error = problem?.code === 'AUTH_INVALID' ? TEXT.AUTH_INVALID : message(problem); publish() }
             return
           }

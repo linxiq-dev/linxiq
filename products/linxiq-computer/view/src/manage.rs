@@ -23,6 +23,8 @@ pub struct Manage {
     tab: &'static str,
     state: Option<Value>,
     password: String,
+    /// The account's email, asked with the password on a computer that does not know it.
+    account: String,
     name: String,
     code: String,
     email: String,
@@ -34,7 +36,7 @@ pub struct Manage {
 
 impl Manage {
     pub fn new(tab: &'static str) -> Self {
-        Self { tab, state: None, password: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None }
+        Self { tab, state: None, password: String::new(), account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None }
     }
 
     pub fn line(&mut self, message: Value) {
@@ -66,7 +68,7 @@ impl Manage {
                 ui.colored_label(GREEN, text);
             }
             if state["password"].is_object() {
-                self.password_prompt(ui, busy);
+                self.password_prompt(ui, busy, state["password"]["email"] == true);
             }
             ui.add_space(6.0);
             match self.tab {
@@ -81,17 +83,21 @@ impl Manage {
         });
     }
 
-    fn password_prompt(&mut self, ui: &mut Ui, busy: bool) {
+    fn password_prompt(&mut self, ui: &mut Ui, busy: bool, email: bool) {
         egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
             ui.label(RichText::new("确认账号密码").strong());
             ui.label(RichText::new("修改账号、组织或共享前需要确认密码；确认后 8 小时内不再询问，密码不会保存在这台电脑上。").weak());
             ui.add_space(6.0);
+            if email {
+                ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.account).hint_text("账号邮箱").desired_width(220.0));
+            }
             ui.horizontal(|ui| {
                 let field = ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.password).password(true).hint_text("账号密码").desired_width(220.0));
                 let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                if (ui.add_enabled(!busy && !self.password.is_empty(), egui::Button::new("确认")).clicked() || enter) && !self.password.is_empty() {
+                let ready = !self.password.is_empty() && (!email || !self.account.trim().is_empty());
+                if (ui.add_enabled(!busy && ready, egui::Button::new("确认")).clicked() || enter) && ready {
                     let password = std::mem::take(&mut self.password);
-                    self.send(json!({ "type": "unlock", "password": password }));
+                    self.send(json!({ "type": "unlock", "password": password, "email": self.account.trim() }));
                 }
                 if ui.add_enabled(!busy, egui::Button::new("取消")).clicked() {
                     self.password.clear();

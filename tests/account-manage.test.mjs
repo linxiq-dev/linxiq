@@ -133,3 +133,24 @@ test('邀请注册与组织：生成的邀请只显示一次，加入组织从�
   await orgPanel.handle({ type: 'join', code: 'not-a-code' })
   assert.equal(orgs.at(-1).error, '组织邀请无效、已过期或已用过')
 })
+
+test('不知道账号邮箱的电脑：照样能看，确认密码时连邮箱一起问', async () => {
+  const remote = server({
+    'GET /api/v1/account/invites': ({ token }) => [token === 'device' ? 200 : 401, { items: [], limit: 10 }],
+    'POST /api/v1/auth/login': ({ body }) => body.email === 'me@example.test' && body.password === 'pw'
+      ? [200, { token: 'session', expiresAt: Date.now() + 3600_000 }] : [401, { error: { code: 'AUTH_INVALID' } }],
+    'POST /api/v1/account/invites': ({ token }) => token === 'session' ? [200, { inviteId: 'i', code: 'ABCD-EFGH-IJKL-MNOP', expiresAt: 1 }] : [401, { error: { code: 'ACCOUNT_AUTH_REQUIRED' } }],
+  })
+  const manage = createAccountManage({ server: () => SERVER, account: () => undefined, deviceToken: async () => 'device', fetch: remote.fetch })
+  const states = []
+  const panel = manage.invites.open(state => states.push(state))
+  await panel.handle({ type: 'refresh' })
+  assert.equal(states.at(-1).error, undefined)
+  assert.equal(states.at(-1).limit, 10)
+  await panel.handle({ type: 'create', days: 7 })
+  assert.deepEqual(states.at(-1).password, { action: 'create', email: true })
+  await panel.handle({ type: 'unlock', password: 'pw' })
+  assert.equal(states.at(-1).error, '请填写账号邮箱')
+  await panel.handle({ type: 'unlock', password: 'pw', email: ' me@example.test ' })
+  assert.equal(states.at(-1).issued.code, 'ABCD-EFGH-IJKL-MNOP')
+})
