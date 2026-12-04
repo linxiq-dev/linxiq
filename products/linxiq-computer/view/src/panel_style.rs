@@ -127,6 +127,7 @@ pub enum Icon {
     HandBack,
     Copy,
     Check,
+    Assist,
 }
 
 pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
@@ -288,6 +289,14 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
         }
         Icon::Pointer => {
             painter.line(vec![at(-4.5, -7.5), at(-4.5, 5.0), at(-1.4, 2.2), at(0.9, 7.2), at(3.0, 6.3), at(0.8, 1.4), at(4.8, 1.4), at(-4.5, -7.5)], stroke);
+        }
+        Icon::Assist => {
+            // A lifebuoy: help, someone helping.
+            painter.circle_stroke(center, 7.2, stroke);
+            painter.circle_stroke(center, 3.0, stroke);
+            for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                line(2.1 * sx, 2.1 * sy, 5.1 * sx, 5.1 * sy);
+            }
         }
         Icon::Copy => {
             rect(-4.5, -2.5, 10.5, 10.5, 2.0);
@@ -500,12 +509,13 @@ pub fn copy_action(ui: &mut Ui, label: &str, text: &str, size: f32, ink: Color32
     if copied { ui.ctx().request_repaint_after(std::time::Duration::from_millis(200)); }
     let (shown, color) = if copied { ("已复制", colors.success) } else { (label, ink) };
     let galley = ui.painter().layout_no_wrap(shown.to_owned(), FontId::proportional(size), color);
-    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 38.0, (galley.size().y + 10.0).max(28.0)), Sense::click());
+    // The text starts where the control does (in line with what is above it); the hover background reaches out.
+    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 30.0, (galley.size().y + 10.0).max(28.0)), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     if response.hovered() || response.has_focus() {
-        ui.painter().rect(rect, 7.0, colors.hover, if response.has_focus() { Stroke::new(1.0, colors.accent) } else { Stroke::NONE }, StrokeKind::Inside);
+        ui.painter().rect(rect.expand2(vec2(6.0, 0.0)), 7.0, colors.hover, if response.has_focus() { Stroke::new(1.0, colors.accent) } else { Stroke::NONE }, StrokeKind::Inside);
     }
-    ui.painter().galley(pos2(rect.left() + 8.0, rect.center().y - galley.size().y / 2.0), galley, color);
+    ui.painter().galley(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, color);
     paint_icon(ui, if copied { Icon::Check } else { Icon::Copy }, pos2(rect.right() - 15.0, rect.center().y), if copied { colors.success } else { colors.muted });
     if response.clicked() {
         ui.ctx().copy_text(text.to_owned());

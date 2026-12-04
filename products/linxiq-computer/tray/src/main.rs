@@ -410,6 +410,16 @@ fn desktop_watchers(status: &Value) -> impl Iterator<Item = &Value> {
 }
 
 /// Offer one takeover for the current help or for ordinary use of the desktop.
+/// The operators (the runtime's scheduler) doing something here now or a moment ago, wherever: the desktop, the
+/// terminal, files, a browser. A step's end leaves it on the screen for a while, so a quick command is still seen.
+fn busy_operators(desktop: &Value) -> Vec<&Value> {
+    const RECENT_MS: f64 = 15_000.0;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
+    desktop["operators"].as_array().into_iter().flatten()
+        .filter(|op| matches!(op["status"].as_str(), Some("running" | "waiting")) || now - op["at"].as_f64().unwrap_or(0.0) < RECENT_MS)
+        .collect()
+}
+
 fn hud_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
     let mut model = hud_state_model(runtime, status);
     if matches!(model.mode, hud::Mode::Hidden | hud::Mode::Ended) { return model; }
@@ -485,13 +495,19 @@ fn hud_state_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
         let doing = match op["status"].as_str() { Some("running") => format!("正在：{step}"), Some("waiting") => format!("等待{}", op["waitingFor"].as_str().unwrap_or("")), _ => format!("刚才：{step}") };
         format!("{}：{doing}", op["label"].as_str().unwrap_or("Agent"))
     };
-    if d["agentActive"] == true && (!d["operators"].is_array() || !operators.is_empty()) {
-        if operators.len() > 1 {
-            return hud::Model { mode: hud::Mode::Agent, badge: "远控中", title: format!("{} 个 Agent 正在操作这台电脑", operators.len()), detail: operators.iter().map(|op| line(op)).collect::<Vec<_>>().join("；"), buttons: controls(), running: d["agentRunning"].as_bool() == Some(true), watch: true, ..Default::default() };
+    // An Agent operating here: on the desktop (agentActive), or with the terminal, files or a browser (only the
+    // scheduler knows those: they never touch the screen). Each shows the same way, with what it does.
+    let busy = busy_operators(d);
+    if (d["agentActive"] == true && (!d["operators"].is_array() || !operators.is_empty())) || !busy.is_empty() {
+        let shown = if busy.is_empty() { operators.clone() } else { busy };
+        let running = d["agentRunning"].as_bool() == Some(true) || shown.iter().any(|op| op["status"] == "running");
+        if shown.len() > 1 {
+            return hud::Model { mode: hud::Mode::Agent, badge: "远控中", title: format!("{} 个 Agent 正在操作这台电脑", shown.len()), detail: shown.iter().map(|op| line(op)).collect::<Vec<_>>().join("；"), buttons: controls(), running, watch: true, ..Default::default() };
         }
-        let title = operators.first().and_then(|op| op["label"].as_str()).map(|label| format!("{label} 正在操作这台电脑")).unwrap_or_else(|| format!("{who} 正在操作这台电脑"));
-        let detail = if d["step"].is_string() { steps(d, "") } else { String::new() };
-        return hud::Model { mode: hud::Mode::Agent, badge: "远控中", title, detail, buttons: controls(), running: d["agentRunning"].as_bool() == Some(true), watch: true, ..Default::default() };
+        let title = shown.first().and_then(|op| op["label"].as_str()).map(|label| format!("{label} 正在操作这台电脑")).unwrap_or_else(|| format!("{who} 正在操作这台电脑"));
+        let detail = if d["agentActive"] == true && d["step"].is_string() { steps(d, "") }
+            else { shown.first().map(|op| line(op).split_once('：').map(|(_, doing)| doing.to_string()).unwrap_or_default()).unwrap_or_default() };
+        return hud::Model { mode: hud::Mode::Agent, badge: "远控中", title, detail, buttons: controls(), running, watch: true, ..Default::default() };
     }
     if s["taskCards"].as_array().is_some_and(|cards| !cards.is_empty()) || s["hudCard"].is_object() ||
         d["conversations"].as_array().is_some_and(|rows| !rows.is_empty()) ||
@@ -542,6 +558,27 @@ fn ended_desktop_has_no_hud_even_with_stale_tasks_and_views() {
     assert!(model.buttons.is_empty());
     assert!(!model.watch);
     assert!(model.context.is_null());
+}
+
+#[cfg(test)]
+#[test]
+fn the_terminal_files_and_browsers_show_like_the_desktop() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    // A command running (nothing on the screen): the HUD says who and what, the tray turns orange.
+    let status = Some(json!({ "online": true, "name": "HOME-PC", "controllers": [{"deviceId":"m", "name":"MacBook"}],
+        "desktop": { "agentActive": false, "operators": [{ "label": "Claude Code", "status": "running", "step": "运行命令 · dir", "target": {"kind": "computer"}, "at": now }] } }));
+    let model = hud_model(Runtime::Running, &status);
+    assert!(model.mode == hud::Mode::Agent);
+    assert_eq!(model.title, "Claude Code 正在操作这台电脑");
+    assert_eq!(model.detail, "正在：运行命令 · dir");
+    let shown = view(Runtime::Running, &status);
+    assert_eq!(shown.mark, Mark::Busy);
+    assert_eq!(shown.activity, "正在被 Claude Code 操作");
+    // A browser step a moment ago still shows; one long gone does not.
+    let browser = Some(json!({ "online": true, "name": "HOME-PC", "desktop": { "operators": [{ "label": "Codex", "status": "idle", "step": "打开 · example.com", "target": {"kind": "browser"}, "at": now - 5_000 }] } }));
+    assert_eq!(hud_model(Runtime::Running, &browser).detail, "刚才：打开 · example.com");
+    let gone = Some(json!({ "online": true, "name": "HOME-PC", "desktop": { "operators": [{ "label": "Codex", "status": "idle", "step": "读取文件 · a.txt", "at": now - 40_000 }] } }));
+    assert!(hud_model(Runtime::Running, &gone).mode != hud::Mode::Agent || !hud_model(Runtime::Running, &gone).title.contains("正在操作"));
 }
 
 #[cfg(test)]
@@ -703,7 +740,11 @@ fn view(runtime: Runtime, status: &Option<Value>) -> View {
             let mut active: Vec<&str> = s["controllers"].as_array().map(|list| {
                 list.iter().filter(|c| c["active"].as_bool() == Some(true)).filter_map(|c| c["name"].as_str()).collect()
             }).unwrap_or_default();
-            // An Agent operating the desktop counts too, also one that connects for single calls.
+            // An Agent at work here counts too: on the desktop, or with the terminal, files or a browser; also one that
+            // connects for single calls.
+            for op in busy_operators(&s["desktop"]) {
+                if let Some(label) = op["label"].as_str() { if !active.contains(&label) { active.push(label); } }
+            }
             if s["desktop"]["agentActive"].as_bool() == Some(true) {
                 for name in s["desktop"]["by"].as_array().into_iter().flatten().filter_map(|n| n.as_str()) {
                     if !active.contains(&name) { active.push(name); }

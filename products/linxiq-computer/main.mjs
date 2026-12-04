@@ -560,6 +560,23 @@ async function start() {
   const refused = (message, text) => ({ message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: false, error: text }) }], isError: true } } })
   const fromBrowser = error => error instanceof BrowserError ? new RpcError(error.code, error.message) : error
   /**
+   * The step of a terminal or files call, for the person here (the HUD, the tray): what runs, which file. The
+   * desktop's and the browser's steps are named from their actions (step-label.js).
+   */
+  const toolLabel = (tool, args) => {
+    if (tool === 'command') {
+      const text = (Array.isArray(args.command) ? args.command.join(' ') : String(args.command ?? '')).replace(/\s+/g, ' ').trim()
+      return text ? `运行命令 · ${text.slice(0, 60)}` : '运行命令'
+    }
+    if (tool === 'files') {
+      const verb = { read: '读取文件', write: '写入文件', list: '查看文件夹', stat: '查看文件', mkdir: '新建文件夹' }[args.action] ?? '访问文件'
+      const name = String(args.path ?? '').split(/[\\/]/).filter(Boolean).pop()
+      return name ? `${verb} · ${name.slice(0, 60)}` : verb
+    }
+    if (tool === 'show_card') return '显示卡片'
+    return undefined
+  }
+  /**
    * One tool call of an operator (coordinator.js): who it is, what this step does and where, its turn for what it
    * needs, and a note about the other operators here when that changed. Other MCP messages pass as they are.
    */
@@ -567,7 +584,8 @@ async function start() {
     if (message?.method !== 'tools/call') return run()
     const meta = message.params?._meta ?? {}
     const op = coordinator.operator(peer, control.peerName(peer.deviceId), meta['linxiq.com/operator'])
-    const label = typeof meta['linxiq.com/step']?.label === 'string' && meta['linxiq.com/step'].label ? meta['linxiq.com/step'].label : stepLabel(message.params?.arguments ?? {})
+    const label = toolLabel(message.params?.name, message.params?.arguments ?? {})
+      ?? (typeof meta['linxiq.com/step']?.label === 'string' && meta['linxiq.com/step'].label ? meta['linxiq.com/step'].label : stepLabel(message.params?.arguments ?? {}))
     return coordinator.run(op, async () => {
       coordinator.begin(op, { label, target })
       pet.notice(op)

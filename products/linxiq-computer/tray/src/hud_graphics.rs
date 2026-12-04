@@ -91,6 +91,12 @@ impl Dib {
         GdiFlush();
         composed::present(hwnd, x, y, self.width, self.height, self.bits, alpha)
     }
+
+    /// Only the opacity of what `hwnd` already shows (the edges' breathing): no pixels go to the GPU again. False
+    /// when it shows nothing yet ([present] first).
+    pub unsafe fn fade(&self, hwnd: HWND, alpha: u8) -> bool {
+        composed::fade(hwnd, alpha)
+    }
 }
 
 /// The HUD's windows show their pixels through DirectComposition, not UpdateLayeredWindow: Windows 10 cannot keep a
@@ -176,6 +182,20 @@ mod composed {
         surface.EndDraw()?;
         layer.visual.cast::<IDCompositionVisual3>()?.SetOpacity2(f32::from(alpha) / 255.0)?;
         device.composition.Commit()
+    }
+
+    /// The opacity of `hwnd`'s layer alone, its pixels as they are.
+    pub unsafe fn fade(hwnd: HWND, alpha: u8) -> bool {
+        DEVICE.with(|slot| {
+            let slot = slot.borrow();
+            let Some(device) = slot.as_ref() else { return false };
+            LAYERS.with(|layers| {
+                let layers = layers.borrow();
+                let Some(layer) = layers.get(&(hwnd as usize)).filter(|layer| layer.surface.is_some()) else { return false };
+                let Ok(visual) = layer.visual.cast::<IDCompositionVisual3>() else { return false };
+                visual.SetOpacity2(f32::from(alpha) / 255.0).is_ok() && device.composition.Commit().is_ok()
+            })
+        })
     }
 
     /// Show `pixels` (premultiplied BGRA, top-down, `width`×`height`) in `hwnd`, moved to (x, y) and sized to them.

@@ -17,7 +17,7 @@ use winit::window::{Theme, Window, WindowId};
 
 const SECTIONS: [(&str, &str, Icon); 9] = [
     ("account", "账户", Icon::Person),
-    ("assist", "远程协助", Icon::Connect),
+    ("assist", "远程协助", Icon::Assist),
     ("clients", "设备与客户端", Icon::Computer),
     ("organizations", "组织", Icon::People),
     ("invites", "邀请注册", Icon::Ticket),
@@ -291,11 +291,7 @@ impl Desktop {
                 if let Some(code) = status["assist"]["code"].as_str().filter(|_| assist) {
                     let digits: String = code.chars().filter(char::is_ascii_digit).collect();
                     ui.add_space(-4.0);
-                    ui.horizontal(|ui| {
-                        // Its text in line with the heading (the hover background reaches out to the left).
-                        ui.add_space(-8.0);
-                        panel::copy_action(ui, &format!("本机设备码 {code}"), &digits, 13.0, colors.muted);
-                    });
+                    panel::copy_action(ui, &format!("本机设备码 {code}"), &digits, 13.0, colors.muted);
                 }
             });
             // The controls in one row beside the heading, whatever the subtitle under it.
@@ -742,7 +738,7 @@ impl Desktop {
     /// 连接协助, beside the search: someone else's device code and temporary password, or the one-time code they sent,
     /// in a small popover. The password field shows only for a device code (digits); a one-time code needs none.
     fn connect_button(&mut self, ui: &mut Ui) {
-        let button = panel::icon_button(ui, Icon::Connect, "连接协助", self.connect_open);
+        let button = panel::icon_button(ui, Icon::Assist, "连接协助", self.connect_open);
         let popup = egui::Popup::from_toggle_button_response(&button)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .align(egui::RectAlign::BOTTOM_END)

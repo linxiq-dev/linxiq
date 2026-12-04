@@ -608,11 +608,24 @@ unsafe fn tick(hud: &mut Hud) {
     // end ease in (energy), so quick steps never make it jump.
     hud.energy += ((if m.running { 1.0 } else { 0.0 }) - hud.energy) * 0.04;
     let edge_alpha = breathing_alpha(hud.started.elapsed().as_secs_f32(), hud.energy, hud.level);
-    if showing || new_color || edge_alpha != hud.last_edge_alpha {
+    // The edges' pixels go to the GPU when they change (shown, another colour); the breathing only changes their
+    // opacity, in steps of a few levels (some 20 a second instead of every frame): the eye sees no difference, the
+    // GPU and the compositor much less work.
+    if showing || new_color {
         for (i, entry) in hud.dibs.iter().enumerate() {
             if let Some(dib) = entry {
                 let r = hud.frames[i].0;
                 dib.present(hud.edges[i], r.left, r.top, edge_alpha);
+            }
+        }
+        hud.last_edge_alpha = edge_alpha;
+    } else if edge_alpha.abs_diff(hud.last_edge_alpha) >= 4 || (edge_alpha == 0) != (hud.last_edge_alpha == 0) {
+        for (i, entry) in hud.dibs.iter().enumerate() {
+            if let Some(dib) = entry {
+                if !dib.fade(hud.edges[i], edge_alpha) {
+                    let r = hud.frames[i].0;
+                    dib.present(hud.edges[i], r.left, r.top, edge_alpha);
+                }
             }
         }
         hud.last_edge_alpha = edge_alpha;

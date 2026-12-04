@@ -1,10 +1,9 @@
 html, body, #hud { width:100%; height:100%; margin:0; overflow:hidden; background:transparent; }
 * { box-sizing:border-box; }
 #hud { color:#effaff; font-family:"Segoe UI","Microsoft YaHei UI",sans-serif; pointer-events:none; }
-.edge-frame { position:absolute; inset:0; pointer-events:none; animation:hud-edge-breathe 3.2s ease-in-out infinite; }
+.edge-frame { position:absolute; inset:0; pointer-events:none; }
 .edge-frame .j-hud-frame { height:100%; background:transparent; }
 .edge-frame .j-hud-bar-bot { padding:3px 10px; }
-@keyframes hud-edge-breathe { 0%, 100% { opacity:.55; } 50% { opacity:1; } }
 .work-area { position:absolute; inset:0; }
 .session-header { position:absolute; top:9px; left:clamp(12px,1.25vw,25px); right:clamp(12px,1.25vw,25px); }
 .session-header .j-hud-bar-top { min-height:36px; background-color:rgba(6,18,28,.66); }
@@ -44,4 +43,8 @@ html, body, #hud { width:100%; height:100%; margin:0; overflow:hidden; backgroun
 .task-progress>div>div:first-child { font:600 13px "Segoe UI","Microsoft YaHei UI",sans-serif!important; color:#cceff5!important; }
 @media(max-width:720px) { .session-info { font-size:12px; gap:6px; } .session-info .master { display:none; } }
 @media(max-width:470px) { .session-header .j-dot-seq { display:none; } .session-info .activity span { display:none; } }
-@media(prefers-reduced-motion:reduce) { #hud *,#hud *::before,#hud *::after { animation:none!important; transition:none!important; } }
+/* Nothing loops: the HUD covers the screen while someone operates it, and a looping animation (the library's corner
+   blinks, scan lines, shines and pulses) made the page draw every frame, a few percent of the GPU all the time. The
+   edges' breathing is the tray's own (hud.rs), at a low rate. Transitions on a change stay. */
+#hud *,#hud *::before,#hud *::after { animation:none!important; }
+@media(prefers-reduced-motion:reduce) { #hud *,#hud *::before,#hud *::after { transition:none!important; } }
