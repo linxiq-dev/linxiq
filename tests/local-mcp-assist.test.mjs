@@ -50,6 +50,7 @@ test('Agent 用 link_assist 凭对方给的码连上，之后在 link_devices �
   const text = called.result.content[0].text
   assert.match(text, /妈妈的笔记本/)
   assert.match(text, /link_command, link_files/)
+  assert.match(text, /Pass device "mom-identity"/)
   assert.match(text, /control, files, commands/)
   assert.deepEqual(asked[0], { code: 'abcde-fghjk-mnpqr-stuvw', password: undefined })
   const devices = await request('tools/call', { name: 'link_devices', arguments: {} })

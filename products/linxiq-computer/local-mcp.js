@@ -272,18 +272,22 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, o
         return { content: [{ type: 'text', text: 'The assistance has ended.' }] }
       }
       if (typeof args.code !== 'string' || !args.code.trim()) throw new Error('Give the device code and its temporary password, or the one-time assist code, exactly as the user gave them')
+      // A device list read before the redeem must not land after it (it would not have the computer).
+      await inflight?.catch(() => {})
       const redeemed = await controller.assist({ code: args.code, password: args.password })
       // The computer is in the device list now: read it again rather than wait for the cache.
+      await inflight?.catch(() => {})
       lastLookup = 0; catalog = { ...catalog, at: 0 }
       const { devices } = await discover(true).catch(() => catalog)
-      const device = devices.find(row => !row.browser && (row.deviceId === redeemed.device.deviceId || row.endpointId === redeemed.device.deviceId))
+      const id = redeemed.device.deviceId
+      const device = devices.find(row => !row.browser && (row.deviceId === id || row.endpointId === id))
       const tools = device ? (device.describe?.connectors ?? []).flatMap(connector => connector.tools) : []
-      // Someone else's computer may share a name with one of this account's: then it goes by its ID.
-      const named = device?.name ?? redeemed.device.name
-      const name = devices.filter(row => !row.browser && row.name === named).length > 1 ? redeemed.device.deviceId : named
       const text = [
-        `Connected for remote assistance to "${named}"${name !== named ? ` (device ID ${name}: another device has its name)` : ''} (grantId ${redeemed.grantId}) until ${new Date(redeemed.endsAt).toISOString()}. Its owner allows: ${RIGHTS(redeemed.permissions)}.`,
-        tools.length ? `Tools: ${tools.map(tool => `${PREFIX}${tool}`).join(', ')} with device "${name}".`
+        `Connected for remote assistance to "${device?.name ?? redeemed.device.name}" (grantId ${redeemed.grantId}) until ${new Date(redeemed.endsAt).toISOString()}. Its owner allows: ${RIGHTS(redeemed.permissions)}.`,
+        // Someone else's computer may share its name with one of this account's: it always goes by its ID.
+        `Pass device "${id}" (its ID, not its name) to the tools for this computer.`,
+        !device ? 'It has not listed its tools yet: call link_devices in a moment.'
+          : tools.length ? `Tools: ${tools.map(tool => `${PREFIX}${tool}`).join(', ')}.`
           : 'No tools are granted for an Agent: ask its owner to allow Agent tools (AI 操作) for this assistance, or to send an AI 排查 invite.',
         'Tell your user what you do on this computer; end the assistance (end: grantId) when done.',
       ].join(' ')
@@ -299,7 +303,7 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, o
         return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\nLast seen (whether they are online now is unknown):\n${seen.join('\n')}` : ''}` }], isError: true }
       }
       const text = devices.length
-        ? devices.map(device => `${device.name} (${device.platform}, ${device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId})` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`).join('\n')
+        ? devices.map(device => `${device.name} (${device.platform}, ${device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`).join('\n')
         : 'No linxiq device is online in this account.'
       return { content: [{ type: 'text', text }] }
     }
