@@ -862,6 +862,8 @@ fn main() {
         unsafe { NSProcessInfo::processInfo().disableAutomaticTermination(&NSString::from_str("Linxiq menu bar")); }
     }
     let mut tray: Option<tray_icon::TrayIcon> = None;
+    // When the taskbar first refused the icon (Windows).
+    let mut icon_refused: Option<Instant> = None;
     let mut first = true;
     let mut last_mode = 0u8;
     let mut shown = (String::new(), [0u8; 3], false);
@@ -882,7 +884,19 @@ fn main() {
                 .with_menu_on_left_click(!cfg!(windows)).with_tooltip(brand)
                 .with_icon(icon([158, 158, 158], false)).build() {
                 Ok(built) => tray = Some(built),
-                Err(error) => { eprintln!("Linxiq tray: {error}"); *control_flow = ControlFlow::Exit; return }
+                Err(error) => {
+                    // Started with the person's sign-in (the service starts it with the session host), the tray can
+                    // come before Explorer's taskbar takes icons: the icon is tried again each second for two minutes.
+                    // It had ended at once, and the computer was left without its tray until linxiq restarted.
+                    let refused = *icon_refused.get_or_insert_with(|| { eprintln!("Linxiq tray: {error}; trying again"); Instant::now() });
+                    if cfg!(windows) && refused.elapsed() < Duration::from_secs(120) {
+                        *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(1));
+                        return
+                    }
+                    eprintln!("Linxiq tray: {error}");
+                    *control_flow = ControlFlow::Exit;
+                    return
+                }
             }
             // Only now: tao has set the process DPI mode, which must happen before any window exists.
             hud::start(p.home.clone(), ask);
