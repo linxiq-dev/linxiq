@@ -278,9 +278,11 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, o
       const { devices } = await discover(true).catch(() => catalog)
       const device = devices.find(row => !row.browser && (row.deviceId === redeemed.device.deviceId || row.endpointId === redeemed.device.deviceId))
       const tools = device ? (device.describe?.connectors ?? []).flatMap(connector => connector.tools) : []
-      const name = device?.name ?? redeemed.device.name
+      // Someone else's computer may share a name with one of this account's: then it goes by its ID.
+      const named = device?.name ?? redeemed.device.name
+      const name = devices.filter(row => !row.browser && row.name === named).length > 1 ? redeemed.device.deviceId : named
       const text = [
-        `Connected for remote assistance to "${name}" (grantId ${redeemed.grantId}) until ${new Date(redeemed.endsAt).toISOString()}. Its owner allows: ${RIGHTS(redeemed.permissions)}.`,
+        `Connected for remote assistance to "${named}"${name !== named ? ` (device ID ${name}: another device has its name)` : ''} (grantId ${redeemed.grantId}) until ${new Date(redeemed.endsAt).toISOString()}. Its owner allows: ${RIGHTS(redeemed.permissions)}.`,
         tools.length ? `Tools: ${tools.map(tool => `${PREFIX}${tool}`).join(', ')} with device "${name}".`
           : 'No tools are granted for an Agent: ask its owner to allow Agent tools (AI 操作) for this assistance, or to send an AI 排查 invite.',
         'Tell your user what you do on this computer; end the assistance (end: grantId) when done.',

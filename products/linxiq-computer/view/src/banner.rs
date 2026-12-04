@@ -206,8 +206,8 @@ impl ApplicationHandler<Event> for Banner {
                 self.wake_at = None;
                 let repaint = gfx.render(&mut Blank, |ui| self.draw(ui));
                 gfx.follow(repaint);
-                if let Some(delay) = repaint.filter(|delay| !delay.is_zero()) {
-                    let at = Instant::now() + delay;
+                // egui asks for no repaint with a delay too long to add to an instant.
+                if let Some(at) = repaint.filter(|delay| !delay.is_zero()).and_then(|delay| Instant::now().checked_add(delay)) {
                     self.wake_at = Some(self.wake_at.map_or(at, |wake| wake.min(at)));
                 }
                 self.gfx = Some(gfx);
