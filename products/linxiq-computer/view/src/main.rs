@@ -32,6 +32,7 @@
 //!
 //!   linxiq-view signin     the account window: sign in, sign up, reset a password, sign out (signin.rs)
 //!   linxiq-view browsers   the browsers window: the extension in each browser here, 登录同步 (browsers.rs)
+//!   linxiq-view banner     remote assistance above the other windows: a request to allow, who assists (banner.rs)
 mod bar;
 mod capture;
 #[path = "../../../dsh-screen/src/clipdata.rs"]
@@ -45,6 +46,8 @@ mod prefs;
 mod signin;
 mod browsers;
 mod manage;
+mod assist;
+mod banner;
 mod desktop;
 mod panel_style;
 #[path = "../../native-settings.rs"]
@@ -91,7 +94,8 @@ fn main() {
     let result = match mode.as_str() {
         "screen" => event_loop.run_app(&mut Screen::new(proxy, std::env::args().any(|arg| arg == "--standby"))),
         "desktop" => event_loop.run_app(&mut desktop::Desktop::new(proxy)),
-        _ => { eprintln!("Usage: linxiq-view screen | desktop"); std::process::exit(2) }
+        "banner" => event_loop.run_app(&mut banner::Banner::new(proxy)),
+        _ => { eprintln!("Usage: linxiq-view screen | desktop | banner"); std::process::exit(2) }
     };
     if let Err(error) = result { eprintln!("{error}"); std::process::exit(1) }
 }

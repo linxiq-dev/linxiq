@@ -95,6 +95,7 @@ import { createAgentPreview } from './agent-preview.js'
 import { createAccountPage } from './account-window.js'
 import { createAccountManage } from './account-manage.js'
 import { createAssistHost } from './assist.js'
+import { createAssistBanner } from './assist-banner.js'
 import { assistCredentials, assistMessage, endAssist, incomingInvites, redeemAssist } from './assist-client.js'
 import { bindDeviceContinuity } from './device-continuity.js'
 import { InputLock } from './input-lock.js'
@@ -728,7 +729,11 @@ async function start() {
   })
   control.invitesAvailable = () => accountManage.invitesAvailable()
   // Remote assistance here (assist.js): the device code, the temporary password, invites, who assists now.
-  let assistChanged = () => {}
+  // Above the other windows while someone asks to connect or assists here (assist-banner.js); not in the lab build.
+  const assistBanner = LAB ? undefined : createAssistBanner({ log: line => console.warn(line),
+    decide: (requestId, allow) => assistHost.actions.decide({ requestId, allow }),
+    end: grantId => assistHost.actions.end(grantId ? { grantId } : {}) })
+  const assistChanged = state => assistBanner?.show(state)
   const assistHost = createAssistHost({ home, server: () => runtime ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')),
     log: line => console.log(line), onChange: state => assistChanged(state) })
@@ -1130,6 +1135,7 @@ async function start() {
     cards.close()
     taskBoard.close()
     desktopWindow.close()
+    assistBanner?.close()
     browsers.close()
     pet.close()
     try { await disconnectRemote() } finally { clearTimeout(deadline); process.exit(0) }
@@ -1504,6 +1510,23 @@ else if (command === 'control') {
   createInterface({ input: socket }).once('line', line => { const reply = JSON.parse(line); console.log(JSON.stringify(reply.result ?? { error: reply.error }, null, 2)); process.exit(reply.error ? 1 : 0) })
 }
 else if (command === 'connect') await connect()
+// Remote assistance through the running linxiq: `assist` shows this computer's device code; `assist <code> [password]`
+// helps someone (their device code and password, or the one-time code they sent) and opens their screen.
+else if (command === 'assist') {
+  const [code, secret] = positional
+  try {
+    if (!code || code === 'status') {
+      const state = await requestControl('assist', { refresh: true })
+      if (!state) throw new Error('linxiq is not running on this computer')
+      console.log(state.available ? `设备码 ${state.codeText}${state.enabled === false ? '（已关闭设备码连接）' : ''}，正在协助的人 ${state.sessions?.length ?? 0} 个。临时密码在灵栖「远程协助」里查看。`
+        : state.unsupported ? '当前的 Remote 服务还不支持远程协助。' : '远程协助还在准备，请稍后再试。')
+    } else {
+      const opened = await requestControl('assistConnect', { code, password: secret, control: !process.argv.includes('--view-only') }, home, 120_000)
+      if (!opened) throw new Error('linxiq is not running on this computer')
+      console.log(`已连接 ${opened.device?.name ?? opened.name}，${new Date(opened.endsAt).toLocaleTimeString()} 前有效。`)
+    }
+  } catch (error) { console.error(`远程协助：${error.message}`); process.exitCode = 1 }
+}
 else if (command === 'browsers') {
   // The browsers on this computer (the running runtime answers): list, or install the extension into one profile.
   const [action, brand, profile] = positional
@@ -1576,6 +1599,13 @@ else if (command === 'mcp') {
       tools: healed((link, deviceId, connector) => link.tools(deviceId, connector)),
       call: healed((link, deviceId, connector, name, args, options) => link.call(deviceId, connector, name, args, options)),
       endOperator: healed((link, deviceId, session) => link.endOperator(deviceId, session)),
+      // Not healed: a code that does not work is the user's to fix, not a lost sign-in of this Agent.
+      assist: async ({ code, password, end }) => {
+        const current = await signedIn()
+        if (end) return endAssist(current, end)
+        try { return await redeemAssist(current, assistCredentials(code, password)) }
+        catch (error) { throw new Error(assistMessage(error)) }
+      },
     } })
   } finally {
     preview?.close()
@@ -1681,4 +1711,4 @@ else if (command === 'reload') await withController(async link => {
   }
   console.log(`${computer.name}/${browser.name}: not back within a minute`); process.exitCode = 1
 })
-else { console.log('Usage: linxiq login | logout | join | replace-device <offline-registration-id> | start | daemon | status | drivers | connect | devices [--describe] | tools <device> <connector> | call <device> <connector> <tool> [<json>] [--out <dir>] | screen <device> take|release|state [--screen <screen>] [--hold <seconds>] | update <device> <setup.exe> | reload <computer>/<browser> | browsers [install <brand> [profile] | adopt <brand> <profile> <folder> | signins | sync <site> <from> <to,…>]'); process.exitCode = command ? 1 : 0 }
+else { console.log('Usage: linxiq login | logout | join | replace-device <offline-registration-id> | assist [<code> [<password>]] | start | daemon | status | drivers | connect | devices [--describe] | tools <device> <connector> | call <device> <connector> <tool> [<json>] [--out <dir>] | screen <device> take|release|state [--screen <screen>] [--hold <seconds>] | update <device> <setup.exe> | reload <computer>/<browser> | browsers [install <brand> [profile] | adopt <brand> <profile> <folder> | signins | sync <site> <from> <to,…>]'); process.exitCode = command ? 1 : 0 }

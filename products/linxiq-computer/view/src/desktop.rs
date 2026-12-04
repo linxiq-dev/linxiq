@@ -2,7 +2,7 @@
 use crate::gfx::{self, Blank, Gfx};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
 use crate::stream::emit;
-use crate::{browsers::Browsers, manage::Manage, signin::SignIn};
+use crate::{assist::Assist, browsers::Browsers, manage::Manage, signin::SignIn};
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Button, Layout, RichText, Ui};
 use serde_json::{json, Value};
@@ -15,8 +15,9 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 8] = [
+const SECTIONS: [(&str, &str, Icon); 9] = [
     ("account", "账户", Icon::Person),
+    ("assist", "远程协助", Icon::Connect),
     ("clients", "设备与客户端", Icon::Computer),
     ("organizations", "组织", Icon::People),
     ("invites", "邀请注册", Icon::Ticket),
@@ -99,6 +100,10 @@ pub struct Desktop {
     browsers: Browsers,
     /// 设备与客户端、组织、邀请注册 (whichever of them is open).
     manage: Manage,
+    assist: Assist,
+    /// The 连接协助 card: someone else's device code (or an invite code) and its password.
+    assist_code: String,
+    assist_password: String,
     appearance: Appearance,
     wake_at: Option<Instant>,
 }
@@ -129,6 +134,9 @@ impl Desktop {
             account: SignIn::new(),
             browsers: Browsers::default(),
             manage: Manage::new("clients"),
+            assist: Assist::default(),
+            assist_code: String::new(),
+            assist_password: String::new(),
             appearance: Appearance::load(),
             wake_at: None,
         }
@@ -163,6 +171,9 @@ impl Desktop {
         }
         if page == "browsers" {
             self.browsers = Browsers::default();
+        }
+        if page == "assist" {
+            self.assist = Assist::default();
         }
         if SECTIONS.iter().any(|(key, _, _)| *key == page) {
             self.settings_page = page.to_owned();
@@ -203,6 +214,7 @@ impl Desktop {
                 "account" => self.account.line(message["data"].clone()),
                 "browsers" => self.browsers.line(message["data"].clone()),
                 "clients" | "organizations" | "invites" => self.manage.line(message["data"].clone()),
+                "assist" => self.assist.line(message["data"].clone()),
                 _ => {}
             },
             Some("result") if self.pending.is_some() && message["id"].as_u64() == self.pending => {
@@ -215,6 +227,10 @@ impl Desktop {
                             if let Some(path) = message["result"].as_str() {
                                 crate::local::open_folder(Path::new(path));
                             }
+                        }
+                        Some("assist-connect") => {
+                            self.assist_code.clear();
+                            self.assist_password.clear();
                         }
                         _ => {}
                     }
@@ -292,11 +308,22 @@ impl Desktop {
             self.action("handback", request);
         }
         let signed_out = status["configured"] == false || status["accountRequired"] == true;
+        let guest = status["guest"] == true;
         if signed_out {
-            ui.label("登录灵栖后可以连接账号中的设备。");
-            if panel::action(ui, "登录灵栖", true, true).clicked() {
-                self.switch_page("account");
-            }
+            line(ui, 34.0, |ui| {
+                ui.label(if guest { "未登录也能用设备码帮别人连接，或把本机设备码告诉帮你的人。登录后可以连接自己账号里的设备。" } else { "登录灵栖后可以连接账号中的设备。" });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if panel::action(ui, "登录灵栖", !guest, true).clicked() {
+                        self.switch_page("account");
+                    }
+                });
+            });
+        }
+        if (!signed_out || guest) && status["assist"]["available"] == true {
+            self.connect_card(ui, status);
+            ui.add_space(8.0);
+        }
+        if signed_out {
         } else if let Some(error) = state["listError"].as_str() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(error).weak());
@@ -315,6 +342,10 @@ impl Desktop {
             .flatten()
             .filter(|peer| text(peer, "name").to_lowercase().contains(&query))
             .partition(|peer| peer["organizationShare"].is_null());
+        // Computers this one assists now (someone's device code or invite), apart from the account's own.
+        let (assisted, own): (Vec<&Value>, Vec<&Value>) = peers.into_iter().partition(|peer| peer["assist"].is_object());
+        peers = own;
+        let incoming: Vec<Value> = state["assistIncoming"].as_array().cloned().unwrap_or_default();
         peers.sort_by(|left, right| by_presence(left, right));
         shared.sort_by(|left, right| {
             organization(left)
@@ -326,7 +357,7 @@ impl Desktop {
         let offline_shown = self.offline_expanded || !query.is_empty();
         let own_shown = if offline_shown { peers.len() } else { online };
         // Rows in the order they are drawn, for the arrow keys.
-        let rows: Vec<&Value> = peers[..own_shown].iter().chain(&shared).copied().collect();
+        let rows: Vec<&Value> = assisted.iter().chain(&peers[..own_shown]).chain(&shared).copied().collect();
         let visible = rows.len();
         self.row = self.row.min(visible.saturating_sub(1));
         if visible > 0 && !ui.ctx().egui_wants_keyboard_input() {
@@ -361,6 +392,7 @@ impl Desktop {
                             });
                         } else if peers.is_empty()
                             && (query.is_empty() || shared.is_empty())
+                            && assisted.is_empty()
                             && !signed_out
                             && state["listError"].is_null()
                         {
@@ -373,8 +405,18 @@ impl Desktop {
                             ui.label(RichText::new(message).weak());
                         }
                         ui.spacing_mut().item_spacing.y = 0.0;
+                        if !assisted.is_empty() {
+                            self.list_title(ui, &format!("临时协助 · {}", assisted.len()));
+                            for (index, peer) in assisted.iter().enumerate() {
+                                self.device_row(ui, peer, index);
+                            }
+                            if !peers.is_empty() {
+                                self.list_title(ui, &format!("我的设备 · {}", peers.len()));
+                            }
+                        }
+                        let first = assisted.len();
                         for (index, peer) in peers[..online].iter().enumerate() {
-                            self.device_row(ui, peer, index);
+                            self.device_row(ui, peer, first + index);
                         }
                         if offline_count > 0 {
                             ui.add_space(10.0);
@@ -393,12 +435,15 @@ impl Desktop {
                             }
                             if offline_shown {
                                 for (offset, peer) in peers[online..].iter().enumerate() {
-                                    self.device_row(ui, peer, online + offset);
+                                    self.device_row(ui, peer, first + online + offset);
                                 }
                             }
                         }
                         if !shared.is_empty() {
-                            self.shared_devices(ui, &shared, own_shown);
+                            self.shared_devices(ui, &shared, first + own_shown);
+                        }
+                        if !incoming.is_empty() {
+                            self.incoming_invites(ui, &incoming);
                         }
                     });
             },
@@ -537,7 +582,9 @@ impl Desktop {
                         colors.muted
                     },
                 );
-                let label_width = (ui.available_width() - 205.0).max(90.0);
+                // Room for the row's buttons: 连接 and 仅查看, and 结束 for an assistance.
+                let buttons = if peer["assist"].is_object() { 310.0 } else { 205.0 };
+                let label_width = (ui.available_width() - buttons).max(90.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(label_width, 39.0),
                     Layout::top_down(Align::Min),
@@ -578,7 +625,11 @@ impl Desktop {
                             };
                             panel::dot(ui, color);
                             ui.label(RichText::new(label).size(12.0).color(color));
-                            if peer["organizationShare"].is_object() {
+                            if peer["assist"].is_object() {
+                                let rights = if can_control(peer) { "可控制" } else { "仅查看" };
+                                let ends = crate::assist::ends(peer["assist"]["endsAt"].as_u64());
+                                ui.add(egui::Label::new(RichText::new(format!("· {rights} · {ends}")).weak().size(12.0)).truncate());
+                            } else if peer["organizationShare"].is_object() {
                                 // The organization is the section the row is drawn under.
                                 let rights = if can_control(peer) {
                                     "· 可控制"
@@ -604,6 +655,12 @@ impl Desktop {
                     ui.add_space(9.0);
                     let enabled = self.pending.is_none();
                     let primary = if selected { ActionTone::Primary } else { ActionTone::Secondary };
+                    // An assistance ends from here too (or when its time is up).
+                    if peer["assist"].is_object()
+                        && panel::device_action(ui, Icon::Close, "结束", ActionTone::Secondary, enabled).clicked()
+                    {
+                        self.action("assist-end-remote", json!({ "grantId": peer["assist"]["grantId"] }));
+                    }
                     if open {
                         if panel::device_action(ui, Icon::Computer, "返回会话", primary, enabled).clicked() {
                             self.open(peer, false);
@@ -667,6 +724,78 @@ impl Desktop {
         ui.separator();
     }
 
+    /// 连接协助: someone else's device code and temporary password, or the one-time code they sent.
+    fn connect_card(&mut self, ui: &mut Ui, status: &Value) {
+        let colors = Palette::get(ui);
+        let pending = self.pending.is_some();
+        let digits: String = self.assist_code.chars().filter(char::is_ascii_digit).collect();
+        let by_code = !self.assist_code.contains('-') || digits.len() == self.assist_code.trim().len();
+        panel::card(ui, false, |ui| {
+            line(ui, 26.0, |ui| {
+                ui.label(RichText::new("连接协助").color(colors.ink).size(14.0).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(code) = status["assist"]["code"].as_str() {
+                        if panel::link_action(ui, &format!("本机 {code}"), ActionTone::Secondary, true)
+                            .on_hover_text("本机的设备码和临时密码在「远程协助」里")
+                            .clicked()
+                        {
+                            self.switch_page("assist");
+                        }
+                    }
+                });
+            });
+            ui.label(RichText::new("帮别人：输入对方屏幕上的设备码和临时密码，或对方发来的一次性协助码。").weak().size(12.0));
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let width = ((ui.available_width() - 150.0) / 2.0).clamp(120.0, 230.0);
+                panel::field(ui, &mut self.assist_code, "设备码 / 协助码", width, false, !pending);
+                if by_code {
+                    panel::field(ui, &mut self.assist_password, "临时密码", (width * 0.7).max(110.0), false, !pending);
+                }
+                let ready = !self.assist_code.trim().is_empty() && (!by_code || self.assist_password.trim().len() == 6);
+                if panel::device_action(ui, Icon::Connect, "连接", ActionTone::Primary, ready && !pending).clicked() {
+                    self.action("assist-connect", json!({ "code": self.assist_code.trim(), "password": if by_code { self.assist_password.trim() } else { "" } }));
+                }
+            });
+            if pending && self.state["status"]["assist"].is_object() {
+                ui.label(RichText::new("正在连接…对方如果打开了「连接前需要我确认」，要等他点允许。").weak().size(12.0));
+            }
+        });
+    }
+
+    /// Invites someone made for this account: taken from here, once.
+    fn incoming_invites(&mut self, ui: &mut Ui, invites: &[Value]) {
+        let colors = Palette::get(ui);
+        self.list_title(ui, &format!("别人发给你的协助 · {}", invites.len()));
+        for invite in invites {
+            line(ui, 52.0, |ui| {
+                ui.add_space(9.0);
+                panel::tile(ui, Icon::Ticket, false);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(text(invite, "hostName")).color(colors.ink).size(15.0).strong());
+                    let from = invite["from"].as_str().unwrap_or("未登录的灵栖用户");
+                    ui.label(RichText::new(format!("{from} 邀请你协助 · {} · 最长 {} 分钟", crate::manage::rights(&invite["permissions"]),
+                        invite["sessionMinutes"].as_u64().unwrap_or(120))).weak().size(12.0));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(9.0);
+                    let online = invite["online"] == true;
+                    if panel::device_action(ui, Icon::Connect, if online { "连接" } else { "对方不在线" }, ActionTone::Primary, online && self.pending.is_none()).clicked() {
+                        self.action("assist-connect", json!({ "inviteId": invite["inviteId"], "control": invite["permissions"]["mode"] == "control" }));
+                    }
+                });
+            });
+            ui.separator();
+        }
+    }
+
+    fn list_title(&self, ui: &mut Ui, title: &str) {
+        let colors = Palette::get(ui);
+        ui.add_space(14.0);
+        ui.add(egui::Label::new(RichText::new(title).color(colors.ink).size(15.0).strong()).truncate());
+        ui.add_space(6.0);
+    }
+
     fn open(&mut self, peer: &Value, control: bool) {
         self.action("view", json!({ "device": text(peer, "deviceId"), "control": control, "focusOnly": peer["open"] == true }));
     }
@@ -677,6 +806,8 @@ impl Desktop {
             cfg!(target_os = "macos") && (!native_recording() || !native_input());
         let (label, color) = if status.is_null() {
             ("正在启动", colors.muted)
+        } else if status["guest"] == true && status["online"] == true {
+            ("未登录 · 可用设备码被协助", colors.success)
         } else if status["accountRequired"] == true || status["configured"] == false {
             ("需要登录", colors.warning)
         } else if status["paused"] == true {
@@ -805,6 +936,7 @@ impl Desktop {
                     }
                 }
                 "clients" | "organizations" | "invites" => self.manage.draw(ui),
+                "assist" => self.assist.draw(ui),
                 "browsers" => self.browsers.draw(ui),
                 "access" => {
                     self.access_row(ui, status);
@@ -1034,8 +1166,15 @@ fn by_presence(left: &Value, right: &Value) -> std::cmp::Ordering {
 }
 
 fn can_control(peer: &Value) -> bool {
+    if peer["assist"].is_object() {
+        return peer["assist"]["permissions"]["mode"] == "control";
+    }
     peer["organizationShare"].is_null()
         || peer["organizationShare"]["permissions"]["mode"] == "control"
+}
+/// A row of `height`, its contents centered on one line.
+fn line<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    crate::manage::line(ui, height, add)
 }
 fn system(peer: &Value) -> &str {
     match text(peer, "platform") {
@@ -1446,6 +1585,15 @@ mod ui_preview {
             "invites" => json!({ "type": "state", "limit": 10, "signupUrl": "https://remote.example.test/app/signup",
                 "password": { "action": "create" },
                 "invites": [{ "inviteId": "i1", "expiresAt": now + 6 * 24 * hour }, { "inviteId": "i2", "email": "friend@example.test", "expiresAt": now + 2 * 24 * hour }] }),
+            "assist" => json!({ "type": "state", "available": true, "code": "482913576", "codeText": "482 913 576", "passwordText": "k7m2px",
+                "enabled": true, "confirm": true, "permissions": { "mode": "control", "files": true, "commands": false, "agents": false },
+                "password": { "state": "set", "ready": true },
+                "request": { "id": "r", "controller": { "name": "MacBook", "kind": "person", "guest": true },
+                    "permissions": { "mode": "control", "files": true }, "source": "password", "expiresAt": now + 20_000 },
+                "sessions": [{ "grantId": "g", "controller": { "name": "HOME-PC-claude-code", "kind": "agent", "guest": false },
+                    "permissions": { "mode": "control", "files": true, "commands": true, "agents": true }, "endsAt": now + 90 * 60_000 }],
+                "invites": [{ "id": "i", "recipient": "bob@example.test", "permissions": { "mode": "control", "files": true, "commands": true, "agents": true }, "redeemBy": now + hour }],
+                "created": { "code": "k7m2p-x9q4r-abcde-fghjk", "redeemBy": now + hour, "sessionMinutes": 120 } }),
             "browsers" => json!({ "type": "state", "shipped": "0.8.5", "notice": "已同步 xiaohongshu.com：Chrome · 默认：12 项",
                 "browsers": [
                     { "name": "Microsoft Edge", "brand": "edge", "profiles": [{ "dir": "Default", "name": "默认", "connected": true, "installed": true, "byLinxiq": true, "version": "0.8.5" }] },
@@ -1475,6 +1623,9 @@ mod ui_preview {
         }
         if page == "browsers" {
             desktop.browsers.line(panel(page));
+        }
+        if page == "assist" {
+            desktop.assist.line(panel(page));
         }
         desktop.state = state();
         prepare(&mut desktop);
@@ -1508,6 +1659,26 @@ mod ui_preview {
             for page in ["devices", "account", "clients", "organizations", "invites", "access", "general", "about"] {
                 render(page, page, dark, 480.0);
             }
+            render("assist-tall", "assist", dark, 1300.0);
+            render_with("assist-narrow", "assist", dark, egui::vec2(560.0, 1300.0), |_| {});
+            // Helping others: a computer assisted now, an invite for this account, and this computer's own code.
+            let hour = 3_600_000u64;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+            let assisting = move |desktop: &mut Desktop| {
+                desktop.state["status"]["assist"] = json!({ "available": true, "code": "482 913 576", "enabled": true, "sessions": 0 });
+                desktop.state["devices"].as_array_mut().unwrap().insert(0, json!({ "deviceId": "mom", "name": "妈妈的笔记本", "platform": "win32", "online": true,
+                    "assist": { "grantId": "g", "permissions": { "mode": "control", "files": true }, "endsAt": now + 100 * 60_000 } }));
+                desktop.state["assistIncoming"] = json!([{ "inviteId": "x", "hostName": "DESKTOP-K50EIET", "from": "second@example.test", "online": true,
+                    "permissions": { "mode": "control", "files": true, "commands": true, "agents": true }, "redeemBy": now + hour, "sessionMinutes": 60 }]);
+            };
+            render_with("devices-assist", "devices", dark, egui::vec2(760.0, 640.0), assisting);
+            render_with("devices-assist-narrow", "devices", dark, egui::vec2(560.0, 640.0), assisting);
+            // Signed in to no account: a guest, who can still help and be helped.
+            render_with("devices-guest", "devices", dark, egui::vec2(760.0, 480.0), |desktop| {
+                desktop.state["status"] = json!({ "name": "HOME-PC", "configured": false, "guest": true, "online": true,
+                    "assist": { "available": true, "code": "482 913 576", "enabled": true, "sessions": 0 } });
+                desktop.state["devices"] = json!([]);
+            });
             for page in ["clients", "organizations", "browsers"] {
                 render(&format!("{page}-tall"), page, dark, 900.0);
             }

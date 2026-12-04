@@ -54,7 +54,7 @@ async function recentActivity(home) {
 /** Hosts the native device and settings window. Only its fixed, local actions are dispatched. */
 export function createDesktopWindow({ home, viewer, control, service, lab, pages = {}, log = () => {} }) {
   let current
-  const tabs = new Set(['devices', 'settings', 'account', 'clients', 'organizations', 'invites', 'access', 'general', 'about', 'connections', 'browsers'])
+  const tabs = new Set(['devices', 'settings', 'account', 'clients', 'organizations', 'invites', 'assist', 'access', 'general', 'about', 'connections', 'browsers'])
 
   async function show(tab = 'devices', { page } = {}) {
     if (tab === 'extensions') tab = control.browsers ? 'browsers' : 'access'
@@ -82,15 +82,20 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
       child.kill()
     }, 15_000)
     let updating = false, devices = [], account, listError, lastState, timer, panel, panelName
+    /** Invites made for this account (remote assistance), read now and then. */
+    let incoming = [], incomingAt = -Infinity
     let panelGeneration = 0, listGeneration = 0
     function push() {
       const status = control.status()
-      const scope = JSON.stringify([status.configured, status.accountRequired, status.account, status.server])
+      const scope = JSON.stringify([status.configured, status.accountRequired, status.account, status.server, status.guest])
       if (scope !== account) {
         devices = []
+        incoming = []; incomingAt = -Infinity
         listError = undefined
         account = scope
       }
+      const assist = status.assist
+      // The device page's 连接协助 card and this computer's code (the password stays on the 远程协助 page).
       const message = {
         type: 'state', devices, listError, loading: updating && !devices.length, service, lab, browserAvailable: !!control.browsers,
         invites: control.invitesAvailable?.() ?? true,
@@ -98,8 +103,11 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
           name: status.name, version: status.version, server: status.server, account: status.account, configured: status.configured,
           accountRequired: status.accountRequired, online: status.online, reconnecting: status.reconnecting, paused: status.paused,
           desktop:status.desktop, taskCount:status.taskCount, switches: status.switches, pet: status.pet, controllers: status.controllers, blocked: status.blocked,
-          deviceContinuity: status.deviceContinuity,
+          deviceContinuity: status.deviceContinuity, guest: status.guest === true,
+          ...(assist ? { assist: { available: assist.available, code: assist.codeText, enabled: assist.enabled, confirm: assist.confirm,
+            sessions: assist.sessions?.length ?? 0, ...(assist.request ? { request: assist.request } : {}) } } : {}),
         },
+        assistIncoming: incoming,
       }
       const key = JSON.stringify(message)
       if (key !== lastState) { lastState = key; send(message) }
@@ -107,7 +115,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
     }
     async function refresh() {
       const status = push()
-      if (updating || !status.configured || status.accountRequired) return
+      if (updating || (!status.configured && !status.guest) || status.accountRequired) return
       updating = true
       const scope = account
       const generation = listGeneration
@@ -115,6 +123,12 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
       try {
         const peers = await viewer.peers()
         if (scope === account && generation === listGeneration) { devices = peers; listError = undefined }
+        // Invites for this account: at most every 30 seconds (none for a guest).
+        if (status.configured && Date.now() - incomingAt > 30_000 && control.desktop?.assistIncoming) {
+          incomingAt = Date.now()
+          const items = await control.desktop.assistIncoming().catch(() => incoming)
+          if (scope === account) incoming = items
+        }
       } catch (error) {
         if (scope === account && generation === listGeneration) listError = '暂时无法刷新设备，请稍后重试'
         log(`desktop devices: ${error.message}`)
@@ -193,6 +207,16 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
             await run(request.action, Object.hasOwn(request, 'requestId') ? { id: request.requestId, revision: request.revision } : {})
             break
           case 'unblock': await run('unblock'); break
+          // Remote assistance: help someone with their code (and password), or an invite for this account; end one.
+          case 'assist-connect': {
+            const params = typeof request.inviteId === 'string' ? { inviteId: request.inviteId } : { code: String(request.code ?? ''), password: String(request.password ?? '') }
+            const { session: _session, ...opened } = await run('assistConnect', { ...params, control: request.control !== false })
+            result = { name: opened.name ?? opened.device?.name, endsAt: opened.endsAt }
+            incomingAt = -Infinity
+            break
+          }
+          case 'assist-end-remote': await run('assistEndRemote', { grantId: String(request.grantId ?? '') }); break
+          case 'assist-decide': await run('assistDecide', { requestId: String(request.requestId ?? ''), allow: request.allow === true }); break
           case 'pet': {
             const action = request.key
             if (lab || !['enabled', 'download', 'remove'].includes(action) ||
@@ -206,7 +230,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
         }
         push()
         send({ type: 'result', id: request.id, action: request.action, result })
-        if (['view', 'remove-device', 'replace-device'].includes(request.action)) void refresh()
+        if (['view', 'remove-device', 'replace-device', 'assist-connect', 'assist-end-remote'].includes(request.action)) { if (request.action !== 'view') await viewer.invalidatePeers().catch(() => {}); void refresh() }
       } catch (error) { send({ type: 'result', id: request.id, action: request.action, error: error.message }) }
     })
     await ready

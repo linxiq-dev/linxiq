@@ -175,7 +175,8 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
   function linkAhead(link, devices) {
     if (process.env.LINXIQ_VIEW_LINK_AHEAD === '0' || typeof link.connect !== 'function' || !link.connections) return
     const seen = device => (recent(device.physicalDeviceId ?? device.deviceId) ?? recent(device.deviceId))?.at ?? 0
-    const likely = devices.filter(device => device.online === true && !device.organizationShare && !device.needsUpgrade && !sessions.has(device.deviceId))
+    // Not someone else's computer (shared or assisted): a link kept ahead would keep an assistance from ending when idle.
+    const likely = devices.filter(device => device.online === true && !device.organizationShare && !device.assistGrant && !device.needsUpgrade && !sessions.has(device.deviceId))
       .sort((a, b) => seen(b) - seen(a)).slice(0, LINK_AHEAD)
     for (const { deviceId } of likely) {
       const kept = link.connections.get(deviceId)
@@ -217,8 +218,9 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     return devices.filter(eligible)
       .map(device => ({ deviceId: device.deviceId, name: device.name, platform: device.platform, online: device.online === true,
         organizationShare: device.organizationShare, needsUpgrade: device.needsUpgrade, physicalDeviceId: device.physicalDeviceId,
+        ...(device.assistGrant ? { assist: { grantId: device.assistGrant.grantId, permissions: device.assistGrant.permissions, endsAt: device.assistGrant.endsAt } } : {}),
         recent: recent(device.physicalDeviceId ?? device.deviceId) ?? recent(device.deviceId),
-        canRemove: device.online !== true && !device.organizationShare && !sessions.has(device.deviceId),
+        canRemove: device.online !== true && !device.organizationShare && !device.assistGrant && !sessions.has(device.deviceId),
         ...(sessions.has(device.deviceId) ? { open: true } : {}) }))
   }
 
@@ -230,7 +232,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
       const link = await controller()
       const device = (await retry(() => link.api.listDevices())).find(peer => peer.deviceId === deviceId)
       if (!device) return
-      if (!eligible(device) || device.organizationShare) throw new Error('只能移除自己账号下的其他电脑')
+      if (!eligible(device) || device.organizationShare || device.assistGrant) throw new Error('只能移除自己账号下的其他电脑')
       if (device.online === true || sessions.has(deviceId) || (await link.api.presenceFor(deviceId)).online !== false) {
         link.cache = undefined
         throw new Error('设备已在线或已有会话，请刷新设备列表')
@@ -275,7 +277,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
       existing.send({ type: 'focus' })
       return { deviceId: device.deviceId, name: device.name, already: true }
     }
-    if (!device.online) throw new Error(device.needsUpgrade ? `${device.name} 需要更新 linxiq 后才能通过组织连接` : `${device.name} 不在线`)
+    if (!device.online) throw new Error(device.needsUpgrade ? `${device.name} 需要更新 linxiq 后才能通过组织连接` : device.assistGrant ? `${device.name} 不在线，或者这次协助已经结束` : `${device.name} 不在线`)
     const session = new Session({ link, device, name, log, started, localAddresses, control: control && process.env.LINXIQ_VIEW_ONLY !== '1', takeWindow,
       onPresented: mode => onPresented(device.physicalDeviceId ?? device.deviceId, mode),
       onClose: () => {
@@ -370,7 +372,7 @@ class Session {
       try { message = JSON.parse(line) } catch { return }
       void this.message(message).catch(error => { this.log(`view ${this.device.name}: ${error.message}`); this.send({ type: 'error', message: error.message }) })
     })
-    this.send({ type: 'title', title: this.device.name })
+    this.send({ type: 'title', title: this.device.assistGrant ? `协助 · ${this.device.name}` : this.device.name })
     // A kept connection can be dead (the other runtime restarted, the network changed): the first
     // request has a short timeout, and on a timeout or closed transport the link is opened again.
     let opened, ice, features
@@ -403,7 +405,8 @@ class Session {
     this.canControl = opened.canControl !== false
     this.fileExchange = opened.fileExchange !== false
     this.unsubscribeClose = this.remote.client.onClose(error => this.close(error?.code === 'ORGANIZATION_ACCESS_REVOKED'
-      ? '组织授权已撤销' : this.device.organizationShare ? '组织连接已结束' : '控制连接已断开'))
+      ? '组织授权已撤销' : error?.code === 'ASSIST_ENDED' || this.device.assistGrant ? '远程协助已结束'
+      : this.device.organizationShare ? '组织连接已结束' : '控制连接已断开'))
     if (this.remote.client.isClosed) { this.close('控制连接已断开'); return }
     this.power = Array.isArray(opened.power) ? opened.power.filter(action => typeof action === 'string') : []
     at('screenOpen')
@@ -458,7 +461,7 @@ class Session {
     // That link reached the other computer over UDP on the LAN: the video gathers no ICE-TCP candidates, here or there
     // (screenRtcOpen), where each cost a Windows host an adapter listing before its first candidate went out.
     this.videoUdp = mode === 'LAN'
-    return { type: 'init', generation: this.generation, title: this.device.name, deviceId: this.device.deviceId, platform: this.device.platform, iceServers: this.iceServers,
+    return { type: 'init', generation: this.generation, title: this.device.assistGrant ? `协助 · ${this.device.name}` : this.device.name, deviceId: this.device.deviceId, platform: this.device.platform, iceServers: this.iceServers,
       trickle: this.trickle, power: this.power ?? [], canControl: this.canControl, fileExchange: this.fileExchange, jitterMs, ...(localAddresses.length ? { localAddresses } : {}),
       ...(this.videoUdp ? { iceTcp: false } : {}) }
   }

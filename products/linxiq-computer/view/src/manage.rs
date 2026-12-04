@@ -584,7 +584,7 @@ fn offline(last: Option<u64>) -> String {
     }
 }
 
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+pub(crate) fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("")
 }
 
@@ -594,11 +594,11 @@ fn mode(permissions: &Value) -> String {
 }
 
 /// A field's width: what the line leaves after `reserve` for what follows it, at most `max`.
-fn fit(ui: &Ui, reserve: f32, max: f32) -> f32 {
+pub(crate) fn fit(ui: &Ui, reserve: f32, max: f32) -> f32 {
     (ui.available_width() - reserve).clamp(120.0, max)
 }
 
-fn rights(permissions: &Value) -> String {
+pub(crate) fn rights(permissions: &Value) -> String {
     if permissions["mode"] != "control" {
         return "仅查看".into();
     }
@@ -607,7 +607,7 @@ fn rights(permissions: &Value) -> String {
     if extra.is_empty() { "可控制".into() } else { format!("可控制 · {}", extra.join("、")) }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
@@ -623,7 +623,7 @@ fn ago(at: u64) -> String {
 }
 
 /// How long something stays valid (“3 天后过期”).
-fn until(at: Option<u64>) -> String {
+pub(crate) fn until(at: Option<u64>) -> String {
     let Some(at) = at else { return String::new() };
     let minutes = at.saturating_sub(now_ms()) / 60_000;
     match minutes {

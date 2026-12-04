@@ -288,7 +288,8 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
         }
         let mut state = shared.lock().unwrap();
         state.runtime = match status.as_ref() {
-            Some(v) if v["configured"].as_bool() == Some(false) => Runtime::SignedOut,
+            // Signed in to no account, a guest still runs: its device code lets others help (remote assistance).
+            Some(v) if v["configured"].as_bool() == Some(false) && v["guest"] != true => Runtime::SignedOut,
             Some(_) => Runtime::Running,
             None => Runtime::Failed,
         };
@@ -434,6 +435,11 @@ fn hud_state_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
         return hud::Model { mode: hud::Mode::Ended, ..hidden };
     }
     let button = |label: &str, action: &str, enabled: bool| hud::Button { label: label.into(), action: action.into(), enabled };
+    // Someone the owner let in once (remote assistance): their name, and what they are.
+    let assisted: Vec<String> = s["controllers"].as_array().into_iter().flatten().filter(|c| c["authorization"] == "assist").map(|c| {
+        let name = c["name"].as_str().unwrap_or("对方");
+        if c["assist"]["kind"] == "agent" { format!("{name}（AI）") } else if c["assist"]["guest"] == true { format!("{name}（未登录）") } else { name.to_string() }
+    }).collect();
     let controls = || {
         let local = d["ownerHolds"] == true;
         let mut buttons = Vec::new();
@@ -444,6 +450,9 @@ fn hud_state_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
             buttons.push(button("交还给 AI", "handback", true));
         }
         buttons.push(button("结束远控", "terminate", true));
+        if !assisted.is_empty() {
+            buttons.push(button("结束协助", "assistEnd", true));
+        }
         buttons
     };
     let attention = |badge, title: String, detail: String, buttons: Vec<hud::Button>| hud::Model { mode: hud::Mode::Attention, badge, title, detail, buttons, ..Default::default() };
@@ -485,6 +494,16 @@ fn hud_state_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
         return hud::Model { mode: hud::Mode::Agent, badge: if running { "AI 操作中" } else { "AI 任务" }, title: who,
             buttons: controls(), running, ..Default::default() };
     }
+    // Connected for remote assistance, nobody operating yet: who, and the way to end it.
+    if !assisted.is_empty() {
+        return hud::Model {
+            mode: hud::Mode::Agent,
+            badge: "协助中",
+            title: format!("{} 正在协助这台电脑", assisted.join("、")),
+            buttons: vec![button("结束协助", "assistEnd", true)],
+            ..Default::default()
+        };
+    }
     if desktop_watchers(s).next().is_some() {
         return hud::Model {
             mode: hud::Mode::Agent,
@@ -517,6 +536,28 @@ fn ended_desktop_has_no_hud_even_with_stale_tasks_and_views() {
     assert!(model.buttons.is_empty());
     assert!(!model.watch);
     assert!(model.context.is_null());
+}
+
+#[cfg(test)]
+#[test]
+fn an_assistance_shows_who_assists_and_how_to_end_it() {
+    let status = Some(json!({
+        "views": [{"deviceId":"g", "name":"MacBook", "source":"desktop", "mode":"view"}],
+        "controllers": [{"deviceId":"g", "name":"MacBook", "authorization":"assist", "assist": {"kind":"person", "guest": true}},
+            {"deviceId":"a", "name":"HOME-PC-claude-code", "authorization":"assist", "assist": {"kind":"agent", "guest": false}}],
+    }));
+    let model = hud_model(Runtime::Running, &status);
+    assert_eq!(model.badge, "协助中");
+    assert_eq!(model.title, "MacBook（未登录）、HOME-PC-claude-code（AI） 正在协助这台电脑");
+    assert_eq!(model.buttons.len(), 1);
+    assert_eq!(model.buttons[0].action, "assistEnd");
+    // Operating the screen, the usual controls come with 结束协助.
+    let held = Some(json!({ "desktop": { "heldBy": "MacBook" }, "controllers": [{"deviceId":"g", "name":"MacBook", "authorization":"assist", "assist": {"kind":"person"}}] }));
+    let model = hud_model(Runtime::Running, &held);
+    assert!(model.buttons.iter().any(|button| button.action == "assistEnd"));
+    // A guest (signed in to no account) is running, its device code in the title.
+    let guest = Some(json!({ "configured": false, "guest": true, "online": true, "assist": { "codeText": "482 913 576" } }));
+    assert_eq!(view(Runtime::Running, &guest).title, "灵栖 linxiq · 未登录 · 设备码 482 913 576");
 }
 
 #[cfg(test)]
@@ -656,7 +697,10 @@ fn view(runtime: Runtime, status: &Option<Value>) -> View {
         (Runtime::Running, Some(s)) => {
             let name = s["name"].as_str().unwrap_or("");
             let paused = s["paused"].as_bool() == Some(true);
-            let mut v = if s["accountRequired"].as_bool() == Some(true) {
+            let mut v = if s["guest"] == true {
+                let code = s["assist"]["codeText"].as_str().map(|code| format!(" · 设备码 {code}")).unwrap_or_default();
+                if s["online"].as_bool() == Some(true) { base(&format!("未登录{code}"), [20, 160, 180]) } else { base("未登录，正在连接", [158, 158, 158]) }
+            } else if s["accountRequired"].as_bool() == Some(true) {
                 base("需要重新登录", [211, 47, 47])
             } else if paused {
                 base(&format!("已暂停设备接入（{name}）"), [120, 120, 120])
@@ -701,6 +745,13 @@ fn view(runtime: Runtime, status: &Option<Value>) -> View {
             }
             if let Some(human) = s["screen"]["human"].as_str() {
                 v.activity = format!("{} · 屏幕由 {human} 接管中", v.activity);
+            }
+            let assisting: Vec<&str> = s["controllers"].as_array().into_iter().flatten()
+                .filter(|c| c["authorization"] == "assist").filter_map(|c| c["name"].as_str()).collect();
+            if !assisting.is_empty() && !paused {
+                v.activity = format!("{} 正在远程协助 · {}", assisting.join("、"), v.activity);
+                v.tooltip = format!("灵栖 linxiq · {}", v.activity);
+                v.dot = true;
             }
             v.paused = Some(paused);
             v
@@ -864,6 +915,8 @@ fn main() {
     let diagnostics_item = MenuItem::new("打开日志文件夹", true, None);
     let account_item = MenuItem::new("登录灵栖…", true, None);
     let connections_item = MenuItem::new("管理本机连接…", true, None);
+    let assist_item = MenuItem::new("远程协助…", true, None);
+    let end_assist_item = MenuItem::new("结束协助", true, None);
     let mut recent: Option<RecentDevice> = None;
     #[cfg(target_os = "macos")]
     if !privacy::screen() { privacy::request_screen(); }
@@ -965,10 +1018,13 @@ fn main() {
             } else if id == *pause_item.id() {
                 let paused = pause_item.is_checked();
                 thread::spawn(move || ask(&home, "pause", json!({ "paused": paused })));
-            } else if id == *devices_item.id() || id == *settings_item.id() || id == *connections_item.id() || id == *account_item.id() {
+            } else if id == *end_assist_item.id() {
+                thread::spawn(move || ask(&home, "assistEnd", json!({})));
+            } else if id == *devices_item.id() || id == *settings_item.id() || id == *connections_item.id() || id == *account_item.id() || id == *assist_item.id() {
                 let tab = if id == *devices_item.id() { "devices" }
                     else if id == *settings_item.id() { "settings" }
                     else if id == *connections_item.id() { "connections" }
+                    else if id == *assist_item.id() { "assist" }
                     else { "account" };
                 let p = p.clone();
                 let shared = shared.clone();
@@ -1048,24 +1104,28 @@ fn main() {
             activity_shown = v.activity;
         }
 
-        let login_needed = runtime == Runtime::SignedOut || status.as_ref().is_some_and(|s| s["accountRequired"] == true);
+        let login_needed = runtime == Runtime::SignedOut || status.as_ref().is_some_and(|s| s["accountRequired"] == true || s["guest"] == true);
         let manage = status.as_ref().is_some_and(|s| ["controllers", "blocked"].iter().any(|key| s[*key].as_array().is_some_and(|items| !items.is_empty())));
         let diagnostics = runtime == Runtime::Failed;
         menu_help = status.as_ref().map(|s| s["desktop"]["assistance"].clone()).unwrap_or(Value::Null);
         let pending_help = menu_help["phase"] == "pending";
         let local_holds = status.as_ref().is_some_and(|s| s["desktop"]["ownerHolds"] == true);
         let desktop_active = status.as_ref().is_some_and(|s| s["desktop"]["agentActive"] == true || s["desktop"]["heldBy"].is_string() || s["hudCard"].is_object()) || pending_help;
-        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active);
+        let assist_available = runtime == Runtime::Running && status.as_ref().is_some_and(|s| s["assist"]["available"] == true);
+        let assisting = status.as_ref().is_some_and(|s| s["controllers"].as_array().is_some_and(|list| list.iter().any(|c| c["authorization"] == "assist")));
+        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting);
         if menu_structure != Some(structure) {
             while menu.remove_at(0).is_some() {}
             let _ = menu.append(&title);
             if show_activity { let _ = menu.append(&activity); }
             if pending_help || (desktop_active && !local_holds) { let _ = menu.append(&take_item); }
             if local_holds { let _ = menu.append(&return_item); }
+            if assisting { let _ = menu.append(&end_assist_item); }
             let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &devices_item]);
             if recent.is_some() { let _ = menu.append(&recent_item); }
             if login_needed { let _ = menu.append(&account_item); }
             let _ = menu.append(&PredefinedMenuItem::separator());
+            if assist_available { let _ = menu.append(&assist_item); }
             if manage { let _ = menu.append(&connections_item); }
             if diagnostics { let _ = menu.append(&diagnostics_item); }
             let _ = menu.append_items(&[&pause_item, &settings_item]);
