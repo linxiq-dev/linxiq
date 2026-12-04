@@ -285,6 +285,8 @@ struct Stream {
     min_bps: u32,
     max_bps: u32,
     start_bps: u32,
+    /// The bitrate the encoder was last given (apply_bitrate).
+    applied_bps: std::sync::atomic::AtomicU32,
     congestion_control: bool,
     relay_only: bool,
     local_addresses: Vec<String>,
@@ -317,6 +319,25 @@ struct GateState { phase: Phase, after_key: u8, dtls: bool }
 enum Phase { #[default] Closed, Key, Early, Held, Open }
 
 const EARLY_FRAMES: u8 = 3;
+
+/// Whether `next` differs from the bitrate the encoder has by a tenth or more (apply_bitrate).
+fn bitrate_step(applied: u32, next: u32) -> bool {
+    applied == 0 || u64::from(applied.abs_diff(next)) * 10 >= u64::from(applied)
+}
+
+#[cfg(test)]
+mod bitrate_tests {
+    use super::bitrate_step;
+
+    #[test]
+    fn the_encoder_follows_congestion_control_in_steps_of_a_tenth() {
+        assert!(!bitrate_step(30_000_000, 30_000_000), "the same estimate at the ceiling");
+        assert!(!bitrate_step(30_000_000, 28_000_000) && !bitrate_step(8_000_000, 8_700_000));
+        assert!(bitrate_step(30_000_000, 27_000_000) && bitrate_step(30_000_000, 2_400_000), "a drop of a tenth or more at once");
+        assert!(bitrate_step(8_000_000, 8_800_000));
+        assert!(bitrate_step(0, 4_000_000));
+    }
+}
 
 #[cfg(test)]
 mod gate_tests {
@@ -416,9 +437,17 @@ impl Stream {
     fn encoder(&self) -> Option<gst::Element> { self.pipeline.by_name("enc") }
 
     /// The encoder follows the slowest viewer's congestion estimate.
+    /// The encoder follows congestion control in steps of a tenth or more. Each estimate (several a second, the same
+    /// one again at the ceiling) set as it came stalls VideoToolbox: vtenc reconfigures its session before the next
+    /// frame and first waits for every frame inside the encoder (some 40 ms), while the leaky queue before it drops.
     fn apply_bitrate(&self) {
         let lowest = self.peers.lock().ok().and_then(|peers| peers.values().map(|p| p.bps).min()).unwrap_or(self.start_bps);
-        if let Some(enc) = self.encoder() { encoders::set_bitrate(&enc, self.encoder_unit, lowest.clamp(self.min_bps, self.max_bps)) }
+        let target = lowest.clamp(self.min_bps, self.max_bps);
+        if !bitrate_step(self.applied_bps.load(Ordering::Relaxed), target) { return }
+        if let Some(enc) = self.encoder() {
+            encoders::set_bitrate(&enc, self.encoder_unit, target);
+            self.applied_bps.store(target, Ordering::Relaxed);
+        }
     }
 
     fn current_bitrate(&self) -> u32 { self.peers.lock().ok().and_then(|peers| peers.values().map(|p| p.bps).min()).unwrap_or(self.start_bps) }
@@ -967,6 +996,7 @@ fn run() -> Result<()> {
     let stream = Arc::new(Stream {
         pipeline: pipeline.clone(), tee, encoder_unit: encoder.unit, encoder_name: encoder.factory, encoder_hardware: encoder.hardware, encoder_gpu: encoder.d3d11 && gpu_capture(&request.source, request.fps).is_some(),
         min_bps: request.min_kbps * 1000, max_bps: request.max_kbps * 1000, start_bps: request.start_kbps * 1000,
+        applied_bps: std::sync::atomic::AtomicU32::new(request.start_kbps * 1000),
         congestion_control: request.congestion_control, relay_only: request.relay_only, local_addresses: request.local_addresses.clone(),
         input: input::Input::start(), peers: Mutex::new(Default::default()), first: first.clone(), audio: Mutex::new(None), audio_state: Arc::new(Mutex::new((String::new(), 0, None))),
         screens, encoded, spare: Mutex::new(spare),

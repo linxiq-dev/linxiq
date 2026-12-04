@@ -93,6 +93,21 @@ fn copy_frame(sample: &CMSampleBuffer, width: usize, height: usize) -> Option<gs
     buffer
 }
 
+/// kDisplayModeNativeFlag: the mode at the panel's own resolution.
+const NATIVE_MODE: u32 = 0x0200_0000;
+
+/// The panel's width in pixels: its native mode's, when the display lists one.
+fn native_pixel_width(display: u32) -> Option<f64> {
+    use objc2_core_graphics::{CGDisplayCopyAllDisplayModes, CGDisplayMode};
+    let modes = unsafe { CGDisplayCopyAllDisplayModes(display, None) }?;
+    let widest = (0..modes.count()).filter_map(|i| {
+        let mode = unsafe { modes.value_at_index(i) } as *const CGDisplayMode;
+        let mode = unsafe { mode.as_ref() }?;
+        (CGDisplayMode::io_flags(Some(mode)) & NATIVE_MODE != 0).then(|| CGDisplayMode::pixel_width(Some(mode)))
+    }).max()?;
+    (widest >= 16).then_some(widest as f64)
+}
+
 fn push(shared: &Shared, buffer: gst::Buffer) {
     if let Some(appsrc) = shared.appsrc.lock().unwrap().as_ref() { let _ = appsrc.push_buffer(buffer.clone()); }
     *shared.last.lock().unwrap() = (Some(buffer), Instant::now());
@@ -139,10 +154,13 @@ impl Capture {
         let main = objc2_core_graphics::CGMainDisplayID();
         let displays = unsafe { content.displays() };
         let display: Retained<SCDisplay> = displays.iter().find(|d| unsafe { d.displayID() } == main).or_else(|| displays.iter().next()).context("no display to capture")?;
-        // Points times two is the panel's pixels on a Retina display; never above max_width.
+        // Points times two is what a Retina display renders; never above the panel's own pixels (a scaled "more space"
+        // mode renders more and shrinks them onto it: 3600 wide on a 3024 panel, a third more to send and nothing more
+        // to see) nor max_width.
         let (points_w, points_h) = unsafe { (display.width() as f64, display.height() as f64) };
         if points_w < 16.0 || points_h < 16.0 { bail!("the display reports no size") }
-        let width = (points_w * 2.0).min(max_width as f64);
+        let panel = native_pixel_width(unsafe { display.displayID() }).unwrap_or(f64::MAX);
+        let width = (points_w * 2.0).min(panel).min(max_width as f64);
         let height = width * points_h / points_w;
         let even = |v: f64| ((v.round() as u32) & !1).max(16);
         let (width, height) = (even(width), even(height));
@@ -153,7 +171,10 @@ impl Capture {
             config.setWidth(width as usize);
             config.setHeight(height as usize);
             config.setPixelFormat(NV12_VIDEO_RANGE);
-            config.setMinimumFrameInterval(CMTime::new(1, fps.max(1) as i32));
+            // A little under the frame interval: an application drawing at 60 Hz has frames 16.7 ms apart give or take
+            // the compositor's jitter, and with exactly 1/fps the early ones were skipped (54 of 60 pictures). Content
+            // drawn at 120 Hz (ProMotion) still comes at most every second frame.
+            config.setMinimumFrameInterval(CMTime::new(9, (fps.max(1) * 10) as i32));
             // No cursor in the picture: the viewers draw it from where it is (pointer.rs).
             config.setShowsCursor(false);
             config.setQueueDepth(4);

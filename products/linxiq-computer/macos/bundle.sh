@@ -2,9 +2,13 @@
 # Build linxiq.app for local development, update its development components, or make a distribution DMG.
 #   bundle.sh              -> .artifacts/linxiq/linxiq.app
 #   bundle.sh --update     -> <LINXIQ_HOME>/app
-#   bundle.sh --dmg        -> linxiq-<version>-macos-<arch>.dmg (self-contained, signed ad hoc; LINXIQ_NODE_DIR reuses
+#   bundle.sh --dmg        -> linxiq-<version>-macos-<arch>.dmg (self-contained; LINXIQ_NODE_DIR reuses
 #                             an installed linxiq.app's Node instead of downloading it)
 # Set LINXIQ_MACOS_OUT to choose the output directory.
+# Signing: LINXIQ_MACOS_SIGN_IDENTITY (a code signing certificate's name or SHA-1, optionally in the keychain
+# LINXIQ_MACOS_KEYCHAIN) signs the app with that certificate. macOS keeps Screen Recording and Accessibility for an app
+# by its designated requirement: signed ad hoc (the default without one) that is the app's hash, so every build is a
+# new app to it and asks again; with the same certificate every build is the same app.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 mode=${1:-}
@@ -158,7 +162,16 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>NSAppleEventsUsageDescription</key><string>在终端里登录 Remote 账号。</string>
 </dict></plist>
 PLIST
-codesign --force --deep --sign - "$app" >/dev/null
+identity=${LINXIQ_MACOS_SIGN_IDENTITY:-}
+if [ -n "$identity" ]; then
+  keychain=()
+  if [ -n "${LINXIQ_MACOS_KEYCHAIN:-}" ]; then keychain=(--keychain "$LINXIQ_MACOS_KEYCHAIN"); fi
+  codesign --force --deep --sign "$identity" ${keychain[@]+"${keychain[@]}"} "$app" >/dev/null
+  signature="使用 linxiq 自有证书签名（重装、升级后不用重新授予屏幕录制和辅助功能权限），尚未经过 Apple 公证。"
+else
+  codesign --force --deep --sign - "$app" >/dev/null
+  signature="使用临时签名，尚未经过 Apple 公证。"
+fi
 codesign --verify --deep --strict "$app"
 
 if [ "$mode" = --dmg ]; then
@@ -170,7 +183,7 @@ linxiq $version
 将 linxiq.app 拖到 Applications（应用程序）中，然后打开。菜单栏里的 linxiq 图标提供登录和远程桌面。
 这台 Mac 要作为被控端时，请在菜单栏中按需授予屏幕录制和辅助功能权限。
 
-这个安装包使用临时签名，尚未经过 Apple 公证。首次打开若遇到系统提示，可核对官网来源与校验和后参考 Apple 的说明。
+这个安装包$signature首次打开若遇到系统提示，可核对官网来源与校验和后参考 Apple 的说明。
 https://support.apple.com/zh-cn/102445
 INSTRUCTIONS
   final="$out/linxiq-$version-macos-$arch.dmg"

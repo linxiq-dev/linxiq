@@ -81,9 +81,14 @@ fn specs(fps: u32, kbps: u32) -> Vec<Spec> {
         ("target-usage", v(&["7"])), ("rate-control", v(&["cbr"])), ("bitrate", vec![k.clone()]), ("cpb-size", vec![vbv_kbits.clone()]),
         ("key-int-max", vec![gop.clone()]), ("b-frames", v(&["0"])), ("ref-frames", v(&["1"])),
     ] };
+    // VideoToolbox bounds the average only (data-rate-limits does not reach it through vtenc): a keyframe of a Retina
+    // desktop is some 20 times a picture that follows (1 MB against 50 KB at 3024 wide), sent as one burst that
+    // congestion control takes for a full link. So no keyframe on a timer: one when a viewer comes or asks for it (its
+    // depayloader's PLI, the runtime's request), and asks close together make one.
     let vtenc = Spec { label: "vtenc", factory: "vtenc_h264_hw", hardware: true, format: "NV12", unit: BitrateUnit::Kbps, first_profile: Some("baseline"), props: vec![
         ("realtime", v(&["true"])), ("allow-frame-reordering", v(&["false"])), ("rate-control", v(&["cbr"])),
-        ("bitrate", vec![k.clone()]), ("max-keyframe-interval", vec![gop.clone()]),
+        ("bitrate", vec![k.clone()]), ("max-keyframe-interval", vec![(fps.max(1) * 3600).to_string()]),
+        ("min-force-key-unit-interval", v(&["300000000"])),
     ] };
     let x264 = Spec { label: "x264", factory: "x264enc", hardware: false, format: "I420", unit: BitrateUnit::Kbps, first_profile: None, props: vec![
         ("tune", v(&["zerolatency"])), ("speed-preset", v(&["ultrafast"])), ("key-int-max", vec![gop.clone()]), ("bitrate", vec![k.clone()]),
