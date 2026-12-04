@@ -1387,3 +1387,131 @@ mod theme_tests {
         assert!(files_visible && terminal_visible);
     }
 }
+
+/// Images of the device and settings windows for reviewing their look, from the data a real computer shows:
+/// `LINXIQ_UI_PREVIEW=<folder> cargo test --release ui_preview -- --ignored` writes one PNG per page and appearance.
+#[cfg(test)]
+mod ui_preview {
+    use super::*;
+
+    fn state() -> Value {
+        json!({ "type": "state", "service": true, "browserAvailable": true, "loading": false,
+            "status": { "name": "HOME-PC", "version": "0.10.21-rc.42", "configured": true, "online": true, "account": "me@example.test",
+                "server": "https://remote.example.test", "switches": { "files": true, "exec": true, "lockAfterRemote": false } },
+            "devices": [
+                { "deviceId": "mac", "name": "MacBook", "platform": "darwin", "online": true, "physicalDeviceId": "7392330c-0000-4000-8000-00000000abcd" },
+                { "deviceId": "k50", "name": "DESKTOP-K50EIET", "platform": "win32", "online": true },
+                { "deviceId": "wt", "name": "wtgeo-pc", "platform": "win32", "online": true,
+                  "organizationShare": { "organizationName": "kairos team", "permissions": { "mode": "control" } } }] })
+    }
+
+    fn panel(tab: &str) -> Value {
+        let hour = 3_600_000u64;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        match tab {
+            "clients" => json!({ "type": "state", "deviceCount": 3, "clientCount": 9, "unlocked": false,
+                "organizations": [{ "id": "org", "name": "kairos team" }],
+                "devices": [
+                    { "name": "HOME-PC", "self": true, "online": true, "platform": "Windows", "clients": [
+                        { "deviceId": "a", "label": "灵栖", "source": "linxiq", "online": true, "version": "0.10.21-rc.42", "own": true },
+                        { "deviceId": "b", "label": "DSH", "source": "dsh", "online": true, "version": "1.11.0" },
+                        { "deviceId": "c", "label": "浏览器扩展 · Edge", "source": "linxiq-browser", "online": false, "lastSeenAt": now - 9 * 24 * hour },
+                        { "deviceId": "d", "label": "Agent · antigravity", "source": "linxiq-agent", "online": false, "lastSeenAt": now - hour / 2 },
+                        { "deviceId": "e", "label": "Codex", "source": "codex", "online": false, "lastSeenAt": now - 2 * hour }],
+                      "share": { "deviceId": "home", "organizations": [] } },
+                    { "name": "DESKTOP-K50EIET", "online": true, "platform": "Windows", "clients": [
+                        { "deviceId": "f", "label": "灵栖", "source": "linxiq", "online": true, "version": "0.10.21-rc.42" }],
+                      "share": { "deviceId": "k50", "organizations": [{ "organizationId": "org", "organizationName": "kairos team",
+                        "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } }] } },
+                    { "name": "MacBook", "online": true, "platform": "macOS", "clients": [
+                        { "deviceId": "g", "label": "灵栖", "source": "linxiq", "online": true, "version": "0.10.21-rc.42" },
+                        { "deviceId": "h", "label": "Claude Code", "source": "claude-code", "online": true },
+                        { "deviceId": "i", "label": "Codex", "source": "codex", "online": false, "lastSeenAt": now - 5 * hour }],
+                      "share": { "deviceId": "mac", "organizations": [] } }] }),
+            "organizations" => json!({ "type": "state", "selected": "org",
+                "organizations": [{ "id": "org", "name": "kairos team", "role": "admin", "memberCount": 2, "deviceCount": 2 },
+                    { "id": "home", "name": "家里", "role": "member", "memberCount": 3, "deviceCount": 1 }],
+                "detail": { "name": "kairos team", "role": "admin",
+                    "members": [{ "email": "me@example.test", "role": "admin" }, { "email": "second@example.test", "role": "member" }],
+                    "devices": [
+                        { "name": "DESKTOP-K50EIET", "online": true, "mine": true, "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } },
+                        { "name": "wtgeo-pc", "online": true, "owner": "second@example.test", "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } }] },
+                "computers": [{ "name": "HOME-PC", "self": true, "deviceId": "home", "organizations": [] },
+                    { "name": "DESKTOP-K50EIET", "deviceId": "k50", "organizations": [{ "organizationId": "org", "organizationName": "kairos team",
+                        "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } }] }] }),
+            "invites" => json!({ "type": "state", "limit": 10, "signupUrl": "https://remote.example.test/app/signup",
+                "password": { "action": "create" },
+                "invites": [{ "inviteId": "i1", "expiresAt": now + 6 * 24 * hour }, { "inviteId": "i2", "email": "friend@example.test", "expiresAt": now + 2 * 24 * hour }] }),
+            "browsers" => json!({ "type": "state", "shipped": "0.8.5", "notice": "已同步 xiaohongshu.com：Chrome · 默认：12 项",
+                "browsers": [
+                    { "name": "Microsoft Edge", "brand": "edge", "profiles": [{ "dir": "Default", "name": "默认", "connected": true, "installed": true, "byLinxiq": true, "version": "0.8.5" }] },
+                    { "name": "Google Chrome", "brand": "chrome", "profiles": [
+                        { "dir": "Default", "name": "默认", "connected": true, "installed": true, "byLinxiq": true, "version": "0.8.4" },
+                        { "dir": "Profile 1", "name": "工作", "installed": false }] }],
+                "connected": [{ "id": "edge", "name": "Edge · 默认" }, { "id": "chrome", "name": "Chrome · 默认" }],
+                "sites": [
+                    { "site": "douyin.com", "label": "抖音", "has": { "edge": 18, "chrome": 0 } },
+                    { "site": "xiaohongshu.com", "label": "小红书", "has": { "edge": 12, "chrome": 12 } },
+                    { "site": "github.com", "label": "GitHub", "has": { "edge": 0, "chrome": 0 } }] }),
+            _ => Value::Null,
+        }
+    }
+
+    fn render(name: &str, page: &str, dark: bool, height: f32) {
+        render_with(name, page, dark, egui::vec2(760.0, height), |_| {})
+    }
+
+    fn render_with(name: &str, page: &str, dark: bool, size: egui::Vec2, prepare: impl FnOnce(&mut Desktop)) {
+        let Some(folder) = std::env::var_os("LINXIQ_UI_PREVIEW") else { return };
+        let mut desktop = Desktop::model();
+        desktop.page = page.into();
+        if ACCOUNT_PAGES.contains(&page) {
+            desktop.manage = Manage::new(ACCOUNT_PAGES.iter().find(|tab| **tab == page).unwrap());
+            desktop.manage.line(panel(page));
+        }
+        if page == "browsers" {
+            desktop.browsers.line(panel(page));
+        }
+        desktop.state = state();
+        prepare(&mut desktop);
+        // The first frame only installs the window's fonts and look, as the window does before it draws.
+        let mut ready = false;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(size)
+            .with_pixels_per_point(2.0)
+            .wgpu()
+            .build_ui(move |ui| {
+                if !ready {
+                    gfx::install_panel_fonts(ui.ctx());
+                    ui.ctx().set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+                    panel::configure(ui.ctx());
+                    ready = true;
+                    return;
+                }
+                desktop.draw(ui)
+            });
+        harness.run_steps(4);
+        let image = harness.render().expect("render");
+        let path = std::path::Path::new(&folder).join(format!("{name}-{}.png", if dark { "dark" } else { "light" }));
+        image.save(&path).expect("save");
+        eprintln!("{}", path.display());
+    }
+
+    #[test]
+    #[ignore = "writes images for reviewing the look; set LINXIQ_UI_PREVIEW"]
+    fn ui_preview() {
+        for dark in [false, true] {
+            for page in ["devices", "account", "clients", "organizations", "invites", "access", "general", "about"] {
+                render(page, page, dark, 480.0);
+            }
+            for page in ["clients", "organizations", "browsers"] {
+                render(&format!("{page}-tall"), page, dark, 900.0);
+            }
+            render_with("clients-share", "clients", dark, egui::vec2(760.0, 900.0), |desktop| desktop.manage.preview_share("home", "org"));
+            // The window's smallest size.
+            for page in ["clients", "organizations", "invites", "browsers"] {
+                render_with(&format!("{page}-narrow"), page, dark, egui::vec2(560.0, 900.0), |_| {});
+            }
+        }
+    }
+}

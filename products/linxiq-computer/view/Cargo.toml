@@ -21,6 +21,10 @@ anyhow = "1"
 arboard = "3.7"
 png = "0.18"
 
+[dev-dependencies]
+# Renders the windows to images for reviewing their look (desktop.rs ui_preview, run on demand).
+egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_UI_Controls_Dialogs", "Win32_System_SystemInformation", "Win32_UI_Shell"] }
 

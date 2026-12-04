@@ -412,3 +412,88 @@ pub fn toggle(ui: &mut Ui, value: bool, enabled: bool, label: &str) -> Response 
     })
     .inner
 }
+
+/// A text field like the account form's: framed, padded, `width` wide.
+pub fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32, password: bool, enabled: bool) -> Response {
+    ui.add_enabled(enabled, egui::TextEdit::singleline(text).hint_text(hint).password(password)
+        .desired_width(width).margin(egui::Margin::symmetric(8, 7)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tone { Neutral, Accent, Success, Warning }
+
+/// A small rounded label beside a name: 本机, 管理员, an organization a computer is shared with.
+pub fn chip(ui: &mut Ui, text: &str, tone: Tone) -> Response {
+    let colors = Palette::get(ui);
+    let (fill, ink) = match tone {
+        Tone::Neutral => (colors.control, colors.muted),
+        Tone::Accent => (colors.selected, colors.accent),
+        Tone::Success => (colors.success.gamma_multiply(0.14), colors.success),
+        Tone::Warning => (colors.warning.gamma_multiply(0.14), colors.warning),
+    };
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(12.0), ink);
+    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 14.0, 21.0), Sense::hover());
+    ui.painter().rect_filled(rect, 10.5, fill);
+    ui.painter().galley(pos2(rect.left() + 7.0, rect.center().y - galley.size().y / 2.0), galley, ink);
+    response
+}
+
+/// A quiet action inside a row: text that tints on hover (退出登录, 作废, 刷新), red when it removes something.
+pub fn link_action(ui: &mut Ui, label: &str, tone: ActionTone, enabled: bool) -> Response {
+    let colors = Palette::get(ui);
+    ui.add_enabled_ui(enabled, |ui| {
+        let ink = match tone {
+            ActionTone::Primary => colors.accent,
+            ActionTone::Secondary => colors.muted,
+            ActionTone::Destructive => ui.visuals().error_fg_color,
+        };
+        let ink = if ui.is_enabled() { ink } else { ink.gamma_multiply(0.5) };
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(13.0), ink);
+        let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 18.0, 28.0), Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect(rect, 7.0, colors.hover, if response.has_focus() { Stroke::new(1.0, colors.accent) } else { Stroke::NONE }, StrokeKind::Inside);
+        }
+        ui.painter().galley(pos2(rect.left() + 9.0, rect.center().y - galley.size().y / 2.0), galley, ink);
+        response
+    }).inner
+}
+
+/// The heading over a group of rows, as 系统权限 on 本机接入.
+pub fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(14.0);
+    ui.label(RichText::new(title).weak().size(12.0).strong());
+    ui.add_space(2.0);
+}
+
+/// A card: a rounded frame with a hairline border, `accent` to draw the eye (a prompt, a code shown once).
+pub fn card<R>(ui: &mut Ui, accent: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let colors = Palette::get(ui);
+    egui::Frame::new()
+        .fill(if accent { colors.selected.gamma_multiply(0.45) } else { colors.canvas })
+        .stroke(Stroke::new(1.0, if accent { colors.accent.gamma_multiply(0.55) } else { colors.line }))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// The 34×34 icon tile of a device row.
+pub fn tile(ui: &mut Ui, icon: Icon, highlighted: bool) {
+    let colors = Palette::get(ui);
+    let (rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+    ui.painter().rect_filled(rect, 8.0, if highlighted { colors.selected } else { colors.control });
+    paint_icon(ui, icon, rect.center(), if highlighted { colors.accent } else { colors.muted });
+}
+
+/// 在线 in green, or 离线 and when, after a status dot.
+pub fn presence(ui: &mut Ui, online: bool, offline_text: &str) {
+    let colors = Palette::get(ui);
+    let color = if online { colors.success } else { colors.muted };
+    dot(ui, color);
+    // Shortened when the line runs out, before the actions at its end.
+    ui.add(egui::Label::new(RichText::new(if online { "在线" } else { offline_text }).color(color).size(12.0)).truncate());
+}
