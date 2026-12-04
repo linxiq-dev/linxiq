@@ -4,6 +4,7 @@ const TEXT = {
   EMAIL_CODE_INVALID: '验证码不正确或已过期',
   REQUEST_CONFLICT: '这个邮箱已经注册过了，请直接登录',
   INVITE_INVALID: '邀请码无效或已用过',
+  INVITE_SIGNUP_CLOSED: '现在可以直接用邮箱验证码注册，不再需要邀请码',
   RATE_LIMITED: '操作太频繁，请稍后再试',
   SIGNUP_CLOSED: '这个服务器暂不开放注册',
   EMAIL_UNAVAILABLE: '这个服务器还没有开通邮件验证码',

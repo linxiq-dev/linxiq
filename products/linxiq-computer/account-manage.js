@@ -91,6 +91,25 @@ const permissionsOf = m => m?.mode === 'control'
 export function createAccountManage({ server, account, deviceToken, self = () => undefined, fetch: request = fetch, log = () => {}, now = Date.now }) {
   /** The account session for changes: { token, expiresAt, server, account }. */
   let session
+  /** The Server's sign-in and signup methods (GET /api/v1/auth/methods), read now and then. */
+  let methods, methodsAt = -Infinity, methodsLoading
+
+  /**
+   * Whether the Server still signs people up with invite codes: a Server with open signup (an email code) has none,
+   * and 邀请注册 is not shown. Read in the background; false until known.
+   */
+  function invitesAvailable() {
+    const origin = server()
+    if (origin && !methodsLoading && now() - methodsAt > 5 * 60_000) {
+      methodsLoading = request(new URL('/api/v1/auth/methods', origin), { signal: AbortSignal.timeout(10_000) })
+        .then(response => response.ok ? response.json() : undefined)
+        .then(value => { if (value && typeof value === 'object') methods = { ...value, server: origin } })
+        .catch(() => {})
+        .finally(() => { methodsAt = now(); methodsLoading = undefined })
+    }
+    if (!methods || methods.server !== origin) return false
+    return methods.invites ?? methods.signup === 'invite+password'
+  }
 
   /** The session for this Server and account (a computer that never learned its account's email takes any of its Server). */
   function sessionFor(origin, email) {
@@ -274,5 +293,5 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     },
   })
 
-  return { clients, organizations: orgs, invites, unlock, forget: () => { session = undefined } }
+  return { clients, organizations: orgs, invites, unlock, invitesAvailable, forget: () => { session = undefined } }
 }

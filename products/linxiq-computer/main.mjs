@@ -724,6 +724,7 @@ async function start() {
     deviceToken: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')),
     log: line => console.log(line),
   })
+  control.invitesAvailable = () => accountManage.invitesAvailable()
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
     pages: { account: () => accountPage, browsers: () => browsersPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites }, log: line => console.warn(line) })

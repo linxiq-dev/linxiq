@@ -763,6 +763,10 @@ impl Desktop {
             if ACCOUNT_PAGES.contains(&key) && !signed_in(status) {
                 continue;
             }
+            // A Server with open signup has no signup invites (organization invites are under 组织).
+            if key == "invites" && state["invites"] == false {
+                continue;
+            }
             let selected = self.page == key || (key == "access" && self.page == "connections");
             if panel::nav_button(&mut rail, icon, label, selected).clicked() {
                 self.switch_page(key);
@@ -790,7 +794,7 @@ impl Desktop {
             .show(&mut body, |ui| match self.page.as_str() {
                 "account" => {
                     self.account.draw(ui);
-                    if signed_in(status) {
+                    if signed_in(status) && state["invites"] != false {
                         ui.add_space(18.0);
                         ui.separator();
                         setting_row(ui, "邀请别人注册灵栖", |ui| {

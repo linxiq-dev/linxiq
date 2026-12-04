@@ -181,3 +181,21 @@ test('这台电脑的时钟差了几个小时，确认密码后照样能共享',
   assert.equal(states.at(-1).notice, '已共享')
   assert.equal(states.at(-1).password, undefined)
 })
+
+test('开放注册的服务器没有注册邀请：邀请注册页不显示；按邀请码注册的服务器照常显示', async () => {
+  for (const [answer, expected] of [
+    [{ password: true, emailCode: true, signup: 'email-code+password', invites: false }, false],
+    [{ password: true, emailCode: false, signup: 'invite+password', invites: true }, true],
+    // A Server from before `invites` says it by its signup mode.
+    [{ password: true, emailCode: false, signup: 'invite+password' }, true],
+  ]) {
+    let asked = 0
+    const fetch = async url => { asked++; assert.equal(new URL(url).pathname, '/api/v1/auth/methods'); return new Response(JSON.stringify(answer)) }
+    const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device', fetch })
+    assert.equal(manage.invitesAvailable(), false)
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(manage.invitesAvailable(), expected)
+    manage.invitesAvailable()
+    assert.equal(asked, 1)
+  }
+})

@@ -93,6 +93,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
       }
       const message = {
         type: 'state', devices, listError, loading: updating && !devices.length, service, lab, browserAvailable: !!control.browsers,
+        invites: control.invitesAvailable?.() ?? true,
         status: {
           name: status.name, version: status.version, server: status.server, account: status.account, configured: status.configured,
           accountRequired: status.accountRequired, online: status.online, reconnecting: status.reconnecting, paused: status.paused,
