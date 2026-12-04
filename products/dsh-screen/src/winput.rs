@@ -122,20 +122,19 @@ pub fn copied_files() -> Result<Option<Vec<String>>, String> {
     }
 }
 
-/// The cursor's shape as a CSS cursor name: "none" while hidden, "default" for any shape not a system one.
-pub fn cursor_shape() -> &'static str {
-    unsafe {
-        let mut info: CURSORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
-        if GetCursorInfo(&mut info) == 0 { return "default" }
-        if info.flags & CURSOR_SHOWING == 0 { return "none" }
-        let shapes = [
-            (IDC_IBEAM, "text"), (IDC_HAND, "pointer"), (IDC_WAIT, "wait"), (IDC_APPSTARTING, "progress"), (IDC_CROSS, "crosshair"),
-            (IDC_SIZEWE, "ew-resize"), (IDC_SIZENS, "ns-resize"), (IDC_SIZENWSE, "nwse-resize"), (IDC_SIZENESW, "nesw-resize"),
-            (IDC_SIZEALL, "move"), (IDC_NO, "not-allowed"), (IDC_HELP, "help"),
-        ];
-        shapes.iter().find(|(id, _)| LoadCursorW(null_mut(), *id) == info.hCursor).map(|(_, name)| *name).unwrap_or("default")
-    }
+/// A cursor's CSS name when it is one of the system's shapes; "default" for the arrow and for any other.
+pub fn shape_of(cursor: windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR) -> &'static str {
+    let shapes = [
+        (IDC_IBEAM, "text"), (IDC_HAND, "pointer"), (IDC_WAIT, "wait"), (IDC_APPSTARTING, "progress"), (IDC_CROSS, "crosshair"),
+        (IDC_SIZEWE, "ew-resize"), (IDC_SIZENS, "ns-resize"), (IDC_SIZENWSE, "nwse-resize"), (IDC_SIZENESW, "nesw-resize"),
+        (IDC_SIZEALL, "move"), (IDC_NO, "not-allowed"), (IDC_HELP, "help"),
+    ];
+    shapes.iter().find(|(id, _)| unsafe { LoadCursorW(null_mut(), *id) } == cursor).map(|(_, name)| *name).unwrap_or("default")
+}
+
+/// Whether the cursor is the system arrow.
+pub fn is_arrow(cursor: windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR) -> bool {
+    unsafe { LoadCursorW(null_mut(), windows_sys::Win32::UI::WindowsAndMessaging::IDC_ARROW) == cursor }
 }
 
 /// One display of this computer, in physical pixels of the virtual screen (the process is per-monitor DPI aware).

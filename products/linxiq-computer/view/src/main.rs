@@ -53,6 +53,7 @@ mod panel_style;
 #[path = "../../native-settings.rs"]
 #[allow(dead_code)]
 mod native_settings;
+mod remote_pointer;
 mod stream;
 mod video;
 
@@ -224,6 +225,8 @@ struct Screen {
     focused: bool,
     /// The remote cursor's shape (dsh-screen's CSS name), shown by this window's own pointer over the picture.
     remote_cursor: String,
+    /// Where the remote pointer is and its picture, for a picture without a cursor (remote_pointer.rs).
+    remote: remote_pointer::RemotePointer,
     /// The fingerprint of the clipboard content last sent to or received from the remote computer.
     clipboard: Arc<Mutex<u64>>,
     transfers: Vec<Transfer>,
@@ -272,7 +275,7 @@ impl Screen {
             control: false, input_ready: false, can_control: true, file_exchange: true, holder: "none".into(), who: None, agent_step: None, assistance: Value::Null, takeover_blocked: false, phase: "正在连接…".into(), phase_frames: 0, error: None, stats: json!({}), shown: 0, generation: 0, first_presented: false, first_dequeued: false, upload_base_ns: 0, shown_base: 0,
             last_tick: (Instant::now(), 0, 0, 0), fps: 0.0, kbps: 0.0, audio_kbps: 0.0,
             cursor: None, keys: HashSet::new(), held: HashSet::new(), modifiers: ModifiersState::empty(), swallowed: HashSet::new(), buttons: HashSet::new(), scroll: (0.0, 0.0), sized: false, cmd_as_ctrl: false,
-            focused: true, remote_cursor: "default".into(), clipboard: Arc::new(Mutex::new(0)), transfers: Vec::new(), offer: None, notices: Vec::new(),
+            focused: true, remote_cursor: "default".into(), remote: Default::default(), clipboard: Arc::new(Mutex::new(0)), transfers: Vec::new(), offer: None, notices: Vec::new(),
             prefs: Prefs::load(), power: Vec::new(), displays: Vec::new(), display: None, quality: "balanced".into(), encoder: None, hardware_encoder: false,
             files_open: false, help_open: false, confirm: None, bar_until: None, bar_hovered: false, want_screenshot: false, wake_at: None, quit: false, hidden: standby }
     }
@@ -303,6 +306,7 @@ impl Screen {
                 self.remote_platform = message["platform"].as_str().unwrap_or("").to_string();
                 self.can_control = message["canControl"].as_bool().unwrap_or(true);
                 self.file_exchange = message["fileExchange"].as_bool().unwrap_or(true);
+                self.remote.enabled = message["pointer"] == true;
                 if let Some(id) = message["deviceId"].as_str().filter(|id| *id != self.device_id) {
                     self.device_id = id.to_string();
                     self.prefs.for_device(id);
@@ -388,7 +392,8 @@ impl Screen {
             }
             Some("notice") => self.notice(message["text"].as_str().unwrap_or(""), message["error"] == true),
             Some("error") => self.error = message["message"].as_str().map(String::from),
-            Some("cursor") => { self.remote_cursor = message["shape"].as_str().unwrap_or("default").to_string(); self.apply_cursor(); return }
+            Some("cursor") => { self.remote_cursor = message["shape"].as_str().unwrap_or("default").to_string(); self.remote.shape(&message); self.apply_cursor(); self.redraw(); return }
+            Some("pointer") => { if self.remote.position(&message) { self.redraw() } return }
             Some("transfer") => self.transfer(&message),
             Some("files-offer") => {
                 let files = message["files"].as_array().cloned().unwrap_or_default();
@@ -465,7 +470,7 @@ impl Screen {
     fn input(&mut self, event: &WindowEvent) {
         if !self.control || self.receiver.is_none() { return }
         match event {
-            WindowEvent::CursorMoved { .. } => if let Some((x, y)) = self.point() { self.send(json!({ "t": "m", "x": x, "y": y })) },
+            WindowEvent::CursorMoved { .. } => if let Some((x, y)) = self.point() { self.remote.moved_here(x, y); self.send(json!({ "t": "m", "x": x, "y": y })) },
             WindowEvent::MouseInput { state, button, .. } => {
                 let name = match button { MouseButton::Left => "l", MouseButton::Right => "r", MouseButton::Middle => "m", MouseButton::Back => "x1", MouseButton::Forward => "x2", _ => return };
                 let down = *state == ElementState::Pressed;
@@ -660,12 +665,21 @@ impl Screen {
         let over = self.control && self.point().is_some() && !self.over_toolbar();
         let shape = if over { self.remote_cursor.as_str() } else { "default" };
         gfx.window.set_cursor_visible(shape != "none");
+        // An application's own cursor there: its picture.
+        if shape == "custom" { if let Some(cursor) = self.remote.custom() { gfx.window.set_cursor(cursor); return } }
         gfx.window.set_cursor(match shape {
             "text" => CursorIcon::Text, "pointer" => CursorIcon::Pointer, "wait" => CursorIcon::Wait, "progress" => CursorIcon::Progress,
             "crosshair" => CursorIcon::Crosshair, "ew-resize" => CursorIcon::EwResize, "ns-resize" => CursorIcon::NsResize,
             "nwse-resize" => CursorIcon::NwseResize, "nesw-resize" => CursorIcon::NeswResize, "move" => CursorIcon::Move,
             "not-allowed" => CursorIcon::NotAllowed, "help" => CursorIcon::Help, _ => CursorIcon::Default,
         });
+    }
+
+    /// The remote pointer over the picture (remote_pointer.rs), once there is a picture.
+    pub(crate) fn paint_pointer(&mut self, ctx: &egui::Context) {
+        if !self.first_presented { return }
+        let Some((rect, frame)) = self.video.as_ref().and_then(|video| video.rect.zip(video.size())) else { return };
+        self.remote.paint(ctx, rect, frame, self.control);
     }
 
     fn stop_receiver(&mut self) {
@@ -838,7 +852,12 @@ impl ApplicationHandler<Event> for Screen {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         match event {
-            Event::Line(message) => self.line(message),
+            Event::Line(message) => {
+                let cursor = message["type"] == "cursor";
+                self.line(message);
+                // A new picture of the remote cursor: made a system cursor here, for this window's pointer in control.
+                if cursor { if let Some((id, source)) = self.remote.custom_source() { self.remote.set_custom(&id, event_loop.create_custom_cursor(source)); self.apply_cursor() } }
+            }
             Event::StdinClosed => { self.stop_receiver(); event_loop.exit() }
             Event::Frame => self.redraw(),
             Event::Tick => self.tick(),

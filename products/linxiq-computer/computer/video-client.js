@@ -1,5 +1,5 @@
 /** This computer's screen video: dsh-screen when installed, else the werift engine (loaded on first use). */
-import { attachFilesChannel, attachScreenInput, closeScreenStreams, openScreenStream, ownsScreenStream, screenEngineBinary, screenEngineFeatures, screenStreamExit, screenStreamInput, screenStreamOperation, warmScreenAddresses, warmScreenStandby } from './screen-engine.js'
+import { attachFilesChannel, attachScreenInput, closeScreenStreams, screenInputOpened, openScreenStream, ownsScreenStream, screenEngineBinary, screenEngineFeatures, screenStreamExit, screenStreamInput, screenStreamOperation, warmScreenAddresses, warmScreenStandby } from './screen-engine.js'
 let media
 async function implementation() { return media ||= import('./video.js') }
 /**
@@ -16,7 +16,8 @@ export const videoOperation = async (args, options) => {
     if (!args.id || !ownsScreenStream(args.id)) throw new Error('Live input needs a running dsh-screen stream')
     const { openInputPeer } = await implementation()
     const binding = { id: args.id }
-    const peer = await openInputPeer({ offer: args.offer, iceServers: args.iceServers, fastLan: args.fastLan === true, onMessage: text => screenStreamInput(binding.id, text), onFiles: channel => attachFilesChannel(binding, channel) })
+    const peer = await openInputPeer({ offer: args.offer, iceServers: args.iceServers, fastLan: args.fastLan === true, onMessage: text => screenStreamInput(binding.id, text),
+      onFiles: channel => attachFilesChannel(binding, channel), onOpen: () => { if (binding.id) screenInputOpened(binding.id) } })
     Object.assign(binding, { close: peer.close, send: peer.send })
     if (!attachScreenInput(args.id, binding)) { peer.close(); throw new Error('Video session expired') }
     return { answer: peer.answer }

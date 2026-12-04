@@ -180,7 +180,11 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
       return result
     },
 
-    async screenRtcFeatures() { return { retainInput: true, trickle: (await send({ action: 'features', source: 'desktop' }).catch(() => ({})))?.trickle === true } },
+    async screenRtcFeatures() {
+      const features = await send({ action: 'features', source: 'desktop' }).catch(() => ({}))
+      // pointer: the picture has no cursor, the viewer draws it from what the channel tells (dsh-screen 0.12+).
+      return { retainInput: true, trickle: features?.trickle === true, pointer: features?.pointer === true }
+    },
     async screenRtcOpen(request, peer) {
       const { viewId, offer, owner = `${Date.now()}:${Math.random()}`, iceServers = [], trickle = false, display, quality } = request ?? {}
       if (typeof owner !== 'string' || owner.length > 120) throw new Error('Invalid video owner')
@@ -200,14 +204,17 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
           ...(request.iceTcp === false ? { iceTcp: false } : {}),
           ...(permissions ? { organization: true, exchangeFiles } : {}), ...(typeof display === 'string' ? { display: display.slice(0, 64) } : {}), ...(typeof quality === 'string' ? { quality: quality.slice(0, 16) } : {}) })
         if (!previews.views.has(viewId) || owners.get(viewId) !== owner) { await send({ action: 'close', id: opened.id }).catch(() => {}); throw new Error('The view was closed') }
-        const input = opened.input === true && (!permissions || permissions.mode === 'control')
+        // The input channel: control for whoever may control; for someone only watching it carries just the pointer to
+        // draw (its input is never passed on: screenStreamInput takes it only while this view holds the screen).
+        const channel = opened.input === true
+        const input = channel && (!permissions || permissions.mode === 'control')
         const binding = retained.get(viewId)
         retained.delete(viewId)
-        const inputReused = !!binding && input && attachScreenInput(opened.id, binding)
+        const inputReused = !!binding && channel && attachScreenInput(opened.id, binding)
         if (binding && !inputReused) binding.close()
-        video.set(viewId, { id: opened.id, send, input })
+        video.set(viewId, { id: opened.id, send, input: channel })
         await syncInput(viewId)
-        return { ...opened, input, inputReused, owner }
+        return { ...opened, input, ...(channel && !input ? { watch: true } : {}), inputReused, owner }
       } catch (error) {
         if (owners.get(viewId) === owner) await rtcClose(viewId)
         throw error

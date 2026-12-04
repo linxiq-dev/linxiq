@@ -34,6 +34,7 @@ mod clip;
 mod clipdata;
 mod input;
 mod keymap;
+mod pointer;
 #[cfg(windows)]
 mod adapters;
 #[cfg(windows)]
@@ -208,10 +209,11 @@ fn source_launch(source: &Source, fps: u32, format: &str) -> Result<String> {
             format!("fdsrc fd=3 do-timestamp=true ! rawvideoparse width={w} height={h} format=i420 framerate={fps}/1")
         }
         "" | "desktop" => {
-            if cfg!(target_os = "macos") { format!("avfvideosrc name=capture capture-screen=true capture-screen-cursor=true ! video/x-raw,framerate={fps}/1") }
+            // No cursor in the picture on Windows and macOS: the viewers draw it from where it is (pointer.rs).
+            if cfg!(target_os = "macos") { format!("avfvideosrc name=capture capture-screen=true capture-screen-cursor=false ! video/x-raw,framerate={fps}/1") }
             // Colour conversion on the GPU: the CPU only copies the finished frame, already in the
             // encoder's format (NV12 for hardware encoders, I420 for x264).
-            else if cfg!(target_os = "windows") { format!("d3d11screencapturesrc name=capture{} show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate={fps}/1 ! d3d11convert ! video/x-raw(memory:D3D11Memory),format={format} ! d3d11download", monitor_handle(source)) }
+            else if cfg!(target_os = "windows") { format!("d3d11screencapturesrc name=capture{} show-cursor=false ! video/x-raw(memory:D3D11Memory),framerate={fps}/1 ! d3d11convert ! video/x-raw(memory:D3D11Memory),format={format} ! d3d11download", monitor_handle(source)) }
             else {
                 let display = source.display.as_deref().map(|d| format!(" display-name={d}")).unwrap_or_default();
                 format!("ximagesrc name=capture use-damage=false show-pointer=true{display} ! video/x-raw,framerate={fps}/1")
@@ -224,7 +226,7 @@ fn source_launch(source: &Source, fps: u32, format: &str) -> Result<String> {
 /// Windows desktop capture left in D3D11 textures, for encoders that take them (encoders::chain).
 pub(crate) fn gpu_capture(source: &Source, fps: u32) -> Option<String> {
     (cfg!(target_os = "windows") && matches!(source.kind.as_str(), "" | "desktop"))
-        .then(|| format!("d3d11screencapturesrc name=capture{} show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate={fps}/1", monitor_handle(source)))
+        .then(|| format!("d3d11screencapturesrc name=capture{} show-cursor=false ! video/x-raw(memory:D3D11Memory),framerate={fps}/1", monitor_handle(source)))
 }
 
 fn monitor_handle(source: &Source) -> String { source.handle.map(|handle| format!(" monitor-handle={handle}")).unwrap_or_default() }
@@ -725,7 +727,6 @@ impl Stream {
         self.input.set_allowed(id, false);
         #[cfg(windows)]
         if controlled && self.input.controller().is_none() { shud::set_person(None); }
-        set_cursor(&self.pipeline, !self.input.allowed());
         if let Some((branch, None)) = &peer.audio {
             // Not fed from the tee yet (link_audio).
             let (stream, branch) = (self.clone(), branch.clone());
@@ -897,12 +898,21 @@ fn run() -> Result<()> {
     #[allow(unused_mut)]
     let mut request: Request = serde_json::from_str(&line).context("parsing the request")?;
     // Windows desktop: the display asked for (the primary one by default); input goes to it.
+    // The streamed display, where the pointer's position becomes a fraction of the picture (pointer.rs).
+    #[allow(unused_mut)]
+    let mut pointer_area: Option<pointer::Area> = None;
+    #[cfg(target_os = "macos")]
+    if matches!(request.source.kind.as_str(), "" | "desktop") { pointer_area = Some(pointer::main_display()) }
     #[cfg(windows)]
     let screens = if matches!(request.source.kind.as_str(), "" | "desktop") {
         winput::dpi_aware();
         let monitors = winput::monitors();
         let chosen = request.source.monitor.as_deref().and_then(|id| monitors.iter().find(|m| m.id == id)).or(monitors.first()).cloned();
-        if let Some(monitor) = &chosen { winput::set_target(monitor); request.source.handle = Some(monitor.handle) }
+        if let Some(monitor) = &chosen {
+            winput::set_target(monitor);
+            request.source.handle = Some(monitor.handle);
+            pointer_area = Some(pointer::Area { x: f64::from(monitor.x), y: f64::from(monitor.y), width: f64::from(monitor.width), height: f64::from(monitor.height) });
+        }
         json!({ "displays": monitors, "display": chosen.map(|m| m.id) })
     } else { json!({ "displays": [], "display": null }) };
     #[cfg(not(windows))]
@@ -1005,24 +1015,35 @@ fn run() -> Result<()> {
         let stream = stream.clone();
         glib::timeout_add_seconds(2, move || { emit(stream.stats()); glib::ControlFlow::Continue });
     }
-    // The cursor's shape for the viewer in control, which shows its own pointer over the picture in that
-    // shape: { "type": "cursor", "peer", "shape" } on each change (Windows).
-    #[cfg(windows)]
-    {
+    // The pointer for every viewer (the picture has none): { "type": "pointer", "x", "y", "visible" } when it moves,
+    // { "type": "cursor", "shape", "id"?, "w", "h", "hx", "hy", "rgba"? } when its shape changes, the picture only the
+    // first time it is seen (the runtime keeps it for viewers that join later). Read 60 times a second while anyone
+    // watches (Windows, macOS).
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(area) = pointer_area {
         let stream = stream.clone();
         std::thread::spawn(move || {
-            let mut last: Option<(String, &'static str)> = None;
+            let mut reader = pointer::Reader::new();
+            let (mut last, mut shape) = (None::<pointer::Position>, None::<(&'static str, Option<String>)>);
+            let mut sent = std::collections::HashSet::new();
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                let Some(peer) = stream.input.controller() else { last = None; continue };
+                std::thread::sleep(std::time::Duration::from_millis(16));
+                if stream.peers.lock().map(|peers| peers.is_empty()).unwrap_or(true) { (last, shape) = (None, None); continue }
+                #[cfg(windows)]
                 winput::follow_input_desktop();
-                let shape = winput::cursor_shape();
-                if last.as_ref().is_some_and(|(p, s)| *p == peer && *s == shape) { continue }
-                emit(json!({ "type": "cursor", "peer": peer, "shape": shape }));
-                last = Some((peer, shape));
+                let Some((position, name, image)) = reader.read(area) else { continue };
+                if last.is_none_or(|before| position.differs(&before)) { emit(position.message()); last = Some(position) }
+                let key = (name, image.as_ref().map(|image| image.id.clone()));
+                if shape.as_ref() != Some(&key) {
+                    let fresh = image.as_ref().is_some_and(|image| sent.insert(image.id.clone()));
+                    emit(pointer::shape_message(name, image.as_ref(), fresh));
+                    shape = Some(key);
+                }
             }
         });
     }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = pointer_area;
     {
         let main_loop = main_loop.clone();
         let stream = stream.clone();
@@ -1045,9 +1066,6 @@ fn run() -> Result<()> {
                             // The banner on the secure desktop names who controls (the runtime's label for them).
                             #[cfg(windows)]
                             shud::set_person(stream.input.controller().map(|_| message["who"].as_str().unwrap_or("").chars().take(40).collect()));
-                            // The person in control sees their own (instant) cursor; watchers see the
-                            // remote one in the picture. Only where the source can change it live.
-                            set_cursor(&stream.pipeline, !stream.input.allowed());
                         }
                         Some("candidate") => {
                             let stream = stream.clone();
@@ -1078,15 +1096,6 @@ fn run() -> Result<()> {
     main_loop.run();
     pipeline.set_state(gst::State::Null)?;
     Ok(())
-}
-
-fn set_cursor(pipeline: &gst::Pipeline, visible: bool) {
-    let Some(capture) = pipeline.by_name("capture") else { return };
-    for name in ["show-cursor", "show-pointer"] {
-        if let Some(spec) = capture.find_property(name) {
-            if spec.flags().contains(glib::ParamFlags::WRITABLE) && spec.flags().contains(gst::PARAM_FLAG_MUTABLE_PLAYING) { capture.set_property(name, visible) }
-        }
-    }
 }
 
 /// Elements dsh-screen needs (`--probe`): the stream cannot start without the required ones.

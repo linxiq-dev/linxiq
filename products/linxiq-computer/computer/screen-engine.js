@@ -81,7 +81,11 @@ export function screenEngineVersion(binary = screenEngineBinary()) {
 }
 const atLeast = (version, [a, b, c]) => !!version && (version[0] - a || version[1] - b || version[2] - c) >= 0
 /** What this device's desktop streaming supports, for a viewer before it offers. */
-export function screenEngineFeatures(binary = screenEngineBinary()) { const version = screenEngineVersion(binary); return { trickle: atLeast(version, [0, 5, 0]) } }
+export function screenEngineFeatures(binary = screenEngineBinary()) {
+  const version = screenEngineVersion(binary)
+  // pointer (0.12.0+, Windows and macOS): the picture has no cursor; each viewer draws it from where it is.
+  return { trickle: atLeast(version, [0, 5, 0]), pointer: atLeast(version, [0, 12, 0]) && ['win32', 'darwin'].includes(process.platform) }
+}
 
 // One process per screen (desktop + display) with 0.5.0+, one per viewer before. A stream id is a
 // viewer; it is also the viewer's peer id inside the process.
@@ -102,6 +106,31 @@ export function attachFilesChannel(binding, channel) {
     return current?.binding === binding && current.exchangeFiles && current.controlAllowed === true
   } })
   item.files = binding.files
+}
+
+/** The viewers of one screen process. */
+const viewersOf = proc => [...streams.values()].filter(item => item.proc === proc && item.inputSend)
+const pointerText = ({ x, y, visible }) => JSON.stringify({ t: 'p', x, y, v: visible ? 1 : 0 })
+/**
+ * The cursor's shape to one viewer: its picture (kept here by id, dsh-screen sends each once) the first time this
+ * viewer gets that shape, its id after that.
+ */
+function sendCursor(item) {
+  const cursor = item.proc?.cursor
+  if (!cursor || !item.inputSend) return
+  const seen = item.cursorSeen ??= new Set()
+  const picture = cursor.id && !seen.has(cursor.id) ? item.proc.cursorImages?.get(cursor.id) : undefined
+  const sent = item.inputSend(JSON.stringify({ t: 'cursor', shape: cursor.shape,
+    ...(cursor.id ? { id: cursor.id, w: cursor.w, h: cursor.h, hx: cursor.hx, hy: cursor.hy } : {}), ...(picture ? { rgba: picture } : {}) }))
+  if (picture && sent !== false) seen.add(cursor.id)
+}
+/** A viewer's channel opened: where the pointer is and what it looks like now. */
+export function screenInputOpened(id) {
+  const item = streams.get(id)
+  if (!item?.inputSend) return
+  item.cursorSeen = new Set()
+  sendCursor(item)
+  if (item.proc?.pointer) item.inputSend(pointerText(item.proc.pointer))
 }
 
 export function attachScreenInput(id, binding) {
@@ -228,7 +257,25 @@ function spawnProcess(binary, environment, key) {
       if (item) { item.candidates.push({ candidate: message.candidate, sdpMLineIndex: message.sdpMLineIndex }); item.onCandidate?.() }
     }
     else if (message.type === 'stats') proc.stats = message
-    // The cursor's shape for the viewer in control: its own pointer takes it over the picture.
+    // The pointer (dsh-screen 0.12+): every viewer draws it, the picture has none (pointer.rs there).
+    else if (message.type === 'pointer') {
+      const number = value => Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0
+      proc.pointer = { x: number(message.x), y: number(message.y), visible: message.visible === true }
+      const text = pointerText(proc.pointer)
+      for (const item of viewersOf(proc)) item.inputSend(text)
+    }
+    else if (message.type === 'cursor' && message.peer === undefined) {
+      const id = typeof message.id === 'string' && /^[0-9a-f]{16}$/.test(message.id) ? message.id : undefined
+      const side = value => Math.min(256, Math.max(0, Math.round(Number(value) || 0)))
+      proc.cursor = { shape: String(message.shape ?? 'default').slice(0, 32), ...(id ? { id, w: side(message.w), h: side(message.h), hx: side(message.hx), hy: side(message.hy) } : {}) }
+      if (id && typeof message.rgba === 'string' && message.rgba.length < 200_000) {
+        proc.cursorImages ??= new Map()
+        if (proc.cursorImages.size >= 64) proc.cursorImages.delete(proc.cursorImages.keys().next().value)
+        proc.cursorImages.set(id, message.rgba)
+      }
+      for (const item of viewersOf(proc)) sendCursor(item)
+    }
+    // Before 0.12: the cursor's shape for the viewer in control only (the picture showed it to the others).
     else if (message.type === 'cursor') streams.get(peer)?.inputSend?.(JSON.stringify({ t: 'cursor', shape: String(message.shape ?? 'default').slice(0, 32) }))
     else if (message.type === 'text-focus') {
       const item = streams.get(peer)

@@ -56,6 +56,7 @@ impl Screen {
     }
 
     pub(crate) fn draw_ui(&mut self, ctx: &egui::Context, window: &Window) {
+        self.paint_pointer(ctx);
         let now = Instant::now();
         let full = window.fullscreen().is_some();
         let pointer_y = self.cursor.map(|c| (c.y / window.scale_factor()) as f32);

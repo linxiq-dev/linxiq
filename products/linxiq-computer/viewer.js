@@ -428,6 +428,8 @@ class Session {
     this.addresses = addresses
     this.retainInput = rtcFeatures?.retainInput === true
     this.trickle = rtcFeatures?.trickle === true
+    // The remote picture has no cursor (dsh-screen 0.12+): the window draws it from what the input channel tells.
+    this.pointer = rtcFeatures?.pointer === true
     this.pending = []
     at(`ICE servers (${iceServers.length}) and features`)
     this.mark('iceAndFeatures')
@@ -463,6 +465,7 @@ class Session {
     this.videoUdp = mode === 'LAN'
     return { type: 'init', generation: this.generation, title: this.device.assistGrant ? `协助 · ${this.device.name}` : this.device.name, deviceId: this.device.deviceId, platform: this.device.platform, iceServers: this.iceServers,
       trickle: this.trickle, power: this.power ?? [], canControl: this.canControl, fileExchange: this.fileExchange, jitterMs, ...(localAddresses.length ? { localAddresses } : {}),
+      ...(this.pointer ? { pointer: true } : {}),
       ...(this.videoUdp ? { iceTcp: false } : {}) }
   }
 
@@ -555,6 +558,8 @@ class Session {
       if (stale()) return
       this.state(state)
       if (this.control) { await this.ensureInput(); this.inputReady() }
+      // Only watching: the channel still brings the pointer to draw over the picture.
+      else if (this.pointer && (opened.input || opened.watch)) void this.ensureInput().catch(error => this.log(`view ${this.device.name}: pointer channel: ${error.message}`))
     }
     if (stale()) return
     if (this.restarting) this.log(`view ${this.device.name}: video back after ${Date.now() - this.restarting.since} ms`)
@@ -708,7 +713,11 @@ class Session {
     this.channel.onMessage.subscribe(data => {
       if (this.inputPeer !== pc) return
       let message; try { message = JSON.parse(typeof data === 'string' ? data : Buffer.from(data).toString('utf8')) } catch { return }
-      if (message?.t === 'cursor' && typeof message.shape === 'string') this.send({ type: 'cursor', shape: message.shape.slice(0, 32) })
+      // Where the remote pointer is (a fraction of the picture), and its shape with its picture the first time.
+      if (message?.t === 'p' && Number.isFinite(message.x) && Number.isFinite(message.y)) this.send({ type: 'pointer', x: message.x, y: message.y, visible: message.v === 1 })
+      else if (message?.t === 'cursor' && typeof message.shape === 'string') this.send({ type: 'cursor', shape: message.shape.slice(0, 32),
+        ...(typeof message.id === 'string' ? { id: message.id.slice(0, 32), w: message.w, h: message.h, hx: message.hx, hy: message.hy } : {}),
+        ...(typeof message.rgba === 'string' ? { rgba: message.rgba } : {}) })
       else if (this.control && this.fileExchange && message?.t === 'clip') clipboardIn(message)
       // Files copied there: offered in the window, downloaded on the files channel when the person asks.
       else if (this.fileExchange && message?.t === 'files' && Array.isArray(message.files)) { this.offer = message; this.send({ type: 'files-offer', offer: message.offer, files: message.files.slice(0, 500) }) }

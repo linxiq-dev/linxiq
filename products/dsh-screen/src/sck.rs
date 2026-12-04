@@ -154,7 +154,8 @@ impl Capture {
             config.setHeight(height as usize);
             config.setPixelFormat(NV12_VIDEO_RANGE);
             config.setMinimumFrameInterval(CMTime::new(1, fps.max(1) as i32));
-            config.setShowsCursor(true);
+            // No cursor in the picture: the viewers draw it from where it is (pointer.rs).
+            config.setShowsCursor(false);
             config.setQueueDepth(4);
             config.setColorMatrix(objc2_core_graphics::kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
         }
