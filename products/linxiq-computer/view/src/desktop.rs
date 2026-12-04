@@ -297,27 +297,27 @@ impl Desktop {
         }
 
         let query = self.query.trim().to_lowercase();
-        let mut peers: Vec<&Value> = state["devices"]
+        // The account's own computers, then those shared with it through an organization, each
+        // organization's together.
+        let (mut peers, mut shared): (Vec<&Value>, Vec<&Value>) = state["devices"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|peer| text(peer, "name").to_lowercase().contains(&query))
-            .collect();
-        peers.sort_by(|left, right| {
-            let time = |peer: &Value| peer["recent"]["at"].as_u64().unwrap_or(0);
-            is_available(right)
-                .cmp(&is_available(left))
-                .then_with(|| time(right).cmp(&time(left)))
-                .then_with(|| {
-                    text(left, "name")
-                        .to_lowercase()
-                        .cmp(&text(right, "name").to_lowercase())
-                })
+            .partition(|peer| peer["organizationShare"].is_null());
+        peers.sort_by(|left, right| by_presence(left, right));
+        shared.sort_by(|left, right| {
+            organization(left)
+                .cmp(organization(right))
+                .then_with(|| by_presence(left, right))
         });
         let online = peers.partition_point(|peer| is_available(peer));
         let offline_count = peers.len() - online;
         let offline_shown = self.offline_expanded || !query.is_empty();
-        let visible = if offline_shown { peers.len() } else { online };
+        let own_shown = if offline_shown { peers.len() } else { online };
+        // Rows in the order they are drawn, for the arrow keys.
+        let rows: Vec<&Value> = peers[..own_shown].iter().chain(&shared).copied().collect();
+        let visible = rows.len();
         self.row = self.row.min(visible.saturating_sub(1));
         if visible > 0 && !ui.ctx().egui_wants_keyboard_input() {
             if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
@@ -328,7 +328,7 @@ impl Desktop {
                 self.row = self.row.saturating_sub(1);
             }
             if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-                let peer = peers[self.row];
+                let peer = rows[self.row];
                 if is_available(peer) {
                     self.open(peer, can_control(peer));
                 }
@@ -349,7 +349,11 @@ impl Desktop {
                                 ui.spinner();
                                 ui.label(RichText::new("正在读取设备…").weak());
                             });
-                        } else if peers.is_empty() && !signed_out && state["listError"].is_null() {
+                        } else if peers.is_empty()
+                            && (query.is_empty() || shared.is_empty())
+                            && !signed_out
+                            && state["listError"].is_null()
+                        {
                             let message = if query.is_empty() {
                                 "在另一台电脑安装灵栖并登录同一账号，设备会显示在这里。"
                             } else {
@@ -383,11 +387,45 @@ impl Desktop {
                                 }
                             }
                         }
+                        if !shared.is_empty() {
+                            self.shared_devices(ui, &shared, own_shown);
+                        }
                     });
             },
         );
         ui.separator();
         self.access_row(ui, status);
+    }
+
+    /// Computers other accounts share with this one through an organization, under each organization.
+    /// `first` is the first one's place among the rows the arrow keys move through.
+    fn shared_devices(&mut self, ui: &mut Ui, shared: &[&Value], first: usize) {
+        let colors = Palette::get(ui);
+        let mut names: Vec<&str> = shared.iter().map(|peer| organization(peer)).collect();
+        names.dedup();
+        let title = match names.as_slice() {
+            [name] => format!("组织共享 · {name} · {}", shared.len()),
+            _ => format!("组织共享 · {}", shared.len()),
+        };
+        ui.add_space(18.0);
+        ui.add(
+            egui::Label::new(RichText::new(title).color(colors.ink).size(15.0).strong()).truncate(),
+        );
+        ui.add_space(6.0);
+        let mut current = None;
+        for (offset, peer) in shared.iter().enumerate() {
+            let name = organization(peer);
+            if names.len() > 1 && current != Some(name) {
+                let count = shared.iter().filter(|other| organization(other) == name).count();
+                if current.is_some() {
+                    ui.add_space(10.0);
+                }
+                ui.add(egui::Label::new(RichText::new(format!("{name} · {count}")).weak().size(12.0)).truncate());
+                ui.add_space(4.0);
+                current = Some(name);
+            }
+            self.device_row(ui, peer, first + offset);
+        }
     }
 
     fn device_search(&mut self, ui: &mut Ui, focus: bool) {
@@ -530,22 +568,14 @@ impl Desktop {
                             };
                             panel::dot(ui, color);
                             ui.label(RichText::new(label).size(12.0).color(color));
-                            if let Some(org) =
-                                peer["organizationShare"]["organizationName"].as_str()
-                            {
+                            if peer["organizationShare"].is_object() {
+                                // The organization is the section the row is drawn under.
                                 let rights = if can_control(peer) {
-                                    "可控制"
+                                    "· 可控制"
                                 } else {
-                                    "仅查看"
+                                    "· 仅查看"
                                 };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("· {org} · {rights}"))
-                                            .weak()
-                                            .size(12.0),
-                                    )
-                                    .truncate(),
-                                );
+                                ui.label(RichText::new(rights).weak().size(12.0));
                             } else if peer["physicalDeviceId"].is_string() || !is_available(peer) {
                                 let (field, label) = if peer["physicalDeviceId"].is_string() {
                                     ("physicalDeviceId", "设备 ID")
@@ -956,6 +986,17 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 fn is_available(peer: &Value) -> bool {
     peer["online"] == true || peer["open"] == true
 }
+fn organization(peer: &Value) -> &str {
+    peer["organizationShare"]["organizationName"].as_str().unwrap_or("组织")
+}
+/// Reachable computers first, then the most recently opened, then by name.
+fn by_presence(left: &Value, right: &Value) -> std::cmp::Ordering {
+    let time = |peer: &Value| peer["recent"]["at"].as_u64().unwrap_or(0);
+    is_available(right)
+        .cmp(&is_available(left))
+        .then_with(|| time(right).cmp(&time(left)))
+        .then_with(|| text(left, "name").to_lowercase().cmp(&text(right, "name").to_lowercase()))
+}
 
 fn can_control(peer: &Value) -> bool {
     peer["organizationShare"].is_null()
@@ -1258,6 +1299,34 @@ mod theme_tests {
         let (heading, _) = position("我的设备").expect("devices heading");
         let (search, visible) = position("搜索设备").expect("visible search field");
         assert!(visible && search.x > heading.x && (search.y - heading.y).abs() < 14.0);
+    }
+
+    #[test]
+    fn organization_shared_computers_are_listed_after_the_accounts_own_under_their_organization() {
+        let mut desktop = Desktop::model();
+        let share = |org: &str, mode: &str| json!({ "organizationId": org, "organizationName": org, "grantId": org, "permissions": { "mode": mode } });
+        desktop.state = json!({ "status": { "configured": true }, "devices": [
+            { "deviceId": "a", "name": "STUDIO-PC", "platform": "win32", "online": true, "organizationShare": share("设计组", "control") },
+            { "deviceId": "b", "name": "OWN-PC", "platform": "win32", "online": true },
+            { "deviceId": "c", "name": "LAB-MAC", "platform": "darwin", "online": false, "organizationShare": share("实验室", "view") },
+        ] });
+        let output = draw_at_minimum_width(&mut desktop);
+        let y = |label: &str| {
+            output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => Some(text.pos.y),
+                _ => None,
+            })
+        };
+        let own = y("OWN-PC").expect("own computer");
+        let section = y("组织共享 · 2").expect("shared section");
+        let lab = y("实验室 · 1").expect("first organization");
+        let lab_mac = y("LAB-MAC").expect("view-only computer");
+        let design = y("设计组 · 1").expect("second organization");
+        let studio = y("STUDIO-PC").expect("shared computer");
+        assert!(own < section && section < lab && lab < lab_mac && lab_mac < design && design < studio);
+        assert!(y("· 仅查看").is_some() && y("· 可控制").is_some());
+        // The account's own list does not tell people to install linxiq when it has a computer.
+        assert!(y("在另一台电脑安装灵栖并登录同一账号，设备会显示在这里。").is_none());
     }
 
     #[test]
