@@ -1,6 +1,6 @@
 {
   "name": "linxiq",
-  "version": "0.10.22-rc.5",
+  "version": "0.10.22-rc.6",
   "private": true,
   "description": "linxiq runtime: offers this computer's connector (computer) to the Remote account as an MCP server.",
   "type": "module",
