@@ -132,8 +132,10 @@ if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--a
 const AGENT_COMMANDS = ['connect', 'mcp', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update']
 if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.join(', ')}`); process.exit(2) }
 const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
-// Keep the user's decision config environment before switching driver state to this runtime's home.
-const jevEnvironment = { DSH_HOME: process.env.DSH_HOME, DSH_JEV_CONFIG: process.env.DSH_JEV_CONFIG }
+// Keep the user's decision config environment before switching driver state to this runtime's home. A runtime that
+// `daemon` starts inherits the switched DSH_HOME, so the person's own is handed on in LINXIQ_PERSON_DSH_HOME.
+if (process.env.LINXIQ_PERSON_DSH_HOME === undefined) process.env.LINXIQ_PERSON_DSH_HOME = process.env.DSH_HOME ?? ''
+const jevEnvironment = { DSH_HOME: process.env.LINXIQ_PERSON_DSH_HOME || undefined, DSH_JEV_CONFIG: process.env.DSH_JEV_CONFIG }
 /** DSH's decision settings on this computer (its Jev key and endpoint still serve linxiq's Agents), if any. */
 const dshJevFile = () => { try { return jevConfigFile(jevEnvironment) } catch { return undefined } }
 // The device tools keep drivers and settings under DSH_HOME; a runtime keeps them in its own home,
