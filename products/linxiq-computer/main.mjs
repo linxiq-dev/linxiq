@@ -12,7 +12,9 @@
  *
  * The same program controls the account's devices from a computer without DSH (docs/device-connectors.md, 9.3):
  *
- *   linxiq connect [--server <url>] [--account <email>]      sign in as the account's controller
+ *   linxiq connect [--auth url|password] [--server <url>] [--account <email>]
+ *                                                                sign in as the account's controller: a link to allow in any
+ *                                                                browser (url), or the account and password here
  *   linxiq devices [--describe]                               the account's devices (and their connectors)
  *   linxiq tools <device> <connector>                          the connector's MCP tools
  *   linxiq call <device> <connector> <tool> [<json arguments>] [--out <dir>]
@@ -1485,23 +1487,65 @@ function signInThroughLinxiq({ renew = false } = {}) {
   return requestControl('agentSignIn', { name: agentName, ...(renew ? { renew: true } : {}) }, baseHome)
 }
 
+/**
+ * How `connect` signs in: `--auth url` (a link the person opens in any browser) or `--auth password` (the account and
+ * password here). Unset: an account named means password; else this computer's linxiq first, then a link.
+ */
+function connectAuth() {
+  const value = option('--auth')
+  if (value !== undefined && !['url', 'password'].includes(value)) fail('--auth 只能是 url（在浏览器里打开链接授权）或 password（在这里输入账号和密码）')
+  return value ?? (option('--account') ? 'password' : undefined)
+}
+
+/** What a failed browser sign-in tells the person. */
+function browserSignInError(error) {
+  const messages = {
+    METHOD_NOT_FOUND: '这个服务器还不支持网页授权，请改用 --auth password。',
+    DEVICE_LOGIN_REJECTED: '登录在网页上被拒绝了。',
+    DEVICE_LOGIN_EXPIRED: '链接已过期（10 分钟内有效），请重新运行这条命令。',
+    DEVICE_LOGIN_CONSUMED: '这次授权已经用过了，请重新运行这条命令。',
+    RATE_LIMITED: '请求太频繁，或账号的设备已满，请稍后再试。',
+    PEER_IDENTITY_MISMATCH: '这个身份已登录在别的账号下。',
+  }
+  return messages[error?.code] ?? `登录失败：${error?.message ?? error}`
+}
+
 async function connect() {
-  // An Agent on a computer whose linxiq is signed in takes that sign-in (no password), unless an account is named.
-  if (agentName && !option('--account') && !option('--server')) {
+  const method = connectAuth()
+  // An Agent on a computer whose linxiq is signed in takes that sign-in (no password), unless a way or an account is named.
+  if (agentName && !method && !option('--server')) {
     const through = await signInThroughLinxiq().catch(error => { console.error(`linxiq on this computer did not sign the Agent in: ${error.message}`); return null })
     if (through) { console.log(`Signed in with this computer's linxiq account as "${through.name}".`); return }
   }
   const settings = readSettings() ?? {}
   const server = new URL(option('--server') || settings.controller?.server || settings.server || process.env.LINXIQ_SERVER || DEFAULT_SERVER).origin
-  const account = option('--account') || await ask('Account (email): ')
-  const secret = await password()
-  if (!account || !secret) fail('An account and a password are required')
   const name = option('--name') || settings.controller?.name || `${hostname()}-${agentName ?? 'controller'}`
-  writeSettings({ ...settings, version: 1, controller: { server, name } })
-  const link = await controller()
-  try { await link.signIn(account, secret) } catch (error) { fail(`Sign-in failed: ${error.message}`) }
-  console.log(`Signed in to ${server} as ${account}; controller "${name}".`)
-  await link.close()
+  let account, secret
+  if (method === 'password') {
+    account = option('--account') || await ask('Account (email): ')
+    secret = await password()
+    if (!account || !secret) fail('An account and a password are required')
+  }
+  // The controller is kept only once signed in: a failed sign-in leaves the settings as they were.
+  const link = new LinkController({ home, server, name, logger: quietLogger(), connectionSource: linkConnectionSource(agentName) })
+  await link.start()
+  try {
+    if (method === 'password') {
+      try { await link.signIn(account, secret) } catch (error) { fail(`Sign-in failed: ${error.message}`) }
+      writeSettings({ ...settings, version: 1, controller: { server, name } })
+      console.log(`Signed in to ${server} as ${account}; controller "${name}".`)
+      return
+    }
+    try {
+      await link.signInWithBrowser({ onCode: request => {
+        const minutes = Math.max(1, Math.round((request.expiresAt - Date.now()) / 60_000))
+        console.log(`在任意一台设备的浏览器里打开下面的链接，登录灵栖账号，核对确认码后点“允许”：\n  ${request.verificationUrl}\n确认码：${request.code}（${minutes} 分钟内有效）\n正在等待确认…（Ctrl+C 取消）`)
+      } })
+    } catch (error) { fail(browserSignInError(error)) }
+    writeSettings({ ...settings, version: 1, controller: { server, name } })
+    const account = link.api.currentAuthorization()?.account
+    console.log(`已登录 ${server}${account ? `（${account}）` : ''}，主控名称「${name}」。`)
+  } finally { await link.close() }
 }
 
 /** LINXIQ_TIMING=1 prints how long each step of a command took (stderr). */
@@ -1640,7 +1684,9 @@ const USAGE = `linxiq — 灵栖
   login | logout | join                 登录、退出、加入账号（本机设备）
   status | start | daemon | drivers     运行状态、启动、后台运行、桌面驱动
   assist [<设备码> [<临时密码>]]          连接别人的电脑做远程协助
-  connect [--as <名称>]                  主控登录（--as：某个 Agent 自己的身份）
+  connect [--as <名称>] [--auth url|password]
+                                         主控登录（--as：某个 Agent 自己的身份）。url：打印链接和确认码，在任意设备的
+                                         浏览器里登录并允许；password：在这里输入账号和密码。不写时先借本机灵栖的登录，再用 url
   devices | tools | call | screen | view | update | reload    以主控身份操作设备
   mcp [--as <名称>]                      给 Agent 用的 MCP 服务（不带 --as 时按 Agent 自报的名字区分身份）
 
@@ -1806,7 +1852,8 @@ else if (command === 'mcp' && !agentName) process.exit(await launchAgentMcp())
 else if (command === 'mcp') {
   // This Agent's own controller identity (--as), one connection per device for this process. Devices keep
   // several connections of one identity, so the Agent's other sessions (other processes) do not knock it off.
-  // Signing in is the person's step in a terminal: until then every tool answers with the exact command.
+  // Signing in is the person's step: through linxiq on this computer, else a link they allow in any browser
+  // (signInHelp, started by the Agent's first tool call), or a terminal.
   const quoted = [process.execPath, process.argv[1]].map(part => /[\s"']/.test(part) ? `"${part}"` : part)
   // PowerShell runs a quoted program only after the call operator.
   const signIn = `${process.platform === 'win32' && quoted[0].startsWith('"') ? '& ' : ''}${quoted.join(' ')} connect${agentName ? ` --as ${agentName}` : ''}`
@@ -1819,7 +1866,8 @@ else if (command === 'mcp') {
         const through = agentName ? await signInThroughLinxiq().catch(error => error) : null
         if (!readSettings()?.controller?.server) {
           const why = through instanceof Error ? ` (linxiq on this computer: ${through.message})` : ''
-          throw new Error(`This Agent is not signed in to linxiq yet${why}. Ask the person to sign in linxiq on this computer, or to run this in a terminal (it asks for the account and password there), then try again:\n${signIn}`)
+          // local-mcp.js answers a tool call with signInHelp's link instead of this text.
+          throw Object.assign(new Error(`This Agent is not signed in to linxiq yet${why}. Ask the person to sign in linxiq on this computer, or to run this in a terminal (it prints a link to allow in any browser), then try again:\n${signIn}`), { code: 'AGENT_NOT_SIGNED_IN' })
         }
       }
       return (link = await controller())
@@ -1832,8 +1880,41 @@ else if (command === 'mcp') {
     open: signedIn,
     drop: async stale => { if (link === stale) { link = null; opening = null } await stale?.close().catch(() => {}) },
     signInAgain: () => agentName ? signInThroughLinxiq({ renew: true }) : Promise.resolve(null),
-    help: `Ask the person to sign in linxiq on this computer, or to run this in a terminal (it asks for the account and password there), then try again:\n${signIn}`,
+    help: `Ask the person to sign in linxiq on this computer, or to run this in a terminal (it prints a link to allow in any browser), then try again:\n${signIn} --auth url`,
   })
+  // A sign-in the person allows in a browser, for an Agent signed in nowhere: one at a time, a new one once it ended.
+  let browserSignIn = null
+  const signInHelp = async () => {
+    if (readSettings()?.controller?.server) return 'This Agent is signed in to linxiq now: call link_devices again.'
+    if (!browserSignIn || browserSignIn.ended) {
+      const settings = readSettings() ?? {}, local = readSettings(join(baseHome, 'settings.json')) ?? {}
+      const server = new URL(settings.controller?.server || local.server || local.lastServer || process.env.LINXIQ_SERVER || DEFAULT_SERVER).origin
+      const name = settings.controller?.name || `${hostname()}-${agentName ?? 'controller'}`
+      const pending = new LinkController({ home, server, name, logger: quietLogger(), connectionSource: linkConnectionSource(agentName) })
+      const entry = { ended: false }
+      entry.request = new Promise((resolve, reject) => {
+        void (async () => { await pending.start(); await pending.signInWithBrowser({ onCode: resolve }) })()
+          .then(async () => { await pending.close().catch(() => {}); writeSettings({ ...(readSettings() ?? {}), version: 1, controller: { server, name } }) },
+            async error => { reject(error); await pending.close().catch(() => {}) })
+          .finally(() => { entry.ended = true })
+      })
+      browserSignIn = entry
+    }
+    let request
+    try { request = await browserSignIn.request }
+    catch (error) {
+      browserSignIn = null
+      return `This Agent is not signed in to linxiq yet, and a sign-in link could not be made (${browserSignInError(error)}). Ask the person to sign in linxiq on this computer, or to run this in a terminal: ${signIn} --auth password`
+    }
+    const minutes = Math.max(1, Math.round((request.expiresAt - Date.now()) / 60_000))
+    return [
+      'This Agent is not signed in to linxiq yet. Give the person this link and code exactly as they are:',
+      `  ${request.verificationUrl}`,
+      `  确认码 (code): ${request.code}`,
+      `They open the link in any browser (a phone works too), sign in to linxiq, check that the page shows the same code and click 允许 (Allow). The link works for ${minutes} minutes. Then call link_devices again.`,
+      `Never ask for their password. (They can also sign in linxiq on this computer, or run in a terminal: ${signIn} --auth password)`,
+    ].join('\n')
+  }
   const preview = createAgentPreview({
     controller: signedIn, name: agentName ?? 'Agent',
     canUseDesktop: async device => {
@@ -1857,6 +1938,7 @@ else if (command === 'mcp') {
       offerHelp: (device, invitation) => requestControl('offerHelp', { deviceId: device.deviceId, endpointId: device.endpointId, physicalDeviceId: device.physicalDeviceId, invitation }, baseHome, 35000),
       controller: {
       home,
+      signInHelp,
       devices: healed((link, options) => link.devices(options)),
       resolve: healed((link, name) => link.resolve(name)),
       resolveBrowser: healed((link, name) => link.resolveBrowser(name)),

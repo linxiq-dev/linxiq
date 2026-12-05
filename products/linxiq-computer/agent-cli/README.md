@@ -48,6 +48,8 @@ irm https://<站点>/install/agent.ps1 | iex             # Windows PowerShell
   - Windows：`%LOCALAPPDATA%\linxiq\agents\<名称>`
 - 这个身份和本机灵栖的设备身份、你本人的主控身份互不相干。
 - 本机灵栖已登录时，Agent 第一次调用就会经本机灵栖接入，不用输密码；操作记录里会记一条“Agent 已接入”。
+- 本机没有灵栖或没登录时，Agent 会把一个授权链接和确认码发给你：在任意设备的浏览器里打开，登录后核对确认码，点“允许”即可。
+- 也可以在终端登录：`linxiq connect --as <名称> --auth url`（打印链接和确认码）或 `--auth password`（输入账号和密码）。
 - 每个会话各起一个进程，同一身份最多 32 条连接，同时控制不同设备或同一台设备都可以。
 
 ## Jev 增强

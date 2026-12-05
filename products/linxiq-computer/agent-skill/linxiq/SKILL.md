@@ -15,8 +15,10 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
    offers, and says whether Jev 增强 is on. Use the names it prints as `device`.
 2. With no `link_*` tools at all, the MCP server is not set up for you: ask the user to run `linxiq agent setup`
    (or the install command on their linxiq site), then reload your MCP servers. See "Without MCP" below meanwhile.
-3. "Not signed in": ask the person to sign in to linxiq on this computer (the tray icon → 登录灵栖). Never ask for
-   their password, and never type one.
+3. "Not signed in": the answer carries a sign-in link and a code. Give both to the person exactly as they are: they
+   open the link in any browser (a phone works too), sign in, check the code and click 允许; then call `link_devices`
+   again. Signing linxiq in on this computer (the tray icon → 登录灵栖) works too. Never ask for their password, and
+   never type one.
 
 ## Which tool
 
@@ -74,7 +76,8 @@ The same operations work from a terminal with the `linxiq` command, under the Ag
 your own short name such as `cursor`):
 
 ```
-linxiq connect --as <name>                                   # once; through this computer's signed-in linxiq, no password
+linxiq connect --as <name>                                   # once; through this computer's signed-in linxiq, else it
+                                                             # prints a link and a code for the person to allow in a browser
 linxiq devices --as <name>                                   # like link_devices
 linxiq tools <computer> computer --as <name>                 # the tools of a computer and what they take
 linxiq call <computer> computer <tool> '<json args>' --as <name>

@@ -1,7 +1,7 @@
 {
   "repository": "linxiq-dev/linxiq-remote",
-  "commit": "eaeee329a08e53ff3b8c91398907b917001f097f",
-  "tag": "sdk-v0.1.1-rc.8",
-  "asset": "linxiq-remote-sdk-0.1.1-rc.8.tgz",
-  "sha256": "caae9c080c910fc7d7677628776d143280e65e3bbaf6ea31b2854a0ac04c3838"
+  "commit": "1e2e45cc00acb86576da9b9bb4686330b046759a",
+  "tag": "sdk-v0.1.1-rc.9",
+  "asset": "linxiq-remote-sdk-0.1.1-rc.9.tgz",
+  "sha256": "e1126e308f6adb3db46957243d1c5a286194d8b9474ce783cc1cb7b4ff9bd3b0"
 }

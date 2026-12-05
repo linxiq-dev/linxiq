@@ -16,7 +16,7 @@ export function setupPrompt(command) {
     `1. 在终端运行：${command} agent setup`,
     '   它会为这台电脑上的 Agent 写好 linxiq 的 MCP 服务和 linxiq skill，只改 linxiq 自己的条目。',
     '2. 重新加载你的 MCP 配置（必要时重启你自己），然后调用 link_devices，确认能看到我的设备。',
-    '3. 如果提示还没登录，提醒我在灵栖里登录，不要向我要密码。',
+    '3. 如果提示还没登录，把返回里的授权链接和确认码原样发给我，我在浏览器里登录并允许；不要向我要密码。',
     '4. Jev 增强是可选的：需要时提醒我设置环境变量 JEV_API_KEY，或在灵栖的 设置 → Agent 接入 里填写，不要向我要 key，也不要替我填写。',
   ].join('\n')
 }

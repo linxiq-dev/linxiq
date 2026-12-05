@@ -311,6 +311,8 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       const { devices } = await discover(args.refresh === true).catch(error => { failure = lastError = error; return catalog })
       // A list that could not be fetched now is not "all offline": say why, and show the old list only as last seen.
       failure ??= lastError && Date.now() - catalog.at >= DISCOVERY_TTL_MS ? lastError : undefined
+      // Not signed in: a link the person allows in a browser (main.mjs signInHelp), not an error to retry.
+      if (failure?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp) return { content: [{ type: 'text', text: await controller.signInHelp() }], isError: true }
       if (failure) {
         const seen = devices.map(device => `${device.name} (${device.platform}): ${(device.describe?.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`)
         return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\nLast seen (whether they are online now is unknown):\n${seen.join('\n')}` : ''}` }], isError: true }
@@ -454,7 +456,12 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         const cancel = new AbortController()
         calls.set(id, cancel)
         try { return write({ jsonrpc: '2.0', id, result: await callTool(params.name, params.arguments ?? {}, cancel.signal, params._meta?.['linxiq.com/conversation']) }) }
-        catch (error) { return write({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: cancel.signal.aborted ? `Cancelled: ${cancel.signal.reason?.message ?? ''}` : String(error?.message ?? error) }], isError: true } }) }
+        catch (error) {
+          const text = cancel.signal.aborted ? `Cancelled: ${cancel.signal.reason?.message ?? ''}`
+            : error?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp ? await controller.signInHelp().catch(() => String(error.message))
+            : String(error?.message ?? error)
+          return write({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }], isError: true } })
+        }
         finally { calls.delete(id) }
       }
       write({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } })
