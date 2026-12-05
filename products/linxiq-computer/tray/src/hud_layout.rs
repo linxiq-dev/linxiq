@@ -110,7 +110,7 @@ impl Rail {
         let base = Self::desktop(width, height, count, panel, progress);
         let (h, button_w, button_h, gap, pad) = (40.0, 72.0, 28.0, 6.0, 6.0);
         let buttons_w = if count == 0 { 0.0 } else { count as f32 * button_w + (count - 1) as f32 * gap };
-        let w = (360.0 + buttons_w).min(width - 16.0).max(1.0);
+        let w = (500.0 + buttons_w).min(width - 16.0).max(1.0);
         let (x, y) = ((width - w) / 2.0, 10.0);
         let mut left = x + w - pad - buttons_w;
         let buttons = (0..count).map(|_| {
