@@ -21,6 +21,8 @@ pub struct Model {
     pub running: bool,
     pub watch: bool,
     pub context: serde_json::Value,
+    pub minimal: bool,
+    pub motion: bool,
 }
 
 #[derive(Clone, PartialEq, Default)]

@@ -40,6 +40,8 @@ pub struct Rail {
     pub card: Option<Plate>,
     pub progress: Option<Plate>,
     pub perimeter: bool,
+    /// The minimal prompt (one pill, no frame): its buttons are pills too.
+    pub minimal: bool,
 }
 
 impl Rail {
@@ -69,7 +71,7 @@ impl Rail {
         }
         let last = buttons.last().unwrap_or(&status);
         let height = last.y + last.h + 9.0;
-        Self { width, height, work: Plate { x: 0.0, y: 0.0, w: width, h: height }, status, buttons, card: None, progress: None, perimeter: false }
+        Self { width, height, work: Plate { x: 0.0, y: 0.0, w: width, h: height }, status, buttons, card: None, progress: None, perimeter: false, minimal: false }
     }
 
     /// The transparent desktop HUD owns only the edge controls. Desktop windows remain in place.
@@ -95,11 +97,28 @@ impl Rail {
         } else {
             (if panel { panel_y - h - gap } else { y - h - gap }, panel_w.min(300.0))
         };
-        Self { width, height, work: Plate { x: 0.0, y: 0.0, w: width, h: height }, perimeter: true, buttons,
+        Self { width, height, work: Plate { x: 0.0, y: 0.0, w: width, h: height }, perimeter: true, minimal: false, buttons,
             status: Plate { x: margin, y: 12.0, w: (width * 0.53).clamp(1.0, 480.0), h: 38.0 },
             card: panel.then_some(Plate { x: width - panel_margin - panel_w, y: panel_y, w: panel_w, h: panel_h }),
             progress: progress.then_some(Plate { x: margin, y: progress_y.max(0.0), w: progress_w, h }),
         }
+    }
+
+    /// The minimal prompt: one pill at the top centre of the work area (a dot, who operates and what, the owner's
+    /// buttons inside it on the right), no frame. A card or a progress bar keeps the place [desktop] gives it.
+    pub fn minimal(width: f32, height: f32, count: usize, panel: bool, progress: bool) -> Self {
+        let base = Self::desktop(width, height, count, panel, progress);
+        let (h, button_w, button_h, gap, pad) = (40.0, 72.0, 28.0, 6.0, 6.0);
+        let buttons_w = if count == 0 { 0.0 } else { count as f32 * button_w + (count - 1) as f32 * gap };
+        let w = (360.0 + buttons_w).min(width - 16.0).max(1.0);
+        let (x, y) = ((width - w) / 2.0, 10.0);
+        let mut left = x + w - pad - buttons_w;
+        let buttons = (0..count).map(|_| {
+            let plate = Plate { x: left, y: y + (h - button_h) / 2.0, w: button_w, h: button_h };
+            left += button_w + gap;
+            plate
+        }).collect();
+        Self { status: Plate { x, y, w, h }, buttons, perimeter: false, minimal: true, ..base }
     }
 
     /// Paint the frame on the whole monitor while keeping controls inside the usable work area.

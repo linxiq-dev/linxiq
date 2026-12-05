@@ -43,8 +43,10 @@ html, body, #hud { width:100%; height:100%; margin:0; overflow:hidden; backgroun
 .task-progress>div>div:first-child { font:600 13px "Segoe UI","Microsoft YaHei UI",sans-serif!important; color:#cceff5!important; }
 @media(max-width:720px) { .session-info { font-size:12px; gap:6px; } .session-info .master { display:none; } }
 @media(max-width:470px) { .session-header .j-dot-seq { display:none; } .session-info .activity span { display:none; } }
-/* Nothing loops: the HUD covers the screen while someone operates it, and a looping animation (the library's corner
-   blinks, scan lines, shines and pulses) made the page draw every frame, a few percent of the GPU all the time. The
-   edges' breathing is the tray's own (hud.rs), at a low rate. Transitions on a change stay. */
-#hud *,#hud *::before,#hud *::after { animation:none!important; }
+/* Nothing loops unless the owner turned 提示动效 on (#hud.motion): the HUD covers the screen while someone operates
+   it, and the library's looping effects (corner blinks, scan lines, shines, pulses) make the page draw every frame,
+   some 10 % of a GPU. The edges' breathing is the tray's own (hud.rs). Transitions on a change stay. */
+#hud:not(.motion) *,#hud:not(.motion) *::before,#hud:not(.motion) *::after { animation:none!important; }
+#hud.motion .edge-frame { animation:hud-edge-breathe 3.2s ease-in-out infinite; }
+@keyframes hud-edge-breathe { 0%, 100% { opacity:.55; } 50% { opacity:1; } }
 @media(prefers-reduced-motion:reduce) { #hud *,#hud *::before,#hud *::after { transition:none!important; } }

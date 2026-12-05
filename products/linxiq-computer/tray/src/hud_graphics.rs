@@ -410,14 +410,32 @@ impl Surface {
         }
     }
     pub fn polygon<const N: usize>(&self, points: [(f32, f32); N], fill: u32, edge: u32, weight: f32) {
+        self.shape(&points, fill, edge, weight);
+    }
+
+    fn shape(&self, points: &[(f32, f32)], fill: u32, edge: u32, weight: f32) {
         #[cfg(test)]
-        self.drawing.polygon(&points, fill, edge, weight);
-        let points = points.map(|(x, y)| gp::PointF { X: x, Y: y });
+        self.drawing.polygon(points, fill, edge, weight);
+        let points: Vec<gp::PointF> = points.iter().map(|&(x, y)| gp::PointF { X: x, Y: y }).collect();
         unsafe {
-            gp::GdipFillPolygon2(self.graphics, self.fill(fill), points.as_ptr(), N as i32);
-            self.stroke(edge, weight);
-            gp::GdipDrawPolygon(self.graphics, self.pen, points.as_ptr(), N as i32);
+            gp::GdipFillPolygon2(self.graphics, self.fill(fill), points.as_ptr(), points.len() as i32);
+            if weight > 0.0 && edge >> 24 != 0 {
+                self.stroke(edge, weight);
+                gp::GdipDrawPolygon(self.graphics, self.pen, points.as_ptr(), points.len() as i32);
+            }
         }
+    }
+
+    /// A rounded rectangle (a pill when `radius` is half its height), filled and edged: the minimal HUD.
+    pub fn rounded(&self, r: Plate, radius: f32, fill: u32, edge: u32, weight: f32) {
+        let radius = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+        let corners = [(r.x + r.w - radius, r.y + radius, -90.0_f32), (r.x + r.w - radius, r.y + r.h - radius, 0.0),
+            (r.x + radius, r.y + r.h - radius, 90.0), (r.x + radius, r.y + radius, 180.0)];
+        let points: Vec<(f32, f32)> = corners.iter().flat_map(|&(cx, cy, start)| (0..=8).map(move |i| {
+            let angle = (start + i as f32 * 90.0 / 8.0).to_radians();
+            (cx + radius * angle.cos(), cy + radius * angle.sin())
+        })).collect();
+        self.shape(&points, fill, edge, weight);
     }
     /// Nearly transparent backing for a WebView2 visual in a per-pixel-alpha window.
     pub fn web_backdrop(&self, p: Plate) {

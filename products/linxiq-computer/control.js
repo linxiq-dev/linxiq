@@ -4,6 +4,7 @@
  *
  *   control pipe   JSON lines { id, method, params } → { id, result } | { id, error }:
  *                  status · pause { paused } · disconnect · unblock · switches { exec, files, lockAfterRemote, secureDesktop: false }
+ *                  · hud { theme: jarvis | minimal, motion }
  *                  interrupt · handback · terminate                       (the HUD's buttons)
  *                  inputLock { version, waitMs } · inputLockAck { version }   (input-lock.js)
  *                  peers · view { deviceId, control? } · views   other computers (viewer.js)
@@ -51,6 +52,11 @@ export function controlPath(home) {
   return process.platform === 'win32'
     ? `\\\\.\\pipe\\linxiq-control-${createHash('sha256').update(home.toLowerCase()).digest('hex').slice(0, 16)}`
     : join(home, 'control.sock')
+}
+
+/** The HUD's look from the settings: Jarvis unless the owner chose the minimal one; still unless they turned motion on. */
+export function hudLook(settings) {
+  return { theme: settings.hud?.theme === 'minimal' ? 'minimal' : 'jarvis', motion: settings.hud?.motion === true }
 }
 
 export class OwnerControl {
@@ -160,7 +166,7 @@ export class OwnerControl {
       ...(this.deviceContinuity?.() ? { deviceContinuity: this.deviceContinuity() } : {}),
       online: host?.online === true, reconnecting: host?.reconnecting === true, accountRequired: host?.accountRequired === true, error: host?.error,
       configured: !!this.settings.server, ...(this.guest?.() ? { guest: true } : {}), ...(this.assist ? { assist: this.assist.status() } : {}), paused: this.paused, switches: { exec: this.settings.connectors?.computer?.exec === true, files: this.settings.connectors?.computer?.files === true, ...(this.secureDesktop ? { secureDesktop: this.secureDesktop.allowed() } : {}), ...(process.platform === 'win32' ? { lockAfterRemote: this.settings.lockAfterRemote === true } : {}) },
-      controllers, active: controllers.some(controller => controller.active), hudEndVersion: this.hudEndVersion,
+      controllers, active: controllers.some(controller => controller.active), hudEndVersion: this.hudEndVersion, hud: hudLook(this.settings),
       screen: screen ? { holder: screen.holder, ...(screen.human ? { human: screen.human.from } : {}) } : undefined,
       // What the on-screen HUD shows: an Agent operating the desktop, who, its current step, and
       // whether the person here took it over (interrupt) or is asked to do something (handoff).
@@ -335,6 +341,16 @@ export class OwnerControl {
     // The account's other computers, opened from this one (viewer.js): peers · view { deviceId, control? } · views · window { kind }.
     if (this.desktop && Object.hasOwn(this.desktop, method)) return this.desktop[method](params)
     if (method === 'unblock') { this.blocked.clear(); this.audit({ at: new Date().toISOString(), event: 'unblocked-by-owner' }); return this.status() }
+    // The on-screen prompt while this computer is operated (the tray's HUD, Windows): the Jarvis look or a minimal
+    // one, and whether it moves (looping effects, the edges' breathing).
+    if (method === 'hud') {
+      const hud = { ...hudLook(this.settings) }
+      if (params.theme === 'jarvis' || params.theme === 'minimal') hud.theme = params.theme
+      if (typeof params.motion === 'boolean') hud.motion = params.motion
+      this.settings.hud = hud
+      this.writeSettings(this.settings)
+      return this.status()
+    }
     if (method === 'switches') {
       // Agents on the sign-in screen and UAC prompts: on only through the tray's UAC-confirmed step, off from here.
       if (params.secureDesktop === true) throw new Error('Allowing Agents on the sign-in screen and UAC prompts needs an administrator: turn it on from the tray, which asks Windows to confirm')

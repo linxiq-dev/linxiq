@@ -102,7 +102,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
         status: {
           name: status.name, version: status.version, server: status.server, account: status.account, configured: status.configured,
           accountRequired: status.accountRequired, online: status.online, reconnecting: status.reconnecting, paused: status.paused,
-          desktop:status.desktop, taskCount:status.taskCount, switches: status.switches, pet: status.pet, controllers: status.controllers, blocked: status.blocked,
+          desktop:status.desktop, taskCount:status.taskCount, switches: status.switches, hud: status.hud, pet: status.pet, controllers: status.controllers, blocked: status.blocked,
           deviceContinuity: status.deviceContinuity, guest: status.guest === true,
           ...(assist ? { assist: { available: assist.available, code: assist.codeText, enabled: assist.enabled, confirm: assist.confirm,
             sessions: assist.sessions?.length ?? 0, ...(assist.request ? { request: assist.request } : {}) } } : {}),
@@ -199,6 +199,11 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
           case 'switches':
             if (!['exec', 'files', 'lockAfterRemote', 'secureDesktop'].includes(request.key) || typeof request.enabled !== 'boolean') throw new Error('未知的权限状态')
             await run('switches', { [request.key]: request.enabled })
+            break
+          case 'hud':
+            if (request.theme !== undefined && !['jarvis', 'minimal'].includes(request.theme)) throw new Error('未知的提示样式')
+            if (request.motion !== undefined && typeof request.motion !== 'boolean') throw new Error('未知的动效设置')
+            await run('hud', { theme: request.theme, motion: request.motion })
             break
           case 'disconnect': await run('disconnect'); break
           case 'taskWorkspace': await run('taskUiOpen',{}); break

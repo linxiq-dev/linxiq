@@ -971,6 +971,7 @@ impl Desktop {
                 }
                 "general" => {
                     self.appearance_row(ui);
+                    self.hud_settings(ui, status);
                     native_general(ui, &state);
                     self.pet_settings(ui, &state);
                 }
@@ -992,50 +993,37 @@ impl Desktop {
     }
 
     fn appearance_row(&mut self, ui: &mut Ui) {
-        setting_row(ui, "外观", |ui| {
-            let colors = Palette::get(ui);
-            egui::Frame::new()
-                .fill(colors.control)
-                .corner_radius(9.0)
-                .inner_margin(egui::Margin::same(3))
-                .show(ui, |ui| {
-                    ui.set_width(184.0);
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        for (mode, label) in [
-                            (Appearance::System, "跟随系统"),
-                            (Appearance::Light, "浅色"),
-                            (Appearance::Dark, "深色"),
-                        ] {
-                            let selected = self.appearance == mode;
-                            let caption = RichText::new(label).color(if selected {
-                                colors.accent
-                            } else {
-                                colors.muted
-                            });
-                            let button = Button::new(caption)
-                                .min_size(egui::vec2(50.0, 27.0))
-                                .corner_radius(7.0)
-                                .stroke(egui::Stroke::NONE)
-                                .fill(if selected {
-                                    colors.canvas
-                                } else {
-                                    colors.control
-                                });
-                            if ui.add(button).clicked() && !selected {
-                                match mode.save() {
-                                    Ok(()) => {
-                                        self.appearance = mode;
-                                        self.error = None;
-                                    }
-                                    Err(error) => {
-                                        self.error = Some(format!("无法保存外观：{error}"))
-                                    }
-                                }
-                            }
-                        }
-                    });
-                });
+        let modes = [Appearance::System, Appearance::Light, Appearance::Dark];
+        let current = modes.iter().position(|mode| *mode == self.appearance).unwrap_or(0);
+        let mut chosen = None;
+        setting_row(ui, "外观", |ui| chosen = segmented(ui, &["跟随系统", "浅色", "深色"], current, true));
+        if let Some(index) = chosen {
+            match modes[index].save() {
+                Ok(()) => {
+                    self.appearance = modes[index];
+                    self.error = None;
+                }
+                Err(error) => self.error = Some(format!("无法保存外观：{error}")),
+            }
+        }
+    }
+
+    /// 被控提示 (Windows, where the tray draws it): the Jarvis look or a minimal one, and whether it moves.
+    fn hud_settings(&mut self, ui: &mut Ui, status: &Value) {
+        let hud = &status["hud"];
+        if !hud.is_object() || !(cfg!(windows) || cfg!(test)) { return }
+        let minimal = hud["theme"] == "minimal";
+        let motion = hud["motion"] == true;
+        let enabled = self.pending.is_none();
+        let mut chosen = None;
+        setting_row(ui, "被控提示", |ui| chosen = segmented(ui, &["贾维斯", "极简"], usize::from(minimal), enabled));
+        if let Some(index) = chosen {
+            self.action("hud", json!({ "theme": if index == 1 { "minimal" } else { "jarvis" } }));
+        }
+        setting_row(ui, "提示动效", |ui| {
+            if panel::toggle(ui, motion, enabled, "提示动效").clicked() {
+                self.action("hud", json!({ "motion": !motion }));
+            }
         });
     }
 
@@ -1219,6 +1207,41 @@ fn native_input() -> bool {
     {
         true
     }
+}
+
+/// A segmented choice (外观, 被控提示): the options side by side on a tray, the chosen one lit. Some(index) when another
+/// is clicked. The tray is a box of its own (its width from the labels, 33 high), so a setting row centres it.
+fn segmented(ui: &mut Ui, options: &[&str], selected: usize, enabled: bool) -> Option<usize> {
+    let colors = Palette::get(ui);
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let pad = ui.spacing().button_padding.x;
+    let widths: Vec<f32> = options.iter()
+        .map(|label| (ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), colors.ink).size().x + 2.0 * pad + 2.0).max(56.0).ceil())
+        .collect();
+    let width = widths.iter().sum::<f32>() + 3.0 * options.len().saturating_sub(1) as f32 + 6.0;
+    let mut chosen = None;
+    ui.allocate_ui_with_layout(egui::vec2(width, 33.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(egui::vec2(width, 33.0));
+        ui.painter().rect_filled(ui.max_rect(), 9.0, colors.control);
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.add_space(3.0);
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for (index, label) in options.iter().enumerate() {
+                let on = index == selected;
+                let caption = RichText::new(*label).color(if on { colors.accent } else { colors.muted });
+                let button = Button::new(caption)
+                    .min_size(egui::vec2(widths[index], 27.0))
+                    .corner_radius(7.0)
+                    .stroke(egui::Stroke::NONE)
+                    .fill(if on { colors.canvas } else { colors.control });
+                if ui.add(button).clicked() && !on {
+                    chosen = Some(index);
+                }
+            }
+        });
+    });
+    chosen
 }
 
 fn setting_row(ui: &mut Ui, label: &str, trailing: impl FnOnce(&mut Ui)) {
@@ -1552,7 +1575,8 @@ mod ui_preview {
     fn state() -> Value {
         json!({ "type": "state", "service": true, "browserAvailable": true, "loading": false,
             "status": { "name": "HOME-PC", "version": "0.10.21-rc.42", "configured": true, "online": true, "account": "me@example.test",
-                "server": "https://remote.example.test", "switches": { "files": true, "exec": true, "lockAfterRemote": false } },
+                "server": "https://remote.example.test", "switches": { "files": true, "exec": true, "lockAfterRemote": false },
+                "hud": { "theme": "jarvis", "motion": false } },
             "devices": [
                 { "deviceId": "mac", "name": "MacBook", "platform": "darwin", "online": true, "physicalDeviceId": "7392330c-0000-4000-8000-00000000abcd" },
                 { "deviceId": "k50", "name": "DESKTOP-K50EIET", "platform": "win32", "online": true },

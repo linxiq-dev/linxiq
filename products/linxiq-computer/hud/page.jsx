@@ -104,7 +104,7 @@ function Scene({ scene }) {
     </>}
     {hasSessions && <ConversationPanel rows={conversations} watchers={watchers} controller={session.remoteController} area={scene.conversationPanel} />}
     <TaskDock scene={scene} bridge={bridge} send={send} />
-    <OwnerControls owner={scene.owner} perimeter={scene.perimeter} needsHelp={help?.phase === 'pending'} />
+    {!scene.minimal && <OwnerControls owner={scene.owner} perimeter={scene.perimeter} needsHelp={help?.phase === 'pending'} />}
     {cardArea && scene.card && (!help || progress) && <Card area={cardArea} card={scene.card} compact={!!scene.progress} confirmation={scene.confirmation} />}
     {help && scene.panel && <Help key={help.id + ':' + help.revision} help={help} area={scene.panel} />}
   </>
@@ -113,6 +113,8 @@ function Scene({ scene }) {
 const root = createRoot(document.getElementById('hud'))
 bridge.addEventListener('message', ({ data }) => {
   if (data?.hudScroll) return
+  // 提示动效 (the owner's setting): the library's effects loop only when it is on.
+  document.getElementById('hud').classList.toggle('motion', data?.motion === true)
   root.render(data?.owner ? <Scene scene={data} /> : null)
 })
 send({ event: 'ready' })

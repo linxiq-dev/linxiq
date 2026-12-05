@@ -198,6 +198,33 @@ pub fn corner(surface: &mut Surface, side: usize, color: [u8; 3]) {
     surface.dot(x, y, 1.0, operator_color(color));
 }
 
+/// The minimal prompt (被控提示 → 极简): one dark pill at the top centre with a thin edge in the state's colour, a dot,
+/// who operates this computer and what, and the owner's buttons as pills inside it. Nothing else is drawn here.
+pub fn minimal(surface: &mut Surface, layout: &Rail, model: &Model, hover: Option<usize>, pressed: Option<&str>) {
+    surface.clear();
+    let attention = model.mode == Mode::Attention && !model.watch;
+    let accent = if attention { AMBER } else { CYAN };
+    let pill = layout.status;
+    surface.rounded(pill, pill.h / 2.0, opacity(0x0f141b, 236), opacity(accent, 170), 1.0);
+    let (dot_x, center) = (pill.x + 19.0, pill.y + pill.h / 2.0);
+    surface.dot(dot_x, center, 6.5, opacity(accent, 56));
+    surface.dot(dot_x, center, 3.5, accent);
+    let right = layout.buttons.first().map_or(pill.x + pill.w - 18.0, |button| button.x - 10.0);
+    let line = if model.detail.is_empty() { model.title.clone() } else { format!("{}　{}", model.title, model.detail) };
+    surface.label(&line, rect(dot_x + 13.0, pill.y, (right - dot_x - 13.0).max(1.0), pill.h), Type::Body, WHITE, false);
+    for (i, (plate, button)) in layout.buttons.iter().zip(&model.buttons).enumerate() {
+        let lit = button.enabled && (hover == Some(i) || pressed == Some(button.action.as_str()));
+        let ends = button.action == "terminate" || button.action == "assistEnd";
+        let fill = match (button.enabled, lit) {
+            (false, _) => opacity(WHITE, 12),
+            (true, true) => opacity(if ends { CORAL } else { WHITE }, 64),
+            (true, false) => opacity(WHITE, 28),
+        };
+        surface.rounded(*plate, plate.h / 2.0, fill, 0, 0.0);
+        surface.label(&button.label, *plate, Type::Body, if button.enabled { WHITE } else { MUTED }, true);
+    }
+}
+
 pub fn ripple(surface: &mut Surface, t: f32) {
     surface.clear();
     let center = (surface.width() / 2.0, surface.height() / 2.0);
@@ -246,6 +273,37 @@ mod tests {
                 }
             };
             file.write_all(&[straight(p[0]), straight(p[1]), straight(p[2]), p[3]]).unwrap();
+        }
+    }
+
+    /// The minimal prompt: a pill at the top centre with who and what, its buttons pills inside it; nothing else.
+    #[test]
+    fn minimal_prompt_is_one_pill_at_the_top() {
+        unsafe {
+            let _gdiplus = GraphicsRuntime::start().expect("GDI+");
+            let scale = 1.5;
+            let layout = Rail::minimal(1280.0, 720.0, 2, false, false);
+            let mut surface = Surface::new((layout.width * scale).ceil() as i32, (120.0 * scale) as i32, scale).unwrap();
+            let button = |label: &str, action: &str| Button { label: label.into(), action: action.into(), enabled: true };
+            let mut model = Model { mode: Mode::Agent, badge: "远控中", title: "Claude Code 正在操作这台电脑".into(),
+                detail: "正在：运行命令 · dir".into(), buttons: vec![button("接管", "interrupt"), button("结束远控", "terminate")],
+                minimal: true, ..Default::default() };
+            minimal(&mut surface, &layout, &model, None, None);
+            let pixels = surface.pixels().to_vec();
+            let width = surface.dib.width as usize;
+            let alpha = |x: f32, y: f32| pixels[4 * ((y * scale) as usize * width + (x * scale) as usize) + 3];
+            let pill = layout.status;
+            assert!(pill.x > 100.0 && (pill.x + pill.w / 2.0 - 640.0).abs() < 1.0, "centred");
+            assert!(alpha(pill.x + pill.w / 2.0, pill.y + 3.0) > 200, "the pill is drawn");
+            assert_eq!(alpha(pill.x - 4.0, pill.y + pill.h / 2.0), 0, "nothing beside it");
+            assert_eq!(alpha(20.0, 100.0), 0, "nothing under it");
+            assert!(layout.buttons.iter().all(|b| b.x > pill.x && b.x + b.w < pill.x + pill.w), "buttons inside the pill");
+            capture("minimal-agent", &mut surface);
+            model.mode = Mode::Attention;
+            model.title = "你正在操作这台电脑".into();
+            model.detail = "Claude Code 已停下".into();
+            minimal(&mut surface, &layout, &model, Some(1), None);
+            capture("minimal-attention", &mut surface);
         }
     }
 

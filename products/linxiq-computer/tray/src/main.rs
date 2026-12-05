@@ -1098,7 +1098,12 @@ fn main() {
             }
         }
         if first { first = false; hud::debug("main loop first iteration"); }
-        let model = hud_model(runtime, &status);
+        let mut model = hud_model(runtime, &status);
+        // The owner's 被控提示 and 提示动效 (the device window's 通用 page).
+        if let Some(look) = status.as_ref().map(|s| &s["hud"]) {
+            model.minimal = look["theme"] == "minimal";
+            model.motion = look["motion"] == true;
+        }
         #[cfg(not(windows))]
         {
             let pending = status.as_ref().and_then(|s| {
