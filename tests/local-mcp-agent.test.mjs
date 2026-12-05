@@ -36,7 +36,7 @@ test('the tools offer intent and goals only while Jev is on here, and tell the A
     resolve: async () => computer, call: async () => ({}),
   }
   const state = { on: false }
-  const jev = { status: () => ({ enabled: state.on, reason: state.on ? null : 'off' }), check: async () => jev.status(), store: () => ({ read: () => ({}) }) }
+  const jev = { status: () => state.refused ? { enabled: false, reason: 'check-failed', check: { ok: false, error: 'Jev API returned HTTP 451', failure: 'region' } } : ({ enabled: state.on, reason: state.on ? null : 'off' }), check: async () => jev.status(), store: () => ({ read: () => ({}) }) }
   const served = serveLocalMcp({ controller, version: 'test', jev, preview: { open: async () => ({}) }, input, output })
   t.after(() => { input.end(); return served })
   const { request, notes } = client(input, output)
@@ -50,6 +50,9 @@ test('the tools offer intent and goals only while Jev is on here, and tell the A
   assert.doesNotMatch(off.description, /Jev/)
   assert.match((await request('tools/call', { name: 'link_devices', arguments: {} })).result.content[0].text, /Jev 增强：未开启（用户关闭了它）/)
 
+  state.refused = true
+  assert.match((await request('tools/call', { name: 'link_devices', arguments: {} })).result.content[0].text, /决策服务拒绝了这个地区的请求（HTTP 451）：请用户换一个能访问海外的代理/)
+  state.refused = false
   state.on = true
   const devices = await request('tools/call', { name: 'link_devices', arguments: { refresh: true } })
   assert.match(devices.result.content[0].text, /Jev 增强：已开启/)

@@ -178,7 +178,12 @@ impl Agents {
                     let reason = match jev["reason"].as_str() {
                         Some("no-key") => "还没有 API key",
                         Some("off") => "已关闭",
-                        Some("check-failed") => "key 没有通过检查",
+                        Some("check-failed") => match jev["check"]["failure"].as_str() {
+                            Some("region") => "地区被拒，需要代理",
+                            Some("key") => "key 无效或没有权限",
+                            Some("network") => "连不上决策服务",
+                            _ => "检查没有通过",
+                        },
                         Some("not-checked") => "还没检查 key",
                         _ => "",
                     };
@@ -206,6 +211,16 @@ impl Agents {
                         }
                     });
                 });
+                if jev["reason"] == "check-failed" {
+                    let hint = match jev["check"]["failure"].as_str() {
+                        Some("region") => "决策服务拒绝了这个地区（HTTP 451），请在下面的“代理”里换一个能访问海外的。".to_string(),
+                        Some("key") => "决策服务不接受这个 key，换一个再保存。".to_string(),
+                        Some("network") => "连不上决策服务，检查网络或代理。".to_string(),
+                        _ => format!("检查没有通过：{}", jev["check"]["error"].as_str().unwrap_or("")),
+                    };
+                    ui.label(RichText::new(hint).color(colors.warning).size(12.0));
+                    ui.add_space(4.0);
+                }
                 if jev["key"]["source"] != "env" {
                     line(ui, 40.0, |ui| {
                         panel::field(ui, &mut self.key, if has_key { "换一个 key" } else { "粘贴 Jev API key，只存在这台电脑上" }, 300.0, true, !busy);

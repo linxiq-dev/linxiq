@@ -38,6 +38,28 @@ const cleanKey = text => {
 const readKeyFile = file => { try { return cleanKey(readFileSync(file, 'utf8')) } catch { return undefined } }
 const keyDigest = key => createHash('sha256').update(key).digest('hex').slice(0, 16)
 
+/**
+ * Why a check failed, from its error: region (HTTP 451, the service refuses where the request comes from), key (401,
+ * 403), network (no connection, a time-out, a proxy that refused) or service (anything else).
+ */
+export function checkFailure(error = '') {
+  const text = String(error)
+  if (/HTTP 451\b/.test(text)) return 'region'
+  if (/HTTP 40[13]\b/.test(text)) return 'key'
+  if (/request failed|timed out|proxy|ECONN|ENOTFOUND|EAI_AGAIN/i.test(text)) return 'network'
+  return 'service'
+}
+
+/** A failed check in words: { label, hint }, the same for the CLI, the page and the Agents. */
+export function checkProblem(check) {
+  return {
+    region: { label: '决策服务拒绝了这个地区的请求（HTTP 451）', hint: '换一个能访问海外的代理：灵栖设置 → Agent 接入 → Jev 增强 → 代理，或 linxiq jev proxy <地址>' },
+    key: { label: 'key 无效或没有权限', hint: '换一个 Jev API key' },
+    network: { label: '连不上决策服务', hint: '检查网络，或换一个代理' },
+    service: { label: '决策服务返回了错误', hint: '稍后再检查一次' },
+  }[check?.failure ?? checkFailure(check?.error)]
+}
+
 /** A proxy address as the decision requests take it: http(s)://host[:port], no credentials or path; undefined if not. */
 export function proxyAddress(text) {
   let url
@@ -171,7 +193,7 @@ export function createJevControl({ home, env = process.env, dshFile, test = test
     return {
       enabled, choice, available, reason,
       key: found ? { source: found.source, detail: found.detail } : null,
-      check: checked ? { ok: checked.ok, at: checked.at, ...(checked.error ? { error: checked.error } : {}), ...(checked.latencyMs ? { latencyMs: checked.latencyMs } : {}) } : null,
+      check: checked ? { ok: checked.ok, at: checked.at, ...(checked.error ? { error: checked.error, failure: checkFailure(checked.error) } : {}), ...(checked.latencyMs ? { latencyMs: checked.latencyMs } : {}) } : null,
       endpoint: settings.endpoint, model: settings.model,
       proxy: (({ mode, url, source }) => ({ mode, url: url ?? null, source: source ?? null }))(proxyChoice()),
       files: { key: files.key, settings: files.settings },

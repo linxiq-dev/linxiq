@@ -102,7 +102,7 @@ import { InputLock } from './input-lock.js'
 import { setForegroundGuard } from '../../core/sdk/desktop/index.js'
 import { jevConfigFile } from '../../core/sdk/device/jev-settings.js'
 import { AGENT_NAME, agentFromClient } from './agent-names.js'
-import { createJevControl, jevKeyHelp } from './agent-jev.js'
+import { checkProblem, createJevControl, jevKeyHelp } from './agent-jev.js'
 import { agentContext, manualConfig, refreshSkills, removeAgent, removeShared, scanAgents, setupAgent, setupShared, skillSourceNear } from './agent-setup.js'
 import { createAgentsPage } from './agents-window.js'
 import { connect as connectSocket } from 'node:net'
@@ -1717,11 +1717,13 @@ async function jevCommand() {
   const json = process.argv.includes('--json')
   const show = state => {
     if (json) return console.log(JSON.stringify(state, null, 2))
-    const why = { 'no-key': '还没有 API key', off: '你关闭了它', 'check-failed': 'key 没有通过检查', 'not-checked': '还没检查 key' }[state.reason]
+    const problem = state.check && !state.check.ok ? checkProblem(state.check) : undefined
+    const why = { 'no-key': '还没有 API key', off: '你关闭了它', 'check-failed': problem?.label, 'not-checked': '还没检查 key' }[state.reason]
     const from = { env: `环境变量 ${state.key?.detail}`, 'env-file': `JEV_API_KEY_FILE 指向的 ${state.key?.detail}`, file: `密钥文件 ${state.key?.detail}`, dsh: `DSH 的设置 ${state.key?.detail}` }[state.key?.source]
     console.log(`Jev 增强：${state.enabled ? '已开启' : `未开启${why ? `（${why}）` : ''}`}${state.choice === null ? '，默认' : state.choice ? '，你打开的' : ''}`)
     console.log(`key：${from ?? '没有'}`)
     if (state.check) console.log(`上次检查：${state.check.ok ? '可用' : `不可用（${state.check.error}）`}，${state.check.at}`)
+    if (problem) console.log(`怎么办：${problem.hint}`)
     console.log(`决策服务：${state.endpoint}（${state.model}）`)
     console.log(`代理：${proxyText(state.proxy)}`)
     if (!state.key) console.log(`添加 key（二选一）：\n  ${state.help.env}\n  ${state.help.file}\n  或 ${state.help.fileVariable}`)

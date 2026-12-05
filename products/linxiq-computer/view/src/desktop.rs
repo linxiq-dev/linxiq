@@ -1762,6 +1762,14 @@ mod ui_preview {
                     "help": { "env": "setx JEV_API_KEY \"<你的 Jev API key>\"" } });
                 desktop.agents.line(state);
             });
+            render_with("agents-region", "agents", dark, egui::vec2(760.0, 1300.0), |desktop| {
+                let mut state = panel("agents");
+                state["jev"]["enabled"] = json!(false);
+                state["jev"]["reason"] = json!("check-failed");
+                state["jev"]["check"] = json!({ "ok": false, "at": "2026-12-05T09:18:34Z", "error": "Jev API returned HTTP 451; no action was executed", "failure": "region" });
+                state["jev"]["proxy"] = json!({ "mode": "none", "url": null, "source": null });
+                desktop.agents.line(state);
+            });
             render_with("clients-share", "clients", dark, egui::vec2(760.0, 900.0), |desktop| desktop.manage.preview_share("home", "org"));
             // The window's smallest size.
             for page in ["clients", "organizations", "invites", "browsers", "agents"] {

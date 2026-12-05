@@ -22,6 +22,7 @@ import { jarvisComponentSchema, validateJarvisComponent } from './jarvis-cards.j
 import { randomUUID } from 'node:crypto'
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { agentFromClient } from './agent-names.js'
+import { checkProblem } from './agent-jev.js'
 
 const DISCOVERY_TTL_MS = 30_000
 /** The first tool list without a saved one: how long to wait for the devices before answering with what is known. */
@@ -139,7 +140,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     const state = jev.status()
     if (state.enabled) return 'Jev 增强：已开启（link_computer 和 link_browser 可用 intent 定位控件、用 goals 交给 Jev 完成子目标）。'
     return `Jev 增强：未开启（${state.reason === 'no-key' ? '还没有 API key：请用户设置环境变量 JEV_API_KEY 或运行 linxiq jev key，不要替用户填写'
-      : state.reason === 'off' ? '用户关闭了它' : state.reason === 'check-failed' ? `key 没有通过检查：${state.check?.error ?? ''}` : '正在检查 key'}）。用 element_token 或 ref 直接操作。`
+      : state.reason === 'off' ? '用户关闭了它' : state.reason === 'check-failed' ? (({ label, hint }) => `${label}：请用户${hint}`)(checkProblem(state.check)) : '正在检查 key'}）。用 element_token 或 ref 直接操作。`
   }
   const toolsChanged = () => { if (sent !== null && signatureOf(catalog.tools) !== sent) write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }) }
   // Tool calls in flight by the Agent's request id, for notifications/cancelled.

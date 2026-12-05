@@ -7,6 +7,7 @@
  *   actions { type: 'refresh' } | { type: 'setup', id? } | { type: 'remove', id } | { type: 'shared' }
  *           | { type: 'jev', op: 'on' | 'off' | 'auto' | 'test' | 'key' | 'clearKey' | 'proxy', key?, mode?, url? }
  */
+import { checkProblem } from './agent-jev.js'
 
 /** The words to paste to an AI on this computer so that it sets itself up; `command` runs this linxiq. */
 export function setupPrompt(command) {
@@ -70,11 +71,12 @@ export function createAgentsPage({ agents, jev, command, log = () => {} }) {
             const how = { system: '跟随系统代理', none: '不使用代理', custom: `经 ${state.proxy?.url} 连接` }[state.proxy?.mode] ?? ''
             if (!state.key) return `代理已保存：${how}。`
             if (state.check?.ok) return `代理已保存：${how}，key 检查通过${state.check.latencyMs ? `（${state.check.latencyMs} ms）` : ''}。`
-            throw new Error(`代理已保存（${how}），但 key 没有通过检查：${state.check?.error ?? ''}`)
+            throw new Error(`代理已保存（${how}），但检查没有通过：${checkProblem(state.check).label}。${checkProblem(state.check).hint}`)
           }
           if (op === 'key' || op === 'test') {
             if (state.check?.ok) return `key 可用${state.check.latencyMs ? `（${state.check.latencyMs} ms）` : ''}。${state.enabled ? 'Jev 增强已开启。' : ''}`
-            throw new Error(`key 没有通过检查：${state.check?.error ?? '没有找到 key'}`)
+            if (!state.check) throw new Error('没有找到 key')
+            throw new Error(`检查没有通过：${checkProblem(state.check).label}。${checkProblem(state.check).hint}`)
           }
           return labels[op]
         })

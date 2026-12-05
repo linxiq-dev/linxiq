@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { createJevControl, findJevKey, proxyAddress, systemProxy } from '../products/linxiq-computer/agent-jev.js'
+import { checkFailure, checkProblem, createJevControl, findJevKey, proxyAddress, systemProxy } from '../products/linxiq-computer/agent-jev.js'
 
 function folder(t) {
   const dir = mkdtempSync(join(tmpdir(), 'linxiq-jev-'))
@@ -121,4 +121,23 @@ test('the Jev requests follow the system\'s proxy unless the person chose none o
   assert.deepEqual(jev.status().proxy, { mode: 'custom', url: 'http://10.9.9.9:8080', source: 'custom' })
   writeFileSync(join(dir, 'jev.json'), JSON.stringify({ proxy: { enabled: false, url: 'http://10.9.9.9:8080' } }))
   assert.equal(jev.status().proxy.mode, 'none')
+})
+
+test('a failed check says why: the region refused (451), the key, the network, the service', async t => {
+  assert.equal(checkFailure('Jev API returned HTTP 451; no action was executed'), 'region')
+  assert.equal(checkFailure('Jev API returned HTTP 401 (bad key); no action was executed'), 'key')
+  assert.equal(checkFailure('Jev API returned HTTP 403; no action was executed'), 'key')
+  assert.equal(checkFailure('Jev request failed; check the API address and network (ECONNREFUSED)'), 'network')
+  assert.equal(checkFailure('Jev request timed out; no action was executed'), 'network')
+  assert.equal(checkFailure('The proxy refused the connection (HTTP 502)'), 'network')
+  assert.equal(checkFailure('Jev API returned HTTP 500; no action was executed'), 'service')
+  assert.match(checkProblem({ error: 'Jev API returned HTTP 451' }).hint, /代理/)
+
+  const dir = folder(t)
+  const jev = createJevControl({ home: dir, env: { JEV_API_KEY: 'k' }, findProxy: () => undefined,
+    test: async () => { throw new Error('Jev API returned HTTP 451; no action was executed') } })
+  const state = await jev.check()
+  assert.equal(state.reason, 'check-failed')
+  assert.equal(state.check.failure, 'region')
+  assert.equal(checkProblem(state.check).label, '决策服务拒绝了这个地区的请求（HTTP 451）')
 })
