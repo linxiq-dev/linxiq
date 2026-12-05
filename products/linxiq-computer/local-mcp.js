@@ -1,5 +1,5 @@
 /**
- * The local MCP front for other Agents (Claude Code, Codex, Claude Desktop): one stdio MCP server that
+ * The local MCP front for Agents (any MCP client: Claude Code, Codex, Cursor, Antigravity…): one stdio MCP server that
  * aggregates the connectors of every online device in the account (docs/device-connectors.md, 9.3).
  *
  *   link_devices         the account's devices and the connectors each offers
@@ -21,6 +21,7 @@ import { treeArguments } from './task-tree.js'
 import { jarvisComponentSchema, validateJarvisComponent } from './jarvis-cards.js'
 import { randomUUID } from 'node:crypto'
 import { stepLabel } from '../../core/sdk/device/step-label.js'
+import { agentFromClient } from './agent-names.js'
 
 const DISCOVERY_TTL_MS = 30_000
 /** The first tool list without a saved one: how long to wait for the devices before answering with what is known. */
@@ -56,7 +57,6 @@ function conversationInfo(value) {
   const text = key => typeof value[key] === 'string' ? value[key].trim().slice(0, 80) : undefined
   return { id: value.id, title: text('title'), goal: text('goal') }
 }
-const ASSISTANTS = { 'claude-code': 'Claude Code', 'claude-ai': 'Claude', 'codex-mcp-client': 'Codex', codex: 'Codex', antigravity: 'Antigravity' }
 const PREVIEW = 'link_preview'
 /** Remote assistance: connect once to someone else's computer with the code they gave (assist-client.js). */
 const ASSIST = 'link_assist'
@@ -75,7 +75,10 @@ const ASSIST_TOOL = {
 }
 const RIGHTS = permissions => permissions?.mode !== 'control' ? 'view only'
   : ['control', ...(permissions.files ? ['files'] : []), ...(permissions.commands ? ['commands'] : []), ...(permissions.agents ? ['the computer tool'] : [])].join(', ')
-const previewAddress = url => `linxiq 实时预览 ${url}\n在 Codex 桌面端可用内置浏览器打开此地址，后续操作复用同一个标签页。无法使用内置浏览器时，把链接显示给用户。`
+// An Agent with a browser of its own (Codex's desktop app has one) opens the preview there; any other shows the link.
+const previewAddress = (url, agent) => `linxiq 实时预览 ${url}\n${agent === 'codex'
+  ? '在 Codex 桌面端可用内置浏览器打开此地址，后续操作复用同一个标签页。无法使用内置浏览器时，把链接显示给用户。'
+  : '能在自己的浏览器面板里打开网页时，在那里打开此地址，后续操作复用同一个标签页；否则把链接显示给用户。'}`
 const newer = (a, b) => {
   const parts = value => String(value ?? '').split(/[.-]/).map(part => Number.parseInt(part, 10) || 0)
   const [x, y] = [parts(a), parts(b)]
@@ -125,15 +128,24 @@ function writeCatalog(file, catalog) {
   } catch {}
 }
 
-export function serveLocalMcp({ controller, version, preview, openJevSettings, offerHelp, offerTask, masterName, masterId, authorizeDevice, input = process.stdin, output = process.stdout }) {
+export function serveLocalMcp({ controller, version, preview, jev, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, offerTask, masterName, masterId, authorizeDevice, input = process.stdin, output = process.stdout }) {
   const write = message => output.write(JSON.stringify(message) + '\n')
   const cacheFile = controller.home ? join(controller.home, 'mcp-catalog.json') : null
   let catalog = cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() }, sent = null, inflight = null, lastLookup = 0, lastError = null
-  const signatureOf = tools => [...tools].map(([name, entry]) => `${name}:${entry.devices.join(',')}:${entry.version ?? ''}`).join(';')
+  // Jev on this computer (agent-jev.js) decides whether the tools offer intent and goals; without a control, they do.
+  const jevOn = () => { try { return jev ? jev.status().enabled : true } catch { return false } }
+  const signatureOf = tools => `jev:${jevOn()};` + [...tools].map(([name, entry]) => `${name}:${entry.devices.join(',')}:${entry.version ?? ''}`).join(';')
+  const jevLine = () => {
+    const state = jev.status()
+    if (state.enabled) return 'Jev 增强：已开启（link_computer 和 link_browser 可用 intent 定位控件、用 goals 交给 Jev 完成子目标）。'
+    return `Jev 增强：未开启（${state.reason === 'no-key' ? '还没有 API key：请用户设置环境变量 JEV_API_KEY 或运行 linxiq jev key，不要替用户填写'
+      : state.reason === 'off' ? '用户关闭了它' : state.reason === 'check-failed' ? `key 没有通过检查：${state.check?.error ?? ''}` : '正在检查 key'}）。用 element_token 或 ref 直接操作。`
+  }
+  const toolsChanged = () => { if (sent !== null && signatureOf(catalog.tools) !== sent) write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }) }
   // Tool calls in flight by the Agent's request id, for notifications/cancelled.
   const calls = new Map()
   const operators = new Map()
-  let assistant, clientConversation
+  let assistant, agentId, clientConversation
   function operatorFor(conversation) {
     const id = conversation?.id ?? ''
     let operator = operators.get(id)
@@ -222,7 +234,7 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, o
     return [
       { name: `${PREFIX}devices`, description: 'List the devices of the linxiq account and the connectors each offers: computer on a linxiq computer, and browser on each of its browsers with the linxiq extension, named <computer>/<browser> (example-pc/Edge). Pass a device name to the other link_* tools.', inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Look again now instead of using the list from the last 30 seconds.' } }, additionalProperties: false } },
       ...(controller.assist ? [ASSIST_TOOL] : []),
-      ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，或返回可在 Codex 内置浏览器打开的预览地址。',
+      ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
         inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' } }, required: ['device'], additionalProperties: false } }] : []),
       ...[card].map(({ tool, devices }) => ({
         name: SHOW_CARD,
@@ -231,7 +243,7 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, o
       })),
       ...[...catalog.tools].filter(([name]) => name !== SHOW_CARD).map(([name, entry]) => {
         const { devices } = entry
-        const tool = describeAgentTool(entry.tool)
+        const tool = describeAgentTool(entry.tool, { jev: jevOn() })
         return {
           name: `${PREFIX}${name}`,
           description: `On a linxiq device (${devices.join(', ') || 'use link_devices to choose a target'}): ${tool.description}`,
@@ -263,7 +275,7 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, o
       if (device.harnessVersion || !['darwin', 'win32', 'linux'].includes(device.platform)) throw new Error('请选择装有 linxiq 的电脑')
       if (signal.aborted) throw signal.reason
       const opened = await preview.open(device)
-      return { content: [{ type: 'text', text: opened.url ? previewAddress(opened.url) : '已请求本机 linxiq 客户端打开仅查看窗口。' }] }
+      return { content: [{ type: 'text', text: opened.url ? previewAddress(opened.url, agentId) : '已请求本机 linxiq 客户端打开仅查看窗口。' }] }
     }
     if (name === ASSIST && controller.assist) {
       if (typeof args.end === 'string' && args.end) {
@@ -305,7 +317,9 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, o
       const text = devices.length
         ? devices.map(device => `${device.name} (${device.platform}, ${device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`).join('\n')
         : 'No linxiq device is online in this account.'
-      return { content: [{ type: 'text', text }] }
+      // Jev may have been turned on or off here since the tools were listed.
+      toolsChanged()
+      return { content: [{ type: 'text', text: jev ? `${text}\n${jevLine()}` : text }] }
     }
     if (name === SHOW_CARD) {
       const { target, component, ...rest } = args
@@ -399,7 +413,7 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, o
           : surface === 'local' ? '主控与目标为同一设备，求助已合并到本机。' : '主控端查看器暂不可用，用户仍可从目标电脑本机接手。' })
       } else await clearPreparing()
       const url = signal.aborted ? undefined : await operation?.link()
-      if (url) content.push({ type: 'text', text: previewAddress(url) })
+      if (url) content.push({ type: 'text', text: previewAddress(url, agentId) })
       return { content, ...(result.isError ? { isError: true } : {}) }
     } catch (error) {
       await clearPreparing()
@@ -417,12 +431,13 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, o
     try {
       if (method === 'initialize') {
         void discover().catch(() => {})
-        const client = String(params?.clientInfo?.name ?? '').trim()
-        if (client) assistant = ASSISTANTS[client.toLowerCase()] ?? client.slice(0, 40)
+        if (params?.clientInfo?.name) ({ name: agentId, label: assistant } = agentFromClient(params.clientInfo))
         clientConversation = conversationInfo(params._meta?.['linxiq.com/conversation'])
-        const instructions = 'linxiq: operate the computers and browsers of your account. Call link_devices first.'
+        // Jev may come on now (a key the service accepts, agent-jev.js): the tools then offer intent and goals.
+        if (jev) void jev.check().then(toolsChanged, () => {})
+        const instructions = 'linxiq: operate the computers and browsers of your account. Call link_devices first. The linxiq skill, when installed, has the full guide.'
           + (controller.assist ? ' To help someone else, link_assist connects once with the device code and password (or the assist code) the user gives you.' : '')
-          + (preview ? ' 开始桌面操作前调用 link_preview。如果返回本地预览地址，Codex 桌面端可以用内置浏览器打开并复用同一个标签页。' : '')
+          + (preview ? ` 开始桌面操作前调用 link_preview：返回本地预览地址时，${agentId === 'codex' ? '用 Codex 桌面端的内置浏览器' : '在你自己的浏览器面板里'}打开并复用同一个标签页，否则把链接给用户。` : '')
         return write({ jsonrpc: '2.0', id, result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : MCP_PROTOCOL_VERSION, capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'linxiq', version }, instructions } })
       }
       if (method === 'ping') return write({ jsonrpc: '2.0', id, result: {} })
@@ -447,6 +462,8 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, o
     }
   }
 
+  const jevWatch = jev ? setInterval(() => { void jev.check().then(toolsChanged, () => {}) }, 60_000) : null
+  jevWatch?.unref?.()
   const lines = createInterface({ input, crlfDelay: Infinity })
   lines.on('line', line => {
     if (!line.trim()) return
@@ -454,5 +471,5 @@ export function serveLocalMcp({ controller, version, preview, openJevSettings, o
     try { message = JSON.parse(line) } catch { return write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) }
     void handle(message)
   })
-  return new Promise(done => lines.once('close', () => { void farewell().finally(done) }))
+  return new Promise(done => lines.once('close', () => { if (jevWatch) clearInterval(jevWatch); void farewell().finally(done) }))
 }

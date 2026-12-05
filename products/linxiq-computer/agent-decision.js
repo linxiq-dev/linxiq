@@ -19,10 +19,13 @@ const browserGoals = { ...goals, items: { ...goals.items, properties: { ...goals
   properties: { text: { type: 'string' }, url: { type: 'string' }, selector: { type: 'string' }, load: { type: 'boolean' } },
 } } } }
 
-/** These fields belong to the MCP controller's schema, independent of the target's version. */
-export function describeAgentTool(tool) {
+/**
+ * These fields belong to the MCP controller's schema, independent of the target's version. They are offered only
+ * while Jev is on for this computer (agent-jev.js): without it an Agent would only be told to turn it on.
+ */
+export function describeAgentTool(tool, { jev = true } = {}) {
   const schema = tool.inputSchema
-  if (!schema?.properties || !['computer', 'browser'].includes(tool.name)) return tool
+  if (!jev || !schema?.properties || !['computer', 'browser'].includes(tool.name)) return tool
   const properties = { ...schema.properties }
   const computer = tool.name === 'computer'
   if (Array.isArray(properties.action?.enum)) {
@@ -84,7 +87,9 @@ export function callAgentTool({ toolName, args, target, invoke, openJevSettings,
     const settingsStore = openJevSettings?.() ?? new JevSettingsStore()
     const settings = settingsStore.read()
     if (!settings.enabled || settings.provider !== 'jev' || !settings.apiKey) {
-      throw new Error('请在本机 DSH 的「设置 → 决策」中启用 Jev，或通过 DSH_JEV_CONFIG 指定独立的 Jev 配置文件。')
+      throw new Error(settings.apiKey
+        ? 'Jev 增强没有开启：请用户在灵栖的 设置 → Agent 接入 → Jev 增强 里打开，或运行 linxiq jev on。没有它时，用 element_token 或 ref 直接操作。'
+        : 'Jev 增强还没有 API key：请用户设置环境变量 JEV_API_KEY，或运行 linxiq jev key 把 key 存进密钥文件（也可以在灵栖的 设置 → Agent 接入 里填写），不要替用户填写。没有它时，用 element_token 或 ref 直接操作。')
     }
     const decideOnSurface = surface === 'desktop' ? decideDesktop : decideBrowser
     return decideOnSurface({ args, target, invoke, settingsStore, signal })

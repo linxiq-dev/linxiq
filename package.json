@@ -13,7 +13,7 @@
     "build": "pnpm build:computer && pnpm build:browser && pnpm build:agent",
     "build:computer": "node products/linxiq-computer/build.mjs",
     "build:browser": "node products/linxiq-browser/build.mjs",
-    "build:agent": "node products/linxiq-computer/agent-plugin/build.mjs",
+    "build:agent": "node products/linxiq-computer/agent-cli/build.mjs",
     "sdk:prepare": "node scripts/sdk-prepare.mjs"
   },
   "devDependencies": {

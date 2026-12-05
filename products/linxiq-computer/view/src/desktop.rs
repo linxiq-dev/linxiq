@@ -2,7 +2,7 @@
 use crate::gfx::{self, Blank, Gfx};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
 use crate::stream::emit;
-use crate::{assist::Assist, browsers::Browsers, manage::Manage, signin::SignIn};
+use crate::{agents::Agents, assist::Assist, browsers::Browsers, manage::Manage, signin::SignIn};
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Button, Layout, RichText, Ui};
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 9] = [
+const SECTIONS: [(&str, &str, Icon); 10] = [
     ("account", "账户", Icon::Person),
     ("assist", "远程协助", Icon::Assist),
     ("clients", "设备与客户端", Icon::Computer),
@@ -23,6 +23,7 @@ const SECTIONS: [(&str, &str, Icon); 9] = [
     ("invites", "邀请注册", Icon::Ticket),
     ("access", "本机接入", Icon::Shield),
     ("browsers", "浏览器管理", Icon::Browser),
+    ("agents", "Agent 接入", Icon::Agent),
     ("general", "通用", Icon::Settings),
     ("about", "关于与诊断", Icon::Info),
 ];
@@ -98,6 +99,7 @@ pub struct Desktop {
     confirm_disconnect: bool,
     account: SignIn,
     browsers: Browsers,
+    agents: Agents,
     /// 设备与客户端、组织、邀请注册 (whichever of them is open).
     manage: Manage,
     assist: Assist,
@@ -136,6 +138,7 @@ impl Desktop {
             confirm_disconnect: false,
             account: SignIn::new(),
             browsers: Browsers::default(),
+            agents: Agents::default(),
             manage: Manage::new("clients"),
             assist: Assist::default(),
             assist_code: String::new(),
@@ -176,6 +179,9 @@ impl Desktop {
         }
         if page == "browsers" {
             self.browsers = Browsers::default();
+        }
+        if page == "agents" {
+            self.agents = Agents::default();
         }
         if page == "assist" {
             self.assist = Assist::default();
@@ -218,6 +224,7 @@ impl Desktop {
             Some("panel") if message["tab"] == self.page => match self.page.as_str() {
                 "account" => self.account.line(message["data"].clone()),
                 "browsers" => self.browsers.line(message["data"].clone()),
+                "agents" => self.agents.line(message["data"].clone()),
                 "clients" | "organizations" | "invites" => self.manage.line(message["data"].clone()),
                 "assist" => self.assist.line(message["data"].clone()),
                 _ => {}
@@ -953,6 +960,7 @@ impl Desktop {
                 }
                 "assist" => self.assist.draw(ui),
                 "browsers" => self.browsers.draw(ui),
+                "agents" => self.agents.draw(ui),
                 "access" => {
                     self.access_row(ui, status);
                     ui.separator();
@@ -1641,6 +1649,20 @@ mod ui_preview {
                     { "site": "douyin.com", "label": "抖音", "has": { "edge": 18, "chrome": 0 } },
                     { "site": "xiaohongshu.com", "label": "小红书", "has": { "edge": 12, "chrome": 12 } },
                     { "site": "github.com", "label": "GitHub", "has": { "edge": 0, "chrome": 0 } }] }),
+            "agents" => json!({ "type": "state", "skill": true, "notice": "Codex 已接入。在 Agent 里重新加载 MCP（或重启它）后生效。",
+                "agents": [
+                    { "id": "claude-code", "name": "Claude Code", "detected": true, "ready": true, "mcp": { "state": "ours" }, "skills": [{ "state": "ours" }] },
+                    { "id": "codex", "name": "Codex", "detected": true, "ready": false, "stale": true, "mcp": { "state": "stale" }, "skills": [{ "state": "missing" }] },
+                    { "id": "cursor", "name": "Cursor", "detected": true, "ready": false, "mcp": { "state": "missing" }, "skills": [{ "state": "missing" }] },
+                    { "id": "antigravity", "name": "Antigravity", "detected": true, "ready": false, "mcp": { "state": "missing" }, "skills": [{ "state": "missing" }] },
+                    { "id": "workbuddy", "name": "WorkBuddy", "detected": true, "ready": false, "mcp": { "state": "manual" }, "skills": [{ "state": "missing" }] },
+                    { "id": "windsurf", "name": "Windsurf", "detected": false, "ready": false, "mcp": { "state": "missing" }, "skills": [{ "state": "missing" }] }],
+                "shared": { "dir": "~/.agents/skills/linxiq", "state": "ours" },
+                "config": { "mcpServers": { "linxiq": { "command": "/Users/me/.local/bin/linxiq", "args": ["mcp"] } } },
+                "prompt": "请把你自己接入灵栖（linxiq）……",
+                "jev": { "enabled": true, "choice": null, "available": true, "reason": null, "key": { "source": "env", "detail": "JEV_API_KEY" },
+                    "check": { "ok": true, "at": "2026-12-05T08:00:00Z" }, "endpoint": "https://api.typesafe.ai/v1/systemone", "model": "jev-1.14.0",
+                    "help": { "env": "setx JEV_API_KEY \"<你的 Jev API key>\"" } } }),
             _ => Value::Null,
         }
     }
@@ -1665,6 +1687,9 @@ mod ui_preview {
         }
         if page == "browsers" {
             desktop.browsers.line(panel(page));
+        }
+        if page == "agents" {
+            desktop.agents.line(panel(page));
         }
         if page == "assist" {
             desktop.assist.line(panel(page));
@@ -1726,12 +1751,18 @@ mod ui_preview {
                     "assist": { "available": true, "code": "482 913 576", "enabled": true, "sessions": 0 } });
                 desktop.state["devices"] = json!([]);
             });
-            for page in ["clients", "organizations", "browsers"] {
+            for page in ["clients", "organizations", "browsers", "agents"] {
                 render(&format!("{page}-tall"), page, dark, 900.0);
             }
+            render_with("agents-nokey", "agents", dark, egui::vec2(760.0, 1300.0), |desktop| {
+                let mut state = panel("agents");
+                state["jev"] = json!({ "enabled": false, "choice": null, "reason": "no-key", "key": null,
+                    "help": { "env": "setx JEV_API_KEY \"<你的 Jev API key>\"" } });
+                desktop.agents.line(state);
+            });
             render_with("clients-share", "clients", dark, egui::vec2(760.0, 900.0), |desktop| desktop.manage.preview_share("home", "org"));
             // The window's smallest size.
-            for page in ["clients", "organizations", "invites", "browsers"] {
+            for page in ["clients", "organizations", "invites", "browsers", "agents"] {
                 render_with(&format!("{page}-narrow"), page, dark, egui::vec2(560.0, 900.0), |_| {});
             }
         }

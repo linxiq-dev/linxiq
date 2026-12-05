@@ -7,7 +7,7 @@
  * connector implementations. Drivers (Cua, dsh-screen) stay separate installs.
  */
 import { build } from 'esbuild'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildHudPage } from './hud/build.mjs'
@@ -86,6 +86,14 @@ const forbidden = [...modules].map(path => path.replaceAll('\\', '/')).filter(pa
 if (forbidden.length) throw new Error(`DSH dependencies in the linxiq computer build:\n${forbidden.join('\n')}`)
 
 for (const file of result.outputFiles) writeFileSync(file.path, file.contents)
+// Next to the runtime, for whatever ships it (installers, the app, the Agent CLI package): the live preview page an
+// Agent's `linxiq mcp` serves (agent-preview.js) and the linxiq skill `linxiq agent setup` installs (agent-setup.js).
+const beside = dirname(outfile)
+rmSync(join(beside, 'preview'), { recursive: true, force: true })
+cpSync(join(here, 'agent-cli/preview'), join(beside, 'preview'), { recursive: true })
+cpSync(join(root, 'core/sdk/device/live-video.js'), join(beside, 'preview/live-video.js'))
+rmSync(join(beside, 'skills/linxiq'), { recursive: true, force: true })
+cpSync(join(here, 'agent-skill/linxiq'), join(beside, 'skills/linxiq'), { recursive: true })
 if (process.env.LINXIQ_BUILD_METAFILE) {
   writeFileSync(resolve(process.env.LINXIQ_BUILD_METAFILE), JSON.stringify(result.metafile, null, 2) + '\n')
 }

@@ -63,6 +63,16 @@ if (-not $Runtime) {
 }
 if (-not (Test-Path $Runtime)) { throw "No runtime at $Runtime" }
 Copy-Item $Runtime (Join-Path $stage 'linxiq.mjs')
+# Beside the runtime (build.mjs writes them there): the live preview page of an Agent's `linxiq mcp` and the linxiq
+# skill `linxiq agent setup` installs into Agents.
+foreach ($name in 'preview', 'skills') {
+  $from = Join-Path (Split-Path -Parent $Runtime) $name
+  if (-not (Test-Path $from)) { throw "No $name next to $Runtime (products/linxiq-computer/build.mjs writes it)" }
+  Copy-Item $from (Join-Path $stage $name) -Recurse -Force
+}
+# The linxiq command for terminals (installer.nsi puts bin on the PATH): this install's Node and runtime.
+New-Item -ItemType Directory -Force (Join-Path $stage 'bin') | Out-Null
+Set-Content -Encoding ASCII -Path (Join-Path $stage 'bin\linxiq.cmd') -Value "@echo off`r`n`"%~dp0..\node\node.exe`" `"%~dp0..\linxiq.mjs`" %*"
 
 # The browser extension linxiq installs into the browsers here (browser-install.js): built where its development
 # key is (products/linxiq-browser/build.mjs, so it keeps its ID) and passed in like the runtime.

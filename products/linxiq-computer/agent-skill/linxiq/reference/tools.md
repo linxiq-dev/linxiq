@@ -1,0 +1,71 @@
+# linxiq tools: arguments at a glance
+
+Every `link_*` tool takes `device` (a name from `link_devices`) and, optionally, `task` (one sentence shown on the
+controlled screen), `conversation: { id, title, goal }` and `plannedApps: ["微信", "Edge"]`. The tool descriptions
+from the MCP server are authoritative; this page is a reminder.
+
+## link_devices
+
+`{ refresh?: true }` — the computers, their browsers (`<computer>/<browser>`), each one's tools, and whether
+Jev 增强 is on.
+
+## link_computer (desktop; Windows UI Automation / macOS accessibility)
+
+`{ action, args }` — `action` is a driver tool:
+
+| action | args |
+|---|---|
+| `list_windows` | `{ app? }` → pid, window_id |
+| `launch_app` | `{ name }` or `{ path }` |
+| `get_window_state` | `{ pid, window_id, query?, since?: "latest" }` → rows `[N]`, token `<snapshot_id>:N`, screenshot |
+| `run_steps` | `{ pid, window_id, steps: [{ tool, args }], observe? }` — click, set_value, type_text, press_key, hotkey, scroll, drag |
+| `click` / `double_click` / `right_click` | `{ pid, window_id, element_token }` or `{ x, y }` (pixels of the latest screenshot) |
+| `set_value` / `type_text` / `press_key` / `hotkey` | `{ …, value }` / `{ text }` / `{ key }` / `{ keys: ["ctrl","s"] }` |
+| `zoom` | `{ pid, window_id, x1, y1, x2, y2 }` (at most 500 px wide) |
+| `bring_to_front`, `maximize`, `verify_state` | `{ pid, window_id }` |
+| `handoff` | `{ reason }` — ask the person to do a step (sign-in, captcha, payment) |
+| `control` | `{ waitMs }` — wait for the person to hand back after taking over |
+| `find` / `goals` (Jev on) | `{ pid, window_id, intent }` / `{ pid, window_id, goals: [{ goal, values?, allowIrreversible? }] }` |
+
+## link_browser (a browser with the linxiq extension)
+
+`{ session, action, … }` — one `session` name per task (a tab in your own tab group).
+
+| action | arguments |
+|---|---|
+| `open` | `url` → snapshot with refs (`@e1`) |
+| `snapshot` / `text` / `screenshot` | — (`text` with `tabId` reads another tab without switching) |
+| `click` / `fill` / `press` | `ref` (and `text` for fill, `key` for press) |
+| `find` | `query` (words of a label) → refs |
+| `steps` | `steps: [{ action, … }]` up to 20; end with a `wait` for the text or URL you expect |
+| `wait` | `waitFor: { text } | { url } | { selector } | { load: true }` |
+| `upload` | `ref`, `files: [absolute paths on that computer]` |
+| `dialog` | `accept`, `text` |
+| `tabs` / `switch` / `close` / `downloads` | — / `tabId` / — / `waitMs` |
+| `handoff` | `reason` |
+| `intent` / `goals` (Jev on) | `intent` on find, click, fill and steps; `goals: [{ goal, expect? }]` |
+
+## link_command
+
+`{ command, cwd?, shell?: "powershell" | "sh" | "default", timeoutMs? }` → exit code, stdout, stderr. One command
+that waits for a long job is better than many short polls.
+
+## link_files
+
+Read, write, list, move and delete files on that computer with the person's rights; see the tool's own description
+for the operations it offers.
+
+## show_card
+
+`{ target: "screen:<computer>", … }` — `catalog: true` first; then publish a card with `id` and `tree`, update with
+`treePatch`, `wait` for an action, `close`. Receipts: `published` (stored), `shown` (drawn on the screen).
+
+## link_preview
+
+`{ device }` — a read-only live view before desktop work: a window opened by this computer's linxiq, or a local
+link to open in your browser panel (or to give the user).
+
+## link_assist
+
+`{ code, password }` or `{ code }` (one-time assist code) — connect once to someone else's computer;
+`{ end: <grantId> }` to end it.

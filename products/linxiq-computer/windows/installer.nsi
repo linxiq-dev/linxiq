@@ -13,6 +13,7 @@
 
 Unicode true
 !include "MUI2.nsh"
+!include "WinMessages.nsh"
 ; linxiq's icon (brand/, make-icons.py) for the installer and the uninstaller.
 !define MUI_ICON "${__FILEDIR__}\..\brand\generated\linxiq.ico"
 !define MUI_UNICON "${__FILEDIR__}\..\brand\generated\linxiq.ico"
@@ -81,6 +82,17 @@ Section "linxiq"
   File /r "${STAGE}\browser-extension"
   File /r "${STAGE}\node"
   RMDir /r "$INSTDIR\extension"
+  ; Beside the runtime: an Agent's live preview page and the linxiq skill (`linxiq agent setup`), and the linxiq command.
+  RMDir /r "$INSTDIR\preview"
+  RMDir /r "$INSTDIR\skills"
+  File /r "${STAGE}\preview"
+  File /r "${STAGE}\skills"
+  File /r "${STAGE}\bin"
+  ; $INSTDIR\bin on the machine PATH, once. The value is read and written as it is in the registry (REG_EXPAND_SZ,
+  ; %SystemRoot% kept): .NET's SetEnvironmentVariable would store it expanded as REG_SZ.
+  nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$k=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment',$$true); $$p=[string]$$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$d='$INSTDIR\bin'; if (-not (($$p -split ';') -contains $$d)) { $$k.SetValue('Path',($$p.TrimEnd(';')+';'+$$d),[Microsoft.Win32.RegistryValueKind]::ExpandString) }; $$k.Close()"`
+  Pop $0
+  SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
 
   CreateDirectory "${HOME}"
   CreateDirectory "${HOME}\service"
@@ -221,6 +233,10 @@ Section "Uninstall"
     Delete "${HOME}\service\sas-policy-before.txt"
   sasRestored:
   Delete "$SMPROGRAMS\灵栖 linxiq.lnk"
+  ; $INSTDIR\bin off the machine PATH again (read and written as it is, as the install did).
+  nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$k=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment',$$true); $$p=[string]$$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$d='$INSTDIR\bin'; $$k.SetValue('Path',((($$p -split ';') | Where-Object { $$_ -and $$_ -ne $$d }) -join ';'),[Microsoft.Win32.RegistryValueKind]::ExpandString); $$k.Close()"`
+  Pop $0
+  SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
   Delete "${HOME}\install.json"
   RMDir /r "${HOME}\device-drivers"
   RMDir /r "$INSTDIR"

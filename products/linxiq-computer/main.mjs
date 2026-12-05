@@ -36,7 +36,7 @@ import { supervise } from './daemon.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { tmpdir } from 'node:os'
 import { hostname, homedir, platform } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -100,8 +100,13 @@ import { assistCredentials, assistMessage, endAssist, incomingInvites, redeemAss
 import { bindDeviceContinuity } from './device-continuity.js'
 import { InputLock } from './input-lock.js'
 import { setForegroundGuard } from '../../core/sdk/desktop/index.js'
-import { JevSettingsStore, jevConfigFile } from '../../core/sdk/device/jev-settings.js'
+import { jevConfigFile } from '../../core/sdk/device/jev-settings.js'
+import { AGENT_NAME, agentFromClient } from './agent-names.js'
+import { createJevControl, jevKeyHelp } from './agent-jev.js'
+import { agentContext, manualConfig, refreshSkills, removeAgent, removeShared, scanAgents, setupAgent, setupShared, skillSourceNear } from './agent-setup.js'
+import { createAgentsPage } from './agents-window.js'
 import { connect as connectSocket } from 'node:net'
+import { spawn } from 'node:child_process'
 import { managedDeviceDrivers, DEVICE_DRIVER_VERSIONS } from './computer/drivers.js'
 import { installManagedDeviceDrivers } from './computer/install-drivers.mjs'
 import driverPackage from './computer/driver-deps/package.json' with { type: 'json' }
@@ -114,11 +119,12 @@ const SERVICE = process.platform === 'win32' && process.env.LINXIQ_MODE === 'ser
 const LAB = process.env.LINXIQ_MODE === 'lab'
 const labServer = LAB ? new URL(process.env.LINXIQ_SERVER).origin : undefined
 const baseHome = process.env.LINXIQ_HOME || join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME || join(homedir(), '.local/share'), 'linxiq')
-// An Agent's own identity (`--as claude`, `--as codex`): its own controller sign-in in <home>/agents/<name>,
-// apart from the person's linxiq on this computer and from other Agents.
-const AGENT_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/
+// An Agent's own identity: its own controller sign-in in <home>/agents/<name>, apart from the person's linxiq on
+// this computer and from other Agents. `linxiq mcp` names it after the Agent's MCP clientInfo (agent-names.js);
+// `--as <name>` or LINXIQ_AS name it by hand.
+// Every Agent signs in as linxiq-agent. Sign-ins made before as codex or claude-code keep that source: the Server
+// does not change an Agent's source once it has one.
 function linkConnectionSource(agent) {
-  if (agent === 'codex' || agent === 'claude-code') return agent
   return agent ? 'linxiq-agent' : 'linxiq'
 }
 const agentName = (() => { const i = process.argv.indexOf('--as'); return i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined })()
@@ -128,6 +134,8 @@ if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { cons
 const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
 // Keep the user's decision config environment before switching driver state to this runtime's home.
 const jevEnvironment = { DSH_HOME: process.env.DSH_HOME, DSH_JEV_CONFIG: process.env.DSH_JEV_CONFIG }
+/** DSH's decision settings on this computer (its Jev key and endpoint still serve linxiq's Agents), if any. */
+const dshJevFile = () => { try { return jevConfigFile(jevEnvironment) } catch { return undefined } }
 // The device tools keep drivers and settings under DSH_HOME; a runtime keeps them in its own home,
 // apart from any DSH on this computer.
 process.env.DSH_HOME = home
@@ -688,7 +696,7 @@ async function start() {
   const desktopRecents = createDesktopRecents(home, () => hostId, line => console.warn(line))
   const viewer = createDesktopViewer({ controller: desktopController, name: settings.name, self: () => hostId, log: line => console.log(line),
     recent: desktopRecents.get, onPresented: desktopRecents.record, localAddresses: iceAddresses })
-  let accountPage, browsersPage
+  let accountPage, browsersPage, agentsPage
   const taskAction = async (id,event,side) => {
     const result = await taskCards.interact(id,event,side)
     const current = taskCards.entry(id)?.[1]
@@ -758,7 +766,7 @@ async function start() {
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
-    pages: { account: () => accountPage, browsers: () => browsersPage, clients: () => accountManage.clients,
+    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites, assist: () => assistHost.page }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
@@ -1233,6 +1241,24 @@ async function start() {
     }
     setTimeout(refreshExtensions, 5_000).unref?.()
   }
+  // The Agent 接入 page and `linxiq control agentSetup|jev`: the person's Agents and Jev, in their own files — on a
+  // service install through the session host of the person signed in to Windows (asPerson), never as SYSTEM.
+  const asThePerson = (name, args, local) => {
+    if (SERVICE && !desktopSession()) throw new RpcError('NO_PERSON', '这台电脑上还没有人登录 Windows：登录后再接入 Agent')
+    return Promise.resolve(asPerson(name, args, local))
+  }
+  control.agentSetup = {
+    agentSetup: params => asThePerson('agents', { ...(params ?? {}), op: params?.op ?? 'list' }, agentsOperation),
+    jev: params => asThePerson('jev', { ...(params ?? {}), op: params?.op ?? 'status' }, jevOperation),
+  }
+  agentsPage = createAgentsPage({ agents: args => control.agentSetup.agentSetup(args), jev: args => control.agentSetup.jev(args),
+    command: linxiqCommand, log: line => console.log(line) })
+  if (!SERVICE && !LAB) writeShim()
+  // The skill copies linxiq installed follow this version; Jev comes on by itself with a key that works.
+  setTimeout(() => {
+    control.agentSetup.agentSetup({ op: 'refresh' }).then(({ updated }) => { if (updated?.length) console.log(`agents: skill updated in ${updated.join(', ')}`) }, () => {})
+    control.agentSetup.jev({ op: 'check' }).catch(() => {})
+  }, 6_000).unref?.()
   control.account = {
     login: ({ account, password: secret, server, name }) => changeAccount(async () => {
       if (settings.server && runtime && !runtime.hostStatus().accountRequired) throw new RpcError('ALREADY_SIGNED_IN', '当前已登录 Remote，请先退出再切换账号')
@@ -1405,7 +1431,7 @@ async function sessionHost() {
   await runSessionHost({
     port, token, role, session: Number(process.env.LINXIQ_SESSION_ID) || null, user,
     folders: role === 'screen' ? {} : { profile: homedir(), desktop: await desktopFolder().catch(() => null) },
-    handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles },
+    handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation },
     log: line => console.log(line),
     // The tray, once per session (it refuses a second copy of itself).
     onReady: () => { if (tray && existsSync(tray)) spawnDetached(tray).catch(error => console.warn(`tray: ${error.message}`)) },
@@ -1495,6 +1521,209 @@ async function target(link, device, connector) {
   const { computer, browser } = await link.resolveBrowser(device)
   return { target: computer, connector: browser.connector }
 }
+/**
+ * The person's own linxiq folder: their Agents' sign-ins and Jev (agent-jev.js). A Windows service install keeps its
+ * runtime in %ProgramData%; the person's is in their %LOCALAPPDATA%, where `linxiq mcp` of their Agents runs too.
+ */
+const personHome = () => process.platform === 'win32' && !LAB
+  ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'linxiq') : baseHome
+
+// The `linxiq` command on macOS and Linux: a small script of linxiq's own in ~/.local/bin, which the running app
+// rewrites when it moves; Agents' MCP settings run it by its absolute path (agent-setup.js).
+const SHIM_MARK = '# linxiq shim'
+const shimFile = () => process.platform === 'win32' ? null : join(homedir(), '.local', 'bin', 'linxiq')
+function ownShim() {
+  const file = shimFile()
+  try { return file && readFileSync(file, 'utf8').includes(SHIM_MARK) ? file : undefined } catch { return undefined }
+}
+function writeShim() {
+  const file = shimFile()
+  if (!file) return
+  const quote = text => `'${String(text).replace(/'/g, `'\\''`)}'`
+  const text = `#!/bin/sh\n${SHIM_MARK}: the linxiq command, written by linxiq (rewritten when the app moves)\nexec ${quote(process.execPath)} ${quote(process.argv[1])} "$@"\n`
+  try {
+    if (existsSync(file)) {
+      const current = readFileSync(file, 'utf8')
+      if (!current.includes(SHIM_MARK) || current === text) return
+    }
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(`${file}.tmp`, text, { mode: 0o755 })
+    renameSync(`${file}.tmp`, file)
+  } catch (error) { console.warn(`linxiq command: could not write ${file}: ${error.message}`) }
+}
+
+/** How a terminal runs this linxiq: the installed command (Windows bin\\linxiq.cmd, the shim), else Node and the runtime. */
+function linxiqCommand() {
+  const quote = text => /[\s"']/.test(text) ? `"${text}"` : text
+  if (process.platform === 'win32') {
+    const cmd = join(dirname(process.argv[1]), 'bin', 'linxiq.cmd')
+    return existsSync(cmd) ? quote(cmd) : `${quote(process.execPath)} ${quote(process.argv[1])}`
+  }
+  return ownShim() ?? `${quote(process.execPath)} ${quote(process.argv[1])}`
+}
+
+/** Setting up the person's Agents (agent-setup.js): their home folder, this linxiq's runtime and skill. */
+const agentSetupContext = () => agentContext({ home: homedir(), shim: ownShim(), skillSource: skillSourceNear(process.argv[1]) })
+
+/** The Agent 接入 operations; run as the person (a service install runs them in the person's session host). */
+function agentsOperation({ op = 'list', id, mcp = true, skills = true } = {}) {
+  const ctx = agentSetupContext()
+  if (op === 'list') return scanAgents(ctx)
+  if (op === 'setup') {
+    const ids = id ? [id] : scanAgents(ctx).agents.filter(agent => agent.detected).map(agent => agent.id)
+    const results = ids.map(each => setupAgent(ctx, each, { mcp: mcp !== false, skills: skills !== false }))
+    let shared
+    if (skills !== false) { try { shared = setupShared(ctx) } catch (error) { shared = { error: error.message } } }
+    return { ...scanAgents(ctx), results, ...(shared?.error ? { sharedError: shared.error } : {}) }
+  }
+  if (op === 'remove') return removeAgent(ctx, id)
+  if (op === 'shared') return setupShared(ctx)
+  if (op === 'unshare') return removeShared(ctx)
+  if (op === 'config') return manualConfig(ctx)
+  if (op === 'refresh') return { updated: refreshSkills(ctx) }
+  throw new Error(`Unknown Agent operation ${op}`)
+}
+
+/** Jev for the person's Agents (agent-jev.js); run as the person like agentsOperation. */
+async function jevOperation({ op = 'status', key } = {}) {
+  const jev = createJevControl({ home: personHome(), dshFile: dshJevFile() })
+  const withHelp = state => ({ ...state, help: jevKeyHelp({ keyFile: state.files?.key }) })
+  if (op === 'status') return withHelp(jev.status())
+  if (op === 'on') return withHelp(jev.setEnabled(true))
+  if (op === 'off') return withHelp(jev.setEnabled(false))
+  if (op === 'auto') { jev.resetChoice(); return withHelp(await jev.check()) }
+  if (op === 'check') return withHelp(await jev.check())
+  if (op === 'test') return withHelp(await jev.check({ force: true }))
+  if (op === 'key') { jev.saveKey(key); return withHelp(await jev.check({ force: true })) }
+  if (op === 'clearKey') return withHelp(jev.clearKey())
+  throw new Error(`Unknown Jev operation ${op}`)
+}
+
+/**
+ * `linxiq mcp` without --as: the Agent says who it is in its first message (MCP initialize, clientInfo), which names
+ * its own sign-in (agent-names.js). The MCP server then runs as `linxiq mcp --as <name>` in a child process: the
+ * Agent's home, settings and caches are chosen when this module loads. The first message goes to it as it came.
+ */
+function launchAgentMcp() {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let launched = false
+    const launch = () => {
+      launched = true
+      process.stdin.off('data', onData)
+      const buffered = Buffer.concat(chunks)
+      const end = buffered.indexOf(10)
+      let clientInfo
+      try { clientInfo = JSON.parse(buffered.subarray(0, end < 0 ? buffered.length : end).toString('utf8'))?.params?.clientInfo } catch {}
+      const agent = agentFromClient(clientInfo)
+      const child = spawn(process.execPath, [process.argv[1], 'mcp', '--as', agent.name], { stdio: ['pipe', 'inherit', 'inherit'], windowsHide: true })
+      child.stdin.on('error', () => {})
+      child.once('error', reject)
+      child.once('exit', (code, signal) => resolve(code ?? (signal ? 1 : 0)))
+      child.stdin.write(buffered)
+      process.stdin.pipe(child.stdin)
+    }
+    const onData = chunk => {
+      chunks.push(chunk)
+      if (chunk.includes(10) || chunks.reduce((size, part) => size + part.length, 0) > 1 << 20) launch()
+    }
+    process.stdin.on('data', onData)
+    process.stdin.once('end', () => { if (!launched) chunks.length ? launch() : resolve(0) })
+  })
+}
+
+const USAGE = `linxiq — 灵栖
+
+  login | logout | join                 登录、退出、加入账号（本机设备）
+  status | start | daemon | drivers     运行状态、启动、后台运行、桌面驱动
+  assist [<设备码> [<临时密码>]]          连接别人的电脑做远程协助
+  connect [--as <名称>]                  主控登录（--as：某个 Agent 自己的身份）
+  devices | tools | call | screen | view | update | reload    以主控身份操作设备
+  mcp [--as <名称>]                      给 Agent 用的 MCP 服务（不带 --as 时按 Agent 自报的名字区分身份）
+
+  agent list [--json]                    这台电脑上的 Agent，以及灵栖在其中的接入状态
+  agent setup [--agent <id>]... [--mcp-only | --skills-only]
+                                         为 Agent 写入灵栖的 MCP 服务和 linxiq skill（默认：检测到的全部）
+  agent remove <id> | --shared           移除灵栖的 MCP 服务和 skill（--shared：~/.agents/skills 里的通用 skill）
+  agent config                           其他 Agent 手动添加用的 MCP 配置和 skill 位置
+
+  jev [status]                           Jev 增强的状态：开或关、key 从哪来、上次检查
+  jev on | off | auto                    打开、关闭、恢复默认（有可用的 key 就开）
+  jev test                               立即用 key 检查决策服务
+  jev key [--clear]                      保存 key 到本机密钥文件（在提示处粘贴，或从标准输入传入）
+
+  browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]
+  control <method> [<json>]              托盘的控制管道`
+
+const AGENT_STATES = { missing: '未接入', ours: '已接入', stale: '需要更新', foreign: '有同名的其他条目，没动', manual: '需手动添加', invalid: '配置文件读不出' }
+
+async function agentCommand() {
+  const [sub = 'list', target] = positional
+  const json = process.argv.includes('--json')
+  const ids = process.argv.flatMap((value, i, all) => value === '--agent' && all[i + 1] ? [all[i + 1]] : [])
+  const mcp = !process.argv.includes('--skills-only'), skills = !process.argv.includes('--mcp-only')
+  const skillText = rows => rows.map(skill => `${skill.dir}（${AGENT_STATES[skill.state]}）`).join('，')
+  const line = agent => `${agent.detected ? '●' : '○'} ${agent.name} (${agent.id})\n    MCP：${AGENT_STATES[agent.mcp.state]}${agent.mcp.file ? `  ${agent.mcp.file}` : ''}\n    skill：${skillText(agent.skills)}${agent.problems?.length ? `\n    问题：${agent.problems.join('；')}` : ''}`
+  try {
+    if (sub === 'list') {
+      const scan = agentsOperation({ op: 'list' })
+      if (json) return console.log(JSON.stringify(scan, null, 2))
+      const shown = scan.agents.filter(agent => agent.detected || agent.mcp.state !== 'missing' && agent.mcp.state !== 'manual' || agent.skills.some(skill => skill.state !== 'missing'))
+      console.log(shown.length ? shown.map(line).join('\n') : '没有检测到已知的 Agent（linxiq agent config 给出手动添加的配置）')
+      console.log(`通用 skill：${scan.shared.dir}（${AGENT_STATES[scan.shared.state]}）`)
+      if (!scan.skill) console.log('注意：这个 linxiq 没有带 skill（SKILL.md），只能写 MCP 服务')
+      return
+    }
+    if (sub === 'setup') {
+      const done = ids.length ? ids.map(id => agentsOperation({ op: 'setup', id, mcp, skills })) : [agentsOperation({ op: 'setup', mcp, skills })]
+      const rows = done.flatMap(result => result.results ?? [])
+      if (json) return console.log(JSON.stringify(rows, null, 2))
+      if (!rows.length) console.log('没有检测到已知的 Agent；通用 skill 已装好。其他 Agent 用 linxiq agent config 的配置手动添加。')
+      for (const row of rows) console.log(line(row))
+      const sharedError = done.find(result => result.sharedError)?.sharedError
+      if (sharedError) console.log(`通用 skill：${sharedError}`)
+      console.log('在这些 Agent 里重新加载 MCP 服务（或重启它们）后生效。')
+      if (rows.some(row => row.problems?.length)) process.exitCode = 1
+      return
+    }
+    if (sub === 'remove') {
+      if (process.argv.includes('--shared')) { agentsOperation({ op: 'unshare' }); return console.log('已移除通用 skill。') }
+      if (!target) fail('Usage: linxiq agent remove <id> | --shared')
+      return console.log(line(agentsOperation({ op: 'remove', id: target })))
+    }
+    if (sub === 'config') return console.log(JSON.stringify(agentsOperation({ op: 'config' }), null, 2))
+    if (sub === 'refresh') return console.log(JSON.stringify(agentsOperation({ op: 'refresh' }), null, 2))
+    fail('Usage: linxiq agent list | setup [--agent <id>]... | remove <id> | config')
+  } catch (error) { fail(error.message) }
+}
+
+const readStdin = async () => { let text = ''; for await (const chunk of process.stdin) text += chunk; return text }
+
+async function jevCommand() {
+  const [sub = 'status', extra] = positional
+  const json = process.argv.includes('--json')
+  const show = state => {
+    if (json) return console.log(JSON.stringify(state, null, 2))
+    const why = { 'no-key': '还没有 API key', off: '你关闭了它', 'check-failed': 'key 没有通过检查', 'not-checked': '还没检查 key' }[state.reason]
+    const from = { env: `环境变量 ${state.key?.detail}`, 'env-file': `JEV_API_KEY_FILE 指向的 ${state.key?.detail}`, file: `密钥文件 ${state.key?.detail}`, dsh: `DSH 的设置 ${state.key?.detail}` }[state.key?.source]
+    console.log(`Jev 增强：${state.enabled ? '已开启' : `未开启${why ? `（${why}）` : ''}`}${state.choice === null ? '，默认' : state.choice ? '，你打开的' : ''}`)
+    console.log(`key：${from ?? '没有'}`)
+    if (state.check) console.log(`上次检查：${state.check.ok ? '可用' : `不可用（${state.check.error}）`}，${state.check.at}`)
+    console.log(`决策服务：${state.endpoint}（${state.model}）`)
+    if (!state.key) console.log(`添加 key（二选一）：\n  ${state.help.env}\n  ${state.help.file}\n  或 ${state.help.fileVariable}`)
+  }
+  try {
+    if (sub === 'key') {
+      if (process.argv.includes('--clear')) return show(await jevOperation({ op: 'clearKey' }))
+      if (extra) fail('不要把 key 写在命令行里（会留在命令历史中）：运行 linxiq jev key 后在提示处粘贴，或从标准输入传入')
+      const key = process.stdin.isTTY ? await ask('Jev API key（粘贴后回车，不会显示）：', { hidden: true }) : (await readStdin()).trim()
+      return show(await jevOperation({ op: 'key', key }))
+    }
+    if (!['status', 'on', 'off', 'auto', 'test'].includes(sub)) fail('Usage: linxiq jev [status | on | off | auto | test | key [--clear]]')
+    show(await jevOperation({ op: sub }))
+  } catch (error) { fail(error.message) }
+}
+
 const command = process.argv[2]
 if (command === 'login' || command === 'logout') {
   await (command === 'login' ? login() : logout())
@@ -1552,6 +1781,7 @@ else if (command === 'browsers') {
     console.log(JSON.stringify(reply, null, 2))
   } catch (error) { fail(error.message) }
 }
+else if (command === 'mcp' && !agentName) process.exit(await launchAgentMcp())
 else if (command === 'mcp') {
   // This Agent's own controller identity (--as), one connection per device for this process. Devices keep
   // several connections of one identity, so the Agent's other sessions (other processes) do not knock it off.
@@ -1594,11 +1824,12 @@ else if (command === 'mcp') {
     openDesktop: device => requestControl('view', { deviceId: device.deviceId, control: false }, baseHome, 35_000),
     log: line => { if (process.env.LINXIQ_VERBOSE === '1') console.error(line) },
   })
-  const openJevSettings = () => new JevSettingsStore(jevConfigFile(jevEnvironment))
+  // Jev for this Agent's intent and goal calls: the person's choice on this computer, or on with a key that works.
+  const jev = createJevControl({ home: baseHome, dshFile: dshJevFile() })
   try {
     const local = await requestControl('status', {}, baseHome, 750).catch(() => null)
     const localSettings = readSettings(join(baseHome, 'settings.json'))
-    await serveLocalMcp({ version: VERSION, preview, openJevSettings,
+    await serveLocalMcp({ version: VERSION, preview, jev,
       masterName: local?.name || localSettings?.name || hostname(),
       masterId: local?.machineId || localSettings?.machineId,
       offerTask: (device, invitation, group) => requestControl('offerTask', { deviceId:device.deviceId, invitation, group },baseHome,10000),
@@ -1723,4 +1954,7 @@ else if (command === 'reload') await withController(async link => {
   }
   console.log(`${computer.name}/${browser.name}: not back within a minute`); process.exitCode = 1
 })
-else { console.log('Usage: linxiq login | logout | join | replace-device <offline-registration-id> | assist [<code> [<password>]] | start | daemon | status | drivers | connect | devices [--describe] | tools <device> <connector> | call <device> <connector> <tool> [<json>] [--out <dir>] | screen <device> take|release|state [--screen <screen>] [--hold <seconds>] | update <device> <setup.exe> | reload <computer>/<browser> | browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]'); process.exitCode = command ? 1 : 0 }
+else if (command === 'agent') await agentCommand()
+else if (command === 'jev') await jevCommand()
+else if (command === 'help' || command === '--help' || command === '-h') console.log(USAGE)
+else { console.log(USAGE); process.exitCode = command ? 1 : 0 }

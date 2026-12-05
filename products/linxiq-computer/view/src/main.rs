@@ -46,6 +46,7 @@ mod local;
 mod prefs;
 mod signin;
 mod browsers;
+mod agents;
 mod manage;
 mod assist;
 mod banner;

@@ -128,6 +128,7 @@ pub enum Icon {
     Copy,
     Check,
     Assist,
+    Agent,
 }
 
 pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
@@ -297,6 +298,13 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
             for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
                 line(2.1 * sx, 2.1 * sy, 5.1 * sx, 5.1 * sy);
             }
+        }
+        Icon::Agent => {
+            // A spark and a small one: an AI at work.
+            let star = |cx: f32, cy: f32, r: f32, w: f32| vec![at(cx, cy - r), at(cx + w, cy - w), at(cx + r, cy), at(cx + w, cy + w),
+                at(cx, cy + r), at(cx - w, cy + w), at(cx - r, cy), at(cx - w, cy - w), at(cx, cy - r)];
+            painter.line(star(-1.6, 1.4, 6.2, 1.5), stroke);
+            painter.line(star(5.0, -5.0, 2.8, 0.7), stroke);
         }
         Icon::Copy => {
             rect(-4.5, -2.5, 10.5, 10.5, 2.0);

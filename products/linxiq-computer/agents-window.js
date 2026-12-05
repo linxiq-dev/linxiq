@@ -1,0 +1,81 @@
+/**
+ * The Agent 接入 page of the device panel (view/src/agents.rs): the Agents on this computer and linxiq's MCP server
+ * and skill in each (agent-setup.js), the setup for an Agent not listed, the words that have an AI set itself up,
+ * and Jev 增强 (agent-jev.js). Everything is done on the person's click.
+ *
+ *   state   { agents, shared, config, prompt, jev, busy?, notice?, error? }
+ *   actions { type: 'refresh' } | { type: 'setup', id? } | { type: 'remove', id } | { type: 'shared' }
+ *           | { type: 'jev', op: 'on' | 'off' | 'auto' | 'test' | 'key' | 'clearKey', key? }
+ */
+
+/** The words to paste to an AI on this computer so that it sets itself up; `command` runs this linxiq. */
+export function setupPrompt(command) {
+  return [
+    '请把你自己接入灵栖（linxiq），让你能操作我账号里的电脑和浏览器：',
+    `1. 在终端运行：${command} agent setup`,
+    '   它会为这台电脑上的 Agent 写好 linxiq 的 MCP 服务和 linxiq skill，只改 linxiq 自己的条目。',
+    '2. 重新加载你的 MCP 配置（必要时重启你自己），然后调用 link_devices，确认能看到我的设备。',
+    '3. 如果提示还没登录，提醒我在灵栖里登录，不要向我要密码。',
+    '4. Jev 增强是可选的：需要时提醒我设置环境变量 JEV_API_KEY，或在灵栖的 设置 → Agent 接入 里填写，不要向我要 key，也不要替我填写。',
+  ].join('\n')
+}
+
+/**
+ * @param {{ agents: (args: object) => Promise<object>, jev: (args: object) => Promise<object>, command: () => string,
+ *   log?: (line: string) => void }} options
+ */
+export function createAgentsPage({ agents, jev, command, log = () => {} }) {
+  let busy = null, notice, error
+
+  function open(send) {
+    let data = {}
+    const publish = () => send({ type: 'state', ...data, busy, notice, error })
+    async function refresh() {
+      try {
+        const [list, config, jevState] = await Promise.all([agents({ op: 'list' }), agents({ op: 'config' }), jev({ op: 'status' })])
+        data = { agents: list.agents, shared: list.shared, skill: Boolean(list.skill), config, prompt: setupPrompt(command()), jev: jevState }
+        publish()
+      } catch (problem) {
+        log(`agents page: ${problem.message}`)
+        send({ type: 'state', ...data, busy, notice, error: problem.message })
+      }
+    }
+    async function run(label, work, done) {
+      if (busy) return
+      busy = label; notice = error = undefined
+      publish()
+      try { notice = done(await work()) } catch (problem) { error = problem.message }
+      finally { busy = null; await refresh() }
+    }
+    async function handle(m) {
+      const nameOf = id => data.agents?.find(agent => agent.id === id)?.name ?? id
+      if (m?.type === 'refresh') return refresh()
+      if (m?.type === 'setup') {
+        return run(m.id ? `正在接入 ${nameOf(m.id)}…` : '正在接入这台电脑上的 Agent…', () => agents({ op: 'setup', ...(m.id ? { id: m.id } : {}) }), result => {
+          const rows = result.results ?? (result.id ? [result] : [])
+          const problems = rows.flatMap(row => (row.problems ?? []).map(problem => `${row.name}：${problem}`))
+          if (problems.length) throw new Error(problems.join('；'))
+          return `${rows.length ? rows.map(row => row.name).join('、') : 'skill'} 已接入。在 Agent 里重新加载 MCP（或重启它）后生效。`
+        })
+      }
+      if (m?.type === 'remove' && m.id) return run(`正在移除 ${nameOf(m.id)} 里的灵栖…`, () => agents({ op: 'remove', id: m.id }), () => `已从 ${nameOf(m.id)} 移除灵栖的 MCP 服务和 skill。`)
+      if (m?.type === 'shared') return run('正在安装通用 skill…', () => agents({ op: 'shared' }), () => '通用 skill 已装到 ~/.agents/skills/linxiq。')
+      if (m?.type === 'jev') {
+        const op = m.op
+        const labels = { on: '已开启 Jev 增强。', off: '已关闭 Jev 增强。', auto: '已恢复默认：有可用的 key 就开启。', test: null, key: null, clearKey: '已删除保存的 key。' }
+        if (!Object.hasOwn(labels, op)) return
+        return run(op === 'key' ? '正在保存并检查 key…' : op === 'test' ? '正在检查 key…' : '正在保存…', () => jev({ op, ...(op === 'key' ? { key: m.key } : {}) }), state => {
+          if (op === 'key' || op === 'test') {
+            if (state.check?.ok) return `key 可用${state.check.latencyMs ? `（${state.check.latencyMs} ms）` : ''}。${state.enabled ? 'Jev 增强已开启。' : ''}`
+            throw new Error(`key 没有通过检查：${state.check?.error ?? '没有找到 key'}`)
+          }
+          return labels[op]
+        })
+      }
+    }
+    void refresh()
+    return { handle, refresh }
+  }
+
+  return { open }
+}

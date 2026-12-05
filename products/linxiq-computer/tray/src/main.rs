@@ -957,6 +957,7 @@ fn main() {
     let account_item = MenuItem::new("登录灵栖…", true, None);
     let connections_item = MenuItem::new("管理本机连接…", true, None);
     let assist_item = MenuItem::new("远程协助…", true, None);
+    let agents_item = MenuItem::new("接入 Agent…", true, None);
     let end_assist_item = MenuItem::new("结束协助", true, None);
     let mut recent: Option<RecentDevice> = None;
     #[cfg(target_os = "macos")]
@@ -1066,11 +1067,12 @@ fn main() {
                 thread::spawn(move || ask(&home, "pause", json!({ "paused": paused })));
             } else if id == *end_assist_item.id() {
                 thread::spawn(move || ask(&home, "assistEnd", json!({})));
-            } else if id == *devices_item.id() || id == *settings_item.id() || id == *connections_item.id() || id == *account_item.id() || id == *assist_item.id() {
+            } else if id == *devices_item.id() || id == *settings_item.id() || id == *connections_item.id() || id == *account_item.id() || id == *assist_item.id() || id == *agents_item.id() {
                 let tab = if id == *devices_item.id() { "devices" }
                     else if id == *settings_item.id() { "settings" }
                     else if id == *connections_item.id() { "connections" }
                     else if id == *assist_item.id() { "assist" }
+                    else if id == *agents_item.id() { "agents" }
                     else { "account" };
                 let p = p.clone();
                 let shared = shared.clone();
@@ -1180,6 +1182,7 @@ fn main() {
             if login_needed { let _ = menu.append(&account_item); }
             let _ = menu.append(&PredefinedMenuItem::separator());
             if assist_available { let _ = menu.append(&assist_item); }
+            let _ = menu.append(&agents_item);
             if manage { let _ = menu.append(&connections_item); }
             if diagnostics { let _ = menu.append(&diagnostics_item); }
             let _ = menu.append_items(&[&pause_item, &settings_item, &quit]);

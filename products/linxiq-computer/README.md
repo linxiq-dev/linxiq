@@ -15,7 +15,7 @@ linxiq connects this computer and explicitly shared local services to its Remote
 | Tray | `tray/` (Rust, Windows and macOS) | open the device window, reconnect to a recent device, pause incoming access, show activity; the desktop HUD on Windows |
 | Mac app | `macos/bundle.sh` | `linxiq.app`: tray, windows, dsh-screen and the runtime (no Docker) |
 | Installer | `windows/build.ps1` (NSIS, built natively on Windows, no Docker) | Windows, per user, no administrator rights |
-| Agent plugin | `agent-plugin/`, `controller.js`, `local-mcp.js` | any computer: `linxiq mcp --as <agent>` for Claude Code, Codex and others, each Agent its own controller identity |
+| Agent 接入 | `agent-setup.js`, `agent-registry.js`, `agent-skill/`, `agent-jev.js`, `local-mcp.js`, `agent-cli/` | any MCP or skills Agent: `linxiq agent setup` writes its MCP server (`linxiq mcp --as <agent>`) and the linxiq skill; each Agent its own controller identity |
 
 DSH controls linxiq computers through the device-tools plugin (`device_desktop`, `device_exec`, `device_files` forward to `link.mcp`). Intents, `find` and goals are decided in DSH, which observes and acts through the same computer connector.
 
@@ -73,9 +73,14 @@ Windows（MSVC，在 Windows 上原生编译，不用 Docker）：`windows/build
 
 将构建好的 DMG 作为 `linxiq-macos` 资源发布。当前构建使用临时签名与包内安装说明。[发布方法](https://github.com/linxiq-dev/linxiq-remote/blob/main/products/remote-server/README.md#直接发布-linxiq-产物) · [Apple 的打开说明](https://support.apple.com/zh-cn/102445)
 
-## 给 Agent 用（Agent 插件）
+## 给 Agent 用（Agent 接入）
 
-Agent 通过 [Agent 插件](agent-plugin/README.md) 使用 linxiq：插件自带这个运行时，以 `linxiq mcp --as <名称>` 作为这个 Agent 自己的主控身份，经 Remote 控制账号里的每台设备，包括本机。linxiq 不替任何 Agent 改配置，也不在本机提供 MCP 服务；安装提示词在插件 README 里。
+任何支持 MCP 或 skills 的 Agent 都能通过 linxiq 控制账号里的每台设备，包括本机，详见 [Agent 接入](agent-cli/README.md)。
+
+- **接入方式**：在灵栖 设置 → Agent 接入 里点“全部接入”，或者运行 `linxiq agent setup`（没装客户端的电脑用官网的安装命令）。它会在各 Agent 的用户级配置里写一个 `linxiq` MCP 服务（`linxiq mcp --as <名称>`），并装上 linxiq skill。
+- **改配置的原则**：只在用户点按钮或运行命令时才改；只动灵栖自己的条目；动之前先备份；可以移除。
+- **身份**：每个 Agent 一个自己的主控身份。
+- **Jev 增强**：由本机决定开关（`linxiq jev`）。
 
 登录：本机 linxiq 已登录时，Agent 第一次调用就经控制管道（`agentSignIn`）免密取得自己的主控身份；否则由用户本人在终端运行 `linxiq connect --as <名称>`，未登录时工具会回答这条命令。命令行里的 `devices`、`tools`、`call`、`screen`、`status` 同样可以带 `--as <名称>`。
 
@@ -277,4 +282,4 @@ python3 scripts/desktop-timings.py timings.log
 
 可通过 `tree.definitions` 声明 `business.*` 组合和参数绑定。内嵌 `divkit` 支持容器、文本、图片、输入、分隔线和业务按钮。完整独立 DivKit 卡保留 `card` 入口。组件版本不匹配时可提供 `fallback`。每台设备最多同时接受 12 张任务卡，每棵树最多 96 个节点、10 层和 192 KiB。
 
-设备记录最近 64 个事件。临时断连后，同一 Agent 会话有两分钟重新连接并用 `inspect` 恢复状态。主动结束会话会回收任务卡；卡片最迟于 24 小时后到期，也支持较短的 `dismissAfter`。工作区链接仅在发起端本机有效。Agent 调用示例见 agent-plugin/README.md。
+设备记录最近 64 个事件。临时断连后，同一 Agent 会话有两分钟重新连接并用 `inspect` 恢复状态。主动结束会话会回收任务卡；卡片最迟于 24 小时后到期，也支持较短的 `dismissAfter`。工作区链接仅在发起端本机有效。Agent 调用示例见 agent-cli/README.md。

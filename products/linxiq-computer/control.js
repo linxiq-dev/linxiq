@@ -322,6 +322,13 @@ export class OwnerControl {
       return this.account[method](params)
     }
     // The browsers here (the tray's 浏览器 window, `linxiq browsers`): browsers, browserInstall { brand, profile }, browsersWindow.
+    // The person's Agents and Jev on this computer (agent-setup.js, agent-jev.js; the Agent 接入 page, `linxiq agent`):
+    // agentSetup { op: list | setup | remove | shared | unshare | config | refresh, id?, mcp?, skills? },
+    // jev { op: status | on | off | auto | check | test | key | clearKey, key? }.
+    if (method === 'agentSetup' || method === 'jev') {
+      if (!this.agentSetup) throw new Error('Agent setup is not available')
+      return this.agentSetup[method](params ?? {})
+    }
     if (['browsers', 'browserInstall', 'browserAdopt', 'browsersWindow'].includes(method)) {
       if (!this.browsers) throw new Error('Browsers are not available')
       return this.browsers[method](params)

@@ -50,6 +50,7 @@ if [ "$mode" = --update ]; then
   mkdir -p "$dest"
   cp "$runtime" "$tray/linxiq-tray" "$view" "$card" "$pet" "$screen" "$dest/"
   rm -rf "$dest/browser-extension" && cp -R "$extension" "$dest/browser-extension"
+  for part in preview skills; do rm -rf "$dest/$part" && cp -R "$(dirname "$runtime")/$part" "$dest/$part"; done
   echo "$dest (restart linxiq to load the update)"
   exit 0
 fi
@@ -139,6 +140,8 @@ cat > "$helper/Contents/Info.plist" <<PLIST
 PLIST
 cp "$runtime" "$resources/linxiq.mjs"
 cp -R "$extension" "$resources/browser-extension"
+# Beside the runtime (build.mjs writes them there): an Agent's live preview page and the linxiq skill.
+for part in preview skills; do rm -rf "$resources/$part" && cp -R "$(dirname "$runtime")/$part" "$resources/$part"; done
 if [ "$mode" = --dmg ]; then
   minimum=$(
     {
