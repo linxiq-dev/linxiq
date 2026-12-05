@@ -56,7 +56,8 @@ When `link_devices` says Jev 增强 is on, `link_computer` and `link_browser` al
 
 Read the receipt: candidates, scores, `unconfirmed`, `expected_state`. When it is off, use tokens and refs; to turn
 it on the person sets the environment variable `JEV_API_KEY` or runs `linxiq jev key` (or fills it in 灵栖设置 →
-Agent 接入). Never ask for the key and never fill it in yourself. Jev sends the control's information (and, for
+Agent 接入). Never ask for the key and never fill it in yourself. A check that fails with HTTP 451 means the
+decision service refuses this region: the person picks a proxy (`linxiq jev proxy`, by default the system's). Jev sends the control's information (and, for
 screenshot locating, the window's screenshot) to the decision service: avoid it on screens with secrets.
 
 ## Remote assistance (someone else's computer)

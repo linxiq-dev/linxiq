@@ -1219,7 +1219,7 @@ fn native_input() -> bool {
 
 /// A segmented choice (外观, 被控提示): the options side by side on a tray, the chosen one lit. Some(index) when another
 /// is clicked. The tray is a box of its own (its width from the labels, 33 high), so a setting row centres it.
-fn segmented(ui: &mut Ui, options: &[&str], selected: usize, enabled: bool) -> Option<usize> {
+pub(crate) fn segmented(ui: &mut Ui, options: &[&str], selected: usize, enabled: bool) -> Option<usize> {
     let colors = Palette::get(ui);
     let font = egui::TextStyle::Button.resolve(ui.style());
     let pad = ui.spacing().button_padding.x;
@@ -1662,6 +1662,7 @@ mod ui_preview {
                 "prompt": "请把你自己接入灵栖（linxiq）……",
                 "jev": { "enabled": true, "choice": null, "available": true, "reason": null, "key": { "source": "env", "detail": "JEV_API_KEY" },
                     "check": { "ok": true, "at": "2026-12-05T08:00:00Z" }, "endpoint": "https://api.typesafe.ai/v1/systemone", "model": "jev-1.14.0",
+                    "proxy": { "mode": "system", "url": "http://127.0.0.1:7897", "source": "windows" },
                     "help": { "env": "setx JEV_API_KEY \"<你的 Jev API key>\"" } } }),
             _ => Value::Null,
         }
@@ -1757,6 +1758,7 @@ mod ui_preview {
             render_with("agents-nokey", "agents", dark, egui::vec2(760.0, 1300.0), |desktop| {
                 let mut state = panel("agents");
                 state["jev"] = json!({ "enabled": false, "choice": null, "reason": "no-key", "key": null,
+                    "proxy": { "mode": "custom", "url": "http://10.0.0.2:3128", "source": "custom" },
                     "help": { "env": "setx JEV_API_KEY \"<你的 Jev API key>\"" } });
                 desktop.agents.line(state);
             });

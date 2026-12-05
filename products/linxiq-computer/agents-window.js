@@ -5,7 +5,7 @@
  *
  *   state   { agents, shared, config, prompt, jev, busy?, notice?, error? }
  *   actions { type: 'refresh' } | { type: 'setup', id? } | { type: 'remove', id } | { type: 'shared' }
- *           | { type: 'jev', op: 'on' | 'off' | 'auto' | 'test' | 'key' | 'clearKey', key? }
+ *           | { type: 'jev', op: 'on' | 'off' | 'auto' | 'test' | 'key' | 'clearKey' | 'proxy', key?, mode?, url? }
  */
 
 /** The words to paste to an AI on this computer so that it sets itself up; `command` runs this linxiq. */
@@ -62,9 +62,16 @@ export function createAgentsPage({ agents, jev, command, log = () => {} }) {
       if (m?.type === 'shared') return run('正在安装通用 skill…', () => agents({ op: 'shared' }), () => '通用 skill 已装到 ~/.agents/skills/linxiq。')
       if (m?.type === 'jev') {
         const op = m.op
-        const labels = { on: '已开启 Jev 增强。', off: '已关闭 Jev 增强。', auto: '已恢复默认：有可用的 key 就开启。', test: null, key: null, clearKey: '已删除保存的 key。' }
+        const labels = { on: '已开启 Jev 增强。', off: '已关闭 Jev 增强。', auto: '已恢复默认：有可用的 key 就开启。', test: null, key: null, clearKey: '已删除保存的 key。', proxy: null }
         if (!Object.hasOwn(labels, op)) return
-        return run(op === 'key' ? '正在保存并检查 key…' : op === 'test' ? '正在检查 key…' : '正在保存…', () => jev({ op, ...(op === 'key' ? { key: m.key } : {}) }), state => {
+        const args = op === 'key' ? { key: m.key } : op === 'proxy' ? { mode: m.mode, url: m.url } : {}
+        return run(op === 'key' ? '正在保存并检查 key…' : op === 'test' ? '正在检查 key…' : '正在保存…', () => jev({ op, ...args }), state => {
+          if (op === 'proxy') {
+            const how = { system: '跟随系统代理', none: '不使用代理', custom: `经 ${state.proxy?.url} 连接` }[state.proxy?.mode] ?? ''
+            if (!state.key) return `代理已保存：${how}。`
+            if (state.check?.ok) return `代理已保存：${how}，key 检查通过${state.check.latencyMs ? `（${state.check.latencyMs} ms）` : ''}。`
+            throw new Error(`代理已保存（${how}），但 key 没有通过检查：${state.check?.error ?? ''}`)
+          }
           if (op === 'key' || op === 'test') {
             if (state.check?.ok) return `key 可用${state.check.latencyMs ? `（${state.check.latencyMs} ms）` : ''}。${state.enabled ? 'Jev 增强已开启。' : ''}`
             throw new Error(`key 没有通过检查：${state.check?.error ?? '没有找到 key'}`)

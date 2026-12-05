@@ -11,6 +11,9 @@ pub struct Agents {
     state: Option<Value>,
     /// A Jev API key being typed (never shown back: the page only says where the key comes from).
     key: String,
+    /// The proxy address being typed, and whether 指定 was picked before one was saved.
+    proxy: String,
+    custom: bool,
 }
 
 /// An Agent worth a row: found on this computer, or linxiq is (still) in it.
@@ -18,6 +21,26 @@ fn shown(agent: &Value) -> bool {
     agent["detected"] == true
         || !matches!(agent["mcp"]["state"].as_str(), Some("missing") | Some("manual"))
         || agent["skills"].as_array().is_some_and(|skills| skills.iter().any(|skill| skill["state"] != "missing"))
+}
+
+/// The proxy the Jev requests take, in words.
+fn proxy_text(proxy: &Value) -> String {
+    let url = proxy["url"].as_str();
+    match (proxy["mode"].as_str(), url) {
+        (Some("none"), _) => "不使用代理，直接连接决策服务".into(),
+        (Some("custom"), Some(url)) => format!("经 {url} 连接决策服务"),
+        (Some("custom"), None) => "指定的地址无效，直接连接".into(),
+        (_, Some(url)) => {
+            let source = proxy["source"].as_str().unwrap_or("");
+            let from = match source {
+                "windows" => "Windows 代理设置".to_string(),
+                "macos" => "macOS 代理设置".to_string(),
+                _ => source.strip_prefix("env:").map(|name| format!("环境变量 {name}")).unwrap_or_default(),
+            };
+            format!("系统代理 {url}（{from}）")
+        }
+        _ => "系统没有设置代理，直接连接".into(),
+    }
 }
 
 fn key_source(jev: &Value) -> String {
@@ -34,6 +57,12 @@ fn key_source(jev: &Value) -> String {
 impl Agents {
     pub fn line(&mut self, message: Value) {
         if message["type"] == "state" {
+            // A saved address shows in its field.
+            if let Some(url) = message["jev"]["proxy"]["url"].as_str().filter(|_| message["jev"]["proxy"]["mode"] == "custom") {
+                if self.proxy.trim().is_empty() {
+                    self.proxy = url.to_owned();
+                }
+            }
             self.state = Some(message);
         }
     }
@@ -192,6 +221,39 @@ impl Agents {
                         ui.add_space(2.0);
                         ui.label(RichText::new(format!("也可以设置环境变量：{env}")).weak().size(12.0));
                     }
+                }
+                divider(ui);
+                let mode = jev["proxy"]["mode"].as_str().unwrap_or("system");
+                let picked = if self.custom || mode == "custom" { 2 } else if mode == "none" { 1 } else { 0 };
+                line(ui, 44.0, |ui| {
+                    ui.label(RichText::new("代理").color(colors.ink));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        match crate::desktop::segmented(ui, &["跟随系统", "不使用", "指定"], picked, !busy) {
+                            Some(0) => {
+                                self.custom = false;
+                                send = Some(json!({ "type": "jev", "op": "proxy", "mode": "system" }));
+                            }
+                            Some(1) => {
+                                self.custom = false;
+                                send = Some(json!({ "type": "jev", "op": "proxy", "mode": "none" }));
+                            }
+                            Some(_) => {
+                                self.custom = true;
+                                self.proxy = jev["proxy"]["url"].as_str().unwrap_or("").to_owned();
+                            }
+                            None => {}
+                        }
+                    });
+                });
+                ui.label(RichText::new(if picked == 2 && mode != "custom" { "填写代理地址后保存".to_string() } else { proxy_text(&jev["proxy"]) }).weak().size(12.0));
+                if picked == 2 {
+                    line(ui, 40.0, |ui| {
+                        panel::field(ui, &mut self.proxy, "http://127.0.0.1:7890", 300.0, false, !busy);
+                        let ready = !self.proxy.trim().is_empty() && jev["proxy"]["url"].as_str() != Some(self.proxy.trim());
+                        if panel::device_action(ui, Icon::Check, "保存", ActionTone::Primary, !busy && ready).clicked() {
+                            send = Some(json!({ "type": "jev", "op": "proxy", "mode": "custom", "url": self.proxy.trim() }));
+                        }
+                    });
                 }
                 ui.add_space(4.0);
                 ui.label(RichText::new("开启后，按意图定位会把控件信息发给决策服务，截图定位会发送窗口截图。").weak().size(12.0));

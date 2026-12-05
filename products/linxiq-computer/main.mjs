@@ -1587,7 +1587,7 @@ function agentsOperation({ op = 'list', id, mcp = true, skills = true } = {}) {
 }
 
 /** Jev for the person's Agents (agent-jev.js); run as the person like agentsOperation. */
-async function jevOperation({ op = 'status', key } = {}) {
+async function jevOperation({ op = 'status', key, mode, url } = {}) {
   const jev = createJevControl({ home: personHome(), dshFile: dshJevFile() })
   const withHelp = state => ({ ...state, help: jevKeyHelp({ keyFile: state.files?.key }) })
   if (op === 'status') return withHelp(jev.status())
@@ -1598,6 +1598,7 @@ async function jevOperation({ op = 'status', key } = {}) {
   if (op === 'test') return withHelp(await jev.check({ force: true }))
   if (op === 'key') { jev.saveKey(key); return withHelp(await jev.check({ force: true })) }
   if (op === 'clearKey') return withHelp(jev.clearKey())
+  if (op === 'proxy') { jev.setProxy(mode, url); return withHelp(await jev.check()) }
   throw new Error(`Unknown Jev operation ${op}`)
 }
 
@@ -1653,6 +1654,7 @@ const USAGE = `linxiq — 灵栖
   jev on | off | auto                    打开、关闭、恢复默认（有可用的 key 就开）
   jev test                               立即用 key 检查决策服务
   jev key [--clear]                      保存 key 到本机密钥文件（在提示处粘贴，或从标准输入传入）
+  jev proxy [system | none | <地址>]      请求决策服务走的代理：跟随系统（默认）、不使用、指定地址（http://主机:端口）
 
   browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]
   control <method> [<json>]              托盘的控制管道`
@@ -1699,6 +1701,15 @@ async function agentCommand() {
   } catch (error) { fail(error.message) }
 }
 
+/** The proxy the Jev requests take, in words. */
+function proxyText(proxy) {
+  if (!proxy) return '跟随系统'
+  const from = { env: '环境变量', windows: 'Windows 代理设置', macos: 'macOS 代理设置' }
+  if (proxy.mode === 'none') return '不使用（直连）'
+  if (proxy.mode === 'custom') return proxy.url ? `指定 ${proxy.url}` : '指定的地址无效，直连'
+  return proxy.url ? `跟随系统：${proxy.url}（${proxy.source?.startsWith('env:') ? `环境变量 ${proxy.source.slice(4)}` : from[proxy.source] ?? proxy.source}）` : '跟随系统：系统没有设置代理，直连'
+}
+
 const readStdin = async () => { let text = ''; for await (const chunk of process.stdin) text += chunk; return text }
 
 async function jevCommand() {
@@ -1712,6 +1723,7 @@ async function jevCommand() {
     console.log(`key：${from ?? '没有'}`)
     if (state.check) console.log(`上次检查：${state.check.ok ? '可用' : `不可用（${state.check.error}）`}，${state.check.at}`)
     console.log(`决策服务：${state.endpoint}（${state.model}）`)
+    console.log(`代理：${proxyText(state.proxy)}`)
     if (!state.key) console.log(`添加 key（二选一）：\n  ${state.help.env}\n  ${state.help.file}\n  或 ${state.help.fileVariable}`)
   }
   try {
@@ -1721,7 +1733,12 @@ async function jevCommand() {
       const key = process.stdin.isTTY ? await ask('Jev API key（粘贴后回车，不会显示）：', { hidden: true }) : (await readStdin()).trim()
       return show(await jevOperation({ op: 'key', key }))
     }
-    if (!['status', 'on', 'off', 'auto', 'test'].includes(sub)) fail('Usage: linxiq jev [status | on | off | auto | test | key [--clear]]')
+    if (sub === 'proxy') {
+      if (!extra) return show(await jevOperation({ op: 'status' }))
+      const mode = ['system', 'none'].includes(extra) ? extra : 'custom'
+      return show(await jevOperation({ op: 'proxy', mode, url: mode === 'custom' ? extra : undefined }))
+    }
+    if (!['status', 'on', 'off', 'auto', 'test'].includes(sub)) fail('Usage: linxiq jev [status | on | off | auto | test | key [--clear] | proxy [system | none | <地址>]]')
     show(await jevOperation({ op: sub }))
   } catch (error) { fail(error.message) }
 }

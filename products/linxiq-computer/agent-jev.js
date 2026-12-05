@@ -2,7 +2,8 @@
  * Jev on the controller: an Agent's `linxiq mcp` lets Jev decide its intent and goal calls (agent-decision.js), and
  * the person turns that on or off on this computer (the Agent 接入 page, `linxiq jev`), apart from DSH.
  *
- *   <home>/jev.json        { enabled?, endpoint?, model?, minConfidence?, proxy? }: enabled is the person's choice
+ *   <home>/jev.json        { enabled?, endpoint?, model?, minConfidence?, proxy? }: enabled is the person's choice;
+ *                          proxy { mode: system | none | custom, url? } is how this computer reaches the service
  *   <home>/jev.key         the API key alone, readable by this user only
  *   <home>/jev-check.json  the last check of a key with the decision service (a digest of the key, never the key)
  *
@@ -12,7 +13,12 @@
  *
  * On or off: the person's choice once they made one. Until then Jev is on when there is a key that the decision
  * service accepts: it is checked when linxiq or an Agent's MCP server starts, again after 10 minutes at the most.
+ *
+ * The requests go from this computer (the Agent's `linxiq mcp`), not through the Remote. Some regions are refused
+ * (HTTP 451), so they can go through a proxy: by default the system's (HTTPS_PROXY, else Windows' or macOS' proxy
+ * settings), or none, or an address the person gives.
  */
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -31,6 +37,50 @@ const cleanKey = text => {
 }
 const readKeyFile = file => { try { return cleanKey(readFileSync(file, 'utf8')) } catch { return undefined } }
 const keyDigest = key => createHash('sha256').update(key).digest('hex').slice(0, 16)
+
+/** A proxy address as the decision requests take it: http(s)://host[:port], no credentials or path; undefined if not. */
+export function proxyAddress(text) {
+  let url
+  try { url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(String(text).trim()) ? String(text).trim() : `http://${String(text).trim()}`) } catch { return undefined }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname.replace(/\/+$/, '') !== '' || !url.hostname) return undefined
+  return url.origin
+}
+
+/** Windows' proxy setting ("host:port", or "http=…;https=…;socks=…"): the address for HTTPS. */
+function windowsProxy(server) {
+  const parts = Object.fromEntries(String(server).split(';').map(part => part.includes('=') ? part.split('=') : ['', part]).map(([k, v]) => [k.trim().toLowerCase(), v?.trim()]))
+  return proxyAddress(parts.https ?? parts.http ?? parts[''] ?? '')
+}
+
+/**
+ * The system's proxy for HTTPS: { url, source } or undefined. The environment (HTTPS_PROXY, HTTP_PROXY, ALL_PROXY)
+ * first, then Windows' Internet settings or macOS' network proxy settings. A PAC script is not followed.
+ */
+export function systemProxy({ platform = process.platform, env = process.env, run = (file, args) => execFileSync(file, args, { encoding: 'utf8', timeout: 3000, windowsHide: true }) } = {}) {
+  for (const name of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+    const url = env[name] && proxyAddress(env[name])
+    if (url) return { url, source: `env:${name.toUpperCase()}` }
+  }
+  try {
+    if (platform === 'win32') {
+      const text = run(env.SystemRoot ? join(env.SystemRoot, 'System32', 'reg.exe') : 'reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'])
+      const value = name => text.match(new RegExp(`^\\s*${name}\\s+REG_\\w+\\s+(.+?)\\s*$`, 'mi'))?.[1]
+      if (/^0x0*1$/i.test(value('ProxyEnable') ?? '')) {
+        const url = windowsProxy(value('ProxyServer') ?? '')
+        if (url) return { url, source: 'windows' }
+      }
+    } else if (platform === 'darwin') {
+      const text = run('scutil', ['--proxy'])
+      const value = name => text.match(new RegExp(`^\\s*${name}\\s*:\\s*(\\S+)`, 'm'))?.[1]
+      for (const kind of ['HTTPS', 'HTTP']) {
+        if (value(`${kind}Enable`) !== '1' || !value(`${kind}Proxy`)) continue
+        const url = proxyAddress(`${value(`${kind}Proxy`)}:${value(`${kind}Port`) ?? 80}`)
+        if (url) return { url, source: 'macos' }
+      }
+    }
+  } catch {}
+  return undefined
+}
 const readJson = file => { try { const value = JSON.parse(readFileSync(file, 'utf8')); return value && typeof value === 'object' && !Array.isArray(value) ? value : {} } catch { return {} } }
 
 function writePrivate(file, text) {
@@ -65,32 +115,47 @@ export function findJevKey({ home, env = process.env, dshFile }) {
 
 /**
  * The Jev of this computer's person, for one process: { status, check, setEnabled, resetChoice, saveKey, clearKey,
- * store }. `test` checks a key with the decision service (testJevConnection).
+ * store }. `test` checks a key with the decision service (testJevConnection); `findProxy` gives the system's proxy.
  */
-export function createJevControl({ home, env = process.env, dshFile, test = testJevConnection, now = Date.now, ttlMs = CHECK_TTL_MS }) {
+export function createJevControl({ home, env = process.env, dshFile, test = testJevConnection, now = Date.now, ttlMs = CHECK_TTL_MS, findProxy = () => systemProxy({ env }) }) {
   const files = jevFiles(home)
-  let checking = null
+  let checking = null, systemCache = null
 
   function settingsFor(found) {
     let base = { ...decisionDefaults.jev, proxy: { ...proxyDefaults } }
     if (dshFile && existsSync(dshFile)) {
       try {
         const dsh = new JevSettingsStore(dshFile).provider('jev')
-        base = { ...base, endpoint: dsh.endpoint, model: dsh.model, minConfidence: dsh.minConfidence, proxy: dsh.proxy ?? base.proxy }
+        base = { ...base, endpoint: dsh.endpoint, model: dsh.model, minConfidence: dsh.minConfidence }
       } catch {}
     }
     const own = readJson(files.settings)
     if (typeof own.endpoint === 'string' && own.endpoint) base.endpoint = own.endpoint
     if (typeof own.model === 'string' && own.model) base.model = own.model
     if (typeof own.minConfidence === 'number' && own.minConfidence >= 0 && own.minConfidence <= 1) base.minConfidence = own.minConfidence
-    if (own.proxy && typeof own.proxy.enabled === 'boolean' && typeof own.proxy.url === 'string') base.proxy = { enabled: own.proxy.enabled, url: own.proxy.url }
+    const proxy = proxyChoice()
+    base.proxy = proxy.url ? { enabled: true, url: proxy.url } : { enabled: false, url: proxyDefaults.url }
     return { ...base, provider: 'jev', apiKey: found?.key ?? '' }
+  }
+
+  /** How the requests reach the service: { mode, url?, source? } (url undefined: direct). */
+  function proxyChoice() {
+    const own = readJson(files.settings).proxy
+    const mode = ['system', 'none', 'custom'].includes(own?.mode) ? own.mode
+      // Settings written before the modes: { enabled, url }.
+      : own && typeof own.enabled === 'boolean' ? (own.enabled ? 'custom' : 'none') : 'system'
+    if (mode === 'none') return { mode }
+    if (mode === 'custom') { const url = proxyAddress(own.url ?? ''); return url ? { mode, url, source: 'custom' } : { mode } }
+    // The system's settings are read at most every 30 seconds (each decision reads the settings).
+    if (!systemCache || now() - systemCache.at > 30_000) systemCache = { at: now(), found: findProxy() }
+    return systemCache.found ? { mode, ...systemCache.found } : { mode }
   }
 
   /** The last check of this key at this endpoint, when it is recent enough. */
   function lastCheck(found, settings) {
     const saved = readJson(files.check)
-    if (!found || saved.key !== keyDigest(found.key) || saved.endpoint !== settings.endpoint) return undefined
+    const proxy = settings.proxy.enabled ? settings.proxy.url : ''
+    if (!found || saved.key !== keyDigest(found.key) || saved.endpoint !== settings.endpoint || (saved.proxy ?? '') !== proxy) return undefined
     return saved
   }
 
@@ -108,6 +173,7 @@ export function createJevControl({ home, env = process.env, dshFile, test = test
       key: found ? { source: found.source, detail: found.detail } : null,
       check: checked ? { ok: checked.ok, at: checked.at, ...(checked.error ? { error: checked.error } : {}), ...(checked.latencyMs ? { latencyMs: checked.latencyMs } : {}) } : null,
       endpoint: settings.endpoint, model: settings.model,
+      proxy: (({ mode, url, source }) => ({ mode, url: url ?? null, source: source ?? null }))(proxyChoice()),
       files: { key: files.key, settings: files.settings },
     }
   }
@@ -127,7 +193,7 @@ export function createJevControl({ home, env = process.env, dshFile, test = test
       } catch (error) {
         result = { ok: false, error: String(error?.message ?? error).slice(0, 200) }
       }
-      try { writePrivate(files.check, JSON.stringify({ key: keyDigest(found.key), endpoint: settings.endpoint, at: new Date(now()).toISOString(), ...result }, null, 2) + '\n') } catch {}
+      try { writePrivate(files.check, JSON.stringify({ key: keyDigest(found.key), endpoint: settings.endpoint, proxy: settings.proxy.enabled ? settings.proxy.url : '', at: new Date(now()).toISOString(), ...result }, null, 2) + '\n') } catch {}
     })().finally(() => { checking = null })
     await checking
     return status()
@@ -143,6 +209,14 @@ export function createJevControl({ home, env = process.env, dshFile, test = test
     status, check,
     /** The person's choice: on or off from now on. */
     setEnabled: enabled => { writeSettings(own => { own.enabled = Boolean(enabled) }); return status() },
+    /** The proxy: 'system' (the default), 'none', or 'custom' with its address. */
+    setProxy: (mode, url) => {
+      if (!['system', 'none', 'custom'].includes(mode)) throw new Error('代理方式是 system（跟随系统）、none（不使用）或 custom（自定义地址）')
+      const address = mode === 'custom' ? proxyAddress(url ?? '') : undefined
+      if (mode === 'custom' && !address) throw new Error('代理地址写成 http://主机:端口，例如 http://127.0.0.1:7890')
+      writeSettings(own => { own.proxy = address ? { mode, url: address } : { mode } })
+      return status()
+    },
     /** Back to the default: on with a key that works. */
     resetChoice: () => { writeSettings(own => { delete own.enabled }); return status() },
     saveKey: key => {
@@ -165,7 +239,7 @@ export function createJevControl({ home, env = process.env, dshFile, test = test
         get: () => {
           const value = read()
           return { enabled: value.enabled, provider: 'jev', model: value.model, minConfidence: value.minConfidence,
-            revision: createHash('sha256').update(JSON.stringify([value.enabled, value.endpoint, value.model, value.minConfidence, value.apiKey ? keyDigest(value.apiKey) : ''])).digest('hex') }
+            revision: createHash('sha256').update(JSON.stringify([value.enabled, value.endpoint, value.model, value.minConfidence, value.proxy, value.apiKey ? keyDigest(value.apiKey) : ''])).digest('hex') }
         },
       }
     },
