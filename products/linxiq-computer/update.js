@@ -77,7 +77,9 @@ function defaultRun(file) {
 
 /**
  * Self-update from the Remote server's resource hosting (the Windows installer, published by windows/publish.sh):
- * linxiq-windows/current/release.json names the newest release ({ version, installer, sha256 }). A newer one
+ * linxiq-windows/current/release.json names the newest release ({ version, installer, sha256 }, and url when the
+ * official server points at a GitHub Release asset; then a failed GitHub download falls back to the server's copy,
+ * …?mirror=1). A newer one
  * is downloaded into <home>/updates, checked against its SHA-256 and installed silently (/S) once nobody operates
  * this computer; the installer restarts the tray and this runtime. Off with settings.autoUpdate false or
  * LINXIQ_AUTO_UPDATE=0.
@@ -131,17 +133,30 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
   let state = { state: 'idle' }, checking = null, ready = null, timers = []
   const later = (ms, fn) => { const timer = setTimeout(fn, ms); timer.unref?.(); timers.push(timer) }
 
+  async function fetchInstaller(source, release) {
+    const response = await request(source, { signal: AbortSignal.timeout(15 * 60_000) })
+    if (!response.ok) throw new Error(`downloading ${release.installer}: HTTP ${response.status}`)
+    const bytes = Buffer.from(await response.arrayBuffer())
+    if (bytes.length > MAX_SIZE) throw new Error(`${release.installer} is larger than ${MAX_SIZE} bytes`)
+    if (createHash('sha256').update(bytes).digest('hex') !== release.sha256) throw new Error(`${release.installer} does not match the published SHA-256`)
+    return bytes
+  }
+
   async function download(base, release) {
     const source = installerUrl(base, release)
     const file = join(dir, release.installer)
     if (existsSync(file) && createHash('sha256').update(readFileSync(file)).digest('hex') === release.sha256) return file
     log(`auto-update: downloading ${release.version}`)
     state = { state: 'downloading', version: release.version }
-    const response = await request(source, { signal: AbortSignal.timeout(15 * 60_000) })
-    if (!response.ok) throw new Error(`downloading ${release.installer}: HTTP ${response.status}`)
-    const bytes = Buffer.from(await response.arrayBuffer())
-    if (bytes.length > MAX_SIZE) throw new Error(`${release.installer} is larger than ${MAX_SIZE} bytes`)
-    if (createHash('sha256').update(bytes).digest('hex') !== release.sha256) throw new Error(`${release.installer} does not match the published SHA-256`)
+    let bytes
+    try {
+      bytes = await fetchInstaller(source, release)
+    } catch (error) {
+      // GitHub is the official source; the server may keep a copy of the same installer for when GitHub is unreachable.
+      if (source.hostname !== 'github.com') throw error
+      log(`auto-update: ${error.message}; trying the server's copy`)
+      bytes = await fetchInstaller(new URL(`/api/v1/resources/${RELEASES}/${encodeURIComponent(release.version)}/${encodeURIComponent(release.installer)}?mirror=1`, base), release)
+    }
     mkdirSync(dir, { recursive: true })
     writeFileSync(`${file}.part`, bytes); rmSync(file, { force: true }); renameSync(`${file}.part`, file)
     return file
