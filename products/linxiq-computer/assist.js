@@ -63,7 +63,8 @@ export function createAssistHost({ home, server, token, log = () => {}, fetch: r
   /** The temporary password shown here, for this Server. */
   function localPassword() {
     const saved = read(passwordFile)
-    return saved?.server === server() && typeof saved.password === 'string' ? saved : undefined
+    // Not connected yet (server() is undefined): no password, and none read from a missing file either.
+    return saved && saved.server === server() && typeof saved.password === 'string' ? saved : undefined
   }
 
   async function call(path, { method = 'GET', body, timeoutMs = 10_000, signal } = {}) {

@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { desktopAction, closeDesktopWorkers } from '../../../core/sdk/desktop/index.js'
 import { legacyPluginPath } from '../../../core/sdk/legacy-plugin-path.js'
-import { validateIceServers } from './ice.js'
+import { gatheredDescription, validateIceServers } from './ice.js'
 
 const streams = new Map(), limit = 8
 const clock = () => Date.now()
@@ -85,7 +85,8 @@ function desktopUnavailable(error) {
 export async function openInputPeer({ offer, iceServers, fastLan = false, onMessage, onFiles, onOpen }) {
   let input = null
   if (!offer || offer.type !== 'offer' || typeof offer.sdp !== 'string' || offer.sdp.length > 50_000) throw new Error('Invalid input offer')
-  const pc = new RTCPeerConnection({ iceServers: validateIceServers(iceServers || []), iceUseIpv4: true, iceUseIpv6: false,
+  const servers = validateIceServers(iceServers || [])
+  const pc = new RTCPeerConnection({ iceServers: servers, iceUseIpv4: true, iceUseIpv6: false,
     ...(fastLan ? { iceStunGatherTimeout: iceServers?.length ? 1 : 0.25 } : {}),
     ...(process.env.DSH_DEVICE_ICE_ADDRESSES ? { iceAdditionalHostAddresses: process.env.DSH_DEVICE_ICE_ADDRESSES.split(',').map(s => s.trim()).filter(Boolean) } : {}) })
   pc.onDataChannel.subscribe(channel => {
@@ -99,10 +100,14 @@ export async function openInputPeer({ offer, iceServers, fastLan = false, onMess
     // Input messages are small; clipboard pieces (clip-chunks.js) up to about 30 KB.
     channel.onMessage.subscribe(data => { const text = typeof data === 'string' ? data : Buffer.from(data).toString('utf8'); if (text.length <= 65_536) onMessage(text) })
   })
-  try { await pc.setRemoteDescription(offer); await pc.setLocalDescription(await pc.createAnswer()) }
-  catch (error) { void pc.close(); throw error }
+  let description
+  try {
+    await pc.setRemoteDescription(offer); await pc.setLocalDescription(await pc.createAnswer())
+    // Off the LAN the answer carries this computer's STUN and TURN candidates too (sent once, no trickle).
+    description = fastLan ? pc.localDescription : await gatheredDescription(pc, { iceServers: servers, timeoutMs: 3000 })
+  } catch (error) { void pc.close(); throw error }
   // send: messages back to the viewer on the same channel (the pointer and its shape); false when not sent.
   const send = text => { try { if (input?.readyState === 'open') { input.send(text); return true } } catch { /* the channel is closing */ } return false }
-  return { answer: { type: 'answer', sdp: pc.localDescription.sdp }, close: () => { void pc.close() }, send }
+  return { answer: { type: 'answer', sdp: description.sdp }, close: () => { void pc.close() }, send }
 }
 export function closeVideo() { for (const id of streams.keys()) stop(id); closeDesktopWorkers() }

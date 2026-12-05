@@ -8,3 +8,21 @@ export function validateIceServers(servers) {
     return { urls, ...(server.username ? { username: server.username } : {}), ...(server.credential ? { credential: server.credential } : {}) }
   })
 }
+
+/**
+ * A werift offer or answer with the candidates the other computer can reach. werift (patches/werift@0.26.0.patch)
+ * settles setLocalDescription once the host candidates are out and gathers the server reflexive (STUN) and relay
+ * (TURN) ones after; its localDescription takes them as they come. A channel that sends one description and no
+ * candidates after it (the screen's input channel) waits here until it carries a candidate of each kind its servers
+ * give (srflx for STUN, relay for TURN) or the gathering ends, at most `timeoutMs`: off the LAN the host candidates are
+ * private addresses the other computer cannot reach, and the TURN relay refuses them. Without servers it does not wait
+ * (werift still ends that gathering only after its 5 s STUN timeout).
+ */
+export async function gatheredDescription(pc, { iceServers = [], timeoutMs = 3000 } = {}) {
+  const urls = iceServers.flatMap(server => Array.isArray(server?.urls) ? server.urls : [server?.urls]).filter(url => typeof url === 'string')
+  const wanted = [...new Set(urls.flatMap(url => /^stuns?:/i.test(url) ? ['srflx'] : /^turns?:/i.test(url) ? ['relay'] : []))]
+  const has = type => new RegExp(`^a=candidate:.* typ ${type}(?: |\\r?$)`, 'm').test(pc.localDescription?.sdp ?? '')
+  const ready = () => pc.iceGatheringState === 'complete' || wanted.every(has)
+  for (const until = Date.now() + timeoutMs; !ready() && Date.now() < until;) await new Promise(resolve => setTimeout(resolve, 20))
+  return pc.localDescription
+}

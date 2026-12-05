@@ -138,3 +138,11 @@ test('控制端：兑换（等对方确认）、拒绝，以及本机令牌过�
   assert.equal(tokens, 1)
   assert.deepEqual(retry.requests.map(request => request.authorization), ['Bearer old', 'Bearer new'])
 })
+
+test('被控端：还没连上 Remote 时读状态不报错（之前 localPassword 读了不存在的密码文件）', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'linxiq-assist-host-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const host = createAssistHost({ home, server: () => undefined, token: async () => undefined, fetch: remote({}).fetch })
+  assert.doesNotThrow(() => host.status())
+  assert.equal(host.password(), undefined)
+})

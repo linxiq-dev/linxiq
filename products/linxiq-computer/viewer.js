@@ -30,6 +30,7 @@ import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import readline from 'node:readline'
 import { bundleEnvironment, gstreamerEnvironment, screenEngineBinary } from './computer/screen-engine.js'
+import { gatheredDescription } from './computer/ice.js'
 
 const EXE = process.platform === 'win32' ? 'linxiq-view.exe' : 'linxiq-view'
 const RPC_MS = 30_000
@@ -74,6 +75,13 @@ export function videoIceReusableUntil(servers, at = Date.now()) {
 }
 
 const running = child => child.exitCode === null && child.signalCode === null
+
+/** The kinds of candidates a description carries (host, srflx, relay), for the timing log. */
+function candidateTypes(sdp) {
+  const types = new Set()
+  for (const [, type] of String(sdp).matchAll(/^a=candidate:.* typ (\w+)/gm)) types.add(type)
+  return [...types].join(',')
+}
 
 function videoIceServers(runtime, remote) {
   const fetch = () => runtime.linkIceServers(remote).then(servers => {
@@ -708,6 +716,7 @@ class Session {
     this.channel.stateChanged.subscribe(state => {
       if (state !== 'open' || this.inputPeer !== pc) return
       clearTimeout(this.inputFallback)
+      this.inputRetried = false
       this.mark('inputOpen'); this.inputReady()
       if (!this.control || !this.pendingClipboard) return
       for (const piece of this.pendingClipboard) this.channel.send(piece)
@@ -728,8 +737,12 @@ class Session {
     if (this.fileExchange) this.transfer = createFileTransfer({ channel: pc.createDataChannel('files', { ordered: true }), toWindow: message => this.send(message), log: line => this.log(`view ${this.device.name}: ${line}`) })
     await pc.setLocalDescription(await pc.createOffer())
     if (this.closed || this.inputPeer !== pc) return
-    this.mark('inputGathered')
-    return { pc, fast, offer: { type: 'offer', sdp: pc.localDescription.sdp } }
+    // Off the LAN the offer carries the STUN and TURN candidates too (sent once, no trickle): a computer reached only
+    // through the relay connects to them, never to this one's private addresses. A second try waits longer.
+    const description = fast ? pc.localDescription : await gatheredDescription(pc, { iceServers: this.iceServers, timeoutMs: this.inputRetried ? 8000 : 3000 })
+    if (this.closed || this.inputPeer !== pc) return
+    this.mark('inputGathered', fast ? {} : { candidates: candidateTypes(description.sdp) })
+    return { pc, fast, offer: { type: 'offer', sdp: description.sdp } }
   }
 
   ensureInput() {
@@ -750,15 +763,22 @@ class Session {
     if (this.closed || this.inputPeer !== pc) return
     this.mark('inputAnswer')
     await pc.setRemoteDescription(answer)
-    if (fast && this.inputPeer === pc && this.channel?.readyState !== 'open') {
-      // A routed control link can still have a different usable path for input.
+    if (!fast) this.mark('inputRemote', { candidates: candidateTypes(answer.sdp) })
+    if (this.inputPeer === pc && this.channel?.readyState !== 'open') {
+      // LAN: a routed control link can still have a different usable path for input (a full gathering). Elsewhere:
+      // once more (the relay may have answered late), then the window says so instead of 正在启用控制 for ever.
       this.inputFallback = setTimeout(() => {
-        if (!this.closed && (this.control || this.autoControl) && this.inputPeer === pc && this.channel?.readyState !== 'open') {
-          this.discardInput()
-          this.fullInputGather = true
-          void this.ensureInput().catch(error => this.send({ type: 'notice', error: true, text: error.message }))
+        if (this.closed || !(this.control || this.autoControl) || this.inputPeer !== pc || this.channel?.readyState === 'open') return
+        if (!fast && this.inputRetried) {
+          this.mark('inputFailed')
+          this.send({ type: 'notice', error: true, text: '控制通道没有连通，画面仍可查看；请关闭窗口后重新打开。' })
+          return
         }
-      }, 4000)
+        this.discardInput()
+        if (fast) this.fullInputGather = true
+        else this.inputRetried = true
+        void this.ensureInput().catch(error => this.send({ type: 'notice', error: true, text: error.message }))
+      }, fast ? 4000 : 12_000)
     }
   }
 
