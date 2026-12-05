@@ -1093,7 +1093,7 @@ mod action_tests {
         unsafe {
             for side in 0..4 {
                 let (width, height) = if side < 2 { (180, depth) } else { (depth, 180) };
-                let mut dib = render_edge_glow(width, height, CYAN, side).expect("edge DIB");
+                let mut dib = render_edge_glow(width, height, CYAN, side, false).expect("edge DIB");
                 let pixels = dib.pixels();
                 let alpha = |along: i32, inward: i32| {
                     let (x, y) = match side {
