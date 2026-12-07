@@ -546,7 +546,8 @@ async function start() {
     let link
     try { link = await desktopController() } catch { return }
     const current = conventions()
-    const others = (await link.devices({ describe: true }).catch(() => [])).filter(device => device.online !== false && device.describe?.product === 'linxiq' && device.describe?.machineId !== settings.machineId)
+    // The other computers that keep conventions (an older linxiq describes none and has no link.conventions).
+    const others = (await link.devices({ describe: true }).catch(() => [])).filter(device => device.online !== false && device.describe?.product === 'linxiq' && device.describe?.machineId !== settings.machineId && device.describe?.conventions)
     for (const device of others) if (device.describe.approvalKey?.key) current.pin({ device: device.deviceId, name: device.name, key: device.describe.approvalKey.key })
     for (const device of others) {
       try {
