@@ -6,8 +6,8 @@ from the MCP server are authoritative; this page is a reminder.
 
 ## link_devices
 
-`{ refresh?: true }` — the computers, their browsers (`<computer>/<browser>`), each one's tools, and whether
-Jev 增强 is on.
+`{ refresh?: true }` — the computers, their browsers (`<computer>/<browser>`, Agent browsers as
+`<computer>/Agent·<name>`), each one's tools, and whether Jev 增强 is on. A browser "not running" starts when called.
 
 ## link_computer (desktop; Windows UI Automation / macOS accessibility)
 
@@ -44,6 +44,13 @@ Jev 增强 is on.
 | `tabs` / `switch` / `close` / `downloads` | — / `tabId` / — / `waitMs` |
 | `handoff` | `reason` |
 | `intent` / `goals` (Jev on) | `intent` on find, click, fill and steps; `goals: [{ goal, expect? }]` |
+
+## link_browser_profiles
+
+`{ device: <computer>, action: "list" | "create", name?, brand?: "edge" | "chrome" }` — the Agent browsers of a computer
+(sign-ins of their own, a window per Agent). `create` makes one, not started; `link_browser` on
+`<computer>/Agent·<name>` starts it. The person signs in there the first time (`handoff`) and is the only one who removes
+one (tray, 浏览器管理).
 
 ## link_command
 

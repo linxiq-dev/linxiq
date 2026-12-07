@@ -89,6 +89,7 @@ import { browserHint, browserPids, checkUpload, FOREGROUND_IN_BROWSERS, withDesk
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
 import { createBrowsersPage } from './browsers-window.js'
+import { AgentBrowsers } from './agent-browsers.js'
 import { desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
 import { createScreenHost } from './screen-host.js'
 import { createDesktopViewer } from './viewer.js'
@@ -387,7 +388,7 @@ function browserCallMs(message) {
   return Math.min(10 * 60_000, Math.max(120_000, own + 30_000))
 }
 
-function describe(settings, connectors, grant, browsers) {
+function describe(settings, connectors, grant, browsers, agentBrowsers) {
   // Someone from outside the account sees the computer tools it was granted and nothing else.
   if (grant) {
     const tools = connectors.toolsFor(grant)
@@ -407,9 +408,10 @@ function describe(settings, connectors, grant, browsers) {
     mcp: { protocolVersion: MCP_PROTOCOL_VERSION },
     connectors: [...connectors.connectors.values()].map(({ type, tools }) => ({ type, name: `${settings.name}`, tools: [...tools.keys()] })),
     // The browsers here with the linxiq extension (browsers.js): one connector each, browser:<id>.
-    browsers: (browsers?.list() ?? []).map(({ id, brand, profile, profileName, name, version }) => ({ id, connector: `browser:${id}`, brand, profile, ...(profileName ? { profileName } : {}), name, ...(version ? { version } : {}), tools: ['browser'] })),
-    // Profiles with the extension installed whose browser is not running: controllers can start them (link.browserOpen).
-    browsersClosed: closedBrowsers(browsers),
+    browsers: (browsers?.list() ?? []).map(({ id, brand, profile, profileName, name, version, agent }) => ({ id, connector: `browser:${id}`, brand, profile, ...(profileName ? { profileName } : {}), name, ...(version ? { version } : {}), ...(agent ? { agent } : {}), tools: ['browser'] })),
+    // Profiles with the extension installed whose browser is not running, and the Agent browsers not running
+    // (agent-browsers.js): controllers start them with link.browserOpen.
+    browsersClosed: [...closedBrowsers(browsers), ...(agentBrowsers?.closed() ?? [])],
   }
 }
 
@@ -493,6 +495,18 @@ async function start() {
   }
   const browsers = new BrowserHub({ file: browsersFile(home), log: line => console.log(line), computer: () => ({ name: settings.name }), onConnect: reloadOutdated,
     onEvent: (id, event) => connectors.screens.emit(browserEvent(id, event, () => browsers.list().find(item => item.id === id)?.name ?? id)) })
+  // The loopback port the extensions reach this linxiq on, when none of the usual ones (computer-id.js; set below).
+  let loopbackPort
+  /** Load the extension into a browser profile through its extensions page, with this computer's desktop driver. */
+  const desktopInstall = options => {
+    const sdk = process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop
+    const desktop = async (tool, args) => desktopAction({ tool, args, sdk, session: 'linxiq-install' })
+    return installExtension({ desktop, connected: (which, ms) => browsers.waitFor(which, ms), home, token: browsers.token(), port: loopbackPort, log: line => console.log(line), ...options })
+  }
+  // Browser profiles of their own for Agents (agent-browsers.js): created by Agents or the person, started on demand.
+  const agentBrowsers = new AgentBrowsers({ home, token: () => browsers.token(), port: () => loopbackPort,
+    connected: id => browsers.list().some(item => item.id === id), waitFor: (id, ms) => browsers.waitFor(id, ms),
+    install: desktopInstall, log: line => console.log(line) })
   const servers = new Map([...connectors.connectors.values()].map(entry => [entry.type, mcpServer({
     name: `linxiq-${entry.type}`, version: VERSION, connector: entry.type,
     tools: () => entry.tools.values(),
@@ -872,7 +886,7 @@ async function start() {
     const groupServers = new Map()
     const deviceHost = {
       connectionSource: 'linxiq',
-      describe: peer => describe(settings, connectors, peerGrant(peer), browsers),
+      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers),
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
@@ -1047,14 +1061,37 @@ async function start() {
           if (gone) { pointers.forget(gone); cards.operatorClosed(gone.key); connectors.screens.senderClosed({ deviceId: peer.deviceId, operator: gone.key }) }
           return { ended: coordinator.forget(gone) }
         },
-        /** Start a browser here that has the extension but is not running: `{ browser }` (an ID from browsersClosed). */
+        /**
+         * Start a browser here that has the extension but is not running: `{ browser }` (an ID from browsersClosed). An
+         * Agent browser starts without a window (the Agent's first page opens its own); the person's opens a blank page.
+         */
         'link.browserOpen': async (params, peer) => {
           ownerAllows(peer)
-          const entry = closedBrowsers(browsers).find(item => item.id === params?.browser) ?? (browsers.list().find(item => item.id === params?.browser) ? { running: true } : null)
-          if (!entry) throw new RpcError('BROWSER_NOT_FOUND', `No browser ${params?.browser} with the linxiq extension on this computer`)
-          if (entry.running) return { opened: false, connected: true }
+          const id = typeof params?.browser === 'string' ? params.browser : ''
+          if (browsers.list().some(item => item.id === id)) return { opened: false, connected: true }
+          const agent = agentBrowsers.find(id)
+          const entry = agent ? null : closedBrowsers(browsers).find(item => item.id === id)
+          if (!agent && !entry) throw new RpcError('BROWSER_NOT_FOUND', `No browser ${id} with the linxiq extension on this computer`)
+          control.audit({ at: new Date().toISOString(), event: 'browser-opened', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), browser: id })
+          if (agent) {
+            try { return await agentBrowsers.open(agent.id) } catch (error) { throw new RpcError(error.code ?? 'BROWSER_FAILED', error.message) }
+          }
           openBrowser(entry.brand, entry.profile, 'about:blank')
           return { opened: true, connected: await browsers.waitFor(entry.id, 30_000) }
+        },
+        /**
+         * The Agent browsers here (agent-browsers.js): `{ action: 'list' }`, or `{ action: 'create', name, brand? }` for a
+         * new one (not started). Removing one is the person's, in the tray: it takes its sign-ins with it.
+         */
+        'link.browserProfiles': async (params, peer) => {
+          ownerAllows(peer)
+          const action = params?.action ?? 'list'
+          if (action === 'list') return { browsers: agentBrowsers.list().map(({ id, name, brand, browser, title, running, createdAt }) => ({ id, name, brand, browser, title, running, createdAt })) }
+          if (action !== 'create') throw new RpcError('INVALID_ARGUMENT', 'link.browserProfiles takes action list or create')
+          let created
+          try { created = agentBrowsers.create({ name: params?.name, brand: params?.brand }) } catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
+          control.audit({ at: new Date().toISOString(), event: 'agent-browser-created', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), browser: created.browser, name: created.name })
+          return { created: { id: created.id, name: created.name, brand: created.brand, browser: created.browser, title: created.title, running: false } }
         },
         /** Reload a browser's extension from its files (after linxiq put a new version there): `{ browser }`. */
         'link.reload': async (params, peer) => {
@@ -1177,7 +1214,6 @@ async function start() {
   if (!LAB) {
     // The browser extension here learns which computer it is on (the account tags the browser with it). When none of the
     // usual loopback ports can be used (reserved by the system), the port goes into each extension folder's link.json.
-    let loopbackPort
     const syncLinkPorts = () => {
       try {
         for (const browser of scanBrowsers()) for (const profile of browser.profiles) {
@@ -1186,6 +1222,7 @@ async function start() {
           catch (error) { console.warn(`browsers: could not write the port for ${profile.id}: ${error.message}`) }
         }
       } catch (error) { console.warn(`browsers: ${error.message}`) }
+      agentBrowsers.syncPort()
     }
     serveComputerId(async () => settings.server ? { deviceId: (await identities(settings).loadOrCreate(settings.name)).deviceId, name: settings.name } : null,
       line => console.log(line), { upgrade: (request, socket, head) => browsers.upgrade(request, socket, head),
@@ -1211,15 +1248,23 @@ async function start() {
         const id = `${brand}-${profile}`.toLowerCase().replace(/[^a-z0-9]+/g, '-')
         if (installing.has(id)) throw new Error('Already installing into this browser profile')
         installing.add(id)
-        try {
-          const sdk = process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop
-          const desktop = async (tool, args) => desktopAction({ tool, args, sdk, session: 'linxiq-install' })
-          return await installExtension({ desktop, connected: (which, ms) => browsers.waitFor(which, ms), home, token: browsers.token(), brand, profile, profileName, port: loopbackPort, log: line => console.log(line) })
-        } finally { installing.delete(id) }
+        try { return await desktopInstall({ brand, profile, profileName }) } finally { installing.delete(id) }
+      },
+      // The Agent browsers (agent-browsers.js), for the tray's 浏览器 page and `linxiq browsers agent`: the person may
+      // also remove one here (nowhere else).
+      agentBrowsers: () => ({ browsers: agentBrowsers.list() }),
+      agentBrowserCreate: ({ name, brand } = {}) => agentBrowsers.create({ name, brand }),
+      agentBrowserOpen: ({ name } = {}) => agentBrowsers.open(name, { window: true }),
+      agentBrowserRemove: ({ name } = {}) => {
+        const removed = agentBrowsers.remove(name)
+        control.audit({ at: new Date().toISOString(), event: 'agent-browser-removed-by-owner', browser: removed.removed, name: removed.name })
+        return removed
       },
     }
     // Browser management in the device panel: the extension in each browser.
-    browsersPage = createBrowsersPage({ list: () => control.browsers.browsers(), install: request => control.browsers.browserInstall(request), log: line => console.log(line) })
+    browsersPage = createBrowsersPage({ list: () => ({ ...control.browsers.browsers(), agentBrowsers: agentBrowsers.list() }), install: request => control.browsers.browserInstall(request),
+      agents: { create: request => control.browsers.agentBrowserCreate(request), open: request => control.browsers.agentBrowserOpen(request), remove: request => control.browsers.agentBrowserRemove(request) },
+      log: line => console.log(line) })
     control.browsers.browsersWindow = () => desktopWindow.show('browsers')
     // A new linxiq version brings a new extension: the folders it installed get the new files and reload.
     const newerVersion = (a, b) => {
@@ -1244,6 +1289,7 @@ async function start() {
       }
     }
     setTimeout(refreshExtensions, 5_000).unref?.()
+    setTimeout(() => agentBrowsers.refresh(id => { void browsers.call(id, 'link.reload', {}, null).catch(() => {}) }), 6_000).unref?.()
   }
   // The Agent 接入 page and `linxiq control agentSetup|jev`: the person's Agents and Jev, in their own files — on a
   // service install through the session host of the person signed in to Windows (asPerson), never as SYSTEM.
@@ -1564,7 +1610,12 @@ const positional = process.argv.slice(3).filter((value, i, all) => !value.starts
 /** A device, or a browser on a computer (<computer>/<browser>): the device to call and the connector there. */
 async function target(link, device, connector) {
   if (!String(device).includes('/')) return { target: await link.resolve(device), connector }
-  const { computer, browser } = await link.resolveBrowser(device)
+  const { computer, browser, closed } = await link.resolveBrowser(device)
+  // Not running (a profile with the extension, or an Agent browser): start it first.
+  if (closed) {
+    const opened = await link.browserOpen(computer.deviceId, browser.id)
+    if (opened?.connected === false) throw new Error(`${computer.name}/${browser.name} was started, but its linxiq extension did not connect in time; try again in a moment`)
+  }
   return { target: computer, connector: browser.connector }
 }
 /**
@@ -1703,6 +1754,8 @@ const USAGE = `linxiq — 灵栖
   jev proxy [system | none | <地址>]      请求决策服务走的代理：跟随系统（默认）、不使用、指定地址（http://主机:端口）
 
   browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]
+  browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]
+                                         Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
   control <method> [<json>]              托盘的控制管道`
 
 const AGENT_STATES = { missing: '未接入', ours: '已接入', stale: '需要更新', foreign: '有同名的其他条目，没动', manual: '需手动添加', invalid: '配置文件读不出' }
@@ -1841,11 +1894,26 @@ else if (command === 'browsers') {
   // The browsers on this computer (the running runtime answers): list, or install the extension into one profile.
   const [action, brand, profile] = positional
   try {
-    const reply = action === 'install' ? await requestControl('browserInstall', { brand, profile: profile || 'Default' }, home, 180_000)
-      : action === 'adopt' ? await requestControl('browserAdopt', { brand, profile: profile || 'Default', folder: positional[3] }, home, 30_000)
-      : await requestControl('browsers', {}, home, 10_000)
-    if (reply === null) fail('linxiq is not running on this computer')
-    console.log(JSON.stringify(reply, null, 2))
+    if (action === 'agent') {
+      // The Agent browsers here (agent-browsers.js): list, create, open (a window, to sign in), remove (the person's).
+      const [what = 'list', name] = positional.slice(1)
+      const brandFlag = process.argv.indexOf('--brand')
+      const request = what === 'create' ? ['agentBrowserCreate', { name, ...(brandFlag > 0 ? { brand: process.argv[brandFlag + 1] } : {}) }, 10_000]
+        : what === 'open' ? ['agentBrowserOpen', { name }, 150_000]
+        : what === 'remove' ? ['agentBrowserRemove', { name }, 30_000]
+        : what === 'list' ? ['agentBrowsers', {}, 10_000] : null
+      if (!request) fail('Usage: linxiq browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]')
+      if (what !== 'list' && !name) fail(`Name the Agent browser: linxiq browsers agent ${what} <名称>`)
+      const reply = await requestControl(request[0], request[1], home, request[2])
+      if (reply === null) fail('linxiq is not running on this computer')
+      console.log(JSON.stringify(reply, null, 2))
+    } else {
+      const reply = action === 'install' ? await requestControl('browserInstall', { brand, profile: profile || 'Default' }, home, 180_000)
+        : action === 'adopt' ? await requestControl('browserAdopt', { brand, profile: profile || 'Default', folder: positional[3] }, home, 30_000)
+        : await requestControl('browsers', {}, home, 10_000)
+      if (reply === null) fail('linxiq is not running on this computer')
+      console.log(JSON.stringify(reply, null, 2))
+    }
   } catch (error) { fail(error.message) }
 }
 else if (command === 'mcp' && !agentName) process.exit(await launchAgentMcp())
@@ -1945,6 +2013,9 @@ else if (command === 'mcp') {
       tools: healed((link, deviceId, connector) => link.tools(deviceId, connector)),
       call: healed((link, deviceId, connector, name, args, options) => link.call(deviceId, connector, name, args, options)),
       endOperator: healed((link, deviceId, session) => link.endOperator(deviceId, session)),
+      // Browsers not running (link.browserOpen) and the Agent browsers of a computer (link.browserProfiles).
+      browserOpen: healed((link, deviceId, browser) => link.browserOpen(deviceId, browser)),
+      browserProfiles: healed((link, deviceId, params) => link.browserProfiles(deviceId, params)),
       // Not healed: a code that does not work is the user's to fix, not a lost sign-in of this Agent.
       assist: async ({ code, password, end }) => {
         const current = await signedIn()
@@ -1965,6 +2036,7 @@ else if (command === 'devices') await withController(async link => {
     console.log([device.online ? '●' : '○', device.name, device.deviceId, device.platform, device.describe?.product ?? '', connectors, device.describeError ? `(${device.describeError})` : ''].filter(Boolean).join('  '))
     // The browsers on it (the linxiq extension, reached through the computer): <computer>/<browser>.
     for (const browser of device.describe?.browsers ?? []) console.log(['  ●', `${device.name}/${browser.name}`, browser.connector, browser.version ?? ''].filter(Boolean).join('  '))
+    for (const browser of device.describe?.browsersClosed ?? []) console.log(['  ○', `${device.name}/${browser.name}`, `browser:${browser.id}`, '没在运行，调用时自动启动'].join('  '))
   }
 })
 else if (command === 'tools') await withController(async link => {

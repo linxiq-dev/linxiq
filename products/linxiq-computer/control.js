@@ -329,7 +329,7 @@ export class OwnerControl {
       if (!this.agentSetup) throw new Error('Agent setup is not available')
       return this.agentSetup[method](params ?? {})
     }
-    if (['browsers', 'browserInstall', 'browserAdopt', 'browsersWindow'].includes(method)) {
+    if (['browsers', 'browserInstall', 'browserAdopt', 'browsersWindow', 'agentBrowsers', 'agentBrowserCreate', 'agentBrowserOpen', 'agentBrowserRemove'].includes(method)) {
       if (!this.browsers) throw new Error('Browsers are not available')
       return this.browsers[method](params)
     }

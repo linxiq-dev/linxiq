@@ -77,7 +77,7 @@ function profilesOf(browser) {
 }
 
 /** The extension in one profile: from which folder, enabled or not; and the profile's developer mode. */
-function extensionIn(profileDir) {
+export function extensionIn(profileDir) {
   const preferences = readJson(join(profileDir, 'Preferences')) ?? {}
   const secure = readJson(join(profileDir, 'Secure Preferences')) ?? {}
   const entry = secure.extensions?.settings?.[EXTENSION_ID] ?? preferences.extensions?.settings?.[EXTENSION_ID]
@@ -118,7 +118,7 @@ export function extensionFolder(home, id) {
  * loopback port of this linxiq when it is not one of the usual ones (computer-id.js). An existing folder (a new linxiq
  * version) is refreshed in place, so the browser keeps loading it from there.
  */
-export function prepareExtension({ home, token, brand, profile, profileName, folder, port, source = extensionSource() }) {
+export function prepareExtension({ home, token, brand, profile, profileName, folder, port, link = {}, source = extensionSource() }) {
   const id = browserId(brand, profile)
   const target = folder ?? extensionFolder(home, id)
   if (target !== source) {
@@ -126,7 +126,7 @@ export function prepareExtension({ home, token, brand, profile, profileName, fol
     for (const name of ['background.js', 'content.js', 'manifest.json', 'popup.html', 'popup.js']) rmSync(join(target, name), { force: true })
     cpSync(source, target, { recursive: true, filter: from => !from.endsWith('link.json') })
   }
-  writeLink(target, { token, brand, profile, ...(profileName ? { profileName } : {}), ...(port ? { port } : {}) })
+  writeLink(target, { token, brand, profile, ...(profileName ? { profileName } : {}), ...link, ...(port ? { port } : {}) })
   return { id, folder: target, version: readJson(join(target, 'manifest.json'))?.version }
 }
 const writeLink = (folder, link) => writeFileAtomic(join(folder, 'link.json'), JSON.stringify(link, null, 2) + '\n', 0o644)
@@ -143,16 +143,36 @@ export function linkPort(folder, port) {
   return true
 }
 
+const isFile = path => { try { return statSync(path).isFile() } catch { return false } }
+const isDir = path => { try { return statSync(path).isDirectory() } catch { return false } }
+
+/** Whether a browser is installed here (its program found where it installs; on Linux, its command on the PATH). */
+export function browserInstalled(brand) {
+  const browser = known().find(item => item.brand === brand)
+  if (!browser) return false
+  if (process.platform === 'win32') return browser.exe.some(isFile)
+  if (process.platform === 'darwin') return [join('/Applications', `${browser.app}.app`), join(folders().home, 'Applications', `${browser.app}.app`)].some(isDir)
+  return String(process.env.PATH ?? '').split(':').some(dir => dir && isFile(join(dir, browser.bin)))
+}
+
+/**
+ * Start a browser with these arguments, as the person and outside linxiq's processes: it stays open when linxiq
+ * restarts (desktopKeep; macOS: a new instance of the app, since a profile in a data folder of its own is another one).
+ */
+export function launchBrowser(brand, args) {
+  const browser = known().find(item => item.brand === brand)
+  if (!browser) throw new Error(`${brandName(brand)} is not a browser linxiq knows`)
+  if (process.platform === 'darwin') return desktopSpawn('open', ['-na', browser.app, '--args', ...args], { stdio: 'ignore', detached: true }).unref()
+  const exe = process.platform === 'win32' ? browser.exe.find(isFile) : browser.bin
+  if (!exe) throw new Error(`${brandName(brand)} is not installed here`)
+  desktopKeep(exe, args)
+}
+
 /** Start a browser on one profile with a page open (its extensions page, or a site). */
 export function openBrowser(brand, profile, url) {
   const browser = known().find(item => item.brand === brand)
   if (!browser) throw new Error(`${brandName(brand)} is not a browser linxiq knows`)
-  const args = [...(browser.single ? [] : [`--profile-directory=${profile}`]), url ?? browser.page]
-  if (process.platform === 'darwin') return desktopSpawn('open', ['-na', browser.app, '--args', ...args], { stdio: 'ignore', detached: true }).unref()
-  const exe = process.platform === 'win32' ? browser.exe.find(path => { try { return statSync(path).isFile() } catch { return false } }) : browser.bin
-  if (!exe) throw new Error(`${brandName(brand)} is not installed here`)
-  // The person's browser: it stays open when linxiq restarts (desktopKeep).
-  desktopKeep(exe, args)
+  launchBrowser(brand, [...(browser.single ? [] : [`--profile-directory=${profile}`]), url ?? browser.page])
 }
 
 export const extensionsPage = brand => known().find(item => item.brand === brand)?.page ?? 'chrome://extensions'
@@ -181,16 +201,20 @@ function rows(read) {
  * mode on when "Load unpacked" is not shown, choose the folder; done when the browser connects to this linxiq.
  *
  * @param {{ desktop: (tool: string, args: object) => Promise<object>, connected: (id: string, ms: number) => Promise<boolean>,
- *           home: string, token: string, brand: string, profile: string, profileName?: string, port?: number, log?: (line: string) => void }} options
+ *           home: string, token: string, brand: string, profile: string, profileName?: string, port?: number, link?: object,
+ *           launch?: () => void, log?: (line: string) => void }} options
+ *   link: more of link.json (an Agent browser's { agent: true }); launch: starts the browser with a blank page (default:
+ *   that profile of the person's browser).
  */
-export async function installExtension({ desktop, connected, home, token, brand, profile, profileName, port, log = () => {} }) {
-  const prepared = prepareExtension({ home, token, brand, profile, profileName, port })
+export async function installExtension({ desktop, connected, home, token, brand, profile, profileName, port, link, launch, log = () => {} }) {
+  const prepared = prepareExtension({ home, token, brand, profile, profileName, port, link })
   log(`browsers: installing into ${brandName(brand)} ${profile} from ${prepared.folder}`)
   // A browser does not open its own pages (chrome://extensions) from the command line: open a blank page in that
   // profile (its window comes to the front), then type the extensions page into its address bar.
   const windowsOf = async () => ((await desktop('list_windows', {}))?.data?.windows ?? []).filter(row => PROCESS[brand]?.test(String(row.app_name ?? '')) && row.is_on_screen !== false)
   const before = new Set((await windowsOf()).map(row => row.window_id))
-  openBrowser(brand, profile, 'about:blank')
+  if (launch) launch()
+  else openBrowser(brand, profile, 'about:blank')
   let blank
   for (let i = 0; i < 30 && !blank; i++) {
     await sleep(500)

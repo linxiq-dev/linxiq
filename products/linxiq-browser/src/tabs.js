@@ -11,6 +11,7 @@
  * linxiq's scheduler gives a session name to one operator at a time; here a session cannot switch to a tab that
  * another operator's session works in.
  */
+import { isAgentBrowser } from './link.js'
 const GROUP_TITLE = 'linxiq'
 const KEY = 'sessions'
 const LEFT = 'left' // session → tabs it left behind in the group when a page opened a new tab (closed with it)
@@ -18,9 +19,15 @@ const OWNERS = 'owners' // session → operator id
 const OPERATORS = 'operators' // operator id → { title, label, color, groupId? }
 /** The operators' colours (linxiq's coordinator.js COLORS) as tab group colours. */
 const GROUP_COLORS = { '#b284ff': 'purple', '#f784aa': 'pink', '#60daae': 'green', '#f4b242': 'orange', '#4ccce0': 'cyan', '#dd71ec': 'pink', '#e85262': 'red', '#b8dc36': 'yellow', '#507eec': 'blue' }
-/** chrome.storage.local: { separate: boolean } (the popup sets it); default: the current window. */
+/**
+ * chrome.storage.local: { separate: boolean } (the popup sets it); default: the current window, and in an Agent browser
+ * (linxiq's own profile for Agents) a window of its own for each Agent, so Agents working at once do not cover each other.
+ */
 export const WINDOW_KEY = 'tabWindow'
-const separateWindow = async () => (await chrome.storage.local.get(WINDOW_KEY))[WINDOW_KEY]?.separate === true
+const separateWindow = async () => {
+  const saved = (await chrome.storage.local.get(WINDOW_KEY))[WINDOW_KEY]
+  return saved ? saved.separate === true : isAgentBrowser()
+}
 // Everything is kept in storage.local: an update or reload of the extension (it clears storage.session) must leave
 // every Agent its session's tab and the groups it made recognized. The operators' groups are checked against their
 // titles too, since a group id can come back after the browser restarts. Sessions, their owners and the tabs they

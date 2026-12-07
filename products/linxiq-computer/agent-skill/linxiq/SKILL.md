@@ -11,8 +11,9 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
 
 ## Start
 
-1. Call `link_devices` first. It lists the computers (`HOME-PC`), their browsers (`HOME-PC/Edge`) and the tools each
-   offers, and says whether Jev 增强 is on. Use the names it prints as `device`.
+1. Call `link_devices` first. It lists the computers (`HOME-PC`), their browsers (`HOME-PC/Edge`, and Agent browsers
+   such as `HOME-PC/Agent·小红书`) and the tools each offers, and says whether Jev 增强 is on. Use the names it prints as
+   `device`. A browser marked "not running" starts by itself when you call it.
 2. With no `link_*` tools at all, the MCP server is not set up for you: ask the user to run `linxiq agent setup`
    (or the install command on their linxiq site), then reload your MCP servers. See "Without MCP" below meanwhile.
 3. "Not signed in": the answer carries a sign-in link and a code. Give both to the person exactly as they are: they
@@ -25,6 +26,7 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
 | Want | Tool | Notes |
 |---|---|---|
 | A web page, a site with their sign-in | `link_browser` (device `<computer>/<browser>`) | Faster and quieter than the desktop. Keep one `session` name per task; `open`, then `snapshot` / `click` / `fill` by `ref`. |
+| A site under an account apart from the person's own | `link_browser` on an Agent browser (`<computer>/Agent·<name>`) | See "Agent browsers" below. |
 | A desktop app, a dialog, the file picker | `link_computer` | `list_windows` → `get_window_state {pid, window_id, query}` → `run_steps` with `element_token`s. |
 | A command, a script, logs | `link_command` | Only when the owner switched commands on for that computer. |
 | Files | `link_files` | Read, write, list, move; same switch as above. |
@@ -32,6 +34,18 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
 | See the screen live | `link_preview` | Before a desktop session: a read-only window, or a link you open in your own browser panel or give the user. |
 
 Prefer the cheapest surface that works: command or files, then the browser, then the desktop.
+
+## Agent browsers
+
+Besides the person's own browsers, a computer can have Agent browsers: browser profiles linxiq keeps for Agents, each
+with sign-ins of its own (a second account of a site, a work account), named for what they are for (`Agent·小红书`).
+Several run at once, and each Agent works in a window of its own there.
+
+- The person's own accounts: their browser (`HOME-PC/Edge`). An account kept apart: the Agent browser for it.
+- `link_browser_profiles {device: <computer>, action: "list"}` shows them. Create one (`action: "create", name`) only
+  when your user wants a browser or account apart from theirs; name it for its purpose.
+- Its first sign-in is the person's: `link_browser` `handoff` with what to sign in to. Never ask for a password or code.
+- Only the person removes an Agent browser (linxiq tray, 浏览器管理): its sign-ins go with it.
 
 On every call, `task` says in one short sentence what you are doing; it is shown on the controlled screen. Put the
 same `conversation: { id, title, goal }` on the calls of one conversation, and `plannedApps` once.

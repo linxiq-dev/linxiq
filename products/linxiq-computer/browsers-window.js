@@ -1,9 +1,14 @@
-/** The browsers page of the device panel: the browsers on this computer and the linxiq extension in each. */
+/**
+ * The browsers page of the device panel: the browsers on this computer and the linxiq extension in each, and the Agent
+ * browsers (agent-browsers.js), which the person creates, opens (to sign in) and removes here.
+ */
 
 /**
- * @param {{ list: () => object, install: (request: object) => Promise<object>, log?: (line: string) => void }} options
+ * @param {{ list: () => object, install: (request: object) => Promise<object>, log?: (line: string) => void,
+ *   agents?: { create: (request: object) => object, open: (request: object) => Promise<object>, remove: (request: object) => object } }} options
+ *   list: what the page shows ({ browsers, shipped, agentBrowsers }).
  */
-export function createBrowsersPage({ list, install, log = () => {} }) {
+export function createBrowsersPage({ list, install, agents, log = () => {} }) {
   let busy = null, notice, error
 
   function open(send) {
@@ -20,9 +25,23 @@ export function createBrowsersPage({ list, install, log = () => {} }) {
         send({ type: 'state', ...data, error: problem.message })
       }
     }
+    /** An Agent browser: create one, open it (a window, to sign in), remove it (the person's confirmed second click). */
+    async function agent(m) {
+      busy = m.type === 'agent-open' ? '正在打开 Agent 浏览器…' : m.type === 'agent-remove' ? '正在删除…' : '正在新建…'
+      notice = error = undefined
+      void publish()
+      try {
+        if (m.type === 'agent-create') notice = `已新建 Agent·${agents.create({ name: m.name }).name}`
+        else if (m.type === 'agent-open') notice = (await agents.open({ name: m.name })).connected === false ? '浏览器已打开，扩展还没连上' : undefined
+        else notice = `已删除 Agent·${agents.remove({ name: m.name }).name}`
+      } catch (problem) { error = problem.message }
+      finally { busy = null; void publish(); void refresh() }
+    }
     async function handle(m) {
       if (m?.type === 'refresh') { await refresh(); return }
-      if (busy || m?.type !== 'install') return
+      if (busy) return
+      if (agents && ['agent-create', 'agent-open', 'agent-remove'].includes(m?.type) && typeof m.name === 'string') { await agent(m); return }
+      if (m?.type !== 'install') return
       busy = `正在安装到 ${m.profileName || m.profile}…（请约半分钟内不要动鼠标键盘）`
       notice = error = undefined
       void publish()

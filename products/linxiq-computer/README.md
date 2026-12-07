@@ -85,7 +85,9 @@ Windows（MSVC，在 Windows 上原生编译，不用 Docker）：`windows/build
 
 登录：本机 linxiq 已登录时，Agent 第一次调用就经控制管道（`agentSignIn`）免密取得自己的主控身份；否则用网页授权：Agent 第一次调用工具时，工具的回答里带一个链接和确认码（`/app/authorize?code=…`），用户在任意设备的浏览器里打开、登录、核对确认码后点“允许”，Agent 就登录了，不经过终端，也不用告诉 AI 密码。终端里同样可以运行 `linxiq connect --as <名称> [--auth url|password]`：`url` 打印链接和确认码，`password` 在终端里输入账号和密码；不写 `--auth` 时先借本机 linxiq 的登录，再用 `url`。命令行里的 `devices`、`tools`、`call`、`screen`、`status` 同样可以带 `--as <名称>`。
 
-工具：`link_devices` 列出账号里的 linxiq 电脑和装了扩展的浏览器；`link_computer`、`link_command`、`link_files`、`link_browser` 的 `device` 参数写设备名。
+工具：`link_devices` 列出账号里的 linxiq 电脑和装了扩展的浏览器（没在运行的也列出，调用时自动启动）；`link_computer`、`link_command`、`link_files`、`link_browser` 的 `device` 参数写设备名。
+
+Agent 专用浏览器（`agent-browsers.js`）：灵栖在每台电脑上为 Agent 保留的浏览器 profile，与用户自己的浏览器分开。每个有独立的数据目录和登录（比如另一个小红书账号），按用途命名，显示为 `<电脑>/Agent·<名称>`；可以同时开好几个，每个 Agent 在里面开自己的窗口。Edge 每次启动时用 `--load-extension` 带上扩展；官方 Chrome 不认这个参数，第一次启动时通过扩展页面自动装一次。Agent 用 `link_browser_profiles` 列出或新建，用 `link_browser` 时自动启动；第一次登录由用户来（`handoff`）。只有用户能删除（托盘「浏览器管理」或本机 `linxiq browsers agent remove <名称>`），删除会连同登录一起删掉。本机命令：`linxiq browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]`。
 
 - **连接**：每台设备一条端到端连接，进程活着就一直复用，单次调用约 0.2–0.3 秒（`linxiq call` 每次重新建连约 4 秒）。
 - **工具列表**：上次的列表存在主控目录的 `mcp-catalog.json`，Agent 启动时立即拿到（约 0.1 秒），后台再刷新；没有缓存时最多等 5 秒先回答，列表变化时发 `tools/list_changed`。设备刚重启、一时没回应时沿用上次的描述，仍可调用。

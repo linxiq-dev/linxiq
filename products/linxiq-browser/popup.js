@@ -15,7 +15,9 @@ const PROBLEMS = {
 function render(status) {
   $('dot').className = `dot ${status.connected ? 'on' : status.error ? 'err' : ''}`
   $('state').textContent = status.connected ? `已接入${status.computer?.name ? ` ${status.computer.name}` : ''} 的 linxiq` : '未接入'
-  $('meta').textContent = status.connected ? `${status.id}${status.profileName ? ` · ${status.profileName}` : ''} · 扩展 ${status.version}` : `扩展 ${status.version}`
+  $('meta').textContent = status.connected ? `${status.agent ? `Agent 专用浏览器 · ${status.profileName ?? ''}` : `${status.id}${status.profileName ? ` · ${status.profileName}` : ''}`} · 扩展 ${status.version}` : `扩展 ${status.version}`
+  // No choice saved: an Agent browser opens each Agent's tabs in a window of their own (tabs.js).
+  if (status.agent && !windowChosen) { $('separate').checked = true; note(true) }
   $('hint').textContent = status.connected ? '这台电脑上的助手可以在这个浏览器的「linxiq」标签组中操作网页；正在操作的标签页上，这个图标显示 AI，下面列出谁在操作，可以随时停止。' : (PROBLEMS[status.error] ?? '')
   $('reconnect').hidden = status.connected
 }
@@ -61,9 +63,11 @@ const WINDOW_KEY = 'tabWindow'
 const note = separate => { $('separate-note').textContent = separate
   ? '助手的标签页在一个不抢焦点的独立窗口里，不会切换你正在看的标签页。'
   : '助手的标签页在你当前的窗口里；它操作或在预览时，会切到它的标签页。' }
-chrome.storage.local.get(WINDOW_KEY).then(value => { const separate = value[WINDOW_KEY]?.separate === true; $('separate').checked = separate; note(separate) })
+let windowChosen = false
+chrome.storage.local.get(WINDOW_KEY).then(value => { if (!value[WINDOW_KEY]) return; windowChosen = true; const separate = value[WINDOW_KEY].separate === true; $('separate').checked = separate; note(separate) })
 $('separate').addEventListener('change', async () => {
   const separate = $('separate').checked
+  windowChosen = true
   await chrome.storage.local.set({ [WINDOW_KEY]: { separate } }); note(separate)
 })
 

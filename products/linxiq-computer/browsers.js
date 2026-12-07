@@ -34,6 +34,11 @@ export const brandName = brand => BRANDS[brand] ?? (brand ? brand[0].toUpperCase
 /** A browser profile's connector ID: brand and profile folder, lowercase letters, digits and dashes. */
 export const browserId = (brand, profile) => `${brand}-${profile}`.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || 'browser'
 
+/** An Agent browser's profile (agent-browsers.js): a data folder of its own that linxiq keeps, `agent-<6 hex>`. */
+export const isAgentProfile = profile => /^agent-[0-9a-f]{6}$/.test(String(profile ?? ''))
+/** How an Agent browser is named among the computer's browsers: "Agent·小红书". */
+export const agentBrowserName = name => `Agent·${name}`
+
 export class BrowserError extends Error {
   constructor(code, message) { super(message); this.code = code }
 }
@@ -149,13 +154,14 @@ export class BrowserHub {
   /** The connected browsers, with display names that tell several profiles of one browser apart. */
   list() {
     return [...this.browsers.values()].map(entry => ({ id: entry.id, brand: entry.brand, profile: entry.profile, profileName: entry.profileName,
-      name: this.name(entry), version: entry.version, connectedAt: entry.connectedAt }))
+      name: this.name(entry), version: entry.version, connectedAt: entry.connectedAt, ...(isAgentProfile(entry.profile) ? { agent: true } : {}) }))
   }
 
-  /** "Edge", or "Edge（个人）" when this computer has more than one profile of Edge connected. */
+  /** "Edge", or "Edge（个人）" when this computer has more than one profile of Edge connected; an Agent browser "Agent·小红书". */
   name(entry) {
+    if (isAgentProfile(entry.profile)) return agentBrowserName(entry.profileName || entry.profile)
     const brand = brandName(entry.brand)
-    const several = [...this.browsers.values()].filter(other => other.brand === entry.brand).length > 1
+    const several = [...this.browsers.values()].filter(other => other.brand === entry.brand && !isAgentProfile(other.profile)).length > 1
     return several ? `${brand}（${entry.profileName || entry.profile}）` : brand
   }
 

@@ -37,6 +37,21 @@ const CONNECTOR_OF = { computer: 'computer', command: 'computer', files: 'comput
 const SHOW_CARD = 'show_card'
 const PREFIX = 'link_'
 /**
+ * The browser tool before any browser of the account has described it (only Agent browsers, none running yet): enough
+ * to call it, which starts the browser; its full description comes with the next list.
+ */
+const BROWSER_FALLBACK = { name: 'browser', description: 'Operate this browser through the linxiq extension: every call names a session (one tab of your own); open starts it with a URL. The full description of this tool comes once the browser has started (call link_devices again).',
+  inputSchema: { type: 'object', properties: { session: { type: 'string' }, action: { type: 'string' }, url: { type: 'string' } }, required: ['session', 'action'] } }
+const BROWSER_PROFILES = `${PREFIX}browser_profiles`
+const BROWSER_PROFILES_TOOL = { name: BROWSER_PROFILES,
+  description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Each has its own sign-ins (for example a second account of a site) and each Agent works in a window of its own there. list shows them; create makes a new one, named for what it is for (it is not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it. The first sign-in is the person\'s: use link_browser handoff, never ask for a password. Only the person removes an Agent browser (linxiq tray, 浏览器管理), as its sign-ins go with it. Create one only when your user wants a browser or account apart from theirs.',
+  inputSchema: { type: 'object', properties: {
+    device: { type: 'string', description: 'The computer (a name from link_devices)' },
+    action: { type: 'string', enum: ['list', 'create'] },
+    name: { type: 'string', description: 'For create: 1–24 characters, what it is for (小红书, 工作)' },
+    brand: { type: 'string', enum: ['edge', 'chrome'], description: 'For create: Edge by default where it is installed (Chrome needs a one-time setup of about half a minute on that desktop)' } },
+    required: ['device', 'action'], additionalProperties: false } }
+/**
  * Who calls (linxiq.com/operator): one session per process of this plugin, the Agent application (MCP clientInfo) and
  * its task, shown on the operated computer's screen next to each step.
  */
@@ -186,12 +201,18 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     const computers = listed.filter(device => device.describe?.product === 'linxiq')
     const devices = computers.flatMap(computer => [computer, ...(computer.online === false ? [] : (computer.describe.browsers ?? []).map(browser => ({
       deviceId: computer.deviceId, name: `${computer.name}/${browser.name}`, platform: 'browser', online: true, browser: browser.id, computer: computer.name,
+      ...(browser.agent ? { agent: true, profileName: browser.profileName } : {}),
       describe: { product: 'linxiq-browser', appVersion: browser.version, connectors: [{ type: 'browser', connector: browser.connector, tools: browser.tools ?? ['browser'] }] },
+    }))), ...(computer.online === false ? [] : (computer.describe.browsersClosed ?? []).map(browser => ({
+      // Not running (a profile with the extension, or an Agent browser): the first call starts it (link.browserOpen).
+      deviceId: computer.deviceId, name: `${computer.name}/${browser.name}`, platform: 'browser', online: true, closed: true, browser: browser.id, computer: computer.name,
+      ...(browser.agent ? { agent: true, profileName: browser.profileName } : {}),
+      describe: { product: 'linxiq-browser', connectors: [{ type: 'browser', connector: `browser:${browser.id}`, tools: ['browser'] }] },
     })))])
     const tools = new Map()
     // Every device's tool lists at once, each bounded: a slow device keeps the tools it had last time.
     const within = promise => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), TOOLS_TIMEOUT_MS))])
-    const lists = await Promise.all(devices.flatMap(device => (device.describe.connectors ?? []).map(async connector => {
+    const lists = await Promise.all(devices.filter(device => !device.closed).flatMap(device => (device.describe.connectors ?? []).map(async connector => {
       try { return { device, connector, offered: (await within(controller.tools(device.deviceId, connector.connector ?? connector.type))).tools } }
       catch { return { device, connector, offered: null } }
     })))
@@ -221,6 +242,13 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     // A tool whose devices are offline for a moment stays listed (its schema as last seen): Agents lose a
     // tool that disappears from the list, and the device answers for itself when called.
     for (const [name, entry] of catalog.tools) if (!tools.has(name)) tools.set(name, { ...entry, devices: [] })
+    // Browsers not running are offered too: calling one starts it.
+    const closed = devices.filter(device => device.closed).map(device => device.name)
+    if (closed.length) {
+      const browser = tools.get('browser')
+      if (browser) browser.devices = [...browser.devices, ...closed.filter(name => !browser.devices.includes(name))]
+      else tools.set('browser', { tool: BROWSER_FALLBACK, connector: 'browser', devices: closed })
+    }
     catalog = { at: Date.now(), devices, tools }
     if (cacheFile) writeCatalog(cacheFile, catalog)
     // Tell the Agent when the list differs from the one it was last given (also after a first list answered early).
@@ -235,6 +263,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     return [
       { name: `${PREFIX}devices`, description: 'List the devices of the linxiq account and the connectors each offers: computer on a linxiq computer, and browser on each of its browsers with the linxiq extension, named <computer>/<browser> (example-pc/Edge). Pass a device name to the other link_* tools.', inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Look again now instead of using the list from the last 30 seconds.' } }, additionalProperties: false } },
       ...(controller.assist ? [ASSIST_TOOL] : []),
+      ...(controller.browserProfiles ? [BROWSER_PROFILES_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
         inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' } }, required: ['device'], additionalProperties: false } }] : []),
       ...[card].map(({ tool, devices }) => ({
@@ -257,11 +286,12 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   /** A device by name or ID; a browser by its "<computer>/<browser>" name (or a computer's browser ID after the slash). */
   async function resolveDevice(name) {
     if (String(name).includes('/')) {
-      const find = rows => rows.find(row => row.browser && (row.name.toLowerCase() === name.toLowerCase() || `${row.computer}/${row.browser}`.toLowerCase() === name.toLowerCase()))
+      const wanted = name.toLowerCase()
+      const find = rows => rows.find(row => row.browser && [row.name, `${row.computer}/${row.browser}`, ...(row.agent && row.profileName ? [`${row.computer}/${row.profileName}`] : [])].some(text => text.toLowerCase() === wanted))
       const row = find(catalog.devices) ?? find((await discover(true).catch(() => catalog)).devices)
       if (row) return row
-      const { computer, browser } = await controller.resolveBrowser?.(name) ?? {}
-      if (computer && browser) return { deviceId: computer.deviceId, name: `${computer.name}/${browser.name}`, platform: 'browser', browser: browser.id, computer: computer.name,
+      const { computer, browser, closed } = await controller.resolveBrowser?.(name) ?? {}
+      if (computer && browser) return { deviceId: computer.deviceId, name: `${computer.name}/${browser.name}`, platform: 'browser', browser: browser.id, computer: computer.name, ...(closed ? { closed: true } : {}),
         describe: { product: 'linxiq-browser', connectors: [{ type: 'browser', connector: browser.connector, tools: browser.tools ?? ['browser'] }] } }
       throw new Error(`No browser "${name}" is connected now (link_devices lists the browsers as <computer>/<browser>)`)
     }
@@ -318,11 +348,26 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\nLast seen (whether they are online now is unknown):\n${seen.join('\n')}` : ''}` }], isError: true }
       }
       const text = devices.length
-        ? devices.map(device => `${device.name} (${device.platform}, ${device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`).join('\n')
+        ? devices.map(device => `${device.name} (${device.platform}${device.agent ? ', Agent browser: sign-ins of its own' : ''}, ${device.closed ? 'not running: the first call starts it' : device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`).join('\n')
         : 'No linxiq device is online in this account.'
       // Jev may have been turned on or off here since the tools were listed.
       toolsChanged()
       return { content: [{ type: 'text', text: jev ? `${text}\n${jevLine()}` : text }] }
+    }
+    if (name === BROWSER_PROFILES && controller.browserProfiles) {
+      const { device, action, name: profileName, brand } = args
+      if (typeof device !== 'string' || !device || device.includes('/')) return { content: [{ type: 'text', text: 'device is a computer of the account (link_devices lists them), not a browser' }], isError: true }
+      if (action !== 'list' && action !== 'create') return { content: [{ type: 'text', text: 'action is list or create' }], isError: true }
+      const computer = await controller.resolve(device)
+      await authorizeDevice?.(computer, signal)
+      const reply = await controller.browserProfiles(computer.deviceId, action === 'create' ? { action, name: profileName, ...(brand ? { brand } : {}) } : { action })
+      catalog.at = 0
+      const listed = action === 'create' ? [reply.created] : reply.browsers ?? []
+      const lines = listed.map(item => `${computer.name}/${item.title} (${item.brand}, ${item.running ? 'running' : 'not running: link_browser starts it'})`)
+      const text = action === 'create'
+        ? `Created ${lines[0]}. Use link_browser with device "${computer.name}/${reply.created.title}"; its first sign-in is the person's (link_browser handoff).`
+        : lines.length ? `Agent browsers on ${computer.name}:\n${lines.join('\n')}` : `${computer.name} has no Agent browser yet (create makes one).`
+      return { content: [{ type: 'text', text }] }
     }
     if (name === SHOW_CARD) {
       const { target, component, ...rest } = args
@@ -382,7 +427,24 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         },
         'linxiq.com/step': { label: stepLabel(toolName === 'command' ? { action: 'command', command: [String(rest.command ?? '').slice(0, 60)] } : toolName === 'files' ? { action: rest.action ?? 'files', name: rest.path } : rest), assistant },
       }
-      const invoke = input => controller.call(target.deviceId, connector, toolName, input, { signal, meta })
+      // A browser that is not running starts first (link.browserOpen); one that closed since the list starts again once.
+      const start = async () => {
+        const opened = await controller.browserOpen(target.deviceId, target.browser)
+        catalog.at = 0
+        if (opened?.connected === false) throw new Error(`${target.name ?? device} was started, but its linxiq extension did not connect in time; call again in a moment`)
+      }
+      if (target.browser && target.closed && controller.browserOpen) await start()
+      let restarted = false
+      const invoke = async input => {
+        try { return await controller.call(target.deviceId, connector, toolName, input, { signal, meta }) }
+        catch (error) {
+          const gone = error?.code === 'BROWSER_NOT_CONNECTED' || /No browser \S+ is connected to this computer/.test(String(error?.message))
+          if (!gone || !target.browser || !controller.browserOpen || restarted) throw error
+          restarted = true
+          await start()
+          return controller.call(target.deviceId, connector, toolName, input, { signal, meta })
+        }
+      }
       // Notify the master before waiting: the person there may answer this very call.
       const waitForTask = toolName === SHOW_CARD && (rest.tree !== undefined || rest.treePatch !== undefined) && rest.wait > 0
       const input = waitForTask ? { ...rest, wait: 0 } : rest

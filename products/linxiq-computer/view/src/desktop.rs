@@ -1648,7 +1648,11 @@ mod ui_preview {
                 "sites": [
                     { "site": "douyin.com", "label": "抖音", "has": { "edge": 18, "chrome": 0 } },
                     { "site": "xiaohongshu.com", "label": "小红书", "has": { "edge": 12, "chrome": 12 } },
-                    { "site": "github.com", "label": "GitHub", "has": { "edge": 0, "chrome": 0 } }] }),
+                    { "site": "github.com", "label": "GitHub", "has": { "edge": 0, "chrome": 0 } }],
+                "agentBrowsers": [
+                    { "id": "agent-3f9a2c", "name": "小红书", "brand": "edge", "running": true },
+                    { "id": "agent-77b1e0", "name": "小红书号2", "brand": "edge", "running": false },
+                    { "id": "agent-0c4d11", "name": "工作", "brand": "chrome", "running": false }] }),
             "agents" => json!({ "type": "state", "skill": true, "notice": "Codex 已接入。在 Agent 里重新加载 MCP（或重启它）后生效。",
                 "agents": [
                     { "id": "claude-code", "name": "Claude Code", "detected": true, "ready": true, "mcp": { "state": "ours" }, "skills": [{ "state": "ours" }] },

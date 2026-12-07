@@ -26,7 +26,9 @@ const peerNames = new Map() // controller device ID → its name, as linxiq says
 let socket = null, connecting = null, device = null, retry = 1_000, config, pinger
 
 /** What the popup shows: connected or not, to which computer, as which browser. */
-export const linkStatus = () => ({ ...state, brand: config?.brand, profile: config?.profile, profileName: config?.profileName, version: chrome.runtime.getManifest().version })
+export const linkStatus = () => ({ ...state, brand: config?.brand, profile: config?.profile, profileName: config?.profileName, ...(config?.agent === true ? { agent: true } : {}), version: chrome.runtime.getManifest().version })
+/** This browser is an Agent browser linxiq keeps for Agents (agent-browsers.js; link.json says agent: true). */
+export const isAgentBrowser = () => config?.agent === true
 export const peerName = deviceId => peerNames.get(deviceId) ?? String(deviceId ?? '').slice(0, 8)
 
 async function readConfig() {

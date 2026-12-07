@@ -14,7 +14,8 @@ example-pc/Edge), under the computer's owner switches, pause, record and screen 
   its own, titled with its name and in its colour; a call without one uses the "linxiq" group. The
   groups are in the person's current window by default or, with the popup's "separate window" setting, in
   an unfocused window of their own (`src/tabs.js`; an existing group is moved when the setting changes, on
-  the next tab a session opens). A session cannot switch onto another operator's tab, and `tabs` marks
+  the next tab a session opens). In an Agent browser (a profile linxiq keeps for Agents, link.json `agent: true`,
+  products/linxiq-computer/agent-browsers.js) a window of its own per operator is the default. A session cannot switch onto another operator's tab, and `tabs` marks
   those tabs with their operator. The groups are remembered across updates of the extension.
 - `src/page.js`: the page through CDP: snapshot (interactive controls and headings from the
   accessibility tree, plus clickable elements that declare no role), `find`, and real mouse and

@@ -1,4 +1,6 @@
-//! Installed browser profiles and the linxiq extension in each, inside the device panel.
+//! Installed browser profiles and the linxiq extension in each, inside the device panel; and the Agent browsers
+//! (agent-browsers.js): browser profiles of their own that linxiq keeps for Agents, which the person creates, opens
+//! (to sign in) and removes here.
 use crate::manage::{divider, feedback, line};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette, Tone};
 use crate::stream::emit;
@@ -8,6 +10,10 @@ use serde_json::{json, Value};
 #[derive(Default)]
 pub struct Browsers {
     state: Option<Value>,
+    /// The name typed for a new Agent browser.
+    name: String,
+    /// The Agent browser whose removal waits for a second click.
+    confirm: Option<String>,
 }
 
 impl Browsers {
@@ -24,6 +30,7 @@ impl Browsers {
             ui.spinner();
             return;
         };
+        let state = &state.clone();
         let colors = Palette::get(ui);
         let busy = state["busy"].is_string();
         ui.push_id("browsers_page", |ui| {
@@ -75,9 +82,57 @@ impl Browsers {
                     }
                 }
             });
+            self.agent_browsers(ui, state, busy, &mut send);
         });
         if let Some(message) = send {
             emit(json!({ "type": "panel-action", "tab": "browsers", "data": message }));
         }
+    }
+
+    /// The Agent browsers: each with 打开 and 删除 (a second click confirms, its sign-ins go with it), and a new one.
+    fn agent_browsers(&mut self, ui: &mut egui::Ui, state: &Value, busy: bool, send: &mut Option<Value>) {
+        let colors = Palette::get(ui);
+        panel::section(ui, "Agent 专用浏览器");
+        ui.label(RichText::new("各自独立的登录，每个 Agent 在里面开自己的窗口。删除会连同里面的登录一起删掉。").weak().size(12.0));
+        ui.add_space(4.0);
+        let agents = state["agentBrowsers"].as_array().cloned().unwrap_or_default();
+        panel::card(ui, false, |ui| {
+            if agents.is_empty() {
+                line(ui, 32.0, |ui| { ui.label(RichText::new("还没有。Agent 需要时会新建，你也可以在下面新建。").weak()); });
+            }
+            for agent in &agents {
+                let id = agent["id"].as_str().unwrap_or("").to_string();
+                let running = agent["running"].as_bool() == Some(true);
+                let brand = if agent["brand"] == "chrome" { "Chrome" } else { "Edge" };
+                line(ui, 40.0, |ui| {
+                    panel::tile(ui, Icon::Browser, running);
+                    ui.label(RichText::new(agent["name"].as_str().unwrap_or("")).color(colors.ink).strong());
+                    if running { panel::chip(ui, &format!("{brand} · 运行中"), Tone::Success); } else { panel::chip(ui, &format!("{brand} · 未运行"), Tone::Neutral); }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.confirm.as_deref() == Some(id.as_str()) {
+                            if panel::link_action(ui, "取消", ActionTone::Secondary, true).clicked() { self.confirm = None; }
+                            if panel::link_action(ui, "确认删除（登录一起删掉）", ActionTone::Destructive, !busy).clicked() {
+                                *send = Some(json!({ "type": "agent-remove", "name": id }));
+                                self.confirm = None;
+                            }
+                        } else {
+                            if panel::link_action(ui, "删除", ActionTone::Destructive, !busy && !running).clicked() { self.confirm = Some(id.clone()); }
+                            if panel::link_action(ui, "打开", ActionTone::Primary, !busy).clicked() {
+                                *send = Some(json!({ "type": "agent-open", "name": id }));
+                            }
+                        }
+                    });
+                });
+                divider(ui);
+            }
+            line(ui, 40.0, |ui| {
+                panel::field(ui, &mut self.name, "新的名称，比如 小红书", 200.0, false, !busy);
+                let name = self.name.trim().to_string();
+                if panel::device_action(ui, Icon::Browser, "新建", ActionTone::Primary, !busy && !name.is_empty()).clicked() {
+                    *send = Some(json!({ "type": "agent-create", "name": name }));
+                    self.name.clear();
+                }
+            });
+        });
     }
 }
