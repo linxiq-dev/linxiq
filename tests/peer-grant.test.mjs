@@ -16,7 +16,7 @@ test('外部连接的授权：同账号没有，组织共享和协助各有各�
   for (const name of ['deviceTools/screenOpen', 'link.mcp']) assert.equal(foreignMethodAllowed(name, grant), true)
   assert.equal(foreignMethodAllowed('link.operator', grant), true)
   assert.equal(foreignMethodAllowed('link.operator', peerGrant({ organization })), false)
-  for (const name of ['link.status', 'link.taskUi', 'link.browserOpen', 'link.browserProfiles', 'deviceTools/capabilities', 'link.say']) assert.equal(foreignMethodAllowed(name, grant), false)
+  for (const name of ['link.status', 'link.taskUi', 'link.browserOpen', 'link.browserProfiles', 'link.conventions', 'deviceTools/capabilities', 'link.say']) assert.equal(foreignMethodAllowed(name, grant), false)
   assert.equal(deniedText(grant), '此操作超出本次协助的权限')
 })
 

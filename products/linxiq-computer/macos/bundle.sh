@@ -101,6 +101,8 @@ else
 fi
 cp "$tray/linxiq-app" "$tray/linxiq-tray" "$card" "$macos/"
 swiftc -O -target "$(uname -m)-apple-macos${minimum}" "$root/products/linxiq-computer/macos/device-key.swift" -o "$macos/linxiq-device-key"
+# The approval key (conventions.js): signs a change of the usage conventions after Touch ID or the login password.
+swiftc -O -target "$(uname -m)-apple-macos${minimum}" "$root/products/linxiq-computer/macos/approval-key.swift" -o "$macos/linxiq-approval-key"
 # Give the device and remote windows their own application identity so LaunchServices can
 # launch the menu bar app even when a window is already open.
 cat > "$viewer_app/Info.plist" <<PLIST

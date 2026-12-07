@@ -87,6 +87,8 @@ Windows（MSVC，在 Windows 上原生编译，不用 Docker）：`windows/build
 
 工具：`link_devices` 列出账号里的 linxiq 电脑和装了扩展的浏览器（没在运行的也列出，调用时自动启动）；`link_computer`、`link_command`、`link_files`、`link_browser` 的 `device` 参数写设备名。
 
+使用约定（`conventions.js`）：账号里每台灵栖电脑各存一份，经设备之间的端到端通道同步（服务端只转发密文），只要有一台在线 Agent 就能读到。内容是通用偏好、哪类任务去哪、每台电脑和浏览器的用途；`link_devices` 会带上要点和每台电脑的配置（`system-info.js`），`link_conventions` 读全文或提议修改。每一次修改都要本人确认并签名：Mac 上是安全芯片里要求触控 ID 或密码的确认密钥（`macos/approval-key.swift`，弹窗里显示的就是被签名的原文）；其他电脑只采纳签名有效、且确认密钥已固定（从那台电脑自己的描述里取得、首次见到时固定）的修改。Windows 的 Windows Hello 确认还在开发中，在那之前 Windows 电脑只能查看。托盘「使用约定」页和本机 `linxiq conventions` 可以查看、新增、删除和批准。灵栖自己的窗口（托盘、设备窗口、确认框、远程画面）和灵栖站点的 `/app` 页面不接受 Agent 的输入（`own-ui.js`，扩展 `src/protected.js`）。
+
 Agent 专用浏览器（`agent-browsers.js`）：灵栖在每台电脑上为 Agent 保留的浏览器 profile，与用户自己的浏览器分开。每个有独立的数据目录和登录（比如另一个小红书账号），按用途命名，显示为 `<电脑>/Agent·<名称>`；可以同时开好几个，每个 Agent 在里面开自己的窗口。Edge 每次启动时用 `--load-extension` 带上扩展；官方 Chrome 不认这个参数，第一次启动时通过扩展页面自动装一次。Agent 用 `link_browser_profiles` 列出或新建，用 `link_browser` 时自动启动；第一次登录由用户来（`handoff`）。只有用户能删除（托盘「浏览器管理」或本机 `linxiq browsers agent remove <名称>`），删除会连同登录一起删掉。本机命令：`linxiq browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]`。
 
 - **连接**：每台设备一条端到端连接，进程活着就一直复用，单次调用约 0.2–0.3 秒（`linxiq call` 每次重新建连约 4 秒）。

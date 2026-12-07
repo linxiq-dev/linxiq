@@ -13,7 +13,11 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
 
 1. Call `link_devices` first. It lists the computers (`HOME-PC`), their browsers (`HOME-PC/Edge`, and Agent browsers
    such as `HOME-PC/Agent·小红书`) and the tools each offers, and says whether Jev 增强 is on. Use the names it prints as
-   `device`. A browser marked "not running" starts by itself when you call it.
+   `device`. A browser marked "not running" starts by itself when you call it. It also says what each computer is
+   (`system:`), what computers and browsers are for (`用途：`), and the account's usage conventions (使用约定): which
+   computer or browser to use for which task and the person's preferences. Follow them; what your user says now goes
+   first. When your user states a habit ("以后…都…"), propose it with `link_conventions` (`action: "propose"`): it takes
+   effect only after the person approves it (Touch ID on a Mac). Never put passwords or codes in a convention.
 2. With no `link_*` tools at all, the MCP server is not set up for you: ask the user to run `linxiq agent setup`
    (or the install command on their linxiq site), then reload your MCP servers. See "Without MCP" below meanwhile.
 3. "Not signed in": the answer carries a sign-in link and a code. Give both to the person exactly as they are: they
@@ -34,6 +38,11 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
 | See the screen live | `link_preview` | Before a desktop session: a read-only window, or a link you open in your own browser panel or give the user. |
 
 Prefer the cheapest surface that works: command or files, then the browser, then the desktop.
+
+## linxiq's own windows and pages
+
+The tray, the device window, confirmation dialogs and the linxiq site's `/app` pages are the person's: `link_computer`
+and `link_browser` refuse them (`LINXIQ_OWN_UI`). Ask your user to do what needs them.
 
 ## Agent browsers
 

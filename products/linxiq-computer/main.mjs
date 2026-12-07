@@ -89,8 +89,12 @@ import { browserHint, browserPids, checkUpload, FOREGROUND_IN_BROWSERS, withDesk
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
 import { createBrowsersPage } from './browsers-window.js'
+import { createConventionsPage } from './conventions-window.js'
 import { AgentBrowsers } from './agent-browsers.js'
 import { ownUiGuard } from './own-ui.js'
+import { Conventions, conventionsFiles, liveEntries, purposes, summaryFor } from './conventions.js'
+import { approvalSigner } from './approval-key.js'
+import { systemInfo } from './system-info.js'
 /** linxiq's own sites: their /app pages are the person's in every browser here (the extension refuses them to Agents). */
 const LINXIQ_HOSTS = ['linxiq.cn', 'www.linxiq.cn', 'linxiq.com', 'www.linxiq.com']
 import { desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
@@ -391,7 +395,7 @@ function browserCallMs(message) {
   return Math.min(10 * 60_000, Math.max(120_000, own + 30_000))
 }
 
-function describe(settings, connectors, grant, browsers, agentBrowsers) {
+function describe(settings, connectors, grant, browsers, agentBrowsers, extras = {}) {
   // Someone from outside the account sees the computer tools it was granted and nothing else.
   if (grant) {
     const tools = connectors.toolsFor(grant)
@@ -415,6 +419,11 @@ function describe(settings, connectors, grant, browsers, agentBrowsers) {
     // Profiles with the extension installed whose browser is not running, and the Agent browsers not running
     // (agent-browsers.js): controllers start them with link.browserOpen.
     browsersClosed: [...closedBrowsers(browsers), ...(agentBrowsers?.closed() ?? [])],
+    // What this computer is (system-info.js), the account's usage conventions as Agents read them first, and the key
+    // this computer approves conventions with (conventions.js; other computers pin it from here).
+    ...(extras.system ? { system: extras.system } : {}),
+    ...(extras.conventions ? { conventions: extras.conventions } : {}),
+    ...(extras.approvalKey ? { approvalKey: { key: extras.approvalKey } } : {}),
   }
 }
 
@@ -506,6 +515,49 @@ async function start() {
     const desktop = async (tool, args) => desktopAction({ tool, args, sdk, session: 'linxiq-install' })
     return installExtension({ desktop, connected: (which, ms) => browsers.waitFor(which, ms), home, token: browsers.token(), port: loopbackPort, log: line => console.log(line), ...options })
   }
+  // The account's usage conventions (conventions.js): a copy here, synced with the account's other computers; changed
+  // only with the person's approval (approval-key.js: Touch ID on a Mac).
+  let conventionsState, approvalKeyCache, systemCache, conventionsTimer, conventionsSyncing, conventionsSyncedAt = 0
+  const conventions = () => {
+    const files = conventionsFiles(home, settings.server, settings.account)
+    if (conventionsState?.file !== files.file) {
+      conventionsState = new Conventions({ ...files, signer: approvalSigner({ home, scope: /([0-9a-f]{24})\.json$/.exec(files.file)[1] }), device: () => settings.name, log: line => console.log(line) })
+      conventionsState.onChange(() => scheduleConventionsSync())
+    }
+    return conventionsState
+  }
+  /** This computer's approval key (looked up once: creating it shows nothing; signing asks the person). */
+  const approvalKeyNow = () => {
+    const current = conventions()
+    if (!current.signer) return undefined
+    if (approvalKeyCache?.file !== current.file) { approvalKeyCache = { file: current.file }; void current.signer.key().then(key => { if (approvalKeyCache?.file === current.file) approvalKeyCache.key = key }).catch(error => console.warn(`conventions: approval key: ${error.message}`)) }
+    return approvalKeyCache.key
+  }
+  /** What Agents read first (link_devices): general preferences and tasks, the purposes, how many proposals wait. */
+  const conventionsBrief = () => {
+    const doc = conventions().doc
+    return { ...summaryFor(doc), purposes: purposes(doc), pending: Object.keys(doc.proposals).length, count: liveEntries(doc).length }
+  }
+  void systemInfo().then(info => { systemCache = info }).catch(() => {})
+  const scheduleConventionsSync = (delayMs = 2_000) => { clearTimeout(conventionsTimer); conventionsTimer = setTimeout(() => void syncConventions(), delayMs); conventionsTimer.unref?.() }
+  /** Pin the other computers' approval keys (from their own description) and exchange copies with each online one. */
+  const syncConventions = () => conventionsSyncing ??= (async () => {
+    if (!remoteServer() || !settings.account) return
+    let link
+    try { link = await desktopController() } catch { return }
+    const current = conventions()
+    const others = (await link.devices({ describe: true }).catch(() => [])).filter(device => device.online !== false && device.describe?.product === 'linxiq' && device.describe?.machineId !== settings.machineId)
+    for (const device of others) if (device.describe.approvalKey?.key) current.pin({ device: device.deviceId, name: device.name, key: device.describe.approvalKey.key })
+    for (const device of others) {
+      try {
+        const reply = await (await link.connect(device.deviceId)).client.rpc('link.conventions', { action: 'sync', doc: current.doc }, undefined, { timeoutMs: 20_000 })
+        if (reply?.doc) current.merge(reply.doc)
+      } catch (error) { console.warn(`conventions: sync with ${device.name}: ${error.message}`) }
+    }
+    conventionsSyncedAt = Date.now()
+  })().catch(error => console.warn(`conventions: ${error.message}`)).finally(() => { conventionsSyncing = null })
+  setTimeout(() => void syncConventions(), 20_000).unref?.()
+  setInterval(() => void syncConventions(), 15 * 60_000).unref?.()
   // Browser profiles of their own for Agents (agent-browsers.js): created by Agents or the person, started on demand.
   const agentBrowsers = new AgentBrowsers({ home, token: () => browsers.token(), port: () => loopbackPort,
     connected: id => browsers.list().some(item => item.id === id), waitFor: (id, ms) => browsers.waitFor(id, ms),
@@ -569,6 +621,38 @@ async function start() {
   }
   connectors.screens.subscribe(() => cards.hudState())
   control.coordinator = coordinator
+  // 使用约定 for the tray, `linxiq conventions` and the Agents here (conventions.js). Changing one needs the person's
+  // approval key (Touch ID on a Mac): whoever calls this, the signature is the person's.
+  control.conventions = {
+    conventions: () => {
+      const current = conventions(), doc = current.doc
+      return { entries: liveEntries(doc).map(({ id, scope, text, updatedAt, approval }) => ({ id, scope, text, updatedAt, by: approval?.device })),
+        proposals: Object.values(doc.proposals).sort((a, b) => b.at - a.at), canApprove: Boolean(current.signer), computer: settings.name,
+        trustedComputers: Object.values(current.keys()).map(item => item.name) }
+    },
+    conventionsSave: async ({ id, scope, text, remove } = {}) => {
+      const entry = await conventions().apply({ id, scope, text, remove: remove === true })
+      control.audit({ at: new Date().toISOString(), event: remove ? 'convention-removed' : 'convention-saved', id: entry.id })
+      return entry
+    },
+    conventionsDecide: async ({ id, approve } = {}) => {
+      const decided = await conventions().decide(String(id ?? ''), approve === true)
+      control.audit({ at: new Date().toISOString(), event: `convention-proposal-${decided.outcome}`, proposal: id })
+      return decided
+    },
+    /** An Agent on this computer proposes: recorded, then (where this computer can approve) the person is asked now. */
+    conventionsPropose: async ({ change, reason, by } = {}) => {
+      const current = conventions()
+      const proposal = current.propose({ change, reason, by, from: settings.name })
+      control.audit({ at: new Date().toISOString(), event: 'convention-proposed', proposal: proposal.id, by: proposal.by })
+      if (!current.signer) return { outcome: 'pending', proposal }
+      try { return await current.decide(proposal.id, true) }
+      catch (error) {
+        if (error.code === 'NOT_CONFIRMED') return { outcome: 'pending', proposal, note: error.message }
+        throw error
+      }
+    },
+  }
   const ownerAllows = peer => {
     try { control.check(peer) } catch (error) {
       if (error.code === 'PAUSED') throw new RpcError('PAUSED', '本机已暂停设备接入。')
@@ -720,6 +804,8 @@ async function start() {
   const viewer = createDesktopViewer({ controller: desktopController, name: settings.name, self: () => hostId, log: line => console.log(line),
     recent: desktopRecents.get, onPresented: desktopRecents.record, localAddresses: iceAddresses })
   let accountPage, browsersPage, agentsPage
+  const conventionsPage = createConventionsPage({ view: () => control.conventions.conventions(), save: request => control.conventions.conventionsSave(request),
+    decide: request => control.conventions.conventionsDecide(request), log: line => console.log(line) })
   const taskAction = async (id,event,side) => {
     const result = await taskCards.interact(id,event,side)
     const current = taskCards.entry(id)?.[1]
@@ -789,7 +875,7 @@ async function start() {
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
-    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, clients: () => accountManage.clients,
+    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites, assist: () => assistHost.page }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
@@ -891,7 +977,7 @@ async function start() {
     const groupServers = new Map()
     const deviceHost = {
       connectionSource: 'linxiq',
-      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers),
+      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), approvalKey: approvalKeyNow() }),
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
@@ -1094,6 +1180,30 @@ async function start() {
           }
           openBrowser(entry.brand, entry.profile, 'about:blank')
           return { opened: true, connected: await browsers.waitFor(entry.id, 30_000) }
+        },
+        /**
+         * The account's usage conventions (conventions.js): `{ action: 'get' }` (the document), `{ action: 'sync', doc }`
+         * (another computer's copy merged; this one back), `{ action: 'propose', change, reason, by? }` (an Agent's
+         * proposal: the person approves it, signed, on a computer that can).
+         */
+        'link.conventions': async (params, peer) => {
+          ownerAllows(peer)
+          const current = conventions(), action = params?.action ?? 'get'
+          if (action === 'get') return { doc: current.doc, device: settings.name, canApprove: Boolean(current.signer) }
+          if (action === 'sync') {
+            const merged = current.merge(params?.doc)
+            // Changes approved by a key not pinned here yet: look at the other computers soon (their descriptions name it).
+            if (merged.rejected && Date.now() - conventionsSyncedAt > 60_000) scheduleConventionsSync(5_000)
+            return { doc: current.doc, ...merged }
+          }
+          if (action === 'propose') {
+            let proposal
+            try { proposal = current.propose({ change: params?.change, reason: params?.reason, by: typeof params?.by === 'string' && params.by ? params.by : control.peerName(peer.deviceId), from: control.peerName(peer.deviceId) }) }
+            catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
+            control.audit({ at: new Date().toISOString(), event: 'convention-proposed', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), proposal: proposal.id })
+            return { outcome: 'pending', proposal }
+          }
+          throw new RpcError('INVALID_ARGUMENT', 'link.conventions takes action get, sync or propose')
         },
         /**
          * The Agent browsers here (agent-browsers.js): `{ action: 'list' }`, or `{ action: 'create', name, brand? }` for a
@@ -1771,6 +1881,8 @@ const USAGE = `linxiq — 灵栖
 
   browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]
   browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]
+  conventions [list | add <scope> <文字> | remove <id> | approve <提议 id> | reject <提议 id>]
+                                         使用约定：scope 是 general、task、computer:<电脑>、browser:<电脑>/<浏览器>；修改要本人确认（Mac：触控 ID）
                                          Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
   control <method> [<json>]              托盘的控制管道`
 
@@ -1906,6 +2018,20 @@ else if (command === 'assist') {
     }
   } catch (error) { console.error(`远程协助：${error.message}`); process.exitCode = 1 }
 }
+else if (command === 'conventions') {
+  // The account's usage conventions here (the running runtime answers; a change asks the person to confirm).
+  const [what = 'list', first, ...rest] = positional
+  const request = what === 'list' ? ['conventions', {}, 10_000]
+    : what === 'add' ? ['conventionsSave', { scope: first, text: rest.join(' ') }, 150_000]
+    : what === 'remove' ? ['conventionsSave', { id: first, remove: true }, 150_000]
+    : what === 'approve' || what === 'reject' ? ['conventionsDecide', { id: first, approve: what === 'approve' }, 150_000] : null
+  if (!request) fail('Usage: linxiq conventions [list | add <scope> <文字> | remove <id> | approve <提议 id> | reject <提议 id>]')
+  try {
+    const reply = await requestControl(request[0], request[1], home, request[2])
+    if (reply === null) fail('linxiq is not running on this computer')
+    console.log(JSON.stringify(reply, null, 2))
+  } catch (error) { fail(error.message) }
+}
 else if (command === 'browsers') {
   // The browsers on this computer (the running runtime answers): list, or install the extension into one profile.
   const [action, brand, profile] = positional
@@ -2032,6 +2158,10 @@ else if (command === 'mcp') {
       // Browsers not running (link.browserOpen) and the Agent browsers of a computer (link.browserProfiles).
       browserOpen: healed((link, deviceId, browser) => link.browserOpen(deviceId, browser)),
       browserProfiles: healed((link, deviceId, params) => link.browserProfiles(deviceId, params)),
+      // The usage conventions on a computer of the account (link.conventions), and a proposal to the person's linxiq
+      // here (asked at once where this computer can approve; null when no linxiq runs here).
+      conventions: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 })),
+      proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
       // Not healed: a code that does not work is the user's to fix, not a lost sign-in of this Agent.
       assist: async ({ code, password, end }) => {
         const current = await signedIn()

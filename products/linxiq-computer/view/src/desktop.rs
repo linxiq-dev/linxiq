@@ -2,7 +2,7 @@
 use crate::gfx::{self, Blank, Gfx};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
 use crate::stream::emit;
-use crate::{agents::Agents, assist::Assist, browsers::Browsers, manage::Manage, signin::SignIn};
+use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, manage::Manage, signin::SignIn};
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Button, Layout, RichText, Ui};
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 10] = [
+const SECTIONS: [(&str, &str, Icon); 11] = [
     ("account", "账户", Icon::Person),
     ("assist", "远程协助", Icon::Assist),
     ("clients", "设备与客户端", Icon::Computer),
@@ -24,6 +24,7 @@ const SECTIONS: [(&str, &str, Icon); 10] = [
     ("access", "本机接入", Icon::Shield),
     ("browsers", "浏览器管理", Icon::Browser),
     ("agents", "Agent 接入", Icon::Agent),
+    ("conventions", "使用约定", Icon::Check),
     ("general", "通用", Icon::Settings),
     ("about", "关于与诊断", Icon::Info),
 ];
@@ -99,6 +100,7 @@ pub struct Desktop {
     confirm_disconnect: bool,
     account: SignIn,
     browsers: Browsers,
+    conventions: Conventions,
     agents: Agents,
     /// 设备与客户端、组织、邀请注册 (whichever of them is open).
     manage: Manage,
@@ -138,6 +140,7 @@ impl Desktop {
             confirm_disconnect: false,
             account: SignIn::new(),
             browsers: Browsers::default(),
+            conventions: Conventions::default(),
             agents: Agents::default(),
             manage: Manage::new("clients"),
             assist: Assist::default(),
@@ -179,6 +182,9 @@ impl Desktop {
         }
         if page == "browsers" {
             self.browsers = Browsers::default();
+        }
+        if page == "conventions" {
+            self.conventions = Conventions::default();
         }
         if page == "agents" {
             self.agents = Agents::default();
@@ -224,6 +230,7 @@ impl Desktop {
             Some("panel") if message["tab"] == self.page => match self.page.as_str() {
                 "account" => self.account.line(message["data"].clone()),
                 "browsers" => self.browsers.line(message["data"].clone()),
+                "conventions" => self.conventions.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
                 "clients" | "organizations" | "invites" => self.manage.line(message["data"].clone()),
                 "assist" => self.assist.line(message["data"].clone()),
@@ -910,7 +917,7 @@ impl Desktop {
             if key == "browsers" && state["browserAvailable"] != true {
                 continue;
             }
-            if ACCOUNT_PAGES.contains(&key) && !signed_in(status) {
+            if (ACCOUNT_PAGES.contains(&key) || key == "conventions") && !signed_in(status) {
                 continue;
             }
             // A Server with open signup has no signup invites (organization invites are under 组织).
@@ -960,6 +967,7 @@ impl Desktop {
                 }
                 "assist" => self.assist.draw(ui),
                 "browsers" => self.browsers.draw(ui),
+                "conventions" => self.conventions.draw(ui),
                 "agents" => self.agents.draw(ui),
                 "access" => {
                     self.access_row(ui, status);
@@ -1653,6 +1661,15 @@ mod ui_preview {
                     { "id": "agent-3f9a2c", "name": "小红书", "brand": "edge", "running": true },
                     { "id": "agent-77b1e0", "name": "小红书号2", "brand": "edge", "running": false },
                     { "id": "agent-0c4d11", "name": "工作", "brand": "chrome", "running": false }] }),
+            "conventions" => json!({ "type": "state", "canApprove": true, "computer": "MacBook", "notice": "已保存，会同步到账号里的其他电脑",
+                "entries": [
+                    { "id": "a1", "scope": "general", "text": "付款、发布、删除前先问我", "by": "MacBook" },
+                    { "id": "a2", "scope": "task", "text": "小红书依依号 → HOME-PC/Agent·小红书", "by": "MacBook" },
+                    { "id": "a3", "scope": "task", "text": "X 的查询和发帖 → HOME-PC/Edge", "by": "MacBook" },
+                    { "id": "a4", "scope": "computer:HOME-PC", "text": "主力机：短视频、小红书、Unity；RTX 3060", "by": "MacBook" },
+                    { "id": "a5", "scope": "browser:HOME-PC/Edge", "text": "已登录 X、Google（zhipengshu474）", "by": "MacBook" }],
+                "proposals": [
+                    { "id": "p1", "by": "Codex", "at": 1, "reason": "用户说以后渲染都放 26 主机", "change": { "kind": "add", "scope": "task", "text": "Blender 渲染、训练 → 26 主机（RTX 4090）" } }] }),
             "agents" => json!({ "type": "state", "skill": true, "notice": "Codex 已接入。在 Agent 里重新加载 MCP（或重启它）后生效。",
                 "agents": [
                     { "id": "claude-code", "name": "Claude Code", "detected": true, "ready": true, "mcp": { "state": "ours" }, "skills": [{ "state": "ours" }] },
@@ -1689,6 +1706,9 @@ mod ui_preview {
         if ACCOUNT_PAGES.contains(&page) {
             desktop.manage = Manage::new(ACCOUNT_PAGES.iter().find(|tab| **tab == page).unwrap());
             desktop.manage.line(panel(page));
+        }
+        if page == "conventions" {
+            desktop.conventions.line(panel(page));
         }
         if page == "browsers" {
             desktop.browsers.line(panel(page));
@@ -1756,7 +1776,7 @@ mod ui_preview {
                     "assist": { "available": true, "code": "482 913 576", "enabled": true, "sessions": 0 } });
                 desktop.state["devices"] = json!([]);
             });
-            for page in ["clients", "organizations", "browsers", "agents"] {
+            for page in ["clients", "organizations", "browsers", "agents", "conventions"] {
                 render(&format!("{page}-tall"), page, dark, 900.0);
             }
             render_with("agents-nokey", "agents", dark, egui::vec2(760.0, 1300.0), |desktop| {

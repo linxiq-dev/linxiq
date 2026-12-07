@@ -23,6 +23,7 @@ import { randomUUID } from 'node:crypto'
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { agentFromClient } from './agent-names.js'
 import { checkProblem } from './agent-jev.js'
+import { systemLine } from './system-info.js'
 
 const DISCOVERY_TTL_MS = 30_000
 /** The first tool list without a saved one: how long to wait for the devices before answering with what is known. */
@@ -42,6 +43,17 @@ const PREFIX = 'link_'
  */
 const BROWSER_FALLBACK = { name: 'browser', description: 'Operate this browser through the linxiq extension: every call names a session (one tab of your own); open starts it with a URL. The full description of this tool comes once the browser has started (call link_devices again).',
   inputSchema: { type: 'object', properties: { session: { type: 'string' }, action: { type: 'string' }, url: { type: 'string' } }, required: ['session', 'action'] } }
+const CONVENTIONS = `${PREFIX}conventions`
+const CONVENTIONS_TOOL = { name: CONVENTIONS,
+  description: 'The usage conventions of this linxiq account (使用约定): which computer or browser to use for which task, what each computer is for, the person\'s general preferences. link_devices shows the main ones; read gives all, with IDs and the proposals waiting. Follow them; what your user says now goes first, and then propose updating the convention. propose suggests a change (add: scope and text; edit: id and the new text; remove: id) only when your user states a habit or preference (以后…都…), with reason; the person approves it (on a Mac with Touch ID) — it takes effect only then. Never put passwords, codes, keys or card numbers in a convention. scope: general (preferences), task (which task goes where), computer:<computer>, browser:<computer>/<browser>.',
+  inputSchema: { type: 'object', properties: {
+    action: { type: 'string', enum: ['read', 'propose'] },
+    scope: { type: 'string', description: 'general | task | computer:<computer> | browser:<computer>/<browser>' },
+    text: { type: 'string', description: 'For propose: the convention, 1–300 characters' },
+    id: { type: 'string', description: 'For propose: the convention to change or remove (from read)' },
+    remove: { type: 'boolean', description: 'For propose: remove the convention id' },
+    reason: { type: 'string', description: 'For propose: why, in your user\'s words' } },
+    required: ['action'], additionalProperties: false } }
 const BROWSER_PROFILES = `${PREFIX}browser_profiles`
 const BROWSER_PROFILES_TOOL = { name: BROWSER_PROFILES,
   description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Each has its own sign-ins (for example a second account of a site) and each Agent works in a window of its own there. list shows them; create makes a new one, named for what it is for (it is not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it. The first sign-in is the person\'s: use link_browser handoff, never ask for a password. Only the person removes an Agent browser (linxiq tray, 浏览器管理), as its sign-ins go with it. Create one only when your user wants a browser or account apart from theirs.',
@@ -150,6 +162,12 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   let catalog = cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() }, sent = null, inflight = null, lastLookup = 0, lastError = null
   // Jev on this computer (agent-jev.js) decides whether the tools offer intent and goals; without a control, they do.
   const jevOn = () => { try { return jev ? jev.status().enabled : true } catch { return false } }
+  /** The computer to read the conventions from: the Agent's own (masterId) when it is one, else the online one that has the most. */
+  const conventionsSource = devices => {
+    const computers = devices.filter(device => !device.browser && device.online !== false && device.describe?.product === 'linxiq' && !device.assistGrant)
+    return computers.find(device => masterId && device.describe?.machineId === masterId && device.describe?.conventions)
+      ?? computers.filter(device => device.describe?.conventions).sort((a, b) => (b.describe.conventions.count ?? 0) - (a.describe.conventions.count ?? 0))[0]
+  }
   const signatureOf = tools => `jev:${jevOn()};` + [...tools].map(([name, entry]) => `${name}:${entry.devices.join(',')}:${entry.version ?? ''}`).join(';')
   const jevLine = () => {
     const state = jev.status()
@@ -264,6 +282,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       { name: `${PREFIX}devices`, description: 'List the devices of the linxiq account and the connectors each offers: computer on a linxiq computer, and browser on each of its browsers with the linxiq extension, named <computer>/<browser> (example-pc/Edge). Pass a device name to the other link_* tools.', inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Look again now instead of using the list from the last 30 seconds.' } }, additionalProperties: false } },
       ...(controller.assist ? [ASSIST_TOOL] : []),
       ...(controller.browserProfiles ? [BROWSER_PROFILES_TOOL] : []),
+      ...(controller.conventions ? [CONVENTIONS_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
         inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' } }, required: ['device'], additionalProperties: false } }] : []),
       ...[card].map(({ tool, devices }) => ({
@@ -347,12 +366,50 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         const seen = devices.map(device => `${device.name} (${device.platform}): ${(device.describe?.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`)
         return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\nLast seen (whether they are online now is unknown):\n${seen.join('\n')}` : ''}` }], isError: true }
       }
+      // The conventions as one computer of the account has them: this one when it is the Agent's, else one online.
+      const source = conventionsSource(devices)
+      const brief = source?.describe?.conventions, purpose = brief?.purposes ?? {}
       const text = devices.length
-        ? devices.map(device => `${device.name} (${device.platform}${device.agent ? ', Agent browser: sign-ins of its own' : ''}, ${device.closed ? 'not running: the first call starts it' : device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`).join('\n')
+        ? devices.map(device => {
+          const line = `${device.name} (${device.platform}${device.agent ? ', Agent browser: sign-ins of its own' : ''}, ${device.closed ? 'not running: the first call starts it' : device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`
+          const system = !device.browser && systemLine(device.describe.system)
+          const uses = purpose[`${device.browser ? 'browser' : 'computer'}:${device.name}`] ?? []
+          return [line, ...(system ? [`  system: ${system}`] : []), ...uses.map(use => `  用途：${use}`)].join('\n')
+        }).join('\n')
         : 'No linxiq device is online in this account.'
+      const conventionsText = brief && (brief.text || brief.pending) ? [`\n使用约定 (usage conventions, from ${source.name}; follow them, what your user says now goes first):`,
+        ...(brief.text ? [brief.text] : []), ...(brief.more ? [`(${brief.more} more: ${CONVENTIONS} read)`] : []),
+        ...(brief.pending ? [`${brief.pending} proposal(s) wait for the person to approve (linxiq 使用约定).`] : [])].join('\n') : ''
       // Jev may have been turned on or off here since the tools were listed.
       toolsChanged()
-      return { content: [{ type: 'text', text: jev ? `${text}\n${jevLine()}` : text }] }
+      return { content: [{ type: 'text', text: `${text}${conventionsText}${jev ? `\n${jevLine()}` : ''}` }] }
+    }
+    if (name === CONVENTIONS && controller.conventions) {
+      const { action, scope, text, id, remove, reason } = args
+      if (action !== 'read' && action !== 'propose') return { content: [{ type: 'text', text: 'action is read or propose' }], isError: true }
+      const { devices } = await discover().catch(() => catalog)
+      const source = conventionsSource(devices)
+      if (action === 'read') {
+        if (!source) return { content: [{ type: 'text', text: 'No computer of this account is online to read the conventions from.' }], isError: true }
+        const { doc, device: from } = await controller.conventions(source.deviceId, { action: 'get' })
+        const live = Object.values(doc?.entries ?? {}).filter(entry => !entry.deleted)
+        const proposals = Object.values(doc?.proposals ?? {})
+        const lines = [`使用约定 from ${from ?? source.name} (${live.length}):`, ...live.map(entry => `- [${entry.id}] ${entry.scope}: ${entry.text}`),
+          ...(proposals.length ? ['Waiting for the person:', ...proposals.map(item => `- (${item.change.kind}) ${item.change.scope ?? ''}: ${item.change.text ?? item.change.id} — ${item.by}`)] : [])]
+        return { content: [{ type: 'text', text: lines.join('\n') }] }
+      }
+      const change = remove === true ? { kind: 'remove', id } : id ? { kind: 'edit', id, ...(scope ? { scope } : {}), ...(text !== undefined ? { text } : {}) } : { kind: 'add', scope, text }
+      const asked = { change, reason, by: assistant ?? 'Agent' }
+      // The person's linxiq on this computer first: where it can approve, the person is asked right now.
+      let reply = await controller.proposeHere?.(asked).catch(error => { if (error?.code === 'SECRET_LIKE' || error?.code === 'INVALID_ARGUMENT') throw error; return null })
+      if (!reply) {
+        if (!source) return { content: [{ type: 'text', text: 'No computer of this account is online to take the proposal.' }], isError: true }
+        reply = await controller.conventions(source.deviceId, { action: 'propose', ...asked })
+      }
+      catalog.at = 0
+      const textOut = reply?.outcome === 'approved' ? `The person approved it; the convention is in effect: ${reply.entry?.scope}: ${reply.entry?.text}`
+        : `Proposed; it takes effect when the person approves it (linxiq 使用约定${reply?.note ? `; ${reply.note}` : ''}). Tell your user.`
+      return { content: [{ type: 'text', text: textOut }] }
     }
     if (name === BROWSER_PROFILES && controller.browserProfiles) {
       const { device, action, name: profileName, brand } = args
@@ -500,7 +557,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         clientConversation = conversationInfo(params._meta?.['linxiq.com/conversation'])
         // Jev may come on now (a key the service accepts, agent-jev.js): the tools then offer intent and goals.
         if (jev) void jev.check().then(toolsChanged, () => {})
-        const instructions = 'linxiq: operate the computers and browsers of your account. Call link_devices first. The linxiq skill, when installed, has the full guide.'
+        const instructions = 'linxiq: operate the computers and browsers of your account. Call link_devices first: it also gives what each computer is and the account\'s usage conventions (使用约定) — which computer or browser for which task and the person\'s preferences; follow them. The linxiq skill, when installed, has the full guide.'
           + (controller.assist ? ' To help someone else, link_assist connects once with the device code and password (or the assist code) the user gives you.' : '')
           + (preview ? ` 开始桌面操作前调用 link_preview：返回本地预览地址时，${agentId === 'codex' ? '用 Codex 桌面端的内置浏览器' : '在你自己的浏览器面板里'}打开并复用同一个标签页，否则把链接给用户。` : '')
         return write({ jsonrpc: '2.0', id, result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : MCP_PROTOCOL_VERSION, capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'linxiq', version }, instructions } })

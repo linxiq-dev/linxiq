@@ -329,6 +329,12 @@ export class OwnerControl {
       if (!this.agentSetup) throw new Error('Agent setup is not available')
       return this.agentSetup[method](params ?? {})
     }
+    // The account's usage conventions (conventions.js): the tray's 使用约定 page, `linxiq conventions`, and a proposal
+    // of an Agent on this computer (approved at once where the person confirms with Touch ID).
+    if (['conventions', 'conventionsSave', 'conventionsDecide', 'conventionsPropose'].includes(method)) {
+      if (!this.conventions) throw new Error('Conventions are not available')
+      return this.conventions[method](params ?? {})
+    }
     if (['browsers', 'browserInstall', 'browserAdopt', 'browsersWindow', 'agentBrowsers', 'agentBrowserCreate', 'agentBrowserOpen', 'agentBrowserRemove'].includes(method)) {
       if (!this.browsers) throw new Error('Browsers are not available')
       return this.browsers[method](params)
