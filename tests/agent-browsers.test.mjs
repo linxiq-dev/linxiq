@@ -62,7 +62,7 @@ test('Edge starts with its own data folder and the extension, no sync, no window
   assert.equal(second, first)
   assert.equal(launched.length, 1)
   const data = join(home, 'agent-browsers', made.id), extension = join(home, 'browsers', made.browser)
-  assert.deepEqual(launched[0], { brand: 'edge', args: [`--user-data-dir=${data}`, `--load-extension=${extension}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--no-startup-window'] })
+  assert.deepEqual(launched[0], { brand: 'edge', args: [`--user-data-dir=${data}`, `--load-extension=${extension}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-features=msImplicitSignin,msEdgeMacImplicitSignin', '--no-startup-window'] })
   // Set up once (developer mode) before its first start; not again.
   assert.deepEqual(setups, [data])
   const link = JSON.parse(readFileSync(join(extension, 'link.json'), 'utf8'))

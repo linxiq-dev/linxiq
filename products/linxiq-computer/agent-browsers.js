@@ -12,8 +12,9 @@
  * mode (else it turns it off at the next start); developer mode is the browser's own protected setting, switched on once
  * for a new Edge Agent browser through its extensions page (enableDeveloperMode). Branded Chrome ignores --load-extension
  * since 137: a Chrome Agent browser gets the extension once through the extensions page (installExtension), and keeps it.
- * No Agent browser syncs (--disable-sync): Edge signs a new profile in to the person's Microsoft account by itself and
- * would bring their saved passwords and history into it (MacBook, Edge 158, 2026-12-07).
+ * No Agent browser syncs (--disable-sync) or signs in by itself (Edge's implicit sign-in to the computer's Microsoft
+ * account is switched off): Edge signed a new profile in to the person's account and brought their saved passwords and
+ * history into it (MacBook, Edge 158, 2026-12-07).
  * Agents can create Agent browsers and start them; only the person removes one (it takes its sign-ins with it).
  */
 import { randomBytes } from 'node:crypto'
@@ -55,8 +56,13 @@ export function agentName(value) {
  */
 export function agentLaunchArgs({ brand, data, extension, window = false, extra = [] }) {
   return [`--user-data-dir=${data}`, ...(LOADS_EXTENSION.has(brand) ? [`--load-extension=${extension}`] : []),
-    '--no-first-run', '--no-default-browser-check', '--disable-sync', ...extra, ...(window ? ['about:blank'] : ['--no-startup-window'])]
+    '--no-first-run', '--no-default-browser-check', '--disable-sync', ...(brand === 'edge' ? [EDGE_NO_IMPLICIT_SIGNIN] : []), ...extra, ...(window ? ['about:blank'] : ['--no-startup-window'])]
 }
+/**
+ * Edge signs a new profile in to the Microsoft account of the computer by itself (implicit sign-in: Windows
+ * msImplicitSignin, macOS msEdgeMacImplicitSignin; HOME-PC and MacBook, Edge 158, 2026-12-07): not in an Agent browser.
+ */
+const EDGE_NO_IMPLICIT_SIGNIN = '--disable-features=msImplicitSignin,msEdgeMacImplicitSignin'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
