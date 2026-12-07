@@ -8,13 +8,19 @@
  *   <person's LocalAppData>/linxiq/agent-browsers/<id>   the browser's data folder (the browser runs as the person)
  *   extensionFolder(home, <brand>-agent-<6 hex>)         the extension's files, as for the person's profiles
  *
- * Edge loads the extension from its folder at each start (--load-extension). Branded Chrome ignores that switch since
- * 137: a Chrome Agent browser gets the extension once through the extensions page (installExtension), and keeps it.
+ * Edge loads the extension from its folder at each start (--load-extension), and keeps it running only in developer
+ * mode (else it turns it off at the next start); developer mode is the browser's own protected setting, switched on once
+ * for a new Edge Agent browser through its extensions page (enableDeveloperMode). Branded Chrome ignores --load-extension
+ * since 137: a Chrome Agent browser gets the extension once through the extensions page (installExtension), and keeps it.
+ * No Agent browser syncs (--disable-sync): Edge signs a new profile in to the person's Microsoft account by itself and
+ * would bring their saved passwords and history into it (MacBook, Edge 158, 2026-12-07).
  * Agents can create Agent browsers and start them; only the person removes one (it takes its sign-ins with it).
  */
 import { randomBytes } from 'node:crypto'
+import { once } from 'node:events'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import WebSocket from 'ws'
 import { desktopSession } from '../../core/sdk/desktop/spawn.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { browserInstalled, extensionFolder, extensionIn, extensionSource, launchBrowser, linkPort, prepareExtension } from './browser-install.js'
@@ -47,9 +53,67 @@ export function agentName(value) {
  * How an Agent browser starts: its data folder, the extension (where the brand loads it so), no first-run pages; a
  * blank window when the person opens it, none when an Agent does (each Agent's tabs open a window of their own).
  */
-export function agentLaunchArgs({ brand, data, extension, window = false }) {
+export function agentLaunchArgs({ brand, data, extension, window = false, extra = [] }) {
   return [`--user-data-dir=${data}`, ...(LOADS_EXTENSION.has(brand) ? [`--load-extension=${extension}`] : []),
-    '--no-first-run', '--no-default-browser-check', ...(window ? ['about:blank'] : ['--no-startup-window'])]
+    '--no-first-run', '--no-default-browser-check', '--disable-sync', ...extra, ...(window ? ['about:blank'] : ['--no-startup-window'])]
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+/** A profile's developer mode, as the browser keeps it (Edge: in Secure Preferences, which only the browser writes). */
+export function developerModeOn(profileDir) {
+  for (const name of ['Secure Preferences', 'Preferences']) {
+    try { if (JSON.parse(readFileSync(join(profileDir, name), 'utf8'))?.extensions?.ui?.developer_mode === true) return true } catch { /* none yet */ }
+  }
+  return false
+}
+
+/**
+ * Switch developer mode on in a new Edge Agent browser, once (only the browser itself can): `start(extra)` starts it with
+ * a debugging port on loopback (a port of its choice, in DevToolsActivePort; the profile is new, nothing signed in), its
+ * extensions page switches developer mode on (chrome.developerPrivate), and the browser closes again.
+ */
+export async function enableDeveloperMode({ data, start, timeoutMs = 30_000 }) {
+  const portFile = join(data, 'DevToolsActivePort')
+  rmSync(portFile, { force: true })
+  start(['--remote-debugging-port=0'])
+  const deadline = Date.now() + timeoutMs
+  let port
+  while (!port && Date.now() < deadline) {
+    await sleep(300)
+    try { port = Number.parseInt(readFileSync(portFile, 'utf8').split('\n')[0], 10) || undefined } catch { /* not yet */ }
+  }
+  if (!port) throw Object.assign(new Error('The new Agent browser did not start for its setup'), { code: 'BROWSER_SETUP_FAILED' })
+  let target
+  for (let i = 0; i < 20 && !target; i++) { try { target = (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).webSocketDebuggerUrl } catch { await sleep(250) } }
+  if (!target) throw Object.assign(new Error('The new Agent browser did not answer its setup'), { code: 'BROWSER_SETUP_FAILED' })
+  const ws = new WebSocket(target, { perMessageDeflate: false })
+  await once(ws, 'open')
+  let next = 0
+  const waiting = new Map()
+  ws.on('message', data => { const message = JSON.parse(String(data)); const done = waiting.get(message.id); if (done) { waiting.delete(message.id); done(message) } })
+  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    const id = ++next
+    const timer = setTimeout(() => { waiting.delete(id); reject(new Error(`${method} timed out`)) }, 10_000)
+    waiting.set(id, message => { clearTimeout(timer); message.error ? reject(new Error(message.error.message)) : resolve(message.result) })
+    ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }))
+  })
+  try {
+    const { targetId } = await send('Target.createTarget', { url: 'edge://extensions' })
+    const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true })
+    const evaluate = async expression => (await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId)).result?.value
+    let ready = false
+    for (let i = 0; i < 40 && !ready; i++) { ready = await evaluate(`typeof chrome?.developerPrivate?.updateProfileConfiguration === 'function'`).catch(() => false); if (!ready) await sleep(250) }
+    if (!ready) throw new Error('its extensions page did not load')
+    const on = await evaluate(`chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }).then(() => chrome.developerPrivate.getProfileConfiguration()).then(config => config.inDeveloperMode)`)
+    if (on !== true) throw new Error('developer mode did not turn on')
+    await send('Browser.close').catch(() => {})
+  } catch (error) {
+    throw Object.assign(new Error(`The new Agent browser could not be set up: ${error.message}`), { code: 'BROWSER_SETUP_FAILED' })
+  } finally { ws.terminate() }
+  // Closed: its port answers no more (the next start must not reach the closing browser).
+  for (let i = 0; i < 60; i++) { try { await fetch(`http://127.0.0.1:${port}/json/version`); await sleep(250) } catch { break } }
+  await sleep(500)
 }
 
 export class AgentBrowsers {
@@ -61,8 +125,8 @@ export class AgentBrowsers {
    *   install: the extensions page flow (installExtension with this computer's desktop driver), for Chrome.
    */
   constructor({ home, token, port = () => undefined, connected, waitFor, install, launch = launchBrowser, installed = browserInstalled,
-    source = extensionSource, now = Date.now, log = () => {} }) {
-    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, now, log })
+    source = extensionSource, setup = enableDeveloperMode, now = Date.now, log = () => {} }) {
+    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log })
     this.file = agentBrowsersFile(home)
     this.opening = new Map()
   }
@@ -147,6 +211,11 @@ export class AgentBrowsers {
       await this.install({ brand: profile.brand, profile: profile.id, profileName: profile.name, link: { agent: true },
         launch: () => this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension, window: true })) })
       return { opened: true, connected: true, browser: profile.browser, installed: true }
+    }
+    if (LOADS_EXTENSION.has(profile.brand) && !developerModeOn(join(data, 'Default'))) {
+      // A new Edge Agent browser: developer mode on, once, so it keeps the extension at its next starts.
+      this.log(`browsers: Agent browser ${profile.name}: setting it up (developer mode)`)
+      await this.setup({ data, start: extra => this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension, window: true, extra })) })
     }
     this.launch(profile.brand, args)
     this.log(`browsers: Agent browser ${profile.name} started (${profile.brand})`)

@@ -14,15 +14,21 @@ function setup(t, { installed = ['edge', 'chrome'], version = '0.8.6' } = {}) {
   mkdirSync(source, { recursive: true })
   writeFileSync(join(source, 'manifest.json'), JSON.stringify({ version }))
   writeFileSync(join(source, 'background.js'), '// worker')
-  const running = new Set(), launched = [], installs = []
+  const running = new Set(), launched = [], installs = [], setups = []
   const agents = new AgentBrowsers({
     home, token: () => 't'.repeat(43), source: () => source, installed: brand => installed.includes(brand),
     connected: id => running.has(id),
     waitFor: async id => { await new Promise(resolve => setTimeout(resolve, 20)); running.add(id); return true },
     launch: (brand, args) => launched.push({ brand, args }),
     install: async options => { installs.push(options); running.add(`chrome-${options.profile}`); return {} },
+    // Edge's one-time setup: the browser records developer mode in Secure Preferences.
+    setup: async ({ data }) => {
+      setups.push(data)
+      mkdirSync(join(data, 'Default'), { recursive: true })
+      writeFileSync(join(data, 'Default', 'Secure Preferences'), JSON.stringify({ extensions: { ui: { developer_mode: true } } }))
+    },
   })
-  return { home, agents, running, launched, installs }
+  return { home, agents, running, launched, installs, setups }
 }
 
 test('an Agent browser: created with a name of its own, found by name or title, named Agent·<name>', t => {
@@ -47,8 +53,8 @@ test('without Edge an Agent browser is Chrome; with neither it is refused', t =>
   assert.throws(() => setup(t, { installed: ['chrome'] }).agents.create({ name: 'a', brand: 'edge' }), { code: 'BROWSER_NOT_INSTALLED' })
 })
 
-test('Edge starts with its own data folder and the extension, no window for an Agent, a blank one for the person', async t => {
-  const { home, agents, launched } = setup(t)
+test('Edge starts with its own data folder and the extension, no sync, no window for an Agent, a blank one for the person', async t => {
+  const { home, agents, launched, setups, running } = setup(t)
   const made = agents.create({ name: '小红书' })
   // Two calls at once start it once.
   const [first, second] = await Promise.all([agents.open('小红书'), agents.open(made.id)])
@@ -56,7 +62,9 @@ test('Edge starts with its own data folder and the extension, no window for an A
   assert.equal(second, first)
   assert.equal(launched.length, 1)
   const data = join(home, 'agent-browsers', made.id), extension = join(home, 'browsers', made.browser)
-  assert.deepEqual(launched[0], { brand: 'edge', args: [`--user-data-dir=${data}`, `--load-extension=${extension}`, '--no-first-run', '--no-default-browser-check', '--no-startup-window'] })
+  assert.deepEqual(launched[0], { brand: 'edge', args: [`--user-data-dir=${data}`, `--load-extension=${extension}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--no-startup-window'] })
+  // Set up once (developer mode) before its first start; not again.
+  assert.deepEqual(setups, [data])
   const link = JSON.parse(readFileSync(join(extension, 'link.json'), 'utf8'))
   assert.deepEqual(link, { token: 't'.repeat(43), brand: 'edge', profile: made.id, profileName: '小红书', agent: true })
   assert.equal(JSON.parse(readFileSync(join(extension, 'manifest.json'), 'utf8')).version, '0.8.6')
@@ -65,7 +73,11 @@ test('Edge starts with its own data folder and the extension, no window for an A
   assert.equal(launched.length, 1)
   await agents.open('小红书', { window: true })
   assert.deepEqual(launched[1].args.slice(-1), ['about:blank'])
-  assert.deepEqual(agentLaunchArgs({ brand: 'chrome', data: 'd', extension: 'e', window: true }), ['--user-data-dir=d', '--no-first-run', '--no-default-browser-check', 'about:blank'])
+  assert.deepEqual(agentLaunchArgs({ brand: 'chrome', data: 'd', extension: 'e', window: true }), ['--user-data-dir=d', '--no-first-run', '--no-default-browser-check', '--disable-sync', 'about:blank'])
+  assert.deepEqual(agentLaunchArgs({ brand: 'edge', data: 'd', extension: 'e', window: true, extra: ['--remote-debugging-port=0'] }).slice(-2), ['--remote-debugging-port=0', 'about:blank'])
+  running.clear()
+  await agents.open('小红书')
+  assert.equal(setups.length, 1, 'set up once')
   await assert.rejects(agents.open('没有这个'), { code: 'BROWSER_NOT_FOUND' })
 })
 
@@ -87,7 +99,7 @@ test('Chrome gets the extension through its extensions page once, then starts wi
   running.clear()
   assert.equal((await agents.open('工作')).connected, true)
   assert.equal(installs.length, 1)
-  assert.deepEqual(launched.at(-1).args, [`--user-data-dir=${data}`, '--no-first-run', '--no-default-browser-check', '--no-startup-window'])
+  assert.deepEqual(launched.at(-1).args, [`--user-data-dir=${data}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--no-startup-window'])
 })
 
 test('removing an Agent browser is refused while it runs, then takes its folders and sign-ins', async t => {
