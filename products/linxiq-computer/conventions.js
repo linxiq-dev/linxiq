@@ -5,8 +5,9 @@
  * online computer.
  *
  * Only the person changes them. Every change carries an approval: a signature by the approval key of the computer
- * where the person confirmed it (macOS: a Secure Enclave key that signs only after Touch ID or the login password;
- * Windows: Windows Hello, next). The signed bytes are what the person was shown. A computer takes an entry only with a
+ * where the person confirmed it (macOS: a Secure Enclave P-256 key that signs only after Touch ID or the login password;
+ * Windows: a Windows Hello RSA key that signs only after PIN, fingerprint or face). The signed bytes are what the
+ * person was shown. A computer takes an entry only with a
  * valid signature by a key it trusts; keys are learned from each computer's own description over its end-to-end link
  * (never from a synced document) and pinned by computer: a key that changes is not taken.
  *
@@ -46,20 +47,33 @@ export function checkEntry({ scope, text }) {
 /** The bytes an approval signs (the person was shown these): one entry as it will be. */
 export const approvalText = entry => JSON.stringify({ v: 1, id: entry.id, scope: entry.scope, text: entry.text, deleted: entry.deleted === true, updatedAt: entry.updatedAt, proposal: entry.proposal ?? null })
 
-/** An approval key's ID: the first 16 hex of the SHA-256 of its public key (X9.63, uncompressed, as hex). */
-export const keyIdOf = key => createHash('sha256').update(Buffer.from(key, 'hex')).digest('hex').slice(0, 16)
+/**
+ * An approval key: a P-256 public key (X9.63, uncompressed, hex: a Mac's Secure Enclave) or an RSA one
+ * (`rsa:` + SubjectPublicKeyInfo, base64url: Windows Hello).
+ */
+const P256 = /^04[0-9a-f]{128}$/i, RSA = /^rsa:[A-Za-z0-9_-]{200,1100}$/
+export const validKey = key => typeof key === 'string' && (P256.test(key) || RSA.test(key))
+const keyBytes = key => P256.test(key) ? Buffer.from(key, 'hex') : Buffer.from(key.slice(4), 'base64url')
 
-function publicKey(x963Hex) {
-  const point = Buffer.from(String(x963Hex), 'hex')
+/** An approval key's ID: the first 16 hex of the SHA-256 of its public key's bytes. */
+export const keyIdOf = key => createHash('sha256').update(keyBytes(key)).digest('hex').slice(0, 16)
+
+function publicKey(key) {
+  if (RSA.test(key)) return createPublicKey({ key: keyBytes(key), format: 'der', type: 'spki' })
+  const point = keyBytes(key)
   if (point.length !== 65 || point[0] !== 4) throw new Error('not an uncompressed P-256 point')
   return createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: point.subarray(1, 33).toString('base64url'), y: point.subarray(33).toString('base64url') }, format: 'jwk' })
 }
 
-/** Whether an entry's approval is a valid P-256 signature (IEEE P1363, hex) by `key` (X9.63 hex) over approvalText. */
+/**
+ * Whether an entry's approval is a valid signature by `key` over approvalText: P-256 (IEEE P1363) or RSA PKCS#1 v1.5,
+ * both over SHA-256, as hex.
+ */
 export function signedBy(entry, key) {
   try {
-    const sig = Buffer.from(String(entry?.approval?.sig ?? ''), 'hex')
-    return sig.length === 64 && verifySignature('sha256', Buffer.from(approvalText(entry)), { key: publicKey(key), dsaEncoding: 'ieee-p1363' }, sig)
+    const sig = Buffer.from(String(entry?.approval?.sig ?? ''), 'hex'), data = Buffer.from(approvalText(entry))
+    if (RSA.test(key)) return sig.length >= 256 && sig.length <= 512 && verifySignature('sha256', data, publicKey(key), sig)
+    return sig.length === 64 && verifySignature('sha256', data, { key: publicKey(key), dsaEncoding: 'ieee-p1363' }, sig)
   } catch { return false }
 }
 
@@ -138,10 +152,11 @@ export function purposes(doc) {
 /**
  * One computer's conventions: its copy of the document, its pinned approval keys and its own signer.
  *
- * @param {{ file: string, keysFile: string, signer?: { key: () => Promise<string>, sign: (text: string) => Promise<string> },
+ * @param {{ file: string, keysFile: string, signer?: { key: () => Promise<string | undefined>, sign: (text: string) => Promise<{ key: string, sig: string }> },
  *   device: () => string, now?: () => number, log?: (line: string) => void }} options
- *   signer: this computer's approval key (key: its public key, X9.63 hex; sign: the signature, IEEE P1363 hex, after
- *   the person confirmed what they were shown); none where this computer cannot approve.
+ *   signer: this computer's approval key (key: its public key, or none yet — Windows makes it with the first approval;
+ *   sign: the public key and the signature, after the person confirmed what they were shown); none where this computer
+ *   cannot approve.
  */
 export class Conventions {
   constructor({ file, keysFile, signer, device, now = Date.now, log = () => {} }) {
@@ -153,18 +168,21 @@ export class Conventions {
   readJson(file, fallback) { try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return fallback } }
   writeJson(file, value) { mkdirSync(dirname(file), { recursive: true, mode: 0o700 }); writeFileAtomic(file, JSON.stringify(value, null, 1) + '\n', 0o600) }
 
+  /** This computer's own approval key, once it signed here (Windows makes it with the first approval). */
+  ownKey() { return Object.values(this.keys()).find(item => item.device === `self:${this.device()}`)?.key }
+
   /** The pinned approval keys: keyId → { key, device, name, at }. */
   keys() { return this.readJson(this.keysFile, {}) }
   trusted = keyId => this.keys()[keyId]?.key
 
   /** Pin a computer's approval key (from its own description): the first key of a computer stays; another is refused. */
   pin({ device, name, key }) {
-    if (typeof key !== 'string' || !/^04[0-9a-f]{128}$/i.test(key) || typeof device !== 'string') return { pinned: false, reason: 'invalid' }
+    if (!validKey(key) || typeof device !== 'string') return { pinned: false, reason: 'invalid' }
     const keys = this.keys(), keyId = keyIdOf(key)
     if (keys[keyId]) return { pinned: true, keyId }
     const other = Object.entries(keys).find(([, item]) => item.device === device)
     if (other) { this.log(`conventions: ${name ?? device} shows another approval key (${keyId}, pinned ${other[0]}): not taken`); return { pinned: false, reason: 'changed', keyId } }
-    keys[keyId] = { key: key.toLowerCase(), device, name: typeof name === 'string' ? name.slice(0, 64) : device, at: this.now() }
+    keys[keyId] = { key: P256.test(key) ? key.toLowerCase() : key, device, name: typeof name === 'string' ? name.slice(0, 64) : device, at: this.now() }
     this.writeJson(this.keysFile, keys)
     return { pinned: true, keyId, added: true }
   }
@@ -203,14 +221,14 @@ export class Conventions {
 
   /** A change made and signed here (the person in the tray, or approving a proposal): { id?, scope, text, remove? }. */
   async apply({ id, scope, text, remove = false, proposal }) {
-    if (!this.signer) throw invalid('This computer cannot approve conventions yet: approve on a Mac (Touch ID) in linxiq 使用约定', 'APPROVAL_UNAVAILABLE')
+    if (!this.signer) throw invalid('This computer cannot approve conventions (no Touch ID or Windows Hello): approve on one that can, in linxiq 使用约定', 'APPROVAL_UNAVAILABLE')
     const current = id ? this.doc.entries[id] : undefined
     if (id && !current) throw invalid(`No convention ${id}`)
     const checked = remove ? { scope: current.scope, text: current.text } : checkEntry({ scope: scope ?? current?.scope, text: text ?? current?.text })
     const entry = { id: id ?? randomUUID().replaceAll('-', '').slice(0, 24), ...checked, updatedAt: Math.max(this.now(), (current?.updatedAt ?? 0) + 1),
       ...(remove ? { deleted: true } : {}), ...(proposal ? { proposal } : {}) }
-    const key = await this.signer.key()
-    const sig = await this.signer.sign(approvalText(entry))
+    const { key, sig } = await this.signer.sign(approvalText(entry))
+    if (!validKey(key)) throw invalid('The approval key gave no valid public key', 'APPROVAL_FAILED')
     const signed = { ...entry, approval: { key: keyIdOf(key), device: this.device(), sig } }
     this.pin({ device: `self:${this.device()}`, name: this.device(), key })
     if (!signedBy(signed, key)) throw invalid('The approval key gave an invalid signature', 'APPROVAL_FAILED')

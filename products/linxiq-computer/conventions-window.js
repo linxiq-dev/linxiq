@@ -30,7 +30,7 @@ export function createConventionsPage({ view, save, decide, log = () => {} }) {
     async function handle(m) {
       if (m?.type === 'refresh') { refresh(); return }
       if (busy) return
-      const confirming = data?.canApprove ? '请在弹出的窗口里用触控 ID 或密码确认…' : '正在处理…'
+      const confirming = !data?.canApprove ? '正在处理…' : data.platform === 'win32' ? '请在弹出的灵栖窗口里核对并确定，再用 Windows Hello（PIN、指纹或人脸）验证…' : '请在弹出的窗口里用触控 ID 或密码确认…'
       if (m?.type === 'save' && typeof m.scope === 'string' && typeof m.text === 'string') await run(confirming, () => save({ scope: m.scope, text: m.text }), () => '已保存，会同步到账号里的其他电脑')
       else if (m?.type === 'remove' && typeof m.id === 'string') await run(confirming, () => save({ id: m.id, remove: true }), () => '已删除')
       else if (m?.type === 'decide' && typeof m.id === 'string') await run(m.approve ? confirming : '正在处理…', () => decide({ id: m.id, approve: m.approve === true }), result => result.outcome === 'approved' ? '已确认，提议生效' : '已拒绝这条提议')

@@ -54,8 +54,9 @@ impl Conventions {
                     if panel::link_action(ui, "刷新", ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "refresh" })); }
                 });
             });
-            let hint = if can { "Agent 连上灵栖时会先读到这些约定。修改和批准都要你在这台电脑上用触控 ID 或密码确认。" }
-                else { "这台电脑还不能确认修改（Windows Hello 确认还在开发中）：可以在这里查看，修改和批准请在 Mac 的灵栖里做。" };
+            let hint = if !can { "这台电脑不能确认修改（没有触控 ID 或 Windows Hello）：可以在这里查看，修改和批准请在能确认的电脑上做。" }
+                else if state["platform"] == "win32" { "Agent 连上灵栖时会先读到这些约定。修改和批准时，灵栖会先弹窗给你核对内容，再用 Windows Hello（PIN、指纹或人脸）验证。" }
+                else { "Agent 连上灵栖时会先读到这些约定。修改和批准都要你在这台电脑上用触控 ID 或密码确认。" };
             ui.label(RichText::new(hint).weak().size(12.0));
 
             if !proposals.is_empty() {

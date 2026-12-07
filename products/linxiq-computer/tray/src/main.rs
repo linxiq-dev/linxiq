@@ -19,6 +19,8 @@ mod hud;
 mod mark;
 #[cfg(windows)]
 mod service_control;
+#[cfg(windows)]
+mod approval;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
 #[path = "../../native-settings.rs"]
@@ -901,6 +903,9 @@ fn open_device_window(p: &Paths, shared: &Mutex<Shared>, tab: &str) {
 }
 
 fn main() {
+    // The approval key for the usage conventions (approval.rs): a helper the runtime runs as the person, not the tray.
+    #[cfg(windows)]
+    if let Some(code) = approval::from_args() { std::process::exit(code) }
     if std::env::args().any(|arg| arg == "--background") {
         // A service install's runtime is the service's: start the service if it is stopped.
         let p = paths();

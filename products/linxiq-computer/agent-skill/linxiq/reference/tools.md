@@ -56,7 +56,7 @@ one (tray, 浏览器管理).
 
 `{ action: "read" }` — all the usage conventions with their IDs, and the proposals waiting. `{ action: "propose", scope,
 text, reason }` (add), `{ action: "propose", id, text }` (edit), `{ action: "propose", id, remove: true }` (remove) —
-only when your user states a habit; the person approves it (Touch ID on a Mac) before it takes effect. scope: `general`,
+only when your user states a habit; the person approves it (Touch ID on a Mac, Windows Hello on Windows) before it takes effect. scope: `general`,
 `task`, `computer:<computer>`, `browser:<computer>/<browser>`. No passwords, codes, keys or card numbers.
 
 ## link_command

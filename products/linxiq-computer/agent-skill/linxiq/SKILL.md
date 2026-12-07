@@ -17,7 +17,7 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
    (`system:`), what computers and browsers are for (`用途：`), and the account's usage conventions (使用约定): which
    computer or browser to use for which task and the person's preferences. Follow them; what your user says now goes
    first. When your user states a habit ("以后…都…"), propose it with `link_conventions` (`action: "propose"`): it takes
-   effect only after the person approves it (Touch ID on a Mac). Never put passwords or codes in a convention.
+   effect only after the person approves it (Touch ID on a Mac, Windows Hello on Windows). Never put passwords or codes in a convention.
 2. With no `link_*` tools at all, the MCP server is not set up for you: ask the user to run `linxiq agent setup`
    (or the install command on their linxiq site), then reload your MCP servers. See "Without MCP" below meanwhile.
 3. "Not signed in": the answer carries a sign-in link and a code. Give both to the person exactly as they are: they

@@ -6,13 +6,21 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Conventions, checkEntry, conventionsFiles, keyIdOf, mergeDocs, summaryFor, purposes, approvalText } from '../products/linxiq-computer/conventions.js'
 
-/** A software P-256 approval key standing in for the Secure Enclave (or Windows Hello): what it signed, in order. */
+/** A software P-256 approval key standing in for a Mac's Secure Enclave: what it signed, in order. */
 function softSigner() {
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
   const jwk = publicKey.export({ format: 'jwk' })
   const key = '04' + Buffer.from(jwk.x, 'base64url').toString('hex') + Buffer.from(jwk.y, 'base64url').toString('hex')
   const shown = []
-  return { shown, key: async () => key, sign: async text => { shown.push(text); return sign('sha256', Buffer.from(text), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('hex') } }
+  return { shown, key: async () => key, sign: async text => { shown.push(text); return { key, sig: sign('sha256', Buffer.from(text), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('hex') } } }
+}
+
+/** A software RSA-2048 key standing in for Windows Hello (made with the first signature: no key before it). */
+function helloSigner() {
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+  const key = 'rsa:' + publicKey.export({ format: 'der', type: 'spki' }).toString('base64url')
+  let made = false
+  return { key: async () => made ? key : undefined, sign: async text => { made = true; return { key, sig: sign('sha256', Buffer.from(text), privateKey).toString('hex') } } }
 }
 
 /** A computer's conventions in a temporary home. */
@@ -41,6 +49,7 @@ test('the person changes conventions here, signed by this computer\'s approval k
   const { conventions, signer, files } = computer(t, 'MacBook')
   const added = await conventions.apply({ scope: 'general', text: '付款、发布、删除前先问我' })
   assert.equal(added.approval.key, keyIdOf(await signer.key()))
+  assert.equal(conventions.ownKey(), await signer.key())
   assert.equal(signer.shown[0], approvalText(added), 'the signed bytes are the entry as it is kept')
   assert.match(signer.shown[0], /付款、发布、删除前先问我/)
   const edited = await conventions.apply({ id: added.id, text: '付款、发布、删除、发消息前先问我' })
@@ -119,3 +128,26 @@ test('what an Agent reads first: general preferences and tasks, within a limit',
   assert.deepEqual(summaryFor(conventions.doc), { text: '- 通用：付款、发布、删除前先问我\n- 任务：X 的查询和发帖 → HOME-PC/Edge', more: 0 })
   assert.deepEqual(summaryFor(conventions.doc, 30), { text: '- 通用：付款、发布、删除前先问我', more: 1 })
 })
+
+test('a Windows computer approves with Windows Hello (RSA): its key comes with its first approval, and others take it', async t => {
+  const pc = computer(t, 'HOME-PC', { signer: helloSigner() }), mac = computer(t, 'MacBook')
+  assert.equal(await pc.signer.key(), undefined, 'no key before the first approval')
+  assert.equal(pc.conventions.ownKey(), undefined)
+  const entry = await pc.conventions.apply({ scope: 'computer:HOME-PC', text: '主力机：短视频、小红书、Unity' })
+  const key = pc.conventions.ownKey()
+  assert.match(key, /^rsa:[A-Za-z0-9_-]+$/)
+  assert.equal(entry.approval.key, keyIdOf(key))
+  assert.equal(mac.conventions.merge(pc.conventions.doc).rejected, 1, 'the Mac has not pinned it yet')
+  assert.equal(mac.conventions.pin({ device: 'pc-id', name: 'HOME-PC', key }).added, true)
+  assert.deepEqual(mac.conventions.merge(pc.conventions.doc), { changed: true, rejected: 0 })
+  // Both kinds of key in one document.
+  await mac.conventions.apply({ scope: 'general', text: '付款前先问我' })
+  pc.conventions.pin({ device: 'mac-id', name: 'MacBook', key: await mac.signer.key() })
+  assert.deepEqual(pc.conventions.merge(mac.conventions.doc), { changed: true, rejected: 0 })
+  assert.equal(Object.keys(pc.conventions.doc.entries).length, 2)
+  // An RSA signature of the wrong length, or over another text, is refused.
+  const forged = structuredClone(pc.conventions.doc)
+  forged.entries[entry.id] = { ...forged.entries[entry.id], text: '随便用', updatedAt: 9e12 }
+  assert.equal(mac.conventions.merge(forged).rejected, 1)
+})
+

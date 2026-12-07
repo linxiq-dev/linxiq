@@ -526,11 +526,19 @@ async function start() {
     }
     return conventionsState
   }
-  /** This computer's approval key (looked up once: creating it shows nothing; signing asks the person). */
+  /**
+   * This computer's approval key for the other computers to pin: the one it signed with, else looked up (a Mac makes it
+   * at once, asking nothing; Windows has none until the first approval) at most once a minute. Never asks the person.
+   */
   const approvalKeyNow = () => {
     const current = conventions()
     if (!current.signer) return undefined
-    if (approvalKeyCache?.file !== current.file) { approvalKeyCache = { file: current.file }; void current.signer.key().then(key => { if (approvalKeyCache?.file === current.file) approvalKeyCache.key = key }).catch(error => console.warn(`conventions: approval key: ${error.message}`)) }
+    const own = current.ownKey()
+    if (own) return own
+    if (approvalKeyCache?.file !== current.file || (!approvalKeyCache.key && Date.now() - approvalKeyCache.at > 60_000)) {
+      approvalKeyCache = { file: current.file, at: Date.now() }
+      void current.signer.key().then(key => { if (approvalKeyCache?.file === current.file) approvalKeyCache.key = key }).catch(error => console.warn(`conventions: approval key: ${error.message}`))
+    }
     return approvalKeyCache.key
   }
   /** What Agents read first (link_devices): general preferences and tasks, the purposes, how many proposals wait. */
@@ -628,7 +636,7 @@ async function start() {
     conventions: () => {
       const current = conventions(), doc = current.doc
       return { entries: liveEntries(doc).map(({ id, scope, text, updatedAt, approval }) => ({ id, scope, text, updatedAt, by: approval?.device })),
-        proposals: Object.values(doc.proposals).sort((a, b) => b.at - a.at), canApprove: Boolean(current.signer), computer: settings.name,
+        proposals: Object.values(doc.proposals).sort((a, b) => b.at - a.at), canApprove: Boolean(current.signer), platform: process.platform, computer: settings.name,
         trustedComputers: Object.values(current.keys()).map(item => item.name) }
     },
     conventionsSave: async ({ id, scope, text, remove } = {}) => {
