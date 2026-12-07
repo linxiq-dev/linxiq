@@ -90,6 +90,7 @@ import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
 import { createBrowsersPage } from './browsers-window.js'
 import { createConventionsPage } from './conventions-window.js'
+import { createServices } from './services.js'
 import { AgentBrowsers } from './agent-browsers.js'
 import { ownUiGuard } from './own-ui.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, summaryFor } from './conventions.js'
@@ -424,6 +425,8 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
     ...(extras.system ? { system: extras.system } : {}),
     ...(extras.conventions ? { conventions: extras.conventions } : {}),
     ...(extras.approvalKey ? { approvalKey: { key: extras.approvalKey } } : {}),
+    // Web services published from here (services.js): their names and public addresses.
+    ...(extras.services?.length ? { services: extras.services } : {}),
   }
 }
 
@@ -577,6 +580,8 @@ async function start() {
     call: async (name, args, options) => labelled(await connectors.call(entry.type, name, args, options), settings.name),
   })]))
   let runtime, desktopLifetime = new AbortController()
+  /** The service workbench here (services.js; made once the account's Remote is known, below). */
+  let services
   // Signed in to no account, this computer still reaches Remote, as a guest of its own (an identity in <home>/guest,
   // apart from any account's), for remote assistance: its device code, and connecting to others with theirs.
   let guest
@@ -872,6 +877,15 @@ async function start() {
     log: line => console.log(line),
   })
   control.invitesAvailable = () => accountManage.invitesAvailable()
+  // The service workbench (services.js): web services of this computer, opened from anywhere signed in to linxiq.
+  services = createServices({ home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
+    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line) })
+  control.services = {
+    services: () => services.list(),
+    servicePublish: params => services.publish(params ?? {}),
+    serviceRemove: params => services.remove(String(params?.key ?? params?.name ?? '')),
+  }
+  setTimeout(() => services.start(), 10_000).unref?.()
   // Remote assistance here (assist.js): the device code, the temporary password, invites, who assists now.
   // Above the other windows while someone asks to connect or assists here (assist-banner.js).
   const assistBanner = createAssistBanner({ log: line => console.warn(line),
@@ -986,7 +1000,7 @@ async function start() {
     const groupServers = new Map()
     const deviceHost = {
       connectionSource: 'linxiq',
-      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), approvalKey: approvalKeyNow() }),
+      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), approvalKey: approvalKeyNow(), services: services?.brief() }),
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
@@ -1340,6 +1354,7 @@ async function start() {
     assistBanner?.close()
     browsers.close()
     pet.close()
+    services?.close()
     try { await disconnectRemote() } finally { clearTimeout(deadline); process.exit(0) }
   }
   try { await control.start() } catch (e) {
@@ -1891,6 +1906,7 @@ const USAGE = `linxiq — 灵栖
   browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]
   browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]
   conventions [list | add <scope> <文字> | remove <id> | approve <提议 id> | reject <提议 id>]
+  service [list | publish <名称> --url http://127.0.0.1:<端口> | remove <名称>]
                                          使用约定：scope 是 general、task、computer:<电脑>、browser:<电脑>/<浏览器>；修改要本人确认（Mac：触控 ID）
                                          Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
   control <method> [<json>]              托盘的控制管道`
@@ -2039,6 +2055,25 @@ else if (command === 'conventions') {
     const reply = await requestControl(request[0], request[1], home, request[2])
     if (reply === null) fail('linxiq is not running on this computer')
     console.log(JSON.stringify(reply, null, 2))
+  } catch (error) { fail(error.message) }
+}
+else if (command === 'service' || command === 'services') {
+  // The service workbench (services.js): publish a web service of this computer, list them, remove one.
+  const [what = 'list', first] = positional
+  const at = process.argv.indexOf('--url'), url = at > 0 ? process.argv[at + 1] : undefined
+  const request = what === 'list' ? ['services', {}, 10_000]
+    : what === 'publish' && first && url ? ['servicePublish', { name: first, url }, 10 * 60_000]
+    : what === 'remove' && first ? ['serviceRemove', { key: first }, 60_000] : null
+  if (!request) fail('Usage: linxiq service [list | publish <名称> --url http://127.0.0.1:<端口> | remove <名称>]')
+  try {
+    const reply = await requestControl(request[0], request[1], home, request[2])
+    if (reply === null) fail('linxiq is not running on this computer')
+    if (what === 'publish') console.log(`已发布「${reply.name}」：${reply.url}\n只有你登录灵栖后能打开；在网页工作台的「服务」页分享给别人。`)
+    else if (what === 'remove') console.log(`已移除「${reply.removed}」`)
+    else {
+      if (!reply.items.length) console.log('还没有发布服务。用 linxiq service publish <名称> --url http://127.0.0.1:<端口> 发布。')
+      for (const item of reply.items) console.log(`${item.name}  ${item.url ?? '（还没发布成功）'}  → ${item.target}  ${item.status}${item.error ? `（${item.error}）` : ''}`)
+    }
   } catch (error) { fail(error.message) }
 }
 else if (command === 'browsers') {

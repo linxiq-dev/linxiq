@@ -335,6 +335,12 @@ export class OwnerControl {
       if (!this.conventions) throw new Error('Conventions are not available')
       return this.conventions[method](params ?? {})
     }
+    // The service workbench (services.js): services | servicePublish { name, url } | serviceRemove { key }; the tray's
+    // 服务 page and `linxiq service`.
+    if (['services', 'servicePublish', 'serviceRemove'].includes(method)) {
+      if (!this.services) throw new Error('Services are not available')
+      return this.services[method](params ?? {})
+    }
     if (['browsers', 'browserInstall', 'browserAdopt', 'browsersWindow', 'agentBrowsers', 'agentBrowserCreate', 'agentBrowserOpen', 'agentBrowserRemove'].includes(method)) {
       if (!this.browsers) throw new Error('Browsers are not available')
       return this.browsers[method](params)

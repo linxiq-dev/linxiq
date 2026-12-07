@@ -154,6 +154,9 @@ Section "linxiq"
   !insertmacro PrivateFolder "${HOME}\service"
   !insertmacro PrivateFolder "${HOME}\updates"
   !insertmacro PrivateFolder "${HOME}\agents"
+  ; The service workbench keeps this computer's tunnel token there (services.js): made now so it is private from the start.
+  CreateDirectory "${HOME}\services"
+  !insertmacro PrivateFolder "${HOME}\services"
   !insertmacro PrivateFile "${HOME}\settings.json"
   !insertmacro PrivateFile "${HOME}\audit.jsonl"
 

@@ -1,0 +1,240 @@
+/**
+ * The service workbench on this computer: web services of this computer the person publishes (a name and a local
+ * address), opened from anywhere at https://<name>-<random>.linxiq.com after signing in to linxiq, shared from the
+ * workbench page. linxiq-remote's services.ts keeps the directory and makes this computer's Cloudflare Tunnel; here:
+ *
+ *   the list    <home>/services/<account>.json: each service's key, name and target (only this computer sets targets)
+ *   the gateway service-gateway.js on 127.0.0.1: forwards a request only with the edge Worker's assertion for it
+ *   the tunnel  service-tunnel.js: cloudflared with this computer's token (<home>/services/<account>.tunnel, private)
+ *   the Server  PUT publisher / items, a long poll for changes (a visitor removed, paused), a heartbeat every 30 s
+ *
+ * A target is this computer (127.0.0.1, localhost, ::1) or an address of its local network, never linxiq's own ports.
+ */
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
+import { join } from 'node:path'
+import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
+import { createGateway } from './service-gateway.js'
+import { cloudflaredBinary, createTunnel } from './service-tunnel.js'
+
+const BEAT_MS = 30_000
+const POLL_MS = 25_000
+const MAX_SERVICES = 20
+/** Ports of linxiq itself on this computer (the browser extensions' loopback, the gateway): never a published target. */
+const OWN_PORTS = new Set([47821, 47822, 47823, 47831, 47832, 47833])
+const LOCAL_HOST = /^(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\]|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})$/i
+const MESSAGES = {
+  METHOD_NOT_FOUND: '这个灵栖服务器还没有开通服务工作台',
+  SERVICE_UNSUPPORTED: '只有登录了灵栖账号的电脑能发布服务',
+  SERVICE_LIMIT_REACHED: '已达到上限（每个账号最多 20 个服务、10 台发布的电脑）',
+  SERVICE_NOT_FOUND: '没有这个服务',
+  TUNNEL_PROVIDER_FAILED: 'Cloudflare 隧道没能创建或更新，请稍后再试',
+  TUNNEL_PROVIDER_UNAVAILABLE: '灵栖服务器连不上 Cloudflare，请稍后再试',
+  RATE_LIMITED: '操作太频繁，请稍后再试',
+}
+const fail = (message, code) => Object.assign(new Error(message), { code })
+
+/** The address a service is forwarded to: http(s)://host:port of this computer or its local network. */
+export function serviceTarget(text) {
+  let url
+  try { url = new URL(String(text ?? '').trim().replace(/^(?!https?:\/\/)/i, 'http://')) } catch { throw fail('地址格式不对，例如 http://127.0.0.1:3000', 'INVALID_ARGUMENT') }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw fail('只能发布 http 或 https 地址', 'INVALID_ARGUMENT')
+  if (!LOCAL_HOST.test(url.hostname)) throw fail('只能发布这台电脑（127.0.0.1、localhost）或局域网里的地址', 'INVALID_ARGUMENT')
+  const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80))
+  if (OWN_PORTS.has(port) && /^(?:127\.|localhost|\[::1\])/.test(url.hostname)) throw fail('这是灵栖自己用的端口，不能发布', 'INVALID_ARGUMENT')
+  return `${url.protocol}//${url.host}`
+}
+
+/** A key the Server knows the service by: from its name, or a new one. */
+function keyFor(name, taken) {
+  const base = String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'svc'
+  for (let i = 1; ; i++) { const key = i === 1 ? base : `${base}-${i}`; if (!taken.has(key)) return key }
+}
+
+export function createServices({ home, server, account, token, log = () => {}, fetch: request = globalThis.fetch }) {
+  let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting
+  const health = new Map()
+  const tunnel = createTunnel({ binary: () => binaryPath, log })
+  let binaryPath
+  const gateway = createGateway({
+    edgeKey: () => publisher?.edgeKey,
+    route: id => {
+      for (const item of items) {
+        const found = remote.get(item.key)
+        if (found?.id === id) return { id, target: new URL(item.target), host: found.host, version: found.version, active: !found.paused && !found.disabled }
+      }
+      return undefined
+    },
+    log,
+  })
+
+  const files = () => {
+    const scope = createHash('sha256').update(JSON.stringify([server() ?? '', account() ?? ''])).digest('hex').slice(0, 24)
+    const dir = join(home, 'services')
+    return { dir, list: join(dir, `${scope}.json`), tunnel: join(dir, `${scope}.tunnel`) }
+  }
+  /** The list of this account (another account signed in here has its own). */
+  function load() {
+    const { list } = files()
+    if (loadedFrom === list) return
+    loadedFrom = list; remote = new Map(); remoteVersion = -1
+    try {
+      const saved = JSON.parse(readFileSync(list, 'utf8'))
+      items = Array.isArray(saved.items) ? saved.items.filter(item => typeof item?.key === 'string' && typeof item.target === 'string') : []
+      publisher = saved.publisher
+    } catch { items = []; publisher = undefined }
+  }
+  function save() {
+    const { dir, list } = files()
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    writeFileAtomic(list, JSON.stringify({ items, ...(publisher ? { publisher } : {}) }, null, 2) + '\n', 0o600)
+  }
+
+  async function call(method, path, body, { wait } = {}) {
+    const base = server()
+    if (!base) throw fail('这台电脑还没有登录灵栖账号', 'SERVICE_UNSUPPORTED')
+    const access = await token()
+    let response
+    try {
+      response = await request(new URL(path, base), {
+        method, headers: { authorization: `Bearer ${access}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(wait ? wait + 15_000 : 30_000),
+      })
+    } catch (error) { throw fail(`连不上灵栖服务器（${error.cause?.code ?? error.name}）`, 'UNAVAILABLE') }
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) { const code = data?.error?.code ?? `HTTP_${response.status}`; throw fail(MESSAGES[code] ?? `灵栖服务器拒绝了请求（${code}）`, code) }
+    return data
+  }
+
+  /** Gateway, tunnel and the Server's record of this computer: ready before anything is published. */
+  function ensure() {
+    return starting ??= (async () => {
+      const port = await gateway.listen()
+      const answer = await call('PUT', '/api/v1/services/publisher', { gatewayPort: port })
+      publisher = { deviceHost: answer.deviceHost, edgeKey: answer.edgeKey, domain: answer.domain }
+      const { dir, tunnel: tokenFile } = files()
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      writeFileAtomic(tokenFile, answer.tunnelToken, 0o600)
+      save()
+      binaryPath = await cloudflaredBinary({ home, server, token, log, fetch: request })
+      tunnel.start(answer.tunnelToken)
+      startLoops()
+    })().finally(() => { starting = undefined })
+  }
+
+  function applyRemote(view) {
+    const next = new Map((view.items ?? []).map(item => [item.key, item]))
+    for (const [key, before] of remote) {
+      const after = next.get(key)
+      // Access taken away there (a visitor removed, paused, stopped): connections let in before end now.
+      if (!after || after.version > before.version || after.paused || after.disabled) if (before.id) gateway.revoke(before.id, after && !after.paused && !after.disabled ? after.version : Infinity)
+    }
+    remote = next; remoteVersion = view.version ?? remoteVersion
+    // Removed in the workbench: gone here too (not one just published, which an answer from before may not list yet).
+    const kept = items.filter(item => !item.id || next.has(item.key) || Date.now() - (item.at ?? 0) < 60_000)
+    if (kept.length !== items.length) {
+      for (const item of items) if (!kept.includes(item)) log(`services: ${item.name} was removed in the workbench`)
+      items = kept; save()
+    }
+  }
+
+  async function poll() {
+    if (polling) return
+    polling = true
+    while (!closed && items.length) {
+      try { applyRemote(await call('GET', `/api/v1/services/device?wait=${POLL_MS}&version=${remoteVersion}`, undefined, { wait: POLL_MS })) }
+      catch (error) { log(`services: ${error.message}`); await new Promise(resolve => setTimeout(resolve, 10_000).unref?.()) }
+    }
+    polling = false
+  }
+
+  function check(item) {
+    return new Promise(resolve => {
+      const url = new URL(item.target)
+      const send = url.protocol === 'https:' ? httpsRequest : httpRequest
+      const req = send(url, { method: 'GET', timeout: 5_000, ...(url.protocol === 'https:' ? { rejectUnauthorized: false } : {}) }, res => { res.destroy(); resolve({ ok: true }) })
+      req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: '没有响应' }) })
+      req.on('error', error => resolve({ ok: false, error: error.code === 'ECONNREFUSED' ? '连接被拒绝（应用没启动？）' : (error.code ?? error.message).slice(0, 100) }))
+      req.end()
+    })
+  }
+  async function heartbeat() {
+    if (!items.length) return
+    const results = await Promise.all(items.map(async item => [item.key, await check(item)]))
+    for (const [key, result] of results) health.set(key, result)
+    await call('POST', '/api/v1/services/heartbeat', { items: results.map(([key, result]) => ({ key, ...result })) }).catch(error => log(`services: heartbeat: ${error.message}`))
+  }
+  function startLoops() {
+    void poll()
+    if (!beat) { beat = setInterval(() => void heartbeat(), BEAT_MS); beat.unref?.(); void heartbeat() }
+  }
+  function stopAll() {
+    tunnel.stop(); gateway.close()
+    clearInterval(beat); beat = undefined
+  }
+
+  /** Publishes (or updates) a service: `name` and `url` (the local address). */
+  async function publish({ name, url, key } = {}) {
+    load()
+    const label = String(name ?? '').trim()
+    if (!label || label.length > 64) throw fail('请给服务起个名字（不超过 64 个字）', 'INVALID_ARGUMENT')
+    const target = serviceTarget(url)
+    let item = items.find(entry => (key && entry.key === key) || entry.name === label)
+    if (!item) {
+      if (items.length >= MAX_SERVICES) throw fail(MESSAGES.SERVICE_LIMIT_REACHED, 'SERVICE_LIMIT_REACHED')
+      item = { key: keyFor(label, new Set(items.map(entry => entry.key))), name: label, target }
+      items.push(item)
+    } else Object.assign(item, { name: label, target })
+    save()
+    await ensure()
+    const published = await call('PUT', `/api/v1/services/items/${item.key}`, { name: label, target })
+    Object.assign(item, { id: published.id, host: published.host, url: published.url, at: Date.now() })
+    remote.set(item.key, published)
+    save()
+    void heartbeat()
+    return view(item)
+  }
+
+  async function remove(which) {
+    load()
+    const item = items.find(entry => entry.key === which || entry.name === which || entry.id === which)
+    if (!item) throw fail('没有这个服务', 'SERVICE_NOT_FOUND')
+    try { await call('DELETE', `/api/v1/services/items/${item.key}`) } catch (error) { if (error.code !== 'SERVICE_NOT_FOUND') throw error }
+    if (item.id) gateway.revoke(item.id)
+    items = items.filter(entry => entry !== item); remote.delete(item.key); health.delete(item.key)
+    save()
+    if (!items.length) stopAll()
+    return { removed: item.name }
+  }
+
+  function view(item) {
+    const found = remote.get(item.key), checked = health.get(item.key)
+    const status = !item.id ? 'pending' : found?.disabled ? 'disabled' : found?.paused ? 'paused' : checked && !checked.ok ? 'app-down' : tunnel.status().connections > 0 ? 'online' : 'connecting'
+    return { key: item.key, name: item.name, target: item.target, ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}) }
+  }
+
+  return {
+    /** Picks up where it left off (services published earlier run again). */
+    start() {
+      load()
+      if (items.length) void ensure().catch(error => log(`services: ${error.message}`))
+    },
+    publish,
+    remove,
+    list() {
+      load()
+      return { items: items.map(view), tunnel: tunnel.status(), ...(publisher ? { deviceHost: publisher.deviceHost } : {}) }
+    },
+    /** For the account's other devices and Agents (describe): what is published here. */
+    brief() {
+      load()
+      return items.filter(item => item.url).map(item => ({ name: item.name, url: item.url, status: view(item).status }))
+    },
+    close() { closed = true; stopAll() },
+    /** Forgets this account's list and the tunnel token here (the Server's directory is changed in the workbench). */
+    forget() { stopAll(); const { list, tunnel: tokenFile } = files(); rmSync(list, { force: true }); rmSync(tokenFile, { force: true }); loadedFrom = undefined; load() },
+    exists: () => existsSync(files().list),
+  }
+}

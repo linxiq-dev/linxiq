@@ -374,7 +374,10 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
           const line = `${device.name} (${device.platform}${device.agent ? ', Agent browser: sign-ins of its own' : ''}, ${device.closed ? 'not running: the first call starts it' : device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`
           const system = !device.browser && systemLine(device.describe.system)
           const uses = purpose[`${device.browser ? 'browser' : 'computer'}:${device.name}`] ?? []
-          return [line, ...(system ? [`  system: ${system}`] : []), ...uses.map(use => `  用途：${use}`)].join('\n')
+          // Web services published from this computer (the service workbench): open only signed in to linxiq.
+          const published = !device.browser && Array.isArray(device.describe.services) ? device.describe.services : []
+          return [line, ...(system ? [`  system: ${system}`] : []), ...uses.map(use => `  用途：${use}`),
+            ...published.map(service => `  service: ${service.name} → ${service.url} (${service.status})`)].join('\n')
         }).join('\n')
         : 'No linxiq device is online in this account.'
       const conventionsText = brief && (brief.text || brief.pending) ? [`\n使用约定 (usage conventions, from ${source.name}; follow them, what your user says now goes first):`,

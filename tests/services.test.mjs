@@ -1,0 +1,139 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { once } from 'node:events'
+import { generateKeyPairSync, sign } from 'node:crypto'
+import { createServer, request } from 'node:http'
+import { connect } from 'node:net'
+import { mkdtemp, rm, writeFile, chmod } from 'node:fs/promises'
+import { existsSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { checkAssertion, createGateway, edgePublicKey } from '../products/linxiq-computer/service-gateway.js'
+import { createServices, serviceTarget } from '../products/linxiq-computer/services.js'
+
+const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+const RAW = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url')
+const HOST = 'opengame-abc123-dev.linxiq.test'
+/** An assertion as the edge Worker writes it. */
+function assertion(claims, key = privateKey) {
+  const body = Buffer.from(JSON.stringify({ s: 'svc-1', h: HOST, u: 'user-1', v: 1, e: Math.floor(Date.now() / 1000) + 30, r: 'x', ...claims })).toString('base64url')
+  return `${body}.${sign(null, Buffer.from(body), key).toString('base64url')}`
+}
+function get(port, path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path, headers }, res => {
+      let body = ''; res.setEncoding('utf8'); res.on('data', chunk => { body += chunk }); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }))
+    })
+    req.on('error', reject); req.end()
+  })
+}
+
+test('服务地址只能是本机或局域网，不能是灵栖自己的端口', () => {
+  assert.equal(serviceTarget('127.0.0.1:3000'), 'http://127.0.0.1:3000')
+  assert.equal(serviceTarget('http://localhost:8765/'), 'http://localhost:8765')
+  assert.equal(serviceTarget('https://192.168.1.20:8443'), 'https://192.168.1.20:8443')
+  for (const bad of ['http://example.com:3000', 'http://8.8.8.8', 'ftp://127.0.0.1:21', 'http://127.0.0.1:47821', 'http://user:pw@127.0.0.1:3000', 'nonsense value']) {
+    assert.throws(() => serviceTarget(bad), /只能|端口|格式/, bad)
+  }
+})
+
+test('签名断言：伪造、过期、错主机、版本落后、已暂停都不放行', () => {
+  const key = edgePublicKey(RAW)
+  const route = id => id === 'svc-1' ? { id, target: new URL('http://127.0.0.1:1'), host: HOST, version: 2, active: true } : undefined
+  assert.ok(checkAssertion(assertion({ v: 2 }), key, route).service)
+  assert.equal(checkAssertion(assertion({ v: 1 }), key, route).refused, 'revoked')
+  assert.equal(checkAssertion(assertion({ v: 2, h: 'other-dev.linxiq.test' }), key, route).refused, 'wrong host')
+  assert.equal(checkAssertion(assertion({ v: 2, e: Math.floor(Date.now() / 1000) - 1 }), key, route).refused, 'expired')
+  assert.equal(checkAssertion(assertion({ v: 2, s: 'svc-2' }), key, route).refused, 'unknown service')
+  assert.equal(checkAssertion(assertion({ v: 2 }, generateKeyPairSync('ed25519').privateKey), key, route).refused, 'bad signature')
+  assert.equal(checkAssertion('', key, route).refused, 'no assertion')
+  assert.equal(checkAssertion(assertion({ v: 2 }), key, id => ({ ...route(id), active: false })).refused, 'paused')
+})
+
+test('网关：只转给本机登记的目标，改写 Host/Origin 和跳转地址；撤销时断开已有的 WebSocket', async t => {
+  const seen = []
+  const app = createServer((req, res) => {
+    seen.push(req.headers)
+    if (req.url === '/go') { res.writeHead(302, { location: `http://127.0.0.1:${app.address().port}/there` }); res.end(); return }
+    res.end('app:' + req.url)
+  })
+  app.on('upgrade', (req, socket) => { socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n'); socket.on('data', data => socket.write(data)) })
+  app.listen(0, '127.0.0.1'); await once(app, 'listening')
+  let version = 1, active = true
+  const gateway = createGateway({ edgeKey: () => RAW, ports: [0],
+    route: id => id === 'svc-1' ? { id, target: new URL(`http://127.0.0.1:${app.address().port}`), host: HOST, version, active } : undefined })
+  const port = await gateway.listen()
+  t.after(() => { gateway.close(); app.close() })
+
+  assert.equal((await get(port, '/hello')).status, 403)
+  const ok = await get(port, '/hello?x=1', { 'linxiq-assertion': assertion({}), origin: `https://${HOST}`, referer: `https://${HOST}/page`, 'cf-connecting-ip': '203.0.113.9' })
+  assert.equal(ok.status, 200); assert.equal(ok.body, 'app:/hello?x=1')
+  const forwarded = seen.at(-1)
+  assert.equal(forwarded.host, `127.0.0.1:${app.address().port}`)
+  assert.equal(forwarded.origin, `http://127.0.0.1:${app.address().port}`)
+  assert.equal(forwarded.referer, `http://127.0.0.1:${app.address().port}/page`)
+  assert.equal(forwarded['x-forwarded-for'], '203.0.113.9')
+  assert.equal(forwarded['linxiq-assertion'], undefined)
+  const moved = await get(port, '/go', { 'linxiq-assertion': assertion({}) })
+  assert.equal(moved.headers.location, `https://${HOST}/there`)
+
+  // A WebSocket stays open until access is taken away (a newer version), then it is cut.
+  const socket = connect(port, '127.0.0.1')
+  await once(socket, 'connect')
+  socket.write(`GET /ws HTTP/1.1\r\nHost: d-x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nLinxiq-Assertion: ${assertion({})}\r\n\r\n`)
+  const [reply] = await once(socket, 'data')
+  assert.match(String(reply), /^HTTP\/1\.1 101/)
+  socket.write('ping')
+  assert.equal(String((await once(socket, 'data'))[0]), 'ping')
+  version = 2
+  gateway.revoke('svc-1', 2)
+  await once(socket, 'close')
+  // The old assertion no longer opens anything; paused refuses every one.
+  assert.equal((await get(port, '/hello', { 'linxiq-assertion': assertion({ v: 1 }) })).status, 403)
+  active = false
+  assert.equal((await get(port, '/hello', { 'linxiq-assertion': assertion({ v: 2 }) })).status, 403)
+})
+
+test('发布：先建隧道（令牌只存私有文件）再登记；移除后清掉本机记录', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'linxiq-services-'))
+  const connector = join(home, 'fake-cloudflared')
+  await writeFile(connector, '#!/bin/sh\nsleep 30\n'); await chmod(connector, 0o755)
+  process.env.LINXIQ_CLOUDFLARED = connector
+  const calls = []
+  const fetch = async (url, init = {}) => {
+    const { pathname } = new URL(url), method = init.method ?? 'GET', body = init.body ? JSON.parse(init.body) : undefined
+    calls.push([method, pathname, body])
+    assert.equal(init.headers.authorization, 'Bearer device-token')
+    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json({ deviceHost: 'd-1-dev.linxiq.test', tunnelToken: 'run-token', edgeKey: RAW, domain: 'linxiq.test' })
+    if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) return Response.json({ key: pathname.split('/').pop(), id: 'svc-1', name: body.name, host: HOST, url: `https://${HOST}/`, version: 1, paused: false, disabled: false })
+    if (method === 'DELETE') return Response.json({ status: 'removed' })
+    if (pathname === '/api/v1/services/device') { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: [] }) }
+    if (pathname === '/api/v1/services/heartbeat') return Response.json({ status: 'ok' })
+    throw new Error(`unexpected ${method} ${pathname}`)
+  }
+  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch })
+  t.after(async () => { services.close(); delete process.env.LINXIQ_CLOUDFLARED; await rm(home, { recursive: true, force: true }) })
+
+  const published = await services.publish({ name: 'OpenGame', url: 'http://127.0.0.1:3000' })
+  assert.equal(published.url, `https://${HOST}/`)
+  assert.equal(published.key, 'opengame')
+  assert.deepEqual(calls.filter(([method]) => method === 'PUT').map(call => call.slice(0, 2)), [['PUT', '/api/v1/services/publisher'], ['PUT', '/api/v1/services/items/opengame']])
+  assert.ok(calls[0][2].gatewayPort > 0)
+  const listed = services.list()
+  assert.equal(listed.items[0].target, 'http://127.0.0.1:3000')
+  assert.equal(listed.deviceHost, 'd-1-dev.linxiq.test')
+  // The list does not hold the tunnel token; its own file does, readable by the owner only.
+  const dir = join(home, 'services'), [list] = (await import('node:fs')).readdirSync(dir).filter(name => name.endsWith('.json'))
+  assert.ok(!readFileSync(join(dir, list), 'utf8').includes('run-token'))
+  const tokenFile = join(dir, list.replace('.json', '.tunnel'))
+  assert.equal(readFileSync(tokenFile, 'utf8'), 'run-token')
+  if (process.platform !== 'win32') assert.equal((await import('node:fs')).statSync(tokenFile).mode & 0o777, 0o600)
+  // A publish just made is not taken back by a poll answer from before it.
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.equal(services.list().items.length, 1)
+
+  assert.deepEqual(await services.remove('OpenGame'), { removed: 'OpenGame' })
+  assert.equal(services.list().items.length, 0)
+  assert.ok(calls.some(([method, path]) => method === 'DELETE' && path === '/api/v1/services/items/opengame'))
+  assert.ok(existsSync(join(dir, list)))
+})
