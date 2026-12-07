@@ -9,7 +9,25 @@ import { RpcError } from './link.js'
 import { cookies } from './cookies.js'
 import { screens, screenMethods, peerClosed, TARGET } from './screen.js'
 import * as hud from './hud.js'
-import { claim, operatorOf } from './tabs.js'
+import { claim, operatorOf, sessionTab } from './tabs.js'
+import { protectedPage } from './protected.js'
+
+const PROTECTED_TEXT = '这是灵栖自己的页面（账号、设备、授权），只能由本人操作；没有执行。This is a page of linxiq itself: only the person operates it; nothing was done.'
+/** Actions that do not act on the session's page. */
+const OFF_TAB = new Set(['tabs', 'close', 'downloads', 'handoff', 'control', 'tools'])
+
+async function protectedTarget(args, rule) {
+  if (!rule) return false
+  const urls = [...(args.action === 'open' ? [args.url] : []), ...(Array.isArray(args.steps) ? args.steps.filter(step => step?.action === 'open').map(step => step.url) : [])]
+  if (urls.some(url => protectedPage(url, rule))) return true
+  if (args.action === 'text' && Number.isInteger(args.tabId)) {
+    const tab = await chrome.tabs.get(args.tabId).catch(() => undefined)
+    if (tab && protectedPage(tab.url, rule)) return true
+  }
+  if (OFF_TAB.has(args.action) || typeof args.session !== 'string') return false
+  const tab = await sessionTab(args.session).catch(() => undefined)
+  return Boolean(tab && protectedPage(tab.url, rule))
+}
 
 export const VERSION = chrome.runtime.getManifest().version
 const MCP_PROTOCOL_VERSION = '2025-06-18'
@@ -53,6 +71,7 @@ async function callTool(params, by) {
   if (session) await hud.begin(session, { by, assistant: typeof step.assistant === 'string' ? step.assistant.slice(0, 40) : undefined, label, who: operator?.label, color: operator?.color }).catch(() => {})
   let ok = false
   try {
+    if (await protectedTarget(args, params._meta?.['linxiq.com/protected'])) return { content: [{ type: 'text', text: JSON.stringify({ success: false, errorCode: 'LINXIQ_OWN_UI', error: PROTECTED_TEXT }) }], isError: true }
     const { text, images = [] } = await runTool(args, label)
     try { ok = JSON.parse(text)?.success !== false } catch { ok = true }
     if (!images.length) return { content: [{ type: 'text', text }] }

@@ -1,0 +1,57 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { isOwnApp, ownUiGuard } from '../products/linxiq-computer/own-ui.js'
+import { protectedPage } from '../products/linxiq-browser/src/protected.js'
+
+/** A desktop driver whose list_windows answers `rows` (as the computer connector returns it); counts the lists. */
+function driver(rows) {
+  const state = { rows, lists: 0 }
+  state.listAll = async () => { state.lists++; return { text: JSON.stringify({ ok: true, data: { windows: state.rows } }) } }
+  return state
+}
+const row = (pid, app, extra = {}) => ({ pid, window_id: pid * 10, app_name: app, title: app, is_on_screen: true, minimized: false, z_index: 1, ...extra })
+
+test("linxiq's own programs are known by name, on Windows and macOS", () => {
+  for (const name of ['linxiq-view.exe', 'linxiq-tray.exe', 'linxiq-card.exe', 'linxiq', 'linxiq-view', 'LINXIQ-VIEW.EXE', '灵栖']) assert.equal(isOwnApp(name), true, name)
+  for (const name of ['msedge.exe', 'linxiq-helper-free.exe', 'notlinxiq.exe', 'Microsoft Edge', '']) assert.equal(isOwnApp(name), false, name)
+})
+
+test('remote input to a window of linxiq is refused; other windows and reads are not', async () => {
+  const d = driver([row(100, 'linxiq-view.exe'), row(200, 'msedge.exe')])
+  const blocked = ownUiGuard(d.listAll)
+  assert.equal((await blocked({ action: 'click', args: { pid: 100, window_id: 1000, element_token: 's00000001:3' } })).code, 'LINXIQ_OWN_UI')
+  assert.ok(await blocked({ action: 'call', args: { tool: 'type_text', args: { pid: 100, window_id: 1000, text: 'x' } } }), 'the raw driver call too')
+  assert.ok(await blocked({ action: 'run_steps', args: JSON.stringify({ pid: 100, window_id: 1000, steps: [] }) }), 'arguments sent as JSON text')
+  assert.equal(await blocked({ action: 'click', args: { pid: 200, window_id: 2000, element_token: 's00000001:3' } }), false)
+  for (const action of ['get_window_state', 'list_windows', 'get_desktop_state', 'zoom', 'bring_to_front', 'launch_app']) assert.equal(await blocked({ action, args: { pid: 100, window_id: 1000 } }), false, action)
+})
+
+test('a window that just opened is looked up again; a known one is not', async () => {
+  const d = driver([row(200, 'msedge.exe')])
+  let now = 0
+  const blocked = ownUiGuard(d.listAll, { clock: () => now })
+  assert.equal(await blocked({ action: 'click', args: { pid: 200 } }), false)
+  assert.equal(await blocked({ action: 'click', args: { pid: 200 } }), false)
+  assert.equal(d.lists, 1, 'a known window: the list from a moment ago')
+  d.rows = [...d.rows, row(300, 'linxiq-card.exe')]
+  assert.ok(await blocked({ action: 'click', args: { pid: 300 } }), 'a confirmation card that just opened')
+  assert.equal(d.lists, 2)
+})
+
+test('whole-screen input waits while a window of linxiq is on screen, not while it is minimized', async () => {
+  const d = driver([row(100, 'linxiq-view.exe'), row(200, 'msedge.exe')])
+  const blocked = ownUiGuard(d.listAll)
+  assert.ok(await blocked({ action: 'press_key', args: { key: 'return', scope: 'desktop' } }))
+  assert.ok(await blocked({ action: 'click', args: { x: 10, y: 10, capture_id: 'c' } }))
+  d.rows = [row(100, 'linxiq-view.exe', { minimized: true }), row(200, 'msedge.exe')]
+  assert.equal(await blocked({ action: 'press_key', args: { key: 'return', scope: 'desktop' } }), false)
+})
+
+test("the extension refuses linxiq's own pages to an Agent's session", () => {
+  const rule = { hosts: ['121.41.121.29', 'linxiq.cn', 'www.linxiq.cn'], paths: ['/app'] }
+  for (const url of ['https://linxiq.cn:20443/app/authorize?code=ABCD-EFGH', 'https://121.41.121.29:20443/app', 'https://www.linxiq.cn/app/remote', 'https://LINXIQ.CN/app/'])
+    assert.equal(protectedPage(url, rule), true, url)
+  for (const url of ['https://linxiq.cn/', 'https://linxiq.cn/posts/app', 'https://linxiq.cn/application', 'https://example.com/app', 'not a url'])
+    assert.equal(protectedPage(url, rule), false, url)
+  assert.equal(protectedPage('https://linxiq.cn/app', undefined), false, 'an older linxiq names no pages')
+})

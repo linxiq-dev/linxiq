@@ -90,6 +90,9 @@ import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
 import { createBrowsersPage } from './browsers-window.js'
 import { AgentBrowsers } from './agent-browsers.js'
+import { ownUiGuard } from './own-ui.js'
+/** linxiq's own sites: their /app pages are the person's in every browser here (the extension refuses them to Agents). */
+const LINXIQ_HOSTS = ['linxiq.cn', 'www.linxiq.cn', 'linxiq.com', 'www.linxiq.com']
 import { desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
 import { createScreenHost } from './screen-host.js'
 import { createDesktopViewer } from './viewer.js'
@@ -583,6 +586,8 @@ async function start() {
   const listWindows = app => connectors.call('computer', 'computer', { action: 'list_windows', args: { app } })
   const hinted = new Set()
   const isBrowserPid = browserPids(() => connectors.call('computer', 'computer', { action: 'list_windows', args: {} }))
+  // linxiq's own windows (device window, tray, cards, remote view) take no remote input (own-ui.js).
+  const ownUiBlocked = ownUiGuard(() => connectors.call('computer', 'computer', { action: 'list_windows', args: {} }))
   const refused = (message, text) => ({ message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: false, error: text }) }], isError: true } } })
   const fromBrowser = error => error instanceof BrowserError ? new RpcError(error.code, error.message) : error
   /**
@@ -922,7 +927,10 @@ async function start() {
                   if (checked instanceof Error) return refused(message, checked.message)
                 }
                 // The browser is told who the operator is (its tab group and toolbar badge: name and colour).
-                const sent = op ? { ...message, params: { ...message.params, _meta: { ...message.params?._meta, 'linxiq.com/operator': coordinator.browserMeta(op, message.params?._meta?.['linxiq.com/operator']) } } } : message
+                // linxiq's own pages on this computer's Server (account, devices, sign-in allow) are the person's (the extension refuses them).
+                const protectedPages = { hosts: [...new Set([settings.server, settings.lastServer].flatMap(origin => { try { return [new URL(origin).hostname.toLowerCase()] } catch { return [] } }).concat(LINXIQ_HOSTS))], paths: ['/app'] }
+                const withRules = { ...message, params: { ...message.params, _meta: { ...message.params?._meta, 'linxiq.com/protected': protectedPages } } }
+                const sent = op ? { ...withRules, params: { ...withRules.params, _meta: { ...withRules.params._meta, 'linxiq.com/operator': coordinator.browserMeta(op, message.params?._meta?.['linxiq.com/operator']) } } } : withRules
                 const closing = args.action === 'close'
                 const app = { edge: 'Edge 浏览器', chrome: 'Chrome 浏览器', brave: 'Brave 浏览器', firefox: 'Firefox 浏览器' }[browser?.brand] ?? '浏览器'
                 const invoke = () => browsers.call(id, 'link.mcp', { connector: 'browser', message: sent }, peerOf(peer), { timeoutMs: browserCallMs(message) })
@@ -963,6 +971,14 @@ async function start() {
               if (sent.params?.name === 'computer' && driverArgs && typeof driverArgs === 'object' && typeof driverArgs.element_token === 'string' && !Number.isSafeInteger(driverArgs.pid)) {
                 const known = tokenWindow(sent.params.arguments.session ?? 'dsh', driverArgs.element_token)
                 if (known) { driverArgs = { ...driverArgs, ...known }; sent = { ...sent, params: { ...sent.params, arguments: { ...sent.params.arguments, args: driverArgs } } } }
+              }
+              // linxiq's own windows are the person's: no remote input reaches them, whoever sends it.
+              if (sent.params?.name === 'computer' && message?.method === 'tools/call') {
+                const own = await ownUiBlocked(sent.params.arguments)
+                if (own) {
+                  control.audit({ at: new Date().toISOString(), event: 'own-ui-input-refused', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), action: sent.params.arguments?.action })
+                  return { message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: false, errorCode: own.code, error: own.text }) }], isError: true } } }
+                }
               }
               // Input to a browser's window goes in the foreground: Chromium drops posted input on its own controls.
               if (sent.params?.name === 'computer' && FOREGROUND_IN_BROWSERS.has(sent.params.arguments?.action) && driverArgs && typeof driverArgs === 'object' && driverArgs.delivery_mode === undefined
