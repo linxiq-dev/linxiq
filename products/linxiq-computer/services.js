@@ -17,7 +17,7 @@ import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { createGateway } from './service-gateway.js'
-import { cloudflaredBinary, createTunnel } from './service-tunnel.js'
+import { cloudflaredBinary, createTunnel, DEFAULT_TUNNEL_PROTOCOL, TUNNEL_PROTOCOLS } from './service-tunnel.js'
 
 const BEAT_MS = 30_000
 const POLL_MS = 25_000
@@ -53,10 +53,11 @@ function keyFor(name, taken) {
   for (let i = 1; ; i++) { const key = i === 1 ? base : `${base}-${i}`; if (!taken.has(key)) return key }
 }
 
-export function createServices({ home, server, account, token, log = () => {}, fetch: request = globalThis.fetch }) {
+export function createServices({ home, server, account, token, log = () => {}, fetch: request = globalThis.fetch,
+  protocol = () => DEFAULT_TUNNEL_PROTOCOL, setProtocol = () => {} }) {
   let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting
   const health = new Map()
-  const tunnel = createTunnel({ binary: () => binaryPath, log })
+  const tunnel = createTunnel({ binary: () => binaryPath, protocol: () => process.env.LINXIQ_TUNNEL_PROTOCOL || protocol(), log })
   let binaryPath
   const gateway = createGateway({
     edgeKey: () => publisher?.edgeKey,
@@ -225,7 +226,14 @@ export function createServices({ home, server, account, token, log = () => {}, f
     remove,
     list() {
       load()
-      return { items: items.map(view), tunnel: tunnel.status(), ...(publisher ? { deviceHost: publisher.deviceHost } : {}) }
+      return { items: items.map(view), tunnel: tunnel.status(), protocols: TUNNEL_PROTOCOLS, ...(publisher ? { deviceHost: publisher.deviceHost } : {}) }
+    },
+    /** How the tunnel connects (http2, quic or auto): kept in this computer's settings; the tunnel reconnects at once. */
+    setProtocol(value) {
+      if (!TUNNEL_PROTOCOLS.includes(value)) throw fail(`隧道协议只能是 ${TUNNEL_PROTOCOLS.join('、')}`, 'INVALID_ARGUMENT')
+      setProtocol(value)
+      tunnel.restart()
+      return { protocol: value }
     },
     /** For the account's other devices and Agents (describe): what is published here. */
     brief() {

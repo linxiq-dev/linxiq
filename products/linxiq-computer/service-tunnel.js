@@ -22,6 +22,12 @@ export const CLOUDFLARED = {
   },
 }
 const RESOURCE = 'cloudflared'
+/**
+ * How cloudflared reaches Cloudflare: HTTP/2 over TCP by default (UDP, which QUIC uses, is often throttled on networks in
+ * China and its connections time out when idle there); QUIC, or auto (QUIC first, HTTP/2 when it fails).
+ */
+export const TUNNEL_PROTOCOLS = ['http2', 'quic', 'auto']
+export const DEFAULT_TUNNEL_PROTOCOL = 'http2'
 const RESTART_MS = [2_000, 5_000, 15_000, 60_000]
 
 /** cloudflared here: downloaded once (checked against the pinned SHA-256), then reused. */
@@ -77,12 +83,14 @@ export async function cloudflaredBinary({ home, server, token, log = () => {}, f
 }
 
 /** One cloudflared for this computer's tunnel; restarts when it stops until stop(). */
-export function createTunnel({ binary, log = () => {}, run = spawn }) {
-  let child, token, stopped = true, failures = 0, timer, connections = 0, lastLine = ''
+export function createTunnel({ binary, protocol = () => DEFAULT_TUNNEL_PROTOCOL, log = () => {}, run = spawn }) {
+  let child, token, stopped = true, failures = 0, timer, connections = 0, lastLine = '', running = '', registered = { protocol: '', location: '' }
   function launch() {
     if (stopped || child) return
     const program = binary()
-    const current = child = run(program, ['tunnel', '--no-autoupdate', '--loglevel', 'info', 'run'], {
+    const chosen = TUNNEL_PROTOCOLS.includes(protocol()) ? protocol() : DEFAULT_TUNNEL_PROTOCOL
+    running = chosen
+    const current = child = run(program, ['tunnel', '--no-autoupdate', '--loglevel', 'info', '--protocol', chosen, 'run'], {
       env: { ...process.env, TUNNEL_TOKEN: token }, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true,
     })
     const started = Date.now()
@@ -93,7 +101,11 @@ export function createTunnel({ binary, log = () => {}, run = spawn }) {
       for (const line of lines) {
         if (!line.trim()) continue
         lastLine = line.trim().slice(0, 300)
-        if (/Registered tunnel connection/.test(line)) { connections++; failures = 0 }
+        if (/Registered tunnel connection/.test(line)) {
+          connections++; failures = 0
+          // "… location=hkg01 protocol=http2": what the connection actually uses (auto may end on either).
+          registered = { protocol: /\bprotocol=(\w+)/.exec(line)?.[1] ?? '', location: /\blocation=(\w+)/.exec(line)?.[1] ?? '' }
+        }
         if (/Unregistered tunnel connection|Connection terminated/.test(line)) connections = Math.max(0, connections - 1)
         if (/\b(ERR|WRN)\b/.test(line)) log(`cloudflared: ${lastLine}`)
       }
@@ -118,6 +130,12 @@ export function createTunnel({ binary, log = () => {}, run = spawn }) {
       launch()
     },
     stop() { stopped = true; clearTimeout(timer); child?.kill(); child = undefined; connections = 0 },
-    status: () => ({ running: Boolean(child), connections, last: lastLine }),
+    /** Runs again with the protocol now chosen (when it differs from the one running). */
+    restart() {
+      if (stopped || !token || running === protocol()) return
+      const old = child; child = undefined; connections = 0; old?.kill()
+      launch()
+    },
+    status: () => ({ running: Boolean(child), connections, protocol: running || protocol(), ...(registered.protocol ? { connected: registered } : {}), last: lastLine }),
   }
 }

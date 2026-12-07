@@ -337,7 +337,7 @@ export class OwnerControl {
     }
     // The service workbench (services.js): services | servicePublish { name, url } | serviceRemove { key }; the tray's
     // 服务 page and `linxiq service`.
-    if (['services', 'servicePublish', 'serviceRemove'].includes(method)) {
+    if (['services', 'servicePublish', 'serviceRemove', 'serviceProtocol'].includes(method)) {
       if (!this.services) throw new Error('Services are not available')
       return this.services[method](params ?? {})
     }

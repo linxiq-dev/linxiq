@@ -166,3 +166,37 @@ test('托盘「服务」页：发布、移除、打开工作台；没有工作�
   view.refresh()
   assert.equal(states.at(-1).available, false)
 })
+
+test('隧道默认用 HTTP/2；改协议后用新协议重连，并读出实际连上的协议和机房', async () => {
+  const { createTunnel } = await import('../products/linxiq-computer/service-tunnel.js')
+  const { EventEmitter } = await import('node:events')
+  const { PassThrough } = await import('node:stream')
+  const started = []
+  let chosen = 'http2'
+  const run = (program, args, options) => {
+    const child = new EventEmitter()
+    child.stderr = new PassThrough()
+    child.kill = () => setImmediate(() => child.emit('exit', null))
+    started.push({ args, token: options.env.TUNNEL_TOKEN, child })
+    return child
+  }
+  const tunnel = createTunnel({ binary: () => '/bin/cloudflared', protocol: () => chosen, run })
+  tunnel.start('run-token')
+  assert.deepEqual(started[0].args, ['tunnel', '--no-autoupdate', '--loglevel', 'info', '--protocol', 'http2', 'run'])
+  assert.equal(started[0].token, 'run-token')
+  // The token is never on the command line.
+  assert.ok(!started[0].args.includes('run-token'))
+  started[0].child.stderr.write('2026-12-08T01:00:00Z INF Registered tunnel connection connIndex=0 connection=abc event=0 ip=198.41.192.7 location=hkg08 protocol=http2\n')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(tunnel.status().connected, { protocol: 'http2', location: 'hkg08' })
+  assert.equal(tunnel.status().connections, 1)
+  chosen = 'quic'
+  tunnel.restart()
+  assert.equal(started.length, 2)
+  assert.ok(started[1].args.includes('quic'))
+  assert.equal(tunnel.status().protocol, 'quic')
+  // The replaced connector's exit does not start a third one.
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(started.length, 2)
+  tunnel.stop()
+})

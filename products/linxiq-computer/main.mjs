@@ -881,11 +881,15 @@ async function start() {
   control.servicesAvailable = () => accountManage.servicesAvailable()
   // The service workbench (services.js): web services of this computer, opened from anywhere signed in to linxiq.
   services = createServices({ home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
-    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line) })
+    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line),
+    // The tunnel's protocol, this computer's choice (HTTP/2 unless the person picks QUIC or auto).
+    protocol: () => settings.services?.protocol ?? 'http2',
+    setProtocol: value => { settings.services = { ...settings.services, protocol: value }; writeSettings(settings) } })
   control.services = {
     services: () => services.list(),
     servicePublish: params => services.publish(params ?? {}),
     serviceRemove: params => services.remove(String(params?.key ?? params?.name ?? '')),
+    serviceProtocol: params => services.setProtocol(String(params?.protocol ?? '')),
   }
   setTimeout(() => services.start(), 10_000).unref?.()
   /** A web page in the person's default browser (in their session, also from the Windows service). */
@@ -896,6 +900,7 @@ async function start() {
   }
   const servicesPage = createServicesPage({
     list: () => services.list(), publish: request => services.publish(request), remove: key => services.remove(key),
+    protocol: value => services.setProtocol(value),
     // The workbench of the account's Remote (only where it has one: /api/v1/auth/methods says services).
     workbench: () => runtime && accountManage.servicesAvailable() ? new URL('/app/services', remoteServer()).href : undefined,
     open: openInBrowser, log: line => console.log(line),
@@ -1920,7 +1925,7 @@ const USAGE = `linxiq — 灵栖
   browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]
   browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]
   conventions [list | add <scope> <文字> | remove <id> | approve <提议 id> | reject <提议 id>]
-  service [list | publish <名称> --url http://127.0.0.1:<端口> | remove <名称>]
+  service [list | publish <名称> --url http://127.0.0.1:<端口> | remove <名称> | protocol <http2|quic|auto>]
                                          使用约定：scope 是 general、task、computer:<电脑>、browser:<电脑>/<浏览器>；修改要本人确认（Mac：触控 ID）
                                          Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
   control <method> [<json>]              托盘的控制管道`
@@ -2077,14 +2082,18 @@ else if (command === 'service' || command === 'services') {
   const at = process.argv.indexOf('--url'), url = at > 0 ? process.argv[at + 1] : undefined
   const request = what === 'list' ? ['services', {}, 10_000]
     : what === 'publish' && first && url ? ['servicePublish', { name: first, url }, 10 * 60_000]
-    : what === 'remove' && first ? ['serviceRemove', { key: first }, 60_000] : null
-  if (!request) fail('Usage: linxiq service [list | publish <名称> --url http://127.0.0.1:<端口> | remove <名称>]')
+    : what === 'remove' && first ? ['serviceRemove', { key: first }, 60_000]
+    : what === 'protocol' && first ? ['serviceProtocol', { protocol: first }, 30_000] : null
+  if (!request) fail('Usage: linxiq service [list | publish <名称> --url http://127.0.0.1:<端口> | remove <名称> | protocol <http2|quic|auto>]')
   try {
     const reply = await requestControl(request[0], request[1], home, request[2])
     if (reply === null) fail('linxiq is not running on this computer')
     if (what === 'publish') console.log(`已发布「${reply.name}」：${reply.url}\n只有你登录灵栖后能打开；在网页工作台的「服务」页分享给别人。`)
     else if (what === 'remove') console.log(`已移除「${reply.removed}」`)
+    else if (what === 'protocol') console.log(`隧道协议改为 ${reply.protocol}，隧道正在重连`)
     else {
+      const tunnel = reply.tunnel ?? {}
+      console.log(`隧道：${tunnel.protocol ?? '?'}${tunnel.connected ? `（已连接 ${tunnel.connections} 条，${tunnel.connected.protocol} · ${tunnel.connected.location}）` : tunnel.running ? '（正在连接）' : '（未运行）'}`)
       if (!reply.items.length) console.log('还没有发布服务。用 linxiq service publish <名称> --url http://127.0.0.1:<端口> 发布。')
       for (const item of reply.items) console.log(`${item.name}  ${item.url ?? '（还没发布成功）'}  → ${item.target}  ${item.status}${item.error ? `（${item.error}）` : ''}`)
     }

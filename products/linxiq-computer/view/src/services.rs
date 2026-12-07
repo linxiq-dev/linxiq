@@ -16,6 +16,8 @@ pub struct Services {
     confirm: Option<String>,
 }
 
+const PROTOCOLS: [(&str, &str); 3] = [("http2", "HTTP/2（推荐）"), ("auto", "自动（先试 QUIC）"), ("quic", "QUIC")];
+
 /// The status chip: 在线, 正在连接, 应用未响应…
 fn status(value: &str) -> (&'static str, Tone) {
     match value {
@@ -133,6 +135,29 @@ impl Services {
                 }
                 if publish { send = Some(json!({ "type": "publish", "name": self.name.trim(), "url": self.address.trim() })); }
                 ui.label(RichText::new("只能发布这台电脑（127.0.0.1、localhost）或局域网里的地址。注意：应用如果把来自本机的访问当成自己人（免登录、管理接口），经灵栖进来的访客也会被它当成本机。").weak().size(12.0));
+            });
+
+            panel::section(ui, "隧道");
+            panel::card(ui, false, |ui| {
+                let tunnel = &state["tunnel"];
+                let current = tunnel["protocol"].as_str().unwrap_or("http2").to_string();
+                let mut chosen = current.clone();
+                line(ui, 40.0, |ui| {
+                    let label = PROTOCOLS.iter().find(|(key, _)| *key == chosen).map_or(chosen.clone(), |(_, label)| label.to_string());
+                    ui.add_enabled_ui(!busy, |ui| {
+                        egui::ComboBox::new("service_protocol", "连接方式").selected_text(label).show_ui(ui, |ui| {
+                            for (key, label) in PROTOCOLS { ui.selectable_value(&mut chosen, key.to_string(), label); }
+                        });
+                    });
+                    let connected = &tunnel["connected"];
+                    let text = if tunnel["running"] != true { "没有服务时不运行".to_string() }
+                        else if tunnel["connections"].as_u64().unwrap_or(0) > 0 {
+                            format!("已连接 {} 条 · {} · {}", tunnel["connections"], connected["protocol"].as_str().unwrap_or("?"), connected["location"].as_str().unwrap_or("?"))
+                        } else { "正在连接…".to_string() };
+                    ui.label(RichText::new(text).weak().size(12.5));
+                });
+                ui.label(RichText::new("HTTP/2 走 TCP，在国内网络上通常更稳；QUIC 走 UDP，常被限速、空闲时容易断开。改了立即重连，已打开的页面会断一下。").weak().size(12.0));
+                if chosen != current { send = Some(json!({ "type": "protocol", "protocol": chosen })); }
             });
         });
         if let Some(message) = send {

@@ -1673,7 +1673,7 @@ mod ui_preview {
                     { "id": "agent-3f9a2c", "name": "小红书", "brand": "edge", "running": true },
                     { "id": "agent-77b1e0", "name": "小红书号2", "brand": "edge", "running": false },
                     { "id": "agent-0c4d11", "name": "工作", "brand": "chrome", "running": false }] }),
-            "services" => json!({ "type": "state", "available": true, "workbench": "https://linxiq.cn:20443/app/services", "notice": "已发布「OpenGame」，地址在下面的列表里",
+            "services" => json!({ "type": "state", "available": true, "tunnel": { "running": true, "connections": 4, "protocol": "http2", "connected": { "protocol": "http2", "location": "hkg08" } }, "workbench": "https://linxiq.cn:20443/app/services", "notice": "已发布「OpenGame」，地址在下面的列表里",
                 "items": [
                     { "key": "opengame", "name": "OpenGame", "target": "http://127.0.0.1:3000", "url": "https://opengame-k3x9q2-dev.linxiq.com/", "status": "online" },
                     { "key": "colab-hub", "name": "Colab Hub", "target": "http://127.0.0.1:8765", "url": "https://colab-hub-7tq2mz-dev.linxiq.com/", "status": "app-down", "error": "连接被拒绝（应用没启动？）" },
@@ -1815,6 +1815,7 @@ mod ui_preview {
                 desktop.agents.line(state);
             });
             render_with("clients-share", "clients", dark, egui::vec2(760.0, 900.0), |desktop| desktop.manage.preview_share("home", "org"));
+            render_with("services-long", "services", dark, egui::vec2(760.0, 1500.0), |_| {});
             // The window's smallest size.
             for page in ["clients", "organizations", "invites", "browsers", "agents", "services"] {
                 render_with(&format!("{page}-narrow"), page, dark, egui::vec2(560.0, 900.0), |_| {});
