@@ -47,6 +47,7 @@ mod prefs;
 mod signin;
 mod browsers;
 mod conventions;
+mod services;
 mod agents;
 mod manage;
 mod assist;

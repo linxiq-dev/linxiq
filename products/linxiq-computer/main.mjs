@@ -91,6 +91,7 @@ import { scanBrowsers, installExtension, prepareExtension, extensionSource, exte
 import { createBrowsersPage } from './browsers-window.js'
 import { createConventionsPage } from './conventions-window.js'
 import { createServices } from './services.js'
+import { createServicesPage } from './services-window.js'
 import { AgentBrowsers } from './agent-browsers.js'
 import { ownUiGuard } from './own-ui.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, summaryFor } from './conventions.js'
@@ -877,6 +878,7 @@ async function start() {
     log: line => console.log(line),
   })
   control.invitesAvailable = () => accountManage.invitesAvailable()
+  control.servicesAvailable = () => accountManage.servicesAvailable()
   // The service workbench (services.js): web services of this computer, opened from anywhere signed in to linxiq.
   services = createServices({ home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line) })
@@ -886,6 +888,18 @@ async function start() {
     serviceRemove: params => services.remove(String(params?.key ?? params?.name ?? '')),
   }
   setTimeout(() => services.start(), 10_000).unref?.()
+  /** A web page in the person's default browser (in their session, also from the Windows service). */
+  const openInBrowser = url => {
+    const [app, args] = process.platform === 'win32' ? [join(process.env.SystemRoot, 'System32', 'rundll32.exe'), ['url.dll,FileProtocolHandler', url]]
+      : process.platform === 'darwin' ? ['/usr/bin/open', [url]] : ['xdg-open', [url]]
+    desktopSpawn(app, args, { stdio: 'ignore', windowsHide: true }).on('error', error => console.warn(`services: could not open the page: ${error.message}`))
+  }
+  const servicesPage = createServicesPage({
+    list: () => services.list(), publish: request => services.publish(request), remove: key => services.remove(key),
+    // The workbench of the account's Remote (only where it has one: /api/v1/auth/methods says services).
+    workbench: () => runtime && accountManage.servicesAvailable() ? new URL('/app/services', remoteServer()).href : undefined,
+    open: openInBrowser, log: line => console.log(line),
+  })
   // Remote assistance here (assist.js): the device code, the temporary password, invites, who assists now.
   // Above the other windows while someone asks to connect or assists here (assist-banner.js).
   const assistBanner = createAssistBanner({ log: line => console.warn(line),
@@ -898,7 +912,7 @@ async function start() {
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
-    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, clients: () => accountManage.clients,
+    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, services: () => servicesPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites, assist: () => assistHost.page }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop

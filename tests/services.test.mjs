@@ -137,3 +137,32 @@ test('发布：先建隧道（令牌只存私有文件）再登记；移除后�
   assert.ok(calls.some(([method, path]) => method === 'DELETE' && path === '/api/v1/services/items/opengame'))
   assert.ok(existsSync(join(dir, list)))
 })
+
+test('托盘「服务」页：发布、移除、打开工作台；没有工作台时提示不可用', async () => {
+  const { createServicesPage } = await import('../products/linxiq-computer/services-window.js')
+  const items = [], opened = [], states = []
+  let workbench = 'https://dev.example/app/services'
+  const page = createServicesPage({
+    list: () => ({ items: items.map(item => ({ ...item, status: 'online' })) }),
+    publish: async ({ name, url }) => { if (!url.includes('127.0.0.1')) throw new Error('只能发布这台电脑或局域网里的地址'); const item = { key: name.toLowerCase(), name, target: url, url: `https://${name.toLowerCase()}-x-dev.linxiq.test/` }; items.push(item); return item },
+    remove: async key => { const at = items.findIndex(item => item.key === key); const [item] = items.splice(at, 1); return { removed: item.name } },
+    workbench: () => workbench, open: url => opened.push(url),
+  })
+  const view = page.open(message => states.push(message))
+  assert.equal(states.at(-1).available, true)
+  assert.equal(states.at(-1).workbench, 'https://dev.example/app/services')
+  await view.handle({ type: 'publish', name: 'OpenGame', url: 'http://127.0.0.1:3000' })
+  assert.equal(states.at(-1).items.length, 1)
+  assert.match(states.at(-1).notice, /已发布「OpenGame」/)
+  await view.handle({ type: 'publish', name: 'Bad', url: 'http://example.com' })
+  assert.match(states.at(-1).error, /只能发布/)
+  view.handle({ type: 'open', url: 'https://opengame-x-dev.linxiq.test/' })
+  view.handle({ type: 'open', url: 'file:///etc/passwd' })
+  assert.deepEqual(opened, ['https://opengame-x-dev.linxiq.test/'])
+  await view.handle({ type: 'remove', key: 'opengame' })
+  assert.equal(states.at(-1).items.length, 0)
+  assert.match(states.at(-1).notice, /已移除「OpenGame」/)
+  workbench = undefined
+  view.refresh()
+  assert.equal(states.at(-1).available, false)
+})

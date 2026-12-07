@@ -54,7 +54,7 @@ async function recentActivity(home) {
 /** Hosts the native device and settings window. Only its fixed, local actions are dispatched. */
 export function createDesktopWindow({ home, viewer, control, service, lab, pages = {}, log = () => {} }) {
   let current
-  const tabs = new Set(['devices', 'settings', 'account', 'clients', 'organizations', 'invites', 'assist', 'access', 'general', 'about', 'connections', 'browsers', 'agents', 'conventions'])
+  const tabs = new Set(['devices', 'settings', 'account', 'clients', 'organizations', 'invites', 'assist', 'access', 'general', 'about', 'connections', 'browsers', 'agents', 'conventions', 'services'])
 
   async function show(tab = 'devices', { page } = {}) {
     if (tab === 'extensions') tab = control.browsers ? 'browsers' : 'access'
@@ -99,6 +99,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
       const message = {
         type: 'state', devices, listError, loading: updating && !devices.length, service, lab, browserAvailable: !!control.browsers,
         invites: control.invitesAvailable?.() ?? true,
+        services: control.servicesAvailable?.() ?? false,
         status: {
           name: status.name, version: status.version, server: status.server, account: status.account, configured: status.configured,
           accountRequired: status.accountRequired, online: status.online, reconnecting: status.reconnecting, paused: status.paused,

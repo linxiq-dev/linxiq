@@ -99,6 +99,13 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
    * and 邀请注册 is not shown. Read in the background; false until known.
    */
   function invitesAvailable() {
+    const known = serverMethods()
+    return known ? known.invites ?? known.signup === 'invite+password' : false
+  }
+  /** Whether the Server has the service workbench (services.js); false until known. */
+  function servicesAvailable() { return serverMethods()?.services === true }
+  /** The Server's methods as last read (read again in the background every 5 minutes), or undefined. */
+  function serverMethods() {
     const origin = server()
     if (origin && !methodsLoading && now() - methodsAt > 5 * 60_000) {
       methodsLoading = request(new URL('/api/v1/auth/methods', origin), { signal: AbortSignal.timeout(10_000) })
@@ -107,8 +114,7 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
         .catch(() => {})
         .finally(() => { methodsAt = now(); methodsLoading = undefined })
     }
-    if (!methods || methods.server !== origin) return false
-    return methods.invites ?? methods.signup === 'invite+password'
+    return methods && methods.server === origin ? methods : undefined
   }
 
   /** The session for this Server and account (a computer that never learned its account's email takes any of its Server). */
@@ -293,5 +299,5 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     },
   })
 
-  return { clients, organizations: orgs, invites, unlock, invitesAvailable, forget: () => { session = undefined } }
+  return { clients, organizations: orgs, invites, unlock, invitesAvailable, servicesAvailable, forget: () => { session = undefined } }
 }

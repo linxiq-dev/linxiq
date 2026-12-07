@@ -2,7 +2,7 @@
 use crate::gfx::{self, Blank, Gfx};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
 use crate::stream::emit;
-use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, manage::Manage, signin::SignIn};
+use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, manage::Manage, services::Services, signin::SignIn};
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Button, Layout, RichText, Ui};
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 11] = [
+const SECTIONS: [(&str, &str, Icon); 12] = [
     ("account", "账户", Icon::Person),
     ("assist", "远程协助", Icon::Assist),
     ("clients", "设备与客户端", Icon::Computer),
@@ -23,6 +23,7 @@ const SECTIONS: [(&str, &str, Icon); 11] = [
     ("invites", "邀请注册", Icon::Ticket),
     ("access", "本机接入", Icon::Shield),
     ("browsers", "浏览器管理", Icon::Browser),
+    ("services", "服务", Icon::Connect),
     ("agents", "Agent 接入", Icon::Agent),
     ("conventions", "使用约定", Icon::Check),
     ("general", "通用", Icon::Settings),
@@ -101,6 +102,7 @@ pub struct Desktop {
     account: SignIn,
     browsers: Browsers,
     conventions: Conventions,
+    services: Services,
     agents: Agents,
     /// 设备与客户端、组织、邀请注册 (whichever of them is open).
     manage: Manage,
@@ -141,6 +143,7 @@ impl Desktop {
             account: SignIn::new(),
             browsers: Browsers::default(),
             conventions: Conventions::default(),
+            services: Services::default(),
             agents: Agents::default(),
             manage: Manage::new("clients"),
             assist: Assist::default(),
@@ -185,6 +188,9 @@ impl Desktop {
         }
         if page == "conventions" {
             self.conventions = Conventions::default();
+        }
+        if page == "services" {
+            self.services = Services::default();
         }
         if page == "agents" {
             self.agents = Agents::default();
@@ -231,6 +237,7 @@ impl Desktop {
                 "account" => self.account.line(message["data"].clone()),
                 "browsers" => self.browsers.line(message["data"].clone()),
                 "conventions" => self.conventions.line(message["data"].clone()),
+                "services" => self.services.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
                 "clients" | "organizations" | "invites" => self.manage.line(message["data"].clone()),
                 "assist" => self.assist.line(message["data"].clone()),
@@ -917,7 +924,11 @@ impl Desktop {
             if key == "browsers" && state["browserAvailable"] != true {
                 continue;
             }
-            if (ACCOUNT_PAGES.contains(&key) || key == "conventions") && !signed_in(status) {
+            if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "services") && !signed_in(status) {
+                continue;
+            }
+            // The service workbench: only where the account's Server has it.
+            if key == "services" && state["services"] != true {
                 continue;
             }
             // A Server with open signup has no signup invites (organization invites are under 组织).
@@ -968,6 +979,7 @@ impl Desktop {
                 "assist" => self.assist.draw(ui),
                 "browsers" => self.browsers.draw(ui),
                 "conventions" => self.conventions.draw(ui),
+                "services" => self.services.draw(ui),
                 "agents" => self.agents.draw(ui),
                 "access" => {
                     self.access_row(ui, status);
@@ -1589,7 +1601,7 @@ mod ui_preview {
     use super::*;
 
     fn state() -> Value {
-        json!({ "type": "state", "service": true, "browserAvailable": true, "loading": false,
+        json!({ "type": "state", "service": true, "browserAvailable": true, "services": true, "loading": false,
             "status": { "name": "HOME-PC", "version": "0.10.21-rc.42", "configured": true, "online": true, "account": "me@example.test",
                 "server": "https://remote.example.test", "switches": { "files": true, "exec": true, "lockAfterRemote": false },
                 "hud": { "theme": "jarvis", "motion": false } },
@@ -1661,6 +1673,11 @@ mod ui_preview {
                     { "id": "agent-3f9a2c", "name": "小红书", "brand": "edge", "running": true },
                     { "id": "agent-77b1e0", "name": "小红书号2", "brand": "edge", "running": false },
                     { "id": "agent-0c4d11", "name": "工作", "brand": "chrome", "running": false }] }),
+            "services" => json!({ "type": "state", "available": true, "workbench": "https://linxiq.cn:20443/app/services", "notice": "已发布「OpenGame」，地址在下面的列表里",
+                "items": [
+                    { "key": "opengame", "name": "OpenGame", "target": "http://127.0.0.1:3000", "url": "https://opengame-k3x9q2-dev.linxiq.com/", "status": "online" },
+                    { "key": "colab-hub", "name": "Colab Hub", "target": "http://127.0.0.1:8765", "url": "https://colab-hub-7tq2mz-dev.linxiq.com/", "status": "app-down", "error": "连接被拒绝（应用没启动？）" },
+                    { "key": "comfyui", "name": "ComfyUI", "target": "http://192.168.1.20:8188", "status": "pending" }] }),
             "conventions" => json!({ "type": "state", "canApprove": true, "computer": "MacBook", "notice": "已保存，会同步到账号里的其他电脑",
                 "entries": [
                     { "id": "a1", "scope": "general", "text": "付款、发布、删除前先问我", "by": "MacBook" },
@@ -1709,6 +1726,9 @@ mod ui_preview {
         }
         if page == "conventions" {
             desktop.conventions.line(panel(page));
+        }
+        if page == "services" {
+            desktop.services.line(panel(page));
         }
         if page == "browsers" {
             desktop.browsers.line(panel(page));
@@ -1776,7 +1796,7 @@ mod ui_preview {
                     "assist": { "available": true, "code": "482 913 576", "enabled": true, "sessions": 0 } });
                 desktop.state["devices"] = json!([]);
             });
-            for page in ["clients", "organizations", "browsers", "agents", "conventions"] {
+            for page in ["clients", "organizations", "browsers", "agents", "conventions", "services"] {
                 render(&format!("{page}-tall"), page, dark, 900.0);
             }
             render_with("agents-nokey", "agents", dark, egui::vec2(760.0, 1300.0), |desktop| {
@@ -1796,7 +1816,7 @@ mod ui_preview {
             });
             render_with("clients-share", "clients", dark, egui::vec2(760.0, 900.0), |desktop| desktop.manage.preview_share("home", "org"));
             // The window's smallest size.
-            for page in ["clients", "organizations", "invites", "browsers", "agents"] {
+            for page in ["clients", "organizations", "invites", "browsers", "agents", "services"] {
                 render_with(&format!("{page}-narrow"), page, dark, egui::vec2(560.0, 900.0), |_| {});
             }
         }
