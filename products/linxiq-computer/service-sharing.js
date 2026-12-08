@@ -1,0 +1,142 @@
+import { createHash } from 'node:crypto'
+import { approvalSigner } from './approval-key.js'
+
+const messages = {
+  AUTH_INVALID: '灵栖登录已失效，请重新登录',
+  APPROVAL_KEY_REQUIRED: '请先登记本人确认密钥',
+  APPROVAL_ENROLLMENT_LOCKED: '这个账号已在另一台电脑登记，请从那台电脑发起确认',
+  APPROVAL_INVALID: '这次确认已失效或服务状态有变化，请重试',
+  APPROVAL_DEVICE_REQUIRED: '请在 Mac 或 Windows 客户端确认这项操作',
+  ORGANIZATION_NOT_FOUND: '你已不在该组织中，请刷新',
+  SERVICE_PUBLISHER_UPDATE_REQUIRED: '请先升级并启动发布这项服务的灵栖客户端',
+  SERVICE_NOT_FOUND: '没有这个服务',
+  SERVICE_TARGET_NOT_ALLOWED: '灵栖不允许发布这个转发目标',
+  DEVICE_PERMISSION_UNSUPPORTED: '请先以账号登录本机，再调整远程权限',
+}
+const keyPath = '/api/v1/account/approval-key'
+const approvalPath = '/api/v1/account/approvals'
+const organizationPath = (serviceId, organizationId) =>
+  `/api/v1/workbench/services/${encodeURIComponent(serviceId)}/organizations/${encodeURIComponent(organizationId)}`
+
+/** Only the desktop service page uses these actions. They are kept out of the local Agent and CLI methods. */
+export function createServiceSharing({ home, server, token, request = fetch, signer = approvalSigner }) {
+  async function call(origin, path, method = 'GET', body, approvalId) {
+    if (server() !== origin) throw new Error('灵栖服务器已切换，请重试')
+    const access = await token()
+    if (server() !== origin) throw new Error('灵栖服务器已切换，请重试')
+    const response = await request(new URL(path, origin), { method, redirect: 'error', signal: AbortSignal.timeout(10_000),
+      headers: { authorization: `Bearer ${access}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        ...(approvalId ? { 'x-linxiq-approval': approvalId } : {}) },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) {
+      const code = data?.error?.code ?? `HTTP_${response.status}`
+      if (path === keyPath && method === 'POST' && code === 'AUTH_INVALID') throw new Error('灵栖账号密码不正确')
+      throw Object.assign(new Error(messages[code] ?? `灵栖服务器拒绝了请求（${code}）`), { code, approval: data.approval })
+    }
+    return data
+  }
+
+  function localSigner(origin, userId, deviceId) {
+    const scope = 'remote-' + createHash('sha256').update(JSON.stringify([new URL(origin).origin, userId, deviceId])).digest('hex').slice(0, 24)
+    const approval = signer({ home, scope })
+    if (!approval) throw new Error('这台电脑不支持本人确认，请在 Mac 或 Windows 上操作')
+    return approval
+  }
+  async function sign(origin, challenge, expected) {
+    const parsed = JSON.parse(challenge.text)
+    if (parsed.purpose !== 'linxiq.remote.approval' || parsed.version !== 1 || parsed.origin !== new URL(origin).origin
+      || parsed.id !== challenge.id || Object.entries(expected).some(([name, value]) => parsed.action?.[name] !== value)) {
+      throw new Error('灵栖服务器返回的确认内容与请求不一致')
+    }
+    const approval = localSigner(origin, parsed.userId, parsed.deviceId)
+    const proof = await approval.sign(challenge.text)
+    return { id: challenge.id, signature: proof.sig, key: proof.key }
+  }
+
+  const platformSupportsApproval = process.platform === 'darwin' || process.platform === 'win32'
+  async function answer(origin, id, allow) {
+    const path = `${approvalPath}/${encodeURIComponent(id)}`
+    if (!allow) { await call(origin, path, 'DELETE'); return }
+    const challenge = await call(origin, `${path}/sign`)
+    const { signature } = await sign(origin, challenge, { type: 'account.change' })
+    await call(origin, path, 'PUT', { id, signature })
+  }
+  async function guarded(origin, path, method, body) {
+    try { return await call(origin, path, method, body) }
+    catch (error) {
+      if (error.code !== 'APPROVAL_REQUIRED' || typeof error.approval?.id !== 'string') throw error
+      const id = error.approval.id
+      const pending = await call(origin, `${approvalPath}/${id}`)
+      if (pending.status !== 'approved') {
+        if (pending.status !== 'pending') throw new Error(messages.APPROVAL_INVALID)
+        const status = platformSupportsApproval ? await call(origin, keyPath) : null
+        if (status?.registered) await answer(origin, id, true)
+        else throw new Error('请在已登记确认密钥的电脑上打开「设备与客户端」并批准，再重试此操作。')
+      }
+      return call(origin, path, method, body, id)
+    }
+  }
+  async function enroll(password, recoveryCode) {
+    const origin = server()
+    const state = await call(origin, keyPath)
+    const key = await localSigner(origin, state.userId, state.deviceId).prepare()
+    const data = { key, ...(password ? { password } : {}), ...(recoveryCode ? { recoveryCode } : {}) }
+    let pending
+    try { pending = await call(origin, keyPath, 'POST', data) }
+    catch (error) {
+      if (error.code !== 'APPROVAL_REQUIRED' || !error.approval?.id) throw error
+      const id = error.approval.id
+      const status = await call(origin, `${approvalPath}/${id}`)
+      if (status.status !== 'approved') throw new Error('请在已登记的电脑上批准密钥登记，再点击「登记确认密钥」。')
+      pending = await call(origin, keyPath, 'POST', data, id)
+    }
+    const proof = await sign(origin, pending, { type: 'key.enroll' })
+    if (proof.key !== key) throw new Error('这台电脑的确认密钥已改变，请重试')
+    await call(origin, keyPath, 'PUT', proof)
+  }
+  return {
+    change: (path, method, body) => guarded(server(), path, method, body),
+    toolPermissions: () => call(server(), '/api/v1/device/tool-permissions'),
+    answer: (id, allow) => answer(server(), id, allow),
+    async approvalState() {
+      if (!platformSupportsApproval) return {}
+      const origin = server()
+      const [key, inbox] = await Promise.all([call(origin, keyPath), call(origin, approvalPath)])
+      return { key, items: inbox.items }
+    },
+    enroll,
+    async issuePersonal(serviceId, kind) {
+      const origin = server()
+      const result = await guarded(origin, `/api/v1/workbench/services/${encodeURIComponent(serviceId)}/shares`, 'POST',
+        kind === 'link' ? { kind, days: 7, maxUses: 1 } : { kind })
+      return { value: result.token ? new URL(`/app/s/${encodeURIComponent(result.token)}`, origin).href : result.code,
+        label: kind === 'link' ? '分享链接' : '一次性授权码' }
+    },
+    async revokePersonal(serviceId, type, id) {
+      return guarded(server(), `/api/v1/workbench/services/${encodeURIComponent(serviceId)}/${type}/${encodeURIComponent(id)}`, 'DELETE')
+    },
+    async sendRecoveryCode(email) {
+      const response = await request(new URL('/api/v1/auth/email-code', server()), { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ purpose: 'approval-recovery', email }), signal: AbortSignal.timeout(10_000) })
+      if (!response.ok) throw new Error('暂时无法发送验证码')
+    },
+    async list() {
+      const origin = server()
+      const [services, organizations, approval] = await Promise.all([
+        call(origin, '/api/v1/workbench/services'), call(origin, '/api/v1/organizations'),
+        platformSupportsApproval ? call(origin, keyPath) : Promise.resolve({ registered: false, canEnroll: false }),
+      ])
+      return { owned: services.items, shared: services.shared, organizations: organizations.items, approval, platformSupportsApproval }
+    },
+    async share(serviceId, organizationId) {
+      const origin = server(), path = organizationPath(serviceId, organizationId)
+      const pending = await call(origin, path, 'POST')
+      const { id, signature } = await sign(origin, pending, { type: 'service.organization.share', serviceId, organizationId })
+      await call(origin, path, 'PUT', { id, signature })
+    },
+    async revoke(serviceId, organizationId) {
+      await call(server(), organizationPath(serviceId, organizationId), 'DELETE')
+    },
+  }
+}

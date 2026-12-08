@@ -35,8 +35,12 @@ fn run(args: &[String]) -> i32 {
     }
     let name = HSTRING::from(format!("linxiq-{name}"));
     match method.as_str() {
-        "public" => match open(&name) {
+        "public" | "prepare" => match open(&name) {
             Ok(Some(credential)) => match public_key(&credential) { Ok(key) => { println!("{key}"); 0 } Err(code) => code },
+            Ok(None) if method == "prepare" => match create(&name).and_then(|credential| public_key(&credential)) {
+                Ok(key) => { println!("{key}"); 0 }
+                Err(code) => code,
+            },
             Ok(None) => NO_KEY,
             Err(code) => code,
         },
@@ -110,6 +114,30 @@ fn base64url(data: &[u8]) -> String {
 /// What the dialog says, from the text that is signed: "保存这条使用约定（任务去哪）——“…”".
 fn describe(text: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(text).ok()?;
+    if value["purpose"] == "linxiq.remote.approval" {
+        if value["version"] != 1 { return None; }
+        let action = &value["action"];
+        let label = |field: &str| -> Option<String> {
+            let name = action[field].as_str()?;
+            if name.is_empty() || name.chars().count() > 120 { return None; }
+            Some(name.chars().map(|ch| if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { '�' } else { ch }).collect())
+        };
+        let prompt = match action["type"].as_str()? {
+            "account.change" => {
+                let details = action["details"].as_array()?;
+                if details.len() > 10 { return None; }
+                let safe: Vec<String> = details.iter().map(|item| {
+                    item.as_str().map(|line| line.chars().take(150).map(|ch| if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { '�' } else { ch }).collect())
+                }).collect::<Option<Vec<_>>>()?;
+                format!("{}\n\n{}", label("title")?, safe.join(" · "))
+            },
+            "key.enroll" => format!("允许「{}」确认敏感操作", label("deviceName")?),
+            "service.organization.share" if action["audience"] == "current-and-future-members" =>
+                format!("把「{}」共享给「{}」的当前 {} 位及未来成员", label("serviceName")?, label("organizationName")?, action["memberCount"].as_u64()?),
+            _ => return None,
+        };
+        return Some(format!("{prompt}\n\n确定后，Windows Hello 会请你验证身份。"));
+    }
     let scope = value["scope"].as_str()?;
     let body = value["text"].as_str()?;
     let place = match scope {
@@ -126,6 +154,6 @@ fn describe(text: &[u8]) -> Option<String> {
 /// linxiq's own dialog with the change; the person goes on to Windows Hello from here.
 fn confirm(text: &str) -> bool {
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (body, title) = (wide(text), wide("灵栖：确认使用约定的修改"));
+    let (body, title) = (wide(text), wide("灵栖：确认操作"));
     unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDOK }
 }

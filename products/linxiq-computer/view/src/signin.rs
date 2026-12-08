@@ -25,6 +25,8 @@ pub struct SignIn {
     name: String,
     open_signup: bool,
     reset_enabled: bool,
+    browser_login: bool,
+    joining: bool,
     busy: bool,
     error: Option<String>,
     notice: Option<String>,
@@ -47,6 +49,8 @@ impl SignIn {
             name: String::new(),
             open_signup: false,
             reset_enabled: false,
+            browser_login: false,
+            joining: false,
             busy: false,
             error: None,
             notice: None,
@@ -69,6 +73,7 @@ impl SignIn {
                 self.name = m["name"].as_str().unwrap_or_default().to_string();
                 self.open_signup = m["methods"]["signup"].as_str() == Some("email-code+password");
                 self.reset_enabled = m["methods"]["passwordReset"].as_bool() == Some(true);
+                self.browser_login = m["methods"]["approvals"] == true;
                 if m["signedIn"].as_bool() == Some(true) {
                     self.page = Page::Account;
                     self.account = m["account"].as_str().unwrap_or_default().to_string()
@@ -87,13 +92,19 @@ impl SignIn {
                         + Duration::from_secs(m["resendAfterSeconds"].as_u64().unwrap_or(60)),
                 )
             }
+            Some("joining") => {
+                self.joining = true;
+                self.notice = m["text"].as_str().map(str::to_string);
+            }
             Some("error") => {
                 self.busy = false;
+                self.joining = false;
                 self.notice = None;
                 self.error = m["message"].as_str().map(str::to_string)
             }
             Some("done") => {
                 self.busy = false;
+                self.joining = false;
                 self.error = None;
                 self.notice = m["text"].as_str().map(str::to_string)
             }
@@ -335,6 +346,13 @@ impl SignIn {
             if ui.add_enabled(!state.busy, button).clicked() {
                 action = Some("submit")
             }
+            if state.page == Page::Login && state.browser_login {
+                if state.joining {
+                    if ui.link("取消授权登录").clicked() { action = Some("cancel-join"); }
+                } else if ui.add_enabled(!state.busy, egui::Button::new("通过网页授权登录")).clicked() {
+                    action = Some("login-browser");
+                }
+            }
             if state.page != Page::Account
                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
                 && !state.busy
@@ -385,6 +403,14 @@ impl SignIn {
         match action {
             Some("submit") => self.submit(),
             Some("code") => self.send_code(),
+            Some("login-browser") => {
+                self.busy = true;
+                self.joining = true;
+                self.password.clear();
+                self.error = None;
+                send(self.extra(json!({ "type": "login-browser" })));
+            }
+            Some("cancel-join") => send(json!({ "type": "cancel-join" })),
             _ => {}
         }
     }

@@ -40,6 +40,7 @@ export function checkAssertion(header, key, route, now = Date.now() / 1000) {
   if (claims.h !== service.host) return { refused: 'wrong host' }
   if (!service.active) return { refused: 'paused' }
   if (typeof claims.v !== 'number' || claims.v < service.version) return { refused: 'revoked' }
+  if (service.userIds && !service.userIds.includes(claims.u)) return { refused: 'revoked' }
   return { claims, service }
 }
 
@@ -89,10 +90,10 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
     if (raw !== keyRaw) { key = raw ? edgePublicKey(raw) : undefined; keyRaw = raw }
     return key
   }
-  const track = (id, version, closable) => {
+  const track = (id, { v: version, u: userId }, closable) => {
     let set = open.get(id)
     if (!set) open.set(id, set = new Set())
-    const entry = { version, closable }
+    const entry = { version, userId, closable }
     set.add(entry)
     return () => { set.delete(entry); if (!set.size) open.delete(id) }
   }
@@ -116,7 +117,7 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
       res.writeHead(answer.statusCode ?? 502, replyHeaders(answer.headers, service))
       answer.pipe(res)
     })
-    const untrack = track(service.id, claims.v, () => { upstream.destroy(); res.destroy() })
+    const untrack = track(service.id, claims, () => { upstream.destroy(); res.destroy() })
     res.on('close', () => { untrack(); upstream.destroy() })
     upstream.on('error', error => page(res, 502, '应用没有响应', `电脑上的服务（${target.host}）没有响应：${error.code ?? error.message}`))
     req.pipe(upstream)
@@ -128,7 +129,7 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
     const { service, claims } = allowed, target = service.target
     const port = Number(target.port || (target.protocol === 'https:' ? 443 : 80))
     const upstream = target.protocol === 'https:' ? tlsConnect({ host: target.hostname, port, servername: target.hostname, rejectUnauthorized: false }) : netConnect(port, target.hostname)
-    const untrack = track(service.id, claims.v, () => { upstream.destroy(); socket.destroy() })
+    const untrack = track(service.id, claims, () => { upstream.destroy(); socket.destroy() })
     const close = () => { untrack(); upstream.destroy(); socket.destroy() }
     upstream.once(target.protocol === 'https:' ? 'secureConnect' : 'connect', () => {
       const headers = forwardHeaders(req, service, true)
@@ -163,6 +164,10 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
     /** Ends the connections a service let in before `version` (all of them when it stops). */
     revoke(id, version = Infinity) {
       for (const entry of [...(open.get(id) ?? [])]) if (entry.version < version) entry.closable()
+    },
+    keepUsers(id, userIds) {
+      const allowed = new Set(userIds)
+      for (const entry of [...(open.get(id) ?? [])]) if (!allowed.has(entry.userId)) entry.closable()
     },
     close() {
       for (const set of open.values()) for (const entry of [...set]) entry.closable()

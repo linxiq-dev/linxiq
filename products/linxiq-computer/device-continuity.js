@@ -55,7 +55,7 @@ async function deviceKey(home, scope, signal) {
 }
 
 /** Authenticate with the host's existing token. The proof only binds a directory entry. */
-export async function bindDeviceContinuity({ home, server, accessToken, signal, replace, password, request = fetch, keyProvider = deviceKey }) {
+export async function bindDeviceContinuity({ home, server, accessToken, signal, replace, password, approveReplacement, request = fetch, keyProvider = deviceKey }) {
   async function api(route, body) {
     const response = await request(new URL('/api/v1/device-continuity/' + route, server), {
       headers: { authorization: 'Bearer ' + accessToken, ...(body ? { 'content-type': 'application/json' } : {}) },
@@ -70,7 +70,8 @@ export async function bindDeviceContinuity({ home, server, accessToken, signal, 
   const { scope } = await api('scope')
   if (typeof scope !== 'string' || !/^[a-f\d]{64}$/.test(scope)) throw new Error('Remote returned an invalid device scope')
   const key = await keyProvider(home, digest(server + '\0' + scope), signal)
-  const { challenge } = await api('challenge', { publicKey: key.publicKey, ...(replace ? { replace } : {}) })
+  const challengeBody = { publicKey: key.publicKey, ...(replace ? { replace } : {}) }
+  const { challenge } = await (replace && approveReplacement ? approveReplacement(challengeBody) : api('challenge', challengeBody))
   if (typeof challenge !== 'string' || !/^linxiq-device-v1\.[A-Za-z0-9_-]{43}$/.test(challenge)) throw new Error('Remote returned an invalid device challenge')
   const signature = await key.sign(challenge)
   const { physicalDeviceId } = await api('confirm', { challenge, signature, ...(replace ? { password } : {}) })

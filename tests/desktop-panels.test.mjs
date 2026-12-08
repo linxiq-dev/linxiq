@@ -30,6 +30,30 @@ test('account operations update the embedded form without closing the panel', as
   assert.equal(events.at(-1).text, '已退出登录')
 })
 
+test('新设备可从桌面表单发起网页加入，也可取消待确认请求', async () => {
+  const initial = Promise.withResolvers(), started = Promise.withResolvers()
+  const events = []
+  const panel = createAccountPage({
+    settings: () => ({}), defaults: () => ({ server: 'https://example.test', name: 'Mac' }), signedIn: () => false,
+    fetch: async () => Response.json({ approvals: true }),
+    login: async () => { assert.fail('网页加入没有提交账户密码') },
+    logout: async () => ({}),
+    loginBrowser: async ({ name, signal, onCode }) => {
+      assert.equal(name, '新设备')
+      onCode('ABCD-1234')
+      started.resolve()
+      await delay(30000, undefined, { ref: false, signal })
+    },
+  }).open(event => { events.push(event); if (event.type === 'init') initial.resolve() })
+  await initial.promise
+  const done = panel.handle({ type: 'login-browser', name: '新设备' })
+  await started.promise
+  assert.match(events.at(-1).text, /ABCD-1234/)
+  await panel.handle({ type: 'cancel-join' })
+  await done
+  assert.equal(events.at(-1).type, 'error')
+})
+
 test('account and browser navigation keep one device window',
   { skip: process.platform === 'win32' && 'the desktop fixture uses a POSIX shebang' }, async () => {
     const home = await mkdtemp(join(tmpdir(), 'linxiq-panels-'))

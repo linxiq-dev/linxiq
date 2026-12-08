@@ -92,6 +92,7 @@ import { createBrowsersPage } from './browsers-window.js'
 import { createConventionsPage } from './conventions-window.js'
 import { createServices } from './services.js'
 import { createServicesPage } from './services-window.js'
+import { createServiceSharing } from './service-sharing.js'
 import { AgentBrowsers } from './agent-browsers.js'
 import { ownUiGuard } from './own-ui.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, summaryFor } from './conventions.js'
@@ -235,6 +236,16 @@ async function login() {
   const server = option('--server') || defaultServer(previous)
   // Not the bare computer name: a DSH Host on the same computer is usually listed under it already.
   const name = option('--name') || previous.name || defaultName()
+  const mode = option('--auth')
+  if (mode && !['url', 'password'].includes(mode)) fail('登录方式仅支持 --auth url 或 --auth password')
+  if (mode === 'url' || (!mode && process.platform === 'linux' && !option('--account') && !process.env.LINXIQ_PASSWORD)) {
+    try {
+      const signedIn = await loginHostInBrowser(previous, server, name)
+      console.log(`已加入 ${signedIn.server}，设备名称为「${signedIn.name}」。`)
+    }
+    catch (error) { console.error(`登录失败：${error.message}`); process.exitCode = 1 }
+    return
+  }
   const account = option('--account') || await ask('Account (email): ')
   const secret = await password()
   const credentials = { account, password: secret, server, name }
@@ -247,6 +258,67 @@ async function login() {
     }
     console.log(`已登录 ${result.server}（${result.account}），设备名称为「${result.name}」。`)
   } catch (error) { console.error(`登录失败：${error.message}`); process.exitCode = 1 }
+}
+
+async function loginHostInBrowser(previous, server, name, announce = ({ code, verificationUrl }) => {
+  console.log(`确认码：${code}\n在已登记的客户端「设备与客户端」批准，或打开 ${verificationUrl}`)
+}, signal) {
+  if (previous.server) throw new Error('本机已经登录，请先退出当前账号')
+  const endpoint = new URL(server)
+  if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/'
+    || (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(endpoint.hostname)))
+    || (LAB && endpoint.origin !== labServer)) throw new Error('请输入有效的 Remote HTTPS 地址')
+  const settings = { ...previous, version: 1, server: endpoint.origin, name: name.trim(),
+    machineId: previous.machineId ?? randomUUID(), connectors: { computer: { exec: false, files: false } } }
+  if (!settings.name || settings.name.length > 80) throw new Error('设备名称应为 1–80 个字符')
+  const identitiesForHost = identities(settings)
+  let host = await identitiesForHost.loadOrCreate(settings.name)
+  const request = async (path, { method = 'GET', payload, token } = {}) => {
+    const timeout = AbortSignal.timeout(35_000)
+    const response = await fetch(new URL(path, settings.server), { method, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      headers: { ...(payload ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      ...(payload ? { body: JSON.stringify(payload) } : {}) })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data?.error?.code ?? `HTTP ${response.status}`)
+    return data
+  }
+  const begin = () => request('/api/v1/auth/device-login', { method: 'POST', payload: { v: 1, hostJoin: true, device: {
+    deviceId: host.deviceId, identityKey: host.publicKey, name: host.name, role: 'host', platform: process.platform, clientVersion: VERSION,
+  } } })
+  let initial
+  try { initial = await begin() }
+  catch (error) {
+    if (error.message !== 'DEVICE_REVOKED') throw error
+    host = await identitiesForHost.reset(settings.name)
+    initial = await begin()
+  }
+  const { requestId, code, pollToken, verificationUrl } = initial
+  if (!/^[0-9a-f-]{36}$/.test(requestId) || !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)
+    || new URL(verificationUrl).origin !== endpoint.origin || typeof pollToken !== 'string') throw new Error('Remote 返回了无效的加入请求')
+  announce({ code, verificationUrl })
+  const deadline = Date.now() + 10 * 60_000
+  try {
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted()
+      const started = Date.now()
+      const reply = await request(`/api/v1/auth/device-login/${requestId}?wait=25000`, { token: pollToken })
+      if (reply.status === 'approved') {
+        const { accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt } = reply.tokens ?? {}
+        await new ServerCredentialStore(identitiesForHost.directory).save({ serverUrl: endpoint.origin, deviceId: host.deviceId,
+          authorizationMethod: 'account', account: reply.account, accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt })
+        const next = { ...settings, account: reply.account }
+        writeSettings(next)
+        return next
+      }
+      if (reply.status !== 'pending') throw new Error('加入请求已结束，请重新运行登录命令')
+      if (Date.now() - started < 1000) await new Promise(resolve => setTimeout(resolve, 5000))
+    }
+    throw new Error('加入请求已过期')
+  } finally {
+    if (signal?.aborted) await fetch(new URL(`/api/v1/auth/device-login/${requestId}`, endpoint), {
+      method: 'DELETE', headers: { authorization: `Bearer ${pollToken}` }, signal: AbortSignal.timeout(4000),
+    }).catch(() => {})
+  }
 }
 
 async function logout() {
@@ -376,6 +448,7 @@ async function authorize({ account, password: secret, server, name, previous }) 
     settings.account = authorized.account
   } catch (error) {
     if (error.code === 'AUTH_INVALID') throw new RpcError('AUTH_INVALID', '账号或密码不正确')
+    if (error.code === 'DEVICE_APPROVAL_REQUIRED') throw new RpcError('DEVICE_APPROVAL_REQUIRED', '新设备需要本人批准。请运行 linxiq login --auth url')
     throw error
   } finally { api.close(); clientApi.close() }
   writeSettings(settings)
@@ -454,6 +527,8 @@ function labelled(value, name) {
 
 async function start() {
   const settings = readSettings() ?? { name: defaultName(), connectors: { computer: { exec: false, files: false } } }
+  const closedPermissions = { exec: false, files: false }
+  settings.connectors = { ...settings.connectors, computer: { ...settings.connectors?.computer, ...closedPermissions } }
   mkdirSync(home, { recursive: true, mode: 0o700 })
   if (!managedDeviceDrivers().desktop) console.warn('The desktop driver is not installed; run linxiq drivers. Until then the computer connector reports that it is unavailable.')
   const logger = new SafeLogger({ debug: () => {}, info: line => console.log(line), warn: line => console.warn(line), error: line => console.error(line) }, process.env.LINXIQ_LOG_LEVEL || 'info', 'dsh-remote')
@@ -620,6 +695,7 @@ async function start() {
   const install = SERVICE ? file => writeFileSync(join(home, 'service', 'install-request.json'), JSON.stringify({ file, at: Date.now() })) : undefined
   const updater = createUpdater({ home, version: VERSION, filesAllowed: () => settings.connectors?.computer?.files === true, ...(install ? { run: install } : {}) })
   const control = new OwnerControl({ home, version: VERSION, settings, writeSettings, runtime: () => runtime, screens: connectors.screens, views: () => screenHost.views(), inputLock,
+    authorizeSwitches: patch => changeToolPermissions(patch),
     onSwitches(switches) { connectors.switches(switches); if (!switches.files) screenHost.restrictOrganizationFiles() },
     secureDesktop: secureSwitch, ...(sessions ? { publicPipe: SESSION_CONTROL_PIPE } : {}), onCloseDesktopViews: reason => {
     desktopLifetime.abort(); desktopLifetime = new AbortController()
@@ -870,12 +946,41 @@ async function start() {
   })
 
   control.taskCount = () => taskCards.visible().length + taskBoard.refs.size
+  const serviceSharing = createServiceSharing({ home, server: () => settings.server,
+    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')) })
+  let toolPermissionRevision = -1, toolPermissionLease
+  function resetToolPermissions() {
+    clearTimeout(toolPermissionLease)
+    toolPermissionRevision = -1
+    control.setComputerSwitches(closedPermissions)
+  }
+  function applyToolPermissions(current, permissions) {
+    if (current !== runtime || !settings.server) return
+    if (typeof permissions.exec !== 'boolean' || typeof permissions.files !== 'boolean'
+      || !Number.isSafeInteger(permissions.revision) || permissions.revision < toolPermissionRevision) return
+    toolPermissionRevision = permissions.revision
+    control.setComputerSwitches(permissions)
+    clearTimeout(toolPermissionLease)
+    toolPermissionLease = setTimeout(() => control.setComputerSwitches(closedPermissions), 65_000).unref()
+  }
+  function refreshToolPermissions(current = runtime) {
+    if (!current || !settings.server) return
+    void serviceSharing.toolPermissions().then(permissions => applyToolPermissions(current, permissions), () => {})
+  }
+  async function changeToolPermissions(patch) {
+    const current = runtime
+    if (!current || !settings.server) throw new Error('请先登录灵栖再调整远程权限')
+    const permissions = await serviceSharing.change('/api/v1/device/tool-permissions', 'PUT', patch)
+    if (current !== runtime) throw new Error('账号连接已更换，请重试')
+    applyToolPermissions(current, permissions)
+  }
+  setInterval(refreshToolPermissions, 20_000).unref()
   // The account's devices and clients, organizations and signup invites, read with this computer's own credentials;
   // a change asks for the account password once (account-manage.js).
   const accountManage = createAccountManage({
     server: () => settings.server, account: () => settings.account ?? runtime?.hostStatus().account, self: () => hostId,
     deviceToken: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')),
-    log: line => console.log(line),
+    log: line => console.log(line), open: url => openInBrowser(url), approvals: serviceSharing,
   })
   control.invitesAvailable = () => accountManage.invitesAvailable()
   control.servicesAvailable = () => accountManage.servicesAvailable()
@@ -887,8 +992,9 @@ async function start() {
     setProtocol: value => { settings.services = { ...settings.services, protocol: value }; writeSettings(settings) } })
   control.services = {
     services: () => services.list(),
-    servicePublish: params => services.publish(params ?? {}),
+    servicePublish: params => services.publish(params ?? {}, { localOnly: true }),
     serviceRemove: params => services.remove(String(params?.key ?? params?.name ?? '')),
+    servicePause: params => services.setPaused(String(params?.key ?? ''), params?.paused === true),
     serviceProtocol: params => services.setProtocol(String(params?.protocol ?? '')),
   }
   setTimeout(() => services.start(), 10_000).unref?.()
@@ -899,8 +1005,12 @@ async function start() {
     desktopSpawn(app, args, { stdio: 'ignore', windowsHide: true }).on('error', error => console.warn(`services: could not open the page: ${error.message}`))
   }
   const servicesPage = createServicesPage({
-    list: () => services.list(), publish: request => services.publish(request), remove: key => services.remove(key),
+    list: () => services.list(), publish: request => services.publish(request, {
+      submit: (method, path, body) => serviceSharing.change(path, method, body),
+    }), remove: key => services.remove(key),
     protocol: value => services.setProtocol(value),
+    sharing: serviceSharing,
+    canShare: () => runtime && accountManage.organizationServicesAvailable(),
     // The workbench of the account's Remote (only where it has one: /api/v1/auth/methods says services).
     workbench: () => runtime && accountManage.servicesAvailable() ? new URL('/app/services', remoteServer()).href : undefined,
     open: openInBrowser, log: line => console.log(line),
@@ -1003,6 +1113,7 @@ async function start() {
     if(!stopping){taskCards.clear('signed-out');taskBoard.clear()}
     const previous = runtime
     runtime = undefined
+    resetToolPermissions()
     assistHost.stop()
     continuity = undefined
     continuityPending = undefined
@@ -1295,7 +1406,10 @@ async function start() {
       await current.close().catch(() => {})
       throw e
     }
-    if (settings.server) checkDeviceContinuity(current)
+    if (settings.server) {
+      refreshToolPermissions(current)
+      checkDeviceContinuity(current)
+    }
     void assistHost.start()
   }
   /**
@@ -1494,6 +1608,24 @@ async function start() {
       if (wasGuest) void retireGuestAgents(wasGuest)
       return { ok: true, account: settings.account, server: settings.server, name: settings.name }
     }),
+    loginBrowser: ({ server, name, onCode, signal }) => changeAccount(async () => {
+      if (settings.server && runtime && !runtime.hostStatus().accountRequired) throw new RpcError('ALREADY_SIGNED_IN', '当前已登录 Remote，请先退出再切换账号')
+      await guestPending
+      const previous = { ...settings }
+      delete previous.server
+      const next = await loginHostInBrowser(previous, server, name, ({ code, verificationUrl }) => {
+        onCode(code)
+        openInBrowser(verificationUrl)
+      }, signal)
+      const wasGuest = guest?.server
+      if (runtime) await disconnectRemote()
+      guest = undefined
+      Object.assign(settings, next)
+      await ensureController()
+      await connectRemote()
+      if (wasGuest) void retireGuestAgents(wasGuest)
+      return { account: settings.account, server: settings.server, name: settings.name }
+    }),
     logout: () => changeAccount(async () => {
       accountManage.forget()
       beginLogout(settings)
@@ -1508,7 +1640,8 @@ async function start() {
   accountPage = createAccountPage({
     fixedServer: labServer,
     settings: () => settings, defaults: () => ({ server: defaultServer(settings), name: defaultName() }),
-    login: credentials => control.account.login(credentials), logout: () => control.account.logout(),
+    login: credentials => control.account.login(credentials), loginBrowser: request => control.account.loginBrowser(request),
+    logout: () => control.account.logout(),
     signedIn: () => Boolean(settings.server && !runtime?.hostStatus().accountRequired), account: () => runtime?.hostStatus().account, log: line => console.log(line),
   })
   process.once('SIGINT', stop); process.once('SIGTERM', stop)
@@ -1587,17 +1720,23 @@ async function start() {
     desktopWindow: ({ tab } = {}) => desktopWindow.show(tab),
     peers: () => viewer.peers(),
     replaceDevice: ({ deviceId, password: secret } = {}) => changeAccount(async () => {
-      if (typeof deviceId !== 'string' || !deviceId || deviceId.length > 256 || typeof secret !== 'string' || !secret || secret.length > 1024) {
-        throw new Error('请选择要替换的离线设备并输入当前账号密码')
+      if (typeof deviceId !== 'string' || !deviceId || deviceId.length > 256 || (secret !== undefined && (typeof secret !== 'string' || !secret || secret.length > 1024))) {
+        throw new Error('请选择要替换的离线设备')
       }
-      try { return await syncDeviceContinuity({ replace: deviceId, password: secret }) }
+      try {
+        const approved = await serviceSharing.approvalState().catch(() => undefined)
+        const protect = approved?.key?.registered || approved?.key?.needsSponsor
+        if (!protect && !secret) throw new Error('旧版或未启用本人确认的账号，请加 --legacy-password 后重试')
+        return await syncDeviceContinuity({ replace: deviceId, password: protect ? undefined : secret,
+          ...(protect ? { approveReplacement: body => serviceSharing.change('/api/v1/device-continuity/challenge', 'POST', body) } : {}) })
+      }
       catch (error) {
         throw new Error({
           DEVICE_STILL_ONLINE: '目标设备仍在线，离线后才可替换',
           DEVICE_NOT_FOUND: '找不到同账号下的目标设备',
           AUTH_INVALID: '当前账号密码不正确',
           REQUEST_CONFLICT: '设备身份冲突，无法替换这条记录',
-        }[error.code] ?? '暂时无法完成设备替换')
+        }[error.code] ?? error.message ?? '暂时无法完成设备替换')
       }
     }),
     view: async ({ deviceId, control, focusOnly }) => { const { session: _session, ...opened } = await viewer.open(deviceId, { control: control !== false, focusOnly: focusOnly === true }); return opened },
@@ -1925,7 +2064,7 @@ const USAGE = `linxiq — 灵栖
   browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]
   browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]
   conventions [list | add <scope> <文字> | remove <id> | approve <提议 id> | reject <提议 id>]
-  service [list | publish <名称> --url http://127.0.0.1:<端口> | remove <名称> | protocol <http2|quic|auto>]
+  service [list | publish|update <名称> --url http://127.0.0.1:<端口> | pause|resume|remove <名称> | protocol <http2|quic|auto>]
                                          使用约定：scope 是 general、task、computer:<电脑>、browser:<电脑>/<浏览器>；修改要本人确认（Mac：触控 ID）
                                          Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
   control <method> [<json>]              托盘的控制管道`
@@ -2026,7 +2165,7 @@ else if (command === 'join') await joinAccount()
 else if (command === 'replace-device') {
   const [deviceId] = positional
   if (!deviceId) fail('请提供要替换的离线注册 ID')
-  const result = await requestControl('replaceDevice', { deviceId, password: await password() }, home, 35_000)
+  const result = await requestControl('replaceDevice', { deviceId, ...(process.argv.includes('--legacy-password') ? { password: await password() } : {}) }, home, 180_000)
   if (!result) fail('请先启动本机的 Linxiq')
   console.log('已将本机绑定到设备 ' + result.physicalDeviceId)
 }
@@ -2081,14 +2220,16 @@ else if (command === 'service' || command === 'services') {
   const [what = 'list', first] = positional
   const at = process.argv.indexOf('--url'), url = at > 0 ? process.argv[at + 1] : undefined
   const request = what === 'list' ? ['services', {}, 10_000]
-    : what === 'publish' && first && url ? ['servicePublish', { name: first, url }, 10 * 60_000]
+    : ['publish', 'update'].includes(what) && first && url ? ['servicePublish', { name: first, url, key: option('--key') }, 10 * 60_000]
     : what === 'remove' && first ? ['serviceRemove', { key: first }, 60_000]
+    : ['pause', 'resume'].includes(what) && first ? ['servicePause', { key: first, paused: what === 'pause' }, 60_000]
     : what === 'protocol' && first ? ['serviceProtocol', { protocol: first }, 30_000] : null
-  if (!request) fail('Usage: linxiq service [list | publish <名称> --url http://127.0.0.1:<端口> | remove <名称> | protocol <http2|quic|auto>]')
+  if (!request) fail('用法：linxiq service [list | publish|update <名称> --url http://127.0.0.1:<端口> | pause|resume|remove <名称> | protocol <http2|quic|auto>]')
   try {
     const reply = await requestControl(request[0], request[1], home, request[2])
     if (reply === null) fail('linxiq is not running on this computer')
-    if (what === 'publish') console.log(`已发布「${reply.name}」：${reply.url}\n只有你登录灵栖后能打开；在网页工作台的「服务」页分享给别人。`)
+    if (what === 'publish' || what === 'update') console.log(`已登记「${reply.name}」：${reply.url}`)
+    else if (what === 'pause' || what === 'resume') console.log(`${what === 'pause' ? '已暂停' : '已恢复'}「${reply.name}」`)
     else if (what === 'remove') console.log(`已移除「${reply.removed}」`)
     else if (what === 'protocol') console.log(`隧道协议改为 ${reply.protocol}，隧道正在重连`)
     else {

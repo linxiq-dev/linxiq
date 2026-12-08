@@ -71,5 +71,11 @@ export function approvalSigner({ home, scope, platform = process.platform, root 
     known = reply.key
     return reply
   }
-  return { platform, key, sign }
+  const prepare = async () => {
+    const value = await key() ?? (windows ? await call('prepare') : undefined)
+    if (!validKey(value)) throw failure('不能创建本人确认密钥', 'APPROVAL_UNAVAILABLE')
+    known = value
+    return value
+  }
+  return { platform, key, prepare, sign }
 }

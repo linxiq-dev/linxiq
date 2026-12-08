@@ -17,10 +17,11 @@ const message = error => TEXT[error?.code] ?? error?.message ?? String(error)
 
 /**
  * @param {{ settings: () => object, defaults: () => { server: string, name: string }, login: (credentials: object) => Promise<object>,
- *           logout: () => Promise<object>, signedIn: () => boolean, account?: () => string | undefined, log?: (line: string) => void, fetch?: typeof fetch }} options
+ *           loginBrowser?: (request: object) => Promise<object>, logout: () => Promise<object>, signedIn: () => boolean,
+ *           account?: () => string | undefined, log?: (line: string) => void, fetch?: typeof fetch }} options
  */
-export function createAccountPage({ settings, defaults, login, logout, signedIn, fixedServer, account: currentAccount = () => undefined, log = () => {}, fetch: request = fetch }) {
-  let busy = false, active
+export function createAccountPage({ settings, defaults, login, loginBrowser, logout, signedIn, fixedServer, account: currentAccount = () => undefined, log = () => {}, fetch: request = fetch }) {
+  let busy = false, active, joining
 
   async function api(server, path, body) {
     const response = await request(new URL(path, server), { signal: AbortSignal.timeout(8000), ...(body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }) })
@@ -51,7 +52,8 @@ export function createAccountPage({ settings, defaults, login, logout, signedIn,
     }, () => init(page))
 
     async function handle(m) {
-      if (busy || !['login', 'code', 'signup', 'reset', 'logout'].includes(m?.type)) return
+      if (m?.type === 'cancel-join') { joining?.abort(new Error('已取消授权登录')); return }
+      if (busy || !['login', 'login-browser', 'code', 'signup', 'reset', 'logout'].includes(m?.type)) return
       busy = true
       const target = typeof m.server === 'string' && m.server.trim() ? m.server.trim() : server
       const name = typeof m.name === 'string' && m.name.trim() ? m.name.trim() : (settings()?.name || fallback.name)
@@ -66,6 +68,13 @@ export function createAccountPage({ settings, defaults, login, logout, signedIn,
           const result = await logout()
           active?.init()
           active?.send({ type: 'done', text: result?.warning ?? '已退出登录' })
+        } else if (m.type === 'login-browser' && loginBrowser) {
+          joining = new AbortController()
+          const result = await loginBrowser({ server: target, name, signal: joining.signal, onCode: code => active?.send({
+            type: 'joining', text: `确认码 ${code}。请在已登记的客户端批准，或者在打开的网页上发起确认。`,
+          }) })
+          active?.init()
+          active?.send({ type: 'done', text: `已登录 ${result.account}` })
         } else {
           if (m.type === 'signup') await api(target, '/api/v1/auth/signup', m.invite ? { invite: m.invite, email: m.email, password: m.password } : { email: m.email, code: m.code, password: m.password })
           if (m.type === 'reset') await api(target, '/api/v1/auth/password-reset', { email: m.email, code: m.code, newPassword: m.password })
@@ -77,7 +86,7 @@ export function createAccountPage({ settings, defaults, login, logout, signedIn,
         }
       } catch (error) {
         active?.send({ type: 'error', message: message(error) })
-      } finally { busy = false }
+      } finally { busy = false; joining = undefined }
     }
     return { handle, close: () => { if (active === panel) active = undefined } }
   }

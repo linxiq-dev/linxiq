@@ -61,8 +61,8 @@ export function hudLook(settings) {
 
 export class OwnerControl {
   /** @param {{ home: string, version: string, settings: object, writeSettings: (s: object) => void, runtime: () => any, screens?: any }} options */
-  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, publicPipe, secureDesktop }) {
-    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, publicPipe, secureDesktop })
+  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop }) {
+    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop })
     this.paused = settings.paused === true
     this.activity = new Map()  // peer device ID → { name, at, tool, action, calls }
     this.blocked = new Map()   // peer device ID → { name, until }
@@ -224,6 +224,14 @@ export class OwnerControl {
     this.endedBy = undefined
   }
 
+  setComputerSwitches({ exec, files }) {
+    const before = this.settings.connectors?.computer
+    if (before?.exec === exec && before?.files === files) return
+    const computer = { ...before, exec, files }
+    this.settings.connectors = { ...this.settings.connectors, computer }
+    this.onSwitches?.(computer)
+  }
+
   async handle(method, params = {}) {
     if (method === 'status') {
       await this.waitForHudEnd(params.hudEndVersion, params.waitMs)
@@ -337,7 +345,7 @@ export class OwnerControl {
     }
     // The service workbench (services.js): services | servicePublish { name, url } | serviceRemove { key }; the tray's
     // 服务 page and `linxiq service`.
-    if (['services', 'servicePublish', 'serviceRemove', 'serviceProtocol'].includes(method)) {
+    if (['services', 'servicePublish', 'serviceRemove', 'servicePause', 'serviceProtocol'].includes(method)) {
       if (!this.services) throw new Error('Services are not available')
       return this.services[method](params ?? {})
     }
@@ -373,6 +381,14 @@ export class OwnerControl {
     if (method === 'switches') {
       // Agents on the sign-in screen and UAC prompts: on only through the tray's UAC-confirmed step, off from here.
       if (params.secureDesktop === true) throw new Error('Allowing Agents on the sign-in screen and UAC prompts needs an administrator: turn it on from the tray, which asks Windows to confirm')
+      const computer = this.settings.connectors?.computer
+      const patch = Object.fromEntries(['exec', 'files'].filter(key => typeof params[key] === 'boolean' && params[key] !== computer?.[key])
+        .map(key => [key, params[key]]))
+      if (Object.keys(patch).length) {
+        if (!this.authorizeSwitches) throw new Error('设备权限需由 Remote 确认')
+        await this.authorizeSwitches(patch)
+        this.audit({ at: new Date().toISOString(), event: 'switches-changed', switches: this.settings.connectors?.computer })
+      }
       if (params.secureDesktop === false && this.secureDesktop?.allowed()) { this.secureDesktop.revoke(); this.audit({ at: new Date().toISOString(), event: 'secure-desktop-agents-off' }) }
       // Lock this computer when remote control ends (the last remote view closes; the service also locks a session it
       // brings back to the screen after Remote Desktop).
@@ -381,12 +397,6 @@ export class OwnerControl {
         this.writeSettings(this.settings)
         this.audit({ at: new Date().toISOString(), event: 'switches-changed', switches: { lockAfterRemote: params.lockAfterRemote } })
       }
-      const computer = { ...this.settings.connectors?.computer }
-      for (const key of ['exec', 'files']) if (typeof params[key] === 'boolean') computer[key] = params[key]
-      this.settings.connectors = { ...this.settings.connectors, computer }
-      this.writeSettings(this.settings)
-      this.audit({ at: new Date().toISOString(), event: 'switches-changed', switches: computer })
-      this.onSwitches?.(computer)
       return this.status()
     }
     throw new Error(`Unknown method ${method}`)

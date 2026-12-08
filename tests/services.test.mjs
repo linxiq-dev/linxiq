@@ -32,6 +32,7 @@ test('服务地址只能是本机或局域网，不能是灵栖自己的端口',
   assert.equal(serviceTarget('127.0.0.1:3000'), 'http://127.0.0.1:3000')
   assert.equal(serviceTarget('http://localhost:8765/'), 'http://localhost:8765')
   assert.equal(serviceTarget('https://192.168.1.20:8443'), 'https://192.168.1.20:8443')
+  assert.throws(() => serviceTarget('https://192.168.1.20:8443', { localOnly: true }), /只允许发布本机/)
   for (const bad of ['http://example.com:3000', 'http://8.8.8.8', 'ftp://127.0.0.1:21', 'http://127.0.0.1:47821', 'http://user:pw@127.0.0.1:3000', 'nonsense value']) {
     assert.throws(() => serviceTarget(bad), /只能|端口|格式/, bad)
   }
@@ -59,9 +60,9 @@ test('网关：只转给本机登记的目标，改写 Host/Origin 和跳转地�
   })
   app.on('upgrade', (req, socket) => { socket.write('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n'); socket.on('data', data => socket.write(data)) })
   app.listen(0, '127.0.0.1'); await once(app, 'listening')
-  let version = 1, active = true
+  let version = 1, active = true, userIds
   const gateway = createGateway({ edgeKey: () => RAW, ports: [0],
-    route: id => id === 'svc-1' ? { id, target: new URL(`http://127.0.0.1:${app.address().port}`), host: HOST, version, active } : undefined })
+    route: id => id === 'svc-1' ? { id, target: new URL(`http://127.0.0.1:${app.address().port}`), host: HOST, version, active, userIds } : undefined })
   const port = await gateway.listen()
   t.after(() => { gateway.close(); app.close() })
 
@@ -77,17 +78,29 @@ test('网关：只转给本机登记的目标，改写 Host/Origin 和跳转地�
   const moved = await get(port, '/go', { 'linxiq-assertion': assertion({}) })
   assert.equal(moved.headers.location, `https://${HOST}/there`)
 
-  // A WebSocket stays open until access is taken away (a newer version), then it is cut.
-  const socket = connect(port, '127.0.0.1')
-  await once(socket, 'connect')
-  socket.write(`GET /ws HTTP/1.1\r\nHost: d-x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nLinxiq-Assertion: ${assertion({})}\r\n\r\n`)
-  const [reply] = await once(socket, 'data')
-  assert.match(String(reply), /^HTTP\/1\.1 101/)
+  async function openSocket(userId) {
+    const socket = connect(port, '127.0.0.1')
+    t.after(() => socket.destroy())
+    await once(socket, 'connect')
+    socket.write(`GET /ws HTTP/1.1\r\nHost: d-x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nLinxiq-Assertion: ${assertion({ u: userId })}\r\n\r\n`)
+    assert.match(String((await once(socket, 'data'))[0]), /^HTTP\/1\.1 101/)
+    return socket
+  }
+  const socket = await openSocket('user-1')
+  const removed = await openSocket('user-2')
+  userIds = ['user-1']
+  const removedClosed = once(removed, 'close')
+  gateway.keepUsers('svc-1', userIds)
+  await removedClosed
+  assert.equal((await get(port, '/hello', { 'linxiq-assertion': assertion({ u: 'user-2' }) })).status, 403)
   socket.write('ping')
   assert.equal(String((await once(socket, 'data'))[0]), 'ping')
+
+  // A global service version still ends all older sessions.
+  const socketClosed = once(socket, 'close')
   version = 2
   gateway.revoke('svc-1', 2)
-  await once(socket, 'close')
+  await socketClosed
   // The old assertion no longer opens anything; paused refuses every one.
   assert.equal((await get(port, '/hello', { 'linxiq-assertion': assertion({ v: 1 }) })).status, 403)
   active = false

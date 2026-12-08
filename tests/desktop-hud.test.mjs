@@ -19,6 +19,25 @@ function fixture(lookup) {
   return { coordinator, op, seen: (...args) => tracker.seen(op, ...args) }
 }
 
+test('本机控制接口在 Remote 确认前不开启命令或文件权限', async () => {
+  const settings = { connectors: { computer: { exec: false, files: false } } }
+  const control = new OwnerControl({ home: tmpdir(), version: 'test', settings, writeSettings: () => {}, runtime: () => undefined })
+  control.audit = () => {}
+  control.status = () => settings.connectors.computer
+  await assert.rejects(control.handle('switches', { exec: true, files: true }), /Remote 确认/)
+  assert.deepEqual(settings.connectors.computer, { exec: false, files: false })
+
+  const permission = Promise.withResolvers()
+  control.authorizeSwitches = async patch => {
+    assert.deepEqual(patch, { exec: true })
+    control.setComputerSwitches(await permission.promise)
+  }
+  const change = control.handle('switches', { exec: true })
+  assert.equal(settings.connectors.computer.exec, false)
+  permission.resolve({ exec: true, files: false })
+  assert.deepEqual(await change, { exec: true, files: false })
+})
+
 test('a known target frame and a coordinate-only click show the right HUD geometry', () => {
   const { op, seen } = fixture(() => assert.fail('unnecessary accessibility read'))
   const frame = { x: 12, y: 23, w: 60, h: 40 }

@@ -86,9 +86,10 @@ const permissionsOf = m => m?.mode === 'control'
 
 /**
  * @param {{ server: () => string | undefined, account: () => string | undefined, deviceToken: () => Promise<string>,
- *           self?: () => string | undefined, fetch?: typeof fetch, log?: (line: string) => void, now?: () => number }} options
+ *           self?: () => string | undefined, fetch?: typeof fetch, log?: (line: string) => void, now?: () => number,
+ *           open?: (url: string) => void, approvals?: ReturnType<import('./service-sharing.js').createServiceSharing> }} options
  */
-export function createAccountManage({ server, account, deviceToken, self = () => undefined, fetch: request = fetch, log = () => {}, now = Date.now }) {
+export function createAccountManage({ server, account, deviceToken, self = () => undefined, fetch: request = fetch, log = () => {}, now = Date.now, open, approvals }) {
   /** The account session for changes: { token, expiresAt, server, account }. */
   let session
   /** The Server's sign-in and signup methods (GET /api/v1/auth/methods), read now and then. */
@@ -104,6 +105,7 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
   }
   /** Whether the Server has the service workbench (services.js); false until known. */
   function servicesAvailable() { return serverMethods()?.services === true }
+  function organizationServicesAvailable() { return serverMethods()?.organizationServiceSharing === true }
   /** The Server's methods as last read (read again in the background every 5 minutes), or undefined. */
   function serverMethods() {
     const origin = server()
@@ -143,7 +145,13 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     }
     return data
   }
-  const change = (path, method, body) => call(path, { method, body, as: 'session' })
+  const change = async (path, method, body) => {
+    if (approvals && serverMethods()?.approvals === true) {
+      try { return await approvals.change(path, method, body) }
+      catch (error) { if (error.code !== 'ACCOUNT_AUTH_REQUIRED') throw error }
+    }
+    return call(path, { method, body, as: 'session' })
+  }
 
   /** An account session from the password; `typed` is the account's email when this computer does not know it. */
   async function unlock(password, typed) {
@@ -239,10 +247,21 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
   }
 
   const clients = page('clients', async () => {
-    const [list, orgs] = await Promise.all([devices(), organizations().catch(() => [])])
+    const [list, orgs, approval] = await Promise.all([devices(), organizations().catch(() => []),
+      approvals && serverMethods()?.approvals ? approvals.approvalState().catch(() => undefined) : undefined])
     return { devices: list, organizations: orgs.map(({ id, name }) => ({ id, name })),
+      approval, approvalEmail: account(),
       deviceCount: list.length, clientCount: list.reduce((sum, device) => sum + device.clients.length, 0) }
   }, {
+    approve: async m => { await approvals.answer(String(m.id), m.allow === true); return m.allow ? '已批准服务端请求' : '已拒绝' },
+    enrollApproval: async m => { await approvals.enroll(m.password, m.recoveryCode); return '已登记本人确认密钥' },
+    sendRecoveryCode: async () => { await approvals.sendRecoveryCode(account()); return '如果账号可接收邮件，验证码已发出' },
+    admitDevice: async m => {
+      const code = String(m.code ?? '').trim().toUpperCase()
+      if (!/^[A-Z0-9]{4}-?[A-Z0-9]{4}$/.test(code)) throw new Error('请输入终端上显示的 8 位确认码')
+      await change('/api/v1/account/device-login/decision', 'POST', { code, allow: true })
+      return '已批准设备加入'
+    },
     signOut: async m => {
       await change(`/api/v1/account/devices/${encodeURIComponent(String(m.deviceId ?? ''))}?identity=application&scope=application`, 'DELETE')
       return '已让这个客户端退出登录'
@@ -258,6 +277,12 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     return { organizations: items, selected, detail, computers }
   }, {
     select: (m, extra) => { extra.selected = String(m.id ?? ''); return { extra: { selected: extra.selected } } },
+    openService: async m => {
+      const detail = await call(`/api/v1/organizations/${encodeURIComponent(String(m.organizationId ?? ''))}`)
+      const service = detail.services?.find(item => item.id === m.serviceId)
+      if (!service || !/^https:\/\//.test(service.url) || service.status === 'paused') throw new Error('这个服务暂不可用')
+      open?.(service.url)
+    },
     create: async m => {
       const name = String(m.name ?? '').trim()
       if (!name) throw new Error('请填写组织名称')
@@ -299,5 +324,6 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     },
   })
 
-  return { clients, organizations: orgs, invites, unlock, invitesAvailable, servicesAvailable, forget: () => { session = undefined } }
+  return { clients, organizations: orgs, invites, unlock, invitesAvailable, servicesAvailable, organizationServicesAvailable,
+    forget: () => { session = undefined } }
 }

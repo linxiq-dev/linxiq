@@ -22,7 +22,7 @@ DSH controls linxiq computers through the device-tools plugin (`device_desktop`,
 ## Commands
 
 ```
-linxiq login [--server <url>] [--account <email>] [--name <name>]   sign this computer in (default server: the production Remote)
+linxiq login [--auth url|password] [--server <url>] [--account <email>] [--name <name>]
 linxiq logout                        sign this computer out of Remote
 linxiq join --code-file <path>       register a new headless host with a one-time Remote join code
 linxiq start                         run the background host
@@ -32,7 +32,16 @@ linxiq drivers                       install or repair the pinned desktop driver
 linxiq control [status | pause | resume | disconnect | switches <json>]
 linxiq view <device> [--view-only]   that computer's screen in a window (linxiq-view)
 linxiq connect / devices / tools / call / screen / mcp          the controller side
+linxiq service publish <name> --url http://127.0.0.1:<port>
+linxiq service update <name> --url http://127.0.0.1:<port> [--key <service-key>]
+linxiq service list | pause <name> | resume <name> | remove <name>
 ```
+
+在 Mac 或 Windows 客户端打开「设备与客户端 → 本人确认」，登记第一把确认密钥后，敏感操作会要求触控 ID 或 Windows Hello。新增确认设备由已登记的设备批准。原确认设备均不可用时，在新电脑运行 `linxiq login --auth url`，打开授权页并选择恢复。恢复需要账号密码和专用邮箱验证码，会撤销原有设备的登录。
+
+升级到支持本人确认的 Remote 和客户端后，远程命令与文件访问按设备保存。首次开启各项权限需要本人确认，之后从 Remote 同步授权。已有安装需要确认一次以启用所需权限。本机配置文件仅用于显示最近状态。发布或更换局域网服务地址时，确认会绑定到实际登记的设备、服务和地址。
+
+无界面 Linux 主机用 `linxiq login --auth url` 出码，再到可信客户端输入确认码。主机可以被控，并可自行发布、更新和暂停本机服务。发布到其他成员或组织由服务所有者在客户端确认。共享给组织后，根据当前成员身份授予访问权。
 
 On macOS, 「退出灵栖」 in the menu bar stops the runtime, closes its windows and disconnects its sessions. In the Windows service installation, 「退出灵栖」 in the tray stops the service (the installer lets interactive users start and stop it; an older install asks through UAC); it starts again at boot, or when linxiq is opened from Start: the tray starts a stopped service, at once and whenever the runtime stays unreachable. 「暂停接入」 keeps it running but refuses connections. On a headless Linux host, let systemd run `start` at boot.
 

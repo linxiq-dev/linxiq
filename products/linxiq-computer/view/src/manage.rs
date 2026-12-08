@@ -22,6 +22,9 @@ pub struct Manage {
     tab: &'static str,
     state: Option<Value>,
     password: String,
+    approval_password: String,
+    recovery_code: String,
+    device_code: String,
     /// The account's email, asked with the password on a computer that does not know it.
     account: String,
     name: String,
@@ -37,7 +40,8 @@ pub struct Manage {
 
 impl Manage {
     pub fn new(tab: &'static str) -> Self {
-        Self { tab, state: None, password: String::new(), account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None, goto: None }
+        Self { tab, state: None, password: String::new(), approval_password: String::new(), recovery_code: String::new(),
+            device_code: String::new(), account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None, goto: None }
     }
 
     pub fn line(&mut self, message: Value) {
@@ -120,6 +124,9 @@ impl Manage {
         let organizations = state["organizations"].as_array().cloned().unwrap_or_default();
         let choices: Vec<(String, String)> = organizations.iter().map(|org| (text(org, "id").to_owned(), text(org, "name").to_owned())).collect();
         self.heading(ui, &format!("{} 台设备 · {} 个客户端", state["deviceCount"].as_u64().unwrap_or(0), state["clientCount"].as_u64().unwrap_or(0)), busy);
+        if let Some(key) = state["approval"].get("key") {
+            self.approvals(ui, key, &state["approval"]["items"], state["approvalEmail"].is_string(), busy);
+        }
         if devices.is_empty() {
             ui.label(RichText::new("账号里还没有设备。").weak());
         }
@@ -191,6 +198,59 @@ impl Manage {
             });
             ui.add_space(10.0);
         }
+    }
+
+    fn approvals(&mut self, ui: &mut Ui, key: &Value, items: &Value, can_email: bool, busy: bool) {
+        panel::section(ui, "本人确认");
+        panel::card(ui, false, |ui| {
+            if key["registered"] == true {
+                ui.horizontal_wrapped(|ui| {
+                    panel::field(ui, &mut self.device_code, "新设备的确认码", 170.0, false, !busy);
+                    if panel::link_action(ui, "批准设备加入", ActionTone::Primary, !busy && !self.device_code.trim().is_empty()).clicked() {
+                        let code = std::mem::take(&mut self.device_code);
+                        self.send(json!({ "type": "admitDevice", "code": code }));
+                    }
+                });
+                for item in items.as_array().into_iter().flatten() {
+                    ui.label(RichText::new(text(&item["action"], "title")).strong());
+                    for detail in item["action"]["details"].as_array().into_iter().flatten() {
+                        ui.label(RichText::new(detail.as_str().unwrap_or("")).weak());
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if panel::link_action(ui, "批准", ActionTone::Primary, !busy).clicked() {
+                            self.send(json!({ "type": "approve", "id": item["id"], "allow": true }));
+                        }
+                        if panel::link_action(ui, "拒绝", ActionTone::Secondary, !busy).clicked() {
+                            self.send(json!({ "type": "approve", "id": item["id"], "allow": false }));
+                        }
+                    });
+                }
+                return;
+            }
+            let recovered = key["recoveryApproved"] == true;
+            let recover = !recovered && key["canRecover"] == true && can_email;
+            let needs_password = !recovered && (key["needsSponsor"] != true || recover);
+            if key["needsSponsor"] == true && !recover {
+                ui.label("在已登记的电脑上批准后，再点击登记。");
+            }
+            if needs_password {
+                panel::field(ui, &mut self.approval_password, "灵栖账号密码", 180.0, true, !busy);
+            }
+            if recover {
+                ui.horizontal_wrapped(|ui| {
+                    panel::field(ui, &mut self.recovery_code, "邮箱验证码", 150.0, false, !busy);
+                    if panel::link_action(ui, "发送验证码", ActionTone::Secondary, !busy).clicked() {
+                        self.send(json!({ "type": "sendRecoveryCode" }));
+                    }
+                });
+            }
+            let ready = !busy && (!needs_password || !self.approval_password.is_empty()) && (!recover || !self.recovery_code.is_empty());
+            if panel::link_action(ui, "登记确认密钥", ActionTone::Primary, ready).clicked() {
+                let password = std::mem::take(&mut self.approval_password);
+                let code = std::mem::take(&mut self.recovery_code);
+                self.send(json!({ "type": "enrollApproval", "password": password, "recoveryCode": code }));
+            }
+        });
     }
 
     /// One client on a device: its kind, presence and version; 退出登录 on the right.
@@ -373,7 +433,7 @@ impl Manage {
                             self.confirm = None;
                             self.send(json!({ "type": "leave", "organizationId": selected }));
                         }
-                    } else if panel::link_action(ui, "退出组织", ActionTone::Secondary, !busy).on_hover_text("退出后你共享到这个组织的电脑也会停止共享").clicked() {
+                    } else if panel::link_action(ui, "退出组织", ActionTone::Secondary, !busy).on_hover_text("退出后，你共享给此组织的电脑和服务将停止共享").clicked() {
                         self.confirm = Some(leave);
                     }
                 });
@@ -405,6 +465,20 @@ impl Manage {
                         });
                     });
                 });
+            }
+            if let Some(services) = detail["services"].as_array().filter(|items| !items.is_empty()) {
+                panel::section(ui, "共享的服务");
+                for service in services {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(text(service, "name")).color(colors.ink));
+                        ui.label(RichText::new(text(service, "owner")).weak().size(12.0));
+                        if service["status"] == "paused" {
+                            panel::chip(ui, "已暂停", Tone::Neutral);
+                        } else if panel::link_action(ui, "打开", ActionTone::Primary, !busy).clicked() {
+                            self.send(json!({ "type": "openService", "organizationId": selected, "serviceId": service["id"] }));
+                        }
+                    });
+                }
             }
             panel::section(ui, "我的电脑");
             let organization = (selected.clone(), text(detail, "name").to_owned());

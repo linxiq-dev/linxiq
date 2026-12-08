@@ -20,8 +20,32 @@ let scopeNames = ["general": "通用偏好", "task": "任务去哪"]
 
 /// What the dialog says: the change, from the very text that is signed.
 func reason(for text: Data) throws -> String {
-    guard let value = try JSONSerialization.jsonObject(with: text) as? [String: Any],
-          let scope = value["scope"] as? String, let body = value["text"] as? String else { throw ApprovalKeyError.invalidRequest }
+    guard let value = try JSONSerialization.jsonObject(with: text) as? [String: Any] else { throw ApprovalKeyError.invalidRequest }
+    if value["purpose"] as? String == "linxiq.remote.approval" {
+        guard value["version"] as? Int == 1, let action = value["action"] as? [String: Any],
+              let kind = action["type"] as? String else { throw ApprovalKeyError.invalidRequest }
+        func label(_ field: String) throws -> String {
+            guard let name = action[field] as? String, !name.isEmpty, name.count <= 120 else { throw ApprovalKeyError.invalidRequest }
+            return name.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? "�" : String($0) }.joined()
+        }
+        switch kind {
+        case "account.change":
+            guard let details = action["details"] as? [String], details.count <= 10 else { throw ApprovalKeyError.invalidRequest }
+            let clean = details.map { line in
+                line.prefix(150).unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? "�" : String($0) }.joined()
+            }.joined(separator: " · ")
+            return "灵栖：\(try label("title"))\n\(clean)"
+        case "key.enroll":
+            return "灵栖：允许「\(try label("deviceName"))」确认敏感操作"
+        case "service.organization.share":
+            guard action["audience"] as? String == "current-and-future-members",
+                  let count = action["memberCount"] as? Int else { throw ApprovalKeyError.invalidRequest }
+            return "灵栖：把「\(try label("serviceName"))」共享给「\(try label("organizationName"))」的当前 \(count) 位及未来成员"
+        default:
+            throw ApprovalKeyError.invalidRequest
+        }
+    }
+    guard let scope = value["scope"] as? String, let body = value["text"] as? String else { throw ApprovalKeyError.invalidRequest }
     let place: String
     if let name = scopeNames[scope] { place = name }
     else if scope.hasPrefix("computer:") { place = "电脑 " + scope.dropFirst("computer:".count) }

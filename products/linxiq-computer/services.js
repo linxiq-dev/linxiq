@@ -21,6 +21,7 @@ import { cloudflaredBinary, createTunnel, DEFAULT_TUNNEL_PROTOCOL, TUNNEL_PROTOC
 
 const BEAT_MS = 30_000
 const POLL_MS = 25_000
+const MEMBERSHIP_LEASE_MS = 60_000
 const MAX_SERVICES = 20
 /** Ports of linxiq itself on this computer (the browser extensions' loopback, the gateway): never a published target. */
 const OWN_PORTS = new Set([47821, 47822, 47823, 47831, 47832, 47833])
@@ -30,6 +31,8 @@ const MESSAGES = {
   SERVICE_UNSUPPORTED: '只有登录了灵栖账号的电脑能发布服务',
   SERVICE_LIMIT_REACHED: '已达到上限（每个账号最多 20 个服务、10 台发布的电脑）',
   SERVICE_NOT_FOUND: '没有这个服务',
+  SERVICE_LOCAL_TARGET_REQUIRED: '这台服务器只能发布本机回环地址上的服务',
+  SERVICE_TARGET_NOT_ALLOWED: '灵栖不允许发布这个转发目标',
   TUNNEL_PROVIDER_FAILED: 'Cloudflare 隧道没能创建或更新，请稍后再试',
   TUNNEL_PROVIDER_UNAVAILABLE: '灵栖服务器连不上 Cloudflare，请稍后再试',
   RATE_LIMITED: '操作太频繁，请稍后再试',
@@ -37,11 +40,14 @@ const MESSAGES = {
 const fail = (message, code) => Object.assign(new Error(message), { code })
 
 /** The address a service is forwarded to: http(s)://host:port of this computer or its local network. */
-export function serviceTarget(text) {
+export function serviceTarget(text, { localOnly = false } = {}) {
   let url
   try { url = new URL(String(text ?? '').trim().replace(/^(?!https?:\/\/)/i, 'http://')) } catch { throw fail('地址格式不对，例如 http://127.0.0.1:3000', 'INVALID_ARGUMENT') }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw fail('只能发布 http 或 https 地址', 'INVALID_ARGUMENT')
   if (!LOCAL_HOST.test(url.hostname)) throw fail('只能发布这台电脑（127.0.0.1、localhost）或局域网里的地址', 'INVALID_ARGUMENT')
+  if (localOnly && !/^(?:127\.|localhost$|\[::1\]$)/i.test(url.hostname)) {
+    throw fail('命令行只允许发布本机服务。请在桌面客户端确认局域网地址。', 'SERVICE_LOCAL_TARGET_REQUIRED')
+  }
   const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80))
   if (OWN_PORTS.has(port) && /^(?:127\.|localhost|\[::1\])/.test(url.hostname)) throw fail('这是灵栖自己用的端口，不能发布', 'INVALID_ARGUMENT')
   return `${url.protocol}//${url.host}`
@@ -55,7 +61,8 @@ function keyFor(name, taken) {
 
 export function createServices({ home, server, account, token, log = () => {}, fetch: request = globalThis.fetch,
   protocol = () => DEFAULT_TUNNEL_PROTOCOL, setProtocol = () => {} }) {
-  let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting
+  let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting, publishing = false
+  let membershipUntil = 0, membershipTimer
   const health = new Map()
   const tunnel = createTunnel({ binary: () => binaryPath, protocol: () => process.env.LINXIQ_TUNNEL_PROTOCOL || protocol(), log })
   let binaryPath
@@ -64,7 +71,9 @@ export function createServices({ home, server, account, token, log = () => {}, f
     route: id => {
       for (const item of items) {
         const found = remote.get(item.key)
-        if (found?.id === id) return { id, target: new URL(item.target), host: found.host, version: found.version, active: !found.paused && !found.disabled }
+        if (found?.id === id) return { id, target: new URL(item.target), host: found.host, version: found.version,
+          userIds: found.userIds && (Date.now() < membershipUntil ? found.userIds : []),
+          active: !found.paused && !found.disabled && (found.target === undefined || found.target === item.target) }
       }
       return undefined
     },
@@ -81,6 +90,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     const { list } = files()
     if (loadedFrom === list) return
     loadedFrom = list; remote = new Map(); remoteVersion = -1
+    clearTimeout(membershipTimer); membershipUntil = 0
     try {
       const saved = JSON.parse(readFileSync(list, 'utf8'))
       items = Array.isArray(saved.items) ? saved.items.filter(item => typeof item?.key === 'string' && typeof item.target === 'string') : []
@@ -113,7 +123,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
   function ensure() {
     return starting ??= (async () => {
       const port = await gateway.listen()
-      const answer = await call('PUT', '/api/v1/services/publisher', { gatewayPort: port })
+      const answer = await call('PUT', '/api/v1/services/publisher?memberSessions=1', { gatewayPort: port })
       publisher = { deviceHost: answer.deviceHost, edgeKey: answer.edgeKey, domain: answer.domain }
       const { dir, tunnel: tokenFile } = files()
       mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -127,10 +137,18 @@ export function createServices({ home, server, account, token, log = () => {}, f
 
   function applyRemote(view) {
     const next = new Map((view.items ?? []).map(item => [item.key, item]))
+    clearTimeout(membershipTimer)
+    membershipUntil = Date.now() + MEMBERSHIP_LEASE_MS
+    if ([...next.values()].some(item => item.userIds)) {
+      membershipTimer = setTimeout(() => {
+        for (const item of remote.values()) if (item.userIds) gateway.keepUsers(item.id, [])
+      }, MEMBERSHIP_LEASE_MS).unref()
+    }
     for (const [key, before] of remote) {
       const after = next.get(key)
       // Access taken away there (a visitor removed, paused, stopped): connections let in before end now.
       if (!after || after.version > before.version || after.paused || after.disabled) if (before.id) gateway.revoke(before.id, after && !after.paused && !after.disabled ? after.version : Infinity)
+      if (after?.userIds) gateway.keepUsers(after.id, after.userIds)
     }
     remote = next; remoteVersion = view.version ?? remoteVersion
     // Removed in the workbench: gone here too (not one just published, which an answer from before may not list yet).
@@ -145,7 +163,11 @@ export function createServices({ home, server, account, token, log = () => {}, f
     if (polling) return
     polling = true
     while (!closed && items.length) {
-      try { applyRemote(await call('GET', `/api/v1/services/device?wait=${POLL_MS}&version=${remoteVersion}`, undefined, { wait: POLL_MS })) }
+      try {
+        const accountFile = loadedFrom
+        const view = await call('GET', `/api/v1/services/device?wait=${POLL_MS}&version=${remoteVersion}`, undefined, { wait: POLL_MS })
+        if (accountFile === files().list) applyRemote(view)
+      }
       catch (error) { log(`services: ${error.message}`); await new Promise(resolve => setTimeout(resolve, 10_000).unref?.()) }
     }
     polling = false
@@ -172,30 +194,42 @@ export function createServices({ home, server, account, token, log = () => {}, f
     if (!beat) { beat = setInterval(() => void heartbeat(), BEAT_MS); beat.unref?.(); void heartbeat() }
   }
   function stopAll() {
+    clearTimeout(membershipTimer); membershipUntil = 0
     tunnel.stop(); gateway.close()
     clearInterval(beat); beat = undefined
   }
 
   /** Publishes (or updates) a service: `name` and `url` (the local address). */
-  async function publish({ name, url, key } = {}) {
+  async function publish({ name, url, key } = {}, { localOnly, submit = call } = {}) {
+    if (publishing) throw fail('正在发布另一项服务，请稍后再试', 'SERVICE_PUBLISH_BUSY')
     load()
     const label = String(name ?? '').trim()
     if (!label || label.length > 64) throw fail('请给服务起个名字（不超过 64 个字）', 'INVALID_ARGUMENT')
-    const target = serviceTarget(url)
+    const target = serviceTarget(url, { localOnly })
     let item = items.find(entry => (key && entry.key === key) || entry.name === label)
     if (!item) {
       if (items.length >= MAX_SERVICES) throw fail(MESSAGES.SERVICE_LIMIT_REACHED, 'SERVICE_LIMIT_REACHED')
       item = { key: keyFor(label, new Set(items.map(entry => entry.key))), name: label, target }
-      items.push(item)
-    } else Object.assign(item, { name: label, target })
-    save()
-    await ensure()
-    const published = await call('PUT', `/api/v1/services/items/${item.key}`, { name: label, target })
-    Object.assign(item, { id: published.id, host: published.host, url: published.url, at: Date.now() })
-    remote.set(item.key, published)
-    save()
-    void heartbeat()
-    return view(item)
+    }
+    const scope = loadedFrom
+    publishing = true
+    try {
+      await ensure()
+      if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
+      const published = await submit('PUT', `/api/v1/services/items/${item.key}`, { name: label, target })
+      if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
+      if (item.id && item.target !== target) gateway.revoke(item.id)
+      Object.assign(item, { name: label, target, id: published.id, host: published.host, url: published.url, at: Date.now() })
+      if (!items.includes(item)) items.push(item)
+      remote.set(item.key, published)
+      save()
+      startLoops()
+      void heartbeat()
+      return view(item)
+    } catch (error) {
+      if (scope === files().list && !items.length) stopAll()
+      throw error
+    } finally { publishing = false }
   }
 
   async function remove(which) {
@@ -208,6 +242,16 @@ export function createServices({ home, server, account, token, log = () => {}, f
     save()
     if (!items.length) stopAll()
     return { removed: item.name }
+  }
+
+  async function setPaused(which, paused) {
+    load()
+    const item = items.find(entry => entry.key === which || entry.name === which || entry.id === which)
+    if (!item) throw fail('没有这个服务', 'SERVICE_NOT_FOUND')
+    const saved = await call('PATCH', `/api/v1/services/items/${item.key}`, { paused })
+    remote.set(item.key, saved)
+    if (paused) gateway.revoke(saved.id)
+    return view(item)
   }
 
   function view(item) {
@@ -224,6 +268,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     },
     publish,
     remove,
+    setPaused,
     list() {
       load()
       return { items: items.map(view), tunnel: tunnel.status(), protocols: TUNNEL_PROTOCOLS, ...(publisher ? { deviceHost: publisher.deviceHost } : {}) }
