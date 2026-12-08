@@ -196,12 +196,13 @@ impl Services {
         let shared = state["shared"].as_array().map(Vec::as_slice).unwrap_or_default();
         let organizations = state["organizations"].as_array().map(Vec::as_slice).unwrap_or_default();
         let approval = &state["approval"];
-        let registered = approval["registered"] == true;
+        // With 安全增强 off anyone of the account's computers shares; on, a registered one (it confirms with its key).
+        let registered = approval["protected"] != true || approval["registered"] == true;
         if !owned.is_empty() {
             panel::section(ui, "分享与管理");
             panel::card(ui, false, |ui| {
                 if !registered {
-                    ui.label(RichText::new("在 Mac 或 Windows 客户端的「设备与客户端」登记确认密钥后，即可发起共享。").weak());
+                    ui.label(RichText::new("安全增强已打开，这台电脑还没登记：在设置的「安全增强」里登记后才能发起共享。").weak());
                 }
                 for (index, service) in owned.iter().enumerate() {
                     let Some(id) = service["id"].as_str() else { continue };

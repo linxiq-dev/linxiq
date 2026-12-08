@@ -1055,7 +1055,8 @@ async function start() {
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
     pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, services: () => servicesPage, clients: () => accountManage.clients,
-      organizations: () => accountManage.organizations, invites: () => accountManage.invites, assist: () => assistHost.page }, log: line => console.warn(line) })
+      organizations: () => accountManage.organizations, invites: () => accountManage.invites, security: () => accountManage.security,
+      assist: () => assistHost.page }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
   // window of another computer open here.
@@ -1763,7 +1764,7 @@ async function start() {
       try {
         const approved = await serviceSharing.approvalState().catch(() => undefined)
         const protect = approved?.key?.registered || approved?.key?.needsSponsor
-        if (!protect && !secret) throw new Error('旧版或未启用本人确认的账号，请加 --legacy-password 后重试')
+        if (!protect && !secret) throw new Error('这个账号没有打开安全增强：替换设备要确认账号密码，请加 --legacy-password 后重试')
         return await syncDeviceContinuity({ replace: deviceId, password: protect ? undefined : secret,
           ...(protect ? { approveReplacement: body => serviceSharing.change('/api/v1/device-continuity/challenge', 'POST', body) } : {}) })
       }

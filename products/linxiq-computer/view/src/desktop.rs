@@ -15,8 +15,9 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 12] = [
+const SECTIONS: [(&str, &str, Icon); 13] = [
     ("account", "账户", Icon::Person),
+    ("security", "安全增强", Icon::Lock),
     ("assist", "远程协助", Icon::Assist),
     ("clients", "设备与客户端", Icon::Computer),
     ("organizations", "组织", Icon::People),
@@ -239,7 +240,7 @@ impl Desktop {
                 "conventions" => self.conventions.line(message["data"].clone()),
                 "services" => self.services.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
-                "clients" | "organizations" | "invites" => self.manage.line(message["data"].clone()),
+                "clients" | "organizations" | "invites" | "security" => self.manage.line(message["data"].clone()),
                 "assist" => self.assist.line(message["data"].clone()),
                 _ => {}
             },
@@ -983,7 +984,7 @@ impl Desktop {
                         });
                     }
                 }
-                "clients" | "organizations" | "invites" => {
+                "clients" | "organizations" | "invites" | "security" => {
                     self.manage.draw(ui);
                     if let Some(page) = self.manage.goto.take() { self.switch_page(page) }
                 }
@@ -1184,7 +1185,7 @@ impl Desktop {
 }
 
 /// The pages of the account (account-manage.js): only while this computer is signed in.
-const ACCOUNT_PAGES: [&str; 3] = ["clients", "organizations", "invites"];
+const ACCOUNT_PAGES: [&str; 4] = ["clients", "organizations", "invites", "security"];
 fn signed_in(status: &Value) -> bool {
     status["configured"] == true && status["accountRequired"] != true
 }
@@ -1657,6 +1658,8 @@ mod ui_preview {
                 "computers": [{ "name": "HOME-PC", "self": true, "deviceId": "home", "organizations": [] },
                     { "name": "DESKTOP-K50EIET", "deviceId": "k50", "organizations": [{ "organizationId": "org", "organizationName": "kairos team",
                         "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } }] }] }),
+            "security" => json!({ "type": "state", "supported": true, "enabled": false, "self": "home",
+                "key": { "protected": false, "registered": false, "canEnroll": true }, "computers": [], "items": [] }),
             "invites" => json!({ "type": "state", "limit": 10, "signupUrl": "https://remote.example.test/app/signup",
                 "password": { "action": "create" },
                 "invites": [{ "inviteId": "i1", "expiresAt": now + 6 * 24 * hour }, { "inviteId": "i2", "email": "friend@example.test", "expiresAt": now + 2 * 24 * hour }] }),
@@ -1786,6 +1789,19 @@ mod ui_preview {
             for page in ["devices", "account", "clients", "organizations", "invites", "access", "general", "about"] {
                 render(page, page, dark, 480.0);
             }
+            // 安全增强: off, on with this computer registered and a request waiting, on with this one not registered.
+            render("security-off", "security", dark, 560.0);
+            render_with("security-on", "security", dark, egui::vec2(760.0, 640.0), |desktop| {
+                desktop.manage.line(json!({ "type": "state", "supported": true, "enabled": true, "self": "home",
+                    "key": { "protected": true, "registered": true },
+                    "computers": [{ "deviceId": "home", "name": "HOME-PC", "platform": "win32" }, { "deviceId": "mac", "name": "MacBook", "platform": "darwin" }],
+                    "items": [{ "id": "r1", "action": { "title": "开启设备远程权限", "details": ["DESKTOP-K50EIET", "远程命令", "文件访问"] } }] }));
+            });
+            render_with("security-unregistered", "security", dark, egui::vec2(760.0, 560.0), |desktop| {
+                desktop.manage.line(json!({ "type": "state", "supported": true, "enabled": true, "self": "k50",
+                    "key": { "protected": true, "registered": false, "needsSponsor": true },
+                    "computers": [{ "deviceId": "home", "name": "HOME-PC", "platform": "win32" }], "items": [] }));
+            });
             render("assist-tall", "assist", dark, 1300.0);
             render_with("assist-narrow", "assist", dark, egui::vec2(560.0, 1300.0), |_| {});
             // Helping others: a computer assisted now, an invite for this account, and this computer's own code.

@@ -3,8 +3,8 @@ import { approvalSigner } from './approval-key.js'
 
 const messages = {
   AUTH_INVALID: '灵栖登录已失效，请重新登录',
-  APPROVAL_KEY_REQUIRED: '请先登记本人确认密钥',
-  APPROVAL_ENROLLMENT_LOCKED: '这个账号已在另一台电脑登记，请从那台电脑发起确认',
+  APPROVAL_KEY_REQUIRED: '安全增强已打开，这台电脑还没登记，请在已登记的电脑上操作',
+  APPROVAL_ENROLLMENT_LOCKED: '安全增强已打开，请在已登记的电脑上批准这台电脑登记',
   APPROVAL_INVALID: '这次确认已失效或服务状态有变化，请重试',
   APPROVAL_DEVICE_REQUIRED: '请在 Mac 或 Windows 客户端确认这项操作',
   ORGANIZATION_NOT_FOUND: '你已不在该组织中，请刷新',
@@ -72,7 +72,7 @@ export function createServiceSharing({ home, server, token, request = fetch, sig
         if (pending.status !== 'pending') throw new Error(messages.APPROVAL_INVALID)
         const status = platformSupportsApproval ? await call(origin, keyPath) : null
         if (status?.registered) await answer(origin, id, true)
-        else throw new Error('请在已登记确认密钥的电脑上打开「设备与客户端」并批准，再重试此操作。')
+        else throw new Error('安全增强已打开：请在已登记的电脑上打开设置里的「安全增强」批准这项操作，再重试。')
       }
       return call(origin, path, method, body, id)
     }
@@ -88,7 +88,7 @@ export function createServiceSharing({ home, server, token, request = fetch, sig
       if (error.code !== 'APPROVAL_REQUIRED' || !error.approval?.id) throw error
       const id = error.approval.id
       const status = await call(origin, `${approvalPath}/${id}`)
-      if (status.status !== 'approved') throw new Error('请在已登记的电脑上批准密钥登记，再点击「登记确认密钥」。')
+      if (status.status !== 'approved') throw new Error('请在已登记的电脑上打开「安全增强」批准这台电脑登记，再点一次「登记这台电脑」。')
       pending = await call(origin, keyPath, 'POST', data, id)
     }
     const proof = await sign(origin, pending, { type: 'key.enroll' })
@@ -98,6 +98,9 @@ export function createServiceSharing({ home, server, token, request = fetch, sig
   return {
     change: (path, method, body) => guarded(server(), path, method, body),
     toolPermissions: () => call(server(), '/api/v1/device/tool-permissions'),
+    /** 安全增强: { enabled, computers: [{ deviceId, name, platform }] }. */
+    protection: () => call(server(), '/api/v1/account/protection'),
+    platformSupportsApproval,
     answer: (id, allow) => answer(server(), id, allow),
     async approvalState() {
       if (!platformSupportsApproval) return {}
@@ -132,6 +135,8 @@ export function createServiceSharing({ home, server, token, request = fetch, sig
     async share(serviceId, organizationId) {
       const origin = server(), path = organizationPath(serviceId, organizationId)
       const pending = await call(origin, path, 'POST')
+      // 安全增强 off: shared at once, nothing to sign.
+      if (typeof pending?.text !== 'string') return
       const { id, signature } = await sign(origin, pending, { type: 'service.organization.share', serviceId, organizationId })
       await call(origin, path, 'PUT', { id, signature })
     },

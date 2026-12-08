@@ -1,8 +1,9 @@
 /**
  * The account in the device panel: its devices and the clients on each, organizations, and signup invites.
- * Reading uses this computer's own linxiq credentials (the Server lets a linxiq desktop read its owner's account);
- * changing anything uses an account session, asked for with the password once and kept in memory only, for as long as
- * the Server keeps it (8 hours).
+ * Reading and changing use this computer's own linxiq credentials (the Server lets the account's Mac or Windows linxiq
+ * manage it). With 安全增强 on, a change that widens access is confirmed with Windows Hello or Touch ID here or on another
+ * registered computer (service-sharing.js). A Server that still wants the account session gets the password once, kept
+ * in memory only for as long as the Server keeps it (8 hours).
  */
 const TEXT = {
   AUTH_INVALID: '密码不正确',
@@ -154,7 +155,7 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     return data
   }
   const change = async (path, method, body) => {
-    if (approvals && serverMethods()?.approvals === true) {
+    if (approvals) {
       try { return await approvals.change(path, method, body) }
       catch (error) { if (error.code !== 'ACCOUNT_AUTH_REQUIRED') throw error }
     }
@@ -255,15 +256,10 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
   }
 
   const clients = page('clients', async () => {
-    const [list, orgs, approval] = await Promise.all([devices(), organizations().catch(() => []),
-      approvals && serverMethods()?.approvals ? approvals.approvalState().catch(() => undefined) : undefined])
+    const [list, orgs] = await Promise.all([devices(), organizations().catch(() => [])])
     return { devices: list, organizations: orgs.map(({ id, name }) => ({ id, name })),
-      approval, approvalEmail: account(),
       deviceCount: list.length, clientCount: list.reduce((sum, device) => sum + device.clients.length, 0) }
   }, {
-    approve: async m => { await approvals.answer(String(m.id), m.allow === true); return m.allow ? '已批准服务端请求' : '已拒绝' },
-    enrollApproval: async m => { await approvals.enroll(m.password, m.recoveryCode); return '已登记本人确认密钥' },
-    sendRecoveryCode: async () => { await approvals.sendRecoveryCode(account()); return '如果账号可接收邮件，验证码已发出' },
     admitDevice: async m => {
       const code = String(m.code ?? '').trim().toUpperCase()
       if (!/^[A-Z0-9]{4}-?[A-Z0-9]{4}$/.test(code)) throw new Error('请输入终端上显示的 8 位确认码')
@@ -332,6 +328,24 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     },
   })
 
-  return { clients, organizations: orgs, invites, unlock, invitesAvailable, servicesAvailable, organizationServicesAvailable,
+  /**
+   * 安全增强 (off by default): on, changes that widen access (remote terminal and files, shares, new devices, members)
+   * need Windows Hello or Touch ID on a registered computer; narrowing ones never do. Registering this computer with the
+   * password turns it on; turning it off is confirmed like any widening change.
+   */
+  const security = page('security', async () => {
+    if (!approvals?.platformSupportsApproval) return { supported: false }
+    const [state, protection] = await Promise.all([approvals.approvalState(), approvals.protection().catch(() => undefined)])
+    return { supported: true, key: state.key, items: state.items ?? [], enabled: protection?.enabled ?? state.key?.protected === true,
+      computers: protection?.computers ?? [], self: self(), email: account() }
+  }, {
+    enable: async m => { await approvals.enroll(m.password, m.recoveryCode); return '已打开安全增强，这台电脑已登记' },
+    register: async m => { await approvals.enroll(m.password, m.recoveryCode); return '这台电脑已登记' },
+    disable: async () => { await change('/api/v1/account/protection', 'DELETE'); return '已关闭安全增强' },
+    approve: async m => { await approvals.answer(String(m.id), m.allow === true); return m.allow ? '已批准' : '已拒绝' },
+    sendRecoveryCode: async () => { await approvals.sendRecoveryCode(account()); return '如果账号可接收邮件，验证码已发出' },
+  })
+
+  return { clients, organizations: orgs, invites, security, unlock, invitesAvailable, servicesAvailable, organizationServicesAvailable,
     forget: () => { session = undefined } }
 }

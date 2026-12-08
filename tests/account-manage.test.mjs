@@ -199,3 +199,46 @@ test('开放注册的服务器没有注册邀请：邀请注册页不显示；�
     assert.equal(asked, 1)
   }
 })
+
+test('安全增强页：读开关和确认设备；打开是登记本机（带密码），关闭走确认，批准和拒绝交给本人确认模块', async () => {
+  const calls = []
+  let enabled = false
+  const approvals = {
+    platformSupportsApproval: true,
+    approvalState: async () => ({ key: { protected: enabled, registered: enabled }, items: enabled ? [{ id: 'r1', action: { title: '开启设备远程权限' } }] : [] }),
+    protection: async () => ({ enabled, computers: enabled ? [{ deviceId: 'home-host', name: 'HOME-PC', platform: 'win32' }] : [] }),
+    enroll: async (password, code) => { calls.push(['enroll', password, code]); enabled = true },
+    change: async (path, method) => { calls.push(['change', method, path]); enabled = false; return { enabled: false } },
+    answer: async (id, allow) => { calls.push(['answer', id, allow]) },
+  }
+  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', self: () => 'home-host',
+    deviceToken: async () => 'device', fetch: server({}).fetch, approvals })
+  const states = []
+  const page = manage.security.open(state => states.push(state))
+  const settle = () => new Promise(resolve => setTimeout(resolve, 20))
+  await settle()
+  assert.equal(states.at(-1).enabled, false)
+  assert.deepEqual(states.at(-1).computers, [])
+
+  await page.handle({ type: 'enable', password: 'secret' })
+  assert.deepEqual(calls.shift(), ['enroll', 'secret', undefined])
+  const on = states.at(-1)
+  assert.equal(on.enabled, true); assert.equal(on.notice, '已打开安全增强，这台电脑已登记')
+  assert.deepEqual(on.computers.map(item => item.name), ['HOME-PC']); assert.equal(on.self, 'home-host')
+  assert.equal(on.items[0].id, 'r1')
+
+  await page.handle({ type: 'approve', id: 'r1', allow: true })
+  assert.deepEqual(calls.shift(), ['answer', 'r1', true])
+  await page.handle({ type: 'disable' })
+  assert.deepEqual(calls.shift(), ['change', 'DELETE', '/api/v1/account/protection'])
+  assert.equal(states.at(-1).enabled, false); assert.equal(states.at(-1).notice, '已关闭安全增强')
+})
+
+test('安全增强页：Linux 上只说明要到 Mac 或 Windows 上用', async () => {
+  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device',
+    fetch: server({}).fetch, approvals: { platformSupportsApproval: false } })
+  const states = []
+  manage.security.open(state => states.push(state))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(states.at(-1).supported, false)
+})
