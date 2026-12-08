@@ -204,16 +204,18 @@ test('托盘「服务」页的「打开」：服务走一次性免登录链接�
   assert.equal(asked.length, 3, 'the workbench page needs no link')
 })
 
-test('服务模块的一次性打开链接只认自己服务器的 /app/service-open', async () => {
+test('服务模块的一次性打开链接：认服务器公网地址上的 /app/service-open（电脑可能用 IP 连），别的地址不认', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'linxiq-open-'))
   let reply = { url: 'https://dev.example/app/service-open#' + 't'.repeat(43) }
   const calls = []
-  const services = createServices({ home: dir, server: () => 'https://dev.example', account: () => 'me@example.test', token: async () => 'access',
+  const services = createServices({ home: dir, server: () => 'https://203.0.113.9:20443', account: () => 'me@example.test', token: async () => 'access',
     fetch: async (url, init) => { calls.push([init.method, new URL(url).pathname, JSON.parse(init.body)]); return new Response(JSON.stringify(reply), { status: 200 }) } })
   assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/'), reply.url)
   assert.deepEqual(calls[0], ['POST', '/api/v1/workbench/open', { host: 'opengame-x-dev.linxiq.test' }])
-  reply = { url: 'https://evil.example/app/service-open#x' }
-  assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/'), undefined)
+  for (const url of ['https://dev.example/phish#' + 't'.repeat(43), 'https://dev.example/app/service-open#short', 'http://dev.example/app/service-open#' + 't'.repeat(43), 'javascript:alert(1)', 42]) {
+    reply = { url }
+    assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/'), undefined, String(url))
+  }
   await rm(dir, { recursive: true, force: true })
 })
 

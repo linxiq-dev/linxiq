@@ -275,7 +275,14 @@ export function createServices({ home, server, account, token, log = () => {}, f
      */
     async openLink(url) {
       const { url: link } = await call('POST', '/api/v1/workbench/open', { host: new URL(url).hostname })
-      return typeof link === 'string' && link.startsWith(new URL('/app/service-open#', server()).href) ? link : undefined
+      // The Server's own public address (linxiq.cn:20443), which may not be how this computer reaches it (an IP):
+      // the Worker sends the browser back there, so the page that arms it is there too.
+      let page
+      try { page = new URL(link) } catch { page = undefined }
+      if (page && (page.protocol === 'https:' || page.origin === new URL(server()).origin) && page.pathname === '/app/service-open'
+        && /^#[A-Za-z0-9_-]{43}$/.test(page.hash)) return page.href
+      log(`services: open link: the Server answered something else`)
+      return undefined
     },
     list() {
       load()
