@@ -68,10 +68,18 @@ export function devicesOf(items, mine = () => false) {
       || a.label.localeCompare(b.label, 'zh-CN'))
     return {
       key, name: computer, self, platform: SYSTEMS[host.platform] ?? host.platform ?? '', ...presence(members), clients,
+      ...(systemLine(host.system) ? { system: systemLine(host.system) } : {}),
       ...(shareable ? { share: { deviceId: shareable.deviceId, organizations: (shareable.organizationShares ?? []).map(grant => ({
         organizationId: grant.organizationId, organizationName: grant.organizationName, permissions: grant.permissions })) } } : {}),
     }
   }).sort((a, b) => Number(b.self) - Number(a.self) || Number(b.online) - Number(a.online) || a.name.localeCompare(b.name, 'zh-CN'))
+}
+
+/** What the computer reported it is (PUT /api/v1/device/system), on one line: "macOS 26.5.2 · MacBook Pro · Apple M1 Pro · 16 GB". */
+export function systemLine(system) {
+  if (!system || typeof system !== 'object') return ''
+  return [system.os, system.model, system.cpu, Number.isInteger(system.memoryGB) && system.memoryGB > 0 ? `${system.memoryGB} GB` : '']
+    .filter(value => typeof value === 'string' && value).join(' · ')
 }
 
 /** The code inside an organization invite link (…/app/organizations#invite=<code>) or the code itself. */

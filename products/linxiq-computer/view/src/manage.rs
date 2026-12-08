@@ -151,6 +151,10 @@ impl Manage {
                             let count = device["clients"].as_array().map_or(0, Vec::len);
                             ui.label(RichText::new(format!("· {count} 个客户端")).weak().size(12.0));
                         });
+                        // What the computer reported it is: system, model, processor, memory.
+                        if let Some(system) = device["system"].as_str() {
+                            ui.label(RichText::new(system).weak().size(12.0));
+                        }
                     });
                 });
                 ui.add_space(6.0);

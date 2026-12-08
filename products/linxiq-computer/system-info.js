@@ -3,6 +3,7 @@
  * its version, the processor, the memory and the graphics cards. Looked up once when linxiq starts; a part that cannot
  * be read is left out. The apps on it are not listed (link_computer list_apps reads them when needed).
  */
+import { readFileSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import os from 'node:os'
 
@@ -37,6 +38,27 @@ export function windowsName(release, version = '') {
   return `Windows ${build >= 22000 ? '11' : '10'}${edition ? ` ${edition}` : ''}`
 }
 
+/** Names a board maker leaves unset. */
+const PLACEHOLDER = /^(?:system (?:manufacturer|product name)|to be filled by o\.?e\.?m\.?|default string|not applicable|none|o\.?e\.?m\.?)$/i
+const known = value => typeof value === 'string' && value.trim() && !PLACEHOLDER.test(value.trim()) ? value.trim().replace(/\s+/g, ' ') : undefined
+/** macOS: system_profiler SPHardwareDataType -json → "MacBook Pro (MacBookPro18,3)". */
+export function macModel(json) {
+  const item = JSON.parse(json)?.SPHardwareDataType?.[0] ?? {}
+  const name = known(item.machine_name), id = known(item.machine_model)
+  return name && id ? `${name} (${id})` : name ?? id
+}
+/** Windows: Win32_ComputerSystem Manufacturer and Model → "ASUSTeK COMPUTER INC. ROG Zephyrus G14 GA503QM". */
+export function windowsModel(json) {
+  const item = JSON.parse(json) ?? {}
+  const maker = known(item.Manufacturer), model = known(item.Model)
+  return maker && model ? (model.toLowerCase().startsWith(maker.toLowerCase()) ? model : `${maker} ${model}`) : model ?? maker
+}
+/** Linux: the DMI vendor and product name, where the machine has them (a VM or a container often has none). */
+export function linuxModel(vendor, product) {
+  const maker = known(vendor), model = known(product)
+  return maker && model ? `${maker} ${model}` : model ?? maker
+}
+
 export async function systemInfo({ platform = process.platform, exec = run } = {}) {
   const cpus = os.cpus()
   const info = { arch: os.arch(), cores: cpus.length, memoryGB: Math.round(os.totalmem() / 2 ** 30), ...(cpus[0]?.model ? { cpu: cpus[0].model.trim().replace(/\s+/g, ' ') } : {}) }
@@ -45,6 +67,12 @@ export async function systemInfo({ platform = process.platform, exec = run } = {
     else if (platform === 'darwin') info.os = `macOS ${(await exec('sw_vers', ['-productVersion'])).trim()}`
     else info.os = `${os.type()} ${os.release()}`
   } catch { info.os = `${os.type()} ${os.release()}` }
+  try {
+    const model = platform === 'win32' ? windowsModel(await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer,Model | ConvertTo-Json -Compress']))
+      : platform === 'darwin' ? macModel(await exec('system_profiler', ['SPHardwareDataType', '-json']))
+      : linuxModel(...['sys_vendor', 'product_name'].map(name => { try { return readFileSync(`/sys/devices/virtual/dmi/id/${name}`, 'utf8') } catch { return '' } }))
+    if (model) info.model = model.slice(0, 80)
+  } catch { /* the model is left out */ }
   try {
     info.gpus = platform === 'win32' ? windowsGpus(await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_VideoController | Select-Object Name | ConvertTo-Json -Compress']))
       : platform === 'darwin' ? macGpus(await exec('system_profiler', ['SPDisplaysDataType', '-json']))

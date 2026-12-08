@@ -630,7 +630,25 @@ async function start() {
     const doc = conventions().doc
     return { ...summaryFor(doc), purposes: purposes(doc), pending: Object.keys(doc.proposals).length, count: liveEntries(doc).length }
   }
-  void systemInfo().then(info => { systemCache = info }).catch(() => {})
+  /**
+   * What this computer is, for its details on the web and in linxiq (PUT /api/v1/device/system): the system, the model,
+   * the processor and the memory, once linxiq knows them and each time it is online on a Server again.
+   */
+  async function reportSystem(current = runtime) {
+    // Signed in to an account only (a guest's computer has no details to show).
+    if (LAB || !current || current !== runtime || !systemCache || !settings.server) return
+    const { os: system, model, cpu, memoryGB, arch } = systemCache
+    if (!system) return
+    try {
+      const response = await fetch(new URL('/api/v1/device/system', settings.server), { method: 'PUT', signal: AbortSignal.timeout(10_000),
+        headers: { authorization: `Bearer ${await current.hostAccessToken()}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ os: system, ...(model ? { model } : {}), ...(cpu ? { cpu: cpu.slice(0, 120) } : {}),
+          ...(Number.isInteger(memoryGB) ? { memoryGB } : {}), ...(arch ? { arch } : {}) }) })
+      // A Server from before this report answers 404: nothing to do there.
+      if (!response.ok && response.status !== 404) console.warn(`device system: Remote answered ${response.status}`)
+    } catch (error) { console.warn(`device system: ${error.message}`) }
+  }
+  void systemInfo().then(info => { systemCache = info; void reportSystem() }).catch(() => {})
   const scheduleConventionsSync = (delayMs = 2_000) => { clearTimeout(conventionsTimer); conventionsTimer = setTimeout(() => void syncConventions(), delayMs); conventionsTimer.unref?.() }
   /** Pin the other computers' approval keys (from their own description) and exchange copies with each online one. */
   const syncConventions = () => conventionsSyncing ??= (async () => {
@@ -1427,6 +1445,7 @@ async function start() {
     if (settings.server) {
       refreshToolPermissions(current)
       checkDeviceContinuity(current)
+      void reportSystem(current)
     }
     void assistHost.start()
   }
