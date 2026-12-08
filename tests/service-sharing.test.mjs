@@ -51,3 +51,24 @@ test('关闭安全增强：服务端要确认时，本机已登记就本机签�
     'DELETE /api/v1/account/protection'])
   assert.equal(requests.at(-1)[1], id)
 })
+
+test('经 IP 连接时，确认内容里是服务器自报的地址也认；别的地址不认', async () => {
+  const IP = 'https://121.41.121.29:20443', PUBLIC = 'https://linxiq.cn:20443'
+  const pending = origin => ({ id: '0f1e2d3c-4b5a-4987-a654-3210fedcba98', text: JSON.stringify({ purpose: 'linxiq.remote.approval', version: 1,
+    origin, id: '0f1e2d3c-4b5a-4987-a654-3210fedcba98', expiresAt: 1, userId: 'u', deviceId: 'd',
+    action: { type: 'service.organization.share', serviceId: 's1', organizationId: 'o1' } }) })
+  for (const [stated, ok] of [[PUBLIC, true], [IP, true], ['https://evil.example', false]]) {
+    const signed = []
+    const request = async (url, init = {}) => {
+      const key = `${init.method ?? 'GET'} ${new URL(url).pathname}`
+      if (key === `POST ${PATH}`) return new Response(JSON.stringify(pending(stated)))
+      if (key === 'GET /api/v1/account/devices') return new Response(JSON.stringify({ items: [], serverUrl: PUBLIC }))
+      if (key === `PUT ${PATH}`) { signed.push(JSON.parse(init.body)); return new Response('{}') }
+      return new Response('{}', { status: 404 })
+    }
+    const sharing = createServiceSharing({ home: '/nonexistent', server: () => IP, token: async () => 'device', request,
+      signer: () => ({ sign: async () => ({ sig: 'ab'.repeat(64), key: 'k' }) }) })
+    if (ok) { await sharing.share('s1', 'o1'); assert.equal(signed.length, 1) }
+    else await assert.rejects(sharing.share('s1', 'o1'), /确认内容与请求不一致/)
+  }
+})

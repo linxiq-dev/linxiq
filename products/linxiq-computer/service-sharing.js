@@ -43,10 +43,21 @@ export function createServiceSharing({ home, server, token, request = fetch, sig
     if (!approval) throw new Error('这台电脑不支持本人确认，请在 Mac 或 Windows 上操作')
     return approval
   }
+  /** The Server's own address, as it names itself (its account listing): a computer may reach it by another (an IP). */
+  const named = new Map()
+  async function sameServer(origin, stated) {
+    if (stated === new URL(origin).origin) return true
+    if (!named.has(origin)) {
+      const { serverUrl } = await call(origin, '/api/v1/account/devices?identity=application')
+      if (typeof serverUrl === 'string' && URL.canParse(serverUrl)) named.set(origin, new URL(serverUrl).origin)
+    }
+    return named.get(origin) === stated
+  }
   async function sign(origin, challenge, expected) {
     const parsed = JSON.parse(challenge.text)
-    if (parsed.purpose !== 'linxiq.remote.approval' || parsed.version !== 1 || parsed.origin !== new URL(origin).origin
-      || parsed.id !== challenge.id || Object.entries(expected).some(([name, value]) => parsed.action?.[name] !== value)) {
+    if (parsed.purpose !== 'linxiq.remote.approval' || parsed.version !== 1 || typeof parsed.origin !== 'string'
+      || parsed.id !== challenge.id || Object.entries(expected).some(([name, value]) => parsed.action?.[name] !== value)
+      || !await sameServer(origin, parsed.origin)) {
       throw new Error('灵栖服务器返回的确认内容与请求不一致')
     }
     const approval = localSigner(origin, parsed.userId, parsed.deviceId)

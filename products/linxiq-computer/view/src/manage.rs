@@ -219,8 +219,8 @@ impl Manage {
     /// turning something off, revoking or removing never does.
     fn security(&mut self, ui: &mut Ui, state: &Value, busy: bool) {
         let colors = Palette::get(ui);
-        // 用触控 ID / 用 Windows Hello: a space only beside Latin letters.
-        let hello = if cfg!(target_os = "macos") { "用触控 ID" } else { "用 Windows Hello" };
+        // 用触控 ID / 用 Windows Hello, a space after the Latin letters (要用触控 ID 确认).
+        let hello = if cfg!(target_os = "macos") { "用触控 ID " } else { "用 Windows Hello " };
         if state["supported"] != true {
             panel::card(ui, false, |ui| {
                 ui.label("安全增强要在 Mac 或 Windows 上的灵栖里打开和使用。");
@@ -238,15 +238,7 @@ impl Manage {
                 panel::chip(ui, if enabled { "已打开" } else { "未打开" }, if enabled { Tone::Success } else { Tone::Neutral });
             });
             ui.add_space(4.0);
-            if enabled {
-                ui.label(format!("开启远程终端和文件、分享服务、批准新设备、邀请成员，以及关闭安全增强，都要在已登记的电脑上{hello}确认，Agent 代替不了。"));
-                ui.label(RichText::new("关闭终端或文件、撤销分享、删除设备、移出成员这类收回权限的操作不需要确认。").weak());
-            } else {
-                ui.label("现在所有操作都不需要额外确认，登录了这个账号的 Mac 和 Windows 客户端可以直接改。");
-                ui.label(RichText::new(format!(
-                    "打开后，开启远程终端和文件、分享服务、批准新设备、邀请成员这类放开权限的操作，要在已登记的电脑上{hello}确认，Agent 代替不了；收回权限的操作不受影响。"
-                )).weak());
-            }
+            ui.label(RichText::new(format!("{}开启终端、文件、分享和新设备等操作要{hello}确认。", if enabled { "" } else { "打开后，" })).weak());
             ui.add_space(6.0);
             if !enabled {
                 ui.horizontal_wrapped(|ui| {
@@ -256,7 +248,6 @@ impl Manage {
                         self.send(json!({ "type": "enable", "password": password }));
                     }
                 });
-                ui.label(RichText::new(format!("会把这台电脑登记为确认设备，并{hello}确认一次。")).weak().size(12.0));
                 return;
             }
             // The computers that confirm.
