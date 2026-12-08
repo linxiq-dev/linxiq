@@ -92,6 +92,7 @@ import { createBrowsersPage } from './browsers-window.js'
 import { createConventionsPage } from './conventions-window.js'
 import { createServices } from './services.js'
 import { createServicesPage } from './services-window.js'
+import { createServicesTool, SERVICES_TOOL } from './services-tool.js'
 import { createServiceSharing } from './service-sharing.js'
 import { AgentBrowsers } from './agent-browsers.js'
 import { ownUiGuard } from './own-ui.js'
@@ -990,9 +991,13 @@ async function start() {
     // The tunnel's protocol, this computer's choice (HTTP/2 unless the person picks QUIC or auto).
     protocol: () => settings.services?.protocol ?? 'http2',
     setProtocol: value => { settings.services = { ...settings.services, protocol: value }; writeSettings(settings) } })
+  // link_services: an Agent here keeps this computer's services going (services-tool.js); an organization's or an
+  // assistance's connection never gets it (connectors.js refuses own tools to a grant).
+  connectors.connectors.get('computer').tools.set('services', { name: 'services', description: SERVICES_TOOL.description,
+    inputSchema: SERVICES_TOOL.inputSchema, own: createServicesTool({ services: () => (runtime ? services : undefined) }) })
   control.services = {
     services: () => services.list(),
-    servicePublish: params => services.publish(params ?? {}, { localOnly: true }),
+    servicePublish: params => services.publish(params ?? {}, { localOnly: true, by: { kind: 'cli', name: '命令行' } }),
     serviceRemove: params => services.remove(String(params?.key ?? params?.name ?? '')),
     servicePause: params => services.setPaused(String(params?.key ?? ''), params?.paused === true),
     serviceProtocol: params => services.setProtocol(String(params?.protocol ?? '')),
@@ -1149,7 +1154,8 @@ async function start() {
         },
         /** One MCP message for one connector: `{ connector, message }` → the JSON-RPC response (null for a notification). */
         'link.mcp': async (params, peer) => {
-          const connector = params?.connector, message = params?.message
+          const connector = params?.connector
+          let message = params?.message
           // A browser here (browser:<id>): the same owner switches, pause and record as the desktop.
           if (typeof connector === 'string' && connector.startsWith('browser:')) {
             if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接只开放已授权的电脑工具')
@@ -1159,7 +1165,14 @@ async function start() {
           const target = { kind: 'browser', browser: id, name: browser?.name ?? id, ...(typeof session === 'string' ? { session } : {}) }
             try {
               return await operated(peer, message, target, async op => {
-                const args = message?.params?.arguments ?? {}, calling = message?.method === 'tools/call'
+                const asked = message?.params?.arguments ?? {}, calling = message?.method === 'tools/call'
+                // One of the account's services, opened by the Agent: through a one-use link that lets this browser in
+                // without a linxiq sign-in (services.js agentOpenLink). That page is on linxiq's own Server, which an
+                // Agent may not open by itself: only this link, put here by linxiq, goes there.
+                const serviceLink = calling && asked.action === 'open' && typeof asked.url === 'string' && services
+                  ? await services.agentOpenLink(asked.url).catch(error => { console.warn(`services: agent open link: ${error.message}`); return undefined }) : undefined
+                const args = serviceLink ? { ...asked, url: serviceLink } : asked
+                if (serviceLink) message = { ...message, params: { ...message.params, arguments: args } }
                 // Files of this computer into a page: only when its owner allows files, and only files the person here can read.
                 if (calling && args.action === 'upload') {
                   const checked = await checkUpload(args.files, { filesAllowed: settings.connectors?.computer?.files === true, readable: paths => asPerson('readable', paths, readableFiles) })
@@ -1167,7 +1180,8 @@ async function start() {
                 }
                 // The browser is told who the operator is (its tab group and toolbar badge: name and colour).
                 // linxiq's own pages on this computer's Server (account, devices, sign-in allow) are the person's (the extension refuses them).
-                const protectedPages = { hosts: [...new Set([settings.server, settings.lastServer].flatMap(origin => { try { return [new URL(origin).hostname.toLowerCase()] } catch { return [] } }).concat(LINXIQ_HOSTS))], paths: ['/app'] }
+                const protectedPages = serviceLink ? { hosts: [], paths: [] }
+                  : { hosts: [...new Set([settings.server, settings.lastServer].flatMap(origin => { try { return [new URL(origin).hostname.toLowerCase()] } catch { return [] } }).concat(LINXIQ_HOSTS))], paths: ['/app'] }
                 const withRules = { ...message, params: { ...message.params, _meta: { ...message.params?._meta, 'linxiq.com/protected': protectedPages } } }
                 const sent = op ? { ...withRules, params: { ...withRules.params, _meta: { ...withRules.params._meta, 'linxiq.com/operator': coordinator.browserMeta(op, message.params?._meta?.['linxiq.com/operator']) } } } : withRules
                 const closing = args.action === 'close'

@@ -33,7 +33,7 @@ const TOOLS_TIMEOUT_MS = 6_000
 /** Never ask the Server for the device list more often than this, even when asked to refresh (it rate-limits). */
 const LOOKUP_GAP_MS = 5_000
 /** The connector of each tool name, so a call works while the device list is unavailable. */
-const CONNECTOR_OF = { computer: 'computer', command: 'computer', files: 'computer', browser: 'browser', show_card: 'computer' }
+const CONNECTOR_OF = { computer: 'computer', command: 'computer', files: 'computer', services: 'computer', browser: 'browser', show_card: 'computer' }
 /** show_card keeps DSH's name and target form ("screen:<device>"), so an Agent writes it the same everywhere. */
 const SHOW_CARD = 'show_card'
 const PREFIX = 'link_'

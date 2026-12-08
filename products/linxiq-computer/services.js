@@ -22,7 +22,10 @@ import { cloudflaredBinary, createTunnel, DEFAULT_TUNNEL_PROTOCOL, TUNNEL_PROTOC
 const BEAT_MS = 30_000
 const POLL_MS = 25_000
 const MEMBERSHIP_LEASE_MS = 60_000
-const MAX_SERVICES = 20
+/** Services one computer publishes (the Server's limit too, besides the account's 20). */
+const MAX_SERVICES = 10
+/** How long the account's service hostnames are kept for the Agents' browser (agentOpenLink). */
+const HOSTS_TTL_MS = 60_000
 /** Ports of linxiq itself on this computer (the browser extensions' loopback, the gateway): never a published target. */
 const OWN_PORTS = new Set([47821, 47822, 47823, 47831, 47832, 47833])
 const LOCAL_HOST = /^(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\]|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})$/i
@@ -30,6 +33,7 @@ const MESSAGES = {
   METHOD_NOT_FOUND: '这个灵栖服务器还没有开通服务工作台',
   SERVICE_UNSUPPORTED: '只有登录了灵栖账号的电脑能发布服务',
   SERVICE_LIMIT_REACHED: '已达到上限（每个账号最多 20 个服务、10 台发布的电脑）',
+  SERVICE_DEVICE_LIMIT_REACHED: '这台电脑已经发布了 10 个服务，先移除不用的再发布',
   SERVICE_NOT_FOUND: '没有这个服务',
   SERVICE_LOCAL_TARGET_REQUIRED: '这台服务器只能发布本机回环地址上的服务',
   SERVICE_TARGET_NOT_ALLOWED: '灵栖不允许发布这个转发目标',
@@ -63,6 +67,8 @@ export function createServices({ home, server, account, token, log = () => {}, f
   protocol = () => DEFAULT_TUNNEL_PROTOCOL, setProtocol = () => {} }) {
   let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting, publishing = false
   let membershipUntil = 0, membershipTimer
+  /** The account's service hostnames (agentOpenLink): { at, hosts }. */
+  let accountHosts
   const health = new Map()
   const tunnel = createTunnel({ binary: () => binaryPath, protocol: () => process.env.LINXIQ_TUNNEL_PROTOCOL || protocol(), log })
   let binaryPath
@@ -200,7 +206,8 @@ export function createServices({ home, server, account, token, log = () => {}, f
   }
 
   /** Publishes (or updates) a service: `name` and `url` (the local address). */
-  async function publish({ name, url, key } = {}, { localOnly, submit = call } = {}) {
+  /** `by`: an Agent here ({ kind: 'agent', name }) or the command line ({ kind: 'cli' }); none for the person at the tray. */
+  async function publish({ name, url, key } = {}, { localOnly, submit = call, by } = {}) {
     if (publishing) throw fail('正在发布另一项服务，请稍后再试', 'SERVICE_PUBLISH_BUSY')
     load()
     const label = String(name ?? '').trim()
@@ -208,15 +215,15 @@ export function createServices({ home, server, account, token, log = () => {}, f
     const target = serviceTarget(url, { localOnly })
     let item = items.find(entry => (key && entry.key === key) || entry.name === label)
     if (!item) {
-      if (items.length >= MAX_SERVICES) throw fail(MESSAGES.SERVICE_LIMIT_REACHED, 'SERVICE_LIMIT_REACHED')
-      item = { key: keyFor(label, new Set(items.map(entry => entry.key))), name: label, target }
+      if (items.length >= MAX_SERVICES) throw fail(MESSAGES.SERVICE_DEVICE_LIMIT_REACHED, 'SERVICE_DEVICE_LIMIT_REACHED')
+      item = { key: keyFor(label, new Set(items.map(entry => entry.key))), name: label, target, ...(by ? { by } : {}) }
     }
     const scope = loadedFrom
     publishing = true
     try {
       await ensure()
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
-      const published = await submit('PUT', `/api/v1/services/items/${item.key}`, { name: label, target })
+      const published = await submit('PUT', `/api/v1/services/items/${item.key}`, { name: label, target, ...(item.by ? { by: item.by } : {}) })
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
       if (item.id && item.target !== target) gateway.revoke(item.id)
       Object.assign(item, { name: label, target, id: published.id, host: published.host, url: published.url, at: Date.now() })
@@ -257,7 +264,8 @@ export function createServices({ home, server, account, token, log = () => {}, f
   function view(item) {
     const found = remote.get(item.key), checked = health.get(item.key)
     const status = !item.id ? 'pending' : found?.disabled ? 'disabled' : found?.paused ? 'paused' : checked && !checked.ok ? 'app-down' : tunnel.status().connections > 0 ? 'online' : 'connecting'
-    return { key: item.key, name: item.name, target: item.target, ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}) }
+    return { key: item.key, name: item.name, target: item.target, ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
+      ...(item.by ? { by: item.by } : {}) }
   }
 
   return {
@@ -283,6 +291,21 @@ export function createServices({ home, server, account, token, log = () => {}, f
         && /^#[A-Za-z0-9_-]{43}$/.test(page.hash)) return page.href
       log(`services: open link: the Server answered something else`)
       return undefined
+    },
+    /**
+     * An Agent's browser here opening `url`: a one-use link when it is one of the account's services (its own or one
+     * shared with it; hostnames read from the workbench at most once a minute), else undefined.
+     */
+    async agentOpenLink(url) {
+      let address
+      try { address = new URL(String(url)) } catch { return undefined }
+      if (address.protocol !== 'https:') return undefined
+      if (!accountHosts || Date.now() - accountHosts.at > HOSTS_TTL_MS) {
+        const list = await call('GET', '/api/v1/workbench/services')
+        const hosts = [...(list.items ?? []), ...(list.shared ?? [])].flatMap(item => { try { return [new URL(item.url).hostname] } catch { return [] } })
+        accountHosts = { at: Date.now(), hosts: new Set(hosts) }
+      }
+      return accountHosts.hosts.has(address.hostname) ? this.openLink(address.href) : undefined
     },
     list() {
       load()

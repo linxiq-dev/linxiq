@@ -219,6 +219,53 @@ test('服务模块的一次性打开链接：认服务器公网地址上的 /app
   await rm(dir, { recursive: true, force: true })
 })
 
+test('Agent 的服务工具：发布本机应用并记下是哪个 Agent，暂停、恢复、移除；每台电脑最多 10 个，局域网地址不行', async t => {
+  const { createServicesTool, agentName } = await import('../products/linxiq-computer/services-tool.js')
+  const home = await mkdtemp(join(tmpdir(), 'linxiq-services-tool-'))
+  const connector = join(home, 'fake-cloudflared')
+  await writeFile(connector, '#!/bin/sh\nsleep 30\n'); await chmod(connector, 0o755)
+  process.env.LINXIQ_CLOUDFLARED = connector
+  const calls = []
+  const fetch = async (url, init = {}) => {
+    const { pathname } = new URL(url), method = init.method ?? 'GET', body = init.body ? JSON.parse(init.body) : undefined
+    calls.push([method, pathname, body])
+    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json({ deviceHost: 'd-1-dev.linxiq.test', tunnelToken: 'run-token', edgeKey: RAW, domain: 'linxiq.test' })
+    if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) { const key = pathname.split('/').pop(); return Response.json({ key, id: `svc-${key}`, name: body.name, host: `${key}-x-dev.linxiq.test`, url: `https://${key}-x-dev.linxiq.test/`, version: 1, paused: false, disabled: false }) }
+    if (method === 'PATCH') return Response.json({ key: pathname.split('/').pop(), id: 'svc-1', paused: body.paused, disabled: false, version: 2 })
+    if (method === 'DELETE') return Response.json({ status: 'removed' })
+    if (method === 'GET' && pathname === '/api/v1/workbench/services') return Response.json({ items: [{ url: 'https://web-x-dev.linxiq.test/' }], shared: [{ url: 'https://friend-y-dev.linxiq.test/' }] })
+    if (method === 'POST' && pathname === '/api/v1/workbench/open') return Response.json({ url: 'https://dev.example/app/service-open#' + 't'.repeat(43) })
+    if (pathname === '/api/v1/services/device') { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: [] }) }
+    if (pathname === '/api/v1/services/heartbeat') return Response.json({ status: 'ok' })
+    throw new Error(`unexpected ${method} ${pathname}`)
+  }
+  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch })
+  t.after(async () => { services.close(); delete process.env.LINXIQ_CLOUDFLARED; await rm(home, { recursive: true, force: true }) })
+  const tool = createServicesTool({ services: () => services })
+  const run = (args, caller = { name: 'MacBook-claude-code', assistant: 'Claude Code' }) => tool({ args, options: { caller } }).then(result => JSON.parse(result.text))
+
+  assert.equal(agentName({ name: 'MacBook-codex' }), 'MacBook-codex')
+  const published = await run({ action: 'publish', name: 'web', url: 'http://127.0.0.1:3000' })
+  assert.deepEqual(published.by, { kind: 'agent', name: 'Claude Code' })
+  assert.deepEqual(calls.find(([method, path]) => method === 'PUT' && path === '/api/v1/services/items/web')[2], { name: 'web', target: 'http://127.0.0.1:3000', by: { kind: 'agent', name: 'Claude Code' } })
+  await assert.rejects(run({ action: 'publish', name: 'router', url: 'http://192.168.1.1' }), /本机|127\.0\.0\.1|localhost/)
+  assert.equal((await run({ action: 'list' })).items[0].by.name, 'Claude Code')
+  assert.equal((await run({ action: 'pause', name: 'web' })).key, 'web')
+  assert.equal((await run({ action: 'resume', key: 'web' })).key, 'web')
+  await assert.rejects(run({ action: 'pause' }), /key 或 name/)
+  await assert.rejects(run({ action: 'share', name: 'web' }), /action/)
+  for (let i = 1; i < 10; i++) await run({ action: 'publish', name: `app${i}`, url: `http://127.0.0.1:${3000 + i}` })
+  await assert.rejects(run({ action: 'publish', name: 'app10', url: 'http://127.0.0.1:3010' }), error => error.code === 'SERVICE_DEVICE_LIMIT_REACHED')
+  assert.deepEqual(await run({ action: 'remove', name: 'web' }), { removed: 'web' })
+  await assert.rejects(createServicesTool({ services: () => undefined })({ args: { action: 'list' } }), /没有登录/)
+
+  // The Agents' browser: the account's services (its own, shared with it) through a one-use link; other sites as they are.
+  assert.match(await services.agentOpenLink('https://friend-y-dev.linxiq.test/page'), /\/app\/service-open#t{43}$/)
+  assert.equal(await services.agentOpenLink('https://example.com/'), undefined)
+  assert.equal(await services.agentOpenLink('http://web-x-dev.linxiq.test/'), undefined)
+  assert.equal(calls.filter(([method, path]) => method === 'GET' && path === '/api/v1/workbench/services').length, 1, 'the hostnames are kept a minute')
+})
+
 test('隧道默认用 HTTP/2；改协议后用新协议重连，并读出实际连上的协议和机房', async () => {
   const { createTunnel } = await import('../products/linxiq-computer/service-tunnel.js')
   const { EventEmitter } = await import('node:events')

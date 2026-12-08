@@ -69,6 +69,15 @@ that waits for a long job is better than many short polls.
 Read, write, list, move and delete files on that computer with the person's rights; see the tool's own description
 for the operations it offers.
 
+## link_services
+
+The web services that computer publishes through linxiq's service workbench: an app running there
+(`http://127.0.0.1:<port>`) becomes an https address only the account opens.
+`list` · `publish {name, url}` (also changes one, by the same name or `key`) · `pause` / `resume` / `remove {key | name}`.
+Only that computer's own addresses; at most 10 services per computer; the person's workbench shows you as the publisher.
+Open one with `link_browser` `open` and its https address: it goes in without a linxiq sign-in. Sharing a service
+with other people, and publishing an address of another machine on the LAN, are the person's: ask your user.
+
 ## show_card
 
 `{ target: "screen:<computer>", … }` — `catalog: true` first; then publish a card with `id` and `tree`, update with

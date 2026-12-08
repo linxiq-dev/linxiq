@@ -88,7 +88,12 @@ impl Services {
                                 ui.label(RichText::new(host).color(colors.accent).size(12.5)).on_hover_text(url);
                             }
                             let target = item["target"].as_str().unwrap_or("");
-                            let detail = match item["error"].as_str() { Some(error) => format!("→ {target}（{error}）"), None => format!("→ {target}") };
+                            let by = match (item["by"]["kind"].as_str(), item["by"]["name"].as_str()) {
+                                (Some("agent"), Some(name)) => format!(" · 由 {name} 发布"),
+                                (Some("cli"), _) => " · 用命令行发布".to_string(),
+                                _ => String::new(),
+                            };
+                            let detail = match item["error"].as_str() { Some(error) => format!("→ {target}（{error}）{by}"), None => format!("→ {target}{by}") };
                             ui.label(RichText::new(detail).weak().size(12.0));
                             ui.horizontal(|ui| {
                                 if let Some(url) = item["url"].as_str() {
