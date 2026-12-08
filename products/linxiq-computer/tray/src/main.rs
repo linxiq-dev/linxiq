@@ -763,7 +763,7 @@ fn view(runtime: Runtime, status: &Option<Value>) -> View {
             }
             let blocked: Vec<&str> = s["blocked"].as_array().map(|list| list.iter().filter_map(|b| b["name"].as_str()).collect()).unwrap_or_default();
             if !blocked.is_empty() && !paused {
-                v.activity = format!("已断开 {}，10 分钟内拒绝重连", blocked.join("、"));
+                v.activity = format!("已断开 {}", blocked.join("、"));
             }
             let watching: Vec<String> = s["views"].as_array().map(|list| list.iter().map(|w| {
                 let name = w["name"].as_str().unwrap_or("主控");

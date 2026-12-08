@@ -14,8 +14,9 @@
  *                  never arguments or results (no typed text, no page content)
  *
  * Pausing stops desktop control without dropping unrelated shared-service connections.
- * Disconnecting drops the current controllers and refuses their calls for BLOCK_MS (a controller
- * reconnects by itself, so dropping alone would change nothing); unblock or resuming lifts it.
+ * Disconnecting drops the current controllers; they may connect again at once, and the next call of
+ * each is told that the person here disconnected it (no block: it was ten minutes once, and people
+ * then could not get back in). A block from an older runtime is still lifted by unblock or resuming.
  * Changing a switch updates the owner settings and the live tool map.
  */
 import { createServer, connect as connectSocket } from 'node:net'
@@ -34,7 +35,6 @@ export const RESTART_EXIT = 75
 export const SIGNED_OUT_EXIT = 2
 const AUDIT_LIMIT = 5 * 1024 * 1024
 const ACTIVE_MS = 15_000
-export const BLOCK_MS = 10 * 60_000
 
 function opensDesktopHud(call) {
   const args = call.arguments ?? {}
@@ -203,15 +203,18 @@ export class OwnerControl {
   }
 
   async disconnect() {
-    // Assistances end with it: once the block runs out they could otherwise come back.
+    // Assistances end with it (their grant is gone; they ask again to come back).
     await this.assist?.actions.end().catch(() => {})
     const runtime = this.runtime()
     const peers = runtime?.hostStatus().connectedClients ?? []
-    const until = Date.now() + BLOCK_MS
-    for (const peer of peers) this.blocked.set(peer.deviceId, { name: peer.name || peer.deviceId.slice(0, 8), until })
+    const now = Date.now()
+    // Not a block: a controller may connect again at once. Its next call is not run, so its Agent learns that the
+    // person here disconnected it (as after 终止远控) instead of carrying on unaware; calls after that work again.
+    this.endedBy = undefined
+    for (const peer of peers) this.ended.set(peer.deviceId, now)
     for (const peer of peers) await runtime.connections.revoke(peer.deviceId).catch(() => {})
-    for (const peer of peers) this.audit({ at: new Date().toISOString(), event: 'disconnected-by-owner', peer: peer.deviceId, peerName: peer.name, blockedUntil: new Date(until).toISOString() })
-    return { disconnected: peers.length, blockedUntil: until }
+    for (const peer of peers) this.audit({ at: new Date(now).toISOString(), event: 'disconnected-by-owner', peer: peer.deviceId, peerName: peer.name })
+    return { disconnected: peers.length }
   }
 
   resetConnections() {

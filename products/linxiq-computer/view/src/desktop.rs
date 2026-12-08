@@ -915,30 +915,41 @@ impl Desktop {
                 .layout(Layout::top_down(Align::Min)),
         );
         rail.set_clip_rect(sidebar);
-        rail.spacing_mut().item_spacing.y = 3.0;
-        if panel::nav_button(&mut rail, Icon::Back, "返回设备", false).clicked() {
-            self.switch_page("devices");
-        }
-        rail.add_space(15.0);
-        for (key, label, icon) in SECTIONS {
-            if key == "browsers" && state["browserAvailable"] != true {
-                continue;
-            }
-            if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "services") && !signed_in(status) {
-                continue;
-            }
-            // The service workbench: only where the account's Server has it.
-            if key == "services" && state["services"] != true {
-                continue;
-            }
-            // A Server with open signup has no signup invites (organization invites are under 组织).
-            if key == "invites" && state["invites"] == false {
-                continue;
-            }
-            let selected = self.page == key || (key == "access" && self.page == "connections");
-            if panel::nav_button(&mut rail, icon, label, selected).clicked() {
-                self.switch_page(key);
-            }
+        // The pages scroll when the window is shorter than their list (a small screen, a large scale).
+        let mut picked: Option<&'static str> = None;
+        let page = self.page.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("settings_navigation_scroll")
+            .auto_shrink([false, false])
+            .show(&mut rail, |rail| {
+                rail.spacing_mut().item_spacing.y = 3.0;
+                if panel::nav_button(rail, Icon::Back, "返回设备", false).clicked() {
+                    picked = Some("devices");
+                }
+                rail.add_space(15.0);
+                for (key, label, icon) in SECTIONS {
+                    if key == "browsers" && state["browserAvailable"] != true {
+                        continue;
+                    }
+                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "services") && !signed_in(status) {
+                        continue;
+                    }
+                    // The service workbench: only where the account's Server has it.
+                    if key == "services" && state["services"] != true {
+                        continue;
+                    }
+                    // A Server with open signup has no signup invites (organization invites are under 组织).
+                    if key == "invites" && state["invites"] == false {
+                        continue;
+                    }
+                    let selected = page == key || (key == "access" && page == "connections");
+                    if panel::nav_button(rail, icon, label, selected).clicked() {
+                        picked = Some(key);
+                    }
+                }
+            });
+        if let Some(key) = picked {
+            self.switch_page(key);
         }
 
         // Each content pane needs its own vertical layout even though the sidebar sits beside it.
