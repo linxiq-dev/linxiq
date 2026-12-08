@@ -193,7 +193,7 @@ linxiq $version
 将 linxiq.app 拖到 Applications（应用程序）中，然后打开。菜单栏里的 linxiq 图标提供登录和远程桌面。
 这台 Mac 要作为被控端时，请在菜单栏中按需授予屏幕录制和辅助功能权限。
 
-这个安装包$signature首次打开若遇到系统提示，可核对官网来源与校验和后参考 Apple 的说明。
+这个安装包${signature}首次打开若遇到系统提示，可核对官网来源与校验和后参考 Apple 的说明。
 https://support.apple.com/zh-cn/102445
 INSTRUCTIONS
   final="$out/linxiq-$version-macos-$arch.dmg"
