@@ -9,10 +9,10 @@
 
 /**
  * @param {{ list: () => object, publish: (request: object) => Promise<object>, remove: (key: string) => Promise<object>, protocol: (value: string) => object,
- *   workbench: () => string | undefined, open: (url: string) => void, log?: (line: string) => void,
+ *   workbench: () => string | undefined, open: (url: string) => void, openLink?: (url: string) => Promise<string | undefined>, log?: (line: string) => void,
  *   sharing?: ReturnType<import('./service-sharing.js').createServiceSharing>, canShare?: () => boolean }} options
  */
-export function createServicesPage({ list, publish, remove, protocol, workbench, open, log = () => {}, sharing, canShare = () => false }) {
+export function createServicesPage({ list, publish, remove, protocol, workbench, open, openLink, log = () => {}, sharing, canShare = () => false }) {
   let busy = null, notice, error
 
   function page(send) {
@@ -46,7 +46,13 @@ export function createServicesPage({ list, publish, remove, protocol, workbench,
     async function handle(m) {
       if (m?.type === 'refresh') { await refresh(true); return }
       // Only a page of this workbench or of a published service: the view sends what it was given.
-      if (m?.type === 'open' && typeof m.url === 'string' && /^https:\/\//.test(m.url)) { open(m.url); return }
+      if (m?.type === 'open' && typeof m.url === 'string' && /^https:\/\//.test(m.url)) {
+        // A service opens through a one-use link that signs this computer's browser in to it (no web sign-in); the plain
+        // address when the Server has none (an older one) or says no. The workbench page opens as it is.
+        if (!openLink || m.url === workbench()) { open(m.url); return }
+        const link = await openLink(m.url).catch(problem => { log(`services: open link: ${problem.message}`); return undefined })
+        open(link ?? m.url); return
+      }
       if (busy) return
       if (m?.type === 'publish' && typeof m.name === 'string' && typeof m.url === 'string') {
         await run('正在发布（第一次要建隧道、下载 Cloudflare 连接器，可能要一两分钟）…', () => publish({ name: m.name, url: m.url }), item => `已发布「${item.name}」，地址在下面的列表里`)

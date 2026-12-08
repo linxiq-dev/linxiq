@@ -269,6 +269,14 @@ export function createServices({ home, server, account, token, log = () => {}, f
     publish,
     remove,
     setPaused,
+    /**
+     * The 打开 button: a one-use link (POST /api/v1/workbench/open) that lets this computer's browser into the service
+     * without the web sign-in; undefined when the Server gave something else.
+     */
+    async openLink(url) {
+      const { url: link } = await call('POST', '/api/v1/workbench/open', { host: new URL(url).hostname })
+      return typeof link === 'string' && link.startsWith(new URL('/app/service-open#', server()).href) ? link : undefined
+    },
     list() {
       load()
       return { items: items.map(view), tunnel: tunnel.status(), protocols: TUNNEL_PROTOCOLS, ...(publisher ? { deviceHost: publisher.deviceHost } : {}) }

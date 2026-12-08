@@ -1013,7 +1013,7 @@ async function start() {
     canShare: () => runtime && accountManage.organizationServicesAvailable(),
     // The workbench of the account's Remote (only where it has one: /api/v1/auth/methods says services).
     workbench: () => runtime && accountManage.servicesAvailable() ? new URL('/app/services', remoteServer()).href : undefined,
-    open: openInBrowser, log: line => console.log(line),
+    open: openInBrowser, openLink: url => services.openLink(url), log: line => console.log(line),
   })
   // Remote assistance here (assist.js): the device code, the temporary password, invites, who assists now.
   // Above the other windows while someone asks to connect or assists here (assist-banner.js).

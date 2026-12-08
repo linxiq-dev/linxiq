@@ -180,6 +180,43 @@ test('托盘「服务」页：发布、移除、打开工作台；没有工作�
   assert.equal(states.at(-1).available, false)
 })
 
+test('托盘「服务」页的「打开」：服务走一次性免登录链接，要不到就打开原地址；工作台照常打开', async () => {
+  const { createServicesPage } = await import('../products/linxiq-computer/services-window.js')
+  const opened = [], asked = []
+  let answer = 'https://dev.example/app/service-open#' + 't'.repeat(43)
+  const page = createServicesPage({
+    list: () => ({ items: [] }), publish: async () => ({}), remove: async () => ({}),
+    workbench: () => 'https://dev.example/app/services', open: url => opened.push(url),
+    openLink: async url => { asked.push(url); if (answer instanceof Error) throw answer; return answer },
+  })
+  const view = page.open(() => {})
+  await view.handle({ type: 'open', url: 'https://opengame-x-dev.linxiq.test/' })
+  assert.deepEqual(asked, ['https://opengame-x-dev.linxiq.test/'])
+  assert.equal(opened.at(-1), answer)
+  answer = new Error('SERVICE_PAUSED')
+  await view.handle({ type: 'open', url: 'https://opengame-x-dev.linxiq.test/' })
+  assert.equal(opened.at(-1), 'https://opengame-x-dev.linxiq.test/')
+  answer = undefined
+  await view.handle({ type: 'open', url: 'https://opengame-x-dev.linxiq.test/' })
+  assert.equal(opened.at(-1), 'https://opengame-x-dev.linxiq.test/')
+  await view.handle({ type: 'open', url: 'https://dev.example/app/services' })
+  assert.equal(opened.at(-1), 'https://dev.example/app/services')
+  assert.equal(asked.length, 3, 'the workbench page needs no link')
+})
+
+test('服务模块的一次性打开链接只认自己服务器的 /app/service-open', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'linxiq-open-'))
+  let reply = { url: 'https://dev.example/app/service-open#' + 't'.repeat(43) }
+  const calls = []
+  const services = createServices({ home: dir, server: () => 'https://dev.example', account: () => 'me@example.test', token: async () => 'access',
+    fetch: async (url, init) => { calls.push([init.method, new URL(url).pathname, JSON.parse(init.body)]); return new Response(JSON.stringify(reply), { status: 200 }) } })
+  assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/'), reply.url)
+  assert.deepEqual(calls[0], ['POST', '/api/v1/workbench/open', { host: 'opengame-x-dev.linxiq.test' }])
+  reply = { url: 'https://evil.example/app/service-open#x' }
+  assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/'), undefined)
+  await rm(dir, { recursive: true, force: true })
+})
+
 test('隧道默认用 HTTP/2；改协议后用新协议重连，并读出实际连上的协议和机房', async () => {
   const { createTunnel } = await import('../products/linxiq-computer/service-tunnel.js')
   const { EventEmitter } = await import('node:events')
