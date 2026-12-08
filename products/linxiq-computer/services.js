@@ -50,7 +50,7 @@ export function serviceTarget(text, { localOnly = false } = {}) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw fail('只能发布 http 或 https 地址', 'INVALID_ARGUMENT')
   if (!LOCAL_HOST.test(url.hostname)) throw fail('只能发布这台电脑（127.0.0.1、localhost）或局域网里的地址', 'INVALID_ARGUMENT')
   if (localOnly && !/^(?:127\.|localhost$|\[::1\]$)/i.test(url.hostname)) {
-    throw fail('命令行只允许发布本机服务。请在桌面客户端确认局域网地址。', 'SERVICE_LOCAL_TARGET_REQUIRED')
+    throw fail('这里只能发布这台电脑自己的地址（127.0.0.1、localhost）；局域网里其他设备的地址，请本人在灵栖的「服务」里发布并确认。', 'SERVICE_LOCAL_TARGET_REQUIRED')
   }
   const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80))
   if (OWN_PORTS.has(port) && /^(?:127\.|localhost|\[::1\])/.test(url.hostname)) throw fail('这是灵栖自己用的端口，不能发布', 'INVALID_ARGUMENT')

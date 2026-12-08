@@ -32,7 +32,7 @@ test('服务地址只能是本机或局域网，不能是灵栖自己的端口',
   assert.equal(serviceTarget('127.0.0.1:3000'), 'http://127.0.0.1:3000')
   assert.equal(serviceTarget('http://localhost:8765/'), 'http://localhost:8765')
   assert.equal(serviceTarget('https://192.168.1.20:8443'), 'https://192.168.1.20:8443')
-  assert.throws(() => serviceTarget('https://192.168.1.20:8443', { localOnly: true }), /只允许发布本机/)
+  assert.throws(() => serviceTarget('https://192.168.1.20:8443', { localOnly: true }), /只能发布这台电脑自己的地址/)
   for (const bad of ['http://example.com:3000', 'http://8.8.8.8', 'ftp://127.0.0.1:21', 'http://127.0.0.1:47821', 'http://user:pw@127.0.0.1:3000', 'nonsense value']) {
     assert.throws(() => serviceTarget(bad), /只能|端口|格式/, bad)
   }
