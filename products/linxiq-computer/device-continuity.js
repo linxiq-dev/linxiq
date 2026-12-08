@@ -76,5 +76,36 @@ export async function bindDeviceContinuity({ home, server, accessToken, signal, 
   const signature = await key.sign(challenge)
   const { physicalDeviceId } = await api('confirm', { challenge, signature, ...(replace ? { password } : {}) })
   if (typeof physicalDeviceId !== 'string' || !idFormat.test(physicalDeviceId)) throw new Error('Remote returned an invalid physical device ID')
+  rememberRefreshKey(home, server, digest(server + '\0' + scope))
   return { physicalDeviceId, protection: key.protection }
+}
+
+/** Which key of this computer each Server bound (device-keys/refresh-keys.json): its credentials' refreshes sign with it. */
+const REFRESH_KEYS = 'refresh-keys.json'
+function rememberRefreshKey(home, server, name) {
+  mkdirSync(join(home, 'device-keys'), { mode: 0o700, recursive: true })
+  const path = join(home, 'device-keys', REFRESH_KEYS)
+  let names = {}
+  try { names = JSON.parse(readFileSync(path, 'utf8')) } catch { names = {} }
+  names = { ...(names && typeof names === 'object' ? names : {}), [new URL(server).origin]: name }
+  writeFileSync(path, JSON.stringify(names, null, 2) + '\n', { mode: 0o600 })
+}
+
+/**
+ * The runtime's refresh prover (linxiq-remote setRefreshProver): signs a credential's refresh with the key the Server
+ * bound for this computer, so a credential copied off it does not refresh elsewhere (the Server keeps that key for it
+ * after its first signed refresh). Undefined where this computer has no key bound for that Server, or the key is gone.
+ * `home` is the computer's own (an Agent's runtime under agents/<name> signs with it too).
+ */
+export function createRefreshProver(home, { keyProvider = deviceKey } = {}) {
+  return async ({ serverUrl, deviceId, refreshToken }) => {
+    let origin, names
+    try { origin = new URL(serverUrl).origin; names = JSON.parse(readFileSync(join(home, 'device-keys', REFRESH_KEYS), 'utf8')) } catch { return undefined }
+    const name = typeof names?.[origin] === 'string' && /^[a-f\d]{64}$/.test(names[origin]) ? names[origin] : undefined
+    if (!name || !['.se', '.pk8'].some(suffix => existsSync(join(home, 'device-keys', name + suffix)))) return undefined
+    const key = await keyProvider(home, name)
+    const at = Date.now()
+    const message = 'linxiq-device-v1.' + createHash('sha256').update(`linxiq-refresh-v1\0${deviceId}\0${refreshToken}\0${at}`).digest('base64url')
+    return { at, signature: await key.sign(message) }
+  }
 }

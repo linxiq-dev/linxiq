@@ -55,6 +55,7 @@ import {
   RpcError,
   SafeLogger,
   ServerCredentialStore,
+  setRefreshProver,
   serverStorageDirectory,
 } from 'linxiq-remote'
 import { ASSIST_CAPABILITY, ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
@@ -111,7 +112,7 @@ import { createAccountManage } from './account-manage.js'
 import { createAssistHost } from './assist.js'
 import { createAssistBanner } from './assist-banner.js'
 import { assistCredentials, assistMessage, endAssist, incomingInvites, redeemAssist } from './assist-client.js'
-import { bindDeviceContinuity } from './device-continuity.js'
+import { bindDeviceContinuity, createRefreshProver } from './device-continuity.js'
 import { InputLock } from './input-lock.js'
 import { setForegroundGuard } from '../../core/sdk/desktop/index.js'
 import { jevConfigFile } from '../../core/sdk/device/jev-settings.js'
@@ -146,6 +147,9 @@ if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--a
 const AGENT_COMMANDS = ['connect', 'mcp', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update']
 if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.join(', ')}`); process.exit(2) }
 const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
+// Every credential this process refreshes is signed with this computer's hardware key (device-continuity.js), also
+// in an Agent's runtime: a credential copied off this computer does not refresh anywhere else.
+setRefreshProver(createRefreshProver(baseHome))
 // Keep the user's decision config environment before switching driver state to this runtime's home. A runtime that
 // `daemon` starts inherits the switched DSH_HOME, so the person's own is handed on in LINXIQ_PERSON_DSH_HOME.
 if (process.env.LINXIQ_PERSON_DSH_HOME === undefined) process.env.LINXIQ_PERSON_DSH_HOME = process.env.DSH_HOME ?? ''
