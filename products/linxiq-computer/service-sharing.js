@@ -127,6 +127,9 @@ export function createServiceSharing({ home, server, token, request = fetch, sig
       return { value: result.token ? new URL(`/app/s/${encodeURIComponent(result.token)}`, origin).href : result.code,
         label: kind === 'link' ? '分享链接' : '一次性授权码' }
     },
+    /** Another computer's service, through the workbench: pause or resume (paused), rename (name). */
+    updateService: (serviceId, patch) => guarded(server(), `/api/v1/workbench/services/${encodeURIComponent(serviceId)}`, 'PATCH', patch),
+    removeService: serviceId => guarded(server(), `/api/v1/workbench/services/${encodeURIComponent(serviceId)}`, 'DELETE'),
     async revokePersonal(serviceId, type, id) {
       return guarded(server(), `/api/v1/workbench/services/${encodeURIComponent(serviceId)}/${type}/${encodeURIComponent(id)}`, 'DELETE')
     },

@@ -1,5 +1,6 @@
-//! The service workbench on this computer (services-window.js, services.js): its web services published through
-//! Cloudflare, and the account's services that can be shared with organizations.
+//! 服务 on the home page beside 设备 (services-window.js, services.js): the account's web services as cards, as the
+//! web workbench shows them — those of this computer and of its others, then those shared with it — publishing one
+//! from this computer (its own or a LAN address, with a page and its parameters), opening, sharing, pausing, removing.
 use crate::manage::{divider, feedback, line};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette, Tone};
 use crate::stream::emit;
@@ -11,23 +12,103 @@ pub struct Services {
     state: Option<Value>,
     name: String,
     address: String,
+    /// The publish form, opened by 发布服务 (always shown while there is nothing published).
+    form: bool,
     /// The service whose removal waits for a second click.
     confirm: Option<String>,
+    /// The card whose sharing is open.
+    expanded: Option<String>,
     selected_organization: Option<(String, String)>,
 }
 
 const PROTOCOLS: [(&str, &str); 3] = [("http2", "HTTP/2（推荐）"), ("auto", "自动（先试 QUIC）"), ("quic", "QUIC")];
+const CARD_MIN_WIDTH: f32 = 300.0;
+const GAP: f32 = 12.0;
 
 /// The status chip: 在线, 正在连接, 应用未响应…
 fn status(value: &str) -> (&'static str, Tone) {
     match value {
         "online" => ("在线", Tone::Success),
-        "connecting" => ("正在连接", Tone::Accent),
+        "connecting" | "starting" => ("正在连接", Tone::Accent),
         "app-down" => ("应用未响应", Tone::Warning),
+        "offline" => ("电脑离线", Tone::Neutral),
         "paused" => ("已暂停", Tone::Neutral),
         "disabled" => ("已停用", Tone::Warning),
         _ => ("发布中", Tone::Neutral),
     }
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or("")
+}
+
+fn host_of(url: &str) -> &str {
+    url.trim_start_matches("https://").split('/').next().unwrap_or("")
+}
+
+/// One card: a service of the account (from its workbench), with this computer's own copy when it publishes it here.
+struct Card {
+    /// The workbench's record (id, grants, shares, organizations), when the Remote gave one.
+    owned: Option<Value>,
+    /// This computer's record (key, target, entry), when it publishes the service.
+    local: Option<Value>,
+}
+
+impl Card {
+    fn get(&self, key: &str) -> &Value {
+        let owned = self.owned.as_ref().map(|value| &value[key]).filter(|value| !value.is_null());
+        owned.or_else(|| self.local.as_ref().map(|value| &value[key])).unwrap_or(&Value::Null)
+    }
+    fn id(&self) -> String {
+        self.owned.as_ref().and_then(|value| value["id"].as_str()).map(str::to_owned)
+            .or_else(|| self.local.as_ref().map(|value| format!("local:{}", text(value, "key"))))
+            .unwrap_or_default()
+    }
+}
+
+/// Cards side by side, as many as fit at `CARD_MIN_WIDTH` each; one under the other in a narrow window. Each card has
+/// a cell of its own width (what it holds wraps inside it), and a row is as tall as its tallest card.
+fn grid<T>(ui: &mut egui::Ui, salt: &str, items: &[T], mut draw: impl FnMut(&mut egui::Ui, &T)) {
+    let width = ui.available_width();
+    let columns = (((width + GAP) / (CARD_MIN_WIDTH + GAP)).floor() as usize).max(1);
+    let card_width = ((width - GAP * (columns as f32 - 1.0)) / columns as f32).floor();
+    for (row_index, row) in items.chunks(columns).enumerate() {
+        let top = ui.cursor().min;
+        let mut height: f32 = 0.0;
+        for (column, item) in row.iter().enumerate() {
+            let cell = egui::Rect::from_min_size(egui::pos2(top.x + column as f32 * (card_width + GAP), top.y), egui::vec2(card_width, 100_000.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().id_salt((salt, row_index, column)).max_rect(cell).layout(Layout::top_down(Align::Min)));
+            child.set_width(card_width);
+            draw(&mut child, item);
+            height = height.max(child.min_rect().height());
+        }
+        ui.allocate_space(egui::vec2(width, height));
+        ui.add_space(GAP);
+    }
+}
+
+/// In a row of actions that wraps: a new line before `label` when it no longer fits (link_action and copy_action are
+/// drawn in a scope of their own, which egui's own wrapping cannot measure). `extra` is the room beside the text.
+fn room(ui: &mut egui::Ui, label: &str, extra: f32) {
+    let width = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), egui::Color32::WHITE).size().x + extra;
+    if width > ui.available_size_before_wrap().x {
+        ui.end_row();
+    }
+}
+/// link_action in a row that wraps.
+fn action(ui: &mut egui::Ui, label: &str, tone: ActionTone, enabled: bool) -> egui::Response {
+    room(ui, label, 20.0);
+    panel::link_action(ui, label, tone, enabled)
+}
+/// copy_action in a row that wraps.
+fn copy(ui: &mut egui::Ui, label: &str, text: &str, ink: egui::Color32) {
+    room(ui, label, 40.0);
+    panel::copy_action(ui, label, text, 13.0, ink);
+}
+
+/// A dropdown's name for screen readers, without a label beside it.
+fn named(response: &egui::Response, name: &str) {
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, name));
 }
 
 impl Services {
@@ -35,6 +116,22 @@ impl Services {
         if message["type"] == "state" {
             self.state = Some(message);
         }
+    }
+
+    /// 发布服务 beside the tabs: opens or closes the form.
+    pub fn toggle_form(&mut self) {
+        self.form = !self.form;
+    }
+
+    /// For the look previews: a card's sharing open, the publish form open.
+    #[cfg(test)]
+    pub fn preview_open(&mut self, card: &str, form: bool) {
+        self.expanded = Some(card.to_owned());
+        self.form = form;
+    }
+
+    pub fn available(&self) -> bool {
+        self.state.as_ref().is_none_or(|state| state["available"] != false)
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui) {
@@ -49,239 +146,356 @@ impl Services {
         let mut send: Option<Value> = None;
         ui.push_id("services_page", |ui| {
             feedback(ui, &state);
-            let items = state["items"].as_array().cloned().unwrap_or_default();
+            if !available {
+                panel::card(ui, false, |ui| {
+                    ui.label(RichText::new("这台电脑还没有登录灵栖账号，或者它连接的灵栖服务器没有开通服务工作台。").weak());
+                });
+                return;
+            }
+            let account = &state["accountServices"];
+            let locals = state["items"].as_array().cloned().unwrap_or_default();
+            let cards = self.cards(account, &locals);
+            if self.form || cards.is_empty() {
+                self.publish_form(ui, busy, &mut send);
+            }
+            if let (Some(label), Some(value)) = (state["issued"]["label"].as_str(), state["issued"]["value"].as_str()) {
+                panel::card(ui, true, |ui| {
+                    ui.label(RichText::new(format!("{label}（只显示这一次）")).strong());
+                    ui.label(RichText::new(value).color(colors.ink));
+                    ui.horizontal_wrapped(|ui| {
+                        panel::copy_action(ui, "复制", value, 13.0, colors.accent);
+                        if panel::link_action(ui, "完成", ActionTone::Secondary, true).clicked() {
+                            send = Some(json!({ "type": "hide-issued" }));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
+
             line(ui, 30.0, |ui| {
-                ui.label(RichText::new(format!("{} 个服务", items.len())).weak().size(13.0));
+                ui.label(RichText::new(format!("我的服务 · {}", cards.len())).weak().size(12.0).strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if panel::link_action(ui, "刷新", ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "refresh" })); }
+                    if panel::link_action(ui, "刷新", ActionTone::Secondary, !busy).clicked() {
+                        send = Some(json!({ "type": "refresh" }));
+                    }
                     if let Some(url) = state["workbench"].as_str() {
-                        if panel::link_action(ui, "网页工作台", ActionTone::Primary, true).on_hover_text(url).clicked() { send = Some(json!({ "type": "open", "url": url })); }
+                        if panel::link_action(ui, "网页工作台", ActionTone::Secondary, true).on_hover_text(url).clicked() {
+                            send = Some(json!({ "type": "open", "url": url }));
+                        }
                     }
                 });
             });
-            let hint = if available {
-                "发布后，登录灵栖即可打开你的服务。"
-            } else {
-                "这台电脑还没有登录灵栖账号，或者它连接的灵栖服务器没有开通服务工作台。"
-            };
-            ui.label(RichText::new(hint).weak().size(12.0));
+            if cards.is_empty() {
+                ui.label(RichText::new("还没有服务。在上面填名称和地址，发布这台电脑上的网页应用。").weak());
+            }
+            let organizations = account["organizations"].as_array().cloned().unwrap_or_default();
+            grid(ui, "owned", &cards, |ui, card| self.card(ui, card, &organizations, account, busy, &mut send));
 
-            panel::section(ui, "本机发布的服务");
-            panel::card(ui, false, |ui| {
-                if items.is_empty() {
-                    line(ui, 32.0, |ui| { ui.label(RichText::new("还没有。在下面填名称和本机地址发布一个。").weak()); });
-                }
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 { divider(ui); }
-                    let key = item["key"].as_str().unwrap_or("").to_string();
-                    ui.add_space(6.0);
-                    ui.horizontal_top(|ui| {
-                        panel::tile(ui, Icon::Browser, item["status"] == "online");
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(item["name"].as_str().unwrap_or("")).color(colors.ink).strong());
-                                let (text, tone) = status(item["status"].as_str().unwrap_or(""));
-                                panel::chip(ui, text, tone);
-                            });
-                            if let Some(url) = item["url"].as_str() {
-                                let host = url.trim_start_matches("https://").trim_end_matches('/');
-                                ui.label(RichText::new(host).color(colors.accent).size(12.5)).on_hover_text(url);
-                            }
-                            let target = item["target"].as_str().unwrap_or("");
-                            let by = match (item["by"]["kind"].as_str(), item["by"]["name"].as_str()) {
-                                (Some("agent"), Some(name)) => format!(" · 由 {name} 发布"),
-                                (Some("cli"), _) => " · 用命令行发布".to_string(),
-                                _ => String::new(),
-                            };
-                            let detail = match item["error"].as_str() { Some(error) => format!("→ {target}（{error}）{by}"), None => format!("→ {target}{by}") };
-                            ui.label(RichText::new(detail).weak().size(12.0));
-                            ui.horizontal(|ui| {
-                                if let Some(url) = item["url"].as_str() {
-                                    if panel::link_action(ui, "打开", ActionTone::Primary, true).clicked() { send = Some(json!({ "type": "open", "url": url })); }
-                                    panel::copy_action(ui, "复制地址", url, 13.0, colors.muted);
-                                }
-                                if self.confirm.as_deref() == Some(key.as_str()) {
-                                    if panel::link_action(ui, "确认移除", ActionTone::Destructive, !busy).clicked() {
-                                        send = Some(json!({ "type": "remove", "key": key }));
-                                        self.confirm = None;
-                                    }
-                                    if panel::link_action(ui, "取消", ActionTone::Secondary, true).clicked() { self.confirm = None; }
-                                } else if panel::link_action(ui, "移除", ActionTone::Destructive, !busy).clicked() {
-                                    self.confirm = Some(key.clone());
-                                }
-                            });
-                        });
-                    });
-                    ui.add_space(4.0);
-                }
-            });
-
-            panel::section(ui, "发布一个服务");
-            panel::card(ui, false, |ui| {
-                // Side by side where there is room, one under the other in a narrow window.
-                let width = ui.available_width();
-                let wide = width > 620.0;
-                let (name_width, address_width) = if wide { (160.0, width - 160.0 - 140.0) } else { (width - 8.0, width - 8.0) };
-                let mut publish = false;
-                let ready = !self.name.trim().is_empty() && !self.address.trim().is_empty();
-                let mut fields = |ui: &mut egui::Ui| {
-                    panel::field(ui, &mut self.name, "名称，比如 OpenGame", name_width, false, available && !busy);
-                    panel::field(ui, &mut self.address, "本机地址，比如 http://127.0.0.1:3000", address_width, false, available && !busy);
-                };
-                if wide {
-                    line(ui, 40.0, |ui| {
-                        fields(ui);
-                        publish = panel::device_action(ui, Icon::Check, "发布", ActionTone::Primary, available && !busy && ready).clicked();
-                    });
-                } else {
-                    ui.vertical(|ui| { fields(ui); });
-                    ui.add_space(6.0);
-                    publish = panel::device_action(ui, Icon::Check, "发布", ActionTone::Primary, available && !busy && ready).clicked();
-                }
-                if publish { send = Some(json!({ "type": "publish", "name": self.name.trim(), "url": self.address.trim() })); }
-                ui.label(RichText::new("只能发布这台电脑（127.0.0.1、localhost）或局域网里的地址。注意：应用如果把来自本机的访问当成自己人（免登录、管理接口），经灵栖进来的访客也会被它当成本机。").weak().size(12.0));
-            });
-
+            let shared = account["shared"].as_array().cloned().unwrap_or_default();
+            if !shared.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("分享给我的 · {}", shared.len())).weak().size(12.0).strong());
+                ui.add_space(6.0);
+                grid(ui, "shared", &shared, |ui, service| Self::shared_card(ui, service, &mut send));
+            }
             if let Some(error) = state["shareError"].as_str() {
                 ui.label(RichText::new(error).weak());
             }
-            if state["accountServices"].is_object() {
-                if let (Some(label), Some(value)) = (state["issued"]["label"].as_str(), state["issued"]["value"].as_str()) {
-                    panel::card(ui, false, |ui| {
-                        ui.label(RichText::new(label).strong());
-                        ui.label(value);
-                        ui.horizontal_wrapped(|ui| {
-                            panel::copy_action(ui, "复制", value, 13.0, colors.accent);
-                            if panel::link_action(ui, "完成", ActionTone::Secondary, true).clicked() {
-                                send = Some(json!({ "type": "hide-issued" }));
-                            }
-                        });
-                    });
-                }
-                self.sharing(ui, &state["accountServices"], busy, &mut send);
-            }
-
-            panel::section(ui, "隧道");
-            panel::card(ui, false, |ui| {
-                let tunnel = &state["tunnel"];
-                let current = tunnel["protocol"].as_str().unwrap_or("http2").to_string();
-                let mut chosen = current.clone();
-                line(ui, 40.0, |ui| {
-                    let label = PROTOCOLS.iter().find(|(key, _)| *key == chosen).map_or(chosen.clone(), |(_, label)| label.to_string());
-                    ui.add_enabled_ui(!busy, |ui| {
-                        egui::ComboBox::new("service_protocol", "连接方式").selected_text(label).show_ui(ui, |ui| {
-                            for (key, label) in PROTOCOLS { ui.selectable_value(&mut chosen, key.to_string(), label); }
-                        });
-                    });
-                    let connected = &tunnel["connected"];
-                    let text = if tunnel["running"] != true { "没有服务时不运行".to_string() }
-                        else if tunnel["connections"].as_u64().unwrap_or(0) > 0 {
-                            format!("已连接 {} 条 · {} · {}", tunnel["connections"], connected["protocol"].as_str().unwrap_or("?"), connected["location"].as_str().unwrap_or("?"))
-                        } else { "正在连接…".to_string() };
-                    ui.label(RichText::new(text).weak().size(12.5));
-                });
-                ui.label(RichText::new("HTTP/2 走 TCP，在国内网络上通常更稳；QUIC 走 UDP，常被限速、空闲时容易断开。改了立即重连，已打开的页面会断一下。").weak().size(12.0));
-                if chosen != current { send = Some(json!({ "type": "protocol", "protocol": chosen })); }
-            });
+            self.tunnel(ui, &state["tunnel"], busy, &mut send);
         });
         if let Some(message) = send {
             // A publish that worked clears the form (the state that follows says so).
-            if message["type"] == "publish" { self.name.clear(); self.address.clear(); }
-            emit(json!({ "type": "panel-action", "tab": "services", "data": message }));
+            if message["type"] == "publish" {
+                self.name.clear();
+                self.address.clear();
+                self.form = false;
+            }
+            emit(json!({ "type": "panel-action", "tab": "workbench", "data": message }));
         }
     }
 
-    fn sharing(&mut self, ui: &mut egui::Ui, state: &Value, busy: bool, send: &mut Option<Value>) {
-        let owned = state["owned"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let shared = state["shared"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let organizations = state["organizations"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let approval = &state["approval"];
-        // With 安全增强 off anyone of the account's computers shares; on, a registered one (it confirms with its key).
-        let registered = approval["protected"] != true || approval["registered"] == true;
-        if !owned.is_empty() {
-            panel::section(ui, "分享与管理");
-            panel::card(ui, false, |ui| {
-                if !registered {
-                    ui.label(RichText::new("安全增强已打开，这台电脑还没登记：在设置的「安全增强」里登记后才能发起共享。").weak());
-                }
-                for (index, service) in owned.iter().enumerate() {
-                    let Some(id) = service["id"].as_str() else { continue };
-                    if index > 0 { divider(ui); }
-                    ui.label(RichText::new(service["name"].as_str().unwrap_or("")).strong());
-                    let grants = service["organizations"].as_array().map(Vec::as_slice).unwrap_or_default();
-                    for grant in grants {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(grant["name"].as_str().unwrap_or(""));
-                            if panel::link_action(ui, "撤销共享", ActionTone::Destructive, !busy && state["platformSupportsApproval"] == true).clicked() {
-                                *send = Some(json!({ "type": "revoke-organization", "serviceId": id, "organizationId": grant["id"] }));
-                            }
-                        });
-                    }
-                    for (section, field) in [("shares", "id"), ("grants", "userId")] {
-                        for personal in service[section].as_array().into_iter().flatten() {
-                            ui.horizontal_wrapped(|ui| {
-                                let label = if section == "grants" { personal["email"].as_str().unwrap_or("个人访问者") }
-                                    else if personal["kind"] == "link" { "有效分享链接" } else { "有效授权码" };
-                                ui.label(label);
-                                if panel::link_action(ui, "撤销", ActionTone::Destructive, !busy && state["platformSupportsApproval"] == true).clicked() {
-                                    *send = Some(json!({ "type": "revoke-personal", "serviceId": id, "section": section, "id": personal[field] }));
-                                }
-                            });
-                        }
-                    }
-                    if registered && service["disabled"] != true {
-                        ui.horizontal_wrapped(|ui| {
-                            for (kind, text) in [("link", "分享链接 · 1 人 / 7 天"), ("code", "一次性授权码")] {
-                                if panel::link_action(ui, text, ActionTone::Secondary, !busy).clicked() {
-                                    *send = Some(json!({ "type": "issue-personal", "serviceId": id, "kind": kind }));
-                                }
-                            }
-                        });
-                    }
-                    if registered && !organizations.is_empty() && service["disabled"] != true {
-                        let selected = self.selected_organization.as_ref().filter(|(service_id, _)| service_id == id)
-                            .map(|(_, org_id)| org_id.clone()).unwrap_or_default();
-                        let label = organizations.iter().find(|org| org["id"] == selected.as_str())
-                            .and_then(|org| org["name"].as_str()).unwrap_or("选择组织");
-                        ui.horizontal_wrapped(|ui| {
-                            egui::ComboBox::from_id_salt(("service_org", id)).selected_text(label).show_ui(ui, |ui| {
-                                for org in organizations {
-                                    let Some(org_id) = org["id"].as_str() else { continue };
-                                    if grants.iter().any(|grant| grant["id"] == org_id) { continue; }
-                                    if ui.selectable_label(selected == org_id, org["name"].as_str().unwrap_or("")).clicked() {
-                                        self.selected_organization = Some((id.to_string(), org_id.to_string()));
-                                    }
-                                }
-                            });
-                            if let Some((service_id, org_id)) = &self.selected_organization {
-                                if service_id == id && !grants.iter().any(|grant| grant["id"] == org_id.as_str())
-                                    && panel::link_action(ui, "共享给成员", ActionTone::Primary, !busy).clicked() {
-                                    *send = Some(json!({ "type": "share-organization", "serviceId": id, "organizationId": org_id }));
-                                }
-                            }
-                        });
-                    }
-                }
-            });
+    /// The account's services, this computer's first; a service published here but not (yet) in the workbench too.
+    fn cards(&self, account: &Value, locals: &[Value]) -> Vec<Card> {
+        let owned = account["owned"].as_array().cloned().unwrap_or_default();
+        let mut cards: Vec<Card> = owned.into_iter().map(|service| {
+            let host = text(&service, "host").to_owned();
+            let local = locals.iter().find(|item| !host.is_empty() && host_of(text(item, "url")) == host).cloned();
+            Card { owned: Some(service), local }
+        }).collect();
+        for item in locals {
+            let host = host_of(text(item, "url"));
+            if host.is_empty() || !cards.iter().any(|card| card.local.as_ref().is_some_and(|local| host_of(text(local, "url")) == host)) {
+                cards.push(Card { owned: None, local: Some(item.clone()) });
+            }
         }
-        if !shared.is_empty() {
-            panel::section(ui, "分享给我的");
-            panel::card(ui, false, |ui| {
-                for (index, service) in shared.iter().enumerate() {
-                    if index > 0 { divider(ui); }
+        cards.sort_by_key(|card| card.local.is_none());
+        cards
+    }
+
+    fn publish_form(&mut self, ui: &mut egui::Ui, busy: bool, send: &mut Option<Value>) {
+        panel::card(ui, true, |ui| {
+            ui.label(RichText::new("发布这台电脑上的网页应用").strong());
+            ui.add_space(4.0);
+            let width = ui.available_width();
+            let wide = width > 620.0;
+            let (name_width, address_width) = if wide { (170.0, width - 170.0 - 120.0) } else { (width - 8.0, width - 8.0) };
+            let ready = !self.name.trim().is_empty() && !self.address.trim().is_empty();
+            let mut publish = false;
+            let mut fields = |ui: &mut egui::Ui| {
+                panel::field(ui, &mut self.name, "名称，比如 OpenGame", name_width, false, !busy);
+                let field = panel::field(ui, &mut self.address, "地址，比如 http://localhost:3000/app?tab=1", address_width, false, !busy);
+                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+            };
+            if wide {
+                line(ui, 40.0, |ui| {
+                    let enter = fields(ui);
+                    publish = (panel::device_action(ui, Icon::Check, "发布", ActionTone::Primary, !busy && ready).clicked() || enter) && ready;
+                });
+            } else {
+                let enter = ui.vertical(|ui| fields(ui)).inner;
+                ui.add_space(6.0);
+                publish = (panel::device_action(ui, Icon::Check, "发布", ActionTone::Primary, !busy && ready).clicked() || enter) && ready;
+            }
+            if publish {
+                *send = Some(json!({ "type": "publish", "name": self.name.trim(), "url": self.address.trim() }));
+            }
+            ui.label(RichText::new("可以填这台电脑（localhost、127.0.0.1）或局域网里的地址，带上路径和参数时，打开服务就落到那一页。应用如果把本机来的访问当成自己人（免登录、管理接口），经灵栖进来的访客也会被当成本机。").weak().size(12.0));
+        });
+        ui.add_space(6.0);
+    }
+
+    fn card(&mut self, ui: &mut egui::Ui, card: &Card, organizations: &[Value], account: &Value, busy: bool, send: &mut Option<Value>) {
+        let colors = Palette::get(ui);
+        let id = card.id();
+        let url = card.get("url").as_str().map(str::to_owned);
+        let state = card.get("status").as_str().unwrap_or("").to_owned();
+        let openable = url.is_some() && !matches!(state.as_str(), "paused" | "disabled" | "offline");
+        panel::card(ui, false, |ui| {
+            ui.horizontal_top(|ui| {
+                panel::tile(ui, Icon::Browser, state == "online");
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(service["name"].as_str().unwrap_or("")).strong());
-                        if let Some(orgs) = service["organizations"].as_array() {
-                            for org in orgs { ui.label(RichText::new(org["name"].as_str().unwrap_or("")).weak()); }
-                        }
-                        if let Some(url) = service["url"].as_str() {
-                            if panel::link_action(ui, "打开", ActionTone::Primary, true).clicked() {
-                                *send = Some(json!({ "type": "open", "url": url }));
-                            }
+                        ui.label(RichText::new(card.get("name").as_str().unwrap_or("")).color(colors.ink).size(15.0).strong());
+                        let (label, tone) = status(&state);
+                        panel::chip(ui, label, tone);
+                        if card.local.is_some() {
+                            panel::chip(ui, "本机", Tone::Accent);
                         }
                     });
+                    if let Some(url) = &url {
+                        ui.label(RichText::new(host_of(url)).color(colors.accent).size(12.5)).on_hover_text(url);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let target = card.get("target").as_str().unwrap_or("");
+            let entry = card.get("entry").as_str().unwrap_or("");
+            let device = card.owned.as_ref().map_or("这台电脑", |owned| text(owned, "device"));
+            ui.label(RichText::new(format!("{device} → {}{entry}", target.trim_start_matches("http://").trim_start_matches("https://"))).weak().size(12.0));
+            if let Some(owned) = &card.owned {
+                let grants = owned["grants"].as_array().map_or(0, Vec::len);
+                let shares = owned["shares"].as_array().map_or(0, Vec::len);
+                let orgs = owned["organizations"].as_array().map_or(0, Vec::len);
+                let mut who = if orgs > 0 { format!("{orgs} 个组织 · {grants} 位个人访问者") } else if grants > 0 { format!("{grants} 位访问者") } else { "仅自己能打开".to_owned() };
+                if shares > 0 {
+                    who.push_str(&format!(" · {shares} 个有效分享"));
+                }
+                ui.label(RichText::new(who).weak().size(12.0));
+            }
+            match (card.get("by")["kind"].as_str(), card.get("by")["name"].as_str()) {
+                (Some("agent"), Some(name)) => { ui.label(RichText::new(format!("由 {name} 发布")).weak().size(12.0)); }
+                (Some("cli"), _) => { ui.label(RichText::new("用命令行发布").weak().size(12.0)); }
+                _ => {}
+            }
+            if state == "app-down" {
+                if let Some(error) = card.get("error").as_str() {
+                    ui.label(RichText::new(error).color(colors.warning).size(12.0));
+                }
+            }
+            ui.add_space(4.0);
+            divider(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if let Some(url) = &url {
+                    if action(ui, "打开", ActionTone::Primary, openable).clicked() {
+                        *send = Some(json!({ "type": "open", "url": url }));
+                    }
+                    copy(ui, "复制地址", url, colors.muted);
+                }
+                if card.owned.is_some() {
+                    let open = self.expanded.as_deref() == Some(id.as_str());
+                    if action(ui, if open { "收起分享" } else { "分享" }, ActionTone::Secondary, true).clicked() {
+                        self.expanded = if open { None } else { Some(id.clone()) };
+                    }
+                }
+                let paused = card.get("paused") == true || state == "paused";
+                let pause = match (&card.local, &card.owned) {
+                    (Some(local), _) => Some(json!({ "type": "pause", "key": text(local, "key"), "paused": !paused })),
+                    (None, Some(owned)) => Some(json!({ "type": "remote-pause", "id": text(owned, "id"), "paused": !paused })),
+                    _ => None,
+                };
+                if let Some(message) = pause.filter(|_| state != "disabled") {
+                    if action(ui, if paused { "恢复" } else { "暂停" }, ActionTone::Secondary, !busy).clicked() {
+                        *send = Some(message);
+                    }
+                }
+                if self.confirm.as_deref() == Some(id.as_str()) {
+                    if action(ui, "确认移除", ActionTone::Destructive, !busy).clicked() {
+                        *send = Some(match (&card.local, &card.owned) {
+                            (Some(local), _) => json!({ "type": "remove", "key": text(local, "key") }),
+                            (None, Some(owned)) => json!({ "type": "remote-remove", "id": text(owned, "id") }),
+                            _ => Value::Null,
+                        });
+                        self.confirm = None;
+                    }
+                    if action(ui, "取消", ActionTone::Secondary, true).clicked() {
+                        self.confirm = None;
+                    }
+                } else if action(ui, "移除", ActionTone::Destructive, !busy).clicked() {
+                    self.confirm = Some(id.clone());
                 }
             });
+            if let (Some(owned), true) = (&card.owned, self.expanded.as_deref() == Some(id.as_str())) {
+                divider(ui);
+                self.sharing(ui, owned, organizations, account, busy, send);
+            }
+        });
+    }
+
+    /// One service's sharing: organizations and personal links, codes and visitors.
+    fn sharing(&mut self, ui: &mut egui::Ui, service: &Value, organizations: &[Value], account: &Value, busy: bool, send: &mut Option<Value>) {
+        let Some(id) = service["id"].as_str() else { return };
+        let approval = &account["approval"];
+        // With 安全增强 off any of the account's computers shares; on, a registered one (it confirms with its key).
+        let registered = approval["protected"] != true || approval["registered"] == true;
+        let supported = account["platformSupportsApproval"] == true;
+        if !registered {
+            ui.label(RichText::new("安全增强已打开，这台电脑还没登记：在设置的「安全增强」里登记后才能发起分享。").weak().size(12.0));
+        }
+        let grants = service["organizations"].as_array().map(Vec::as_slice).unwrap_or_default();
+        for grant in grants {
+            line(ui, 28.0, |ui| {
+                ui.label(format!("组织 · {}", grant["name"].as_str().unwrap_or("")));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if panel::link_action(ui, "撤销", ActionTone::Destructive, !busy && supported).clicked() {
+                        *send = Some(json!({ "type": "revoke-organization", "serviceId": id, "organizationId": grant["id"] }));
+                    }
+                });
+            });
+        }
+        for (section, field) in [("shares", "id"), ("grants", "userId")] {
+            for personal in service[section].as_array().into_iter().flatten() {
+                line(ui, 28.0, |ui| {
+                    let label = if section == "grants" { personal["email"].as_str().unwrap_or("个人访问者") }
+                        else if personal["kind"] == "link" { "有效分享链接" } else { "有效授权码" };
+                    ui.label(label);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if panel::link_action(ui, "撤销", ActionTone::Destructive, !busy && supported).clicked() {
+                            *send = Some(json!({ "type": "revoke-personal", "serviceId": id, "section": section, "id": personal[field] }));
+                        }
+                    });
+                });
+            }
+        }
+        if !registered || service["disabled"] == true {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (kind, label) in [("link", "生成分享链接（1 人 · 7 天）"), ("code", "生成一次性授权码")] {
+                if action(ui, label, ActionTone::Primary, !busy).clicked() {
+                    *send = Some(json!({ "type": "issue-personal", "serviceId": id, "kind": kind }));
+                }
+            }
+        });
+        let choices: Vec<&Value> = organizations.iter().filter(|org| !grants.iter().any(|grant| grant["id"] == org["id"])).collect();
+        if choices.is_empty() {
+            return;
+        }
+        let selected = self.selected_organization.as_ref().filter(|(service_id, _)| service_id == id)
+            .map(|(_, org_id)| org_id.clone()).unwrap_or_default();
+        let label = choices.iter().find(|org| org["id"] == selected.as_str()).and_then(|org| org["name"].as_str()).unwrap_or("选择组织");
+        ui.horizontal_wrapped(|ui| {
+            let combo = egui::ComboBox::from_id_salt(("service_org", id)).selected_text(label).show_ui(ui, |ui| {
+                for org in &choices {
+                    let Some(org_id) = org["id"].as_str() else { continue };
+                    if ui.selectable_label(selected == org_id, org["name"].as_str().unwrap_or("")).clicked() {
+                        self.selected_organization = Some((id.to_string(), org_id.to_string()));
+                    }
+                }
+            });
+            named(&combo.response, "共享给组织");
+            if !selected.is_empty() && panel::link_action(ui, "共享给组织成员", ActionTone::Primary, !busy).clicked() {
+                *send = Some(json!({ "type": "share-organization", "serviceId": id, "organizationId": selected }));
+            }
+        });
+    }
+
+    /// A service someone shared with this account.
+    fn shared_card(ui: &mut egui::Ui, service: &Value, send: &mut Option<Value>) {
+        let colors = Palette::get(ui);
+        let state = text(service, "status");
+        panel::card(ui, false, |ui| {
+            ui.horizontal_top(|ui| {
+                panel::tile(ui, Icon::Browser, state == "online");
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(text(service, "name")).color(colors.ink).size(15.0).strong());
+                        let (label, tone) = status(state);
+                        panel::chip(ui, label, tone);
+                    });
+                    if let Some(url) = service["url"].as_str() {
+                        ui.label(RichText::new(host_of(url)).color(colors.accent).size(12.5)).on_hover_text(url);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("{} 分享 · {}", text(service, "owner"), text(service, "device"))).weak().size(12.0));
+            if let Some(orgs) = service["organizations"].as_array().filter(|orgs| !orgs.is_empty()) {
+                let names: Vec<&str> = orgs.iter().filter_map(|org| org["name"].as_str()).collect();
+                ui.label(RichText::new(format!("经组织：{}", names.join("、"))).weak().size(12.0));
+            }
+            ui.add_space(4.0);
+            divider(ui);
+            if let Some(url) = service["url"].as_str() {
+                let openable = !matches!(state, "paused" | "disabled" | "offline");
+                ui.horizontal_wrapped(|ui| {
+                    if action(ui, "打开", ActionTone::Primary, openable).clicked() {
+                        *send = Some(json!({ "type": "open", "url": url }));
+                    }
+                    copy(ui, "复制地址", url, colors.muted);
+                });
+            }
+        });
+    }
+
+    /// The tunnel: how it connects, and the choice of protocol.
+    fn tunnel(&mut self, ui: &mut egui::Ui, tunnel: &Value, busy: bool, send: &mut Option<Value>) {
+        ui.add_space(6.0);
+        let current = tunnel["protocol"].as_str().unwrap_or("http2").to_string();
+        let mut chosen = current.clone();
+        line(ui, 34.0, |ui| {
+            let connected = &tunnel["connected"];
+            let state = if tunnel["running"] != true { "隧道：没有本机服务时不运行".to_string() }
+                else if tunnel["connections"].as_u64().unwrap_or(0) > 0 {
+                    format!("隧道：已连接 {} 条 · {} · {}", tunnel["connections"], connected["protocol"].as_str().unwrap_or("?"), connected["location"].as_str().unwrap_or("?"))
+                } else { "隧道：正在连接…".to_string() };
+            ui.label(RichText::new(state).weak().size(12.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = PROTOCOLS.iter().find(|(key, _)| *key == chosen).map_or(chosen.clone(), |(_, label)| label.to_string());
+                ui.add_enabled_ui(!busy, |ui| {
+                    let combo = egui::ComboBox::from_id_salt("service_protocol").selected_text(label).show_ui(ui, |ui| {
+                        for (key, label) in PROTOCOLS { ui.selectable_value(&mut chosen, key.to_string(), label); }
+                    });
+                    named(&combo.response, "隧道协议");
+                    combo.response.on_hover_text("HTTP/2 走 TCP，在国内网络上通常更稳；QUIC 走 UDP，常被限速、空闲时容易断开。改了立即重连，已打开的页面会断一下。");
+                });
+            });
+        });
+        if chosen != current {
+            *send = Some(json!({ "type": "protocol", "protocol": chosen }));
         }
     }
 }

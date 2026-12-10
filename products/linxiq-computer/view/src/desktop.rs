@@ -15,7 +15,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 13] = [
+const SECTIONS: [(&str, &str, Icon); 12] = [
     ("account", "账户", Icon::Person),
     ("security", "安全增强", Icon::Lock),
     ("assist", "远程协助", Icon::Assist),
@@ -24,7 +24,6 @@ const SECTIONS: [(&str, &str, Icon); 13] = [
     ("invites", "邀请注册", Icon::Ticket),
     ("access", "本机接入", Icon::Shield),
     ("browsers", "浏览器管理", Icon::Browser),
-    ("services", "服务", Icon::Connect),
     ("agents", "Agent 接入", Icon::Agent),
     ("conventions", "使用约定", Icon::Check),
     ("general", "通用", Icon::Settings),
@@ -190,7 +189,8 @@ impl Desktop {
         if page == "conventions" {
             self.conventions = Conventions::default();
         }
-        if page == "services" {
+        // 服务 keeps its form and open cards while the window stays on the home page.
+        if page == "workbench" && self.page != "devices" {
             self.services = Services::default();
         }
         if page == "agents" {
@@ -209,7 +209,7 @@ impl Desktop {
         self.confirm_disconnect = false;
         emit(json!({ "type": "page", "tab": page, "page": form }));
         if let Some(gfx) = &self.gfx {
-            gfx.window.set_title(if page == "devices" {
+            gfx.window.set_title(if page == "devices" || page == "workbench" {
                 "灵栖远程"
             } else {
                 "灵栖远程 · 设置"
@@ -223,6 +223,8 @@ impl Desktop {
                 if let Some(page) = message["tab"].as_str() {
                     let page = if page == "settings" {
                         self.settings_page.clone()
+                    } else if page == "services" {
+                        "workbench".to_owned()
                     } else {
                         page.to_owned()
                     };
@@ -238,7 +240,7 @@ impl Desktop {
                 "account" => self.account.line(message["data"].clone()),
                 "browsers" => self.browsers.line(message["data"].clone()),
                 "conventions" => self.conventions.line(message["data"].clone()),
-                "services" => self.services.line(message["data"].clone()),
+                "workbench" => self.services.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
                 "clients" | "organizations" | "invites" | "security" => self.manage.line(message["data"].clone()),
                 "assist" => self.assist.line(message["data"].clone()),
@@ -274,13 +276,76 @@ impl Desktop {
     fn draw(&mut self, ui: &mut Ui) {
         ui.painter()
             .rect_filled(ui.ctx().content_rect(), 0.0, ui.visuals().panel_fill);
-        if self.page == "devices" {
+        if self.page == "devices" || self.page == "workbench" {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(24, 18))
-                .show(ui, |ui| self.devices(ui));
+                .show(ui, |ui| if self.page == "devices" { self.devices(ui) } else { self.workbench(ui) });
         } else {
             self.settings(ui);
         }
+    }
+
+    /// Whether the home page has 服务 beside 设备: signed in, on a Server with the service workbench.
+    fn workbench_available(&self) -> bool {
+        signed_in(&self.state["status"]) && self.state["services"] == true
+    }
+
+    /// The home page's heading: 设备 and 服务 as tabs, or 我的设备 alone where there is no workbench.
+    fn home_tabs(&mut self, ui: &mut Ui, current: &str) {
+        let colors = Palette::get(ui);
+        if !self.workbench_available() {
+            ui.label(RichText::new("我的设备").color(colors.ink).size(24.0).strong());
+            return;
+        }
+        let mut picked = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
+            for (key, label) in [("devices", "设备"), ("workbench", "服务")] {
+                let selected = key == current;
+                let ink = if selected { colors.ink } else { colors.muted };
+                let response = ui.add(egui::Label::new(RichText::new(label).color(ink).size(24.0).strong()).sense(egui::Sense::click()));
+                if selected {
+                    let rect = response.rect;
+                    ui.painter().line_segment([egui::pos2(rect.left(), rect.bottom() + 3.0), egui::pos2(rect.right(), rect.bottom() + 3.0)],
+                        egui::Stroke::new(2.5, colors.accent));
+                } else if response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if response.clicked() && !selected {
+                    picked = Some(key);
+                }
+                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
+            }
+        });
+        if let Some(key) = picked {
+            self.switch_page(key);
+        }
+    }
+
+    /// 服务 on the home page: the account's services as cards (services.rs).
+    fn workbench(&mut self, ui: &mut Ui) {
+        if !self.workbench_available() && !self.state.is_null() {
+            self.switch_page("devices");
+            return;
+        }
+        ui.horizontal(|ui| {
+            self.home_tabs(ui, "workbench");
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
+                    if panel::icon_button(ui, Icon::Settings, "设置", false).clicked() {
+                        self.switch_page(&self.settings_page.clone());
+                    }
+                    if self.services.available() && panel::device_action(ui, Icon::Connect, "发布服务", ActionTone::Primary, true).clicked() {
+                        self.services.toggle_form();
+                    }
+                });
+            });
+        });
+        ui.add_space(14.0);
+        egui::ScrollArea::vertical()
+            .id_salt("workbench")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.services.draw(ui));
     }
 
     fn notice(&self, ui: &mut Ui) {
@@ -303,12 +368,7 @@ impl Desktop {
         let assist = status["assist"]["available"] == true && (!signed_out || guest);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("我的设备")
-                        .color(colors.ink)
-                        .size(24.0)
-                        .strong(),
-                );
+                self.home_tabs(ui, "devices");
                 // This computer's device code, for whoever helps it: a click copies it.
                 if let Some(code) = status["assist"]["code"].as_str().filter(|_| assist) {
                     let digits: String = code.chars().filter(char::is_ascii_digit).collect();
@@ -932,11 +992,7 @@ impl Desktop {
                     if key == "browsers" && state["browserAvailable"] != true {
                         continue;
                     }
-                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "services") && !signed_in(status) {
-                        continue;
-                    }
-                    // The service workbench: only where the account's Server has it.
-                    if key == "services" && state["services"] != true {
+                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions") && !signed_in(status) {
                         continue;
                     }
                     // A Server with open signup has no signup invites (organization invites are under 组织).
@@ -991,7 +1047,6 @@ impl Desktop {
                 "assist" => self.assist.draw(ui),
                 "browsers" => self.browsers.draw(ui),
                 "conventions" => self.conventions.draw(ui),
-                "services" => self.services.draw(ui),
                 "agents" => self.agents.draw(ui),
                 "access" => {
                     self.access_row(ui, status);
@@ -1687,11 +1742,24 @@ mod ui_preview {
                     { "id": "agent-3f9a2c", "name": "小红书", "brand": "edge", "running": true },
                     { "id": "agent-77b1e0", "name": "小红书号2", "brand": "edge", "running": false },
                     { "id": "agent-0c4d11", "name": "工作", "brand": "chrome", "running": false }] }),
-            "services" => json!({ "type": "state", "available": true, "tunnel": { "running": true, "connections": 4, "protocol": "http2", "connected": { "protocol": "http2", "location": "hkg08" } }, "workbench": "https://linxiq.cn:20443/app/services", "notice": "已发布「OpenGame」，地址在下面的列表里",
+            "workbench" => json!({ "type": "state", "available": true, "tunnel": { "running": true, "connections": 4, "protocol": "http2", "connected": { "protocol": "http2", "location": "hkg08" } }, "workbench": "https://linxiq.cn:20443/app/services", "notice": "已发布「OpenGame」",
                 "items": [
-                    { "key": "opengame", "name": "OpenGame", "target": "http://127.0.0.1:3000", "url": "https://opengame-k3x9q2-dev.linxiq.com/", "status": "online" },
-                    { "key": "colab-hub", "name": "Colab Hub", "target": "http://127.0.0.1:8765", "url": "https://colab-hub-7tq2mz-dev.linxiq.com/", "status": "app-down", "error": "连接被拒绝（应用没启动？）" },
-                    { "key": "comfyui", "name": "ComfyUI", "target": "http://192.168.1.20:8188", "status": "pending" }] }),
+                    { "key": "opengame", "name": "OpenGame", "target": "http://localhost:3000", "entry": "/play?level=2", "url": "https://opengame-k3x9q2-dev.linxiq.com/play?level=2", "status": "online" },
+                    { "key": "comfyui", "name": "ComfyUI", "target": "http://192.168.1.20:8188", "status": "pending" }],
+                "accountServices": { "platformSupportsApproval": true, "approval": { "protected": false },
+                    "organizations": [{ "id": "org", "name": "kairos team" }, { "id": "home", "name": "家里" }],
+                    "owned": [
+                        { "id": "s1", "name": "OpenGame", "host": "opengame-k3x9q2-dev.linxiq.com", "url": "https://opengame-k3x9q2-dev.linxiq.com/play?level=2", "target": "http://localhost:3000", "entry": "/play?level=2",
+                          "device": "MacBook", "status": "online", "paused": false, "grants": [{ "userId": "u2", "email": "bob@example.test" }], "shares": [{ "id": "sh1", "kind": "link" }],
+                          "organizations": [{ "id": "org", "name": "kairos team" }] },
+                        { "id": "s2", "name": "小红书预览", "host": "app-sadgx3-dev.linxiq.com", "url": "https://app-sadgx3-dev.linxiq.com/", "target": "http://127.0.0.1:8790",
+                          "device": "HOME-PC", "status": "online", "paused": false, "grants": [], "shares": [], "by": { "kind": "agent", "name": "Antigravity" } },
+                        { "id": "s3", "name": "dsh-local", "host": "dsh-local-irxrux-dev.linxiq.com", "url": "https://dsh-local-irxrux-dev.linxiq.com/", "target": "http://127.0.0.1:3443",
+                          "device": "HOME-PC", "status": "app-down", "error": "连接被拒绝（应用没启动？）", "paused": false, "grants": [], "shares": [] },
+                        { "id": "s4", "name": "雾隐荒原-demo", "host": "demo-krxuj5-dev.linxiq.com", "url": "https://demo-krxuj5-dev.linxiq.com/", "target": "http://127.0.0.1:5173",
+                          "device": "gcp-tw", "status": "paused", "paused": true, "grants": [], "shares": [], "by": { "kind": "cli", "name": "命令行" } }],
+                    "shared": [{ "id": "x1", "name": "团队看板", "url": "https://board-p2k8sd-dev.linxiq.com/", "device": "wtgeo-pc", "status": "online", "owner": "se***@example.test",
+                        "organizations": [{ "id": "org", "name": "kairos team" }] }] } }),
             "conventions" => json!({ "type": "state", "canApprove": true, "computer": "MacBook", "notice": "已保存，会同步到账号里的其他电脑",
                 "entries": [
                     { "id": "a1", "scope": "general", "text": "付款、发布、删除前先问我", "by": "MacBook" },
@@ -1741,7 +1809,7 @@ mod ui_preview {
         if page == "conventions" {
             desktop.conventions.line(panel(page));
         }
-        if page == "services" {
+        if page == "workbench" {
             desktop.services.line(panel(page));
         }
         if page == "browsers" {
@@ -1823,9 +1891,13 @@ mod ui_preview {
                     "assist": { "available": true, "code": "482 913 576", "enabled": true, "sessions": 0 } });
                 desktop.state["devices"] = json!([]);
             });
-            for page in ["clients", "organizations", "browsers", "agents", "conventions", "services"] {
+            for page in ["clients", "organizations", "browsers", "agents", "conventions"] {
                 render(&format!("{page}-tall"), page, dark, 900.0);
             }
+            // 服务 on the home page: cards, sharing open on one, the publish form.
+            render_with("workbench", "workbench", dark, egui::vec2(1000.0, 1000.0), |_| {});
+            render_with("workbench-share", "workbench", dark, egui::vec2(1000.0, 1100.0), |desktop| desktop.services.preview_open("s1", true));
+            render_with("workbench-narrow", "workbench", dark, egui::vec2(560.0, 1200.0), |_| {});
             render_with("agents-nokey", "agents", dark, egui::vec2(760.0, 1300.0), |desktop| {
                 let mut state = panel("agents");
                 state["jev"] = json!({ "enabled": false, "choice": null, "reason": "no-key", "key": null,
@@ -1842,9 +1914,8 @@ mod ui_preview {
                 desktop.agents.line(state);
             });
             render_with("clients-share", "clients", dark, egui::vec2(760.0, 900.0), |desktop| desktop.manage.preview_share("home", "org"));
-            render_with("services-long", "services", dark, egui::vec2(760.0, 1500.0), |_| {});
             // The window's smallest size.
-            for page in ["clients", "organizations", "invites", "browsers", "agents", "services"] {
+            for page in ["clients", "organizations", "invites", "browsers", "agents"] {
                 render_with(&format!("{page}-narrow"), page, dark, egui::vec2(560.0, 900.0), |_| {});
             }
         }

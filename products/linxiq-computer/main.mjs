@@ -1034,7 +1034,7 @@ async function start() {
   const servicesPage = createServicesPage({
     list: () => services.list(), publish: request => services.publish(request, {
       submit: (method, path, body) => serviceSharing.change(path, method, body),
-    }), remove: key => services.remove(key),
+    }), remove: key => services.remove(key), pause: (key, paused) => services.setPaused(key, paused),
     protocol: value => services.setProtocol(value),
     sharing: serviceSharing,
     canShare: () => runtime && accountManage.organizationServicesAvailable(),
@@ -1054,7 +1054,7 @@ async function start() {
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
-    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, services: () => servicesPage, clients: () => accountManage.clients,
+    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites, security: () => accountManage.security,
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —

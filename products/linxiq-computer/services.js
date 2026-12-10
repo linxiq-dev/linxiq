@@ -44,7 +44,13 @@ const MESSAGES = {
 const fail = (message, code) => Object.assign(new Error(message), { code })
 
 /** The address a service is forwarded to: http(s)://host:port of this computer or its local network. */
-export function serviceTarget(text, { localOnly = false } = {}) {
+export function serviceTarget(text, options) { return serviceAddress(text, options).target }
+
+/**
+ * What a person or an Agent gives for a service, http://localhost:3000/app?tab=1#top: where the gateway forwards
+ * (target, http(s)://host:port) and the page opening it lands on (entry, /app?tab=1#top; none for its root).
+ */
+export function serviceAddress(text, { localOnly = false } = {}) {
   let url
   try { url = new URL(String(text ?? '').trim().replace(/^(?!https?:\/\/)/i, 'http://')) } catch { throw fail('地址格式不对，例如 http://127.0.0.1:3000', 'INVALID_ARGUMENT') }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw fail('只能发布 http 或 https 地址', 'INVALID_ARGUMENT')
@@ -54,7 +60,9 @@ export function serviceTarget(text, { localOnly = false } = {}) {
   }
   const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80))
   if (OWN_PORTS.has(port) && /^(?:127\.|localhost|\[::1\])/.test(url.hostname)) throw fail('这是灵栖自己用的端口，不能发布', 'INVALID_ARGUMENT')
-  return `${url.protocol}//${url.host}`
+  const entry = url.pathname + url.search + url.hash
+  if (entry.length > 512 || /^\/_linxiq(?:\/|$)/i.test(url.pathname)) throw fail('这个页面地址太长，或者用了灵栖保留的路径', 'INVALID_ARGUMENT')
+  return { target: `${url.protocol}//${url.host}`, ...(entry !== '/' ? { entry } : {}) }
 }
 
 /** A key the Server knows the service by: from its name, or a new one. */
@@ -212,21 +220,23 @@ export function createServices({ home, server, account, token, log = () => {}, f
     load()
     const label = String(name ?? '').trim()
     if (!label || label.length > 64) throw fail('请给服务起个名字（不超过 64 个字）', 'INVALID_ARGUMENT')
-    const target = serviceTarget(url, { localOnly })
-    let item = items.find(entry => (key && entry.key === key) || entry.name === label)
+    const { target, entry } = serviceAddress(url, { localOnly })
+    let item = items.find(other => (key && other.key === key) || other.name === label)
     if (!item) {
       if (items.length >= MAX_SERVICES) throw fail(MESSAGES.SERVICE_DEVICE_LIMIT_REACHED, 'SERVICE_DEVICE_LIMIT_REACHED')
-      item = { key: keyFor(label, new Set(items.map(entry => entry.key))), name: label, target, ...(by ? { by } : {}) }
+      item = { key: keyFor(label, new Set(items.map(other => other.key))), name: label, target, ...(by ? { by } : {}) }
     }
     const scope = loadedFrom
     publishing = true
     try {
       await ensure()
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
-      const published = await submit('PUT', `/api/v1/services/items/${item.key}`, { name: label, target, ...(item.by ? { by: item.by } : {}) })
+      const published = await submit('PUT', `/api/v1/services/items/${item.key}`, { name: label, target, ...(entry ? { entry } : {}), ...(item.by ? { by: item.by } : {}) })
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
       if (item.id && item.target !== target) gateway.revoke(item.id)
       Object.assign(item, { name: label, target, id: published.id, host: published.host, url: published.url, at: Date.now() })
+      if (entry) item.entry = entry
+      else delete item.entry
       if (!items.includes(item)) items.push(item)
       remote.set(item.key, published)
       save()
@@ -264,7 +274,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
   function view(item) {
     const found = remote.get(item.key), checked = health.get(item.key)
     const status = !item.id ? 'pending' : found?.disabled ? 'disabled' : found?.paused ? 'paused' : checked && !checked.ok ? 'app-down' : tunnel.status().connections > 0 ? 'online' : 'connecting'
-    return { key: item.key, name: item.name, target: item.target, ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
+    return { key: item.key, name: item.name, target: item.target, ...(item.entry ? { entry: item.entry } : {}), ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
       ...(item.by ? { by: item.by } : {}) }
   }
 
@@ -282,7 +292,11 @@ export function createServices({ home, server, account, token, log = () => {}, f
      * without the web sign-in; undefined when the Server gave something else.
      */
     async openLink(url) {
-      const { url: link } = await call('POST', '/api/v1/workbench/open', { host: new URL(url).hostname })
+      // The page asked for (/app?tab=1): the link lands there; a Server without pages takes the hostname alone.
+      const address = new URL(url), asked = address.pathname + address.search + address.hash
+      const { url: link } = asked === '/' ? await call('POST', '/api/v1/workbench/open', { host: address.hostname })
+        : await call('POST', '/api/v1/workbench/open', { host: address.hostname, page: asked })
+          .catch(error => { if (error.code === 'INVALID_MESSAGE') return call('POST', '/api/v1/workbench/open', { host: address.hostname }); throw error })
       // The Server's own public address (linxiq.cn:20443), which may not be how this computer reaches it (an IP):
       // the Worker sends the browser back there, so the page that arms it is there too.
       let page

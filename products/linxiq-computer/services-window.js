@@ -1,8 +1,10 @@
 /**
- * The 服务 page of the device panel (services.js): the web services this computer publishes, publishing one and
- * removing one; the account's services and organization shares come from its Remote.
+ * 服务 on the home page (services.js): the account's web services as the workbench shows them (its Remote), with the
+ * ones this computer publishes; publishing one here, pausing, removing, sharing.
  *
  *   view → here    { type: 'refresh' } | { type: 'publish', name, url } | { type: 'remove', key } | { type: 'open', url }
+ *                  | { type: 'pause', key, paused } (this computer's) | { type: 'remote-pause', id, paused }
+ *                  | { type: 'remote-remove', id } (another computer's, through the workbench)
  *                  | { type: 'protocol', protocol } (the tunnel's: http2, quic or auto)
  *   here → view    { type: 'state', items, available, workbench?, busy?, notice?, error? }
  */
@@ -12,7 +14,7 @@
  *   workbench: () => string | undefined, open: (url: string) => void, openLink?: (url: string) => Promise<string | undefined>, log?: (line: string) => void,
  *   sharing?: ReturnType<import('./service-sharing.js').createServiceSharing>, canShare?: () => boolean }} options
  */
-export function createServicesPage({ list, publish, remove, protocol, workbench, open, openLink, log = () => {}, sharing, canShare = () => false }) {
+export function createServicesPage({ list, publish, remove, pause, protocol, workbench, open, openLink, log = () => {}, sharing, canShare = () => false }) {
   let busy = null, notice, error
 
   function page(send) {
@@ -60,6 +62,11 @@ export function createServicesPage({ list, publish, remove, protocol, workbench,
         await run('正在切换隧道协议…', async () => protocol(m.protocol), result => `隧道协议改为 ${result.protocol.toUpperCase()}，正在重连`)
       } else if (m?.type === 'remove' && typeof m.key === 'string') {
         await run('正在移除…', () => remove(m.key), result => `已移除「${result.removed}」`)
+      } else if (m?.type === 'pause' && typeof m.key === 'string' && typeof m.paused === 'boolean' && pause) {
+        await run(m.paused ? '正在暂停…' : '正在恢复…', () => pause(m.key, m.paused), item => `${m.paused ? '已暂停' : '已恢复'}「${item.name}」`)
+      } else if (sharing && canShare() && ['remote-pause', 'remote-remove'].includes(m?.type) && typeof m.id === 'string') {
+        if (m.type === 'remote-remove') await run('正在移除…', () => sharing.removeService(m.id), () => '已移除，发布它的电脑上也会停止')
+        else if (typeof m.paused === 'boolean') await run(m.paused ? '正在暂停…' : '正在恢复…', () => sharing.updateService(m.id, { paused: m.paused }), () => m.paused ? '已暂停' : '已恢复')
       } else if (sharing && canShare()) {
         if (m?.type === 'hide-issued') { issued = undefined; publishState() }
         else if (m?.type === 'issue-personal' && typeof m.serviceId === 'string' && ['link', 'code'].includes(m.kind)) {

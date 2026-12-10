@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { checkAssertion, createGateway, edgePublicKey } from '../products/linxiq-computer/service-gateway.js'
-import { createServices, serviceTarget } from '../products/linxiq-computer/services.js'
+import { createServices, serviceAddress, serviceTarget } from '../products/linxiq-computer/services.js'
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519')
 const RAW = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64url')
@@ -36,6 +36,17 @@ test('服务地址只能是本机或局域网，不能是灵栖自己的端口',
   for (const bad of ['http://example.com:3000', 'http://8.8.8.8', 'ftp://127.0.0.1:21', 'http://127.0.0.1:47821', 'http://user:pw@127.0.0.1:3000', 'nonsense value']) {
     assert.throws(() => serviceTarget(bad), /只能|端口|格式/, bad)
   }
+})
+
+test('服务地址可以是 localhost，也可以带路径和参数：转发到主机和端口，打开落到那一页', () => {
+  assert.deepEqual(serviceAddress('http://localhost:5173'), { target: 'http://localhost:5173' })
+  assert.deepEqual(serviceAddress('localhost:5173/'), { target: 'http://localhost:5173' })
+  assert.deepEqual(serviceAddress('http://localhost:5173/app/dashboard?tab=2&lang=zh#top'),
+    { target: 'http://localhost:5173', entry: '/app/dashboard?tab=2&lang=zh#top' })
+  assert.deepEqual(serviceAddress('127.0.0.1:8080/?token=abc'), { target: 'http://127.0.0.1:8080', entry: '/?token=abc' })
+  assert.deepEqual(serviceAddress('http://[::1]:3000/docs'), { target: 'http://[::1]:3000', entry: '/docs' })
+  assert.throws(() => serviceAddress('http://localhost:3000/_linxiq/enter'), /保留的路径/)
+  assert.throws(() => serviceAddress('http://localhost:3000/' + 'a'.repeat(600)), /太长/)
 })
 
 test('签名断言：伪造、过期、错主机、版本落后、已暂停都不放行', () => {
@@ -129,6 +140,7 @@ test('发布：先建隧道（令牌只存私有文件）再登记；移除后�
 
   const published = await services.publish({ name: 'OpenGame', url: 'http://127.0.0.1:3000' })
   assert.equal(published.url, `https://${HOST}/`)
+  assert.equal(calls.find(([method, path]) => method === 'PUT' && path.endsWith('/opengame'))[2].entry, undefined)
   assert.equal(published.key, 'opengame')
   assert.deepEqual(calls.filter(([method]) => method === 'PUT').map(call => call.slice(0, 2)), [['PUT', '/api/v1/services/publisher'], ['PUT', '/api/v1/services/items/opengame']])
   assert.ok(calls[0][2].gatewayPort > 0)
@@ -212,6 +224,9 @@ test('服务模块的一次性打开链接：认服务器公网地址上的 /app
     fetch: async (url, init) => { calls.push([init.method, new URL(url).pathname, JSON.parse(init.body)]); return new Response(JSON.stringify(reply), { status: 200 }) } })
   assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/'), reply.url)
   assert.deepEqual(calls[0], ['POST', '/api/v1/workbench/open', { host: 'opengame-x-dev.linxiq.test' }])
+  // A service's own page goes along, to land on.
+  assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/app?tab=2#top'), reply.url)
+  assert.deepEqual(calls[1], ['POST', '/api/v1/workbench/open', { host: 'opengame-x-dev.linxiq.test', page: '/app?tab=2#top' }])
   for (const url of ['https://dev.example/phish#' + 't'.repeat(43), 'https://dev.example/app/service-open#short', 'http://dev.example/app/service-open#' + 't'.repeat(43), 'javascript:alert(1)', 42]) {
     reply = { url }
     assert.equal(await services.openLink('https://opengame-x-dev.linxiq.test/'), undefined, String(url))
