@@ -346,9 +346,10 @@ export class OwnerControl {
       if (!this.conventions) throw new Error('Conventions are not available')
       return this.conventions[method](params ?? {})
     }
-    // The service workbench (services.js): services | servicePublish { name, url } | serviceRemove { key }; the tray's
+    // The service workbench (services.js): services | servicePublish { name, url } | serviceRemove { key }; calling the
+    // account's services from here (service-access.js): serviceToken | serviceConnect | serviceDisconnect | serviceConnections; the tray's
     // 服务 page and `linxiq service`.
-    if (['services', 'servicePublish', 'serviceRemove', 'servicePause', 'serviceProtocol'].includes(method)) {
+    if (['services', 'servicePublish', 'serviceRemove', 'servicePause', 'serviceProtocol', 'serviceToken', 'serviceConnect', 'serviceDisconnect', 'serviceConnections'].includes(method)) {
       if (!this.services) throw new Error('Services are not available')
       return this.services[method](params ?? {})
     }

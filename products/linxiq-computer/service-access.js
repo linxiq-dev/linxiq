@@ -1,0 +1,260 @@
+/**
+ * Calling the account's published services from this computer, without a browser (linxiq docs/design/
+ * identity-and-access.md, section 8): this computer's linxiq trades its own credential for a token to one service
+ * (POST /oauth/token, token exchange: 15 minutes, nothing to confirm — signing in here was the consent) and sends it in
+ * Linxiq-Token, so a service's own Authorization header goes through untouched. Every call goes the way a browser's
+ * does: Cloudflare → the linxiq-edge Worker → the service's computer.
+ *
+ *   accessToken(target)   a token for scripts (`linxiq token <服务>`): the caller holds it a few minutes
+ *   connect(target, port) a local entry http://127.0.0.1:<port> that this linxiq keeps (across restarts): programs
+ *                         and MCP clients call it as if the service ran here; HTTP, streamed answers and WebSockets
+ *   call(...)             one request (the Agents' link_services call)
+ *
+ * A target is a service's https address (its page too) or its name or hostname as the account's workbench lists it
+ * (its own services and those shared with it). Local entries listen on 127.0.0.1 only: any program of this computer
+ * may use them, as any program here may act as this computer anyway.
+ */
+import { createHash } from 'node:crypto'
+import { mkdirSync, readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { request as httpsRequest } from 'node:https'
+import { connect as tlsConnect } from 'node:tls'
+import { join } from 'node:path'
+import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
+
+const TOKEN_EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange'
+const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token'
+/** A token is asked for again this long before it ends. */
+const RENEW_MS = 60_000
+const LIST_TTL_MS = 60_000
+/** Local entries: a port per service, stable (derived from its hostname) unless the person picks one. */
+const PORT_FIRST = 18100, PORT_SPAN = 800
+const MAX_ENTRIES = 20
+const HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'host'])
+const MESSAGES = {
+  SERVICE_TARGET_UNKNOWN: '账号里没有这个服务：用服务的 https 地址，或者「服务」里列出的名称',
+  invalid_grant: '这台电脑不能打开这个服务（没有权限、服务已暂停或已移除）',
+  invalid_target: '服务地址不对',
+  unsupported_grant_type: '这个灵栖服务器还不支持用设备身份调用服务，请先升级服务端',
+}
+
+export const stablePort = host => PORT_FIRST + (createHash('sha256').update(host).digest().readUInt32BE(0) % PORT_SPAN)
+const fail = (message, code) => Object.assign(new Error(message), { code })
+
+/**
+ * @param {{ home: string, server: () => string | undefined, account: () => string | undefined, token: () => Promise<string>,
+ *   fetch?: typeof fetch, log?: (line: string) => void, upstream?: { request: typeof httpsRequest, connect: typeof tlsConnect } }} options
+ */
+export function createServiceAccess({ home, server, account, token, fetch: request = globalThis.fetch, log = () => {},
+  upstream = { request: httpsRequest, connect: tlsConnect } }) {
+  const tokens = new Map(), pending = new Map(), listening = new Map()
+  let catalog, entries = [], loadedFrom
+
+  async function api(method, path, body) {
+    const base = server()
+    if (!base) throw fail('这台电脑还没有登录灵栖账号', 'SERVICE_UNSUPPORTED')
+    const response = await request(new URL(path, base), {
+      method, headers: { authorization: `Bearer ${await token()}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30_000),
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) throw fail(`灵栖服务器拒绝了请求（${data?.error?.code ?? response.status}）`, data?.error?.code)
+    return data
+  }
+
+  /** The account's services by hostname: its own and those shared with it (read at most once a minute). */
+  async function services() {
+    if (!catalog || Date.now() - catalog.at > LIST_TTL_MS) {
+      const list = await api('GET', '/api/v1/workbench/services')
+      const found = [...(list.items ?? []), ...(list.shared ?? [])].flatMap(item => {
+        try { return [{ name: item.name, host: new URL(item.url).hostname, url: item.url }] } catch { return [] }
+      })
+      catalog = { at: Date.now(), found }
+    }
+    return catalog.found
+  }
+
+  /** A target → { host, name, path }: an https address of a service, or a name or hostname from the workbench. */
+  async function resolve(target) {
+    const text = String(target ?? '').trim()
+    if (!text) throw fail('要指明是哪个服务：它的 https 地址或名称', 'SERVICE_TARGET_UNKNOWN')
+    let address
+    try { address = new URL(text) } catch { address = undefined }
+    const list = await services()
+    if (address) {
+      if (address.protocol !== 'https:') throw fail('服务地址要是 https://…', 'SERVICE_TARGET_UNKNOWN')
+      const found = list.find(item => item.host === address.hostname)
+      if (!found) throw fail(MESSAGES.SERVICE_TARGET_UNKNOWN, 'SERVICE_TARGET_UNKNOWN')
+      return { ...found, path: address.pathname + address.search }
+    }
+    const found = list.find(item => item.host === text.toLowerCase()) ?? list.find(item => item.name === text)
+    if (!found) throw fail(MESSAGES.SERVICE_TARGET_UNKNOWN, 'SERVICE_TARGET_UNKNOWN')
+    return { ...found, path: '/' }
+  }
+
+  /** A token to `host`, from the cache while it has more than a minute left; one exchange at a time per host. */
+  async function tokenFor(host) {
+    const kept = tokens.get(host)
+    if (kept && kept.expiresAt - RENEW_MS > Date.now()) return kept
+    if (!pending.has(host)) {
+      pending.set(host, (async () => {
+        const base = server()
+        if (!base) throw fail('这台电脑还没有登录灵栖账号', 'SERVICE_UNSUPPORTED')
+        const response = await request(new URL('/oauth/token', base), {
+          method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, signal: AbortSignal.timeout(30_000),
+          body: new URLSearchParams({ grant_type: TOKEN_EXCHANGE, subject_token: await token(), subject_token_type: ACCESS_TOKEN_TYPE, resource: `https://${host}` }),
+        })
+        const data = await response.json().catch(() => ({}))
+        if (!response.ok || typeof data.access_token !== 'string') {
+          const code = data.error ?? `HTTP_${response.status}`
+          throw fail(MESSAGES[code] ?? `没能拿到这个服务的令牌（${code}）`, code)
+        }
+        const issued = { token: data.access_token, expiresAt: Date.now() + Number(data.expires_in ?? 300) * 1000 }
+        tokens.set(host, issued)
+        return issued
+      })().finally(() => pending.delete(host)))
+    }
+    return pending.get(host)
+  }
+
+  // ---- Local entries ----
+
+  const files = () => {
+    const scope = createHash('sha256').update(JSON.stringify([server() ?? '', account() ?? ''])).digest('hex').slice(0, 24)
+    const dir = join(home, 'services')
+    return { dir, file: join(dir, `${scope}.entries.json`) }
+  }
+  function load() {
+    const { file } = files()
+    if (loadedFrom === file) return
+    loadedFrom = file
+    try {
+      const saved = JSON.parse(readFileSync(file, 'utf8'))
+      entries = Array.isArray(saved.entries) ? saved.entries.filter(item => typeof item?.host === 'string' && Number.isInteger(item.port)) : []
+    } catch { entries = [] }
+  }
+  function save() {
+    const { dir, file } = files()
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    writeFileAtomic(file, JSON.stringify({ entries }, null, 2) + '\n', 0o600)
+  }
+
+  /** The headers a request takes to the service: its own, minus hop-by-hop ones, plus the token. */
+  function outgoing(headers, host, access) {
+    const out = {}
+    for (const [name, value] of Object.entries(headers)) if (value !== undefined && !HOP.has(name) && !name.startsWith('linxiq-')) out[name] = value
+    out.host = host
+    out['linxiq-token'] = access
+    return out
+  }
+
+  /** One local entry: http://127.0.0.1:<port> → https://<host>, the token added (and renewed) by this linxiq. */
+  function listen(entry) {
+    const failed = (res, error) => {
+      if (res.headersSent) { res.destroy(); return }
+      res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ error: { code: error.code ?? 'SERVICE_UNREACHABLE', message: error.message } }))
+    }
+    const proxy = createServer(async (req, res) => {
+      let access
+      try { access = (await tokenFor(entry.host)).token } catch (error) { failed(res, error); return }
+      const out = upstream.request({ host: entry.host, port: 443, servername: entry.host, method: req.method, path: req.url,
+        headers: outgoing(req.headers, entry.host, access) }, answer => {
+        const headers = { ...answer.headers }
+        delete headers.connection; delete headers['keep-alive']; delete headers['transfer-encoding']
+        res.writeHead(answer.statusCode ?? 502, headers)
+        answer.pipe(res)
+      })
+      out.on('error', error => failed(res, error))
+      res.on('close', () => out.destroy())
+      req.pipe(out)
+    })
+    proxy.on('upgrade', async (req, socket, head) => {
+      let access
+      try { access = (await tokenFor(entry.host)).token } catch { socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n'); return }
+      const remote = upstream.connect({ host: entry.host, port: 443, servername: entry.host, ALPNProtocols: ['http/1.1'] }, () => {
+        const headers = { ...outgoing(req.headers, entry.host, access), connection: 'Upgrade', upgrade: req.headers.upgrade }
+        remote.write(`${req.method} ${req.url} HTTP/1.1\r\n${Object.entries(headers).map(([name, value]) => `${name}: ${value}`).join('\r\n')}\r\n\r\n`)
+        if (head?.length) remote.write(head)
+        remote.pipe(socket); socket.pipe(remote)
+      })
+      const close = () => { remote.destroy(); socket.destroy() }
+      // Either side ending ends both (the HTTP server keeps upgraded sockets half-open otherwise).
+      for (const side of [remote, socket]) for (const event of ['error', 'end', 'close']) side.on(event, close)
+    })
+    return new Promise((resolve, reject) => {
+      proxy.once('error', reject)
+      proxy.listen(entry.port, '127.0.0.1', () => { proxy.off('error', reject); proxy.on('error', error => log(`service entry ${entry.host}: ${error.message}`)); resolve(proxy) })
+    })
+  }
+
+  async function open(entry) {
+    if (listening.has(entry.host)) return
+    listening.set(entry.host, await listen(entry))
+    log(`service entry: http://127.0.0.1:${entry.port} → https://${entry.host}`)
+  }
+  const view = entry => ({ name: entry.name, host: entry.host, url: `http://127.0.0.1:${entry.port}`, port: entry.port, listening: listening.has(entry.host) })
+
+  return {
+    resolve,
+    /** A token to one service for a script; the caller keeps it a few minutes (`linxiq token`). */
+    async accessToken(target) {
+      const found = await resolve(target)
+      const issued = await tokenFor(found.host)
+      return { token: issued.token, expiresAt: issued.expiresAt, host: found.host, name: found.name }
+    },
+    /** A local entry for a service (kept across restarts); the same service again answers its entry. */
+    async connect(target, port) {
+      load()
+      const found = await resolve(target)
+      let entry = entries.find(item => item.host === found.host)
+      if (!entry) {
+        if (entries.length >= MAX_ENTRIES) throw fail(`本机入口最多 ${MAX_ENTRIES} 个，先断开不用的`, 'SERVICE_ENTRY_LIMIT')
+        const wanted = port === undefined ? undefined : Number(port)
+        if (wanted !== undefined && (!Number.isInteger(wanted) || wanted < 1024 || wanted > 65535)) throw fail('端口要在 1024 到 65535 之间', 'INVALID_ARGUMENT')
+        const used = new Set(entries.map(item => item.port))
+        let chosen = wanted ?? stablePort(found.host)
+        if (wanted === undefined) while (used.has(chosen)) chosen = PORT_FIRST + ((chosen - PORT_FIRST + 1) % PORT_SPAN)
+        else if (used.has(chosen)) throw fail(`端口 ${chosen} 已经给了别的服务`, 'INVALID_ARGUMENT')
+        entry = { host: found.host, name: found.name, port: chosen }
+        try { await open(entry) } catch (error) { throw fail(error.code === 'EADDRINUSE' ? `本机端口 ${chosen} 已被占用，用 --port 换一个` : error.message, error.code) }
+        entries.push(entry); save()
+      } else await open(entry)
+      return view(entry)
+    },
+    async disconnect(target) {
+      load()
+      const text = String(target ?? '').trim()
+      let host = text.toLowerCase()
+      try { host = new URL(text).hostname } catch { host = entries.find(item => item.name === text)?.host ?? host }
+      const entry = entries.find(item => item.host === host)
+      if (!entry) throw fail('没有这个服务的本机入口', 'SERVICE_ENTRY_NOT_FOUND')
+      const proxy = listening.get(host)
+      proxy?.close(); proxy?.closeAllConnections?.(); listening.delete(host)
+      entries = entries.filter(item => item !== entry); save()
+      return { removed: entry.name ?? entry.host }
+    },
+    connections() { load(); return { items: entries.map(view) } },
+    /** One request to a service (the Agents' link_services call): its answer, the body cut at 64 KB. */
+    async call({ target, method = 'GET', path, headers = {}, body }) {
+      const found = await resolve(target)
+      const issued = await tokenFor(found.host)
+      const at = typeof path === 'string' && path.startsWith('/') ? path : found.path
+      const payload = body === undefined || body === null ? undefined : typeof body === 'string' ? body : JSON.stringify(body)
+      const response = await request(`https://${found.host}${at}`, {
+        method: String(method).toUpperCase(), redirect: 'manual', signal: AbortSignal.timeout(60_000),
+        headers: { ...(payload && typeof body !== 'string' ? { 'content-type': 'application/json' } : {}), ...headers, 'linxiq-token': issued.token },
+        ...(payload ? { body: payload } : {}),
+      })
+      const text = await response.text()
+      const kept = Object.fromEntries([...response.headers].filter(([name]) => ['content-type', 'location', 'mcp-session-id', 'www-authenticate'].includes(name)))
+      return { status: response.status, headers: kept, body: text.slice(0, 65_536), ...(text.length > 65_536 ? { truncated: text.length } : {}) }
+    },
+    /** Opens the entries kept from before (after signing in or a restart). */
+    async start() {
+      load()
+      for (const entry of entries) await open(entry).catch(error => log(`service entry ${entry.host}: ${error.message}`))
+    },
+    close() { for (const proxy of listening.values()) { proxy.close(); proxy.closeAllConnections?.() } listening.clear() },
+  }
+}

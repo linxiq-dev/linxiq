@@ -94,6 +94,8 @@ import { scanBrowsers, installExtension, prepareExtension, extensionSource, exte
 import { createBrowsersPage } from './browsers-window.js'
 import { createConventionsPage } from './conventions-window.js'
 import { createServices } from './services.js'
+import { createServiceAccess } from './service-access.js'
+import { runMcpBridge } from './service-mcp-bridge.js'
 import { createServicesPage } from './services-window.js'
 import { createServicesTool, SERVICES_TOOL } from './services-tool.js'
 import { createServiceSharing } from './service-sharing.js'
@@ -705,7 +707,7 @@ async function start() {
   })]))
   let runtime, desktopLifetime = new AbortController()
   /** The service workbench here (services.js; made once the account's Remote is known, below). */
-  let services
+  let services, serviceAccess
   // Signed in to no account, this computer still reaches Remote, as a guest of its own (an identity in <home>/guest,
   // apart from any account's), for remote assistance: its device code, and connecting to others with theirs.
   let guest
@@ -1055,15 +1057,22 @@ async function start() {
   // link_services: an Agent here keeps this computer's services going (services-tool.js); an organization's or an
   // assistance's connection never gets it (connectors.js refuses own tools to a grant).
   connectors.connectors.get('computer').tools.set('services', { name: 'services', description: SERVICES_TOOL.description,
-    inputSchema: SERVICES_TOOL.inputSchema, own: createServicesTool({ services: () => (runtime ? services : undefined) }) })
+    inputSchema: SERVICES_TOOL.inputSchema, own: createServicesTool({ services: () => (runtime ? services : undefined), access: () => (runtime ? serviceAccess : undefined) }) })
+  // Calling the account's services from here without a browser (service-access.js): tokens, local entries, one call.
+  serviceAccess = createServiceAccess({ home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
+    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line) })
   control.services = {
     services: () => services.list(),
     servicePublish: params => services.publish(params ?? {}, { localOnly: true, by: { kind: 'cli', name: '命令行' } }),
     serviceRemove: params => services.remove(String(params?.key ?? params?.name ?? '')),
     servicePause: params => services.setPaused(String(params?.key ?? ''), params?.paused === true),
     serviceProtocol: params => services.setProtocol(String(params?.protocol ?? '')),
+    serviceToken: params => serviceAccess.accessToken(params?.target),
+    serviceConnect: params => serviceAccess.connect(params?.target, params?.port),
+    serviceDisconnect: params => serviceAccess.disconnect(params?.target),
+    serviceConnections: () => serviceAccess.connections(),
   }
-  setTimeout(() => services.start(), 10_000).unref?.()
+  setTimeout(() => { services.start(); void serviceAccess.start().catch(error => console.log(`service entries: ${error.message}`)) }, 10_000).unref?.()
   /** A web page in the person's default browser (in their session, also from the Windows service). */
   const openInBrowser = url => {
     const [app, args] = process.platform === 'win32' ? [join(process.env.SystemRoot, 'System32', 'rundll32.exe'), ['url.dll,FileProtocolHandler', url]]
@@ -2312,16 +2321,52 @@ else if (command === 'conventions') {
     console.log(JSON.stringify(reply, null, 2))
   } catch (error) { fail(error.message) }
 }
+else if (command === 'token') {
+  // A token to one of the account's services for a script (service-access.js): stdout has the token alone.
+  const [target] = positional
+  if (!target) fail('用法：linxiq token <服务名或 https 地址>   例：curl -H "Linxiq-Token: $(linxiq token 知识库)" https://…')
+  try {
+    const reply = await requestControl('serviceToken', { target }, home, 60_000)
+    if (reply === null) fail('linxiq is not running on this computer')
+    console.error(`「${reply.name}」https://${reply.host} 的令牌，${new Date(reply.expiresAt).toLocaleTimeString()} 前有效；放在请求头 Linxiq-Token 里。`)
+    console.log(reply.token)
+  } catch (error) { fail(error.message) }
+}
+else if ((command === 'service' || command === 'services') && positional[0] === 'mcp') {
+  // An MCP server over stdio for clients that only start commands (service-mcp-bridge.js): stdout is the protocol's.
+  const target = positional[1]
+  if (!target) fail('用法：linxiq service mcp <服务名或 https 地址> [--path /mcp]')
+  let address
+  try { address = new URL(target) } catch { address = undefined }
+  const path = option('--path') ?? (address && address.pathname !== '/' ? address.pathname + address.search : '/mcp')
+  let kept
+  const token = async () => {
+    if (kept && kept.expiresAt - 60_000 > Date.now()) return kept.token
+    const reply = await requestControl('serviceToken', { target }, home, 60_000)
+    if (reply === null) throw new Error('linxiq is not running on this computer')
+    kept = reply
+    return reply.token
+  }
+  try {
+    await token()
+    await runMcpBridge({ endpoint: `https://${kept.host}${path}`, token, log: line => console.error(line) })
+  } catch (error) { fail(error.message) }
+}
 else if (command === 'service' || command === 'services') {
-  // The service workbench (services.js): publish a web service of this computer, list them, remove one.
+  // The service workbench (services.js): publish a web service of this computer, list them, remove one; and local
+  // entries to the account's services (service-access.js).
   const [what = 'list', first] = positional
   const at = process.argv.indexOf('--url'), url = at > 0 ? process.argv[at + 1] : undefined
   const request = what === 'list' ? ['services', {}, 10_000]
     : ['publish', 'update'].includes(what) && first && url ? ['servicePublish', { name: first, url, key: option('--key') }, 10 * 60_000]
     : what === 'remove' && first ? ['serviceRemove', { key: first }, 60_000]
     : ['pause', 'resume'].includes(what) && first ? ['servicePause', { key: first, paused: what === 'pause' }, 60_000]
-    : what === 'protocol' && first ? ['serviceProtocol', { protocol: first }, 30_000] : null
-  if (!request) fail('用法：linxiq service [list | publish|update <名称> --url http://127.0.0.1:<端口> | pause|resume|remove <名称> | protocol <http2|quic|auto>]')
+    : what === 'protocol' && first ? ['serviceProtocol', { protocol: first }, 30_000]
+    : what === 'connect' && first ? ['serviceConnect', { target: first, ...(option('--port') ? { port: Number(option('--port')) } : {}) }, 60_000]
+    : what === 'disconnect' && first ? ['serviceDisconnect', { target: first }, 30_000]
+    : what === 'connections' ? ['serviceConnections', {}, 10_000] : null
+  if (!request) fail('用法：linxiq service [list | publish|update <名称> --url http://127.0.0.1:<端口> | pause|resume|remove <名称> | protocol <http2|quic|auto>\n'
+    + '  | connect <服务名或 https 地址> [--port N] | disconnect <服务> | connections | mcp <服务> [--path /mcp]]')
   try {
     const reply = await requestControl(request[0], request[1], home, request[2])
     if (reply === null) fail('linxiq is not running on this computer')
@@ -2329,6 +2374,12 @@ else if (command === 'service' || command === 'services') {
     else if (what === 'pause' || what === 'resume') console.log(`${what === 'pause' ? '已暂停' : '已恢复'}「${reply.name}」`)
     else if (what === 'remove') console.log(`已移除「${reply.removed}」`)
     else if (what === 'protocol') console.log(`隧道协议改为 ${reply.protocol}，隧道正在重连`)
+    else if (what === 'connect') console.log(`「${reply.name}」的本机入口：${reply.url}  →  https://${reply.host}（程序和 MCP 客户端直接用这个地址，不用令牌）`)
+    else if (what === 'disconnect') console.log(`已断开「${reply.removed}」的本机入口`)
+    else if (what === 'connections') {
+      if (!reply.items.length) console.log('还没有本机入口。用 linxiq service connect <服务名或地址> 开一个。')
+      for (const item of reply.items) console.log(`${item.url}  →  https://${item.host}  ${item.name ?? ''}${item.listening ? '' : '（没在监听）'}`)
+    }
     else {
       const tunnel = reply.tunnel ?? {}
       console.log(`隧道：${tunnel.protocol ?? '?'}${tunnel.connected ? `（已连接 ${tunnel.connections} 条，${tunnel.connected.protocol} · ${tunnel.connected.location}）` : tunnel.running ? '（正在连接）' : '（未运行）'}`)
