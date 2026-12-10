@@ -26,6 +26,8 @@ pub struct SignIn {
     open_signup: bool,
     reset_enabled: bool,
     browser_login: bool,
+    /// Remote commands and files on this computer, chosen once at login (ticked by default).
+    remote: bool,
     joining: bool,
     busy: bool,
     error: Option<String>,
@@ -50,6 +52,7 @@ impl SignIn {
             open_signup: false,
             reset_enabled: false,
             browser_login: false,
+            remote: true,
             joining: false,
             busy: false,
             error: None,
@@ -129,6 +132,7 @@ impl SignIn {
         if !self.name.trim().is_empty() {
             message["name"] = json!(self.name.trim())
         }
+        message["remote"] = json!(self.remote);
         message
     }
 
@@ -319,6 +323,15 @@ impl SignIn {
                         field(ui, &mut state.password2, "再次输入密码", true);
                     }
                 }
+            }
+            if state.page != Page::Account {
+                ui.add_space(10.0);
+                ui.checkbox(&mut state.remote, "允许远程命令和文件访问");
+                ui.label(
+                    egui::RichText::new("你的其他设备和 Agent 能用这台电脑的终端和文件，之后可在设置里改")
+                        .weak()
+                        .small(),
+                );
             }
             ui.add_space(14.0);
             if let Some(error) = &state.error {

@@ -30,6 +30,22 @@ test('account operations update the embedded form without closing the panel', as
   assert.equal(events.at(-1).text, '已退出登录')
 })
 
+test('登录页的“允许远程命令和文件访问”随登录一起交给运行时：默认勾上，取消勾选时是 false', async () => {
+  const seen = []
+  const provider = createAccountPage({
+    settings: () => ({}), defaults: () => ({ server: 'https://example.test', name: 'mac' }), signedIn: () => false,
+    fetch: async () => Response.json({}),
+    login: async ({ account, remote }) => { seen.push(remote); return { account } },
+  })
+  const { promise: initialized, resolve } = Promise.withResolvers()
+  const panel = provider.open(event => { if (event.type === 'init') resolve() })
+  await initialized
+  await panel.handle({ type: 'login', account: 'a@example.test', password: 'fixture' })
+  await panel.handle({ type: 'login', account: 'a@example.test', password: 'fixture', remote: true })
+  await panel.handle({ type: 'login', account: 'a@example.test', password: 'fixture', remote: false })
+  assert.deepEqual(seen, [true, true, false])
+})
+
 test('新设备可从桌面表单发起网页加入，也可取消待确认请求', async () => {
   const initial = Promise.withResolvers(), started = Promise.withResolvers()
   const events = []

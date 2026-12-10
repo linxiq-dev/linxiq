@@ -57,6 +57,8 @@ export function createAccountPage({ settings, defaults, login, loginBrowser, log
       busy = true
       const target = typeof m.server === 'string' && m.server.trim() ? m.server.trim() : server
       const name = typeof m.name === 'string' && m.name.trim() ? m.name.trim() : (settings()?.name || fallback.name)
+      // Remote commands and files, ticked on the page by default; unticked, the computer turns them off after signing in.
+      const remote = m.remote !== false
       try {
         if (fixedServer && m.type !== 'logout' && new URL(target).origin !== fixedServer) {
           throw new Error('联调版只连接安装包指定的 Remote 地址')
@@ -70,7 +72,7 @@ export function createAccountPage({ settings, defaults, login, loginBrowser, log
           active?.send({ type: 'done', text: result?.warning ?? '已退出登录' })
         } else if (m.type === 'login-browser' && loginBrowser) {
           joining = new AbortController()
-          const result = await loginBrowser({ server: target, name, signal: joining.signal, onCode: code => active?.send({
+          const result = await loginBrowser({ server: target, name, remote, signal: joining.signal, onCode: code => active?.send({
             type: 'joining', text: `确认码 ${code}。请在已登记的客户端批准，或者在打开的网页上发起确认。`,
           }) })
           active?.init()
@@ -79,7 +81,7 @@ export function createAccountPage({ settings, defaults, login, loginBrowser, log
           if (m.type === 'signup') await api(target, '/api/v1/auth/signup', m.invite ? { invite: m.invite, email: m.email, password: m.password } : { email: m.email, code: m.code, password: m.password })
           if (m.type === 'reset') await api(target, '/api/v1/auth/password-reset', { email: m.email, code: m.code, newPassword: m.password })
           const account = m.type === 'login' ? m.account : m.email
-          const result = await login({ account, password: m.password, server: target, name })
+          const result = await login({ account, password: m.password, server: target, name, remote })
           log(`account page: signed in as ${result.account}`)
           active?.init()
           active?.send({ type: 'done', text: `已登录 ${result.account}` })

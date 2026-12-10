@@ -1039,6 +1039,19 @@ async function start() {
     applyToolPermissions(current, permissions)
   }
   setInterval(refreshToolPermissions, 20_000).unref()
+  /**
+   * The login page had remote commands and files unticked: a person's new computer starts with them on (the Server's
+   * default), so they are turned off here once the computer is connected. Turning off never needs confirming.
+   */
+  function remoteOffAfterLogin() {
+    void (async () => {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        try { await changeToolPermissions({ exec: false, files: false }); console.log('login: remote commands and files left off'); return }
+        catch (error) { if (attempt === 4) console.error(`login: could not turn remote commands and files off: ${error instanceof Error ? error.message : error}`) }
+        await new Promise(resolve => setTimeout(resolve, 2_000))
+      }
+    })()
+  }
   // The account's devices and clients, organizations and signup invites, read with this computer's own credentials;
   // a change asks for the account password once (account-manage.js).
   const accountManage = createAccountManage({
@@ -1697,7 +1710,7 @@ async function start() {
     control.agentSetup.jev({ op: 'check' }).catch(() => {})
   }, 6_000).unref?.()
   control.account = {
-    login: ({ account, password: secret, server, name }) => changeAccount(async () => {
+    login: ({ account, password: secret, server, name, remote }) => changeAccount(async () => {
       if (settings.server && runtime && !runtime.hostStatus().accountRequired) throw new RpcError('ALREADY_SIGNED_IN', '当前已登录 Remote，请先退出再切换账号')
       await guestPending
       await finishLogout(settings)
@@ -1710,9 +1723,10 @@ async function start() {
       await ensureController()
       await connectRemote()
       if (wasGuest) void retireGuestAgents(wasGuest)
+      if (remote === false) remoteOffAfterLogin()
       return { ok: true, account: settings.account, server: settings.server, name: settings.name }
     }),
-    loginBrowser: ({ server, name, onCode, signal }) => changeAccount(async () => {
+    loginBrowser: ({ server, name, remote, onCode, signal }) => changeAccount(async () => {
       if (settings.server && runtime && !runtime.hostStatus().accountRequired) throw new RpcError('ALREADY_SIGNED_IN', '当前已登录 Remote，请先退出再切换账号')
       await guestPending
       const previous = { ...settings }
@@ -1728,6 +1742,7 @@ async function start() {
       await ensureController()
       await connectRemote()
       if (wasGuest) void retireGuestAgents(wasGuest)
+      if (remote === false) remoteOffAfterLogin()
       return { account: settings.account, server: settings.server, name: settings.name }
     }),
     logout: () => changeAccount(async () => {
@@ -2303,7 +2318,7 @@ else if (command === 'assist') {
     } else {
       const opened = await requestControl('assistConnect', { code, password: secret, control: !process.argv.includes('--view-only') }, home, 120_000)
       if (!opened) throw new Error('linxiq is not running on this computer')
-      console.log(`已连接 ${opened.device?.name ?? opened.name}，${new Date(opened.endsAt).toLocaleTimeString()} 前有效。`)
+      console.log(`已连接 ${opened.device?.name ?? opened.name}，${new Date(opened.endsAt).toLocaleTimeString('zh-CN', { hour12: false })} 前有效。`)
     }
   } catch (error) { console.error(`远程协助：${error.message}`); process.exitCode = 1 }
 }

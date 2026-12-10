@@ -1870,6 +1870,11 @@ mod ui_preview {
                     "key": { "protected": true, "registered": false, "needsSponsor": true },
                     "computers": [{ "deviceId": "home", "name": "HOME-PC", "platform": "win32" }], "items": [] }));
             });
+            // Signed out: the login page, remote commands and files ticked.
+            render_with("account-signin", "account", dark, egui::vec2(760.0, 640.0), |desktop| {
+                desktop.account.line(json!({ "type": "init", "signedIn": false, "server": "https://remote.example.test", "name": "HOME-PC",
+                    "methods": { "approvals": true, "passwordReset": true } }));
+            });
             render("assist-tall", "assist", dark, 1300.0);
             render_with("assist-narrow", "assist", dark, egui::vec2(560.0, 1300.0), |_| {});
             // Helping others: a computer assisted now, an invite for this account, and this computer's own code.
