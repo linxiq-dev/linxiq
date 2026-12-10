@@ -7,10 +7,10 @@ Wants=network-online.target
 Type=simple
 User=linxiq
 Group=linxiq
-StateDirectory=linxiq
 Environment=LINXIQ_HOME=/var/lib/linxiq
+Environment=HOME=/var/lib/linxiq
 Environment=LINXIQ_MANAGEMENT_PORT=17783
-ExecStart=/usr/bin/node /opt/linxiq/linxiq.mjs start
+ExecStart=/opt/linxiq/node/bin/node /opt/linxiq/runtime/linxiq.mjs start
 Restart=on-failure
 RestartSec=3
 RestartPreventExitStatus=73

@@ -214,9 +214,9 @@ DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪
 
 ### Linux 无桌面部署
 
-将构建产物 `linxiq.mjs` 安装到 `/opt/linxiq`，安装 Node 22+。创建无登录权限的 `linxiq` 系统用户和同名组，安装 [systemd 模板](linux/linxiq.service) 并运行 `sudo systemctl enable --now linxiq`。状态目录由 systemd 管理，部署时可通过 unit override 替换路径和用户。
+一条命令：`curl -fsSL <站点>/install/host.sh | sudo sh`（[agent-cli/host.sh](agent-cli/host.sh)，随 Agent 包发布，Remote 换成自己的地址后提供）。它在 `/opt/linxiq` 装灵栖自带的 Node.js 22（官方站点或国内镜像，按脚本里写死的 SHA-256 核对）和站点发布的运行时（同 Agent 包，按站点给的 SHA-256 核对），建无登录权限的 `linxiq` 系统用户（状态在 `/var/lib/linxiq`），装 systemd 服务 `linxiq`（同 [linux/linxiq.service](linux/linxiq.service)）和管理命令 `linxiq-host`（以 `linxiq` 用户运行 CLI）。还没加入账号时运行 `login --auth url` 显示确认码，本人在已登录的客户端批准后才启动服务。再运行一次就是升级；`sh -s -- --name <名称>` 指定设备名，`--uninstall [--purge]` 移除。发布本机服务：`sudo linxiq-host service publish <名称> --url http://127.0.0.1:<端口>`；账号里的 Agent 也能用 `link_services` 在这台服务器上发布（只限本机回环地址）。2026-12-10 在 gcp-tw（Ubuntu 24.04 x64）实测：安装、批准加入、命令行和 Agent 发布、浏览器免登录打开都通过。
 
-从自己的电脑用现有 SSH 运维通道转发 **同一个**本机管理端口，例如 `ssh -N -L 127.0.0.1:17783:127.0.0.1:17783 <server>`。在服务器上以运行时账号执行 `sudo -u linxiq env LINXIQ_HOME=/var/lib/linxiq node /opt/linxiq/linxiq.mjs manage --url` 并自己在浏览器打开一次。这个地址里的启动凭据只供本机管理，不可发送到公开渠道。
+从自己的电脑用现有 SSH 运维通道转发 **同一个**本机管理端口，例如 `ssh -N -L 127.0.0.1:17783:127.0.0.1:17783 <server>`。在服务器上执行 `sudo linxiq-host manage --url` 并自己在浏览器打开一次。这个地址里的启动凭据只供本机管理，不可发送到公开渠道。
 
 ## Windows installer
 
