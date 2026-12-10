@@ -39,6 +39,7 @@ coverage/
 /core/runtime/src/service.ts
 /core/runtime/src/types.ts
 /core/runtime/src/werift-rtc.ts
+/core/runtime/src/web-socket.ts
 /core/runtime/tsconfig.json
 /core/sdk/README.md
 /core/sdk/desktop/index.js
