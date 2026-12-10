@@ -2328,7 +2328,7 @@ else if (command === 'token') {
   try {
     const reply = await requestControl('serviceToken', { target }, home, 60_000)
     if (reply === null) fail('linxiq is not running on this computer')
-    console.error(`「${reply.name}」https://${reply.host} 的令牌，${new Date(reply.expiresAt).toLocaleTimeString()} 前有效；放在请求头 Linxiq-Token 里。`)
+    console.error(`「${reply.name}」https://${reply.host} 的令牌，${new Date(reply.expiresAt).toLocaleTimeString('zh-CN', { hour12: false })} 前有效；放在请求头 Linxiq-Token 里。`)
     console.log(reply.token)
   } catch (error) { fail(error.message) }
 }
