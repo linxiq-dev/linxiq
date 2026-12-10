@@ -12,7 +12,7 @@ export const SERVICES_TOOL = {
   description: [
     "The web services this computer publishes through linxiq's service workbench: each makes an app running on this computer (127.0.0.1:<port>) an https address that only the account opens (and whoever the person shares it with).",
     'list: this computer\'s services, their https addresses and state. publish {name, url}: publish an app on this computer, or change one (the same name or key) — url like http://127.0.0.1:3000, this computer\'s own addresses only (127.0.0.1, localhost, ::1); the first publish here can take a minute (the tunnel). pause / resume / remove {key or name}.',
-    'The services you publish show you as their publisher in the person\'s workbench; at most 10 per computer. Open one with the browser tool (open its https address): it goes in without a linxiq sign-in.',
+    'The services you publish show you as their publisher in the person\'s workbench; at most 10 per computer. Open one with the browser tool (open its https address, its page and parameters too): it goes in without a linxiq sign-in, passing linxiq\'s own page for a few seconds on the way — actions there are refused; wait a few seconds (or call tabs) until the tab shows the service, then go on.',
     "Sharing a service with other people, and publishing an address of another machine on the LAN, are the person's own: tell your user to do them in linxiq (服务).",
   ].join(' '),
   inputSchema: {

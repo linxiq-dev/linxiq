@@ -11,7 +11,7 @@
  */
 import { build } from 'esbuild'
 import { execFileSync } from 'node:child_process'
-import { createPublicKey } from 'node:crypto'
+import { createHash, createPublicKey } from 'node:crypto'
 import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -40,9 +40,13 @@ if (!store) {
   const key = process.env.LINXIQ_BROWSER_PUBLIC_KEY?.trim() || readFileSync(join(here, 'public-key.txt'), 'utf8').trim()
   manifest.key = createPublicKey({ key: Buffer.from(key, 'base64'), type: 'spki', format: 'der' }).export({ type: 'spki', format: 'der' }).toString('base64')
 }
-writeFileSync(join(out, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
 for (const file of ['popup.html', 'popup.js']) copyFileSync(join(here, file), join(out, file))
 // The content script runs in pages as it is (no imports).
 copyFileSync(join(here, 'src/content.js'), join(out, 'content.js'))
+// What this build is: linxiq replaces and reloads an installed copy whose code differs, even at the same version.
+const digest = createHash('sha256')
+for (const file of ['background.js', 'content.js', 'popup.html', 'popup.js']) digest.update(readFileSync(join(out, file)))
+manifest.version_name = `${manifest.version} ${digest.digest('hex').slice(0, 12)}`
+writeFileSync(join(out, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n')
 if (store) execFileSync('zip', ['-qr', `${out}.zip`, '.'], { cwd: out })
 console.log(out)

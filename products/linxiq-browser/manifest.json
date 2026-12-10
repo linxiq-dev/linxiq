@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "灵栖 linxiq",
-  "version": "0.8.7",
+  "version": "0.8.8",
   "description": "Part of linxiq on this computer: its AI assistants use the tabs of this browser's linxiq tab group, with your sign-ins.",
   "minimum_chrome_version": "120",
   "permissions": [

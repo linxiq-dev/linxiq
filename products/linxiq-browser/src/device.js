@@ -10,16 +10,18 @@ import { cookies } from './cookies.js'
 import { screens, screenMethods, peerClosed, TARGET } from './screen.js'
 import * as hud from './hud.js'
 import { claim, operatorOf, sessionTab } from './tabs.js'
-import { protectedPage } from './protected.js'
+import { protectedPage, ruleOf } from './protected.js'
 
 const PROTECTED_TEXT = '这是灵栖自己的页面（账号、设备、授权），只能由本人操作；没有执行。This is a page of linxiq itself: only the person operates it; nothing was done.'
 /** Actions that do not act on the session's page. */
 const OFF_TAB = new Set(['tabs', 'close', 'downloads', 'handoff', 'control', 'tools'])
 
-async function protectedTarget(args, rule) {
-  if (!rule) return false
+async function protectedTarget(args, given) {
+  const rule = ruleOf(given)
   const urls = [...(args.action === 'open' ? [args.url] : []), ...(Array.isArray(args.steps) ? args.steps.filter(step => step?.action === 'open').map(step => step.url) : [])]
-  if (urls.some(url => protectedPage(url, rule))) return true
+  // The one address linxiq put in this call (a service's one-use link) opens; nothing else of linxiq's pages.
+  if (urls.some(url => url !== rule.allow && protectedPage(url, rule))) return true
+  if (rule.allow && urls.includes(rule.allow)) return false
   if (args.action === 'text' && Number.isInteger(args.tabId)) {
     const tab = await chrome.tabs.get(args.tabId).catch(() => undefined)
     if (tab && protectedPage(tab.url, rule)) return true

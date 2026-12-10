@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { isOwnApp, ownUiGuard } from '../products/linxiq-computer/own-ui.js'
-import { protectedPage } from '../products/linxiq-browser/src/protected.js'
+import { protectedPage, ruleOf } from '../products/linxiq-browser/src/protected.js'
 
 /** A desktop driver whose list_windows answers `rows` (as the computer connector returns it); counts the lists. */
 function driver(rows) {
@@ -54,4 +54,18 @@ test("the extension refuses linxiq's own pages to an Agent's session", () => {
   for (const url of ['https://linxiq.cn/', 'https://linxiq.cn/posts/app', 'https://linxiq.cn/application', 'https://example.com/app', 'not a url'])
     assert.equal(protectedPage(url, rule), false, url)
   assert.equal(protectedPage('https://linxiq.cn/app', undefined), false, 'an older linxiq names no pages')
+})
+
+test("linxiq's own sites are always among the pages refused, also when a call names none; only its one-use link opens", () => {
+  const none = ruleOf(undefined)
+  for (const url of ['https://linxiq.cn:20443/app/services', 'https://linxiq.com/app/test', 'https://www.linxiq.cn/app']) assert.equal(protectedPage(url, none), true, url)
+  assert.equal(protectedPage('https://linxiq.cn/blog', none), false)
+  // A computer that reaches its Server by IP names that host too; linxiq's sites stay in the rule.
+  const named = ruleOf({ hosts: ['121.41.121.29'], paths: ['/app'] })
+  assert.equal(protectedPage('https://121.41.121.29:20443/app/login', named), true)
+  assert.equal(protectedPage('https://linxiq.cn:20443/app/authorize?code=X', named), true)
+  // An empty rule (an older linxiq relaxing it for a service link) cannot take linxiq's sites out.
+  assert.equal(protectedPage('https://linxiq.cn:20443/app/services', ruleOf({ hosts: [], paths: [] })), true)
+  const link = 'https://linxiq.cn:20443/app/service-open#' + 't'.repeat(43)
+  assert.equal(ruleOf({ hosts: [], paths: [], allow: link }).allow, link)
 })

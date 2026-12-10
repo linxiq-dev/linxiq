@@ -97,11 +97,16 @@ import { createServicesTool, SERVICES_TOOL } from './services-tool.js'
 import { createServiceSharing } from './service-sharing.js'
 import { AgentBrowsers } from './agent-browsers.js'
 import { ownUiGuard } from './own-ui.js'
+import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, summaryFor } from './conventions.js'
 import { approvalSigner } from './approval-key.js'
 import { systemInfo } from './system-info.js'
 /** linxiq's own sites: their /app pages are the person's in every browser here (the extension refuses them to Agents). */
 const LINXIQ_HOSTS = ['linxiq.cn', 'www.linxiq.cn', 'linxiq.com', 'www.linxiq.com']
+/** Browser actions that do not act on the session's page (as the extension's device.js OFF_TAB). */
+const BROWSER_OFF_TAB = new Set(['tabs', 'close', 'downloads', 'handoff', 'control', 'tools'])
+/** Extensions before 0.8.8 know no `allow` in linxiq.com/protected: a service's one-use link goes to them with no rule. */
+const knowsAllow = version => { const [a = 0, b = 0, c = 0] = String(version ?? '').split('.').map(part => Number.parseInt(part, 10) || 0); return a > 0 || b > 8 || (b === 8 && c >= 8) }
 import { desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
 import { createScreenHost } from './screen-host.js'
 import { createDesktopViewer } from './viewer.js'
@@ -583,10 +588,12 @@ async function start() {
   // connected) reloads itself from the folder: once per version and browser, so a folder it does not load from cannot loop.
   const reloaded = new Map()
   const reloadOutdated = entry => {
-    let onDisk; try { onDisk = JSON.parse(readFileSync(join(extensionFolder(home, entry.id), 'manifest.json'), 'utf8')).version } catch { return }
-    if (!onDisk || onDisk === entry.version || reloaded.get(entry.id) === onDisk) return
+    let manifest; try { manifest = JSON.parse(readFileSync(join(extensionFolder(home, entry.id), 'manifest.json'), 'utf8')) } catch { return }
+    // The build (version_name: the version and a hash of its code) tells apart two copies of one version.
+    const onDisk = manifest.version_name || manifest.version, running = manifest.version_name ? entry.build : entry.version
+    if (!onDisk || onDisk === running || reloaded.get(entry.id) === onDisk) return
     reloaded.set(entry.id, onDisk)
-    console.log(`browsers: ${entry.id} runs ${entry.version ?? '?'}, its folder has ${onDisk}: reloading it`)
+    console.log(`browsers: ${entry.id} runs ${running ?? entry.version ?? '?'}, its folder has ${onDisk}: reloading it`)
     setTimeout(() => { void browsers.call(entry.id, 'link.reload', {}, null).catch(() => {}) }, 1_000).unref?.()
   }
   const browsers = new BrowserHub({ file: browsersFile(home), log: line => console.log(line), computer: () => ({ name: settings.name }), onConnect: reloadOutdated,
@@ -787,6 +794,19 @@ async function start() {
   // linxiq's own windows (device window, tray, cards, remote view) take no remote input (own-ui.js).
   const ownUiBlocked = ownUiGuard(() => connectors.call('computer', 'computer', { action: 'list_windows', args: {} }))
   const refused = (message, text) => ({ message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: false, error: text }) }], isError: true } } })
+  /** linxiq's own pages (protected.js): refused to an Agent's browser session, by the runtime as by the extension. */
+  const ownPage = message => ({ message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: false, errorCode: 'LINXIQ_OWN_UI',
+    error: '这是灵栖自己的页面（账号、设备、授权），只能由本人操作；没有执行。This is a page of linxiq itself: only the person operates it; nothing was done.' }) }], isError: true } } })
+  /** The page each browser session's tab showed last (browser:session → address), from the browser's answers. */
+  const sessionPages = new Map()
+  const rememberPages = (browser, reply, key) => {
+    let body
+    try { body = JSON.parse(reply?.message?.result?.content?.find(item => item.type === 'text')?.text ?? 'null') } catch { return }
+    if (!body || typeof body !== 'object') return
+    if (key && typeof body.page?.url === 'string') sessionPages.set(key, body.page.url)
+    for (const tab of Array.isArray(body.tabs) ? body.tabs : []) if (typeof tab?.session === 'string' && typeof tab.url === 'string') sessionPages.set(`${browser}:${tab.session}`, tab.url)
+    if (sessionPages.size > 512) sessionPages.delete(sessionPages.keys().next().value)
+  }
   const fromBrowser = error => error instanceof BrowserError ? new RpcError(error.code, error.message) : error
   /**
    * The step of a terminal or files call, for the person here (the HUD, the tray): what runs, which file. The
@@ -1203,8 +1223,23 @@ async function start() {
                 }
                 // The browser is told who the operator is (its tab group and toolbar badge: name and colour).
                 // linxiq's own pages on this computer's Server (account, devices, sign-in allow) are the person's (the extension refuses them).
-                const protectedPages = serviceLink ? { hosts: [], paths: [] }
-                  : { hosts: [...new Set([settings.server, settings.lastServer].flatMap(origin => { try { return [new URL(origin).hostname.toLowerCase()] } catch { return [] } }).concat(LINXIQ_HOSTS))], paths: ['/app'] }
+                // The one-use link of a service (serviceLink) is the one address of them this call may open.
+                const ownPages = { hosts: [...new Set([settings.server, settings.lastServer].flatMap(origin => { try { return [new URL(origin).hostname.toLowerCase()] } catch { return [] } }).concat(LINXIQ_HOSTS))], paths: ['/app'] }
+                const protectedPages = !serviceLink ? ownPages : knowsAllow(browser?.version) ? { ...ownPages, allow: serviceLink } : { hosts: [], paths: [] }
+                // Refused here too, not only by the extension (one that lost the rule on the way, or runs older code):
+                // opening one of these pages, and acting on a session's tab while it shows one.
+                const pageKey = typeof args.session === 'string' ? `${id}:${args.session}` : undefined
+                if (calling) {
+                  const opens = [...(args.action === 'open' ? [args.url] : []), ...(Array.isArray(args.steps) ? args.steps.filter(step => step?.action === 'open').map(step => step.url) : [])]
+                  if (opens.some(url => url !== serviceLink && protectedPage(url, ownPages))) return ownPage(message)
+                  if (pageKey && args.action !== 'open' && !BROWSER_OFF_TAB.has(args.action) && protectedPage(sessionPages.get(pageKey), ownPages)) {
+                    // Where the tab is now (a service's link goes on to the service by itself): asked once before refusing.
+                    const now = await browsers.call(id, 'link.mcp', { connector: 'browser', message: { jsonrpc: '2.0', id: `${message.id}-where`, method: 'tools/call',
+                      params: { name: 'browser', arguments: { session: args.session, action: 'tabs' }, _meta: { 'linxiq.com/protected': ownPages } } } }, peerOf(peer)).catch(() => undefined)
+                    rememberPages(id, now)
+                    if (protectedPage(sessionPages.get(pageKey), ownPages)) return ownPage(message)
+                  }
+                }
                 const withRules = { ...message, params: { ...message.params, _meta: { ...message.params?._meta, 'linxiq.com/protected': protectedPages } } }
                 const sent = op ? { ...withRules, params: { ...withRules.params, _meta: { ...withRules.params._meta, 'linxiq.com/operator': coordinator.browserMeta(op, message.params?._meta?.['linxiq.com/operator']) } } } : withRules
                 const closing = args.action === 'close'
@@ -1213,6 +1248,7 @@ async function start() {
                 const reply = await control.guard(peer, connector, sent, () => coordinator.browserSession(id, session,
                   () => calling ? coordinator.usingApp(app, 'browser', invoke) : invoke(), { closing }))
                 // What only the desktop reaches goes with the browser window for link_computer.
+                if (calling) rememberPages(id, reply, pageKey)
                 return calling ? withDesktop(reply, { brand: browsers.list().find(item => item.id === id)?.brand, computer: settings.name, listWindows }) : reply
               })
             } catch (error) { throw toRpcError(fromBrowser(error)) }
@@ -1595,14 +1631,15 @@ async function start() {
       return false
     }
     const refreshExtensions = () => {
-      let shipped
-      try { shipped = JSON.parse(readFileSync(join(extensionSource(), 'manifest.json'), 'utf8')).version } catch { return }
+      let shipped, shippedBuild
+      try { ({ version: shipped, version_name: shippedBuild } = JSON.parse(readFileSync(join(extensionSource(), 'manifest.json'), 'utf8'))) } catch { return }
       for (const browser of scanBrowsers()) for (const profile of browser.profiles) {
         if (!profile.byLinxiq || profile.path !== extensionFolder(home, profile.id)) continue
         try {
-          const current = JSON.parse(readFileSync(join(profile.path, 'manifest.json'), 'utf8')).version
-          // Only a newer extension replaces the one there (one updated on its own stays until linxiq ships a newer one).
-          if (!newerVersion(shipped, current)) continue
+          const { version: current, version_name: currentBuild } = JSON.parse(readFileSync(join(profile.path, 'manifest.json'), 'utf8'))
+          // A newer extension replaces the one there, and so does other code at the same version (one updated on its own
+          // to a newer version stays until linxiq ships a newer one).
+          if (!newerVersion(shipped, current) && !(shipped === current && shippedBuild && shippedBuild !== currentBuild)) continue
           prepareExtension({ home, token: browsers.token(), brand: browser.brand, profile: profile.dir, profileName: profile.name, folder: profile.path, port: loopbackPort })
           console.log(`browsers: ${browser.name} ${profile.dir}: extension ${current} → ${shipped}`)
           void browsers.call(profile.id, 'link.reload', {}, null).catch(() => {})

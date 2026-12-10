@@ -6,7 +6,7 @@
  * the system reserved the usual three (computer-id.js). It is read again before each attempt, since linxiq rewrites
  * the port when it starts again.
  *
- *   here → linxiq   { type: 'hello', token, brand, profile, profileName, version }, then answers and events
+ *   here → linxiq   { type: 'hello', token, brand, profile, profileName, version, build }, then answers and events
  *   linxiq → here   { type: 'welcome', id, computer }, then calls { id, method, params, peer }, peerClosed, ping
  *
  * The worker stays up while the socket has traffic (Chrome 116+): both ends ping every 20 s, and an alarm every
@@ -52,7 +52,8 @@ function open(port) {
     let ws
     try { ws = new WebSocket(`ws://127.0.0.1:${port}${PATH}`) } catch { resolve(null); return }
     const timer = setTimeout(() => { try { ws.close() } catch {} resolve(null) }, OPEN_MS)
-    ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', token: config.token, brand: config.brand, profile: config.profile, profileName: config.profileName, version: chrome.runtime.getManifest().version }))
+    ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', token: config.token, brand: config.brand, profile: config.profile, profileName: config.profileName,
+      version: chrome.runtime.getManifest().version, build: chrome.runtime.getManifest().version_name }))
     ws.onmessage = event => {
       let message
       try { message = JSON.parse(event.data) } catch { return }

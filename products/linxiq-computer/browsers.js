@@ -114,7 +114,8 @@ export class BrowserHub {
     const old = this.browsers.get(id)
     if (old) { this.unregister(old); old.socket.close(4000, 'replaced') }
     const entry = { id, brand, profile, profileName: typeof hello.profileName === 'string' ? hello.profileName.slice(0, 64) : undefined,
-      version: typeof hello.version === 'string' ? hello.version.slice(0, 32) : undefined, socket: ws, pending: new Map(), connectedAt: Date.now() }
+      version: typeof hello.version === 'string' ? hello.version.slice(0, 32) : undefined,
+      build: typeof hello.build === 'string' ? hello.build.slice(0, 64) : undefined, socket: ws, pending: new Map(), connectedAt: Date.now() }
     entry.ping = setInterval(() => this.send(entry, { type: 'ping' }), PING_MS)
     this.browsers.set(id, entry)
     this.send(entry, { type: 'welcome', id, computer: this.computer() })
