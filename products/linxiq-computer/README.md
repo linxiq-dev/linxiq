@@ -41,6 +41,8 @@ linxiq service list | pause <name> | resume <name> | remove <name>
 
 远程命令与文件访问按设备保存在 Remote，本机配置文件仅用于显示最近状态。
 
+只放行普通 HTTPS 的网络（云端沙箱的代理剥掉 WebSocket 升级头、拦 UDP，比如云端的 Gemini）：灵栖到 Remote 的控制和中转连接改走 HTTPS（SDK `core/runtime/src/web-socket.ts`，Remote `tunnel.ts`：开通道、长轮询收帧、POST 发帧）。每次连接 Remote 前先试一次 WebSocket 握手，握不上而 HTTPS 通道能开就改走 HTTPS，结果记在 `<home>/transport.json` 12 小时；走 HTTPS 时连接只用 Remote 中转（不试 WebRTC）。`LINXIQ_TRANSPORT=https` 或 `=ws` 直接指定。2026-12-10 在 Mac 上强制只走 HTTPS 实测：列设备 2.3 秒，本机浏览器打开页面 2 秒，HOME-PC 远程截图 2.5 秒。
+
 无界面 Linux 主机用 `linxiq login --auth url` 出码，再到可信客户端输入确认码。主机可以被控，并可自行发布、更新和暂停本机服务。发布到其他成员或组织由服务所有者在客户端确认。共享给组织后，根据当前成员身份授予访问权。
 
 On macOS, 「退出灵栖」 in the menu bar stops the runtime, closes its windows and disconnects its sessions. In the Windows service installation, 「退出灵栖」 in the tray stops the service (the installer lets interactive users start and stop it; an older install asks through UAC); it starts again at boot, or when linxiq is opened from Start: the tray starts a stopped service, at once and whenever the runtime stays unreachable. 「暂停接入」 keeps it running but refuses connections. On a headless Linux host, let systemd run `start` at boot.

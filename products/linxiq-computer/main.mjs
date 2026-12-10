@@ -57,6 +57,8 @@ import {
   ServerCredentialStore,
   setRefreshProver,
   serverStorageDirectory,
+  decideTransport,
+  installWebSocketFallback,
 } from 'linxiq-remote'
 import { ASSIST_CAPABILITY, ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
 import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, grantedTool, peerGrant } from './peer-grant.js'
@@ -152,6 +154,22 @@ if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--a
 const AGENT_COMMANDS = ['connect', 'mcp', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update']
 if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.join(', ')}`); process.exit(2) }
 const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
+// Where only plain HTTPS gets out (a cloud sandbox: no WebSocket upgrade, no UDP), linxiq's sockets to its Remote go
+// over HTTPS (linxiq-remote web-socket.ts); which way each Remote is reached is remembered here for 12 hours.
+const transportFile = join(baseHome, 'transport.json')
+installWebSocketFallback({ file: transportFile, log: line => console.warn(`linxiq: ${line}`) })
+const transports = new Map()
+/** How this process reaches `server`: decided once, before its connections start; over HTTPS they use the relay only. */
+function reachServer(server) {
+  let origin
+  try { origin = new URL(server).origin } catch { return Promise.resolve() }
+  if (!transports.has(origin)) {
+    transports.set(origin, decideTransport(origin, { file: transportFile }).then(mode => {
+      if (mode === 'https') { process.env.LINXIQ_FORCE_RELAY = '1'; console.warn(`linxiq: ${origin} is reached over HTTPS here (WebSockets do not get through)`) }
+    }).catch(() => {}))
+  }
+  return transports.get(origin)
+}
 // Every credential this process refreshes is signed with this computer's hardware key (device-continuity.js), also
 // in an Agent's runtime: a credential copied off this computer does not refresh anywhere else.
 setRefreshProver(createRefreshProver(baseHome))
@@ -928,6 +946,7 @@ async function start() {
   const desktopController = () => {
     if (!remoteServer()) return Promise.reject(new Error('请先登录 Remote'))
     desktopLink ??= (async () => {
+      await reachServer(remoteServer())
       const link = new LinkController({ home: remoteHome(), server: remoteServer(), name: settings.name || defaultName(), logger })
       await link.start()
       return link
@@ -1461,6 +1480,7 @@ async function start() {
       if (grant?.kind === 'assist' && !assistGrants.has(grant.grantId)) { assistGrants.add(grant.grantId); void assistHost.refresh(true) }
       return handler(params, peer)
     }]))
+    await reachServer(remoteServer())
     const current = new HostPluginRuntime({
       enabled: true, serverUrl: remoteServer(), deviceName: settings.name || defaultName(), forceRelay: process.env.LINXIQ_FORCE_RELAY === '1',
       rotatePinnedPeerKey: false, logLevel: 'info', reconnect: { enabled: true, initialDelayMs: 1000, maxDelayMs: 30_000, jitter: 0.2 },
@@ -1906,6 +1926,7 @@ async function controller() {
   const settings = readSettings() ?? {}
   const role = settings.controller
   if (!role?.server) fail(`Sign in as a controller first: linxiq connect${agentName ? ` --as ${agentName}` : ''}`)
+  await reachServer(role.server)
   const link = new LinkController({ home, server: role.server, name: role.name ?? hostname(), logger: quietLogger(), connectionSource: linkConnectionSource(agentName) })
   await link.start()
   return link
@@ -1956,6 +1977,7 @@ async function connect() {
     if (!account || !secret) fail('An account and a password are required')
   }
   // The controller is kept only once signed in: a failed sign-in leaves the settings as they were.
+  await reachServer(server)
   const link = new LinkController({ home, server, name, logger: quietLogger(), connectionSource: linkConnectionSource(agentName) })
   await link.start()
   try {
@@ -2383,6 +2405,7 @@ else if (command === 'mcp') {
       const settings = readSettings() ?? {}, local = readSettings(join(baseHome, 'settings.json')) ?? {}
       const server = new URL(settings.controller?.server || local.server || local.lastServer || process.env.LINXIQ_SERVER || DEFAULT_SERVER).origin
       const name = settings.controller?.name || `${hostname()}-${agentName ?? 'controller'}`
+      await reachServer(server)
       const pending = new LinkController({ home, server, name, logger: quietLogger(), connectionSource: linkConnectionSource(agentName) })
       const entry = { ended: false }
       entry.request = new Promise((resolve, reject) => {
