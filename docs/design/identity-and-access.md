@@ -366,6 +366,8 @@ flowchart LR
 | 云端连接器（claude.ai、ChatGPT） | Cloudflare → Worker（核验 OAuth 令牌）→ 隧道 → 电脑网关 | 连接器的令牌，只限所选服务 |
 | 第三方 Webhook | 不支持（不做公开链接） | — |
 
+- **能发布的 MCP 服务**：只支持 HTTP 方式（Streamable HTTP）的 MCP 服务；只支持 stdio 的 MCP 服务不做包装发布（12-10 定）。
+
 ### 8.2 本机入口
 
 - `linxiq service connect <服务>`：在本机开一个固定地址 `http://127.0.0.1:<端口>`，HTTP、WebSocket、SSE 都能转发。
