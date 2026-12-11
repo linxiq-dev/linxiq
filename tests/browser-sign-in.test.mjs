@@ -49,7 +49,7 @@ async function fakeServer(t, decide) {
         return reply(200, { requestId: '6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f', code: 'ABCD-EFGH', pollToken: 'poll-token-for-tests', verificationUrl: 'https://linxiq.example/app/authorize?code=ABCD-EFGH', expiresAt: Date.now() + 600_000, interval: 1 })
       }
       if (req.method === 'GET' && req.url.startsWith('/api/v1/auth/device-login/')) {
-        const [status, value] = decide(seen.filter(item => item.method === 'GET').length)
+        const [status, value] = decide(seen.filter(item => item.method === 'GET' && item.url.startsWith('/api/v1/auth/device-login/')).length)
         return reply(status, value)
       }
       reply(404, { error: { code: 'METHOD_NOT_FOUND', message: 'METHOD_NOT_FOUND', retryable: false } })
@@ -71,11 +71,14 @@ test('sign-in in a browser: the Server API asks with this identity, waits while 
   api.connectionSource = 'linxiq-agent'
   const request = await api.beginBrowserSignIn(identity)
   assert.deepEqual({ ...request, expiresAt: 0 }, { requestId: '6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f', code: 'ABCD-EFGH', pollToken: 'poll-token-for-tests', verificationUrl: 'https://linxiq.example/app/authorize?code=ABCD-EFGH', expiresAt: 0, interval: 1 })
-  assert.equal(seen[0].source, 'linxiq-agent')
-  assert.deepEqual({ ...seen[0].body.device, clientVersion: 'x', platform: 'x' }, { deviceId: identity.deviceId, name: 'MacBook-auth-test', role: 'client', platform: 'x', identityKey: identity.publicKey, clientVersion: 'x' })
+  // A Server without OAuth device sign-in (its metadata not found): its own route, as before.
+  assert.equal(seen[0].url, '/.well-known/oauth-authorization-server')
+  const asked = seen.find(item => item.method === 'POST')
+  assert.equal(asked.source, 'linxiq-agent')
+  assert.deepEqual({ ...asked.body.device, clientVersion: 'x', platform: 'x' }, { deviceId: identity.deviceId, name: 'MacBook-auth-test', role: 'client', platform: 'x', identityKey: identity.publicKey, clientVersion: 'x' })
   const result = await api.completeBrowserSignIn(identity, request)
   assert.deepEqual(result, { method: 'account', account: 'me@example.test' })
-  const polls = seen.filter(item => item.method === 'GET')
+  const polls = seen.filter(item => item.method === 'GET' && item.url.startsWith('/api/v1/auth/device-login/'))
   assert.equal(polls.length, 2)
   assert.ok(polls.every(item => item.auth === 'Bearer poll-token-for-tests' && item.url.endsWith('?wait=25000')))
   const saved = JSON.parse(readFileSync(join(dir, 'client', 'server-credentials.json'), 'utf8'))

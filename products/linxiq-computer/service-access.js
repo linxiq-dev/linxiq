@@ -108,9 +108,12 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
       pending.set(host, (async () => {
         const base = server()
         if (!base) throw fail('这台电脑还没有登录灵栖账号', 'SERVICE_UNSUPPORTED')
-        const response = await request(new URL('/oauth/token', base), {
-          method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, signal: AbortSignal.timeout(30_000),
-          body: new URLSearchParams({ grant_type: TOKEN_EXCHANGE, subject_token: await token(), subject_token_type: ACCESS_TOKEN_TYPE, resource: `https://${host}` }),
+        const subject = await token(), endpoint = new URL('/oauth/token', base)
+        // This computer's token bound to its process's key (DPoP, the SDK's dpop.ts) goes with its proof.
+        const proof = globalThis[Symbol.for('linxiq.dpop')]?.proof('POST', endpoint.href, subject)
+        const response = await request(endpoint, {
+          method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', ...(proof ? { dpop: proof } : {}) }, signal: AbortSignal.timeout(30_000),
+          body: new URLSearchParams({ grant_type: TOKEN_EXCHANGE, subject_token: subject, subject_token_type: ACCESS_TOKEN_TYPE, resource: `https://${host}` }),
         })
         const data = await response.json().catch(() => ({}))
         if (!response.ok || typeof data.access_token !== 'string') {

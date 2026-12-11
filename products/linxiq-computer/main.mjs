@@ -60,6 +60,7 @@ import {
   decideTransport,
   installWebSocketFallback,
   TunnelWebSocket,
+  enableDpop, withDpop,
 } from 'linxiq-remote'
 import { ASSIST_CAPABILITY, ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
 import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, grantedTool, peerGrant } from './peer-grant.js'
@@ -163,6 +164,11 @@ const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
 // over HTTPS (linxiq-remote web-socket.ts); which way each Remote is reached is remembered here for 12 hours.
 const transportFile = join(baseHome, 'transport.json')
 installWebSocketFallback({ file: transportFile, log: line => console.warn(`linxiq: ${line}`) })
+// DPoP (docs/design/identity-and-access.md 5.3; SDK dpop.ts): this process's access tokens are bound to a key it holds in
+// memory only, so a token copied out of the credentials file works nowhere else. Every request carrying one gets the
+// proof (the SDK's own, and this product's fetches through the global fetch).
+enableDpop()
+globalThis.fetch = withDpop(globalThis.fetch)
 const transports = new Map()
 /** How this process reaches `server`: decided once, before its connections start; over HTTPS they use the relay only. */
 function reachServer(server) {
@@ -315,9 +321,25 @@ async function loginHostInBrowser(previous, server, name, announce = ({ code, ve
     if (!response.ok) throw new Error(data?.error?.code ?? `HTTP ${response.status}`)
     return data
   }
-  const begin = () => request('/api/v1/auth/device-login', { method: 'POST', payload: { v: 1, hostJoin: true, device: {
-    deviceId: host.deviceId, identityKey: host.publicKey, name: host.name, role: 'host', platform: process.platform, clientVersion: VERSION,
-  } } })
+  // Unified sign-in (docs/design/identity-and-access.md 5.2): the Server's OAuth device authorization (RFC 8628) when its
+  // metadata names one; its own /api/v1/auth/device-login otherwise (an older Server).
+  const form = async (path, fields) => {
+    const timeout = AbortSignal.timeout(35_000)
+    const response = await fetch(new URL(path, settings.server), { method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(fields) })
+    return { status: response.status, data: await response.json().catch(() => ({})) }
+  }
+  const pathOf = value => { try { return typeof value === 'string' ? new URL(value).pathname : undefined } catch { return undefined } }
+  const metadata = await request('/.well-known/oauth-authorization-server').catch(() => undefined)
+  const oauth = pathOf(metadata?.device_authorization_endpoint) && pathOf(metadata?.token_endpoint)
+    ? { device: pathOf(metadata.device_authorization_endpoint), token: pathOf(metadata.token_endpoint) } : undefined
+  const begin = async () => {
+    const device = { deviceId: host.deviceId, identityKey: host.publicKey, name: host.name, role: 'host', platform: process.platform, clientVersion: VERSION }
+    if (!oauth) return request('/api/v1/auth/device-login', { method: 'POST', payload: { v: 1, hostJoin: true, device } })
+    const { status, data } = await form(oauth.device, { client_id: 'linxiq', device: JSON.stringify(device) })
+    if (status !== 200) throw new Error(data.error_description ?? data.error ?? `HTTP ${status}`)
+    return { requestId: String(data.device_code ?? '').split('.')[0], code: data.user_code, pollToken: data.device_code, verificationUrl: data.verification_uri_complete }
+  }
   let initial
   try { initial = await begin() }
   catch (error) {
@@ -334,7 +356,12 @@ async function loginHostInBrowser(previous, server, name, announce = ({ code, ve
     while (Date.now() < deadline) {
       signal?.throwIfAborted()
       const started = Date.now()
-      const reply = await request(`/api/v1/auth/device-login/${requestId}?wait=25000`, { token: pollToken })
+      let reply
+      if (oauth) {
+        const { status, data } = await form(oauth.token, { grant_type: 'urn:ietf:params:oauth:grant-type:device_code', client_id: 'linxiq', device_code: pollToken, wait: '25' })
+        reply = status === 200 ? { status: 'approved', tokens: data.tokens, account: data.account }
+          : data.error === 'authorization_pending' || data.error === 'slow_down' || status >= 500 ? { status: 'pending' } : { status: data.error ?? 'failed' }
+      } else reply = await request(`/api/v1/auth/device-login/${requestId}?wait=25000`, { token: pollToken })
       if (reply.status === 'approved') {
         const { accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt } = reply.tokens ?? {}
         await new ServerCredentialStore(identitiesForHost.directory).save({ serverUrl: endpoint.origin, deviceId: host.deviceId,
@@ -348,8 +375,9 @@ async function loginHostInBrowser(previous, server, name, announce = ({ code, ve
     }
     throw new Error('加入请求已过期')
   } finally {
+    // The device code is <request>.<poll secret>: the secret cancels it as the older poll token did.
     if (signal?.aborted) await fetch(new URL(`/api/v1/auth/device-login/${requestId}`, endpoint), {
-      method: 'DELETE', headers: { authorization: `Bearer ${pollToken}` }, signal: AbortSignal.timeout(4000),
+      method: 'DELETE', headers: { authorization: `Bearer ${oauth ? String(pollToken).split('.')[1] : pollToken}` }, signal: AbortSignal.timeout(4000),
     }).catch(() => {})
   }
 }

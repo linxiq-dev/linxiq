@@ -26,6 +26,7 @@ coverage/
 /core/runtime/src/config.ts
 /core/runtime/src/connection-controller.ts
 /core/runtime/src/device-host.ts
+/core/runtime/src/dpop.ts
 /core/runtime/src/identity-store.ts
 /core/runtime/src/ids.ts
 /core/runtime/src/index.ts
