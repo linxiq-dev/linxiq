@@ -98,6 +98,8 @@ import { createConventionsPage } from './conventions-window.js'
 import { createServices } from './services.js'
 import { createActivityUpload, createCallCounter } from './activity-upload.js'
 import { abilityOf, createAgentScopes } from './agent-scopes.js'
+import { createDevicePolicy } from './device-policy.js'
+import { createConfirm } from './confirm.js'
 import { createServiceAccess } from './service-access.js'
 import { runMcpBridge } from './service-mcp-bridge.js'
 import { createServicesPage } from './services-window.js'
@@ -1103,6 +1105,62 @@ async function start() {
   // What the person narrowed the account's Agents to (agent-scopes.js): checked here for every call of theirs.
   const agentScopes = createAgentScopes({ home, server: () => runtime && settings.server ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
+  // The policy's items this computer enforces (device-policy.js, read signed), and the person's answer to a step they
+  // hold (confirm.js): the approval key's dialog here and the account's list (other computers, the web) at once.
+  const devicePolicy = createDevicePolicy({ home, server: () => runtime && settings.server ? remoteServer() : undefined,
+    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
+  const confirmSigner = () => {
+    const signer = approvalSigner({ home, scope: 'held-steps' })
+    return signer && { sign: async (text, options) => { await signer.prepare(); return signer.sign(text, options) } }
+  }
+  const confirmStep = createConfirm({ server: () => runtime && settings.server ? remoteServer() : undefined,
+    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), signer: confirmSigner, log: line => console.log(line) })
+  control.devicePolicy = devicePolicy
+  control.confirmStep = confirmStep
+  /** Agents admitted here once (agent.new), and Agents allowed on a signed-in browser lately (browser.agentUse). */
+  const admittedFile = join(home, 'admitted-agents.json')
+  let admitted = new Set()
+  try { admitted = new Set(JSON.parse(readFileSync(admittedFile, 'utf8'))) } catch { /* none yet */ }
+  const browserAllowed = new Map()
+  const peerKinds = new Map()
+  /** One step the person holds (the policy's device items): refused unless they confirm; recorded either way. */
+  async function held(kind, title, details, peer) {
+    try {
+      const answer = await confirmStep({ kind, title, details })
+      control.audit({ at: new Date().toISOString(), event: `held-${kind}-allowed`, peer: peer?.deviceId, peerName: peer ? control.peerName(peer.deviceId) : undefined, action: answer.by })
+    } catch (error) {
+      control.audit({ at: new Date().toISOString(), event: `held-${kind}-refused`, peer: peer?.deviceId, peerName: peer ? control.peerName(peer.deviceId) : undefined })
+      throw new RpcError('PERMISSION_DENIED', error.message)
+    }
+  }
+  /** The policy's device items for one call of a controller (assist.invite is the control pipe's: control.js). */
+  async function holdFor(name, params, peer, grant, ability) {
+    const who = control.peerName(peer.deviceId)
+    // Whether the caller is an Agent, asked of the Server once per controller.
+    const isAgent = async () => {
+      if (grant) return false
+      if (!peerKinds.has(peer.deviceId)) peerKinds.set(peer.deviceId, peerKind(peer.deviceId).then(kind => kind.agent === true, () => { peerKinds.delete(peer.deviceId); return false }))
+      return peerKinds.get(peer.deviceId)
+    }
+    if (ability && devicePolicy.value('agent.new') === 'confirm' && !admitted.has(peer.deviceId) && await isAgent()) {
+      await held('agent.new', '新 Agent 要使用这台电脑', [who], peer)
+      admitted.add(peer.deviceId)
+      try { writeFileSync(admittedFile, JSON.stringify([...admitted]) + '\n', { mode: 0o600 }) } catch { /* kept in memory */ }
+    }
+    if (ability === 'browser' && name === 'link.mcp' && devicePolicy.value('browser.agentUse') === 'confirm' && await isAgent()) {
+      const id = String(params?.connector ?? '').slice('browser:'.length), key = `${peer.deviceId}:${id}`
+      if (id && !agentBrowsers.find(id) && !(browserAllowed.get(key) > Date.now())) {
+        const browser = browsers.list().find(item => item.id === id)
+        await held('browser.agentUse', 'Agent 要使用你登录过的浏览器', [who, browser?.name ?? id], peer)
+        browserAllowed.set(key, Date.now() + 12 * 3_600_000)
+      }
+    }
+    if (ability === 'command' && devicePolicy.value('command.each') === 'confirm') {
+      const args = params?.message?.params?.arguments ?? {}
+      const command = name === 'link.update' ? '更新这台电脑上的灵栖' : typeof args.command === 'string' ? args.command : JSON.stringify(args).slice(0, 300)
+      await held('command.each', '执行远程命令', [who, command.slice(0, 300)], peer)
+    }
+  }
   // The service workbench (services.js): web services of this computer, opened from anywhere signed in to linxiq.
   services = createServices({ onCall: (name, claims) => serviceCalls.count(name, claims), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line),
@@ -1544,7 +1602,7 @@ async function start() {
         },
       },
     }
-    const methods = Object.fromEntries(Object.entries(deviceHost.methods).map(([name, handler]) => [name, (params, peer) => {
+    const methods = Object.fromEntries(Object.entries(deviceHost.methods).map(([name, handler]) => [name, async (params, peer) => {
       if (runtime !== current) throw new RpcError('AUTH_REQUIRED', '此设备的 Remote 连接已关闭')
       const grant = peerGrant(peer)
       if (grant && !foreignMethodAllowed(name, grant)) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
@@ -1554,6 +1612,8 @@ async function start() {
         control.audit({ at: new Date().toISOString(), event: 'scope-refused', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), action: ability })
         throw new RpcError('PERMISSION_DENIED', agentScopes.refusal(ability))
       }
+      // What the policy has the person confirm on this computer (device-policy.js).
+      await holdFor(name, params, peer, grant, ability)
       // A new assistance came in: its password is spent, and the page and the screen show who assists.
       if (grant?.kind === 'assist' && !assistGrants.has(grant.grantId)) { assistGrants.add(grant.grantId); void assistHost.refresh(true) }
       return handler(params, peer)
@@ -1580,6 +1640,7 @@ async function start() {
     if (settings.server) {
       refreshToolPermissions(current)
       void agentScopes.start()
+      void devicePolicy.start()
       checkDeviceContinuity(current)
       void reportSystem(current)
     }

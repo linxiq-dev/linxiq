@@ -1717,6 +1717,7 @@ mod ui_preview {
             "security" => json!({ "type": "state", "supported": true, "enabled": false, "self": "home",
                 "key": { "protected": false, "registered": false, "canEnroll": true }, "computers": [], "items": [] }),
             "permissions" => json!({ "type": "state", "policy": { "preset": "recommended", "canConfirm": true },
+                "waiting": [{ "id": "w1", "title": "执行远程命令", "device": "HOME-PC", "details": ["Agent「HOME-PC-codex」", "Get-ChildItem C:\\Users\\shu72\\Desktop"], "expiresAt": now + 90_000 }],
                 "computers": [{ "id": "home", "name": "HOME-PC", "online": true, "self": true }, { "id": "mac", "name": "MacBook", "online": true },
                     { "id": "muse-box", "name": "muse-sandbox", "online": true, "addedBy": "muse" }],
                 "agents": [

@@ -726,6 +726,34 @@ impl Manage {
         let (agents, connectors, shared, suspended, computers, activity) = (list("agents"), list("connectors"), list("shared"), list("suspended"), list("computers"), list("activity"));
         self.heading(ui, &format!("{} 个 Agent · {} 个云端连接器 · {} 个分享出去的服务 · {} 项已停用", agents.len(), connectors.len(), shared.len(), suspended.len()), busy);
 
+        // Steps a computer holds for the person (confirm.js): answered here with one click.
+        let waiting = list("waiting");
+        if !waiting.is_empty() {
+            section(ui, "等你确认");
+            for item in &waiting {
+                let id = text(item, "id").to_owned();
+                panel::card(ui, true, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(text(item, "title")).color(colors.ink).strong());
+                        panel::chip(ui, text(item, "device"), Tone::Accent);
+                        ui.label(RichText::new(until(item["expiresAt"].as_u64()).replace("过期", "前要答复")).weak().size(12.0));
+                    });
+                    for detail in item["details"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        ui.label(RichText::new(detail).weak().size(12.5));
+                    }
+                    ui.horizontal(|ui| {
+                        if panel::device_action(ui, Icon::Check, "同意", ActionTone::Primary, !busy).clicked() {
+                            self.send(json!({ "type": "answer", "id": id, "allow": true }));
+                        }
+                        if panel::link_action(ui, "拒绝", ActionTone::Destructive, !busy).clicked() {
+                            self.send(json!({ "type": "answer", "id": id, "allow": false }));
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+        }
+
         section(ui, "安全策略");
         panel::card(ui, false, |ui| {
             ui.horizontal_wrapped(|ui| {

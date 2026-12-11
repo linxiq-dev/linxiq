@@ -14,6 +14,7 @@ const EVENTS = {
   'service.grant.added': '把服务分享给了一个人', 'service.grant.removed': '收回了一个人的服务权限', 'service.organization.shared': '把服务共享给了组织',
   'service.organization.revoked': '收回了组织的服务权限', 'service.publisher.retired': '清理了不在了的发布电脑', 'connector.allowed': '授权了云端连接器',
   'connector.revoked': '收回了云端连接器', 'policy.changed': '改了安全策略', 'agent.scopes_changed': '改了 Agent 的权限范围',
+  'confirmation.allowed': '同意了', 'confirmation.denied': '拒绝了',
   'service.call': '调用了服务',
 }
 const DEVICE_EVENTS = {
@@ -21,7 +22,11 @@ const DEVICE_EVENTS = {
   'switches-changed': '改了远程命令、文件开关', 'interrupted-by-owner': '打断了 Agent', 'terminated-by-owner': '终止了远程控制', 'terminated-by-controller': '主控结束了远程控制',
   'handed-back-by-owner': '把屏幕交还给 Agent', 'agent-signed-in': '接入了一个 Agent', 'browser-opened': '打开了浏览器', 'convention-saved': '改了使用约定',
   'convention-removed': '删除了一条使用约定', 'convention-proposed': '提议了一条使用约定', 'locked-after-remote-control': '远控结束后锁了屏', 'own-ui-input-refused': '想操作灵栖自己的界面，被拦下',
-  'scope-refused': '超出了权限范围，被拦下', 'agent-browser-created': '建了 Agent 专用浏览器', 'agent-browser-removed-by-owner': '删除了 Agent 专用浏览器', 'secure-desktop-agents-off': '关掉了 Agent 操作登录界面',
+  'scope-refused': '超出了权限范围，被拦下',
+  'held-command.each-allowed': '确认了一条远程命令', 'held-command.each-refused': '没让一条远程命令执行（拒绝或没确认）',
+  'held-agent.new-allowed': '让新 Agent 用这台电脑', 'held-agent.new-refused': '没让新 Agent 用这台电脑',
+  'held-browser.agentUse-allowed': '让 Agent 用登录过的浏览器', 'held-browser.agentUse-refused': '没让 Agent 用登录过的浏览器',
+  'held-assist.invite-allowed': '让程序读协助密码或生成邀请', 'held-assist.invite-refused': '没让程序读协助密码或生成邀请', 'agent-browser-created': '建了 Agent 专用浏览器', 'agent-browser-removed-by-owner': '删除了 Agent 专用浏览器', 'secure-desktop-agents-off': '关掉了 Agent 操作登录界面',
 }
 const TOOLS = { computer: '操作桌面', command: '执行命令', files: '读写文件', services: '管理服务', show_card: '在屏幕上显示卡片' }
 

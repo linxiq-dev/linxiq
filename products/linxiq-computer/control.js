@@ -271,6 +271,14 @@ export class OwnerControl {
       if (!this.assist) throw new Error('Remote assistance is not available')
       const actions = this.assist.actions
       const done = async result => { this.audit({ at: new Date().toISOString(), event: `assist-${method.slice(6).toLowerCase() || 'status'}` }); return result }
+      // A program (the control pipe: a terminal, an Agent; the tray works in-process) reading the password or making an
+      // invitation code: the person confirms it where the policy says so (assist.invite, device-policy.js).
+      if (((method === 'assist' && params.password === true) || method === 'assistInvite') && this.devicePolicy?.value('assist.invite') === 'confirm' && this.confirmStep) {
+        const title = method === 'assistInvite' ? '程序要生成远程协助邀请' : '程序要读取远程协助的临时密码'
+        try { await this.confirmStep({ kind: 'assist.invite', title, details: ['让账号外的人远程协助这台电脑'] }) }
+        catch (error) { this.audit({ at: new Date().toISOString(), event: 'held-assist.invite-refused' }); throw error }
+        this.audit({ at: new Date().toISOString(), event: 'held-assist.invite-allowed' })
+      }
       if (method === 'assist') {
         if (params.password === true) { await actions.show(); return { ...this.assist.status(), passwordText: this.assist.password() ?? '' } }
         return this.assist.refresh(params.refresh === true)

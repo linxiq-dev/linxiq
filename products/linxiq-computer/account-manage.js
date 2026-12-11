@@ -360,7 +360,8 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
    * connectors allowed, the services shared out, what is suspended (and until when it can come back), the activity.
    */
   const permissions = page('permissions', async extra => {
-    const [devicesList, suspended, grants, policy, workbench, activity] = await Promise.all([
+    const [waiting, devicesList, suspended, grants, policy, workbench, activity] = await Promise.all([
+      call('/api/v1/account/confirmations').catch(() => ({ items: [] })),
       call('/api/v1/account/devices'), call('/api/v1/account/devices/suspended').catch(() => ({ items: [] })),
       call('/api/v1/oauth/grants').catch(() => ({ items: [] })), call('/api/v1/account/policy').catch(() => undefined),
       call('/api/v1/workbench/services').catch(() => ({ items: [] })),
@@ -380,6 +381,8 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     const shared = (workbench.items ?? []).filter(item => item.grants?.length || item.shares?.length || item.organizations?.length).map(item => ({
       id: item.id, name: item.name, people: item.grants?.length ?? 0, links: item.shares?.length ?? 0, organizations: item.organizations?.length ?? 0 }))
     return {
+      // Steps a computer holds for the person (confirm.js): 同意 / 拒绝 here.
+      waiting: (waiting.items ?? []).map(item => ({ id: item.id, title: item.title, device: item.deviceName, details: item.details ?? [], expiresAt: item.expiresAt })),
       policy: policy ? { preset: policy.preset, canConfirm: policy.canConfirm === true } : undefined,
       computers: computers.map(({ physical: _physical, ...computer }) => computer), agents,
       connectors: (grants.items ?? []).map(grant => ({ id: grant.id, client: grant.client, service: grant.service?.name ?? grant.service?.host ?? '', usedAt: grant.usedAt })),
@@ -388,6 +391,10 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
       workbench: `${new URL(server()).origin}/app/services`, history: `${new URL(server()).origin}/app/activity`,
     }
   }, {
+    answer: async m => {
+      await change(`/api/v1/account/confirmations/${encodeURIComponent(String(m.id ?? ''))}`, 'POST', { allow: m.allow === true })
+      return m.allow === true ? '已同意，那台电脑马上接着做' : '已拒绝'
+    },
     narrow: async m => {
       const scopes = m.scopes === null ? null : { devices: m.scopes?.devices === '*' ? '*' : [...(m.scopes?.devices ?? [])].map(String),
         abilities: [...(m.scopes?.abilities ?? [])].map(String) }

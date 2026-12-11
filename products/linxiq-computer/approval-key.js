@@ -32,8 +32,11 @@ export function approvalSigner({ home, scope, platform = process.platform, root 
   } else fixed = method => ['--approval-key', method, scope]
 
   /** One run of the helper: its output, or an error (4: not confirmed; 5: no key yet, as undefined). */
-  const call = (method, input = '') => new Promise((resolve, reject) => {
+  const call = (method, input = '', signal) => new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(failure('本人没有确认（已在别处答复）', 'NOT_CONFIRMED'))
     const child = start(program, fixed(method), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: false })
+    // Answered elsewhere first (another computer, the web): the dialog here goes away.
+    signal?.addEventListener('abort', () => { try { child.kill() } catch {} }, { once: true })
     let out = '', err = ''
     child.stdout.on('data', bytes => { out += bytes })
     child.stderr.on('data', bytes => { err += bytes })
@@ -58,13 +61,13 @@ export function approvalSigner({ home, scope, platform = process.platform, root 
     if (value !== undefined && !validKey(value)) throw failure('The approval key gave no valid public key', 'APPROVAL_UNAVAILABLE')
     return (known = value)
   }
-  const sign = async text => {
+  const sign = async (text, { signal } = {}) => {
     if (mac) {
-      const sig = await call('sign', text)
+      const sig = await call('sign', text, signal)
       if (!/^[0-9a-f]{128}$/.test(sig ?? '')) throw failure('The approval key gave no valid signature', 'APPROVAL_UNAVAILABLE')
       return { key: await key(), sig }
     }
-    const out = await call('sign', text)
+    const out = await call('sign', text, signal)
     let reply
     try { reply = JSON.parse(out) } catch { throw failure('The approval key gave no valid signature', 'APPROVAL_UNAVAILABLE') }
     if (!validKey(reply?.key) || !/^[0-9a-f]{512,1024}$/.test(reply?.sig ?? '')) throw failure('The approval key gave no valid signature', 'APPROVAL_UNAVAILABLE')
