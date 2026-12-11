@@ -1885,6 +1885,14 @@ async function start() {
     login: credentials => control.account.login(credentials), loginBrowser: request => control.account.loginBrowser(request),
     logout: () => control.account.logout(),
     signedIn: () => Boolean(settings.server && !runtime?.hostStatus().accountRequired), account: () => runtime?.hostStatus().account, log: line => console.log(line),
+    // 自动登记本人确认 (identity-and-access.md 十一.6): at a password login, this computer's approval key, once online.
+    protectAvailable: () => serviceSharing.platformSupportsApproval === true,
+    protect: async password => {
+      for (let i = 0; i < 60 && !runtime?.hostStatus().online; i++) await new Promise(resolve => setTimeout(resolve, 500))
+      if (!runtime?.hostStatus().online) throw new Error('灵栖还没连上服务器')
+      await serviceSharing.enroll(password)
+      return '这台电脑已登记为本人确认设备（安全增强已打开）'
+    },
   })
   process.once('SIGINT', stop); process.once('SIGTERM', stop)
   control.agents = {

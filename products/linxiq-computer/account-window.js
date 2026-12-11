@@ -20,7 +20,12 @@ const message = error => TEXT[error?.code] ?? error?.message ?? String(error)
  *           loginBrowser?: (request: object) => Promise<object>, logout: () => Promise<object>, signedIn: () => boolean,
  *           account?: () => string | undefined, log?: (line: string) => void, fetch?: typeof fetch }} options
  */
-export function createAccountPage({ settings, defaults, login, loginBrowser, logout, signedIn, fixedServer, account: currentAccount = () => undefined, log = () => {}, fetch: request = fetch }) {
+/**
+ * protect(password): registers this computer's approval key right after a password login (Touch ID, Windows Hello), what
+ * it says done; protectAvailable(): whether this computer has one (the page shows the choice).
+ */
+export function createAccountPage({ settings, defaults, login, loginBrowser, logout, signedIn, fixedServer, account: currentAccount = () => undefined, log = () => {}, fetch: request = fetch,
+  protect, protectAvailable = () => false }) {
   let busy = false, active, joining
 
   async function api(server, path, body) {
@@ -42,7 +47,7 @@ export function createAccountPage({ settings, defaults, login, loginBrowser, log
       server = fixedServer || latest.server || fallback.server
       send({ type: 'init', signedIn: signedIn(), ...(form ? { page: form } : {}),
         ...(account ? { account } : {}), server,
-        name: latest.name || fallback.name, methods, busy })
+        name: latest.name || fallback.name, methods, busy, protectAvailable: protectAvailable() })
     }
     const panel = { init, send }
     active = panel
@@ -83,8 +88,15 @@ export function createAccountPage({ settings, defaults, login, loginBrowser, log
           const account = m.type === 'login' ? m.account : m.email
           const result = await login({ account, password: m.password, server: target, name, remote })
           log(`account page: signed in as ${result.account}`)
+          // 用触控 ID / Windows Hello 保护账号, ticked: this computer's approval key registered with the password just typed.
+          let protectedText = ''
+          if (m.type === 'login' && m.protect === true && protect) {
+            active?.send({ type: 'joining', text: '已登录，正在登记本人确认（会弹一次触控 ID 或 Windows Hello）…' })
+            try { protectedText = `；${await protect(m.password)}` }
+            catch (error) { protectedText = `；本人确认没有登记：${message(error)}（可以在「安全增强」里再登记）` }
+          }
           active?.init()
-          active?.send({ type: 'done', text: `已登录 ${result.account}` })
+          active?.send({ type: 'done', text: `已登录 ${result.account}${protectedText}` })
         }
       } catch (error) {
         active?.send({ type: 'error', message: message(error) })

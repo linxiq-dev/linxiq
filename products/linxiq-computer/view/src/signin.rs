@@ -28,6 +28,10 @@ pub struct SignIn {
     browser_login: bool,
     /// Remote commands and files on this computer, chosen once at login (ticked by default).
     remote: bool,
+    /// Register this computer's approval key at a password login (Touch ID, Windows Hello): ticked by default where
+    /// the computer has one (the runtime says protectAvailable).
+    protect: bool,
+    protect_available: bool,
     joining: bool,
     busy: bool,
     error: Option<String>,
@@ -53,6 +57,8 @@ impl SignIn {
             reset_enabled: false,
             browser_login: false,
             remote: true,
+            protect: true,
+            protect_available: false,
             joining: false,
             busy: false,
             error: None,
@@ -77,6 +83,7 @@ impl SignIn {
                 self.open_signup = m["methods"]["signup"].as_str() == Some("email-code+password");
                 self.reset_enabled = m["methods"]["passwordReset"].as_bool() == Some(true);
                 self.browser_login = m["methods"]["approvals"] == true;
+                self.protect_available = m["protectAvailable"] == true;
                 if m["signedIn"].as_bool() == Some(true) {
                     self.page = Page::Account;
                     self.account = m["account"].as_str().unwrap_or_default().to_string()
@@ -133,6 +140,7 @@ impl SignIn {
             message["name"] = json!(self.name.trim())
         }
         message["remote"] = json!(self.remote);
+        message["protect"] = json!(self.protect && self.protect_available);
         message
     }
 
@@ -332,6 +340,16 @@ impl SignIn {
                         .weak()
                         .small(),
                 );
+                if state.protect_available && state.page == Page::Login {
+                    ui.add_space(6.0);
+                    let label = if cfg!(target_os = "macos") { "用触控 ID 保护账号（这台电脑登记为确认设备）" } else { "用 Windows Hello 保护账号（这台电脑登记为确认设备）" };
+                    ui.checkbox(&mut state.protect, label);
+                    ui.label(
+                        egui::RichText::new("分享、邀请、放宽安全策略这些要你本人确认的操作，会在这里弹确认；登录后马上弹一次完成登记")
+                            .weak()
+                            .small(),
+                    );
+                }
             }
             ui.add_space(14.0);
             if let Some(error) = &state.error {
