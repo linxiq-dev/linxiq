@@ -175,3 +175,47 @@ test('服务：隧道连不上就开通道、告诉服务器改走通道；隧�
   assert.equal(services.list().via, 'tunnel')
   assert.equal(services.list().channel, undefined)
 })
+
+test('服务：连接器还在下载时发布照样返回，通道先连上（不等 40 MB 的下载）；列表说清楚经哪条路', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'linxiq-channel-'))
+  delete process.env.LINXIQ_CLOUDFLARED
+  const reports = []
+  let releaseDownload
+  const downloading = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init = {}) => {
+    const { pathname, hostname } = new URL(url), method = init.method ?? 'GET', body = init.body ? JSON.parse(init.body) : undefined
+    // The connector's download (the Server's copy, then GitHub) hangs until the test lets it fail.
+    if (pathname.startsWith('/api/v1/resources/cloudflared/') || hostname === 'github.com') { await downloading; throw new Error('blocked') }
+    if (method === 'PUT' && pathname === '/api/v1/services/publisher') {
+      return Response.json({ deviceHost: HOST, tunnelToken: 'run-token', edgeKey: 'k'.repeat(43), domain: 'linxiq.test', via: 'tunnel', channel: { ticket: 't0', expiresAt: Date.now() + 3600_000 } })
+    }
+    if (method === 'POST' && pathname === '/api/v1/services/channel') { reports.push(body.via); return Response.json({ via: body.via, ticket: 't1', expiresAt: Date.now() + 3600_000 }) }
+    if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) return Response.json({ key: 'web', id: 'svc-1', name: body.name, host: 'web-dev.linxiq.test', url: 'https://web-dev.linxiq.test/', version: 1, paused: false })
+    if (pathname === '/api/v1/services/device') { await wait(50); return Response.json({ version: 1, items: [] }) }
+    if (pathname === '/api/v1/services/heartbeat') return Response.json({ status: 'ok' })
+    throw new Error(`unexpected ${method} ${pathname}`)
+  }
+  const { FakeSocket } = fakeSockets({ autoReady: true })
+  const app = createServer((req, res) => res.end('ok'))
+  app.listen(0, '127.0.0.1'); await once(app, 'listening')
+  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch,
+    WebSocketImpl: FakeSocket, Tunnel: FakeSocket, timing: { channelAfter: 100, tunnelBack: 300, grace: 100, watch: 30 } })
+  t.after(async () => { releaseDownload(); services.close(); app.close(); await rm(home, { recursive: true, force: true }) })
+  const started = Date.now()
+  await services.publish({ name: 'Web', url: `http://127.0.0.1:${app.address().port}` })
+  assert.ok(Date.now() - started < 1000, 'publish did not wait for the download')
+  assert.equal(services.list().reach, 'none')
+  await until(() => reports.includes('channel'))
+  await until(() => services.list().items[0].status === 'online')
+  assert.equal(services.list().reach, 'channel')
+  releaseDownload()
+})
+
+test('服务：没有服务器可问时，按原因说清楚（没登录、登录失效、还在连）', async () => {
+  for (const why of ['这台电脑还没有登录灵栖账号', '这台电脑在灵栖的登录已失效', '灵栖还在连接服务器，请过几秒再试']) {
+    const home = await mkdtemp(join(tmpdir(), 'linxiq-notready-'))
+    const services = createServices({ home, server: () => undefined, account: () => undefined, token: async () => { throw new Error('no') }, notReady: () => why })
+    await assert.rejects(services.publish({ name: 'Web', url: 'http://127.0.0.1:3000' }), { message: why, code: 'SERVICE_UNSUPPORTED' })
+    services.close(); await rm(home, { recursive: true, force: true })
+  }
+})

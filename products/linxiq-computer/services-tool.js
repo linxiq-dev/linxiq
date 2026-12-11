@@ -15,7 +15,7 @@
 export const SERVICES_TOOL = {
   description: [
     "The web services this computer publishes through linxiq's service workbench: each makes an app running on this computer (127.0.0.1:<port>) an https address that only the account opens (and whoever the person shares it with).",
-    'list: this computer\'s services, their https addresses and state. publish {name, url}: publish an app on this computer, or change one (the same name or key) — url like http://127.0.0.1:3000, this computer\'s own addresses only (127.0.0.1, localhost, ::1); the first publish here can take a minute (the tunnel). pause / resume / remove {key or name}.',
+    'list: this computer\'s services, their https addresses and state (online: visitors reach it; connecting: neither way connects yet; app-down: the app does not answer; pending, paused, disabled), and reach: how visitors reach this computer now, tunnel (Cloudflare Tunnel) or channel (where no tunnel connects, e.g. a sandbox: a connection it holds at linxiq\'s edge) or none. publish {name, url}: publish an app on this computer, or change one (the same name or key) — url like http://127.0.0.1:3000, this computer\'s own addresses only (127.0.0.1, localhost, ::1); the first publish here can take a minute (the tunnel). pause / resume / remove {key or name}.',
     'The services you publish show you as their publisher in the person\'s workbench; at most 10 per computer. Open one with the browser tool (open its https address, its page and parameters too): it goes in without a linxiq sign-in, passing linxiq\'s own page for a few seconds on the way — actions there are refused; wait a few seconds (or call tabs) until the tab shows the service, then go on.',
     "Sharing a service with other people, and publishing an address of another machine on the LAN, are the person's own: tell your user to do them in linxiq (服务).",
     'Calling the account\'s services (its own and those shared with it) from this computer, without a browser: call {target, method?, path?, headers?, body?} makes one request and gives its status and body (target: the service\'s https address or its name); connect {target, port?} opens a local entry http://127.0.0.1:<port> this computer keeps for programs and MCP clients (put that address, with the MCP path such as /mcp, in the client\'s config: no token needed); disconnect {target}; connections lists them.',
@@ -63,8 +63,8 @@ export function createServicesTool({ services, access = () => undefined }) {
       return { text: JSON.stringify(result) }
     }
     if (action === 'list') {
-      const { items, tunnel } = workbench.list()
-      result = { items, tunnel }
+      const { items, reach, tunnel, channel } = workbench.list()
+      result = { items, reach, tunnel, ...(channel ? { channel } : {}) }
     } else if (action === 'publish') {
       result = await workbench.publish({ name: args.name, url: args.url, ...(typeof args.key === 'string' ? { key: args.key } : {}) },
         { localOnly: true, by: { kind: 'agent', name: agentName(options.caller) } })

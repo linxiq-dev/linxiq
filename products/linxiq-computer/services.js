@@ -82,7 +82,9 @@ function keyFor(name, taken) {
 
 export function createServices({ home, server, account, token, log = () => {}, fetch: request = globalThis.fetch,
   protocol = () => DEFAULT_TUNNEL_PROTOCOL, setProtocol = () => {}, Tunnel, WebSocketImpl,
-  transport = () => process.env.LINXIQ_SERVICE_TRANSPORT || 'auto', timing = {} }) {
+  transport = () => process.env.LINXIQ_SERVICE_TRANSPORT || 'auto', timing = {},
+  /** Why there is no Server to ask now (not signed in, signed out there, still connecting), in the person's words. */
+  notReady = () => '这台电脑还没有登录灵栖账号' }) {
   let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting, publishing = false
   let membershipUntil = 0, membershipTimer
   /** The account's service hostnames (agentOpenLink): { at, hosts }. */
@@ -90,7 +92,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
   const health = new Map()
   const times = { channelAfter: CHANNEL_AFTER_MS, tunnelBack: TUNNEL_BACK_MS, grace: CHANNEL_GRACE_MS, watch: WATCH_MS, ...timing }
   /** The way the Worker reaches this computer, as the Server has it; the channel and its ticket; the watch over both. */
-  let via = 'tunnel', channel, channelTicket, watch, waysSince = 0, tunnelUpSince = 0, switching = false, channelStop
+  let via = 'tunnel', channel, channelTicket, watch, waysSince = 0, tunnelUpSince = 0, switching = false, channelStop, starts = 0
   const tunnel = createTunnel({ binary: () => binaryPath, protocol: () => process.env.LINXIQ_TUNNEL_PROTOCOL || protocol(), log })
   let binaryPath
   const gateway = createGateway({
@@ -132,7 +134,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
 
   async function call(method, path, body, { wait } = {}) {
     const base = server()
-    if (!base) throw fail('这台电脑还没有登录灵栖账号', 'SERVICE_UNSUPPORTED')
+    if (!base) throw fail(notReady(), 'SERVICE_UNSUPPORTED')
     const access = await token()
     let response
     try {
@@ -160,15 +162,17 @@ export function createServices({ home, server, account, token, log = () => {}, f
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       writeFileAtomic(tokenFile, answer.tunnelToken, 0o600)
       save()
-      if (transport() !== 'channel' || !channelTicket) {
-        try {
-          binaryPath = await cloudflaredBinary({ home, server, token, log, fetch: request })
-          tunnel.start(answer.tunnelToken)
-        } catch (error) {
-          // No connector to run (its download blocked too): the channel, at once.
-          if (transport() === 'tunnel' || !channelTicket) throw error
-          log(`services: ${error.message}; the channel instead`)
-        }
+      if (transport() === 'tunnel' || !channelTicket) {
+        binaryPath = await cloudflaredBinary({ home, server, token, log, fetch: request })
+        tunnel.start(answer.tunnelToken)
+      } else if (transport() !== 'channel') {
+        // The connector (40 MB) downloads behind: the channel does not wait for it, and a network that never lets it
+        // through (a sandbox) is served by the channel all the same.
+        const generation = ++starts
+        void cloudflaredBinary({ home, server, token, log, fetch: request }).then(path => {
+          binaryPath = path
+          if (generation === starts && watch) tunnel.start(answer.tunnelToken)
+        }, error => log(`services: ${error.message}; the channel serves this computer`))
       }
       startLoops()
       watchWays()
@@ -285,6 +289,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     if (!beat) { beat = setInterval(() => void heartbeat(), BEAT_MS); beat.unref?.(); void heartbeat() }
   }
   function stopAll() {
+    starts++
     clearTimeout(membershipTimer); membershipUntil = 0
     clearInterval(watch); watch = undefined; closeChannel()
     tunnel.stop(); gateway.close()
@@ -349,10 +354,16 @@ export function createServices({ home, server, account, token, log = () => {}, f
     return view(item)
   }
 
+  /** How visitors reach this computer now: its tunnel, the channel it holds at the Worker, or neither yet. */
+  function reach() {
+    if (tunnel.status().connections > 0 && via === 'tunnel') return 'tunnel'
+    if (via === 'channel' && channel?.status().connected) return 'channel'
+    return tunnel.status().connections > 0 ? 'tunnel' : 'none'
+  }
+
   function view(item) {
     const found = remote.get(item.key), checked = health.get(item.key)
-    const reachable = tunnel.status().connections > 0 || (via === 'channel' && channel?.status().connected)
-    const status = !item.id ? 'pending' : found?.disabled ? 'disabled' : found?.paused ? 'paused' : checked && !checked.ok ? 'app-down' : reachable ? 'online' : 'connecting'
+    const status = !item.id ? 'pending' : found?.disabled ? 'disabled' : found?.paused ? 'paused' : checked && !checked.ok ? 'app-down' : reach() !== 'none' ? 'online' : 'connecting'
     return { key: item.key, name: item.name, target: item.target, ...(item.entry ? { entry: item.entry } : {}), ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
       ...(item.by ? { by: item.by } : {}) }
   }
@@ -402,7 +413,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     },
     list() {
       load()
-      return { items: items.map(view), tunnel: tunnel.status(), via, ...(channel ? { channel: channel.status() } : {}), protocols: TUNNEL_PROTOCOLS,
+      return { items: items.map(view), reach: reach(), tunnel: tunnel.status(), via, ...(channel ? { channel: channel.status() } : {}), protocols: TUNNEL_PROTOCOLS,
         ...(publisher ? { deviceHost: publisher.deviceHost } : {}) }
     },
     /** How the tunnel connects (http2, quic or auto): kept in this computer's settings; the tunnel reconnects at once. */

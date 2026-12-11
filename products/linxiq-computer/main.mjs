@@ -1069,7 +1069,11 @@ async function start() {
     protocol: () => settings.services?.protocol ?? 'http2',
     setProtocol: value => { settings.services = { ...settings.services, protocol: value }; writeSettings(settings) },
     // The channel where no tunnel connects: a WebSocket, or the same over long polls where a proxy strips WebSockets.
-    Tunnel: TunnelWebSocket })
+    Tunnel: TunnelWebSocket,
+    // Three states the person (or an Agent) tells apart: not signed in, signed out there, still connecting.
+    notReady: () => !settings.server ? '这台电脑还没有登录灵栖账号（linxiq login；Agent 可以直接用 link_services，device 填 "here"）'
+      : runtime?.hostStatus().accountRequired ? '这台电脑在灵栖的登录已失效（可能在账号的设备里被删掉了），请重新登录'
+      : '灵栖还在连接服务器，请过几秒再试' })
   // link_services: an Agent here keeps this computer's services going (services-tool.js); an organization's or an
   // assistance's connection never gets it (connectors.js refuses own tools to a grant).
   connectors.connectors.get('computer').tools.set('services', { name: 'services', description: SERVICES_TOOL.description,
@@ -2280,6 +2284,9 @@ async function jevCommand() {
 }
 
 const command = process.argv[2]
+// `--help` or `-h` after any command prints the usage and nothing else: it never signs in, starts or changes anything
+// (an Agent finding out what the command does must not set it off).
+if (command && process.argv.slice(3).some(arg => arg === '--help' || arg === '-h')) { console.log(USAGE); process.exit(0) }
 /**
  * The computer this Agent runs on, to publish a service from it (link_services with device "here"): linxiq running
  * here, signed in to the Agent's server; else, on a Linux computer without it (a cloud sandbox, a server), one this Agent
@@ -2301,7 +2308,8 @@ async function hereComputer(link) {
   if (!settings.server) {
     if (process.platform !== 'linux') throw new Error('linxiq is not installed on this computer: ask the person to install linxiq here and sign in, then publish again.')
     const name = (hostname() || 'linux').trim().slice(0, 80) || 'linux'
-    settings = { ...settings, version: 1, server, name, machineId: settings.machineId ?? randomUUID(), connectors: { computer: { exec: false, files: false } } }
+    settings = { ...settings, version: 1, server, name, machineId: settings.machineId ?? randomUUID(), connectors: { computer: { exec: false, files: false } },
+      addedBy: agentName ?? 'Agent' }
     const hosts = new IdentityStore({ directory: serverStorageDirectory(join(baseHome, 'remote'), server, 'host') })
     const host = await hosts.loadOrCreate(name)
     const api = new HostServerApi(server, new ServerCredentialStore(hosts.directory))
@@ -2314,9 +2322,30 @@ async function hereComputer(link) {
     mkdirSync(baseHome, { recursive: true, mode: 0o700 })
     writeFileAtomic(file, JSON.stringify(settings, null, 2) + '\n', 0o600)
   }
-  // No service manager to ask: the runtime in the background, on after this Agent's session ends.
-  spawn(process.execPath, [process.argv[1], 'daemon'], { detached: true, stdio: 'ignore', env: { ...process.env, LINXIQ_HOME: baseHome } }).unref()
+  startHere()
+  keepHere()
   return { machineId: settings.machineId, started: true }
+}
+
+/** No service manager to ask: the runtime in the background, on after this Agent's session ends. */
+let hereStartedAt = 0
+function startHere() {
+  hereStartedAt = Date.now()
+  spawn(process.execPath, [process.argv[1], 'daemon'], { detached: true, stdio: 'ignore', env: { ...process.env, LINXIQ_HOME: baseHome } }).unref()
+}
+/**
+ * While this Agent's MCP server runs, the runtime it started here is started again when it is gone (a sandbox reaps
+ * background processes): checked every 30 s, on Linux, for a computer signed in here that answers nobody.
+ */
+let hereWatch
+function keepHere() {
+  if (hereWatch || process.platform !== 'linux') return
+  hereWatch = setInterval(async () => {
+    if (Date.now() - hereStartedAt < 60_000 || !readSettings(join(baseHome, 'settings.json'))?.server) return
+    const running = await requestControl('status', {}, baseHome, 2000).catch(() => null)
+    if (!running) { console.error('linxiq: the runtime here had stopped; starting it again'); startHere() }
+  }, 30_000)
+  hereWatch.unref()
 }
 
 if (command === 'login' || command === 'logout') {
@@ -2426,7 +2455,11 @@ else if (command === 'service' || command === 'services') {
     + '  | connect <服务名或 https 地址> [--port N] | disconnect <服务> | connections | mcp <服务> [--path /mcp]]')
   try {
     const reply = await requestControl(request[0], request[1], home, request[2])
-    if (reply === null) fail('linxiq is not running on this computer')
+    if (reply === null) {
+      const signedIn = readSettings()?.server
+      fail(signedIn ? '灵栖没有在这台电脑上运行：先启动它（linxiq daemon，或打开灵栖），再发布。'
+        : '这台电脑没有运行灵栖，也没有登录：先 linxiq login 再启动；Agent 可以直接用 link_services，device 填 "here"，不用登录。')
+    }
     if (what === 'publish' || what === 'update') console.log(`已登记「${reply.name}」：${reply.url}`)
     else if (what === 'pause' || what === 'resume') console.log(`${what === 'pause' ? '已暂停' : '已恢复'}「${reply.name}」`)
     else if (what === 'remove') console.log(`已移除「${reply.removed}」`)
@@ -2438,6 +2471,7 @@ else if (command === 'service' || command === 'services') {
       for (const item of reply.items) console.log(`${item.url}  →  https://${item.host}  ${item.name ?? ''}${item.listening ? '' : '（没在监听）'}`)
     }
     else {
+      console.log(`访问：${reply.reach === 'channel' ? '经灵栖通道（这里连不上 Cloudflare 隧道）' : reply.reach === 'tunnel' ? '经 Cloudflare 隧道' : '还没连上'}`)
       const tunnel = reply.tunnel ?? {}
       console.log(`隧道：${tunnel.protocol ?? '?'}${tunnel.connected ? `（已连接 ${tunnel.connections} 条，${tunnel.connected.protocol} · ${tunnel.connected.location}）` : tunnel.running ? '（正在连接）' : '（未运行）'}`)
       if (!reply.items.length) console.log('还没有发布服务。用 linxiq service publish <名称> --url http://127.0.0.1:<端口> 发布。')
@@ -2539,6 +2573,8 @@ else if (command === 'mcp') {
       `Never ask for their password. (They can also sign in linxiq on this computer, or run in a terminal: ${signIn} --auth password)`,
     ].join('\n')
   }
+  // A computer this Agent added here in an earlier session: kept running from the start.
+  if (readSettings(join(baseHome, 'settings.json'))?.addedBy) keepHere()
   const preview = createAgentPreview({
     controller: signedIn, name: agentName ?? 'Agent',
     canUseDesktop: async device => {
@@ -2567,7 +2603,15 @@ else if (command === 'mcp') {
       resolve: healed((link, name) => link.resolve(name)),
       resolveBrowser: healed((link, name) => link.resolveBrowser(name)),
       tools: healed((link, deviceId, connector) => link.tools(deviceId, connector)),
-      call: healed((link, deviceId, connector, name, args, options) => link.call(deviceId, connector, name, args, options)),
+      // A connection that broke (that computer's runtime restarted, a sandbox reaped it): opened again, tried once more.
+      call: healed(async (link, deviceId, connector, name, args, options) => {
+        try { return await link.call(deviceId, connector, name, args, options) }
+        catch (error) {
+          if (!/Control socket failed|connection (?:closed|lost)|CONNECTION_(?:FAILED|CLOSED|LOST)|ECONNRESET/i.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) throw error
+          link.drop(deviceId)
+          return link.call(deviceId, connector, name, args, options)
+        }
+      }),
       endOperator: healed((link, deviceId, session) => link.endOperator(deviceId, session)),
       // Browsers not running (link.browserOpen) and the Agent browsers of a computer (link.browserProfiles).
       browserOpen: healed((link, deviceId, browser) => link.browserOpen(deviceId, browser)),
@@ -2577,7 +2621,7 @@ else if (command === 'mcp') {
       conventions: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 })),
       proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
       // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.
-      here: async () => hereComputer(await signedIn()),
+      here: async () => { const found = await hereComputer(await signedIn()); keepHere(); return found },
       // Not healed: a code that does not work is the user's to fix, not a lost sign-in of this Agent.
       assist: async ({ code, password, end }) => {
         const current = await signedIn()

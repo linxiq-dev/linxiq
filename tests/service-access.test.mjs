@@ -14,7 +14,7 @@ const HOST = 'kb-abc123-dev.linxiq.test', SERVER = 'https://remote.test:20443'
 const freePort = async () => { const probe = createServer(); probe.listen(0, '127.0.0.1'); await once(probe, 'listening'); const { port } = probe.address(); probe.close(); return port }
 
 /** The Remote's workbench list and token exchange, and the service itself (as https://<host>/… behind Cloudflare). */
-async function world(t, { expiresIn = 900 } = {}) {
+async function world(t, { directory = false, expiresIn = 900 } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'linxiq-access-'))
   const seen = { exchanges: 0, requests: [] }
   // The service: an HTTP server standing in for https://<HOST> (the upstream is pointed at it).
@@ -36,7 +36,15 @@ async function world(t, { expiresIn = 900 } = {}) {
   }
   const fetch = async (input, init = {}) => {
     const url = new URL(String(input))
+    // A Server with the device directory answers it (and refuses the workbench to a sandbox); an older one has none.
+    if (url.origin === SERVER && url.pathname === '/api/v1/services/directory') {
+      if (!directory) return Response.json({ error: { code: 'METHOD_NOT_FOUND' } }, { status: 404 })
+      assert.equal(init.headers.authorization, 'Bearer device-access')
+      seen.directory = (seen.directory ?? 0) + 1
+      return Response.json({ items: [{ name: '知识库', url: `https://${HOST}/`, own: true }, { name: '别人的看板', url: 'https://board-xyz789-dev.linxiq.test/', own: false }] })
+    }
     if (url.origin === SERVER && url.pathname === '/api/v1/workbench/services') {
+      if (directory) return Response.json({ error: { code: 'ACCOUNT_AUTH_REQUIRED' } }, { status: 401 })
       assert.equal(init.headers.authorization, 'Bearer device-access')
       return Response.json({ items: [{ name: '知识库', url: `https://${HOST}/` }], shared: [{ name: '别人的看板', url: 'https://board-xyz789-dev.linxiq.test/' }] })
     }
@@ -74,6 +82,13 @@ test('找服务：https 地址、主机名、名称都行；分享给我的也�
   assert.equal((await access.resolve('别人的看板')).host, 'board-xyz789-dev.linxiq.test')
   await assert.rejects(access.resolve('https://evil.example/'), { code: 'SERVICE_TARGET_UNKNOWN' })
   await assert.rejects(access.resolve('没有这个'), { code: 'SERVICE_TARGET_UNKNOWN' })
+})
+
+test('沙箱这类电脑读不了工作台：按名字找服务用设备自己的服务目录', async t => {
+  const { access, seen } = await world(t, { directory: true })
+  assert.equal((await access.resolve('知识库')).host, HOST)
+  assert.equal((await access.resolve('别人的看板')).host, 'board-xyz789-dev.linxiq.test')
+  assert.equal(seen.directory, 1)
 })
 
 test('令牌：用设备凭据换一次，之后用缓存；剩不到一分钟就重新换', async t => {

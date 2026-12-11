@@ -65,8 +65,16 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
   /** The account's services by hostname: its own and those shared with it (read at most once a minute). */
   async function services() {
     if (!catalog || Date.now() - catalog.at > LIST_TTL_MS) {
-      const list = await api('GET', '/api/v1/workbench/services')
-      const found = [...(list.items ?? []), ...(list.shared ?? [])].flatMap(item => {
+      // Any computer of the account (a sandbox an Agent added too) reads its directory; an older Server has only the
+      // workbench, which only the person's own computers may read.
+      let items
+      try { items = (await api('GET', '/api/v1/services/directory')).items ?? [] }
+      catch (error) {
+        if (error.code && error.code !== 'METHOD_NOT_FOUND') throw error
+        const list = await api('GET', '/api/v1/workbench/services')
+        items = [...(list.items ?? []), ...(list.shared ?? [])]
+      }
+      const found = items.flatMap(item => {
         try { return [{ name: item.name, host: new URL(item.url).hostname, url: item.url }] } catch { return [] }
       })
       catalog = { at: Date.now(), found }

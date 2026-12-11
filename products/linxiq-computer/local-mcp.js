@@ -314,12 +314,16 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
    * now on a Linux computer without linxiq (main.mjs hereComputer); it is listed once its runtime connects.
    */
   async function hereDevice(signal) {
+    const began = Date.now()
     const { machineId, started } = await controller.here()
-    const deadline = Date.now() + (started ? 90_000 : 15_000)
+    const deadline = Date.now() + (started ? 120_000 : 15_000)
     for (;;) {
       const { devices } = await discover(true).catch(() => catalog)
       const found = devices.find(row => !row.browser && row.online !== false && row.describe?.machineId === machineId)
-      if (found) return found
+      if (found) {
+        if (started) found.hereNote = `linxiq started on this computer (${Math.round((Date.now() - began) / 1000)} s; it stays running and is started again if it stops while you are connected). A first publish here takes about a minute or two.`
+        return found
+      }
       if (Date.now() > deadline) throw new Error('This computer has not come online in linxiq yet: call link_services again in a minute.')
       if (signal?.aborted) throw signal.reason
       await new Promise(resolve => setTimeout(resolve, 3000))
@@ -535,6 +539,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       const result = await callAgentTool({ toolName, args: input, target, invoke, openJevSettings, signal })
       operation?.finish(signal.aborted ? 'cancelled' : result.isError ? 'failed' : 'returned')
       const content = compactResult(result.content)
+      if (target.hereNote) { content.unshift({ type: 'text', text: target.hereNote }); delete target.hereNote }
       const taskView=result._meta?.['linxiq.com/task-view']
       if(!result.isError&&taskView){
         try {
