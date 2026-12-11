@@ -100,6 +100,7 @@ import { createActivityUpload, createCallCounter } from './activity-upload.js'
 import { abilityOf, createAgentScopes } from './agent-scopes.js'
 import { createDevicePolicy } from './device-policy.js'
 import { createConfirm } from './confirm.js'
+import { createNotices } from './notices.js'
 import { createServiceAccess } from './service-access.js'
 import { runMcpBridge } from './service-mcp-bridge.js'
 import { createServicesPage } from './services-window.js'
@@ -1117,6 +1118,9 @@ async function start() {
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), signer: confirmSigner, log: line => console.log(line) })
   control.devicePolicy = devicePolicy
   control.confirmStep = confirmStep
+  // The account's notices on this screen (notices.js): a new device signed in, a step waiting for the person.
+  const notices = createNotices({ server: () => runtime && settings.server && !runtime.hostStatus().accountRequired ? remoteServer() : undefined,
+    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   /** Agents admitted here once (agent.new), and Agents allowed on a signed-in browser lately (browser.agentUse). */
   const admittedFile = join(home, 'admitted-agents.json')
   let admitted = new Set()
@@ -1641,6 +1645,7 @@ async function start() {
       refreshToolPermissions(current)
       void agentScopes.start()
       void devicePolicy.start()
+      notices.start()
       checkDeviceContinuity(current)
       void reportSystem(current)
     }
