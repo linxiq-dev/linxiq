@@ -242,3 +242,55 @@ test('安全增强页：Linux 上只说明要到 Mac 或 Windows 上用', async 
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(states.at(-1).supported, false)
 })
+
+test('权限页：按电脑列出 Agent（收窄的写明范围）、连接器、分享出去的服务、已停用、操作记录；收窄、停用、收回、恢复都发到对的接口', async () => {
+  const sent = []
+  const fetch = async (url, init = {}) => {
+    const { pathname, search } = new URL(url), method = init.method ?? 'GET'
+    if (method !== 'GET') { sent.push([method, pathname, init.body ? JSON.parse(init.body) : undefined]); return new Response('{}') }
+    const data = {
+      '/api/v1/account/devices': { items: [
+        { deviceId: 'home', name: 'HOME-PC', role: 'host', online: true, physicalDeviceId: 'p-home' },
+        { deviceId: 'box', name: 'muse-sandbox', role: 'host', online: true, addedBy: 'muse' },
+        { deviceId: 'cc', name: 'HOME-PC-claude-code', role: 'client', agent: true, online: true, physicalDeviceId: 'p-home' },
+        { deviceId: 'muse', name: 'muse', role: 'client', agent: true, online: false, scopes: { devices: ['box'], abilities: ['services'] } },
+        { deviceId: 'me', name: 'MacBook', role: 'client', online: true }] },
+      '/api/v1/account/devices/suspended': { items: [{ id: 'old', name: '旧笔记本', agent: false, restoreUntil: Date.now() + 86_400_000 }] },
+      '/api/v1/oauth/grants': { items: [{ id: 'g1', client: 'claude.ai', service: { id: 's1', name: '知识库', host: 'kb.example' }, usedAt: 1 }] },
+      '/api/v1/account/policy': { preset: 'recommended', canConfirm: false },
+      '/api/v1/workbench/services': { items: [{ id: 's1', name: '知识库', grants: [{}], shares: [], organizations: [] }, { id: 's2', name: '私有', grants: [], shares: [] }] },
+      '/api/v1/account/activity': { items: [{ at: Date.now(), action: 'tool:computer/command', actor: { kind: 'agent', name: 'HOME-PC-claude-code' }, device: { id: 'home', name: 'HOME-PC' }, ok: true }] },
+    }[pathname]
+    if (pathname === '/api/v1/account/activity') assert.match(search, /limit=40/)
+    return new Response(JSON.stringify(data ?? {}))
+  }
+  // Changes go the way the tray's do: this computer's own credentials (service-sharing.js change).
+  const approvals = { change: async (path, method, body) => { sent.push([method, path, body]); return {} } }
+  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', self: () => 'home', deviceToken: async () => 'device', fetch, approvals })
+  const states = []
+  const page = manage.permissions.open(state => states.push(state))
+  await page.refresh()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const state = states.at(-1)
+  assert.deepEqual(state.agents.map(agent => [agent.name, agent.on ?? null, agent.scopes?.abilities ?? null, agent.added]),
+    [['HOME-PC-claude-code', 'HOME-PC', null, []], ['muse', null, ['services'], ['box']]])
+  assert.deepEqual(state.computers.map(computer => computer.name), ['HOME-PC', 'muse-sandbox'])
+  assert.deepEqual(state.connectors, [{ id: 'g1', client: 'claude.ai', service: '知识库', usedAt: 1 }])
+  assert.deepEqual(state.shared.map(item => item.name), ['知识库'])
+  assert.equal(state.suspended[0].name, '旧笔记本')
+  assert.deepEqual([state.activity[0].who, state.activity[0].what, state.activity[0].where], ['Agent「HOME-PC-claude-code」', '执行命令', 'HOME-PC'])
+  assert.match(state.activity[0].when, /^\d\d:\d\d$/)
+
+  await page.handle({ type: 'narrow', id: 'muse', scopes: { devices: ['box'], abilities: ['services', 'control'] } })
+  await page.handle({ type: 'narrow', id: 'muse', scopes: null })
+  await page.handle({ type: 'suspend', id: 'cc' })
+  await page.handle({ type: 'revokeConnector', id: 'g1' })
+  await page.handle({ type: 'restore', id: 'old' })
+  assert.deepEqual(sent, [
+    ['PUT', '/api/v1/account/agents/muse/scopes', { scopes: { devices: ['box'], abilities: ['services', 'control'] } }],
+    ['PUT', '/api/v1/account/agents/muse/scopes', { scopes: null }],
+    ['DELETE', '/api/v1/account/devices/cc', undefined],
+    ['DELETE', '/api/v1/oauth/grants/g1', undefined],
+    ['POST', '/api/v1/account/devices/old/restore', {}],
+  ])
+})

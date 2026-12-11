@@ -18,6 +18,17 @@ struct Share {
     agents: bool,
 }
 
+/// 权限: an Agent's narrowing being edited — which computers (all, or these) and what it may do there.
+struct Narrow {
+    agent: String,
+    all: bool,
+    devices: Vec<String>,
+    abilities: Vec<String>,
+}
+
+/// What an Agent may do on a computer (agent-scopes.js), in the order shown.
+const ABILITIES: [(&str, &str); 5] = [("control", "操作桌面"), ("command", "执行命令"), ("files", "读写文件"), ("browser", "操作浏览器"), ("services", "管理和调用服务")];
+
 pub struct Manage {
     tab: &'static str,
     state: Option<Value>,
@@ -34,6 +45,7 @@ pub struct Manage {
     /// The client, invite or organization a second click confirms (退出登录、作废、退出组织).
     confirm: Option<String>,
     share: Option<Share>,
+    narrow: Option<Narrow>,
     /// A page to go to (共享到组织 with no organization yet → 组织; this computer's 退出登录 → 账户), taken by the window.
     pub goto: Option<&'static str>,
 }
@@ -41,7 +53,7 @@ pub struct Manage {
 impl Manage {
     pub fn new(tab: &'static str) -> Self {
         Self { tab, state: None, password: String::new(), approval_password: String::new(), recovery_code: String::new(),
-            device_code: String::new(), account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None, goto: None }
+            device_code: String::new(), account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None, narrow: None, goto: None }
     }
 
     pub fn line(&mut self, message: Value) {
@@ -70,6 +82,7 @@ impl Manage {
                 "clients" => self.clients(ui, &state, busy),
                 "organizations" => self.organizations(ui, &state, busy),
                 "security" => self.security(ui, &state, busy),
+                "permissions" => self.permissions(ui, &state, busy),
                 _ => self.invites(ui, &state, busy),
             }
             ui.add_space(16.0);
@@ -385,6 +398,12 @@ impl Manage {
 
     /// The share form open, for the look review (desktop.rs ui_preview).
     #[cfg(test)]
+    /// For the look previews: an Agent's narrowing open.
+    #[cfg(test)]
+    pub fn preview_narrow(&mut self, agent: &str) {
+        self.narrow = Some(Narrow { agent: agent.to_owned(), all: false, devices: vec!["muse-box".into()], abilities: vec!["control".into(), "services".into()] });
+    }
+
     pub fn preview_share(&mut self, device: &str, organization: &str) {
         self.open_share(device, organization, &[]);
     }
@@ -699,6 +718,225 @@ impl Manage {
 }
 
 /// The page's own message: what it is doing, what went wrong, what was done.
+impl Manage {
+    /// 权限: who has what in the account, each to stop or narrow at once (account-manage.js permissions).
+    fn permissions(&mut self, ui: &mut Ui, state: &Value, busy: bool) {
+        let colors = Palette::get(ui);
+        let list = |key: &str| state[key].as_array().cloned().unwrap_or_default();
+        let (agents, connectors, shared, suspended, computers, activity) = (list("agents"), list("connectors"), list("shared"), list("suspended"), list("computers"), list("activity"));
+        self.heading(ui, &format!("{} 个 Agent · {} 个云端连接器 · {} 个分享出去的服务 · {} 项已停用", agents.len(), connectors.len(), shared.len(), suspended.len()), busy);
+
+        section(ui, "安全策略");
+        panel::card(ui, false, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("预设");
+                for (key, label) in [("recommended", "推荐"), ("strict", "严格"), ("relaxed", "宽松")] {
+                    let selected = state["policy"]["preset"] == key;
+                    if ui.add_enabled_ui(!busy, |ui| ui.selectable_label(selected, label)).inner.clicked() && !selected {
+                        self.send(json!({ "type": "preset", "preset": key }));
+                    }
+                }
+                if state["policy"]["preset"] == "custom" {
+                    panel::chip(ui, "逐项改过", Tone::Neutral);
+                }
+            });
+            ui.label(RichText::new("逐项设置在“安全增强”和网页的“安全”页。收紧马上生效，放宽要本人确认。").weak().size(12.0));
+        });
+
+        section(ui, "Agent");
+        if agents.is_empty() {
+            ui.label(RichText::new("这个账号还没有 Agent 接入。").weak());
+        }
+        for agent in &agents {
+            self.agent_card(ui, agent, &computers, busy);
+        }
+
+        section(ui, "云端连接器");
+        if connectors.is_empty() {
+            ui.label(RichText::new("没有授权过云端连接器（claude.ai、ChatGPT 这类）。").weak());
+        }
+        for connector in &connectors {
+            let id = text(connector, "id").to_owned();
+            line(ui, 32.0, |ui| {
+                ui.label(RichText::new(text(connector, "client")).color(colors.ink).strong());
+                ui.label(RichText::new(format!("→ {}", text(connector, "service"))).weak());
+                if let Some(at) = connector["usedAt"].as_u64() {
+                    ui.label(RichText::new(format!("· {}用过", ago(at))).weak().size(12.0));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let key = format!("connector:{id}");
+                    let armed = self.confirm.as_deref() == Some(key.as_str());
+                    if panel::link_action(ui, if armed { "确认收回" } else { "收回" }, ActionTone::Destructive, !busy).clicked() {
+                        if armed { self.confirm = None; self.send(json!({ "type": "revokeConnector", "id": id })); } else { self.confirm = Some(key); }
+                    }
+                });
+            });
+        }
+
+        section(ui, "分享出去的服务");
+        if shared.is_empty() {
+            ui.label(RichText::new("没有分享给别人的服务。").weak());
+        }
+        for service in &shared {
+            let mut parts = Vec::new();
+            for (key, unit) in [("people", "位访问者"), ("links", "个分享链接或授权码"), ("organizations", "个组织")] {
+                if let Some(count) = service[key].as_u64().filter(|count| *count > 0) { parts.push(format!("{count} {unit}")); }
+            }
+            line(ui, 30.0, |ui| {
+                ui.label(RichText::new(format!("「{}」", text(service, "name"))).color(colors.ink));
+                ui.label(RichText::new(parts.join(" · ")).weak());
+            });
+        }
+        if !shared.is_empty() && panel::link_action(ui, "在服务工作台里管理分享", ActionTone::Secondary, !busy).clicked() {
+            self.send(json!({ "type": "open", "url": text(state, "workbench") }));
+        }
+
+        section(ui, "已停用");
+        if suspended.is_empty() {
+            ui.label(RichText::new("没有停用的设备或 Agent。").weak());
+        }
+        for item in &suspended {
+            let id = text(item, "id").to_owned();
+            line(ui, 32.0, |ui| {
+                ui.label(RichText::new(text(item, "name")).color(colors.ink));
+                if item["agent"] == true { panel::chip(ui, "Agent", Tone::Accent); }
+                ui.label(RichText::new(until(item["restoreUntil"].as_u64()).replace("过期", "之前能恢复")).weak().size(12.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if panel::link_action(ui, "恢复", ActionTone::Primary, !busy).clicked() {
+                        self.send(json!({ "type": "restore", "id": id }));
+                    }
+                });
+            });
+        }
+
+        section(ui, "操作记录");
+        ui.horizontal_wrapped(|ui| {
+            let current = state["device"].as_str().unwrap_or("");
+            if ui.add_enabled_ui(!busy, |ui| ui.selectable_label(current.is_empty(), "所有电脑")).inner.clicked() && !current.is_empty() {
+                self.send(json!({ "type": "device", "id": null }));
+            }
+            for computer in &computers {
+                let id = text(computer, "id");
+                if ui.add_enabled_ui(!busy, |ui| ui.selectable_label(current == id, text(computer, "name"))).inner.clicked() && current != id {
+                    self.send(json!({ "type": "device", "id": id }));
+                }
+            }
+        });
+        if activity.is_empty() {
+            ui.label(RichText::new("还没有记录。设备登录、Agent 的操作、服务的调用都会记在这里。").weak());
+        }
+        for entry in &activity {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(text(entry, "when")).weak().size(12.0).monospace());
+                ui.label(RichText::new(text(entry, "who")).color(colors.ink).strong());
+                ui.label(RichText::new(text(entry, "what")).color(if entry["ok"] == false { colors.warning } else { colors.ink }));
+                if !text(entry, "where").is_empty() {
+                    ui.label(RichText::new(format!("· {}", text(entry, "where"))).weak());
+                }
+            });
+        }
+        if panel::link_action(ui, "在网页上看全部记录", ActionTone::Secondary, !busy).clicked() {
+            self.send(json!({ "type": "open", "url": text(state, "history") }));
+        }
+    }
+
+    /// One Agent: where it runs, what it may do (all, or what it was narrowed to), 收窄 and 停用.
+    fn agent_card(&mut self, ui: &mut Ui, agent: &Value, computers: &[Value], busy: bool) {
+        let colors = Palette::get(ui);
+        let id = text(agent, "id").to_owned();
+        let name_of = |device: &str| computers.iter().find(|computer| text(computer, "id") == device).map_or_else(|| device.chars().take(8).collect(), |computer| text(computer, "name").to_owned());
+        let scopes = &agent["scopes"];
+        let summary = if scopes.is_object() {
+            let devices = if scopes["devices"] == "*" { "所有电脑".to_owned() } else {
+                let names: Vec<String> = scopes["devices"].as_array().map(|list| list.iter().filter_map(Value::as_str).map(name_of).collect()).unwrap_or_default();
+                if names.is_empty() { "哪台电脑都不能用".into() } else { names.join("、") }
+            };
+            let abilities: Vec<&str> = ABILITIES.iter().filter(|(key, _)| scopes["abilities"].as_array().is_some_and(|list| list.iter().any(|item| item == key))).map(|(_, label)| *label).collect();
+            format!("已收窄：{devices} · {}", if abilities.is_empty() { "什么都不能做".to_owned() } else { abilities.join("、") })
+        } else { "全部权限（和它所在的电脑一样）".to_owned() };
+        panel::card(ui, false, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(text(agent, "name")).color(colors.ink).size(14.5).strong());
+                panel::chip(ui, if agent["online"] == true { "在线" } else { "离线" }, if agent["online"] == true { Tone::Success } else { Tone::Neutral });
+                if !text(agent, "on").is_empty() { ui.label(RichText::new(format!("在 {}", text(agent, "on"))).weak().size(12.0)); }
+            });
+            ui.label(RichText::new(summary).color(if scopes.is_object() { colors.accent } else { colors.muted }).size(12.5));
+            let editing = self.narrow.as_ref().is_some_and(|narrow| narrow.agent == id);
+            if editing {
+                self.narrow_form(ui, computers, busy);
+                return;
+            }
+            ui.horizontal(|ui| {
+                if panel::link_action(ui, if scopes.is_object() { "修改范围" } else { "收窄" }, ActionTone::Primary, !busy).clicked() {
+                    let all = !scopes.is_object() || scopes["devices"] == "*";
+                    let devices = scopes["devices"].as_array().map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+                    let abilities = if scopes.is_object() { scopes["abilities"].as_array().map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default() }
+                        else { ABILITIES.iter().map(|(key, _)| (*key).to_owned()).collect() };
+                    self.narrow = Some(Narrow { agent: id.clone(), all, devices, abilities });
+                }
+                let added: Vec<String> = agent["added"].as_array().map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+                if !added.is_empty() && !scopes.is_object() && panel::link_action(ui, "只限它自己加的电脑", ActionTone::Secondary, !busy).clicked() {
+                    self.send(json!({ "type": "narrow", "id": id, "scopes": { "devices": added, "abilities": ["control", "command", "files", "browser", "services"] } }));
+                }
+                let key = format!("agent:{id}");
+                let armed = self.confirm.as_deref() == Some(key.as_str());
+                if panel::link_action(ui, if armed { "确认停用" } else { "停用" }, ActionTone::Destructive, !busy).clicked() {
+                    if armed { self.confirm = None; self.send(json!({ "type": "suspend", "id": id })); } else { self.confirm = Some(key); }
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    fn narrow_form(&mut self, ui: &mut Ui, computers: &[Value], busy: bool) {
+        let Some(narrow) = self.narrow.as_mut() else { return };
+        ui.add_space(4.0);
+        ui.label(RichText::new("能用的电脑").strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut narrow.all, "所有电脑（以后加的也算）");
+            if !narrow.all {
+                for computer in computers {
+                    let id = text(computer, "id").to_owned();
+                    let mut on = narrow.devices.contains(&id);
+                    if ui.checkbox(&mut on, text(computer, "name")).changed() {
+                        if on { narrow.devices.push(id); } else { narrow.devices.retain(|device| *device != id); }
+                    }
+                }
+            }
+        });
+        ui.label(RichText::new("能做的事").strong());
+        ui.horizontal_wrapped(|ui| {
+            for (key, label) in ABILITIES {
+                let mut on = narrow.abilities.iter().any(|item| item == key);
+                if ui.checkbox(&mut on, label).changed() {
+                    if on { narrow.abilities.push(key.to_owned()); } else { narrow.abilities.retain(|item| item != key); }
+                }
+            }
+        });
+        let (agent, scopes) = (narrow.agent.clone(), json!({ "devices": if narrow.all { json!("*") } else { json!(narrow.devices) }, "abilities": narrow.abilities }));
+        ui.horizontal(|ui| {
+            if panel::device_action(ui, Icon::Check, "保存", ActionTone::Primary, !busy).clicked() {
+                self.send(json!({ "type": "narrow", "id": agent, "scopes": scopes }));
+                self.narrow = None;
+            }
+            if panel::link_action(ui, "恢复全部权限", ActionTone::Secondary, !busy).clicked() {
+                self.send(json!({ "type": "narrow", "id": agent, "scopes": null }));
+                self.narrow = None;
+            }
+            if panel::link_action(ui, "取消", ActionTone::Secondary, true).clicked() {
+                self.narrow = None;
+            }
+        });
+    }
+}
+
+/// A part of the 权限 page.
+fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(12.0);
+    ui.label(RichText::new(title).strong().size(15.0));
+    ui.add_space(4.0);
+}
+
 pub(crate) fn feedback(ui: &mut Ui, state: &Value) {
     let colors = Palette::get(ui);
     let (text, color, spinner) = if let Some(text) = state["busy"].as_str() {

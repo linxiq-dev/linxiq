@@ -96,6 +96,7 @@ import { createBrowsersPage } from './browsers-window.js'
 import { createConventionsPage } from './conventions-window.js'
 import { createServices } from './services.js'
 import { createActivityUpload, createCallCounter } from './activity-upload.js'
+import { abilityOf, createAgentScopes } from './agent-scopes.js'
 import { createServiceAccess } from './service-access.js'
 import { runMcpBridge } from './service-mcp-bridge.js'
 import { createServicesPage } from './services-window.js'
@@ -1071,6 +1072,9 @@ async function start() {
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   const serviceCalls = createCallCounter(item => activityUpload.add(item))
   control.onAudit = record => activityUpload.add(record)
+  // What the person narrowed the account's Agents to (agent-scopes.js): checked here for every call of theirs.
+  const agentScopes = createAgentScopes({ home, server: () => runtime && settings.server ? remoteServer() : undefined,
+    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   // The service workbench (services.js): web services of this computer, opened from anywhere signed in to linxiq.
   services = createServices({ onCall: (name, claims) => serviceCalls.count(name, claims), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line),
@@ -1134,7 +1138,7 @@ async function start() {
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
     pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
-      organizations: () => accountManage.organizations, invites: () => accountManage.invites, security: () => accountManage.security,
+      organizations: () => accountManage.organizations, invites: () => accountManage.invites, security: () => accountManage.security, permissions: () => accountManage.permissions,
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
@@ -1516,6 +1520,12 @@ async function start() {
       if (runtime !== current) throw new RpcError('AUTH_REQUIRED', '此设备的 Remote 连接已关闭')
       const grant = peerGrant(peer)
       if (grant && !foreignMethodAllowed(name, grant)) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
+      // An Agent of the account the person narrowed (agent-scopes.js): only what it was left on this computer.
+      const ability = grant ? null : abilityOf(name, params)
+      if (ability && !agentScopes.allows(peer.deviceId, ability)) {
+        control.audit({ at: new Date().toISOString(), event: 'scope-refused', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), action: ability })
+        throw new RpcError('PERMISSION_DENIED', agentScopes.refusal(ability))
+      }
       // A new assistance came in: its password is spent, and the page and the screen show who assists.
       if (grant?.kind === 'assist' && !assistGrants.has(grant.grantId)) { assistGrants.add(grant.grantId); void assistHost.refresh(true) }
       return handler(params, peer)
@@ -1541,6 +1551,7 @@ async function start() {
     }
     if (settings.server) {
       refreshToolPermissions(current)
+      void agentScopes.start()
       checkDeviceContinuity(current)
       void reportSystem(current)
     }

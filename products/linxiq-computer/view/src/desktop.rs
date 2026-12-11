@@ -15,9 +15,10 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 12] = [
+const SECTIONS: [(&str, &str, Icon); 13] = [
     ("account", "账户", Icon::Person),
     ("security", "安全增强", Icon::Lock),
+    ("permissions", "权限", Icon::Shield),
     ("assist", "远程协助", Icon::Assist),
     ("clients", "设备与客户端", Icon::Computer),
     ("organizations", "组织", Icon::People),
@@ -242,7 +243,7 @@ impl Desktop {
                 "conventions" => self.conventions.line(message["data"].clone()),
                 "workbench" => self.services.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
-                "clients" | "organizations" | "invites" | "security" => self.manage.line(message["data"].clone()),
+                "clients" | "organizations" | "invites" | "security" | "permissions" => self.manage.line(message["data"].clone()),
                 "assist" => self.assist.line(message["data"].clone()),
                 _ => {}
             },
@@ -1040,7 +1041,7 @@ impl Desktop {
                         });
                     }
                 }
-                "clients" | "organizations" | "invites" | "security" => {
+                "clients" | "organizations" | "invites" | "security" | "permissions" => {
                     self.manage.draw(ui);
                     if let Some(page) = self.manage.goto.take() { self.switch_page(page) }
                 }
@@ -1240,7 +1241,7 @@ impl Desktop {
 }
 
 /// The pages of the account (account-manage.js): only while this computer is signed in.
-const ACCOUNT_PAGES: [&str; 4] = ["clients", "organizations", "invites", "security"];
+const ACCOUNT_PAGES: [&str; 5] = ["clients", "organizations", "invites", "security", "permissions"];
 fn signed_in(status: &Value) -> bool {
     status["configured"] == true && status["accountRequired"] != true
 }
@@ -1715,6 +1716,22 @@ mod ui_preview {
                         "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } }] }] }),
             "security" => json!({ "type": "state", "supported": true, "enabled": false, "self": "home",
                 "key": { "protected": false, "registered": false, "canEnroll": true }, "computers": [], "items": [] }),
+            "permissions" => json!({ "type": "state", "policy": { "preset": "recommended", "canConfirm": true },
+                "computers": [{ "id": "home", "name": "HOME-PC", "online": true, "self": true }, { "id": "mac", "name": "MacBook", "online": true },
+                    { "id": "muse-box", "name": "muse-sandbox", "online": true, "addedBy": "muse" }],
+                "agents": [
+                    { "id": "cc", "name": "MacBook-claude-code", "online": true, "on": "MacBook", "added": [] },
+                    { "id": "muse", "name": "muse", "online": true, "added": ["muse-box"], "scopes": { "devices": ["muse-box"], "abilities": ["control", "services"] } },
+                    { "id": "codex", "name": "HOME-PC-codex", "online": false, "on": "HOME-PC", "added": [] }],
+                "connectors": [{ "id": "g1", "client": "claude.ai", "service": "知识库", "usedAt": now - 3 * hour }],
+                "shared": [{ "id": "s1", "name": "OpenGame", "people": 1, "links": 1, "organizations": 1 }],
+                "suspended": [{ "id": "old", "name": "旧笔记本", "agent": false, "restoreUntil": now + 20 * 24 * hour }],
+                "activity": [
+                    { "at": now - 60_000, "when": "14:05", "who": "Agent「muse」", "what": "调用了服务「知识库」 ×12", "where": "muse-sandbox" },
+                    { "at": now - 120_000, "when": "14:04", "who": "Agent「MacBook-claude-code」", "what": "执行命令", "where": "HOME-PC" },
+                    { "at": now - 180_000, "when": "14:03", "who": "Agent「muse」", "what": "超出了权限范围，被拦下", "where": "HOME-PC", "ok": false },
+                    { "at": now - 3 * hour, "when": "11:02", "who": "你", "what": "授权了云端连接器「claude.ai → 知识库」" }],
+                "workbench": "https://remote.example.test/app/services", "history": "https://remote.example.test/app/activity" }),
             "invites" => json!({ "type": "state", "limit": 10, "signupUrl": "https://remote.example.test/app/signup",
                 "password": { "action": "create" },
                 "invites": [{ "inviteId": "i1", "expiresAt": now + 6 * 24 * hour }, { "inviteId": "i2", "email": "friend@example.test", "expiresAt": now + 2 * 24 * hour }] }),
@@ -1907,6 +1924,8 @@ mod ui_preview {
             render_with("workbench", "workbench", dark, egui::vec2(1000.0, 1000.0), |_| {});
             render_with("workbench-share", "workbench", dark, egui::vec2(1000.0, 1100.0), |desktop| desktop.services.preview_open("s1", true));
             render_with("workbench-narrow", "workbench", dark, egui::vec2(560.0, 1200.0), |_| {});
+            render_with("permissions", "permissions", dark, egui::vec2(820.0, 1500.0), |_| {});
+            render_with("permissions-narrow", "permissions", dark, egui::vec2(820.0, 1000.0), |desktop| desktop.manage.preview_narrow("muse"));
             render_with("workbench-mcp", "workbench", dark, egui::vec2(1000.0, 1100.0), |desktop| desktop.services.preview_command());
             render_with("agents-nokey", "agents", dark, egui::vec2(760.0, 1300.0), |desktop| {
                 let mut state = panel("agents");

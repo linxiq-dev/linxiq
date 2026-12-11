@@ -1,0 +1,59 @@
+/**
+ * The account's activity (操作记录) in words for linxiq's 权限 page: who did what, on which computer. The same wording as
+ * the web console's (linxiq-remote products/remote-server/web/src/activity.ts); keep the two alike.
+ */
+
+
+const EVENTS = {
+  'device.signed_in': '登录了灵栖', 'device.signed_in_again': '重新登录了灵栖', 'device.suspended': '停用了设备', 'device.restored': '恢复了设备',
+  'device.revoked': '删除了设备', 'device.added_by_agent': '把所在的电脑加进了账号', 'device.tool_permissions_changed': '改了远程命令、文件开关',
+  'registration.consumed': '用短码登录了新设备', 'pairing.approved': '批准了新设备', 'pairing.rejected': '拒绝了新设备',
+  'invite.created': '生成了注册邀请', 'invite.deleted': '删除了注册邀请', 'user.password_changed': '改了密码', 'user.password_reset': '重置了密码',
+  'account.approvals.recovered': '恢复了本人确认', 'service.published': '发布了服务', 'service.removed': '移除了服务', 'service.target.changed': '改了服务的地址',
+  'service.share.link': '生成了服务的分享链接', 'service.share.code': '生成了服务的授权码', 'service.share.revoked': '撤销了服务的分享',
+  'service.grant.added': '把服务分享给了一个人', 'service.grant.removed': '收回了一个人的服务权限', 'service.organization.shared': '把服务共享给了组织',
+  'service.organization.revoked': '收回了组织的服务权限', 'service.publisher.retired': '清理了不在了的发布电脑', 'connector.allowed': '授权了云端连接器',
+  'connector.revoked': '收回了云端连接器', 'policy.changed': '改了安全策略', 'agent.scopes_changed': '改了 Agent 的权限范围',
+  'service.call': '调用了服务',
+}
+const DEVICE_EVENTS = {
+  'paused-by-owner': '暂停了远程接入', 'resumed-by-owner': '恢复了远程接入', 'disconnected-by-owner': '断开了正在连接的主控', 'unblocked-by-owner': '解除了屏蔽',
+  'switches-changed': '改了远程命令、文件开关', 'interrupted-by-owner': '打断了 Agent', 'terminated-by-owner': '终止了远程控制', 'terminated-by-controller': '主控结束了远程控制',
+  'handed-back-by-owner': '把屏幕交还给 Agent', 'agent-signed-in': '接入了一个 Agent', 'browser-opened': '打开了浏览器', 'convention-saved': '改了使用约定',
+  'convention-removed': '删除了一条使用约定', 'convention-proposed': '提议了一条使用约定', 'locked-after-remote-control': '远控结束后锁了屏', 'own-ui-input-refused': '想操作灵栖自己的界面，被拦下',
+  'scope-refused': '超出了权限范围，被拦下', 'agent-browser-created': '建了 Agent 专用浏览器', 'agent-browser-removed-by-owner': '删除了 Agent 专用浏览器', 'secure-desktop-agents-off': '关掉了 Agent 操作登录界面',
+}
+const TOOLS = { computer: '操作桌面', command: '执行命令', files: '读写文件', services: '管理服务', show_card: '在屏幕上显示卡片' }
+
+/** The step, in words: 执行命令, 操作桌面（run_steps）, 发布了服务「知识库」… */
+export function activityText(entry) {
+  const target = entry.target ? `「${entry.target}」` : ''
+  const count = entry.count && entry.count > 1 ? ` ×${entry.count}` : ''
+  if (entry.action.startsWith('tool:')) {
+    const [connector = '', rest = ''] = entry.action.slice(5).split('/')
+    const [tool = '', action] = rest.split('.')
+    const what = connector.startsWith('browser') ? '操作浏览器' : TOOLS[tool] ?? `用了 ${tool}`
+    return `${what}${action ? `（${action}）` : ''}${entry.ok === false ? '，没成功' : ''}`
+  }
+  if (entry.action.startsWith('event:')) {
+    const event = entry.action.slice(6)
+    return DEVICE_EVENTS[event] ?? (event.startsWith('power-') ? `电源操作：${event.slice(6)}` : event.startsWith('assist-') ? '远程协助的操作' : event)
+  }
+  return `${EVENTS[entry.action] ?? entry.action}${target}${count}`
+}
+
+/** Who: 你, MacBook, Agent「Claude Code」, 连接器「claude.ai」… */
+export function actorText(actor) {
+  if (!actor) return '灵栖'
+  const name = actor.name ? `「${actor.name}」` : ''
+  switch (actor.kind) {
+    case 'person': return '你'
+    case 'agent': return `Agent${name}`
+    case 'connector': return `连接器${name}`
+    case 'member': return `${actor.name ?? '账号外的人'}（账号外）`
+    case 'assist': return `协助者${name}`
+    case 'browser': return '浏览器'
+    case 'server': return '灵栖'
+    default: return actor.name ?? '一台设备'
+  }
+}

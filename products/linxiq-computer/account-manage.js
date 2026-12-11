@@ -5,6 +5,8 @@
  * registered computer (service-sharing.js). A Server that still wants the account session gets the password once, kept
  * in memory only for as long as the Server keeps it (8 hours).
  */
+import { activityText, actorText } from './activity-text.js'
+
 const TEXT = {
   AUTH_INVALID: '密码不正确',
   ACCOUNT_AUTH_REQUIRED: '需要确认账号密码',
@@ -346,6 +348,60 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     sendRecoveryCode: async () => { await approvals.sendRecoveryCode(account()); return '如果账号可接收邮件，验证码已发出' },
   })
 
-  return { clients, organizations: orgs, invites, security, unlock, invitesAvailable, servicesAvailable, organizationServicesAvailable,
+  /** 14:05 today, 12-10 14:05 another day (this computer's time zone). */
+  const shortTime = (at, today) => {
+    const date = new Date(at), pad = value => String(value).padStart(2, '0')
+    const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+    return new Date(today).toDateString() === date.toDateString() ? clock : `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}`
+  }
+  /**
+   * 权限 (identity-and-access.md 7.6): who has what in the account, in one place, each to stop or narrow at once —
+   * the security policy's preset, the account's Agents by computer (narrowed: which computers, what there), the cloud
+   * connectors allowed, the services shared out, what is suspended (and until when it can come back), the activity.
+   */
+  const permissions = page('permissions', async extra => {
+    const [devicesList, suspended, grants, policy, workbench, activity] = await Promise.all([
+      call('/api/v1/account/devices'), call('/api/v1/account/devices/suspended').catch(() => ({ items: [] })),
+      call('/api/v1/oauth/grants').catch(() => ({ items: [] })), call('/api/v1/account/policy').catch(() => undefined),
+      call('/api/v1/workbench/services').catch(() => ({ items: [] })),
+      call(`/api/v1/account/activity?limit=40${extra.device ? `&device=${encodeURIComponent(extra.device)}` : ''}`).catch(() => ({ items: [] })),
+    ])
+    const items = devicesList.items ?? []
+    const name = device => device.displayName ?? device.name
+    const computers = items.filter(device => device.role === 'host').map(device => ({ id: device.deviceId, name: name(device), online: device.online === true,
+      platform: device.platform, self: device.deviceId === self(), ...(device.addedBy ? { addedBy: device.addedBy } : {}), physical: device.physicalDeviceId }))
+    // Which computer an Agent runs on: the one with its hardware (device continuity), else none known (a cloud Agent).
+    const agents = items.filter(device => device.agent === true).map(device => {
+      const on = computers.find(computer => computer.physical && computer.physical === device.physicalDeviceId)
+      return { id: device.deviceId, name: name(device), online: device.online === true, lastSeenAt: device.lastSeenAt, platform: device.platform,
+        ...(on ? { on: on.name } : {}), ...(device.scopes ? { scopes: device.scopes } : {}),
+        added: computers.filter(computer => computer.addedBy === device.deviceId).map(computer => computer.id) }
+    })
+    const shared = (workbench.items ?? []).filter(item => item.grants?.length || item.shares?.length || item.organizations?.length).map(item => ({
+      id: item.id, name: item.name, people: item.grants?.length ?? 0, links: item.shares?.length ?? 0, organizations: item.organizations?.length ?? 0 }))
+    return {
+      policy: policy ? { preset: policy.preset, canConfirm: policy.canConfirm === true } : undefined,
+      computers: computers.map(({ physical: _physical, ...computer }) => computer), agents,
+      connectors: (grants.items ?? []).map(grant => ({ id: grant.id, client: grant.client, service: grant.service?.name ?? grant.service?.host ?? '', usedAt: grant.usedAt })),
+      shared, suspended: suspended.items ?? [], device: extra.device,
+      activity: (activity.items ?? []).map(entry => ({ at: entry.at, when: shortTime(entry.at, now()), who: actorText(entry.actor), what: activityText(entry), where: entry.device?.name, ok: entry.ok })),
+      workbench: `${new URL(server()).origin}/app/services`, history: `${new URL(server()).origin}/app/activity`,
+    }
+  }, {
+    narrow: async m => {
+      const scopes = m.scopes === null ? null : { devices: m.scopes?.devices === '*' ? '*' : [...(m.scopes?.devices ?? [])].map(String),
+        abilities: [...(m.scopes?.abilities ?? [])].map(String) }
+      await change(`/api/v1/account/agents/${encodeURIComponent(String(m.id ?? ''))}/scopes`, 'PUT', { scopes })
+      return scopes ? '已收窄这个 Agent 的权限范围，几秒内各台电脑都按新的范围办' : '已恢复这个 Agent 的全部权限'
+    },
+    suspend: async m => { await change(`/api/v1/account/devices/${encodeURIComponent(String(m.id ?? ''))}`, 'DELETE'); return '已停用，可以在“已停用”里恢复' },
+    restore: async m => { await change(`/api/v1/account/devices/${encodeURIComponent(String(m.id ?? ''))}/restore`, 'POST', {}); return '已恢复' },
+    revokeConnector: async m => { await change(`/api/v1/oauth/grants/${encodeURIComponent(String(m.id ?? ''))}`, 'DELETE'); return '已收回这个连接器' },
+    preset: async m => { await change('/api/v1/account/policy', 'PUT', { preset: String(m.preset ?? '') }); return '已换成新的安全策略预设' },
+    device: (m, extra) => { extra.device = m.id ? String(m.id) : undefined; return { extra: { device: extra.device } } },
+    open: async m => { if (typeof m.url === 'string' && /^https?:\/\//.test(m.url)) open?.(m.url) },
+  })
+
+  return { clients, organizations: orgs, invites, security, permissions, unlock, invitesAvailable, servicesAvailable, organizationServicesAvailable,
     forget: () => { session = undefined } }
 }
