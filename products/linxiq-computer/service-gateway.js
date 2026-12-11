@@ -5,7 +5,7 @@
  * and a version not older than the service's (a visitor removed or the service paused ends older sessions at once,
  * long connections included). The targets come from this computer (the person set them here), never from a request.
  *
- *   route(serviceId) → { target: URL, host, version, active } | undefined
+ *   route(serviceId) → { target: URL, host, version, active } | { handle(req, res), host, version, active } | undefined
  */
 import { createPublicKey, verify } from 'node:crypto'
 import { createServer, request as httpRequest } from 'node:http'
@@ -111,6 +111,13 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
       return
     }
     const { service, claims } = allowed, target = service.target
+    // A service this computer answers itself (a stdio MCP server: service-stdio.js), not an address to forward to.
+    if (service.handle) {
+      const untrack = track(service.id, claims, () => res.destroy())
+      res.on('close', untrack)
+      service.handle(req, res)
+      return
+    }
     const send = target.protocol === 'https:' ? httpsRequest : httpRequest
     const upstream = send({ hostname: target.hostname, port: target.port || (target.protocol === 'https:' ? 443 : 80), method: req.method, path: req.url,
       headers: forwardHeaders(req, service, false), ...(target.protocol === 'https:' ? { rejectUnauthorized: false } : {}) }, answer => {
@@ -127,6 +134,7 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
     const allowed = check(req)
     if (!allowed.service) { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return }
     const { service, claims } = allowed, target = service.target
+    if (service.handle) { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); return }
     const port = Number(target.port || (target.protocol === 'https:' ? 443 : 80))
     const upstream = target.protocol === 'https:' ? tlsConnect({ host: target.hostname, port, servername: target.hostname, rejectUnauthorized: false }) : netConnect(port, target.hostname)
     const untrack = track(service.id, claims, () => { upstream.destroy(); socket.destroy() })

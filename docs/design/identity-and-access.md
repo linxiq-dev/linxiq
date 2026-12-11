@@ -366,7 +366,12 @@ flowchart LR
 | 云端连接器（claude.ai、ChatGPT） | Cloudflare → Worker（核验 OAuth 令牌）→ 隧道 → 电脑网关 | 连接器的令牌，只限所选服务 |
 | 第三方 Webhook | 不支持（不做公开链接） | — |
 
-- **能发布的 MCP 服务**：只支持 HTTP 方式（Streamable HTTP）的 MCP 服务；只支持 stdio 的 MCP 服务不做包装发布（12-10 定）。
+- **能发布的 MCP 服务**：HTTP 方式（Streamable HTTP）的照常按地址发布；只支持 stdio 的，发布时给启动命令（12-11 改定，推翻 12-10 的“不做包装”）：
+  - `linxiq service publish <名称> --command "<命令>"`，或 Agent 用 `link_services` 的 `publish {name, command}`，或托盘「服务」里选“MCP 服务（stdio 命令）”；
+  - 发布前先试运行一次，要能回答 MCP 的 `initialize`，跑不起来就不发布，并给出 stderr 的最后几行；
+  - 电脑网关自己回答这个服务的请求（`service-stdio.js`），每个 MCP 会话在这台电脑上以本人身份运行一份命令，环境和远程命令相同；Windows 服务版经 session-host 在本人的会话里运行；空闲 30 分钟结束，最多同时 8 个；
+  - 服务器只记 `stdio://localhost/<哈希>`，不记命令本身（命令里可能带钥匙）；命令改了哈希就变，和换地址一样作废原有的分享和授权；
+  - 别的电脑上的 Agent 经 `link_services` 发布命令，等于在这台电脑上执行命令，所以要这台电脑开了远程命令；本机终端和托盘不受这个限制。
 
 ### 8.2 本机入口
 

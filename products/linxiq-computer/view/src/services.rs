@@ -12,6 +12,8 @@ pub struct Services {
     state: Option<Value>,
     name: String,
     address: String,
+    /// The form publishes a command (an MCP server that speaks only stdio) instead of an address.
+    command: bool,
     /// The publish form, opened by 发布服务 (always shown while there is nothing published).
     form: bool,
     /// The service whose removal waits for a second click.
@@ -121,6 +123,15 @@ impl Services {
     /// 发布服务 beside the tabs: opens or closes the form.
     pub fn toggle_form(&mut self) {
         self.form = !self.form;
+    }
+
+    /// For the look previews: the publish form open on a stdio MCP command.
+    #[cfg(test)]
+    pub fn preview_command(&mut self) {
+        self.form = true;
+        self.command = true;
+        self.name = "文件系统".to_owned();
+        self.address = "npx -y @modelcontextprotocol/server-filesystem ~/Documents".to_owned();
     }
 
     /// For the look previews: a card's sharing open, the publish form open.
@@ -234,8 +245,13 @@ impl Services {
 
     fn publish_form(&mut self, ui: &mut egui::Ui, busy: bool, send: &mut Option<Value>) {
         panel::card(ui, true, |ui| {
-            ui.label(RichText::new("发布这台电脑上的网页应用").strong());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("发布这台电脑上的").strong());
+                ui.selectable_value(&mut self.command, false, "网页应用");
+                ui.selectable_value(&mut self.command, true, "MCP 服务（stdio 命令）");
+            });
             ui.add_space(4.0);
+            let command = self.command;
             let width = ui.available_width();
             let wide = width > 620.0;
             let (name_width, address_width) = if wide { (170.0, width - 170.0 - 120.0) } else { (width - 8.0, width - 8.0) };
@@ -243,7 +259,8 @@ impl Services {
             let mut publish = false;
             let mut fields = |ui: &mut egui::Ui| {
                 panel::field(ui, &mut self.name, "名称，比如 OpenGame", name_width, false, !busy);
-                let field = panel::field(ui, &mut self.address, "地址，比如 http://localhost:3000/app?tab=1", address_width, false, !busy);
+                let hint = if command { "命令，比如 npx -y @modelcontextprotocol/server-filesystem ~/Documents" } else { "地址，比如 http://localhost:3000/app?tab=1" };
+                let field = panel::field(ui, &mut self.address, hint, address_width, false, !busy);
                 field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
             };
             if wide {
@@ -257,9 +274,14 @@ impl Services {
                 publish = (panel::device_action(ui, Icon::Check, "发布", ActionTone::Primary, !busy && ready).clicked() || enter) && ready;
             }
             if publish {
-                *send = Some(json!({ "type": "publish", "name": self.name.trim(), "url": self.address.trim() }));
+                let (name, value) = (self.name.trim(), self.address.trim());
+                *send = Some(if command { json!({ "type": "publish", "name": name, "command": value }) } else { json!({ "type": "publish", "name": name, "url": value }) });
             }
-            ui.label(RichText::new("可以填这台电脑（localhost、127.0.0.1）或局域网里的地址，带上路径和参数时，打开服务就落到那一页。应用如果把本机来的访问当成自己人（免登录、管理接口），经灵栖进来的访客也会被当成本机。").weak().size(12.0));
+            if command {
+                ui.label(RichText::new("填在终端里启动它的那行命令。灵栖先试运行一次，确认它按 MCP 回答，再发布成一个地址：MCP 客户端直接填这个地址（远程 MCP），账号里的电脑也可以用 linxiq service mcp。每个连接会在这台电脑上以你的身份运行一份这条命令。").weak().size(12.0));
+            } else {
+                ui.label(RichText::new("可以填这台电脑（localhost、127.0.0.1）或局域网里的地址，带上路径和参数时，打开服务就落到那一页。应用如果把本机来的访问当成自己人（免登录、管理接口），经灵栖进来的访客也会被当成本机。").weak().size(12.0));
+            }
         });
         ui.add_space(6.0);
     }
@@ -292,7 +314,14 @@ impl Services {
             let target = card.get("target").as_str().unwrap_or("");
             let entry = card.get("entry").as_str().unwrap_or("");
             let device = card.owned.as_ref().map_or("这台电脑", |owned| text(owned, "device"));
-            ui.label(RichText::new(format!("{device} → {}{entry}", target.trim_start_matches("http://").trim_start_matches("https://"))).weak().size(12.0));
+            if target.starts_with("stdio://") {
+                // A stdio MCP server: its command is known only on the computer that publishes it.
+                let command = card.local.as_ref().and_then(|local| local["command"].as_str());
+                let line = command.map_or_else(|| format!("{device} → MCP 服务（stdio 命令）"), |command| format!("{device} → MCP 命令：{command}"));
+                ui.label(RichText::new(line).weak().size(12.0));
+            } else {
+                ui.label(RichText::new(format!("{device} → {}{entry}", target.trim_start_matches("http://").trim_start_matches("https://"))).weak().size(12.0));
+            }
             if let Some(owned) = &card.owned {
                 let grants = owned["grants"].as_array().map_or(0, Vec::len);
                 let shares = owned["shares"].as_array().map_or(0, Vec::len);

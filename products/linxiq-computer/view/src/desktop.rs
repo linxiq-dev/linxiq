@@ -1745,7 +1745,9 @@ mod ui_preview {
             "workbench" => json!({ "type": "state", "available": true, "tunnel": { "running": true, "connections": 4, "protocol": "http2", "connected": { "protocol": "http2", "location": "hkg08" } }, "workbench": "https://linxiq.cn:20443/app/services", "notice": "已发布「OpenGame」",
                 "items": [
                     { "key": "opengame", "name": "OpenGame", "target": "http://localhost:3000", "entry": "/play?level=2", "url": "https://opengame-k3x9q2-dev.linxiq.com/play?level=2", "status": "online" },
-                    { "key": "comfyui", "name": "ComfyUI", "target": "http://192.168.1.20:8188", "status": "pending" }],
+                    { "key": "comfyui", "name": "ComfyUI", "target": "http://192.168.1.20:8188", "status": "pending" },
+                    { "key": "fs", "name": "文件系统", "target": "stdio://localhost/3f2a9c0d1e2b4a5c", "mcp": "stdio", "command": "npx -y @modelcontextprotocol/server-filesystem ~/Documents",
+                      "url": "https://fs-q8w2e1-dev.linxiq.com/", "status": "online", "sessions": 1 }],
                 "accountServices": { "platformSupportsApproval": true, "approval": { "protected": false },
                     "organizations": [{ "id": "org", "name": "kairos team" }, { "id": "home", "name": "家里" }],
                     "owned": [
@@ -1757,7 +1759,9 @@ mod ui_preview {
                         { "id": "s3", "name": "dsh-local", "host": "dsh-local-irxrux-dev.linxiq.com", "url": "https://dsh-local-irxrux-dev.linxiq.com/", "target": "http://127.0.0.1:3443",
                           "device": "HOME-PC", "status": "app-down", "error": "连接被拒绝（应用没启动？）", "paused": false, "grants": [], "shares": [] },
                         { "id": "s4", "name": "雾隐荒原-demo", "host": "demo-krxuj5-dev.linxiq.com", "url": "https://demo-krxuj5-dev.linxiq.com/", "target": "http://127.0.0.1:5173",
-                          "device": "gcp-tw", "status": "paused", "paused": true, "grants": [], "shares": [], "by": { "kind": "cli", "name": "命令行" } }],
+                          "device": "gcp-tw", "status": "paused", "paused": true, "grants": [], "shares": [], "by": { "kind": "cli", "name": "命令行" } },
+                        { "id": "s5", "name": "文件系统", "host": "fs-q8w2e1-dev.linxiq.com", "url": "https://fs-q8w2e1-dev.linxiq.com/", "target": "stdio://localhost/3f2a9c0d1e2b4a5c",
+                          "device": "MacBook", "status": "online", "paused": false, "grants": [], "shares": [], "by": { "kind": "cli", "name": "命令行" } }],
                     "shared": [{ "id": "x1", "name": "团队看板", "url": "https://board-p2k8sd-dev.linxiq.com/", "device": "wtgeo-pc", "status": "online", "owner": "se***@example.test",
                         "organizations": [{ "id": "org", "name": "kairos team" }] }] } }),
             "conventions" => json!({ "type": "state", "canApprove": true, "computer": "MacBook", "notice": "已保存，会同步到账号里的其他电脑",
@@ -1903,6 +1907,7 @@ mod ui_preview {
             render_with("workbench", "workbench", dark, egui::vec2(1000.0, 1000.0), |_| {});
             render_with("workbench-share", "workbench", dark, egui::vec2(1000.0, 1100.0), |desktop| desktop.services.preview_open("s1", true));
             render_with("workbench-narrow", "workbench", dark, egui::vec2(560.0, 1200.0), |_| {});
+            render_with("workbench-mcp", "workbench", dark, egui::vec2(1000.0, 1100.0), |desktop| desktop.services.preview_command());
             render_with("agents-nokey", "agents", dark, egui::vec2(760.0, 1300.0), |desktop| {
                 let mut state = panel("agents");
                 state["jev"] = json!({ "enabled": false, "choice": null, "reason": "no-key", "key": null,

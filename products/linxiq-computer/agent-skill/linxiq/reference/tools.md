@@ -86,6 +86,13 @@ reaps background processes but keeps systemd services, install the unit `linxiq 
 system unit): it holds no credentials; when linxiq must go out through a proxy in your environment (HTTPS_PROXY), you
 hand it over in memory by yourself while connected (nothing to do). Your own app is yours to keep running (tmux,
 systemd). Check a published service with `call {target, path}`.
+An MCP server that speaks only stdio: `publish {name, command, cwd?}` instead of `url`, the command as typed in a
+terminal there (`npx -y @modelcontextprotocol/server-filesystem ~/Documents`). linxiq runs it once to check that it
+answers MCP's `initialize` (a typo fails the publish, with its stderr), then serves it over Streamable HTTP at the
+service's https address (any path): each MCP session runs its own copy of the command there, as the person. It runs
+commands, so it needs remote commands turned on on that computer (as `link_command` does); on the computer you run on,
+`linxiq service publish <名称> --command "<命令>"` in a terminal does it without. Connect from another computer of the
+account with `linxiq service mcp <名称>` (stdio) or `connect` (a local http address).
 Open one with `link_browser` `open` and its https address: it goes in without a linxiq sign-in. Sharing a service
 with other people, and publishing an address of another machine on the LAN, are the person's: ask your user.
 

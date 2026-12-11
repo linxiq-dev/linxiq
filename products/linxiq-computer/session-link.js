@@ -13,8 +13,9 @@
  * Frames: u32 length (big-endian), u8 kind, payload. Kind 0: a JSON message. Kind 1: bytes of a child's stream —
  * u32 child id, u8 stream (0 stdin, 1 stdout, 2 stderr), bytes.
  *
- *   runtime → host  { type: 'spawn', id, file, args, cwd?, env?, detached?, person? } | { type: 'end', id } | { type: 'kill', id, signal? }
- *                   (person: the person's environment without linxiq's own variables, person-env.js)
+ *   runtime → host  { type: 'spawn', id, file, args, cwd?, env?, detached?, person?, verbatim? } | { type: 'end', id } | { type: 'kill', id, signal? }
+ *                   (person: the person's environment without linxiq's own variables, person-env.js; verbatim: Windows
+ *                   arguments as given, a cmd.exe command line)
  *                   { type: 'call', id, name, args }: run one of the host's handlers as the person (their file access)
  *                   { type: 'control-reply', cid, line }
  *   host → runtime  { type: 'hello', token, role ('person' | 'screen'), session, user, pid, folders } | { type: 'spawned', id, pid } | { type: 'error', id, message, code }
@@ -197,7 +198,8 @@ export async function createSessionLink({ linkFile, log = () => {}, token = rand
         return child
       }
       children.set(id, child)
-      host.send(message({ type: 'spawn', id, file: String(file), args: args.map(String), cwd: options.cwd, env: environmentChanges(options.env), detached: options.detached === true, person: options.person === true }))
+      host.send(message({ type: 'spawn', id, file: String(file), args: args.map(String), cwd: options.cwd, env: environmentChanges(options.env), detached: options.detached === true, person: options.person === true,
+        ...(options.windowsVerbatimArguments === true ? { verbatim: true } : {}) }))
       return child
     },
     /** Run the host's [name] handler with [args] as the person; rejects with NO_SESSION when nobody is signed in. */
@@ -231,7 +233,9 @@ export async function runSessionHost({ port, token, role = 'person', session = n
         let child
         try {
           const env = value.env ? { ...process.env, ...value.env } : process.env
-          child = spawnLocal(value.file, value.args ?? [], { cwd: value.cwd, env: value.person === true ? personEnvironment(env) : env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: value.detached === true })
+          child = spawnLocal(value.file, value.args ?? [], { cwd: value.cwd, env: value.person === true ? personEnvironment(env) : env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: value.detached === true,
+            // A command line cmd.exe reads as it is (a stdio MCP service: service-stdio.js).
+            windowsVerbatimArguments: value.verbatim === true })
         } catch (error) { send(message({ type: 'error', id: value.id, message: String(error?.message ?? error), code: error?.code })); return }
         children.set(value.id, child)
         child.once('spawn', () => send(message({ type: 'spawned', id: value.id, pid: child.pid })))

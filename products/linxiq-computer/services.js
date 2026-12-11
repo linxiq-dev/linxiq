@@ -3,7 +3,9 @@
  * address), opened from anywhere at https://<name>-<random>.linxiq.com after signing in to linxiq, shared from the
  * workbench page. linxiq-remote's services.ts keeps the directory and makes this computer's Cloudflare Tunnel; here:
  *
- *   the list    <home>/services/<account>.json: each service's key, name and target (only this computer sets targets)
+ *   the list    <home>/services/<account>.json: each service's key, name and target (only this computer sets targets),
+ *               or the command of a stdio MCP server (service-stdio.js: the gateway answers its requests here, each MCP
+ *               session runs its own copy as the person); the Server knows it by a target stdio://localhost/<hash> only
  *   the gateway service-gateway.js on 127.0.0.1: forwards a request only with the edge Worker's assertion for it
  *   the tunnel  service-tunnel.js: cloudflared with this computer's token (<home>/services/<account>.tunnel, private)
  *   the channel service-channel.js: where no tunnel connects in 20 s (a cloud sandbox cuts HTTP/2 to its edge, drops
@@ -22,6 +24,7 @@ import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { createGateway } from './service-gateway.js'
 import { cloudflaredBinary, createTunnel, DEFAULT_TUNNEL_PROTOCOL, TUNNEL_PROTOCOLS } from './service-tunnel.js'
 import { createChannel } from './service-channel.js'
+import { createStdioService, stdioCommand } from './service-stdio.js'
 
 const BEAT_MS = 30_000
 const POLL_MS = 25_000
@@ -51,6 +54,11 @@ const MESSAGES = {
   RATE_LIMITED: '操作太频繁，请稍后再试',
 }
 const fail = (message, code) => Object.assign(new Error(message), { code })
+
+/** The target the Server keeps for a command (never the command itself, which may hold a key): changes with it. */
+export function stdioTarget({ command, cwd }) {
+  return `stdio://localhost/${createHash('sha256').update(JSON.stringify([command, cwd ?? ''])).digest('hex').slice(0, 16)}`
+}
 
 /** The address a service is forwarded to: http(s)://host:port of this computer or its local network. */
 export function serviceTarget(text, options) { return serviceAddress(text, options).target }
@@ -82,7 +90,7 @@ function keyFor(name, taken) {
 
 export function createServices({ home, server, account, token, log = () => {}, fetch: request = globalThis.fetch,
   protocol = () => DEFAULT_TUNNEL_PROTOCOL, setProtocol = () => {}, Tunnel, WebSocketImpl,
-  transport = () => process.env.LINXIQ_SERVICE_TRANSPORT || 'auto', timing = {},
+  transport = () => process.env.LINXIQ_SERVICE_TRANSPORT || 'auto', timing = {}, stdio = createStdioService,
   /** Why there is no Server to ask now (not signed in, signed out there, still connecting), in the person's words. */
   notReady = () => '这台电脑还没有登录灵栖账号' }) {
   let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting, publishing = false
@@ -90,6 +98,8 @@ export function createServices({ home, server, account, token, log = () => {}, f
   /** The account's service hostnames (agentOpenLink): { at, hosts }. */
   let accountHosts
   const health = new Map()
+  /** The stdio MCP servers of command services, by key: { target, service } (no command runs before a session asks). */
+  const bridges = new Map()
   const times = { channelAfter: CHANNEL_AFTER_MS, tunnelBack: TUNNEL_BACK_MS, grace: CHANNEL_GRACE_MS, watch: WATCH_MS, ...timing }
   /** The way the Worker reaches this computer, as the Server has it; the channel and its ticket; the watch over both. */
   let via = 'tunnel', channel, channelTicket, watch, waysSince = 0, tunnelUpSince = 0, switching = false, channelStop, starts = 0
@@ -100,7 +110,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     route: id => {
       for (const item of items) {
         const found = remote.get(item.key)
-        if (found?.id === id) return { id, target: new URL(item.target), host: found.host, version: found.version,
+        if (found?.id === id) return { id, ...(item.command ? { handle: bridgeFor(item).handle } : { target: new URL(item.target) }), host: found.host, version: found.version,
           userIds: found.userIds && (Date.now() < membershipUntil ? found.userIds : []),
           active: !found.paused && !found.disabled && (found.target === undefined || found.target === item.target) }
       }
@@ -118,6 +128,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
   function load() {
     const { list } = files()
     if (loadedFrom === list) return
+    closeBridges([])
     loadedFrom = list; remote = new Map(); remoteVersion = -1
     clearTimeout(membershipTimer); membershipUntil = 0
     try {
@@ -125,6 +136,22 @@ export function createServices({ home, server, account, token, log = () => {}, f
       items = Array.isArray(saved.items) ? saved.items.filter(item => typeof item?.key === 'string' && typeof item.target === 'string') : []
       publisher = saved.publisher
     } catch { items = []; publisher = undefined }
+  }
+  function bridgeFor(item) {
+    let bridge = bridges.get(item.key)
+    if (bridge?.target !== item.target) {
+      bridge?.service.close()
+      bridge = { target: item.target, service: stdio({ command: item.command, ...(item.cwd ? { cwd: item.cwd } : {}), log }) }
+      bridges.set(item.key, bridge)
+    }
+    return bridge.service
+  }
+  /** Ends the commands of services no longer in `kept` (removed, changed, another account), their sessions with them. */
+  function closeBridges(kept = items) {
+    for (const [key, bridge] of [...bridges]) {
+      if (kept.some(item => item.key === key && item.command && item.target === bridge.target)) continue
+      bridge.service.close(); bridges.delete(key)
+    }
   }
   function save() {
     const { dir, list } = files()
@@ -250,7 +277,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     const kept = items.filter(item => !item.id || next.has(item.key) || Date.now() - (item.at ?? 0) < 60_000)
     if (kept.length !== items.length) {
       for (const item of items) if (!kept.includes(item)) log(`services: ${item.name} was removed in the workbench`)
-      items = kept; save()
+      items = kept; save(); closeBridges()
     }
   }
 
@@ -269,6 +296,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
   }
 
   function check(item) {
+    if (item.command) return Promise.resolve(bridgeFor(item).check())
     return new Promise(resolve => {
       const url = new URL(item.target)
       const send = url.protocol === 'https:' ? httpsRequest : httpRequest
@@ -292,18 +320,23 @@ export function createServices({ home, server, account, token, log = () => {}, f
     starts++
     clearTimeout(membershipTimer); membershipUntil = 0
     clearInterval(watch); watch = undefined; closeChannel()
-    tunnel.stop(); gateway.close()
+    tunnel.stop(); gateway.close(); closeBridges([])
     clearInterval(beat); beat = undefined
   }
 
-  /** Publishes (or updates) a service: `name` and `url` (the local address). */
-  /** `by`: an Agent here ({ kind: 'agent', name }) or the command line ({ kind: 'cli' }); none for the person at the tray. */
-  async function publish({ name, url, key } = {}, { localOnly, submit = call, by } = {}) {
+  /**
+   * Publishes (or updates) a service: `name` and `url` (the local address), or `command` (and `cwd`) for an MCP server
+   * that speaks stdio. `by`: an Agent here ({ kind: 'agent', name }) or the command line ({ kind: 'cli' }); none for
+   * the person at the tray.
+   */
+  async function publish({ name, url, command, cwd, key } = {}, { localOnly, submit = call, by, probeMs = 60_000 } = {}) {
     if (publishing) throw fail('正在发布另一项服务，请稍后再试', 'SERVICE_PUBLISH_BUSY')
     load()
     const label = String(name ?? '').trim()
     if (!label || label.length > 64) throw fail('请给服务起个名字（不超过 64 个字）', 'INVALID_ARGUMENT')
-    const { target, entry } = serviceAddress(url, { localOnly })
+    const run = command === undefined || command === null || command === '' ? undefined : stdioCommand(command, cwd)
+    if (run && url) throw fail('地址和命令只能给一个：网页应用给地址，只支持 stdio 的 MCP 服务给命令', 'INVALID_ARGUMENT')
+    const { target, entry } = run ? { target: stdioTarget(run) } : serviceAddress(url, { localOnly })
     let item = items.find(other => (key && other.key === key) || other.name === label)
     if (!item) {
       if (items.length >= MAX_SERVICES) throw fail(MESSAGES.SERVICE_DEVICE_LIMIT_REACHED, 'SERVICE_DEVICE_LIMIT_REACHED')
@@ -312,6 +345,16 @@ export function createServices({ home, server, account, token, log = () => {}, f
     const scope = loadedFrom
     publishing = true
     try {
+      // A new command answers MCP's initialize before the Server hears of it: a typo or a missing program says so now.
+      let note
+      if (run && !(item.id && item.target === target)) {
+        const trial = stdio({ ...run, log })
+        try { await trial.probe(probeMs) }
+        catch (error) {
+          if (error.code !== 'TIMEOUT') throw fail(`这个命令没能作为 MCP 服务跑起来：${error.message}`, 'SERVICE_COMMAND_FAILED')
+          note = `${error.message}，先发布了；第一次运行 npx、uvx 之类要下载时会慢，如果一直连不上，请检查命令`
+        } finally { trial.close() }
+      }
       await ensure()
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
       const published = await submit('PUT', `/api/v1/services/items/${item.key}`, { name: label, target, ...(entry ? { entry } : {}), ...(item.by ? { by: item.by } : {}) })
@@ -320,12 +363,15 @@ export function createServices({ home, server, account, token, log = () => {}, f
       Object.assign(item, { name: label, target, id: published.id, host: published.host, url: published.url, at: Date.now() })
       if (entry) item.entry = entry
       else delete item.entry
+      if (run) { item.command = run.command; if (run.cwd) item.cwd = run.cwd; else delete item.cwd }
+      else { delete item.command; delete item.cwd }
       if (!items.includes(item)) items.push(item)
       remote.set(item.key, published)
       save()
+      closeBridges()
       startLoops()
       void heartbeat()
-      return view(item)
+      return { ...view(item), ...(note ? { note } : {}) }
     } catch (error) {
       if (scope === files().list && !items.length) stopAll()
       throw error
@@ -339,7 +385,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     try { await call('DELETE', `/api/v1/services/items/${item.key}`) } catch (error) { if (error.code !== 'SERVICE_NOT_FOUND') throw error }
     if (item.id) gateway.revoke(item.id)
     items = items.filter(entry => entry !== item); remote.delete(item.key); health.delete(item.key)
-    save()
+    save(); closeBridges()
     if (!items.length) stopAll()
     return { removed: item.name }
   }
@@ -350,7 +396,8 @@ export function createServices({ home, server, account, token, log = () => {}, f
     if (!item) throw fail('没有这个服务', 'SERVICE_NOT_FOUND')
     const saved = await call('PATCH', `/api/v1/services/items/${item.key}`, { paused })
     remote.set(item.key, saved)
-    if (paused) gateway.revoke(saved.id)
+    // Paused: visitors' connections end, and the commands of a stdio service with them.
+    if (paused) { gateway.revoke(saved.id); bridges.get(item.key)?.service.close(); bridges.delete(item.key) }
     return view(item)
   }
 
@@ -364,7 +411,8 @@ export function createServices({ home, server, account, token, log = () => {}, f
   function view(item) {
     const found = remote.get(item.key), checked = health.get(item.key)
     const status = !item.id ? 'pending' : found?.disabled ? 'disabled' : found?.paused ? 'paused' : checked && !checked.ok ? 'app-down' : reach() !== 'none' ? 'online' : 'connecting'
-    return { key: item.key, name: item.name, target: item.target, ...(item.entry ? { entry: item.entry } : {}), ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
+    return { key: item.key, name: item.name, target: item.target, ...(item.entry ? { entry: item.entry } : {}),
+      ...(item.command ? { mcp: 'stdio', command: item.command, ...(item.cwd ? { cwd: item.cwd } : {}), sessions: bridges.get(item.key)?.service.status().sessions ?? 0 } : {}), ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
       ...(item.by ? { by: item.by } : {}) }
   }
 
@@ -426,7 +474,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     /** For the account's other devices and Agents (describe): what is published here. */
     brief() {
       load()
-      return items.filter(item => item.url).map(item => ({ name: item.name, url: item.url, status: view(item).status }))
+      return items.filter(item => item.url).map(item => ({ name: item.name, url: item.url, status: view(item).status, ...(item.command ? { mcp: 'stdio' } : {}) }))
     },
     close() { closed = true; stopAll() },
     /** Forgets this account's list and the tunnel token here (the Server's directory is changed in the workbench). */

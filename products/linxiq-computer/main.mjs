@@ -38,7 +38,7 @@ import { proxyVariables, supervise } from './daemon.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { tmpdir } from 'node:os'
 import { hostname, homedir, platform, userInfo } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { createHash, randomUUID } from 'node:crypto'
 import {
@@ -1079,7 +1079,9 @@ async function start() {
   // link_services: an Agent here keeps this computer's services going (services-tool.js); an organization's or an
   // assistance's connection never gets it (connectors.js refuses own tools to a grant).
   connectors.connectors.get('computer').tools.set('services', { name: 'services', description: SERVICES_TOOL.description,
-    inputSchema: SERVICES_TOOL.inputSchema, own: createServicesTool({ services: () => (runtime ? services : undefined), access: () => (runtime ? serviceAccess : undefined) }) })
+    inputSchema: SERVICES_TOOL.inputSchema, own: createServicesTool({ services: () => (runtime ? services : undefined), access: () => (runtime ? serviceAccess : undefined),
+      // A stdio MCP service runs a command here: only with remote commands on (the switch link_command needs).
+      commands: () => settings.connectors?.computer?.exec === true }) })
   // Calling the account's services from here without a browser (service-access.js): tokens, local entries, one call.
   serviceAccess = createServiceAccess({ home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line) })
@@ -2195,7 +2197,8 @@ const USAGE = `linxiq — 灵栖
   browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]
   browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]
   conventions [list | add <scope> <文字> | remove <id> | approve <提议 id> | reject <提议 id>]
-  service [list | publish|update <名称> --url http://127.0.0.1:<端口> | pause|resume|remove <名称> | protocol <http2|quic|auto>]
+  service [list | publish|update <名称> --url http://127.0.0.1:<端口> | publish|update <名称> --command "<命令>" [--cwd <目录>]
+          | pause|resume|remove <名称> | protocol <http2|quic|auto>]   --command：只支持 stdio 的 MCP 服务，每个会话在这台电脑上运行一份命令
                                          使用约定：scope 是 general、task、computer:<电脑>、browser:<电脑>/<浏览器>；修改要本人确认（Mac：触控 ID）
                                          Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
   control <method> [<json>]              托盘的控制管道`
@@ -2486,15 +2489,18 @@ else if (command === 'service' || command === 'services') {
   // entries to the account's services (service-access.js).
   const [what = 'list', first] = positional
   const at = process.argv.indexOf('--url'), url = at > 0 ? process.argv[at + 1] : undefined
+  // An MCP server that speaks only stdio: its command, run here for each MCP session (service-stdio.js).
+  const run = option('--command'), cwd = option('--cwd')
   const request = what === 'list' ? ['services', {}, 10_000]
-    : ['publish', 'update'].includes(what) && first && url ? ['servicePublish', { name: first, url, key: option('--key') }, 10 * 60_000]
+    : ['publish', 'update'].includes(what) && first && (url || run) ? ['servicePublish', { name: first, ...(run ? { command: run, ...(cwd ? { cwd: resolve(cwd) } : {}) } : { url }), key: option('--key') }, 10 * 60_000]
     : what === 'remove' && first ? ['serviceRemove', { key: first }, 60_000]
     : ['pause', 'resume'].includes(what) && first ? ['servicePause', { key: first, paused: what === 'pause' }, 60_000]
     : what === 'protocol' && first ? ['serviceProtocol', { protocol: first }, 30_000]
     : what === 'connect' && first ? ['serviceConnect', { target: first, ...(option('--port') ? { port: Number(option('--port')) } : {}) }, 60_000]
     : what === 'disconnect' && first ? ['serviceDisconnect', { target: first }, 30_000]
     : what === 'connections' ? ['serviceConnections', {}, 10_000] : null
-  if (!request) fail('用法：linxiq service [list | publish|update <名称> --url http://127.0.0.1:<端口> | pause|resume|remove <名称> | protocol <http2|quic|auto>\n'
+  if (!request) fail('用法：linxiq service [list | publish|update <名称> --url http://127.0.0.1:<端口> | publish|update <名称> --command "<命令>" [--cwd <目录>]\n'
+    + '  | pause|resume|remove <名称> | protocol <http2|quic|auto>'
     + '  | connect <服务名或 https 地址> [--port N] | disconnect <服务> | connections | mcp <服务> [--path /mcp]]')
   try {
     const reply = await requestControl(request[0], request[1], home, request[2])
@@ -2503,7 +2509,11 @@ else if (command === 'service' || command === 'services') {
       fail(signedIn ? '灵栖没有在这台电脑上运行：先启动它（linxiq daemon，或打开灵栖），再发布。'
         : '这台电脑没有运行灵栖，也没有登录：先 linxiq login 再启动；Agent 可以直接用 link_services，device 填 "here"，不用登录。')
     }
-    if (what === 'publish' || what === 'update') console.log(`已登记「${reply.name}」：${reply.url}`)
+    if (what === 'publish' || what === 'update') {
+      console.log(`已登记「${reply.name}」：${reply.url}`)
+      if (reply.command) console.log(`这是一个 stdio 的 MCP 服务：MCP 客户端填这个地址（远程 MCP，Streamable HTTP）；账号里的电脑用 linxiq service mcp ${reply.name}`)
+      if (reply.note) console.log(reply.note)
+    }
     else if (what === 'pause' || what === 'resume') console.log(`${what === 'pause' ? '已暂停' : '已恢复'}「${reply.name}」`)
     else if (what === 'remove') console.log(`已移除「${reply.removed}」`)
     else if (what === 'protocol') console.log(`隧道协议改为 ${reply.protocol}，隧道正在重连`)
@@ -2518,7 +2528,7 @@ else if (command === 'service' || command === 'services') {
       const tunnel = reply.tunnel ?? {}
       console.log(`隧道：${tunnel.protocol ?? '?'}${tunnel.connected ? `（已连接 ${tunnel.connections} 条，${tunnel.connected.protocol} · ${tunnel.connected.location}）` : tunnel.running ? '（正在连接）' : '（未运行）'}`)
       if (!reply.items.length) console.log('还没有发布服务。用 linxiq service publish <名称> --url http://127.0.0.1:<端口> 发布。')
-      for (const item of reply.items) console.log(`${item.name}  ${item.url ?? '（还没发布成功）'}  → ${item.target}  ${item.status}${item.error ? `（${item.error}）` : ''}`)
+      for (const item of reply.items) console.log(`${item.name}  ${item.url ?? '（还没发布成功）'}  → ${item.command ? `命令（stdio MCP）：${item.command}` : item.target}  ${item.status}${item.error ? `（${item.error}）` : ''}`)
     }
   } catch (error) { fail(error.message) }
 }

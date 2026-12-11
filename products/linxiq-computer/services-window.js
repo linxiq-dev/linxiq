@@ -2,7 +2,8 @@
  * 服务 on the home page (services.js): the account's web services as the workbench shows them (its Remote), with the
  * ones this computer publishes; publishing one here, pausing, removing, sharing.
  *
- *   view → here    { type: 'refresh' } | { type: 'publish', name, url } | { type: 'remove', key } | { type: 'open', url }
+ *   view → here    { type: 'refresh' } | { type: 'publish', name, url } | { type: 'publish', name, command } (a stdio MCP server)
+ *                  | { type: 'remove', key } | { type: 'open', url }
  *                  | { type: 'pause', key, paused } (this computer's) | { type: 'remote-pause', id, paused }
  *                  | { type: 'remote-remove', id } (another computer's, through the workbench)
  *                  | { type: 'protocol', protocol } (the tunnel's: http2, quic or auto)
@@ -56,7 +57,10 @@ export function createServicesPage({ list, publish, remove, pause, protocol, wor
         open(link ?? m.url); return
       }
       if (busy) return
-      if (m?.type === 'publish' && typeof m.name === 'string' && typeof m.url === 'string') {
+      if (m?.type === 'publish' && typeof m.name === 'string' && typeof m.command === 'string') {
+        await run('正在试运行命令并发布（第一次运行 npx 之类要下载，可能要一两分钟）…', () => publish({ name: m.name, command: m.command }),
+          item => item.note ? `已发布「${item.name}」。${item.note}` : `已发布「${item.name}」，MCP 客户端填它的地址即可`)
+      } else if (m?.type === 'publish' && typeof m.name === 'string' && typeof m.url === 'string') {
         await run('正在发布（第一次要建隧道、下载 Cloudflare 连接器，可能要一两分钟）…', () => publish({ name: m.name, url: m.url }), item => `已发布「${item.name}」，地址在下面的列表里`)
       } else if (m?.type === 'protocol' && typeof m.protocol === 'string') {
         await run('正在切换隧道协议…', async () => protocol(m.protocol), result => `隧道协议改为 ${result.protocol.toUpperCase()}，正在重连`)
