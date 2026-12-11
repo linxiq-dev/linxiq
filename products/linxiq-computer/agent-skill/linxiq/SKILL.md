@@ -115,5 +115,11 @@ linxiq call <computer>/<browser> browser browser '<json args>' --as <name>
 - Do only what the user asked, on the device they meant. Ask before anything that sends, deletes, pays or publishes.
 - Do not read or copy passwords, keys or private messages you come across; say you saw them and move on.
 - Leave the computer as you found it: close what you opened, end remote assistance, and say what you changed.
+- The person may have narrowed what you may do (权限): a call refused with "本人给这个 Agent 的权限范围不包括…" is theirs to
+  change in linxiq's 权限 page; tell your user, do not look for another way to do the same.
+- Some steps wait for the person (their security policy): a remote command, your first call on a computer, a browser
+  they signed in to. The call then waits up to two minutes while they confirm with Touch ID or Windows Hello there, or
+  with one click on another computer or their phone. Refused or not answered ("本人拒绝了这一步", "没有在两分钟内确认"):
+  stop and tell your user; do not repeat it to wear them down.
 
 See `reference/tools.md` for the arguments of each tool.

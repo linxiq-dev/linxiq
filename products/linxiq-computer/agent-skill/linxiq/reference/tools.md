@@ -93,6 +93,8 @@ service's https address (any path): each MCP session runs its own copy of the co
 commands, so it needs remote commands turned on on that computer (as `link_command` does); on the computer you run on,
 `linxiq service publish <名称> --command "<命令>"` in a terminal does it without. Connect from another computer of the
 account with `linxiq service mcp <名称>` (stdio) or `connect` (a local http address).
+An app that wants its own `Authorization` (an API key) behind a cloud connector: `publish {…, authorization: "Bearer …"}`
+— kept on that computer only, added to every request it forwards (a connector's own header carries linxiq's token).
 Open one with `link_browser` `open` and its https address: it goes in without a linxiq sign-in. Sharing a service
 with other people, and publishing an address of another machine on the LAN, are the person's: ask your user.
 
