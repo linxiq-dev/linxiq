@@ -76,3 +76,35 @@ test('`linxiq mcp` without --as gives the Agent a sign-in of its own, named afte
   assert.match(devices.result.content[0].text, /connect --as test-agent/)
   child.stdin.end()
 })
+
+test('link_services 的 device "here"：本机没有灵栖时把这台电脑加进账号、等它上线，再把发布交给它；没有电脑提供服务时也列出这个工具', async t => {
+  const input = new PassThrough(), output = new PassThrough()
+  const sandbox = { deviceId: 'sandbox', name: 'htch-runtime', platform: 'linux', online: true,
+    describe: { product: 'linxiq', appVersion: '0.10.22', machineId: 'machine-here', connectors: [{ type: 'computer', tools: ['computer', 'services'] }] } }
+  let listed = [], asked = 0
+  const calls = []
+  const controller = {
+    devices: async () => listed,
+    tools: async () => ({ tools: [{ name: 'services', description: 'Publish.', inputSchema: { type: 'object', properties: { action: { type: 'string' } } } }] }),
+    resolve: async name => { throw new Error(`No device "${name}" in this account`) },
+    call: async (deviceId, connector, name, args) => { calls.push({ deviceId, connector, name, args }); return { content: [{ type: 'text', text: 'published' }] } },
+    // Added and started now; it connects a little later.
+    here: async () => { asked++; setTimeout(() => { listed = [sandbox] }, 200); return { machineId: 'machine-here', started: true } },
+  }
+  const served = serveLocalMcp({ controller, version: 'test', input, output })
+  t.after(() => { input.end(); return served })
+  const { request } = client(input, output)
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'muse', version: '1' } })
+  const tool = (await request('tools/list', {})).result.tools.find(item => item.name === 'link_services')
+  assert.ok(tool, 'listed though no computer offers it')
+  assert.match(tool.inputSchema.properties.device.description, /"here": the computer you run on/)
+  const reply = await request('tools/call', { name: 'link_services', arguments: { device: 'here', action: 'publish', name: '测速', url: 'http://127.0.0.1:8080' } })
+  assert.equal(reply.result.isError, undefined, JSON.stringify(reply.result))
+  assert.equal(asked, 1)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].deviceId, 'sandbox')
+  assert.equal(calls[0].name, 'services')
+  // Other tools do not take "here".
+  const other = await request('tools/call', { name: 'link_computer', arguments: { device: 'here', action: 'list_windows' } })
+  assert.ok(other.result?.isError || other.error)
+})

@@ -34,7 +34,7 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
 | A desktop app, a dialog, the file picker | `link_computer` | `list_windows` → `get_window_state {pid, window_id, query}` → `run_steps` with `element_token`s. |
 | A command, a script, logs | `link_command` | Only when the owner switched commands on for that computer. |
 | Files | `link_files` | Read, write, list, move; same switch as above. |
-| Publish an app you run there as an https address | `link_services` | `publish {name, url: http://127.0.0.1:<port>}`; only the account opens it. Sharing it, or a LAN address, is the person's. |
+| Publish an app you run there as an https address | `link_services` | `publish {name, url: http://127.0.0.1:<port>}`; only the account opens it. Device `"here"` is the computer you run on: a cloud sandbox or Linux server without linxiq is added and started for you (do not install linxiq there yourself). Sharing it, or a LAN address, is the person's. |
 | Show something, ask a choice | `show_card` | Task cards on the target's screen (`catalog: true` first). |
 | See the screen live | `link_preview` | Before a desktop session: a read-only window, or a link you open in your own browser panel or give the user. |
 

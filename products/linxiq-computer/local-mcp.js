@@ -24,6 +24,7 @@ import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { agentFromClient } from './agent-names.js'
 import { checkProblem } from './agent-jev.js'
 import { systemLine } from './system-info.js'
+import { SERVICES_TOOL } from './services-tool.js'
 
 const DISCOVERY_TTL_MS = 30_000
 /** The first tool list without a saved one: how long to wait for the devices before answering with what is known. */
@@ -33,6 +34,8 @@ const TOOLS_TIMEOUT_MS = 6_000
 /** Never ask the Server for the device list more often than this, even when asked to refresh (it rate-limits). */
 const LOOKUP_GAP_MS = 5_000
 /** The connector of each tool name, so a call works while the device list is unavailable. */
+/** link_services' device for the computer the Agent itself runs on. */
+const HERE = new Set(['here', '本机', 'this computer'])
 const CONNECTOR_OF = { computer: 'computer', command: 'computer', files: 'computer', services: 'computer', browser: 'browser', show_card: 'computer' }
 /** show_card keeps DSH's name and target form ("screen:<device>"), so an Agent writes it the same everywhere. */
 const SHOW_CARD = 'show_card'
@@ -290,16 +293,37 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         description: `On a linxiq computer (${devices.join(', ') || 'use link_devices to choose a target'}): ${tool.description}`,
         inputSchema: { ...tool.inputSchema, properties: { target: { type: 'string', description: `"screen:<device>"${devices.length ? `: ${devices.map(d => `screen:${d}`).join(', ')}` : ''}` }, ...(tool.inputSchema?.properties ?? {}), component: jarvisComponentSchema, ...treeArguments, ...TASK_CONTEXT }, required: ['target', ...(tool.inputSchema?.required ?? [])] },
       })),
-      ...[...catalog.tools].filter(([name]) => name !== SHOW_CARD).map(([name, entry]) => {
+      // link_services also for the computer the Agent runs on (device "here"), even where no computer offers it yet.
+      ...[...catalog.tools, ...(controller.here && !catalog.tools.has('services') ? [['services', { tool: SERVICES_TOOL, devices: [] }]] : [])]
+        .filter(([name]) => name !== SHOW_CARD).map(([name, entry]) => {
         const { devices } = entry
         const tool = describeAgentTool(entry.tool, { jev: jevOn() })
+        const here = name === 'services' && controller.here
+          ? '; or "here": the computer you run on (a cloud sandbox or Linux server without linxiq is added to the account and started the first time, up to a minute)' : ''
         return {
           name: `${PREFIX}${name}`,
           description: `On a linxiq device (${devices.join(', ') || 'use link_devices to choose a target'}): ${tool.description}`,
-          inputSchema: { ...tool.inputSchema, properties: { device: { type: 'string', description: devices.length ? `Device name: ${devices.join(', ')}` : 'Device name (none online now; link_devices lists them)' }, ...(tool.inputSchema?.properties ?? {}), ...TASK_CONTEXT }, required: ['device', ...(tool.inputSchema?.required ?? [])] },
+          inputSchema: { ...tool.inputSchema, properties: { device: { type: 'string', description: (devices.length ? `Device name: ${devices.join(', ')}` : 'Device name (none online now; link_devices lists them)') + here }, ...(tool.inputSchema?.properties ?? {}), ...TASK_CONTEXT }, required: ['device', ...(tool.inputSchema?.required ?? [])] },
         }
       }),
     ]
+  }
+
+  /**
+   * The computer this Agent runs on (device "here" for link_services): linxiq's computer here, or one added and started
+   * now on a Linux computer without linxiq (main.mjs hereComputer); it is listed once its runtime connects.
+   */
+  async function hereDevice(signal) {
+    const { machineId, started } = await controller.here()
+    const deadline = Date.now() + (started ? 90_000 : 15_000)
+    for (;;) {
+      const { devices } = await discover(true).catch(() => catalog)
+      const found = devices.find(row => !row.browser && row.online !== false && row.describe?.machineId === machineId)
+      if (found) return found
+      if (Date.now() > deadline) throw new Error('This computer has not come online in linxiq yet: call link_services again in a minute.')
+      if (signal?.aborted) throw signal.reason
+      await new Promise(resolve => setTimeout(resolve, 3000))
+    }
   }
 
   /** A device by name or ID; a browser by its "<computer>/<browser>" name (or a computer's browser ID after the slash). */
@@ -449,7 +473,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     const operator = operatorFor(conversationInfo(conversation) ?? conversationInfo(context) ?? clientConversation)
     if (typeof task === 'string' && task.trim()) operator.task = task.trim().slice(0, 80)
     if (typeof device !== 'string' || !device) return { content: [{ type: 'text', text: `device is required: ${entry.devices.join(', ')}` }], isError: true }
-    const target = await resolveDevice(device)
+    const target = toolName === 'services' && HERE.has(device.trim().toLowerCase()) && controller.here ? await hereDevice(signal) : await resolveDevice(device)
     await authorizeDevice?.(target.browser ? (catalog.devices.find(d => !d.browser && d.deviceId === target.deviceId) ?? target) : target, signal)
     // A tool the device does not offer (commands and files are off until its owner switches them on in the tray).
     const known = target.browser ? target : catalog.devices.find(row => row.deviceId === target.deviceId && !row.browser)

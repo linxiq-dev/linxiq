@@ -6,6 +6,9 @@
  *   the list    <home>/services/<account>.json: each service's key, name and target (only this computer sets targets)
  *   the gateway service-gateway.js on 127.0.0.1: forwards a request only with the edge Worker's assertion for it
  *   the tunnel  service-tunnel.js: cloudflared with this computer's token (<home>/services/<account>.tunnel, private)
+ *   the channel service-channel.js: where no tunnel connects in 20 s (a cloud sandbox cuts HTTP/2 to its edge, drops
+ *               UDP), a connection this computer holds at the Worker instead; back to the tunnel once it has held 30 s
+ *               (LINXIQ_SERVICE_TRANSPORT=tunnel|channel decides without trying)
  *   the Server  PUT publisher / items, a long poll for changes (a visitor removed, paused), a heartbeat every 30 s
  *
  * A target is this computer (127.0.0.1, localhost, ::1) or an address of its local network, never linxiq's own ports.
@@ -18,10 +21,16 @@ import { join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { createGateway } from './service-gateway.js'
 import { cloudflaredBinary, createTunnel, DEFAULT_TUNNEL_PROTOCOL, TUNNEL_PROTOCOLS } from './service-tunnel.js'
+import { createChannel } from './service-channel.js'
 
 const BEAT_MS = 30_000
 const POLL_MS = 25_000
 const MEMBERSHIP_LEASE_MS = 60_000
+/** No tunnel connection this long: the channel. A tunnel connected this long: back to it (the channel kept a while). */
+const CHANNEL_AFTER_MS = 20_000
+const TUNNEL_BACK_MS = 30_000
+const CHANNEL_GRACE_MS = 60_000
+const WATCH_MS = 5_000
 /** Services one computer publishes (the Server's limit too, besides the account's 20). */
 const MAX_SERVICES = 10
 /** How long the account's service hostnames are kept for the Agents' browser (agentOpenLink). */
@@ -72,12 +81,16 @@ function keyFor(name, taken) {
 }
 
 export function createServices({ home, server, account, token, log = () => {}, fetch: request = globalThis.fetch,
-  protocol = () => DEFAULT_TUNNEL_PROTOCOL, setProtocol = () => {} }) {
+  protocol = () => DEFAULT_TUNNEL_PROTOCOL, setProtocol = () => {}, Tunnel, WebSocketImpl,
+  transport = () => process.env.LINXIQ_SERVICE_TRANSPORT || 'auto', timing = {} }) {
   let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting, publishing = false
   let membershipUntil = 0, membershipTimer
   /** The account's service hostnames (agentOpenLink): { at, hosts }. */
   let accountHosts
   const health = new Map()
+  const times = { channelAfter: CHANNEL_AFTER_MS, tunnelBack: TUNNEL_BACK_MS, grace: CHANNEL_GRACE_MS, watch: WATCH_MS, ...timing }
+  /** The way the Worker reaches this computer, as the Server has it; the channel and its ticket; the watch over both. */
+  let via = 'tunnel', channel, channelTicket, watch, waysSince = 0, tunnelUpSince = 0, switching = false, channelStop
   const tunnel = createTunnel({ binary: () => binaryPath, protocol: () => process.env.LINXIQ_TUNNEL_PROTOCOL || protocol(), log })
   let binaryPath
   const gateway = createGateway({
@@ -139,14 +152,78 @@ export function createServices({ home, server, account, token, log = () => {}, f
       const port = await gateway.listen()
       const answer = await call('PUT', '/api/v1/services/publisher?memberSessions=1', { gatewayPort: port })
       publisher = { deviceHost: answer.deviceHost, edgeKey: answer.edgeKey, domain: answer.domain }
+      // A Server without channels gives no ticket: the tunnel only. Where the Worker sends requests now (a restart
+      // in a sandbox finds the channel: it opens at once).
+      channelTicket = answer.channel
+      via = answer.via === 'channel' && channelTicket ? 'channel' : 'tunnel'
       const { dir, tunnel: tokenFile } = files()
       mkdirSync(dir, { recursive: true, mode: 0o700 })
       writeFileAtomic(tokenFile, answer.tunnelToken, 0o600)
       save()
-      binaryPath = await cloudflaredBinary({ home, server, token, log, fetch: request })
-      tunnel.start(answer.tunnelToken)
+      if (transport() !== 'channel' || !channelTicket) {
+        try {
+          binaryPath = await cloudflaredBinary({ home, server, token, log, fetch: request })
+          tunnel.start(answer.tunnelToken)
+        } catch (error) {
+          // No connector to run (its download blocked too): the channel, at once.
+          if (transport() === 'tunnel' || !channelTicket) throw error
+          log(`services: ${error.message}; the channel instead`)
+        }
+      }
       startLoops()
+      watchWays()
     })().finally(() => { starting = undefined })
+  }
+
+  // ---- The tunnel or the channel ----
+
+  async function report(next) {
+    const answer = await call('POST', '/api/v1/services/channel', { via: next })
+    channelTicket = { ticket: answer.ticket, expiresAt: answer.expiresAt }
+    if (via !== next) log(`services: the Worker now reaches this computer by its ${next}`)
+    via = next
+  }
+  function openChannel() {
+    clearTimeout(channelStop); channelStop = undefined
+    if (channel || !publisher?.deviceHost || !channelTicket) return
+    channel = createChannel({
+      host: publisher.deviceHost, gatewayPort: () => gateway.port, Tunnel, ...(WebSocketImpl ? { WebSocketImpl } : {}), log,
+      ticket: async fresh => {
+        if (fresh || !channelTicket || channelTicket.expiresAt - Date.now() < 5 * 60_000) await report(via)
+        return channelTicket.ticket
+      },
+    })
+    channel.start()
+  }
+  function closeChannel() {
+    clearTimeout(channelStop); channelStop = undefined
+    channel?.stop(); channel = undefined
+  }
+  /** Every few seconds: which way connects, and the Server told when that changes. */
+  async function checkWays() {
+    if (switching || !publisher) return
+    switching = true
+    try {
+      const mode = transport(), now = Date.now(), up = tunnel.status().connections > 0
+      tunnelUpSince = up ? tunnelUpSince || now : 0
+      const wantChannel = mode === 'channel' || (mode === 'auto' && channelTicket && !up && (via === 'channel' || now - waysSince >= times.channelAfter))
+      if (wantChannel) {
+        openChannel()
+        if (via !== 'channel' && channel?.status().connected) await report('channel')
+      } else if (via === 'channel' && (mode === 'tunnel' || (up && (!channel || now - tunnelUpSince >= times.tunnelBack)))) {
+        await report('tunnel')
+        // Requests on their way down the channel finish there.
+        channelStop ??= setTimeout(closeChannel, times.grace)
+        channelStop.unref?.()
+      } else if (via === 'tunnel' && channel && !channelStop && up) closeChannel()
+    } catch (error) { log(`services: ${error.message}`) }
+    finally { switching = false }
+  }
+  function watchWays() {
+    if (watch) return
+    waysSince = Date.now(); tunnelUpSince = 0
+    watch = setInterval(() => void checkWays(), times.watch); watch.unref?.()
+    void checkWays()
   }
 
   function applyRemote(view) {
@@ -209,6 +286,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
   }
   function stopAll() {
     clearTimeout(membershipTimer); membershipUntil = 0
+    clearInterval(watch); watch = undefined; closeChannel()
     tunnel.stop(); gateway.close()
     clearInterval(beat); beat = undefined
   }
@@ -273,7 +351,8 @@ export function createServices({ home, server, account, token, log = () => {}, f
 
   function view(item) {
     const found = remote.get(item.key), checked = health.get(item.key)
-    const status = !item.id ? 'pending' : found?.disabled ? 'disabled' : found?.paused ? 'paused' : checked && !checked.ok ? 'app-down' : tunnel.status().connections > 0 ? 'online' : 'connecting'
+    const reachable = tunnel.status().connections > 0 || (via === 'channel' && channel?.status().connected)
+    const status = !item.id ? 'pending' : found?.disabled ? 'disabled' : found?.paused ? 'paused' : checked && !checked.ok ? 'app-down' : reachable ? 'online' : 'connecting'
     return { key: item.key, name: item.name, target: item.target, ...(item.entry ? { entry: item.entry } : {}), ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
       ...(item.by ? { by: item.by } : {}) }
   }
@@ -323,7 +402,8 @@ export function createServices({ home, server, account, token, log = () => {}, f
     },
     list() {
       load()
-      return { items: items.map(view), tunnel: tunnel.status(), protocols: TUNNEL_PROTOCOLS, ...(publisher ? { deviceHost: publisher.deviceHost } : {}) }
+      return { items: items.map(view), tunnel: tunnel.status(), via, ...(channel ? { channel: channel.status() } : {}), protocols: TUNNEL_PROTOCOLS,
+        ...(publisher ? { deviceHost: publisher.deviceHost } : {}) }
     },
     /** How the tunnel connects (http2, quic or auto): kept in this computer's settings; the tunnel reconnects at once. */
     setProtocol(value) {

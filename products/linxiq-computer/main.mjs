@@ -59,6 +59,7 @@ import {
   serverStorageDirectory,
   decideTransport,
   installWebSocketFallback,
+  TunnelWebSocket,
 } from 'linxiq-remote'
 import { ASSIST_CAPABILITY, ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
 import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, grantedTool, peerGrant } from './peer-grant.js'
@@ -1066,7 +1067,9 @@ async function start() {
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line),
     // The tunnel's protocol, this computer's choice (HTTP/2 unless the person picks QUIC or auto).
     protocol: () => settings.services?.protocol ?? 'http2',
-    setProtocol: value => { settings.services = { ...settings.services, protocol: value }; writeSettings(settings) } })
+    setProtocol: value => { settings.services = { ...settings.services, protocol: value }; writeSettings(settings) },
+    // The channel where no tunnel connects: a WebSocket, or the same over long polls where a proxy strips WebSockets.
+    Tunnel: TunnelWebSocket })
   // link_services: an Agent here keeps this computer's services going (services-tool.js); an organization's or an
   // assistance's connection never gets it (connectors.js refuses own tools to a grant).
   connectors.connectors.get('computer').tools.set('services', { name: 'services', description: SERVICES_TOOL.description,
@@ -2277,6 +2280,45 @@ async function jevCommand() {
 }
 
 const command = process.argv[2]
+/**
+ * The computer this Agent runs on, to publish a service from it (link_services with device "here"): linxiq running
+ * here, signed in to the Agent's server; else, on a Linux computer without it (a cloud sandbox, a server), one this Agent
+ * adds to the account itself (register-owned-role: the person's leave for the Agent covers its own computer, no second
+ * sign-in) and starts in the background. Such a computer publishes its own addresses only; its commands and files stay
+ * off until the person switches them on. → { machineId, started }
+ */
+async function hereComputer(link) {
+  const server = new URL(link.status().serverUrl).origin
+  const differs = other => `linxiq on this computer is signed in to ${other}, not to this Agent's ${server}`
+  const local = await requestControl('status', {}, baseHome, 1500).catch(() => null)
+  if (local?.configured) {
+    if (new URL(local.server).origin !== server) throw new Error(differs(local.server))
+    return { machineId: local.machineId, started: false }
+  }
+  const file = join(baseHome, 'settings.json')
+  let settings = readSettings(file) ?? {}
+  if (settings.server && new URL(settings.server).origin !== server) throw new Error(differs(settings.server))
+  if (!settings.server) {
+    if (process.platform !== 'linux') throw new Error('linxiq is not installed on this computer: ask the person to install linxiq here and sign in, then publish again.')
+    const name = (hostname() || 'linux').trim().slice(0, 80) || 'linux'
+    settings = { ...settings, version: 1, server, name, machineId: settings.machineId ?? randomUUID(), connectors: { computer: { exec: false, files: false } } }
+    const hosts = new IdentityStore({ directory: serverStorageDirectory(join(baseHome, 'remote'), server, 'host') })
+    const host = await hosts.loadOrCreate(name)
+    const api = new HostServerApi(server, new ServerCredentialStore(hosts.directory))
+    api.connectionSource = 'linxiq'
+    try { await api.authorizeOwnedRole(host, (await link.api.authenticate()).accessToken) }
+    catch (error) {
+      throw new Error(error?.code === 'DEVICE_APPROVAL_REQUIRED' ? 'The account\'s security policy asks the person to approve new computers: ask them to install linxiq here and sign in.'
+        : `This computer could not be added to the account (${error?.code ?? error?.message})`)
+    } finally { api.close() }
+    mkdirSync(baseHome, { recursive: true, mode: 0o700 })
+    writeFileAtomic(file, JSON.stringify(settings, null, 2) + '\n', 0o600)
+  }
+  // No service manager to ask: the runtime in the background, on after this Agent's session ends.
+  spawn(process.execPath, [process.argv[1], 'daemon'], { detached: true, stdio: 'ignore', env: { ...process.env, LINXIQ_HOME: baseHome } }).unref()
+  return { machineId: settings.machineId, started: true }
+}
+
 if (command === 'login' || command === 'logout') {
   await (command === 'login' ? login() : logout())
   // Opened from the tray in its own console window: keep the result on screen until a key.
@@ -2534,6 +2576,8 @@ else if (command === 'mcp') {
       // here (asked at once where this computer can approve; null when no linxiq runs here).
       conventions: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 })),
       proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
+      // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.
+      here: async () => hereComputer(await signedIn()),
       // Not healed: a code that does not work is the user's to fix, not a lost sign-in of this Agent.
       assist: async ({ code, password, end }) => {
         const current = await signedIn()

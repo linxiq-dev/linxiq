@@ -75,6 +75,10 @@ The web services that computer publishes through linxiq's service workbench: an 
 (`http://127.0.0.1:<port>`) becomes an https address only the account opens.
 `list` · `publish {name, url}` (also changes one, by the same name or `key`) · `pause` / `resume` / `remove {key | name}`.
 Only that computer's own addresses; at most 10 services per computer; the person's workbench shows you as the publisher.
+Device `"here"`: the computer you run on. With linxiq there, that computer; without it, on Linux (a cloud sandbox, a
+server), linxiq adds it to the account with your own sign-in and starts it in the background (the first call takes up
+to a minute; its commands and files stay off). Where the network lets no Cloudflare Tunnel connect (no UDP, HTTP/2 cut),
+the service is reached over a channel the computer holds at linxiq's edge instead; nothing for you to do.
 Open one with `link_browser` `open` and its https address: it goes in without a linxiq sign-in. Sharing a service
 with other people, and publishing an address of another machine on the LAN, are the person's: ask your user.
 
