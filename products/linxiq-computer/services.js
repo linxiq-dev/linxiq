@@ -91,6 +91,8 @@ function keyFor(name, taken) {
 export function createServices({ home, server, account, token, log = () => {}, fetch: request = globalThis.fetch,
   protocol = () => DEFAULT_TUNNEL_PROTOCOL, setProtocol = () => {}, Tunnel, WebSocketImpl,
   transport = () => process.env.LINXIQ_SERVICE_TRANSPORT || 'auto', timing = {}, stdio = createStdioService,
+  /** Each visitor's request let in: the service's name and who called (the Worker's assertion), for the activity. */
+  onCall = () => {},
   /** Why there is no Server to ask now (not signed in, signed out there, still connecting), in the person's words. */
   notReady = () => '这台电脑还没有登录灵栖账号' }) {
   let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting, publishing = false
@@ -110,13 +112,14 @@ export function createServices({ home, server, account, token, log = () => {}, f
     route: id => {
       for (const item of items) {
         const found = remote.get(item.key)
-        if (found?.id === id) return { id, ...(item.command ? { handle: bridgeFor(item).handle } : { target: new URL(item.target) }), host: found.host, version: found.version,
+        if (found?.id === id) return { id, name: item.name, ...(item.command ? { handle: bridgeFor(item).handle } : { target: new URL(item.target) }), host: found.host, version: found.version,
           userIds: found.userIds && (Date.now() < membershipUntil ? found.userIds : []),
           active: !found.paused && !found.disabled && (found.target === undefined || found.target === item.target) }
       }
       return undefined
     },
     log,
+    onCall: (service, claims) => onCall(service.name, claims),
   })
 
   const files = () => {

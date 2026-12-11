@@ -81,7 +81,8 @@ function replyHeaders(headers, service) {
   return out
 }
 
-export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_PORTS }) {
+/** onCall(service, claims): each request let in (the account's activity counts them: activity-upload.js). */
+export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_PORTS, onCall = () => {} }) {
   /** Open connections per service, with the version that let them in. */
   const open = new Map()
   let server, port, key, keyRaw
@@ -111,6 +112,7 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
       return
     }
     const { service, claims } = allowed, target = service.target
+    try { onCall(service, claims) } catch { /* the record never breaks a request */ }
     // A service this computer answers itself (a stdio MCP server: service-stdio.js), not an address to forward to.
     if (service.handle) {
       const untrack = track(service.id, claims, () => res.destroy())
@@ -134,6 +136,7 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
     const allowed = check(req)
     if (!allowed.service) { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return }
     const { service, claims } = allowed, target = service.target
+    try { onCall(service, claims) } catch { /* the record never breaks a request */ }
     if (service.handle) { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); return }
     const port = Number(target.port || (target.protocol === 'https:' ? 443 : 80))
     const upstream = target.protocol === 'https:' ? tlsConnect({ host: target.hostname, port, servername: target.hostname, rejectUnauthorized: false }) : netConnect(port, target.hostname)

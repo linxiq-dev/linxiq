@@ -95,6 +95,7 @@ import { scanBrowsers, installExtension, prepareExtension, extensionSource, exte
 import { createBrowsersPage } from './browsers-window.js'
 import { createConventionsPage } from './conventions-window.js'
 import { createServices } from './services.js'
+import { createActivityUpload, createCallCounter } from './activity-upload.js'
 import { createServiceAccess } from './service-access.js'
 import { runMcpBridge } from './service-mcp-bridge.js'
 import { createServicesPage } from './services-window.js'
@@ -1064,8 +1065,14 @@ async function start() {
   })
   control.invitesAvailable = () => accountManage.invitesAvailable()
   control.servicesAvailable = () => accountManage.servicesAvailable()
+  // The account's activity (activity-upload.js): this computer's tool calls and its owner's events (control.js audit
+  // lines), and its services' calls counted per minute, sent to the Server in batches.
+  const activityUpload = createActivityUpload({ server: () => runtime && settings.server && !runtime.hostStatus().accountRequired ? remoteServer() : undefined,
+    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
+  const serviceCalls = createCallCounter(item => activityUpload.add(item))
+  control.onAudit = record => activityUpload.add(record)
   // The service workbench (services.js): web services of this computer, opened from anywhere signed in to linxiq.
-  services = createServices({ home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
+  services = createServices({ onCall: (name, claims) => serviceCalls.count(name, claims), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line),
     // The tunnel's protocol, this computer's choice (HTTP/2 unless the person picks QUIC or auto).
     protocol: () => settings.services?.protocol ?? 'http2',

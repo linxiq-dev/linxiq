@@ -141,6 +141,8 @@ export class OwnerControl {
   }
 
   audit(record) {
+    // The account's activity gets the same line (activity-upload.js), sent in batches.
+    try { this.onAudit?.(record) } catch { /* never breaks a call */ }
     try {
       if (existsSync(this.auditFile) && statSync(this.auditFile).size > AUDIT_LIMIT) renameSync(this.auditFile, join(this.home, 'audit.1.jsonl'))
       appendFileSync(this.auditFile, JSON.stringify(record) + '\n')
