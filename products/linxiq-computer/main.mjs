@@ -34,10 +34,10 @@
  * in the terminal (LINXIQ_PASSWORD or LINXIQ_PASSWORD_FILE for scripted test accounts) and never stored.
  */
 import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync, renameSync } from 'node:fs'
-import { supervise } from './daemon.js'
+import { proxyVariables, supervise } from './daemon.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { tmpdir } from 'node:os'
-import { hostname, homedir, platform } from 'node:os'
+import { hostname, homedir, platform, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { createHash, randomUUID } from 'node:crypto'
@@ -558,6 +558,8 @@ function labelled(value, name) {
 
 async function start() {
   const settings = readSettings() ?? { name: defaultName(), connectors: { computer: { exec: false, files: false } } }
+  // Kept running by systemd: an Agent here then only hands it a proxy, it never starts a second one (hereComputer).
+  if (process.env.INVOCATION_ID && settings.server && settings.supervisor !== 'systemd') { settings.supervisor = 'systemd'; writeSettings(settings) }
   const closedPermissions = { exec: false, files: false }
   settings.connectors = { ...settings.connectors, computer: { ...settings.connectors?.computer, ...closedPermissions } }
   mkdirSync(home, { recursive: true, mode: 0o700 })
@@ -2170,6 +2172,7 @@ const USAGE = `linxiq — 灵栖
 
   login | logout | join                 登录、退出、加入账号（本机设备）
   status | start | daemon | drivers     运行状态、启动、后台运行、桌面驱动
+  systemd-unit [--system]               打印让 systemd 常驻运行灵栖的 unit（不含代理凭据，代理由 Agent 在内存里交给它）
   assist [<设备码> [<临时密码>]]          连接别人的电脑做远程协助
   connect [--as <名称>] [--auth url|password]
                                          主控登录（--as：某个 Agent 自己的身份）。url：打印链接和确认码，在任意设备的
@@ -2300,7 +2303,9 @@ async function hereComputer(link) {
   const local = await requestControl('status', {}, baseHome, 1500).catch(() => null)
   if (local?.configured) {
     if (new URL(local.server).origin !== server) throw new Error(differs(local.server))
-    return { machineId: local.machineId, started: false }
+    // Running but not connected, where this Agent goes out through a proxy the runtime lacks (systemd started it
+    // without the credentials): handed over in memory; it connects again in a few seconds.
+    return { machineId: local.machineId, started: await handProxy(local) }
   }
   const file = join(baseHome, 'settings.json')
   let settings = readSettings(file) ?? {}
@@ -2331,7 +2336,23 @@ async function hereComputer(link) {
 let hereStartedAt = 0
 function startHere() {
   hereStartedAt = Date.now()
-  spawn(process.execPath, [process.argv[1], 'daemon'], { detached: true, stdio: 'ignore', env: { ...process.env, LINXIQ_HOME: baseHome } }).unref()
+  // A proxy in this Agent's environment is the runtime's way out too (Node reads it with NODE_USE_ENV_PROXY).
+  const proxy = hostProxy()
+  spawn(process.execPath, [process.argv[1], 'daemon'], { detached: true, stdio: 'ignore',
+    env: { ...process.env, LINXIQ_HOME: baseHome, ...(proxy ? { NODE_USE_ENV_PROXY: '1' } : {}) } }).unref()
+}
+/** The proxy this process goes out through (HTTPS_PROXY / HTTP_PROXY / NO_PROXY in its environment), or undefined. */
+function hostProxy() { return proxyVariables(process.env) }
+/**
+ * The runtime here has no way out but the proxy this Agent has (started by systemd, which does not hold the proxy's
+ * credentials): handed to it over its local pipe, kept in memory only. → whether it was handed (the runtime restarts).
+ */
+async function handProxy(status) {
+  const proxy = hostProxy()
+  if (!proxy || !status || status.online || status.proxy || !status.takesProxy) return false
+  const reply = await requestControl('proxy', proxy, baseHome, 5000).catch(() => null)
+  if (reply?.restarting) console.error('linxiq: handed this computer\'s proxy to the runtime here (in memory)')
+  return Boolean(reply?.restarting)
 }
 /**
  * While this Agent's MCP server runs, the runtime it started here is started again when it is gone (a sandbox reaps
@@ -2341,9 +2362,13 @@ let hereWatch
 function keepHere() {
   if (hereWatch || process.platform !== 'linux') return
   hereWatch = setInterval(async () => {
-    if (Date.now() - hereStartedAt < 60_000 || !readSettings(join(baseHome, 'settings.json'))?.server) return
+    const settings = readSettings(join(baseHome, 'settings.json'))
+    if (Date.now() - hereStartedAt < 60_000 || !settings?.server) return
     const running = await requestControl('status', {}, baseHome, 2000).catch(() => null)
-    if (!running) { console.error('linxiq: the runtime here had stopped; starting it again'); startHere() }
+    if (running) { await handProxy(running); return }
+    // systemd keeps it running (and starts it again itself): never a second one from here.
+    if (settings.supervisor === 'systemd') return
+    console.error('linxiq: the runtime here had stopped; starting it again'); startHere()
   }, 30_000)
   hereWatch.unref()
 }
@@ -2365,6 +2390,24 @@ else if (command === 'start') await start()
 else if (command === 'session-host') await sessionHost()
 else if (command === 'status') await status()
 else if (command === 'daemon') await supervise({ home, args: process.argv.slice(3) })
+else if (command === 'systemd-unit') {
+  // For a computer whose background processes are reaped (a sandbox VM) but whose systemd keeps services: linxiq as one.
+  // Its proxy's credentials are not in the unit: an Agent that has them hands them to the runtime in memory.
+  const system = process.argv.includes('--system')
+  const quoted = value => /[\s"\\]/.test(value) ? `"${value.replace(/(["\\])/g, '\\$1')}"` : value
+  console.log([
+    '# linxiq (灵栖): keeps this computer connected to the account. Nothing secret in here: where it must go out through',
+    '# a proxy with credentials, an Agent that has them in its environment hands them to the runtime (kept in memory only).',
+    system ? '# Save as /etc/systemd/system/linxiq.service, then: sudo systemctl daemon-reload && sudo systemctl enable --now linxiq'
+      : '# Save as ~/.config/systemd/user/linxiq.service, then: systemctl --user daemon-reload && systemctl --user enable --now linxiq\n# (loginctl enable-linger $USER keeps it running after you log out)',
+    '[Unit]', 'Description=linxiq (灵栖)', 'Wants=network-online.target', 'After=network-online.target', '',
+    '[Service]', ...(system ? [`User=${userInfo().username}`] : []),
+    `Environment=${quoted(`LINXIQ_HOME=${baseHome}`)}`,
+    `ExecStart=${quoted(process.execPath)} ${quoted(process.argv[1])} daemon`,
+    'Restart=always', 'RestartSec=5', '',
+    '[Install]', `WantedBy=${system ? 'multi-user.target' : 'default.target'}`,
+  ].join('\n'))
+}
 else if (command === 'drivers') await drivers()
 else if (command === 'control') {
   // The tray's requests from a terminal: status | pause | resume | disconnect | switches '{"exec":true}' | checkUpdate.
@@ -2574,7 +2617,8 @@ else if (command === 'mcp') {
     ].join('\n')
   }
   // A computer this Agent added here in an earlier session: kept running from the start.
-  if (readSettings(join(baseHome, 'settings.json'))?.addedBy) keepHere()
+  const kept = readSettings(join(baseHome, 'settings.json'))
+  if (kept?.addedBy || kept?.supervisor === 'systemd') keepHere()
   const preview = createAgentPreview({
     controller: signedIn, name: agentName ?? 'Agent',
     canUseDesktop: async device => {

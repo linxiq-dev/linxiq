@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { proxyVariables, RESTART_WITH_PROXY } from './daemon.js'
 
 /** The viewer name of the person at this computer when they take the desktop from the HUD. */
 const OWNER_VIEWER = 'owner:local'
@@ -164,6 +165,9 @@ export class OwnerControl {
       ...(this.updates ? { update: this.updates.status() } : {}),
       ...(this.pet ? { pet: this.pet.status() } : {}),
       ...(this.deviceContinuity?.() ? { deviceContinuity: this.deviceContinuity() } : {}),
+      // Going out through a proxy (from the environment, or handed over), and whether one can be handed to it.
+      proxy: process.env.NODE_USE_ENV_PROXY === '1' && Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy),
+      takesProxy: typeof process.send === 'function', ...(process.env.INVOCATION_ID ? { supervisor: 'systemd' } : {}),
       online: host?.online === true, reconnecting: host?.reconnecting === true, accountRequired: host?.accountRequired === true, error: host?.error,
       configured: !!this.settings.server, ...(this.guest?.() ? { guest: true } : {}), ...(this.assist ? { assist: this.assist.status() } : {}), paused: this.paused, switches: { exec: this.settings.connectors?.computer?.exec === true, files: this.settings.connectors?.computer?.files === true, ...(this.secureDesktop ? { secureDesktop: this.secureDesktop.allowed() } : {}), ...(process.platform === 'win32' ? { lockAfterRemote: this.settings.lockAfterRemote === true } : {}) },
       controllers, active: controllers.some(controller => controller.active), hudEndVersion: this.hudEndVersion, hud: hudLook(this.settings),
@@ -325,6 +329,16 @@ export class OwnerControl {
       this.screens.release('local', 'desktop', { viewer: OWNER_VIEWER })
       this.audit({ at: new Date().toISOString(), event: 'handed-back-by-owner' })
       return this.status()
+    }
+    // A proxy to go out through, handed by an Agent of this user that has it in its environment (a sandbox's egress
+    // proxy, with credentials): to the supervisor (daemon.js) in memory, which starts this runtime again with it.
+    if (method === 'proxy') {
+      if (typeof process.send !== 'function') throw new Error('linxiq here runs without its supervisor (linxiq daemon): it cannot take a proxy')
+      const env = proxyVariables(params)
+      if (!env) throw new Error('No proxy: HTTPS_PROXY or HTTP_PROXY, an http(s):// address')
+      process.send({ type: 'proxy', env })
+      setTimeout(() => process.exit(RESTART_WITH_PROXY), 300)
+      return { restarting: true }
     }
     // Sign-in from `linxiq login` / `logout` on this computer while the runtime runs (the pipe is local to the user).
     // signin opens the account window (account-window.js): sign in, sign up, reset a password, or sign out.

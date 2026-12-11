@@ -81,8 +81,11 @@ minute or two; its commands and files stay off). Where the network lets no Cloud
 the service is reached over a channel the computer holds at linxiq's edge instead; nothing for you to do.
 `list` says `reach`: `tunnel`, `channel` or `none`, and each service's `status`: `online` (visitors reach it),
 `connecting` (no way connects yet), `app-down` (your app does not answer), `pending`, `paused`, `disabled`.
-linxiq must keep running there: while you are connected it is started again if the sandbox stops it; your own app is
-yours to keep running (tmux, a supervisor). Check a published service with `call {target, path}`.
+linxiq must keep running there: while you are connected it is started again if the sandbox stops it. Where the sandbox
+reaps background processes but keeps systemd services, install the unit `linxiq systemd-unit` prints (`--system` for a
+system unit): it holds no credentials; when linxiq must go out through a proxy in your environment (HTTPS_PROXY), you
+hand it over in memory by yourself while connected (nothing to do). Your own app is yours to keep running (tmux,
+systemd). Check a published service with `call {target, path}`.
 Open one with `link_browser` `open` and its https address: it goes in without a linxiq sign-in. Sharing a service
 with other people, and publishing an address of another machine on the LAN, are the person's: ask your user.
 
