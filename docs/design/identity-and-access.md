@@ -388,7 +388,7 @@ flowchart LR
 - **云端连接器带令牌**：请求带 `Authorization: Bearer <灵栖令牌>`（MCP 规范的要求）。
   - Worker 在本地验签，核对范围里有这个服务、令牌不在撤销名单上。
   - 通过后去掉这个请求头，签一份断言转给电脑。
-  - 因此开放给云端连接器的服务不能再用自己的 `Authorization`，MCP 服务一般也不需要。
+  - 这样服务收不到访客的 `Authorization`。服务自己要验 `Authorization`（比如 API 密钥）时，发布它的电脑记下这个值（只存在那台电脑上），由电脑网关替每个访客补上（12-11 已做：`--authorization`、`link_services publish {authorization}`）。
 - **没带令牌**：返回 401，带上 `WWW-Authenticate` 和受保护资源的元数据地址（`/.well-known/oauth-protected-resource`），连接器据此自己走授权流程。
 - 浏览器访问照旧用会话 Cookie。
 
