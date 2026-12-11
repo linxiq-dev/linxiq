@@ -383,3 +383,48 @@ createInterface({ input: process.stdin }).on('line', line => { const m = JSON.pa
   await assert.rejects(call({ jsonrpc: '2.0', id: 4, method: 'tools/list' }, { 'mcp-session-id': session }))
   assert.equal(services.list().items.length, 0)
 })
+
+test('服务自己的 Authorization：存在这台电脑上，列表只说“有”；网关替每个访客补上（云端连接器的 Authorization 被灵栖的令牌占了）；给空值就去掉', async t => {
+  const seen = []
+  // Only what came through the gateway (the heartbeat checks the app directly).
+  const app = createServer((req, res) => { if (req.headers['x-forwarded-host']) seen.push(req.headers.authorization); res.end('ok') })
+  app.listen(0, '127.0.0.1'); await once(app, 'listening')
+  const home = await mkdtemp(join(tmpdir(), 'linxiq-services-auth-'))
+  const connector = join(home, 'fake-cloudflared')
+  await writeFile(connector, '#!/bin/sh\nsleep 30\n'); await chmod(connector, 0o755)
+  process.env.LINXIQ_CLOUDFLARED = connector
+  let record
+  const fetch = async (url, init = {}) => {
+    const { pathname } = new URL(url), method = init.method ?? 'GET', body = init.body ? JSON.parse(init.body) : undefined
+    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json({ deviceHost: 'd-1-dev.linxiq.test', tunnelToken: 'run-token', edgeKey: RAW, domain: 'linxiq.test' })
+    if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) { record = { key: pathname.split('/').pop(), id: 'svc-1', name: body.name, host: HOST, url: `https://${HOST}/`, version: 1, paused: false, disabled: false, target: body.target }; return Response.json(record) }
+    if (pathname === '/api/v1/services/device') { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: record ? [record] : [] }) }
+    if (pathname === '/api/v1/services/heartbeat') return Response.json({ status: 'ok' })
+    if (method === 'DELETE') { record = undefined; return Response.json({ status: 'removed' }) }
+    throw new Error(`unexpected ${method} ${pathname}`)
+  }
+  const calls = []
+  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch: async (url, init) => { calls.push(init?.body ?? ''); return fetch(url, init) } })
+  t.after(async () => { services.close(); app.close(); delete process.env.LINXIQ_CLOUDFLARED; await rm(home, { recursive: true, force: true }) })
+  const published = await services.publish({ name: 'api', url: `http://127.0.0.1:${app.address().port}`, authorization: 'Bearer sk-app-own' })
+  assert.equal(published.authorization, true)
+  assert.ok(!JSON.stringify(services.list()).includes('sk-app-own'))
+  assert.ok(!calls.join('').includes('sk-app-own'), 'never sent to the Server')
+  await assert.rejects(services.publish({ name: 'api', url: `http://127.0.0.1:${app.address().port}`, authorization: 'a\nb' }), /一行/)
+  const dir = join(home, 'services'), [list] = (await import('node:fs')).readdirSync(dir).filter(name => name.endsWith('.json'))
+  assert.ok(readFileSync(join(dir, list), 'utf8').includes('sk-app-own'), 'kept in this computer\'s own list (owner-only)')
+
+  const port = JSON.parse(calls.find(body => body.includes('gatewayPort'))).gatewayPort
+  const visit = headers => get(port, '/v1/items', { 'linxiq-assertion': assertion({ v: 1 }), ...headers })
+  seen.length = 0 // the heartbeat's own check of the app, not a visitor
+  assert.equal((await visit({})).body, 'ok')
+  assert.equal((await visit({ authorization: 'Bearer something-else' })).status, 200)
+  assert.deepEqual(seen, ['Bearer sk-app-own', 'Bearer sk-app-own'])
+  // Updating without it keeps it; '' takes it away.
+  await services.publish({ name: 'api', url: `http://127.0.0.1:${app.address().port}` })
+  assert.equal(services.list().items[0].authorization, true)
+  await services.publish({ name: 'api', url: `http://127.0.0.1:${app.address().port}`, authorization: '' })
+  assert.equal(services.list().items[0].authorization, undefined)
+  await visit({})
+  assert.equal(seen.at(-1), undefined)
+})

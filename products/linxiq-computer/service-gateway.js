@@ -5,7 +5,7 @@
  * and a version not older than the service's (a visitor removed or the service paused ends older sessions at once,
  * long connections included). The targets come from this computer (the person set them here), never from a request.
  *
- *   route(serviceId) → { target: URL, host, version, active } | { handle(req, res), host, version, active } | undefined
+ *   route(serviceId) → { target: URL, host, version, active, authorization? } | { handle(req, res), host, version, active } | undefined
  */
 import { createPublicKey, verify } from 'node:crypto'
 import { createServer, request as httpRequest } from 'node:http'
@@ -65,6 +65,9 @@ function forwardHeaders(req, service, upgrade) {
   // Apps that compare Origin (or Referer) with their own address see a request from themselves.
   if (headers.origin === outside) headers.origin = target.origin
   if (typeof headers.referer === 'string' && headers.referer.startsWith(outside + '/')) headers.referer = target.origin + headers.referer.slice(outside.length)
+  // The service's own credential, kept on this computer (services.js): a cloud connector's Authorization carried
+  // linxiq's token (the Worker took it off), so the app gets its own here, whoever called.
+  if (service.authorization) headers.authorization = service.authorization
   headers['x-forwarded-proto'] = 'https'
   headers['x-forwarded-host'] = service.host
   const client = req.headers['cf-connecting-ip']

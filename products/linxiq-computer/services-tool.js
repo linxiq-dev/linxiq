@@ -31,6 +31,7 @@ export const SERVICES_TOOL = {
       url: { type: 'string', description: 'publish: the app\'s address on this computer, e.g. http://127.0.0.1:3000' },
       command: { type: 'string', description: 'publish, instead of url: the command of an MCP server that speaks stdio, one line as typed in a terminal here' },
       cwd: { type: 'string', description: 'publish with command: the folder it runs in (default: the person\'s home folder)' },
+      authorization: { type: 'string', description: 'publish (optional): the app\'s own Authorization header value (e.g. "Bearer sk-…"), which linxiq adds on this computer for every visitor — a cloud connector cannot send it, its header carrying linxiq\'s token; kept on this computer only; "" takes it away' },
       key: { type: 'string', description: 'Which service, by the key list gives (instead of its name)' },
       target: { type: 'string', description: 'call/connect/disconnect: the service, by its https address (with a page or path) or its name in the account\'s workbench' },
       method: { type: 'string', description: 'call: GET (default), POST, PUT, PATCH or DELETE' },
@@ -79,6 +80,7 @@ export function createServicesTool({ services, access = () => undefined, command
         throw new Error('这台电脑没有打开远程命令，不能经 link_services 发布命令。请本人在灵栖里打开远程命令；或在这台电脑的终端里运行 linxiq service publish <名称> --command "<命令>"。')
       }
       result = await workbench.publish({ name: args.name, ...(command ? { command, ...(typeof args.cwd === 'string' ? { cwd: args.cwd } : {}) } : { url: args.url }),
+        ...(typeof args.authorization === 'string' ? { authorization: args.authorization } : {}),
         ...(typeof args.key === 'string' ? { key: args.key } : {}) },
         { localOnly: true, by: { kind: 'agent', name: agentName(options.caller) } })
     } else if (action === 'pause' || action === 'resume' || action === 'remove') {

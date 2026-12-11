@@ -2317,7 +2317,7 @@ const USAGE = `linxiq — 灵栖
   browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]
   browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]
   conventions [list | add <scope> <文字> | remove <id> | approve <提议 id> | reject <提议 id>]
-  service [list | publish|update <名称> --url http://127.0.0.1:<端口> | publish|update <名称> --command "<命令>" [--cwd <目录>]
+  service [list | publish|update <名称> --url http://127.0.0.1:<端口> [--authorization -] | publish|update <名称> --command "<命令>" [--cwd <目录>]
           | pause|resume|remove <名称> | protocol <http2|quic|auto>]   --command：只支持 stdio 的 MCP 服务，每个会话在这台电脑上运行一份命令
                                          使用约定：scope 是 general、task、computer:<电脑>、browser:<电脑>/<浏览器>；修改要本人确认（Mac：触控 ID）
                                          Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
@@ -2611,8 +2611,13 @@ else if (command === 'service' || command === 'services') {
   const at = process.argv.indexOf('--url'), url = at > 0 ? process.argv[at + 1] : undefined
   // An MCP server that speaks only stdio: its command, run here for each MCP session (service-stdio.js).
   const run = option('--command'), cwd = option('--cwd')
+  // The app's own Authorization, which the gateway adds (a cloud connector's carries linxiq's token): --authorization -
+  // reads it from stdin (not in the shell's history); --no-authorization takes it away.
+  let authorization = process.argv.includes('--no-authorization') ? '' : option('--authorization')
+  if (authorization === '-') authorization = (await new Promise(resolve => { let text = ''; process.stdin.on('data', chunk => { text += chunk }); process.stdin.on('end', () => resolve(text)) })).trim()
   const request = what === 'list' ? ['services', {}, 10_000]
-    : ['publish', 'update'].includes(what) && first && (url || run) ? ['servicePublish', { name: first, ...(run ? { command: run, ...(cwd ? { cwd: resolve(cwd) } : {}) } : { url }), key: option('--key') }, 10 * 60_000]
+    : ['publish', 'update'].includes(what) && first && (url || run) ? ['servicePublish', { name: first, ...(run ? { command: run, ...(cwd ? { cwd: resolve(cwd) } : {}) } : { url }), key: option('--key'),
+      ...(authorization !== undefined ? { authorization } : {}) }, 10 * 60_000]
     : what === 'remove' && first ? ['serviceRemove', { key: first }, 60_000]
     : ['pause', 'resume'].includes(what) && first ? ['servicePause', { key: first, paused: what === 'pause' }, 60_000]
     : what === 'protocol' && first ? ['serviceProtocol', { protocol: first }, 30_000]

@@ -112,7 +112,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     route: id => {
       for (const item of items) {
         const found = remote.get(item.key)
-        if (found?.id === id) return { id, name: item.name, ...(item.command ? { handle: bridgeFor(item).handle } : { target: new URL(item.target) }), host: found.host, version: found.version,
+        if (found?.id === id) return { id, name: item.name, ...(item.authorization ? { authorization: item.authorization } : {}), ...(item.command ? { handle: bridgeFor(item).handle } : { target: new URL(item.target) }), host: found.host, version: found.version,
           userIds: found.userIds && (Date.now() < membershipUntil ? found.userIds : []),
           active: !found.paused && !found.disabled && (found.target === undefined || found.target === item.target) }
       }
@@ -332,12 +332,16 @@ export function createServices({ home, server, account, token, log = () => {}, f
    * that speaks stdio. `by`: an Agent here ({ kind: 'agent', name }) or the command line ({ kind: 'cli' }); none for
    * the person at the tray.
    */
-  async function publish({ name, url, command, cwd, key } = {}, { localOnly, submit = call, by, probeMs = 60_000 } = {}) {
+  async function publish({ name, url, command, cwd, key, authorization } = {}, { localOnly, submit = call, by, probeMs = 60_000 } = {}) {
     if (publishing) throw fail('正在发布另一项服务，请稍后再试', 'SERVICE_PUBLISH_BUSY')
     load()
     const label = String(name ?? '').trim()
     if (!label || label.length > 64) throw fail('请给服务起个名字（不超过 64 个字）', 'INVALID_ARGUMENT')
     const run = command === undefined || command === null || command === '' ? undefined : stdioCommand(command, cwd)
+    // The app's own Authorization (a cloud connector cannot send it: its header carries linxiq's token): kept here only.
+    // undefined keeps what was set; '' or null clears it.
+    if (authorization !== undefined && authorization !== null && authorization !== ''
+      && (typeof authorization !== 'string' || authorization.length > 4096 || /[\0\r\n]/.test(authorization))) throw fail('Authorization 要写在一行里（不超过 4096 个字）', 'INVALID_ARGUMENT')
     if (run && url) throw fail('地址和命令只能给一个：网页应用给地址，只支持 stdio 的 MCP 服务给命令', 'INVALID_ARGUMENT')
     const { target, entry } = run ? { target: stdioTarget(run) } : serviceAddress(url, { localOnly })
     let item = items.find(other => (key && other.key === key) || other.name === label)
@@ -368,6 +372,8 @@ export function createServices({ home, server, account, token, log = () => {}, f
       else delete item.entry
       if (run) { item.command = run.command; if (run.cwd) item.cwd = run.cwd; else delete item.cwd }
       else { delete item.command; delete item.cwd }
+      if (typeof authorization === 'string' && authorization) item.authorization = authorization
+      else if (authorization === '' || authorization === null) delete item.authorization
       if (!items.includes(item)) items.push(item)
       remote.set(item.key, published)
       save()
@@ -415,6 +421,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     const found = remote.get(item.key), checked = health.get(item.key)
     const status = !item.id ? 'pending' : found?.disabled ? 'disabled' : found?.paused ? 'paused' : checked && !checked.ok ? 'app-down' : reach() !== 'none' ? 'online' : 'connecting'
     return { key: item.key, name: item.name, target: item.target, ...(item.entry ? { entry: item.entry } : {}),
+      ...(item.authorization ? { authorization: true } : {}),
       ...(item.command ? { mcp: 'stdio', command: item.command, ...(item.cwd ? { cwd: item.cwd } : {}), sessions: bridges.get(item.key)?.service.status().sessions ?? 0 } : {}), ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
       ...(item.by ? { by: item.by } : {}) }
   }
