@@ -912,7 +912,7 @@ fn start_background(p: &Paths) {
 }
 
 /// A service install whose service serves another Windows session than this tray's (service/src/seats.rs writes
-/// home\service\serving.json): the screen or a Remote Desktop session changing hands. The service starts a tray of its
+/// home\serving.json): the screen or a Remote Desktop session changing hands. The service starts a tray of its
 /// own beside the session host it serves; this one neither starts nor stops the service (before, 退出灵栖 in a Remote
 /// Desktop session stopped linxiq for every session, and opening it again did not bring the background there).
 #[cfg(windows)]
@@ -920,7 +920,7 @@ fn served_elsewhere(p: &Paths) -> bool {
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     if !p.service { return false }
-    let serving = fs::read_to_string(p.home.join("service").join("serving.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let serving = fs::read_to_string(p.home.join("serving.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
     // Nobody served (the screen changes hands, nobody signed in): nothing to defer to.
     let Some(session) = serving.as_ref().and_then(|v| v["session"].as_u64()) else { return false };
     let mut mine = 0u32;

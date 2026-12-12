@@ -710,7 +710,8 @@ mod win {
                     Some((id, user)) => format!("{{\"session\":{id},\"user\":{}}}", serde_json::to_string(user).unwrap_or_default()),
                     None => "{\"session\":null}".to_string(),
                 };
-                let _ = fs::write(p.home.join("service").join("serving.json"), text);
+                // In home, not home\service: that one is the service's own (SYSTEM only), and the tray runs as the person.
+                let _ = fs::write(p.home.join("serving.json"), text);
                 serving = now_serving;
             }
 
@@ -743,6 +744,8 @@ mod win {
             std::thread::sleep(TICK);
         }
         log(&p, "service stopping");
+        // Nobody is served any more: a tray elsewhere may start it again.
+        let _ = fs::write(p.home.join("serving.json"), "{\"session\":null}");
         for h in [host.take(), screen.take()].into_iter().flatten() {
             h.end();
         }
