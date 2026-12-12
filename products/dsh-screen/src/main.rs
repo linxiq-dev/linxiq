@@ -768,6 +768,14 @@ impl Stream {
                         if gate.pass(key) { gst::PadProbeReturn::Ok } else { gst::PadProbeReturn::Drop }
                     });
                 }
+                // An ALLOCATION query (the encoder asks every branch again when a viewer joins) is serialized: the
+                // branch's queue holds it until its buffers are out. A viewer whose DTLS never came up never takes them
+                // (webrtcbin keeps its first packet until then), so the query and the shared encoder behind it waited for
+                // good: every viewer joining after it got no picture, and the branch could not be unlinked either. The
+                // RTP branch has nothing to say about the encoder's buffers: answered here, it never waits.
+                media.static_pad("sink").context("payloader input")?.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+                    if info.query().is_some_and(|query| matches!(query.view(), gst::QueryView::Allocation(_))) { gst::PadProbeReturn::Handled } else { gst::PadProbeReturn::Ok }
+                });
                 if let Some(id) = twcc_id {
                     let pay = media.by_name("pay").context("payloader")?;
                     let ext = gst_rtp::RTPHeaderExtension::create_from_uri(TWCC_URI).context("TWCC header extension (rtpmanager)")?;
