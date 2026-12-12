@@ -464,7 +464,7 @@ impl Screen {
         self.redraw();
     }
 
-    fn redraw(&self) { if let Some(gfx) = &self.gfx { gfx.window.request_redraw() } }
+    fn redraw(&self) { if let Some(gfx) = self.gfx.as_ref().filter(|_| !self.hidden) { gfx.window.request_redraw() } }
 
     fn send(&self, data: Value) { emit(json!({ "type": "input", "data": data.to_string() })) }
 
@@ -851,6 +851,9 @@ impl ApplicationHandler<Event> for Screen {
             WindowEvent::CloseRequested => { emit(json!({ "type": "closed" })); event_loop.exit(); return }
             WindowEvent::Resized(size) => { gfx.resize(size.width, size.height); if let Some(v) = &mut self.video { v.fit((size.width, size.height)) } gfx.window.request_redraw() }
             WindowEvent::RedrawRequested => {
+                // A standby window (hidden until it gets its computer) draws nothing: macOS does not hold back a hidden
+                // window's presents, and following egui's repaint requests there (the busy badge's spinner) spun a core.
+                if self.hidden { return }
                 self.render();
                 if self.quit { emit(json!({ "type": "closed" })); event_loop.exit() }
                 return;

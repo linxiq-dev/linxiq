@@ -320,7 +320,8 @@ impl Screen {
     /// A short state beside the name, when there is something to say: (text, colour, busy).
     fn badge(&self) -> Option<(String, Color32, bool)> {
         if self.error.is_some() { return Some(("连接出错".into(), RED, false)) }
-        if !self.phase.is_empty() { return Some((self.phase.clone(), AMBER, true)) }
+        // Hidden (a standby window): no spinner, it would ask for a frame after every frame.
+        if !self.phase.is_empty() { return Some((self.phase.clone(), AMBER, !self.hidden)) }
         match self.holder.as_str() {
             "me" if !self.input_ready => Some(("正在启用控制".into(), AMBER, true)),
             "me" => None,
@@ -762,6 +763,19 @@ mod auto_hide {
         std::thread::sleep(LINGER + Duration::from_millis(100));
         harness.run_steps(12);
         assert!(!out(&harness), "folded once the moment passed");
+    }
+
+    #[test]
+    fn a_hidden_standby_window_asks_for_no_frames() {
+        // Connecting, no picture yet: the badge spins while shown, and so asks for the next frame.
+        let mut shown = egui_kittest::Harness::builder().with_size(vec2(1000.0, 600.0)).allow_missing_glyphs()
+            .build_ui_state(|ui, screen: &mut Screen| screen.draw_ui(ui.ctx(), false), Screen::blank(None, Prefs::blank(), false));
+        shown.run_steps(8);
+        assert!(shown.ctx.has_requested_repaint(), "the spinner animates while the window shows");
+        let mut hidden = egui_kittest::Harness::builder().with_size(vec2(1000.0, 600.0)).allow_missing_glyphs()
+            .build_ui_state(|ui, screen: &mut Screen| screen.draw_ui(ui.ctx(), false), Screen::blank(None, Prefs::blank(), true));
+        hidden.run_steps(8);
+        assert!(!hidden.ctx.has_requested_repaint(), "a hidden standby window settles");
     }
 
     #[test]
