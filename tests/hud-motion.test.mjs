@@ -37,3 +37,16 @@ test('spinners turn only on cards in progress, three at most', async () => {
   cards = liveCards(samples.cards.map((card, i) => i === 1 ? { ...card, token: 'b2' } : card), changes, 1_000_000 + 122_000)
   assert.deepEqual(cards.map(card => card.live), [false, true, false, false], 'a card that changed turns again')
 })
+
+test('the page knows when the first card in progress stands still, so its spinners stop then without a change', async () => {
+  const { liveCards, stillAt, STILL_AFTER_MS } = await import('../products/linxiq-computer/hud/live-cards.js')
+  const changes = new Map()
+  let cards = liveCards(samples.cards.slice(0, 2), changes, 1_000_000)
+  cards = liveCards([cards[0], { ...samples.cards[1], token: 'b2' }], changes, 1_030_000)
+  assert.equal(stillAt(cards, changes), 1_000_000 + STILL_AFTER_MS, 'the one unchanged longest')
+  // The render at that moment (useStillCards' timer): the first stands still, the other turns until its own.
+  cards = liveCards(cards, changes, 1_000_000 + STILL_AFTER_MS)
+  assert.deepEqual(cards.map(card => card.live), [false, true])
+  assert.equal(stillAt(cards, changes), 1_030_000 + STILL_AFTER_MS)
+  assert.equal(stillAt(liveCards(cards, changes, 1_030_000 + STILL_AFTER_MS), changes), undefined, 'none left turning: no timer')
+})

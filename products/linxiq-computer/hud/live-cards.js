@@ -14,5 +14,18 @@ export function liveCards(cards, changes, now = Date.now()) {
   })
 }
 
+/**
+ * When the first of these live cards stands still (ms since the epoch), or undefined: a render then stops its spinners.
+ * Without one (nothing else changed on the page) they turned for good, the HUD composited every frame.
+ */
+export function stillAt(cards, changes) {
+  let at
+  for (const card of cards) {
+    const changed = card.live ? changes.get(card.instance)?.at : undefined
+    if (changed !== undefined && (at === undefined || changed + STILL_AFTER_MS < at)) at = changed + STILL_AFTER_MS
+  }
+  return at
+}
+
 /** Whether this spinner (of `card`, in render order) turns. */
 export function takeSpinner(card) { return card.live !== false && spinners++ < LIVE_SPINNERS }

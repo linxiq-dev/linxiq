@@ -1,6 +1,17 @@
 import React, { useEffect,useRef,useState } from 'react'
-import { liveCards, takeSpinner } from './live-cards.js'
+import { liveCards, stillAt, takeSpinner } from './live-cards.js'
 export { liveCards }
+
+/** Renders again when the first of these live cards stands still (live-cards.js), so its spinners stop then. */
+export function useStillCards(cards, changes) {
+  const [, render] = useState(0)
+  const at = stillAt(cards, changes)
+  useEffect(() => {
+    if (at === undefined) return
+    const timer = setTimeout(() => render(n => n + 1), Math.max(0, at - Date.now()) + 20)
+    return () => clearTimeout(timer)
+  }, [at])
+}
 import { JHudFrame,JHudFrameCard,JCard,JFormField,JSpinner,JBadge,JHudLabel,JStatCard,JArcMeter,JWaveform,JOrb,JBarChart,JLineChart,JDonutChart,JRadarChart,JTable,JAlert,JButton,JDataRow,JDivider,JGaugeChart,JProgress,JSparkline,JStatusPill,JActivityFeed,JHeatmap } from '@masterdeepak15/jarvis-ui'
 
 const jarvisViews = {JHudFrame,JHudFrameCard,JCard,JFormField,JSpinner,JBadge,JHudLabel,JStatCard,JArcMeter,JWaveform,JOrb,JProgress,JSparkline,JBarChart,JLineChart,JDonutChart,JGaugeChart,JRadarChart,JTable,JDataRow}

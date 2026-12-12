@@ -4,7 +4,7 @@ import {TreeNode} from './task-tree.jsx'
 import '@masterdeepak15/jarvis-ui/styles'
 import './task-tree.css'
 import './motion.css'
-import { liveCards } from './task-tree.jsx'
+import { liveCards, useStillCards } from './task-tree.jsx'
 import { watchVisibility, whenSeen } from './visibility.js'
 async function request(path,body){
  const r=await fetch(path,body?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'})
@@ -39,6 +39,7 @@ function Board(){
    setError('');setCount(v=>v+1);return true}catch(e){setError(e.message);setCount(v=>v+1);return false}}
  const changes=useRef(new Map())
  const devices=state?[...(state.local.length?[{device:state.local[0].device,cards:liveCards(state.local,changes.current)}]:[]),...state.devices.map(d=>({...d,cards:liveCards(d.cards,changes.current)}))]:[]
+ useStillCards(devices.flatMap(d=>d.cards),changes.current)
  return <main className="task-board"><h1>任务工作区</h1>{error&&<p role="alert">{error}</p>}
  {!devices.some(d=>d.cards.length||d.offline)&&<p>{state?'当前没有任务卡':'正在同步…'}</p>}
  {devices.map(d=><section key={d.device}><h2>{d.cards[0]?.device||d.device}{d.offline?' · 等待设备重连':''}</h2>

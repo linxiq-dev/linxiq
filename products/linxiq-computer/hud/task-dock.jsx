@@ -1,5 +1,5 @@
 import React,{useLayoutEffect,useRef} from 'react'
-import { TreeNode, liveCards } from './task-tree.jsx'
+import { TreeNode, liveCards, useStillCards } from './task-tree.jsx'
 import './task-tree.css'
 
 const rect=p=>({left:p.x,top:p.y,width:p.w,height:p.h})
@@ -10,6 +10,7 @@ function clipped(r,a){
 function box(r){return {left:r.x,top:r.y,right:r.x+r.w,bottom:r.y+r.h}}
 export function TaskDock({scene,bridge,send}){
  const host=useRef(null),changes=useRef(new Map()),cards=liveCards(scene.session?.taskCards??[],changes.current),epoch=scene.taskEpoch
+ useStillCards(cards,changes.current)
  useLayoutEffect(()=>{
    if(!host.current||!epoch)return
    let frame,second
