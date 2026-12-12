@@ -65,3 +65,32 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('the input channel goes once its server reflexive candidate is in, the relay one a moment more', async () => {
+  const { gatheredDescription } = await import('../products/linxiq-computer/computer/ice.js')
+  const iceServers = [{ urls: ['stun:stun.example:3478'] }, { urls: ['turn:turn.example:3478'], username: 'u', credential: 'c' }]
+  const host = 'a=candidate:1 1 udp 2130706431 192.168.1.2 50000 typ host\r\n'
+  const srflx = 'a=candidate:2 1 udp 1694498815 203.0.113.9 50000 typ srflx raddr 192.168.1.2 rport 50000\r\n'
+  const relay = 'a=candidate:3 1 udp 16777215 198.51.100.7 49170 typ relay raddr 203.0.113.9 rport 50000\r\n'
+  const peer = steps => {
+    const pc = { iceGatheringState: 'gathering', localDescription: { type: 'offer', sdp: 'v=0\r\n' + host } }
+    for (const [ms, line] of steps) setTimeout(() => { pc.localDescription = { ...pc.localDescription, sdp: pc.localDescription.sdp + line } }, ms)
+    return pc
+  }
+  const timed = async (pc, options) => { const started = performance.now(); const d = await gatheredDescription(pc, { iceServers, ...options }); return { ms: performance.now() - started, sdp: d.sdp } }
+  // A TURN allocation that never answers held the whole timeout; quick goes after the reflexive one and a grace.
+  const slowTurn = await timed(peer([[40, srflx]]), { timeoutMs: 2000, quick: true, graceMs: 200 })
+  assert.ok(slowTurn.ms < 600, `went after ${Math.round(slowTurn.ms)} ms`)
+  assert.match(slowTurn.sdp, /typ srflx/)
+  // The relay arriving within the grace goes along.
+  const both = await timed(peer([[40, srflx], [120, relay]]), { timeoutMs: 2000, quick: true, graceMs: 300 })
+  assert.match(both.sdp, /typ relay/)
+  assert.ok(both.ms < 300, 'both kinds in: at once')
+  // No STUN answer (UDP to it blocked): still waits for the relay.
+  const relayOnly = await timed(peer([[500, relay]]), { timeoutMs: 2000, quick: true, graceMs: 100 })
+  assert.ok(relayOnly.ms >= 480 && relayOnly.ms < 1000)
+  assert.match(relayOnly.sdp, /typ relay/)
+  // Not quick (the second try): every kind, up to the timeout.
+  const full = await timed(peer([[40, srflx]]), { timeoutMs: 700 })
+  assert.ok(full.ms >= 680)
+})

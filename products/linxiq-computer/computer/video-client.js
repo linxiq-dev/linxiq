@@ -17,7 +17,7 @@ export const videoOperation = async (args, options) => {
     if (!args.id || !ownsScreenStream(args.id)) throw new Error('Live input needs a running dsh-screen stream')
     const { openInputPeer } = await implementation()
     const binding = { id: args.id }
-    const peer = await openInputPeer({ offer: args.offer, iceServers: args.iceServers, fastLan: args.fastLan === true, onMessage: text => screenStreamInput(binding.id, text),
+    const peer = await openInputPeer({ offer: args.offer, iceServers: args.iceServers, fastLan: args.fastLan === true, quick: args.gather === 'quick', onMessage: text => screenStreamInput(binding.id, text),
       onFiles: channel => attachFilesChannel(binding, channel), onOpen: () => { if (binding.id) screenInputOpened(binding.id) } })
     Object.assign(binding, { close: peer.close, send: peer.send })
     if (!attachScreenInput(args.id, binding)) { peer.close(); throw new Error('Video session expired') }

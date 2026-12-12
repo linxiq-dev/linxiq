@@ -235,7 +235,7 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
       previews.view(viewId)
       const entry = video.get(viewId)
       if (!entry?.input) throw new Error('This view has no live input; use the frame-based view')
-      const result = await entry.send({ action: 'input-open', id: entry.id, offer, iceServers, fastLan: request.fastLan === true })
+      const result = await entry.send({ action: 'input-open', id: entry.id, offer, iceServers, fastLan: request.fastLan === true, ...(request.gather === 'quick' ? { gather: 'quick' } : {}) })
       entry.allowed = undefined
       void syncInput(viewId)
       return result

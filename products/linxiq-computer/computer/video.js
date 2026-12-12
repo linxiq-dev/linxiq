@@ -82,7 +82,7 @@ function desktopUnavailable(error) {
  * "input"), answered here rather than by dsh-screen: GStreamer's data channels proved unreliable
  * (Windows 1.28: an SCTP packet with nowhere to go stops the whole stream).
  */
-export async function openInputPeer({ offer, iceServers, fastLan = false, onMessage, onFiles, onOpen }) {
+export async function openInputPeer({ offer, iceServers, fastLan = false, quick = false, onMessage, onFiles, onOpen }) {
   let input = null
   if (!offer || offer.type !== 'offer' || typeof offer.sdp !== 'string' || offer.sdp.length > 50_000) throw new Error('Invalid input offer')
   const servers = validateIceServers(iceServers || [])
@@ -104,7 +104,8 @@ export async function openInputPeer({ offer, iceServers, fastLan = false, onMess
   try {
     await pc.setRemoteDescription(offer); await pc.setLocalDescription(await pc.createAnswer())
     // Off the LAN the answer carries this computer's STUN and TURN candidates too (sent once, no trickle).
-    description = fastLan ? pc.localDescription : await gatheredDescription(pc, { iceServers: servers, timeoutMs: 3000 })
+    // `quick` (a viewer that falls back to a full gathering itself): once a server reflexive candidate is in.
+    description = fastLan ? pc.localDescription : await gatheredDescription(pc, { iceServers: servers, timeoutMs: 3000, quick })
   } catch (error) { void pc.close(); throw error }
   // send: messages back to the viewer on the same channel (the pointer and its shape); false when not sent.
   const send = text => { try { if (input?.readyState === 'open') { input.send(text); return true } } catch { /* the channel is closing */ } return false }

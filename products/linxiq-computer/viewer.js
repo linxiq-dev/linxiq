@@ -739,10 +739,13 @@ class Session {
     if (this.closed || this.inputPeer !== pc) return
     // Off the LAN the offer carries the STUN and TURN candidates too (sent once, no trickle): a computer reached only
     // through the relay connects to them, never to this one's private addresses. A second try waits longer.
-    const description = fast ? pc.localDescription : await gatheredDescription(pc, { iceServers: this.iceServers, timeoutMs: this.inputRetried ? 8000 : 3000 })
+    // The first try goes once a server reflexive candidate is in (the relay's has a moment more); the second, after it
+    // did not connect, waits for every kind its servers give.
+    const quick = !this.inputRetried
+    const description = fast ? pc.localDescription : await gatheredDescription(pc, { iceServers: this.iceServers, timeoutMs: this.inputRetried ? 8000 : 3000, quick })
     if (this.closed || this.inputPeer !== pc) return
     this.mark('inputGathered', fast ? {} : { candidates: candidateTypes(description.sdp) })
-    return { pc, fast, offer: { type: 'offer', sdp: description.sdp } }
+    return { pc, fast, quick: !fast && quick, offer: { type: 'offer', sdp: description.sdp } }
   }
 
   ensureInput() {
@@ -758,8 +761,9 @@ class Session {
   async connectInput() {
     const prepared = await this.prepareInput()
     if (!prepared || this.closed || this.inputPeer !== prepared.pc) return
-    const { pc, fast, offer } = prepared
-    const { answer } = await this.rpc('screenInputOpen', { viewId: this.viewId, owner: this.videoOwner, offer, iceServers: this.iceServers, fastLan: fast })
+    const { pc, fast, quick, offer } = prepared
+    // gather quick: the computer answers once its server reflexive candidate is in too (older ones wait as before).
+    const { answer } = await this.rpc('screenInputOpen', { viewId: this.viewId, owner: this.videoOwner, offer, iceServers: this.iceServers, fastLan: fast, ...(quick ? { gather: 'quick' } : {}) })
     if (this.closed || this.inputPeer !== pc) return
     this.mark('inputAnswer')
     await pc.setRemoteDescription(answer)
@@ -778,7 +782,7 @@ class Session {
         if (fast) this.fullInputGather = true
         else this.inputRetried = true
         void this.ensureInput().catch(error => this.send({ type: 'notice', error: true, text: error.message }))
-      }, fast ? 4000 : 12_000)
+      }, fast ? 4000 : quick ? 5000 : 12_000)
     }
   }
 
