@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -122,21 +122,86 @@ test('Mac：DMG 里的 app 要签名有效、证书和正在运行的这个相�
   assert.match(createMacUpdater({ app, dir, exec, arch: 'x64' }).blocked(), /Apple silicon/)
 })
 
-test('Mac：换的脚本先停灵栖，再把新 app 换进去、打开它；换不进去就放回旧的', { skip: process.platform === 'win32' }, t => {
+/** A fake Mac app's folders, its staged update, and an `open` that writes down what it was asked to open. */
+function macScene(t) {
   const dir = scratch(t)
   const app = join(dir, 'Applications', 'linxiq.app'), staging = join(dir, 'Applications', '.linxiq-update')
-  mkdirSync(join(app, 'Contents'), { recursive: true }); writeFileSync(join(app, 'Contents', 'v'), 'rc29')
+  mkdirSync(join(app, 'Contents', 'MacOS'), { recursive: true }); writeFileSync(join(app, 'Contents', 'v'), 'rc29')
   mkdirSync(join(staging, 'linxiq.app', 'Contents'), { recursive: true }); writeFileSync(join(staging, 'linxiq.app', 'Contents', 'v'), 'rc30')
+  const opened = join(dir, 'opened'), opener = join(dir, 'fake-open'), log = join(dir, 'updates', 'install-mac.log')
+  writeFileSync(opener, `#!/bin/sh\necho "$*" >> '${opened}'\n`, { mode: 0o755 })
   let ran
   const updater = createMacUpdater({ app, dir: join(dir, 'updates'), arch: 'arm64', detached: (file, args) => { ran = [file, args] } })
+  const run = (env = {}) => spawnSync(ran[0], ran[1], { env: { ...process.env, LINXIQ_UPDATE_OPEN: opener, LINXIQ_UPDATE_START_WAIT: '0', ...env }, encoding: 'utf8' })
+  return { dir, app, staging, opened, log, updater, run, args: () => ran[1] }
+}
+
+test('Mac：换的脚本先停灵栖，再把新 app 换进去、打开它；换不进去就放回旧的；过程写进日志', { skip: process.platform === 'win32' }, t => {
+  const { app, staging, opened, log, updater, run, args } = macScene(t)
   updater.install(join(staging, 'linxiq.app'))
-  const opened = join(dir, 'opened'), opener = join(dir, 'fake-open')
-  writeFileSync(opener, `#!/bin/sh\necho "$1" > '${opened}'\n`, { mode: 0o755 })
-  const result = spawnSync(ran[0], ran[1], { env: { ...process.env, LINXIQ_UPDATE_OPEN: opener }, encoding: 'utf8' })
+  assert.equal(args().at(-1), log)
+  const result = run()
   assert.equal(result.status, 0, result.stderr)
   assert.equal(readFileSync(join(app, 'Contents', 'v'), 'utf8'), 'rc30')
   assert.equal(existsSync(join(staging, 'linxiq.app.old')), false)
-  assert.equal(readFileSync(opened, 'utf8').trim(), app)
+  // Opened; nothing came up here (a fake open), so opened once more as a new instance.
+  assert.deepEqual(readFileSync(opened, 'utf8').trim().split('\n'), [app, `-n ${app}`])
+  const written = readFileSync(log, 'utf8')
+  assert.match(written, /start: .*linxiq\.app\n.*swapped\n.*open -n/)
+})
+
+test('Mac：不肯退出的灵栖进程先 TERM、再 KILL，停干净了才换 app（以前旧进程一直跑着旧代码，录屏授权也对不上）', { skip: process.platform === 'win32' }, async t => {
+  const { app, staging, log, updater, run } = macScene(t)
+  // A tray that ignores TERM, run from this app's folder like the real one.
+  const tray = join(app, 'Contents', 'MacOS', 'linxiq-tray')
+  writeFileSync(tray, "#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 0.2; done\n", { mode: 0o755 })
+  const stubborn = spawn('/bin/sh', [tray], { stdio: 'ignore' })
+  t.after(() => { try { process.kill(stubborn.pid, 'SIGKILL') } catch {} })
+  await new Promise(resolve => setTimeout(resolve, 300))
+  updater.install(join(staging, 'linxiq.app'))
+  const result = run({ LINXIQ_UPDATE_WAIT: '1' })
+  assert.equal(result.status, 0, result.stderr)
+  await new Promise(resolve => setTimeout(resolve, 200))
+  assert.equal(stubborn.exitCode ?? stubborn.signalCode, 'SIGKILL')
+  assert.equal(readFileSync(join(app, 'Contents', 'v'), 'utf8'), 'rc30')
+  assert.match(readFileSync(log, 'utf8'), /still running after 1s: KILL\n.*swapped/)
+})
+
+test('Mac：只重启（磁盘上已经是新 app、跑着的还是旧的）：停掉再打开，不换文件', { skip: process.platform === 'win32' }, t => {
+  const { app, staging, opened, log, updater, run, args } = macScene(t)
+  updater.relaunch()
+  assert.deepEqual(args().slice(1), [app, '', '', log])
+  assert.equal(run().status, 0)
+  assert.equal(readFileSync(join(app, 'Contents', 'v'), 'utf8'), 'rc29', 'nothing swapped')
+  assert.equal(existsSync(join(staging, 'linxiq.app')), true)
+  assert.equal(readFileSync(opened, 'utf8').split('\n')[0], app)
+  assert.match(readFileSync(log, 'utf8'), /start: relaunch/)
+})
+
+test('Mac：读磁盘上 app 的版本（Info.plist）', t => {
+  const { app, updater } = macScene(t)
+  assert.equal(updater.installedVersion(), undefined)
+  writeFileSync(join(app, 'Contents', 'Info.plist'), '<plist version="1.0"><dict>\n  <key>CFBundleShortVersionString</key><string>0.10.22-rc.32</string>\n</dict></plist>\n')
+  assert.equal(updater.installedVersion(), '0.10.22-rc.32')
+})
+
+test('自动更新（Mac）：磁盘上的 app 已经比自己新（上次更新没能重启），就等没人用时重启它，不再重装同一个版本', async t => {
+  const dir = scratch(t)
+  const fetch = async () => { throw new Error('the site is not asked') }
+  const done = { relaunched: 0, installed: 0 }
+  let installed = '0.10.22-rc.32', busy = true
+  const updater = { kind: 'macos', blocked: () => undefined, installedVersion: () => installed, relaunch: () => { done.relaunched++ },
+    prepare: async () => 'staged', install: () => { done.installed++ } }
+  const auto = createAutoUpdate({ home: dir, version: '0.10.22-rc.31', server: () => BASE, platform: 'darwin', fetch, updater, busy: () => busy })
+  t.after(() => auto.stop())
+  assert.deepEqual(await auto.check(), { state: 'waiting', version: '0.10.22-rc.32', reason: 'Someone is operating this computer' })
+  busy = false
+  assert.deepEqual(await auto.check(), { state: 'restarting', version: '0.10.22-rc.32' })
+  assert.deepEqual(done, { relaunched: 1, installed: 0 })
+  // The same version on disk as this one: the usual check of the site.
+  installed = '0.10.22-rc.31'
+  assert.equal((await auto.check()).state, 'error', 'went on to the site (refused here)')
+  assert.equal(done.relaunched, 1)
 })
 
 test('自动更新（Mac、Linux）：首页有新版本就下载、按 SHA-256 核对、准备好；有人在用就等，没人用才换，然后重新起来', async t => {

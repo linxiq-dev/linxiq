@@ -90,27 +90,67 @@ export function createMacUpdater({ app, dir, exec = defaultExec, detached = defa
     },
     /** Stops linxiq, swaps the apps and opens the new one (a script outside these processes does it). */
     install(staged) {
-      const script = join(dir, 'install-mac.sh')
-      mkdirSync(dir, { recursive: true })
-      writeFileSync(script, MAC_SCRIPT, { mode: 0o700 })
-      detached('/bin/sh', [script, app, staged, join(staging, 'linxiq.app.old')])
+      detached('/bin/sh', [script(), app, staged, join(staging, 'linxiq.app.old'), join(dir, 'install-mac.log')])
     },
+    /**
+     * The version of the app on disk (its Info.plist), which is not this running one's once an update swapped it while
+     * linxiq went on running: then everything here still runs the old app's code (and macOS no longer matches it to its
+     * screen-recording permission). undefined when it cannot be read.
+     */
+    installedVersion() {
+      try { return /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/.exec(readFileSync(join(app, 'Contents', 'Info.plist'), 'utf8'))?.[1] }
+      catch { return undefined }
+    },
+    /** Stops linxiq and opens the app on disk again (the same script, with no app to swap in). */
+    relaunch() {
+      detached('/bin/sh', [script(), app, '', '', join(dir, 'install-mac.log')])
+    },
+  }
+  function script() {
+    const file = join(dir, 'install-mac.sh')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(file, MAC_SCRIPT, { mode: 0o700 })
+    return file
   }
 }
 
 const MAC_SCRIPT = `#!/bin/sh
-# linxiq self-update (self-update.js): stop linxiq, put the new app in place of the old one, open it.
-app=$1 staged=$2 old=$3
+# linxiq self-update (self-update.js): stop linxiq, put the new app in place of the old one, open it. With no new app
+# ($2 empty) it only stops linxiq and opens it again: an app swapped on disk while the old one kept running.
+# Nothing is swapped while any of linxiq's own processes still runs (TERM, then KILL); its log goes to $4.
+app=$1 staged=$2 old=$3 log=$4
+wait=\${LINXIQ_UPDATE_WAIT:-20} started=\${LINXIQ_UPDATE_START_WAIT:-30}
+open=\${LINXIQ_UPDATE_OPEN:-/usr/bin/open}
+say() { [ -n "$log" ] && echo "$(/bin/date '+%Y-%m-%dT%H:%M:%S') $*" >> "$log"; }
+# linxiq's processes from this app: the runtime, the app and tray, dsh-screen and the helpers. Not an Agent's
+# linxiq mcp: the Agent started it and keeps it.
+signal() {
+  /usr/bin/pkill -"$1" -f "$app/Contents/Resources/linxiq.mjs (daemon|start)"
+  /usr/bin/pkill -"$1" -f "$app/Contents/MacOS/"
+  /usr/bin/pkill -"$1" -f "$app/Contents/Helpers/"
+}
+running() {
+  /usr/bin/pgrep -f "$app/Contents/Resources/linxiq.mjs (daemon|start)" >/dev/null || /usr/bin/pgrep -f "$app/Contents/MacOS/" >/dev/null \\
+    || /usr/bin/pgrep -f "$app/Contents/Helpers/" >/dev/null
+}
 sleep 1
-/usr/bin/pkill -TERM -f "$app/Contents/Resources/linxiq.mjs daemon"
-/usr/bin/pkill -TERM -f "$app/Contents/MacOS/linxiq-"
+say "start: \${staged:-relaunch}"
+signal TERM
 i=0
-while /usr/bin/pgrep -f "$app/Contents/Resources/linxiq.mjs (daemon|start)" >/dev/null && [ $i -lt 40 ]; do sleep 0.5; i=$((i+1)); done
-rm -rf "$old"
-if mv "$app" "$old"; then
-  if mv "$staged" "$app"; then rm -rf "$old"; else mv "$old" "$app"; fi
+while running && [ $i -lt $((wait * 2)) ]; do sleep 0.5; i=$((i+1)); done
+if running; then say "still running after \${wait}s: KILL"; signal KILL; sleep 1; fi
+if running; then say "linxiq does not stop: nothing swapped"; exit 1; fi
+if [ -n "$staged" ]; then
+  rm -rf "$old"
+  if mv "$app" "$old"; then
+    if mv "$staged" "$app"; then rm -rf "$old"; say "swapped"; else mv "$old" "$app"; say "the new app did not go in: the old one is back"; fi
+  else say "the old app could not be moved away"; fi
 fi
-\${LINXIQ_UPDATE_OPEN:-/usr/bin/open} "$app"
+$open "$app"
+i=0
+while ! /usr/bin/pgrep -f "$app/Contents/MacOS/linxiq-app" >/dev/null && [ $i -lt $((started * 2)) ]; do sleep 0.5; i=$((i+1)); done
+if /usr/bin/pgrep -f "$app/Contents/MacOS/linxiq-app" >/dev/null; then say "running again"
+else say "not running \${started}s after open: open -n"; $open -n "$app"; fi
 `
 
 /**

@@ -177,6 +177,21 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
     const why = updater.blocked()
     if (why === 'managed') { state = { state: 'managed', reason: 'Updated by the system service timer (host.sh)' }; return state }
     if (why) { state = { state: 'unsupported', reason: why }; return state }
+    // A Mac app already swapped for a newer one while this one kept running (its update did not stop it): start the
+    // app on disk instead of installing the same version again, once nobody operates this computer.
+    const installed = updater.installedVersion?.()
+    if (installed && newerVersion(installed, version)) {
+      if (busy()) {
+        state = { state: 'waiting', version: installed, reason: 'Someone is operating this computer' }
+        later(BUSY_RETRY_MS, check)
+        return state
+      }
+      log(`auto-update: ${installed} is on disk, this is still ${version}: starting it again`)
+      state = { state: 'restarting', version: installed }
+      ready = null
+      updater.relaunch()
+      return state
+    }
     if (!ready) {
       const base = server()
       const response = await request(new URL('/api/v1/site', base), { signal: AbortSignal.timeout(30_000) })
