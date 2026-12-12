@@ -93,6 +93,24 @@ export function videoIceReusableUntil(servers, at = Date.now()) {
 
 const running = child => child.exitCode === null && child.signalCode === null
 
+/**
+ * A keepalive's stream counts (flow, timed by the computer: flowAt): the last counts kept, and the rates since the ones
+ * before when these are new (a keepalive may bring the same counts again) and at least a second after them.
+ */
+export function hostRateSample(last, flow, flowAt) {
+  if (!flow || !Number.isFinite(flow.captured) || !Number.isFinite(flow.encoded) || !Number.isFinite(flowAt) || last?.at === flowAt) return { last }
+  const next = { at: flowAt, flow }
+  if (!last || flowAt - last.at < 1_000 || flow.captured < last.flow.captured) return { last: next }
+  return { last: next, host: hostRatesBetween(last, next) }
+}
+
+/** The capture, encoder-input and encode rates (per second) between two of a stream's counts timed by its computer. */
+export function hostRatesBetween(before, after) {
+  const seconds = (after.at - before.at) / 1000
+  const per = key => Math.round(((after.flow[key] ?? 0) - (before.flow[key] ?? 0)) / seconds * 10) / 10
+  return { capturedFps: per('captured'), encodedFps: per('encoded'), toEncoderFps: per('toEncoder'), bitrateSets: (after.flow.bitrateSets ?? 0) - (before.flow.bitrateSets ?? 0) }
+}
+
 /** The kinds of candidates a description carries (host, srflx, relay), for the timing log. */
 function candidateTypes(sdp) {
   const types = new Set()
@@ -547,18 +565,19 @@ class Session {
       this.remoteCandidate(generation, { candidate: candidate.candidate, sdpMLineIndex: candidate.sdpMLineIndex ?? 0 })
     }
     this.checkRelay(generation, reply?.gathered)
-    this.hostRates(reply?.flow)
+    this.hostRates(reply?.flow, reply?.flowAt)
     return reply
   }
 
-  /** The computer's capture and encode rates (per second) from its stream's counts between two keepalives. */
-  hostRates(flow) {
-    if (!flow || !Number.isFinite(flow.captured) || !Number.isFinite(flow.encoded)) return
-    const now = performance.now(), last = this.lastFlow
-    this.lastFlow = { at: now, flow }
-    if (!last || now - last.at < 1_000 || flow.captured < last.flow.captured) return
-    const per = key => Math.round(((flow[key] ?? 0) - (last.flow[key] ?? 0)) / ((now - last.at) / 1000) * 10) / 10
-    this.host = { capturedFps: per('captured'), encodedFps: per('encoded'), toEncoderFps: per('toEncoder'), bitrateSets: (flow.bitrateSets ?? 0) - (last.flow.bitrateSets ?? 0) }
+  /**
+   * The computer's capture and encode rates (per second) between two of its stream's counts, timed by the computer
+   * (flowAt: when its dsh-screen gave them, every 2 s). Timed here instead, by the keepalives every 3 s, one or two counts
+   * fell between them and the rates went 40, 80, 40 for a steady 60. A computer that does not time them: no rates.
+   */
+  hostRates(flow, flowAt) {
+    const { last, host } = hostRateSample(this.lastFlow, flow, flowAt)
+    this.lastFlow = last
+    if (host) this.host = host
   }
 
   /**

@@ -264,7 +264,8 @@ function spawnProcess(binary, environment, key) {
       if (item) item.gathered = gathered
       if (gathered.problem) console.warn(`screen: no TURN relay candidate for a viewer (host ${gathered.host}, srflx ${gathered.srflx}, relay 0; the TURN allocation was refused or not answered)`)
     }
-    else if (message.type === 'stats') proc.stats = message
+    // When it came (this computer's clock): the viewer tells the capture and encode rates between two of them.
+    else if (message.type === 'stats') { proc.stats = message; proc.statsAt = Math.round(performance.now()) }
     // The pointer (dsh-screen 0.12+): every viewer draws it, the picture has none (pointer.rs there).
     else if (message.type === 'pointer') {
       const number = value => Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0
@@ -581,7 +582,7 @@ export function screenStreamOperation({ action, id, allow, candidate, who, reque
   const gathered = item.gathered && !item.gatheredSent ? (item.gatheredSent = true, item.gathered) : undefined
   // The stream's pictures so far (dsh-screen stats flow: captured, given to the encoder, encoded): the viewer tells
   // the computer's capture and encode rates from them, next to what it receives.
-  return { ...(gathered ? { gathered } : {}), ...(stats?.flow ? { flow: stats.flow } : {}), active: true, timings: item.proc.timings, connected: mine?.connection ?? stats?.connection ?? 'new', bitrateKbps: mine?.bitrateKbps ?? stats?.bitrateKbps ?? null, error: item.error, input: stats?.input ?? null, audio: stats?.audio ?? null, viewers: item.proc.peers.size, ...(candidates.length ? { candidates } : {}) }
+  return { ...(gathered ? { gathered } : {}), ...(stats?.flow ? { flow: stats.flow, flowAt: item.proc.statsAt } : {}), active: true, timings: item.proc.timings, connected: mine?.connection ?? stats?.connection ?? 'new', bitrateKbps: mine?.bitrateKbps ?? stats?.bitrateKbps ?? null, error: item.error, input: stats?.input ?? null, audio: stats?.audio ?? null, viewers: item.proc.peers.size, ...(candidates.length ? { candidates } : {}) }
 }
 
 export function closeScreenStreams() { for (const id of [...streams.keys()]) stop(id); closeScreenStandby() }
