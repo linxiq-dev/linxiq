@@ -83,6 +83,7 @@ import { serveLocalMcp } from './local-mcp.js'
 import { OwnerControl, controlPath } from './control.js'
 import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './session-link.js'
 import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/sdk/desktop/spawn.js'
+import { createAsThePerson } from './as-the-person.js'
 import { AGENT_AUTH_LOST, healing } from './agent-auth.js'
 import { localFileOperation } from './computer/operations.js'
 import { desktop as desktopFolder, readableFiles } from './computer/file-transfer.js'
@@ -1866,10 +1867,9 @@ async function start() {
   }
   // The Agent 接入 page and `linxiq control agentSetup|jev`: the person's Agents and Jev, in their own files — on a
   // service install through the session host of the person signed in to Windows (asPerson), never as SYSTEM.
-  const asThePerson = (name, args, local) => {
-    if (SERVICE && !desktopSession()) throw new RpcError('NO_PERSON', '这台电脑上还没有人登录 Windows：登录后再接入 Agent')
-    return Promise.resolve(asPerson(name, args, local))
-  }
+  // Always a promise (as-the-person.js): with nobody signed in it rejects, never throws into the timer below.
+  const asThePerson = createAsThePerson({ service: SERVICE, desktopSession, asPerson,
+    nobody: () => new RpcError('NO_PERSON', '这台电脑上还没有人登录 Windows：登录后再接入 Agent') })
   control.agentSetup = {
     agentSetup: params => asThePerson('agents', { ...(params ?? {}), op: params?.op ?? 'list' }, agentsOperation),
     jev: params => asThePerson('jev', { ...(params ?? {}), op: params?.op ?? 'status' }, jevOperation),
