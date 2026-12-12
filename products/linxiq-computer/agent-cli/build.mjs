@@ -34,5 +34,7 @@ const name = `linxiq-agent-${version}`
 // No macOS metadata or extended attributes in the archive: GNU tar on Linux warns about every one.
 const plain = process.platform === 'darwin' ? ['--no-mac-metadata', '--no-xattrs'] : ['--no-xattrs']
 execFileSync('tar', [...plain, '-czf', `${name}.tar.gz`, 'linxiq-agent'], { cwd: out, env: { ...process.env, COPYFILE_DISABLE: '1' } })
-execFileSync('zip', ['-qr', '-X', `${name}.zip`, 'linxiq-agent'], { cwd: out })
+// Windows ships libarchive's tar with ZIP support but no separate zip executable.
+if (process.platform === 'win32') execFileSync('tar', ['-a', '-cf', `${name}.zip`, 'linxiq-agent'], { cwd: out })
+else execFileSync('zip', ['-qr', '-X', `${name}.zip`, 'linxiq-agent'], { cwd: out })
 console.log(out)

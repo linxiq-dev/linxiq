@@ -242,6 +242,7 @@ export class OwnerControl {
   }
 
   async handle(method, params = {}) {
+    if (method === 'plugins' && this.plugins) return this.plugins(params)
     if (method === 'status') {
       await this.waitForHudEnd(params.hudEndVersion, params.waitMs)
       return { ...this.status(), hudCard: this.hudCards?.hudState(), taskCards:this.hudCards?.taskStates?.()??[] }
@@ -257,6 +258,7 @@ export class OwnerControl {
     if (method === 'pause') {
       this.paused = params.paused === true
       this.settings.paused = this.paused
+      await this.pluginsChanged?.()
       this.writeSettings(this.settings)
       this.audit({ at: new Date().toISOString(), event: this.paused ? 'paused-by-owner' : 'resumed-by-owner' })
       if (this.paused) { this.screens?.endHelp?.('access-disabled'); await this.onCloseDesktopViews?.('本机已暂停设备接入') }

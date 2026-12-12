@@ -9,6 +9,7 @@
  *   files      files
  *   browser    the browsers here (the linxiq extension), their profiles
  *   services   this computer's services (publish, call)
+ *   plugins    plugin connectors on this computer (discovery, calls, events)
  *
  * Asked every 30 seconds while signed in; the last answer is kept on disk, so a restart does not forget a narrowing
  * before the Server answers again. An Agent not in the answer keeps all it may (it was not narrowed).
@@ -17,9 +18,9 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 
-export const ABILITIES = ['control', 'command', 'files', 'browser', 'services']
+export const ABILITIES = ['control', 'command', 'files', 'browser', 'services', 'plugins']
 const EVERY_MS = 30_000
-const NAMES = { control: '操作桌面', command: '执行命令', files: '读写文件', browser: '操作浏览器', services: '管理和调用服务' }
+const NAMES = { control: '操作桌面', command: '执行命令', files: '读写文件', browser: '操作浏览器', services: '管理和调用服务', plugins: '使用插件' }
 
 /** The ability a controller's call needs here, or null for one that needs none (listing tools, ending a session). */
 export function abilityOf(method, params) {
@@ -28,6 +29,7 @@ export function abilityOf(method, params) {
   if (method === 'link.browserOpen' || method === 'link.browserProfiles' || method === 'link.reload') return 'browser'
   if (method === 'link.mcp') {
     const connector = typeof params?.connector === 'string' ? params.connector : ''
+    if (connector.startsWith('plugin:')) return 'plugins'
     if (connector.startsWith('browser:')) return params?.message?.method === 'tools/call' ? 'browser' : null
     if (params?.message?.method !== 'tools/call') return null
     const tool = params.message.params?.name
@@ -47,22 +49,35 @@ export function createAgentScopes({ home, server, token, fetch: request = global
   try { const saved = JSON.parse(readFileSync(file, 'utf8')); if (saved && typeof saved.items === 'object') known = saved } catch { /* none yet */ }
   let timer, asking
 
-  async function refresh() {
+  async function ask({ fresh = false } = {}) {
     const base = server()
-    if (!base) return known
+    if (!base) return null
     return asking ??= (async () => {
       try {
         const response = await request(new URL('/api/v1/device/agent-scopes', base), { headers: { authorization: `Bearer ${await token()}` }, signal: AbortSignal.timeout(15_000) })
+        const current = server()
+        if (!current || new URL(current).origin !== new URL(base).origin) { await response.body?.cancel(); return null }
         // A Server without narrowing: nobody is narrowed.
-        if (response.status === 404) { await response.body?.cancel(); set(base, {}); return known }
-        if (!response.ok) { await response.body?.cancel(); return known }
+        if (!response.ok) {
+          await response.body?.cancel()
+          if (response.status === 404 && !fresh) set(base, {})
+          return null
+        }
         const { items } = await response.json()
-        const clean = {}
-        for (const [id, abilities] of Object.entries(items ?? {})) if (Array.isArray(abilities)) clean[id] = abilities.filter(name => ABILITIES.includes(name))
-        set(base, clean)
+        if (!items || typeof items !== 'object' || Array.isArray(items)) return null
+        const entries = Object.entries(items)
+        if (entries.some(([, abilities]) => !Array.isArray(abilities) || abilities.some(name => typeof name !== 'string'))) return null
+        set(base, Object.fromEntries(entries.map(([id, abilities]) => [id, abilities.filter(name => ABILITIES.includes(name))])))
+        return known
       } catch (error) { log(`agent scopes: ${error.cause?.code ?? error.message}`) }
-      return known
+      return null
     })().finally(() => { asking = undefined })
+  }
+  async function refresh() { await ask(); return known }
+
+  function allows(items, deviceId, ability) {
+    const abilities = Object.hasOwn(items, deviceId) ? items[deviceId] : undefined
+    return abilities === undefined || abilities.includes(ability)
   }
   function set(base, items) {
     const origin = new URL(base).origin
@@ -79,8 +94,15 @@ export function createAgentScopes({ home, server, token, fetch: request = global
       if (!ability) return true
       const base = server()
       const items = !base || !known.server || known.server === new URL(base).origin ? known.items : {}
-      const abilities = Object.hasOwn(items, deviceId) ? items[deviceId] : undefined
-      return abilities === undefined || abilities.includes(ability)
+      return allows(items, deviceId, ability)
+    },
+    /** Check a current policy for a privileged transition. An unavailable policy cannot authorize it. */
+    async freshAllows(deviceId, ability) {
+      // A background poll may have started before this transition was requested.
+      await asking
+      const policy = await ask({ fresh: true })
+      const base = server()
+      return !!policy && !!base && policy.server === new URL(base).origin && allows(policy.items, deviceId, ability)
     },
     /** Why a call was refused, in the person's words for the Agent to pass on. */
     refusal(ability) {

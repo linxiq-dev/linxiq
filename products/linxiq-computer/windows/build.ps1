@@ -20,7 +20,7 @@ param(
   [string]$ScreenArchive,
   [string]$ScreenVersion,
   [string]$Repository = $(if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'linxiq-dev/linxiq' }),
-  [string]$NodeVersion = '22.12.0'
+  [string]$NodeVersion = '22.23.5'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'

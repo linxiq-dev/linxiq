@@ -1,0 +1,639 @@
+import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto'
+import {
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
+  opendirSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync,
+} from 'node:fs'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
+import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
+import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
+
+const SIGNATURE_FILE = 'plugin.signature.json'
+const PACKAGE_BYTES = 32 * 1024 * 1024
+const METADATA_BYTES = 256 * 1024
+const MAX_PACKAGE_ENTRIES = 1024
+const MAX_TOOLS = 128
+const MAX_PENDING = 64
+const PLUGIN_ID = /^[a-z][a-z0-9-]{0,63}$/
+const KEY_ID = /^[A-Za-z0-9_-]{1,128}$/
+const SHA256 = /^[a-f0-9]{64}$/
+const VERSION = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+const NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
+const PROTOCOL = '2025-06-18'
+const PROTOCOL_VERSIONS = new Set(['2025-03-26', PROTOCOL, '2025-11-25'])
+const decoder = new TextDecoder('utf-8', { fatal: true })
+
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+const matches = (value, pattern) => typeof value === 'string' && pattern.test(value)
+const hash = value => createHash('sha256').update(value).digest('hex')
+const fail = (code, message) => Object.assign(new Error(message), { code })
+
+function packagePath(path) {
+  return typeof path === 'string' && path.length <= 240 && path.split('/').every(part =>
+    /^[A-Za-z0-9_.-]{1,128}$/.test(part) && !part.endsWith('.') &&
+    !/^(?:aux|con|com[0-9]|lpt[0-9]|nul|prn)(?:\.|$)/i.test(part))
+}
+
+function checkId(id) {
+  if (!matches(id, PLUGIN_ID) || !packagePath(id)) throw new Error('Invalid plugin id')
+  return id
+}
+
+function validateManifest(manifest) {
+  if (!object(manifest) || manifest.manifestVersion !== 1) throw new Error('Invalid plugin manifest version')
+  checkId(manifest.id)
+  if (!matches(manifest.version, VERSION) || manifest.version.length > 100 || !packagePath(manifest.entry) ||
+      !['.js', '.cjs', '.mjs'].includes(extname(manifest.entry))) throw new Error('Invalid plugin version or entry')
+  if (!Array.isArray(manifest.tools) || manifest.tools.length > MAX_TOOLS ||
+      !manifest.tools.every(tool => object(tool) && matches(tool.name, NAME) && matches(tool.scope, NAME) &&
+        ['read', 'write'].includes(tool.effect)) || new Set(manifest.tools.map(tool => tool.name)).size !== manifest.tools.length) {
+    throw new Error('Invalid plugin manifest tools')
+  }
+  if (!Array.isArray(manifest.events) || manifest.events.length > MAX_TOOLS ||
+      !manifest.events.every(event => matches(event, NAME)) || new Set(manifest.events).size !== manifest.events.length) {
+    throw new Error('Invalid plugin manifest events')
+  }
+  return manifest
+}
+
+function directoryPath(path, create = false) {
+  if (create) mkdirSync(path, { recursive: true, mode: 0o700 })
+  if (!lstatSync(path).isDirectory()) throw new Error('Plugin path must be a directory without links')
+  return realpathSync(path)
+}
+
+function plainFile(path, limit, original = lstatSync(path)) {
+  if (!original.isFile() || original.nlink !== 1 || original.size > limit) throw new Error('Invalid plugin file or size limit exceeded')
+  const handle = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+  try {
+    const actual = fstatSync(handle)
+    if (!actual.isFile() || actual.nlink !== 1 || actual.dev !== original.dev || actual.ino !== original.ino || actual.size !== original.size) {
+      throw new Error('Plugin file changed while reading')
+    }
+    const buffer = Buffer.alloc(actual.size + 1)
+    let offset = 0
+    while (offset <= actual.size) {
+      const count = readSync(handle, buffer, offset, buffer.length - offset, null)
+      if (!count) break
+      offset += count
+    }
+    if (offset !== actual.size) throw new Error('Plugin file changed while reading')
+    return buffer.subarray(0, offset)
+  } finally {
+    closeSync(handle)
+  }
+}
+
+function json(buffer) {
+  return JSON.parse(decoder.decode(buffer))
+}
+
+function readPackage(source) {
+  const root = directoryPath(source)
+  const files = new Map()
+  const names = new Set()
+  let bytes = 0
+  let signature
+  function walk(directory, prefix = '') {
+    const before = files.size
+    const listing = opendirSync(directory)
+    try {
+      for (let next = listing.readSync(); next; next = listing.readSync()) {
+        const path = prefix + next.name
+        const canonical = path.toLowerCase()
+        if (!packagePath(path) || names.has(canonical) || names.size >= MAX_PACKAGE_ENTRIES) {
+          throw new Error('Invalid, conflicting, or excessive plugin paths')
+        }
+        names.add(canonical)
+        const absolute = join(directory, next.name)
+        const stat = lstatSync(absolute)
+        if (path === SIGNATURE_FILE) {
+          signature = plainFile(absolute, METADATA_BYTES, stat)
+        } else if (stat.isDirectory()) {
+          walk(absolute, path + '/')
+        } else {
+          const limit = path === 'plugin.json' ? METADATA_BYTES : PACKAGE_BYTES
+          const data = plainFile(absolute, Math.min(limit, PACKAGE_BYTES - bytes), stat)
+          bytes += data.length
+          files.set(path, data)
+        }
+      }
+    } finally { listing.closeSync() }
+    if (prefix && files.size === before) throw new Error('Plugin package contains an empty directory')
+  }
+  walk(root)
+  if (!files.has('plugin.json')) throw new Error('Plugin package needs plugin.json')
+  const manifest = validateManifest(json(files.get('plugin.json')))
+  if (!files.has(manifest.entry)) throw new Error('Plugin entry is missing from the package')
+  const inventory = [...files.keys()].sort().map(path => ({ path, sha256: hash(files.get(path)) }))
+  return { manifest, root, files, inventory, signature }
+}
+
+function signaturePayload(keyId, files) {
+  return Buffer.from(JSON.stringify({ formatVersion: 1, keyId, files }), 'utf8')
+}
+
+/** Sign the exact portable file inventory. The caller owns the private release key. */
+export function signPlugin(sourceDir, keyId, privateKeyPem) {
+  if (!matches(keyId, KEY_ID)) throw new Error('Invalid plugin signing key id')
+  const key = createPrivateKey(privateKeyPem)
+  if (key.asymmetricKeyType !== 'ed25519') throw new Error('Plugin signing requires an Ed25519 private key')
+  const { root, inventory, manifest } = readPackage(sourceDir)
+  const signature = sign(null, signaturePayload(keyId, inventory), key).toString('base64')
+  writeFileAtomic(join(root, SIGNATURE_FILE), JSON.stringify({ formatVersion: 1, keyId, files: inventory, signature }) + '\n')
+  return manifest
+}
+
+function verifyPackage(source, keys) {
+  const pack = readPackage(source)
+  if (!pack.signature) throw new Error('Plugin package has no signature')
+  const envelope = json(pack.signature)
+  if (!object(envelope) || envelope.formatVersion !== 1 || !matches(envelope.keyId, KEY_ID) ||
+      !Array.isArray(envelope.files) || !matches(envelope.signature, /^[A-Za-z0-9+/]{86}==$/)) {
+    throw new Error('Invalid plugin signature envelope')
+  }
+  const key = keys.get(envelope.keyId)
+  if (!key) throw new Error('Untrusted plugin signing key')
+  const payload = signaturePayload(envelope.keyId, pack.inventory)
+  if (JSON.stringify(envelope.files) !== JSON.stringify(pack.inventory) ||
+      !verify(null, payload, key, Buffer.from(envelope.signature, 'base64'))) throw new Error('Invalid plugin package signature')
+  return { ...pack, digest: hash(payload) }
+}
+
+/** Install signed content into immutable revisions and switch the active version atomically. */
+export function createPluginStore({ directory, trustedKeys = {} }) {
+  const keys = new Map(Object.entries(trustedKeys).map(([keyId, pem]) => {
+    if (!matches(keyId, KEY_ID) || !/^-----BEGIN PUBLIC KEY-----\r?\n/.test(String(pem))) {
+      throw new Error('Invalid trusted plugin key id or public PEM')
+    }
+    const key = createPublicKey(pem)
+    if (key.asymmetricKeyType !== 'ed25519') throw new Error('Trusted plugin keys must be Ed25519 public keys')
+    return [keyId, key]
+  }))
+  const root = directoryPath(resolve(directory), true)
+  const packages = directoryPath(join(root, 'packages'), true)
+  const states = directoryPath(join(root, 'state'), true)
+  const stateFile = id => join(states, `${checkId(id)}.json`)
+
+  function readState(id) {
+    directoryPath(states)
+    const file = stateFile(id)
+    let stat
+    try { stat = lstatSync(file) } catch (error) {
+      if (error.code === 'ENOENT') return null
+      throw error
+    }
+    const state = json(plainFile(file, 1024, stat))
+    if (!object(state) || !matches(state.current, SHA256) ||
+        (state.previous !== null && !matches(state.previous, SHA256))) throw new Error('Invalid plugin activation state')
+    return state
+  }
+
+  function revision(id, digest) {
+    directoryPath(packages)
+    return join(directoryPath(join(packages, checkId(id))), digest)
+  }
+
+  function verifyRevision(id, digest) {
+    const pack = verifyPackage(revision(id, digest), keys)
+    if (pack.manifest.id !== id || pack.digest !== digest) throw new Error('Plugin revision does not match activation state')
+    return pack
+  }
+
+  function mutate(id, change) {
+    directoryPath(states)
+    const lock = join(states, `${checkId(id)}.lock`)
+    try { mkdirSync(lock, { mode: 0o700 }) } catch (error) {
+      if (error.code === 'EEXIST') throw fail('PLUGIN_STORE_BUSY', 'Plugin installation is being changed')
+      throw error
+    }
+    try { return change(readState(id)) } finally { rmdirSync(lock) }
+  }
+
+  function installRevision({ files, signature, manifest, digest }) {
+    directoryPath(packages)
+    const folder = directoryPath(join(packages, manifest.id), true)
+    const target = join(folder, digest)
+    try {
+      lstatSync(target)
+      verifyRevision(manifest.id, digest)
+      return
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+    const staging = mkdtempSync(join(folder, '.stage-'))
+    try {
+      for (const [name, data] of files) {
+        const path = join(staging, name)
+        mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+        writeFileSync(path, data, { flag: 'wx', mode: 0o600 })
+      }
+      writeFileSync(join(staging, SIGNATURE_FILE), signature, { flag: 'wx', mode: 0o600 })
+      renameSync(staging, target)
+    } finally {
+      // `staging` was created by mkdtemp directly under this plugin's checked directory.
+      rmSync(staging, { recursive: true, force: true })
+    }
+  }
+
+  function resolvePlugin(id) {
+    const state = readState(id)
+    if (!state) return null
+    const { manifest, root } = verifyRevision(id, state.current)
+    return { manifest, entry: join(root, manifest.entry) }
+  }
+
+  return {
+    inspect(sourceDir) { return verifyPackage(resolve(sourceDir), keys).manifest },
+    install(sourceDir, { expectedId } = {}) {
+      const pack = verifyPackage(resolve(sourceDir), keys)
+      const { manifest, digest } = pack
+      if (expectedId !== undefined && manifest.id !== checkId(expectedId)) throw new Error('Plugin id does not match expected package')
+      return mutate(manifest.id, state => {
+        installRevision(pack)
+        if (state?.current !== digest) {
+          writeFileAtomic(stateFile(manifest.id), JSON.stringify({ current: digest, previous: state?.current ?? null }))
+        }
+        return manifest
+      })
+    },
+    list() {
+      directoryPath(states)
+      const installed = []
+      for (const file of readdirSync(states).sort()) {
+        if (extname(file) !== '.json') continue
+        const plugin = resolvePlugin(basename(file, '.json'))
+        if (plugin) installed.push(plugin.manifest)
+      }
+      return installed
+    },
+    remove(id) {
+      return mutate(id, state => {
+        if (!state) return false
+        unlinkSync(stateFile(id))
+        return true
+      })
+    },
+    rollback(id) {
+      return mutate(id, state => {
+        if (!state?.previous) throw new Error('No previous plugin revision')
+        const { manifest } = verifyRevision(id, state.previous)
+        writeFileAtomic(stateFile(id), JSON.stringify({ current: state.previous, previous: state.current }))
+        return manifest
+      })
+    },
+    resolve: resolvePlugin,
+  }
+}
+
+const rpcId = value => (typeof value === 'string' && value.length <= 256) || Number.isSafeInteger(value)
+const field = (value, limit) => typeof value === 'string' && value.length > 0 &&
+  value.length <= limit && !/[\u0000-\u001f]/.test(value)
+const cancelled = () => fail('PLUGIN_CANCELLED', 'Plugin call was cancelled')
+
+function validEvent(event, allowEvents) {
+  return object(event) && allowEvents.has(event.name) &&
+    ['eventId', 'accountId', 'chatId'].every(key => field(event[key], 256)) &&
+    matches(event.timestamp, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/) &&
+    Number.isFinite(Date.parse(event.timestamp)) &&
+    (event.senderId === undefined || field(event.senderId, 256)) &&
+    (event.text === undefined || (typeof event.text === 'string' && Buffer.byteLength(event.text) <= 16_384)) &&
+    Object.keys(event).every(key => ['eventId', 'name', 'accountId', 'chatId', 'timestamp', 'text', 'senderId'].includes(key))
+}
+
+function awaitSignal(promise, signal) {
+  if (!signal) return promise
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(cancelled())
+    signal.addEventListener('abort', abort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+    if (signal.aborted) abort()
+  })
+}
+
+/** Start a trusted plugin's MCP server. Each child gets its own bounded RPC session. */
+export function createPluginRunner({
+  entry, manifest, home, configFile, verifyEntry, onEvent, onStatus, requestTimeoutMs = 5_000, callTimeoutMs = 30_000,
+  eventTimeoutMs = 15_000, restartBaseMs = 250, restartMaxMs = 30_000, maxLineBytes = 1024 * 1024,
+}) {
+  validateManifest(manifest)
+  const pluginId = manifest.id
+  const allowed = new Map(manifest.tools.map(({ name, scope, effect }) => [name, { name, scope, effect }]))
+  const allowEvents = new Set(manifest.events)
+  const executable = resolve(entry)
+  const workingDirectory = directoryPath(resolve(home), true)
+  const env = {
+    ...((process.platform === 'win32' && process.env.SystemRoot) ? { SystemRoot: process.env.SystemRoot } : {}),
+    LINXIQ_PLUGIN_HOME: workingDirectory,
+    LINXIQ_PLUGIN_CONFIG: configFile ? resolve(configFile) : join(workingDirectory, 'config.json'),
+  }
+  const limits = [requestTimeoutMs, callTimeoutMs, eventTimeoutMs, restartBaseMs, restartMaxMs]
+  if (limits.some(value => !Number.isSafeInteger(value) || value < 1 || value > 2_147_483_647) ||
+      restartMaxMs < restartBaseMs || !Number.isSafeInteger(maxLineBytes) || maxLineBytes < 256 || maxLineBytes > 4 * 1024 * 1024) {
+    throw new Error('Invalid plugin runner limits')
+  }
+  const lifetime = new AbortController()
+  const children = new Set()
+  let session, booting, closing, restartTimer, failures = 0, retryAt = 0
+
+  function status(state, detail = {}) {
+    try { Promise.resolve(onStatus?.({ state, pluginId, ...detail })).catch(() => {}) } catch { /* Status does not affect the runner. */ }
+  }
+
+  function restart(error) {
+    if (lifetime.signal.aborted) return
+    const retryInMs = Math.min(restartMaxMs, restartBaseMs * 2 ** Math.min(failures++, 30))
+    retryAt = Date.now() + retryInMs
+    restartTimer = setTimeout(() => startSession().catch(() => {}), retryInMs)
+    restartTimer.unref()
+    status('backoff', { reason: error.message, retryInMs })
+  }
+
+  function stop(current, error) {
+    if (session !== current) return
+    session = undefined
+    for (const request of current.requests.values()) request.reject(error)
+    for (const timer of current.events.values()) clearTimeout(timer)
+    current.events.clear()
+    if (current.child.exitCode === null && current.child.signalCode === null) {
+      try { current.child.kill('SIGKILL') } catch { /* The process may already be exiting. */ }
+    }
+    if (current.readyAt && Date.now() - current.readyAt >= restartMaxMs) failures = 0
+    restart(error)
+  }
+
+  function send(current, message) {
+    if (session !== current) throw fail('PLUGIN_UNAVAILABLE', 'Plugin session is unavailable')
+    const bytes = Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`, 'utf8')
+    if (bytes.length > maxLineBytes + 1) throw fail('PLUGIN_MESSAGE_LIMIT', 'Plugin message exceeds the size limit')
+    if (current.child.stdin.writableLength + bytes.length > maxLineBytes * 4) {
+      const error = fail('PLUGIN_MESSAGE_LIMIT', 'Plugin input stopped draining')
+      stop(current, error)
+      throw error
+    }
+    current.child.stdin.write(bytes)
+  }
+
+  function request(current, method, params, timeoutMs, signal) {
+    if (signal?.aborted) return Promise.reject(cancelled())
+    if (current.requests.size >= MAX_PENDING) return Promise.reject(fail('PLUGIN_BUSY', 'Too many pending plugin calls'))
+    const id = ++current.nextId
+    return new Promise((resolve, reject) => {
+      function finish(settle, value) {
+        current.requests.delete(id)
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', abort)
+        settle(value)
+      }
+      function abort() {
+        finish(reject, cancelled())
+        try { send(current, { method: 'notifications/cancelled', params: { requestId: id, reason: 'Cancelled by the caller' } }) } catch { /* Session is closing. */ }
+      }
+      const timer = setTimeout(() => {
+        const error = fail('PLUGIN_TIMEOUT', `Plugin ${method} timed out`)
+        finish(reject, error)
+        stop(current, error)
+      }, timeoutMs)
+      current.requests.set(id, { resolve: value => finish(resolve, value), reject: error => finish(reject, error) })
+      signal?.addEventListener('abort', abort, { once: true })
+      try { send(current, { id, method, ...(params === undefined ? {} : { params }) }) } catch (error) { finish(reject, error) }
+    })
+  }
+
+  function reply(current, id, value) {
+    if (session !== current) return
+    try { send(current, { id, ...value }) } catch (error) { stop(current, error) }
+  }
+
+  function handlePluginRequest(current, { id, method, params }) {
+    if (id === undefined) return
+    const reject = (code, message) => reply(current, id, { error: { code, message } })
+    if (method === 'ping') { reply(current, id, { result: {} }); return }
+    if (method !== 'plugins/emit') { reject(-32601, 'Method not found'); return }
+    if (!current.initialized || !validEvent(params, allowEvents) || !onEvent) {
+      reject(-32602, 'Plugin event is unavailable or invalid')
+      return
+    }
+    if (current.events.has(id)) throw fail('PLUGIN_PROTOCOL', 'Plugin reused a pending request id')
+    if (current.events.size >= MAX_PENDING) { reject(-32000, 'Too many pending plugin events'); return }
+    function complete(accepted) {
+      if (current.events.get(id) !== timer) return
+      current.events.delete(id)
+      clearTimeout(timer)
+      if (accepted) reply(current, id, { result: { accepted: true } })
+      else reject(-32000, 'Plugin event was rejected')
+    }
+    const timer = setTimeout(() => complete(false), eventTimeoutMs)
+    current.events.set(id, timer)
+    Promise.resolve().then(() => onEvent(params)).then(
+      response => complete(response !== false && response?.accepted !== false),
+      () => complete(false),
+    )
+  }
+
+  function receive(current, message) {
+    if (!object(message) || message.jsonrpc !== '2.0' || (message.id !== undefined && !rpcId(message.id))) {
+      throw fail('PLUGIN_PROTOCOL', 'Invalid plugin JSON-RPC message')
+    }
+    if (typeof message.method === 'string' && !Object.hasOwn(message, 'result') && !Object.hasOwn(message, 'error')) {
+      handlePluginRequest(current, message)
+      return
+    }
+    const hasResult = Object.hasOwn(message, 'result'), hasError = Object.hasOwn(message, 'error')
+    if (message.id === undefined || Object.hasOwn(message, 'method') || hasResult === hasError ||
+        (hasError && (!object(message.error) || !Number.isSafeInteger(message.error.code) || typeof message.error.message !== 'string'))) {
+      throw fail('PLUGIN_PROTOCOL', 'Invalid plugin JSON-RPC response')
+    }
+    const request = current.requests.get(message.id)
+    if (hasError) request?.reject(fail('PLUGIN_RPC_ERROR', `Plugin request failed (${message.error.code})`))
+    else request?.resolve(message.result)
+  }
+
+  function listen(current) {
+    const { child } = current
+    let pending, length = 0
+    const gone = () => stop(current, fail('PLUGIN_UNAVAILABLE', 'Plugin process stopped'))
+    child.once('error', error => {
+      stop(current, fail(error.code === 'NO_SESSION' ? 'NO_SESSION' : 'PLUGIN_UNAVAILABLE',
+        error.code === 'NO_SESSION' ? 'No signed-in desktop session is available' : 'Plugin process could not start'))
+    })
+    child.once('exit', gone)
+    child.stdin.on('error', gone)
+    child.stdout.on('error', gone)
+    child.stdout.once('end', gone)
+    child.stderr.on('error', gone)
+    child.stderr.resume()
+    child.stdout.on('data', chunk => {
+      try {
+        let offset = 0
+        while (offset < chunk.length && session === current) {
+          const newline = chunk.indexOf(10, offset)
+          const end = newline === -1 ? chunk.length : newline
+          if (length + end - offset > maxLineBytes) throw fail('PLUGIN_MESSAGE_LIMIT', 'Plugin output exceeds the size limit')
+          let line = chunk.subarray(offset, end)
+          if (length || newline === -1) {
+            pending ??= Buffer.allocUnsafe(maxLineBytes)
+            line.copy(pending, length)
+            length += line.length
+            if (newline === -1) break
+            line = pending.subarray(0, length)
+            length = 0
+          }
+          offset = newline + 1
+          receive(current, json(line))
+        }
+      } catch (error) {
+        stop(current, error.code === 'PLUGIN_MESSAGE_LIMIT' ? error : fail('PLUGIN_PROTOCOL', 'Invalid plugin stdout message'))
+      }
+    })
+  }
+
+  async function discover(current) {
+    const initialized = await request(current, 'initialize', {
+      protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'linxiq-plugin-runner', version: '1' },
+    }, requestTimeoutMs)
+    if (!object(initialized) || !PROTOCOL_VERSIONS.has(initialized.protocolVersion) || !object(initialized.capabilities) ||
+        !object(initialized.serverInfo) || typeof initialized.serverInfo.name !== 'string' || typeof initialized.serverInfo.version !== 'string') {
+      throw fail('PLUGIN_PROTOCOL', 'Invalid plugin initialization response')
+    }
+    current.initialized = true
+    send(current, { method: 'notifications/initialized' })
+    const tools = new Map(), cursors = new Set()
+    let cursor
+    do {
+      const page = await request(current, 'tools/list', cursor ? { cursor } : {}, requestTimeoutMs)
+      if (!object(page) || !Array.isArray(page.tools) || page.tools.length > MAX_TOOLS) {
+        throw fail('PLUGIN_PROTOCOL', 'Invalid plugin tools list')
+      }
+      for (const tool of page.tools) {
+        const declared = object(tool) && allowed.get(tool.name)
+        if (!declared || tools.has(tool.name) || !object(tool.inputSchema) || tool.inputSchema.type !== 'object' ||
+            (tool.description !== undefined && typeof tool.description !== 'string')) {
+          throw fail('PLUGIN_PROTOCOL', 'Plugin declared an unexpected, duplicate or invalid tool')
+        }
+        tools.set(tool.name, { ...declared, description: tool.description ?? '', inputSchema: tool.inputSchema })
+      }
+      cursor = page.nextCursor
+      if (cursor !== undefined && (!field(cursor, 1024) || cursors.has(cursor) || cursors.size >= MAX_TOOLS)) {
+        throw fail('PLUGIN_PROTOCOL', 'Invalid plugin tools cursor')
+      }
+      cursors.add(cursor)
+    } while (cursor !== undefined)
+    return tools
+  }
+
+  async function boot() {
+    let current
+    try {
+      const wait = retryAt - Date.now()
+      if (wait > 0) await delay(wait, undefined, { signal: lifetime.signal })
+      if (lifetime.signal.aborted) throw lifetime.signal.reason
+      status('starting')
+      if (verifyEntry) {
+        try {
+          if (verifyEntry() !== true) throw new Error('Unexpected plugin revision')
+        } catch {
+          throw fail('PLUGIN_INTEGRITY', 'Plugin revision failed its integrity check')
+        }
+      }
+      if (lifetime.signal.aborted) throw lifetime.signal.reason
+      const child = desktopSpawn(process.execPath, [executable], {
+        cwd: workingDirectory, env, exactEnv: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, person: true,
+      })
+      current = { child, requests: new Map(), events: new Map(), nextId: 0 }
+      session = current
+      const done = new Promise(resolve => child.once('close', resolve))
+      children.add(done)
+      done.then(() => children.delete(done))
+      listen(current)
+      current.tools = await discover(current)
+      if (session !== current) throw fail('PLUGIN_UNAVAILABLE', 'Plugin session is unavailable')
+      current.readyAt = Date.now()
+      status('ready', { tools: structuredClone([...current.tools.values()]) })
+      return current
+    } catch (error) {
+      if (lifetime.signal.aborted) throw lifetime.signal.reason
+      const failure = error.code?.startsWith('PLUGIN_') || error.code === 'NO_SESSION' ? error :
+        fail('PLUGIN_UNAVAILABLE', 'Plugin process could not start')
+      if (current) stop(current, failure)
+      else restart(failure)
+      throw failure
+    }
+  }
+
+  function startSession() {
+    if (lifetime.signal.aborted) return Promise.reject(lifetime.signal.reason)
+    if (session?.tools) return Promise.resolve(session)
+    if (!booting) {
+      clearTimeout(restartTimer)
+      booting = Promise.resolve().then(boot).finally(() => { booting = undefined })
+    }
+    return booting
+  }
+
+  return {
+    async start() {
+      const current = await startSession()
+      return structuredClone([...current.tools.values()])
+    },
+    async call(name, args = {}, { caller = 'local', approved = false, signal, requestId } = {}) {
+      const tool = allowed.get(name)
+      if (!tool) throw fail('PLUGIN_TOOL_UNAVAILABLE', 'Unknown plugin tool')
+      if (tool.effect === 'write' && approved !== true) throw fail('PLUGIN_APPROVAL_REQUIRED', 'Plugin write requires approval')
+      if (!object(args) || !field(caller, 256) || (requestId !== undefined && !field(requestId, 256))) {
+        throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid plugin call arguments or caller')
+      }
+      if (signal?.aborted) throw cancelled()
+      const current = await awaitSignal(startSession(), signal)
+      if (!current.tools.has(name)) throw fail('PLUGIN_TOOL_UNAVAILABLE', 'Plugin tool is unavailable')
+      const result = await request(current, 'tools/call', {
+        name, arguments: args,
+        _meta: { 'linxiq.com/caller': caller, 'linxiq.com/approved': approved === true,
+          ...(requestId === undefined ? {} : { 'linxiq.com/requestId': requestId }) },
+      }, callTimeoutMs, signal)
+      if (!object(result) || (!Array.isArray(result.content) && !object(result.structuredContent)) ||
+          (result.content !== undefined && !Array.isArray(result.content)) ||
+          (result.isError !== undefined && typeof result.isError !== 'boolean')) {
+        const error = fail('PLUGIN_PROTOCOL', 'Invalid plugin tool result')
+        stop(current, error)
+        throw error
+      }
+      return result
+    },
+    close() {
+      if (closing) return closing
+      closing = Promise.resolve().then(async () => {
+        await booting?.catch(() => {})
+        let timer
+        try {
+          await Promise.race([Promise.all(children), new Promise(resolve => { timer = setTimeout(resolve, 1_000).unref() })])
+        } finally { clearTimeout(timer) }
+      })
+      const error = fail('PLUGIN_CLOSED', 'Plugin runner is closed')
+      lifetime.abort(error)
+      clearTimeout(restartTimer)
+      if (session) stop(session, error)
+      status('closed')
+      return closing
+    },
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href && basename(process.argv[1]) === 'runner.js') {
+  const [command, directory, id, keyFile, ...extra] = process.argv.slice(2)
+  try {
+    if (command !== 'sign' || !directory || !id || !keyFile || extra.length) {
+      throw new Error('Usage: node runner.js sign <package-directory> <key-id> <private-key.pem>')
+    }
+    const keyPath = relative(realpathSync(directory), realpathSync(keyFile))
+    if (!isAbsolute(keyPath) && keyPath !== '..' && !keyPath.startsWith(`..${sep}`)) {
+      throw new Error('Keep the private signing key outside the plugin package')
+    }
+    const manifest = signPlugin(directory, id, readFileSync(keyFile))
+    console.log(`Signed ${manifest.id} ${manifest.version}`)
+  } catch (error) {
+    console.error(error.message)
+    process.exitCode = 1
+  }
+}

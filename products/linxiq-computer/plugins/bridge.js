@@ -1,0 +1,129 @@
+import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { createPluginHost } from './host.js'
+
+const forbidden = () => Object.assign(Error('当前身份没有有效的插件授权'), {code:'PERMISSION_DENIED'})
+
+// The service never opens the interactive user's policy, credentials, store or plugin executables.
+// Only this module, on the signed-in user's side of session-link, owns the instances.
+export function userPluginSession({ home, create = createPluginHost, now = Date.now }) {
+  let instance, scope, ready, expires = 0, permits = false
+  let switchTask = Promise.resolve()
+  const live = () => permits && expires > now()
+  const stop = async () => {
+    permits = false
+    const current = instance
+    instance = undefined
+    scope = undefined
+    await current?.close()
+  }
+  const serial = fn => { const result = switchTask.then(fn); switchTask = result.catch(() => {}); return result }
+  const timer = setInterval(() => {
+    if (instance && expires <= now()) void serial(() => expires <= now() && stop()).catch(() => {})
+  }, 4000)
+  timer.unref()
+  return async function session(req) {
+    if (req.kind === 'disconnect') { permits = false; return serial(stop) }
+    if (!/^[0-9a-f]{64}$/.test(req.scope)) throw Error('无效的插件身份')
+    const directory = join(home, 'plugins', req.scope)
+    const active = await serial(async () => {
+      if (scope && scope !== req.scope) await stop()
+      expires = now() + 16_000
+      if (instance && req.enabled !== permits) await stop()
+      permits = req.enabled === true
+      if (!instance) {
+        if (!existsSync(join(directory, 'policy.json')) && req.kind !== 'admin') return null
+        if (!permits && req.kind !== 'admin') return null
+        scope = req.scope
+        instance = create({directory, enabled: live})
+        ready = instance.start().then(() => true, () => false)
+      }
+      return instance
+    })
+    if (!active) {
+      if (req.kind === 'describe') return []
+      if (req.kind === 'pulse') return false
+      throw Error('插件未配置')
+    }
+    if (req.kind === 'pulse') return true
+    if (!await ready && !(req.kind === 'admin' && ['status', 'configure'].includes(req.action))) throw Error('插件初始化失败，请检查受信发布者和配置')
+    if (instance !== active) throw Error('插件会话已切换')
+    if (req.kind === 'admin') {
+      if (!live() && !['status','disable','revoke','unroute','reject'].includes(req.action)) throw Error('本机当前暂停、离线或由本人接管')
+      const value = await active.admin(req.action, req.params)
+      if (req.action === 'configure') ready = Promise.resolve(true)
+      return value
+    }
+    if (!live()) throw Error('插件已暂停')
+    if (req.kind === 'describe') return active.description(req.peer)
+    if (req.kind === 'rpc') return active.rpc(req.peer,req.connector,req.message)
+    if (req.kind === 'preview') return active.preview(req.id)
+    if (req.kind === 'commit') return active.commit(req.approval)
+    throw Error('未知的插件请求')
+  }
+}
+
+/** The authenticated device router and the owner-only pipe are deliberately different entry points. */
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, audit = () => {} }) {
+  const scope = () => {
+    const key = identity()
+    return key ? createHash('sha256').update(JSON.stringify(key)).digest('hex') : null
+  }
+  const send = req => {
+    const key = scope()
+    if (!key) throw Error('请先登录灵栖')
+    return session({ ...req, scope:key, enabled:isEnabled() })
+  }
+  const active = () => !!scope() && isEnabled()
+  let last
+  const pulse = async () => {
+    const key = scope()
+    if (key) { last = key; await send({ kind:'pulse' }) }
+    else if (last) { last = null; await session({ kind:'disconnect' }) }
+  }
+  const timer = setInterval(() => void pulse().catch(() => {}), 4000)
+  timer.unref()
+  return {
+    pulse,
+    async disconnect() { last = null; await session({ kind:'disconnect' }) },
+    async close() { clearInterval(timer); await this.disconnect() },
+    async describe(peer) {
+      if (!active() || !peer?.deviceId || peer.organization || peer.assist || !allowed(peer.deviceId)) return []
+      const key = scope()
+      try {
+        const list = await send({kind:'describe', peer:peer.deviceId})
+        if (!list.length || !await freshAllows(peer.deviceId)) return []
+        return active() && key === scope() && !peer.signal?.aborted && allowed(peer.deviceId) ? list : []
+      } catch { return [] }
+    },
+    async rpc(peer, connector, message) {
+      const key = scope()
+      const permitted = () => active() && !peer.signal?.aborted && key === scope() && allowed(peer.deviceId)
+      if (!peer?.deviceId || peer.assist || peer.organization || !connector.startsWith('plugin:') ||
+          !permitted() || !await freshAllows(peer.deviceId) || !permitted()) throw forbidden()
+      const result = await send({kind:'rpc', peer:peer.deviceId,connector,message})
+      // Don't disclose data returned by a slow plugin or a long poll to a revoked/disconnected controller.
+      const hasData = message?.method === 'tools/call' || (message?.method === 'events/next' && !result?.result?.idle)
+      if (!permitted() || (hasData && !await freshAllows(peer.deviceId)) || !permitted()) {
+        throw forbidden()
+      }
+      return result
+    },
+    async owner({action,params = {}} = {}) {
+      if (action !== 'approve') return send({kind:'admin',action,params})
+      const key = scope()
+      const d = await send({kind:'preview',id:params.id})
+      if (!active() || !allowed(d.peerId)) throw Error('插件授权已失效')
+      // The local key helper displays these exact values. The Remote never receives a message body.
+      const text = JSON.stringify({purpose:'linxiq.plugin.approval',version:1, ...d})
+      if (Buffer.byteLength(text) > 4096 || d.text.length > 600 || /[\p{Cc}\p{Cf}]/u.test(d.text.replace(/\n/g,''))) {
+        throw Error('无法安全显示完整正文，请改为手动发送')
+      }
+      await confirm(text)
+      if (!await freshAllows(d.peerId) || !active() || scope() !== key || !allowed(d.peerId)) throw Error('授权已变更，未提交')
+      audit({ event:'plugin.approved', peer:d.peerId, tool:d.pluginId })
+      return send({kind:'commit', approval:{id:d.id,binding:d.binding}})
+    },
+  }
+}

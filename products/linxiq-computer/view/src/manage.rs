@@ -27,7 +27,7 @@ struct Narrow {
 }
 
 /// What an Agent may do on a computer (agent-scopes.js), in the order shown.
-const ABILITIES: [(&str, &str); 5] = [("control", "操作桌面"), ("command", "执行命令"), ("files", "读写文件"), ("browser", "操作浏览器"), ("services", "管理和调用服务")];
+const ABILITIES: [(&str, &str); 6] = [("control", "操作桌面"), ("command", "执行命令"), ("files", "读写文件"), ("browser", "操作浏览器"), ("services", "管理和调用服务"), ("plugins", "使用插件")];
 
 pub struct Manage {
     tab: &'static str,
@@ -904,7 +904,8 @@ impl Manage {
                 }
                 let added: Vec<String> = agent["added"].as_array().map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
                 if !added.is_empty() && !scopes.is_object() && panel::link_action(ui, "只限它自己加的电脑", ActionTone::Secondary, !busy).clicked() {
-                    self.send(json!({ "type": "narrow", "id": id, "scopes": { "devices": added, "abilities": ["control", "command", "files", "browser", "services"] } }));
+                    let abilities: Vec<&str> = ABILITIES.iter().map(|(key, _)| *key).collect();
+                    self.send(json!({ "type": "narrow", "id": id, "scopes": { "devices": added, "abilities": abilities } }));
                 }
                 let key = format!("agent:{id}");
                 let armed = self.confirm.as_deref() == Some(key.as_str());

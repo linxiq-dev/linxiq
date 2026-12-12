@@ -8,6 +8,12 @@ The computer and browser components run independently of DeepSeek Harness.
 MCP 使用同一账号下授权的设备。DeepSeek Harness 用户可选装
 [linxiq-dsh](https://github.com/linxiq-dev/linxiq-dsh)。
 
+## 设备插件与来信唤醒
+
+在设备上安装签名插件后，获授权的主控可按账号和会话查询数据。插件还可以把匹配的事件交给指定电脑、Codex、ChatGPT Work、Workspace Agent、DSH 或签名 Webhook。默认不转发正文，工具授权和事件路由分别配置。
+
+从 [插件与事件接入指南](docs/design/plugins.md) 开始。Windows 托盘「插件中心」或 `linxiq plugin ui --open` 打开本机管理页面。安装插件不会自动订阅事件或启用发送。
+
 ## Build / 构建
 
 Use Node.js 24 and the pinned pnpm from `package.json`.

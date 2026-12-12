@@ -114,6 +114,17 @@ fn base64url(data: &[u8]) -> String {
 /// What the dialog says, from the text that is signed: "保存这条使用约定（任务去哪）——“…”".
 fn describe(text: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(text).ok()?;
+    if value["purpose"] == "linxiq.plugin.approval" && value["version"] == 1 {
+        let field = |name: &str| {
+            let s = value[name].as_str()?;
+            if s.is_empty() || s.chars().count() > 256 || s.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) { return None; }
+            Some(s.to_string())
+        };
+        let body = value["text"].as_str()?;
+        if body.is_empty() || body.chars().count() > 600 || body.contains('\0') { return None; }
+        return Some(format!("仅发送一次。请核对以下完整内容。\n插件：{}\n发起端：{}\n账号：{}\n会话：{}\n\n正文开始\n{}\n正文结束\n\n操作编号：{}\n确定后，Windows Hello 会请你验证身份。",
+            field("pluginId")?, field("peerId")?, field("accountId")?, field("chatId")?, body, field("id")?));
+    }
     if value["purpose"] == "linxiq.remote.approval" {
         if value["version"] != 1 { return None; }
         let action = &value["action"];

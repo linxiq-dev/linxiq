@@ -1,0 +1,424 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const HOUR = 60 * 60_000
+const MAX_WAIT_MS = 25_000
+const MAX_TEXT_BYTES = 16 * 1024
+const MAX_WAITERS = 64
+const AUDIT_SIZE = 128
+const OUTCOMES = ['delivered', 'failed', 'unknown', 'revoked', 'expired']
+const IDENTIFIER = /^[^\s\p{C}]+$/u
+const EVENT_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
+const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/
+const ECHO_FLAGS = ['self', 'isSelf', 'fromSelf', 'fromMe', 'outbound', 'isOutbound', 'echo', 'isEcho', 'bot', 'isBot', 'fromBot', 'generatedByPlugin']
+const HASH = /^[0-9a-f]{64}$/
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+const id = value => typeof value === 'string' && value.length <= 256 && IDENTIFIER.test(value)
+const isPeer = targetId => targetId.startsWith('peer:')
+const validTarget = value => id(value) && (!isPeer(value) || id(value.slice(5)))
+const validTime = value => Number.isSafeInteger(value) && value >= 0
+const boundedInt = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max
+
+function normalizeEvent(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  if (ECHO_FLAGS.some(flag => value[flag] !== undefined && value[flag] !== false)) return null
+  if (value.direction !== undefined && value.direction !== 'inbound') return null
+  const { eventId, pluginId, name, accountId, chatId, timestamp, senderId, text } = value
+  if (![eventId, pluginId, accountId, chatId].every(id) || !EVENT_NAME.test(typeof name === 'string' ? name : '')) return null
+  if (typeof timestamp !== 'string' || !TIMESTAMP.test(timestamp) || !Number.isFinite(Date.parse(timestamp))) return null
+  const day = new Date(`${timestamp.slice(0, 10)}T00:00:00Z`).getUTCDate()
+  if (day !== Number(timestamp.slice(8, 10))) return null
+  if (senderId !== undefined && !id(senderId)) return null
+  if (text !== undefined && (typeof text !== 'string' || Buffer.byteLength(text) > MAX_TEXT_BYTES)) return null
+  const event = { eventId, pluginId, name, accountId, chatId, timestamp }
+  if (senderId !== undefined) event.senderId = senderId
+  if (text !== undefined) event.text = text
+  return event
+}
+
+export function normalizeRule(value) {
+  if (!value || typeof value !== 'object') return null
+  const { id: ruleId, pluginId, name, accountId, chatId, targetId, includeText, contains, senderId } = value
+  if (![ruleId, pluginId, accountId, chatId].every(id) || !validTarget(targetId)) return null
+  if (typeof name !== 'string' || !EVENT_NAME.test(name) || typeof includeText !== 'boolean') return null
+  if (senderId !== undefined && !id(senderId)) return null
+  if (contains !== undefined && (typeof contains !== 'string' || !contains.length || contains.length > 256)) return null
+  const rule = { id: ruleId, pluginId, name, accountId, chatId, targetId, includeText }
+  if (contains !== undefined) rule.contains = contains
+  if (senderId !== undefined) rule.senderId = senderId
+  return Object.freeze(rule)
+}
+
+function matchesScope(rule, event) {
+  return rule.pluginId === event.pluginId && rule.name === event.name && rule.accountId === event.accountId && rule.chatId === event.chatId
+}
+
+function matches(rule, event, fromPeer) {
+  return (!fromPeer || !isPeer(rule.targetId)) && matchesScope(rule, event) &&
+    (rule.senderId === undefined || rule.senderId === event.senderId) &&
+    (rule.contains === undefined || event.text?.includes(rule.contains) === true)
+}
+
+function project(event, includeText) {
+  const { eventId, pluginId, name, accountId, chatId, timestamp, text, senderId } = event
+  const result = { eventId, pluginId, name, accountId, chatId, timestamp }
+  if (includeText && text !== undefined) result.text = text
+  if (includeText && senderId !== undefined) result.senderId = senderId
+  return result
+}
+
+function emptyState() {
+  return { version: 1, receipts: [], pending: [], audit: [], totals: Object.fromEntries(OUTCOMES.map(outcome => [outcome, 0])) }
+}
+
+function validState(state) {
+  if (state?.version !== 1 || !Array.isArray(state.receipts) || !Array.isArray(state.pending) || !Array.isArray(state.audit)) return false
+  if (!OUTCOMES.every(outcome => validTime(state.totals?.[outcome]))) return false
+  if (!state.receipts.every(receipt => typeof receipt?.key === 'string' && HASH.test(receipt.key) && validTime(receipt.expiresAt))) return false
+  if (!state.audit.every(entry => typeof entry?.deliveryId === 'string' && UUID.test(entry.deliveryId) && OUTCOMES.includes(entry.outcome) &&
+    validTime(entry.at) && (entry.peer === undefined || (typeof entry.peer === 'string' && HASH.test(entry.peer) &&
+      typeof entry.ruleKey === 'string' && HASH.test(entry.ruleKey))))) return false
+  return state.pending.every(item => typeof item?.deliveryId === 'string' && UUID.test(item.deliveryId) && typeof item.ruleKey === 'string' &&
+    HASH.test(item.ruleKey) && validTarget(item.targetId) && validTime(item.expiresAt) && validTime(item.availableAt) &&
+    validTime(item.attempts) && ['queued', 'sending'].includes(item.phase) && normalizeEvent(item.event))
+}
+
+function recordOutcome(state, item, outcome, now) {
+  const entry = { deliveryId: item.deliveryId, outcome, at: now }
+  if (outcome === 'delivered' && isPeer(item.targetId)) {
+    entry.peer = hash(item.targetId)
+    entry.ruleKey = item.ruleKey
+  }
+  state.audit.push(entry)
+  if (state.audit.length > AUDIT_SIZE) state.audit.shift()
+  state.totals[outcome] += 1
+}
+
+/** A private, single-process queue. Peer identities must come from the authenticated transport. */
+export function createEventRouter({
+  directory, rules, deliver, enabled = () => true, isTargetAuthorized = () => true,
+  maxPending = 128, maxReceipts = 8192, maxEventAgeMs = HOUR, futureSkewMs = 60_000,
+  peerLeaseMs = 30_000, deliveryTimeoutMs = 30_000, retryBaseMs = 1_000, maxAttempts = 5,
+  maxConcurrentDeliveries = 4, recheckMs = 1_000,
+} = {}) {
+  if (typeof directory !== 'string' || !directory.length || (!Array.isArray(rules) && typeof rules !== 'function')) {
+    throw new TypeError('Event router requires a directory and routing rules')
+  }
+  for (const [value, min, max] of [
+    [maxPending, 1, 1024], [maxReceipts, 1, 100_000], [maxEventAgeMs, 1, 7 * 24 * HOUR], [futureSkewMs, 0, 5 * 60_000],
+    [peerLeaseMs, 1, 10 * 60_000], [deliveryTimeoutMs, 1, 10 * 60_000], [retryBaseMs, 1, HOUR], [maxAttempts, 1, 20],
+    [maxConcurrentDeliveries, 1, 32], [recheckMs, 1, 60_000],
+  ]) {
+    if (!boundedInt(value, min, max)) throw new RangeError('Invalid event router limit')
+  }
+
+  const file = join(directory, 'plugin-events.json')
+  const temporary = join(directory, 'plugin-events.next')
+  let state, timer, nextPump = Infinity, closed = false, storageError = false
+  const active = new Map()
+  const waiters = new Set()
+
+  function load() {
+    // Any temporary file here belongs to the previous process and was never committed.
+    rmSync(temporary, { force: true })
+    try {
+      const saved = JSON.parse(readFileSync(file, 'utf8'))
+      if (!validState(saved)) throw new Error('Invalid event router state')
+      return saved
+    } catch (error) {
+      if (error.code === 'ENOENT') return emptyState()
+      throw error
+    }
+  }
+
+  function save(candidate) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    const handle = openSync(temporary, 'wx', 0o600)
+    try {
+      try {
+        writeFileSync(handle, `${JSON.stringify(candidate)}\n`)
+        fsyncSync(handle)
+      } finally {
+        closeSync(handle)
+      }
+      renameSync(temporary, file)
+      if (process.platform !== 'win32') {
+        const parent = openSync(directory, 'r')
+        try { fsyncSync(parent) } finally { closeSync(parent) }
+      }
+    } finally {
+      rmSync(temporary, { force: true })
+    }
+  }
+
+  function policy() {
+    const allowed = new Map()
+    try {
+      if (enabled() !== true) return { enabled: false, allowed }
+      const configured = typeof rules === 'function' ? rules() : rules
+      if (!Array.isArray(configured)) return { enabled: false, allowed }
+      const counts = new Map()
+      for (const value of configured) {
+        if (id(value?.id)) counts.set(value.id, (counts.get(value.id) ?? 0) + 1)
+      }
+      for (const value of configured) {
+        const rule = normalizeRule(value)
+        if (!rule || counts.get(rule.id) !== 1 || (!isPeer(rule.targetId) && typeof deliver !== 'function')) continue
+        try {
+          if (isTargetAuthorized(rule.targetId, rule) === true) allowed.set(hash(rule), rule)
+        } catch { /* Skip any target whose authorization cannot be checked. */ }
+      }
+      return { enabled: true, allowed }
+    } catch {
+      return { enabled: false, allowed: new Map() }
+    }
+  }
+
+  function wakePollers() {
+    for (const wake of waiters) wake()
+  }
+
+  function purge(candidate, allowed, now) {
+    let changed = false
+    candidate.receipts = candidate.receipts.filter(receipt => {
+      if (receipt.expiresAt > now) return true
+      changed = true
+      return false
+    })
+    candidate.pending = candidate.pending.filter(item => {
+      const rule = allowed.get(item.ruleKey)
+      const authorized = rule?.targetId === item.targetId && matchesScope(rule, item.event)
+      const alive = active.has(item.deliveryId)
+      if (authorized && item.expiresAt > now && (item.phase === 'queued' || alive)) return true
+      if (alive) active.get(item.deliveryId).controller.abort()
+      const outcome = item.phase === 'sending' ? 'unknown' : authorized ? 'expired' : 'revoked'
+      recordOutcome(candidate, item, outcome, now)
+      changed = true
+      return false
+    })
+    return changed
+  }
+
+  function transaction(work, { shutdown = false } = {}) {
+    try {
+      state ??= load()
+      const candidate = structuredClone(state)
+      const now = Date.now()
+      const access = shutdown ? undefined : policy()
+      let changed = shutdown ? false : purge(candidate, access.allowed, now)
+      const markChanged = () => { changed = true }
+      const result = work(candidate, access, now, markChanged)
+      if (changed) {
+        save(candidate)
+        state = candidate
+        wakePollers()
+      }
+      storageError = false
+      return result
+    } catch {
+      state = undefined
+      storageError = true
+      return undefined
+    }
+  }
+
+  function schedule(delay) {
+    const at = Date.now() + delay
+    if (closed || at >= nextPump) return
+    clearTimeout(timer)
+    nextPump = at
+    timer = setTimeout(pump, delay)
+    timer.unref()
+  }
+
+  function finish(item, outcome) {
+    if (!closed) {
+      transaction((candidate, _access, now, changed) => {
+        const index = candidate.pending.findIndex(entry => entry.deliveryId === item.deliveryId && entry.phase === 'sending')
+        if (index === -1) return
+        const entry = candidate.pending[index]
+        const delay = Math.min(60_000, retryBaseMs * 2 ** (entry.attempts - 1))
+        if (outcome === 'retry' && entry.attempts < maxAttempts && now + delay < entry.expiresAt) {
+          entry.phase = 'queued'
+          entry.availableAt = now + delay
+        } else {
+          candidate.pending.splice(index, 1)
+          recordOutcome(candidate, entry, outcome === 'retry' ? 'failed' : outcome, now)
+        }
+        changed()
+      })
+    }
+    active.delete(item.deliveryId)
+    schedule(0)
+  }
+
+  function startDelivery(item) {
+    const controller = new AbortController()
+    active.set(item.deliveryId, { ruleKey: item.ruleKey, controller })
+    const deadline = setTimeout(() => controller.abort(), deliveryTimeoutMs)
+    deadline.unref()
+    let onAbort
+    const aborted = new Promise(resolve => {
+      onAbort = () => resolve('unknown')
+      controller.signal.addEventListener('abort', onAbort, { once: true })
+    })
+    const attempt = Promise.resolve().then(async () => {
+      if (closed || controller.signal.aborted) return 'unknown'
+      if (item.expiresAt <= Date.now()) return 'expired'
+      const rule = policy().allowed.get(item.ruleKey)
+      if (!rule || rule.targetId !== item.targetId || !matchesScope(rule, item.event)) return 'revoked'
+      try {
+        await deliver(item.targetId, project(item.event, rule.includeText), item.deliveryId, { signal: controller.signal })
+        return 'delivered'
+      } catch (error) {
+        return error?.retryable === true ? 'retry' : 'unknown'
+      }
+    })
+    function settled(outcome) {
+      clearTimeout(deadline)
+      controller.signal.removeEventListener('abort', onAbort)
+      finish(item, outcome)
+    }
+    void Promise.race([attempt, aborted]).then(settled, () => settled('unknown'))
+  }
+
+  function pump() {
+    nextPump = Infinity
+    if (closed) return
+    const items = transaction((candidate, _access, now, changed) => {
+      const claims = []
+      const activeRules = new Set(Array.from(active.values(), current => current.ruleKey))
+      for (const item of candidate.pending) {
+        if (active.size + claims.length >= maxConcurrentDeliveries) break
+        if (isPeer(item.targetId) || item.phase !== 'queued' || item.availableAt > now || activeRules.has(item.ruleKey)) continue
+        item.phase = 'sending'
+        item.attempts += 1
+        claims.push(item)
+        activeRules.add(item.ruleKey)
+        changed()
+      }
+      return claims
+    })
+    for (const item of items ?? []) startDelivery(item)
+    if (storageError || state?.pending.length) schedule(recheckMs)
+  }
+
+  function waitForPoll(delay, signal) {
+    return new Promise(resolve => {
+      function done() {
+        clearTimeout(timeout)
+        signal?.removeEventListener('abort', done)
+        waiters.delete(done)
+        resolve()
+      }
+      const timeout = setTimeout(done, delay)
+      waiters.add(done)
+      signal?.addEventListener('abort', done, { once: true })
+    })
+  }
+
+  schedule(0)
+  return {
+    async publish(value, { fromPeer = false } = {}) {
+      const event = normalizeEvent(value)
+      if (!event) return { accepted: false, reason: 'invalid' }
+      if (closed) return { accepted: false, reason: 'disabled' }
+      const result = transaction((candidate, access, now, changed) => {
+        if (!access.enabled) return { accepted: false, reason: 'disabled' }
+        const timestamp = Date.parse(event.timestamp)
+        const expiresAt = timestamp + maxEventAgeMs
+        if (timestamp > now + futureSkewMs || expiresAt <= now) return { accepted: false, reason: 'expired' }
+        const key = hash([event.pluginId, event.accountId, event.chatId, event.name, event.eventId])
+        if (candidate.receipts.some(receipt => receipt.key === key)) return { accepted: true, reason: 'duplicate', queued: 0 }
+        const routes = Array.from(access.allowed).filter(([, rule]) => matches(rule, event, fromPeer))
+        if (candidate.receipts.length >= maxReceipts || candidate.pending.length + routes.length > maxPending) return { accepted: false, reason: 'full' }
+
+        candidate.receipts.push({ key, expiresAt })
+        for (const [ruleKey, rule] of routes) {
+          candidate.pending.push({ deliveryId: randomUUID(), ruleKey, targetId: rule.targetId, event: project(event, rule.includeText),
+            expiresAt, availableAt: now, attempts: 0, phase: 'queued' })
+        }
+        changed()
+        return routes.length ? { accepted: true, queued: routes.length } : { accepted: true, reason: 'unmatched', queued: 0 }
+      })
+      if (result?.queued || storageError) schedule(0)
+      return result ?? { accepted: false, reason: 'storage' }
+    },
+
+    async poll(peerId, { waitMs = 0, signal } = {}) {
+      if (!id(peerId) || peerId.length > 251) return null
+      const targetId = `peer:${peerId}`
+      const until = Date.now() + (Number.isSafeInteger(waitMs) ? Math.max(0, Math.min(MAX_WAIT_MS, waitMs)) : 0)
+      while (!closed && !signal?.aborted) {
+        const result = transaction((candidate, access, now, changed) => {
+          if (!Array.from(access.allowed.values()).some(rule => rule.targetId === targetId)) return null
+          let next = until
+          for (const item of candidate.pending) {
+            if (item.targetId !== targetId) continue
+            if (item.availableAt > now) {
+              next = Math.min(next, item.availableAt)
+              continue
+            }
+            item.attempts += 1
+            item.availableAt = now + peerLeaseMs
+            changed()
+            const rule = access.allowed.get(item.ruleKey)
+            return { delivery: { deliveryId: item.deliveryId, event: project(item.event, rule.includeText) } }
+          }
+          return { next }
+        })
+        if (!result) return null
+        if (result.delivery) return result.delivery
+        const delay = result.next - Date.now()
+        if (delay <= 0 || waiters.size >= MAX_WAITERS) return null
+        await waitForPoll(Math.min(delay, recheckMs), signal)
+      }
+      return null
+    },
+
+    async ack(peerId, deliveryId) {
+      if (closed || !id(peerId) || peerId.length > 251 || typeof deliveryId !== 'string' || !UUID.test(deliveryId)) return false
+      const targetId = `peer:${peerId}`
+      return transaction((candidate, access, now, changed) => {
+        if (!Array.from(access.allowed.values()).some(rule => rule.targetId === targetId)) return false
+        const index = candidate.pending.findIndex(item => item.targetId === targetId && item.deliveryId === deliveryId && item.attempts > 0)
+        if (index === -1) {
+          const peer = hash(targetId)
+          return candidate.audit.some(entry => entry.deliveryId === deliveryId && entry.peer === peer && access.allowed.has(entry.ruleKey))
+        }
+        const [item] = candidate.pending.splice(index, 1)
+        recordOutcome(candidate, item, 'delivered', now)
+        changed()
+        return true
+      }) ?? false
+    },
+
+    async status() {
+      const result = transaction((candidate, access) => ({
+        enabled: !closed && access?.enabled === true, storageError: false, pending: candidate.pending.length,
+        inFlight: candidate.pending.filter(item => item.phase === 'sending').length, receipts: candidate.receipts.length, ...candidate.totals,
+      }), { shutdown: closed })
+      return result ?? { enabled: false, storageError: true }
+    },
+
+    async close() {
+      if (closed) return
+      closed = true
+      clearTimeout(timer)
+      wakePollers()
+      for (const { controller } of active.values()) controller.abort()
+      active.clear()
+      transaction((candidate, _access, now, changed) => {
+        candidate.pending = candidate.pending.filter(item => {
+          if (item.phase !== 'sending') return true
+          recordOutcome(candidate, item, 'unknown', now)
+          changed()
+          return false
+        })
+      }, { shutdown: true })
+    },
+  }
+}

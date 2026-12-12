@@ -65,6 +65,8 @@ import {
 import { ASSIST_CAPABILITY, ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
 import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, grantedTool, peerGrant } from './peer-grant.js'
 import { createConnectors } from './connectors.js'
+import { pluginBridge, userPluginSession } from './plugins/bridge.js'
+import { runPluginCli } from './plugins/cli.js'
 import { localCapabilities } from './computer/capabilities.js'
 import { closeOperations } from './computer/operations.js'
 import { setScreenAddresses, warmScreenStandby } from './computer/screen-engine.js'
@@ -162,7 +164,7 @@ function linkConnectionSource(agent) {
 }
 const agentName = (() => { const i = process.argv.indexOf('--as'); return i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined })()
 if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--as takes a short lowercase name, such as claude or codex'); process.exit(2) }
-const AGENT_COMMANDS = ['connect', 'mcp', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update', 'feedback']
+const AGENT_COMMANDS = ['connect', 'mcp', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update', 'feedback', 'plugin']
 if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.join(', ')}`); process.exit(2) }
 const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
 // Where only plain HTTPS gets out (a cloud sandbox: no WebSocket upgrade, no UDP), linxiq's sockets to its Remote go
@@ -1120,6 +1122,31 @@ async function start() {
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), signer: confirmSigner, log: line => console.log(line) })
   control.devicePolicy = devicePolicy
   control.confirmStep = confirmStep
+  // On Windows services even the plugin store and callbacks live on the person's side of session-link.
+  const localPlugins = SERVICE ? null : userPluginSession({home})
+  const plugins = pluginBridge({
+    session: request => asPerson('plugins', request, localPlugins),
+    identity: () => {
+      const account = settings.account ?? runtime?.hostStatus().account
+      return settings.server && account && hostId && runtime && !runtime.hostStatus().accountRequired
+        ? [settings.server, account, hostId] : null
+    },
+    isEnabled: () => !!runtime?.hostStatus().online && !control.paused && !stopping &&
+      connectors.screens.status('local','desktop').holder !== 'human',
+    allowed: id => {
+      try { control.check({deviceId:id}); return agentScopes.allows(id,'plugins') } catch { return false }
+    },
+    freshAllows: id => agentScopes.freshAllows(id,'plugins'),
+    audit: entry => control.audit({at:new Date().toISOString(), ...entry}),
+    confirm: async text => {
+      const signer = approvalSigner({home,scope:'plugin-action'})
+      if (!signer || signer.platform !== 'win32') throw Error('需要在装有本机确认组件的 Windows 电脑上核对并确认')
+      await signer.prepare()
+      await signer.sign(text)
+    },
+  })
+  control.plugins = request => plugins.owner(request)
+  control.pluginsChanged = () => plugins.pulse().catch(() => {})
   // The account's notices on this screen (notices.js): a new device signed in, a step waiting for the person.
   const notices = createNotices({ server: () => runtime && settings.server && !runtime.hostStatus().accountRequired ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
@@ -1323,6 +1350,7 @@ async function start() {
     if(!stopping){taskCards.clear('signed-out');taskBoard.clear()}
     const previous = runtime
     runtime = undefined
+    await plugins.disconnect().catch(() => {})
     resetToolPermissions()
     assistHost.stop()
     continuity = undefined
@@ -1340,7 +1368,12 @@ async function start() {
     const groupServers = new Map()
     const deviceHost = {
       connectionSource: 'linxiq',
-      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), approvalKey: approvalKeyNow(), services: services?.brief() }),
+      describe: async peer => {
+        const grant = peerGrant(peer)
+        const result = describe(settings, connectors, grant, browsers, agentBrowsers, grant ? {} : { system: systemCache, conventions: conventionsBrief(), approvalKey: approvalKeyNow(), services: services?.brief() })
+        if (!grant) result.connectors.push(...await plugins.describe(peer))
+        return result
+      },
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
@@ -1361,6 +1394,17 @@ async function start() {
         'link.mcp': async (params, peer) => {
           const connector = params?.connector
           let message = params?.message
+          if (typeof connector === 'string' && connector.startsWith('plugin:')) {
+            if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接没有插件权限')
+            try {
+              return await control.guard(peer, connector, message, async () => ({
+                message: await plugins.rpc(peer, connector, message),
+              }))
+            } catch (error) {
+              if (error?.code === 'PERMISSION_DENIED') throw new RpcError('PERMISSION_DENIED', '当前身份没有有效的插件授权')
+              throw toRpcError(error)
+            }
+          }
           // A browser here (browser:<id>): the same owner switches, pause and record as the desktop.
           if (typeof connector === 'string' && connector.startsWith('browser:')) {
             if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接只开放已授权的电脑工具')
@@ -1653,6 +1697,7 @@ async function start() {
     if (settings.server) {
       refreshToolPermissions(current)
       void agentScopes.start()
+      void plugins.pulse().catch(() => {})
       void devicePolicy.start()
       notices.start()
       checkDeviceContinuity(current)
@@ -2050,7 +2095,7 @@ async function sessionHost() {
   await runSessionHost({
     port, token, role, session: Number(process.env.LINXIQ_SESSION_ID) || null, user,
     folders: role === 'screen' ? {} : { profile: homedir(), desktop: await desktopFolder().catch(() => null) },
-    handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation },
+    handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, plugins: userPluginSession({home:personHome()}) },
     log: line => console.log(line),
     // The tray, once per session (it refuses a second copy of itself).
     onReady: () => { if (tray && existsSync(tray)) spawnDetached(tray).catch(error => console.warn(`tray: ${error.message}`)) },
@@ -2323,6 +2368,10 @@ const USAGE = `linxiq — 灵栖
 
   login | logout | join                 登录、退出、加入账号（本机设备）
   status | start | daemon | drivers     运行状态、启动、后台运行、桌面驱动
+  plugin ui [--open] | status           本机插件中心、授权、待确认及来信路由
+  plugin configure <file> | install <dir> | enable <id> | disable <id> | rollback <id> | remove <id>
+  plugin listen <deviceId> --config <file> --as <name>    将指定设备的新事件交给本机主控
+  plugin identity --as <name>          查询主控 ID
   systemd-unit [--system]               打印让 systemd 常驻运行灵栖的 unit（不含代理凭据，代理由 Agent 在内存里交给它）
   assist [<设备码> [<临时密码>]]          连接别人的电脑做远程协助
   connect [--as <名称>] [--auth url|password]
@@ -2445,7 +2494,7 @@ async function jevCommand() {
 const command = process.argv[2]
 // `--help` or `-h` after any command prints the usage and nothing else: it never signs in, starts or changes anything
 // (an Agent finding out what the command does must not set it off).
-if (command && process.argv.slice(3).some(arg => arg === '--help' || arg === '-h')) { console.log(USAGE); process.exit(0) }
+if (command && command !== 'plugin' && process.argv.slice(3).some(arg => arg === '--help' || arg === '-h')) { console.log(USAGE); process.exit(0) }
 /**
  * The computer this Agent runs on, to publish a service from it (link_services with device "here"): linxiq running
  * here, signed in to the Agent's server; else, on a Linux computer without it (a cloud sandbox, a server), one this Agent
@@ -2543,6 +2592,12 @@ else if (command === 'replace-device') {
   console.log('已将本机绑定到设备 ' + result.physicalDeviceId)
 }
 else if (command === 'start') await start()
+else if (command === 'plugin') {
+  try {
+    await runPluginCli({ args:process.argv.slice(3), home, agentName, withController, controllerServer:readSettings()?.controller?.server,
+      invoke:(action,params) => requestControl('plugins',{action,params},baseHome,180_000) })
+  } catch (error) { console.error(error.message); process.exitCode = 1 }
+}
 else if (command === 'session-host') await sessionHost()
 else if (command === 'status') await status()
 else if (command === 'daemon') await supervise({ home, args: process.argv.slice(3) })
