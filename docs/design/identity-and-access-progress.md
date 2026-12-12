@@ -55,6 +55,8 @@
 
 12-12 用户说“修复目前发现的所有问题，能通过技术手段解决的都通过技术手段解决”。逐条结果：
 
+上线和真机验证（12-12）：服务端 trust-3ad7233 和 Worker 已上杭州，rc.30 已装 MacBook、HOME-PC。在 HOME-PC 发布临时服务实测：发布记录写着“HOME-PC，由 Agent Claude Code 发布”（第 4 条）；从 Mac 经 Agent 调用记成那个 Agent（第 1 条）；移除后马上带令牌访问回 404（第 6 条）；HOME-PC 的刷新已绑定 TPM 钥匙（第 7 条）。Agent 名字一开始显示成主机名（“pengpengdadeMacBook-Pro 上的 Claude Code”），因为早先登记的 Agent 没有硬件 ID，已改成先看它借登录的那台电脑的设备组（linxiq-remote aa6fc44，待部署）。Mac 自我更新的准备步骤（挂载、验签、比对证书、拷到旁边）用真的 rc.30 DMG 在这台 Mac 上演练通过。
+
 | # | 问题 | 结果 | 提交 |
 |---|---|---|---|
 | 1 | Agent 经电脑调用服务，服务那边只记电脑 | 已修：换服务令牌时带上 Agent（linxiq_actor），令牌的 act、Worker 断言的 a、电脑的调用记录都写那个 Agent | linxiq-remote 0d7f659；linxiq 99e0693 |
