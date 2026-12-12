@@ -2172,6 +2172,7 @@ async function withController(fn) {
   const link = await controller()
   timing('controller started')
   try { await fn(link) } catch (error) { console.error(error.message); process.exitCode = 1 } finally { await link.close() }
+  await ServerCredentialStore.settled?.(5_000)
   process.exit(process.exitCode ?? 0)
 }
 
@@ -2823,6 +2824,9 @@ else if (command === 'mcp') {
     preview?.close()
     await link?.close()
   }
+  // A refresh in progress (rotating this Agent's tokens) finishes first: killed halfway, the new tokens would be lost
+  // and the next process of this Agent would refresh with a spent one (the Server then ends all its sign-ins).
+  await ServerCredentialStore.settled?.(5_000)
   process.exit(0)
 }
 else if (command === 'devices') await withController(async link => {

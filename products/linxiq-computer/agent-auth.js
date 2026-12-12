@@ -8,8 +8,10 @@
  * has linxiq on this computer sign the Agent in again (no password) and is tried once more.
  */
 
-/** Server answers that mean an Agent's sign-in no longer works: it has to sign in again. */
-export const AGENT_AUTH_LOST = new Set(['ACCOUNT_AUTH_REQUIRED', 'AUTH_REQUIRED', 'AUTH_INVALID', 'TOKEN_EXPIRED', 'DEVICE_REVOKED', 'DEVICE_OWNERSHIP_REQUIRED', 'SERVER_CREDENTIALS_BUSY'])
+/** Server answers that mean an Agent's sign-in no longer works: it has to sign in again. Not SERVER_CREDENTIALS_BUSY:
+ * another process of this computer is refreshing the same sign-in (an abandoned lock is taken over), and signing in
+ * again would not help. */
+export const AGENT_AUTH_LOST = new Set(['ACCOUNT_AUTH_REQUIRED', 'AUTH_REQUIRED', 'AUTH_INVALID', 'TOKEN_EXPIRED', 'DEVICE_REVOKED', 'DEVICE_OWNERSHIP_REQUIRED'])
 
 export const authLost = error => AGENT_AUTH_LOST.has(error?.code) || AGENT_AUTH_LOST.has(String(error?.message ?? '').trim())
 
