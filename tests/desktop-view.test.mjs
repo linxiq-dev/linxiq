@@ -338,3 +338,29 @@ test('the video checks the address the control link reaches first; relay candida
   assert.equal(holdsCandidate('', '192.168.1.2', true), true, 'the end waits behind the held ones')
   assert.equal(holdsCandidate('', '192.168.1.2', false), false)
 })
+
+test('the device list someone looks at asks its computers to have their screen ready; the tray\'s background reads do not', async t => {
+  const rows = [{ name: 'pc', deviceId: 'pc', platform: 'win32', online: true }]
+  const asked = []
+  const link = {
+    listed: async () => rows, connections: new Map(),
+    connect(deviceId) {
+      const pending = Promise.resolve({ client: { rpc: async method => { asked.push(method); return {} } } })
+      this.connections.set(deviceId, pending)
+      return pending
+    },
+  }
+  const previous = process.env.LINXIQ_VIEW_BIN
+  process.env.LINXIQ_VIEW_BIN = join(tmpdir(), 'no-such-linxiq-view') // no window started here
+  t.after(() => { if (previous === undefined) delete process.env.LINXIQ_VIEW_BIN; else process.env.LINXIQ_VIEW_BIN = previous })
+  const background = createDesktopViewer({ controller: async () => link, name: 'viewer' })
+  await background.peers({ background: true })
+  await delay(10)
+  assert.deepEqual(asked.filter(method => method === 'deviceTools/screenRtcFeatures'), [], 'the tray polling every 2 s asks nothing')
+  const looking = createDesktopViewer({ controller: async () => link, name: 'viewer' })
+  await looking.peers()
+  await delay(10)
+  await looking.peers()
+  await delay(10)
+  assert.deepEqual(asked.filter(method => method === 'deviceTools/screenRtcFeatures'), ['deviceTools/screenRtcFeatures'], 'once a minute')
+})

@@ -201,6 +201,8 @@ export function createScreenHost({ screens, name, filesAllowed = () => false, on
       // The remote window's 屏幕 and 画质 menus: which display, and the quality preset (screen-engine.js SCREEN_QUALITY).
       try {
         const opened = await send({ action: 'open', offer, iceServers, trickle: trickle === true, inlineCandidates: request.inlineCandidates === true, officeProfile: request.officeProfile === true, source: 'desktop', environment: {},
+          // How often this viewer says it is there (viewers since 0.10.22-rc.33): its stream ends after three missed.
+          ...(Number.isFinite(request.keepaliveMs) ? { keepaliveMs: request.keepaliveMs } : {}),
           ...(request.iceTcp === false ? { iceTcp: false } : {}),
           // On the LAN (viewers before lan said so with iceTcp: false alone): the stream starts at its ceiling.
           ...(request.lan === true || request.iceTcp === false ? { lan: true } : {}),

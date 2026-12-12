@@ -67,7 +67,7 @@ import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, grantedTool, 
 import { createConnectors } from './connectors.js'
 import { localCapabilities } from './computer/capabilities.js'
 import { closeOperations } from './computer/operations.js'
-import { setScreenAddresses, warmScreenStandby } from './computer/screen-engine.js'
+import { setScreenAddresses } from './computer/screen-engine.js'
 import { createIceAddresses } from './ice-addresses.js'
 import { mcpServer, MCP_PROTOCOL_VERSION } from './mcp.js'
 import { LinkController } from '../../core/sdk/remote-controller/index.js'
@@ -797,9 +797,8 @@ async function start() {
   // A service install: the session host in the person's session starts what needs their desktop, and serves the tray.
   const sessions = SERVICE ? await createSessionLink({ linkFile: join(home, 'service', 'session-link.json'), log: line => console.log(line) }) : null
   if (sessions) useDesktopLauncher({ spawn: sessions.spawn, session: options => sessions.host(options), call: sessions.call })
-  // A screen helper started ahead with its plugins loaded, so a viewer need not wait for them (screen-engine.js). Tried
-  // again later: a service's screen host comes up a few seconds after the runtime.
-  for (const delay of [3_000, 15_000, 60_000]) setTimeout(() => warmScreenStandby(), delay).unref()
+  // A screen helper with its plugins loaded is started ahead when a viewer lists this computer or opens it, and let go
+  // ten minutes after (screen-engine.js warmScreenStandby): not at start, holding a process and an encoder session.
   // What it opens for the person to keep (a browser window): the service starts it, outside the session host's job, so it
   // stays open when linxiq restarts (windows/service: home\service\launch). The service picks it up within 2 s.
   if (sessions) useKeptLauncher((file, args) => {
@@ -2017,7 +2016,7 @@ async function start() {
       return { surface: 'viewer' }
     },
     desktopWindow: ({ tab } = {}) => desktopWindow.show(tab),
-    peers: () => viewer.peers(),
+    peers: params => viewer.peers(params ?? {}),
     replaceDevice: ({ deviceId, password: secret } = {}) => changeAccount(async () => {
       if (typeof deviceId !== 'string' || !deviceId || deviceId.length > 256 || (secret !== undefined && (typeof secret !== 'string' || !secret || secret.length > 1024))) {
         throw new Error('请选择要替换的离线设备')

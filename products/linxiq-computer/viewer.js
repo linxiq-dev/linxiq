@@ -42,7 +42,8 @@ const LISTED_ONLINE_MS = 5 * 60_000
 // once a new process has started (about 150 ms). One is kept for this long after the last sign someone may open a
 // computer (the device list read, a remote window closed); it holds about 150 MB while it waits.
 // LINXIQ_VIEW_STANDBY=0 starts every window when it is opened.
-const STANDBY_MS = 5 * 60_000
+/** The standby window is kept while the device window was open in the last ten minutes (or a computer opened). */
+const STANDBY_MS = 10 * 60_000
 // Links opened as the device list is read, to the computers most likely opened next: this account's own ones online, the
 // most recently viewed first. Opening one then skips the link (some 200–300 ms on a LAN, more over the Internet): the
 // Host shows nothing for a link alone, and links are kept once open anyway. A computer is linked ahead at most once a
@@ -55,7 +56,10 @@ const LINK_AHEAD_RETRY_MS = 60_000
 const LINK_CHECK_MS = 5_000
 const LINK_CHECK_TIMEOUT_MS = 1_500
 const LINK_DEAD = new Set(['RPC_TIMEOUT', 'TRANSPORT_CLOSED', 'CLIENT_CLOSED'])
-const KEEPALIVE_MS = 10_000
+/** How often a computer in the device list is asked to have its screen ready (readyAhead). */
+const READY_AHEAD_MS = 60_000
+/** A view tells the computer it is there this often; the computer ends a stream not heard from in three (screen-engine.js). */
+const KEEPALIVE_MS = 3_000
 /** How long the video's candidates other than the control link's direct address wait (remoteCandidate). */
 const PREFER_MS = 300
 
@@ -190,9 +194,10 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
   }
 
   const aheadAt = new Map() // device ID → when it was last linked ahead
+  const readyAt = new Map() // device ID → when it was last asked to have its screen ready
   const checked = new Map() // device ID → when its kept link was last checked
   let iceAhead // the runtime whose video ICE servers are being fetched ahead
-  function linkAhead(link, devices) {
+  function linkAhead(link, devices, { ready = false } = {}) {
     if (process.env.LINXIQ_VIEW_LINK_AHEAD === '0' || typeof link.connect !== 'function' || !link.connections) return
     const seen = device => (recent(device.physicalDeviceId ?? device.deviceId) ?? recent(device.deviceId))?.at ?? 0
     // Not someone else's computer (shared or assisted): a link kept ahead would keep an assistance from ending when idle.
@@ -202,7 +207,17 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
       const kept = link.connections.get(deviceId)
       if (kept) checkLink(link, deviceId, kept)
       else connectAhead(link, deviceId)
+      // Someone is looking at the device list: each likely computer has its screen ready for ten minutes (its standby
+      // stream, screen-engine.js), asked at most once a minute. Computers nobody lists keep no standby.
+      if (ready) readyAhead(deviceId, link.connections.get(deviceId))
     }
+  }
+
+  /** On the link kept (or being opened) ahead, never one more. */
+  function readyAhead(deviceId, kept) {
+    if (!kept || process.env.LINXIQ_VIEW_STANDBY === '0' || Date.now() - (readyAt.get(deviceId) ?? -Infinity) < READY_AHEAD_MS) return
+    readyAt.set(deviceId, Date.now())
+    void kept.then(remote => remote.client.rpc('deviceTools/screenRtcFeatures', { request: {} }, undefined, { timeoutMs: 5_000 })).catch(() => {})
   }
 
   function connectAhead(link, deviceId) {
@@ -229,12 +244,16 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     })
   }
 
-  async function peers() {
-    // The device list is read: a computer may be opened from it.
-    prepareWindow()
+  /**
+   * `background`: the tray's reads every 2 s (its menu's recent computer), not someone looking at the device list: they
+   * keep no standby window, and the computers listed are not asked to have their screen ready.
+   */
+  async function peers({ background = false } = {}) {
+    // The device list is read in the device window: a computer may be opened from it.
+    if (!background) prepareWindow()
     const link = await controller()
     const devices = await retry(() => link.listed())
-    linkAhead(link, devices.filter(eligible))
+    linkAhead(link, devices.filter(eligible), { ready: !background })
     return devices.filter(eligible)
       .map(device => ({ deviceId: device.deviceId, name: device.name, platform: device.platform, online: device.online === true,
         organizationShare: device.organizationShare, needsUpgrade: device.needsUpgrade, physicalDeviceId: device.physicalDeviceId,
@@ -600,7 +619,7 @@ class Session {
   /** The window's offer answered by the remote dsh-screen, then its input channel and who holds the screen. */
   async openVideo(sdp, generation, { display, quality } = {}) {
     const stale = () => generation !== (this.generation ?? 0) || this.closed
-    const opened = await this.rpc('screenRtcOpen', { viewId: this.viewId, offer: { type: 'offer', sdp }, owner: this.videoOwner, previousOwner: this.previousOwner, iceServers: this.iceServers, trickle: this.trickle, inlineCandidates: true, officeProfile: process.env.LINXIQ_OFFICE_PROFILE === '1',
+    const opened = await this.rpc('screenRtcOpen', { viewId: this.viewId, offer: { type: 'offer', sdp }, owner: this.videoOwner, previousOwner: this.previousOwner, iceServers: this.iceServers, trickle: this.trickle, inlineCandidates: true, officeProfile: process.env.LINXIQ_OFFICE_PROFILE === '1', keepaliveMs: KEEPALIVE_MS,
       ...(this.videoUdp ? { iceTcp: false, lan: true } : {}),
       ...(typeof display === 'string' ? { display } : {}), ...(typeof quality === 'string' ? { quality } : {}) })
     if (stale()) return

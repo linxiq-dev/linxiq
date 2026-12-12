@@ -341,11 +341,22 @@ let standby = null
 let standbyTimer = null
 let standbyEpoch = 0 // closeScreenStandby cancels the refills planned before it
 const STANDBY_REFILL_MS = 1_500
+/** A standby is kept this long after a viewer last asked for it (its device list open there, or a view): then let go. */
+const STANDBY_KEEP_MS = 10 * 60_000
+let standbyWanted = -Infinity
+let standbyExpiry = null
 const sessionKey = () => JSON.stringify(desktopSession({ screen: true }) ?? null)
 
-/** Start the standby now (on a host, at start and when a viewer asks what video it supports). Never throws. */
+/**
+ * Start the standby now, when a viewer asks what video it supports (it lists this computer, or is about to open it),
+ * and keep it STANDBY_KEEP_MS from then: nobody looking, no stream process and no encoder session held. Never throws.
+ */
 export function warmScreenStandby(binary = screenEngineBinary()) {
   if (!binary || process.env.LINXIQ_SCREEN_STANDBY === '0') return false
+  standbyWanted = Date.now()
+  clearTimeout(standbyExpiry)
+  standbyExpiry = setTimeout(() => { if (Date.now() - standbyWanted >= STANDBY_KEEP_MS) closeScreenStandby() }, STANDBY_KEEP_MS)
+  standbyExpiry.unref?.()
   if (standby) {
     // One started before the desktop session changed (or before a service's screen host came up) is replaced.
     if (standby.binary === binary && standby.session === sessionKey() && standby.proc.child.exitCode === null) return false
@@ -362,7 +373,8 @@ export function warmScreenStandby(binary = screenEngineBinary()) {
 function refillStandby(binary, taken) {
   clearTimeout(standbyTimer)
   const epoch = standbyEpoch
-  const refill = () => { if (epoch !== standbyEpoch) return; clearTimeout(standbyTimer); warmScreenStandby(binary) }
+  // Refilled only while one is wanted (a viewer asked in the last STANDBY_KEEP_MS).
+  const refill = () => { if (epoch !== standbyEpoch || Date.now() - standbyWanted >= STANDBY_KEEP_MS) return; clearTimeout(standbyTimer); warmScreenStandby(binary) }
   standbyTimer = setTimeout(refill, STANDBY_REFILL_MS)
   standbyTimer.unref?.()
   if (taken) taken.onStreamUp = refill
@@ -392,6 +404,7 @@ function takeStandby(binary, environment, key) {
 export function closeScreenStandby() {
   standbyEpoch++
   clearTimeout(standbyTimer)
+  clearTimeout(standbyExpiry)
   const ready = standby
   standby = null
   try { ready?.proc.child.stdin.end() } catch { /* gone */ }
@@ -417,7 +430,7 @@ export const SCREEN_QUALITY = {
 const officeBalanced = { fps: 30, maxWidth: 2560, startKbps: 4000, maxKbps: 12000 }
 const encoderPreference = environment => (environment.DSH_SCREEN_ENCODER ?? process.env.DSH_SCREEN_ENCODER)?.trim() || undefined
 
-export async function openScreenStream({ offer, iceServers = [], environment = {}, fps: askedFps, maxWidth: askedWidth, startKbps: askedStart, minKbps = 300, maxKbps: askedMax, sourceKind = 'desktop', trickle = false, inlineCandidates = false, officeProfile = false, quality, display, organization = false, exchangeFiles = true, iceTcp = true, lan = false } = {}, binary = screenEngineBinary()) {
+export async function openScreenStream({ offer, iceServers = [], environment = {}, fps: askedFps, maxWidth: askedWidth, startKbps: askedStart, minKbps = 300, maxKbps: askedMax, sourceKind = 'desktop', trickle = false, inlineCandidates = false, officeProfile = false, quality, display, organization = false, exchangeFiles = true, iceTcp = true, lan = false, keepaliveMs } = {}, binary = screenEngineBinary()) {
   if (!binary) throw new Error('The screen streaming driver (dsh-screen) is not installed')
   if (!offer || offer.type !== 'offer' || typeof offer.sdp !== 'string' || offer.sdp.length > 100_000) throw new Error('Invalid WebRTC offer')
   if (streams.size >= LIMIT) throw new Error('Too many video streams')
@@ -446,7 +459,10 @@ export async function openScreenStream({ offer, iceServers = [], environment = {
   const steps = { addresses: since() }
   const item = { proc, seen: Date.now(), error: null, heartbeat: null, candidates: [], organization, exchangeFiles }
   streams.set(id, item); proc.peers.add(id)
-  item.heartbeat = setInterval(() => { if (Date.now() - item.seen > IDLE_MS) stop(id) }, 10_000); item.heartbeat.unref()
+  // A viewer that says how often it keeps the stream alive is gone after three of those missed (at least 6 s): its
+  // stream and, the last one, its process end within 10 s. Older viewers (every 10 s) keep the minute.
+  const idle = Number.isFinite(keepaliveMs) && keepaliveMs > 0 ? Math.min(IDLE_MS, Math.max(6_000, 3 * keepaliveMs)) : IDLE_MS
+  item.heartbeat = setInterval(() => { if (Date.now() - item.seen > idle) stop(id) }, idle < IDLE_MS ? 1_000 : 10_000); item.heartbeat.unref()
   try {
     const answer = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`The screen streaming driver did not answer in time${proc.stderr?.trim() ? ` (${proc.stderr.trim().split('\n').slice(-3).join(' ')})` : ''}`)), OPEN_TIMEOUT_MS)

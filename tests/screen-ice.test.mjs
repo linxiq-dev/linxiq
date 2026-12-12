@@ -127,3 +127,30 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('a viewer that says it keeps the stream alive every few seconds is let go soon after it stops',
+  { skip: process.platform === 'win32' && 'the helper fixture uses a POSIX shebang' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'linxiq-screen-idle-test-'))
+  const binary = join(dir, 'screen')
+  await writeFile(binary, `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('dsh-screen 0.12.1'); process.exit() }
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line)
+  if (m.offer) console.log(JSON.stringify({ type: 'answer', peer: m.peer, sdp: 'test', multiPeer: true, trickle: true }))
+})
+`, { mode: 0o700 })
+  setScreenAddresses(async () => [])
+  closeScreenStreams() // the streams the tests before left
+  try {
+    const kept = await openScreenStream({ offer: { type: 'offer', sdp: 'test' }, sourceKind: 'desktop', trickle: true, keepaliveMs: 1_000 }, binary)
+    const old = await openScreenStream({ offer: { type: 'offer', sdp: 'test' }, sourceKind: 'desktop', quality: 'smooth', trickle: true }, binary)
+    await new Promise(resolve => setTimeout(resolve, 3_500))
+    assert.equal((await screenStreamOperation({ id: kept.id, action: 'keepalive' })).active, true, 'kept alive')
+    await new Promise(resolve => setTimeout(resolve, 7_500))
+    assert.throws(() => screenStreamOperation({ id: kept.id, action: 'keepalive' }), /expired/, 'not heard from for three of its keepalives (6 s at least): ended')
+    assert.equal((await screenStreamOperation({ id: old.id, action: 'keepalive' })).active, true, 'an older viewer keeps the minute')
+  } finally {
+    closeScreenStreams()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

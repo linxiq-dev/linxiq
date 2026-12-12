@@ -354,7 +354,8 @@ fn poll_peers(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()
         if exiting { return; }
         // The runtime asks the Server at most every 15 s; asking it here is cheap.
         // Keep the directory off the HUD's status poll so a network round trip cannot delay it.
-        let peers = if running { ask(&p.home, "peers", json!({})) } else { None };
+        // In the background: these reads keep no standby window and ask no computer to have its screen ready (viewer.js).
+        let peers = if running { ask(&p.home, "peers", json!({ "background": true })) } else { None };
         shared.lock().unwrap().peers = peers;
         if wake.send_event(()).is_err() { return }
         thread::sleep(Duration::from_secs(2));
