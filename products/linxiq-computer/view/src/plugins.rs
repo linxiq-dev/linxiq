@@ -8,6 +8,7 @@ use egui::{Align, Layout, RichText, Ui};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 
 type Action = (&'static str, Value);
 type Bindings = BTreeMap<(String, String), bool>;
@@ -29,6 +30,37 @@ fn title(item: &Value) -> &str {
 fn find<'a>(items: &'a Value, id: &str) -> Option<&'a Value> {
     array(items).iter().find(|v| text(v, "id") == id)
 }
+fn caption(label: &str, id: &str) -> String {
+    if label.is_empty() || label == id {
+        id.to_owned()
+    } else {
+        format!("{label}（{id}）")
+    }
+}
+fn peer_caption(state: &Value, id: &str) -> String {
+    caption(
+        find(&state["peers"]["items"], id).map_or("", |item| text(item, "name")),
+        id,
+    )
+}
+fn conversation_caption(data: &Value, account_id: &str, chat_id: &str) -> (String, String) {
+    let account = find(&data["accounts"], account_id);
+    let chat = account.and_then(|item| find(&item["resources"], chat_id));
+    (
+        caption(account.map_or("", |item| text(item, "label")), account_id),
+        caption(chat.map_or("", |item| text(item, "label")), chat_id),
+    )
+}
+fn display_time(value: &str) -> String {
+    if let Some((date, time)) = value
+        .strip_suffix('Z')
+        .and_then(|value| value.split_once('T'))
+    {
+        format!("{date} {} UTC", time.split('.').next().unwrap_or(time))
+    } else {
+        value.to_owned()
+    }
+}
 fn binding_rows(bindings: &Bindings) -> Vec<Value> {
     bindings
         .iter()
@@ -38,6 +70,36 @@ fn binding_rows(bindings: &Bindings) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn read_bindings(data: &Value) -> Bindings {
+    array(&data["bindings"])
+        .iter()
+        .map(|b| {
+            (
+                (
+                    text(b, "accountId").to_owned(),
+                    text(b, "resourceId").to_owned(),
+                ),
+                b["receiveEvents"] == true,
+            )
+        })
+        .collect()
+}
+
+fn discovered(data: &Value) -> BTreeSet<(String, String)> {
+    array(&data["accounts"])
+        .iter()
+        .flat_map(|a| {
+            array(&a["resources"])
+                .iter()
+                .map(move |r| (text(a, "id").to_owned(), text(r, "id").to_owned()))
+        })
+        .collect()
+}
+
+fn read_only_window(account: &Value, resource: &Value) -> bool {
+    account["status"] == "window_read_only" || resource["kind"] == "window_read_only"
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,191 +115,267 @@ enum Tab {
 #[derive(Default)]
 struct Editor {
     plugin: String,
+    version: String,
     original: Bindings,
     selected: Bindings,
     query: String,
-    loaded: bool,
+    snapshot: Option<Arc<Value>>,
+    known: BTreeSet<(String, String)>,
+    read_only: BTreeSet<(String, String)>,
+    preparing_save: bool,
+    conflicts: usize,
 }
 impl Editor {
     fn load(&mut self, data: &Value) {
-        self.original = array(&data["bindings"])
+        let latest = read_bindings(data);
+        let mut selected = latest.clone();
+        self.conflicts = 0;
+        for key in self
+            .original
+            .keys()
+            .chain(self.selected.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            let before = self.original.get(key);
+            let wanted = self.selected.get(key);
+            if before == wanted {
+                continue;
+            }
+            let current = latest.get(key);
+            if current == before {
+                if let Some(events) = wanted {
+                    selected.insert(key.clone(), *events);
+                } else {
+                    selected.remove(key);
+                }
+            } else if current != wanted {
+                self.conflicts += 1;
+            }
+        }
+        self.read_only = array(&data["accounts"])
             .iter()
-            .map(|b| {
-                (
-                    (
-                        text(b, "accountId").to_owned(),
-                        text(b, "resourceId").to_owned(),
-                    ),
-                    b["receiveEvents"] == true,
-                )
+            .flat_map(|account| {
+                array(&account["resources"])
+                    .iter()
+                    .filter_map(move |resource| {
+                        read_only_window(account, resource).then(|| {
+                            (
+                                text(account, "id").to_owned(),
+                                text(resource, "id").to_owned(),
+                            )
+                        })
+                    })
             })
             .collect();
-        self.selected = self.original.clone();
-        self.loaded = true;
+        for key in &self.read_only {
+            if let Some(receive) = selected.get_mut(key) {
+                *receive = false;
+            }
+        }
+        self.original = latest;
+        self.selected = selected;
+        self.known = discovered(data);
+        self.snapshot = Some(Arc::new(data.clone()));
+    }
+
+    fn unavailable_selections(&self) -> usize {
+        self.selected
+            .iter()
+            .filter(|(key, events)| {
+                !self.known.contains(*key)
+                    && self
+                        .original
+                        .get(*key)
+                        .is_none_or(|before| **events && !*before)
+            })
+            .count()
+    }
+
+    fn prepared_binding(&self) -> Option<Action> {
+        (self.original != self.selected
+            && self.conflicts == 0
+            && self.unavailable_selections() == 0)
+            .then(|| {
+                (
+                    "bind",
+                    json!({"id": self.plugin, "resources": binding_rows(&self.selected)}),
+                )
+            })
+    }
+
+    fn changes_summary(&self) -> String {
+        let empty = Value::Null;
+        let data = self.snapshot.as_deref().unwrap_or(&empty);
+        let changes = self
+            .original
+            .keys()
+            .chain(self.selected.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|key| {
+                let before = self.original.get(key);
+                let after = self.selected.get(key);
+                if before == after {
+                    return None;
+                }
+                let change = match (before, after) {
+                    (_, None) => "取消绑定",
+                    (None, Some(false)) => "绑定",
+                    (None, Some(true)) => "绑定并接收事件",
+                    (_, Some(false)) => "关闭事件接收",
+                    (_, Some(true)) => "开启事件接收",
+                };
+                let (account, chat) = conversation_caption(data, &key.0, &key.1);
+                Some(format!("{change}：{account} / {chat}"))
+            })
+            .collect::<Vec<_>>();
+        let mut lines = changes
+            .iter()
+            .take(12)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if changes.len() > 12 {
+            lines.push_str(&format!("\n另有 {} 项变更。", changes.len() - 12));
+        }
+        lines
     }
     fn row(&mut self, ui: &mut Ui, key: (String, String), name: &str, kind: &str, available: bool) {
-        let mut bound = self.selected.contains_key(&key);
-        let token = key.clone();
-        ui.push_id(token, |ui| {
-            ui.horizontal(|ui| {
-                let colors = Palette::get(ui);
-                let caption = match kind {
-                    "group" => "群聊",
-                    "private" => "私聊",
-                    "visible" => "临时",
-                    "filehelper" => "文件传输",
-                    "official" => "公众号",
-                    _ if !available => "当前不可见",
-                    _ => "",
-                };
-                let mut receive = self.selected.get(&key).copied().unwrap_or(false);
-                let w = (ui.available_width() - 116.0).max(120.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(w, 32.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        if ui
-                            .checkbox(&mut bound, "")
-                            .on_hover_text("允许使用这个会话")
-                            .changed()
-                        {
-                            if bound {
-                                self.selected.insert(key.clone(), false);
-                                receive = false;
-                            } else {
-                                self.selected.remove(&key);
-                                receive = false;
-                            }
-                        }
-                        let label = if name.is_empty() { &key.1 } else { name };
-                        let label_width = (ui.available_width()
-                            - if caption.is_empty() { 6.0 } else { 94.0 })
-                        .max(80.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(label_width, 22.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                let resp = ui
-                                    .add(
-                                        egui::Label::new(RichText::new(label).color(colors.ink))
-                                            .truncate()
-                                            .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_text(format!("{label}\n{}", key.1));
-                                if resp.clicked() {
-                                    bound = !bound;
-                                    if bound {
-                                        self.selected.insert(key.clone(), false);
-                                        receive = false;
-                                    } else {
-                                        self.selected.remove(&key);
-                                    }
-                                }
-                            },
-                        );
-                        if !caption.is_empty() {
-                            panel::chip(
-                                ui,
-                                caption,
-                                if available {
-                                    Tone::Neutral
-                                } else {
-                                    Tone::Warning
-                                },
-                            );
-                        }
-                    },
+        let previous = self.original.get(&key).copied();
+        let selection = self.selected.get(&key).copied();
+        let mut bound = selection.is_some();
+        let read_only = self.read_only.contains(&key);
+        let mut receive = !read_only && selection.unwrap_or_default();
+        let label = if name.is_empty() { &key.1 } else { name };
+        let caption = match kind {
+            "group" => "群聊",
+            "private" | "direct" => "私聊",
+            "visible" => "临时",
+            "filehelper" => "文件传输",
+            "official" => "公众号",
+            _ if !available => "当前不可见",
+            _ => "",
+        };
+        ui.push_id(&key, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            ui.add_enabled(
+                available || bound || previous.is_some(),
+                egui::Checkbox::new(&mut bound, label),
+            )
+            .on_hover_text(format!("{label}\n账号：{}\n会话：{}", key.0, key.1));
+            if !bound {
+                receive = false;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(18.0);
+                if !caption.is_empty() {
+                    panel::chip(
+                        ui,
+                        caption,
+                        if available {
+                            Tone::Neutral
+                        } else {
+                            Tone::Warning
+                        },
+                    );
+                }
+                ui.add_enabled(
+                    !read_only && bound && (available || receive || previous == Some(true)),
+                    egui::Checkbox::new(&mut receive, "接收事件"),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            bound && (available || receive),
-                            egui::Checkbox::new(&mut receive, "接收事件"),
-                        )
-                        .changed()
-                        && bound
-                    {
-                        self.selected.insert(key.clone(), receive);
-                    }
-                });
             });
+            if read_only {
+                ui.weak("仅当前窗口 · 只读，切换后需重新连接。");
+            }
         });
+        if bound {
+            self.selected.insert(key, receive);
+        } else {
+            self.selected.remove(&key);
+        }
     }
     fn draw(
         &mut self,
         ui: &mut Ui,
-        data: &Value,
         plugin: &Value,
         busy: bool,
+        running: bool,
     ) -> (bool, Option<Action>) {
         let mut leave = false;
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
-            if panel::device_action(ui, Icon::Back, "返回", ActionTone::Secondary, !busy).clicked()
+            let back_label = if self.original == self.selected {
+                "返回"
+            } else {
+                "放弃修改"
+            };
+            if panel::device_action(ui, Icon::Back, back_label, ActionTone::Secondary, !busy)
+                .clicked()
             {
                 leave = true
             }
             ui.strong(format!("连接账号  /  {}", title(plugin)));
-            if panel::link_action(
-                ui,
-                "重新检测",
-                ActionTone::Secondary,
-                !busy && self.selected == self.original,
-            )
-            .clicked()
+            if panel::link_action(ui, "重新检测", ActionTone::Secondary, !busy && running).clicked()
             {
                 action = Some(("resources", json!({"id":self.plugin})));
             }
         });
         ui.add_space(5.0);
         ui.weak("只勾选希望接入的会话。接收事件默认关闭，转发目标和正文权限另行设置。");
-        for issue in array(&data["diagnostics"]).iter().filter_map(Value::as_str) {
-            ui.colored_label(Palette::get(ui).warning, issue);
-        }
-        if !self.loaded {
+        let Some(data) = self.snapshot.clone() else {
             if busy {
                 ui.spinner();
             } else {
                 ui.weak("未能获取会话，请重新检测。");
             }
             return (leave, action);
+        };
+        for issue in array(&data["diagnostics"]).iter().filter_map(Value::as_str) {
+            ui.colored_label(Palette::get(ui).warning, issue);
+        }
+        if self.conflicts > 0 {
+            ui.colored_label(
+                Palette::get(ui).warning,
+                format!(
+                    "{} 项会话绑定已在别处更改，已采用最新值。请核对后再保存。",
+                    self.conflicts
+                ),
+            );
         }
         let accounts = array(&data["accounts"]);
-        let known: BTreeSet<_> = accounts
-            .iter()
-            .flat_map(|a| {
-                array(&a["resources"])
-                    .iter()
-                    .map(move |r| (text(a, "id").to_owned(), text(r, "id").to_owned()))
-            })
-            .collect();
-        let missing: Vec<_> = self
+        let missing: BTreeSet<_> = self
             .original
             .keys()
-            .filter(|k| !known.contains(*k))
+            .chain(self.selected.keys())
+            .filter(|key| !self.known.contains(*key))
             .cloned()
             .collect();
+        let unavailable = self.unavailable_selections();
+        if unavailable > 0 {
+            ui.colored_label(
+                Palette::get(ui).warning,
+                "有新选择的会话当前不可见。请打开会话后重新检测，或在下方取消这一选择。",
+            );
+        }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if panel::action(
                 ui,
                 "保存会话",
                 true,
-                !busy && self.original != self.selected,
+                !busy && running && self.original != self.selected && unavailable == 0,
             )
             .clicked()
             {
-                action = Some((
-                    "bind",
-                    json!({"id":self.plugin,"resources":binding_rows(&self.selected)}),
-                ));
+                self.preparing_save = true;
+                action = Some(("resources", json!({"id":self.plugin})));
             }
             ui.weak(format!(
                 "已选择 {} 个，接收事件 {} 个",
                 self.selected.len(),
                 self.selected.values().filter(|v| **v).count()
             ));
-            if !known.is_empty() {
+            if !self.known.is_empty() {
                 let width = ui.available_width().clamp(128.0, 230.0) - 16.0;
                 panel::field(ui, &mut self.query, "搜索会话或标识", width, false, !busy);
             }
@@ -247,7 +385,7 @@ impl Editor {
         }
         let search = self.query.trim().to_lowercase();
         let mut visible = 0;
-        ui.add_enabled_ui(!busy, |ui| {
+        ui.add_enabled_ui(!busy && running, |ui| {
             for a in accounts {
                 let account = text(a, "id");
                 let rows: Vec<_> = array(&a["resources"])
@@ -286,7 +424,7 @@ impl Editor {
                 ui.weak("没有匹配的会话。");
             }
             if !missing.is_empty() {
-                panel::section(ui, "已绑定、当前不可见的会话");
+                panel::section(ui, "当前不可见的会话");
                 panel::card(ui, false, |ui| {
                     for key in missing {
                         let label = format!("{} / {}", key.0, key.1);
@@ -313,6 +451,8 @@ pub struct Plugins {
     confirm: Option<Action>,
     seq: u64,
     pending: Option<u64>,
+    scope_epoch: Option<u64>,
+    local_feedback: Option<&'static str>,
 }
 
 impl Plugins {
@@ -320,10 +460,48 @@ impl Plugins {
         if message["type"] != "state" {
             return;
         }
+        if let Some(epoch) = message["scopeEpoch"].as_u64() {
+            if self
+                .scope_epoch
+                .replace(epoch)
+                .is_some_and(|previous| previous != epoch)
+            {
+                self.pending = None;
+                self.editor = None;
+                self.confirm = None;
+                self.access = access::Access::default();
+                self.targets = targets::Targets::default();
+                self.expanded = None;
+                self.installing = false;
+                self.path.clear();
+                self.picker = None;
+                self.local_feedback = None;
+            }
+        }
         let done = &message["completed"];
         if self.pending.is_some() && done["seq"].as_u64() == self.pending {
             self.pending = None;
             let action = text(done, "action");
+            if action == "resources" {
+                if let Some(editor) = &mut self.editor {
+                    if text(done, "id") == editor.plugin {
+                        let prepare = std::mem::take(&mut editor.preparing_save);
+                        let data = &message["resources"][&editor.plugin];
+                        if done["ok"] == true && data.is_object() {
+                            editor.load(data);
+                            if prepare {
+                                self.confirm = editor.prepared_binding();
+                                if self.confirm.is_none()
+                                    && editor.original == editor.selected
+                                    && editor.conflicts == 0
+                                {
+                                    self.local_feedback = Some("已保存的会话与当前选择一致。");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if done["ok"] == true {
                 self.access.completed(action);
                 self.targets.completed(action);
@@ -331,31 +509,41 @@ impl Plugins {
                     self.path.clear();
                     self.installing = false;
                 }
-                if action == "bind" {
+                if action == "bind"
+                    && self
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| text(done, "id") == editor.plugin)
+                {
                     self.editor = None;
-                }
-                if action == "resources" {
-                    if let Some(editor) = &mut self.editor {
-                        if text(done, "id") == editor.plugin {
-                            let data = &message["resources"][&editor.plugin];
-                            if data.is_object() {
-                                editor.load(data);
-                            }
-                        }
-                    }
                 }
             }
         }
-        if self.editor.as_ref().is_some_and(|e| {
-            !find(&message["status"]["plugins"], &e.plugin).is_some_and(|p| p["enabled"] == true)
+        let status = &message["status"];
+        if self.editor.as_ref().is_some_and(|editor| {
+            match find(&status["plugins"], &editor.plugin) {
+                Some(plugin) => {
+                    plugin["enabled"] != true || text(plugin, "version") != editor.version
+                }
+                None => status["running"] == true || self.scope_epoch.is_none(),
+            }
         }) {
             self.editor = None;
+            if self
+                .confirm
+                .as_ref()
+                .is_some_and(|(action, _)| *action == "bind")
+            {
+                self.confirm = None;
+            }
+            self.local_feedback = Some("插件已停用、移除或更换版本，请重新打开会话绑定。");
         }
         if let Some((action, params)) = &self.confirm {
             if matches!(*action, "approve" | "reject")
                 && find(&message["status"]["pending"], text(params, "id")).is_none()
             {
                 self.confirm = None;
+                self.local_feedback = Some("这项待确认操作已失效，请向主控核对状态。");
             }
         }
         self.state = message;
@@ -369,6 +557,7 @@ impl Plugins {
         if self.busy() {
             return;
         }
+        self.local_feedback = None;
         self.seq += 1;
         self.pending = Some(self.seq);
         emit(
@@ -385,7 +574,14 @@ impl Plugins {
         )
         .clicked()
         {
-            self.send(("refresh", json!({})));
+            if let Some(editor) = self.editor.as_ref().filter(|editor| {
+                self.state["status"]["running"] == true
+                    && find(&self.state["status"]["plugins"], &editor.plugin).is_some()
+            }) {
+                self.send(("resources", json!({"id": editor.plugin})));
+            } else {
+                self.send(("refresh", json!({})));
+            }
         }
         if self.tab == Tab::Library
             && self.editor.is_none()
@@ -441,7 +637,10 @@ impl Plugins {
                 (Tab::Approvals, &approvals),
             ] {
                 if ui
-                    .selectable_label(self.tab == tab, RichText::new(label).size(if compact { 13.0 } else { 14.0 }))
+                    .selectable_label(
+                        self.tab == tab,
+                        RichText::new(label).size(if compact { 13.0 } else { 14.0 }),
+                    )
                     .clicked()
                 {
                     picked = tab;
@@ -449,9 +648,18 @@ impl Plugins {
             }
         });
         if self.tab != picked {
-            self.tab = picked;
-            self.installing = false;
-            self.editor = None;
+            if self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.original != editor.selected)
+            {
+                self.local_feedback = Some("会话选择尚未保存。请先保存，或在向导中放弃修改。");
+            } else {
+                self.tab = picked;
+                self.installing = false;
+                self.editor = None;
+                self.local_feedback = None;
+            }
         }
         ui.add_space(2.0);
         ui.separator();
@@ -465,11 +673,17 @@ impl Plugins {
         } else if let Some(ok) = state["notice"].as_str() {
             ui.colored_label(Palette::get(ui).success, ok);
         }
+        if let Some(feedback) = self.local_feedback {
+            ui.colored_label(Palette::get(ui).warning, feedback);
+        }
         if state["status"]["running"] == false
             && !state["error"].is_string()
             && !state["status"]["plugins"].is_null()
         {
-            ui.weak("插件运行未就绪。请检查本机在线状态、暂停设置和登录状态。");
+            let reason = state["status"]["availabilityMessage"]
+                .as_str()
+                .or_else(|| state["availabilityMessage"].as_str());
+            ui.weak(reason.unwrap_or("插件运行未就绪。请检查本机在线状态、暂停设置和登录状态。"));
         }
         let busy = self.busy();
         let mut requested = None;
@@ -505,11 +719,18 @@ impl Plugins {
         let status = &state["status"];
         let plugins = &status["plugins"];
         if let Some(editor) = &mut self.editor {
-            let item = find(plugins, &editor.plugin)?;
-            let data = &state["resources"][&editor.plugin];
-            let (back, request) = editor.draw(ui, data, item, busy);
+            let Some(item) = find(plugins, &editor.plugin) else {
+                ui.weak("暂时无法读取此插件状态，请刷新后继续。");
+                if panel::action(ui, "返回插件列表", false, !busy).clicked() {
+                    self.editor = None;
+                    self.local_feedback = None;
+                }
+                return None;
+            };
+            let (back, request) = editor.draw(ui, item, busy, status["running"] == true);
             if back {
                 self.editor = None;
+                self.local_feedback = None;
             }
             return request;
         }
@@ -579,7 +800,7 @@ impl Plugins {
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let label = if find(plugins, text(item, "id")).is_some() {
-                                    "更新"
+                                    "切换版本"
                                 } else {
                                     "一键安装"
                                 };
@@ -604,7 +825,7 @@ impl Plugins {
             panel::card(ui, false, |ui| {
                 ui.strong("这台电脑还没有安装插件");
                 ui.weak(if catalog.is_empty() {
-                    "当前客户端没有随附插件。可以从本地安装已签名的插件包。"
+                    "插件目录暂未显示可用条目。可以刷新，或从本地安装已签名的插件包。"
                 } else {
                     "安装后，先启用插件并连接账号，再选择允许主控访问的会话。"
                 });
@@ -659,6 +880,7 @@ impl Plugins {
                             {
                                 self.editor = Some(Editor {
                                     plugin: id.to_owned(),
+                                    version: text(item, "version").to_owned(),
                                     ..Default::default()
                                 });
                                 action = Some(("resources", json!({"id":id})));
@@ -676,6 +898,16 @@ impl Plugins {
                     });
                     if compact {
                         ui.weak(counts);
+                    }
+                    if let Some(problem) =
+                        item["problem"].as_str().filter(|value| !value.is_empty())
+                    {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(problem).color(Palette::get(ui).warning),
+                            )
+                            .wrap(),
+                        );
                     }
                     ui.add_space(2.0);
                     ui.separator();
@@ -725,7 +957,13 @@ impl Plugins {
                             });
                         }
                         ui.horizontal(|ui| {
-                            if panel::link_action(ui, "回滚版本", ActionTone::Secondary, can_act)
+                            if item["canRollback"] == true
+                                && panel::link_action(
+                                    ui,
+                                    "回滚版本",
+                                    ActionTone::Secondary,
+                                    can_act,
+                                )
                                 .clicked()
                             {
                                 action = Some(("rollback", json!({"id":id})));
@@ -778,17 +1016,25 @@ impl Plugins {
             .or_else(|| find(&self.state["catalog"]["items"], id))
             .map(title)
             .unwrap_or(id);
+        let address = || {
+            conversation_caption(
+                &self.state["resources"][text(params, "pluginId")],
+                text(params, "accountId"),
+                text(params, "chatId"),
+            )
+        };
         let (caption, detail, destructive) = match *action {
             "installCatalog" if find(&status["plugins"], id).is_none() => (
                 "安装插件",
                 format!("在这台电脑安装「{plugin}」？安装后需要单独启用和授权。"),
                 false,
             ),
-            "installCatalog" => (
-                "更新插件",
-                format!("更新「{plugin}」将停用当前版本并清除旧绑定、授权和转发规则。"),
-                true,
-            ),
+            "installCatalog" => {
+                let before = find(&status["plugins"], id).map_or("", |p| text(p, "version"));
+                let after =
+                    find(&self.state["catalog"]["items"], id).map_or("", |p| text(p, "version"));
+                ("切换插件版本", format!("「{plugin}」将由 v{before} 切换到目录版本 v{after}。切换后插件会停用，旧绑定、授权和转发规则将被清除。"), true)
+            }
             "install" => (
                 "安装本机插件",
                 format!(
@@ -826,25 +1072,38 @@ impl Plugins {
                         .filter(|k| !e.selected.contains_key(*k))
                         .count()
                 });
-                ("保存会话",format!("「{plugin}」将接入 {} 个会话，其中 {receiving} 个接收事件。取消绑定 {removed} 个会话。取消绑定或关闭事件接收会移除不再适用的授权或转发规则。",rows.len()),removed>0)
+                let changes = self
+                    .editor
+                    .as_ref()
+                    .map_or_else(String::new, Editor::changes_summary);
+                ("保存会话",format!("「{plugin}」将接入 {} 个会话，其中 {receiving} 个接收事件。取消绑定或关闭事件接收会清除相关授权或转发规则。\n\n{changes}",rows.len()),removed>0)
             }
-            "grant" => (
-                "保存授权",
-                format!(
-                    "主控：{}\n插件：{}\n账号：{}\n会话：{}\n权限：{}",
-                    text(params, "peerId"),
-                    text(params, "pluginId"),
-                    text(params, "accountId"),
-                    text(params, "chatId"),
+            "grant" => {
+                let (account, chat) = address();
+                let current = access::find_grant(status, params);
+                let mut detail = format!(
+                    "主控：{}\n插件：{plugin}\n账号：{account}\n会话：{chat}\n权限：{}",
+                    peer_caption(&self.state, text(params, "peerId")),
                     array(&params["scopes"])
                         .iter()
                         .filter_map(Value::as_str)
                         .map(access::scope_name)
                         .collect::<Vec<_>>()
                         .join("，")
-                ),
-                false,
-            ),
+                );
+                if let Some(expiry) = params["expiresAt"].as_str() {
+                    detail.push_str(&format!("\n\n授权有效期仍为 {}。", display_time(expiry)));
+                }
+                (
+                    if current.is_some() {
+                        "更新授权"
+                    } else {
+                        "保存授权"
+                    },
+                    detail,
+                    false,
+                )
+            }
             "revoke" => (
                 "撤销授权",
                 format!(
@@ -854,22 +1113,20 @@ impl Plugins {
                 ),
                 true,
             ),
-            "route" => (
-                "保存转发规则",
-                format!(
-                    "事件：{}\n来源：{} / {}\n目标：{}\n{}",
-                    text(params, "name"),
-                    text(params, "accountId"),
-                    text(params, "chatId"),
-                    text(params, "targetId"),
-                    if params["includeText"] == true {
-                        "将向目标发送消息正文和发送者标识。"
-                    } else {
-                        "只发送事件信息，不转发正文。"
-                    }
-                ),
-                false,
-            ),
+            "route" => {
+                let (account, chat) = address();
+                let target = text(params, "targetId");
+                let destination = target
+                    .strip_prefix("peer:")
+                    .map_or_else(|| target.to_owned(), |peer| peer_caption(&self.state, peer));
+                (
+                    "保存转发规则",
+                    format!("插件：{plugin}\n事件：{}\n账号：{account}\n会话：{chat}\n目标：{destination}\n{}",
+                        text(params, "name"), if params["includeText"] == true { "将向目标发送消息正文和发送者标识。" }
+                        else { "只发送事件信息，不转发正文。" }),
+                    false,
+                )
+            }
             "unroute" => (
                 "删除转发规则",
                 format!("停止投递规则 {id} 后续的事件？"),
@@ -896,7 +1153,7 @@ impl Plugins {
             ),
             "approve" => (
                 "继续本人确认",
-                "请在本机安全确认窗口核对目标和完整正文，完成身份验证后才会提交这一次操作。".into(),
+                "请在本机确认窗口核对目标和完整正文。若插件需要前台操作，请在验证后立即切回获批会话，保持输入框为空并暂停操作。".into(),
                 false,
             ),
             "reject" => ("拒绝操作", "拒绝后，当前操作将失效。".into(), true),
@@ -965,37 +1222,68 @@ fn approvals_panel(ui: &mut Ui, state: &Value, busy: bool) -> Option<Action> {
     if pending.is_empty() {
         panel::card(ui, false, |ui| {
             ui.strong("没有待确认操作");
-            ui.weak("主控请求发送时，先在这里核对完整正文和目标。");
+            ui.weak("主控提交发送申请后，这里会显示目标和正文。仅生成草稿时不会出现在确认列表。");
         });
     }
     for entry in pending {
         let id = text(entry, "id");
+        let plugin_id = text(entry, "pluginId");
+        let plugin = find(&state["status"]["plugins"], plugin_id).map_or(plugin_id, title);
+        let (account, chat) = conversation_caption(
+            &state["resources"][plugin_id],
+            text(entry, "accountId"),
+            text(entry, "chatId"),
+        );
         ui.push_id(id, |ui| {
             panel::card(ui, true, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(format!(
-                        "{}  /  {}",
-                        text(entry, "pluginId"),
-                        text(entry, "chatId")
-                    ));
+                    ui.add(egui::Label::new(RichText::new(plugin).strong()).wrap());
                     panel::chip(ui, "待确认", Tone::Warning);
                 });
-                ui.weak(format!(
-                    "发起端 {}    账号 {}",
-                    text(entry, "peerId"),
-                    text(entry, "accountId")
-                ));
-                ui.add(egui::Label::new(text(entry, "text")).wrap());
-                ui.weak(format!(
-                    "有效期至 {}    编号 {id}",
-                    text(entry, "expiresAt")
-                ));
-                ui.horizontal(|ui| {
-                    let can_act = !busy && state["status"]["running"] == true;
+                for detail in [
+                    format!("主控：{}", peer_caption(state, text(entry, "peerId"))),
+                    format!("账号：{account}"),
+                    format!("会话：{chat}"),
+                ] {
+                    ui.add(egui::Label::new(RichText::new(detail).weak()).wrap());
+                }
+                ui.strong("待发送正文");
+                egui::ScrollArea::vertical()
+                    .id_salt(("plugin-draft", id))
+                    .max_height(152.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(text(entry, "text"))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "有效期至 {} · 编号 {id}",
+                            display_time(text(entry, "expiresAt"))
+                        ))
+                        .weak(),
+                    )
+                    .wrap(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let can_act = !busy
+                        && !id.is_empty()
+                        && !text(entry, "text").is_empty()
+                        && state["status"]["running"] == true;
                     if panel::action(ui, "本人确认", true, can_act).clicked() {
                         result = Some(("approve", json!({"id":id})))
                     }
-                    if panel::link_action(ui, "拒绝", ActionTone::Destructive, !busy).clicked() {
+                    if panel::link_action(
+                        ui,
+                        "拒绝",
+                        ActionTone::Destructive,
+                        !busy && !id.is_empty(),
+                    )
+                    .clicked()
+                    {
                         result = Some(("reject", json!({"id":id})))
                     }
                 });
@@ -1040,6 +1328,7 @@ impl Plugins {
             "connect" => {
                 let mut e = Editor {
                     plugin: "wechat".to_owned(),
+                    version: "1.0.0".to_owned(),
                     ..Default::default()
                 };
                 e.load(&self.state["resources"]["wechat"]);
@@ -1092,5 +1381,206 @@ mod tests {
         p.line(data);
         assert!(p.editor.is_none());
         assert!(!p.busy());
+    }
+
+    #[test]
+    fn resource_refresh_preserves_local_choices_and_adopts_concurrent_changes() {
+        let mut editor = Editor::default();
+        let key = |id: &str| ("a".to_owned(), id.to_owned());
+        let data = json!({
+            "accounts":[{"id":"a","resources":[{"id":"local"},{"id":"same"},{"id":"remote"}]}],
+            "bindings":[{"accountId":"a","resourceId":"same","receiveEvents":false}]
+        });
+        editor.load(&data);
+        editor.selected.insert(key("local"), false);
+        editor.selected.insert(key("same"), true);
+        let mut updated = data.clone();
+        updated["bindings"] = json!([
+            {"accountId":"a","resourceId":"remote","receiveEvents":false}
+        ]);
+        editor.load(&updated);
+        assert_eq!(editor.conflicts, 1);
+        assert_eq!(editor.selected.get(&key("local")), Some(&false));
+        assert_eq!(editor.selected.get(&key("same")), None);
+        assert_eq!(editor.selected.get(&key("remote")), Some(&false));
+        assert!(editor.prepared_binding().is_none());
+        editor.load(&updated);
+        assert!(editor.prepared_binding().is_some());
+        updated["accounts"][0]["resources"] = json!([{"id":"remote"}]);
+        editor.load(&updated);
+        assert_eq!(editor.unavailable_selections(), 1);
+        assert!(editor.prepared_binding().is_none());
+        assert!(editor.selected.contains_key(&key("local")));
+    }
+
+    #[test]
+    fn read_only_window_clears_existing_event_selection() {
+        let mut editor = Editor::default();
+        let data = json!({
+            "accounts":[{"id":"a","status":"window_read_only","resources":[{"id":"x"}]},
+                {"id":"b","resources":[{"id":"y","kind":"window_read_only"}]}],
+            "bindings":[{"accountId":"a","resourceId":"x","receiveEvents":true},
+                {"accountId":"b","resourceId":"y","receiveEvents":true}]
+        });
+        editor.load(&data);
+        assert_eq!(editor.read_only.len(), 2);
+        assert!(editor.selected.values().all(|value| !value));
+        assert_eq!(editor.unavailable_selections(), 0);
+        assert!(editor.prepared_binding().is_some());
+    }
+
+    #[test]
+    fn switching_account_releases_old_pending_operation_and_discards_private_drafts() {
+        let mut plugins = Plugins::default();
+        plugins.preview("connect");
+        plugins.scope_epoch = Some(2);
+        plugins.pending = Some(16);
+        plugins.seq = 16;
+        plugins.confirm = Some(("bind", json!({"id":"example"})));
+        plugins.line(json!({"type":"state","scopeEpoch":3,"status":{"running":false,"plugins":[]},"busy":null}));
+        assert!(!plugins.busy());
+        assert_eq!(plugins.seq, 16);
+        assert!(plugins.editor.is_none());
+        assert!(plugins.confirm.is_none());
+    }
+
+    #[test]
+    fn an_expired_request_closes_its_confirm_dialog_with_explanation() {
+        let mut plugins = Plugins::default();
+        plugins.preview("approval");
+        plugins.confirm = Some(("approve", json!({"id":"demo-126"})));
+        let mut state = plugins.state.clone();
+        state["status"]["pending"] = json!([]);
+        plugins.line(state);
+        assert!(plugins.confirm.is_none());
+        assert!(plugins.local_feedback.is_some());
+    }
+
+    #[test]
+    fn approval_review_shows_the_requested_body_and_only_prepares_the_matching_id() {
+        use egui_kittest::{kittest::Queryable, Harness};
+
+        let mut plugins = Plugins {
+            tab: Tab::Approvals,
+            ..Default::default()
+        };
+        plugins.line(json!({
+            "type":"state","status":{"running":true,"plugins":[{"id":"sample","title":"会话示例"}],"pending":[
+                {"id":"request-id","pluginId":"sample","peerId":"demo-peer","accountId":"demo-account","chatId":"demo-room",
+                    "text":"待核对的发送正文","expiresAt":"2026-12-31T01:00:00Z"}
+            ]},"peers":{"items":[{"id":"demo-peer","name":"工作台"}]}
+        }));
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(346.0, 760.0))
+            .with_context_setup(|ctx| {
+                crate::gfx::install_panel_fonts(ctx);
+                panel::configure(ctx);
+            })
+            .build_ui_state(|ui, plugins: &mut Plugins| plugins.draw(ui), plugins);
+        harness.run_steps(3);
+        let _ = harness.get_by_label("待核对的发送正文");
+        harness.get_by_label("本人确认").click();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state().confirm,
+            Some(("approve", json!({"id":"request-id"})))
+        );
+        assert!(
+            harness.state().pending.is_none(),
+            "review does not execute the send"
+        );
+    }
+
+    #[test]
+    fn native_install_enable_and_binding_flow_keeps_unsaved_choices_on_a_changed_resource_list() {
+        use egui_kittest::{kittest::Queryable, Harness};
+
+        let mut plugin = json!({
+            "id":"sample-chat", "title":"会话示例", "version":"1.0.0", "enabled":false,
+            "state":"disabled", "resources":true, "canRollback":false
+        });
+        let mut state = json!({
+            "type":"state", "scopeEpoch":0, "status":{"running":true,"plugins":[]}, "busy":null,
+            "catalog":{"items":[{"id":"sample-chat","title":"会话示例","description":"示例会话","version":"1.0.0","available":true}]}
+        });
+        let mut plugins = Plugins::default();
+        plugins.line(state.clone());
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(346.0, 760.0))
+            .with_context_setup(|ctx| {
+                crate::gfx::install_panel_fonts(ctx);
+                panel::configure(ctx);
+            })
+            .build_ui_state(|ui, plugins: &mut Plugins| plugins.draw(ui), plugins);
+        harness.run_steps(3);
+        harness.get_by_label("一键安装").click();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state_mut().confirm.take(),
+            Some(("installCatalog", json!({"id":"sample-chat"})))
+        );
+        state["catalog"]["items"][0]["installed"] = json!(true);
+        state["status"]["plugins"] = json!([plugin.clone()]);
+        harness.state_mut().line(state.clone());
+        harness.run_steps(3);
+        harness.get_by_label("启用").click();
+        harness.run_steps(3);
+        assert_eq!(
+            harness.state_mut().confirm.take(),
+            Some(("enable", json!({"id":"sample-chat"})))
+        );
+        plugin["enabled"] = json!(true);
+        plugin["state"] = json!("ready");
+        state["status"]["plugins"] = json!([plugin]);
+        harness.state_mut().line(state.clone());
+        harness.run_steps(3);
+        harness.get_by_label("连接账号").click();
+        harness.run_steps(3);
+        let seq = harness.state().pending.expect("resource discovery issued");
+        let resources = json!({"accounts":[{"id":"account","label":"项目账号",
+            "resources":[{"id":"chat","label":"项目测试会话","kind":"group"}]}],"bindings":[]});
+        state["resources"]["sample-chat"] = resources.clone();
+        state["completed"] = json!({"seq":seq,"id":"sample-chat","action":"resources","ok":true});
+        harness.state_mut().line(state.clone());
+        harness.run_steps(3);
+        harness.get_by_label("项目测试会话").click();
+        harness.run_steps(3);
+        harness.get_by_label("保存会话").click();
+        harness.run_steps(3);
+        let seq = harness
+            .state()
+            .pending
+            .expect("save rechecks resource visibility");
+        assert!(harness.state().confirm.is_none());
+        state["completed"]["seq"] = json!(seq);
+        state["resources"]["sample-chat"]["accounts"][0]["resources"] = json!([]);
+        harness.state_mut().line(state.clone());
+        harness.run_steps(3);
+        let editor = harness
+            .state()
+            .editor
+            .as_ref()
+            .expect("keep editor open on disappearance");
+        assert_eq!(editor.unavailable_selections(), 1);
+        assert!(harness.state().confirm.is_none());
+        harness.get_by_label("重新检测").click();
+        harness.run_steps(3);
+        state["completed"]["seq"] = json!(harness.state().pending.unwrap());
+        state["resources"]["sample-chat"] = resources;
+        harness.state_mut().line(state.clone());
+        harness.run_steps(3);
+        harness.get_by_label("保存会话").click();
+        harness.run_steps(3);
+        state["completed"]["seq"] = json!(harness.state().pending.unwrap());
+        harness.state_mut().line(state);
+        assert_eq!(
+            harness.state().confirm,
+            Some((
+                "bind",
+                json!({"id":"sample-chat","resources":[
+                    {"accountId":"account","resourceId":"chat","receiveEvents":false}
+                ]})
+            ))
+        );
     }
 }

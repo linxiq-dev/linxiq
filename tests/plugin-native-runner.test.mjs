@@ -220,6 +220,21 @@ test('stdio resource capabilities stay local and approved bindings survive a plu
   assert.equal(received.at(-1).chatId, 'second')
 })
 
+test('resource discovery can take longer than the stdio initialization timeout', async t => {
+  const { root, store, run } = temporary(t)
+  const slow = fixtureNode.replace("  if (method === 'plugins/resources') send(", `  if (method === 'plugins/resources') {
+    await new Promise(resolve => setTimeout(resolve, 1_500))
+  }
+  if (method === 'plugins/resources') send(`)
+  const source = makePackage(join(root, 'package'), manifest, slow)
+  signPlugin(source, 'fake', privatePem)
+  store.install(source)
+  const states = []
+  const runner = run({ requestTimeoutMs: 1_250, onStatus: value => states.push(value.state) })
+  assert.equal((await runner.resources()).accounts[0].id, 'fake-account')
+  assert.deepEqual(states, ['starting', 'ready'])
+})
+
 const compiler = process.platform === 'win32' && join(process.env.SystemRoot ?? 'C:/Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe')
 test('Windows launches the exact signed native executable without a shell or inherited secrets', {
   skip: !compiler || !existsSync(compiler) || !['x64', 'ia32'].includes(process.arch),

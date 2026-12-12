@@ -1,4 +1,5 @@
 import { isAbsolute, win32 } from 'node:path'
+import { pluginOwnerHint, pluginResourceDiagnostics } from './host.js'
 
 const MAX_BINDINGS = 512
 const labels = {
@@ -11,6 +12,7 @@ const messages = {
   resources: '暂时无法检测账号和会话。请检查插件是否就绪后重试。', install: '安装失败，请检查路径、签名和本机受信公钥。',
   installCatalog: '未能安装插件，请检查本机服务并重试。', bind: '未能保存会话。请重新检测账号和会话后重试。',
   target: '未能新增主控端。请确认标识没有重复，并核对本机设置。',
+  approve: '未能确认执行结果。请凭原操作编号核对，勿重复提交。',
 }
 const invalidRequest = '请求内容无效。'
 const unavailableScope = Symbol('unavailable plugin account scope')
@@ -24,25 +26,46 @@ const tokenEnv = value => typeof value === 'string' && /^LINXIQ_[A-Z0-9_]{1,86}$
 const projection = (value, fields, max = 512) => Array.isArray(value) ? value.filter(isObject).slice(0, max).map(fields) : []
 const names = value => Array.isArray(value) ? value.filter(id).slice(0, 128) : []
 const idFields = (value, fields) => Object.fromEntries(fields.map(key => [key, id(value[key]) ? value[key] : '']))
+const toolName = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value)
+const ownerHintText = value => pluginResourceDiagnostics([value])[0]
+const timestamp = value => typeof value === 'string' && value.length <= 64 && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined
+const approvalErrors = {
+  not_executed: '操作未执行。发起新操作前，请打开目标应用中的获批会话。确认后切回该会话，并暂时停止输入。',
+  unknown: '无法确认操作结果。请在目标应用手动核对，或通过原操作编号查询。请勿重试原操作。',
+}
+const unexecutedHints = {
+  draft_already_present: '输入框已有草稿，插件没有覆盖它。请先在目标应用中处理原草稿。',
+  draft_changed: '输入框内容发生变化，未执行发送。请到目标应用核对当前草稿。',
+  user_input_detected: '检测到键盘或鼠标操作，已停止发送。请先在目标应用核对当前草稿。',
+  target_not_verified: '无法核验账号或会话，操作未执行。请重新连接目标会话。',
+  interactive_desktop_unavailable: '当前桌面不可用，操作未执行。请解锁本机并核对目标应用。',
+  send_target_changed: '账号或目标会话已改变，未执行发送。请在应用内核对目标。',
+  send_surface_busy: '另一个发送操作正在进行，本次操作未执行。',
+  send_cancelled: '操作已取消，未执行发送。请在目标应用核对草稿。',
+}
 
 function safeStatus(status) {
   const diagnostics = status?.diagnostics
   const events = diagnostics?.events
   return {
     running: status?.running === true,
+    ...(ownerHintText(status?.availabilityMessage) && { availabilityMessage: ownerHintText(status.availabilityMessage) }),
     plugins: projection(status?.plugins, value => ({
       id: boundedText(value.id, 64), version: boundedText(value.version, 100), enabled: value.enabled === true,
       title: boundedText(value.title, 128), resources: value.resources === true,
       ...(Number.isSafeInteger(value.manifestVersion) && value.manifestVersion > 0 && { manifestVersion: value.manifestVersion }),
-      state: boundedText(value.state, 32), events: names(value.events),
+      state: boundedText(value.state, 32), events: names(value.events), canRollback: value.canRollback === true,
+      ...(ownerHintText(value.problem) && { problem: ownerHintText(value.problem) }),
       tools: projection(value.tools, tool => ({ name: boundedText(tool.name, 128), scope: boundedText(tool.scope, 128),
-        effect: tool.effect === 'write' ? 'write' : 'read' }), 128),
+        effect: tool.effect === 'write' ? 'write' : 'read', ...(toolName(tool.prepares) && { prepares: tool.prepares }) }), 128),
     })),
-    grants: projection(status?.grants, value => ({ ...idFields(value, ['pluginId', 'peerId', 'accountId', 'chatId']), scopes: names(value.scopes) })),
+    grants: projection(status?.grants, value => ({ ...idFields(value, ['pluginId', 'peerId', 'accountId', 'chatId']), scopes: names(value.scopes),
+      ...(timestamp(value.expiresAt) && { expiresAt: timestamp(value.expiresAt) }) })),
     rules: projection(status?.rules, value => ({ ...idFields(value, ['id', 'pluginId', 'name', 'accountId', 'chatId', 'targetId']),
       includeText: value.includeText === true, hasFilter: Object.hasOwn(value, 'contains') || Object.hasOwn(value, 'senderId') })),
     targets: projection(status?.targets, value => ({ id: boundedText(value.id, 64), type: boundedText(value.type, 32) })),
     pending: projection(status?.pending, value => ({ ...idFields(value, ['id', 'pluginId', 'peerId', 'accountId', 'chatId']),
+      ...(toolName(value.tool) && { tool: value.tool }),
       text: boundedText(value.text, 4096), expiresAt: boundedText(value.expiresAt, 48) })),
     diagnostics: {
       configurationError: !!diagnostics?.error,
@@ -78,8 +101,7 @@ function safeResources(result) {
   }, 64).filter(account => id(account.id))
   return {
     accounts,
-    diagnostics: Array.isArray(result?.diagnostics) ? result.diagnostics.filter(value => typeof value === 'string').slice(0, 32)
-      .map(value => boundedText(value, 240)) : [],
+    diagnostics: pluginResourceDiagnostics(result?.diagnostics),
     bindings: projection(result?.bindings, binding => ({ accountId: binding.accountId, resourceId: binding.resourceId,
       receiveEvents: binding.receiveEvents === true }), MAX_BINDINGS).filter(binding => id(binding.accountId) && id(binding.resourceId)),
   }
@@ -106,7 +128,8 @@ function validParams(action, value) {
     value.sourceDir.length <= 8192 && (isAbsolute(value.sourceDir) || win32.isAbsolute(value.sourceDir)) && !/[\0\r\n]/.test(value.sourceDir)
   if (action === 'grant' || action === 'revoke') {
     const fields = ['pluginId', 'peerId', 'accountId', 'chatId']
-    return sameFields([...fields, 'scopes']) && fields.every(key => id(value[key])) &&
+    const expires = action === 'grant' && Object.hasOwn(value, 'expiresAt')
+    return sameFields([...fields, 'scopes', ...(expires ? ['expiresAt'] : [])]) && (!expires || !!timestamp(value.expiresAt)) && fields.every(key => id(value[key])) &&
       Array.isArray(value.scopes) && value.scopes.length > 0 && value.scopes.length <= 128 && value.scopes.every(id)
   }
   if (action === 'route') {
@@ -129,8 +152,9 @@ function validParams(action, value) {
   return sameFields(['id']) && id(value.id)
 }
 
-function emptyData() {
-  return { status: safeStatus(), catalog: safeCatalog(), peers: safePeers(), resources: {} }
+function emptyData(scope) {
+  return { status: safeStatus(scope === unavailableScope ? { availabilityMessage:pluginOwnerHint('PLUGIN_SIGN_IN') } : undefined),
+    catalog: safeCatalog(), peers: safePeers(), resources: {} }
 }
 
 const project = { status: safeStatus, catalog: safeCatalog, peers: safePeers }
@@ -146,19 +170,19 @@ export function createPluginsPage({ invoke, scope = () => undefined }) {
 
   async function run(action, params) {
     const result = await invoke(action, params)
-    if (result?.ok === false || result?.isError === true) throw new Error('Plugin management operation failed')
+    if (!isObject(result) || result.ok === false || result.isError === true) throw new Error('Plugin management operation failed')
     return result
   }
 
   function open(send) {
-    let data = emptyData(), account = readScope(), generation = 0, closed = false
+    let account = readScope(), data = emptyData(account), generation = 0, closed = false
     let readGeneration = 0, reading, needsFullRefresh = true
     let active, selectedPlugin, notice, error, last, readErrors = {}
 
     function publish(completed) {
       if (closed) return
       const message = {
-        type: 'state', ...data, busy: active?.title ?? null,
+        type: 'state', ...data, busy: active?.title ?? null, scopeEpoch: generation,
         ...(notice && { notice }), ...((error || readErrors.status || readErrors.catalog) &&
           { error: error || readErrors.status || readErrors.catalog }),
         ...(readErrors.peers && { peersError: readErrors.peers }), ...(completed && { completed }),
@@ -183,7 +207,7 @@ export function createPluginsPage({ invoke, scope = () => undefined }) {
       reading = active = selectedPlugin = notice = error = undefined
       needsFullRefresh = true
       readErrors = {}
-      data = emptyData()
+      data = emptyData(account)
       publish()
       return true
     }
@@ -271,7 +295,7 @@ export function createPluginsPage({ invoke, scope = () => undefined }) {
       active = operation
       notice = error = undefined
       if (inspecting) {
-        if (action === 'resources' || selectedPlugin !== params.id) data.resources = {}
+        if (selectedPlugin !== params.id) data.resources = {}
         selectedPlugin = params.id
       }
       publish()
@@ -280,11 +304,15 @@ export function createPluginsPage({ invoke, scope = () => undefined }) {
         result = await run(action, params)
         if (!isLatest()) return
         if (action === 'resources' && selectedPlugin === params.id) data.resources = { [params.id]: safeResources(result) }
-      } catch {
+      } catch (cause) {
         if (!isLatest()) return
         active = undefined
-        error = messages[action] ?? ('未能' + labels[action] + '。请核对填写的信息和本机设置。')
+        error = pluginOwnerHint(cause?.code) ?? messages[action] ?? ('未能' + labels[action] + '。请核对填写的信息和本机设置。')
+        if (action === 'resources' && selectedPlugin === params.id) {
+          data.resources = { [params.id]: safeResources({ bindings:data.resources[params.id]?.bindings, diagnostics:[error] }) }
+        }
         publish(completed(false))
+        if (['approve','reject','bind','remove','rollback'].includes(action)) await refreshPage({ force:true })
         return
       }
 
@@ -295,14 +323,22 @@ export function createPluginsPage({ invoke, scope = () => undefined }) {
           if (selectedPlugin === params.id) data.resources = { [params.id]: safeResources(refreshed) }
         } catch {
           if (!isLatest()) return
-          if (selectedPlugin === params.id) data.resources = {}
+          if (selectedPlugin === params.id) data.resources = { [params.id]: safeResources({ bindings:params.resources }) }
           error = messages.resources
         }
+      }
+      if (action === 'approve' && Object.hasOwn(approvalErrors, result.approvalStatus)) {
+        active = undefined
+        error = result.approvalStatus === 'not_executed' && Object.hasOwn(unexecutedHints, result.approvalReason)
+          ? unexecutedHints[result.approvalReason] : approvalErrors[result.approvalStatus]
+        publish(completed(false))
+        await refreshPage({ force:true })
+        return
       }
       const item = requestId || (action === 'install' && pluginId(result?.id) ? result.id : '')
       if ((changesPlugin.has(action) && selectedPlugin === item) || (action === 'install' && (!item || selectedPlugin === item))) forgetResources()
       active = undefined
-      if (action !== 'resources') notice = '已' + labels[action] + '。'
+      if (action !== 'resources') notice = action === 'approve' && result.approvalStatus === 'verified' ? '已核验该操作成功。' : '已' + labels[action] + '。'
       publish(completed(true, item))
       if (action !== 'resources') await refreshPage({ full: true, force: true })
     }

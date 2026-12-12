@@ -242,10 +242,19 @@ function verifyPackage(source, keys) {
   const pack = readPackage(source)
   const envelope = readSignature(pack)
   const key = keys.get(envelope.keyId)
-  if (!key) throw new Error('Untrusted plugin signing key')
+  if (!key) throw fail('PLUGIN_UNTRUSTED_SIGNER', 'Untrusted plugin signing key')
   const payload = signaturePayload(envelope.keyId, pack.inventory)
   if (!verify(null, payload, key, Buffer.from(envelope.signature, 'base64'))) throw new Error('Invalid plugin package signature')
-  return { ...pack, digest: hash(payload) }
+  // The key ID and files can stay the same across releases signed with different keys.
+  const digest = createHash('sha256').update('linxiq-plugin-revision\0').update(payload).update('\0').update(pack.signature).digest('hex')
+  return { ...pack, digest, legacyDigest: hash(payload), publisher: hash(key.export({ type: 'spki', format: 'der' })) }
+}
+
+function archiveHash(pack) {
+  const entries = new Map(pack.files).set(SIGNATURE_FILE, pack.signature)
+  const digest = createHash('sha256')
+  for (const block of lxpBlocks(entries)) digest.update(block)
+  return digest.digest('hex')
 }
 
 /** Install signed content into immutable revisions and switch the active version atomically. */
@@ -272,8 +281,11 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
       throw error
     }
     const state = json(plainFile(file, 1024, stat))
-    if (!object(state) || !matches(state.current, SHA256) ||
-        (state.previous !== null && !matches(state.previous, SHA256))) throw new Error('Invalid plugin activation state')
+    if (!object(state) || (state.legacyPublisher !== undefined && state.legacyPublisher !== null && !matches(state.legacyPublisher, SHA256)) ||
+        (state.previous !== null && !matches(state.previous, SHA256)) ||
+        (!matches(state.current, SHA256) && !(state.current === null && state.previous === null && matches(state.legacyPublisher, SHA256)))) {
+      throw new Error('Invalid plugin activation state')
+    }
     return state
   }
 
@@ -284,8 +296,26 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
 
   function verifyRevision(id, digest) {
     const pack = verifyPackage(revision(id, digest), keys)
-    if (pack.manifest.id !== id || pack.digest !== digest) throw new Error('Plugin revision does not match activation state')
+    if (pack.manifest.id !== id || (pack.digest !== digest && pack.legacyDigest !== digest)) {
+      throw new Error('Plugin revision does not match activation state')
+    }
     return pack
+  }
+
+  function currentRevision(id, state) {
+    if (!state?.current) return undefined
+    try { return verifyRevision(id, state.current) } catch { return undefined }
+  }
+
+  function legacyOwner(id, state, current) {
+    if (state?.legacyPublisher !== undefined) return state.legacyPublisher
+    if (!current) return null
+    // The previous layout keyed storage by plugin ID. Keep it only when its recorded
+    // revisions can establish a single verified publisher.
+    if (state.previous) {
+      try { if (verifyRevision(id, state.previous).publisher !== current.publisher) return null } catch { return null }
+    }
+    return current.publisher
   }
 
   function mutate(id, change) {
@@ -324,55 +354,110 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
     }
   }
 
-  function resolvePlugin(id) {
+  function resolvedVersion(id, state, pinLegacy = false) {
+    if (!state?.current) return null
+    const pack = verifyRevision(id, state.current)
+    const { manifest, root, publisher } = pack
+    checkPlatform(manifest)
+    const legacyPublisher = legacyOwner(id, state, pack)
+    if (pinLegacy && state.legacyPublisher === undefined) {
+      writeFileAtomic(stateFile(id), JSON.stringify({ ...state, legacyPublisher }))
+    }
+    return { manifest, entry: join(root, manifest.entry), publisher, usesLegacyPaths: legacyPublisher === publisher }
+  }
+
+  function resolvePlugin(id, { pinLegacy = false } = {}) {
     const state = readState(id)
-    if (!state) return null
-    const { manifest, root } = verifyRevision(id, state.current)
-    return { manifest, entry: join(root, manifest.entry) }
+    if (pinLegacy && state?.current && state.legacyPublisher === undefined) {
+      return mutate(id, locked => resolvedVersion(id, locked, true))
+    }
+    return resolvedVersion(id, state)
+  }
+
+  function rollbackRevision(id, state) {
+    if (!state?.previous) throw new Error('No previous plugin revision')
+    const pack = verifyRevision(id, state.previous)
+    checkPlatform(pack.manifest)
+    const current = currentRevision(id, state)
+    if (current && current.publisher !== pack.publisher) throw new Error('Plugin rollback would switch publishers')
+    const legacyPublisher = state.legacyPublisher === undefined ? current?.publisher ?? null : state.legacyPublisher
+    return { manifest: pack.manifest, legacyPublisher }
   }
 
   return {
-    inspect(source) {
-      const { manifest } = verifyPackage(resolve(source), keys)
+    inspect(source, { receipt = false } = {}) {
+      const { manifest, digest } = verifyPackage(resolve(source), keys)
       checkPlatform(manifest)
-      return manifest
+      return receipt ? { manifest, digest } : manifest
     },
-    install(source, { expectedId } = {}) {
+    samePublisher(id, source, expectedDigest) {
+      try {
+        const state = readState(id)
+        if (!state?.current) return false
+        const prior = verifyRevision(id, state.current)
+        const next = verifyPackage(resolve(source), keys)
+        checkPlatform(next.manifest)
+        return next.manifest.id === id && (expectedDigest === undefined || next.digest === expectedDigest) && prior.publisher === next.publisher
+      } catch { return false }
+    },
+    install(source, { expectedId, expectedDigest } = {}) {
       const pack = verifyPackage(resolve(source), keys)
       const { manifest, digest } = pack
       checkPlatform(manifest)
       if (expectedId !== undefined && manifest.id !== checkId(expectedId)) throw new Error('Plugin id does not match expected package')
+      if (expectedDigest !== undefined && digest !== expectedDigest) throw fail('PLUGIN_SOURCE_CHANGED', 'Plugin source changed after inspection')
       return mutate(manifest.id, state => {
+        const previous = currentRevision(manifest.id, state)
+        if (previous?.digest === digest) return manifest
         installRevision(pack)
-        if (state?.current !== digest) {
-          writeFileAtomic(stateFile(manifest.id), JSON.stringify({ current: digest, previous: state?.current ?? null }))
-        }
+        writeFileAtomic(stateFile(manifest.id), JSON.stringify({ current: digest,
+          previous: previous?.publisher === pack.publisher ? state.current : null, legacyPublisher: legacyOwner(manifest.id, state, previous) }))
         return manifest
       })
     },
-    list() {
+    list({ onUnavailable } = {}) {
       directoryPath(states)
       const installed = []
       for (const file of readdirSync(states).sort()) {
         if (extname(file) !== '.json') continue
-        const plugin = resolvePlugin(basename(file, '.json'))
-        if (plugin) installed.push(plugin.manifest)
+        const id = basename(file, '.json')
+        if (!matches(id, PLUGIN_ID) || !packagePath(id)) continue
+        try {
+          const plugin = resolvePlugin(id)
+          if (plugin) installed.push(plugin.manifest)
+        } catch (error) {
+          const code = error.code === 'PLUGIN_UNTRUSTED_SIGNER' ? error.code : 'PLUGIN_INVALID_REVISION'
+          onUnavailable?.(id, { code })
+        }
       }
       return installed
     },
+    matchesArchive(id, sha256) {
+      if (!matches(sha256, SHA256)) return false
+      try {
+        const state = readState(id)
+        if (!state?.current) return false
+        const pack = verifyRevision(id, state.current)
+        checkPlatform(pack.manifest)
+        return archiveHash(pack) === sha256
+      } catch { return false }
+    },
+    canRollback(id) {
+      try { rollbackRevision(id, readState(id)); return true } catch { return false }
+    },
     remove(id) {
       return mutate(id, state => {
-        if (!state) return false
-        unlinkSync(stateFile(id))
+        if (!state?.current) return false
+        const legacyPublisher = legacyOwner(id, state, currentRevision(id, state))
+        if (legacyPublisher) writeFileAtomic(stateFile(id), JSON.stringify({ current: null, previous: null, legacyPublisher }))
+        else unlinkSync(stateFile(id))
         return true
       })
     },
     rollback(id) {
       return mutate(id, state => {
-        if (!state?.previous) throw new Error('No previous plugin revision')
-        const { manifest } = verifyRevision(id, state.previous)
-        checkPlatform(manifest)
-        writeFileAtomic(stateFile(id), JSON.stringify({ current: state.previous, previous: state.current }))
+        const { manifest, legacyPublisher } = rollbackRevision(id, state)
+        writeFileAtomic(stateFile(id), JSON.stringify({ current: state.previous, previous: state.current, legacyPublisher }))
         return manifest
       })
     },
@@ -430,7 +515,7 @@ function awaitSignal(promise, signal) {
 /** Start a trusted plugin's MCP server. Each child gets its own bounded RPC session. */
 export function createPluginRunner({
   entry, manifest, home, configFile, verifyEntry, onEvent, onStatus, bindings = [], requestTimeoutMs = 5_000, callTimeoutMs = 30_000,
-  eventTimeoutMs = 15_000, restartBaseMs = 250, restartMaxMs = 30_000, maxLineBytes = 1024 * 1024,
+  resourceTimeoutMs = 15_000, eventTimeoutMs = 15_000, restartBaseMs = 250, restartMaxMs = 30_000, maxLineBytes = 1024 * 1024,
 }) {
   validateManifest(manifest)
   checkPlatform(manifest)
@@ -453,14 +538,14 @@ export function createPluginRunner({
     LINXIQ_PLUGIN_HOME: workingDirectory,
     LINXIQ_PLUGIN_CONFIG: configFile ? resolve(configFile) : join(workingDirectory, 'config.json'),
   }
-  const limits = [requestTimeoutMs, callTimeoutMs, eventTimeoutMs, restartBaseMs, restartMaxMs]
+  const limits = [requestTimeoutMs, callTimeoutMs, resourceTimeoutMs, eventTimeoutMs, restartBaseMs, restartMaxMs]
   if (limits.some(value => !Number.isSafeInteger(value) || value < 1 || value > 2_147_483_647) ||
       restartMaxMs < restartBaseMs || !Number.isSafeInteger(maxLineBytes) || maxLineBytes < 256 || maxLineBytes > 4 * 1024 * 1024) {
     throw new Error('Invalid plugin runner limits')
   }
   const lifetime = new AbortController()
   const children = new Set()
-  let session, booting, closing, restartTimer, failures = 0, retryAt = 0
+  let session, retiring, booting, closing, restartTimer, failures = 0, retryAt = 0
   let activeBindings = usesResources ? snapshotBindings(bindings) : []
   let bindingWork = Promise.resolve()
 
@@ -474,7 +559,7 @@ export function createPluginRunner({
     retryAt = Date.now() + retryInMs
     restartTimer = setTimeout(() => startSession().catch(() => {}), retryInMs)
     restartTimer.unref()
-    status('backoff', { reason: error.message, retryInMs })
+    status('backoff', { code: error.code, reason: error.message, retryInMs })
   }
 
   function stop(current, error) {
@@ -484,6 +569,7 @@ export function createPluginRunner({
     for (const timer of current.events.values()) clearTimeout(timer)
     current.events.clear()
     if (current.child.exitCode === null && current.child.signalCode === null) {
+      retiring = current.child
       try { current.child.kill('SIGKILL') } catch { /* The process may already be exiting. */ }
     }
     if (current.readyAt && Date.now() - current.readyAt >= restartMaxMs) failures = 0
@@ -502,7 +588,7 @@ export function createPluginRunner({
     current.child.stdin.write(bytes)
   }
 
-  function request(current, method, params, timeoutMs, { signal, onResult } = {}) {
+  function request(current, method, params, timeoutMs, { signal, onResult, stopOnAbort = false } = {}) {
     if (signal?.aborted) return Promise.reject(cancelled())
     if (current.requests.size >= MAX_PENDING) return Promise.reject(fail('PLUGIN_BUSY', 'Too many pending plugin calls'))
     const id = ++current.nextId
@@ -514,8 +600,10 @@ export function createPluginRunner({
         settle(value)
       }
       function abort() {
-        finish(reject, cancelled())
+        const error = stopOnAbort ? fail('PLUGIN_WRITE_UNKNOWN', 'Plugin write was interrupted; its result is unknown') : cancelled()
+        finish(reject, error)
         try { send(current, { method: 'notifications/cancelled', params: { requestId: id, reason: 'Cancelled by the caller' } }) } catch { /* Session is closing. */ }
+        if (stopOnAbort) stop(current, error)
       }
       const timer = setTimeout(() => {
         const error = fail('PLUGIN_TIMEOUT', `Plugin ${method} timed out`)
@@ -585,11 +673,16 @@ export function createPluginRunner({
     const { child } = current
     let pending, length = 0
     const gone = () => stop(current, fail('PLUGIN_UNAVAILABLE', 'Plugin process stopped'))
-    child.once('error', error => {
+    function exited() {
+      gone()
+      if (retiring === child) retiring = undefined
+    }
+    child.on('error', error => {
       stop(current, fail(error.code === 'NO_SESSION' ? 'NO_SESSION' : 'PLUGIN_UNAVAILABLE',
         error.code === 'NO_SESSION' ? 'No signed-in desktop session is available' : 'Plugin process could not start'))
     })
-    child.once('exit', gone)
+    child.once('exit', exited)
+    child.once('close', exited)
     child.stdin.on('error', gone)
     child.stdout.on('error', gone)
     child.stdout.once('end', gone)
@@ -655,7 +748,7 @@ export function createPluginRunner({
   }
 
   async function resourceRequest(current, method, params, options) {
-    const result = await request(current, method, params, requestTimeoutMs, options)
+    const result = await request(current, method, params, method === 'plugins/resources' ? resourceTimeoutMs : requestTimeoutMs, options)
     if (!object(result)) {
       const error = fail('PLUGIN_PROTOCOL', 'Invalid plugin resource response')
       stop(current, error)
@@ -679,6 +772,7 @@ export function createPluginRunner({
       const wait = retryAt - Date.now()
       if (wait > 0) await delay(wait, undefined, { signal: lifetime.signal })
       if (lifetime.signal.aborted) throw lifetime.signal.reason
+      if (retiring) throw fail('PLUGIN_STOPPING', 'Previous plugin process has not exited yet')
       status('starting')
       if (verifyEntry) {
         try {
@@ -760,7 +854,7 @@ export function createPluginRunner({
         name, arguments: args,
         _meta: { 'linxiq.com/caller': caller, 'linxiq.com/approved': approved === true,
           ...(requestId === undefined ? {} : { 'linxiq.com/requestId': requestId }) },
-      }, callTimeoutMs, { signal })
+      }, callTimeoutMs, { signal, stopOnAbort: tool.effect === 'write' })
       if (!object(result) || (!Array.isArray(result.content) && !object(result.structuredContent)) ||
           (result.content !== undefined && !Array.isArray(result.content)) ||
           (result.isError !== undefined && typeof result.isError !== 'boolean')) {

@@ -159,6 +159,29 @@ test('package traversal, linked files and unsigned extra files are rejected', t 
   assert.throws(() => store.install(pkg), /signature/)
 })
 
+test('a retired signing key does not block other installed plugins or expose the old manifest', t => {
+  const { root } = temporarily(t)
+  const older = generateKeyPairSync('ed25519')
+  const directory = join(root, 'store')
+  const old = packageAt(join(root, 'preview'), '1.0.0')
+  const current = packageAt(join(root, 'current'), '1.0.0')
+  writeFileSync(join(current, 'plugin.json'), JSON.stringify({ ...manifest, id: 'current' }))
+  signPlugin(old, 'retired', older.privateKey.export({ type: 'pkcs8', format: 'pem' }))
+  signPlugin(current, 'first', privateKey)
+  const legacy = createPluginStore({ directory, trustedKeys: { ...trustedKeys, retired: older.publicKey.export({ type: 'spki', format: 'pem' }) } })
+  legacy.install(old)
+  legacy.install(current)
+  const store = createPluginStore({ directory, trustedKeys })
+  const blocked = []
+  assert.deepEqual(store.list({ onUnavailable: (...args) => blocked.push(args) }).map(item => item.id), ['current'])
+  assert.deepEqual(blocked, [['fake', { code: 'PLUGIN_UNTRUSTED_SIGNER' }]])
+  assert.throws(() => store.resolve('fake'), { code: 'PLUGIN_UNTRUSTED_SIGNER' })
+  assert.throws(() => store.install(old), { code: 'PLUGIN_UNTRUSTED_SIGNER' })
+  assert.equal(store.canRollback('fake'), false)
+  assert.equal(store.remove('fake'), true)
+  assert.equal(store.resolve('current').manifest.id, 'current')
+})
+
 test('MCP tools respect the signed manifest, approval, metadata and private child environment', async t => {
   process.env.LINXIQ_FAKE_TEST_SECRET = 'host-only-fixture'
   t.after(() => { delete process.env.LINXIQ_FAKE_TEST_SECRET })
@@ -227,4 +250,47 @@ test('oversized stdout and timeouts close the child and recheck package integrit
 test('tool list cannot advertise an unsigned name even when the process signature is valid', async t => {
   const runner = harness(t, {}, server.replace("['fake_read']", "['unsigned_tool']"))
   await assert.rejects(runner.start(), { code: 'PLUGIN_PROTOCOL' })
+})
+
+test('a child that times out before initialize is replaced and subsequently becomes ready', async t => {
+  const states = []
+  const source = server.replace('appendFileSync, readFileSync', 'appendFileSync, existsSync, readFileSync').replace(
+    "  if (method === 'initialize') send(", `  if (method === 'initialize') {
+    const log = join(home, 'boot-attempts')
+    const first = !existsSync(log)
+    appendFileSync(log, process.pid + '\\n')
+    if (first) continue
+  }
+  if (method === 'initialize') send(`,
+  )
+  const runner = harness(t, { requestTimeoutMs: 1_200, onStatus: value => states.push(value) }, source)
+  await assert.rejects(runner.start(), { code: 'PLUGIN_TIMEOUT' })
+  await until(() => states.at(-1)?.state === 'ready')
+  const attempts = readFileSync(join(runner.home, 'boot-attempts'), 'utf8').trim().split('\n').map(Number)
+  assert.equal(attempts.length, 2)
+  assert.throws(() => process.kill(attempts[0], 0), { code: 'ESRCH' })
+  assert.ok(states.some(payload => payload.state === 'backoff' && payload.reason.includes('initialize timed out')))
+  assert.equal((await runner.call('fake_read')).isError, undefined)
+})
+
+test('revoking an in-flight write stops its child, records an unknown result and never replays it', async t => {
+  const source = server.replace("  if (task === 'hang') {", `  if (task === 'pending-write') {
+    appendFileSync(join(home, 'write-attempts'), process.pid + '\\n')
+    setTimeout(() => writeFileSync(join(home, 'late-effect'), 'unexpected'), 5_000)
+    continue
+  }
+  if (task === 'hang') {`)
+  const states = []
+  const runner = harness(t, { onStatus: value => states.push(value.state) }, source)
+  const stop = new AbortController()
+  const request = runner.call('fake_write', { task: 'pending-write' }, { signal: stop.signal, approved: true })
+  await until(() => existsSync(join(runner.home, 'write-attempts')))
+  const [pid] = readFileSync(join(runner.home, 'write-attempts'), 'utf8').trim().split('\n').map(Number)
+  stop.abort()
+  await assert.rejects(request, { code: 'PLUGIN_WRITE_UNKNOWN' })
+  await until(() => states.filter(state => state === 'ready').length === 2)
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+  assert.equal(existsSync(join(runner.home, 'late-effect')), false)
+  assert.equal(readFileSync(join(runner.home, 'write-attempts'), 'utf8').trim(), String(pid))
+  assert.equal((await runner.call('fake_read')).isError, undefined)
 })

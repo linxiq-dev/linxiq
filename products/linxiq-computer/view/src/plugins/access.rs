@@ -24,6 +24,8 @@ struct Draft {
     manual_peer: String,
     event: String,
     scopes: BTreeSet<String>,
+    grant_address: Option<(String, String, String, String)>,
+    grant_snapshot: Option<Value>,
     include_text: bool,
     requested_resources: bool,
     original_rule: Option<Value>,
@@ -38,6 +40,8 @@ impl Draft {
         self.chat.clear();
         self.event.clear();
         self.scopes.clear();
+        self.grant_address = None;
+        self.grant_snapshot = None;
         self.include_text = false;
         self.requested_resources = false;
     }
@@ -74,6 +78,34 @@ impl Draft {
                 && choices.iter().any(|choice| choice.id == self.destination))
             .then(|| self.destination.clone())
         }
+    }
+
+    fn load_grant(&mut self, record: Option<&Value>) {
+        self.scopes = record
+            .map(|grant| {
+                entries(&grant["scopes"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.grant_snapshot = record.cloned();
+    }
+
+    fn grant_params(&self, peer: &str) -> Value {
+        let mut params = json!({
+            "pluginId": self.plugin, "peerId": peer, "accountId": self.account.trim(),
+            "chatId": self.chat.trim(), "scopes": self.scopes
+        });
+        if let Some(expiry) = self
+            .grant_snapshot
+            .as_ref()
+            .and_then(|grant| grant["expiresAt"].as_str())
+        {
+            params["expiresAt"] = Value::String(expiry.to_owned());
+        }
+        params
     }
 }
 
@@ -253,12 +285,20 @@ struct BoundAccount {
 fn bound_accounts(data: &Value, routing: bool) -> Vec<BoundAccount> {
     let mut account_labels = HashMap::new();
     let mut chat_labels = HashMap::new();
+    let mut window_accounts = BTreeSet::new();
+    let mut window_chats = BTreeSet::new();
     for account in entries(&data["accounts"]) {
         let account_id = field(account, "id");
         account_labels.insert(account_id, named(account, "label", account_id));
+        if account["status"] == "window_read_only" {
+            window_accounts.insert(account_id);
+        }
         for chat in entries(&account["resources"]) {
             let chat_id = field(chat, "id");
             chat_labels.insert((account_id, chat_id), named(chat, "label", chat_id));
+            if super::read_only_window(account, chat) {
+                window_chats.insert((account_id, chat_id));
+            }
         }
     }
     let mut indices = HashMap::<&str, usize>::new();
@@ -266,7 +306,13 @@ fn bound_accounts(data: &Value, routing: bool) -> Vec<BoundAccount> {
     for binding in entries(&data["bindings"]) {
         let account = field(binding, "accountId");
         let chat = field(binding, "resourceId");
-        if !valid_id(account) || !valid_id(chat) || routing && !flag(binding, "receiveEvents") {
+        if !valid_id(account)
+            || !valid_id(chat)
+            || routing
+                && (!flag(binding, "receiveEvents")
+                    || window_accounts.contains(account)
+                    || window_chats.contains(&(account, chat)))
+        {
             continue;
         }
         let index = *indices.entry(account).or_insert_with(|| {
@@ -282,6 +328,32 @@ fn bound_accounts(data: &Value, routing: bool) -> Vec<BoundAccount> {
         result[index].chats.push(Choice::new(chat, label));
     }
     result
+}
+
+fn scopes_for(plugin: &Value, read_only: bool) -> BTreeSet<&str> {
+    let tools = entries(&plugin["tools"]);
+    let mut available = tools
+        .iter()
+        .map(|tool| field(tool, "scope"))
+        .filter(|scope| valid_id(scope))
+        .collect::<BTreeSet<_>>();
+    if read_only {
+        for tool in tools
+            .iter()
+            .filter(|tool| tool["effect"] == "write" || !field(tool, "prepares").is_empty())
+        {
+            available.remove(field(tool, "scope"));
+        }
+    }
+    available
+}
+
+pub(super) fn find_grant<'a>(status: &'a Value, parameters: &Value) -> Option<&'a Value> {
+    entries(&status["grants"]).iter().find(|grant| {
+        ["pluginId", "peerId", "accountId", "chatId"]
+            .iter()
+            .all(|key| grant[*key] == parameters[*key])
+    })
 }
 
 fn destination_choices(state: &Value, routing: bool) -> Vec<Choice> {
@@ -478,6 +550,7 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
     let chosen = by_id(plugins, &draft.plugin);
     let mut requested = None;
     let mut conversation = false;
+    let mut read_only = false;
     if let Some(plugin) = chosen {
         if flag(plugin, "resources") {
             if flag(plugin, "enabled") {
@@ -497,6 +570,11 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
                         );
                     } else {
                         conversation = choose_conversation(ui, draft, &accounts);
+                        if let Some(account) = by_id(&data["accounts"], &draft.account) {
+                            let resource =
+                                by_id(&account["resources"], &draft.chat).unwrap_or(&Value::Null);
+                            read_only = super::read_only_window(account, resource);
+                        }
                     }
                 } else {
                     quiet(ui, "读取已绑定的账号和会话后即可选择。");
@@ -520,6 +598,37 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
         }
     }
 
+    let destination = draft.resolved_destination(routing, &destinations);
+    let mut grant_changed = false;
+    if !routing {
+        let address = destination.as_ref().filter(|_| conversation).map(|peer| {
+            (
+                draft.plugin.clone(),
+                peer.clone(),
+                draft.account.trim().to_owned(),
+                draft.chat.trim().to_owned(),
+            )
+        });
+        let record = address.as_ref().and_then(|(plugin, peer, account, chat)| {
+            find_grant(
+                status,
+                &json!({
+                    "pluginId":plugin,"peerId":peer,"accountId":account,"chatId":chat
+                }),
+            )
+        });
+        if address != draft.grant_address {
+            draft.grant_address = address;
+            draft.load_grant(record);
+        } else if draft.grant_snapshot.as_ref() != record {
+            quiet(ui, "此会话的授权已在别处更改。请先读取当前授权。");
+            if panel::link_action(ui, "读取当前授权", ActionTone::Secondary, true).clicked() {
+                draft.load_grant(record);
+            } else {
+                grant_changed = true;
+            }
+        }
+    }
     let mut capability = false;
     if let Some(plugin) = chosen {
         if routing {
@@ -541,12 +650,11 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
                 }
                 ui.label("同时转发正文和发送者");
             });
-        } else {
-            let available = entries(&plugin["tools"])
-                .iter()
-                .map(|tool| field(tool, "scope"))
-                .filter(|scope| valid_id(scope))
-                .collect::<BTreeSet<_>>();
+        } else if draft.grant_address.is_some() {
+            if read_only {
+                quiet(ui, "仅当前窗口 · 只读，切换后需重新连接。");
+            }
+            let available = scopes_for(plugin, read_only);
             if available.is_empty() {
                 quiet(ui, "该插件没有可授予的工具权限。");
             } else {
@@ -571,8 +679,10 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
                         }
                     }
                 });
-                capability = !draft.scopes.is_empty();
+                capability = !draft.scopes.is_empty() && !grant_changed;
             }
+        } else {
+            quiet(ui, "先选择主控和会话，再勾选允许的操作。");
         }
     }
 
@@ -583,7 +693,6 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
     if !current_edit {
         quiet(ui, "这条规则已变更。取消编辑后，可以查看当前规则。");
     }
-    let destination = draft.resolved_destination(routing, &destinations);
     let ready =
         chosen.is_some() && conversation && capability && current_edit && destination.is_some();
     ui.add_space(2.0);
@@ -598,6 +707,8 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
                 } else {
                     "添加规则"
                 }
+            } else if draft.grant_snapshot.is_some() {
+                "更新授权"
             } else {
                 "保存授权"
             },
@@ -638,11 +749,7 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
         params["id"] = Value::String(id);
         Some(("route", params))
     } else {
-        Some((
-            "grant",
-            json!({ "pluginId": draft.plugin, "peerId": target, "accountId": account,
-            "chatId": chat, "scopes": draft.scopes }),
-        ))
+        Some(("grant", draft.grant_params(&target)))
     }
 }
 
@@ -791,6 +898,9 @@ fn draw_records(
                         .collect::<Vec<_>>()
                         .join("、");
                     quiet(ui, format!("权限：{scope_labels}"));
+                    if let Some(expiry) = record["expiresAt"].as_str() {
+                        quiet(ui, format!("有效期至 {}", super::display_time(expiry)));
+                    }
                     if panel::link_action(
                         ui,
                         "撤销授权",
@@ -815,6 +925,53 @@ fn draw_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_permission_scopes_preserves_the_original_expiry() {
+        let mut draft = Draft {
+            plugin: "chat".into(),
+            account: "account".into(),
+            chat: "room".into(),
+            ..Default::default()
+        };
+        draft.load_grant(Some(
+            &json!({"scopes":["history.read"],"expiresAt":"2026-12-31T00:00:00Z"}),
+        ));
+        assert_eq!(draft.scopes, BTreeSet::from(["history.read".to_owned()]));
+        draft.scopes.insert("contacts.read".into());
+        assert_eq!(
+            draft.grant_params("agent"),
+            json!({"pluginId":"chat","peerId":"agent","accountId":"account",
+            "chatId":"room","scopes":["contacts.read","history.read"],"expiresAt":"2026-12-31T00:00:00Z"})
+        );
+        draft.load_grant(None);
+        assert!(draft.scopes.is_empty());
+        assert!(draft.grant_params("another").get("expiresAt").is_none());
+    }
+
+    #[test]
+    fn temporary_window_excludes_event_routes_and_scopes_with_any_writing_tool() {
+        let data = json!({
+            "accounts":[{"id":"temporary","status":"window_read_only","resources":[{"id":"only"}]},
+                {"id":"account","resources":[{"id":"reachable"},{"id":"readonly","kind":"window_read_only"}]}],
+            "bindings":[
+                {"accountId":"temporary","resourceId":"only","receiveEvents":true},
+                {"accountId":"account","resourceId":"reachable","receiveEvents":true},
+                {"accountId":"account","resourceId":"readonly","receiveEvents":true}]
+        });
+        let routes = bound_accounts(&data, true);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].chats.len(), 1);
+        assert_eq!(routes[0].chats[0].id, "reachable");
+        let plugin = json!({"tools":[{"scope":"history.read","effect":"read"},
+            {"scope":"draft","effect":"read","prepares":"plugin_send"},
+            {"scope":"mixed","effect":"write"},{"scope":"mixed","effect":"read"}]});
+        assert_eq!(scopes_for(&plugin, true), BTreeSet::from(["history.read"]));
+        assert_eq!(
+            scopes_for(&plugin, false),
+            BTreeSet::from(["history.read", "draft", "mixed"])
+        );
+    }
 
     #[test]
     fn conversation_choices_only_show_bound_resources_and_armed_routes() {

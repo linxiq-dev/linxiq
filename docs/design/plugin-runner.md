@@ -49,7 +49,7 @@ LXP 单文件布局依次为 12 字节 ASCII 魔数 `LINXIQ-LXP1\n`、4 字节�
 
 - `createPluginStore({directory, trustedKeys})` 创建本机包库。`trustedKeys` 是发布者 ID 到公钥 PEM 的映射。
 - `inspect(source)` 接收签名目录或 `.lxp` 文件，验签并核对平台后返回清单。`install(source, {expectedId})` 重新验签，核对可选的插件 ID，把已验证字节写入按签名内容寻址的版本目录，再原子切换当前版本。重复安装当前版本保留之前的回滚指针。
-- `list()` 返回当前版本的清单数组。`resolve(id)` 重新核验版本字节，并返回 `{manifest, entry}`，其中 `entry` 为绝对路径。插件未启用时的运行策略由调用方配置，`resolve` 针对安装状态。
+- `list()` 返回当前版本的清单数组。宿主提供 `onUnavailable` 处理无法验签的版本，撤销对应插件的启用、绑定、授权和路由，其他插件仍可工作。`resolve(id)` 重新核验版本字节，返回清单、绝对入口路径、发布者公钥指纹和旧版路径兼容标志。
 - `rollback(id)` 核验上一个版本后交换当前版本和上一个版本。`remove(id)` 删除安装指针。已验签的版本快照留在包库，数据目录和私有配置由设备管理员另行管理。
 - 同一插件的安装、移除和回滚互斥。若写入进程被强制终止而留下 `state/<id>.lock`，可以检查写入进程确实已退出后移除该空锁目录。
 
@@ -57,7 +57,7 @@ LXP 单文件布局依次为 12 字节 ASCII 魔数 `LINXIQ-LXP1\n`、4 字节�
 
 V1 继续使用 Node 入口。V2 的 `runtime` 可为 `node`、`native` 或 `mcp`，需要声明兼容的 `platforms`。`node` 使用设备运行时同一 Node 可执行文件，工作目录是插件数据目录。`native` 直接执行签名 `.exe`，工作目录是入口所在的已验证目录。`mcp` 使用相同的本机 stdio 托管，按入口文件类型选择 `.exe` 或 Node。`.exe` 仅在声明的 Windows 架构运行。
 
-插件在当前本人会话启动。环境传入 `LINXIQ_PLUGIN_HOME`、`LINXIQ_PLUGIN_CONFIG`，以及 Windows 自身启动所用的 `SystemRoot`。配置路径默认为数据目录下的 `config.json`。插件从 stdin 读取每行一个 UTF-8 JSON-RPC 消息，向 stdout 写 UTF-8 JSON-RPC 行。宿主排空 stderr，避免运行日志带出插件内部数据。
+插件在当前本人会话启动。环境传入 `LINXIQ_PLUGIN_HOME`、`LINXIQ_PLUGIN_CONFIG`，以及 Windows 自身启动所用的 `SystemRoot`。新安装的默认配置和数据目录按发布者 SPKI 公钥指纹与插件 ID 区分。已验证为同一发布者的旧版可以继续使用原路径。换签名者后不会自动加载原配置和数据，旧文件留在原处。插件仍然具有登录用户的系统权限。插件从 stdin 读取每行一个 UTF-8 JSON-RPC 消息，向 stdout 写 UTF-8 JSON-RPC 行。宿主排空 stderr，避免运行日志带出插件内部数据。
 
 运行器先执行 `initialize`、`notifications/initialized` 和 `tools/list`。公布的工具必须出现在签名清单中，并提供 `type: "object"` 的 `inputSchema`。权限范围和读写副作用始终取自签名清单。启动接口返回已公布的工具集合。
 
@@ -80,4 +80,6 @@ const runner = createPluginRunner({
 
 子进程通过带 `id` 的 JSON-RPC `plugins/emit` 请求提交签名清单中声明的事件。`params` 包含 `eventId`、`name`、`accountId`、`chatId`、ISO 8601 `timestamp`，以及可选的 `senderId` 和不超过 16 KiB 的 `text`。V2 可以用 `resourceId`，运行器转为宿主的 `chatId` 字段。宿主等待事件处理器后才返回 `{accepted:true}`。处理器抛错、超时或返回 `false` 时，子进程收到通用错误。需重试的发布端应保留同一个 `eventId`。
 
-每条 stdio 消息默认最多 1 MiB，默认启动请求超时 5 秒，工具调用超时 30 秒，事件确认超时 15 秒。崩溃、协议错误和请求超时会结束当前会话，并触发 250 毫秒至 30 秒的指数退避重启。监听 `onStatus` 的 `ready` 事件可接收每次恢复后的实际工具列表。`close()` 结束托管并取消自动恢复。
+资源发现返回的账号 `status` 或资源 `kind` 可以是 `window_read_only`。此类绑定不得启用事件、写入及带 `prepares` 的工具。可选的 `diagnostics` 字符串数组使用宿主识别的 `APP_*` 诊断码，例如 `APP_HIDDEN`、`APP_SIGN_IN`、`APP_WINDOW_READ_ONLY` 和 `APP_NO_VERIFIABLE_RESOURCE`。未知文本不直接展示。
+
+每条 stdio 消息默认最多 1 MiB，默认启动和绑定请求超时 5 秒，资源发现和事件确认超时 15 秒，工具调用超时 30 秒。已派发的写调用收到撤权取消时，宿主会停止相应进程，按结果未知处理，不自动重放。崩溃、协议错误和请求超时会结束当前会话，并触发 250 毫秒至 30 秒的指数退避重启。监听 `onStatus` 的 `ready` 事件可接收每次恢复后的实际工具列表。`close()` 结束托管并取消自动恢复。

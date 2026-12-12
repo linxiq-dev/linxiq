@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { createPluginHost } from './host.js'
+import { createPluginHost, pluginOwnerError, pluginOwnerHint } from './host.js'
 import { createDistribution } from './catalog.js'
 
 const forbidden = () => Object.assign(Error('当前身份没有有效的插件授权'), {code:'PERMISSION_DENIED'})
@@ -48,14 +48,15 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
       throw Error('插件未配置')
     }
     if (req.kind === 'pulse') return true
-    if (!await ready && !(req.kind === 'admin' && ['status', 'configure'].includes(req.action))) throw Error('插件初始化失败，请检查受信发布者和配置')
-    if (instance !== active) throw Error('插件会话已切换')
+    if (!await ready && !(req.kind === 'admin' && ['status', 'catalog', 'configure'].includes(req.action))) throw pluginOwnerError('PLUGIN_UNAVAILABLE')
+    if (instance !== active) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
     if (req.kind === 'admin') {
       if (req.action === 'catalog') return distribution.list(active)
-      if (!live() && !['status','disable','revoke','unroute','reject'].includes(req.action)) throw Error('本机当前暂停、离线或由本人接管')
+      if (!live() && !['status','resources','disable','revoke','unroute','reject'].includes(req.action)) throw pluginOwnerError('PLUGIN_PAUSED')
       if (req.action === 'installCatalog') return distribution.install(active,directory,req.params?.id)
       const value = await active.admin(req.action, req.params)
       if (req.action === 'configure') ready = Promise.resolve(true)
+      if (req.action === 'status' && !live()) return { ...value, availabilityMessage:pluginOwnerHint('PLUGIN_PAUSED') }
       return value
     }
     if (!live()) throw Error('插件已暂停')
@@ -81,7 +82,7 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
   }
   const send = req => {
     const key = scope()
-    if (!key) throw Error('请先登录灵栖')
+    if (!key) throw pluginOwnerError('PLUGIN_SIGN_IN')
     return session({ ...req, scope:key, enabled:isEnabled() })
   }
   const active = () => !!scope() && isEnabled()
@@ -123,25 +124,38 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       return result
     },
     async owner({action,params = {}} = {}) {
+      const key = scope()
       if (action === 'peers') {
-        const key=scope()
         if (!key || !active()) return {items:[]}
         const result=await peers()
         return key===scope() && active() ? result : {items:[]}
       }
-      if (action !== 'approve') return send({kind:'admin',action,params})
-      const key = scope()
+      if (action !== 'approve') {
+        const result = await send({kind:'admin',action,params})
+        if (scope() !== key) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
+        return result
+      }
       const d = await send({kind:'preview',id:params.id})
-      if (!active() || !allowed(d.peerId)) throw Error('插件授权已失效')
+      if (!active() || scope() !== key || !allowed(d.peerId)) throw pluginOwnerError('PLUGIN_APPROVAL_STALE')
       // The local key helper displays these exact values. The Remote never receives a message body.
       const text = JSON.stringify({purpose:'linxiq.plugin.approval',version:1, ...d})
       if (Buffer.byteLength(text) > 4096 || d.text.length > 600 || /[\p{Cc}\p{Cf}]/u.test(d.text.replace(/\n/g,''))) {
-        throw Error('无法安全显示完整正文，请改为手动发送')
+        throw pluginOwnerError('PLUGIN_APPROVAL_TEXT')
       }
-      await confirm(text)
-      if (!await freshAllows(d.peerId) || !active() || scope() !== key || !allowed(d.peerId)) throw Error('授权已变更，未提交')
+      try { await confirm(text) }
+      catch (cause) { throw pluginOwnerError(cause?.code === 'NOT_CONFIRMED' ? 'NOT_CONFIRMED' : 'APPROVAL_UNAVAILABLE') }
+      if (!await freshAllows(d.peerId) || !active() || scope() !== key || !allowed(d.peerId)) throw pluginOwnerError('PLUGIN_APPROVAL_STALE')
       audit({ event:'plugin.approved', peer:d.peerId, tool:d.pluginId })
-      return send({kind:'commit', approval:{id:d.id,binding:d.binding}})
+        // Once dispatched, a transport timeout or disconnect is not proof of failure.
+        // Never show the generic "try again" hint for an accepted write.
+        try {
+          const receipt = await send({kind:'commit', approval:{id:d.id,binding:d.binding}})
+          if (scope() !== key || !active()) throw pluginOwnerError('PLUGIN_WRITE_UNKNOWN')
+          return receipt
+        } catch (cause) {
+          if (['PLUGIN_APPROVAL_STALE','TARGET_NOT_VISIBLE','BINDING_REQUIRED','OPERATION_UNAVAILABLE'].includes(cause?.code)) throw cause
+          throw pluginOwnerError('PLUGIN_WRITE_UNKNOWN')
+        }
     },
   }
 }

@@ -24,6 +24,26 @@ const message = (method,params={}) => ({jsonrpc:'2.0',id:randomUUID(),method,par
 const request = (action, args = {}) => message('tools/call',{ name:'demo_'+action,arguments:{...addr,...args},_meta:{'linxiq.com/approved':true,'linxiq.com/caller':'spoof'} })
 const decode = msg => JSON.parse(msg.result.content[0].text)
 
+test('an interrupted approved write never suggests retrying the operation', async () => {
+  let count = 0
+  const bridge = pluginBridge({
+    identity: () => ['account'], allowed: () => true, isEnabled: () => true,
+    freshAllows: async () => true, confirm: async () => {},
+    session: async req => {
+      if (req.kind === 'preview') return { id:'op', text:'fixture', peerId:'peer', binding:'cap' }
+      if (req.kind === 'commit') {
+        count++
+        throw Object.assign(new Error('sensitive provider detail'), { code:'PLUGIN_TIMEOUT' })
+      }
+    },
+  })
+  try {
+    await assert.rejects(bridge.owner({action:'approve', params:{id:'op'}}),
+      { code:'PLUGIN_WRITE_UNKNOWN', message:/查询原操作编号.*请勿重复/ })
+    assert.equal(count, 1)
+  } finally { await bridge.close() }
+})
+
 test('the final asynchronous policy check does not release old account data after a switch', async () => {
   let account = 'original', checks = 0
   const bridge = pluginBridge({
@@ -33,6 +53,28 @@ test('the final asynchronous policy check does not release old account data afte
   })
   try {
     await assert.rejects(bridge.rpc(peer, 'plugin:demo', request('query')), { code: 'PERMISSION_DENIED' })
+  } finally { await bridge.close() }
+})
+
+test('a late local approval preview cannot open a native dialog in the next account', async () => {
+  let account = 'original', prompted = false
+  const preview = Promise.withResolvers(), requested = Promise.withResolvers()
+  const bridge = pluginBridge({
+    session: async request => {
+      if (request.kind !== 'preview') return undefined
+      requested.resolve()
+      return preview.promise
+    },
+    identity: () => [account], allowed: () => true, isEnabled: () => true, freshAllows: async () => true,
+    confirm: async () => { prompted = true },
+  })
+  try {
+    const rejected = assert.rejects(bridge.owner({ action:'approve', params:{ id:'prior' } }), { code:'PLUGIN_APPROVAL_STALE' })
+    await requested.promise
+    account = 'different'
+    preview.resolve({ id:'prior', peerId:'agent', text:'old account preview' })
+    await rejected
+    assert.equal(prompted, false)
   } finally { await bridge.close() }
 })
 function setup(t) {

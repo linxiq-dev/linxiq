@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createPluginsPage } from '../products/linxiq-computer/plugins/console.js'
+import { pluginOwnerError, pluginOwnerHint } from '../products/linxiq-computer/plugins/host.js'
 
 const empty = { running: true, plugins: [], grants: [], rules: [], targets: [], pending: [], diagnostics: {} }
 const enabled = id => ({ id, title: 'Native Chat', version: '1.0.0', enabled: true, state: 'ready', resources: true, manifestVersion: 2 })
@@ -67,7 +68,9 @@ test('management actions dispatch only their validated arguments and complete wi
 test('the native state projects plugin, catalog, peer and resource fields without credentials or raw diagnostics', async t => {
   const ui = page(t, action => {
     if (action === 'status') return { ...empty,
-      plugins: [{ ...enabled('native-chat'), token: 'private-install-fixture' }],
+      plugins: [{ ...enabled('native-chat'), token: 'private-install-fixture', problem:'private-runner-detail', canRollback:true,
+        tools:[{ name:'native_plan', scope:'plan', effect:'read', prepares:'native_send' }] }],
+      grants: [{ pluginId:'native-chat', peerId:'main', accountId:'a', chatId:'b', scopes:['plan'], expiresAt:'2030-12-13T00:00:00.000Z' }],
       targets: [{ id: 'target', type: 'webhook', tokenEnv: 'LINXIQ_HIDDEN_ENV', endpoint: 'https://private-endpoint.test' }],
       rules: [{ id: 'rule', name: 'message.received', pluginId: 'native-chat', accountId: 'a', chatId: 'b', targetId: 'target',
         includeText: false, contains: 'private-filter-fixture' }],
@@ -80,7 +83,7 @@ test('the native state projects plugin, catalog, peer and resource fields withou
     if (action === 'peers') return { items: [{ id: 'controller123', name: 'Known Agent', token: 'private-peer-fixture' }, { id: 'not valid' }] }
     if (action === 'resources') return { accounts: [{ id: 'account', label: 'Personal', status: 'ready', accessToken: 'private-resource-fixture',
       resources: [{ id: 'chat', label: 'Project group', kind: 'group', raw: 'private-source-fixture' }, { id: 'invalid id' }] }],
-      diagnostics: ['See the local app', { secret: 'private-diagnostic-fixture' }],
+      diagnostics: ['APP_HIDDEN', 'private-diagnostic-string', { secret: 'private-diagnostic-fixture' }],
       bindings: [{ ...binding, receiveSince: 1234, secret: 'private-binding-fixture' }] }
   })
   await ui.refresh()
@@ -88,6 +91,10 @@ test('the native state projects plugin, catalog, peer and resource fields withou
   const data = ui.state()
   assert.doesNotMatch(JSON.stringify(ui.states), /private-|LINXIQ_HIDDEN_ENV/)
   assert.equal(data.status.rules[0].hasFilter, true)
+  assert.equal(data.status.plugins[0].problem, undefined)
+  assert.equal(data.status.plugins[0].canRollback, true)
+  assert.equal(data.status.plugins[0].tools[0].prepares, 'native_send')
+  assert.equal(data.status.grants[0].expiresAt, '2030-12-13T00:00:00.000Z')
   assert.deepEqual(data.status.targets, [{ id: 'target', type: 'webhook' }])
   assert.equal(data.status.pending[0].text, '<img onerror=alert(1)>')
   assert.deepEqual(data.status.diagnostics, { configurationError: true, events: { storageError: false, pending: 2, unknown: 1 } })
@@ -95,7 +102,7 @@ test('the native state projects plugin, catalog, peer and resource fields withou
     installed: false, available: true }])
   assert.deepEqual(data.peers.items, [{ id: 'controller123', name: 'Known Agent' }])
   assert.deepEqual(data.resources, { 'native-chat': { accounts: [{ id: 'account', label: 'Personal', status: 'ready',
-    resources: [{ id: 'chat', label: 'Project group', kind: 'group' }] }], diagnostics: ['See the local app'], bindings: [binding] } })
+    resources: [{ id: 'chat', label: 'Project group', kind: 'group' }] }], diagnostics: [pluginOwnerHint('APP_HIDDEN')], bindings: [binding] } })
   assert.deepEqual(ui.results().at(-1), { action: 'resources', id: 'native-chat', seq: 71, ok: true })
 })
 
@@ -230,6 +237,7 @@ test('an account change clears resources and rejects results from the previous a
   const start = ui.states.length
   owner = 'two'
   await ui.refresh()
+  assert.equal(ui.state().scopeEpoch, 1)
   assert.deepEqual(ui.state().resources, {})
   assert.equal(ui.state().peers.items[0].id, 'two-controller')
   assert.equal(ui.state().status.pending[0].id, 'pending-two')
@@ -247,4 +255,71 @@ test('an account change clears resources and rejects results from the previous a
   await ui.refresh()
   await ui.act('refresh', {}, 4)
   assert.equal(ui.states.length, closed)
+})
+
+test('settings shows safe resource diagnostics, known binding failures and preserves saved bindings on a failed re-read', async t => {
+  let stage = 'hidden'
+  const ui = page(t, (action, params) => {
+    if (action === 'status') return { ...empty, plugins: [enabled('sample')] }
+    if (action === 'resources') {
+      if (stage === 'saved') throw pluginOwnerError('PLUGIN_TIMEOUT')
+      return { accounts: [], bindings: [binding], diagnostics: ['APP_HIDDEN', 'private path or message body'] }
+    }
+    if (action === 'bind' && params.resources.length) throw pluginOwnerError('APP_WINDOW_READ_ONLY')
+    if (action === 'bind') { stage = 'saved'; return { ok:true } }
+  })
+  await ui.refresh()
+  await ui.act('resources', { id: 'sample' }, 1)
+  assert.deepEqual(ui.state().resources.sample.diagnostics, [pluginOwnerHint('APP_HIDDEN')])
+  await ui.act('bind', { id: 'sample', resources: [{ ...binding, receiveEvents: true }] }, 2)
+  assert.equal(ui.state().error, pluginOwnerHint('APP_WINDOW_READ_ONLY'))
+  assert.deepEqual(ui.state().resources.sample.bindings, [binding])
+  await ui.act('bind', { id: 'sample', resources: [] }, 3)
+  assert.deepEqual(ui.state().resources.sample.bindings, [])
+  assert.doesNotMatch(JSON.stringify(ui.states), /private path or message body/)
+})
+
+test('approval results distinguish verified, unexecuted and unknown outcomes and refresh pending items', async t => {
+  let pending
+  const ui = page(t, (action, params) => {
+    if (action === 'status') return { ...empty, pending: pending ? [{ id:pending }] : [] }
+    if (action === 'approve') { pending = undefined; return { approvalStatus:params.id } }
+  })
+  await ui.refresh()
+  for (const [seq, status] of ['verified', 'not_executed', 'unknown'].entries()) {
+    pending = status
+    await ui.refresh()
+    await ui.act('approve', { id:status }, seq + 1)
+    assert.deepEqual(ui.state().status.pending, [])
+    assert.equal(ui.results().at(-1).ok, status === 'verified')
+    if (status === 'verified') assert.match(ui.state().notice, /已核验/)
+    if (status === 'not_executed') assert.match(ui.state().error, /操作未执行.*暂时停止输入/)
+    if (status === 'unknown') assert.match(ui.state().error, /原操作编号.*勿重试/)
+  }
+})
+
+test('only a known unexecuted reason can refine the generic approval hint', async t => {
+  const ui = page(t, (action, params) => {
+    if (action === 'status') return empty
+    if (action === 'approve') return { approvalStatus:'not_executed', approvalReason:params.id }
+  })
+  await ui.refresh()
+  await ui.act('approve', { id:'draft_already_present' }, 1)
+  assert.match(ui.state().error, /已有草稿/)
+  await ui.act('approve', { id:'private-provider-message' }, 2)
+  assert.match(ui.state().error, /操作未执行/)
+  assert.doesNotMatch(ui.state().error, /private-provider/)
+})
+
+test('settings visibly requests sign-in and resets its epoch when the owner changes', async t => {
+  let owner
+  const ui = page(t, undefined, { scope: () => { if (!owner) throw Error('private session unavailable'); return owner } })
+  assert.equal(ui.state().status.availabilityMessage, pluginOwnerHint('PLUGIN_SIGN_IN'))
+  assert.equal(ui.state().scopeEpoch, 0)
+  assert.deepEqual(ui.calls, [])
+  owner = 'signed-in'
+  await ui.refresh()
+  assert.equal(ui.state().scopeEpoch, 1)
+  assert.equal(ui.state().status.availabilityMessage, undefined)
+  assert.doesNotMatch(JSON.stringify(ui.states), /private session unavailable/)
 })

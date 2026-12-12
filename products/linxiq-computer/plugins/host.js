@@ -2,7 +2,7 @@
  * The signed plugin runtime runs in the interactive user's session, including on a service install.
  * It has no control-pipe endpoint of its own. Events leave through explicit, exact local routes.
  */
-import { mkdirSync, readFileSync, existsSync, appendFileSync, statSync, renameSync } from 'node:fs'
+import { mkdirSync, readFileSync, existsSync, appendFileSync, statSync, lstatSync, renameSync } from 'node:fs'
 import { join, isAbsolute } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
@@ -23,6 +23,32 @@ const neutral = () => ({ trustedKeys: {}, configs: {}, bindings: {}, targets: []
 const denied = '未获授权、授权已过期或插件不可用'
 const routeScope = r => [r.pluginId, r.name, r.accountId, r.chatId, r.targetId]
 const response = (id, result) => ({ jsonrpc: '2.0', id, result })
+
+function pluginStorage(directory, key, { publisher, usesLegacyPaths }, explicitConfig) {
+  if (typeof publisher !== 'string' || !/^[0-9a-f]{64}$/.test(publisher) || typeof usesLegacyPaths !== 'boolean') {
+    throw pluginOwnerError('PLUGIN_INTEGRITY')
+  }
+  if (usesLegacyPaths) return { home: join(directory, 'data', key), configFile: explicitConfig ?? join(directory, 'config', key + '.json') }
+
+  let profile = directory
+  for (const part of ['publishers', publisher, key]) {
+    profile = join(profile, part)
+    try { mkdirSync(profile, { mode: 0o700 }) } catch (error) { if (error.code !== 'EEXIST') throw error }
+    if (!lstatSync(profile).isDirectory()) throw pluginOwnerError('PLUGIN_INTEGRITY')
+  }
+  const home = join(profile, 'data'), configFile = explicitConfig ?? join(profile, 'config.json')
+  try {
+    if (!lstatSync(home).isDirectory()) throw pluginOwnerError('PLUGIN_INTEGRITY')
+  } catch (error) { if (error.code !== 'ENOENT') throw error }
+  if (!explicitConfig) {
+    try {
+      const config = lstatSync(configFile)
+      if (!config.isFile() || config.nlink !== 1) throw pluginOwnerError('PLUGIN_INTEGRITY')
+    } catch (error) { if (error.code !== 'ENOENT') throw error }
+  }
+  return { home, configFile }
+}
+
 const isV2 = manifest => manifest?.manifestVersion === 2
 const hasResources = manifest => isV2(manifest) && manifest.resources === true
 const resourcesOf = (policy, key) => Object.hasOwn(policy.bindings, key) ? policy.bindings[key] : []
@@ -31,11 +57,66 @@ const bindingFor = (policy, key, accountId, resourceId) => resourcesOf(policy, k
   binding.accountId === accountId && binding.resourceId === resourceId)
 const visibleBindings = bindings => bindings.map(({ accountId, resourceId, receiveEvents }) => ({ accountId, resourceId, receiveEvents }))
 
+const ownerHints = Object.freeze({
+  PLUGIN_SIGN_IN: '请先登录灵栖，再打开插件设置。',
+  PLUGIN_PAUSED: '插件当前不可用。请恢复灵栖接入、网络连接或结束本人接管，然后重试。',
+  PLUGIN_SCOPE_CHANGED: '账号或插件权限已变更，请刷新后重试。',
+  PLUGIN_ENABLE_FIRST: '请先启用插件，再检测账号和会话。',
+  PLUGIN_STARTING: '插件正在启动。请稍候，再次检测账号和会话。',
+  PLUGIN_BACKOFF: '插件进程中断，灵栖正在重试。若持续失败，请更新或重新安装插件。',
+  PLUGIN_UNAVAILABLE: '插件未能启动。请确认本机桌面已登录，再更新或重新安装插件。',
+  PLUGIN_TIMEOUT: '插件应答超时。请确认目标应用可见，稍后重试。',
+  PLUGIN_PLATFORM_UNSUPPORTED: '此插件不支持当前系统。请在支持的设备上安装。',
+  PLUGIN_PROTOCOL: '插件返回的格式不受支持，请更新插件后重试。',
+  PLUGIN_INTEGRITY: '插件文件未通过完整性校验，请从插件中心重新安装。',
+  PLUGIN_UNTRUSTED_SIGNER: '旧版插件签名不再受信。请从插件中心重新安装，然后重新绑定和授权。',
+  PLUGIN_INVALID_REVISION: '已安装的插件未通过校验。请从插件中心重新安装，然后重新绑定和授权。',
+  PLUGIN_RESOURCE_BIND: '插件拒绝了会话绑定。请打开目标会话，重新检测后保存。',
+  PLUGIN_RESOURCE_UNAVAILABLE: '暂时无法读取插件账号和会话，请打开对应应用后重新检测。',
+  PLUGIN_RESOURCE_STALE: '只能绑定当前插件发现的会话。请打开目标会话，重新检测后保存。',
+  PLUGIN_BIND_FIRST: '请先绑定该账号的会话，再配置授权。',
+  PLUGIN_RECEIVE_FIRST: '请先在「连接账号」中为目标会话勾选「接收事件」，再保存转发规则。',
+  PLUGIN_NO_ROLLBACK: '没有受信的历史版本可供回滚。请安装所需的已签名版本。',
+  PLUGIN_SOURCE_CHANGED: '插件包在安装过程中发生变化。请重新选择并安装已签名的插件包。',
+  PLUGIN_APPROVAL_STALE: '待审批操作已失效或权限已撤销。请刷新列表。',
+  PLUGIN_WRITE_UNKNOWN: '已提交审批，执行结果尚未确认。请在目标应用核对或查询原操作编号，请勿重复提交。',
+  PLUGIN_APPROVAL_TEXT: '无法安全显示完整待批准内容，请在目标应用手动核对并执行。',
+  NOT_CONFIRMED: '本人取消了确认或确认超时，操作未提交。',
+  APPROVAL_UNAVAILABLE: '无法打开 Windows Hello 确认。请在本机启用 PIN、指纹或人脸识别后重试。',
+  TARGET_NOT_VISIBLE: '目标会话当前不可见。请打开获批的会话后再发起操作。',
+  BINDING_REQUIRED: '会话绑定已失效。请重新检测并绑定目标会话。',
+  OPERATION_UNAVAILABLE: '该操作已失效或已处理。请使用原操作编号核对结果。',
+  APP_NOT_VISIBLE: '未检测到目标应用。请打开它的主窗口，再点「重新检测」。',
+  APP_HIDDEN: '目标应用正在运行，但窗口不可见。请从托盘打开或还原主窗口，再重新检测。',
+  APP_SIGN_IN: '目标应用尚未登录。请在这台电脑本人登录，再重新检测。',
+  APP_IDENTITY_UNAVAILABLE: '目标应用未提供可核验的账号身份。请确认已登录，打开本人资料后重新检测。',
+  APP_NO_VERIFIABLE_RESOURCE: '当前界面没有可验证的会话。请打开要绑定的会话，让完整会话面板可见，再重新检测。',
+  APP_SIGNATURE_INVALID: '目标应用未通过签名验证。请启动官方客户端，再重新检测。',
+  APP_MULTIPLE_WINDOWS: '发现同一账号的多个主窗口。请关闭多余窗口，再重新检测。',
+  APP_WINDOW_CHANGED: '目标窗口在检测时发生变化。请保持主窗口可见，稍后重新检测。',
+  APP_DESKTOP_UNAVAILABLE: '无法读取当前桌面。请解锁系统，在实际运行目标应用的桌面打开灵栖后重试。',
+  APP_ACCESSIBILITY_UNAVAILABLE: '目标应用的可访问性信息不可用。请使用受支持的桌面客户端，在主窗口重新检测。',
+  APP_WINDOW_READ_ONLY: '只检测到临时只读会话。切换或关闭窗口后会失效，无法接收事件、创建草稿或执行写操作。',
+})
+const safeOwnerHints = new Set(Object.values(ownerHints))
+const hintCodeByText = new Map(Object.entries(ownerHints).map(([code, hint]) => [hint, code]))
+export const pluginOwnerHint = code => typeof code === 'string' && Object.hasOwn(ownerHints, code) ? ownerHints[code] : undefined
+export const pluginOwnerError = code => Object.assign(new Error(pluginOwnerHint(code) ?? ownerHints.PLUGIN_UNAVAILABLE), { code })
+export function pluginResourceDiagnostics(value) {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.slice(0, 32).flatMap(entry => {
+    if (safeOwnerHints.has(entry)) return [entry]
+    const hint = typeof entry === 'string' && entry.startsWith('APP_') ? pluginOwnerHint(entry) : undefined
+    return hint ? [hint] : []
+  }))]
+}
+
 function checkedBindings(value, persisted = false) {
   check(Array.isArray(value) && value.length <= 512, '插件资源绑定无效')
-  const fields = ['accountId', 'resourceId', 'receiveEvents', ...(persisted ? ['receiveSince'] : [])]
+  const fields = ['accountId', 'resourceId', 'receiveEvents', ...(persisted ? ['receiveSince', 'readOnly'] : [])]
   check(value.every(binding => obj(binding) && Object.keys(binding).every(field => fields.includes(field)) &&
     id(binding.accountId) && id(binding.resourceId) && typeof binding.receiveEvents === 'boolean' &&
+    (!Object.hasOwn(binding, 'readOnly') || binding.readOnly === true && !binding.receiveEvents) &&
     (!Object.hasOwn(binding, 'receiveSince') || Number.isSafeInteger(binding.receiveSince) && binding.receiveSince >= 0)), '插件资源绑定无效')
   check(new Set(value.map(resourceKey)).size === value.length, '插件资源只能绑定一次')
   return value
@@ -83,9 +164,17 @@ function discoveredResources(result) {
       resourceIds.add(resource.id)
       return { id: resource.id, label: displayText(resource.label, 160) || resource.id, kind: displayText(resource.kind, 48) }
     })
-    return { id: account.id, label: displayText(account.label, 160) || account.id, status: displayText(account.status, 48), resources }
+    const status = ['online', 'ready', 'offline', 'no_verifiable_chat', 'no_verifiable_resource', 'signed_out', 'busy', 'window_read_only'].includes(account.status) ? account.status : ''
+    return { id: account.id, label: displayText(account.label, 160) || account.id, status, resources }
   })
-  const diagnostics = Array.isArray(result.diagnostics) ? result.diagnostics.slice(0, 32).map(value => displayText(value, 240)).filter(Boolean) : []
+  const diagnostics = pluginResourceDiagnostics(result.diagnostics)
+  if (accounts.some(account => account.status === 'window_read_only' || account.resources.some(resource => resource.kind === 'window_read_only')) &&
+      !diagnostics.includes(ownerHints.APP_WINDOW_READ_ONLY)) diagnostics.push(ownerHints.APP_WINDOW_READ_ONLY)
+  if (accounts.some(account => ['no_verifiable_chat', 'no_verifiable_resource'].includes(account.status)) &&
+      !diagnostics.includes(ownerHints.APP_NO_VERIFIABLE_RESOURCE)) diagnostics.push(ownerHints.APP_NO_VERIFIABLE_RESOURCE)
+  if (!diagnostics.length && !accounts.some(account => account.resources.length)) {
+    diagnostics.push(accounts.length ? ownerHints.APP_NO_VERIFIABLE_RESOURCE : ownerHints.PLUGIN_RESOURCE_UNAVAILABLE)
+  }
   return { accounts, ...(diagnostics.length && { diagnostics }) }
 }
 
@@ -140,14 +229,24 @@ export function checkPluginPolicy(input) {
   return p
 }
 
+function removeUnavailableAccess(settings, unavailable) {
+  if (!unavailable.size) return settings
+  return {
+    ...settings,
+    enabled: settings.enabled.filter(key => !unavailable.has(key)),
+    bindings: Object.fromEntries(Object.entries(settings.bindings).filter(([key]) => !unavailable.has(key))),
+    grants: settings.grants.filter(grant => !unavailable.has(grant.pluginId)),
+    rules: settings.rules.filter(rule => !unavailable.has(rule.pluginId)),
+  }
+}
+
 /** Only the owner's local control surface can change this policy. No permit or plugin provided by a peer is trusted. */
 export function createPluginHost({ directory, enabled = () => true, now = Date.now,
   makeDestinations = createDestinations, makeRunner = createPluginRunner, makeStore = createPluginStore, builtinKeys = {} }) {
   const file = join(directory, 'policy.json')
-  const data = join(directory, 'data')
   const auditFile = join(directory, 'activity.ndjson')
   let policy = neutral(), store, destinations, generation = 0, stopped = false
-  let instances = new Map(), drafts = new Map(), transitioning = false, error
+  let instances = new Map(), drafts = new Map(), unavailable = new Map(), transitioning = false, error
   let revision = 0, failedClosed = false
   const instanceId = randomUUID()
   const policyStamp = () => available() ? instanceId + '/' + revision : null
@@ -187,16 +286,22 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     await Promise.all([stopDestinations(), ...[...old.values()].map(item => item.runner?.close())])
   }
   const bound = (item, accountId, resourceId) => !hasResources(item?.manifest) || !!bindingFor(policy, item.manifest.id, accountId, resourceId)
+  const readTool = tool => tool?.effect === 'read' && !tool.prepares
+  function resourceAllows(item, tool, accountId, resourceId) {
+    if (!hasResources(item.manifest)) return true
+    const binding = bindingFor(policy, item.manifest.id, accountId, resourceId)
+    return !!binding && (!binding.readOnly || readTool(item.manifest.tools.find(spec => spec.name === tool.name)))
+  }
   const receives = (settings, item, accountId, resourceId) => !hasResources(item?.manifest) ||
     bindingFor(settings, item.manifest.id, accountId, resourceId)?.receiveEvents === true
   const instanceTools = (item, peer) => item.tools.filter(t => (t.effect !== 'write' || declaredWrite(item, t.name)) && policy.grants.some(g =>
-    g.peerId === peer && g.pluginId === item.manifest.id && bound(item, g.accountId, g.chatId) &&
+    g.peerId === peer && g.pluginId === item.manifest.id && resourceAllows(item, t, g.accountId, g.chatId) &&
     (!g.expiresAt || Date.parse(g.expiresAt) > now()) && g.scopes.includes(t.scope)))
   function allowed(item, peer, name, args) {
     const tool = item?.tools.find(t => t.name === name)
     if (!available() || !item || instances.get(item.manifest.id) !== item || !tool || !id(peer)) return undefined
     const address = callAddress(item, args)
-    if (!address || !bound(item, address.accountId, address.resourceId)) return undefined
+    if (!address || !resourceAllows(item, tool, address.accountId, address.resourceId)) return undefined
     const granted = policy.grants.some(g => g.peerId === peer && g.pluginId === item.manifest.id &&
       g.accountId === address.accountId && g.chatId === address.resourceId && g.scopes.includes(tool.scope) &&
       (!g.expiresAt || Date.parse(g.expiresAt) > now()))
@@ -229,34 +334,50 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     destinations = await makeDestinations({ directory: join(directory,'routes'), ...plan,
       enabled: () => !stopped && generation === epoch && enabled() })
   }
-  async function load(next) {
+  async function load(next, { persisted = false } = {}) {
     beginTransition()
     try {
       await stopRuntime()
-      policy = next
       const epoch = generation
       store = makeStore({ directory: join(directory, 'installed'), trustedKeys: { ...next.trustedKeys, ...builtinKeys } })
-      const active = new Set(enabled() ? next.enabled : [])
-      for (const manifest of store.list()) {
+      unavailable = new Map()
+      const manifests = store.list({ onUnavailable(key, { code } = {}) {
+        if (!pluginId(key)) return
+        unavailable.set(key, code === 'PLUGIN_UNTRUSTED_SIGNER' ? code : 'PLUGIN_INVALID_REVISION')
+      } })
+      policy = removeUnavailableAccess(next, unavailable)
+      if (persisted && !isDeepStrictEqual(next, policy)) persist(policy)
+      const active = new Set(enabled() ? policy.enabled : [])
+      for (const manifest of manifests) {
+        if (unavailable.has(manifest.id)) continue
         check(pluginId(manifest.id) && manifest.tools.every(t => t.name.startsWith(manifest.id + '_')), '保留的插件名或工具前缀无效')
         instances.set(manifest.id, { manifest, tools: [], state: 'disabled', stop: new AbortController(), startedAt: now() })
       }
-      await startDestinations(destinationPlan(next))
+      await startDestinations(destinationPlan(policy))
       await Promise.all([...active].map(async key => {
         const item = instances.get(key)
         if (!item) return
         const { manifest } = item
-        const { entry } = store.resolve(key)
         item.state = 'starting'
         try {
-          const configFile = Object.hasOwn(next.configs, key) ? next.configs[key] : join(directory,'config',key + '.json')
-          item.runner = makeRunner({ manifest, entry, configFile, home: join(data, key),
-            ...(hasResources(manifest) && { bindings: visibleBindings(resourcesOf(next, key)) }),
-            verifyEntry: () => !stopped && generation === epoch && store.resolve(key)?.entry === entry,
-            onStatus: ({ state, tools }) => {
+          const verified = store.resolve(key, { pinLegacy: true })
+          const { entry, publisher, usesLegacyPaths } = verified
+          const explicitConfig = Object.hasOwn(policy.configs, key) ? policy.configs[key] : undefined
+          const storage = pluginStorage(directory, key, verified, explicitConfig)
+          item.runner = makeRunner({ manifest, entry, ...storage,
+            ...(hasResources(manifest) && { bindings: visibleBindings(resourcesOf(policy, key)) }),
+            verifyEntry: () => {
+              if (stopped || generation !== epoch) return false
+              const active = store.resolve(key)
+              if (active?.entry !== entry || active.publisher !== publisher || active.usesLegacyPaths !== usesLegacyPaths) return false
+              pluginStorage(directory, key, active, explicitConfig)
+              return true
+            },
+            onStatus: ({ state, tools, code }) => {
               if (epoch !== generation) return
               item.state = state
               item.tools = state === 'ready' ? (tools ?? item.tools) : []
+              item.problem = state === 'backoff' ? (pluginOwnerHint(code) ? code : item.problem ?? 'PLUGIN_BACKOFF') : undefined
             },
             onEvent: async event => {
               if (!available() || generation !== epoch || !manifest.events.includes(event.name)) return false
@@ -274,7 +395,12 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           })
           item.tools = await item.runner.start()
           item.state = 'ready'
-        } catch { item.state = 'failed'; audit('plugin.failed', { pluginId: key }) }
+          item.problem = undefined
+        } catch (cause) {
+          if (item.state !== 'backoff' && item.state !== 'ready') item.state = 'failed'
+          if (item.state !== 'ready') item.problem = pluginOwnerHint(cause?.code) ? cause.code : item.problem ?? 'PLUGIN_UNAVAILABLE'
+          audit('plugin.failed', { pluginId: key })
+        }
       }))
       failedClosed = false
       error = undefined
@@ -288,9 +414,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   function preparePolicy(value) {
     const next = checkPluginPolicy(value)
     for (const [key, bindings] of Object.entries(next.bindings)) {
-      next.bindings[key] = visibleBindings(bindings).map(binding => {
-        if (!binding.receiveEvents) return binding
-        const before = bindingFor(policy, key, binding.accountId, binding.resourceId)
+      next.bindings[key] = bindings.map(({ accountId, resourceId, receiveEvents, readOnly }) => {
+        const before = bindingFor(policy, key, accountId, resourceId)
+        const binding = { accountId, resourceId, receiveEvents }
+        if (readOnly || before?.readOnly) return { ...binding, receiveEvents:false, readOnly:true }
+        if (!receiveEvents) return binding
         return { ...binding, receiveSince: before?.receiveEvents ? before.receiveSince ?? now() : now() }
       })
     }
@@ -314,9 +442,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const previous = policy
     try {
       await load(next)
-      persist(next)
+      persist(policy)
     } catch (cause) {
-      await load(previous).catch(() => {})
+      await load(previous, { persisted:true }).catch(() => {})
       throw cause
     }
   }
@@ -360,7 +488,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     } finally { transitioning = false }
   }
   const start = () => serial(async () => {
-    if (existsSync(file)) await load(checkPluginPolicy(JSON.parse(readFileSync(file,'utf8'))))
+    if (existsSync(file)) await load(checkPluginPolicy(JSON.parse(readFileSync(file,'utf8'))), { persisted:true })
     else await load(neutral())
   })
   function description(peer) {
@@ -379,7 +507,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   function getDraft(key) {
     expire()
     const d = drafts.get(key)
-    check(d?.pending && available() && allowed(instances.get(d.pluginId), d.peerId, d.name, d.args), '操作已失效或权限已撤销')
+    if (!d?.pending || !available() || !allowed(instances.get(d.pluginId), d.peerId, d.name, d.args)) throw pluginOwnerError('PLUGIN_APPROVAL_STALE')
     return d
   }
   function declaredWrite(item, name) {
@@ -469,21 +597,36 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   async function status() {
     expire()
-    return { running:available(), plugins:[...instances.values()].map(({manifest,state}) => ({
-      id:manifest.id, version:manifest.version, enabled:policy.enabled.includes(manifest.id), state,
+    const plugins = [...instances.values()].map(({manifest,state,problem}) => ({
+      id:manifest.id, version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id),
       ...(isV2(manifest) && { manifestVersion:2, title:displayText(manifest.title, 160) || manifest.id, resources:hasResources(manifest) }),
-      tools:manifest.tools.map(({name,scope,effect}) => ({name,scope,effect})), events:manifest.events,
-    })), grants:policy.grants, rules:policy.rules, targets:policy.targets.map(({id,type}) => ({id,type})),
+      ...(problem && { problem:pluginOwnerHint(problem) }),
+      tools:manifest.tools.map(({name,scope,effect,prepares}) => ({name,scope,effect,...(prepares && {prepares})})), events:manifest.events,
+    }))
+    for (const [id, reason] of unavailable) plugins.push({ id, enabled:false, state:'unavailable', canRollback:canRollback(id), problem:pluginOwnerHint(reason) })
+    return { running:available(), plugins, grants:policy.grants, rules:policy.rules, targets:policy.targets.map(({id,type}) => ({id,type})),
     pending:[...drafts.values()].filter(d => d.pending).map(publicDraft),
     diagnostics:{ ...(error && { error }), events:await destinations?.status() } }
+  }
+  function canRollback(key) {
+    try { return store?.canRollback?.(key) === true } catch { return false }
   }
   // Only the local service, after native user presence and a second live policy check, sends 'commit'.
   async function commit({ id, binding }) {
     const d = getDraft(id)
-    check(draftBinding(d) === binding, denied)
+    if (draftBinding(d) !== binding) throw pluginOwnerError('PLUGIN_APPROVAL_STALE')
     drafts.delete(id)
     audit('approval.accepted', { id, pluginId:d.pluginId })
-    return await invoke(instances.get(d.pluginId),d.peerId,d.name,d.args,id,true)
+    const result = await invoke(instances.get(d.pluginId),d.peerId,d.name,d.args,id,true)
+    let status
+    try { status = JSON.parse(result.content[0].text) } catch { return result }
+    if (result.isError && ['TARGET_NOT_VISIBLE', 'BINDING_REQUIRED', 'OPERATION_UNAVAILABLE'].includes(status?.code)) throw pluginOwnerError(status.code)
+    if (status?.operation_id === id && ['verified', 'not_executed', 'unknown'].includes(status.status)) {
+      const reason = ['draft_already_present','draft_changed','user_input_detected','target_not_verified',
+        'interactive_desktop_unavailable','send_target_changed','send_surface_busy','send_cancelled'].includes(status.reason)
+      return { ...result, approvalStatus:status.status, ...(reason && { approvalReason:status.reason }) }
+    }
+    return result
   }
   function preview(key) {
     const draft = getDraft(key)
@@ -491,14 +634,18 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   async function discover(key) {
     const item = instances.get(key)
+    if (unavailable.has(key)) throw pluginOwnerError(unavailable.get(key))
     check(hasResources(item?.manifest), '此插件没有可绑定的资源')
     const bindings = visibleBindings(resourcesOf(policy, key))
-    if (!available() || item.state !== 'ready') return { accounts: [], bindings, diagnostics: ['插件尚未连接，请启用后重试'] }
+    if (!available() || item.state !== 'ready') {
+      const state = !available() ? 'PLUGIN_PAUSED' : item.problem ?? (item.state === 'disabled' ? 'PLUGIN_ENABLE_FIRST' : 'PLUGIN_STARTING')
+      return { accounts: [], bindings, diagnostics: [pluginOwnerHint(state)] }
+    }
     const began = revision
     let result
     try { result = discoveredResources(await item.runner.resources()) }
-    catch { result = { accounts: [], diagnostics: ['暂时无法读取插件账号与资源'] } }
-    check(available() && began === revision && instances.get(key) === item, '插件会话已切换，请重新读取资源')
+    catch (cause) { result = { accounts: [], diagnostics: [pluginOwnerHint(cause?.code) ?? ownerHints.PLUGIN_RESOURCE_UNAVAILABLE] } }
+    if (!available() || began !== revision || instances.get(key) !== item) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
     return { ...result, bindings }
   }
   async function admin(action, params = {}) {
@@ -525,31 +672,37 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         case 'install':
         case 'remove':
         case 'rollback': {
+          let digest
           if (action !== 'install') check(pluginId(key))
           else check(typeof params.sourceDir === 'string' && isAbsolute(params.sourceDir))
           // Upgrades never inherit old grants, even when the plugin ID has not changed.
           if (action === 'install') {
-            const pkg = store.inspect(params.sourceDir)
+            const inspected = store.inspect(params.sourceDir, { receipt:true })
+            const pkg = inspected.manifest
+            digest = inspected.digest
             key = pkg.id
             check(pluginId(key) && pkg.tools.every(t => t.name.startsWith(key + '_')), '插件名或工具前缀不合法')
+            if (Object.hasOwn(next.configs, key) && (unavailable.has(key) || !store.samePublisher?.(key, params.sourceDir, digest))) delete next.configs[key]
           }
+          if (action === 'rollback' && !canRollback(key)) throw pluginOwnerError('PLUGIN_NO_ROLLBACK')
           next.enabled = next.enabled.filter(k => k !== key)
           next.grants = next.grants.filter(g => g.pluginId !== key)
           next.rules = next.rules.filter(r => r.pluginId !== key)
           delete next.bindings[key]
-          if (action === 'remove') delete next.configs[key]
+          if (action === 'remove' || (action === 'rollback' && unavailable.has(key))) delete next.configs[key]
           // Persist deny-first so a crash between the package and policy writes cannot give
           // a changed binary its predecessor's authority. A failed upgrade stays disabled.
           await save(next)
-          if (action === 'install') store.install(params.sourceDir,{expectedId:key})
+          if (action === 'install') store.install(params.sourceDir,{expectedId:key,expectedDigest:digest})
           else if (action === 'rollback') store.rollback(key)
           else store.remove(key)
-          await load(next)
+          await load(policy, { persisted:true })
           audit('plugin.' + action,{pluginId:key})
           return {ok:true,id:key}
         }
         case 'enable':
         case 'disable':
+          if (action === 'enable' && unavailable.has(key)) throw pluginOwnerError(unavailable.get(key))
           check(instances.has(key), '未安装此插件')
           next.enabled = next.enabled.filter(k => k !== key)
           if (action === 'enable') next.enabled.push(key)
@@ -563,13 +716,23 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
             const before = bindingFor(policy, key, binding.accountId, binding.resourceId)
             return !before || (binding.receiveEvents && !before.receiveEvents)
           })
+          const offered = new Map()
           if (needsDiscovery.length) {
-            const { accounts } = await discover(key)
-            const offered = new Set(accounts.flatMap(account => account.resources.map(resource =>
-              resourceKey({ accountId: account.id, resourceId: resource.id }))))
-            check(needsDiscovery.every(binding => offered.has(resourceKey(binding))), '只能绑定当前插件发现的账号和资源')
+            const { accounts, diagnostics } = await discover(key)
+            for (const account of accounts) for (const resource of account.resources) {
+              offered.set(resourceKey({ accountId: account.id, resourceId: resource.id }),
+                account.status === 'window_read_only' || resource.kind === 'window_read_only')
+            }
+            if (!needsDiscovery.every(binding => offered.has(resourceKey(binding)))) {
+              throw pluginOwnerError(hintCodeByText.get(diagnostics?.[0]) ?? 'PLUGIN_RESOURCE_STALE')
+            }
           }
-          if (resources.length) next.bindings[key] = visibleBindings(resources)
+          if (resources.length) next.bindings[key] = resources.map(binding => {
+            const previous = bindingFor(policy, key, binding.accountId, binding.resourceId)
+            const readOnly = offered.get(resourceKey(binding)) || previous?.readOnly
+            if (readOnly && binding.receiveEvents) throw pluginOwnerError('APP_WINDOW_READ_ONLY')
+            return { ...binding, ...(readOnly && { readOnly:true }) }
+          })
           else delete next.bindings[key]
           break
         }
@@ -581,7 +744,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           if (action === 'grant') {
             const item = instances.get(key)
             check(item && Array.isArray(params.scopes) && params.scopes.every(s => item.manifest.tools.some(t => t.scope === s)), '未声明的插件权限')
-            check(bound(item, params.accountId, params.chatId), '请先绑定该账号的资源')
+            if (!bound(item, params.accountId, params.chatId)) throw pluginOwnerError('PLUGIN_BIND_FIRST')
+            if (bindingFor(policy, key, params.accountId, params.chatId)?.readOnly &&
+                !params.scopes.every(scope => item.manifest.tools.some(tool => tool.scope === scope && readTool(tool)))) {
+              throw pluginOwnerError('APP_WINDOW_READ_ONLY')
+            }
             next.grants.push(params)
           }
           break
@@ -604,7 +771,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           if (action === 'route') {
             const item = instances.get(params.pluginId)
             check(item?.manifest.events.includes(params.name),'未声明的事件')
-            check(receives(policy, item, params.accountId, params.chatId), '请先在资源绑定中打开接收事件')
+            if (!receives(policy, item, params.accountId, params.chatId)) throw pluginOwnerError('PLUGIN_RECEIVE_FIRST')
             next.rules.push(params)
           }
           key = undefined
@@ -618,5 +785,6 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     })
   }
   return { start, admin, preview, commit, rpc, description, status, policyStamp,
+    matchesCatalog: (key, sha256) => store?.matchesArchive?.(key, sha256) === true,
     async close() { stopped = true; await serial(stopRuntime) } }
 }

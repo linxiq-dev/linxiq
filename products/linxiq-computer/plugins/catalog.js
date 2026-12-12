@@ -6,9 +6,9 @@
 import { createHash, createPublicKey } from 'node:crypto'
 import { dirname, join, basename } from 'node:path'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { LXP_MAX_BYTES } from './lxp.js'
 import { createPluginStore } from './runner.js'
 
-const maxSize = 132 * 1024 * 1024
 const required = (ok, message = '插件目录内容无效') => { if (!ok) throw new Error(message) }
 const label = (s,n) => typeof s === 'string' && s.length > 0 && s.length <= n && !/[\p{Cc}\p{Cf}]/u.test(s)
 export function validateCatalog(input) {
@@ -38,7 +38,7 @@ export function validateCatalog(input) {
 
 async function download(url, request) {
   const reply=await request(url, {redirect:'error', credentials:'omit', signal:AbortSignal.timeout(60_000)})
-  if (!reply.ok || Number(reply.headers.get('content-length'))>maxSize || !reply.body) {
+  if (!reply.ok || Number(reply.headers.get('content-length'))>LXP_MAX_BYTES || !reply.body) {
     await reply.body?.cancel()
     throw Error('插件下载失败')
   }
@@ -46,7 +46,7 @@ async function download(url, request) {
   let total=0
   for await (const data of reply.body) {
     total+=data.length
-    required(total<=maxSize, '插件超过大小限制')
+    required(total<=LXP_MAX_BYTES, '插件超过大小限制')
     parts.push(data)
   }
   return Buffer.concat(parts)
@@ -68,7 +68,7 @@ export function createDistribution({
     return {items:catalog.map(item=>{
       const {id,title,version,description} = item
       const reason=accessible(item)
-      const installed=plugins.some(p=>p.id===id && p.version===version && p.manifestVersion===2)
+      const installed=plugins.some(p=>p.id===id && p.version===version && p.manifestVersion===2) && host.matchesCatalog(id,item.sha256) === true
       return {id,title,version,description,available:!reason,installed,...(reason && {reason})}
     })}
   }
@@ -79,7 +79,7 @@ export function createDistribution({
     let bytes
     if (existsSync(source)) {
       const info=lstatSync(source)
-      required(info.isFile() && info.size>0 && info.size<=maxSize,'插件文件类型或大小无效')
+      required(info.isFile() && info.size>0 && info.size<=LXP_MAX_BYTES,'插件文件类型或大小无效')
       bytes=readFileSync(source)
     } else {
       required(item.url)

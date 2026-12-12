@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { generateKeyPairSync } from 'node:crypto'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createPluginHost } from '../products/linxiq-computer/plugins/host.js'
+import { createPluginHost, pluginOwnerHint } from '../products/linxiq-computer/plugins/host.js'
 import { createDestinations } from '../products/linxiq-computer/plugins/destinations.js'
 import { signPlugin } from '../products/linxiq-computer/plugins/runner.js'
 
@@ -34,17 +34,26 @@ async function fake(t) {
   const create = () => createPluginHost({ directory, now: () => state.now, builtinKeys: { overlap: 'official' },
     makeStore({ trustedKeys }) {
       state.receivedKeys = trustedKeys
-      return { list: () => [manifest], resolve: () => ({ entry: 'mock-native-entry' }) }
+      return { list: ({ onUnavailable }) => {
+        for (const id of state.unavailable ?? []) onUnavailable(id, { code:'PLUGIN_UNTRUSTED_SIGNER', title:'never use unverified metadata' })
+        return [manifest]
+      }, resolve: () => ({ entry: 'mock-native-entry', publisher: '0'.repeat(64), usesLegacyPaths: false }) }
     },
     async makeDestinations(options) {
       await state.checkDestinations?.(options)
       return createDestinations(options)
     },
-    makeRunner({ onEvent, bindings }) {
+    makeRunner({ onEvent, onStatus, bindings }) {
       eventHandler = onEvent
       state.startBindings.push(bindings)
       return {
-        start: async () => tools,
+        start: async () => {
+          if (state.backoff) {
+            onStatus({ state:'backoff', code:'PLUGIN_TIMEOUT', reason:'private traceback' })
+            throw Object.assign(Error('private traceback'), { code:'PLUGIN_TIMEOUT' })
+          }
+          return tools
+        },
         close: async () => { state.closed++ },
         bind: async resources => {
           state.appliedBindings.push(resources)
@@ -53,6 +62,7 @@ async function fake(t) {
         },
         resources: async () => {
           if (state.discoverFails) throw new Error('private backend error')
+          if (state.resources) return state.resources
           const resource = { id: 'shared-id', label: '示例\u202e会话', kind: 'room', secret: 'hidden' }
           return { accounts: ['account-a', 'account-b'].map(id => ({ id, label: id, status: 'online', secret: 'hidden', resources: [resource] })),
             diagnostics: ['发现可用资源'], opaque: 'hidden' }
@@ -61,6 +71,7 @@ async function fake(t) {
           state.calls.push({ name, args, approved: options.approved })
           await state.checkTool?.(name, options)
           if (name === 'sample_plan') return { structuredContent: { ...args, operation_id: state.draftId ?? ('draft-' + state.calls.length) } }
+          if (name === 'sample_publish' && state.approvalStatus) return { structuredContent: { operation_id:args.operation_id, status:state.approvalStatus } }
           return { structuredContent: { ok: true } }
         },
       }
@@ -100,7 +111,7 @@ test('V2 resource discovery is allowlisted and owner binding is scoped to the ex
   await assert.rejects(admin('bind', { id: pluginId, resources: [a, a] }), /一次/)
 
   await admin('bind', { id: pluginId, resources: [{ ...a, receiveEvents: false }] })
-  await assert.rejects(admin('route', rule), /打开接收事件/)
+  await assert.rejects(admin('route', rule), { code:'PLUGIN_RECEIVE_FIRST' })
   await assert.rejects(admin('grant', { ...grant, accountId: 'account-b' }), /先绑定/)
   await admin('grant', grant)
   await assert.rejects(remote('plugins/resources', {}))
@@ -147,6 +158,82 @@ test('V2 declared preparation reaches only its declared write tool and only afte
   assert.deepEqual(state.calls.at(-1), { name: 'sample_publish', approved: true,
     args: { account_id: 'account-a', resource_id: 'shared-id', operation_id: draft.operation_id } })
   await assert.rejects(commit(pending))
+})
+
+test('the host exposes fixed discovery guidance and restricts a temporary read-only session', async t => {
+  const { state, admin, describes, emit, directory } = await fake(t)
+  state.resources = { accounts:[], diagnostics:['APP_SIGN_IN', 'C:\\private\\fixture credentials'] }
+  assert.deepEqual((await admin('resources', { id:pluginId })).diagnostics, [pluginOwnerHint('APP_SIGN_IN')])
+  await assert.rejects(admin('bind', { id:pluginId, resources:[a] }), { code:'APP_SIGN_IN' })
+  state.resources = { accounts:[{ id:a.accountId, label:'Account', status:'no_verifiable_resource', resources:[] }] }
+  assert.deepEqual((await admin('resources', { id:pluginId })).diagnostics, [pluginOwnerHint('APP_NO_VERIFIABLE_RESOURCE')])
+  state.resources = { accounts:[{ id:a.accountId, label:'Account', status:'online', resources:[{ id:a.resourceId, kind:'window_read_only' }] }] }
+  assert.deepEqual((await admin('resources', { id:pluginId })).diagnostics, [pluginOwnerHint('APP_WINDOW_READ_ONLY')])
+  await assert.rejects(admin('bind', { id:pluginId, resources:[a] }), { code:'APP_WINDOW_READ_ONLY' })
+  await admin('bind', { id:pluginId, resources:[{ ...a, receiveEvents:false }] })
+  await assert.rejects(admin('grant', grant), { code:'APP_WINDOW_READ_ONLY' })
+  await admin('grant', { ...grant, scopes:['read'] })
+  assert.deepEqual(describes('agent')[0].tools, ['sample_lookup'])
+  await assert.rejects(admin('route', rule), { code:'PLUGIN_RECEIVE_FIRST' })
+  assert.equal(await emit('temporary-source-event'), true)
+  const stored = JSON.parse(await readFile(join(directory, 'policy.json'), 'utf8'))
+  assert.deepEqual(stored.bindings.sample, [{ ...a, receiveEvents:false, readOnly:true }])
+  assert.deepEqual(state.appliedBindings.at(-1), [{ ...a, receiveEvents:false }])
+})
+
+test('startup keeps a recovering plugin in backoff and exposes a safe reason for a new scan', async t => {
+  const { state, admin, restart } = await fake(t)
+  state.backoff = true
+  await restart()
+  const status = await admin('status')
+  assert.equal(status.running, true)
+  assert.equal(status.plugins[0].state, 'backoff')
+  assert.equal(status.plugins[0].problem, pluginOwnerHint('PLUGIN_TIMEOUT'))
+  assert.deepEqual((await admin('resources', { id:pluginId })).diagnostics, [pluginOwnerHint('PLUGIN_TIMEOUT')])
+  assert.doesNotMatch(JSON.stringify(status), /private traceback/)
+})
+
+test('an untrusted old revision loses only its access, and a nonexistent rollback leaves healthy grants intact', async t => {
+  const { state, admin, directory, describes, restart } = await fake(t)
+  await admin('bind', { id:pluginId, resources:[a] })
+  await admin('grant', grant)
+  await admin('route', rule)
+  const before = await admin('status')
+  assert.equal(before.plugins[0].canRollback, false)
+  await assert.rejects(admin('rollback', { id:pluginId }), { code:'PLUGIN_NO_ROLLBACK' })
+  assert.deepEqual((await admin('status')).grants, before.grants)
+  const file = join(directory, 'policy.json')
+  const original = JSON.parse(await readFile(file, 'utf8'))
+  const retired = 'retired-plugin', legacyConfig = join(directory, 'private-config.json')
+  await writeFile(file, JSON.stringify({ ...original, enabled:[pluginId, retired], configs:{ [retired]:legacyConfig },
+    bindings:{ ...original.bindings, [retired]:[a] }, grants:[grant, { ...grant, pluginId:retired }],
+    rules:[rule, { ...rule, id:'retired-rule', pluginId:retired }] }))
+  state.unavailable = [retired]
+  await restart()
+  const status = await admin('status')
+  assert.equal(status.running, true)
+  assert.deepEqual(status.plugins.at(-1), { id:retired, enabled:false, state:'unavailable', canRollback:false, problem:pluginOwnerHint('PLUGIN_UNTRUSTED_SIGNER') })
+  assert.equal(describes('agent')[0].type, `plugin:${pluginId}`)
+  const updated = JSON.parse(await readFile(file, 'utf8'))
+  assert.deepEqual(updated.enabled, [pluginId])
+  assert.deepEqual(updated.grants, [grant])
+  assert.deepEqual(updated.rules, [rule])
+  assert.deepEqual(Object.keys(updated.bindings), [pluginId])
+  assert.equal(updated.configs[retired], legacyConfig)
+  assert.doesNotMatch(JSON.stringify(status), /never use unverified metadata/)
+})
+
+test('a completed approval reports the declared terminal status of its own operation', async t => {
+  const { state, admin, call, preview, commit } = await fake(t)
+  await admin('bind', { id:pluginId, resources:[a] })
+  await admin('grant', grant)
+  const addr = { account_id:a.accountId, resource_id:a.resourceId }
+  for (const status of ['not_executed', 'unknown', 'verified']) {
+    state.approvalStatus = status
+    const draft = decode(await call('plan', { ...addr, text:'benign test preview' }))
+    await call('publish', { ...addr, operation_id:draft.operation_id })
+    assert.equal((await commit(preview(draft.operation_id))).approvalStatus, status)
+  }
 })
 
 test('unbinding revokes the resource grant, queued events and drafts, and no pre-binding event is replayed', async t => {
