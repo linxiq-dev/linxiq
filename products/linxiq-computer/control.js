@@ -62,8 +62,8 @@ export function hudLook(settings) {
 
 export class OwnerControl {
   /** @param {{ home: string, version: string, settings: object, writeSettings: (s: object) => void, runtime: () => any, screens?: any }} options */
-  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop }) {
-    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop })
+  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers }) {
+    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers })
     this.paused = settings.paused === true
     this.activity = new Map()  // peer device ID → { name, at, tool, action, calls }
     this.blocked = new Map()   // peer device ID → { name, until }
@@ -173,6 +173,8 @@ export class OwnerControl {
       online: host?.online === true, reconnecting: host?.reconnecting === true, accountRequired: host?.accountRequired === true, error: host?.error,
       configured: !!this.settings.server, ...(this.guest?.() ? { guest: true } : {}), ...(this.assist ? { assist: this.assist.status() } : {}), paused: this.paused, switches: { exec: this.settings.connectors?.computer?.exec === true, files: this.settings.connectors?.computer?.files === true, ...(this.secureDesktop ? { secureDesktop: this.secureDesktop.allowed() } : {}), ...(process.platform === 'win32' ? { lockAfterRemote: this.settings.lockAfterRemote === true } : {}) },
       controllers, active: controllers.some(controller => controller.active), hudEndVersion: this.hudEndVersion, hud: hudLook(this.settings),
+      // What the person here has to fix (problems.js): the tray marks it and offers the fix.
+      problems: this.problems?.list() ?? [], ...(this.problems?.installState ? { driverInstall: this.problems.installState } : {}),
       screen: screen ? { holder: screen.holder, ...(screen.human ? { human: screen.human.from } : {}) } : undefined,
       // What the on-screen HUD shows: an Agent operating the desktop, who, its current step, and
       // whether the person here took it over (interrupt) or is asked to do something (handoff).
@@ -243,6 +245,8 @@ export class OwnerControl {
 
   async handle(method, params = {}) {
     if (method === 'status') {
+      // The tray reads the macOS permissions (it runs as linxiq) and sends them with its reads.
+      if (params.permissions) this.problems?.report(params.permissions)
       await this.waitForHudEnd(params.hudEndVersion, params.waitMs)
       return { ...this.status(), hudCard: this.hudCards?.hudState(), taskCards:this.hudCards?.taskStates?.()??[] }
     }
@@ -264,6 +268,13 @@ export class OwnerControl {
       return this.status()
     }
     if (method === 'disconnect') return this.disconnect()
+    // The tray's 安装桌面驱动: the same installation as `linxiq drivers`, started when the person clicks it.
+    if (method === 'installDrivers') {
+      if (!this.installDrivers) throw new Error('The desktop driver cannot be installed from here')
+      void this.installDrivers()
+      this.audit({ at: new Date().toISOString(), event: 'drivers-install-by-owner' })
+      return this.status()
+    }
     // Remote assistance here (assist.js): assist { password? } · assistSettings { enabled?, confirm?, permissions? } ·
     // assistPassword (a new one) · assistInvite { preset | permissions, recipient?, redeemMinutes?, sessionMinutes? } ·
     // assistInviteWithdraw { id } · assistEnd { grantId? } (every assistance without one) · assistDecide { requestId, allow }.

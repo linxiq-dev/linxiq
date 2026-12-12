@@ -1,5 +1,6 @@
 /** This computer's screen video: dsh-screen when installed, else the werift engine (loaded on first use). */
 import { attachFilesChannel, attachScreenInput, closeScreenStreams, screenInputOpened, openScreenStream, ownsScreenStream, screenEngineBinary, screenEngineFeatures, screenStreamExit, screenStreamInput, screenStreamOperation, warmScreenAddresses, warmScreenStandby } from './screen-engine.js'
+import { CAPTURE_REFUSED, CAPTURE_REFUSED_MESSAGE, localProblems } from '../problems.js'
 let media
 async function implementation() { return media ||= import('./video.js') }
 /**
@@ -27,13 +28,21 @@ export const videoOperation = async (args, options) => {
   if (exit) throw new Error(`dsh-screen 推流已停止：${exit.reason}`)
   if (args?.action === 'open' && (args.source ?? 'desktop') === 'desktop' && screenEngineBinary()) {
     // A helper that cannot start (no GStreamer runtime, missing plugins) falls back to werift.
-    try { return await openScreenStream(args) }
-    catch (error) {
+    try {
+      const opened = await openScreenStream(args)
+      if (process.platform === 'darwin') localProblems.captureWorked()
+      return opened
+    } catch (error) {
       // A service install's screen is moving to another session (or nobody is there): the viewer tries again; the
       // werift engine would run as the person and could not follow the screen.
       if (error?.code === 'NO_SESSION') throw error
       // macOS has no werift capture: say why (without Screen Recording the capture is 0×0).
-      if (process.platform === 'darwin') throw new Error(/scaled size|not-negotiated|negotiation/i.test(error.message) ? '这台 Mac 还没有允许 linxiq 录制屏幕：系统设置 → 隐私与安全性 → 屏幕录制，打开 linxiq' : `dsh-screen：${error.message}`)
+      // The system refused the capture (Screen Recording, TCC): the viewer and the tray say so (problems.js).
+      if (process.platform === 'darwin' && (CAPTURE_REFUSED.test(error.message) || /scaled size|not-negotiated|negotiation/i.test(error.message))) {
+        localProblems.captureRefused()
+        throw Object.assign(new Error(CAPTURE_REFUSED_MESSAGE), { code: 'SCREEN_RECORDING_DENIED' })
+      }
+      if (process.platform === 'darwin') throw new Error(`dsh-screen：${error.message}`)
       process.emitWarning(`dsh-screen unavailable, using the werift engine: ${error.message}`)
     }
   }

@@ -25,6 +25,7 @@ import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { agentFromClient } from './agent-names.js'
 import { checkProblem } from './agent-jev.js'
 import { systemLine } from './system-info.js'
+import { problemsLine } from './problems.js'
 import { SERVICES_TOOL } from './services-tool.js'
 import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
 
@@ -451,7 +452,9 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
           const uses = purpose[`${device.browser ? 'browser' : 'computer'}:${device.name}`] ?? []
           // Web services published from this computer (the service workbench): open only signed in to linxiq.
           const published = !device.browser && Array.isArray(device.describe.services) ? device.describe.services : []
-          return [line, ...(system ? [`  system: ${system}`] : []), ...uses.map(use => `  用途：${use}`),
+          // What its owner has to fix first (problems.js): tell the user, an Agent cannot do it.
+          const problems = !device.browser && problemsLine(device.describe.problems)
+          return [line, ...(system ? [`  system: ${system}`] : []), ...(problems ? [problems] : []), ...uses.map(use => `  用途：${use}`),
             ...published.map(service => `  service: ${service.name} → ${service.url} (${service.status})`)].join('\n')
         }).join('\n')
         : 'No linxiq device is online in this account.'

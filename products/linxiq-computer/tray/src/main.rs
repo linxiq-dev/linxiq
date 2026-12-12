@@ -249,6 +249,43 @@ mod tests {
     }
 }
 
+/// macOS: the Screen Recording and Accessibility permissions as the system has them for linxiq (this tray is linxiq),
+/// sent with the status reads so the runtime tells viewers and Agents (problems.js). Read every 10 s at most.
+#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+fn with_permissions(mut params: Value) -> Value {
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::OnceLock;
+        static LAST: OnceLock<Mutex<Option<(Instant, bool, bool)>>> = OnceLock::new();
+        let mut last = LAST.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        let (screen, input) = match *last {
+            Some((at, screen, input)) if at.elapsed() < Duration::from_secs(10) => (screen, input),
+            _ => { let read = (privacy::screen(), privacy::input()); *last = Some((Instant::now(), read.0, read.1)); read }
+        };
+        params["permissions"] = json!({ "screen": screen, "input": input });
+    }
+    params
+}
+
+/// What the person here has to fix (the runtime's problems.js): (id, menu label).
+fn problems(status: &Option<Value>) -> Vec<(String, String)> {
+    let installing = status.as_ref().and_then(|s| s["driverInstall"]["state"].as_str().map(str::to_owned));
+    status.as_ref().and_then(|s| s["problems"].as_array()).into_iter().flatten().filter_map(|problem| {
+        let id = problem["id"].as_str()?;
+        let label = match id {
+            "screen-recording" => "需要处理：允许灵栖录制屏幕…".to_string(),
+            "accessibility" => "需要处理：允许灵栖使用辅助功能…".to_string(),
+            "desktop-driver" => match installing.as_deref() {
+                Some("running") => "正在安装桌面驱动…".to_string(),
+                Some("failed") => "安装桌面驱动失败，点击重试".to_string(),
+                _ => "需要处理：安装桌面驱动".to_string(),
+            },
+            _ => format!("需要处理：{}", problem["text"].as_str().unwrap_or(id)),
+        };
+        Some((id.to_string(), label))
+    }).collect()
+}
+
 fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
     // The tray keeps the background alive: when its runtime and supervisor are both gone (killed with the
     // session, an update that did not finish, a crash), start it again. A second start is harmless: the
@@ -283,7 +320,7 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
         if shared.lock().unwrap().exit == ExitState::Finished {
             return;
         }
-        let status = ask(&p.home, "status", params);
+        let status = ask(&p.home, "status", with_permissions(params));
         if status.is_some() {
             misses = 0;
         } else {
@@ -786,6 +823,12 @@ fn view(runtime: Runtime, status: &Option<Value>) -> View {
                 v.tooltip = format!("灵栖 linxiq · {}", v.activity);
                 if v.mark == Mark::Online { v.mark = Mark::Watched }
             }
+            // Something to fix before this computer can be viewed or operated: marked until it is (the menu offers the fix).
+            let needs = problems(status);
+            if !needs.is_empty() && matches!(v.mark, Mark::Online | Mark::Idle | Mark::Watched) {
+                v.mark = Mark::Alert;
+                v.tooltip = format!("{} · 需要处理", v.tooltip);
+            }
             v.paused = Some(paused);
             v
         }
@@ -964,6 +1007,10 @@ fn main() {
     let assist_item = MenuItem::new("远程协助…", true, None);
     let agents_item = MenuItem::new("接入 Agent…", true, None);
     let end_assist_item = MenuItem::new("结束协助", true, None);
+    // What needs the person here (problems.js): one item each, their fix on click.
+    let screen_fix_item = MenuItem::new("需要处理：允许灵栖录制屏幕…", true, None);
+    let input_fix_item = MenuItem::new("需要处理：允许灵栖使用辅助功能…", true, None);
+    let driver_item = MenuItem::new("需要处理：安装桌面驱动", true, None);
     let mut recent: Option<RecentDevice> = None;
     #[cfg(target_os = "macos")]
     if !privacy::screen() { privacy::request_screen(); }
@@ -1072,6 +1119,15 @@ fn main() {
                 thread::spawn(move || ask(&home, "pause", json!({ "paused": paused })));
             } else if id == *end_assist_item.id() {
                 thread::spawn(move || ask(&home, "assistEnd", json!({})));
+            } else if id == *screen_fix_item.id() || id == *input_fix_item.id() {
+                #[cfg(target_os = "macos")]
+                {
+                    if id == *screen_fix_item.id() { privacy::request_screen() }
+                    privacy::open(if id == *screen_fix_item.id() { "Privacy_ScreenCapture" } else { "Privacy_Accessibility" });
+                }
+            } else if id == *driver_item.id() {
+                // The same installation as `linxiq drivers`, only when the person clicks it.
+                thread::spawn(move || ask(&home, "installDrivers", json!({})));
             } else if id == *devices_item.id() || id == *settings_item.id() || id == *connections_item.id() || id == *account_item.id() || id == *assist_item.id() || id == *agents_item.id() {
                 let tab = if id == *devices_item.id() { "devices" }
                     else if id == *settings_item.id() { "settings" }
@@ -1174,7 +1230,15 @@ fn main() {
         let desktop_active = status.as_ref().is_some_and(|s| s["desktop"]["agentActive"] == true || s["desktop"]["heldBy"].is_string() || s["hudCard"].is_object()) || pending_help;
         let assist_available = runtime == Runtime::Running && status.as_ref().is_some_and(|s| s["assist"]["available"] == true);
         let assisting = status.as_ref().is_some_and(|s| s["controllers"].as_array().is_some_and(|list| list.iter().any(|c| c["authorization"] == "assist")));
-        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting);
+        let needs = problems(&status);
+        let need = |id: &str| needs.iter().find(|(key, _)| key == id).map(|(_, label)| label.clone());
+        let (screen_fix, input_fix, driver_fix) = (need("screen-recording"), need("accessibility"), need("desktop-driver"));
+        if let Some(label) = &driver_fix {
+            if driver_item.text() != *label { driver_item.set_text(label); }
+            let running = label.starts_with("正在");
+            if driver_item.is_enabled() == running { driver_item.set_enabled(!running); }
+        }
+        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some()));
         if menu_structure != Some(structure) {
             while menu.remove_at(0).is_some() {}
             let _ = menu.append(&title);
@@ -1182,6 +1246,9 @@ fn main() {
             if pending_help || (desktop_active && !local_holds) { let _ = menu.append(&take_item); }
             if local_holds { let _ = menu.append(&return_item); }
             if assisting { let _ = menu.append(&end_assist_item); }
+            if screen_fix.is_some() { let _ = menu.append(&screen_fix_item); }
+            if input_fix.is_some() { let _ = menu.append(&input_fix_item); }
+            if driver_fix.is_some() { let _ = menu.append(&driver_item); }
             let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &devices_item]);
             if recent.is_some() { let _ = menu.append(&recent_item); }
             if login_needed { let _ = menu.append(&account_item); }
@@ -1209,4 +1276,21 @@ fn main() {
             if quit.is_enabled() != (exit != ExitState::Waiting) { quit.set_enabled(exit != ExitState::Waiting); }
         }
     });
+}
+
+#[test]
+fn what_needs_fixing_marks_the_tray_and_offers_the_fix() {
+    let mut status = json!({ "name": "MacBook", "online": true, "paused": false,
+        "problems": [{ "id": "screen-recording", "text": "没有允许灵栖录制屏幕" }, { "id": "desktop-driver", "text": "桌面驱动没有安装" }] });
+    let shown = view(Runtime::Running, &Some(status.clone()));
+    assert_eq!(shown.mark, Mark::Alert);
+    assert!(shown.tooltip.ends_with("需要处理"));
+    let labels: Vec<String> = problems(&Some(status.clone())).into_iter().map(|(_, label)| label).collect();
+    assert_eq!(labels, ["需要处理：允许灵栖录制屏幕…", "需要处理：安装桌面驱动"]);
+    status["driverInstall"] = json!({ "state": "running" });
+    assert_eq!(problems(&Some(status.clone()))[1].1, "正在安装桌面驱动…");
+    // Someone operating it still shows first (orange); nothing to fix, the usual mark.
+    status["desktop"] = json!({ "agentActive": true, "by": ["Claude Code"] });
+    assert_eq!(view(Runtime::Running, &Some(status)).mark, Mark::Busy);
+    assert_eq!(view(Runtime::Running, &Some(json!({ "name": "MacBook", "online": true, "problems": [] }))).mark, Mark::Online);
 }

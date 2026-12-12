@@ -142,6 +142,7 @@ import { connect as connectSocket } from 'node:net'
 import { spawn } from 'node:child_process'
 import { managedDeviceDrivers, DEVICE_DRIVER_VERSIONS } from './computer/drivers.js'
 import { installManagedDeviceDrivers } from './computer/install-drivers.mjs'
+import { localProblems } from './problems.js'
 import driverPackage from './computer/driver-deps/package.json' with { type: 'json' }
 import driverLock from './computer/driver-deps/package-lock.json' with { type: 'json' }
 
@@ -567,6 +568,8 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
     ...(extras.approvalKey ? { approvalKey: { key: extras.approvalKey } } : {}),
     // Web services published from here (services.js): their names and public addresses.
     ...(extras.services?.length ? { services: extras.services } : {}),
+    // What its owner has to fix before it can be viewed or operated (problems.js), for the Agents to say so.
+    ...(extras.problems?.length ? { problems: extras.problems } : {}),
   }
 }
 
@@ -783,6 +786,7 @@ async function start() {
   const install = SERVICE ? file => writeFileSync(join(home, 'service', 'install-request.json'), JSON.stringify({ file, at: Date.now() })) : undefined
   const updater = createUpdater({ home, version: VERSION, filesAllowed: () => settings.connectors?.computer?.files === true, ...(install ? { run: install } : {}) })
   const control = new OwnerControl({ home, version: VERSION, settings, writeSettings, runtime: () => runtime, screens: connectors.screens, views: () => screenHost.views(), inputLock,
+    problems: localProblems, installDrivers: installDriversHere,
     authorizeSwitches: patch => changeToolPermissions(patch),
     onSwitches(switches) { connectors.switches(switches); if (!switches.files) screenHost.restrictOrganizationFiles() },
     secureDesktop: secureSwitch, ...(sessions ? { publicPipe: SESSION_CONTROL_PIPE } : {}), onCloseDesktopViews: reason => {
@@ -1340,7 +1344,7 @@ async function start() {
     const groupServers = new Map()
     const deviceHost = {
       connectionSource: 'linxiq',
-      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), approvalKey: approvalKeyNow(), services: services?.brief() }),
+      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), approvalKey: approvalKeyNow(), services: services?.brief(), problems: localProblems.list() }),
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
@@ -2062,13 +2066,42 @@ function spawnDetached(file, args = []) {
   return import('node:child_process').then(({ spawn }) => spawn(file, args, { detached: true, stdio: 'ignore', windowsHide: false }).unref())
 }
 
-async function drivers() {
+function installDrivers() {
   const manifests = join(home, 'device-drivers', 'manifests')
   mkdirSync(manifests, { recursive: true })
   writeFileSync(join(manifests, 'package.json'), JSON.stringify(driverPackage, null, 2))
   writeFileSync(join(manifests, 'package-lock.json'), JSON.stringify(driverLock, null, 2))
-  const result = await installManagedDeviceDrivers({ home, files: manifests })
+  return installManagedDeviceDrivers({ home, files: manifests })
+}
+
+async function drivers() {
+  const result = await installDrivers()
   console.log(JSON.stringify({ desktop: result.desktop, reused: result.reused === true }, null, 2))
+}
+
+/**
+ * The tray's 安装桌面驱动: `linxiq drivers` in a process of its own (the installation waits on the package manager, which
+ * would hold this runtime), one at a time, its state in the status (problems.js) until it is done.
+ */
+let driversInstalling = null
+function installDriversHere() {
+  driversInstalling ??= new Promise(resolve => {
+    localProblems.installing({ state: 'running' })
+    let tail = ''
+    const done = error => {
+      driversInstalling = null
+      localProblems.installing(error ? { state: 'failed', error: String(error).slice(-300) } : null)
+      if (error) console.warn(`desktop driver: ${error}`); else console.log('The desktop driver is installed.')
+      resolve()
+    }
+    import('node:child_process').then(({ spawn }) => {
+      const child = spawn(process.execPath, [process.argv[1], 'drivers'], { env: { ...process.env, LINXIQ_HOME: home }, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
+      child.stderr.on('data', chunk => { tail = (tail + chunk.toString('utf8')).slice(-2000) })
+      child.once('error', error => done(error.message))
+      child.once('exit', code => done(code === 0 ? null : tail.trim().split('\n').slice(-2).join(' ') || `exit ${code}`))
+    }, error => done(error.message))
+  })
+  return driversInstalling
 }
 
 async function status() {

@@ -87,3 +87,16 @@ test('a computer whose tool list does not come in time keeps the tools it offere
   assert.ok(performance.now() - started < 2_500)
   assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_pc_tool'), 'kept from last time')
 })
+
+test('link_devices says what only the person at a computer can fix', async t => {
+  const input = new PassThrough(), output = new PassThrough()
+  const mac = { deviceId: 'mac', name: 'MacBook', platform: 'darwin', online: true,
+    describe: { ...describe('mac_tool'), problems: [{ id: 'screen-recording', text: '没有允许灵栖录制屏幕，远程画面打不开', fix: '在这台 Mac 上打开“系统设置 → 隐私与安全性 → 屏幕录制”，允许“灵栖”' }] } }
+  const controller = { devices: async () => [mac], tools: async () => ({ tools: [tool('computer')] }), resolve: async () => mac, call: async () => ({}) }
+  const served = serveLocalMcp({ controller, version: 'test', preview: { open: async () => ({}) }, input, output })
+  t.after(() => { input.end(); return served })
+  const { request } = client(input, output)
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } })
+  const text = (await request('tools/call', { name: 'link_devices', arguments: { refresh: true } })).result.content[0].text
+  assert.match(text, /MacBook \(darwin[^\n]*\n {2}需要本人处理：没有允许灵栖录制屏幕，远程画面打不开（在这台 Mac 上打开/)
+})
