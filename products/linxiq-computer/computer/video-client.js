@@ -1,6 +1,6 @@
 /** This computer's screen video: dsh-screen when installed, else the werift engine (loaded on first use). */
 import { attachFilesChannel, attachScreenInput, closeScreenStreams, screenInputOpened, openScreenStream, ownsScreenStream, screenEngineBinary, screenEngineFeatures, screenStreamExit, screenStreamInput, screenStreamOperation, warmScreenAddresses, warmScreenStandby } from './screen-engine.js'
-import { CAPTURE_REFUSED, CAPTURE_REFUSED_MESSAGE, localProblems } from '../problems.js'
+import { CAPTURE_REFUSED, captureRefusedMessage, localProblems } from '../problems.js'
 let media
 async function implementation() { return media ||= import('./video.js') }
 /**
@@ -40,7 +40,7 @@ export const videoOperation = async (args, options) => {
       // The system refused the capture (Screen Recording, TCC): the viewer and the tray say so (problems.js).
       if (process.platform === 'darwin' && (CAPTURE_REFUSED.test(error.message) || /scaled size|not-negotiated|negotiation/i.test(error.message))) {
         localProblems.captureRefused()
-        throw Object.assign(new Error(CAPTURE_REFUSED_MESSAGE), { code: 'SCREEN_RECORDING_DENIED' })
+        throw Object.assign(new Error(captureRefusedMessage()), { code: 'SCREEN_RECORDING_DENIED' })
       }
       if (process.platform === 'darwin') throw new Error(`dsh-screen：${error.message}`)
       process.emitWarning(`dsh-screen unavailable, using the werift engine: ${error.message}`)

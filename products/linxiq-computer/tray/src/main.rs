@@ -267,6 +267,19 @@ fn with_permissions(mut params: Value) -> Value {
     params
 }
 
+/// macOS: the app opened again once this one (its tray and app process) has gone, up to 30 s; elsewhere nothing.
+fn relaunch_after_exit() {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(exe) = std::env::current_exe() else { return };
+        // <app>/Contents/MacOS/linxiq-tray → <app>
+        let Some(app) = exe.parent().and_then(|dir| dir.parent()).and_then(|dir| dir.parent()) else { return };
+        let app = app.display().to_string();
+        let wait = "for i in $(seq 1 60); do pgrep -f \"$1/Contents/MacOS/linxiq-(app|tray)\" >/dev/null || break; sleep 0.5; done; open \"$1\"";
+        let _ = Command::new("/bin/sh").args(["-c", wait, "relaunch", &app]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
+}
+
 /// What the person here has to fix (the runtime's problems.js): (id, menu label).
 fn problems(status: &Option<Value>) -> Vec<(String, String)> {
     let installing = status.as_ref().and_then(|s| s["driverInstall"]["state"].as_str().map(str::to_owned));
@@ -275,6 +288,7 @@ fn problems(status: &Option<Value>) -> Vec<(String, String)> {
         let label = match id {
             "screen-recording" => "需要处理：允许灵栖录制屏幕…".to_string(),
             "accessibility" => "需要处理：允许灵栖使用辅助功能…".to_string(),
+            "restart-needed" => "需要处理：重启灵栖（已更新）".to_string(),
             "desktop-driver" => match installing.as_deref() {
                 Some("running") => "正在安装桌面驱动…".to_string(),
                 Some("failed") => "安装桌面驱动失败，点击重试".to_string(),
@@ -1012,6 +1026,7 @@ fn main() {
     let screen_fix_item = MenuItem::new("需要处理：允许灵栖录制屏幕…", true, None);
     let input_fix_item = MenuItem::new("需要处理：允许灵栖使用辅助功能…", true, None);
     let driver_item = MenuItem::new("需要处理：安装桌面驱动", true, None);
+    let restart_item = MenuItem::new("需要处理：重启灵栖（已更新）", true, None);
     let mut recent: Option<RecentDevice> = None;
     #[cfg(target_os = "macos")]
     if !privacy::screen() { privacy::request_screen(); }
@@ -1096,7 +1111,9 @@ fn main() {
             if shared.lock().unwrap().exiting() { continue; }
             let id = event.id;
             let home = p.home.clone();
-            if id == *quit.id() {
+            // 重启灵栖 (an update not restarted yet): quit as 退出灵栖 does, the app opened again once this one is gone.
+            if id == *restart_item.id() { relaunch_after_exit() }
+            if id == *quit.id() || id == *restart_item.id() {
                 shared.lock().unwrap().exit = ExitState::Waiting;
                 let shared = shared.clone();
                 let wake = wake.clone();
@@ -1233,13 +1250,13 @@ fn main() {
         let assisting = status.as_ref().is_some_and(|s| s["controllers"].as_array().is_some_and(|list| list.iter().any(|c| c["authorization"] == "assist")));
         let needs = problems(&status);
         let need = |id: &str| needs.iter().find(|(key, _)| key == id).map(|(_, label)| label.clone());
-        let (screen_fix, input_fix, driver_fix) = (need("screen-recording"), need("accessibility"), need("desktop-driver"));
+        let (screen_fix, input_fix, driver_fix, restart_fix) = (need("screen-recording"), need("accessibility"), need("desktop-driver"), need("restart-needed"));
         if let Some(label) = &driver_fix {
             if driver_item.text() != *label { driver_item.set_text(label); }
             let running = label.starts_with("正在");
             if driver_item.is_enabled() == running { driver_item.set_enabled(!running); }
         }
-        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some()));
+        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some()));
         if menu_structure != Some(structure) {
             while menu.remove_at(0).is_some() {}
             let _ = menu.append(&title);
@@ -1250,6 +1267,7 @@ fn main() {
             if screen_fix.is_some() { let _ = menu.append(&screen_fix_item); }
             if input_fix.is_some() { let _ = menu.append(&input_fix_item); }
             if driver_fix.is_some() { let _ = menu.append(&driver_item); }
+            if restart_fix.is_some() { let _ = menu.append(&restart_item); }
             let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &devices_item]);
             if recent.is_some() { let _ = menu.append(&recent_item); }
             if login_needed { let _ = menu.append(&account_item); }
@@ -1294,4 +1312,8 @@ fn what_needs_fixing_marks_the_tray_and_offers_the_fix() {
     status["desktop"] = json!({ "agentActive": true, "by": ["Claude Code"] });
     assert_eq!(view(Runtime::Running, &Some(status)).mark, Mark::Busy);
     assert_eq!(view(Runtime::Running, &Some(json!({ "name": "MacBook", "online": true, "problems": [] }))).mark, Mark::Online);
+    // Updated on disk and not restarted: the fix is a restart.
+    let stale = Some(json!({ "name": "MacBook", "online": true, "problems": [{ "id": "restart-needed", "text": "灵栖已经更新" }] }));
+    assert_eq!(problems(&stale)[0].1, "需要处理：重启灵栖（已更新）");
+    assert_eq!(view(Runtime::Running, &stale).mark, Mark::Alert);
 }

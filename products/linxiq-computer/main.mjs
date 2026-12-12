@@ -142,12 +142,14 @@ import { connect as connectSocket } from 'node:net'
 import { spawn } from 'node:child_process'
 import { managedDeviceDrivers, DEVICE_DRIVER_VERSIONS } from './computer/drivers.js'
 import { installManagedDeviceDrivers } from './computer/install-drivers.mjs'
-import { localProblems } from './problems.js'
+import { installedAppVersion, localProblems } from './problems.js'
 import { agentLinkProxy, createAgentLinks } from './agent-links.js'
 import driverPackage from './computer/driver-deps/package.json' with { type: 'json' }
 import driverLock from './computer/driver-deps/package-lock.json' with { type: 'json' }
 
 const VERSION = typeof __LINXIQ_VERSION__ === 'string' ? __LINXIQ_VERSION__ : 'dev'
+// A Mac app updated on disk under this runtime: refusals of Screen Recording then mean restart (problems.js).
+localProblems.versions(VERSION, () => installedAppVersion())
 const DEFAULT_SERVER = typeof __LINXIQ_DEFAULT_SERVER__ === 'string' ? __LINXIQ_DEFAULT_SERVER__ : 'http://127.0.0.1:8080'
 /** A Windows service install: this runtime is SYSTEM in session 0; the person's desktop is reached through the session host. */
 const SERVICE = process.platform === 'win32' && process.env.LINXIQ_MODE === 'service'
