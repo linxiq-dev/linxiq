@@ -66,6 +66,7 @@ import { ASSIST_CAPABILITY, ORGANIZATION_SHARING_CAPABILITY } from '@local/remot
 import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, grantedTool, peerGrant } from './peer-grant.js'
 import { createConnectors } from './connectors.js'
 import { pluginBridge, userPluginSession } from './plugins/bridge.js'
+import { pluginPeers } from './plugins/peers.js'
 import { runPluginCli } from './plugins/cli.js'
 import { localCapabilities } from './computer/capabilities.js'
 import { closeOperations } from './computer/operations.js'
@@ -1126,6 +1127,7 @@ async function start() {
   const localPlugins = SERVICE ? null : userPluginSession({home})
   const plugins = pluginBridge({
     session: request => asPerson('plugins', request, localPlugins),
+    peers: async () => pluginPeers({server:remoteServer(),hostId,token:await runtime.hostAccessToken()}),
     identity: () => {
       const account = settings.account ?? runtime?.hostStatus().account
       return settings.server && account && hostId && runtime && !runtime.hostStatus().accountRequired

@@ -182,3 +182,65 @@ test('target management rejects unknown types, credentials and execution or endp
   assert.equal((await post(ui, 'untarget', { id: 'target', removePaths: true })).status, 400)
   assert.deepEqual(calls, [])
 })
+
+test('catalog, local resources and peers expose only the fields needed for setup', async t => {
+  const calls = []
+  const ui = await fixture(t, (action, params) => {
+    calls.push({ action, params })
+    if (action === 'status') return { ...empty, plugins: [{ id: 'native-chat', title: 'Chat', resources: true, manifestVersion: 2,
+      version: '1.2.3', enabled: true, token: 'private-fixture' }, { id: 'legacy', manifestVersion: 1, resources: false }] }
+    if (action === 'catalog') return { items: [{ id: 'native-chat', title: 'Chat', version: '1.2.3', description: 'Demo chat plugin',
+      available: true, installed: false, packagePath: 'private-path-fixture' }, { id: '../unsafe' }] }
+    if (action === 'peers') return { items: [{ id: 'abc-123', name: 'Known Agent', secret: 'private-device-fixture' }, { id: 'not valid' }] }
+    if (action === 'resources') return { accounts: [{ id: 'account', label: 'Personal', status: 'ready', accessToken: 'private-token-fixture',
+      resources: [{ id: 'chat', label: 'Project group', kind: 'group', raw: 'private-source-fixture' }, { id: 'invalid id' }] }],
+      diagnostics: ['See the local app', { secret: 'private-diagnostic-fixture' }],
+      bindings: [{ accountId: 'account', resourceId: 'chat', receiveEvents: false, secret: 'private-binding-fixture' }] }
+    return { ok: true, token: 'private-fixture' }
+  })
+  async function data(action, params) {
+    const result = await post(ui, action, params)
+    assert.equal(result.status, 200)
+    assert.doesNotMatch(result.body, /private-/)
+    return JSON.parse(result.body)
+  }
+  assert.deepEqual((await data('status')).plugins.map(({ id, resources, manifestVersion }) => ({ id, resources, manifestVersion })), [
+    { id: 'native-chat', resources: true, manifestVersion: 2 }, { id: 'legacy', resources: false, manifestVersion: 1 },
+  ])
+  assert.deepEqual(await data('catalog'), { items: [{ id: 'native-chat', title: 'Chat', version: '1.2.3', description: 'Demo chat plugin',
+    available: true, installed: false }] })
+  assert.deepEqual(await data('peers'), { items: [{ id: 'abc-123', name: 'Known Agent' }] })
+  assert.deepEqual(await data('resources', { id: 'native-chat' }), { accounts: [{ id: 'account', label: 'Personal', status: 'ready',
+    resources: [{ id: 'chat', label: 'Project group', kind: 'group' }] }], diagnostics: ['See the local app'],
+    bindings: [{ accountId: 'account', resourceId: 'chat', receiveEvents: false }] })
+  assert.deepEqual(await data('installCatalog', { id: 'native-chat' }), { ok: true })
+  assert.deepEqual(await data('install', { sourceDir: 'C:\\local\\sample.lxp' }), { ok: true })
+  const resources = [{ accountId: 'account', resourceId: 'chat', receiveEvents: false },
+    { accountId: 'second', resourceId: 'chat', receiveEvents: true }]
+  assert.deepEqual(await data('bind', { id: 'native-chat', resources }), { ok: true })
+  assert.deepEqual(await data('bind', { id: 'native-chat', resources: [] }), { ok: true })
+  assert.deepEqual(calls.slice(-3), [
+    { action: 'install', params: { sourceDir: 'C:\\local\\sample.lxp' } },
+    { action: 'bind', params: { id: 'native-chat', resources } }, { action: 'bind', params: { id: 'native-chat', resources: [] } },
+  ])
+})
+
+test('catalog and resources calls reject extra controls, malformed bindings and oversized lists', async t => {
+  const calls = []
+  const ui = await fixture(t, (action, params) => { calls.push({ action, params }); return { ok: true } })
+  const binding = { accountId: 'account', resourceId: 'chat', receiveEvents: false }
+  for (const [action, params] of [
+    ['catalog', { source: 'https://invalid.test' }], ['peers', { includeCredentials: true }],
+    ['resources', { id: '../wrong' }], ['resources', { id: 'chat', configPath: 'fixture' }],
+    ['installCatalog', { id: 'chat', sourceDir: 'C:\\fake' }], ['installCatalog', { id: 'chat/other' }],
+    ['bind', { id: 'chat', resources: [binding], config: {} }], ['bind', { id: 'chat', resources: [binding, binding] }],
+    ['bind', { id: 'chat', resources: [{ ...binding, receiveEvents: 'true' }] }],
+    ['bind', { id: 'chat', resources: [{ ...binding, token: 'undisclosed' }] }],
+    ['bind', { id: 'chat', resources: [{ ...binding, resourceId: 'bad id' }] }],
+    ['bind', { id: 'chat', resources: Array.from({ length: 513 }, (_, index) => ({ ...binding, resourceId: `chat-${index}` })) }],
+  ]) assert.equal((await post(ui, action, params)).status, 400, action)
+  assert.deepEqual(calls, [])
+  const resources = Array.from({ length: 512 }, (_, index) => ({ ...binding, resourceId: `chat-${index}` }))
+  assert.equal((await post(ui, 'bind', { id: 'chat', resources })).status, 200)
+  assert.deepEqual(calls, [{ action: 'bind', params: { id: 'chat', resources } }])
+})

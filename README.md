@@ -10,7 +10,9 @@ MCP 使用同一账号下授权的设备。DeepSeek Harness 用户可选装
 
 ## 设备插件与来信唤醒
 
-在设备上安装签名插件后，获授权的主控可按账号和会话查询数据。插件还可以把匹配的事件交给指定电脑、Codex、ChatGPT Work、Workspace Agent、DSH 或签名 Webhook。默认不转发正文，工具授权和事件路由分别配置。
+从托盘打开「插件中心」，可安装官方目录内的签名插件，在本人界面绑定资源，并为所选主控单独授权。V2 支持 Windows 原生程序、Node 和签名包内的 stdio MCP 入口。使用[独立的公开 SDK](https://github.com/linxiq-dev/linxiq-plugin-sdk)开发与打包插件不需要 Remote 源码。
+
+获授权的主控可按账号和资源查询数据。插件还可以把匹配的事件交给指定电脑、Codex、ChatGPT Work、Workspace Agent、DSH 或签名 Webhook。默认不转发正文，工具授权和事件路由分别配置。
 
 从 [插件与事件接入指南](docs/design/plugins.md) 开始。Windows 托盘「插件中心」或 `linxiq plugin ui --open` 打开本机管理页面。安装插件不会自动订阅事件或启用发送。
 

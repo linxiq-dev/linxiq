@@ -1,0 +1,368 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { generateKeyPairSync } from 'node:crypto'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { createPluginHost } from '../products/linxiq-computer/plugins/host.js'
+import { createDestinations } from '../products/linxiq-computer/plugins/destinations.js'
+import { signPlugin } from '../products/linxiq-computer/plugins/runner.js'
+
+const pluginId = 'sample'
+const manifest = { manifestVersion: 2, id: pluginId, title: '示例插件', version: '1.0.0', resources: true,
+  tools: [
+    { name: 'sample_lookup', effect: 'read', scope: 'read' },
+    { name: 'sample_plan', effect: 'read', scope: 'prepare', prepares: 'sample_publish' },
+    { name: 'sample_publish', effect: 'write', scope: 'write', approval: 'draft' },
+  ], events: ['entry.created'] }
+const common = { pluginId, accountId: 'account-a', chatId: 'shared-id' }
+const a = { accountId: common.accountId, resourceId: common.chatId, receiveEvents: true }
+const grant = { ...common, peerId: 'agent', scopes: ['read', 'prepare', 'write'] }
+const rule = { ...common, id: 'owned-route', targetId: 'peer:agent', name: 'entry.created', includeText: true }
+const msg = (method, params) => ({ jsonrpc: '2.0', id: 'request', method, params })
+const decode = response => JSON.parse(response.result.content[0].text)
+
+async function fake(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'linxiq-plugin-resources-'))
+  const configFile = join(directory, 'initial.json')
+  await writeFile(configFile, JSON.stringify({ trustedKeys: { local: 'owner', overlap: 'incorrect' }, enabled: [pluginId] }))
+  const tools = manifest.tools.map((tool, index) => ({ ...tool, inputSchema: {
+    type: 'object', properties: { [index === 0 ? 'chat_id' : 'resource_id']: { type: 'string' } },
+  } }))
+  const state = { now: Date.now(), discoverFails: false, startBindings: [], appliedBindings: [], calls: [], closed: 0, receivedKeys: undefined }
+  let eventHandler
+  const create = () => createPluginHost({ directory, now: () => state.now, builtinKeys: { overlap: 'official' },
+    makeStore({ trustedKeys }) {
+      state.receivedKeys = trustedKeys
+      return { list: () => [manifest], resolve: () => ({ entry: 'mock-native-entry' }) }
+    },
+    async makeDestinations(options) {
+      await state.checkDestinations?.(options)
+      return createDestinations(options)
+    },
+    makeRunner({ onEvent, bindings }) {
+      eventHandler = onEvent
+      state.startBindings.push(bindings)
+      return {
+        start: async () => tools,
+        close: async () => { state.closed++ },
+        bind: async resources => {
+          state.appliedBindings.push(resources)
+          await state.checkBindings?.(resources)
+          return { ok: true }
+        },
+        resources: async () => {
+          if (state.discoverFails) throw new Error('private backend error')
+          const resource = { id: 'shared-id', label: '示例\u202e会话', kind: 'room', secret: 'hidden' }
+          return { accounts: ['account-a', 'account-b'].map(id => ({ id, label: id, status: 'online', secret: 'hidden', resources: [resource] })),
+            diagnostics: ['发现可用资源'], opaque: 'hidden' }
+        },
+        call: async (name, args, options) => {
+          state.calls.push({ name, args, approved: options.approved })
+          await state.checkTool?.(name, options)
+          if (name === 'sample_plan') return { structuredContent: { ...args, operation_id: state.draftId ?? ('draft-' + state.calls.length) } }
+          return { structuredContent: { ok: true } }
+        },
+      }
+    },
+  })
+  let host = create()
+  t.after(async () => { await host.close(); await rm(directory, { recursive: true, force: true }) })
+  await host.start()
+  await host.admin('configure', { file: configFile })
+  const admin = (name, args) => host.admin(name, args)
+  const read = (args = {}, peer = 'agent') => call('lookup', args, peer)
+  const call = (tool, args = {}, peer = 'agent') => host.rpc(peer, 'plugin:sample', msg('tools/call', { name: 'sample_' + tool, arguments: args }))
+  const poll = () => host.rpc('agent', 'plugin:events', msg('events/next', {}))
+  return { state, directory, admin, read, call, poll, preview: id => host.preview(id), commit: value => host.commit(value),
+    remote: (...args) => host.rpc('agent', 'plugin:sample', msg(...args)),
+    describes: peer => host.description(peer),
+    emit(name, fields = {}) {
+      return eventHandler({ name: 'entry.created', eventId: name, accountId: a.accountId, resourceId: a.resourceId,
+        timestamp: new Date(state.now).toISOString(), text: name, ...fields })
+    },
+    async restart() { await host.close(); host = create(); await host.start() },
+  }
+}
+
+test('V2 resource discovery is allowlisted and owner binding is scoped to the exact account and resource', async t => {
+  const { state, admin, read, remote, describes, directory, restart } = await fake(t)
+  assert.deepEqual(state.receivedKeys, { local: 'owner', overlap: 'official' })
+  assert.deepEqual(state.startBindings.at(-1), [])
+  const discovered = await admin('resources', { id: pluginId })
+  assert.deepEqual(discovered.accounts[0], { id: 'account-a', label: 'account-a', status: 'online',
+    resources: [{ id: 'shared-id', label: '示例 会话', kind: 'room' }] })
+  assert.deepEqual(discovered.bindings, [])
+  assert.doesNotMatch(JSON.stringify(discovered), /hidden/)
+  assert.deepEqual(describes('agent'), [])
+  await assert.rejects(admin('grant', grant), /先绑定/)
+  await assert.rejects(admin('bind', { id: pluginId, resources: [{ ...a, resourceId: 'invented' }] }), /当前插件发现/)
+  await assert.rejects(admin('bind', { id: pluginId, resources: [a, a] }), /一次/)
+
+  await admin('bind', { id: pluginId, resources: [{ ...a, receiveEvents: false }] })
+  await assert.rejects(admin('route', rule), /打开接收事件/)
+  await assert.rejects(admin('grant', { ...grant, accountId: 'account-b' }), /先绑定/)
+  await admin('grant', grant)
+  await assert.rejects(remote('plugins/resources', {}))
+  await assert.rejects(remote('plugins/bind', { resources: [] }))
+  assert.deepEqual(describes('agent')[0].tools, manifest.tools.map(tool => tool.name))
+  assert.equal((await read({ account_id: 'account-a', resource_id: 'shared-id' })).result.isError, undefined)
+  assert.deepEqual(state.calls.at(-1).args, { account_id: 'account-a', chat_id: 'shared-id' })
+  assert.equal((await read({ account_id: 'account-a', resource_id: 'shared-id', chat_id: 'different' })).result.isError, true)
+  assert.equal((await read({ account_id: 'account-b', chat_id: 'shared-id' })).result.isError, true)
+  assert.equal((await read({ account_id: 'account-a', chat_id: 'different' })).result.isError, true)
+  assert.equal(state.calls.length, 1)
+  await assert.rejects(read({ account_id: 'account-a', chat_id: 'shared-id' }, 'other'))
+  assert.deepEqual(JSON.parse(await readFile(join(directory, 'policy.json'), 'utf8')).bindings.sample, [{ ...a, receiveEvents: false }])
+  await restart()
+  assert.deepEqual(state.startBindings.at(-1), [{ ...a, receiveEvents: false }])
+  assert.equal((await read({ account_id: 'account-a', chat_id: 'shared-id' })).result.isError, undefined)
+  state.discoverFails = true
+  assert.deepEqual((await admin('resources', { id: pluginId })).bindings, [{ ...a, receiveEvents: false }])
+  await admin('bind', { id: pluginId, resources: [] })
+  assert.deepEqual((await admin('status')).grants, [])
+  assert.deepEqual(describes('agent'), [])
+})
+
+test('V2 declared preparation reaches only its declared write tool and only after approval', async t => {
+  const { state, admin, call, preview, commit } = await fake(t)
+  await admin('bind', { id: pluginId, resources: [a] })
+  await admin('grant', grant)
+  const addr = { account_id: 'account-a', chat_id: 'shared-id' }
+  const draft = decode(await call('plan', { ...addr, text: 'preview as entered' }))
+  assert.equal(draft.resource_id, 'shared-id')
+  const args = { ...addr, operation_id: draft.operation_id }
+  assert.equal((await call('publish', { ...args, text: 'wrong body' })).result.isError, true)
+  assert.equal((await call('publish', { ...args, resource_id: 'different' })).result.isError, true)
+  assert.equal(state.calls.length, 1)
+  assert.equal(decode(await call('publish', args)).status, 'pending_approval')
+  assert.equal(state.calls.length, 1)
+  const pending = preview(draft.operation_id)
+  assert.equal(pending.chatId, 'shared-id')
+  assert.equal(pending.resourceId, 'shared-id')
+  assert.equal(pending.tool, 'sample_publish')
+  assert.equal(pending.text, 'preview as entered')
+  await assert.rejects(commit({ ...pending, binding: 'wrong' }))
+  await commit(pending)
+  assert.deepEqual(state.calls.at(-1), { name: 'sample_publish', approved: true,
+    args: { account_id: 'account-a', resource_id: 'shared-id', operation_id: draft.operation_id } })
+  await assert.rejects(commit(pending))
+})
+
+test('unbinding revokes the resource grant, queued events and drafts, and no pre-binding event is replayed', async t => {
+  const { state, admin, call, poll, emit, preview, commit, restart } = await fake(t)
+  await admin('bind', { id: pluginId, resources: [a] })
+  await admin('grant', grant)
+  await admin('route', rule)
+  const addr = { account_id: 'account-a', resource_id: 'shared-id' }
+  const draft = decode(await call('plan', { ...addr, text: 'will be revoked' }))
+  await call('publish', { ...addr, operation_id: draft.operation_id })
+  const pending = preview(draft.operation_id)
+  assert.equal(await emit('queued'), true)
+  assert.equal(await emit('conflicting-identity', { chatId: 'different' }), true)
+  assert.equal(await emit('unbound-account', { accountId: 'account-b' }), true)
+  assert.equal((await admin('status')).diagnostics.events.pending, 1)
+
+  const old = new Date(state.now).toISOString()
+  state.now += 1000
+  await admin('bind', { id: pluginId, resources: [] })
+  const revoked = await admin('status')
+  assert.deepEqual(revoked.pending, [])
+  assert.deepEqual(revoked.grants, [])
+  assert.deepEqual(revoked.rules, [])
+  assert.equal(revoked.diagnostics.events.pending, 0)
+  await assert.rejects(commit(pending))
+
+  await admin('bind', { id: pluginId, resources: [a] })
+  await admin('route', rule)
+  await restart()
+  assert.equal(await emit('queued', { timestamp: old }), true)
+  assert.equal(await emit('first-seen-after-unbind', { timestamp: old }), true)
+  assert.equal((await poll()).result.idle, true)
+  assert.equal(await emit('new-message', { text: 'new message' }), true)
+  const delivery = (await poll()).result.event
+  assert.equal(delivery.chatId, 'shared-id')
+  assert.equal(delivery.text, 'new message')
+  assert.equal(delivery.resourceId, undefined)
+
+  await admin('bind', { id: pluginId, resources: [{ ...a, receiveEvents: false }] })
+  assert.deepEqual((await admin('status')).rules, [])
+  assert.equal((await poll()).result.idle, true)
+})
+
+test('a failed hot route change restores the previous bindings and queue without reviving an old approval', async t => {
+  const { state, directory, admin, call, poll, emit, preview, commit } = await fake(t)
+  await admin('bind', { id: pluginId, resources: [a] })
+  await admin('grant', grant)
+  await admin('route', rule)
+  const addr = { account_id: a.accountId, resource_id: a.resourceId }
+  const draft = decode(await call('plan', { ...addr, text: 'approved before transition' }))
+  await call('publish', { ...addr, operation_id: draft.operation_id })
+  const pending = preview(draft.operation_id)
+  await emit('keep-pending')
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  const closed = state.closed, starts = state.startBindings.length
+  state.checkBindings = async bindings => {
+    if (bindings[0]?.receiveEvents) return
+    entered.resolve()
+    await release.promise
+  }
+  state.checkDestinations = ({ rules }) => { if (!rules.length) throw Error('mock destination startup failed') }
+  const changed = assert.rejects(admin('bind', { id: pluginId, resources: [{ ...a, receiveEvents: false }] }), /mock destination startup failed/)
+  await entered.promise
+  try {
+    await assert.rejects(call('lookup', addr))
+    await assert.rejects(commit(pending))
+    assert.equal(await emit('denied-during-transition'), false)
+  } finally { release.resolve() }
+  await changed
+  assert.deepEqual(state.appliedBindings.slice(-2), [[{ ...a, receiveEvents: false }], [a]])
+  assert.equal(state.closed, closed)
+  assert.equal(state.startBindings.length, starts)
+  assert.deepEqual((await admin('status')).rules, [rule])
+  assert.equal((await poll()).result.event.text, 'keep-pending')
+  await assert.rejects(commit(pending))
+  assert.equal(decode(await call('lookup', addr)).ok, true)
+  const saved = JSON.parse(await readFile(join(directory, 'policy.json'), 'utf8'))
+  assert.equal(saved.bindings.sample[0].receiveEvents, true)
+  assert.deepEqual(saved.rules, [rule])
+})
+
+test('hot mutation closes unavailable policy if binding restoration fails', async t => {
+  const { state, admin, call, describes } = await fake(t)
+  await admin('bind', { id: pluginId, resources: [a] })
+  await admin('grant', grant)
+  state.checkBindings = () => { throw Error('binding RPC unavailable') }
+  await assert.rejects(admin('bind', { id: pluginId, resources: [] }), /binding RPC unavailable/)
+  const status = await admin('status')
+  assert.equal(status.running, false)
+  assert.match(status.diagnostics.error, /无法恢复/)
+  assert.deepEqual(describes('agent'), [])
+  await assert.rejects(call('lookup', { account_id: a.accountId, resource_id: a.resourceId }))
+})
+
+test('a policy transition invalidates in-flight calls and approval tokens even if a plugin reuses the operation ID', async t => {
+  const { state, admin, call, preview, commit } = await fake(t)
+  state.draftId = 'same-operation'
+  await admin('bind', { id: pluginId, resources: [a] })
+  await admin('grant', grant)
+  const addr = { account_id: a.accountId, resource_id: a.resourceId }
+  const makeDraft = async () => {
+    const prepared = decode(await call('plan', { ...addr, text: 'identical preview' }))
+    await call('publish', { ...addr, operation_id: prepared.operation_id })
+    return preview(prepared.operation_id)
+  }
+  const old = await makeDraft()
+  const started = Promise.withResolvers(), release = Promise.withResolvers()
+  state.checkTool = async (name, { signal }) => {
+    if (name !== 'sample_lookup') return
+    started.resolve(signal)
+    await release.promise
+  }
+  const inFlight = call('lookup', addr)
+  const signal = await started.promise
+  try {
+    await admin('revoke', grant)
+    await admin('grant', grant)
+    assert.equal(signal.aborted, true)
+  } finally { release.resolve() }
+  assert.equal((await inFlight).result.isError, true)
+  const current = await makeDraft()
+  assert.equal(current.id, old.id)
+  assert.equal(current.expiresAt, old.expiresAt)
+  assert.notEqual(current.binding, old.binding)
+  await assert.rejects(commit(old))
+  await commit(current)
+})
+
+const ephemeralProcess = `
+import { readFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { createInterface } from 'node:readline'
+const {id: plugin, tools, resources} = JSON.parse(readFileSync(new URL('plugin.json', import.meta.url)))
+const resourceId = randomUUID(), accountId = 'account', send = message => console.log(JSON.stringify({jsonrpc:'2.0', ...message}))
+let bindings = [], sequence = 0
+for await (const line of createInterface({input:process.stdin})) {
+  const {method,id,params} = JSON.parse(line)
+  if (method === 'initialize') send({id,result:{protocolVersion:params.protocolVersion,serverInfo:{name:plugin,version:'1'},capabilities:{tools:{}}}})
+  if (method === 'tools/list') send({id,result:{tools:tools.map(tool=>({name:tool.name,inputSchema:{type:'object',properties:{resource_id:{type:'string'}}}}))}})
+  if (method === 'plugins/resources') send({id,result:{accounts:[{id:accountId,label:'Account',status:'online',resources:[{id:resourceId,label:'PID '+process.pid,kind:'chat'}]}]}})
+  if (method === 'plugins/bind') {
+    if (params.resources.some(binding => binding.accountId !== accountId || binding.resourceId !== resourceId)) {
+      send({id,result:{accepted:false}})
+      continue
+    }
+    bindings = params.resources
+    send({id,result:{accepted:true}})
+  }
+  if (method === 'tools/call') {
+    const {account_id,resource_id,notice} = params.arguments
+    const binding = bindings.find(binding => binding.accountId === account_id && binding.resourceId === resource_id)
+    if (resources && !binding) {
+      send({id,result:{isError:true,content:[{type:'text',text:'unbound'}]}})
+      continue
+    }
+    if (notice && binding?.receiveEvents) {
+      sequence++
+      send({id:'event-'+sequence,method:'plugins/emit',params:{eventId:'sample-'+sequence,name:'entry.created',accountId,resourceId,timestamp:new Date().toISOString(),text:notice}})
+    }
+    send({id,result:{structuredContent:{pid:process.pid,resourceId}}})
+  }
+}
+`
+
+test('live binding, grants, targets and routes retain the native-style ephemeral resource and both plugin PIDs', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'linxiq-live-resource-'))
+  const pair = generateKeyPairSync('ed25519')
+  const publicKey = pair.publicKey.export({ type: 'spki', format: 'pem' })
+  const privateKey = pair.privateKey.export({ type: 'pkcs8', format: 'pem' })
+  const host = createPluginHost({ directory: join(root, 'host'), builtinKeys: { fixture: publicKey } })
+  t.after(async () => { await host.close(); await rm(root, { recursive: true, force: true }) })
+  await host.start()
+  for (const id of ['ephemeral', 'other']) {
+    const sourceDir = join(root, id)
+    await mkdir(sourceDir)
+    await writeFile(join(sourceDir, 'plugin.json'), JSON.stringify({ manifestVersion: 2, id, version: '1.0.0', runtime: 'node',
+      platforms: [`${process.platform}-${process.arch}`], entry: 'main.mjs', resources: id === 'ephemeral',
+      tools: [{ name: id + '_lookup', scope: 'read', effect: 'read' }], events: ['entry.created'] }))
+    await writeFile(join(sourceDir, 'main.mjs'), ephemeralProcess)
+    signPlugin(sourceDir, 'fixture', privateKey)
+    await host.admin('install', { sourceDir })
+  }
+  await host.admin('enable', { id: 'ephemeral' })
+  await host.admin('enable', { id: 'other' })
+  const issue = (name, args) => host.rpc('agent', `plugin:${name}`, msg('tools/call', { name: name + '_lookup', arguments: args }))
+  const list = async () => (await host.admin('resources', { id: 'ephemeral' })).accounts[0].resources[0]
+  const resource = await list()
+  const accountId = 'account'
+  const grantFor = (pluginId, resourceId) => ({ pluginId, accountId, chatId: resourceId, peerId: 'agent', scopes: ['read'] })
+  const addr = { account_id: accountId, resource_id: resource.id }
+  const otherAddr = { account_id: accountId, resource_id: 'other-resource' }
+  const liveGrant = grantFor('ephemeral', resource.id)
+  await host.admin('grant', grantFor('other', 'other-resource'))
+  const other = decode(await issue('other', otherAddr))
+
+  await host.admin('bind', { id: 'ephemeral', resources: [{ accountId, resourceId: resource.id, receiveEvents: true }] })
+  await host.admin('grant', liveGrant)
+  const first = decode(await issue('ephemeral', addr))
+  assert.equal(first.resourceId, resource.id)
+  assert.equal('PID ' + first.pid, resource.label)
+  await host.admin('target', { id: 'unused', type: 'codex' })
+  const peerRule = { id: 'live', pluginId: 'ephemeral', accountId, chatId: resource.id, name: 'entry.created', targetId: 'peer:agent', includeText: true }
+  await host.admin('route', peerRule)
+  const emitted = decode(await issue('ephemeral', { ...addr, notice: 'live event' }))
+  assert.deepEqual(emitted, first)
+  const delivery = (await host.rpc('agent', 'plugin:events', msg('events/next', { waitMs: 1000 }))).result
+  assert.equal(delivery.event.chatId, resource.id)
+  assert.equal(delivery.event.text, 'live event')
+  await host.admin('unroute', { id: peerRule.id })
+  await host.admin('untarget', { id: 'unused' })
+  await host.admin('revoke', { ...liveGrant, scopes: undefined })
+  await assert.rejects(issue('ephemeral', addr))
+  await host.admin('grant', liveGrant)
+  assert.deepEqual(decode(await issue('ephemeral', addr)), first)
+  assert.deepEqual(decode(await issue('other', otherAddr)), other)
+  await host.admin('bind', { id: 'ephemeral', resources: [] })
+  assert.deepEqual(await list(), resource)
+  await assert.rejects(issue('ephemeral', addr))
+})

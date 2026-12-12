@@ -11,6 +11,7 @@ import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildHudPage } from './hud/build.mjs'
+import { validateCatalog } from './plugins/catalog.js'
 
 const here = dirname(fileURLToPath(import.meta.url)), root = resolve(here, '../..')
 const args = process.argv.slice(2)
@@ -18,6 +19,12 @@ if (args.length && (args.length !== 2 || args[0] !== '--out')) throw new Error('
 const outfile = resolve(args[1] ?? join(root, '.artifacts/linxiq/linxiq.mjs'))
 mkdirSync(dirname(outfile), { recursive: true })
 const version = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8')).version
+// Only public pins are compiled into the runtime. The optional private binary stays
+// a separately signed package beside the runtime or on the publisher's HTTPS host.
+const catalogPath = process.env.LINXIQ_PLUGIN_CATALOG
+const pluginCatalog = catalogPath
+  ? validateCatalog(JSON.parse(readFileSync(resolve(catalogPath),'utf8').replace(/^\uFEFF/, '')))
+  : []
 const server = new URL(process.env.LINXIQ_DEFAULT_SERVER || 'http://127.0.0.1:8080')
 if (server.username || server.password || server.search || server.hash || server.pathname !== '/'
     || (server.protocol !== 'https:' && !(server.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(server.hostname)))) {
@@ -47,6 +54,7 @@ const result = await build({
   outfile, bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof',
   write: false, metafile: true,
   define: { __LINXIQ_VERSION__: JSON.stringify(version), __LINXIQ_DEFAULT_SERVER__: JSON.stringify(server.origin),
+    __LINXIQ_PLUGIN_CATALOG__: JSON.stringify(pluginCatalog),
     __LINXIQ_HUD_PAGE__: JSON.stringify(await buildHudPage()), __LINXIQ_TASK_PAGE__: JSON.stringify(await buildHudPage(true)) },
   // Native WebRTC is optional (werift is bundled).
   external: ['@roamhq/wrtc'],

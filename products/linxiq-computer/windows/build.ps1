@@ -1,6 +1,6 @@
 # Build the linxiq Windows installer natively on Windows (no Docker):
 #
-#   powershell -ExecutionPolicy Bypass -File products\linxiq-computer\windows\build.ps1 [-Runtime <linxiq.mjs>] [-Extension <browser-extension dir>] [-ScreenArchive <dsh-screen-win32-x64.tar.gz>]
+#   powershell -ExecutionPolicy Bypass -File products\linxiq-computer\windows\build.ps1 [-Runtime <linxiq.mjs>] [-Extension <browser-extension dir>] [-ScreenArchive <dsh-screen-win32-x64.tar.gz>] [-PluginBundle <plugin.lxp>] [-AppLocalCrt]
 #   → .artifacts\linxiq\linxiq-setup-<version>.exe
 #
 # Needs: Visual Studio (C++ build tools: MSVC, dumpbin, lib), Rust (x86_64-pc-windows-msvc), Node 22+ with npm,
@@ -14,13 +14,17 @@
 #                   repository's dependencies installed)
 #   -ScreenArchive  a local dsh-screen-win32-x64.tar.gz with SHA256SUMS next to it (default: the release
 #                   named by products/dsh-screen/Cargo.toml, or -ScreenVersion, downloaded with gh from -Repository)
+#   -PluginBundle   a trusted .lxp recognized by the supplied runtime, included beside it under bundled-plugins
+#   -AppLocalCrt    include the x64 Visual C++ runtime DLLs from the installed Visual Studio redistributable
 param(
   [string]$Runtime,
   [string]$Extension,
   [string]$ScreenArchive,
   [string]$ScreenVersion,
   [string]$Repository = $(if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'linxiq-dev/linxiq' }),
-  [string]$NodeVersion = '22.23.5'
+  [string]$NodeVersion = '22.23.5',
+  [string]$PluginBundle,
+  [switch]$AppLocalCrt
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -30,6 +34,14 @@ $root = Split-Path -Parent (Split-Path -Parent $link)
 $out = Join-Path $root '.artifacts\linxiq'
 $stage = Join-Path $out 'windows-stage'
 $work = Join-Path $out 'windows-work'
+
+$pluginFile = $null
+if ($PluginBundle) {
+  $pluginFile = Get-Item -LiteralPath $PluginBundle
+  if ($pluginFile -isnot [IO.FileInfo] -or $pluginFile.Extension -ne '.lxp') {
+    throw "PluginBundle must be a .lxp file: $PluginBundle"
+  }
+}
 
 function Step($text) { Write-Host "== $text" }
 # Native tools write progress to stderr; Windows PowerShell 5 would turn that into an error.
@@ -63,6 +75,11 @@ if (-not $Runtime) {
 }
 if (-not (Test-Path $Runtime)) { throw "No runtime at $Runtime" }
 Copy-Item $Runtime (Join-Path $stage 'linxiq.mjs')
+if ($pluginFile) {
+  $bundledPlugins = Join-Path $stage 'bundled-plugins'
+  New-Item -ItemType Directory -Force $bundledPlugins | Out-Null
+  Copy-Item -LiteralPath $pluginFile.FullName -Destination $bundledPlugins
+}
 # Beside the runtime (build.mjs writes them there): the live preview page of an Agent's `linxiq mcp` and the linxiq
 # skill `linxiq agent setup` installs into Agents.
 foreach ($name in 'preview', 'skills') {
@@ -136,6 +153,32 @@ Step 'GStreamer import libraries'
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vs) { throw 'Visual Studio with the C++ build tools is required' }
+if ($AppLocalCrt) {
+  Step 'application-local Visual C++ runtime'
+  $redistVersions = Join-Path $vs 'VC\Redist\MSVC'
+  $redist = Get-ChildItem -LiteralPath $redistVersions -Directory | Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' } |
+    Sort-Object { [version]$_.Name } -Descending |
+    ForEach-Object { Join-Path $_.FullName 'x64\Microsoft.VC143.CRT' } | Where-Object { Test-Path -LiteralPath $_ -PathType Container } |
+    Select-Object -First 1
+  if (-not $redist) { throw 'Visual Studio x64 VC143 redistributable files are required for -AppLocalCrt' }
+  $crtFiles = foreach ($name in 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll') {
+    $file = Join-Path $redist $name
+    $signature = Get-AuthenticodeSignature -LiteralPath $file
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -notin @('Microsoft Windows', 'Microsoft Corporation')) {
+      throw "The Visual C++ redistributable does not have a valid Microsoft signature: $file"
+    }
+    $file
+  }
+  $appCrt = Join-Path $stage 'app-local-crt'
+  New-Item -ItemType Directory -Force $appCrt | Out-Null
+  # Keep the CRT beside the executable or native Node add-on that loads it. GStreamer also prepends
+  # its own folder to PATH for the screen helper and plugin scanner.
+  $nativeAddons = @(Get-ChildItem -LiteralPath (Join-Path $drivers 'node_modules') -Filter '*.node' -File -Recurse |
+    Select-Object -ExpandProperty DirectoryName -Unique)
+  foreach ($target in (@($appCrt, $screen) + $nativeAddons)) {
+    Copy-Item -LiteralPath $crtFiles -Destination $target
+  }
+}
 $msvc = Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory | Sort-Object Name -Descending | Select-Object -First 1
 $bin = Join-Path $msvc.FullName 'bin\Hostx64\x64'
 $libs = Join-Path $work 'lib'
@@ -175,7 +218,10 @@ $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
 if (-not $makensis) { $makensis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe' }
 if (-not (Test-Path $makensis)) { throw 'NSIS (makensis) is required' }
 $setup = Join-Path $out "linxiq-setup-$version.exe"
-Run $makensis @('-V2', '-INPUTCHARSET', 'UTF8', "-DVERSION=$version", "-DSTAGE=$stage", "-DOUTFILE=$setup", "-DDESKTOP_VERSION=$desktopVersion", (Join-Path $here 'installer.nsi'))
+$definitions = @("-DVERSION=$version", "-DSTAGE=$stage", "-DOUTFILE=$setup", "-DDESKTOP_VERSION=$desktopVersion")
+if ($pluginFile) { $definitions += '-DBUNDLED_PLUGIN' }
+if ($AppLocalCrt) { $definitions += '-DAPP_LOCAL_CRT' }
+Run $makensis (@('-V2', '-INPUTCHARSET', 'UTF8') + $definitions + (Join-Path $here 'installer.nsi'))
 Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 $size = [math]::Round((Get-Item $setup).Length / 1MB, 1)
 Write-Host "$setup  $size MB  sha256 $(Sha256 $setup)"

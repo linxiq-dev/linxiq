@@ -122,8 +122,9 @@ fn describe(text: &[u8]) -> Option<String> {
         };
         let body = value["text"].as_str()?;
         if body.is_empty() || body.chars().count() > 600 || body.contains('\0') { return None; }
-        return Some(format!("仅发送一次。请核对以下完整内容。\n插件：{}\n发起端：{}\n账号：{}\n会话：{}\n\n正文开始\n{}\n正文结束\n\n操作编号：{}\n确定后，Windows Hello 会请你验证身份。",
-            field("pluginId")?, field("peerId")?, field("accountId")?, field("chatId")?, body, field("id")?));
+        let tool = if value.get("tool").is_some() { field("tool")? } else { "发送一次".to_string() };
+        return Some(format!("只批准本次操作。请核对以下完整内容。\n插件：{}\n操作：{}\n发起端：{}\n账号：{}\n资源：{}\n\n正文开始\n{}\n正文结束\n\n操作编号：{}\n确定后，Windows Hello 会请你验证身份。",
+            field("pluginId")?, tool, field("peerId")?, field("accountId")?, field("chatId")?, body, field("id")?));
     }
     if value["purpose"] == "linxiq.remote.approval" {
         if value["version"] != 1 { return None; }

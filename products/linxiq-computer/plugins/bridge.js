@@ -2,12 +2,13 @@ import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createPluginHost } from './host.js'
+import { createDistribution } from './catalog.js'
 
 const forbidden = () => Object.assign(Error('当前身份没有有效的插件授权'), {code:'PERMISSION_DENIED'})
 
 // The service never opens the interactive user's policy, credentials, store or plugin executables.
 // Only this module, on the signed-in user's side of session-link, owns the instances.
-export function userPluginSession({ home, create = createPluginHost, now = Date.now }) {
+export function userPluginSession({ home, create = createPluginHost, now = Date.now, distribution = createDistribution() }) {
   let instance, scope, ready, expires = 0, permits = false
   let switchTask = Promise.resolve()
   const live = () => permits && expires > now()
@@ -36,7 +37,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
         if (!existsSync(join(directory, 'policy.json')) && req.kind !== 'admin') return null
         if (!permits && req.kind !== 'admin') return null
         scope = req.scope
-        instance = create({directory, enabled: live})
+        instance = create({directory, enabled: live, builtinKeys:distribution.builtinKeys})
         ready = instance.start().then(() => true, () => false)
       }
       return instance
@@ -50,14 +51,22 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
     if (!await ready && !(req.kind === 'admin' && ['status', 'configure'].includes(req.action))) throw Error('插件初始化失败，请检查受信发布者和配置')
     if (instance !== active) throw Error('插件会话已切换')
     if (req.kind === 'admin') {
+      if (req.action === 'catalog') return distribution.list(active)
       if (!live() && !['status','disable','revoke','unroute','reject'].includes(req.action)) throw Error('本机当前暂停、离线或由本人接管')
+      if (req.action === 'installCatalog') return distribution.install(active,directory,req.params?.id)
       const value = await active.admin(req.action, req.params)
       if (req.action === 'configure') ready = Promise.resolve(true)
       return value
     }
     if (!live()) throw Error('插件已暂停')
     if (req.kind === 'describe') return active.description(req.peer)
-    if (req.kind === 'rpc') return active.rpc(req.peer,req.connector,req.message)
+    if (req.kind === 'rpc') {
+      const stamp = active.policyStamp()
+      if (!stamp) throw forbidden()
+      const message = await active.rpc(req.peer,req.connector,req.message)
+      return { pluginPolicyStamp:stamp, message }
+    }
+    if (req.kind === 'stillAuthorized') return !!req.stamp && active.policyStamp() === req.stamp
     if (req.kind === 'preview') return active.preview(req.id)
     if (req.kind === 'commit') return active.commit(req.approval)
     throw Error('未知的插件请求')
@@ -65,7 +74,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
 }
 
 /** The authenticated device router and the owner-only pipe are deliberately different entry points. */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, audit = () => {} }) {
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, peers = async () => ({items:[]}), audit = () => {} }) {
   const scope = () => {
     const key = identity()
     return key ? createHash('sha256').update(JSON.stringify(key)).digest('hex') : null
@@ -102,15 +111,24 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       const permitted = () => active() && !peer.signal?.aborted && key === scope() && allowed(peer.deviceId)
       if (!peer?.deviceId || peer.assist || peer.organization || !connector.startsWith('plugin:') ||
           !permitted() || !await freshAllows(peer.deviceId) || !permitted()) throw forbidden()
-      const result = await send({kind:'rpc', peer:peer.deviceId,connector,message})
+      const reply = await send({kind:'rpc', peer:peer.deviceId,connector,message})
+      const result = reply?.pluginPolicyStamp ? reply.message : reply
       // Don't disclose data returned by a slow plugin or a long poll to a revoked/disconnected controller.
       const hasData = message?.method === 'tools/call' || (message?.method === 'events/next' && !result?.result?.idle)
       if (!permitted() || (hasData && !await freshAllows(peer.deviceId)) || !permitted()) {
         throw forbidden()
       }
+      if (reply?.pluginPolicyStamp && !await send({kind:'stillAuthorized', stamp:reply.pluginPolicyStamp})) throw forbidden()
+      if (!permitted()) throw forbidden()
       return result
     },
     async owner({action,params = {}} = {}) {
+      if (action === 'peers') {
+        const key=scope()
+        if (!key || !active()) return {items:[]}
+        const result=await peers()
+        return key===scope() && active() ? result : {items:[]}
+      }
       if (action !== 'approve') return send({kind:'admin',action,params})
       const key = scope()
       const d = await send({kind:'preview',id:params.id})

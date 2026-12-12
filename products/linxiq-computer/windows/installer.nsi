@@ -1,6 +1,6 @@
 ; linxiq installer: a Windows service (owner, 2026-11-21: like UU 远程, it starts at boot and keeps watch around
 ; the clock). Built by build.ps1:
-;   makensis -DVERSION=… -DSTAGE=… -DOUTFILE=… -DDESKTOP_VERSION=… installer.nsi
+;   makensis -DVERSION=… -DSTAGE=… -DOUTFILE=… -DDESKTOP_VERSION=… [-DBUNDLED_PLUGIN] [-DAPP_LOCAL_CRT] installer.nsi
 ;
 ; Installs to %ProgramFiles%\linxiq: the service, the tray, the windows, the runtime and its own Node. The home is
 ; %ProgramData%\linxiq (the identity, settings, the local record of calls, the pinned drivers under
@@ -79,6 +79,14 @@ Section "linxiq"
   File "${STAGE}\linxiq-card.exe"
   File "${STAGE}\linxiq-pet.exe"
   File "${STAGE}\linxiq.mjs"
+  !ifdef APP_LOCAL_CRT
+    File "${STAGE}\app-local-crt\*.dll"
+  !endif
+  !ifdef BUNDLED_PLUGIN
+    SetOutPath "$INSTDIR\bundled-plugins"
+    File "${STAGE}\bundled-plugins\*.lxp"
+    SetOutPath "$INSTDIR"
+  !endif
   File /r "${STAGE}\browser-extension"
   File /r "${STAGE}\node"
   RMDir /r "$INSTDIR\extension"

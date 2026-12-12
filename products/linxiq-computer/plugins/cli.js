@@ -13,10 +13,11 @@ import { signPlugin } from './runner.js'
 const UI_IDLE_MS = 5 * 60_000
 const UI_LIMIT_MS = 30 * 60_000
 const LISTENER_STATE = 'plugin-listeners-v1'
-const ID_ACTIONS = new Set(['enable', 'disable', 'remove', 'rollback', 'approve', 'reject', 'unroute', 'untarget'])
-const JSON_ACTIONS = new Set(['grant', 'revoke', 'route', 'target'])
+const ID_ACTIONS = new Set(['enable', 'disable', 'remove', 'rollback', 'approve', 'reject', 'unroute', 'untarget', 'installCatalog', 'resources'])
+const JSON_ACTIONS = new Set(['grant', 'revoke', 'route', 'target', 'bind'])
 const STR = { type: 'string' }
 const USAGE = `linxiq plugin status
+linxiq plugin catalog | peers | installCatalog <ID> | resources <ID> | bind <JSON文件>
 linxiq plugin configure <配置.json> | install <签名包目录>
 linxiq plugin enable|disable|remove|rollback <插件ID>
 linxiq plugin approve|reject <审批ID> | unroute <规则ID>
@@ -243,7 +244,7 @@ export async function runPluginCli({
   }
 
   let params
-  if (action === 'status') { parameters(values, 0); params = {} }
+  if (['status','catalog','peers'].includes(action)) { parameters(values, 0); params = {} }
   else if (action === 'configure') params = { file: resolve(parameters(values, 1).value) }
   else if (action === 'install') params = { sourceDir: resolve(parameters(values, 1).value) }
   else if (ID_ACTIONS.has(action)) params = { id: parameters(values, 1).value }
