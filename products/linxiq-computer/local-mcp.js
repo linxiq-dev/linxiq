@@ -30,6 +30,14 @@ import { SERVICES_TOOL } from './services-tool.js'
 import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
 
 const DISCOVERY_TTL_MS = 30_000
+/** What one link_files read or write request takes (computer/operations.js on the computer). */
+const FILE_PIECE_BYTES = 1_048_576
+/** The bytes a write's data makes: base64 decoded without decoding it, utf8 as it is. */
+function writeBytes(data, encoding) {
+  if (encoding !== 'base64') return Buffer.byteLength(data)
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
+  return Math.floor(data.replace(/\s/g, '').length * 3 / 4) - padding
+}
 /** The first tool list without a saved one: how long to wait for the devices before answering with what is known. */
 const FIRST_LIST_WAIT_MS = 5_000
 /** How long one device's tool list may take, answered behind the list when it is late (LOOKUP_BUDGET_MS). */
@@ -528,6 +536,10 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     const operator = operatorFor(conversationInfo(conversation) ?? conversationInfo(context) ?? clientConversation)
     if (typeof task === 'string' && task.trim()) operator.task = task.trim().slice(0, 80)
     if (typeof device !== 'string' || !device) return { content: [{ type: 'text', text: `device is required: ${entry.devices.join(', ')}` }], isError: true }
+    // A write over the 1 MiB a request takes is refused here, before its data goes anywhere (it went all the way to be refused).
+    if (toolName === 'files' && rest.action === 'write' && typeof rest.data === 'string' && writeBytes(rest.data, rest.encoding) > FILE_PIECE_BYTES) {
+      return { content: [{ type: 'text', text: `This write is ${writeBytes(rest.data, rest.encoding)} bytes, more than the 1 MiB (1048576 bytes) one request takes: write the file in pieces of at most 1 MiB, append: true after the first. Nothing was sent.` }], isError: true }
+    }
     const target = toolName === 'services' && HERE.has(device.trim().toLowerCase()) && controller.here ? await hereDevice(signal) : await resolveDevice(device)
     await authorizeDevice?.(target.browser ? (catalog.devices.find(d => !d.browser && d.deviceId === target.deviceId) ?? target) : target, signal)
     // A tool the device does not offer (commands and files are off until its owner switches them on in the tray).

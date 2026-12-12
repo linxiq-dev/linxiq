@@ -1,5 +1,5 @@
 import { asPerson, desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
-import { mkdir, readdir, readFile, stat, writeFile, rename, rm } from 'node:fs/promises'
+import { appendFile, mkdir, open, readdir, readFile, stat, writeFile, rename, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { platform, hostname } from 'node:os'
 import { randomUUID } from 'node:crypto'
@@ -31,16 +31,41 @@ export function executeCommand({ command, cwd, timeoutMs = 30_000, shell = 'defa
 /** A file operation with the person's rights: in their session in a service install (the runtime there is SYSTEM). */
 export function fileOperation(request = {}) { return asPerson('files', request, localFileOperation) }
 
-export async function localFileOperation({ action, path, data, encoding = 'utf8', overwrite = false } = {}) {
+/** At most this much per read or write request; bigger files go in pieces (offset and length, append). */
+export const FILE_PIECE_BYTES = 1_048_576
+
+export async function localFileOperation({ action, path, data, encoding = 'utf8', overwrite = false, offset, length, append = false } = {}) {
   if (typeof path !== 'string' || !path || path.includes('\0') || !['list', 'read', 'write', 'stat', 'mkdir'].includes(action)) throw new Error('Supply a file operation and path')
   const file = resolve(path)
   if (action === 'list') { const entries = await readdir(file, { withFileTypes: true }); return { path: file, entries: entries.slice(0, 1000).map(e => ({ name: e.name, directory: e.isDirectory(), symlink: e.isSymbolicLink() })), truncated: entries.length > 1000 } }
   if (action === 'stat') { const s = await stat(file); return { path: file, directory: s.isDirectory(), bytes: s.size, modifiedAt: s.mtimeMs } }
   if (action === 'mkdir') { await mkdir(file, { recursive: true }); return { path: file, created: true } }
   if (!['utf8', 'base64'].includes(encoding)) throw new Error('Use utf8 or base64 encoding')
-  if (action === 'read') { const s = await stat(file); if (!s.isFile() || s.size > 1_048_576) throw new Error('Read requires a regular file at most 1 MiB'); return { path: file, encoding, data: (await readFile(file)).toString(encoding) } }
-  if (typeof data !== 'string' || Buffer.byteLength(data) > 1_400_000) throw new Error('Write requires at most 1 MiB of data')
-  const bytes = Buffer.from(data, encoding); if (bytes.length > 1_048_576) throw new Error('File too large')
+  if (action === 'read') {
+    const s = await stat(file)
+    if (!s.isFile()) throw new Error('Read requires a regular file')
+    // A piece: offset and length (at most 1 MiB); eof says whether the file ends with it.
+    if (offset !== undefined || length !== undefined) {
+      const from = offset ?? 0, want = length ?? FILE_PIECE_BYTES
+      if (!Number.isSafeInteger(from) || from < 0 || !Number.isSafeInteger(want) || want < 1 || want > FILE_PIECE_BYTES) throw new Error('Read a piece with offset >= 0 and length from 1 to 1048576 bytes')
+      const handle = await open(file, 'r')
+      try {
+        const buffer = Buffer.alloc(Math.max(0, Math.min(want, s.size - from)))
+        const { bytesRead } = buffer.length ? await handle.read(buffer, 0, buffer.length, from) : { bytesRead: 0 }
+        return { path: file, encoding, offset: from, bytes: bytesRead, size: s.size, eof: from + bytesRead >= s.size, data: buffer.subarray(0, bytesRead).toString(encoding) }
+      } finally { await handle.close() }
+    }
+    if (s.size > FILE_PIECE_BYTES) throw new Error(`The file is ${s.size} bytes, more than 1 MiB: read it in pieces with offset and length (at most 1048576 bytes each)`)
+    return { path: file, encoding, data: (await readFile(file)).toString(encoding) }
+  }
+  if (typeof data !== 'string' || Buffer.byteLength(data) > 1_400_000) throw new Error('Write requires at most 1 MiB of data per request: write a bigger file in pieces, append: true after the first')
+  const bytes = Buffer.from(data, encoding); if (bytes.length > FILE_PIECE_BYTES) throw new Error('Write requires at most 1 MiB of data per request: write a bigger file in pieces, append: true after the first')
+  // A piece after the first: added at the end (the file is made if it is not there).
+  if (append) {
+    await mkdir(dirname(file), { recursive: true })
+    await appendFile(file, bytes, { mode: 0o600 })
+    return { path: file, bytes: bytes.length, size: (await stat(file)).size }
+  }
   // A new file in a folder that is not there yet: make the folders, as a person saving it would.
   await mkdir(dirname(file), { recursive: true })
   if (!overwrite) {
