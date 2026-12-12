@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
+import { RESTART_FOR_UPDATE, createLinuxUpdater, createMacUpdater, relaunchPlan, siteRelease } from '../products/linxiq-computer/self-update.js'
+import { createAutoUpdate } from '../products/linxiq-computer/update.js'
+
+const BASE = 'https://linxiq.cn:20443'
+const sha = bytes => createHash('sha256').update(bytes).digest('hex')
+const scratch = t => { const dir = mkdtempSync(join(tmpdir(), 'linxiq-self-update-')); t.after(() => { chmodSync(dir, 0o755); rmSync(dir, { recursive: true, force: true }) }); return dir }
+
+test('首页的下载列表：Mac 取 DMG、Linux 取 Agent 包；只认这台服务器上对应平台的资源，坏条目不算', () => {
+  const site = { downloads: {
+    macos: [{ version: '0.10.22-rc.30', file: 'linxiq-0.10.22-rc.30-macos-arm64.dmg', sha256: 'a'.repeat(64), url: '/api/v1/resources/linxiq-macos/0.10.22-rc.30/linxiq-0.10.22-rc.30-macos-arm64.dmg' }],
+    agent: [{ version: '0.10.22-rc.30', file: 'linxiq-agent-0.10.22-rc.30.zip', sha256: 'c'.repeat(64), url: '/api/v1/resources/linxiq-agent/0.10.22-rc.30/linxiq-agent-0.10.22-rc.30.zip' },
+      { version: '0.10.22-rc.30', file: 'linxiq-agent-0.10.22-rc.30.tar.gz', sha256: 'b'.repeat(64), url: '/api/v1/resources/linxiq-agent/0.10.22-rc.30/linxiq-agent-0.10.22-rc.30.tar.gz' }],
+  } }
+  const mac = siteRelease(site, BASE, 'macos')
+  assert.equal(mac.version, '0.10.22-rc.30'); assert.equal(mac.url.href, `${BASE}/api/v1/resources/linxiq-macos/0.10.22-rc.30/linxiq-0.10.22-rc.30-macos-arm64.dmg`)
+  assert.equal(siteRelease(site, BASE, 'agent').file, 'linxiq-agent-0.10.22-rc.30.tar.gz')
+  assert.throws(() => siteRelease({ downloads: { macos: [{ ...site.downloads.macos[0], url: 'https://evil.example/x.dmg' }] } }, BASE, 'macos'), /outside this server/)
+  assert.throws(() => siteRelease({ downloads: { macos: [{ ...site.downloads.macos[0], url: '/api/v1/resources/linxiq-windows/x.dmg' }] } }, BASE, 'macos'), /outside this server/)
+  assert.equal(siteRelease({ downloads: { macos: [{ ...site.downloads.macos[0], sha256: 'nope' }] } }, BASE, 'macos'), undefined)
+  assert.equal(siteRelease({}, BASE, 'agent'), undefined)
+})
+
+/** A package as agent-cli/build.mjs makes it: linxiq-agent/ with linxiq.mjs in it. */
+function packageOf(dir, marker) {
+  const root = join(dir, `pkg-${marker}`), folder = join(root, 'linxiq-agent')
+  mkdirSync(join(folder, 'skills'), { recursive: true })
+  writeFileSync(join(folder, 'linxiq.mjs'), `// ${marker}\n`); writeFileSync(join(folder, 'skills', 'SKILL.md'), marker)
+  const archive = join(dir, `linxiq-agent-${marker}.tar.gz`)
+  execFileSync('tar', ['-czf', archive, '-C', root, 'linxiq-agent'])
+  return archive
+}
+
+test('Linux：Agent 包解到运行时旁边，再整个换掉运行时目录；写不了的目录（/opt 由 root 装的）交给定时器', async t => {
+  const dir = scratch(t)
+  const runtime = join(dir, 'host', 'runtime')
+  mkdirSync(runtime, { recursive: true }); writeFileSync(join(runtime, 'linxiq.mjs'), '// old\n'); writeFileSync(join(runtime, 'stale.js'), 'gone after')
+  const updater = createLinuxUpdater({ runtime, dir: join(dir, 'updates') })
+  assert.equal(updater.blocked(), undefined)
+  const staged = await updater.prepare(packageOf(dir, 'rc30'))
+  assert.equal(readFileSync(join(staged, 'linxiq.mjs'), 'utf8'), '// rc30\n')
+  assert.equal(readFileSync(join(runtime, 'linxiq.mjs'), 'utf8'), '// old\n', 'nothing changes before install')
+  updater.install(staged)
+  assert.equal(readFileSync(join(runtime, 'linxiq.mjs'), 'utf8'), '// rc30\n')
+  assert.equal(readFileSync(join(runtime, 'skills', 'SKILL.md'), 'utf8'), 'rc30')
+  assert.equal(existsSync(join(runtime, 'stale.js')), false)
+  assert.deepEqual(['.runtime.next', '.runtime.old', '.runtime.incoming'].filter(name => existsSync(join(dir, 'host', name))), [])
+  // A package without the runtime: refused, the folder untouched.
+  const empty = join(dir, 'empty.tar.gz'); mkdirSync(join(dir, 'e', 'x'), { recursive: true }); execFileSync('tar', ['-czf', empty, '-C', join(dir, 'e'), 'x'])
+  await assert.rejects(updater.prepare(empty), /no linxiq\.mjs/)
+  // Not writable here (root's /opt/linxiq): managed by the timer.
+  chmodSync(join(dir, 'host'), 0o555)
+  try { assert.equal(updater.blocked(), 'managed') } finally { chmodSync(join(dir, 'host'), 0o755) }
+  assert.equal(createLinuxUpdater({ runtime: join(dir, 'nowhere'), dir }).blocked(), 'linxiq is not running from its package')
+})
+
+test('Linux 换好之后怎么重新起来：守护进程或 systemd 看着就用退出码；都没有就自己先起一个新的再退出', () => {
+  assert.deepEqual(relaunchPlan({ supervised: true, env: {} }), { code: RESTART_FOR_UPDATE })
+  assert.deepEqual(relaunchPlan({ supervised: false, env: { INVOCATION_ID: 'x' } }), { code: RESTART_FOR_UPDATE })
+  const alone = relaunchPlan({ supervised: false, env: {}, node: '/opt/n/node', script: '/home/u/.linxiq/cli/linxiq.mjs', args: ['start'] })
+  assert.equal(alone.code, 0)
+  assert.deepEqual(alone.then, ['/bin/sh', ['-c', 'sleep 3; exec "$0" "$@"', '/opt/n/node', '/home/u/.linxiq/cli/linxiq.mjs', 'start']])
+  assert.notEqual(RESTART_FOR_UPDATE, 0); assert.notEqual(RESTART_FOR_UPDATE, 73); assert.notEqual(RESTART_FOR_UPDATE, 75)
+})
+
+/** codesign, hdiutil and ditto as a Mac answers them: apps are folders, a signature is a file cert.der in them. */
+function fakeMac(dir) {
+  const calls = []
+  const exec = async (file, args) => {
+    calls.push([basename(file), ...args])
+    if (file.endsWith('codesign') && args[0] === '-d') {
+      const prefix = args[1].slice('--extract-certificates='.length), app = args[2]
+      if (existsSync(join(app, 'cert.der'))) writeFileSync(prefix + '0', readFileSync(join(app, 'cert.der')))
+      return ''
+    }
+    if (file.endsWith('codesign')) { if (!existsSync(join(args.at(-1), 'cert.der'))) throw new Error('not signed'); return '' }
+    if (file.endsWith('hdiutil') && args[0] === 'attach') { cpSync(join(dir, 'dmg-content'), args[args.indexOf('-mountpoint') + 1], { recursive: true }); return '' }
+    if (file.endsWith('hdiutil')) return ''
+    if (file.endsWith('ditto')) { cpSync(args[0], args[1], { recursive: true }); return '' }
+    throw new Error(`unexpected ${file}`)
+  }
+  return { exec, calls }
+}
+
+test('Mac：DMG 里的 app 要签名有效、证书和正在运行的这个相同，才拷到旁边等着换；开发版（没有证书）不自动更新', async t => {
+  const dir = scratch(t)
+  const app = join(dir, 'Applications', 'linxiq.app')
+  mkdirSync(join(app, 'Contents'), { recursive: true }); writeFileSync(join(app, 'cert.der'), 'our-cert'); writeFileSync(join(app, 'Contents', 'v'), 'rc29')
+  const offered = join(dir, 'dmg-content', 'linxiq.app')
+  mkdirSync(join(offered, 'Contents'), { recursive: true }); writeFileSync(join(offered, 'cert.der'), 'our-cert'); writeFileSync(join(offered, 'Contents', 'v'), 'rc30')
+  const { exec, calls } = fakeMac(dir)
+  const updater = createMacUpdater({ app, dir: join(dir, 'updates'), exec, arch: 'arm64', detached: () => {} })
+  assert.equal(updater.blocked(), undefined)
+  const staged = await updater.prepare(join(dir, 'linxiq.dmg'))
+  assert.equal(staged, join(dir, 'Applications', '.linxiq-update', 'linxiq.app'))
+  assert.equal(readFileSync(join(staged, 'Contents', 'v'), 'utf8'), 'rc30')
+  assert.ok(calls.some(call => call[0] === 'hdiutil' && call[1] === 'detach'), 'the DMG is detached again')
+  // Another certificate: refused, and detached all the same.
+  writeFileSync(join(offered, 'cert.der'), 'someone-else')
+  await assert.rejects(updater.prepare(join(dir, 'linxiq.dmg')), /same certificate/)
+  // A development build (ad hoc): no update at all.
+  rmSync(join(app, 'cert.der'))
+  await assert.rejects(updater.prepare(join(dir, 'linxiq.dmg')), /not signed with a certificate/)
+  assert.match(createMacUpdater({ app, dir, exec, arch: 'x64' }).blocked(), /Apple silicon/)
+})
+
+test('Mac：换的脚本先停灵栖，再把新 app 换进去、打开它；换不进去就放回旧的', { skip: process.platform === 'win32' }, t => {
+  const dir = scratch(t)
+  const app = join(dir, 'Applications', 'linxiq.app'), staging = join(dir, 'Applications', '.linxiq-update')
+  mkdirSync(join(app, 'Contents'), { recursive: true }); writeFileSync(join(app, 'Contents', 'v'), 'rc29')
+  mkdirSync(join(staging, 'linxiq.app', 'Contents'), { recursive: true }); writeFileSync(join(staging, 'linxiq.app', 'Contents', 'v'), 'rc30')
+  let ran
+  const updater = createMacUpdater({ app, dir: join(dir, 'updates'), arch: 'arm64', detached: (file, args) => { ran = [file, args] } })
+  updater.install(join(staging, 'linxiq.app'))
+  const opened = join(dir, 'opened'), opener = join(dir, 'fake-open')
+  writeFileSync(opener, `#!/bin/sh\necho "$1" > '${opened}'\n`, { mode: 0o755 })
+  const result = spawnSync(ran[0], ran[1], { env: { ...process.env, LINXIQ_UPDATE_OPEN: opener }, encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(readFileSync(join(app, 'Contents', 'v'), 'utf8'), 'rc30')
+  assert.equal(existsSync(join(staging, 'linxiq.app.old')), false)
+  assert.equal(readFileSync(opened, 'utf8').trim(), app)
+})
+
+test('自动更新（Mac、Linux）：首页有新版本就下载、按 SHA-256 核对、准备好；有人在用就等，没人用才换，然后重新起来', async t => {
+  const dir = scratch(t)
+  const bytes = Buffer.from('the new package')
+  const site = { downloads: { agent: [{ version: '0.10.22-rc.30', file: 'linxiq-agent-0.10.22-rc.30.tar.gz', sha256: sha(bytes), url: '/api/v1/resources/linxiq-agent/0.10.22-rc.30/linxiq-agent-0.10.22-rc.30.tar.gz' }] } }
+  const fetched = []
+  const fetch = async url => { fetched.push(new URL(String(url)).pathname); return String(url).endsWith('/api/v1/site') ? Response.json(site) : new Response(bytes) }
+  const done = { prepared: [], installed: [], restarted: 0 }
+  const updater = { kind: 'agent', blocked: () => undefined, prepare: async file => { done.prepared.push(readFileSync(file, 'utf8')); return 'staged' }, install: staged => done.installed.push(staged) }
+  let busy = true
+  const auto = createAutoUpdate({ home: dir, version: '0.10.22-rc.29', server: () => BASE, platform: 'linux', fetch, updater, busy: () => busy, restart: () => { done.restarted++ } })
+  t.after(() => auto.stop())
+  assert.equal((await auto.check()).state, 'waiting')
+  assert.deepEqual(done.prepared, ['the new package']); assert.deepEqual(done.installed, [])
+  busy = false
+  assert.equal((await auto.check()).state, 'installing')
+  assert.deepEqual(done.installed, ['staged']); assert.equal(done.restarted, 1)
+  assert.equal(fetched.filter(path => path.endsWith('.tar.gz')).length, 1, 'downloaded once')
+  // A download that does not match: refused, nothing installed.
+  site.downloads.agent[0] = { ...site.downloads.agent[0], version: '0.10.22-rc.31', sha256: 'f'.repeat(64), file: 'linxiq-agent-0.10.22-rc.31.tar.gz' }
+  const refused = await auto.check()
+  assert.equal(refused.state, 'error'); assert.match(refused.error, /SHA-256/)
+  // Up to date, and a root install left to its timer.
+  assert.equal((await createAutoUpdate({ home: dir, version: '0.10.22-rc.40', server: () => BASE, platform: 'linux', fetch, updater }).check()).state, 'current')
+  assert.equal((await createAutoUpdate({ home: dir, version: '0.10.22-rc.29', server: () => BASE, platform: 'linux', fetch, updater: { ...updater, blocked: () => 'managed' } }).check()).state, 'managed')
+})

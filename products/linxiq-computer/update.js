@@ -17,7 +17,8 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { basename, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { createLinuxUpdater, createMacUpdater, siteRelease } from './self-update.js'
 
 const MAX_SIZE = 200 * 1024 * 1024
 const INSTALLER = /^linxiq-setup-[\w.-]+\.exe$/i
@@ -75,6 +76,14 @@ function defaultRun(file) {
   spawn(file, ['/S'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
 }
 
+/** The Mac's or Linux's self-update for the linxiq running here (self-update.js); none elsewhere. */
+function platformUpdater(platform, dir) {
+  const script = process.argv[1] ? resolve(process.argv[1]) : ''
+  if (platform === 'darwin') return createMacUpdater({ app: resolve(dirname(script), '..', '..'), dir })
+  if (platform === 'linux') return createLinuxUpdater({ runtime: dirname(script), dir })
+  return undefined
+}
+
 /**
  * Self-update from the Remote server's resource hosting (the Windows installer, published by windows/publish.sh):
  * linxiq-windows/current/release.json names the newest release ({ version, installer, sha256 }, and url when the
@@ -128,7 +137,8 @@ function installerUrl(base, release) {
   return new URL(release.url)
 }
 
-export function createAutoUpdate({ home, version, server, enabled = () => true, busy = () => false, log = () => {}, platform = process.platform, run = defaultRun, fetch: request = globalThis.fetch }) {
+export function createAutoUpdate({ home, version, server, enabled = () => true, busy = () => false, log = () => {}, platform = process.platform, run = defaultRun, fetch: request = globalThis.fetch,
+  updater = platformUpdater(platform, join(home, 'updates')), restart = () => {} }) {
   const dir = join(home, 'updates')
   let state = { state: 'idle' }, checking = null, ready = null, timers = []
   const later = (ms, fn) => { const timer = setTimeout(fn, ms); timer.unref?.(); timers.push(timer) }
@@ -162,9 +172,53 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
     return file
   }
 
+  /** A Mac or Linux release from the homepage (self-update.js): downloaded, checked, staged; installed when idle. */
+  async function onceFromSite() {
+    const why = updater.blocked()
+    if (why === 'managed') { state = { state: 'managed', reason: 'Updated by the system service timer (host.sh)' }; return state }
+    if (why) { state = { state: 'unsupported', reason: why }; return state }
+    if (!ready) {
+      const base = server()
+      const response = await request(new URL('/api/v1/site', base), { signal: AbortSignal.timeout(30_000) })
+      if (!response.ok) throw new Error(`site: HTTP ${response.status}`)
+      const release = siteRelease(await response.json(), base, updater.kind)
+      if (!release || !newerVersion(release.version, version)) { state = { state: 'current', version, published: release?.version ?? null, at: new Date().toISOString() }; return state }
+      const file = join(dir, release.file)
+      if (!(existsSync(file) && createHash('sha256').update(readFileSync(file)).digest('hex') === release.sha256)) {
+        log(`auto-update: downloading ${release.version}`)
+        state = { state: 'downloading', version: release.version }
+        const bytes = await fetchInstaller(release.url, { installer: release.file, sha256: release.sha256 })
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(`${file}.part`, bytes); rmSync(file, { force: true }); renameSync(`${file}.part`, file)
+      }
+      state = { state: 'preparing', version: release.version }
+      ready = { version: release.version, staged: await updater.prepare(file) }
+    }
+    if (busy()) {
+      state = { state: 'waiting', version: ready.version, reason: 'Someone is operating this computer' }
+      log(`auto-update: ${ready.version} waits until nobody operates this computer`)
+      later(BUSY_RETRY_MS, check)
+      return state
+    }
+    log(`auto-update: installing ${ready.version} (from ${version})`)
+    state = { state: 'installing', version: ready.version }
+    updater.install(ready.staged)
+    ready = null
+    restart()
+    return state
+  }
+
   async function once() {
-    if (platform !== 'win32') { state = { state: 'unsupported', reason: 'Self-update is for the Windows installer' }; return state }
     if (!enabled()) { state = { state: 'off' }; return state }
+    if (platform !== 'win32') {
+      if (!updater) { state = { state: 'unsupported', reason: `No self-update on ${platform}` }; return state }
+      try { return await onceFromSite() } catch (error) {
+        ready = null
+        state = { state: 'error', error: error.message, at: new Date().toISOString() }
+        log(`auto-update: ${error.message}`)
+        return state
+      }
+    }
     try {
       if (!ready) {
         const base = server()
@@ -197,7 +251,7 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
 
   return {
     start() {
-      if (platform !== 'win32') return
+      if (platform !== 'win32' && !updater) return
       later(FIRST_CHECK_MS, check)
       const every = setInterval(check, CHECK_EVERY_MS); every.unref?.(); timers.push(every)
     },

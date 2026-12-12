@@ -74,6 +74,7 @@ import { LinkController } from '../../core/sdk/remote-controller/index.js'
 import { TaskCards } from './task-cards.js'
 import { TaskBoard } from './task-board.js'
 import { createUpdater, createAutoUpdate } from './update.js'
+import { relaunchPlan, startDetached } from './self-update.js'
 import { createCards } from './cards.js'
 import { readPeerKind } from './peer-kind.js'
 import { createPet } from './pet.js'
@@ -1236,6 +1237,13 @@ async function start() {
   sessions?.onControl((method, params) => control.handle(method, params))
   const autoUpdate = createAutoUpdate({
     home, version: VERSION, server: () => defaultServer(settings), log: line => console.log(line), ...(install ? { run: install } : {}),
+    // Linux swapped its runtime folder (self-update.js): start again (a Mac's update script reopens the app itself).
+    restart: () => {
+      if (process.platform !== 'linux') return
+      const plan = relaunchPlan()
+      if (plan.then) startDetached(...plan.then)
+      setTimeout(() => void stop(plan.code), 500)
+    },
     enabled: () => !LAB && settings.autoUpdate !== false && process.env.LINXIQ_AUTO_UPDATE !== '0',
     busy: () => {
       const now = control.status()
@@ -1715,10 +1723,12 @@ async function start() {
       writeFileAtomic(file, JSON.stringify({ ...agent, controller }, null, 2) + '\n', 0o600)
     }
   }
-  const stop = async () => {
+  /** code: the exit code (a runtime that swapped in an update exits with RESTART_FOR_UPDATE); a signal's name means 0. */
+  const stop = async code => {
     if (stopping) return
     stopping = true
-    const deadline = setTimeout(() => process.exit(0), 10_000)
+    const exitCode = Number.isInteger(code) ? code : 0
+    const deadline = setTimeout(() => process.exit(exitCode), 10_000)
     autoUpdate.stop()
     cards.close()
     taskBoard.close()
@@ -1727,7 +1737,7 @@ async function start() {
     browsers.close()
     pet.close()
     services?.close()
-    try { await disconnectRemote() } finally { clearTimeout(deadline); process.exit(0) }
+    try { await disconnectRemote() } finally { clearTimeout(deadline); process.exit(exitCode) }
   }
   try { await control.start() } catch (e) {
     if (e.code === 'EADDRINUSE') { console.error('This linxiq home is already running.'); process.exit(73) }
