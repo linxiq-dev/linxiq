@@ -19,10 +19,10 @@ function server() {
 
 test('反馈工具：send 只带 Agent 写的内容和它是哪个 Agent，去掉首尾空白', async () => {
   const { request, sent } = server()
-  const result = await callFeedback({ action: 'send', kind: 'problem', title: '  link_files 上传大文件失败 ', details: '传 200 MB 的文件，到 80% 报 CONNECTION_FAILED。', area: 'link_files' }, { request, agent: 'claude-code' })
+  const result = await callFeedback({ action: 'send', kind: 'problem', title: '  link_files 上传大文件失败 ', details: '传 200 MB 的文件，到 80% 报 CONNECTION_FAILED。', area: 'link_files' }, { request, agent: 'claude-code', version: '0.10.22-rc.32' })
   assert.equal(result.isError, undefined)
   assert.match(result.content[0].text, /feedback f3/)
-  assert.deepEqual(sent, [{ method: 'POST', path: '/api/v1/feedback', body: { kind: 'problem', title: 'link_files 上传大文件失败', details: '传 200 MB 的文件，到 80% 报 CONNECTION_FAILED。', area: 'link_files', agent: 'claude-code' } }])
+  assert.deepEqual(sent, [{ method: 'POST', path: '/api/v1/feedback', body: { kind: 'problem', title: 'link_files 上传大文件失败', details: '传 200 MB 的文件，到 80% 报 CONNECTION_FAILED。', area: 'link_files', agent: 'claude-code', version: '0.10.22-rc.32' } }])
 })
 
 test('反馈工具：缺类型或标题、像是密码密钥的内容都不发', async () => {

@@ -46,9 +46,9 @@ export function feedbackLine(item) {
 
 /**
  * The tool's call. `request(method, path, body?)` is a call to the account's Server as this Agent; `agent` the Agent
- * application (its MCP client name: claude-code, codex…).
+ * application (its MCP client name: claude-code, codex…); `version` linxiq's version here.
  */
-export async function callFeedback(args, { request, agent }) {
+export async function callFeedback(args, { request, agent, version }) {
   const { action, kind, title, details, area } = args ?? {}
   if (action === 'list') {
     const { items = [] } = await request('GET', '/api/v1/feedback?limit=30')
@@ -62,7 +62,8 @@ export async function callFeedback(args, { request, agent }) {
     return text('This looks like it holds a password, code, key or card number: feedback is about linxiq\'s behavior only. Leave those out and send again.', true)
   }
   const body = { kind, title: clean(title).slice(0, 120), ...(clean(details) ? { details: clean(details).slice(0, 4000) } : {}),
-    ...(clean(area) ? { area: clean(area).slice(0, 64) } : {}), ...(agent ? { agent: String(agent).slice(0, 64) } : {}) }
+    ...(clean(area) ? { area: clean(area).slice(0, 64) } : {}), ...(agent ? { agent: String(agent).slice(0, 64) } : {}),
+    ...(version && version !== 'dev' && version !== 'test' ? { version: String(version).slice(0, 64) } : {}) }
   const sent = await request('POST', '/api/v1/feedback', body)
   return text(`Sent to the linxiq team (feedback ${sent.id}). Tell your user in a line that you did; list shows the team's answer later.`)
 }

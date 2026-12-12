@@ -2875,7 +2875,7 @@ else if (command === 'feedback') await withController(async link => {
   }
   if (sub === 'send') {
     const result = await callFeedback({ action: 'send', kind: option('--kind'), title: option('--title'), details: option('--details'), area: option('--area') },
-      { request: (method, path, body) => serverRequest(link, method, path, body), agent: agentName ?? 'cli' })
+      { request: (method, path, body) => serverRequest(link, method, path, body), agent: agentName ?? 'cli', version: VERSION })
     console.log(result.content[0].text)
     if (result.isError) process.exitCode = 1
     return
