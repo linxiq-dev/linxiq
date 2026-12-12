@@ -24,13 +24,17 @@ export const RESTART_FOR_UPDATE = 76
 const run = promisify(execFile)
 const defaultExec = async (file, args) => (await run(file, args, { maxBuffer: 16 * 1024 * 1024, timeout: 10 * 60_000 })).stdout
 
-/** The release the Remote's homepage offers for this platform: { version, file, sha256, size, url }, or undefined. */
+/**
+ * The release the Remote's homepage offers for this platform: { version, file, sha256, size, url }, or undefined. A
+ * Remote that publishes GitHub Releases (the official one) names the GitHub asset as url and its own checked copy as
+ * mirror: that copy is the one taken.
+ */
 export function siteRelease(site, base, kind) {
   const items = Array.isArray(site?.downloads?.[kind]) ? site.downloads[kind] : []
   const pattern = kind === 'macos' ? /^linxiq-[\w.-]+-macos-arm64\.dmg$/ : /^linxiq-agent-[\w.-]+\.tar\.gz$/
   const item = items.find(entry => pattern.test(String(entry?.file)))
   if (!item || typeof item.version !== 'string' || !/^[0-9a-f]{64}$/.test(String(item.sha256)) || typeof item.url !== 'string') return undefined
-  const url = new URL(item.url, base)
+  const url = new URL(typeof item.mirror === 'string' ? item.mirror : item.url, base)
   // Only this Remote's own copy of that platform's release.
   if (url.origin !== new URL(base).origin || !url.pathname.startsWith(`/api/v1/resources/linxiq-${kind}/`)) throw new Error('The homepage names a download outside this server')
   return { version: item.version, file: item.file, sha256: item.sha256, size: Number(item.size) || undefined, url }

@@ -47,7 +47,7 @@ if [ -z "$linxiq" ]; then
     fetch(new URL("/api/v1/site", server)).then(r => r.json()).then(site => {
       const file = (site.downloads?.agent ?? []).find(item => /\.tar\.gz$/.test(item.file))
       if (!file) process.exit(3)
-      console.log([new URL(file.url, server).href, file.sha256, file.version].join(" "))
+      console.log([new URL(file.mirror ?? file.url, server).href, file.sha256, file.version].join(" "))
     }).catch(error => { console.error(error.message); process.exit(2) })' "$SERVER") || die "这个站点还没有发布 Agent 包（$SERVER），请先安装灵栖桌面客户端。"
   set -- $info
   url=$1 sum=$2 version=$3

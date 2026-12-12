@@ -16,7 +16,8 @@ function Install-LinxiqCli {
   $site = Invoke-RestMethod -UseBasicParsing "$Server/api/v1/site"
   $file = @($site.downloads.agent) | Where-Object { $_.file -like '*.zip' } | Select-Object -First 1
   if (-not $file) { throw "这个站点还没有发布 Agent 包（$Server），请先安装灵栖桌面客户端。" }
-  $url = ([Uri]::new([Uri]$Server, [string]$file.url)).AbsoluteUri
+  # The official site names the GitHub asset as url and its own checked copy as mirror: the copy first.
+  $url = ([Uri]::new([Uri]$Server, [string]$(if ($file.mirror) { $file.mirror } else { $file.url }))).AbsoluteUri
   $work = Join-Path $env:TEMP "linxiq-agent-$PID"
   Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force $work | Out-Null

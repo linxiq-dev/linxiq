@@ -27,6 +27,18 @@ test('首页的下载列表：Mac 取 DMG、Linux 取 Agent 包；只认这台�
   assert.equal(siteRelease({}, BASE, 'agent'), undefined)
 })
 
+test('正式环境的首页（GitHub Release）：url 是 GitHub 上的文件，mirror 是这台服务器核对过的副本，取副本；没有副本就不更新', () => {
+  const OFFICIAL = 'https://linxiq.com', gh = 'https://github.com/linxiq-dev/linxiq/releases/download/v0.10.22/'
+  const dmg = { version: '0.10.22', file: 'linxiq-0.10.22-macos-arm64.dmg', sha256: 'a'.repeat(64), size: 9, url: gh + 'linxiq-0.10.22-macos-arm64.dmg' }
+  const mac = siteRelease({ downloads: { macos: [{ ...dmg, mirror: '/api/v1/resources/linxiq-macos/0.10.22/linxiq-0.10.22-macos-arm64.dmg?mirror=1' }] } }, OFFICIAL, 'macos')
+  assert.equal(mac.url.href, `${OFFICIAL}/api/v1/resources/linxiq-macos/0.10.22/linxiq-0.10.22-macos-arm64.dmg?mirror=1`)
+  assert.equal(mac.version, '0.10.22')
+  // Not mirrored yet: only GitHub's address, which is not this server's copy.
+  assert.throws(() => siteRelease({ downloads: { macos: [dmg] } }, OFFICIAL, 'macos'), /outside this server/)
+  const tar = { version: '0.10.22', file: 'linxiq-agent-0.10.22.tar.gz', sha256: 'b'.repeat(64), url: gh + 'linxiq-agent-0.10.22.tar.gz', mirror: '/api/v1/resources/linxiq-agent/0.10.22/linxiq-agent-0.10.22.tar.gz?mirror=1' }
+  assert.equal(siteRelease({ downloads: { agent: [tar] } }, OFFICIAL, 'agent').url.pathname, '/api/v1/resources/linxiq-agent/0.10.22/linxiq-agent-0.10.22.tar.gz')
+})
+
 /** A package as agent-cli/build.mjs makes it: linxiq-agent/ with linxiq.mjs in it. */
 function packageOf(dir, marker) {
   const root = join(dir, `pkg-${marker}`), folder = join(root, 'linxiq-agent')
