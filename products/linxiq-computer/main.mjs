@@ -1057,7 +1057,7 @@ async function start() {
     return taskAction(card.instance,params.event,'controller')
   }
   const taskBoard = new TaskBoard({
-    scope:taskScope,file:join(home,'remote','task-views.json'),
+    scope:taskScope,file:join(home,'remote','task-views.json'), motion:()=>settings.hud?.motion===true,
     page:async()=>typeof __LINXIQ_TASK_PAGE__==='string'?__LINXIQ_TASK_PAGE__:(await import('./hud/build.mjs')).buildHudPage(true),
     localState:async()=>{
       const rows=taskCards.visible()

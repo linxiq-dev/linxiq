@@ -1,7 +1,14 @@
 import React, { useEffect,useRef,useState } from 'react'
+import { liveCards, takeSpinner } from './live-cards.js'
+export { liveCards }
 import { JHudFrame,JHudFrameCard,JCard,JFormField,JSpinner,JBadge,JHudLabel,JStatCard,JArcMeter,JWaveform,JOrb,JBarChart,JLineChart,JDonutChart,JRadarChart,JTable,JAlert,JButton,JDataRow,JDivider,JGaugeChart,JProgress,JSparkline,JStatusPill,JActivityFeed,JHeatmap } from '@masterdeepak15/jarvis-ui'
 
 const jarvisViews = {JHudFrame,JHudFrameCard,JCard,JFormField,JSpinner,JBadge,JHudLabel,JStatCard,JArcMeter,JWaveform,JOrb,JProgress,JSparkline,JBarChart,JLineChart,JDonutChart,JGaugeChart,JRadarChart,JTable,JDataRow}
+
+function Spinner({card,...props}) {
+  const live = takeSpinner(card)
+  return <span className={'tree-spinner'+(live?' live':'')}><JSpinner {...props}/></span>
+}
 
 function ActivityFeed({hud,items,maxRows=5,...props}) {
   return <JActivityFeed {...props} maxRows={maxRows} items={hud?items.slice(-maxRows):items} autoScroll={!hud}/>
@@ -37,6 +44,7 @@ export function TreeNode({node,card,invoke,hud=false}){
   const View = Object.hasOwn(jarvisViews,node.type) && jarvisViews[node.type]
   if(View){
     if(node.type==='JBadge'){const {text,...badge}=p;return <View {...badge}>{text}</View>}
+    if(node.type==='JSpinner')return <Spinner {...p} card={card}/>
     if(node.type==='JHudFrameCard')return <View {...p} height="auto">{children}</View>
     return <View {...p}>{children}</View>
   }

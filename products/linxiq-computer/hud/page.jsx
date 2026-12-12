@@ -4,6 +4,8 @@ import { JAlert, JButton, JHudBar, JHudFrame, JHudFrameCard, JProgress } from '@
 import { BorderOutlined, ControlOutlined, RollbackOutlined, WarningOutlined } from '@ant-design/icons'
 import '@masterdeepak15/jarvis-ui/styles'
 import './page.css'
+import './motion.css'
+import { watchVisibility } from './visibility.js'
 import { TaskDock } from './task-dock.jsx'
 import { ConversationPanel } from './conversation-panel.jsx'
 
@@ -111,6 +113,7 @@ function Scene({ scene }) {
 }
 
 const root = createRoot(document.getElementById('hud'))
+watchVisibility(document.getElementById('hud'))
 bridge.addEventListener('message', ({ data }) => {
   if (data?.hudScroll) return
   // 提示动效 (the owner's setting): the library's effects loop only when it is on.

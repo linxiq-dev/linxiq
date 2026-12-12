@@ -1,0 +1,36 @@
+/* What moves on the HUD and the task panel, for both pages (page.jsx, board.jsx): imported after the library's styles.
+   The library's looping effects (corner blinks, scan lines, shines, pulses, waves, orbs) and its glows that change a
+   shadow every frame keep a page drawing all the time; its glass (backdrop-filter: blur 20–24px, 16 places) is costly to
+   compose over a moving desktop. So: nothing loops unless the owner turned 提示动效 on (#hud.motion), except the spinner of
+   a task in progress (.tree-spinner.live, at most three, task-tree.jsx); no glass, a translucent plain background; with
+   提示动效 on, the glows change only their opacity and the rest steps instead of sliding. A paused page (hidden, occluded,
+   minimised: #hud.paused) or a card out of sight (.offscreen) stops what still moves. Transitions on a change stay. */
+
+#hud:not(.motion) *, #hud:not(.motion) *::before, #hud:not(.motion) *::after { animation: none !important; }
+
+/* The spinner of a task in progress: its outer ring only. */
+#hud .tree-spinner.live > div > div > div:first-child { animation: j-spin var(--j-dur-spin, 1.2s) linear infinite !important; }
+#hud .tree-spinner:not(.live) > div > div > div { animation: none !important; }
+
+/* No glass: the panels keep their translucent colour, plain. */
+#hud *, #hud *::before, #hud *::after { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+#hud { --os-backdrop: none; }
+#hud :is(.j-os-window, .j-os-taskbar, .j-os-notif-center, .j-os-startmenu, .j-os-dock, .j-os-menubar, .j-os-menubar__dropdown, .j-os-notif) { background-color: rgba(8, 22, 30, .86) !important; }
+
+/* 提示动效 on: glows breathe by opacity (composited, no repaint), the rest moves in steps. */
+@keyframes j-glow-pulse { 0%, 100% { opacity: .82; } 50% { opacity: 1; } }
+@keyframes j-s2-glow { 0%, 100% { opacity: .82; } 50% { opacity: 1; } }
+@keyframes j-s5-corner-glow { 0%, 100% { opacity: .7; } 50% { opacity: 1; } }
+@keyframes j-hex-glow { 0%, 100% { opacity: .75; } 50% { opacity: 1; } }
+@keyframes j-radar-glow { 0%, 100% { opacity: .8; } 50% { opacity: 1; } }
+@keyframes j-s9-glow { 0%, 100% { opacity: .82; } 50% { opacity: 1; } }
+@keyframes j-danger-pulse { 0%, 100% { opacity: .8; } 50% { opacity: 1; } }
+@keyframes j-warn-pulse { 0%, 100% { opacity: .8; } 50% { opacity: 1; } }
+@keyframes j-s3-ambient { 0%, 100% { opacity: .85; } 50% { opacity: 1; } }
+#hud.motion :is([class*="j-"], [class*="j-"] *):not(.tree-spinner *) { animation-timing-function: steps(10, end) !important; }
+
+/* Paused: the page is not seen, or the card is out of sight. */
+#hud.paused *, #hud.paused *::before, #hud.paused *::after,
+#hud .offscreen *, #hud .offscreen *::before, #hud .offscreen *::after { animation-play-state: paused !important; }
+
+@media (prefers-reduced-motion: reduce) { #hud *, #hud *::before, #hud *::after { animation: none !important; transition: none !important; } }
