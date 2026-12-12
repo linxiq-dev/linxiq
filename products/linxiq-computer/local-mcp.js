@@ -4,6 +4,7 @@
  *
  *   link_devices         the account's devices and the connectors each offers
  *   link_<tool>          a connector tool (computer, command, files; browser) with a `device` argument
+ *   link_feedback        feedback to the team that makes linxiq, and its answers (feedback-tool.js)
  *
  * A computer's browsers with the linxiq extension are devices here too, named "<computer>/<browser>" (example-pc/Edge):
  * they are reached through the computer, on its connector browser:<id>.
@@ -25,6 +26,7 @@ import { agentFromClient } from './agent-names.js'
 import { checkProblem } from './agent-jev.js'
 import { systemLine } from './system-info.js'
 import { SERVICES_TOOL } from './services-tool.js'
+import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
 
 const DISCOVERY_TTL_MS = 30_000
 /** The first tool list without a saved one: how long to wait for the devices before answering with what is known. */
@@ -286,6 +288,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       ...(controller.assist ? [ASSIST_TOOL] : []),
       ...(controller.browserProfiles ? [BROWSER_PROFILES_TOOL] : []),
       ...(controller.conventions ? [CONVENTIONS_TOOL] : []),
+      ...(controller.feedback ? [FEEDBACK_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
         inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' } }, required: ['device'], additionalProperties: false } }] : []),
       ...[card].map(({ tool, devices }) => ({
@@ -415,6 +418,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       toolsChanged()
       return { content: [{ type: 'text', text: `${text}${conventionsText}${jev ? `\n${jevLine()}` : ''}` }] }
     }
+    if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId })
     if (name === CONVENTIONS && controller.conventions) {
       const { action, scope, text, id, remove, reason } = args
       if (action !== 'read' && action !== 'propose') return { content: [{ type: 'text', text: 'action is read or propose' }], isError: true }

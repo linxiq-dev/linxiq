@@ -106,6 +106,7 @@ import { createServiceAccess } from './service-access.js'
 import { runMcpBridge } from './service-mcp-bridge.js'
 import { createServicesPage } from './services-window.js'
 import { createServicesTool, SERVICES_TOOL } from './services-tool.js'
+import { callFeedback, feedbackLine, FEEDBACK_STATUS } from './feedback-tool.js'
 import { createServiceSharing } from './service-sharing.js'
 import { AgentBrowsers } from './agent-browsers.js'
 import { ownUiGuard } from './own-ui.js'
@@ -161,7 +162,7 @@ function linkConnectionSource(agent) {
 }
 const agentName = (() => { const i = process.argv.indexOf('--as'); return i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined })()
 if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--as takes a short lowercase name, such as claude or codex'); process.exit(2) }
-const AGENT_COMMANDS = ['connect', 'mcp', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update']
+const AGENT_COMMANDS = ['connect', 'mcp', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update', 'feedback']
 if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.join(', ')}`); process.exit(2) }
 const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
 // Where only plain HTTPS gets out (a cloud sandbox: no WebSocket upgrade, no UDP), linxiq's sockets to its Remote go
@@ -2168,6 +2169,23 @@ async function connect() {
 const started = Date.now()
 const timing = label => { if (process.env.LINXIQ_TIMING === '1') console.error(`[${((Date.now() - started) / 1000).toFixed(2)}s] ${label}`) }
 
+/**
+ * A request to the account's Server as this controller (with --as, the Agent's own sign-in): its JSON answer, or an
+ * Error carrying the Server's code (a lost sign-in then reads as one: agent-auth.js).
+ */
+async function serverRequest(link, method, path, body) {
+  const { accessToken } = await link.api.authenticate()
+  const response = await fetch(new URL(path, link.api.baseUrl), {
+    method, headers: { authorization: `Bearer ${accessToken}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30_000),
+  })
+  const data = await response.json().catch(() => ({}))
+  if (response.ok) return data
+  const code = data?.error?.code ?? `HTTP_${response.status}`
+  throw Object.assign(new Error(code === 'METHOD_NOT_FOUND' ? 'The linxiq Server does not take this request (not there, or not for this account)'
+    : `The linxiq Server refused the request (${code})${data?.error?.message ? `: ${data.error.message}` : ''}`), { code })
+}
+
 async function withController(fn) {
   const link = await controller()
   timing('controller started')
@@ -2328,6 +2346,10 @@ const USAGE = `linxiq — 灵栖
   browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]
   browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]
   conventions [list | add <scope> <文字> | remove <id> | approve <提议 id> | reject <提议 id>]
+  feedback [list | send --kind problem|suggestion|other --title <一句话> [--details <说明>] [--area <工具>]] [--as <名称>]
+                                         给灵栖团队的反馈：发一条、看本账号的反馈和回复（Agent 用 link_feedback）
+  feedback all [--status new|seen|planned|done|declined] | answer <id> [--status <状态>] [--reply <回复>]
+                                         管理员：看所有账号的反馈、标状态、写回复（账号看得到回复）；--json、--limit N
   service [list | publish|update <名称> --url http://127.0.0.1:<端口> [--authorization -] | publish|update <名称> --command "<命令>" [--cwd <目录>]
           | pause|resume|remove <名称> | protocol <http2|quic|auto>]   --command：只支持 stdio 的 MCP 服务，每个会话在这台电脑上运行一份命令
                                          使用约定：scope 是 general、task、computer:<电脑>、browser:<电脑>/<浏览器>；修改要本人确认（Mac：触控 ID）
@@ -2810,6 +2832,8 @@ else if (command === 'mcp') {
       // here (asked at once where this computer can approve; null when no linxiq runs here).
       conventions: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 })),
       proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
+      // Feedback to the linxiq team (feedback-tool.js), sent and read as this Agent.
+      feedback: healed((link, method, path, body) => serverRequest(link, method, path, body)),
       // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.
       here: async () => { const found = await hereComputer(await signedIn()); keepHere(); return found },
       // Not healed: a code that does not work is the user's to fix, not a lost sign-in of this Agent.
@@ -2829,6 +2853,42 @@ else if (command === 'mcp') {
   await ServerCredentialStore.settled?.(5_000)
   process.exit(0)
 }
+else if (command === 'feedback') await withController(async link => {
+  const [sub = 'list', id] = positional
+  const json = process.argv.includes('--json'), limit = option('--limit')
+  const print = data => {
+    if (json) { console.log(JSON.stringify(data, null, 2)); return }
+    if (data.counts) console.log(Object.entries(data.counts).map(([status, count]) => `${FEEDBACK_STATUS[status] ?? status} ${count}`).join('  '))
+    if (!data.items?.length) { console.log('还没有反馈'); return }
+    for (const item of data.items) {
+      const facts = [item.id, item.account, item.agent, [item.clientVersion, item.platform].filter(Boolean).join(' ')].filter(Boolean).join('  ')
+      console.log(`${feedbackLine(item)}\n  ${facts}${item.details ? `\n  ${item.details.replaceAll('\n', '\n  ')}` : ''}`)
+    }
+  }
+  if (sub === 'list') { print(await serverRequest(link, 'GET', `/api/v1/feedback?limit=${limit ?? 30}`)); return }
+  if (sub === 'all') {
+    const status = option('--status')
+    const query = new URLSearchParams({ limit: limit ?? '50', ...(status ? { status } : {}) })
+    try { print(await serverRequest(link, 'GET', `/api/v1/admin/feedback?${query}`)) }
+    catch (error) { throw error.code === 'METHOD_NOT_FOUND' ? new Error('只有灵栖服务器的管理员能看所有账号的反馈（也可能这台服务器还不支持反馈）') : error }
+    return
+  }
+  if (sub === 'send') {
+    const result = await callFeedback({ action: 'send', kind: option('--kind'), title: option('--title'), details: option('--details'), area: option('--area') },
+      { request: (method, path, body) => serverRequest(link, method, path, body), agent: agentName ?? 'cli' })
+    console.log(result.content[0].text)
+    if (result.isError) process.exitCode = 1
+    return
+  }
+  if (sub === 'answer' && id) {
+    const status = option('--status'), reply = option('--reply')
+    if (status === undefined && reply === undefined) throw new Error('answer 要带 --status 或 --reply')
+    const item = await serverRequest(link, 'PATCH', `/api/v1/admin/feedback/${encodeURIComponent(id)}`, { ...(status ? { status } : {}), ...(reply !== undefined ? { reply: reply || null } : {}) })
+    console.log(feedbackLine(item))
+    return
+  }
+  throw new Error('用法：linxiq feedback [list | send … | all [--status …] | answer <id> [--status …] [--reply …]]（linxiq --help）')
+})
 else if (command === 'devices') await withController(async link => {
   for (const device of await link.devices({ describe: process.argv.includes('--describe') })) {
     const connectors = device.describe?.connectors?.map(c => `${c.type}(${c.tools.join(',')})`).join(' ') ?? ''

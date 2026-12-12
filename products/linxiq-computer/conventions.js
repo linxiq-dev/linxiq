@@ -35,12 +35,15 @@ const SECRET = [
   /(?<!\d)\d{4}(?:[ -]?\d{4}){2,3}(?:[ -]?\d{1,3})?(?!\d)/,
 ]
 
+/** Whether a text looks like it holds a secret (SECRET): conventions and feedback (feedback-tool.js) refuse it. */
+export const looksSecret = text => SECRET.some(pattern => pattern.test(text))
+
 /** A scope and a text the person could approve: within the limits, and nothing that looks like a secret. */
 export function checkEntry({ scope, text }) {
   if (typeof scope !== 'string' || !SCOPE.test(scope)) throw invalid('scope is general, task, computer:<computer> or browser:<computer>/<browser>')
   const clean = typeof text === 'string' ? text.trim() : ''
   if (!clean || [...clean].length > LIMITS.text) throw invalid(`A convention is 1–${LIMITS.text} characters`)
-  if (SECRET.some(pattern => pattern.test(clean))) throw invalid('Conventions hold no passwords, codes, keys, tokens or card numbers', 'SECRET_LIKE')
+  if (looksSecret(clean)) throw invalid('Conventions hold no passwords, codes, keys, tokens or card numbers', 'SECRET_LIKE')
   return { scope, text: clean }
 }
 

@@ -9,7 +9,7 @@ const EVENTS = {
   'device.revoked': '删除了设备', 'device.added_by_agent': '把所在的电脑加进了账号', 'device.tool_permissions_changed': '改了远程命令、文件开关',
   'registration.consumed': '用短码登录了新设备', 'pairing.approved': '批准了新设备', 'pairing.rejected': '拒绝了新设备',
   'invite.created': '生成了注册邀请', 'invite.deleted': '删除了注册邀请', 'user.password_changed': '改了密码', 'user.password_reset': '重置了密码',
-  'account.approvals.recovered': '恢复了本人确认', 'service.published': '发布了服务', 'service.removed': '移除了服务', 'service.target.changed': '改了服务的地址',
+  'account.approvals.recovered': '恢复了本人确认', 'service.published': '发布了服务', 'service.removed': '移除了服务', 'service.target.changed': '改了服务的地址', 'feedback.sent': '给灵栖团队发了反馈',
   'service.share.link': '生成了服务的分享链接', 'service.share.code': '生成了服务的授权码', 'service.share.revoked': '撤销了服务的分享',
   'service.grant.added': '把服务分享给了一个人', 'service.grant.removed': '收回了一个人的服务权限', 'service.organization.shared': '把服务共享给了组织',
   'service.organization.revoked': '收回了组织的服务权限', 'service.publisher.retired': '清理了不在了的发布电脑', 'connector.allowed': '授权了云端连接器',
