@@ -87,7 +87,7 @@ export function createServicesTool({ services, access = () => undefined, command
         { localOnly: true, by: { kind: 'agent', name: agentName(options.caller) } })
     } else if (action === 'pause' || action === 'resume' || action === 'remove') {
       if (!which) throw new Error('要指明是哪个服务：key 或 name')
-      result = action === 'remove' ? await workbench.remove(which) : await workbench.setPaused(which, action === 'pause')
+      result = action === 'remove' ? await workbench.remove(which, { by: { kind: 'agent', name: agentName(options.caller) } }) : await workbench.setPaused(which, action === 'pause')
     } else {
       throw new Error('action 只能是 list、publish、pause、resume、remove、call、connect、disconnect 或 connections')
     }

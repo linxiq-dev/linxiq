@@ -302,6 +302,7 @@ test('Agent 的服务工具：发布本机应用并记下是哪个 Agent，暂�
   for (let i = 1; i < 10; i++) await run({ action: 'publish', name: `app${i}`, url: `http://127.0.0.1:${3000 + i}` })
   await assert.rejects(run({ action: 'publish', name: 'app10', url: 'http://127.0.0.1:3010' }), error => error.code === 'SERVICE_DEVICE_LIMIT_REACHED')
   assert.deepEqual(await run({ action: 'remove', name: 'web' }), { removed: 'web' })
+  assert.deepEqual(calls.find(([method, path]) => method === 'DELETE' && path === '/api/v1/services/items/web')[2], { by: { kind: 'agent', name: 'Claude Code' } }, 'the Agent says it removed it')
   await assert.rejects(createServicesTool({ services: () => undefined })({ args: { action: 'list' } }), /没有登录/)
 
   // The Agents' browser: the account's services (its own, shared with it) through a one-use link; other sites as they are.

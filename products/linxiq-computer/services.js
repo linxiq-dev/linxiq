@@ -387,11 +387,12 @@ export function createServices({ home, server, account, token, log = () => {}, f
     } finally { publishing = false }
   }
 
-  async function remove(which) {
+  /** by: who removes it here when not the person at this computer (an Agent's link_services, the command line). */
+  async function remove(which, { by } = {}) {
     load()
     const item = items.find(entry => entry.key === which || entry.name === which || entry.id === which)
     if (!item) throw fail('没有这个服务', 'SERVICE_NOT_FOUND')
-    try { await call('DELETE', `/api/v1/services/items/${item.key}`) } catch (error) { if (error.code !== 'SERVICE_NOT_FOUND') throw error }
+    try { await call('DELETE', `/api/v1/services/items/${item.key}`, by ? { by } : undefined) } catch (error) { if (error.code !== 'SERVICE_NOT_FOUND') throw error }
     if (item.id) gateway.revoke(item.id)
     items = items.filter(entry => entry !== item); remote.delete(item.key); health.delete(item.key)
     save(); closeBridges()

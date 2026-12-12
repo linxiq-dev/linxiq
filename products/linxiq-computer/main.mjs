@@ -1190,7 +1190,7 @@ async function start() {
   control.services = {
     services: () => services.list(),
     servicePublish: params => services.publish(params ?? {}, { localOnly: true, by: { kind: 'cli', name: '命令行' } }),
-    serviceRemove: params => services.remove(String(params?.key ?? params?.name ?? '')),
+    serviceRemove: params => services.remove(String(params?.key ?? params?.name ?? ''), { by: { kind: 'cli', name: '命令行' } }),
     servicePause: params => services.setPaused(String(params?.key ?? ''), params?.paused === true),
     serviceProtocol: params => services.setProtocol(String(params?.protocol ?? '')),
     serviceToken: params => serviceAccess.accessToken(params?.target),
