@@ -143,6 +143,7 @@ import { spawn } from 'node:child_process'
 import { managedDeviceDrivers, DEVICE_DRIVER_VERSIONS } from './computer/drivers.js'
 import { installManagedDeviceDrivers } from './computer/install-drivers.mjs'
 import { localProblems } from './problems.js'
+import { agentLinkProxy, createAgentLinks } from './agent-links.js'
 import driverPackage from './computer/driver-deps/package.json' with { type: 'json' }
 import driverLock from './computer/driver-deps/package-lock.json' with { type: 'json' }
 
@@ -272,6 +273,31 @@ function requestControl(method, params, at = home, timeoutMs) {
         const reply = JSON.parse(line)
         if (reply.error) reject(new Error(reply.error)); else resolve(reply.result)
       } catch (error) { reject(error) }
+    })
+  })
+}
+
+/**
+ * One request on linxiq's control pipe here that may take long (an Agent's call through agentLink): its socket closes
+ * when `signal` aborts (linxiq then cancels the call); errors keep their code; linxiq not there is LINXIQ_HERE_GONE.
+ */
+function pipeCall(method, params, signal, at = baseHome) {
+  return new Promise((resolve, reject) => {
+    let done = false
+    const finish = (error, value) => { if (done) return; done = true; signal?.removeEventListener('abort', abort); socket.destroy(); error ? reject(error) : resolve(value) }
+    const socket = connectSocket(announcedPipe(at))
+    const abort = () => finish(signal.reason instanceof Error ? signal.reason : Object.assign(new Error('The call was cancelled'), { code: 'CANCELLED' }))
+    if (signal?.aborted) { abort(); return }
+    signal?.addEventListener('abort', abort, { once: true })
+    socket.once('error', error => finish(['ENOENT', 'ECONNREFUSED', 'EPIPE'].includes(error.code)
+      ? Object.assign(new Error('linxiq on this computer is not running'), { code: 'LINXIQ_HERE_GONE' }) : error))
+    socket.once('close', () => finish(Object.assign(new Error('linxiq on this computer closed the request'), { code: 'LINXIQ_HERE_GONE' })))
+    socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
+    createInterface({ input: socket }).on('error', () => {}).once('line', line => {
+      try {
+        const reply = JSON.parse(line)
+        finish(reply.error ? Object.assign(new Error(reply.error), typeof reply.code === 'string' ? { code: reply.code } : {}) : null, reply.result)
+      } catch (error) { finish(error) }
     })
   })
 }
@@ -785,8 +811,16 @@ async function start() {
   // The installer stops this service: the service runs it, outside the job it stops (windows/service).
   const install = SERVICE ? file => writeFileSync(join(home, 'service', 'install-request.json'), JSON.stringify({ file, at: Date.now() })) : undefined
   const updater = createUpdater({ home, version: VERSION, filesAllowed: () => settings.connectors?.computer?.files === true, ...(install ? { run: install } : {}) })
+  // The Agents' links of this person's `linxiq mcp` processes, one per Agent (agent-links.js); not as the service.
+  const agentLinks = SERVICE ? null : createAgentLinks({ baseHome, readSettings: file => readSettings(file), serverRequest,
+    createLink: async ({ home: agentHome, server, name, agent }) => {
+      await reachServer(server)
+      const link = new LinkController({ home: agentHome, server, name: name ?? hostname(), logger: quietLogger(), connectionSource: linkConnectionSource(agent) })
+      await link.start()
+      return link
+    } })
   const control = new OwnerControl({ home, version: VERSION, settings, writeSettings, runtime: () => runtime, screens: connectors.screens, views: () => screenHost.views(), inputLock,
-    problems: localProblems, installDrivers: installDriversHere,
+    problems: localProblems, installDrivers: installDriversHere, ...(agentLinks ? { agentLink: agentLinks.handle } : {}),
     authorizeSwitches: patch => changeToolPermissions(patch),
     onSwitches(switches) { connectors.switches(switches); if (!switches.files) screenHost.restrictOrganizationFiles() },
     secureDesktop: secureSwitch, ...(sessions ? { publicPipe: SESSION_CONTROL_PIPE } : {}), onCloseDesktopViews: reason => {
@@ -2758,31 +2792,62 @@ else if (command === 'mcp') {
   const quoted = [process.execPath, process.argv[1]].map(part => /[\s"']/.test(part) ? `"${part}"` : part)
   // PowerShell runs a quoted program only after the call operator.
   const signIn = `${process.platform === 'win32' && quoted[0].startsWith('"') ? '& ' : ''}${quoted.join(' ')} connect${agentName ? ` --as ${agentName}` : ''}`
-  let link = null, opening = null
+  let link = null, opening = null, own = null, ownOpening = null, sharing = process.env.LINXIQ_SHARED_LINKS !== '0'
+  // The links of linxiq running here (agent-links.js), when it keeps them and this Agent is signed in to its Server.
+  const sharedLink = async () => {
+    if (!sharing || !agentName || !readSettings()?.controller?.server) return null
+    const local = await requestControl('status', {}, baseHome, 750).catch(() => null)
+    if (local?.agentLinks !== 1 || !local.server) return null
+    try { if (new URL(readSettings().controller.server).origin !== new URL(local.server).origin) return null } catch { return null }
+    return agentLinkProxy({ serverUrl: readSettings().controller.server, request: (params, signal) => pipeCall('agentLink', { agent: agentName, home, ...params }, signal) })
+  }
+  // A link of this process: for previews, remote assistance and the computer here (they hold state on the connection),
+  // and for everything when linxiq here keeps no Agent links.
+  const ownLink = () => {
+    if (own) return Promise.resolve(own)
+    ownOpening ??= signedInOwn().then(found => (own = found)).catch(error => { ownOpening = null; throw error })
+    return ownOpening
+  }
   const signedIn = () => {
     if (link) return Promise.resolve(link)
     opening ??= (async () => {
-      // Not signed in yet: with linxiq signed in on this computer, the Agent signs in through it (no password).
-      if (!readSettings()?.controller?.server) {
-        const through = agentName ? await signInThroughLinxiq().catch(error => error) : null
-        if (!readSettings()?.controller?.server) {
-          const why = through instanceof Error ? ` (linxiq on this computer: ${through.message})` : ''
-          // local-mcp.js answers a tool call with signInHelp's link instead of this text.
-          throw Object.assign(new Error(`This Agent is not signed in to linxiq yet${why}. Ask the person to sign in linxiq on this computer, or to run this in a terminal (it prints a link to allow in any browser), then try again:\n${signIn}`), { code: 'AGENT_NOT_SIGNED_IN' })
-        }
-      }
-      return (link = await controller())
+      const shared = await sharedLink()
+      if (shared) return (link = shared)
+      return (link = await ownLink())
     })().catch(error => { opening = null; throw error })
     return opening
   }
+  const signedInOwn = async () => {
+    // Not signed in yet: with linxiq signed in on this computer, the Agent signs in through it (no password).
+    if (!readSettings()?.controller?.server) {
+      const through = agentName ? await signInThroughLinxiq().catch(error => error) : null
+      if (!readSettings()?.controller?.server) {
+        const why = through instanceof Error ? ` (linxiq on this computer: ${through.message})` : ''
+        // local-mcp.js answers a tool call with signInHelp's link instead of this text.
+        throw Object.assign(new Error(`This Agent is not signed in to linxiq yet${why}. Ask the person to sign in linxiq on this computer, or to run this in a terminal (it prints a link to allow in any browser), then try again:\n${signIn}`), { code: 'AGENT_NOT_SIGNED_IN' })
+      }
+    }
+    return controller()
+  }
+  // linxiq here went away (quit, updated): this process keeps its own link from then on.
+  const lostHere = error => error?.code === 'LINXIQ_HERE_GONE'
+  const sharedOr = run => async (...args) => {
+    try { return await run(...args) }
+    catch (error) {
+      if (!lostHere(error)) throw error
+      sharing = false; link = null; opening = null
+      return run(...args)
+    }
+  }
   // A running process can lose its sign-in (agent-auth.js): a refused call signs the Agent in again through linxiq
   // Link on this computer and is tried once more on a new connection.
-  const healed = healing({
+  const healing_ = healing({
     open: signedIn,
-    drop: async stale => { if (link === stale) { link = null; opening = null } await stale?.close().catch(() => {}) },
+    drop: async stale => { if (link === stale) { link = null; opening = null } if (own === stale) { own = null; ownOpening = null } await stale?.close().catch(() => {}) },
     signInAgain: () => agentName ? signInThroughLinxiq({ renew: true }) : Promise.resolve(null),
     help: `Ask the person to sign in linxiq on this computer, or to run this in a terminal (it prints a link to allow in any browser), then try again:\n${signIn} --auth url`,
   })
+  const healed = run => sharedOr(healing_(run))
   // A sign-in the person allows in a browser, for an Agent signed in nowhere: one at a time, a new one once it ended.
   let browserSignIn = null
   const signInHelp = async () => {
@@ -2821,7 +2886,7 @@ else if (command === 'mcp') {
   const kept = readSettings(join(baseHome, 'settings.json'))
   if (kept?.addedBy || kept?.supervisor === 'systemd') keepHere()
   const preview = createAgentPreview({
-    controller: signedIn, name: agentName ?? 'Agent',
+    controller: ownLink, name: agentName ?? 'Agent',
     canUseDesktop: async device => {
       const local = await requestControl('status', {}, baseHome, 1000)
       if (!local?.online || local.server !== (await signedIn()).status().serverUrl) return false
@@ -2866,12 +2931,12 @@ else if (command === 'mcp') {
       conventions: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 })),
       proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
       // Feedback to the linxiq team (feedback-tool.js), sent and read as this Agent.
-      feedback: healed((link, method, path, body) => serverRequest(link, method, path, body)),
+      feedback: healed((link, method, path, body) => link.shared ? link.server(method, path, body) : serverRequest(link, method, path, body)),
       // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.
-      here: async () => { const found = await hereComputer(await signedIn()); keepHere(); return found },
+      here: async () => { const found = await hereComputer(await ownLink()); keepHere(); return found },
       // Not healed: a code that does not work is the user's to fix, not a lost sign-in of this Agent.
       assist: async ({ code, password, end }) => {
-        const current = await signedIn()
+        const current = await ownLink()
         if (end) return endAssist(current, end)
         try { return await redeemAssist(current, assistCredentials(code, password)) }
         catch (error) { throw new Error(assistMessage(error)) }
@@ -2879,7 +2944,8 @@ else if (command === 'mcp') {
     } })
   } finally {
     preview?.close()
-    await link?.close()
+    // The shared link stays with linxiq here; this process's own one closes.
+    await own?.close()
   }
   // A refresh in progress (rotating this Agent's tokens) finishes first: killed halfway, the new tokens would be lost
   // and the next process of this Agent would refresh with a spent one (the Server then ends all its sign-ins).

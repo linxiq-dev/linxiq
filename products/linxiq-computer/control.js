@@ -62,8 +62,8 @@ export function hudLook(settings) {
 
 export class OwnerControl {
   /** @param {{ home: string, version: string, settings: object, writeSettings: (s: object) => void, runtime: () => any, screens?: any }} options */
-  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers }) {
-    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers })
+  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink }) {
+    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink })
     this.paused = settings.paused === true
     this.activity = new Map()  // peer device ID → { name, at, tool, action, calls }
     this.blocked = new Map()   // peer device ID → { name, until }
@@ -174,7 +174,7 @@ export class OwnerControl {
       configured: !!this.settings.server, ...(this.guest?.() ? { guest: true } : {}), ...(this.assist ? { assist: this.assist.status() } : {}), paused: this.paused, switches: { exec: this.settings.connectors?.computer?.exec === true, files: this.settings.connectors?.computer?.files === true, ...(this.secureDesktop ? { secureDesktop: this.secureDesktop.allowed() } : {}), ...(process.platform === 'win32' ? { lockAfterRemote: this.settings.lockAfterRemote === true } : {}) },
       controllers, active: controllers.some(controller => controller.active), hudEndVersion: this.hudEndVersion, hud: hudLook(this.settings),
       // What the person here has to fix (problems.js): the tray marks it and offers the fix.
-      problems: this.problems?.list() ?? [], ...(this.problems?.installState ? { driverInstall: this.problems.installState } : {}),
+      problems: this.problems?.list() ?? [], ...(this.agentLink ? { agentLinks: 1 } : {}), ...(this.problems?.installState ? { driverInstall: this.problems.installState } : {}),
       screen: screen ? { holder: screen.holder, ...(screen.human ? { human: screen.human.from } : {}) } : undefined,
       // What the on-screen HUD shows: an Agent operating the desktop, who, its current step, and
       // whether the person here took it over (interrupt) or is asked to do something (handoff).
@@ -243,7 +243,7 @@ export class OwnerControl {
     this.onSwitches?.(computer)
   }
 
-  async handle(method, params = {}) {
+  async handle(method, params = {}, signal) {
     if (method === 'status') {
       // The tray reads the macOS permissions (it runs as linxiq) and sends them with its reads.
       if (params.permissions) this.problems?.report(params.permissions)
@@ -268,6 +268,11 @@ export class OwnerControl {
       return this.status()
     }
     if (method === 'disconnect') return this.disconnect()
+    // An Agent's link through this runtime (main.mjs agentLinks): its `linxiq mcp` processes share one per Agent.
+    if (method === 'agentLink') {
+      if (!this.agentLink) throw new Error('This linxiq does not keep Agent links')
+      return this.agentLink(params, signal)
+    }
     // The tray's 安装桌面驱动: the same installation as `linxiq drivers`, started when the person clicks it.
     if (method === 'installDrivers') {
       if (!this.installDrivers) throw new Error('The desktop driver cannot be installed from here')
@@ -454,11 +459,14 @@ export class OwnerControl {
     }
     this.server = createServer(socket => {
       socket.on('error', () => {})
+      // A request ends with its socket: an Agent's call through agentLink is cancelled when its process lets go of it.
+      const closed = new AbortController()
+      socket.once('close', () => closed.abort())
       createInterface({ input: socket, crlfDelay: Infinity }).on('line', async line => {
         let request
         try { request = JSON.parse(line) } catch { return }
-        try { socket.write(JSON.stringify({ id: request.id, result: await this.handle(request.method, request.params) }) + '\n') }
-        catch (error) { socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error) }) + '\n') }
+        try { socket.write(JSON.stringify({ id: request.id, result: await this.handle(request.method, request.params, closed.signal) }) + '\n') }
+        catch (error) { if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error), ...(typeof error?.code === 'string' ? { code: error.code } : {}) }) + '\n') }
       })
     })
     await new Promise((resolve, reject) => { this.server.once('error', reject); this.server.listen(path, resolve) })
