@@ -100,12 +100,18 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
     return { ...found, path: '/' }
   }
 
-  /** A token to `host`, from the cache while it has more than a minute left; one exchange at a time per host. */
-  async function tokenFor(host) {
-    const kept = tokens.get(host)
+  /**
+   * A token to `host`, from the cache while it has more than a minute left; one exchange at a time per host and actor.
+   * actor: the Agent this computer calls for (its controller's device ID, an Agent's link_services): the token names it
+   * (linxiq_actor; the service's computer then records the Agent as the caller). A Server that does not take it for
+   * this device (an older one ignores it) gives a token for this computer alone.
+   */
+  async function tokenFor(host, actor) {
+    const slot = actor ? `${host}\n${actor}` : host
+    const kept = tokens.get(slot)
     if (kept && kept.expiresAt - RENEW_MS > Date.now()) return kept
-    if (!pending.has(host)) {
-      pending.set(host, (async () => {
+    if (!pending.has(slot)) {
+      pending.set(slot, (async () => {
         const base = server()
         if (!base) throw fail('这台电脑还没有登录灵栖账号', 'SERVICE_UNSUPPORTED')
         const subject = await token(), endpoint = new URL('/oauth/token', base)
@@ -113,19 +119,22 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
         const proof = globalThis[Symbol.for('linxiq.dpop')]?.proof('POST', endpoint.href, subject)
         const response = await request(endpoint, {
           method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', ...(proof ? { dpop: proof } : {}) }, signal: AbortSignal.timeout(30_000),
-          body: new URLSearchParams({ grant_type: TOKEN_EXCHANGE, subject_token: subject, subject_token_type: ACCESS_TOKEN_TYPE, resource: `https://${host}` }),
+          body: new URLSearchParams({ grant_type: TOKEN_EXCHANGE, subject_token: subject, subject_token_type: ACCESS_TOKEN_TYPE, resource: `https://${host}`,
+            ...(actor ? { linxiq_actor: actor } : {}) }),
         })
         const data = await response.json().catch(() => ({}))
+        // The caller is not one of this account's devices (or not any more): the call is this computer's own.
+        if (actor && data.error === 'invalid_request') return tokenFor(host)
         if (!response.ok || typeof data.access_token !== 'string') {
           const code = data.error ?? `HTTP_${response.status}`
           throw fail(MESSAGES[code] ?? `没能拿到这个服务的令牌（${code}）`, code)
         }
         const issued = { token: data.access_token, expiresAt: Date.now() + Number(data.expires_in ?? 300) * 1000 }
-        tokens.set(host, issued)
+        tokens.set(slot, issued)
         return issued
-      })().finally(() => pending.delete(host)))
+      })().finally(() => pending.delete(slot)))
     }
-    return pending.get(host)
+    return pending.get(slot)
   }
 
   // ---- Local entries ----
@@ -168,7 +177,7 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
     }
     const proxy = createServer(async (req, res) => {
       let access
-      try { access = (await tokenFor(entry.host)).token } catch (error) { failed(res, error); return }
+      try { access = (await tokenFor(entry.host, entry.actor)).token } catch (error) { failed(res, error); return }
       const out = upstream.request({ host: entry.host, port: 443, servername: entry.host, method: req.method, path: req.url,
         headers: outgoing(req.headers, entry.host, access) }, answer => {
         const headers = { ...answer.headers }
@@ -182,7 +191,7 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
     })
     proxy.on('upgrade', async (req, socket, head) => {
       let access
-      try { access = (await tokenFor(entry.host)).token } catch { socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n'); return }
+      try { access = (await tokenFor(entry.host, entry.actor)).token } catch { socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n'); return }
       const remote = upstream.connect({ host: entry.host, port: 443, servername: entry.host, ALPNProtocols: ['http/1.1'] }, () => {
         const headers = { ...outgoing(req.headers, entry.host, access), connection: 'Upgrade', upgrade: req.headers.upgrade }
         remote.write(`${req.method} ${req.url} HTTP/1.1\r\n${Object.entries(headers).map(([name, value]) => `${name}: ${value}`).join('\r\n')}\r\n\r\n`)
@@ -214,8 +223,11 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
       const issued = await tokenFor(found.host)
       return { token: issued.token, expiresAt: issued.expiresAt, host: found.host, name: found.name }
     },
-    /** A local entry for a service (kept across restarts); the same service again answers its entry. */
-    async connect(target, port) {
+    /**
+     * A local entry for a service (kept across restarts); the same service again answers its entry. actor: the Agent
+     * that asked for it (link_services connect): its MCP client calls through it, so the calls are that Agent's.
+     */
+    async connect(target, port, actor) {
       load()
       const found = await resolve(target)
       let entry = entries.find(item => item.host === found.host)
@@ -227,7 +239,7 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
         let chosen = wanted ?? stablePort(found.host)
         if (wanted === undefined) while (used.has(chosen)) chosen = PORT_FIRST + ((chosen - PORT_FIRST + 1) % PORT_SPAN)
         else if (used.has(chosen)) throw fail(`端口 ${chosen} 已经给了别的服务`, 'INVALID_ARGUMENT')
-        entry = { host: found.host, name: found.name, port: chosen }
+        entry = { host: found.host, name: found.name, port: chosen, ...(typeof actor === 'string' && actor ? { actor } : {}) }
         try { await open(entry) } catch (error) { throw fail(error.code === 'EADDRINUSE' ? `本机端口 ${chosen} 已被占用，用 --port 换一个` : error.message, error.code) }
         entries.push(entry); save()
       } else await open(entry)
@@ -247,9 +259,9 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
     },
     connections() { load(); return { items: entries.map(view) } },
     /** One request to a service (the Agents' link_services call): its answer, the body cut at 64 KB. */
-    async call({ target, method = 'GET', path, headers = {}, body }) {
+    async call({ target, method = 'GET', path, headers = {}, body, actor }) {
       const found = await resolve(target)
-      const issued = await tokenFor(found.host)
+      const issued = await tokenFor(found.host, typeof actor === 'string' && actor ? actor : undefined)
       const at = typeof path === 'string' && path.startsWith('/') ? path : found.path
       const payload = body === undefined || body === null ? undefined : typeof body === 'string' ? body : JSON.stringify(body)
       const response = await request(`https://${found.host}${at}`, {

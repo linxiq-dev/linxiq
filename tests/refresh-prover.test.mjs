@@ -44,3 +44,22 @@ test('设备绑定时记下这台电脑给这个服务器用的密钥；凭据�
   await rm(join(home, 'device-keys', names[0] + '.se'))
   assert.equal(await prove({ serverUrl: 'https://linxiq.cn:20443', deviceId: 'd1', refreshToken: 'r'.repeat(43) }), undefined)
 })
+
+test('Windows：钥匙在 TPM 里、这里没有文件，也用它签刷新；TPM 一时签不了就不签（凭据还没绑定时服务器照收）', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'linxiq-refresh-prover-win-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  await mkdir(join(home, 'device-keys'), { recursive: true })
+  const name = 'b'.repeat(64)
+  await writeFile(join(home, 'device-keys', 'refresh-keys.json'), JSON.stringify({ 'https://linxiq.cn:20443': name }))
+  const key = fakeKey()
+  let broken = false
+  const keyProvider = async (_home, asked) => { assert.equal(asked, name); if (broken) throw new Error('TPM busy'); return { protection: 'tpm', publicKey: key.raw, sign: key.sign } }
+  const prove = createRefreshProver(home, { keyProvider, platform: 'win32' })
+  const proof = await prove({ serverUrl: 'https://linxiq.cn:20443', deviceId: 'd1', refreshToken: 'r'.repeat(43) })
+  const message = 'linxiq-device-v1.' + createHash('sha256').update(`linxiq-refresh-v1\0d1\0${'r'.repeat(43)}\0${proof.at}`).digest('base64url')
+  assert.ok(verify('sha256', Buffer.from(message), { key: key.publicKey, dsaEncoding: 'ieee-p1363' }, Buffer.from(proof.signature, 'base64url')))
+  broken = true
+  assert.equal(await prove({ serverUrl: 'https://linxiq.cn:20443', deviceId: 'd1', refreshToken: 'r'.repeat(43) }), undefined)
+  // The same files on a Mac: no wrapped key file, no signature (as before).
+  assert.equal(await createRefreshProver(home, { keyProvider, platform: 'darwin' })({ serverUrl: 'https://linxiq.cn:20443', deviceId: 'd1', refreshToken: 'r'.repeat(43) }), undefined)
+})

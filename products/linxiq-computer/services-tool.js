@@ -66,8 +66,10 @@ export function createServicesTool({ services, access = () => undefined, command
       if (!calls) throw new Error('这台电脑的灵栖还不支持调用服务，请先升级')
       const target = String(args.target ?? args.name ?? '').trim()
       if (action !== 'connections' && !target) throw new Error('要指明是哪个服务：target 填它的 https 地址或名称')
-      result = action === 'call' ? await calls.call({ target, method: args.method, path: args.path, headers: args.headers ?? {}, body: args.body })
-        : action === 'connect' ? await calls.connect(target, args.port)
+      // The Agent calling here (its controller's device): the service's computer records the call as that Agent's.
+      const actor = typeof options.caller?.deviceId === 'string' ? options.caller.deviceId : undefined
+      result = action === 'call' ? await calls.call({ target, method: args.method, path: args.path, headers: args.headers ?? {}, body: args.body, actor })
+        : action === 'connect' ? await calls.connect(target, args.port, actor)
         : action === 'disconnect' ? await calls.disconnect(target) : calls.connections()
       return { text: JSON.stringify(result) }
     }

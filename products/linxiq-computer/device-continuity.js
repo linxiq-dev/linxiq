@@ -97,15 +97,23 @@ function rememberRefreshKey(home, server, name) {
  * after its first signed refresh). Undefined where this computer has no key bound for that Server, or the key is gone.
  * `home` is the computer's own (an Agent's runtime under agents/<name> signs with it too).
  */
-export function createRefreshProver(home, { keyProvider = deviceKey } = {}) {
+export function createRefreshProver(home, { keyProvider = deviceKey, platform = process.platform } = {}) {
   return async ({ serverUrl, deviceId, refreshToken }) => {
     let origin, names
     try { origin = new URL(serverUrl).origin; names = JSON.parse(readFileSync(join(home, 'device-keys', REFRESH_KEYS), 'utf8')) } catch { return undefined }
     const name = typeof names?.[origin] === 'string' && /^[a-f\d]{64}$/.test(names[origin]) ? names[origin] : undefined
-    if (!name || !['.se', '.pk8'].some(suffix => existsSync(join(home, 'device-keys', name + suffix)))) return undefined
-    const key = await keyProvider(home, name)
+    // A Mac's key is a file (its Secure Enclave key, wrapped: .se) or a software one (.pk8); a Windows computer's lives
+    // in its TPM (linxiq-service.exe --device-key), with no file here unless it fell back to a software key.
+    if (!name || (platform !== 'win32' && !['.se', '.pk8'].some(suffix => existsSync(join(home, 'device-keys', name + suffix))))) return undefined
     const at = Date.now()
     const message = 'linxiq-device-v1.' + createHash('sha256').update(`linxiq-refresh-v1\0${deviceId}\0${refreshToken}\0${at}`).digest('base64url')
+    // The TPM may be busy or out of reach for a moment: there the refresh goes unsigned rather than not at all. The
+    // Server takes it while this credential is not bound yet, and refuses it once bound without spending it (the next
+    // refresh signs again). A Mac's failure keeps the refresh back, as before (its key is the Secure Enclave's).
+    if (platform === 'win32') {
+      try { return { at, signature: await (await keyProvider(home, name)).sign(message) } } catch { return undefined }
+    }
+    const key = await keyProvider(home, name)
     return { at, signature: await key.sign(message) }
   }
 }

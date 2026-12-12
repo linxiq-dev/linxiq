@@ -77,7 +77,11 @@ test('网关：只转给本机登记的目标，改写 Host/Origin 和跳转地�
   const port = await gateway.listen()
   t.after(() => { gateway.close(); app.close() })
 
-  assert.equal((await get(port, '/hello')).status, 403)
+  const refused = await get(port, '/hello')
+  assert.equal(refused.status, 403); assert.equal(refused.headers['linxiq-refused'], undefined, 'no assertion: nothing for the Worker to recheck')
+  // A service this gateway does not serve (just removed here): the Worker asks the Server again (Linxiq-Refused).
+  const gone = await get(port, '/hello', { 'linxiq-assertion': assertion({ s: 'svc-gone' }) })
+  assert.equal(gone.status, 403); assert.equal(gone.headers['linxiq-refused'], 'unknown service')
   const ok = await get(port, '/hello?x=1', { 'linxiq-assertion': assertion({}), origin: `https://${HOST}`, referer: `https://${HOST}/page`, 'cf-connecting-ip': '203.0.113.9' })
   assert.equal(ok.status, 200); assert.equal(ok.body, 'app:/hello?x=1')
   const forwarded = seen.at(-1)

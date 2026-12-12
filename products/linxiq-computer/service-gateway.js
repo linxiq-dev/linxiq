@@ -25,6 +25,12 @@ export function edgePublicKey(raw) {
   return createPublicKey({ key: Buffer.concat([SPKI_ED25519, bytes]), format: 'der', type: 'spki' })
 }
 
+/**
+ * A refusal the Worker should check with the Server (linxiq-edge: it asks again and answers 404 for a service just
+ * removed, the paused page for one just paused): the service is not this gateway's, or not open, by now.
+ */
+const refusedHeader = reason => ['unknown service', 'paused', 'revoked', 'wrong host'].includes(reason) ? { 'Linxiq-Refused': reason } : {}
+
 /** The claims of a valid assertion for a service this gateway serves, or the reason it is refused. */
 export function checkAssertion(header, key, route, now = Date.now() / 1000) {
   const [body, signature] = String(header ?? '').split('.')
@@ -44,9 +50,9 @@ export function checkAssertion(header, key, route, now = Date.now() / 1000) {
   return { claims, service }
 }
 
-function page(res, status, title, text) {
+function page(res, status, title, text, headers = {}) {
   if (res.headersSent) { res.destroy(); return }
-  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...headers })
   res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>`
     + '<style>body{font:15px/1.6 system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1.5rem;color:#1f2328}h1{font-size:1.3rem}p{color:#57606a}</style>'
     + `</head><body><h1>${title}</h1><p>${text}</p><p>灵栖服务工作台</p></body></html>`)
@@ -111,7 +117,7 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
     const allowed = check(req)
     if (!allowed.service) {
       log(`services gateway: refused ${req.method} (${allowed.refused})`)
-      page(res, 403, '不能访问', '这个请求没有通过灵栖的访问检查。')
+      page(res, 403, '不能访问', '这个请求没有通过灵栖的访问检查。', refusedHeader(allowed.refused))
       return
     }
     const { service, claims } = allowed, target = service.target

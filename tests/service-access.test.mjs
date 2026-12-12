@@ -53,7 +53,11 @@ async function world(t, { directory = false, expiresIn = 900 } = {}) {
       assert.equal(form.get('grant_type'), 'urn:ietf:params:oauth:grant-type:token-exchange')
       assert.equal(form.get('subject_token'), 'device-access')
       seen.exchanges++
-      return Response.json({ access_token: `svc-token-${seen.exchanges}-${new URL(form.get('resource')).hostname}`, expires_in: expiresIn, token_type: 'Bearer' })
+      const actor = form.get('linxiq_actor')
+      seen.actors = [...(seen.actors ?? []), actor]
+      // An actor the Server does not take (another account's, gone): invalid_request.
+      if (actor === 'not-ours') return Response.json({ error: 'invalid_request' }, { status: 400 })
+      return Response.json({ access_token: `svc-token-${seen.exchanges}-${new URL(form.get('resource')).hostname}${actor ? `-for-${actor}` : ''}`, expires_in: expiresIn, token_type: 'Bearer' })
     }
     if (url.hostname === HOST) {
       seen.requests.push({ method: init.method, url: url.pathname + url.search, headers: init.headers, body: init.body })
@@ -177,4 +181,23 @@ test('stdio 桥接：一行一条 JSON-RPC；带上令牌、会话号、协议�
   assert.equal(sent[0].headers['mcp-session-id'], undefined)
   assert.equal(sent[1].headers['mcp-session-id'], 'sess-9'); assert.equal(sent[1].headers['mcp-protocol-version'], '2025-06-18')
   assert.equal(sent[2].headers['mcp-session-id'], 'sess-9')
+})
+
+test('替 Agent 调服务：换令牌时带上 linxiq_actor，按 Agent 分开缓存；服务器不认这个 Agent 就当电脑自己调；Agent 开的本机入口也算那个 Agent 的', async t => {
+  const { access, seen } = await world(t)
+  const asAgent = await access.call({ target: '知识库', path: '/mcp', actor: 'agent-1' })
+  assert.equal(asAgent.status, 201)
+  assert.equal(seen.requests.at(-1).headers['linxiq-token'], `svc-token-1-${HOST}-for-agent-1`)
+  await access.call({ target: '知识库', path: '/mcp', actor: 'agent-1' })
+  assert.equal(seen.exchanges, 1, 'cached for that Agent')
+  await access.call({ target: '知识库', path: '/mcp' })
+  assert.equal(seen.exchanges, 2, "the computer's own token is another")
+  assert.equal(seen.requests.at(-1).headers['linxiq-token'], `svc-token-2-${HOST}`)
+  await access.call({ target: '知识库', path: '/mcp', actor: 'not-ours' })
+  assert.deepEqual(seen.actors.slice(-1), ['not-ours'], 'asked once for it, then the computer token from the cache')
+  assert.equal(seen.requests.at(-1).headers['linxiq-token'], `svc-token-2-${HOST}`)
+  const entry = await access.connect('知识库', await freePort(), 'agent-2')
+  const answer = await get(entry.port, '/mcp')
+  assert.equal(answer.status, 200)
+  assert.match(seen.requests.at(-1).headers['linxiq-token'], /-for-agent-2$/)
 })

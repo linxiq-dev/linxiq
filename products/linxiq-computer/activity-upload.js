@@ -66,7 +66,7 @@ export function createActivityUpload({ server, token, fetch: request = globalThi
 
 /**
  * The calls a service gateway let in, counted per service, caller and minute (one line in the record for a burst of
- * requests, not one per request): { service, caller: { kind, id }, count, at }.
+ * requests, not one per request): { service, caller: { kind, id, actor? }, count, at }.
  */
 export function createCallCounter(report, { every = 60_000 } = {}) {
   const counts = new Map()
@@ -77,14 +77,18 @@ export function createCallCounter(report, { every = 60_000 } = {}) {
     counts.clear()
   }
   return {
-    /** A request the gateway let in: the service's name and the assertion's claims (k: who, g: its grant, u: the account). */
+    /**
+     * A request the gateway let in: the service's name and the assertion's claims (k: who, g: its grant, u: the
+     * account, a: the Agent a device called for).
+     */
     count(service, claims = {}) {
       const kind = ['browser', 'device', 'connector'].includes(claims.k) ? claims.k : 'browser'
       const id = typeof claims.g === 'string' ? claims.g : typeof claims.u === 'string' ? claims.u : undefined
-      const key = JSON.stringify([service, kind, id])
+      const actor = kind === 'device' && typeof claims.a === 'string' ? claims.a.slice(0, 256) : undefined
+      const key = JSON.stringify([service, kind, id, actor])
       const entry = counts.get(key)
       if (entry) entry.count++
-      else counts.set(key, { at: Date.now(), service, caller: { kind, ...(id ? { id } : {}) }, count: 1 })
+      else counts.set(key, { at: Date.now(), service, caller: { kind, ...(id ? { id } : {}), ...(actor ? { actor } : {}) }, count: 1 })
     },
     drain,
     close() { clearInterval(timer); drain() },

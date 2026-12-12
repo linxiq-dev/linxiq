@@ -39,6 +39,10 @@ test('服务调用按服务、调用者、分钟合并成一条', () => {
   counter.count('知识库', { k: 'connector', g: 'grant-1', u: 'u1' })
   counter.count('知识库', { k: 'connector', g: 'grant-1', u: 'u1' })
   counter.count('知识库', { u: 'u1' })
+  // A computer calling for one of the account's Agents (the assertion's a): its own line, the Agent named.
+  counter.count('知识库', { k: 'device', g: 'device:pc', a: 'device:agent-1' })
+  counter.count('知识库', { k: 'device', g: 'device:pc' })
   counter.close()
-  assert.deepEqual(lines.map(line => [line.service, line.caller, line.count]), [['知识库', { kind: 'connector', id: 'grant-1' }, 2], ['知识库', { kind: 'browser', id: 'u1' }, 1]])
+  assert.deepEqual(lines.map(line => [line.service, line.caller, line.count]), [['知识库', { kind: 'connector', id: 'grant-1' }, 2], ['知识库', { kind: 'browser', id: 'u1' }, 1],
+    ['知识库', { kind: 'device', id: 'device:pc', actor: 'device:agent-1' }, 1], ['知识库', { kind: 'device', id: 'device:pc' }, 1]])
 })
