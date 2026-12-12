@@ -115,6 +115,8 @@ struct Shared {
     status: Option<Value>,
     /// The account's other computers, including this owner's successful connection history.
     peers: Option<Value>,
+    /// A service install serving another Windows session than this tray's (served_elsewhere).
+    elsewhere: bool,
 }
 
 impl Shared {
@@ -345,7 +347,9 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
                 misses = 0;
             }
         }
+        let elsewhere = status.is_none() && served_elsewhere(&p);
         let mut state = shared.lock().unwrap();
+        state.elsewhere = elsewhere;
         state.runtime = match status.as_ref() {
             // Signed in to no account, a guest still runs: its device code lets others help (remote assistance).
             Some(v) if v["configured"].as_bool() == Some(false) && v["guest"] != true => Runtime::SignedOut,
@@ -907,6 +911,25 @@ fn start_background(p: &Paths) {
     let _ = command.spawn();
 }
 
+/// A service install whose service serves another Windows session than this tray's (service/src/seats.rs writes
+/// home\service\serving.json): the screen or a Remote Desktop session changing hands. The service starts a tray of its
+/// own beside the session host it serves; this one neither starts nor stops the service (before, 退出灵栖 in a Remote
+/// Desktop session stopped linxiq for every session, and opening it again did not bring the background there).
+#[cfg(windows)]
+fn served_elsewhere(p: &Paths) -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    if !p.service { return false }
+    let serving = fs::read_to_string(p.home.join("service").join("serving.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    // Nobody served (the screen changes hands, nobody signed in): nothing to defer to.
+    let Some(session) = serving.as_ref().and_then(|v| v["session"].as_u64()) else { return false };
+    let mut mine = 0u32;
+    let known = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut mine) } != 0;
+    known && session != u64::from(mine)
+}
+#[cfg(not(windows))]
+fn served_elsewhere(_: &Paths) -> bool { false }
+
 /// Start the runtime: the tray's own, or in a service install the service, when it is stopped (the service restarts
 /// a runtime of its own that ends). False while the tray is quitting or nothing was started.
 fn start_background_if_allowed(p: &Paths, shared: &Mutex<Shared>) -> bool {
@@ -989,7 +1012,7 @@ fn main() {
         }));
     }
     let event_loop = EventLoopBuilder::<()>::with_user_event().build();
-    let shared = Arc::new(Mutex::new(Shared { runtime: Runtime::Starting, exit: ExitState::Available, status: None, peers: None }));
+    let shared = Arc::new(Mutex::new(Shared { runtime: Runtime::Starting, exit: ExitState::Available, status: None, peers: None, elsewhere: false }));
     {
         let (p, shared) = (p.clone(), shared.clone());
         let wake = event_loop.create_proxy();
@@ -1117,14 +1140,16 @@ fn main() {
                 shared.lock().unwrap().exit = ExitState::Waiting;
                 let shared = shared.clone();
                 let wake = wake.clone();
-                let service = p.service;
+                // In a session the service does not serve, quitting closes this tray only.
+                let service = p.service && !served_elsewhere(&p);
+                let tray_only = p.service && !service;
                 thread::spawn(move || {
                     // A service install quits by stopping the service (it starts again at boot, or when linxiq is
                     // opened from Start); otherwise the tray's runtime quits.
                     #[cfg(windows)]
-                    let done = if service { service_control::stop() } else { quit_background(&home) };
+                    let done = if tray_only { true } else if service { service_control::stop() } else { quit_background(&home) };
                     #[cfg(not(windows))]
-                    let done = { let _ = service; quit_background(&home) };
+                    let done = { let _ = (service, tray_only); quit_background(&home) };
                     shared.lock().unwrap().exit = if done { ExitState::Finished } else { ExitState::Failed };
                     let _ = wake.send_event(());
                 });
@@ -1204,6 +1229,10 @@ fn main() {
         hud::set_card(status.as_ref().and_then(hud::HudCard::from_status));
         hud::set(model);
         let mut v = view(runtime, &status);
+        if runtime == Runtime::Failed && shared.lock().unwrap().elsewhere {
+            v.title = "灵栖 linxiq · 正在另一个 Windows 会话里运行，稍候会接管这里".to_string();
+            v.tooltip = v.title.clone();
+        }
         if p.lab {
             v.tooltip = v.tooltip.replacen("灵栖 linxiq", brand, 1);
             v.title = v.title.replacen("灵栖 linxiq", brand, 1);

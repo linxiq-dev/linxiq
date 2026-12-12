@@ -17,6 +17,7 @@
 
 #[cfg(windows)]
 mod device_key;
+mod seats;
 
 #[cfg(windows)]
 fn main() {
@@ -51,7 +52,7 @@ mod win {
     use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
     use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
     use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
-    use windows_sys::Win32::System::RemoteDesktop::{WTSActive, WTSDisconnected, WTSDomainName, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSQueryUserToken, WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTS_SESSION_INFOW};
+    use windows_sys::Win32::System::RemoteDesktop::{WTSDisconnected, WTSDomainName, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSQueryUserToken, WTSUserName, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTS_SESSION_INFOW};
     use windows_sys::Win32::System::Services::{
         RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
         SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
@@ -60,6 +61,8 @@ mod win {
     use windows_sys::Win32::System::Threading::{CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOW};
 
     const NAME: &str = "Linxiq";
+    // seats.rs is plain data: its state numbers are Windows' own.
+    const _: () = assert!(crate::seats::ACTIVE == windows_sys::Win32::System::RemoteDesktop::WTSActive);
     /// A session Remote Desktop left disconnected comes back to the screen after this long (an RDP reconnect is quicker).
     const REATTACH_AFTER: Duration = Duration::from_secs(10);
     const TICK: Duration = Duration::from_secs(2);
@@ -616,6 +619,10 @@ mod win {
         let mut screen_next = Instant::now();
         let mut disconnected: HashMap<u32, Instant> = HashMap::new();
         let mut reattached: HashMap<u32, Instant> = HashMap::new();
+        // A session already disconnected when the service starts waited long enough: put it back at once (a restart of
+        // the service, an update, must not leave the screen at the sign-in for the reattach delay or longer).
+        let mut first = true;
+        let mut serving: Option<(u32, String)> = None;
         let mut awake: Option<bool> = None;
         while !STOP.load(Ordering::SeqCst) {
             keep_runtime(&p, &mut rt);
@@ -633,7 +640,7 @@ mod win {
             let now = Instant::now();
             for s in &list {
                 if s.state == WTSDisconnected && !s.user.is_empty() {
-                    disconnected.entry(s.id).or_insert(now);
+                    disconnected.entry(s.id).or_insert(if first { now.checked_sub(REATTACH_AFTER).unwrap_or(now) } else { now });
                 } else {
                     disconnected.remove(&s.id);
                 }
@@ -667,8 +674,12 @@ mod win {
                 }
             }
 
-            // The session host follows the session on the screen.
-            let target = list.iter().find(|s| s.id == console && s.state == WTSActive && !s.user.is_empty());
+            // The session host follows the session the person uses: the one on the screen, or their Remote Desktop
+            // session while Remote Desktop has it (seats.rs).
+            let seats: Vec<crate::seats::Seat> = list.iter().map(|s| crate::seats::Seat { id: s.id, state: s.state, user: &s.user }).collect();
+            let owner_name = owner(&p);
+            let in_use = crate::seats::in_use(&seats, console, owner_name.as_deref());
+            let target = list.iter().find(|s| Some(s.id) == in_use);
             let stale = match (&host, target) {
                 (Some(h), Some(t)) => h.session != t.id || !h.user.eq_ignore_ascii_case(&t.user) || !h.alive(),
                 (Some(_), None) => true,
@@ -692,11 +703,23 @@ mod win {
                 }
             }
 
+            // Which session is served, for the tray (a tray in another session neither starts nor stops the service).
+            let now_serving = host.as_ref().map(|h| (h.session, h.user.clone()));
+            if now_serving != serving {
+                let text = match &now_serving {
+                    Some((id, user)) => format!("{{\"session\":{id},\"user\":{}}}", serde_json::to_string(user).unwrap_or_default()),
+                    None => "{\"session\":null}".to_string(),
+                };
+                let _ = fs::write(p.home.join("service").join("serving.json"), text);
+                serving = now_serving;
+            }
+
             // What the runtime opens for the person, in the session of their host.
             run_launch_requests(&p, host.as_ref().map(|h| h.session));
 
-            // The screen host follows the session on the screen, signed in or not (none while it changes hands).
-            let on_screen = list.iter().find(|s| s.id == console && s.id != 0).map(|s| s.id);
+            // The screen host follows the session on the screen, signed in or not (none while it changes hands), or the
+            // person's Remote Desktop session while they work there (seats.rs).
+            let on_screen = crate::seats::streamed(&seats, console, owner_name.as_deref());
             if screen.as_ref().is_some_and(|h| Some(h.session) != on_screen || !h.alive()) {
                 if let Some(old) = screen.take() {
                     let quick = old.started.elapsed() < Duration::from_secs(30);
@@ -716,6 +739,7 @@ mod win {
                     }
                 }
             }
+            first = false;
             std::thread::sleep(TICK);
         }
         log(&p, "service stopping");
