@@ -146,6 +146,16 @@ fn pace_checks(ice: &gst::glib::Object) {
     let agent = ice.property::<gst::glib::Object>("agent");
     let ta = std::env::var("LINXIQ_VIEW_ICE_TA_MS").ok().and_then(|ms| ms.parse::<u32>().ok()).unwrap_or(2).clamp(1, 50);
     if agent.find_property("stun-pacing-timer").is_some_and(writable) { agent.set_property("stun-pacing-timer", ta) }
+    retransmit_soon(&agent);
+}
+
+/// A check through a NAT that had not opened for it yet is lost; libnice tried it again 200 ms on, then 400, 800…, and
+/// video ICE across networks came up about 2 s after the answer in some opens. First again after 50 ms, then doubling
+/// (50, 100, 200, 400, 800, 1600: the same 3 s in all). LINXIQ_VIEW_STUN_RTO_MS overrides it, to measure.
+fn retransmit_soon(agent: &gst::glib::Object) {
+    let rto = std::env::var("LINXIQ_VIEW_STUN_RTO_MS").ok().and_then(|ms| ms.parse::<u32>().ok()).unwrap_or(50).clamp(10, 500);
+    if agent.find_property("stun-initial-timeout").is_some_and(writable) { agent.set_property("stun-initial-timeout", rto) }
+    if agent.find_property("stun-max-retransmissions").is_some_and(writable) { agent.set_property("stun-max-retransmissions", if rto < 200 { 9u32 } else { 7u32 }) }
 }
 
 /// Where the remote computer's answer and candidates go: a receiver's webrtcbin.
@@ -443,5 +453,24 @@ impl Receiver {
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
         if let Some(volume) = self.audio.lock().unwrap().as_ref() { volume.set_property("mute", muted) }
+    }
+}
+
+#[cfg(test)]
+mod ice_pacing {
+    use gst::prelude::*;
+
+    #[test]
+    fn checks_go_again_soon_after_a_loss() {
+        if gst::init().is_err() { return }
+        let Ok(webrtc) = gst::ElementFactory::make("webrtcbin").build() else { return };
+        let ice = webrtc.property::<gst::glib::Object>("ice-agent");
+        super::pace_checks(&ice);
+        let agent = ice.property::<gst::glib::Object>("agent");
+        assert_eq!(agent.property::<u32>("stun-pacing-timer"), 2);
+        if agent.find_property("stun-initial-timeout").is_some() {
+            assert_eq!(agent.property::<u32>("stun-initial-timeout"), 50);
+            assert_eq!(agent.property::<u32>("stun-max-retransmissions"), 9);
+        }
     }
 }

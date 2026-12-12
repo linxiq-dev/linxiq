@@ -287,6 +287,11 @@ fn pace_checks(ice: &glib::Object) {
     let agent = ice.property::<glib::Object>("agent");
     let ta = std::env::var("DSH_SCREEN_ICE_TA_MS").ok().and_then(|ms| ms.parse::<u32>().ok()).unwrap_or(2).clamp(1, 50);
     if agent.find_property("stun-pacing-timer").is_some_and(writable) { agent.set_property("stun-pacing-timer", ta) }
+    // A check lost before the NAT opened for it is tried again 50 ms on, then doubling, instead of after 200 ms (video
+    // ICE across networks came up about 2 s after the answer in some opens). DSH_SCREEN_STUN_RTO_MS overrides it.
+    let rto = std::env::var("DSH_SCREEN_STUN_RTO_MS").ok().and_then(|ms| ms.parse::<u32>().ok()).unwrap_or(50).clamp(10, 500);
+    if agent.find_property("stun-initial-timeout").is_some_and(writable) { agent.set_property("stun-initial-timeout", rto) }
+    if agent.find_property("stun-max-retransmissions").is_some_and(writable) { agent.set_property("stun-max-retransmissions", if rto < 200 { 9u32 } else { 7u32 }) }
 }
 
 

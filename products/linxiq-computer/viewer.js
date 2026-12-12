@@ -56,6 +56,18 @@ const LINK_CHECK_MS = 5_000
 const LINK_CHECK_TIMEOUT_MS = 1_500
 const LINK_DEAD = new Set(['RPC_TIMEOUT', 'TRANSPORT_CLOSED', 'CLIENT_CLOSED'])
 const KEEPALIVE_MS = 10_000
+/** How long the video's candidates other than the control link's direct address wait (remoteCandidate). */
+const PREFER_MS = 300
+
+/**
+ * Whether a remote video candidate waits a moment (remoteCandidate): one at another address than `preferred` (the
+ * control link's direct path), not a relay one; and the end of the candidates while others wait, so it goes after them.
+ */
+export function holdsCandidate(text, preferred, holding) {
+  if (text === '') return holding
+  const address = text.split(' ')[4]
+  return !!address && address !== preferred && !/ typ relay\b/.test(text)
+}
 // The video's ICE servers: the server's STUN and TURN credentials made out to this computer, valid an hour (their
 // username names the expiry, `<unix seconds>:<device>`). Fetched on an open, they are used at once by later opens while
 // half an hour of them is left (a relayed picture refreshes its allocation with them), STUN servers alone however old,
@@ -410,6 +422,12 @@ class Session {
     }
     this.viewId = opened.id
     if (this.closed) { await this.rpc('screenClose', { viewId: this.viewId }).catch(() => {}); return }
+    // The address the control link reaches this computer at, when it is direct (LAN, P2P): its video candidates first.
+    void Promise.resolve(this.remote.transport?.connectionDetails?.()).then(details => {
+      const path = details?.webRtc, mode = this.remote.client.getStats().mode
+      const address = typeof path?.remoteAddress === 'string' ? path.remoteAddress.replace(/^\[|\]$/g, '').replace(/:\d+$/, '') : ''
+      if ((mode === 'LAN' || mode === 'P2P') && path?.remoteCandidateType !== 'relay' && address) this.preferAddress = address
+    }).catch(() => {})
     this.canControl = opened.canControl !== false
     this.fileExchange = opened.fileExchange !== false
     this.unsubscribeClose = this.remote.client.onClose(error => this.close(error?.code === 'ORGANIZATION_ACCESS_REVOKED'
@@ -506,10 +524,28 @@ class Session {
     for (const candidate of reply?.candidates ?? []) {
       if (/ typ relay\b/.test(candidate.candidate)) this.remoteRelay = generation
       if (candidate.candidate === '') this.remoteGathered = generation
-      this.send({ type: 'candidate', generation, candidate: candidate.candidate, sdpMLineIndex: candidate.sdpMLineIndex ?? 0 })
+      this.remoteCandidate(generation, { candidate: candidate.candidate, sdpMLineIndex: candidate.sdpMLineIndex ?? 0 })
     }
     this.checkRelay(generation, reply?.gathered)
     return reply
+  }
+
+  /**
+   * A remote candidate to the window. The control link already reaches this computer directly at one address: while the
+   * video's ICE is not up, the candidates of that address go at once and the others (not the relay ones) PREFER_MS
+   * later, so the first checks go where a path is known to work (and the end of the candidates after them).
+   */
+  remoteCandidate(generation, candidate) {
+    const hold = this.preferAddress && this.stages.videoIce === undefined && holdsCandidate(String(candidate.candidate ?? ''), this.preferAddress, this.heldCandidates?.length > 0) &&
+      performance.now() < (this.preferUntil ??= performance.now() + PREFER_MS)
+    if (!hold) { this.send({ type: 'candidate', generation, ...candidate }); return }
+    ;(this.heldCandidates ??= []).push({ generation, candidate })
+    this.heldTimer ??= setTimeout(() => this.releaseCandidates(), PREFER_MS)
+  }
+
+  releaseCandidates() {
+    clearTimeout(this.heldTimer); this.heldTimer = null
+    for (const { generation, candidate } of (this.heldCandidates ?? []).splice(0)) if (generation === this.generation) this.send({ type: 'candidate', generation, ...candidate })
   }
 
   /**
@@ -546,6 +582,8 @@ class Session {
     this.generation++
     this.generationStart = performance.now()
     this.stages = {}
+    this.preferUntil = undefined
+    this.releaseCandidates()
     this.legacyFrameBase = this.stats?.framesShown ?? 0
     this.stats = undefined
     this.mark('renegotiating')
@@ -579,7 +617,7 @@ class Session {
       encoder: opened.encoder ?? null, hardwareEncoder: opened.hardwareEncoder === true, shared: opened.shared === true })
     this.send({ type: 'answer', generation, sdp: opened.answer.sdp })
     if (opened.candidates?.length) this.mark('remoteCandidates', { count: opened.candidates.length, withAnswer: true })
-    for (const candidate of opened.candidates ?? []) this.send({ type: 'candidate', generation, ...candidate })
+    for (const candidate of opened.candidates ?? []) this.remoteCandidate(generation, candidate)
     for (const candidate of this.pending.splice(0)) void this.rpc('screenRtcCandidate', { viewId: this.viewId, owner: this.videoOwner, candidate }).catch(() => {})
     // The remote candidates arrive with keepalives: ask often until the picture is there.
     if (this.trickle) {
@@ -620,7 +658,7 @@ class Session {
       }
     } else if (message.type === 'ice-state') {
       if (message.state === 'connected' || message.state === 'completed') {
-        clearTimeout(this.iceRecovery); this.mark('videoIce')
+        clearTimeout(this.iceRecovery); this.mark('videoIce'); this.releaseCandidates()
       } else if (['disconnected', 'failed'].includes(message.state)) {
         clearTimeout(this.iceRecovery)
         const generation = this.generation

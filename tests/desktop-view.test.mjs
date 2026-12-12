@@ -327,3 +327,14 @@ test('the video ICE servers are reused while their TURN credentials have half an
   assert.equal(videoIceReusableUntil([{ urls: ['stun:203.0.113.7:3478'] }, { urls: ['turn:203.0.113.7:3478'], username: `${expiry}:device`, credential: 'c' }], now), now + 30 * 60_000)
   assert.equal(videoIceReusableUntil([{ urls: ['turn:203.0.113.7:3478'], username: 'someone', credential: 'c' }], now), now + 10 * 60_000)
 })
+
+test('the video checks the address the control link reaches first; relay candidates and the end follow in order', async () => {
+  const { holdsCandidate } = await import('../products/linxiq-computer/viewer.js')
+  const at = (address, type = 'host') => `candidate:1 1 UDP 2015363327 ${address} 50000 typ ${type}`
+  assert.equal(holdsCandidate(at('192.168.1.2'), '192.168.1.2', false), false, 'the known address goes at once')
+  assert.equal(holdsCandidate(at('192.168.1.2'), '192.168.1.2', true), false, 'also while others wait')
+  assert.equal(holdsCandidate(at('10.0.0.5'), '192.168.1.2', false), true, 'another address waits a moment')
+  assert.equal(holdsCandidate(at('198.51.100.7', 'relay'), '192.168.1.2', false), false, 'a relay one is never held')
+  assert.equal(holdsCandidate('', '192.168.1.2', true), true, 'the end waits behind the held ones')
+  assert.equal(holdsCandidate('', '192.168.1.2', false), false)
+})
