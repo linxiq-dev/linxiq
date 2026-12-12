@@ -71,7 +71,7 @@ rc.30 已发首页和 Windows 自动更新（外网下载校验一致）。gcp-t
 | 9 | Cloudflare 上限没核实 | 已核实：linxiq.com 是 2026-11-27 建的免费域名，DNS 记录上限 **200 条**（不是 1000），现在用了 16 条；隧道每个账户 1000 条，现在 9 条。已加回收：一周没发布服务的电脑交回隧道和 DNS 记录，再发布时重建。以后电脑多了，要么升级 Pro（3500 条），要么用 Tunnels for Platforms | linxiq-remote 3ad7233 |
 | 10～13 | 收窄 Agent、一键确认、新设备通知、统一登录没在真机测 | 10、11、12 由契约测试在真服务端上覆盖（统一登录、Authorization 原有测试覆盖）；在真账号上实测要改账号设置或登录新设备，需要本人在场或一个测试账号 | 同 8 |
 | 14 | 服务自带 Authorization 没在真机测 | 已实测（12-12）：HOME-PC 发布带测试密钥的服务，Mac 调用时应用收到的就是这个密钥（访客自己带的 Authorization 也被换成它），灵栖的令牌和断言都没传到应用；服务列表只显示“有”；服务器的数据和日志里都没有这个密钥 | — |
-| 21 | Agent 移除服务记成“你” | 已修：电脑移除时说明是谁（Agent、命令行），记录照此写；没说的还是“你”。客户端随 rc.31 | linxiq-remote cde784e；linxiq 0ee7a85 |
+| 21 | Agent 移除服务记成“你” | 已修并实测：电脑移除时说明是谁（Agent、命令行），记录照此写；没说的还是“你”。服务端已上杭州，rc.31 装在 MacBook、HOME-PC 上，HOME-PC 由 Agent 发布再移除的服务两条记录都写着“Agent Claude Code”。rc.31 未发首页 | linxiq-remote cde784e；linxiq 0ee7a85 |
 | 15、16 | 托盘界面、触控 ID / 通行密钥 | 要本人 | — |
 | 17 | 用 claude.ai、ChatGPT 实际接 | 用户说先不接 | — |
 | 18 | systemd + 带密码代理 | 已实测：gcp-free 上用 systemd 跑、经要密码的代理，fetch 和 WebSocket 都通过代理并认证成功，错密码被拒；守护进程把代理只放在内存里、带着重启由原有测试覆盖 | — |
