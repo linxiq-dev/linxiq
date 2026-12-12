@@ -21,7 +21,7 @@ export const videoOperation = async (args, options) => {
       onFiles: channel => attachFilesChannel(binding, channel), onOpen: () => { if (binding.id) screenInputOpened(binding.id) } })
     Object.assign(binding, { close: peer.close, send: peer.send })
     if (!attachScreenInput(args.id, binding)) { peer.close(); throw new Error('Video session expired') }
-    return { answer: peer.answer }
+    return { answer: peer.answer, ...(peer.moves ? { moves: true } : {}) }
   }
   if (args?.id && ownsScreenStream(args.id)) return screenStreamOperation(args)
   const exit = args?.id && args.action !== 'close' && screenStreamExit(args.id)

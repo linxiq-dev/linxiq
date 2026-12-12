@@ -725,7 +725,13 @@ class Session {
       if (!this.videoOpen) this.pending.push(candidate)
       else await this.rpc('screenRtcCandidate', { viewId: this.viewId, owner: this.videoOwner, candidate })
     } else if (message.type === 'input') {
-      if (this.videoOpen && this.control && this.channel?.readyState === 'open') this.channel.send(message.data)
+      if (this.videoOpen && this.control && this.channel?.readyState === 'open') {
+        if (!this.movesTaken) { this.channel.send(message.data); return }
+        // Numbered, so the computer passes on a late move only if nothing after it went first (video.js inputSequencer).
+        const data = typeof message.data === 'string' && message.data.startsWith('{') ? `{"q":${this.inputSeq = (this.inputSeq ?? 0) + 1},${message.data.slice(1)}` : message.data
+        const move = typeof message.data === 'string' && message.data.startsWith('{"t":"m"') && this.moves?.readyState === 'open'
+        ;(move ? this.moves : this.channel).send(data)
+      }
     } else if (message.type === 'drop') {
       // Files and folders dropped onto the window: to the remote desktop, while this window controls it.
       const paths = Array.isArray(message.paths) ? message.paths.filter(path => typeof path === 'string') : []
@@ -806,6 +812,10 @@ class Session {
     const pc = this.inputPeer = new RTCPeerConnection({ iceServers: this.iceServers, iceUseIpv4: true, iceUseIpv6: false,
       ...(fast ? { iceStunGatherTimeout: this.iceServers.length ? 1 : 0.25 } : {}) })
     this.channel = pc.createDataChannel('input', { ordered: true })
+    // Pointer moves on a channel of their own, unordered and not sent again (a lost one is behind the next anyway, and
+    // waiting for it held every move after it): used once the computer says it takes them (moves in its answer).
+    this.moves = pc.createDataChannel('moves', { ordered: false, maxRetransmits: 0 })
+    this.movesTaken = false
     // Back from the remote computer: its cursor's shape, which the window's own pointer takes over the picture,
     // and what is copied there while this window controls it (to this computer's clipboard).
     const clipboardIn = clipJoiner(({ kind, data }) => this.send({ type: 'clipboard', kind, data }))
@@ -859,8 +869,9 @@ class Session {
     if (!prepared || this.closed || this.inputPeer !== prepared.pc) return
     const { pc, fast, quick, offer } = prepared
     // gather quick: the computer answers once its server reflexive candidate is in too (older ones wait as before).
-    const { answer } = await this.rpc('screenInputOpen', { viewId: this.viewId, owner: this.videoOwner, offer, iceServers: this.iceServers, fastLan: fast, ...(quick ? { gather: 'quick' } : {}) })
+    const { answer, moves } = await this.rpc('screenInputOpen', { viewId: this.viewId, owner: this.videoOwner, offer, iceServers: this.iceServers, fastLan: fast, ...(quick ? { gather: 'quick' } : {}) })
     if (this.closed || this.inputPeer !== pc) return
+    this.movesTaken = moves === true
     this.mark('inputAnswer')
     await pc.setRemoteDescription(answer)
     if (!fast) this.mark('inputRemote', { candidates: candidateTypes(answer.sdp) })

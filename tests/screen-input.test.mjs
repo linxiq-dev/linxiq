@@ -80,3 +80,31 @@ test('the screen host answers an input offer off the LAN and the channel opens',
   assert.deepEqual(received, [JSON.stringify({ t: 'k', key: 'a' })])
   assert.equal(opened, 1)
 })
+
+test('pointer moves come on their own channel; a late one never pulls the pointer back, clicks and keys always go', async t => {
+  const { inputSequencer } = await import('../products/linxiq-computer/computer/video.js')
+  const passed = []
+  const deliver = inputSequencer(text => passed.push(text))
+  deliver('{"q":1,"t":"m","x":0.1,"y":0.1}', true)
+  deliver('{"q":3,"t":"m","x":0.3,"y":0.3}', true)
+  deliver('{"q":2,"t":"m","x":0.2,"y":0.2}', true) // late: dropped
+  deliver('{"q":2,"t":"b","b":"l","d":1,"x":0.2,"y":0.2}') // reliable, older than the move: still goes
+  deliver('{"t":"k","c":"KeyA","d":1}') // an older viewer: no number
+  assert.deepEqual(passed, ['{"t":"m","x":0.1,"y":0.1}', '{"t":"m","x":0.3,"y":0.3}', '{"t":"b","b":"l","d":1,"x":0.2,"y":0.2}', '{"t":"k","c":"KeyA","d":1}'])
+
+  // Over werift: the viewer's two channels, the computer's answer says it takes moves.
+  const viewer = new RTCPeerConnection({ iceServers: [], iceUseIpv4: true, iceUseIpv6: false })
+  t.after(() => viewer.close())
+  const input = viewer.createDataChannel('input', { ordered: true }), moves = viewer.createDataChannel('moves', { ordered: false, maxRetransmits: 0 })
+  await viewer.setLocalDescription(await viewer.createOffer())
+  const received = []
+  const host = await openInputPeer({ offer: { type: 'offer', sdp: viewer.localDescription.sdp }, iceServers: [], fastLan: true, onMessage: text => received.push(text) })
+  t.after(() => host.close())
+  assert.equal(host.moves, true)
+  await viewer.setRemoteDescription(host.answer)
+  for (const channel of [input, moves]) if (channel.readyState !== 'open') await new Promise(resolve => channel.stateChanged.subscribe(state => { if (state === 'open') resolve() }))
+  moves.send('{"q":1,"t":"m","x":0.5,"y":0.5}')
+  input.send('{"q":2,"t":"b","b":"l","d":1,"x":0.5,"y":0.5}')
+  for (let i = 0; i < 100 && received.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(received.sort(), ['{"t":"b","b":"l","d":1,"x":0.5,"y":0.5}', '{"t":"m","x":0.5,"y":0.5}'])
+})
