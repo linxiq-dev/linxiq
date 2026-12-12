@@ -54,11 +54,12 @@ async function recentActivity(home) {
 /** Hosts the native device and settings window. Only its fixed, local actions are dispatched. */
 export function createDesktopWindow({ home, viewer, control, service, lab, pages = {}, log = () => {} }) {
   let current
-  const tabs = new Set(['devices', 'settings', 'account', 'clients', 'organizations', 'invites', 'assist', 'access', 'general', 'about', 'connections', 'browsers', 'agents', 'conventions', 'services', 'workbench', 'security', 'permissions'])
+  const tabs = new Set(['devices', 'settings', 'account', 'clients', 'organizations', 'invites', 'assist', 'access', 'general', 'about', 'connections', 'browsers', 'agents', 'plugins', 'conventions', 'services', 'workbench', 'security', 'permissions'])
 
   async function show(tab = 'devices', { page } = {}) {
     if (tab === 'extensions') tab = control.browsers ? 'browsers' : 'access'
     if (!tabs.has(tab)) throw new Error('未知的窗口页面')
+    if (tab === 'plugins' && !pages.plugins) throw new Error('插件中心不可用')
     if (tab === 'browsers' && !control.browsers) throw new Error('浏览器管理不可用')
     if (current) {
       current.tab = tab
@@ -100,6 +101,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
         type: 'state', devices, listError, loading: updating && !devices.length, service, lab, browserAvailable: !!control.browsers,
         invites: control.invitesAvailable?.() ?? true,
         services: control.servicesAvailable?.() ?? false,
+        plugins: typeof pages.plugins === 'function',
         status: {
           name: status.name, version: status.version, server: status.server, account: status.account, configured: status.configured,
           accountRequired: status.accountRequired, online: status.online, reconnecting: status.reconnecting, paused: status.paused,

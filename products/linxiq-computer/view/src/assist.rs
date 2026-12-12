@@ -421,7 +421,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut page = Assist::default();
         page.line(state);
-        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1400.0))), ..Default::default() }, |ui| page.draw(ui));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1400.0))), ..Default::default() }, |ui| page.draw(ui));
+        output.textures_delta.clear();
         let mut texts = Vec::new();
         for shape in output.shapes {
             if let egui::Shape::Text(text) = shape.shape {

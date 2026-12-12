@@ -1054,11 +1054,8 @@ fn main() {
             let id = event.id;
             #[cfg(windows)]
             if id == *plugins_item.id() {
-                if let Err(error) = runtime_command(&p).args(["plugin", "ui", "--open"])
-                    .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
-                {
-                    hud::debug(&format!("plugin center: {error}"));
-                }
+                let (p, shared) = (p.clone(), shared.clone());
+                thread::spawn(move || open_device_window(&p, &shared, "plugins"));
                 continue;
             }
             let home = p.home.clone();

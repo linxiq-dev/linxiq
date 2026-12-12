@@ -2,6 +2,7 @@
 use crate::gfx::{self, Blank, Gfx};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
 use crate::stream::emit;
+use crate::plugins::Plugins;
 use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, manage::Manage, services::Services, signin::SignIn};
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Button, Layout, RichText, Ui};
@@ -104,6 +105,7 @@ pub struct Desktop {
     browsers: Browsers,
     conventions: Conventions,
     services: Services,
+    plugins: Plugins,
     agents: Agents,
     /// 设备与客户端、组织、邀请注册 (whichever of them is open).
     manage: Manage,
@@ -145,6 +147,7 @@ impl Desktop {
             browsers: Browsers::default(),
             conventions: Conventions::default(),
             services: Services::default(),
+            plugins: Plugins::default(),
             agents: Agents::default(),
             manage: Manage::new("clients"),
             assist: Assist::default(),
@@ -197,6 +200,10 @@ impl Desktop {
         if page == "agents" {
             self.agents = Agents::default();
         }
+        if self.page == "plugins" || page == "plugins" {
+            // Keep conversation labels and pending message bodies out of inactive pages.
+            self.plugins = Plugins::default();
+        }
         if page == "assist" {
             self.assist = Assist::default();
         }
@@ -210,7 +217,7 @@ impl Desktop {
         self.confirm_disconnect = false;
         emit(json!({ "type": "page", "tab": page, "page": form }));
         if let Some(gfx) = &self.gfx {
-            gfx.window.set_title(if page == "devices" || page == "workbench" {
+            gfx.window.set_title(if matches!(page, "devices" | "workbench" | "plugins") {
                 "灵栖远程"
             } else {
                 "灵栖远程 · 设置"
@@ -236,12 +243,21 @@ impl Desktop {
                     gfx.window.focus_window();
                 }
             }
-            Some("state") => self.state = message,
+            Some("state") => {
+                if self.page == "plugins" && !self.state.is_null()
+                    && ["account", "server", "accountRequired", "configured", "guest"].iter()
+                        .any(|key| self.state["status"][*key] != message["status"][*key]) {
+                    self.plugins = Plugins::default();
+                    emit(json!({ "type": "page", "tab": "plugins" }));
+                }
+                self.state = message;
+            }
             Some("panel") if message["tab"] == self.page => match self.page.as_str() {
                 "account" => self.account.line(message["data"].clone()),
                 "browsers" => self.browsers.line(message["data"].clone()),
                 "conventions" => self.conventions.line(message["data"].clone()),
                 "workbench" => self.services.line(message["data"].clone()),
+                "plugins" => self.plugins.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
                 "clients" | "organizations" | "invites" | "security" | "permissions" => self.manage.line(message["data"].clone()),
                 "assist" => self.assist.line(message["data"].clone()),
@@ -277,10 +293,14 @@ impl Desktop {
     fn draw(&mut self, ui: &mut Ui) {
         ui.painter()
             .rect_filled(ui.ctx().content_rect(), 0.0, ui.visuals().panel_fill);
-        if self.page == "devices" || self.page == "workbench" {
+        if matches!(self.page.as_str(), "devices" | "workbench" | "plugins") {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(24, 18))
-                .show(ui, |ui| if self.page == "devices" { self.devices(ui) } else { self.workbench(ui) });
+                .show(ui, |ui| match self.page.as_str() {
+                    "plugins" => self.plugin_center(ui),
+                    "workbench" => self.workbench(ui),
+                    _ => self.devices(ui),
+                });
         } else {
             self.settings(ui);
         }
@@ -291,20 +311,24 @@ impl Desktop {
         signed_in(&self.state["status"]) && self.state["services"] == true
     }
 
-    /// The home page's heading: 设备 and 服务 as tabs, or 我的设备 alone where there is no workbench.
+    /// The plugin center is local and does not require the service workbench.
     fn home_tabs(&mut self, ui: &mut Ui, current: &str) {
         let colors = Palette::get(ui);
-        if !self.workbench_available() {
+        let services = self.workbench_available();
+        let plugins = self.state["plugins"] == true || current == "plugins";
+        if !services && !plugins {
             ui.label(RichText::new("我的设备").color(colors.ink).size(24.0).strong());
             return;
         }
         let mut picked = None;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 20.0;
-            for (key, label) in [("devices", "设备"), ("workbench", "服务")] {
+            let compact = ui.ctx().content_rect().width() < 670.0;
+            ui.spacing_mut().item_spacing.x = if compact { 12.0 } else { 20.0 };
+            for (key, label) in [("devices", "设备"), ("workbench", "服务"), ("plugins", "插件中心")] {
+                if (key == "workbench" && !services) || (key == "plugins" && !plugins) { continue; }
                 let selected = key == current;
                 let ink = if selected { colors.ink } else { colors.muted };
-                let response = ui.add(egui::Label::new(RichText::new(label).color(ink).size(24.0).strong()).sense(egui::Sense::click()));
+                let response = ui.add(egui::Label::new(RichText::new(label).color(ink).size(if compact { 20.0 } else { 24.0 }).strong()).sense(egui::Sense::click()));
                 if selected {
                     let rect = response.rect;
                     ui.painter().line_segment([egui::pos2(rect.left(), rect.bottom() + 3.0), egui::pos2(rect.right(), rect.bottom() + 3.0)],
@@ -320,6 +344,35 @@ impl Desktop {
         });
         if let Some(key) = picked {
             self.switch_page(key);
+        }
+    }
+
+    fn plugin_center(&mut self, ui: &mut Ui) {
+        let signed = signed_in(&self.state["status"]) && self.state["status"]["guest"] != true;
+        ui.horizontal(|ui| {
+            self.home_tabs(ui, "plugins");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if panel::icon_button(ui, Icon::Settings, "设置", false).clicked() {
+                    self.switch_page(&self.settings_page.clone());
+                }
+                if signed && self.page == "plugins" {
+                    self.plugins.header(ui);
+                }
+            });
+        });
+        ui.add_space(12.0);
+        if self.state.is_null() {
+            ui.spinner();
+        } else if !signed {
+            ui.add_space(45.0);
+            ui.vertical_centered(|ui| {
+                ui.weak("登录后即可安装和管理这台电脑的插件");
+                if panel::action(ui, "登录灵栖", true, true).clicked() {
+                    self.switch_page("account");
+                }
+            });
+        } else if self.page == "plugins" {
+            self.plugins.draw(ui);
         }
     }
 
@@ -1496,7 +1549,7 @@ impl ApplicationHandler<Event> for Desktop {
                     gfx.egui.egui_ctx().set_theme(self.appearance.egui());
                     gfx.window.request_redraw();
                 }
-                gfx.window.set_title(if self.page == "devices" {
+                gfx.window.set_title(if matches!(self.page.as_str(), "devices" | "workbench" | "plugins") {
                     "灵栖远程"
                 } else {
                     "灵栖远程 · 设置"
@@ -1604,6 +1657,26 @@ mod theme_tests {
         let (heading, _) = position("我的设备").expect("devices heading");
         let (search, visible) = position("搜索设备").expect("visible search field");
         assert!(visible && search.x > heading.x && (search.y - heading.y).abs() < 14.0);
+    }
+
+    #[test]
+    fn plugin_tab_is_local_even_without_service_workbench_and_clears_on_logout() {
+        let mut desktop = Desktop::model();
+        desktop.state = json!({"type":"state","plugins":true, "services":false,"status":{"configured":true,"account":"A"}});
+        let contains = |o: &egui::FullOutput, expected:&str| o.shapes.iter().any(|s|
+            matches!(&s.shape,egui::epaint::Shape::Text(t) if t.galley.text() == expected && s.clip_rect.contains(t.pos)));
+        let devices=draw_at_minimum_width(&mut desktop);
+        assert!(contains(&devices,"插件中心"));
+        assert!(!contains(&devices,"服务"));
+        desktop.line(json!({"type":"focus","tab":"plugins"}));
+        desktop.plugins.preview("install");
+        let plugin=draw_at_minimum_width(&mut desktop);
+        assert_eq!(desktop.page,"plugins");
+        assert!(contains(&plugin,"一键安装"));
+        desktop.line(json!({"type":"state","plugins":true,"status":{"configured":false}}));
+        let logout=draw_at_minimum_width(&mut desktop);
+        assert!(contains(&logout,"登录灵栖"));
+        assert!(!contains(&logout,"一键安装"));
     }
 
     #[test]
@@ -1871,6 +1944,30 @@ mod ui_preview {
         let path = std::path::Path::new(&folder).join(format!("{name}-{}.png", if dark { "dark" } else { "light" }));
         image.save(&path).expect("save");
         eprintln!("{}", path.display());
+    }
+
+    #[test]
+    #[ignore = "writes images for reviewing the look; set LINXIQ_UI_PREVIEW"]
+    fn native_plugins_preview() {
+        for (mode, w,h,dark) in [
+            ("install",760.,480.,false),
+            ("library",760.,480.,false),
+            ("connect",860.,634.,false),
+            ("grant",760.,620.,false),
+            ("events",760.,636.,false),
+            ("targets",760.,480.,false),
+            ("approval",760.,500.,true),
+            ("library",560.,400.,true)
+        ] {
+            render_with(&format!("native-{mode}"),"plugins",dark,egui::vec2(w,h), |desktop| {
+                desktop.state["plugins"] = json!(true);
+                desktop.plugins.preview(mode);
+            });
+        }
+        render_with("devices-with-plugins","devices",false,egui::vec2(560.,400.),|desktop|{
+            desktop.state["plugins"]=json!(true);
+            desktop.state["status"]["assist"]=json!({"available":true,"code":"123 456 789"});
+        });
     }
 
     #[test]

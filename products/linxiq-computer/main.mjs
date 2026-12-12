@@ -68,6 +68,7 @@ import { createConnectors } from './connectors.js'
 import { pluginBridge, userPluginSession } from './plugins/bridge.js'
 import { pluginPeers } from './plugins/peers.js'
 import { runPluginCli } from './plugins/cli.js'
+import { createPluginsPage } from './plugins/console.js'
 import { localCapabilities } from './computer/capabilities.js'
 import { closeOperations } from './computer/operations.js'
 import { setScreenAddresses, warmScreenStandby } from './computer/screen-engine.js'
@@ -1148,6 +1149,16 @@ async function start() {
     },
   })
   control.plugins = request => plugins.owner(request)
+  const pluginsPage = createPluginsPage({
+    invoke: (action, params) => plugins.owner({ action, params }),
+    scope: () => {
+      const status = runtime?.hostStatus()
+      if (!runtime || !settings.server || status?.accountRequired || !(settings.account ?? status?.account)) {
+        throw new Error('请先登录灵栖')
+      }
+      return JSON.stringify([settings.server, settings.account ?? status.account, hostId])
+    },
+  })
   control.pluginsChanged = () => plugins.pulse().catch(() => {})
   // The account's notices on this screen (notices.js): a new device signed in, a step waiting for the person.
   const notices = createNotices({ server: () => runtime && settings.server && !runtime.hostStatus().accountRequired ? remoteServer() : undefined,
@@ -1258,7 +1269,7 @@ async function start() {
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
-    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
+    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites, security: () => accountManage.security, permissions: () => accountManage.permissions,
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
@@ -2370,7 +2381,7 @@ const USAGE = `linxiq — 灵栖
 
   login | logout | join                 登录、退出、加入账号（本机设备）
   status | start | daemon | drivers     运行状态、启动、后台运行、桌面驱动
-  plugin ui [--open] | status           本机插件中心、授权、待确认及来信路由
+  plugin ui | status                     在灵栖主窗口中管理本机插件、授权和事件转发
   plugin configure <file> | install <dir> | enable <id> | disable <id> | rollback <id> | remove <id>
   plugin listen <deviceId> --config <file> --as <name>    将指定设备的新事件交给本机主控
   plugin identity --as <name>          查询主控 ID
@@ -2597,6 +2608,7 @@ else if (command === 'start') await start()
 else if (command === 'plugin') {
   try {
     await runPluginCli({ args:process.argv.slice(3), home, agentName, withController, controllerServer:readSettings()?.controller?.server,
+      openPlugins: () => requestControl('desktopWindow', {tab:'plugins'}, baseHome, 20_000),
       invoke:(action,params) => requestControl('plugins',{action,params},baseHome,180_000) })
   } catch (error) { console.error(error.message); process.exitCode = 1 }
 }

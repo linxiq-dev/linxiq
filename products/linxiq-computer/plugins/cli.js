@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process'
 import { createHash, generateKeyPairSync } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
@@ -6,12 +5,9 @@ import { createServer } from 'node:net'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
 import { AGENT_NAME } from '../agent-names.js'
-import { startPluginConsole } from './console.js'
 import { isPluginEventSourceDeviceId, listenForPluginEvents } from './listen.js'
 import { signPlugin } from './runner.js'
 
-const UI_IDLE_MS = 5 * 60_000
-const UI_LIMIT_MS = 30 * 60_000
 const LISTENER_STATE = 'plugin-listeners-v1'
 const ID_ACTIONS = new Set(['enable', 'disable', 'remove', 'rollback', 'approve', 'reject', 'unroute', 'untarget', 'installCatalog', 'resources'])
 const JSON_ACTIONS = new Set(['grant', 'revoke', 'route', 'target', 'bind'])
@@ -25,7 +21,7 @@ linxiq plugin grant|revoke|route|target <参数.json>
 linxiq plugin untarget <主控端ID>
 linxiq plugin keygen <新目录>
 linxiq plugin sign <包目录> --key-id <签名密钥ID> --key <私钥.pem>
-linxiq plugin ui [--open]
+linxiq plugin ui
 linxiq plugin identity --as <主控名称>
 linxiq plugin listen <源设备ID> --config <配置.json> --as <主控名称>`
 
@@ -64,26 +60,6 @@ function writeSigningKeys(directory) {
   return { privateKeyFile, publicKeyFile }
 }
 
-function consoleUrl(address) {
-  const url = typeof address === 'string' ? URL.parse(address) : null
-  if (!url || url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.pathname !== '/' || url.search ||
-      url.username || url.password || !/^#[A-Za-z0-9_-]{43}$/.test(url.hash)) throw new Error('插件控制台地址无效')
-  return url.href
-}
-
-async function openConsole(address) {
-  let program = 'xdg-open', args = [address]
-  if (process.platform === 'win32') {
-    const root = process.env.SystemRoot
-    if (!root || !isAbsolute(root)) throw new Error('找不到 Windows 系统浏览器启动程序')
-    program = join(root, 'System32', 'rundll32.exe')
-    args = ['url.dll,FileProtocolHandler', address]
-  } else if (process.platform === 'darwin') program = '/usr/bin/open'
-  const child = spawn(program, args, { detached: true, stdio: 'ignore', windowsHide: true })
-  await once(child, 'spawn')
-  child.unref()
-}
-
 async function interruptible(execute, outerSignal) {
   const controller = new AbortController()
   const stop = () => controller.abort()
@@ -94,38 +70,6 @@ async function interruptible(execute, outerSignal) {
   finally {
     process.off('SIGINT', stop)
     process.off('SIGTERM', stop)
-  }
-}
-
-async function runConsole({ invoke, output, signal, startConsole, openUrl, shouldOpen, consoleIdleMs, consoleLimitMs }) {
-  if (signal.aborted) return
-  let service, idle, limit, done = false, finish
-  const stopped = new Promise(resolve => { finish = resolve })
-  const stop = () => { done = true; finish() }
-  const active = () => {
-    clearTimeout(idle)
-    if (!done) idle = setTimeout(stop, consoleIdleMs)
-  }
-  signal.addEventListener('abort', stop, { once: true })
-  try {
-    service = await startConsole({ async invoke(action, params) {
-      if (done) throw new Error('插件控制台会话已结束')
-      active()
-      try { return await invoke(action, params) } finally { active() }
-    } })
-    if (done) return
-    const url = consoleUrl(service.url)
-    active()
-    limit = setTimeout(stop, consoleLimitMs)
-    output(url)
-    if (shouldOpen && !done) await openUrl(url)
-    await stopped
-  } finally {
-    stop()
-    clearTimeout(idle)
-    clearTimeout(limit)
-    signal.removeEventListener('abort', stop)
-    await service?.close()
   }
 }
 
@@ -176,8 +120,8 @@ async function lockListener(home, expectedOrigin) {
 }
 
 export async function runPluginCli({
-  args = [], home, agentName, controllerServer, withController, invoke, output = console.log, log = console.error, signal,
-  listen = listenForPluginEvents, startConsole = startPluginConsole, openUrl = openConsole, consoleIdleMs = UI_IDLE_MS, consoleLimitMs = UI_LIMIT_MS,
+  args = [], home, agentName, controllerServer, withController, invoke, openPlugins, output = console.log, log = console.error, signal,
+  listen = listenForPluginEvents,
 } = {}) {
   const [action, ...values] = args
   if (!action || action === 'help' || action === '--help' || action === '-h') { output(USAGE); return }
@@ -237,10 +181,12 @@ export async function runPluginCli({
     return result
   }
   if (action === 'ui') {
-    const { flags } = parameters(values, 0, { open: { type: 'boolean' } })
-    return interruptible(stop => runConsole({
-      invoke: invokeLocal, output, signal: stop, startConsole, openUrl, shouldOpen: flags.open, consoleIdleMs, consoleLimitMs,
-    }), signal)
+    parameters(values, 0, { open: { type: 'boolean' } })
+    if (signal?.aborted) return
+    try {
+      if (openPlugins && await openPlugins() !== null) return
+    } catch { /* The local window program may be unavailable in this session. */ }
+    throw new Error('无法打开灵栖插件中心。请在已登录的图形桌面启动灵栖后重试。')
   }
 
   let params

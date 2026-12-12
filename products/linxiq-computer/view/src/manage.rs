@@ -1073,10 +1073,11 @@ mod tests {
         let mut manage = Manage::new(tab);
         manage.line(state);
         let context = egui::Context::default();
-        let output = context.run_ui(egui::RawInput {
+        let mut output = context.run_ui(egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0))),
             ..Default::default()
         }, |ui| manage.draw(ui));
+        output.textures_delta.clear();
         output.shapes.iter().filter_map(|clipped| match &clipped.shape {
             egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
             _ => None,

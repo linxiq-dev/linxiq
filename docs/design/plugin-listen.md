@@ -31,7 +31,7 @@ linxiq plugin route <规则.json>
 linxiq plugin ui
 ```
 
-`plugin ui` 在终端打印本机会话链接，使用 `plugin ui --open` 可打开默认浏览器。会话在空闲 5 分钟后关闭，最多持续 30 分钟。升级前可按同一插件 ID 查看状态，`disable`、`remove`、`rollback`、`grant`、`revoke`、`unroute`、`approve` 和 `reject` 也可通过 `linxiq plugin` 执行。
+`plugin ui` 打开客户端主窗口的「插件中心」。窗口已打开时直接切页，旧命令 `plugin ui --open` 行为相同。升级前可按同一插件 ID 查看状态，`disable`、`remove`、`rollback`、`grant`、`revoke`、`unroute`、`approve` 和 `reject` 也可通过 `linxiq plugin` 执行。
 
 签名方可运行 `linxiq plugin keygen <新目录>` 生成 `public.pem` 与 `private.pem`。私钥保存在插件包目录之外。本机信任配置使用公钥和预先选择的签名密钥 ID。
 

@@ -12,7 +12,6 @@ const source = '01ARZ3NDEKTSV4RRFFQ69G5FAV'
 const agent = 'd72712bc-08f7-4545-804c-c8a7e66abbae'
 const serverUrl = 'https://remote.example/'
 const deviceStatus = { deviceId: agent, serverUrl, signedIn: true }
-const loopback = `http://127.0.0.1:49618/#${'a'.repeat(43)}`
 
 async function temporary(t) {
   const root = await mkdtemp(join(tmpdir(), 'linxiq-plugin-cli-'))
@@ -151,28 +150,26 @@ test('同一个 Agent 在连接前拒绝第二个监听进程，意外退出后�
   assert.equal(opened, 1)
 })
 
-test('插件控制台默认只打印本机地址，空闲后关闭；显式打开会使用同一已验证地址', async () => {
-  const opened = []
-  const output = []
-  const closed = []
-  const mockConsole = async () => ({ url: loopback, close: async () => closed.push(true) })
-  await runPluginCli({
-    args: ['ui'], consoleIdleMs: 10, startConsole: mockConsole,
-    openUrl: () => assert.fail('默认打开了浏览器'), output: url => output.push(url),
-  })
-  const controller = new AbortController()
-  await runPluginCli({
-    args: ['ui', '--open'], signal: controller.signal, startConsole: mockConsole, output: url => output.push(url),
-    openUrl: async url => { opened.push(url); controller.abort() },
-  })
-  assert.deepEqual(output, [loopback, loopback])
-  assert.deepEqual(opened, [loopback])
-  assert.deepEqual(closed, [true, true])
-  await assert.rejects(runPluginCli({
-    args: ['ui', '--open'], startConsole: async () => ({ url: 'https://external.example/', close: async () => closed.push(true) }),
-    openUrl: () => assert.fail('外部 URL 达到浏览器'),
-  }), /地址无效/)
-  assert.equal(closed.length, 3)
-  await runPluginCli({ args: ['ui'], startConsole: mockConsole, consoleLimitMs: 10, output: () => {} })
-  assert.equal(closed.length, 4)
+test('plugin ui 及旧的 --open 复用同一个原生窗口入口', async () => {
+  let requests = 0
+  const options = {
+    openPlugins: async () => ({ opened: ++requests === 1 }),
+    invoke: () => assert.fail('打开窗口时不应调用插件管理命令'),
+    output: () => assert.fail('打开窗口时不应输出会话地址'),
+  }
+  await runPluginCli({ ...options, args: ['ui'] })
+  await runPluginCli({ ...options, args: ['ui', '--open'] })
+  assert.equal(requests, 2)
+  await assert.rejects(runPluginCli({ ...options, args: ['ui', 'other-page'] }), /参数无效/)
+  await assert.rejects(runPluginCli({ ...options, args: ['ui', '--open', '--open'] }), /参数无效/)
+  await assert.rejects(runPluginCli({ ...options, args: ['ui'], agentName: 'codex' }), /本机所有者/)
+  assert.equal(requests, 2)
+})
+
+test('plugin ui 在没有可用图形桌面时给出明确提示', async () => {
+  for (const openPlugins of [undefined, async () => null, async () => { throw new Error('NO_SESSION') }]) {
+    await assert.rejects(runPluginCli({
+      args: ['ui'], openPlugins, output: () => assert.fail('失败时不应输出会话地址'),
+    }), /无法打开灵栖插件中心.*图形桌面/)
+  }
 })

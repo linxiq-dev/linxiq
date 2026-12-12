@@ -239,8 +239,9 @@ mod tests {
             "sessions": [{ "grantId": "g", "controller": { "name": "HOME-PC-claude-code", "kind": "agent", "guest": false },
                 "permissions": { "mode": "control", "files": true, "commands": true }, "endsAt": now + 60 * 60_000 }] }));
         let ctx = egui::Context::default();
-        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(380.0, 320.0))), ..Default::default() },
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(380.0, 320.0))), ..Default::default() },
             |ui| banner.draw(ui));
+        output.textures_delta.clear();
         let texts: Vec<String> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
             egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
             _ => None,

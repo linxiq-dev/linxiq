@@ -48,6 +48,7 @@ mod signin;
 mod browsers;
 mod conventions;
 mod services;
+mod plugins;
 mod agents;
 mod manage;
 mod assist;
