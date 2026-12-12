@@ -97,10 +97,10 @@ it with `link_assist {end: <grantId>}` when done.
 ## Feedback to the linxiq team
 
 When something in linxiq fails, gets in your way or could be better — a tool error or an odd result, a description
-that misled you, a step that was slow or took many calls, something missing — send it with
-`link_feedback {action: "send", kind: "problem" | "suggestion" | "other", title, details, area}`, on your own, one item
-per issue, and tell your user in a line. `details`: what you did, what happened, what you expected (tool names, error
-codes, how often). The team reads every item and answers; `link_feedback {action: "list"}` shows the account's feedback
+that misled you, a step that was slow or took many calls, something missing — tell your user in a line what you would
+report and ask whether to send it. Only once they agree, send it with
+`link_feedback {action: "send", kind: "problem" | "suggestion" | "other", title, details, area}`, one item per issue.
+`details`: what you did, what happened, what you expected (tool names, error codes, how often). The team reads every item and answers; `link_feedback {action: "list"}` shows the account's feedback
 and the answers — read it before sending the same thing again. About linxiq only: never passwords, keys, personal data
 or the contents of files, pages or messages.
 

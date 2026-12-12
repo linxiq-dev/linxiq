@@ -67,6 +67,7 @@ test('主控端：有反馈通道时 Agent 看得到 link_feedback，调用记�
   const tool = tools.find(item => item.name === 'link_feedback')
   assert.ok(tool, tools.map(item => item.name).join(','))
   assert.match(tool.description, /never passwords/)
+  assert.match(tool.description, /ask whether to send it; send only once they agree/)
   const answer = (await request('tools/call', { name: 'link_feedback', arguments: { action: 'send', kind: 'suggestion', title: 'link_devices 能按在线排序' } })).result
   assert.match(answer.content[0].text, /Sent to the linxiq team/)
   assert.equal(sent[0].body.agent, 'codex')

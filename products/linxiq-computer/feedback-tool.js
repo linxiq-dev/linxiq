@@ -16,7 +16,7 @@ export const FEEDBACK_TOOL = {
   name: 'link_feedback',
   description: [
     'Feedback to the team that makes linxiq (反馈): something in linxiq that failed, got in your way or could be better — a tool error or an unexpected result, a description that misled you, a step that was slow or took many calls, something missing. The team reads every item and answers; this is how linxiq changes.',
-    'send {kind, title, details?, area?}: kind problem | suggestion | other; title one line; details what you did, what happened and what you expected (tool names, the arguments in outline, error codes, how often); area the tool or part (link_computer, link_services, sign-in…). Send one when it happens, on your own, one item per issue, and tell your user in a line that you did.',
+    'send {kind, title, details?, area?}: kind problem | suggestion | other; title one line; details what you did, what happened and what you expected (tool names, the arguments in outline, error codes, how often); area the tool or part (link_computer, link_services, sign-in…). When something comes up, tell your user in a line what you would report and ask whether to send it; send only once they agree, one item per issue.',
     'list: this account\'s feedback with its status and the team\'s replies; read it before sending the same thing again.',
     'About linxiq only: never passwords, codes, keys, personal data, or the contents of files, pages, screens or messages.',
   ].join(' '),
@@ -65,5 +65,5 @@ export async function callFeedback(args, { request, agent, version }) {
     ...(clean(area) ? { area: clean(area).slice(0, 64) } : {}), ...(agent ? { agent: String(agent).slice(0, 64) } : {}),
     ...(version && version !== 'dev' && version !== 'test' ? { version: String(version).slice(0, 64) } : {}) }
   const sent = await request('POST', '/api/v1/feedback', body)
-  return text(`Sent to the linxiq team (feedback ${sent.id}). Tell your user in a line that you did; list shows the team's answer later.`)
+  return text(`Sent to the linxiq team (feedback ${sent.id}); list shows the team's answer later.`)
 }

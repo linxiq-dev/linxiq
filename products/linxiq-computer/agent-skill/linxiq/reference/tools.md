@@ -63,8 +63,8 @@ only when your user states a habit; the person approves it (Touch ID on a Mac, W
 
 `{ action: "send", kind: "problem" | "suggestion" | "other", title, details?, area? }` — feedback to the team that makes
 linxiq: title one line (≤120), details what you did, what happened and what you expected (≤4000), area the tool or part
-(`link_computer`, `link_services`, sign-in…). The Server adds which Agent and computer sent it, its linxiq version and
-platform. At most 10 per 10 minutes from one Agent. `{ action: "list" }` — this account's feedback, its status (未读、已看、
+(`link_computer`, `link_services`, sign-in…). Ask your user first and send only once they agree. The Server adds which
+Agent and computer sent it, its linxiq version and platform. At most 10 per 10 minutes from one Agent. `{ action: "list" }` — this account's feedback, its status (未读、已看、
 已排期、已解决、不做) and the team's replies. Text that looks like a password, code or key is refused.
 
 ## link_command
