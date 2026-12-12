@@ -31,6 +31,7 @@ import { randomUUID } from 'node:crypto'
 import readline from 'node:readline'
 import { bundleEnvironment, gstreamerEnvironment, screenEngineBinary } from './computer/screen-engine.js'
 import { gatheredDescription } from './computer/ice.js'
+import { inputInterfaceAddress } from './ice-addresses.js'
 
 const EXE = process.platform === 'win32' ? 'linxiq-view.exe' : 'linxiq-view'
 const RPC_MS = 30_000
@@ -809,8 +810,20 @@ class Session {
     const { RTCPeerConnection } = await import('werift')
     if (this.closed || generation !== this.generation) return
     const fast = !this.fullInputGather && this.remote.client.getStats().mode === 'LAN'
+    // Off the LAN on the interface the video gathers on, not on the wildcard address, whose STUN and TURN requests a
+    // proxy's TUN interface took (no server reflexive candidate: the whole 3 s gathering waited); failing that, as before.
+    const bound = inputInterfaceAddress(this.addresses, fast)
+    if (bound) {
+      try { return await this.offerInput(RTCPeerConnection, fast, bound) } catch (error) { if (this.closed) throw error }
+      this.log(`view ${this.device.name}: the input connection could not use ${bound}; on every address`)
+    }
+    return this.offerInput(RTCPeerConnection, fast)
+  }
+
+  async offerInput(RTCPeerConnection, fast, bound) {
     const pc = this.inputPeer = new RTCPeerConnection({ iceServers: this.iceServers, iceUseIpv4: true, iceUseIpv6: false,
-      ...(fast ? { iceStunGatherTimeout: this.iceServers.length ? 1 : 0.25 } : {}) })
+      ...(fast ? { iceStunGatherTimeout: this.iceServers.length ? 1 : 0.25 } : {}),
+      ...(bound ? { iceInterfaceAddresses: { udp4: bound } } : {}) })
     this.channel = pc.createDataChannel('input', { ordered: true })
     // Pointer moves on a channel of their own, unordered and not sent again (a lost one is behind the next anyway, and
     // waiting for it held every move after it): used once the computer says it takes them (moves in its answer).
@@ -841,7 +854,11 @@ class Session {
       else if (this.fileExchange && message?.t === 'files' && Array.isArray(message.files)) { this.offer = message; this.send({ type: 'files-offer', offer: message.offer, files: message.files.slice(0, 500) }) }
     })
     if (this.fileExchange) this.transfer = createFileTransfer({ channel: pc.createDataChannel('files', { ordered: true }), toWindow: message => this.send(message), log: line => this.log(`view ${this.device.name}: ${line}`) })
-    await pc.setLocalDescription(await pc.createOffer())
+    try {
+      await pc.setLocalDescription(await pc.createOffer())
+      // werift binding an address it cannot use makes no candidate rather than failing.
+      if (bound && !/ typ host/.test(pc.localDescription?.sdp ?? '')) throw new Error(`no socket on ${bound}`)
+    } catch (error) { void pc.close(); throw error }
     if (this.closed || this.inputPeer !== pc) return
     // Off the LAN the offer carries the STUN and TURN candidates too (sent once, no trickle): a computer reached only
     // through the relay connects to them, never to this one's private addresses. A second try waits longer.
@@ -850,7 +867,7 @@ class Session {
     const quick = !this.inputRetried
     const description = fast ? pc.localDescription : await gatheredDescription(pc, { iceServers: this.iceServers, timeoutMs: this.inputRetried ? 8000 : 3000, quick })
     if (this.closed || this.inputPeer !== pc) return
-    this.mark('inputGathered', fast ? {} : { candidates: candidateTypes(description.sdp) })
+    this.mark('inputGathered', fast ? {} : { candidates: candidateTypes(description.sdp), ...(bound ? { bound: true } : {}) })
     return { pc, fast, quick: !fast && quick, offer: { type: 'offer', sdp: description.sdp } }
   }
 

@@ -1,4 +1,5 @@
 /** WebRTC media is independent of the Cua input channel and runs in the same OS user desktop. */
+import { inputInterfaceAddress } from '../ice-addresses.js'
 import { RTCPeerConnection, RTCIceCandidate, MediaStreamTrack, useVP8 } from 'werift'
 import { spawn } from 'node:child_process'
 import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
@@ -99,13 +100,24 @@ export function inputSequencer(onMessage) {
   }
 }
 
-export async function openInputPeer({ offer, iceServers, fastLan = false, quick = false, onMessage, onFiles, onOpen }) {
+export { inputInterfaceAddress }
+
+export async function openInputPeer({ offer, iceServers, fastLan = false, quick = false, interfaceAddress, onMessage, onFiles, onOpen }) {
+  if (!offer || offer.type !== 'offer' || typeof offer.sdp !== 'string' || offer.sdp.length > 50_000) throw new Error('Invalid input offer')
+  // Bound to the interface first; where that fails (the address gone meanwhile, say), on the wildcard as before.
+  if (interfaceAddress) {
+    try { return await answerInputPeer({ offer, iceServers, fastLan, quick, interfaceAddress, onMessage, onFiles, onOpen }) } catch { /* below */ }
+  }
+  return answerInputPeer({ offer, iceServers, fastLan, quick, onMessage, onFiles, onOpen })
+}
+
+async function answerInputPeer({ offer, iceServers, fastLan, quick, interfaceAddress, onMessage, onFiles, onOpen }) {
   let input = null
   const deliver = inputSequencer(onMessage)
-  if (!offer || offer.type !== 'offer' || typeof offer.sdp !== 'string' || offer.sdp.length > 50_000) throw new Error('Invalid input offer')
   const servers = validateIceServers(iceServers || [])
   const pc = new RTCPeerConnection({ iceServers: servers, iceUseIpv4: true, iceUseIpv6: false,
     ...(fastLan ? { iceStunGatherTimeout: iceServers?.length ? 1 : 0.25 } : {}),
+    ...(interfaceAddress ? { iceInterfaceAddresses: { udp4: interfaceAddress } } : {}),
     ...(process.env.DSH_DEVICE_ICE_ADDRESSES ? { iceAdditionalHostAddresses: process.env.DSH_DEVICE_ICE_ADDRESSES.split(',').map(s => s.trim()).filter(Boolean) } : {}) })
   pc.onDataChannel.subscribe(channel => {
     // "files": file transfer while the viewer controls this screen (file-transfer.js).
@@ -126,6 +138,8 @@ export async function openInputPeer({ offer, iceServers, fastLan = false, quick 
   let description
   try {
     await pc.setRemoteDescription(offer); await pc.setLocalDescription(await pc.createAnswer())
+    // werift binding an address it cannot use makes no candidate rather than failing.
+    if (interfaceAddress && !/ typ host/.test(pc.localDescription?.sdp ?? '')) throw new Error(`no socket on ${interfaceAddress}`)
     // Off the LAN the answer carries this computer's STUN and TURN candidates too (sent once, no trickle).
     // `quick` (a viewer that falls back to a full gathering itself): once a server reflexive candidate is in.
     description = fastLan ? pc.localDescription : await gatheredDescription(pc, { iceServers: servers, timeoutMs: 3000, quick })
@@ -133,6 +147,6 @@ export async function openInputPeer({ offer, iceServers, fastLan = false, quick 
   // send: messages back to the viewer on the same channel (the pointer and its shape); false when not sent.
   const send = text => { try { if (input?.readyState === 'open') { input.send(text); return true } } catch { /* the channel is closing */ } return false }
   // moves: this computer takes pointer moves on a channel of their own (the viewer opens it only then).
-  return { answer: { type: 'answer', sdp: description.sdp }, moves: true, close: () => { void pc.close() }, send }
+  return { answer: { type: 'answer', sdp: description.sdp }, moves: true, ...(interfaceAddress ? { interfaceAddress } : {}), close: () => { void pc.close() }, send }
 }
 export function closeVideo() { for (const id of streams.keys()) stop(id); closeDesktopWorkers() }

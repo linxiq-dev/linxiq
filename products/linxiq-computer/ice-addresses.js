@@ -60,3 +60,15 @@ async function onePerSubnet(addresses, interfaces, preferred, detectRouteHostIpv
   }))
   return addresses.filter(ip => chosen.includes(ip))
 }
+
+/**
+ * The interface address the input connection's sockets are bound to, off the LAN (an IPv4 address of this computer's
+ * own interfaces, ice-addresses.js), else none. werift's sockets are on the wildcard address by default: their STUN and
+ * TURN requests then follow the default route, and behind a proxy's TUN interface (Clash, Surge, MacPacket: 198.18.x)
+ * they got no answer, so the input connection had only host candidates and waited its whole gathering (3 s). Bound to
+ * the interface, the server reflexive candidate came in 39 ms.
+ */
+export function inputInterfaceAddress(addresses, lan) {
+  if (lan) return undefined
+  return (Array.isArray(addresses) ? addresses : []).find(address => typeof address === 'string' && /^\d{1,3}(\.\d{1,3}){3}$/.test(address))
+}

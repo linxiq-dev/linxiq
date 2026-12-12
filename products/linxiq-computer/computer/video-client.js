@@ -1,5 +1,5 @@
 /** This computer's screen video: dsh-screen when installed, else the werift engine (loaded on first use). */
-import { attachFilesChannel, attachScreenInput, closeScreenStreams, screenInputOpened, openScreenStream, ownsScreenStream, screenEngineBinary, screenEngineFeatures, screenStreamExit, screenStreamInput, screenStreamOperation, warmScreenAddresses, warmScreenStandby } from './screen-engine.js'
+import { attachFilesChannel, attachScreenInput, closeScreenStreams, screenInputAddresses, screenInputOpened, openScreenStream, ownsScreenStream, screenEngineBinary, screenEngineFeatures, screenStreamExit, screenStreamInput, screenStreamOperation, warmScreenAddresses, warmScreenStandby } from './screen-engine.js'
 import { CAPTURE_REFUSED, captureRefusedMessage, localProblems } from '../problems.js'
 let media
 async function implementation() { return media ||= import('./video.js') }
@@ -15,9 +15,11 @@ export const videoOperation = async (args, options) => {
   // The viewer's input connection for a dsh-screen stream (see openInputPeer).
   if (args?.action === 'input-open') {
     if (!args.id || !ownsScreenStream(args.id)) throw new Error('Live input needs a running dsh-screen stream')
-    const { openInputPeer } = await implementation()
+    const { openInputPeer, inputInterfaceAddress } = await implementation()
     const binding = { id: args.id }
-    const peer = await openInputPeer({ offer: args.offer, iceServers: args.iceServers, fastLan: args.fastLan === true, quick: args.gather === 'quick', onMessage: text => screenStreamInput(binding.id, text),
+    // Off the LAN, on the interface this computer's streams gather on (not a proxy's TUN interface).
+    const interfaceAddress = inputInterfaceAddress(await screenInputAddresses(args.iceServers).catch(() => []), args.fastLan === true)
+    const peer = await openInputPeer({ offer: args.offer, iceServers: args.iceServers, fastLan: args.fastLan === true, quick: args.gather === 'quick', interfaceAddress, onMessage: text => screenStreamInput(binding.id, text),
       onFiles: channel => attachFilesChannel(binding, channel), onOpen: () => { if (binding.id) screenInputOpened(binding.id) } })
     Object.assign(binding, { close: peer.close, send: peer.send })
     if (!attachScreenInput(args.id, binding)) { peer.close(); throw new Error('Video session expired') }

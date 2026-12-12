@@ -521,6 +521,8 @@ async function addressesFor(iceServers) {
   if (recentAddresses?.key !== key || performance.now() - recentAddresses.at > ADDRESSES_REUSE_MS) recentAddresses = { key, at: performance.now(), iceServers, addresses: lookUpAddresses(iceServers) }
   return recentAddresses.addresses
 }
+/** This computer's addresses for the ICE servers (as its streams gather on), for the viewer's input connection. */
+export const screenInputAddresses = iceServers => addressesFor(iceServers)
 export function warmScreenAddresses() {
   if (process.env.LINXIQ_SCREEN_ALL_INTERFACES === '1' || !recentAddresses || performance.now() - recentAddresses.at < 200) return
   const { key, iceServers } = recentAddresses
