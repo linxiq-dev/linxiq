@@ -331,6 +331,16 @@ impl Services {
                     who.push_str(&format!(" · {shares} 个有效分享"));
                 }
                 ui.label(RichText::new(who).weak().size(12.0));
+                // Who called it lately (services-window.js callsView): 最近调用 · 7 天内 128 次请求, then a line per caller.
+                if let Some(summary) = owned["recentCalls"]["summary"].as_str() {
+                    ui.label(RichText::new(summary).weak().size(12.0));
+                    ui.indent("recent_calls", |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for caller in owned["recentCalls"]["callers"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                            ui.label(RichText::new(caller).color(colors.muted).size(12.0));
+                        }
+                    });
+                }
             }
             match (card.get("by")["kind"].as_str(), card.get("by")["name"].as_str()) {
                 (Some("agent"), Some(name)) => { ui.label(RichText::new(format!("由 {name} 发布")).weak().size(12.0)); }

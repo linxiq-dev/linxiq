@@ -216,6 +216,32 @@ test('托盘「服务」页的「打开」：服务走一次性免登录链接�
   assert.equal(asked.length, 3, 'the workbench page needs no link')
 })
 
+test('托盘「服务」页的卡片写明最近是谁在调用（Remote 的服务列表给 calls），没人调用就不写', async () => {
+  const { createServicesPage } = await import('../products/linxiq-computer/services-window.js')
+  const now = Date.parse('2026-12-11T10:00:00Z'), states = []
+  const owned = [
+    { id: 's1', name: 'OpenGame', calls: { total: 128, recent: [
+      { actor: { kind: 'person' }, at: now - 3 * 60_000, count: 100 },
+      { actor: { kind: 'agent', id: 'd1', name: 'Claude Code' }, at: now - 2 * 3_600_000, count: 20 },
+      { actor: { kind: 'connector', id: 'g1', name: 'claude.ai' }, at: now - 2 * 86_400_000, count: 8 }] } },
+    { id: 's2', name: '没人用' },
+  ]
+  const page = createServicesPage({ list: () => ({ items: [] }), publish: async () => ({}), remove: async () => ({}),
+    workbench: () => 'https://dev.example/app/services', open: () => {}, now: () => now,
+    sharing: { list: async () => ({ owned, shared: [], organizations: [] }) }, canShare: () => true })
+  const view = page.open(message => states.push(message))
+  await view.refresh(true)
+  const [first, second] = states.at(-1).accountServices.owned
+  assert.deepEqual(first.recentCalls, { summary: '最近调用 · 7 天内 128 次请求',
+    callers: ['你（浏览器）· 3 分钟前', 'Agent「Claude Code」· 2 小时前', '连接器「claude.ai」· 2 天前'] })
+  assert.equal(second.recentCalls, undefined)
+  assert.equal(owned[0].recentCalls, undefined, 'the list itself is left as it came')
+  const { callsView, agoText } = await import('../products/linxiq-computer/activity-text.js')
+  assert.equal(agoText(now - 30_000, now), '刚刚')
+  assert.deepEqual(callsView({ total: 3, recent: [{ actor: { kind: 'member', name: 'bob@example.test' }, at: now }] }, now).callers, ['bob@example.test（账号外）· 刚刚'])
+  assert.equal(callsView({ total: 0, recent: [] }, now), undefined)
+})
+
 test('服务模块的一次性打开链接：认服务器公网地址上的 /app/service-open（电脑可能用 IP 连），别的地址不认', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'linxiq-open-'))
   let reply = { url: 'https://dev.example/app/service-open#' + 't'.repeat(43) }

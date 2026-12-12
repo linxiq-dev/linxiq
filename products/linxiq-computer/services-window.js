@@ -9,18 +9,29 @@
  *                  | { type: 'protocol', protocol } (the tunnel's: http2, quic or auto)
  *   here → view    { type: 'state', items, available, workbench?, busy?, notice?, error? }
  */
+import { callsView } from './activity-text.js'
 
 /**
  * @param {{ list: () => object, publish: (request: object) => Promise<object>, remove: (key: string) => Promise<object>, protocol: (value: string) => object,
  *   workbench: () => string | undefined, open: (url: string) => void, openLink?: (url: string) => Promise<string | undefined>, log?: (line: string) => void,
- *   sharing?: ReturnType<import('./service-sharing.js').createServiceSharing>, canShare?: () => boolean }} options
+ *   sharing?: ReturnType<import('./service-sharing.js').createServiceSharing>, canShare?: () => boolean, now?: () => number }} options
  */
-export function createServicesPage({ list, publish, remove, pause, protocol, workbench, open, openLink, log = () => {}, sharing, canShare = () => false }) {
+export function createServicesPage({ list, publish, remove, pause, protocol, workbench, open, openLink, log = () => {}, sharing, canShare = () => false, now = Date.now }) {
   let busy = null, notice, error
+
+  /** The account's services, each of mine with who called it lately in words (callsView: 3 分钟前 as of now). */
+  const withCalls = services => {
+    if (!Array.isArray(services?.owned)) return services
+    const at = now()
+    return { ...services, owned: services.owned.map(item => {
+      const recentCalls = callsView(item?.calls, at)
+      return recentCalls ? { ...item, recentCalls } : item
+    }) }
+  }
 
   function page(send) {
     let data = {}, accountServices, shareError, issued, loadedAt = 0, loading
-    const publishState = () => send({ type: 'state', ...data, ...(accountServices ? { accountServices } : {}),
+    const publishState = () => send({ type: 'state', ...data, ...(accountServices ? { accountServices: withCalls(accountServices) } : {}),
       ...(shareError ? { shareError } : {}), ...(issued ? { issued } : {}), ...(busy ? { busy } : {}), ...(notice ? { notice } : {}), ...(error ? { error } : {}) })
     function refresh(force = false) {
       try {

@@ -62,3 +62,32 @@ export function actorText(actor) {
     default: return actor.name ?? '一台设备'
   }
 }
+
+/** Who called a service: 你（浏览器）for the account's own browser, else as in the activity. */
+export function callerText(actor) {
+  if (!actor) return '一位访客'
+  return actor.kind === 'person' ? '你（浏览器）' : actorText(actor)
+}
+
+/** 刚刚, 5 分钟前, 3 小时前, 2 天前. */
+export function agoText(at, now = Date.now()) {
+  const minutes = Math.floor(Math.max(0, now - at) / 60_000)
+  if (minutes < 1) return '刚刚'
+  if (minutes < 60) return `${minutes} 分钟前`
+  if (minutes < 24 * 60) return `${Math.floor(minutes / 60)} 小时前`
+  return `${Math.floor(minutes / (24 * 60))} 天前`
+}
+
+/**
+ * A service's card (the Remote's workbench list gives `calls`: the last 7 days its computer reported), one line per
+ * caller: { summary: '最近调用 · 7 天内 128 次请求', callers: ['你（浏览器）· 3 分钟前', 'Agent「Claude Code」· 2 小时前'] }.
+ * Undefined when nobody called it.
+ */
+export function callsView(calls, now = Date.now()) {
+  if (!calls || !Array.isArray(calls.recent) || !calls.recent.length) return undefined
+  return { summary: `最近调用 · 7 天内 ${calls.total} 次请求`, callers: calls.recent.map(caller => {
+    // 你（浏览器）· 3 分钟前, MacBook · 3 分钟前: no space after a full-width bracket.
+    const name = callerText(caller.actor)
+    return `${name}${/[）」]$/.test(name) ? '' : ' '}· ${agoText(caller.at, now)}`
+  }) }
+}

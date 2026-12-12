@@ -1771,7 +1771,7 @@ mod ui_preview {
                     "owned": [
                         { "id": "s1", "name": "OpenGame", "host": "opengame-k3x9q2-dev.linxiq.com", "url": "https://opengame-k3x9q2-dev.linxiq.com/play?level=2", "target": "http://localhost:3000", "entry": "/play?level=2",
                           "device": "MacBook", "status": "online", "paused": false, "grants": [{ "userId": "u2", "email": "bob@example.test" }], "shares": [{ "id": "sh1", "kind": "link" }],
-                          "organizations": [{ "id": "org", "name": "kairos team" }] },
+                          "organizations": [{ "id": "org", "name": "kairos team" }], "recentCalls": { "summary": "最近调用 · 7 天内 128 次请求", "callers": ["你（浏览器）· 3 分钟前", "bob@example.test（账号外）· 2 小时前"] } },
                         { "id": "s2", "name": "小红书预览", "host": "app-sadgx3-dev.linxiq.com", "url": "https://app-sadgx3-dev.linxiq.com/", "target": "http://127.0.0.1:8790",
                           "device": "HOME-PC", "status": "online", "paused": false, "grants": [], "shares": [], "by": { "kind": "agent", "name": "Antigravity" } },
                         { "id": "s3", "name": "dsh-local", "host": "dsh-local-irxrux-dev.linxiq.com", "url": "https://dsh-local-irxrux-dev.linxiq.com/", "target": "http://127.0.0.1:3443",
@@ -1779,7 +1779,8 @@ mod ui_preview {
                         { "id": "s4", "name": "雾隐荒原-demo", "host": "demo-krxuj5-dev.linxiq.com", "url": "https://demo-krxuj5-dev.linxiq.com/", "target": "http://127.0.0.1:5173",
                           "device": "gcp-tw", "status": "paused", "paused": true, "grants": [], "shares": [], "by": { "kind": "cli", "name": "命令行" } },
                         { "id": "s5", "name": "文件系统", "host": "fs-q8w2e1-dev.linxiq.com", "url": "https://fs-q8w2e1-dev.linxiq.com/", "target": "stdio://localhost/3f2a9c0d1e2b4a5c",
-                          "device": "MacBook", "status": "online", "paused": false, "grants": [], "shares": [], "by": { "kind": "cli", "name": "命令行" } }],
+                          "device": "MacBook", "status": "online", "paused": false, "grants": [], "shares": [], "by": { "kind": "cli", "name": "命令行" },
+                          "recentCalls": { "summary": "最近调用 · 7 天内 46 次请求", "callers": ["Agent「Claude Code」· 刚刚", "连接器「claude.ai」· 1 天前"] } }],
                     "shared": [{ "id": "x1", "name": "团队看板", "url": "https://board-p2k8sd-dev.linxiq.com/", "device": "wtgeo-pc", "status": "online", "owner": "se***@example.test",
                         "organizations": [{ "id": "org", "name": "kairos team" }] }] } }),
             "conventions" => json!({ "type": "state", "canApprove": true, "computer": "MacBook", "notice": "已保存，会同步到账号里的其他电脑",
