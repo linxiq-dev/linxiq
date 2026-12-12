@@ -39,6 +39,29 @@ pub struct Receiver {
     pub counters: Arc<Counters>,
     pub decoder: Arc<Mutex<String>>,
     pub first_frame: Arc<Mutex<Option<Duration>>>,
+    /// The jitter buffers (one per stream) and how long they hold packets now (adapt_latency).
+    buffers: Arc<Mutex<Vec<gst::glib::WeakRef<gst::Element>>>>,
+    latency: Arc<std::sync::atomic::AtomicU32>,
+    /// LINXIQ_VIEW_JITTER_MS given: held there, not adapted.
+    fixed_latency: bool,
+}
+
+/// The jitter buffer's hold (ms) for what the network does now: a few times its jitter, and on a link that lost packets
+/// lately the round trip too (a lost packet comes back by NACK only within it). 8 to 30 ms; the change is made only
+/// when it is at least 3 ms off.
+pub fn latency_for(jitter_ms: f64, rtt_ms: Option<f64>, lost_lately: bool) -> u32 {
+    let mut wanted = 2.5 * jitter_ms.max(0.0) + 4.0;
+    if lost_lately { if let Some(rtt) = rtt_ms { wanted = wanted.max(1.2 * rtt + 4.0) } else { wanted = wanted.max(30.0) } }
+    wanted.round().clamp(8.0, 30.0) as u32
+}
+
+#[cfg(test)]
+#[test]
+fn the_hold_follows_the_network() {
+    assert_eq!(latency_for(0.0, Some(2.0), false), 8, "a quiet LAN: the least");
+    assert_eq!(latency_for(4.0, Some(30.0), false), 14, "jitter, no losses: a few times it");
+    assert_eq!(latency_for(1.0, Some(18.0), true), 26, "losses: room for a retransmission");
+    assert_eq!(latency_for(30.0, None, true), 30, "at most 30");
 }
 
 /// Candidates worth sending: UDP over IPv4 (the remote side gathers IPv4 only; a Mac lists dozens of
@@ -193,10 +216,14 @@ impl Receiver {
         // The first packet waited that long too (its deadline) before anything went on: each jitter buffer starts once
         // two packets in a row are in (the first keyframe comes as a burst). LINXIQ_VIEW_FASTSTART=0 turns it off.
         let faststart = std::env::var("LINXIQ_VIEW_FASTSTART").ok().and_then(|n| n.parse::<u32>().ok()).unwrap_or(2);
-        if let Some(rtpbin) = webrtc.downcast_ref::<gst::Bin>().and_then(|bin| bin.by_name("rtpbin")).filter(|_| faststart > 0) {
+        let fixed_latency = std::env::var("LINXIQ_VIEW_JITTER_MS").is_ok();
+        let buffers: Arc<Mutex<Vec<gst::glib::WeakRef<gst::Element>>>> = Arc::new(Mutex::new(Vec::new()));
+        if let Some(rtpbin) = webrtc.downcast_ref::<gst::Bin>().and_then(|bin| bin.by_name("rtpbin")) {
+            let buffers = buffers.clone();
             rtpbin.connect("new-jitterbuffer", false, move |values| {
                 if let Some(buffer) = values.get(1).and_then(|value| value.get::<gst::Element>().ok()) {
-                    if buffer.find_property("faststart-min-packets").is_some() { buffer.set_property("faststart-min-packets", faststart) }
+                    if faststart > 0 && buffer.find_property("faststart-min-packets").is_some() { buffer.set_property("faststart-min-packets", faststart) }
+                    if let Ok(mut list) = buffers.lock() { list.retain(|weak| weak.upgrade().is_some()); list.push(buffer.downgrade()) }
                 }
                 None
             });
@@ -377,7 +404,7 @@ impl Receiver {
             emit(json!({ "type": "ice-state", "generation": generation, "state": format!("{state:?}").to_lowercase() }));
         });
         pipeline.set_state(gst::State::Playing).context("starting the pipeline")?;
-        Ok(Receiver { pipeline, webrtc, audio, muted, counters, decoder: decoder_name, first_frame })
+        Ok(Receiver { pipeline, webrtc, audio, muted, counters, decoder: decoder_name, first_frame, buffers, latency: Arc::new(std::sync::atomic::AtomicU32::new(jitter)), fixed_latency })
     }
 
     pub fn answer(&self, sdp: &str) -> Result<()> { self.signaling().answer(sdp) }
@@ -447,6 +474,23 @@ impl Receiver {
     }
 
     pub fn stop(&self) { let _ = self.pipeline.set_state(gst::State::Null); }
+
+    pub fn latency_ms(&self) -> u32 { self.latency.load(Ordering::Relaxed) }
+
+    /// The jitter buffers' hold moved to what the network does now (latency_for), when it is at least 3 ms off; the
+    /// new hold, if it changed. Not with LINXIQ_VIEW_JITTER_MS.
+    pub fn adapt_latency(&self, jitter_ms: f64, rtt_ms: Option<f64>, lost_lately: bool) -> Option<u32> {
+        if self.fixed_latency { return None }
+        let wanted = latency_for(jitter_ms, rtt_ms, lost_lately);
+        let now = self.latency.load(Ordering::Relaxed);
+        if wanted.abs_diff(now) < 3 { return None }
+        let buffers = self.buffers.lock().ok()?;
+        for buffer in buffers.iter().filter_map(|weak| weak.upgrade()) {
+            if buffer.find_property("latency").is_some() { buffer.set_property("latency", wanted) }
+        }
+        self.latency.store(wanted, Ordering::Relaxed);
+        Some(wanted)
+    }
 
     /// Whether the remote computer's sound plays here (it is there once it arrived).
     pub fn has_audio(&self) -> bool { self.audio.lock().unwrap().is_some() }
