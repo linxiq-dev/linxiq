@@ -196,13 +196,22 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   const calls = new Map()
   const operators = new Map()
   let assistant, agentId, clientConversation
+  // A call that names no conversation is the last one's (as its task carries on): calls with and without the id were
+  // two operators on the computer, each told the other was there. One that names it first takes over the calls before.
+  let lastOperator
   function operatorFor(conversation) {
     const id = conversation?.id ?? ''
-    let operator = operators.get(id)
+    let operator = operators.get(id) ?? (id ? undefined : lastOperator)
+    if (!operator && id && operators.has('') && !operators.get('').conversation) {
+      operator = operators.get('')
+      operators.delete('')
+      operators.set(id, operator)
+    }
     if (!operator) {
       operator = { session: `agent-${randomUUID()}`, targets: new Map() }
       operators.set(id, operator)
     }
+    lastOperator = operator
     if (conversation) {
       const { title, goal } = operator.conversation ?? {}
       operator.conversation = { id, title: conversation.title || title, goal: conversation.goal || goal }
