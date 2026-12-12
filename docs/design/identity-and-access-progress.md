@@ -34,7 +34,7 @@
 
 ## 已上杭州，客户端 rc.29 已打包（12-12）
 
-用户 12-11 说除了“用 claude.ai、ChatGPT 实际接一遍”之外都做完。12-12 服务端（linxiq-remote 3abf3cd）和 Worker（断言带调用者）已部署到杭州；客户端 rc.29（linxiq bce7de0，SDK 0.1.1-rc.13）已打包：Mac DMG 4d9d33a5…（自建证书签名已核对），Windows 安装包 f2a5a84b…，Agent 包 1627a01f…；12-12 已装 MacBook、HOME-PC，没发首页。装后实测：两台的访问令牌都绑上了 DPoP（Mac 上 Claude Code 的身份也是），老客户端的令牌照旧能用；HOME-PC 上报了 Agent 的远程命令和 MacBook 对它服务的调用（服务卡片的数据有了）；Mac 客户端启动后没有新报错。实测发现服务端不认 stdio MCP 的 stdio://localhost/<哈希> 地址（发布被拒 INVALID_MESSAGE；客户端测试用的是假服务器），linxiq-remote 6fb0baa 已修并部署到杭州。之后实测经 Cloudflare 的整条链路：MacBook 用命令发布官方文件系统 MCP（只开放一个临时目录），HOME-PC 经 Cloudflare 调它：握手、读文件通过，越界读取被拒，结束会话后 Mac 上的进程清掉；操作记录里有发布、MacBook 上报 HOME-PC 调用 5 次、移除；移除后地址 404。托盘“权限”页和服务卡片要本人打开看（灵栖界面对 Agent 不可操作）。部署后实测：rc.28 的电脑经新 Worker 调服务正常；杭州的设备授权接口发码、轮询正常。
+用户 12-11 说除了“用 claude.ai、ChatGPT 实际接一遍”之外都做完。12-12 服务端（linxiq-remote 3abf3cd）和 Worker（断言带调用者）已部署到杭州；客户端 rc.29（linxiq bce7de0，SDK 0.1.1-rc.13）已打包：Mac DMG 4d9d33a5…（自建证书签名已核对），Windows 安装包 f2a5a84b…，Agent 包 1627a01f…；12-12 已装 MacBook、HOME-PC，实测后已发首页和 Windows 自动更新（外网下载校验一致）。装后实测：两台的访问令牌都绑上了 DPoP（Mac 上 Claude Code 的身份也是），老客户端的令牌照旧能用；HOME-PC 上报了 Agent 的远程命令和 MacBook 对它服务的调用（服务卡片的数据有了）；Mac 客户端启动后没有新报错。实测发现服务端不认 stdio MCP 的 stdio://localhost/<哈希> 地址（发布被拒 INVALID_MESSAGE；客户端测试用的是假服务器），linxiq-remote 6fb0baa 已修并部署到杭州。之后实测经 Cloudflare 的整条链路：MacBook 用命令发布官方文件系统 MCP（只开放一个临时目录），HOME-PC 经 Cloudflare 调它：握手、读文件通过，越界读取被拒，结束会话后 Mac 上的进程清掉；操作记录里有发布、MacBook 上报 HOME-PC 调用 5 次、移除；移除后地址 404。托盘“权限”页和服务卡片要本人打开看（灵栖界面对 Agent 不可操作）。部署后实测：rc.28 的电脑经新 Worker 调服务正常；杭州的设备授权接口发码、轮询正常。
 
 | 内容 | 提交 | 测过的 |
 |---|---|---|
