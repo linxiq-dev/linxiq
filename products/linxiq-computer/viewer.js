@@ -546,7 +546,18 @@ class Session {
       this.remoteCandidate(generation, { candidate: candidate.candidate, sdpMLineIndex: candidate.sdpMLineIndex ?? 0 })
     }
     this.checkRelay(generation, reply?.gathered)
+    this.hostRates(reply?.flow)
     return reply
+  }
+
+  /** The computer's capture and encode rates (per second) from its stream's counts between two keepalives. */
+  hostRates(flow) {
+    if (!flow || !Number.isFinite(flow.captured) || !Number.isFinite(flow.encoded)) return
+    const now = performance.now(), last = this.lastFlow
+    this.lastFlow = { at: now, flow }
+    if (!last || now - last.at < 1_000 || flow.captured < last.flow.captured) return
+    const per = key => Math.round(((flow[key] ?? 0) - (last.flow[key] ?? 0)) / ((now - last.at) / 1000) * 10) / 10
+    this.host = { capturedFps: per('captured'), encodedFps: per('encoded'), toEncoderFps: per('toEncoder'), bitrateSets: (flow.bitrateSets ?? 0) - (last.flow.bitrateSets ?? 0) }
   }
 
   /**
@@ -760,6 +771,8 @@ class Session {
       } catch (error) { this.send({ type: 'notice', error: true, text: String(error?.message ?? error).replace(/^SCREEN_FAILED:\s*/, '') }) }
     } else if (message.type === 'stats') {
       const { type: _type, ...stats } = message
+      // What the computer captured and encoded meanwhile (its keepalive answers): a low rate here is that computer.
+      if (this.host) stats.host = this.host
       if (this.stages.presented !== undefined) stats.firstPresentedMs = this.stages.presented
       if (this.stages.inputReady !== undefined) stats.inputReadyMs = this.stages.inputReady
       this.stats = stats

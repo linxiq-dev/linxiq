@@ -577,7 +577,9 @@ export function screenStreamOperation({ action, id, allow, candidate, who, reque
   }
   const candidates = item.candidates.splice(0)
   const gathered = item.gathered && !item.gatheredSent ? (item.gatheredSent = true, item.gathered) : undefined
-  return { ...(gathered ? { gathered } : {}), active: true, timings: item.proc.timings, connected: mine?.connection ?? stats?.connection ?? 'new', bitrateKbps: mine?.bitrateKbps ?? stats?.bitrateKbps ?? null, error: item.error, input: stats?.input ?? null, audio: stats?.audio ?? null, viewers: item.proc.peers.size, ...(candidates.length ? { candidates } : {}) }
+  // The stream's pictures so far (dsh-screen stats flow: captured, given to the encoder, encoded): the viewer tells
+  // the computer's capture and encode rates from them, next to what it receives.
+  return { ...(gathered ? { gathered } : {}), ...(stats?.flow ? { flow: stats.flow } : {}), active: true, timings: item.proc.timings, connected: mine?.connection ?? stats?.connection ?? 'new', bitrateKbps: mine?.bitrateKbps ?? stats?.bitrateKbps ?? null, error: item.error, input: stats?.input ?? null, audio: stats?.audio ?? null, viewers: item.proc.peers.size, ...(candidates.length ? { candidates } : {}) }
 }
 
 export function closeScreenStreams() { for (const id of [...streams.keys()]) stop(id); closeScreenStandby() }

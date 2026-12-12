@@ -418,6 +418,19 @@ impl Receiver {
     /// Connection details from webrtcbin's statistics: state, round trip, losses, candidate types.
     pub fn stats(&self, done: impl FnOnce(Value) + Send + 'static) {
         let done = Mutex::new(Some(done));
+        // The jitter buffers' own counts: what NACK asked again and got back, what came too late or never. webrtcbin's
+        // nack-count stays 0 for received video (it counts NACKs received), so these are the ones that say it works.
+        let buffers = self.buffers.clone();
+        let repair = move || {
+            let (mut pushed, mut lost, mut late, mut asked, mut back) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for buffer in buffers.lock().map(|list| list.iter().filter_map(|weak| weak.upgrade()).collect::<Vec<_>>()).unwrap_or_default() {
+                if buffer.find_property("stats").is_none() { continue }
+                let stats = buffer.property::<gst::Structure>("stats");
+                let get = |key: &str| stats.get::<u64>(key).unwrap_or(0);
+                pushed += get("num-pushed"); lost += get("num-lost"); late += get("num-late"); asked += get("rtx-count"); back += get("rtx-success-count");
+            }
+            json!({ "pushed": pushed, "lost": lost, "late": late, "nackAsked": asked, "nackRecovered": back })
+        };
         let state = format!("{:?}", self.webrtc.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state")).to_lowercase();
         let promise = gst::Promise::with_change_func(move |reply| {
             let mut out = json!({ "connection": state });
@@ -468,6 +481,7 @@ impl Receiver {
                     if let Ok(rtt) = pair.get::<f64>("current-round-trip-time") { if rtt > 0.0 { out["pairRttMs"] = json!((rtt * 1000.0).round()) } }
                 }
             }
+            out["jitterBuffer"] = repair();
             if let Some(done) = done.lock().unwrap().take() { done(out) }
         });
         self.webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
