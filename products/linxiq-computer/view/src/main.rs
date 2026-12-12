@@ -731,12 +731,16 @@ impl Screen {
     }
 
     fn report(&mut self, stats: Value) {
-        // The jitter buffer holds what the network asks now: its jitter, and the round trip after recent losses.
-        let lost = stats["packetsLost"].as_i64().unwrap_or(0);
+        // The jitter buffer holds what the network asks now: its jitter, and the round trip after recent losses. Losses
+        // are those the receiver reports and those the jitter buffer gave up on itself (lost or late: it saw them when
+        // the report did not, packets that came too late for its hold); the round trip, when webrtcbin has none, that
+        // of the retransmissions.
+        let buffer = &stats["jitterBuffer"];
+        let lost = stats["packetsLost"].as_i64().unwrap_or(0).max(buffer["lost"].as_i64().unwrap_or(0) + buffer["late"].as_i64().unwrap_or(0));
         if lost > self.lost.0 { self.lost.1 = Some(Instant::now()) }
         self.lost.0 = lost;
         let lost_lately = self.lost.1.is_some_and(|at| at.elapsed() < Duration::from_secs(10));
-        let rtt = stats["rttMs"].as_f64().or_else(|| stats["pairRttMs"].as_f64());
+        let rtt = stats["rttMs"].as_f64().or_else(|| stats["pairRttMs"].as_f64()).or_else(|| buffer["rtxRttMs"].as_f64().filter(|ms| *ms > 0.0));
         let held = match (self.receiver.as_ref(), stats["jitterMs"].as_f64()) {
             (Some(receiver), Some(jitter)) if stats["connection"] == "connected" => { receiver.adapt_latency(jitter, rtt, lost_lately); Some(receiver.latency_ms()) }
             (Some(receiver), _) => Some(receiver.latency_ms()),

@@ -46,13 +46,38 @@ pub struct Receiver {
     fixed_latency: bool,
 }
 
-/// The jitter buffer's hold (ms) for what the network does now: a few times its jitter, and on a link that lost packets
-/// lately the round trip too (a lost packet comes back by NACK only within it). 8 to 30 ms; the change is made only
-/// when it is at least 3 ms off.
+/// The jitter buffer's hold (ms) for what the network does now: a few times its jitter, 8 to 30 ms. On a link that lost
+/// packets lately, long enough for a lost one to come back by NACK: the round trip and a little (60 ms when it is not
+/// known yet), up to 100 ms. Held at 30, a retransmission from across the internet came after its deadline every time
+/// (counted late, never recovered). The change is made only when it is at least 3 ms off.
 pub fn latency_for(jitter_ms: f64, rtt_ms: Option<f64>, lost_lately: bool) -> u32 {
-    let mut wanted = 2.5 * jitter_ms.max(0.0) + 4.0;
-    if lost_lately { if let Some(rtt) = rtt_ms { wanted = wanted.max(1.2 * rtt + 4.0) } else { wanted = wanted.max(30.0) } }
-    wanted.round().clamp(8.0, 30.0) as u32
+    let wanted = 2.5 * jitter_ms.max(0.0) + 4.0;
+    if !lost_lately { return wanted.round().clamp(8.0, 30.0) as u32 }
+    let repair = rtt_ms.filter(|rtt| *rtt > 0.0).map_or(60.0, |rtt| 1.2 * rtt + 10.0);
+    wanted.max(repair).round().clamp(8.0, 100.0) as u32
+}
+
+/// GST_RTP_BUFFER_FLAG_RETRANSMISSION (GST_BUFFER_FLAG_LAST): a packet rtprtxreceive took from a retransmission.
+const RTP_RETRANSMISSION: u32 = 1 << 20;
+
+/// The SSRCs of the remote description's video m-lines (its a=ssrc lines).
+fn remote_video_ssrcs(webrtc: &gst::Element) -> Vec<u32> {
+    let Some(remote) = webrtc.property::<Option<gst_webrtc::WebRTCSessionDescription>>("remote-description") else { return Vec::new() };
+    video_ssrcs(remote.sdp())
+}
+
+fn video_ssrcs(sdp: &gst_sdp::SDPMessageRef) -> Vec<u32> {
+    sdp.medias().filter(|media| media.media() == Some("video"))
+        .flat_map(|media| media.attributes().filter(|a| a.key() == "ssrc").filter_map(|a| a.value()?.split_whitespace().next()?.parse().ok()).collect::<Vec<u32>>())
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn the_video_ssrcs_are_those_of_its_m_line() {
+    gst::init().unwrap();
+    let sdp = gst_sdp::SDPMessage::parse_buffer(b"v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102 96\r\na=ssrc-group:FID 11 12\r\na=ssrc:11 cname:a\r\na=ssrc:12 cname:a\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ssrc:21 cname:a\r\n").unwrap();
+    assert_eq!(video_ssrcs(&sdp), vec![11, 12], "the sound's SSRC is not the picture's");
 }
 
 #[cfg(test)]
@@ -60,8 +85,10 @@ pub fn latency_for(jitter_ms: f64, rtt_ms: Option<f64>, lost_lately: bool) -> u3
 fn the_hold_follows_the_network() {
     assert_eq!(latency_for(0.0, Some(2.0), false), 8, "a quiet LAN: the least");
     assert_eq!(latency_for(4.0, Some(30.0), false), 14, "jitter, no losses: a few times it");
-    assert_eq!(latency_for(1.0, Some(18.0), true), 26, "losses: room for a retransmission");
-    assert_eq!(latency_for(30.0, None, true), 30, "at most 30");
+    assert_eq!(latency_for(30.0, None, false), 30, "no losses: at most 30");
+    assert_eq!(latency_for(1.0, Some(18.0), true), 32, "losses: room for a retransmission");
+    assert_eq!(latency_for(1.0, None, true), 60, "losses, the round trip not known yet");
+    assert_eq!(latency_for(1.0, Some(200.0), true), 100, "losses: at most 100");
 }
 
 /// Candidates worth sending: UDP over IPv4 (the remote side gathers IPv4 only; a Mac lists dozens of
@@ -218,10 +245,37 @@ impl Receiver {
         let faststart = std::env::var("LINXIQ_VIEW_FASTSTART").ok().and_then(|n| n.parse::<u32>().ok()).unwrap_or(2);
         let fixed_latency = std::env::var("LINXIQ_VIEW_JITTER_MS").is_ok();
         let buffers: Arc<Mutex<Vec<gst::glib::WeakRef<gst::Element>>>> = Arc::new(Mutex::new(Vec::new()));
+        // LINXIQ_VIEW_TEST_DROP=N drops every Nth picture packet (not the retransmitted ones) on its way into the jitter
+        // buffer, to see NACK repair it (jitterBuffer.nackRecovered in the stats).
+        let test_drop = std::env::var("LINXIQ_VIEW_TEST_DROP").ok().and_then(|n| n.parse::<u64>().ok()).filter(|n| *n >= 2);
         if let Some(rtpbin) = webrtc.downcast_ref::<gst::Bin>().and_then(|bin| bin.by_name("rtpbin")) {
             let buffers = buffers.clone();
+            let owner = webrtc.downgrade();
             rtpbin.connect("new-jitterbuffer", false, move |values| {
                 if let Some(buffer) = values.get(1).and_then(|value| value.get::<gst::Element>().ok()) {
+                    // The picture's NACKs: webrtcbin turns retransmission on only for an SSRC it maps to its transceiver,
+                    // and with the remote computer's sound in the same bundle (Windows) it left the picture's off: a lost
+                    // packet was never asked again. On here for an SSRC of the answer's video.
+                    let ssrc = values.get(3).and_then(|value| value.get::<u32>().ok());
+                    let video = ssrc.is_some_and(|ssrc| owner.upgrade().is_some_and(|webrtc| remote_video_ssrcs(&webrtc).contains(&ssrc)));
+                    if video && buffer.find_property("do-retransmission").is_some() { buffer.set_property("do-retransmission", true) }
+                    // The NACK itself goes out within ~10 ms: AVPF lets early feedback out once per regular RTCP interval,
+                    // which with the RTCP share left at 5% of a quiet desktop's few hundred kbit/s was 150 ms and more, and
+                    // the retransmission came after its deadline. A quarter, at least 10 ms apart: a few KB/s of reports.
+                    if video {
+                        let session = values.get(2).and_then(|value| value.get::<u32>().ok()).unwrap_or(0);
+                        if let Some(rtpsession) = values.first().and_then(|value| value.get::<gst::Element>().ok()).and_then(|rtpbin| rtpbin.emit_by_name::<Option<gst::Element>>("get-session", &[&session])) {
+                            rtpsession.set_property("rtcp-fraction", 0.25f64);
+                            rtpsession.set_property("rtcp-min-interval", 10_000_000u64);
+                        }
+                    }
+                    if let (true, Some(every), Some(pad)) = (video, test_drop, buffer.static_pad("sink")) {
+                        let count = AtomicU64::new(0);
+                        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                            let retransmitted = info.buffer().is_some_and(|b| b.flags().bits() & RTP_RETRANSMISSION != 0);
+                            if !retransmitted && (count.fetch_add(1, Ordering::Relaxed) + 1) % every == 0 { gst::PadProbeReturn::Drop } else { gst::PadProbeReturn::Ok }
+                        });
+                    }
                     if faststart > 0 && buffer.find_property("faststart-min-packets").is_some() { buffer.set_property("faststart-min-packets", faststart) }
                     if let Ok(mut list) = buffers.lock() { list.retain(|weak| weak.upgrade().is_some()); list.push(buffer.downgrade()) }
                 }
@@ -422,14 +476,16 @@ impl Receiver {
         // nack-count stays 0 for received video (it counts NACKs received), so these are the ones that say it works.
         let buffers = self.buffers.clone();
         let repair = move || {
-            let (mut pushed, mut lost, mut late, mut asked, mut back) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            let (mut pushed, mut lost, mut late, mut asked, mut back, mut rtt, mut retransmission) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false);
             for buffer in buffers.lock().map(|list| list.iter().filter_map(|weak| weak.upgrade()).collect::<Vec<_>>()).unwrap_or_default() {
                 if buffer.find_property("stats").is_none() { continue }
                 let stats = buffer.property::<gst::Structure>("stats");
                 let get = |key: &str| stats.get::<u64>(key).unwrap_or(0);
                 pushed += get("num-pushed"); lost += get("num-lost"); late += get("num-late"); asked += get("rtx-count"); back += get("rtx-success-count");
+                rtt = rtt.max(get("rtx-rtt"));
+                if buffer.find_property("do-retransmission").is_some() { retransmission |= buffer.property::<bool>("do-retransmission") }
             }
-            json!({ "pushed": pushed, "lost": lost, "late": late, "nackAsked": asked, "nackRecovered": back })
+            json!({ "pushed": pushed, "lost": lost, "late": late, "nackAsked": asked, "nackRecovered": back, "retransmission": retransmission, "rtxRttMs": rtt / 1_000_000 })
         };
         let state = format!("{:?}", self.webrtc.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state")).to_lowercase();
         let promise = gst::Promise::with_change_func(move |reply| {
