@@ -3,7 +3,7 @@ import test from 'node:test'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { closeScreenStreams, openScreenStream, setScreenAddresses, warmScreenAddresses } from '../products/linxiq-computer/computer/screen-engine.js'
+import { closeScreenStreams, openScreenStream, screenStreamOperation, setScreenAddresses, warmScreenAddresses } from '../products/linxiq-computer/computer/screen-engine.js'
 
 test('the answer carries the candidates gathered just after it, and dsh-screen gathers on the chosen addresses, looked up ahead',
   { skip: process.platform === 'win32' && 'the helper fixture uses a POSIX shebang' }, async () => {
@@ -93,4 +93,37 @@ test('the input channel goes once its server reflexive candidate is in, the rela
   // Not quick (the second try): every kind, up to the timeout.
   const full = await timed(peer([[40, srflx]]), { timeoutMs: 700 })
   assert.ok(full.ms >= 680)
+})
+
+test('a viewer is told once when the computer got no TURN relay candidate, never the credentials',
+  { skip: process.platform === 'win32' && 'the helper fixture uses a POSIX shebang' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'linxiq-screen-relay-test-'))
+  const binary = join(dir, 'screen')
+  await writeFile(binary, `#!/usr/bin/env node
+if (process.argv.includes('--version')) { console.log('dsh-screen 0.12.1'); process.exit() }
+const say = m => console.log(JSON.stringify(m))
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line)
+  if (!m.offer) return
+  say({ type: 'answer', peer: m.peer, sdp: 'test', multiPeer: true, trickle: true })
+  setTimeout(() => say({ type: 'gathered', peer: m.peer, host: 1, srflx: 1, relay: 0, turn: true, problem: 'relay-missing' }), 20)
+})
+`, { mode: 0o700 })
+  const warnings = [], warn = console.warn
+  console.warn = line => warnings.push(String(line))
+  setScreenAddresses(async () => [])
+  try {
+    const iceServers = [{ urls: ['turn:198.51.100.7:3478'], username: '1797000000:device', credential: 'not-shown' }]
+    const stream = await openScreenStream({ offer: { type: 'offer', sdp: 'test' }, sourceKind: 'desktop', trickle: true, iceServers }, binary)
+    await new Promise(resolve => setTimeout(resolve, 100))
+    const first = await screenStreamOperation({ id: stream.id, action: 'keepalive' })
+    assert.deepEqual(first.gathered, { host: 1, srflx: 1, relay: 0, turn: true, problem: 'relay-missing' })
+    assert.equal((await screenStreamOperation({ id: stream.id, action: 'keepalive' })).gathered, undefined, 'told once')
+    assert.ok(warnings.some(line => /no TURN relay candidate/.test(line)))
+    assert.ok(!warnings.join('\n').includes('not-shown') && !warnings.join('\n').includes('1797000000'), 'no credentials in the log')
+  } finally {
+    console.warn = warn
+    closeScreenStreams()
+    await rm(dir, { recursive: true, force: true })
+  }
 })

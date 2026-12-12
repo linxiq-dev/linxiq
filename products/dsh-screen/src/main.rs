@@ -235,6 +235,22 @@ fn percent(value: &str) -> String {
     value.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
+/// A candidate line's kind: 0 host, 1 server reflexive, 2 relay (peer reflexive and others: None).
+fn candidate_kind(candidate: &str) -> Option<usize> {
+    let mut words = candidate.split_whitespace();
+    words.find(|word| *word == "typ")?;
+    match words.next()? { "host" => Some(0), "srflx" => Some(1), "relay" => Some(2), _ => None }
+}
+
+#[cfg(test)]
+#[test]
+fn candidate_kinds() {
+    assert_eq!(candidate_kind("candidate:1 1 UDP 2015363327 192.168.1.2 57615 typ host"), Some(0));
+    assert_eq!(candidate_kind("candidate:2 1 UDP 1679819007 203.0.113.7 9047 typ srflx raddr 192.168.1.2 rport 57615"), Some(1));
+    assert_eq!(candidate_kind("candidate:3 1 UDP 505413887 198.51.100.20 49196 typ relay raddr 192.168.1.2 rport 62929"), Some(2));
+    assert_eq!(candidate_kind(""), None);
+}
+
 fn configure_ice(webrtc: &gst::Element, servers: &[IceServer], ice_tcp: bool) {
     let mut stun_set = false;
     for server in servers {
@@ -642,11 +658,27 @@ impl Stream {
             });
         }
         if trickle {
+            // The kinds gathered (host, srflx, relay), told once the gathering is done: a TURN server given and no relay
+            // candidate (its allocation refused or unanswered) is said there, without the credentials (relay-missing).
+            let kinds = Arc::new(Mutex::new([0u32; 3]));
             let peer = id.clone();
+            let counted = kinds.clone();
             webrtc.connect("on-ice-candidate", false, move |values| {
                 let mline = values[1].get::<u32>().unwrap_or(0);
-                if let Ok(candidate) = values[2].get::<String>() { emit(json!({ "type": "candidate", "peer": peer, "sdpMLineIndex": mline, "candidate": candidate })) }
+                if let Ok(candidate) = values[2].get::<String>() {
+                    if let Some(kind) = candidate_kind(&candidate) { if let Ok(mut kinds) = counted.lock() { kinds[kind] += 1 } }
+                    emit(json!({ "type": "candidate", "peer": peer, "sdpMLineIndex": mline, "candidate": candidate }))
+                }
                 None
+            });
+            let peer = id.clone();
+            let turn = ice_servers.iter().any(|server| match &server.urls { Urls::One(u) => u.starts_with("turn"), Urls::Many(v) => v.iter().any(|u| u.starts_with("turn")) });
+            let told = std::sync::atomic::AtomicBool::new(false);
+            webrtc.connect_notify(Some("ice-gathering-state"), move |w, _| {
+                if w.property::<gst_webrtc::WebRTCICEGatheringState>("ice-gathering-state") != gst_webrtc::WebRTCICEGatheringState::Complete || told.swap(true, Ordering::AcqRel) { return }
+                let [host, srflx, relay] = kinds.lock().map(|kinds| *kinds).unwrap_or_default();
+                emit(json!({ "type": "gathered", "peer": peer, "host": host, "srflx": srflx, "relay": relay, "turn": turn,
+                    "problem": if turn && relay == 0 { Some("relay-missing") } else { None } }));
             });
         }
         self.pipeline.add(&webrtc)?;

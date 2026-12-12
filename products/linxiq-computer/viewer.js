@@ -503,8 +503,34 @@ class Session {
     if (this.closed || generation !== this.generation) return
     if (reply?.timings?.firstKeyUnit !== undefined) this.mark('hostTimings', { host: reply.timings })
     if (reply?.candidates?.length && this.stages.remoteCandidates === undefined) this.mark('remoteCandidates', { count: reply.candidates.length })
-    for (const candidate of reply?.candidates ?? []) this.send({ type: 'candidate', generation, candidate: candidate.candidate, sdpMLineIndex: candidate.sdpMLineIndex ?? 0 })
+    for (const candidate of reply?.candidates ?? []) {
+      if (/ typ relay\b/.test(candidate.candidate)) this.remoteRelay = generation
+      if (candidate.candidate === '') this.remoteGathered = generation
+      this.send({ type: 'candidate', generation, candidate: candidate.candidate, sdpMLineIndex: candidate.sdpMLineIndex ?? 0 })
+    }
+    this.checkRelay(generation, reply?.gathered)
     return reply
+  }
+
+  /**
+   * The remote computer gathered no TURN relay candidate although it was given a TURN server (its allocation refused or
+   * not answered; dsh-screen 0.12.1+ says so, an older one is seen from its candidates): logged, and when the video is
+   * not up 5 s on, it is opened once more, which makes the computer allocate again.
+   */
+  checkRelay(generation, gathered) {
+    if (this.relayChecked === generation) return
+    const turn = (this.iceServers ?? []).some(server => [server?.urls].flat().some(url => typeof url === 'string' && /^turns?:/i.test(url)))
+    const missing = gathered?.problem === 'relay-missing' || (turn && this.remoteGathered === generation && this.remoteRelay !== generation)
+    if (!missing) return
+    this.relayChecked = generation
+    this.mark('hostRelayMissing', gathered ? { host: { gathered } } : {})
+    this.log(`view ${this.device.name}: the remote computer has no TURN relay candidate${gathered ? ` (host ${gathered.host}, srflx ${gathered.srflx})` : ''}`)
+    if (this.relayRetried) return
+    setTimeout(() => {
+      if (this.closed || generation !== this.generation || this.stages.videoIce !== undefined || this.relayRetried) return
+      this.relayRetried = true
+      void this.restartVideo('no TURN relay on the remote computer', Date.now(), '正在重新建立画面通道…', true)
+    }, 5_000).unref?.()
   }
 
   /**

@@ -256,6 +256,14 @@ function spawnProcess(binary, environment, key) {
       const item = streams.get(peer)
       if (item) { item.candidates.push({ candidate: message.candidate, sdpMLineIndex: message.sdpMLineIndex }); item.onCandidate?.() }
     }
+    // The kinds this viewer's gathering found (dsh-screen 0.12.1+): a TURN server given and no relay candidate is logged
+    // (kinds only, never the credentials) and goes to the viewer with its next keepalive, which may open the video again.
+    else if (message.type === 'gathered') {
+      const item = streams.get(peer)
+      const gathered = { host: Number(message.host) || 0, srflx: Number(message.srflx) || 0, relay: Number(message.relay) || 0, turn: message.turn === true, ...(message.problem === 'relay-missing' ? { problem: 'relay-missing' } : {}) }
+      if (item) item.gathered = gathered
+      if (gathered.problem) console.warn(`screen: no TURN relay candidate for a viewer (host ${gathered.host}, srflx ${gathered.srflx}, relay 0; the TURN allocation was refused or not answered)`)
+    }
     else if (message.type === 'stats') proc.stats = message
     // The pointer (dsh-screen 0.12+): every viewer draws it, the picture has none (pointer.rs there).
     else if (message.type === 'pointer') {
@@ -552,7 +560,8 @@ export function screenStreamOperation({ action, id, allow, candidate, who, reque
     write(item.proc, { type: 'keyframe', peer: id })
   }
   const candidates = item.candidates.splice(0)
-  return { active: true, timings: item.proc.timings, connected: mine?.connection ?? stats?.connection ?? 'new', bitrateKbps: mine?.bitrateKbps ?? stats?.bitrateKbps ?? null, error: item.error, input: stats?.input ?? null, audio: stats?.audio ?? null, viewers: item.proc.peers.size, ...(candidates.length ? { candidates } : {}) }
+  const gathered = item.gathered && !item.gatheredSent ? (item.gatheredSent = true, item.gathered) : undefined
+  return { ...(gathered ? { gathered } : {}), active: true, timings: item.proc.timings, connected: mine?.connection ?? stats?.connection ?? 'new', bitrateKbps: mine?.bitrateKbps ?? stats?.bitrateKbps ?? null, error: item.error, input: stats?.input ?? null, audio: stats?.audio ?? null, viewers: item.proc.peers.size, ...(candidates.length ? { candidates } : {}) }
 }
 
 export function closeScreenStreams() { for (const id of [...streams.keys()]) stop(id); closeScreenStandby() }
