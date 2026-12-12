@@ -230,14 +230,17 @@ impl Choice {
     }
 
     fn detail(&self) -> String {
-        if self.label == self.id || self.id == MANUAL_PEER {
+        let visible_id = self.id.strip_prefix("peer:").unwrap_or(&self.id);
+        if self.label == visible_id
+            || self.id == MANUAL_PEER
+            || self
+                .label
+                .strip_prefix(visible_id)
+                .is_some_and(|suffix| suffix.starts_with(" · "))
+        {
             self.label.clone()
         } else {
-            format!(
-                "{} · {}",
-                self.label,
-                self.id.strip_prefix("peer:").unwrap_or(&self.id)
-            )
+            format!("{} · {visible_id}", self.label)
         }
     }
 }
@@ -315,17 +318,19 @@ fn quiet(ui: &mut Ui, text: impl Into<String>) {
 }
 
 fn combo(ui: &mut Ui, label: &str, placeholder: &str, current: &mut String, choices: &[Choice]) {
-    ui.label(RichText::new(label).strong().size(13.0));
+    let label_id = ui.label(RichText::new(label).strong().size(13.0)).id;
     let selected = choices
         .iter()
         .find(|choice| choice.id.as_str() == current.as_str());
     let text = selected.map_or(placeholder, |choice| choice.label.as_str());
+    let width = ui.available_width().clamp(1.0, 420.0);
     let response = egui::ComboBox::from_id_salt(label)
-        .width(ui.available_width().clamp(1.0, 420.0))
+        .width(width)
         .height(260.0)
-        .truncate()
+        .wrap()
         .selected_text(text)
         .show_ui(ui, |ui| {
+            ui.set_max_width(ui.available_width().min(width));
             for choice in choices {
                 let details = choice.detail();
                 if ui
@@ -338,9 +343,8 @@ fn combo(ui: &mut Ui, label: &str, placeholder: &str, current: &mut String, choi
                 }
             }
         })
-        .response;
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), label));
+        .response
+        .labelled_by(label_id);
     if let Some(selected) = selected {
         response.on_hover_text(selected.detail());
     }
@@ -360,7 +364,7 @@ fn field_pair(ui: &mut Ui, first: impl FnOnce(&mut Ui), second: impl FnOnce(&mut
 
 fn manual_field(ui: &mut Ui, label: &str, hint: &str, value: &mut String) {
     let label = ui.label(RichText::new(label).strong().size(13.0));
-    let width = (ui.available_width() - 18.0).clamp(1.0, 400.0);
+    let width = ui.available_width().clamp(1.0, 420.0);
     panel::field(ui, value, hint, width, false, true).labelled_by(label.id);
 }
 
@@ -530,7 +534,7 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
                 combo(ui, "事件类型", "选择事件", &mut draft.event, &events);
                 capability = events.iter().any(|choice| choice.id == draft.event);
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if panel::toggle(ui, draft.include_text, true, "转发正文和发送者").clicked()
                 {
                     draft.include_text = !draft.include_text;
@@ -551,6 +555,7 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
                     .scopes
                     .retain(|scope| available.contains(scope.as_str()));
                 ui.horizontal_wrapped(|ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     for scope in available {
                         let mut selected = draft.scopes.contains(scope);
                         if ui
@@ -717,15 +722,15 @@ fn draw_records(
                 } else {
                     name.to_owned()
                 };
-                ui.label(RichText::new(heading).strong());
-                quiet(
-                    ui,
-                    format!(
-                        "会话：{} / {}",
-                        display_ref(account_label, account_id),
-                        display_ref(chat_label, chat_id)
-                    ),
-                );
+                ui.add(egui::Label::new(RichText::new(heading).strong()).wrap());
+                let account = display_ref(account_label, account_id);
+                let chat = display_ref(chat_label, chat_id);
+                if ui.available_width() < 400.0 {
+                    quiet(ui, format!("账号：{account}"));
+                    quiet(ui, format!("会话：{chat}"));
+                } else {
+                    quiet(ui, format!("会话：{account} / {chat}"));
+                }
                 if routing {
                     let id = field(record, "id");
                     let target = field(record, "targetId");

@@ -111,25 +111,20 @@ impl Targets {
     fn form(&mut self, ui: &mut Ui, known: &[Value], busy: bool) -> Option<(&'static str, Value)> {
         let (cancel, create) = panel::card(ui, false, |ui| {
             ui.add_enabled_ui(!busy, |ui| {
-                ui.columns(2, |columns| {
-                    text_field(
-                        &mut columns[0],
-                        "目标标识",
-                        &mut self.id,
-                        "例如 codex-local",
-                    );
-                    let label = columns[1].label("主控类型");
-                    ComboBox::from_id_salt("plugin-target-kind")
-                        .selected_text(self.kind.label())
-                        .width(columns[1].available_width())
-                        .show_ui(&mut columns[1], |ui| {
-                            for kind in Kind::OPTIONS {
-                                ui.selectable_value(&mut self.kind, kind, kind.label());
-                            }
-                        })
-                        .response
-                        .labelled_by(label.id);
-                });
+                if ui.available_width() >= 420.0 {
+                    ui.columns(2, |columns| {
+                        text_field(
+                            &mut columns[0],
+                            "目标标识",
+                            &mut self.id,
+                            "例如 codex-local",
+                        );
+                        kind_field(&mut columns[1], &mut self.kind);
+                    });
+                } else {
+                    text_field(ui, "目标标识", &mut self.id, "例如 codex-local");
+                    kind_field(ui, &mut self.kind);
+                }
 
                 match self.kind {
                     Kind::Codex => {
@@ -165,13 +160,13 @@ impl Targets {
             });
 
             let validated = self.params(known);
-            let colors = Palette::get(ui);
-            ui.horizontal(|ui| {
+            if let Err(reason) = validated.as_ref() {
+                let color = Palette::get(ui).muted;
+                ui.add(Label::new(RichText::new(*reason).small().color(color)).wrap());
+            }
+            ui.horizontal_wrapped(|ui| {
                 let create = panel::action(ui, "添加", true, !busy && validated.is_ok());
                 let cancel = panel::action(ui, "取消", false, !busy).clicked();
-                if let Err(reason) = validated.as_ref() {
-                    ui.add(Label::new(RichText::new(*reason).small().color(colors.muted)).wrap());
-                }
                 (cancel, create.clicked().then(|| validated.ok()).flatten())
             })
             .inner
@@ -238,6 +233,22 @@ fn text_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
     panel::field(ui, value, hint, width, false, true).labelled_by(label.id);
 }
 
+fn kind_field(ui: &mut Ui, selected: &mut Kind) {
+    let label = ui.label("主控类型");
+    let width = ui.available_width();
+    ComboBox::from_id_salt("plugin-target-kind")
+        .selected_text(selected.label())
+        .width(width)
+        .wrap()
+        .show_ui(ui, |ui| {
+            for kind in Kind::OPTIONS {
+                ui.selectable_value(selected, kind, kind.label());
+            }
+        })
+        .response
+        .labelled_by(label.id);
+}
+
 fn target_row(ui: &mut Ui, id: &str, kind: &str, linked: usize, busy: bool) -> bool {
     let supported = Kind::from_wire(kind);
     let (label, icon) = match supported {
@@ -251,27 +262,48 @@ fn target_row(ui: &mut Ui, id: &str, kind: &str, linked: usize, busy: bool) -> b
             other => (other, Icon::Computer),
         },
     };
+    let mut detail = format!("{label} · {linked} 条关联规则");
+    if supported.is_none() {
+        detail.push_str(" · 由本机配置管理");
+    }
+    let labels = |ui: &mut Ui| {
+        ui.add(
+            Label::new(RichText::new(id).strong())
+                .wrap()
+                .selectable(true),
+        )
+        .on_hover_text(id);
+        ui.add(Label::new(RichText::new(detail.as_str()).small().weak()).wrap());
+    };
+    let delete = |ui: &mut Ui| {
+        supported.is_some()
+            && panel::link_action(ui, "删除", ActionTone::Destructive, !busy)
+                .on_hover_text(if linked == 0 {
+                    "删除此主控端".to_owned()
+                } else {
+                    format!("删除此主控端，同时删除关联的 {linked} 条转发规则")
+                })
+                .clicked()
+    };
+    if ui.available_width() < 360.0 || supported.is_none() {
+        return ui
+            .horizontal_top(|ui| {
+                panel::tile(ui, icon, false);
+                ui.vertical(|ui| {
+                    labels(ui);
+                    delete(ui)
+                })
+                .inner
+            })
+            .inner;
+    }
+
     ui.horizontal(|ui| {
         panel::tile(ui, icon, false);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let delete = supported.is_some()
-                && panel::link_action(ui, "删除", ActionTone::Destructive, !busy)
-                    .on_hover_text(if linked == 0 {
-                        "删除此主控端".to_owned()
-                    } else {
-                        format!("删除此主控端，同时删除关联的 {linked} 条转发规则")
-                    })
-                    .clicked();
-            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.add(Label::new(RichText::new(id).strong()).truncate())
-                    .on_hover_text(id);
-                let mut detail = format!("{label} · {linked} 条关联规则");
-                if supported.is_none() {
-                    detail.push_str(" · 由本机配置管理");
-                }
-                ui.add(Label::new(RichText::new(detail).small().weak()).truncate());
-            });
-            delete
+            let clicked = delete(ui);
+            ui.with_layout(Layout::top_down(Align::Min), labels);
+            clicked
         })
         .inner
     })

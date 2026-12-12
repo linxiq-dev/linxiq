@@ -107,6 +107,7 @@ pub enum Icon {
     Back,
     Person,
     Shield,
+    Plugins,
     Lock,
     Browser,
     Info,
@@ -148,6 +149,13 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
         );
     };
     match icon {
+        Icon::Plugins => {
+            rect(-7.0, -7.0, 5.2, 5.2, 1.2);
+            rect(-7.0, 1.8, 5.2, 5.2, 1.2);
+            rect(1.8, 1.8, 5.2, 5.2, 1.2);
+            line(4.4, -7.5, 4.4, -1.5);
+            line(1.4, -4.5, 7.4, -4.5);
+        }
         Icon::Computer => {
             rect(-8.0, -6.0, 16.0, 10.5, 2.0);
             line(0.0, 4.5, 0.0, 7.5);

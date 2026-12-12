@@ -427,8 +427,12 @@ impl Plugins {
             format!("待确认 ({count})")
         };
         let mut picked = self.tab;
+        let compact = ui.available_width() < 465.0;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.spacing_mut().item_spacing.x = if compact { 3.0 } else { 5.0 };
+            if compact {
+                ui.spacing_mut().button_padding.x = 5.0;
+            }
             for (tab, label) in [
                 (Tab::Library, "我的插件"),
                 (Tab::Permissions, "会话授权"),
@@ -437,7 +441,7 @@ impl Plugins {
                 (Tab::Approvals, &approvals),
             ] {
                 if ui
-                    .selectable_label(self.tab == tab, RichText::new(label).size(14.0))
+                    .selectable_label(self.tab == tab, RichText::new(label).size(if compact { 13.0 } else { 14.0 }))
                     .clicked()
                 {
                     picked = tab;
@@ -612,6 +616,12 @@ impl Plugins {
             let enabled = item["enabled"] == true;
             ui.push_id(("installed", id), |ui| {
                 panel::card(ui, false, |ui| {
+                    let compact = ui.available_width() < 432.0;
+                    let counts = format!(
+                        "{} 个工具，{} 类事件",
+                        array(&item["tools"]).len(),
+                        array(&item["events"]).len()
+                    );
                     ui.horizontal(|ui| {
                         plugin_tile(ui, title(item));
                         let w = (ui.available_width()
@@ -636,11 +646,9 @@ impl Plugins {
                                         _ => ("已停用", Tone::Neutral),
                                     };
                                     panel::chip(ui, msg, tone);
-                                    ui.weak(format!(
-                                        "{} 个工具，{} 类事件",
-                                        array(&item["tools"]).len(),
-                                        array(&item["events"]).len()
-                                    ));
+                                    if !compact {
+                                        ui.weak(&counts);
+                                    }
                                 });
                             },
                         );
@@ -666,6 +674,9 @@ impl Plugins {
                             }
                         });
                     });
+                    if compact {
+                        ui.weak(counts);
+                    }
                     ui.add_space(2.0);
                     ui.separator();
                     let open = self.expanded.as_deref() == Some(id);
