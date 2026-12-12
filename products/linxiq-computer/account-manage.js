@@ -156,9 +156,9 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     }
     return data
   }
-  const change = async (path, method, body) => {
+  const change = async (path, method, body, options) => {
     if (approvals) {
-      try { return await approvals.change(path, method, body) }
+      try { return await approvals.change(path, method, body, options) }
       catch (error) { if (error.code !== 'ACCOUNT_AUTH_REQUIRED') throw error }
     }
     return call(path, { method, body, as: 'session' })
@@ -218,8 +218,10 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
         async function run(m) {
           busy = '正在处理…'; notice = error = undefined
           publish()
+          // What a long action waits for (a registered computer's approval), shown while it waits.
+          const progress = text => { busy = text; publish() }
           try {
-            const result = await actions[m.type](m, extra)
+            const result = await actions[m.type](m, extra, progress)
             if (result && typeof result === 'object') { notice = result.notice; extra = { ...extra, ...result.extra } }
             else notice = result
             pending = undefined
@@ -343,7 +345,7 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
   }, {
     enable: async m => { await approvals.enroll(m.password, m.recoveryCode); return '已打开安全增强，这台电脑已登记' },
     register: async m => { await approvals.enroll(m.password, m.recoveryCode); return '这台电脑已登记' },
-    disable: async () => { await change('/api/v1/account/protection', 'DELETE'); return '已关闭安全增强' },
+    disable: async (m, extra, progress) => { await change('/api/v1/account/protection', 'DELETE', undefined, { onWait: progress }); return '已关闭安全增强' },
     approve: async m => { await approvals.answer(String(m.id), m.allow === true); return m.allow ? '已批准' : '已拒绝' },
     sendRecoveryCode: async () => { await approvals.sendRecoveryCode(account()); return '如果账号可接收邮件，验证码已发出' },
   })

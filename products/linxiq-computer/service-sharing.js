@@ -19,7 +19,10 @@ const organizationPath = (serviceId, organizationId) =>
   `/api/v1/workbench/services/${encodeURIComponent(serviceId)}/organizations/${encodeURIComponent(organizationId)}`
 
 /** Only the desktop service page uses these actions. They are kept out of the local Agent and CLI methods. */
-export function createServiceSharing({ home, server, token, request = fetch, signer = approvalSigner }) {
+/** How long a computer that is not registered waits for a registered one to approve (the Server keeps a request 3 min). */
+const APPROVAL_WAIT_MS = 170_000
+
+export function createServiceSharing({ home, server, token, request = fetch, signer = approvalSigner, wait = APPROVAL_WAIT_MS, every = 2000 }) {
   async function call(origin, path, method = 'GET', body, approvalId) {
     if (server() !== origin) throw new Error('灵栖服务器已切换，请重试')
     const access = await token()
@@ -73,17 +76,33 @@ export function createServiceSharing({ home, server, token, request = fetch, sig
     const { signature } = await sign(origin, challenge, { type: 'account.change' })
     await call(origin, path, 'PUT', { id, signature })
   }
-  async function guarded(origin, path, method, body) {
+  /**
+   * A change the Server holds for the person's approval (APPROVAL_REQUIRED): a registered computer signs it here; one
+   * that is not waits for a registered one to approve it (the Server tells them at once, notices), then goes on by
+   * itself. `onWait(text)` says what it waits for.
+   */
+  async function guarded(origin, path, method, body, { onWait } = {}) {
     try { return await call(origin, path, method, body) }
     catch (error) {
       if (error.code !== 'APPROVAL_REQUIRED' || typeof error.approval?.id !== 'string') throw error
       const id = error.approval.id
-      const pending = await call(origin, `${approvalPath}/${id}`)
+      let pending = await call(origin, `${approvalPath}/${id}`)
       if (pending.status !== 'approved') {
         if (pending.status !== 'pending') throw new Error(messages.APPROVAL_INVALID)
         const status = platformSupportsApproval ? await call(origin, keyPath) : null
         if (status?.registered) await answer(origin, id, true)
-        else throw new Error('安全增强已打开：请在已登记的电脑上打开设置里的「安全增强」批准这项操作，再重试。')
+        else {
+          onWait?.('已把这项修改发到已登记的电脑：在那台电脑上打开灵栖「设置 → 安全增强」批准（3 分钟内有效），批准后这里自动完成')
+          const until = Date.now() + wait
+          while (pending.status === 'pending' && Date.now() < until) {
+            await new Promise(resolve => setTimeout(resolve, every))
+            pending = await call(origin, `${approvalPath}/${id}`)
+          }
+          if (pending.status !== 'approved') {
+            throw new Error(pending.status === 'pending' ? '已登记的电脑没有在 3 分钟内批准这项修改，可以再试一次'
+              : '这项修改被拒绝了，或批准请求已过期')
+          }
+        }
       }
       return call(origin, path, method, body, id)
     }
@@ -107,7 +126,7 @@ export function createServiceSharing({ home, server, token, request = fetch, sig
     await call(origin, keyPath, 'PUT', proof)
   }
   return {
-    change: (path, method, body) => guarded(server(), path, method, body),
+    change: (path, method, body, options) => guarded(server(), path, method, body, options),
     toolPermissions: () => call(server(), '/api/v1/device/tool-permissions'),
     /** 安全增强: { enabled, computers: [{ deviceId, name, platform }] }. */
     protection: () => call(server(), '/api/v1/account/protection'),
