@@ -31,8 +31,10 @@ import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
 const DISCOVERY_TTL_MS = 30_000
 /** The first tool list without a saved one: how long to wait for the devices before answering with what is known. */
 const FIRST_LIST_WAIT_MS = 5_000
-/** How long the list waits for one device's tools before keeping the ones it offered last time. */
+/** How long one device's tool list may take, answered behind the list when it is late (LOOKUP_BUDGET_MS). */
 const TOOLS_TIMEOUT_MS = 6_000
+/** How long link_devices waits for the devices in all: those slower keep what they said last time until they answer. */
+const LOOKUP_BUDGET_MS = 1_500
 /** Never ask the Server for the device list more often than this, even when asked to refresh (it rate-limits). */
 const LOOKUP_GAP_MS = 5_000
 /** The connector of each tool name, so a call works while the device list is unavailable. */
@@ -164,7 +166,7 @@ function writeCatalog(file, catalog) {
 export function serveLocalMcp({ controller, version, preview, jev, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, offerTask, masterName, masterId, authorizeDevice, input = process.stdin, output = process.stdout }) {
   const write = message => output.write(JSON.stringify(message) + '\n')
   const cacheFile = controller.home ? join(controller.home, 'mcp-catalog.json') : null
-  let catalog = cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() }, sent = null, inflight = null, lastLookup = 0, lastError = null
+  let catalog = cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() }, sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0
   // Jev on this computer (agent-jev.js) decides whether the tools offer intent and goals; without a control, they do.
   const jevOn = () => { try { return jev ? jev.status().enabled : true } catch { return false } }
   /** The computer to read the conventions from: the Agent's own (masterId) when it is one, else the online one that has the most. */
@@ -215,14 +217,9 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     return inflight
   }
 
-  async function lookup() {
-    // A device that is online but did not describe itself this time (it just restarted, a slow answer) keeps
-    // what it said last; it is still callable and answers for itself.
-    const known = new Map(catalog.devices.filter(device => !device.browser).map(device => [device.deviceId, device]))
-    const listed = (await controller.devices({ describe: true })).map(device => device.describe || !known.get(device.deviceId)?.describe ? device : { ...device, describe: known.get(device.deviceId).describe })
-    // Computers (the linxiq runtime), and the browsers on each (the linxiq extension, through the computer).
-    const computers = listed.filter(device => device.describe?.product === 'linxiq')
-    const devices = computers.flatMap(computer => [computer, ...(computer.online === false ? [] : (computer.describe.browsers ?? []).map(browser => ({
+  /** A computer and the browsers on it (the linxiq extension, through the computer), each a device of its own. */
+  function expand(computer) {
+    return [computer, ...(computer.online === false ? [] : (computer.describe.browsers ?? []).map(browser => ({
       deviceId: computer.deviceId, name: `${computer.name}/${browser.name}`, platform: 'browser', online: true, browser: browser.id, computer: computer.name,
       ...(browser.agent ? { agent: true, profileName: browser.profileName } : {}),
       describe: { product: 'linxiq-browser', appVersion: browser.version, connectors: [{ type: 'browser', connector: browser.connector, tools: browser.tools ?? ['browser'] }] },
@@ -231,15 +228,62 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       deviceId: computer.deviceId, name: `${computer.name}/${browser.name}`, platform: 'browser', online: true, closed: true, browser: browser.id, computer: computer.name,
       ...(browser.agent ? { agent: true, profileName: browser.profileName } : {}),
       describe: { product: 'linxiq-browser', connectors: [{ type: 'browser', connector: `browser:${browser.id}`, tools: ['browser'] }] },
-    })))])
+    })))]
+  }
+
+  /**
+   * The list waits LOOKUP_BUDGET_MS in all: each computer's tool lists are asked for as soon as it described itself,
+   * and one still connecting (a relay-only network, a link falling back) keeps what it said and offered last time.
+   * Its answers, when they come, are merged in behind and the Agent is told the tools changed.
+   */
+  async function lookup() {
+    const deadline = Date.now() + LOOKUP_BUDGET_MS, mine = ++lookups
+    // A device that is online but did not describe itself this time (it just restarted, a slow answer) keeps
+    // what it said last; it is still callable and answers for itself.
+    const known = new Map(catalog.devices.filter(device => !device.browser).map(device => [device.deviceId, device]))
+    const results = new Map() // device name → [{ connector, offered }] once its lists are in
+    const asked = new Set()
+    let current = null // the devices of the list given, for answers merged in behind
+    const within = promise => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), TOOLS_TIMEOUT_MS).unref?.())])
+    const pending = []
+    const ask = device => {
+      if (device.closed || asked.has(device.name)) return
+      asked.add(device.name)
+      const lists = Promise.all((device.describe.connectors ?? []).map(async connector => {
+        try { return { connector, offered: (await within(controller.tools(device.deviceId, connector.connector ?? connector.type))).tools } }
+        catch { return { connector, offered: null } }
+      })).then(found => { results.set(device.name, found); if (current) behind() })
+      pending.push(lists)
+    }
+    let behindTimer = null
+    // Only into the latest list: a newer lookup has the newer answers.
+    const behind = () => { behindTimer ??= setTimeout(() => { behindTimer = null; if (current && mine === lookups) merge(current, results, known) }, 50); behindTimer.unref?.() }
+    const listed = (await controller.devices({ describe: true, describeTimeoutMs: Math.max(250, deadline - Date.now()),
+      onDescribed: described => {
+        if (described.describe?.product !== 'linxiq') return
+        const fresh = expand(described)
+        if (current) {
+          // Late: it takes the place of what it said last time (or joins the list), and its tools follow.
+          current = [...current.filter(device => device.deviceId !== described.deviceId), ...fresh]
+          behind()
+        }
+        for (const device of fresh) ask(device)
+      } })).map(device => device.describe || !known.get(device.deviceId)?.describe ? device : { ...device, describe: known.get(device.deviceId).describe })
+    const devices = listed.filter(device => device.describe?.product === 'linxiq').flatMap(expand)
+    // Those described from memory (and any a controller described without telling as it went) are asked now.
+    for (const device of devices) ask(device)
+    const left = deadline - Date.now()
+    if (left > 0) await Promise.race([Promise.all(pending), new Promise(resolve => setTimeout(resolve, left).unref?.())])
+    current = devices
+    return merge(devices, results, known)
+  }
+
+  /** The catalog from the devices and the tool lists in so far; a device without its lists keeps the tools it had. */
+  function merge(devices, results, known) {
     const tools = new Map()
-    // Every device's tool lists at once, each bounded: a slow device keeps the tools it had last time.
-    const within = promise => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), TOOLS_TIMEOUT_MS))])
-    const lists = await Promise.all(devices.filter(device => !device.closed).flatMap(device => (device.describe.connectors ?? []).map(async connector => {
-      try { return { device, connector, offered: (await within(controller.tools(device.deviceId, connector.connector ?? connector.type))).tools } }
-      catch { return { device, connector, offered: null } }
-    })))
-    for (const { device, connector, offered } of lists) {
+    for (const device of devices.filter(device => !device.closed)) for (const connector of device.describe.connectors ?? []) {
+      const same = item => item.connector.type === connector.type && (item.connector.connector ?? null) === (connector.connector ?? null)
+      const offered = results.get(device.name)?.find(same)?.offered ?? null
       if (connector.type === 'computer') {
         device.hudCards = offered
           ? device.platform === 'win32' && offered.some(tool => tool.name === SHOW_CARD && tool.inputSchema?.properties?.component)

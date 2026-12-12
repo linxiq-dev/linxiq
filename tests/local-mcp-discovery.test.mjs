@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { PassThrough } from 'node:stream'
+import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
+import { serveLocalMcp } from '../products/linxiq-computer/local-mcp.js'
+
+function client(input, output) {
+  const waiting = new Map(), notes = []
+  createInterface({ input: output }).on('line', line => {
+    const message = JSON.parse(line)
+    if (message.id === undefined) { notes.push(message.method); return }
+    waiting.get(message.id)?.(message)
+    waiting.delete(message.id)
+  })
+  let next = 1
+  const request = (method, params) => new Promise(resolve => {
+    const id = next++
+    waiting.set(id, resolve)
+    input.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+  })
+  return { request, notes }
+}
+
+const describe = name => ({ product: 'linxiq', appVersion: '0.10.22', connectors: [{ type: 'computer', tools: ['computer', name] }] })
+const tool = name => ({ name, description: `On ${name}.`, inputSchema: { type: 'object', properties: {} } })
+
+test('link_devices answers within its budget while a computer is still connecting, and takes it in when it answers', async t => {
+  const input = new PassThrough(), output = new PassThrough()
+  const fast = { deviceId: 'fast', name: 'HOME-PC', platform: 'win32', online: true }
+  const slow = { deviceId: 'slow', name: 'gcp-tw', platform: 'linux', online: true }
+  let answerSlow
+  const slowAnswered = new Promise(resolve => { answerSlow = resolve })
+  const controller = {
+    // As the SDK does: in-time descriptions in the list, a late one through onDescribed when it comes.
+    devices: async ({ describeTimeoutMs, onDescribed } = {}) => {
+      assert.ok(describeTimeoutMs <= 1_500, 'the list asks for the descriptions within its budget')
+      onDescribed?.({ ...fast, describe: describe('fast_tool') })
+      void slowAnswered.then(() => onDescribed?.({ ...slow, describe: describe('slow_tool') }))
+      await delay(describeTimeoutMs)
+      return [{ ...fast, describe: describe('fast_tool') }, { ...slow, describeError: 'The device did not describe itself in time' }]
+    },
+    tools: async deviceId => ({ tools: [tool('computer'), tool(deviceId === 'fast' ? 'fast_tool' : 'slow_tool')] }),
+    resolve: async name => name === 'HOME-PC' ? fast : slow, call: async () => ({}),
+  }
+  const served = serveLocalMcp({ controller, version: 'test', preview: { open: async () => ({}) }, input, output })
+  t.after(() => { input.end(); return served })
+  const { request, notes } = client(input, output)
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } })
+  await request('tools/list', {})
+
+  const started = performance.now()
+  const listed = await request('tools/call', { name: 'link_devices', arguments: { refresh: true } })
+  const took = performance.now() - started
+  assert.ok(took < 2_500, `answered in ${Math.round(took)} ms`)
+  assert.match(listed.result.content[0].text, /HOME-PC/)
+  assert.doesNotMatch(listed.result.content[0].text, /gcp-tw \(linux/)
+  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_fast_tool'))
+
+  // The slow computer answers later: it joins the list behind, and the Agent is told the tools changed.
+  const before = notes.filter(note => note === 'notifications/tools/list_changed').length
+  answerSlow()
+  for (let i = 0; i < 40 && notes.filter(note => note === 'notifications/tools/list_changed').length === before; i++) await delay(25)
+  assert.ok(notes.filter(note => note === 'notifications/tools/list_changed').length > before, 'told the tools changed')
+  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_slow_tool'))
+  assert.match((await request('tools/call', { name: 'link_devices', arguments: {} })).result.content[0].text, /gcp-tw \(linux/)
+})
+
+test('a computer whose tool list does not come in time keeps the tools it offered last time', async t => {
+  const input = new PassThrough(), output = new PassThrough()
+  const pc = { deviceId: 'pc', name: 'HOME-PC', platform: 'win32', online: true, describe: describe('pc_tool') }
+  let stall = false
+  const controller = {
+    devices: async () => [pc],
+    tools: async () => { if (stall) await new Promise(() => {}); return { tools: [tool('computer'), tool('pc_tool')] } },
+    resolve: async () => pc, call: async () => ({}),
+  }
+  const served = serveLocalMcp({ controller, version: 'test', preview: { open: async () => ({}) }, input, output })
+  t.after(() => { input.end(); return served })
+  const { request } = client(input, output)
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } })
+  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_pc_tool'))
+  stall = true
+  await delay(5_100) // past the gap between Server lookups
+  const started = performance.now()
+  await request('tools/call', { name: 'link_devices', arguments: { refresh: true } })
+  assert.ok(performance.now() - started < 2_500)
+  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_pc_tool'), 'kept from last time')
+})
