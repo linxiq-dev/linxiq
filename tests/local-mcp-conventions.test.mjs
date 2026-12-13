@@ -15,12 +15,12 @@ function serve(t, controller, options = {}) {
   return request
 }
 
-const BRIEF = { text: '- 通用：付款、发布、删除前先问我\n- 任务：小红书依依号 → HOME-PC/Agent·小红书', more: 2, count: 6, pending: 1,
-  purposes: { 'computer:HOME-PC': ['主力机：短视频、小红书、Unity'], 'browser:HOME-PC/Edge': ['已登录 X：查 X 用它'] } }
+const BRIEF = { text: '- 通用：付款、发布、删除前先问我\n- 任务：小红书依依号 → TOWER-PC/Agent·小红书', more: 2, count: 6, pending: 1,
+  purposes: { 'computer:TOWER-PC': ['主力机：短视频、小红书、Unity'], 'browser:TOWER-PC/Edge': ['已登录 X：查 X 用它'] } }
 
 function account() {
   const calls = { conventions: [], here: [] }
-  const home = { deviceId: 'home-id', name: 'HOME-PC', platform: 'win32', online: true,
+  const home = { deviceId: 'home-id', name: 'TOWER-PC', platform: 'win32', online: true,
     describe: { product: 'linxiq', machineId: 'machine-home', appVersion: '0.10.22', connectors: [{ type: 'computer', tools: ['computer'] }],
       system: { os: 'Windows 11 Pro', memoryGB: 32, gpus: ['NVIDIA GeForce RTX 3060 Laptop GPU'], cpu: '12th Gen Intel(R) Core(TM) i7-12700H' },
       browsers: [{ id: 'edge-default', connector: 'browser:edge-default', brand: 'edge', profile: 'Default', name: 'Edge', tools: ['browser'] }], conventions: BRIEF } }
@@ -34,7 +34,7 @@ function account() {
     call: async () => ({ content: [{ type: 'text', text: '{}' }] }),
     conventions: async (deviceId, params) => {
       calls.conventions.push({ deviceId, params })
-      if (params.action === 'get') return { device: 'HOME-PC', doc: { entries: { a1: { id: 'a1', scope: 'general', text: '付款、发布、删除前先问我' }, a2: { id: 'a2', scope: 'task', text: '旧的', deleted: true } },
+      if (params.action === 'get') return { device: 'TOWER-PC', doc: { entries: { a1: { id: 'a1', scope: 'general', text: '付款、发布、删除前先问我' }, a2: { id: 'a2', scope: 'task', text: '旧的', deleted: true } },
         proposals: { p1: { id: 'p1', by: 'Codex', change: { kind: 'add', scope: 'task', text: '渲染 → 26 主机' } } } } }
       return { outcome: 'pending', proposal: { id: 'p2' } }
     },
@@ -48,10 +48,10 @@ test('link_devices tells what each computer is, what it and its browsers are for
   const init = await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } })
   assert.match(init.result.instructions, /账号记事本/)
   const text = (await request('tools/call', { name: 'link_devices', arguments: {} })).result.content[0].text
-  assert.match(text, /^HOME-PC \(win32, online\): computer\[computer\]\n  system: Windows 11 Pro · 32 GB · NVIDIA GeForce RTX 3060 Laptop GPU · 12th Gen Intel\(R\) Core\(TM\) i7-12700H\n  用途：主力机：短视频、小红书、Unity$/m)
-  assert.match(text, /^HOME-PC\/Edge \(browser, online\): browser\[browser\]\n  用途：已登录 X：查 X 用它$/m)
+  assert.match(text, /^TOWER-PC \(win32, online\): computer\[computer\]\n  system: Windows 11 Pro · 32 GB · NVIDIA GeForce RTX 3060 Laptop GPU · 12th Gen Intel\(R\) Core\(TM\) i7-12700H\n  用途：主力机：短视频、小红书、Unity$/m)
+  assert.match(text, /^TOWER-PC\/Edge \(browser, online\): browser\[browser\]\n  用途：已登录 X：查 X 用它$/m)
   assert.match(text, /^  system: macOS 26\.5\.2 · 16 GB · Apple M1 Pro$/m)
-  assert.match(text, /账号记事本 \(the account notebook, from HOME-PC;[^\n]*\n- 通用：付款、发布、删除前先问我\n- 任务：小红书依依号 → HOME-PC\/Agent·小红书\n\(2 more: link_conventions read\)\n1 proposal\(s\) wait/)
+  assert.match(text, /账号记事本 \(the account notebook, from TOWER-PC;[^\n]*\n- 通用：付款、发布、删除前先问我\n- 任务：小红书依依号 → TOWER-PC\/Agent·小红书\n\(2 more: link_conventions read\)\n1 proposal\(s\) wait/)
 })
 
 test("the conventions come from the Agent's own computer, else from the one that has the most", async t => {
@@ -59,7 +59,7 @@ test("the conventions come from the Agent's own computer, else from the one that
   const request = serve(t, controller, { masterId: 'machine-mac' })
   assert.match((await request('tools/call', { name: 'link_devices', arguments: {} })).result.content[0].text, /from MacBook;[^\n]*\n- 通用：旧的一份/)
   const other = serve(t, account().controller, { masterId: 'not-a-computer' })
-  assert.match((await other('tools/call', { name: 'link_devices', arguments: {} })).result.content[0].text, /from HOME-PC;/)
+  assert.match((await other('tools/call', { name: 'link_devices', arguments: {} })).result.content[0].text, /from TOWER-PC;/)
 })
 
 test('link_conventions reads them all and proposes a change: to the linxiq here first, else to a computer online', async t => {
@@ -67,11 +67,11 @@ test('link_conventions reads them all and proposes a change: to the linxiq here 
   const request = serve(t, controller, { masterId: 'machine-home' })
   await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codex', version: '1' } })
   const read = (await request('tools/call', { name: 'link_conventions', arguments: { action: 'read' } })).result.content[0].text
-  assert.match(read, /^账号记事本 from HOME-PC \(1\):\n- \[a1\] general: 付款、发布、删除前先问我\nWaiting for the person:\n- \(add\) task: 渲染 → 26 主机 — Codex$/)
+  assert.match(read, /^账号记事本 from TOWER-PC \(1\):\n- \[a1\] general: 付款、发布、删除前先问我\nWaiting for the person:\n- \(add\) task: 渲染 → 26 主机 — Codex$/)
   // No linxiq here: the proposal goes to the computer the conventions come from, and waits for the person.
-  let reply = (await request('tools/call', { name: 'link_conventions', arguments: { action: 'propose', scope: 'task', text: 'X 的查询 → HOME-PC/Edge', reason: '用户说的' } })).result
+  let reply = (await request('tools/call', { name: 'link_conventions', arguments: { action: 'propose', scope: 'task', text: 'X 的查询 → TOWER-PC/Edge', reason: '用户说的' } })).result
   assert.match(reply.content[0].text, /^Proposed; the person is asked on their account \(the web's 权限 page opens in their browser\)/)
-  assert.deepEqual(calls.conventions.at(-1), { deviceId: 'home-id', params: { action: 'propose', change: { kind: 'add', scope: 'task', text: 'X 的查询 → HOME-PC/Edge' }, reason: '用户说的', by: 'Codex' } })
+  assert.deepEqual(calls.conventions.at(-1), { deviceId: 'home-id', params: { action: 'propose', change: { kind: 'add', scope: 'task', text: 'X 的查询 → TOWER-PC/Edge' }, reason: '用户说的', by: 'Codex' } })
   // The linxiq here takes it (and asks the person on the account at once); one already allowed is in effect.
   controller.proposeHere = async asked => { calls.here.push(asked); return { outcome: 'approved', entry: { scope: 'general', text: '发消息前也先问我' } } }
   reply = (await request('tools/call', { name: 'link_conventions', arguments: { action: 'propose', id: 'a1', text: '发消息前也先问我' } })).result

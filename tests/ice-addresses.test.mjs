@@ -3,7 +3,7 @@ import test from 'node:test'
 import { createIceAddresses } from '../products/linxiq-computer/ice-addresses.js'
 
 const nic = (address, netmask, mac, internal = false) => [{ address, netmask, mac, family: 'IPv4', internal }]
-// HOME-PC as it is: a wired LAN, Wi-Fi on the same LAN, Hyper-V, VMware and two tunnels named by their own apps.
+// TOWER-PC as it is: a wired LAN, Wi-Fi on the same LAN, Hyper-V, VMware and two tunnels named by their own apps.
 const windows = {
   Tailscale: nic('100.74.113.25', '255.255.255.255', '00:00:00:00:00:00'),
   NodeBabyLink: nic('10.222.222.1', '255.255.255.255', '00:00:00:00:00:00'),

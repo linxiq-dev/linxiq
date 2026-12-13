@@ -5,7 +5,8 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 const repositoryRoot = fileURLToPath(new URL('..', import.meta.url))
 
-const skipped = new Set(['.git', '.local', 'node_modules', '.artifacts', 'coverage'])
+// target: Cargo's build output (ignored by git; it names this machine's paths).
+const skipped = new Set(['.git', '.local', 'node_modules', '.artifacts', 'coverage', 'target'])
 const files = []
 function walk(directory) {
   for (const item of readdirSync(directory, { withFileTypes: true })) {
@@ -31,6 +32,9 @@ for (const file of files) {
     || /(?:Bearer\s+|\btoken:\s+)[A-Za-z0-9_-]{32,}/.test(text)) {
     throw new Error(`Possible committed credential: ${relative(repositoryRoot, file)} (value withheld)`)
   }
-  if (/\/home\/kairos\//.test(text)) throw new Error(`Machine-specific path: ${relative(repositoryRoot, file)}`)
+  // A person's own home folder (this repository is public): examples use /Users/me, /home/me or /home/u.
+  for (const [, user] of text.matchAll(/\/(?:home|Users)\/([a-z][a-z0-9_.-]*)\//g)) {
+    if (!['me', 'u'].includes(user)) throw new Error(`Machine-specific path: ${relative(repositoryRoot, file)}`)
+  }
 }
 console.log(`Checked ${modules} JavaScript modules and ${files.length} repository files.`)

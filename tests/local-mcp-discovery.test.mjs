@@ -27,7 +27,7 @@ const tool = name => ({ name, description: `On ${name}.`, inputSchema: { type: '
 
 test('link_devices answers within its budget while a computer is still connecting, and takes it in when it answers', async t => {
   const input = new PassThrough(), output = new PassThrough()
-  const fast = { deviceId: 'fast', name: 'HOME-PC', platform: 'win32', online: true }
+  const fast = { deviceId: 'fast', name: 'TOWER-PC', platform: 'win32', online: true }
   const slow = { deviceId: 'slow', name: 'gcp-tw', platform: 'linux', online: true }
   let answerSlow
   const slowAnswered = new Promise(resolve => { answerSlow = resolve })
@@ -41,7 +41,7 @@ test('link_devices answers within its budget while a computer is still connectin
       return [{ ...fast, describe: describe('fast_tool') }, { ...slow, describeError: 'The device did not describe itself in time' }]
     },
     tools: async deviceId => ({ tools: [tool('computer'), tool(deviceId === 'fast' ? 'fast_tool' : 'slow_tool')] }),
-    resolve: async name => name === 'HOME-PC' ? fast : slow, call: async () => ({}),
+    resolve: async name => name === 'TOWER-PC' ? fast : slow, call: async () => ({}),
   }
   const served = serveLocalMcp({ controller, version: 'test', preview: { open: async () => ({}) }, input, output })
   t.after(() => { input.end(); return served })
@@ -53,7 +53,7 @@ test('link_devices answers within its budget while a computer is still connectin
   const listed = await request('tools/call', { name: 'link_devices', arguments: { refresh: true } })
   const took = performance.now() - started
   assert.ok(took < 2_500, `answered in ${Math.round(took)} ms`)
-  assert.match(listed.result.content[0].text, /HOME-PC/)
+  assert.match(listed.result.content[0].text, /TOWER-PC/)
   assert.doesNotMatch(listed.result.content[0].text, /gcp-tw \(linux/)
   assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_fast_tool'))
 
@@ -68,7 +68,7 @@ test('link_devices answers within its budget while a computer is still connectin
 
 test('a computer whose tool list does not come in time keeps the tools it offered last time', async t => {
   const input = new PassThrough(), output = new PassThrough()
-  const pc = { deviceId: 'pc', name: 'HOME-PC', platform: 'win32', online: true, describe: describe('pc_tool') }
+  const pc = { deviceId: 'pc', name: 'TOWER-PC', platform: 'win32', online: true, describe: describe('pc_tool') }
   let stall = false
   const controller = {
     devices: async () => [pc],

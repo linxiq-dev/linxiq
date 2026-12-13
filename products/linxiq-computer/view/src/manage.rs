@@ -957,15 +957,15 @@ mod tests {
                     { "deviceId": "m", "label": "灵栖", "online": true, "own": true },
                     { "deviceId": "c", "label": "Codex", "online": false, "lastSeenAt": 1 }],
                   "share": { "deviceId": "m", "organizations": [] } },
-                { "name": "HOME-PC", "online": true, "platform": "Windows", "clients": [
+                { "name": "TOWER-PC", "online": true, "platform": "Windows", "clients": [
                     { "deviceId": "h", "label": "灵栖", "online": true }],
                   "share": { "deviceId": "h", "organizations": [{ "organizationId": "org", "organizationName": "设计组",
                     "permissions": { "mode": "control", "files": true, "commands": false, "agents": false } }] } }] });
         let shown = texts(state, "clients", 520.0);
-        for expected in ["2 台设备 · 3 个客户端", "MacBook", "本机", "Codex", "HOME-PC", "设计组 · 可控制", "确认账号密码", "退出登录", "共享到组织"] {
+        for expected in ["2 台设备 · 3 个客户端", "MacBook", "本机", "Codex", "TOWER-PC", "设计组 · 可控制", "确认账号密码", "退出登录", "共享到组织"] {
             assert!(shown.iter().any(|text| text == expected), "missing {expected}: {shown:?}");
         }
-        // Codex and HOME-PC sign out here; this computer's own linxiq goes to the account page to sign out.
+        // Codex and TOWER-PC sign out here; this computer's own linxiq goes to the account page to sign out.
         assert_eq!(shown.iter().filter(|text| *text == "退出登录").count(), 3);
     }
 
@@ -974,10 +974,10 @@ mod tests {
         let organizations = json!({ "type": "state", "selected": "org",
             "organizations": [{ "id": "org", "name": "设计组", "role": "admin", "memberCount": 2, "deviceCount": 1 }],
             "detail": { "name": "设计组", "role": "admin", "members": [{ "email": "a@example.test", "role": "admin" }, { "email": "b@example.test", "role": "member" }],
-                "devices": [{ "name": "wtgeo-pc", "online": true, "owner": "b@example.test", "permissions": { "mode": "view" } }] },
+                "devices": [{ "name": "LAB-PC", "online": true, "owner": "b@example.test", "permissions": { "mode": "view" } }] },
             "computers": [{ "name": "MacBook", "self": true, "deviceId": "m", "organizations": [] }] });
         let shown = texts(organizations, "organizations", 520.0);
-        for expected in ["设计组", "管理员", "2 位成员 · 1 台共享设备", "a@example.test", "wtgeo-pc", "· b@example.test", "仅查看", "MacBook", "本机", "未共享", "共享", "生成邀请链接", "退出组织"] {
+        for expected in ["设计组", "管理员", "2 位成员 · 1 台共享设备", "a@example.test", "LAB-PC", "· b@example.test", "仅查看", "MacBook", "本机", "未共享", "共享", "生成邀请链接", "退出组织"] {
             assert!(shown.iter().any(|text| text == expected), "missing {expected}: {shown:?}");
         }
         let invites = json!({ "type": "state", "limit": 10, "signupUrl": "https://remote.example.test/app/signup",

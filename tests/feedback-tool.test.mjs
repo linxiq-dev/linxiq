@@ -7,7 +7,7 @@ import { callFeedback, feedbackLine } from '../products/linxiq-computer/feedback
 
 function server() {
   const sent = []
-  const items = [{ id: 'f2', at: Date.parse('2026-12-12T08:00:00Z'), by: { kind: 'agent', name: 'HOME-PC 上的 Codex' }, kind: 'problem', title: 'link_command 超时', area: 'link_command', status: 'done', reply: 'rc.32 已修' },
+  const items = [{ id: 'f2', at: Date.parse('2026-12-12T08:00:00Z'), by: { kind: 'agent', name: 'TOWER-PC 上的 Codex' }, kind: 'problem', title: 'link_command 超时', area: 'link_command', status: 'done', reply: 'rc.32 已修' },
     { id: 'f1', at: Date.parse('2026-12-11T08:00:00Z'), by: { kind: 'agent', name: 'MacBook 上的 Claude Code' }, kind: 'suggestion', title: '设备按最近使用排序', status: 'new' }]
   const request = async (method, path, body) => {
     sent.push({ method, path, body })
@@ -43,7 +43,7 @@ test('反馈工具：list 列出本账号的反馈、状态和回复', async () 
   const { request } = server()
   const text = (await callFeedback({ action: 'list' }, { request })).content[0].text
   assert.match(text, /^This account's feedback \(2, newest first\):/)
-  assert.match(text, /\[已解决\] problem: link_command 超时 \(2026-12-12, HOME-PC 上的 Codex, link_command\)\n {2}回复：rc\.32 已修/)
+  assert.match(text, /\[已解决\] problem: link_command 超时 \(2026-12-12, TOWER-PC 上的 Codex, link_command\)\n {2}回复：rc\.32 已修/)
   assert.match(text, /\[未读\] suggestion: 设备按最近使用排序/)
   assert.equal(feedbackLine({ at: 0, kind: 'other', title: 't', status: 'seen' }), '- [已看] other: t (1970-01-01)')
 })

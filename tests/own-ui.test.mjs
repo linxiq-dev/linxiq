@@ -48,8 +48,8 @@ test('whole-screen input waits while a window of linxiq is on screen, not while 
 })
 
 test("the extension refuses linxiq's own pages to an Agent's session", () => {
-  const rule = { hosts: ['121.41.121.29', 'linxiq.cn', 'www.linxiq.cn'], paths: ['/app'] }
-  for (const url of ['https://linxiq.cn:20443/app/authorize?code=ABCD-EFGH', 'https://121.41.121.29:20443/app', 'https://www.linxiq.cn/app/remote', 'https://LINXIQ.CN/app/'])
+  const rule = { hosts: ['203.0.113.29', 'linxiq.cn', 'www.linxiq.cn'], paths: ['/app'] }
+  for (const url of ['https://linxiq.cn:20443/app/authorize?code=ABCD-EFGH', 'https://203.0.113.29:20443/app', 'https://www.linxiq.cn/app/remote', 'https://LINXIQ.CN/app/'])
     assert.equal(protectedPage(url, rule), true, url)
   for (const url of ['https://linxiq.cn/', 'https://linxiq.cn/posts/app', 'https://linxiq.cn/application', 'https://example.com/app', 'not a url'])
     assert.equal(protectedPage(url, rule), false, url)
@@ -61,8 +61,8 @@ test("linxiq's own sites are always among the pages refused, also when a call na
   for (const url of ['https://linxiq.cn:20443/app/services', 'https://linxiq.com/app/test', 'https://www.linxiq.cn/app']) assert.equal(protectedPage(url, none), true, url)
   assert.equal(protectedPage('https://linxiq.cn/blog', none), false)
   // A computer that reaches its Server by IP names that host too; linxiq's sites stay in the rule.
-  const named = ruleOf({ hosts: ['121.41.121.29'], paths: ['/app'] })
-  assert.equal(protectedPage('https://121.41.121.29:20443/app/login', named), true)
+  const named = ruleOf({ hosts: ['203.0.113.29'], paths: ['/app'] })
+  assert.equal(protectedPage('https://203.0.113.29:20443/app/login', named), true)
   assert.equal(protectedPage('https://linxiq.cn:20443/app/authorize?code=X', named), true)
   // An empty rule (an older linxiq relaxing it for a service link) cannot take linxiq's sites out.
   assert.equal(protectedPage('https://linxiq.cn:20443/app/services', ruleOf({ hosts: [], paths: [] })), true)

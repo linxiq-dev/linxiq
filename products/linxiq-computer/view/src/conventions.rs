@@ -25,7 +25,7 @@ pub struct Conventions {
     saving: bool,
 }
 
-/// "通用偏好", "任务去哪", "电脑 HOME-PC", "浏览器 HOME-PC/Edge".
+/// "通用偏好", "任务去哪", "电脑 TOWER-PC", "浏览器 TOWER-PC/Edge".
 fn scope_label(scope: &str) -> String {
     if let Some(name) = scope.strip_prefix("computer:") { return format!("电脑 {name}") }
     if let Some(name) = scope.strip_prefix("browser:") { return format!("浏览器 {name}") }
@@ -160,7 +160,7 @@ impl Conventions {
                     egui::ComboBox::new("convention_kind", "类别").selected_text(KINDS[self.kind].1).show_ui(ui, |ui| {
                         for (index, (_, label)) in KINDS.iter().enumerate() { ui.selectable_value(&mut self.kind, index, *label); }
                     });
-                    let hint = match KINDS[self.kind].0 { "computer" => Some("电脑名，比如 HOME-PC"), "browser" => Some("电脑/浏览器，比如 HOME-PC/Edge"), _ => None };
+                    let hint = match KINDS[self.kind].0 { "computer" => Some("电脑名，比如 TOWER-PC"), "browser" => Some("电脑/浏览器，比如 TOWER-PC/Edge"), _ => None };
                     if let Some(hint) = hint { panel::field(ui, &mut self.target, hint, 180.0, false, can && !busy); }
                 });
                 line(ui, 40.0, |ui| {

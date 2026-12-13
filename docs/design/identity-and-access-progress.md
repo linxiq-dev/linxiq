@@ -34,7 +34,7 @@
 
 ## 已上杭州，客户端 rc.29 已打包（12-12）
 
-用户 12-11 说除了“用 claude.ai、ChatGPT 实际接一遍”之外都做完。12-12 服务端（linxiq-remote 3abf3cd）和 Worker（断言带调用者）已部署到杭州；客户端 rc.29（linxiq bce7de0，SDK 0.1.1-rc.13）已打包：Mac DMG 4d9d33a5…（自建证书签名已核对），Windows 安装包 f2a5a84b…，Agent 包 1627a01f…；12-12 已装 MacBook、HOME-PC，实测后已发首页和 Windows 自动更新（外网下载校验一致）。装后实测：两台的访问令牌都绑上了 DPoP（Mac 上 Claude Code 的身份也是），老客户端的令牌照旧能用；HOME-PC 上报了 Agent 的远程命令和 MacBook 对它服务的调用（服务卡片的数据有了）；Mac 客户端启动后没有新报错。实测发现服务端不认 stdio MCP 的 stdio://localhost/<哈希> 地址（发布被拒 INVALID_MESSAGE；客户端测试用的是假服务器），linxiq-remote 6fb0baa 已修并部署到杭州。之后实测经 Cloudflare 的整条链路：MacBook 用命令发布官方文件系统 MCP（只开放一个临时目录），HOME-PC 经 Cloudflare 调它：握手、读文件通过，越界读取被拒，结束会话后 Mac 上的进程清掉；操作记录里有发布、MacBook 上报 HOME-PC 调用 5 次、移除；移除后地址 404。托盘“权限”页和服务卡片要本人打开看（灵栖界面对 Agent 不可操作）。部署后实测：rc.28 的电脑经新 Worker 调服务正常；杭州的设备授权接口发码、轮询正常。
+用户 12-11 说除了“用 claude.ai、ChatGPT 实际接一遍”之外都做完。12-12 服务端（linxiq-remote 3abf3cd）和 Worker（断言带调用者）已部署到杭州；客户端 rc.29（linxiq bce7de0，SDK 0.1.1-rc.13）已打包：Mac DMG 4d9d33a5…（自建证书签名已核对），Windows 安装包 f2a5a84b…，Agent 包 1627a01f…；12-12 已装 MacBook、TOWER-PC，实测后已发首页和 Windows 自动更新（外网下载校验一致）。装后实测：两台的访问令牌都绑上了 DPoP（Mac 上 Claude Code 的身份也是），老客户端的令牌照旧能用；TOWER-PC 上报了 Agent 的远程命令和 MacBook 对它服务的调用（服务卡片的数据有了）；Mac 客户端启动后没有新报错。实测发现服务端不认 stdio MCP 的 stdio://localhost/<哈希> 地址（发布被拒 INVALID_MESSAGE；客户端测试用的是假服务器），linxiq-remote 6fb0baa 已修并部署到杭州。之后实测经 Cloudflare 的整条链路：MacBook 用命令发布官方文件系统 MCP（只开放一个临时目录），TOWER-PC 经 Cloudflare 调它：握手、读文件通过，越界读取被拒，结束会话后 Mac 上的进程清掉；操作记录里有发布、MacBook 上报 TOWER-PC 调用 5 次、移除；移除后地址 404。托盘“权限”页和服务卡片要本人打开看（灵栖界面对 Agent 不可操作）。部署后实测：rc.28 的电脑经新 Worker 调服务正常；杭州的设备授权接口发码、轮询正常。
 
 | 内容 | 提交 | 测过的 |
 |---|---|---|
@@ -44,7 +44,7 @@
 | 统一登录：设备授权（RFC 8628）、Agent 用电脑的凭据换自己的凭据（令牌交换）、设备刷新都在 /oauth 端点，发的还是原来的设备凭据；SDK 和 `linxiq login --auth url` 在服务器支持时走它，老服务器照旧 | linxiq-remote 410e9e8；linxiq 8a177c7 | 服务端测试；SDK 对新旧两种服务器各走一遍 |
 | DPoP：带证明的刷新把访问令牌绑到进程内存里的钥匙；绑定后每个请求、令牌交换的 subject_token、连接的 hello 都要这把钥匙的新证明（一次一用、路径对、5 分钟内）。凭据文件里的令牌拿到别处用不了。多个进程共用一份凭据时各自绑定。老客户端的令牌照旧 | linxiq-remote e90342f、be031c7；linxiq 8a177c7 | 服务端测试；SDK 测试；把整套端到端连接测试打开 DPoP 再跑一遍，核实确实发生了绑定 |
 | 每台电脑自己执行的策略项：服务端签名下发（电脑固定公钥）；新 Agent 接入、Agent 用登录过的浏览器、每次远程命令、程序读协助密码或生成邀请，要本人确认时：本机弹触控 ID / Windows Hello，同时挂到账号上，别的电脑或手机一键同意或拒绝，先答复的算，两分钟没人答复就不做 | linxiq-remote d5a84bf；linxiq 148613b | 服务端和客户端测试 |
-| 新设备登录、有一步等你确认：账号里的其他电脑马上弹系统通知（Mac、Windows、Linux 各自的方式） | linxiq-remote 29eb179；linxiq c4e83ba | 测试；Windows 的气泡通知脚本在 HOME-PC 上执行成功 |
+| 新设备登录、有一步等你确认：账号里的其他电脑马上弹系统通知（Mac、Windows、Linux 各自的方式） | linxiq-remote 29eb179；linxiq c4e83ba | 测试；Windows 的气泡通知脚本在 TOWER-PC 上执行成功 |
 | 登录时自动登记确认钥匙：Mac、Windows 登录页“用触控 ID / Windows Hello 保护账号”默认勾上，登录后马上登记（会弹一次） | linxiq 6a9527a | 登录页离屏出图。**要本人在场实测** |
 | 通行密钥：网页上添加和删除（删除、添加在安全增强打开时要确认），网页用通行密钥登录，要确认的一步在网页或手机上直接用通行密钥确认 | linxiq-remote 583bd66 | 服务端用软件模拟的验证器测过注册、登录、确认和各种拒绝情况。**真机（手机 Face ID 等）要本人在场实测** |
 | 开放给云端连接器的服务也能用自己的 Authorization：存在发布它的电脑上，网关替每个访客补上 | linxiq 3fa7770 | 测试 |
@@ -55,7 +55,7 @@
 
 12-12 用户说“修复目前发现的所有问题，能通过技术手段解决的都通过技术手段解决”。逐条结果：
 
-上线和真机验证（12-12）：服务端和 Worker 已上杭州，rc.30 已装 MacBook、HOME-PC。在 HOME-PC 发布临时服务实测：发布记录写着“HOME-PC，由 Agent Claude Code 发布”（第 4 条）；从 Mac 经 Agent 调用记成那个 Agent（第 1 条）；移除后马上带令牌访问回 404（第 6 条）；HOME-PC 的刷新已绑定 TPM 钥匙（第 7 条）。Agent 名字一开始显示成主机名（“pengpengdadeMacBook-Pro 上的 Claude Code”），因为早先登记的 Agent 没有硬件 ID，已改成先看它借登录的那台电脑的设备组（linxiq-remote aa6fc44，已部署，记录里显示“MacBook 上的 Claude Code”“HOME-PC 上的 Antigravity”）。Mac 自我更新的准备步骤（挂载、验签、比对证书、拷到旁边）用真的 rc.30 DMG 在这台 Mac 上演练通过。
+上线和真机验证（12-12）：服务端和 Worker 已上杭州，rc.30 已装 MacBook、TOWER-PC。在 TOWER-PC 发布临时服务实测：发布记录写着“TOWER-PC，由 Agent Claude Code 发布”（第 4 条）；从 Mac 经 Agent 调用记成那个 Agent（第 1 条）；移除后马上带令牌访问回 404（第 6 条）；TOWER-PC 的刷新已绑定 TPM 钥匙（第 7 条）。Agent 名字一开始显示成主机名（“<用户名>deMacBook-Pro 上的 Claude Code”），因为早先登记的 Agent 没有硬件 ID，已改成先看它借登录的那台电脑的设备组（linxiq-remote aa6fc44，已部署，记录里显示“MacBook 上的 Claude Code”“TOWER-PC 上的 Antigravity”）。Mac 自我更新的准备步骤（挂载、验签、比对证书、拷到旁边）用真的 rc.30 DMG 在这台 Mac 上演练通过。
 rc.30 已发首页和 Windows 自动更新（外网下载校验一致）。gcp-tw、gcp-free 用 host.sh 升到 rc.30 并装上定时升级；在 gcp-tw 上把记下的版本改回 rc.29 实测定时升级：重新下载、核对、替换、重启服务都通过。实测中发现 host.sh 把“连着的主控”也算成有人在用（Agent 一直连着，等于永远不升级），已改成和运行时一样只看正在操作、看屏幕、跑任务（linxiq f4d99f4），并替换了首页 rc.30 的 host.sh 和 SHA256SUMS。Home-WSL（用户级安装、systemd --user）手动升到 rc.30，此后由运行时自己更新；邮箱管家恢复在线。
 
 | # | 问题 | 结果 | 提交 |
@@ -70,10 +70,10 @@ rc.30 已发首页和 Windows 自动更新（外网下载校验一致）。gcp-t
 | 8 | 客户端测试用假服务器 | 已补：契约测试让 linxiq 自己的模块直接对真服务端跑（发布网页应用和 stdio 命令、替 Agent 调服务、收窄 Agent、新设备通知、一键确认） | linxiq-remote 60d4e66 |
 | 9 | Cloudflare 上限没核实 | 已核实：linxiq.com 是 2026-11-27 建的免费域名，DNS 记录上限 **200 条**（不是 1000），现在用了 16 条；隧道每个账户 1000 条，现在 9 条。已加回收：一周没发布服务的电脑交回隧道和 DNS 记录，再发布时重建。以后电脑多了，要么升级 Pro（3500 条），要么用 Tunnels for Platforms | linxiq-remote 3ad7233 |
 | 10～13 | 收窄 Agent、一键确认、新设备通知、统一登录没在真机测 | 10、11、12 由契约测试在真服务端上覆盖（统一登录、Authorization 原有测试覆盖）；在真账号上实测要改账号设置或登录新设备，需要本人在场或一个测试账号 | 同 8 |
-| 14 | 服务自带 Authorization 没在真机测 | 已实测（12-12）：HOME-PC 发布带测试密钥的服务，Mac 调用时应用收到的就是这个密钥（访客自己带的 Authorization 也被换成它），灵栖的令牌和断言都没传到应用；服务列表只显示“有”；服务器的数据和日志里都没有这个密钥 | — |
+| 14 | 服务自带 Authorization 没在真机测 | 已实测（12-12）：TOWER-PC 发布带测试密钥的服务，Mac 调用时应用收到的就是这个密钥（访客自己带的 Authorization 也被换成它），灵栖的令牌和断言都没传到应用；服务列表只显示“有”；服务器的数据和日志里都没有这个密钥 | — |
 | 3（续） | Linux 自动更新的真机验证 | rc.31 发首页后：gcp-tw、gcp-free 的定时升级（手动触发）都从 rc.30 自己升到 rc.31；Home-WSL（用户级安装）没人动，运行时自己下载、核对、换掉目录、退出后由 systemd 拉起，约 10 分钟内升到 rc.31，邮箱管家照常在线。Mac 换 app 那一步要等下一个版本 | — |
-| 21 | Agent 移除服务记成“你” | 已修并实测：电脑移除时说明是谁（Agent、命令行），记录照此写；没说的还是“你”。服务端已上杭州，rc.31 装在 MacBook、HOME-PC 上，HOME-PC 由 Agent 发布再移除的服务两条记录都写着“Agent Claude Code”。rc.31 未发首页 | linxiq-remote cde784e；linxiq 0ee7a85 |
-| 22 | Agent 一直报 SERVER_CREDENTIALS_BUSY | 12-12 在 HOME-PC 的 Codex 上发现：某个 Agent 进程刷新凭据到一半被关掉，刷新锁留了下来；锁设计成永远不抢，此后这个 Agent 的每个新进程都等满 15 秒报忙，“重新登录”也救不了。DPoP 以后每个新进程一启动就刷新一次（Windows 还要 TPM 签名），Codex 又是每个对话、子代理各起一个进程，所以更容易撞上。已修：锁里记下持有进程，持有者已经退出或者持有超过 60 秒就接手，按文件逐个接手，几个进程同时接手也不会删掉别人刚拿的锁；锁忙改为可重试，不再当成登录失效、不再停掉重连；`linxiq mcp` 和命令行退出前最多等 5 秒，让正在做的刷新做完。现场的残留锁已删，Codex 恢复；rc.32 带上 | linxiq-remote 1f0030f（SDK rc.14） |
+| 21 | Agent 移除服务记成“你” | 已修并实测：电脑移除时说明是谁（Agent、命令行），记录照此写；没说的还是“你”。服务端已上杭州，rc.31 装在 MacBook、TOWER-PC 上，TOWER-PC 由 Agent 发布再移除的服务两条记录都写着“Agent Claude Code”。rc.31 未发首页 | linxiq-remote cde784e；linxiq 0ee7a85 |
+| 22 | Agent 一直报 SERVER_CREDENTIALS_BUSY | 12-12 在 TOWER-PC 的 Codex 上发现：某个 Agent 进程刷新凭据到一半被关掉，刷新锁留了下来；锁设计成永远不抢，此后这个 Agent 的每个新进程都等满 15 秒报忙，“重新登录”也救不了。DPoP 以后每个新进程一启动就刷新一次（Windows 还要 TPM 签名），Codex 又是每个对话、子代理各起一个进程，所以更容易撞上。已修：锁里记下持有进程，持有者已经退出或者持有超过 60 秒就接手，按文件逐个接手，几个进程同时接手也不会删掉别人刚拿的锁；锁忙改为可重试，不再当成登录失效、不再停掉重连；`linxiq mcp` 和命令行退出前最多等 5 秒，让正在做的刷新做完。现场的残留锁已删，Codex 恢复；rc.32 带上 | linxiq-remote 1f0030f（SDK rc.14） |
 | 15、16 | 托盘界面、触控 ID / 通行密钥 | 要本人 | — |
 | 17 | 用 claude.ai、ChatGPT 实际接 | 用户说先不接 | — |
 | 18 | systemd + 带密码代理 | 已实测：gcp-free 上用 systemd 跑、经要密码的代理，fetch 和 WebSocket 都通过代理并认证成功，错密码被拒；守护进程把代理只放在内存里、带着重启由原有测试覆盖 | — |

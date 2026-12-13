@@ -10,8 +10,8 @@ import { createDesktopRecents } from '../products/linxiq-computer/desktop-window
 
 test('only the selected offline registration is removed, regardless of duplicate names', async () => {
   const rows = [
-    { name: 'HOME-PC', deviceId: 'new', platform: 'win32', online: true },
-    { name: 'HOME-PC', deviceId: 'old', platform: 'win32', online: false },
+    { name: 'TOWER-PC', deviceId: 'new', platform: 'win32', online: true },
+    { name: 'TOWER-PC', deviceId: 'old', platform: 'win32', online: false },
     { name: 'shared', deviceId: 'shared', platform: 'win32', online: false, organizationShare: {} },
     { name: 'this machine', deviceId: 'application', endpointId: 'self', platform: 'darwin', online: false },
   ]

@@ -113,7 +113,7 @@ export function summaryFor(doc, limit = 3000) {
   return { text: text.trimEnd(), more: lines.length - shown }
 }
 
-/** Purposes by computer and by browser: { 'computer:HOME-PC': ['…'], 'browser:HOME-PC/Edge': ['…'] }. */
+/** Purposes by computer and by browser: { 'computer:TOWER-PC': ['…'], 'browser:TOWER-PC/Edge': ['…'] }. */
 export function purposes(doc) {
   const out = {}
   for (const entry of liveEntries(doc)) if (entry.scope.startsWith('computer:') || entry.scope.startsWith('browser:')) (out[entry.scope] ??= []).push(entry.text)

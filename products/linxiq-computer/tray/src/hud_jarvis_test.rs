@@ -262,9 +262,9 @@ fn composed_jarvis_button_dispatches_through_webview_mouse_input() {
         let decision=until(&mut view,&scene,||events.try_recv().ok());
         assert_eq!(decision["method"],"taskUiAction");assert_eq!(decision["payload"]["node"],"keep");
         scene["session"]["conversations"] = json!([]);
-        scene["session"]["remoteController"] = json!({"deviceId":"home","name":"HOME-PC"});
+        scene["session"]["remoteController"] = json!({"deviceId":"home","name":"TOWER-PC"});
         scene["session"]["watchers"] = json!([
-            {"deviceId":"home","source":"desktop","name":"HOME-PC","mode":"view"}
+            {"deviceId":"home","source":"desktop","name":"TOWER-PC","mode":"view"}
         ]);
         let read_panel = "(()=>{const p=document.querySelector('.conversation-panel');return p&&{passive:getComputedStyle(p).pointerEvents,text:p.textContent,devices:p.querySelectorAll('.conversation-device').length,frame:!!p.querySelector('.j-hfc-alpha')};})()";
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -283,8 +283,8 @@ fn composed_jarvis_button_dispatches_through_webview_mouse_input() {
         scene["session"]["remoteController"] = Value::Null;
         scene["session"]["local"] = json!(true);
         scene["session"]["watchers"] = json!([
-            {"deviceId":"home","source":"desktop","name":"HOME-PC","mode":"view"},
-            {"deviceId":"home","source":"desktop","name":"HOME-PC","mode":"view"}
+            {"deviceId":"home","source":"desktop","name":"TOWER-PC","mode":"view"},
+            {"deviceId":"home","source":"desktop","name":"TOWER-PC","mode":"view"}
         ]);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

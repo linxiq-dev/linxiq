@@ -14,7 +14,7 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 function fakeLink(log) {
   return {
     status: () => ({ serverUrl: 'https://remote.example' }),
-    devices: async options => { log.push(['devices', options]); return [{ deviceId: 'pc', name: 'HOME-PC' }] },
+    devices: async options => { log.push(['devices', options]); return [{ deviceId: 'pc', name: 'TOWER-PC' }] },
     resolve: async name => ({ deviceId: 'pc', name }),
     tools: async (deviceId, connector) => ({ tools: [{ name: `${connector}-tool` }] }),
     call: (deviceId, connector, name, args, options) => {
@@ -57,7 +57,7 @@ test('one link per Agent serves all its processes, with the Agent\'s own sign-in
   // Signed in again: the next call opens a link with the new sign-in.
   await proxies[0].close()
   assert.ok(log.some(entry => entry[0] === 'closed'))
-  await proxies[1].resolve('HOME-PC')
+  await proxies[1].resolve('TOWER-PC')
   assert.equal(opened.length, 2)
 })
 
@@ -67,7 +67,7 @@ test('only Agents of this computer, signed in, and a link no session uses closes
   await assert.rejects(links.handle({ agent: 'codex', home: join(base, 'elsewhere'), op: 'devices' }), /Not an Agent of this computer/)
   await assert.rejects(links.handle({ agent: '../codex', home, op: 'devices' }), /Not an Agent/)
   await assert.rejects(links.handle({ agent: 'claude', home: join(base, 'agents', 'claude'), op: 'devices' }), error => error.code === 'AGENT_NOT_SIGNED_IN')
-  await links.handle({ agent: 'codex', home, op: 'resolve', args: ['HOME-PC'] })
+  await links.handle({ agent: 'codex', home, op: 'resolve', args: ['TOWER-PC'] })
   assert.equal(links.size, 1)
   await delay(250)
   assert.equal(links.size, 0, 'idle: closed')

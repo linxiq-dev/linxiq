@@ -1,6 +1,6 @@
 ---
 name: linxiq
-description: Operate the user's computers and browsers through linxiq (灵栖) — remote control of their Windows/Mac desktop, terminal, files and browsers (with their sign-ins), on this computer or any other in their linxiq account, and one-time remote assistance on someone else's computer with a device code. Use when the user asks to do something on a computer or in a browser (远程控制, 操作电脑, 打开浏览器, 远程协助, 帮我在电脑上…, HOME-PC, MacBook), or mentions linxiq / 灵栖 / link_devices.
+description: Operate the user's computers and browsers through linxiq (灵栖) — remote control of their Windows/Mac desktop, terminal, files and browsers (with their sign-ins), on this computer or any other in their linxiq account, and one-time remote assistance on someone else's computer with a device code. Use when the user asks to do something on a computer or in a browser (远程控制, 操作电脑, 打开浏览器, 远程协助, 帮我在电脑上…, TOWER-PC, MacBook), or mentions linxiq / 灵栖 / link_devices.
 ---
 
 # linxiq (灵栖)
@@ -11,8 +11,8 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
 
 ## Start
 
-1. Call `link_devices` first. It lists the computers (`HOME-PC`), their browsers (`HOME-PC/Edge`, and Agent browsers
-   such as `HOME-PC/Agent·小红书`) and the tools each offers, and says whether Jev 增强 is on. Use the names it prints as
+1. Call `link_devices` first. It lists the computers (`TOWER-PC`), their browsers (`TOWER-PC/Edge`, and Agent browsers
+   such as `TOWER-PC/Agent·小红书`) and the tools each offers, and says whether Jev 增强 is on. Use the names it prints as
    `device`. A browser marked "not running" starts by itself when you call it. It also says what each computer is
    (`system:`), what computers and browsers are for (`用途：`), and the account notebook (账号记事本, which holds the usage
    conventions, 使用约定): which computer or browser to use for which task, the person's preferences and their servers
@@ -56,7 +56,7 @@ Besides the person's own browsers, a computer can have Agent browsers: browser p
 with sign-ins of its own (a second account of a site, a work account), named for what they are for (`Agent·小红书`).
 Several run at once, and each Agent works in a window of its own there.
 
-- The person's own accounts: their browser (`HOME-PC/Edge`). An account kept apart: the Agent browser for it.
+- The person's own accounts: their browser (`TOWER-PC/Edge`). An account kept apart: the Agent browser for it.
 - `link_browser_profiles {device: <computer>, action: "list"}` shows them. Create one (`action: "create", name`) only
   when your user wants a browser or account apart from theirs; name it for its purpose.
 - Its first sign-in is the person's: `link_browser` `handoff` with what to sign in to. Never ask for a password or code.

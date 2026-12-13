@@ -6,7 +6,7 @@ import { serveLocalMcp } from '../products/linxiq-computer/local-mcp.js'
 
 function serve(t) {
   const input = new PassThrough(), output = new PassThrough()
-  const pc = { deviceId: 'pc', name: 'HOME-PC', platform: 'win32', online: true, describe: { product: 'linxiq', appVersion: '0.10.23', connectors: [{ type: 'computer', tools: ['computer', 'command'] }] } }
+  const pc = { deviceId: 'pc', name: 'TOWER-PC', platform: 'win32', online: true, describe: { product: 'linxiq', appVersion: '0.10.23', connectors: [{ type: 'computer', tools: ['computer', 'command'] }] } }
   const sessions = []
   const controller = { devices: async () => [pc], resolve: async () => pc,
     tools: async () => ({ tools: [{ name: 'command', description: 'Command.', inputSchema: { type: 'object', properties: { command: { type: 'string' } } } }] }),
@@ -16,7 +16,7 @@ function serve(t) {
   const waiting = new Map(); let next = 1
   createInterface({ input: output }).on('line', line => { const m = JSON.parse(line); waiting.get(m.id)?.(m) })
   const request = (method, params) => new Promise(resolve => { const id = next++; waiting.set(id, resolve); input.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') })
-  const command = conversation => request('tools/call', { name: 'link_command', arguments: { device: 'HOME-PC', command: 'echo', ...(conversation ? { conversation } : {}) } })
+  const command = conversation => request('tools/call', { name: 'link_command', arguments: { device: 'TOWER-PC', command: 'echo', ...(conversation ? { conversation } : {}) } })
   return { request, command, sessions }
 }
 

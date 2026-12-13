@@ -990,7 +990,7 @@ fn preload_plugins() {
     for name in names.iter().chain(common.iter()) {
         if let Some(factory) = gst::ElementFactory::find(name) { let _ = factory.load(); }
     }
-    // The DTLS certificate: the first dtlsdec of a process generates it (about 8 ms, HOME-PC) and every later one
+    // The DTLS certificate: the first dtlsdec of a process generates it (about 8 ms, TOWER-PC) and every later one
     // shares it. Made here, applying the offer does not wait for it.
     let _ = gst::ElementFactory::make("dtlsdec").build();
 }
@@ -1031,7 +1031,7 @@ fn warm_encoder() -> Option<gst::Element> {
 
 /// Encodes two small frames on the warmed encoder's device and closes again. A stream's capture takes its first frame
 /// only once the encoder has opened its session (the caps reach it first), and NVENC's first session in a process takes
-/// about 45 ms to open (HOME-PC); the ones after it open faster.
+/// about 45 ms to open (TOWER-PC); the ones after it open faster.
 fn warm_session(encoder: &encoders::Encoder, device: Option<&gst::Context>) -> Result<()> {
     let upload = if encoder.d3d11 { "d3d11upload ! video/x-raw(memory:D3D11Memory),format=NV12 ! " } else { "" };
     let launch = format!("videotestsrc num-buffers=2 ! video/x-raw,format=NV12,width=640,height=360,framerate=30/1 ! {upload}{} ! fakesink", encoder.launch);

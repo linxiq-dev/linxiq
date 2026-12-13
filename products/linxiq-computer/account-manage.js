@@ -33,7 +33,7 @@ export const SOURCES = {
   'linxiq-browser': '浏览器扩展', 'linxiq-mobile': '灵栖 App', app: '其他应用',
 }
 const SYSTEMS = { win32: 'Windows', darwin: 'macOS', linux: 'Linux', ios: 'iOS', android: 'Android', browser: '浏览器' }
-/** A client's label: its kind, and for an Agent the name after the computer's (HOME-PC-antigravity → Agent · antigravity). */
+/** A client's label: its kind, and for an Agent the name after the computer's (TOWER-PC-antigravity → Agent · antigravity). */
 function clientLabel(item, computer) {
   // Registrations from before clients declared their source: a browser's is its extension.
   const kind = SOURCES[item.connectionSource] ?? (item.platform === 'browser' ? SOURCES['linxiq-browser'] : '客户端')

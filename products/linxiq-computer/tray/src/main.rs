@@ -621,7 +621,7 @@ fn ended_desktop_has_no_hud_even_with_stale_tasks_and_views() {
 fn the_terminal_files_and_browsers_show_like_the_desktop() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     // A command running (nothing on the screen): the HUD says who and what, the tray turns orange.
-    let status = Some(json!({ "online": true, "name": "HOME-PC", "controllers": [{"deviceId":"m", "name":"MacBook"}],
+    let status = Some(json!({ "online": true, "name": "TOWER-PC", "controllers": [{"deviceId":"m", "name":"MacBook"}],
         "desktop": { "agentActive": false, "operators": [{ "label": "Claude Code", "status": "running", "step": "运行命令 · dir", "target": {"kind": "computer"}, "at": now }] } }));
     let model = hud_model(Runtime::Running, &status);
     assert!(model.mode == hud::Mode::Agent);
@@ -631,9 +631,9 @@ fn the_terminal_files_and_browsers_show_like_the_desktop() {
     assert_eq!(shown.mark, Mark::Busy);
     assert_eq!(shown.activity, "正在被 Claude Code 操作");
     // A browser step a moment ago still shows; one long gone does not.
-    let browser = Some(json!({ "online": true, "name": "HOME-PC", "desktop": { "operators": [{ "label": "Codex", "status": "idle", "step": "打开 · example.com", "target": {"kind": "browser"}, "at": now - 5_000 }] } }));
+    let browser = Some(json!({ "online": true, "name": "TOWER-PC", "desktop": { "operators": [{ "label": "Codex", "status": "idle", "step": "打开 · example.com", "target": {"kind": "browser"}, "at": now - 5_000 }] } }));
     assert_eq!(hud_model(Runtime::Running, &browser).detail, "刚才：打开 · example.com");
-    let gone = Some(json!({ "online": true, "name": "HOME-PC", "desktop": { "operators": [{ "label": "Codex", "status": "idle", "step": "读取文件 · a.txt", "at": now - 40_000 }] } }));
+    let gone = Some(json!({ "online": true, "name": "TOWER-PC", "desktop": { "operators": [{ "label": "Codex", "status": "idle", "step": "读取文件 · a.txt", "at": now - 40_000 }] } }));
     assert!(hud_model(Runtime::Running, &gone).mode != hud::Mode::Agent || !hud_model(Runtime::Running, &gone).title.contains("正在操作"));
 }
 
@@ -643,11 +643,11 @@ fn an_assistance_shows_who_assists_and_how_to_end_it() {
     let status = Some(json!({
         "views": [{"deviceId":"g", "name":"MacBook", "source":"desktop", "mode":"view"}],
         "controllers": [{"deviceId":"g", "name":"MacBook", "authorization":"assist", "assist": {"kind":"person", "guest": true}},
-            {"deviceId":"a", "name":"HOME-PC-claude-code", "authorization":"assist", "assist": {"kind":"agent", "guest": false}}],
+            {"deviceId":"a", "name":"TOWER-PC-claude-code", "authorization":"assist", "assist": {"kind":"agent", "guest": false}}],
     }));
     let model = hud_model(Runtime::Running, &status);
     assert_eq!(model.badge, "协助中");
-    assert_eq!(model.title, "MacBook（未登录）、HOME-PC-claude-code（AI） 正在协助这台电脑");
+    assert_eq!(model.title, "MacBook（未登录）、TOWER-PC-claude-code（AI） 正在协助这台电脑");
     assert_eq!(model.buttons.len(), 1);
     assert_eq!(model.buttons[0].action, "assistEnd");
     // Operating the screen, the usual controls come with 结束协助.
@@ -680,14 +680,14 @@ fn only_viewing_shows_a_passive_hud_without_takeover() {
 #[test]
 fn human_control_and_viewing_share_the_same_hud_device() {
     let mut status = json!({
-        "desktop":{"heldBy":"HOME-PC"},
+        "desktop":{"heldBy":"TOWER-PC"},
         "views":[
-            {"deviceId":"home","name":"HOME-PC","source":"desktop","mode":"control"},
-            {"deviceId":"home","name":"HOME-PC","source":"desktop","mode":"view"}
+            {"deviceId":"home","name":"TOWER-PC","source":"desktop","mode":"control"},
+            {"deviceId":"home","name":"TOWER-PC","source":"desktop","mode":"view"}
         ]
     });
     let remote = hud_model(Runtime::Running, &Some(status.clone()));
-    assert_eq!(remote.context["remoteController"], json!({"deviceId":"home","name":"HOME-PC"}));
+    assert_eq!(remote.context["remoteController"], json!({"deviceId":"home","name":"TOWER-PC"}));
     assert_eq!(remote.context["watchers"][0]["deviceId"], "home");
     status["desktop"] = json!({"ownerHolds":true});
     status["views"][0]["mode"] = json!("view");

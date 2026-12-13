@@ -31,7 +31,7 @@ test('a file over 1 MiB is read in pieces and written piece by piece', async t =
 
 test('a write over 1 MiB is refused before anything is sent', async t => {
   const input = new PassThrough(), output = new PassThrough()
-  const pc = { deviceId: 'pc', name: 'HOME-PC', platform: 'win32', online: true, describe: { product: 'linxiq', appVersion: '0.10.22', connectors: [{ type: 'computer', tools: ['computer', 'files'] }] } }
+  const pc = { deviceId: 'pc', name: 'TOWER-PC', platform: 'win32', online: true, describe: { product: 'linxiq', appVersion: '0.10.22', connectors: [{ type: 'computer', tools: ['computer', 'files'] }] } }
   let sent = 0
   const controller = { devices: async () => [pc], tools: async () => ({ tools: [{ name: 'files', description: 'Files.', inputSchema: { type: 'object', properties: { action: { type: 'string' } } } }] }),
     resolve: async () => pc, call: async () => { sent++; return { content: [{ type: 'text', text: 'ok' }] } } }
@@ -42,12 +42,12 @@ test('a write over 1 MiB is refused before anything is sent', async t => {
   const request = (method, params) => new Promise(resolve => { const id = next++; waiting.set(id, resolve); input.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') })
   await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } })
   const started = performance.now()
-  const big = await request('tools/call', { name: 'link_files', arguments: { device: 'HOME-PC', action: 'write', path: 'C:\\\\x.bin', encoding: 'base64', data: randomBytes(2_000_000).toString('base64') } })
+  const big = await request('tools/call', { name: 'link_files', arguments: { device: 'TOWER-PC', action: 'write', path: 'C:\\\\x.bin', encoding: 'base64', data: randomBytes(2_000_000).toString('base64') } })
   assert.equal(big.result.isError, true)
   assert.match(big.result.content[0].text, /Nothing was sent/)
   assert.ok(performance.now() - started < 200)
   assert.equal(sent, 0)
-  const small = await request('tools/call', { name: 'link_files', arguments: { device: 'HOME-PC', action: 'write', path: 'C:\\\\x.bin', encoding: 'base64', data: randomBytes(1_048_576).toString('base64') } })
+  const small = await request('tools/call', { name: 'link_files', arguments: { device: 'TOWER-PC', action: 'write', path: 'C:\\\\x.bin', encoding: 'base64', data: randomBytes(1_048_576).toString('base64') } })
   assert.notEqual(small.result.isError, true)
   assert.equal(sent, 1)
 })

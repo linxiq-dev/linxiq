@@ -60,7 +60,7 @@ export function agentLaunchArgs({ brand, data, extension, window = false, extra 
 }
 /**
  * Edge signs a new profile in to the Microsoft account of the computer by itself (implicit sign-in: Windows
- * msImplicitSignin, macOS msEdgeMacImplicitSignin; HOME-PC and MacBook, Edge 158, 2026-12-07): not in an Agent browser.
+ * msImplicitSignin, macOS msEdgeMacImplicitSignin; TOWER-PC and MacBook, Edge 158, 2026-12-07): not in an Agent browser.
  */
 const EDGE_NO_IMPLICIT_SIGNIN = '--disable-features=msImplicitSignin,msEdgeMacImplicitSignin'
 
