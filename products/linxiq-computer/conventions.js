@@ -6,17 +6,16 @@
  * it never sees the notebook); an Agent reads it from any online computer.
  *
  * Only the person changes it: in linxiq's own window on one of their computers, or by allowing an Agent's proposal
- * (on the account, where they are signed in: confirm.js). A change records the computer it was made on (`by`). Since
- * 2026-12-13 there is no signature by a Touch ID or Windows Hello key: a computer takes the entries of the account's
- * other computers as they come over the end-to-end links (the Server cannot add any). Entries signed by an approval key
- * before then keep their signature and are still checked against the keys pinned from each computer's description.
+ * (on the web, where they are signed in: confirm.js). A change records the computer it was made on (`by`). A computer
+ * takes the entries of the account's other computers as they come over the end-to-end links (the Server cannot add
+ * any). Entries from before 2026-12-13 may carry an approval key's signature (`approval`): kept as it is, not checked.
  *
  *   doc    { version: 1, entries: { id → entry }, proposals: { id → proposal }, decided: { proposal id → { at, outcome } } }
  *   entry  { id, scope, text, updatedAt, deleted?, proposal?, by?, approval?: { key, device, sig } }
  *   scope  general | task | server | computer:<computer> | browser:<computer>/<browser>
  *   proposal { id, by, from, at, reason, change: { kind: add | edit | remove, id?, scope?, text? } }   (an Agent's)
  */
-import { createHash, createPublicKey, randomUUID, verify as verifySignature } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
@@ -47,42 +46,9 @@ export function checkEntry({ scope, text }) {
   return { scope, text: clean }
 }
 
-/** The bytes an approval signs (the person was shown these): one entry as it will be. */
-export const approvalText = entry => JSON.stringify({ v: 1, id: entry.id, scope: entry.scope, text: entry.text, deleted: entry.deleted === true, updatedAt: entry.updatedAt, proposal: entry.proposal ?? null })
-
-/**
- * An approval key: a P-256 public key (X9.63, uncompressed, hex: a Mac's Secure Enclave) or an RSA one
- * (`rsa:` + SubjectPublicKeyInfo, base64url: Windows Hello).
- */
-const P256 = /^04[0-9a-f]{128}$/i, RSA = /^rsa:[A-Za-z0-9_-]{200,1100}$/
-export const validKey = key => typeof key === 'string' && (P256.test(key) || RSA.test(key))
-const keyBytes = key => P256.test(key) ? Buffer.from(key, 'hex') : Buffer.from(key.slice(4), 'base64url')
-
-/** An approval key's ID: the first 16 hex of the SHA-256 of its public key's bytes. */
-export const keyIdOf = key => createHash('sha256').update(keyBytes(key)).digest('hex').slice(0, 16)
-
-function publicKey(key) {
-  if (RSA.test(key)) return createPublicKey({ key: keyBytes(key), format: 'der', type: 'spki' })
-  const point = keyBytes(key)
-  if (point.length !== 65 || point[0] !== 4) throw new Error('not an uncompressed P-256 point')
-  return createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: point.subarray(1, 33).toString('base64url'), y: point.subarray(33).toString('base64url') }, format: 'jwk' })
-}
-
-/**
- * Whether an entry's approval is a valid signature by `key` over approvalText: P-256 (IEEE P1363) or RSA PKCS#1 v1.5,
- * both over SHA-256, as hex.
- */
-export function signedBy(entry, key) {
-  try {
-    const sig = Buffer.from(String(entry?.approval?.sig ?? ''), 'hex'), data = Buffer.from(approvalText(entry))
-    if (RSA.test(key)) return sig.length >= 256 && sig.length <= 512 && verifySignature('sha256', data, publicKey(key), sig)
-    return sig.length === 64 && verifySignature('sha256', data, { key: publicKey(key), dsaEncoding: 'ieee-p1363' }, sig)
-  } catch { return false }
-}
-
 export const emptyDoc = () => ({ version: 1, entries: {}, proposals: {}, decided: {} })
 
-/** A well-formed entry (a signature, where there is one, not checked here). */
+/** A well-formed entry. */
 function entryShape(entry) {
   return entry && typeof entry.id === 'string' && /^[A-Za-z0-9_-]{6,64}$/.test(entry.id) && typeof entry.scope === 'string' && SCOPE.test(entry.scope)
     && typeof entry.text === 'string' && Number.isSafeInteger(entry.updatedAt) && (entry.by === undefined || typeof entry.by === 'string')
@@ -99,20 +65,14 @@ function proposalShape(proposal) {
 }
 
 /**
- * Merge `incoming` into `local`: for each entry the later change (updatedAt; a tie by tieKey). An entry signed by an
- * approval key (before 2026-12-13) is taken only with a valid signature by a trusted key (`trusted(keyId)` → the key,
- * or undefined); proposals by ID unless decided.
- * Returns { doc, changed, rejected (entries not taken: malformed, or signed by an unknown key or badly) }.
+ * Merge `incoming` into `local`: for each entry the later change (updatedAt; a tie by tieKey); proposals by ID unless
+ * decided. Returns { doc, changed, rejected (malformed entries, not taken) }.
  */
-export function mergeDocs(local, incoming, trusted) {
+export function mergeDocs(local, incoming) {
   const doc = { version: 1, entries: { ...local.entries }, proposals: { ...local.proposals }, decided: { ...local.decided } }
   let changed = false, rejected = 0
   for (const entry of Object.values(incoming?.entries ?? {})) {
     if (!entryShape(entry)) { rejected++; continue }
-    if (entry.approval) {
-      const key = trusted(entry.approval.key)
-      if (!key || !signedBy(entry, key)) { rejected++; continue }
-    }
     const mine = doc.entries[entry.id]
     if (!mine || entry.updatedAt > mine.updatedAt || (entry.updatedAt === mine.updatedAt && tieKey(entry) > tieKey(mine))) {
       doc.entries[entry.id] = entry; changed = true
@@ -161,14 +121,13 @@ export function purposes(doc) {
 }
 
 /**
- * One computer's notebook: its copy of the document and the approval keys pinned before 2026-12-13 (for the entries
- * signed then).
+ * One computer's notebook: its copy of the document.
  *
- * @param {{ file: string, keysFile: string, device: () => string, now?: () => number, log?: (line: string) => void }} options
+ * @param {{ file: string, device: () => string, now?: () => number, log?: (line: string) => void }} options
  */
 export class Conventions {
-  constructor({ file, keysFile, device, now = Date.now, log = () => {} }) {
-    Object.assign(this, { file, keysFile, device, now, log })
+  constructor({ file, device, now = Date.now, log = () => {} }) {
+    Object.assign(this, { file, device, now, log })
     this.listeners = new Set()
     this.doc = this.load()
   }
@@ -176,26 +135,10 @@ export class Conventions {
   readJson(file, fallback) { try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return fallback } }
   writeJson(file, value) { mkdirSync(dirname(file), { recursive: true, mode: 0o700 }); writeFileAtomic(file, JSON.stringify(value, null, 1) + '\n', 0o600) }
 
-  /** The approval keys pinned before 2026-12-13: keyId → { key, device, name, at }. */
-  keys() { return this.readJson(this.keysFile, {}) }
-  trusted = keyId => this.keys()[keyId]?.key
-
-  /** Pin a computer's approval key (from its own description): the first key of a computer stays; another is refused. */
-  pin({ device, name, key }) {
-    if (!validKey(key) || typeof device !== 'string') return { pinned: false, reason: 'invalid' }
-    const keys = this.keys(), keyId = keyIdOf(key)
-    if (keys[keyId]) return { pinned: true, keyId }
-    const other = Object.entries(keys).find(([, item]) => item.device === device)
-    if (other) { this.log(`conventions: ${name ?? device} shows another approval key (${keyId}, pinned ${other[0]}): not taken`); return { pinned: false, reason: 'changed', keyId } }
-    keys[keyId] = { key: P256.test(key) ? key.toLowerCase() : key, device, name: typeof name === 'string' ? name.slice(0, 64) : device, at: this.now() }
-    this.writeJson(this.keysFile, keys)
-    return { pinned: true, keyId, added: true }
-  }
-
-  /** The document on disk, keeping only entries whose approval holds (a copy changed outside linxiq loses them). */
+  /** The document on disk (malformed entries left out). */
   load() {
     const saved = this.readJson(this.file, emptyDoc())
-    return mergeDocs(emptyDoc(), saved?.version === 1 ? saved : emptyDoc(), this.trusted).doc
+    return mergeDocs(emptyDoc(), saved?.version === 1 ? saved : emptyDoc()).doc
   }
 
   save() { this.writeJson(this.file, this.doc); for (const listener of this.listeners) { try { listener() } catch { /* a listener must not break saving */ } } }
@@ -203,8 +146,8 @@ export class Conventions {
 
   /** Merge another computer's copy; true when this one changed. */
   merge(incoming) {
-    const { doc, changed, rejected } = mergeDocs(this.doc, incoming, this.trusted)
-    if (rejected) this.log(`notebook: ${rejected} change(s) not taken (malformed, or an old signature that does not hold)`)
+    const { doc, changed, rejected } = mergeDocs(this.doc, incoming)
+    if (rejected) this.log(`notebook: ${rejected} malformed change(s) not taken`)
     if (changed) { this.doc = doc; this.save() }
     return { changed, rejected }
   }
@@ -255,5 +198,5 @@ export class Conventions {
 /** Where a computer keeps the conventions of one account (server and account): <home>/conventions/<hash>.json. */
 export function conventionsFiles(home, server, account) {
   const scope = createHash('sha256').update(JSON.stringify([server ?? '', account ?? ''])).digest('hex').slice(0, 24)
-  return { file: join(home, 'conventions', `${scope}.json`), keysFile: join(home, 'conventions', `${scope}.keys.json`) }
+  return { file: join(home, 'conventions', `${scope}.json`) }
 }

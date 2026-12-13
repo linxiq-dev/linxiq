@@ -86,13 +86,13 @@ export function createServicesPage({ list, publish, remove, pause, protocol, wor
         if (m?.type === 'hide-issued') { issued = undefined; publishState() }
         else if (m?.type === 'issue-personal' && typeof m.serviceId === 'string' && ['link', 'code'].includes(m.kind)) {
           issued = undefined
-          await run('等待本人确认…', () => sharing.issuePersonal(m.serviceId, m.kind), result => { issued = result; return '已生成个人分享' })
+          await run('正在生成…', () => sharing.issuePersonal(m.serviceId, m.kind), result => { issued = result; return '已生成个人分享' })
         } else if (m?.type === 'revoke-personal' && typeof m.serviceId === 'string' && typeof m.id === 'string' && ['shares', 'grants'].includes(m.section)) {
           await run('正在撤销个人授权…', () => sharing.revokePersonal(m.serviceId, m.section, m.id), () => '已撤销个人授权')
         } else if (['share-organization', 'revoke-organization'].includes(m?.type)
           && typeof m.serviceId === 'string' && typeof m.organizationId === 'string') {
           const share = m.type === 'share-organization'
-          await run(share ? '等待本人确认…' : '正在撤销共享…',
+          await run(share ? '正在共享…' : '正在撤销共享…',
             () => share ? sharing.share(m.serviceId, m.organizationId) : sharing.revoke(m.serviceId, m.organizationId),
             () => share ? '已共享给组织' : '已撤销组织共享')
         }

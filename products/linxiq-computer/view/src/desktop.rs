@@ -15,9 +15,8 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 14] = [
+const SECTIONS: [(&str, &str, Icon); 13] = [
     ("account", "账户", Icon::Person),
-    ("security", "本人确认", Icon::Lock),
     ("permissions", "权限", Icon::Shield),
     ("assist", "远程协助", Icon::Assist),
     ("clients", "设备与客户端", Icon::Computer),
@@ -247,7 +246,7 @@ impl Desktop {
                 "ssh" => self.ssh.line(message["data"].clone()),
                 "workbench" => self.services.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
-                "clients" | "organizations" | "invites" | "security" | "permissions" => self.manage.line(message["data"].clone()),
+                "clients" | "organizations" | "invites" | "permissions" => self.manage.line(message["data"].clone()),
                 "assist" => self.assist.line(message["data"].clone()),
                 _ => {}
             },
@@ -1054,7 +1053,7 @@ impl Desktop {
                         });
                     }
                 }
-                "clients" | "organizations" | "invites" | "security" | "permissions" => {
+                "clients" | "organizations" | "invites" | "permissions" => {
                     self.manage.draw(ui);
                     if let Some(page) = self.manage.goto.take() { self.switch_page(page) }
                 }
@@ -1255,7 +1254,7 @@ impl Desktop {
 }
 
 /// The pages of the account (account-manage.js): only while this computer is signed in.
-const ACCOUNT_PAGES: [&str; 5] = ["clients", "organizations", "invites", "security", "permissions"];
+const ACCOUNT_PAGES: [&str; 4] = ["clients", "organizations", "invites", "permissions"];
 fn signed_in(status: &Value) -> bool {
     status["configured"] == true && status["accountRequired"] != true
 }
@@ -1728,9 +1727,7 @@ mod ui_preview {
                 "computers": [{ "name": "HOME-PC", "self": true, "deviceId": "home", "organizations": [] },
                     { "name": "DESKTOP-K50EIET", "deviceId": "k50", "organizations": [{ "organizationId": "org", "organizationName": "kairos team",
                         "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } }] }] }),
-            "security" => json!({ "type": "state", "supported": true, "enabled": false, "self": "home",
-                "key": { "protected": false, "registered": false, "canEnroll": true }, "computers": [], "items": [] }),
-            "permissions" => json!({ "type": "state", "policy": { "preset": "recommended", "canConfirm": true },
+            "permissions" => json!({ "type": "state", "policy": { "preset": "recommended" },
                 "waiting": [{ "id": "w1", "title": "执行远程命令", "device": "HOME-PC", "details": ["Agent「HOME-PC-codex」", "Get-ChildItem C:\\Users\\shu72\\Desktop"], "expiresAt": now + 90_000 }],
                 "computers": [{ "id": "home", "name": "HOME-PC", "online": true, "self": true }, { "id": "mac", "name": "MacBook", "online": true },
                     { "id": "muse-box", "name": "muse-sandbox", "online": true, "addedBy": "muse" }],
@@ -1780,7 +1777,7 @@ mod ui_preview {
                     { "key": "comfyui", "name": "ComfyUI", "target": "http://192.168.1.20:8188", "status": "pending" },
                     { "key": "fs", "name": "文件系统", "target": "stdio://localhost/3f2a9c0d1e2b4a5c", "mcp": "stdio", "command": "npx -y @modelcontextprotocol/server-filesystem ~/Documents",
                       "url": "https://fs-q8w2e1-dev.linxiq.com/", "status": "online", "sessions": 1 }],
-                "accountServices": { "platformSupportsApproval": true, "approval": { "protected": false },
+                "accountServices": { "canManage": true,
                     "organizations": [{ "id": "org", "name": "kairos team" }, { "id": "home", "name": "家里" }],
                     "owned": [
                         { "id": "s1", "name": "OpenGame", "host": "opengame-k3x9q2-dev.linxiq.com", "url": "https://opengame-k3x9q2-dev.linxiq.com/play?level=2", "target": "http://localhost:3000", "entry": "/play?level=2",
@@ -1904,27 +1901,11 @@ mod ui_preview {
             for page in ["devices", "account", "clients", "organizations", "invites", "access", "general", "about"] {
                 render(page, page, dark, 480.0);
             }
-            // 安全增强: off, on with this computer registered and a request waiting, on with this one not registered.
-            render("security-off", "security", dark, 560.0);
-            render_with("security-retired", "security", dark, egui::vec2(760.0, 420.0), |desktop| {
-                desktop.manage.line(json!({ "type": "state", "supported": true, "retired": true, "email": "me@example.test" }));
-            });
             render("ssh", "ssh", dark, 900.0);
-            render_with("security-on", "security", dark, egui::vec2(760.0, 640.0), |desktop| {
-                desktop.manage.line(json!({ "type": "state", "supported": true, "enabled": true, "self": "home",
-                    "key": { "protected": true, "registered": true },
-                    "computers": [{ "deviceId": "home", "name": "HOME-PC", "platform": "win32" }, { "deviceId": "mac", "name": "MacBook", "platform": "darwin" }],
-                    "items": [{ "id": "r1", "action": { "title": "开启设备远程权限", "details": ["DESKTOP-K50EIET", "远程命令", "文件访问"] } }] }));
-            });
-            render_with("security-unregistered", "security", dark, egui::vec2(760.0, 560.0), |desktop| {
-                desktop.manage.line(json!({ "type": "state", "supported": true, "enabled": true, "self": "k50",
-                    "key": { "protected": true, "registered": false, "needsSponsor": true },
-                    "computers": [{ "deviceId": "home", "name": "HOME-PC", "platform": "win32" }], "items": [] }));
-            });
             // Signed out: the login page, remote commands and files ticked.
             render_with("account-signin", "account", dark, egui::vec2(760.0, 640.0), |desktop| {
                 desktop.account.line(json!({ "type": "init", "signedIn": false, "server": "https://remote.example.test", "name": "HOME-PC",
-                    "methods": { "approvals": true, "passwordReset": true }, "protectAvailable": true }));
+                    "methods": { "passwordReset": true } }));
             });
             render("assist-tall", "assist", dark, 1300.0);
             render_with("assist-narrow", "assist", dark, egui::vec2(560.0, 1300.0), |_| {});

@@ -200,58 +200,9 @@ test('开放注册的服务器没有注册邀请：邀请注册页不显示；�
   }
 })
 
-test('安全增强页：读开关和确认设备；打开是登记本机（带密码），关闭走确认，批准和拒绝交给本人确认模块', async () => {
-  const calls = []
-  let enabled = false
-  const approvals = {
-    platformSupportsApproval: true,
-    approvalState: async () => ({ key: { protected: enabled, registered: enabled }, items: enabled ? [{ id: 'r1', action: { title: '开启设备远程权限' } }] : [] }),
-    protection: async () => ({ enabled, computers: enabled ? [{ deviceId: 'home-host', name: 'HOME-PC', platform: 'win32' }] : [] }),
-    enroll: async (password, code) => { calls.push(['enroll', password, code]); enabled = true },
-    change: async (path, method) => { calls.push(['change', method, path]); enabled = false; return { enabled: false } },
-    answer: async (id, allow) => { calls.push(['answer', id, allow]) },
-  }
-  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', self: () => 'home-host',
-    deviceToken: async () => 'device', fetch: server({}).fetch, approvals })
-  const states = []
-  const page = manage.security.open(state => states.push(state))
-  const settle = () => new Promise(resolve => setTimeout(resolve, 20))
-  await settle()
-  assert.equal(states.at(-1).enabled, false)
-  assert.deepEqual(states.at(-1).computers, [])
-
-  await page.handle({ type: 'enable', password: 'secret' })
-  assert.deepEqual(calls.shift(), ['enroll', 'secret', undefined])
-  const on = states.at(-1)
-  assert.equal(on.enabled, true); assert.equal(on.notice, '已打开安全增强，这台电脑已登记')
-  assert.deepEqual(on.computers.map(item => item.name), ['HOME-PC']); assert.equal(on.self, 'home-host')
-  assert.equal(on.items[0].id, 'r1')
-
-  await page.handle({ type: 'approve', id: 'r1', allow: true })
-  assert.deepEqual(calls.shift(), ['answer', 'r1', true])
-  await page.handle({ type: 'disable' })
-  assert.deepEqual(calls.shift(), ['change', 'DELETE', '/api/v1/account/protection'])
-  assert.equal(states.at(-1).enabled, false); assert.equal(states.at(-1).notice, '已关闭安全增强')
-})
-
-test('安全增强页：Linux 上只说明要到 Mac 或 Windows 上用', async () => {
-  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device',
-    fetch: server({}).fetch, approvals: { platformSupportsApproval: false } })
-  const states = []
-  manage.security.open(state => states.push(state))
-  await new Promise(resolve => setTimeout(resolve, 20))
-  assert.equal(states.at(-1).supported, false)
-})
-
-test('本人确认页：服务端停用了确认钥匙时，只说明现在在账号上点同意，不再登记或打开安全增强', async () => {
-  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device',
-    fetch: server({}).fetch, approvals: { platformSupportsApproval: true, protection: async () => ({ enabled: false, retired: true, computers: [] }),
-      approvalState: async () => { throw new Error('not asked when retired') } } })
-  const states = []
-  manage.security.open(state => states.push(state))
-  await new Promise(resolve => setTimeout(resolve, 20))
-  assert.equal(states.at(-1).retired, true)
-  assert.equal(states.at(-1).supported, true)
+test('没有本人确认页了：账号管理不再给出安全增强（确认钥匙已停用，等你确认的在网页上同意）', () => {
+  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device', fetch: server({}).fetch })
+  assert.equal('security' in manage, false)
 })
 
 test('权限页：按电脑列出 Agent（收窄的写明范围）、连接器、分享出去的服务、已停用、操作记录；收窄、停用、收回、恢复都发到对的接口', async () => {
@@ -268,7 +219,7 @@ test('权限页：按电脑列出 Agent（收窄的写明范围）、连接器�
         { deviceId: 'me', name: 'MacBook', role: 'client', online: true }] },
       '/api/v1/account/devices/suspended': { items: [{ id: 'old', name: '旧笔记本', agent: false, restoreUntil: Date.now() + 86_400_000 }] },
       '/api/v1/oauth/grants': { items: [{ id: 'g1', client: 'claude.ai', service: { id: 's1', name: '知识库', host: 'kb.example' }, usedAt: 1 }] },
-      '/api/v1/account/policy': { preset: 'recommended', canConfirm: false },
+      '/api/v1/account/policy': { preset: 'recommended' },
       '/api/v1/workbench/services': { items: [{ id: 's1', name: '知识库', grants: [{}], shares: [], organizations: [] }, { id: 's2', name: '私有', grants: [], shares: [] }] },
       '/api/v1/account/activity': { items: [{ at: Date.now(), action: 'tool:computer/command', actor: { kind: 'agent', name: 'HOME-PC-claude-code' }, device: { id: 'home', name: 'HOME-PC' }, ok: true }] },
     }[pathname]
@@ -276,8 +227,8 @@ test('权限页：按电脑列出 Agent（收窄的写明范围）、连接器�
     return new Response(JSON.stringify(data ?? {}))
   }
   // Changes go the way the tray's do: this computer's own credentials (service-sharing.js change).
-  const approvals = { change: async (path, method, body) => { sent.push([method, path, body]); return {} } }
-  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', self: () => 'home', deviceToken: async () => 'device', fetch, approvals })
+  const sharing = { change: async (path, method, body) => { sent.push([method, path, body]); return {} } }
+  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', self: () => 'home', deviceToken: async () => 'device', fetch, sharing })
   const states = []
   const page = manage.permissions.open(state => states.push(state))
   await page.refresh()
@@ -308,7 +259,7 @@ test('权限页：按电脑列出 Agent（收窄的写明范围）、连接器�
 
 test('权限页的等你确认：客户端不审批，“在浏览器里确认”只打开网页的「权限」', async () => {
   const remote = server({ 'GET /api/v1/account/confirmations': () => [200, { items: [{ id: 'c1', title: 'Claude Code 想在账号记事本里新增一条', deviceName: 'MacBook', details: ['服务器：hk-relay'], expiresAt: Date.now() + 3600_000 }] }],
-    'GET /api/v1/account/policy': () => [200, { preset: 'recommended', canConfirm: false }] })
+    'GET /api/v1/account/policy': () => [200, { preset: 'recommended' }] })
   // Every other read of the page: nothing there.
   const fetch = async (url, init = {}) => { const response = await remote.fetch(url, init); return response.status === 404 && (init.method ?? 'GET') === 'GET' ? new Response(JSON.stringify({ items: [] })) : response }
   const opened = []

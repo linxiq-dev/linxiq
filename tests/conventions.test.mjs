@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { generateKeyPairSync, sign } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Conventions, checkEntry, conventionsFiles, keyIdOf, mergeDocs, summaryFor, purposes, approvalText } from '../products/linxiq-computer/conventions.js'
+import { Conventions, checkEntry, conventionsFiles, mergeDocs, summaryFor, purposes } from '../products/linxiq-computer/conventions.js'
 
 /** A computer's account notebook in a temporary home. */
 function computer(t, name, { clock } = {}) {
@@ -13,16 +12,6 @@ function computer(t, name, { clock } = {}) {
   let now = 1_000_000
   const files = conventionsFiles(home, 'https://remote.example', 'me@example.test')
   return { home, files, conventions: new Conventions({ ...files, device: () => name, now: clock ?? (() => now++) }) }
-}
-
-/** An entry as an older linxiq signed it with an approval key (Secure Enclave P-256, or Windows Hello RSA). */
-function signedBefore(kind, entry) {
-  const pair = kind === 'rsa' ? generateKeyPairSync('rsa', { modulusLength: 2048 }) : generateKeyPairSync('ec', { namedCurve: 'P-256' })
-  let key
-  if (kind === 'rsa') key = 'rsa:' + pair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url')
-  else { const jwk = pair.publicKey.export({ format: 'jwk' }); key = '04' + Buffer.from(jwk.x, 'base64url').toString('hex') + Buffer.from(jwk.y, 'base64url').toString('hex') }
-  const sig = sign('sha256', Buffer.from(approvalText(entry)), kind === 'rsa' ? pair.privateKey : { key: pair.privateKey, dsaEncoding: 'ieee-p1363' }).toString('hex')
-  return { key, entry: { ...entry, approval: { key: keyIdOf(key), device: 'OldMac', sig } } }
 }
 
 test('what a notebook entry may say: a scope (servers too), 1–1000 characters, and no secrets', () => {
@@ -75,33 +64,23 @@ test('sync between the account\'s computers: the later change wins, the same on 
   // Two changes at the same time on two computers: both end with the same one.
   const same = { id: 'tie0000001', scope: 'general', updatedAt: 5e12 }
   const a = { ...same, text: '甲', by: 'MacBook' }, b = { ...same, text: '乙', by: 'DESK-PC' }
-  const one = mergeDocs(mergeDocs({ version: 1, entries: {}, proposals: {}, decided: {} }, { entries: { [a.id]: a } }, () => undefined).doc, { entries: { [b.id]: b } }, () => undefined).doc
-  const two = mergeDocs(mergeDocs({ version: 1, entries: {}, proposals: {}, decided: {} }, { entries: { [b.id]: b } }, () => undefined).doc, { entries: { [a.id]: a } }, () => undefined).doc
+  const one = mergeDocs(mergeDocs({ version: 1, entries: {}, proposals: {}, decided: {} }, { entries: { [a.id]: a } }).doc, { entries: { [b.id]: b } }).doc
+  const two = mergeDocs(mergeDocs({ version: 1, entries: {}, proposals: {}, decided: {} }, { entries: { [b.id]: b } }).doc, { entries: { [a.id]: a } }).doc
   assert.equal(one.entries[same.id].text, two.entries[same.id].text)
   // Malformed: not taken.
   assert.equal(pc.conventions.merge({ entries: { x: { id: 'bad', scope: 'general', text: 'x', updatedAt: 1 } } }).rejected, 1)
   assert.equal(pc.conventions.merge({ entries: { y: { id: 'server0001', scope: 'server:x', text: 'x', updatedAt: 1 } } }).rejected, 1)
 })
 
-test('entries an older linxiq signed with an approval key (Mac and Windows) still sync, checked against the pinned key', async t => {
+test('entries an older linxiq signed with an approval key still sync as they are (the signature is kept, not checked); editing one drops it', async t => {
   const pc = computer(t, 'DESK-PC')
-  for (const kind of ['p256', 'rsa']) {
-    const { key, entry } = signedBefore(kind, { id: `old${kind}0001`.slice(0, 12), scope: 'general', text: `付款前先问我（${kind}）`, updatedAt: 2_000_000 })
-    // Not pinned yet: not taken; pinned (from the older computer's description): taken.
-    assert.equal(pc.conventions.merge({ entries: { [entry.id]: entry } }).rejected, 1, kind)
-    assert.equal(pc.conventions.pin({ device: `old-${kind}`, name: 'OldMac', key }).added, true)
-    assert.deepEqual(pc.conventions.merge({ entries: { [entry.id]: entry } }), { changed: true, rejected: 0 })
-    // Its text changed after it was signed: refused.
-    assert.equal(pc.conventions.merge({ entries: { [entry.id]: { ...entry, text: '随便用', updatedAt: 9e12 } } }).rejected, 1, kind)
-    assert.equal(pc.conventions.doc.entries[entry.id].text, entry.text)
-  }
-  // A computer that later shows another key: refused, its pin stays.
-  assert.equal(pc.conventions.pin({ device: 'old-p256', name: 'OldMac', key: signedBefore('p256', { id: 'x00000', scope: 'general', text: 'x', updatedAt: 1 }).key }).reason, 'changed')
-  // The person edits an old signed entry here: it is unsigned from then on, and wins.
-  const [id] = Object.keys(pc.conventions.doc.entries)
-  const edited = await pc.conventions.apply({ id, text: '付款和发布前先问我' })
+  const entry = { id: 'oldp2560001', scope: 'general', text: '付款前先问我', updatedAt: 2_000_000, approval: { key: '0123456789abcdef', device: 'OldMac', sig: 'ab'.repeat(64) } }
+  assert.deepEqual(pc.conventions.merge({ entries: { [entry.id]: entry } }), { changed: true, rejected: 0 })
+  assert.deepEqual(pc.conventions.doc.entries[entry.id].approval, entry.approval)
+  const edited = await pc.conventions.apply({ id: entry.id, text: '付款和发布前先问我' })
   assert.equal(edited.approval, undefined)
-  assert.equal(pc.conventions.doc.entries[id].text, '付款和发布前先问我')
+  assert.equal(edited.by, 'DESK-PC')
+  assert.equal(pc.conventions.doc.entries[entry.id].text, '付款和发布前先问我')
 })
 
 test('an Agent proposes, the person approves or rejects anywhere; decided proposals do not come back through sync', async t => {

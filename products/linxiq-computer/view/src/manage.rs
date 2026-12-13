@@ -1,6 +1,6 @@
 //! The account inside the device panel (products/linxiq-computer/account-manage.js): its devices with the clients
-//! signed in on each, organizations, signup invites and 安全增强. A change a Server wants the account session for asks
-//! for the account password here, then runs.
+//! signed in on each, organizations, signup invites and 权限. A change a Server wants the account session for asks
+//! for the account password here, then runs. What waits for the person is allowed on the web, not here.
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette, Tone};
 use crate::stream::emit;
 use egui::{Align, Color32, Layout, RichText, Ui};
@@ -33,8 +33,6 @@ pub struct Manage {
     tab: &'static str,
     state: Option<Value>,
     password: String,
-    approval_password: String,
-    recovery_code: String,
     device_code: String,
     /// The account's email, asked with the password on a computer that does not know it.
     account: String,
@@ -52,7 +50,7 @@ pub struct Manage {
 
 impl Manage {
     pub fn new(tab: &'static str) -> Self {
-        Self { tab, state: None, password: String::new(), approval_password: String::new(), recovery_code: String::new(),
+        Self { tab, state: None, password: String::new(),
             device_code: String::new(), account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None, narrow: None, goto: None }
     }
 
@@ -81,7 +79,6 @@ impl Manage {
             match self.tab {
                 "clients" => self.clients(ui, &state, busy),
                 "organizations" => self.organizations(ui, &state, busy),
-                "security" => self.security(ui, &state, busy),
                 "permissions" => self.permissions(ui, &state, busy),
                 _ => self.invites(ui, &state, busy),
             }
@@ -226,149 +223,6 @@ impl Manage {
             }
         });
         ui.add_space(8.0);
-    }
-
-    /// 安全增强: off by default. On, changes that widen access need Windows Hello or Touch ID on a registered computer;
-    /// turning something off, revoking or removing never does.
-    fn security(&mut self, ui: &mut Ui, state: &Value, busy: bool) {
-        let colors = Palette::get(ui);
-        // 用触控 ID / 用 Windows Hello, a space after the Latin letters (要用触控 ID 确认).
-        let hello = if cfg!(target_os = "macos") { "用触控 ID " } else { "用 Windows Hello " };
-        // Since 2026-12-13 no approval keys (the Server says retired): steps are allowed on the account with a click.
-        if state["retired"] == true {
-            panel::card(ui, false, |ui| {
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-                    panel::paint_icon(ui, Icon::Lock, rect.center(), colors.muted);
-                    ui.label(RichText::new("本人确认").color(colors.ink).size(15.0).strong());
-                });
-                ui.add_space(4.0);
-                ui.label(RichText::new("要你本人确认的事（Agent 改账号记事本、远程协助、每条远程命令等）会推到你的账号上：电脑会弹通知，并在浏览器里打开网页的「权限」页，你在网页上登录后点“同意”或“拒绝”。灵栖客户端本身不做审批，也不用触控 ID 或 Windows Hello。").weak());
-                ui.add_space(4.0);
-                ui.label(RichText::new("以后接入灵栖 App，可以直接在手机上一键确认。").weak().size(12.0));
-            });
-            return;
-        }
-        if state["supported"] != true {
-            panel::card(ui, false, |ui| {
-                ui.label("安全增强要在 Mac 或 Windows 上的灵栖里打开和使用。");
-            });
-            return;
-        }
-        let enabled = state["enabled"] == true;
-        let key = &state["key"];
-        let registered = key["registered"] == true;
-        panel::card(ui, enabled, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-                panel::paint_icon(ui, Icon::Lock, rect.center(), if enabled { colors.accent } else { colors.muted });
-                ui.label(RichText::new("安全增强").color(colors.ink).size(15.0).strong());
-                panel::chip(ui, if enabled { "已打开" } else { "未打开" }, if enabled { Tone::Success } else { Tone::Neutral });
-            });
-            ui.add_space(4.0);
-            ui.label(RichText::new(format!("{}开启终端、文件、分享和新设备等操作要{hello}确认。", if enabled { "" } else { "打开后，" })).weak());
-            ui.add_space(6.0);
-            if !enabled {
-                ui.horizontal_wrapped(|ui| {
-                    panel::field(ui, &mut self.approval_password, "灵栖账号密码", 180.0, true, !busy);
-                    if panel::device_action(ui, Icon::Lock, "打开安全增强", ActionTone::Primary, !busy && !self.approval_password.is_empty()).clicked() {
-                        let password = std::mem::take(&mut self.approval_password);
-                        self.send(json!({ "type": "enable", "password": password }));
-                    }
-                });
-                return;
-            }
-            // The computers that confirm.
-            let computers = state["computers"].as_array().cloned().unwrap_or_default();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("确认设备").weak());
-                for computer in &computers {
-                    let own = computer["deviceId"] == state["self"];
-                    panel::chip(ui, &format!("{}{}", text(computer, "name"), if own { "（本机）" } else { "" }), if own { Tone::Accent } else { Tone::Neutral });
-                }
-                if computers.is_empty() {
-                    ui.label(RichText::new("没有在线的确认设备").color(colors.warning));
-                }
-            });
-            if !registered {
-                ui.add_space(4.0);
-                self.register(ui, key, state["email"].is_string(), busy);
-            }
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if self.confirm.as_deref() == Some("disable") {
-                    if panel::link_action(ui, "确认关闭", ActionTone::Destructive, !busy).clicked() {
-                        self.confirm = None;
-                        self.send(json!({ "type": "disable" }));
-                    }
-                    if panel::link_action(ui, "取消", ActionTone::Secondary, true).clicked() {
-                        self.confirm = None;
-                    }
-                    ui.label(RichText::new(if registered { format!("要{hello}确认") } else { "要在已登记的电脑上批准".to_owned() }).weak());
-                } else if panel::link_action(ui, "关闭安全增强", ActionTone::Secondary, !busy).clicked() {
-                    self.confirm = Some("disable".into());
-                }
-            });
-        });
-        if !enabled || !registered {
-            return;
-        }
-        // Requests this computer confirms: from the web, another computer, an Agent.
-        panel::section(ui, "待批准的请求");
-        let items = state["items"].as_array().cloned().unwrap_or_default();
-        panel::card(ui, false, |ui| {
-            if items.is_empty() {
-                ui.label(RichText::new("现在没有待批准的请求。").weak());
-            }
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 { divider(ui); }
-                ui.label(RichText::new(text(&item["action"], "title")).strong());
-                let details: Vec<&str> = item["action"]["details"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                if !details.is_empty() {
-                    ui.label(RichText::new(details.join(" · ")).weak());
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if panel::link_action(ui, &format!("{hello}批准"), ActionTone::Primary, !busy).clicked() {
-                        self.send(json!({ "type": "approve", "id": item["id"], "allow": true }));
-                    }
-                    if panel::link_action(ui, "拒绝", ActionTone::Secondary, !busy).clicked() {
-                        self.send(json!({ "type": "approve", "id": item["id"], "allow": false }));
-                    }
-                });
-            }
-        });
-    }
-
-    /// 登记这台电脑 while 安全增强 is on: a registered computer approves it first, or, with none left, the password
-    /// and a code sent to the account's email.
-    fn register(&mut self, ui: &mut Ui, key: &Value, can_email: bool, busy: bool) {
-        let recovered = key["recoveryApproved"] == true;
-        let recover = !recovered && key["canRecover"] == true && can_email;
-        let needs_password = !recovered && (key["needsSponsor"] != true || recover);
-        ui.label(RichText::new(if recover {
-            "已登记的电脑都不在了：用账号密码和邮箱验证码登记这台电脑。"
-        } else if key["needsSponsor"] == true {
-            "这台电脑还没登记。点「登记这台电脑」后，在已登记的电脑上批准，再点一次。"
-        } else {
-            "这台电脑还没登记。"
-        }).weak());
-        if needs_password {
-            panel::field(ui, &mut self.approval_password, "灵栖账号密码", 180.0, true, !busy);
-        }
-        if recover {
-            ui.horizontal_wrapped(|ui| {
-                panel::field(ui, &mut self.recovery_code, "邮箱验证码", 150.0, false, !busy);
-                if panel::link_action(ui, "发送验证码", ActionTone::Secondary, !busy).clicked() {
-                    self.send(json!({ "type": "sendRecoveryCode" }));
-                }
-            });
-        }
-        let ready = !busy && (!needs_password || !self.approval_password.is_empty()) && (!recover || !self.recovery_code.is_empty());
-        if panel::link_action(ui, "登记这台电脑", ActionTone::Primary, ready).clicked() {
-            let password = std::mem::take(&mut self.approval_password);
-            let code = std::mem::take(&mut self.recovery_code);
-            self.send(json!({ "type": "register", "password": password, "recoveryCode": code }));
-        }
     }
 
     /// One client on a device: its kind, presence and version; 退出登录 on the right.
@@ -780,7 +634,7 @@ impl Manage {
                     panel::chip(ui, "逐项改过", Tone::Neutral);
                 }
             });
-            ui.label(RichText::new("逐项设置在网页的“安全”页。收紧马上生效。").weak().size(12.0));
+            ui.label(RichText::new("逐项设置在网页的“安全”页。").weak().size(12.0));
         });
 
         section(ui, "Agent");

@@ -706,6 +706,11 @@ async function start() {
     }
     return conventionsState
   }
+  // What the approval keys left (removed 2026-12-13): the keys pinned for the notebook, and this computer's own key
+  // (approval-*.se, a Mac's). The device's identity keys beside it stay.
+  for (const [dir, left] of [[join(home, 'conventions'), name => name.endsWith('.keys.json')], [join(home, 'device-keys'), name => /^approval-[\w-]+\.se$/.test(name)]]) {
+    try { for (const name of readdirSync(dir)) if (left(name)) rmSync(join(dir, name), { force: true }) } catch { /* none */ }
+  }
   /** Proposals being asked on the account now (askProposal). */
   const proposalAsks = new Map()
   /** Which request on the Server each proposal of this computer is waiting on: asked again after a restart. */
@@ -779,7 +784,7 @@ async function start() {
   }
   void systemInfo().then(info => { systemCache = info; void reportSystem() }).catch(() => {})
   const scheduleConventionsSync = (delayMs = 2_000) => { clearTimeout(conventionsTimer); conventionsTimer = setTimeout(() => void syncConventions(), delayMs); conventionsTimer.unref?.() }
-  /** Pin the other computers' approval keys (older linxiq describes one; for entries signed before 2026-12-13) and exchange copies with each online one. */
+  /** Exchange copies of the notebook with each of the account's other online computers. */
   const syncConventions = () => conventionsSyncing ??= (async () => {
     if (!remoteServer() || !settings.account) return
     let link
@@ -787,7 +792,6 @@ async function start() {
     const current = conventions()
     // The other computers that keep conventions (an older linxiq describes none and has no link.conventions).
     const others = (await link.devices({ describe: true }).catch(() => [])).filter(device => device.online !== false && device.describe?.product === 'linxiq' && device.describe?.machineId !== settings.machineId && device.describe?.conventions)
-    for (const device of others) if (device.describe.approvalKey?.key) current.pin({ device: device.deviceId, name: device.name, key: device.describe.approvalKey.key })
     for (const device of others) {
       try {
         const reply = await (await link.connect(device.deviceId)).client.rpc('link.conventions', { action: 'sync', doc: current.doc }, undefined, { timeoutMs: 20_000 })
@@ -1178,7 +1182,7 @@ async function start() {
   })
 
   control.taskCount = () => taskCards.visible().length + taskBoard.refs.size
-  const serviceSharing = createServiceSharing({ home, server: () => settings.server,
+  const serviceSharing = createServiceSharing({ server: () => settings.server,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')) })
   let toolPermissionRevision = -1, toolPermissionLease
   function resetToolPermissions() {
@@ -1225,7 +1229,7 @@ async function start() {
   const accountManage = createAccountManage({
     server: () => settings.server, account: () => settings.account ?? runtime?.hostStatus().account, self: () => hostId,
     deviceToken: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')),
-    log: line => console.log(line), open: url => openInBrowser(url), approvals: serviceSharing, approvalsUrl: () => approvalsUrl(),
+    log: line => console.log(line), open: url => openInBrowser(url), sharing: serviceSharing, approvalsUrl: () => approvalsUrl(),
   })
   control.invitesAvailable = () => accountManage.invitesAvailable()
   control.servicesAvailable = () => accountManage.servicesAvailable()
@@ -1367,7 +1371,7 @@ async function start() {
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
     pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, ssh: () => sshPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
-      organizations: () => accountManage.organizations, invites: () => accountManage.invites, security: () => accountManage.security, permissions: () => accountManage.permissions,
+      organizations: () => accountManage.organizations, invites: () => accountManage.invites, permissions: () => accountManage.permissions,
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
@@ -2052,9 +2056,6 @@ async function start() {
     login: credentials => control.account.login(credentials), loginBrowser: request => control.account.loginBrowser(request),
     logout: () => control.account.logout(),
     signedIn: () => Boolean(settings.server && !runtime?.hostStatus().accountRequired), account: () => runtime?.hostStatus().account, log: line => console.log(line),
-    // No 用触控 ID / Windows Hello 保护账号 at a password login since 2026-12-13: steps are confirmed on the account
-    // (the person allows them where they are signed in), not with an approval key here.
-    protectAvailable: () => false,
   })
   process.once('SIGINT', stop); process.once('SIGTERM', stop)
   control.agents = {
@@ -2135,13 +2136,9 @@ async function start() {
       if (typeof deviceId !== 'string' || !deviceId || deviceId.length > 256 || (secret !== undefined && (typeof secret !== 'string' || !secret || secret.length > 1024))) {
         throw new Error('请选择要替换的离线设备')
       }
-      try {
-        const approved = await serviceSharing.approvalState().catch(() => undefined)
-        const protect = approved?.key?.registered || approved?.key?.needsSponsor
-        if (!protect && !secret) throw new Error('这个账号没有打开安全增强：替换设备要确认账号密码，请加 --legacy-password 后重试')
-        return await syncDeviceContinuity({ replace: deviceId, password: protect ? undefined : secret,
-          ...(protect ? { approveReplacement: body => serviceSharing.change('/api/v1/device-continuity/challenge', 'POST', body) } : {}) })
-      }
+      // Taking over an offline computer's place in the account is confirmed with the account's password.
+      if (!secret) throw new Error('替换设备要确认账号密码')
+      try { return await syncDeviceContinuity({ replace: deviceId, password: secret }) }
       catch (error) {
         throw new Error({
           DEVICE_STILL_ONLINE: '目标设备仍在线，离线后才可替换',
@@ -2718,7 +2715,7 @@ else if (command === 'join') await joinAccount()
 else if (command === 'replace-device') {
   const [deviceId] = positional
   if (!deviceId) fail('请提供要替换的离线注册 ID')
-  const result = await requestControl('replaceDevice', { deviceId, ...(process.argv.includes('--legacy-password') ? { password: await password() } : {}) }, home, 180_000)
+  const result = await requestControl('replaceDevice', { deviceId, password: await password() }, home, 180_000)
   if (!result) fail('请先启动本机的 Linxiq')
   console.log('已将本机绑定到设备 ' + result.physicalDeviceId)
 }
