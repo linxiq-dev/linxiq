@@ -296,6 +296,9 @@
         const left = Math.max(r.left, 0), right = Math.min(r.right, innerWidth), upper = Math.max(r.top, 0), lower = Math.min(r.bottom, innerHeight)
         const cx = (left + right) / 2, cy = (upper + lower) / 2, hw = (right - left) * 0.35, hh = (lower - upper) * 0.35
         const px = Math.round(cx + Math.max(-1, Math.min(1, normal() * 0.45)) * hw), py = Math.round(cy + Math.max(-1, Math.min(1, normal() * 0.45)) * hh)
+        // Never right on the center: detectors count a click within a few pixels of it as a bot's (a flat field's
+        // vertical middle is hit often, so both offsets must be small to be refused).
+        if (Math.abs(px - cx) < 6 && Math.abs(py - cy) < 6) continue
         if (relatedTo(deepest(px, py))) { x = px; y = py; break }
       }
     }
