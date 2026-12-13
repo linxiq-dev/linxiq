@@ -80,3 +80,23 @@ test('the person is shown what the flow does, in at most eight lines', () => {
   assert.match(lines.at(-1), /理由/)
   assert.match(approvalLines(checkLibraryFlow(flow))[1], /1\. 打开 https:\/\/example\.com\/；2\. 在「出发地」里填 \{\{from\}\}；3\. 点「查询」/)
 })
+
+test('the 做法库 page: removing a flow and a site note is the person\'s, at once; proposals go to the web', async () => {
+  const { createFlowsPage } = await import('../products/linxiq-computer/flows-window.js')
+  const done = [], sent = []
+  let url = 'https://example.test/app/access'
+  const page = createFlowsPage({ view: () => ({ flows: [{ id: 'f1', name: '查车票' }], sites: [], proposals: [] }), remove: id => done.push(['remove', id]),
+    forget: (host, note) => done.push(['forget', host, note]), approvals: () => url })
+  const panel = page.open(message => sent.push(message))
+  assert.equal(sent.at(-1).flows[0].name, '查车票')
+  panel.handle({ type: 'remove', id: 'f1' })
+  assert.match(sent.at(-1).notice, /已删除/)
+  panel.handle({ type: 'forget', host: 'example.com', note: '登录要扫码' })
+  panel.handle({ type: 'forget', host: 'example.com' })
+  assert.deepEqual(done, [['remove', 'f1'], ['forget', 'example.com', '登录要扫码'], ['forget', 'example.com', undefined]])
+  panel.handle({ type: 'approvals' })
+  assert.match(sent.at(-1).notice, /权限/)
+  url = undefined
+  panel.handle({ type: 'approvals' })
+  assert.match(sent.at(-1).error, /还没登录/)
+})

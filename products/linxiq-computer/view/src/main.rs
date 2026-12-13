@@ -47,6 +47,7 @@ mod prefs;
 mod signin;
 mod browsers;
 mod conventions;
+mod flows;
 mod ssh;
 mod services;
 mod agents;

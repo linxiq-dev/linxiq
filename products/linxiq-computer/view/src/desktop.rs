@@ -2,7 +2,7 @@
 use crate::gfx::{self, Blank, Gfx};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
 use crate::stream::emit;
-use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, manage::Manage, services::Services, signin::SignIn, ssh::Ssh};
+use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, flows::Flows, manage::Manage, services::Services, signin::SignIn, ssh::Ssh};
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Button, Layout, RichText, Ui};
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 13] = [
+const SECTIONS: [(&str, &str, Icon); 14] = [
     ("account", "账户", Icon::Person),
     ("permissions", "权限", Icon::Shield),
     ("assist", "远程协助", Icon::Assist),
@@ -26,6 +26,7 @@ const SECTIONS: [(&str, &str, Icon); 13] = [
     ("browsers", "浏览器管理", Icon::Browser),
     ("agents", "Agent 接入", Icon::Agent),
     ("conventions", "账号记事本", Icon::Check),
+    ("flows", "做法库", Icon::Folder),
     ("ssh", "部署公钥", Icon::Connect),
     ("general", "通用", Icon::Settings),
     ("about", "关于与诊断", Icon::Info),
@@ -103,6 +104,7 @@ pub struct Desktop {
     account: SignIn,
     browsers: Browsers,
     conventions: Conventions,
+    flows: Flows,
     ssh: Ssh,
     services: Services,
     agents: Agents,
@@ -145,6 +147,7 @@ impl Desktop {
             account: SignIn::new(),
             browsers: Browsers::default(),
             conventions: Conventions::default(),
+            flows: Flows::default(),
             ssh: Ssh::default(),
             services: Services::default(),
             agents: Agents::default(),
@@ -191,6 +194,9 @@ impl Desktop {
         }
         if page == "conventions" {
             self.conventions = Conventions::default();
+        }
+        if page == "flows" {
+            self.flows = Flows::default();
         }
         // 服务 keeps its form and open cards while the window stays on the home page.
         if page == "workbench" && self.page != "devices" {
@@ -243,6 +249,7 @@ impl Desktop {
                 "account" => self.account.line(message["data"].clone()),
                 "browsers" => self.browsers.line(message["data"].clone()),
                 "conventions" => self.conventions.line(message["data"].clone()),
+                "flows" => self.flows.line(message["data"].clone()),
                 "ssh" => self.ssh.line(message["data"].clone()),
                 "workbench" => self.services.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
@@ -1005,7 +1012,7 @@ impl Desktop {
                     if key == "browsers" && state["browserAvailable"] != true {
                         continue;
                     }
-                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "ssh") && !signed_in(status) {
+                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "flows" || key == "ssh") && !signed_in(status) {
                         continue;
                     }
                     // A Server with open signup has no signup invites (organization invites are under 组织).
@@ -1060,6 +1067,7 @@ impl Desktop {
                 "assist" => self.assist.draw(ui),
                 "browsers" => self.browsers.draw(ui),
                 "conventions" => self.conventions.draw(ui),
+                "flows" => self.flows.draw(ui),
                 "ssh" => self.ssh.draw(ui),
                 "agents" => self.agents.draw(ui),
                 "access" => {
@@ -1794,6 +1802,18 @@ mod ui_preview {
                           "recentCalls": { "summary": "最近调用 · 7 天内 46 次请求", "callers": ["Agent「Claude Code」· 刚刚", "连接器「claude.ai」· 1 天前"] } }],
                     "shared": [{ "id": "x1", "name": "团队看板", "url": "https://board-p2k8sd-dev.linxiq.com/", "device": "LAB-PC", "status": "online", "owner": "se***@example.test",
                         "organizations": [{ "id": "org", "name": "示例团队" }] }] } }),
+            "flows" => json!({ "type": "state", "computer": "MacBook",
+                "flows": [
+                    { "id": "f1", "name": "看 GitHub 项目的最新发布", "description": "打开项目的发布页，读出最近几个版本", "sites": ["github.com"], "version": 1, "by": "MacBook",
+                      "params": [{ "name": "repo", "description": "仓库，例如 trycua/cua" }],
+                      "steps": ["打开 https://github.com/{{repo}}/releases", "等页面出现「Releases」", "读页面的文字"] },
+                    { "id": "f2", "name": "查快递", "sites": ["kuaidi.example.com"], "version": 3, "by": "TOWER-PC",
+                      "params": [{ "name": "number", "description": "运单号" }],
+                      "steps": ["打开 https://kuaidi.example.com/", "点「同意」（找不到就跳过）（第一次来时的提示）", "在「运单号」里填 {{number}}", "点「查询」（button）", "等页面出现「物流信息」", "读「物流信息」的文字"] }],
+                "sites": [
+                    { "host": "github.com", "notes": ["公开仓库的页面不用登录就能看"] },
+                    { "host": "xiaohongshu.com", "pace": "human", "notes": ["发布前先给本人看一眼", "登录要扫码"] }],
+                "proposals": [{ "id": "p1", "by": "Claude Code", "kind": "add", "name": "在 12306 查余票", "reason": "每周五都要查回家的票" }] }),
             "conventions" => json!({ "type": "state", "canApprove": true, "computer": "MacBook", "notice": "已保存，会同步到账号里的其他电脑",
                 "entries": [
                     { "id": "a1", "scope": "general", "text": "付款、发布、删除前先问我", "by": "MacBook" },
@@ -1849,6 +1869,9 @@ mod ui_preview {
         }
         if page == "conventions" {
             desktop.conventions.line(panel(page));
+        }
+        if page == "flows" {
+            desktop.flows.line(panel(page));
         }
         if page == "ssh" {
             desktop.ssh.line(panel(page));
@@ -1928,7 +1951,7 @@ mod ui_preview {
                     "assist": { "available": true, "code": "482 913 576", "enabled": true, "sessions": 0 } });
                 desktop.state["devices"] = json!([]);
             });
-            for page in ["clients", "organizations", "browsers", "agents", "conventions"] {
+            for page in ["clients", "organizations", "browsers", "agents", "conventions", "flows"] {
                 render(&format!("{page}-tall"), page, dark, 900.0);
             }
             // 服务 on the home page: cards, sharing open on one, the publish form.

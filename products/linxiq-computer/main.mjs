@@ -97,6 +97,7 @@ import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
 import { createBrowsersPage } from './browsers-window.js'
 import { createConventionsPage } from './conventions-window.js'
+import { createFlowsPage } from './flows-window.js'
 import { sshOperation } from './ssh-deploy.js'
 import { createSshPage } from './ssh-window.js'
 import { createServices } from './services.js'
@@ -115,7 +116,8 @@ import { AgentBrowsers } from './agent-browsers.js'
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
-import { approvalLines, FlowLibrary, flowsFile, libraryBrief } from './flows.js'
+import { approvalLines, FlowLibrary, flowsFile, libraryBrief, liveFlows } from './flows.js'
+import { describeStep } from '../linxiq-browser/src/flow.js'
 import { systemInfo } from './system-info.js'
 /** linxiq's own sites: their /app pages are the person's in every browser here (the extension refuses them to Agents). */
 const LINXIQ_HOSTS = ['linxiq.cn', 'www.linxiq.cn', 'linxiq.com', 'www.linxiq.com']
@@ -1156,6 +1158,23 @@ async function start() {
   let accountPage, browsersPage, agentsPage
   const conventionsPage = createConventionsPage({ view: () => control.conventions.conventions(), save: request => control.conventions.conventionsSave(request),
     approvals: () => openApprovals(), log: line => console.log(line) })
+  // 做法库 (flows-window.js): what is in it, for the person; removing a flow or a site note is theirs, at once.
+  const flowsPage = createFlowsPage({
+    view: () => {
+      const doc = flows().doc
+      return { computer: settings.name,
+        flows: liveFlows(doc).map(({ id, flow, version, by }) => ({ id, name: flow.name, ...(flow.description ? { description: flow.description } : {}), sites: flow.sites,
+          params: flow.params, steps: flow.steps.map(describeStep), version, by })),
+        sites: Object.values(doc.sites).filter(site => site.notes.length || site.pace).sort((a, b) => a.host.localeCompare(b.host)),
+        proposals: Object.values(doc.proposals).sort((a, b) => b.at - a.at).map(item => ({ id: item.id, by: item.by, kind: item.change.kind, name: item.change.flow?.name ?? '', reason: item.reason })) }
+    },
+    remove: id => {
+      const entry = flows().apply({ id, remove: true })
+      control.audit({ at: new Date().toISOString(), event: 'flow-removed', id: entry.id })
+      return entry
+    },
+    forget: (host, note) => flows().remember({ host, forget: note ?? '', ...(note === undefined ? { pace: null } : {}) }),
+    approvals: () => openApprovals(), log: line => console.log(line) })
   // SSH public keys (ssh-deploy.js): this computer's own key, deployed to a server with the password the person types
   // in linxiq's 部署公钥 page, here or on another of their computers (it comes over the end-to-end link, link.ssh).
   // As the person (the session host on a Windows service install): the key and ~/.ssh are theirs. linxiq is not in the
@@ -1455,7 +1474,7 @@ async function start() {
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
-    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, ssh: () => sshPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
+    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, flows: () => flowsPage, ssh: () => sshPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites, permissions: () => accountManage.permissions,
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
