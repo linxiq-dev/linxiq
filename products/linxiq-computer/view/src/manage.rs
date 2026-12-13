@@ -243,7 +243,7 @@ impl Manage {
                     ui.label(RichText::new("本人确认").color(colors.ink).size(15.0).strong());
                 });
                 ui.add_space(4.0);
-                ui.label(RichText::new("要你本人确认的事（Agent 改账号记事本、部署公钥、远程协助等）会推到你的账号上：在这里的「权限」、其他电脑的灵栖或网页上点“同意”就行，不用触控 ID 或 Windows Hello。").weak());
+                ui.label(RichText::new("要你本人确认的事（Agent 改账号记事本、远程协助、每条远程命令等）会推到你的账号上：在这里的「权限」、其他电脑的灵栖或网页上点“同意”就行，不用触控 ID 或 Windows Hello。").weak());
                 ui.add_space(4.0);
                 ui.label(RichText::new("以后接入灵栖 App，可以直接在手机上一键确认。").weak().size(12.0));
             });

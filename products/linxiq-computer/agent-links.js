@@ -13,8 +13,8 @@
 import { join, resolve } from 'node:path'
 
 const NAME = /^[A-Za-z0-9_.-]{1,64}$/
-/** The device RPCs an Agent's process may send through (link.conventions: read and propose the usage conventions). */
-const RPCS = new Set(['link.conventions'])
+/** The device RPCs an Agent's process may send through (link.conventions: read and propose in the account notebook; link.ssh: a computer's SSH public key). */
+const RPCS = new Set(['link.conventions', 'link.ssh'])
 
 /**
  * The runtime's side: `handle({ agent, home, op, args }, signal)` for the control pipe's agentLink.

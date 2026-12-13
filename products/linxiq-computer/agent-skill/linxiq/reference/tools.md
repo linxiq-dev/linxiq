@@ -68,6 +68,15 @@ person is asked on their account at once and allows it with a click (linxiq's �
 scope: `general`, `task`, `server` (one server per entry: address, port, user name, what it is for), `computer:<computer>`,
 `browser:<computer>/<browser>`. 1–1000 characters. No passwords, codes, keys or card numbers.
 
+## link_ssh
+
+SSH to the person's servers (listed in the account notebook, scope `server`) with the computer's own `ssh`, `git`,
+`rsync` or `scp`, without a password, once its public key is on the server. `{ action: "public_key", device }` — a
+computer's public key (made there if it has none). `{ action: "deploy", device?, host, port?, user, name?, reason }` —
+asks the person to put a computer's key on a server: linxiq's 部署公钥 window opens on this computer, filled in, and the
+person types the server's password there; it waits up to 3 minutes. Never ask for the password and never pass one. With
+`name`, `ssh <name>` reaches the server from that computer afterwards. Linux and macOS servers.
+
 ## link_feedback
 
 `{ action: "send", kind: "problem" | "suggestion" | "other", title, details?, area? }` — feedback to the team that makes

@@ -48,9 +48,12 @@ const result = await build({
   write: false, metafile: true,
   define: { __LINXIQ_VERSION__: JSON.stringify(version), __LINXIQ_DEFAULT_SERVER__: JSON.stringify(server.origin),
     __LINXIQ_HUD_PAGE__: JSON.stringify(await buildHudPage()), __LINXIQ_TASK_PAGE__: JSON.stringify(await buildHudPage(true)) },
-  // Native WebRTC is optional (werift is bundled).
-  external: ['@roamhq/wrtc'],
-  banner: { js: "// linxiq runtime (linxiq). Built file; source: products/linxiq-computer/main.mjs.\nimport{createRequire as __createRequire}from'node:module';const require=__createRequire(import.meta.url);" },
+  // Native WebRTC is optional (werift is bundled). ssh2 (ssh-deploy.js) runs in JavaScript: its optional native
+  // speed-ups (cpu-features, sshcrypto.node) are not built, and it does without them when they are not there.
+  external: ['@roamhq/wrtc', 'cpu-features', '*.node'],
+  // CommonJS dependencies bundled here see require, __dirname and __filename as in Node's CommonJS (ssh2 reads
+  // __dirname when it loads).
+  banner: { js: "// linxiq runtime (linxiq). Built file; source: products/linxiq-computer/main.mjs.\nimport{createRequire as __createRequire}from'node:module';const require=__createRequire(import.meta.url);const __dirname=import.meta.dirname,__filename=import.meta.filename;" },
   plugins: [{ name: 'linxiq-sources', setup(builder) {
     builder.onResolve({ filter: /^linxiq-remote$/ }, () => ({ path: 'linxiq-remote', namespace: 'linxiq' }))
     builder.onLoad({ filter: /.*/, namespace: 'linxiq' }, () => ({ contents: remote, loader: 'ts', resolveDir: join(root, 'core/runtime') }))

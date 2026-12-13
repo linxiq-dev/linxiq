@@ -70,6 +70,18 @@ const CONVENTIONS_TOOL = { name: CONVENTIONS,
     remove: { type: 'boolean', description: 'For propose: remove the entry id' },
     reason: { type: 'string', description: 'For propose: why, in your user\'s words' } },
     required: ['action'], additionalProperties: false } }
+const SSH = `${PREFIX}ssh`
+const SSH_TOOL = { name: SSH,
+  description: 'SSH to the person\'s servers without a password, with linxiq\'s help only once. The account notebook (link_conventions, scope server) lists the servers: address, port, user name, what each is for. A computer of the account reaches a server with its own ssh, git, rsync or scp once its public key is on the server: then use your own shell (`ssh <name>` works where the notebook entry was deployed with a name; run it on the computer itself, or with link_command on that computer). public_key gives a computer\'s public key (made there if it has none). deploy asks the person to put a computer\'s key on a server: linxiq\'s 部署公钥 window opens on this computer, filled in, and the person types the server\'s password there (never you: do not ask for it, and never put it anywhere); it waits up to 3 minutes and says whether it was deployed. With no linxiq on this computer, tell your user to deploy it in linxiq\'s 部署公钥 on any of their computers. Linux and macOS servers.',
+  inputSchema: { type: 'object', properties: {
+    action: { type: 'string', enum: ['public_key', 'deploy'] },
+    device: { type: 'string', description: 'The computer whose key it is (a name from link_devices); for deploy, this computer by default' },
+    host: { type: 'string', description: 'For deploy: the server\'s address (from the notebook)' },
+    port: { type: 'integer', description: 'For deploy: its SSH port, 22 by default' },
+    user: { type: 'string', description: 'For deploy: the user name on the server' },
+    name: { type: 'string', description: 'For deploy: a name to reach it with (`ssh <name>`), e.g. the notebook\'s' },
+    reason: { type: 'string', description: 'For deploy: why, in your user\'s words (shown to the person)' } },
+    required: ['action'], additionalProperties: false } }
 const BROWSER_PROFILES = `${PREFIX}browser_profiles`
 const BROWSER_PROFILES_TOOL = { name: BROWSER_PROFILES,
   description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Each has its own sign-ins (for example a second account of a site) and each Agent works in a window of its own there. list shows them; create makes a new one, named for what it is for (it is not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it. The first sign-in is the person\'s: use link_browser handoff, never ask for a password. Only the person removes an Agent browser (linxiq tray, 浏览器管理), as its sign-ins go with it. Create one only when your user wants a browser or account apart from theirs.',
@@ -350,6 +362,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       ...(controller.assist ? [ASSIST_TOOL] : []),
       ...(controller.browserProfiles ? [BROWSER_PROFILES_TOOL] : []),
       ...(controller.conventions ? [CONVENTIONS_TOOL] : []),
+      ...(controller.ssh ? [SSH_TOOL] : []),
       ...(controller.feedback ? [FEEDBACK_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
         inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' } }, required: ['device'], additionalProperties: false } }] : []),
@@ -483,6 +496,23 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       return { content: [{ type: 'text', text: `${text}${conventionsText}${jev ? `\n${jevLine()}` : ''}` }] }
     }
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
+    if (name === SSH && controller.ssh) {
+      const { action, device, host, port, user, name: alias, reason } = args
+      if (action === 'public_key') {
+        if (typeof device !== 'string' || !device) return { content: [{ type: 'text', text: 'public_key needs device (a computer from link_devices)' }], isError: true }
+        const target = await resolveDevice(device)
+        const key = await controller.ssh(target.deviceId, { action: 'publicKey' })
+        return { content: [{ type: 'text', text: `${target.name}'s public key${key.made ? ' (just made)' : ''}:\n${key.publicKey}` }] }
+      }
+      if (action !== 'deploy') return { content: [{ type: 'text', text: 'action is public_key or deploy' }], isError: true }
+      if (!controller.sshDeployHere) return { content: [{ type: 'text', text: 'No linxiq runs on this computer to ask the person: tell your user to deploy the key in linxiq\'s 部署公钥 on any of their computers.' }], isError: true }
+      const reply = await controller.sshDeployHere({ ...(device ? { device } : {}), host, port, user, ...(alias ? { name: alias } : {}), reason, by: assistant ?? 'Agent' })
+      if (!reply) return { content: [{ type: 'text', text: 'No linxiq runs on this computer to ask the person: tell your user to deploy the key in linxiq\'s 部署公钥 on any of their computers.' }], isError: true }
+      const text = reply.deployed
+        ? `Deployed: ${reply.added ? 'the key was added' : 'the key was there already'}${reply.config ? `; \`ssh ${reply.config}\` reaches it` : ''}${reply.verified ? ' (the key signed in)' : reply.note ? ` (${reply.note})` : ''}. Host key ${reply.fingerprint}.`
+        : 'Not deployed within 3 minutes (the person did not type the password, or closed the window). Tell your user; they can do it in linxiq\'s 部署公钥 at any time.'
+      return { content: [{ type: 'text', text }] }
+    }
     if (name === CONVENTIONS && controller.conventions) {
       const { action, scope, text, id, remove, reason } = args
       if (action !== 'read' && action !== 'propose') return { content: [{ type: 'text', text: 'action is read or propose' }], isError: true }

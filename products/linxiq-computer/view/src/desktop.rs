@@ -2,7 +2,7 @@
 use crate::gfx::{self, Blank, Gfx};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
 use crate::stream::emit;
-use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, manage::Manage, services::Services, signin::SignIn};
+use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, manage::Manage, services::Services, signin::SignIn, ssh::Ssh};
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Button, Layout, RichText, Ui};
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 13] = [
+const SECTIONS: [(&str, &str, Icon); 14] = [
     ("account", "账户", Icon::Person),
     ("security", "本人确认", Icon::Lock),
     ("permissions", "权限", Icon::Shield),
@@ -27,6 +27,7 @@ const SECTIONS: [(&str, &str, Icon); 13] = [
     ("browsers", "浏览器管理", Icon::Browser),
     ("agents", "Agent 接入", Icon::Agent),
     ("conventions", "账号记事本", Icon::Check),
+    ("ssh", "部署公钥", Icon::Connect),
     ("general", "通用", Icon::Settings),
     ("about", "关于与诊断", Icon::Info),
 ];
@@ -103,6 +104,7 @@ pub struct Desktop {
     account: SignIn,
     browsers: Browsers,
     conventions: Conventions,
+    ssh: Ssh,
     services: Services,
     agents: Agents,
     /// 设备与客户端、组织、邀请注册 (whichever of them is open).
@@ -144,6 +146,7 @@ impl Desktop {
             account: SignIn::new(),
             browsers: Browsers::default(),
             conventions: Conventions::default(),
+            ssh: Ssh::default(),
             services: Services::default(),
             agents: Agents::default(),
             manage: Manage::new("clients"),
@@ -241,6 +244,7 @@ impl Desktop {
                 "account" => self.account.line(message["data"].clone()),
                 "browsers" => self.browsers.line(message["data"].clone()),
                 "conventions" => self.conventions.line(message["data"].clone()),
+                "ssh" => self.ssh.line(message["data"].clone()),
                 "workbench" => self.services.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
                 "clients" | "organizations" | "invites" | "security" | "permissions" => self.manage.line(message["data"].clone()),
@@ -677,7 +681,9 @@ impl Desktop {
                     },
                 );
                 // Room for the row's buttons: 连接 and 仅查看, and 结束 for an assistance.
-                let buttons = if peer["assist"].is_object() { 310.0 } else { 205.0 };
+                // 部署公钥 beside the others for the account's own computers online.
+                let own = online && peer["assist"].is_null() && peer["organizationShare"].is_null();
+                let buttons = if peer["assist"].is_object() { 310.0 } else if own { 285.0 } else { 205.0 };
                 let label_width = (ui.available_width() - buttons).max(90.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(label_width, 39.0),
@@ -768,6 +774,13 @@ impl Desktop {
                             && panel::device_action(ui, Icon::Connect, "连接", primary, enabled).clicked()
                         {
                             self.open(peer, true);
+                        }
+                        // Its SSH public key onto a server (ssh.rs): the 部署公钥 page with this computer chosen.
+                        if peer["assist"].is_null() && peer["organizationShare"].is_null()
+                            && panel::link_action(ui, "部署公钥", ActionTone::Secondary, enabled).clicked()
+                        {
+                            self.ssh.select(text(peer, "deviceId"));
+                            self.switch_page("ssh");
                         }
                     } else if peer["canRemove"] == true {
                         let device = text(peer, "deviceId");
@@ -993,7 +1006,7 @@ impl Desktop {
                     if key == "browsers" && state["browserAvailable"] != true {
                         continue;
                     }
-                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions") && !signed_in(status) {
+                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "ssh") && !signed_in(status) {
                         continue;
                     }
                     // A Server with open signup has no signup invites (organization invites are under 组织).
@@ -1048,6 +1061,7 @@ impl Desktop {
                 "assist" => self.assist.draw(ui),
                 "browsers" => self.browsers.draw(ui),
                 "conventions" => self.conventions.draw(ui),
+                "ssh" => self.ssh.draw(ui),
                 "agents" => self.agents.draw(ui),
                 "access" => {
                     self.access_row(ui, status);
@@ -1792,6 +1806,13 @@ mod ui_preview {
                     { "id": "a5", "scope": "browser:HOME-PC/Edge", "text": "已登录 X、Google（zhipengshu474）", "by": "MacBook" }],
                 "proposals": [
                     { "id": "p1", "by": "Codex", "at": 1, "reason": "用户说以后渲染都放 26 主机", "change": { "kind": "add", "scope": "task", "text": "Blender 渲染、训练 → 26 主机（RTX 4090）" } }] }),
+            "ssh" => json!({ "type": "state", "notice": "已把 DESK-PC 的公钥加到 root@203.0.113.10",
+                "computers": [{ "deviceId": "mac", "name": "MacBook", "platform": "darwin", "self": true }, { "deviceId": "pc", "name": "DESK-PC", "platform": "win32", "self": false }],
+                "prefill": { "request": "r1", "device": "pc", "deviceName": "DESK-PC", "host": "203.0.113.10", "port": 22, "user": "root", "name": "hk-relay", "by": "Codex",
+                    "reason": "用户说以后在 DESK-PC 上直接连中转机" },
+                "publicKey": { "device": "pc", "name": "DESK-PC", "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExample0000 linxiq:DESK-PC" },
+                "result": { "device": "pc", "name": "DESK-PC", "host": "203.0.113.10", "port": 22, "user": "root", "added": true, "made": true, "verified": true,
+                    "fingerprint": "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEfG", "config": "hk-relay" } }),
             "agents" => json!({ "type": "state", "skill": true, "notice": "Codex 已接入。在 Agent 里重新加载 MCP（或重启它）后生效。",
                 "agents": [
                     { "id": "claude-code", "name": "Claude Code", "detected": true, "ready": true, "mcp": { "state": "ours" }, "skills": [{ "state": "ours" }] },
@@ -1831,6 +1852,9 @@ mod ui_preview {
         }
         if page == "conventions" {
             desktop.conventions.line(panel(page));
+        }
+        if page == "ssh" {
+            desktop.ssh.line(panel(page));
         }
         if page == "workbench" {
             desktop.services.line(panel(page));
@@ -1882,6 +1906,10 @@ mod ui_preview {
             }
             // 安全增强: off, on with this computer registered and a request waiting, on with this one not registered.
             render("security-off", "security", dark, 560.0);
+            render_with("security-retired", "security", dark, egui::vec2(760.0, 420.0), |desktop| {
+                desktop.manage.line(json!({ "type": "state", "supported": true, "retired": true, "email": "me@example.test" }));
+            });
+            render("ssh", "ssh", dark, 900.0);
             render_with("security-on", "security", dark, egui::vec2(760.0, 640.0), |desktop| {
                 desktop.manage.line(json!({ "type": "state", "supported": true, "enabled": true, "self": "home",
                     "key": { "protected": true, "registered": true },

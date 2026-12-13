@@ -387,6 +387,12 @@ export class OwnerControl {
       if (!this.conventions) throw new Error('Conventions are not available')
       return this.conventions[method](params ?? {})
     }
+    // An Agent here asks for a computer's SSH key to be deployed (main.mjs): the 部署公钥 page opens filled in; the person
+    // types the password there. Nothing is deployed from the pipe itself.
+    if (method === 'sshDeployRequest') {
+      if (!this.sshDeployRequest) throw new Error('SSH key deployment is not available')
+      return this.sshDeployRequest(params ?? {})
+    }
     if (method === 'conventionsSave' || method === 'conventionsDecide') {
       throw Object.assign(new Error('账号记事本只能在灵栖自己的窗口里修改和批准；从这里只能提议（conventionsPropose），要本人在「权限」里同意'), { code: 'PERMISSION_DENIED' })
     }

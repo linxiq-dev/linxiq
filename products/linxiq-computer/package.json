@@ -10,6 +10,7 @@
   "dependencies": {
     "jpeg-js": "0.4.4",
     "pngjs": "7.0.0",
+    "ssh2": "1.17.0",
     "ws": "8.21.3"
   },
   "devDependencies": {

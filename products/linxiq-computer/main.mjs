@@ -97,6 +97,8 @@ import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
 import { createBrowsersPage } from './browsers-window.js'
 import { createConventionsPage } from './conventions-window.js'
+import { sshOperation } from './ssh-deploy.js'
+import { createSshPage } from './ssh-window.js'
 import { createServices } from './services.js'
 import { createActivityUpload, createCallCounter } from './activity-upload.js'
 import { abilityOf, createAgentScopes } from './agent-scopes.js'
@@ -1036,6 +1038,68 @@ async function start() {
   let accountPage, browsersPage, agentsPage
   const conventionsPage = createConventionsPage({ view: () => control.conventions.conventions(), save: request => control.conventions.conventionsSave(request),
     decide: request => control.conventions.conventionsDecide(request), log: line => console.log(line) })
+  // SSH public keys (ssh-deploy.js): this computer's own key, deployed to a server with the password the person types
+  // in linxiq's 部署公钥 page, here or on another of their computers (it comes over the end-to-end link, link.ssh).
+  // As the person (the session host on a Windows service install): the key and ~/.ssh are theirs. linxiq is not in the
+  // way afterwards: the computer's own ssh reaches the server.
+  const sshHere = request => SERVICE && !desktopSession()
+    ? Promise.reject(Object.assign(new Error('这台电脑上现在没有人登录 Windows，部署要在本人的会话里做'), { code: 'NO_PERSON' }))
+    : asPerson('ssh', request, sshOperation)
+  const sshLocally = async ({ action, host, port, user, password, name } = {}) => {
+    if (action === 'publicKey') return sshHere({ op: 'publicKey', device: settings.name })
+    const done = await sshHere({ op: 'deploy', host, port, user, password, ...(name ? { name } : {}), device: settings.name })
+    control.audit({ at: new Date().toISOString(), event: 'ssh-key-deployed', target: `${user}@${host}:${port ?? 22}`, added: done.added === true })
+    return done
+  }
+  /** One of the account's computers (this one, or over its link): link.ssh there. */
+  const deviceSsh = async (deviceId, params) => {
+    if (deviceId === hostId) return sshLocally(params)
+    const link = await desktopController()
+    return (await link.connect(deviceId)).client.rpc('link.ssh', params, undefined, { timeoutMs: 90_000 })
+  }
+  /** What Agents asked to have deployed (sshDeployRequest): shown in the 部署公钥 page; settled once it is done. */
+  const sshRequests = new Map()
+  const sshSettle = (deviceId, target, done) => {
+    for (const [id, item] of sshRequests) {
+      if (item.prefill.device !== deviceId || item.prefill.host !== String(target.host ?? '').trim() || Number(item.prefill.port) !== Number(target.port ?? 22)
+        || item.prefill.user !== String(target.user ?? '').trim()) continue
+      clearTimeout(item.timer); sshRequests.delete(id); item.resolve({ deployed: true, ...done })
+    }
+  }
+  /** The account's computers with linxiq, for the page (this one first). */
+  const sshComputers = async () => {
+    const listed = await (await desktopController()).devices({ describe: true })
+    return listed.filter(device => device.describe?.product === 'linxiq' && device.online !== false)
+      .map(device => ({ deviceId: device.deviceId, name: device.name, platform: device.describe?.platform ?? device.platform, self: device.deviceId === hostId }))
+      .sort((a, b) => Number(b.self) - Number(a.self) || String(a.name).localeCompare(String(b.name)))
+  }
+  const sshPage = createSshPage({ computers: sshComputers, publicKey: device => deviceSsh(device, { action: 'publicKey' }),
+    deploy: async (device, request) => {
+      const { request: _asked, ...target } = request
+      const done = await deviceSsh(device, { action: 'deploy', ...target })
+      sshSettle(device, target, done)
+      return done
+    },
+    prefill: () => [...sshRequests.values()].at(-1)?.prefill ?? null, log: line => console.log(line) })
+  /**
+   * An Agent here asks for a computer's key to be deployed (link_ssh deploy, over the control pipe): the 部署公钥 page
+   * opens here filled in, with a notification; the person types the password (or closes it). Waits up to 3 minutes.
+   */
+  control.sshDeployRequest = async ({ device, host, port = 22, user, name, by, reason } = {}) => {
+    const computers = await sshComputers()
+    const computer = computers.find(item => item.deviceId === device || item.name === device) ?? (device ? null : computers.find(item => item.self))
+    if (!computer) throw Object.assign(new Error(`账号里没有在线的电脑 ${device ?? ''}`.trim()), { code: 'NOT_FOUND' })
+    const id = randomUUID()
+    const prefill = { request: id, device: computer.deviceId, deviceName: computer.name, host: String(host ?? '').trim(), port: Number(port) || 22, user: String(user ?? '').trim(),
+      ...(name ? { name: String(name).trim() } : {}), by: String(by ?? 'Agent').slice(0, 80), ...(reason ? { reason: String(reason).slice(0, 300) } : {}) }
+    const answer = new Promise(resolve => {
+      const timer = setTimeout(() => { sshRequests.delete(id); resolve({ deployed: false }) }, 180_000)
+      sshRequests.set(id, { prefill, resolve, timer })
+    })
+    showNotification('灵栖：请输入服务器密码', `${prefill.by} 想把 ${computer.name} 的公钥部署到 ${prefill.user}@${prefill.host}，在打开的「部署公钥」里输入密码`)
+    if (!LAB) void desktopWindow.show('ssh').catch(error => console.warn(`ssh: could not open 部署公钥: ${error.message}`))
+    return answer
+  }
   const taskAction = async (id,event,side) => {
     const result = await taskCards.interact(id,event,side)
     const current = taskCards.entry(id)?.[1]
@@ -1267,7 +1331,7 @@ async function start() {
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
-    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
+    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, ssh: () => sshPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites, security: () => accountManage.security, permissions: () => accountManage.permissions,
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
@@ -1631,6 +1695,25 @@ async function start() {
             return { outcome: 'pending', proposal }
           }
           throw new RpcError('INVALID_ARGUMENT', 'link.conventions takes action get, sync or propose')
+        },
+        /**
+         * SSH public keys (ssh-deploy.js): `{ action: 'publicKey' }` (this computer's, made if there is none), or
+         * `{ action: 'deploy', host, port?, user, password, name? }` — the password the person typed in linxiq's
+         * 部署公钥 page on another of their computers; from an Agent this is refused (the person types it, not an Agent).
+         */
+        'link.ssh': async (params, peer) => {
+          ownerAllows(peer)
+          const action = params?.action
+          if (action === 'publicKey') return sshLocally({ action })
+          if (action !== 'deploy') throw new RpcError('INVALID_ARGUMENT', 'link.ssh takes action publicKey or deploy')
+          const kind = await peerKind(peer.deviceId, peer.signal).catch(() => ({ agent: true }))
+          if (kind.agent || peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '部署公钥要本人在灵栖的「部署公钥」里输入密码，Agent 不能代为部署')
+          const target = { host: params.host, port: params.port ?? 22, user: params.user }
+          try {
+            const done = await sshLocally({ action, ...target, password: params.password, ...(params.name ? { name: params.name } : {}) })
+            sshSettle(hostId, target, done)
+            return done
+          } catch (error) { throw new RpcError(error.code ?? 'SSH_DEPLOY_FAILED', error.message) }
         },
         /**
          * The Agent browsers here (agent-browsers.js): `{ action: 'list' }`, or `{ action: 'create', name, brand? }` for a
@@ -2083,7 +2166,7 @@ async function sessionHost() {
   await runSessionHost({
     port, token, role, session: Number(process.env.LINXIQ_SESSION_ID) || null, user,
     folders: role === 'screen' ? {} : { profile: homedir(), desktop: await desktopFolder().catch(() => null) },
-    handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation },
+    handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, ssh: sshOperation },
     log: line => console.log(line),
     // The tray, once per session (it refuses a second copy of itself).
     onReady: () => { if (tray && existsSync(tray)) spawnDetached(tray).catch(error => console.warn(`tray: ${error.message}`)) },
@@ -2926,6 +3009,10 @@ else if (command === 'mcp') {
       // here (asked at once where this computer can approve; null when no linxiq runs here).
       conventions: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 })),
       proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
+      // SSH public keys on a computer of the account (link.ssh), and asking the person here to deploy one (null when no
+      // linxiq runs here: the person deploys it in linxiq's 部署公钥 elsewhere).
+      ssh: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.ssh', params, undefined, { timeoutMs: 60_000 })),
+      sshDeployHere: params => requestControl('sshDeployRequest', params, baseHome, 200_000),
       // Feedback to the linxiq team (feedback-tool.js), sent and read as this Agent.
       feedback: healed((link, method, path, body) => link.shared ? link.server(method, path, body) : serverRequest(link, method, path, body)),
       // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.

@@ -20,6 +20,9 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
    your user says now goes first. When your user states a habit ("以后…都…") or asks you to note something (a server),
    propose it with `link_conventions` (`action: "propose"`): the person is asked on their account at once and it takes
    effect only once they allow it. Never put passwords or codes in it.
+   To reach one of the person's servers, use your own `ssh` on the computer whose key is deployed there (`ssh <name>`);
+   if it asks for a password, ask for the key to be deployed with `link_ssh` (`action: "deploy"`) — the person types the
+   password in linxiq, never you.
 2. With no `link_*` tools at all, the MCP server is not set up for you: ask the user to run `linxiq agent setup`
    (or the install command on their linxiq site), then reload your MCP servers. See "Without MCP" below meanwhile.
 3. "Not signed in": the answer carries a sign-in link and a code. Give both to the person exactly as they are: they
