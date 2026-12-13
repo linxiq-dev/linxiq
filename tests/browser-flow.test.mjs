@@ -39,6 +39,10 @@ test('params go in, URL-encoded in an address; unknown or missing ones are refus
   assert.equal(steps[1].text, '北京 南')
   assert.equal(steps[2].text, '明天')
   assert.throws(() => bindParams(checkFlow(flow), { from: 'a' }), /needs day/)
+  // In the path the slashes stay (owner/repo); in the host only a host name's letters go in.
+  const repo = checkFlow({ name: 'x', sites: ['example.com'], params: [{ name: 'repo' }, { name: 'sub' }], steps: [{ action: 'open', url: 'https://{{sub}}.example.com/{{repo}}/releases?q={{repo}}#{{repo}}' }] })
+  assert.equal(bindParams(repo, { repo: 'trycua/cua x', sub: 'docs' })[0].url, 'https://docs.example.com/trycua/cua%20x/releases?q=trycua%2Fcua%20x#trycua%2Fcua%20x')
+  assert.throws(() => bindParams(repo, { repo: 'a', sub: 'evil.org/x' }), /host name takes letters/)
   assert.throws(() => bindParams(checkFlow(flow), { from: 'a', day: 'b', to: 'c' }), /takes no to/)
 })
 

@@ -9,8 +9,8 @@
  *            reference (references end with the page)
  *
  * Declarative on purpose (product-direction 七、15): a flow opens, clicks, fills, waits and reads, and only on its own
- * sites; there is no way to run code in the page. Values come from params as {{name}} (in an address they are
- * URL-encoded); secrets are never written into a flow. The client library (products/linxiq-computer/flows.js) checks
+ * sites; there is no way to run code in the page. Values come from params as {{name}} (in an address: as they are in
+ * the host, encoded but for slashes in the path, encoded after ? or #); secrets are never written into a flow. The client library (products/linxiq-computer/flows.js) checks
  * flows with the same checkFlow before the person is asked.
  */
 
@@ -156,10 +156,19 @@ export function bindParams(flow, params = {}) {
   if (missing.length) throw invalid(`This flow needs ${missing.join(', ')}`)
   const values = Object.fromEntries(declared.map(name => [name, String(params[name])]))
   for (const [name, value] of Object.entries(values)) if ([...value].length > FLOW_LIMITS.text) throw invalid(`${name} is at most ${FLOW_LIMITS.text} characters`)
-  const put = (value, encode = false) => value.replace(PLACEHOLDER, (_, name) => encode ? encodeURIComponent(values[name]) : values[name])
+  const put = (value, encode = text => text) => value.replace(PLACEHOLDER, (_, name) => encode(values[name]))
+  // In an address, by where the param stands: in the host as it is (a host name's letters only), in the path encoded
+  // but for its slashes (owner/repo), after ? or # encoded whole.
+  const address = template => {
+    const cut = template.search(/[?#]/), head = cut < 0 ? template : template.slice(0, cut), tail = cut < 0 ? '' : template.slice(cut)
+    const [, scheme = '', rest = head] = /^(https?:\/\/)(.*)$/i.exec(head) ?? []
+    const slash = rest.indexOf('/'), host = slash < 0 ? rest : rest.slice(0, slash), path = slash < 0 ? '' : rest.slice(slash)
+    const hostPart = put(host, value => { if (!/^[A-Za-z0-9.-]*$/.test(value)) throw invalid(`A param in the host name takes letters, digits, . and - only (not ${JSON.stringify(value.slice(0, 40))})`); return value })
+    return scheme + hostPart + put(path, value => encodeURIComponent(value).replace(/%2F/gi, '/')) + put(tail, encodeURIComponent)
+  }
   const target = target => target && { ...target, ...(target.name !== undefined ? { name: put(target.name) } : {}), ...(target.text !== undefined ? { text: put(target.text) } : {}) }
   return flow.steps.map(step => ({ ...step,
-    ...(step.url !== undefined ? { url: put(step.url, true) } : {}), ...(step.text !== undefined ? { text: put(step.text) } : {}),
+    ...(step.url !== undefined ? { url: address(step.url) } : {}), ...(step.text !== undefined ? { text: put(step.text) } : {}),
     ...(step.key !== undefined ? { key: put(step.key) } : {}), ...(step.values ? { values: step.values.map(value => put(value)) } : {}),
     ...(step.target ? { target: target(step.target) } : {}), ...(step.toTarget ? { toTarget: target(step.toTarget) } : {}),
     ...(step.waitFor?.text !== undefined ? { waitFor: { text: put(step.waitFor.text) } } : step.waitFor?.url !== undefined ? { waitFor: { url: put(step.waitFor.url) } } : {}) }))
