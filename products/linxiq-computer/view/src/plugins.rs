@@ -13,6 +13,66 @@ use std::sync::Arc;
 type Action = (&'static str, Value);
 type Bindings = BTreeMap<(String, String), bool>;
 const VISIBLE_SNAPSHOT_HINT: &str = "仅能读取绑定时这屏可见的文字。本机 OCR 可能有误。聊天变化后，请重新检测并勾选新快照。自动监听和发送不可用。";
+const LISTENER_STATUS_SCOPE: &str = "chats.read";
+const LISTENER_STATUS_LABEL: &str = "查询监听状态";
+const LISTENER_FORWARD_HINT: &str = "主控收到正文需要先配置事件转发规则，并勾选转发正文。";
+const OWNER_COMPOSER_KIND: &str = "owner_composer";
+const OWNER_COMPOSER_LABEL: &str = "本人复核发送";
+const OWNER_COMPOSER_HINT: &str = "仅支持单行文本草稿、发送申请和查账。Windows Hello 批准后切回已选会话并点空输入框，核对填入的文字后亲自点发送。不会自动点发送。";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisibleListener {
+    Commands,
+    Incoming,
+}
+
+impl VisibleListener {
+    fn from_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "visible_commands" => Some(Self::Commands),
+            "visible_incoming" => Some(Self::Incoming),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Commands => "指令监听",
+            Self::Incoming => "可见来信候选",
+        }
+    }
+
+    fn event(self) -> &'static str {
+        match self {
+            Self::Commands => "conversation.command",
+            Self::Incoming => "conversation.new_text",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Commands => "仅监听文件传输助手中新出现的「灵栖联调 123456」或「灵栖提问 你的问题」。同一窗口内有效。",
+            Self::Incoming => "只观察当前聊天左侧新增的可见文字，可能误识别。请保持当前聊天，滚动或切换可能暂停。候选需要核对，不能作为原生消息。",
+        }
+    }
+}
+
+fn visible_listener(resource: &Value) -> Option<VisibleListener> {
+    VisibleListener::from_kind(text(resource, "kind"))
+}
+
+fn owner_composer(resource: &Value) -> bool {
+    resource["kind"] == OWNER_COMPOSER_KIND
+}
+
+fn available_resource(account: &Value, resource: &Value) -> bool {
+    (visible_listener(resource).is_none() && !owner_composer(resource))
+        || account["status"] == "online"
+}
+
+fn listener_event(name: &str) -> bool {
+    name == VisibleListener::Commands.event() || name == VisibleListener::Incoming.event()
+}
 
 fn array(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
@@ -51,6 +111,9 @@ fn conversation_caption(data: &Value, account_id: &str, chat_id: &str) -> (Strin
         caption(account.map_or("", |item| text(item, "label")), account_id),
         caption(chat.map_or("", |item| text(item, "label")), chat_id),
     )
+}
+fn conversation_resource<'a>(data: &'a Value, account: &str, resource: &str) -> Option<&'a Value> {
+    find(&data["accounts"], account).and_then(|item| find(&item["resources"], resource))
 }
 fn display_time(value: &str) -> String {
     if let Some((date, time)) = value
@@ -94,6 +157,7 @@ fn discovered(data: &Value) -> BTreeSet<(String, String)> {
         .flat_map(|a| {
             array(&a["resources"])
                 .iter()
+                .filter(move |r| available_resource(a, r))
                 .map(move |r| (text(a, "id").to_owned(), text(r, "id").to_owned()))
         })
         .collect()
@@ -134,6 +198,7 @@ struct Editor {
     known: BTreeSet<(String, String)>,
     read_only: BTreeSet<(String, String)>,
     visible_snapshots: BTreeSet<(String, String)>,
+    owner_composers: BTreeSet<(String, String)>,
     preparing_save: bool,
     conflicts: usize,
 }
@@ -182,6 +247,20 @@ impl Editor {
             .collect();
         self.visible_snapshots
             .retain(|key| latest.contains_key(key) || selected.contains_key(key));
+        self.owner_composers
+            .retain(|key| latest.contains_key(key) || selected.contains_key(key));
+        self.owner_composers
+            .extend(array(&data["accounts"]).iter().flat_map(|account| {
+                array(&account["resources"])
+                    .iter()
+                    .filter(|resource| owner_composer(resource))
+                    .map(move |resource| {
+                        (
+                            text(account, "id").to_owned(),
+                            text(resource, "id").to_owned(),
+                        )
+                    })
+            }));
         for account in array(&data["accounts"])
             .iter()
             .filter(|account| has_visible_snapshot(account))
@@ -206,7 +285,7 @@ impl Editor {
         }
         self.read_only
             .extend(self.visible_snapshots.iter().cloned());
-        for key in &self.read_only {
+        for key in self.read_only.iter().chain(&self.owner_composers) {
             if let Some(receive) = selected.get_mut(key) {
                 *receive = false;
             }
@@ -272,6 +351,7 @@ impl Editor {
                     (None, Some(false)) if self.visible_snapshots.contains(key) => {
                         "绑定当前屏只读快照"
                     }
+                    (None, Some(false)) if self.owner_composers.contains(key) => "绑定本人复核发送",
                     (_, None) => "取消绑定",
                     (None, Some(false)) => "绑定",
                     (None, Some(true)) => "绑定并接收事件",
@@ -279,7 +359,11 @@ impl Editor {
                     (_, Some(true)) => "开启事件接收",
                 };
                 let (account, chat) = conversation_caption(data, &key.0, &key.1);
-                Some(format!("{change}：{account} / {chat}"))
+                let listener =
+                    conversation_resource(data, &key.0, &key.1).and_then(visible_listener);
+                let qualifier =
+                    listener.map_or(String::new(), |kind| format!(" · {}", kind.label()));
+                Some(format!("{change}：{account} / {chat}{qualifier}"))
             })
             .collect::<Vec<_>>();
         let mut lines = changes
@@ -299,23 +383,29 @@ impl Editor {
         let mut bound = selection.is_some();
         let read_only = self.read_only.contains(&key);
         let snapshot = self.visible_snapshots.contains(&key);
-        let mut receive = !read_only && selection.unwrap_or_default();
+        let listener = VisibleListener::from_kind(kind);
+        let composer = self.owner_composers.contains(&key);
+        let allow_events = !read_only && !composer;
+        let mut receive = allow_events && selection.unwrap_or_default();
         let label = if name.is_empty() { &key.1 } else { name };
-        let caption = match kind {
-            _ if snapshot && !available => "旧快照当前不可见",
-            _ if snapshot => "当前屏快照 · 只读",
-            "group" => "群聊",
-            "private" | "direct" => "私聊",
-            "visible" => "临时",
-            "filehelper" => "文件传输",
-            "official" => "公众号",
-            _ if !available => "当前不可见",
-            _ => "",
-        };
+        let caption = listener
+            .map(VisibleListener::label)
+            .unwrap_or_else(|| match kind {
+                _ if snapshot && !available => "旧快照当前不可见",
+                _ if snapshot => "当前屏快照 · 只读",
+                _ if composer => OWNER_COMPOSER_LABEL,
+                "group" => "群聊",
+                "private" | "direct" => "私聊",
+                "visible" => "临时",
+                "filehelper" => "文件传输",
+                "official" => "公众号",
+                _ if !available => "当前不可见",
+                _ => "",
+            });
         ui.push_id(&key, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             ui.add_enabled(
-                available || bound || previous.is_some() && !snapshot,
+                available || bound || previous.is_some() && !snapshot && !composer,
                 egui::Checkbox::new(&mut bound, label),
             )
             .on_hover_text(format!("{label}\n账号：{}\n会话：{}", key.0, key.1));
@@ -336,11 +426,15 @@ impl Editor {
                     );
                 }
                 ui.add_enabled(
-                    !read_only && bound && (available || receive || previous == Some(true)),
+                    allow_events && bound && (available || receive || previous == Some(true)),
                     egui::Checkbox::new(&mut receive, "接收事件"),
                 );
             });
-            if read_only && !snapshot {
+            if let Some(listener) = listener {
+                ui.add(egui::Label::new(RichText::new(listener.hint()).weak()).wrap());
+            } else if composer {
+                ui.add(egui::Label::new(RichText::new(OWNER_COMPOSER_HINT).weak()).wrap());
+            } else if read_only && !snapshot {
                 ui.weak("仅当前窗口 · 只读，切换后需重新连接。");
             }
         });
@@ -415,6 +509,13 @@ impl Editor {
             );
         }
         let accounts = array(&data["accounts"]);
+        if accounts.iter().any(|account| {
+            array(&account["resources"]).iter().any(|resource| {
+                available_resource(account, resource) && visible_listener(resource).is_some()
+            })
+        }) {
+            ui.weak(LISTENER_FORWARD_HINT);
+        }
         let missing: BTreeSet<_> = self
             .original
             .keys()
@@ -462,6 +563,7 @@ impl Editor {
                 let account = text(a, "id");
                 let rows: Vec<_> = array(&a["resources"])
                     .iter()
+                    .filter(|resource| available_resource(a, resource))
                     .filter(|r| {
                         search.is_empty()
                             || [text(r, "label"), text(r, "id")]
@@ -1084,23 +1186,19 @@ impl Plugins {
         };
         let id = text(params, "id");
         let status = &self.state["status"];
-        let plugin = find(&status["plugins"], id)
-            .or_else(|| find(&self.state["catalog"]["items"], id))
+        let plugin_id = params["pluginId"].as_str().unwrap_or(id);
+        let plugin = find(&status["plugins"], plugin_id)
+            .or_else(|| find(&self.state["catalog"]["items"], plugin_id))
             .map(title)
-            .unwrap_or(id);
-        let address = || {
-            conversation_caption(
-                &self.state["resources"][text(params, "pluginId")],
-                text(params, "accountId"),
-                text(params, "chatId"),
-            )
-        };
-        let is_snapshot_grant = find(
-            &self.state["resources"][text(params, "pluginId")]["accounts"],
-            text(params, "accountId"),
-        )
-        .and_then(|account| find(&account["resources"], text(params, "chatId")))
-        .is_some_and(visible_snapshot);
+            .unwrap_or(plugin_id);
+        let resources = &self.state["resources"][plugin_id];
+        let address =
+            || conversation_caption(resources, text(params, "accountId"), text(params, "chatId"));
+        let resource =
+            conversation_resource(resources, text(params, "accountId"), text(params, "chatId"));
+        let is_snapshot_grant = resource.is_some_and(visible_snapshot);
+        let listener = resource.and_then(visible_listener);
+        let composer = resource.is_some_and(owner_composer);
         let (caption, detail, destructive) = match *action {
             "installCatalog" if find(&status["plugins"], id).is_none() => (
                 "安装插件",
@@ -1154,11 +1252,39 @@ impl Plugins {
                     .editor
                     .as_ref()
                     .map_or_else(String::new, Editor::changes_summary);
-                let snapshot_note = if self.editor.as_ref().is_some_and(|editor| editor.selected.keys().any(|key|
-                    editor.visible_snapshots.contains(key) && !editor.original.contains_key(key))) {
+                let snapshot_note = if self.editor.as_ref().is_some_and(|editor| {
+                    editor.selected.keys().any(|key| {
+                        editor.visible_snapshots.contains(key) && !editor.original.contains_key(key)
+                    })
+                }) {
                     format!("{VISIBLE_SNAPSHOT_HINT}\n\n")
-                } else { String::new() };
-                ("保存会话",format!("{snapshot_note}「{plugin}」将接入 {} 个会话，其中 {receiving} 个接收事件。取消绑定或关闭事件接收会清除相关授权或转发规则。\n\n{changes}",rows.len()),removed>0)
+                } else {
+                    String::new()
+                };
+                let listener_note = if rows.iter().any(|row| {
+                    row["receiveEvents"] == true
+                        && conversation_resource(
+                            resources,
+                            text(row, "accountId"),
+                            text(row, "resourceId"),
+                        )
+                        .and_then(visible_listener)
+                        .is_some()
+                }) {
+                    format!("{LISTENER_FORWARD_HINT}\n\n")
+                } else {
+                    String::new()
+                };
+                let composer_note = if self.editor.as_ref().is_some_and(|editor| {
+                    editor.selected.keys().any(|key| {
+                        editor.owner_composers.contains(key) && !editor.original.contains_key(key)
+                    })
+                }) {
+                    format!("{OWNER_COMPOSER_HINT}\n\n")
+                } else {
+                    String::new()
+                };
+                ("保存会话",format!("{composer_note}{snapshot_note}{listener_note}「{plugin}」将接入 {} 个会话，其中 {receiving} 个接收事件。取消绑定或关闭事件接收会清除相关授权或转发规则。\n\n{changes}",rows.len()),removed>0)
             }
             "grant" => {
                 let (account, chat) = address();
@@ -1169,19 +1295,25 @@ impl Plugins {
                     array(&params["scopes"])
                         .iter()
                         .filter_map(Value::as_str)
-                        .map(access::scope_name)
+                        .map(|scope| access::scope_label(scope, listener, composer))
                         .collect::<Vec<_>>()
                         .join("，")
                 );
                 if let Some(expiry) = params["expiresAt"].as_str() {
                     detail.push_str(&format!("\n\n授权有效期仍为 {}。", display_time(expiry)));
                 }
-                if is_snapshot_grant {
+                if composer {
+                    detail = format!("{OWNER_COMPOSER_HINT}\n\n{detail}");
+                } else if is_snapshot_grant {
                     detail = format!("{VISIBLE_SNAPSHOT_HINT}\n\n{detail}");
                 }
                 (
-                    if is_snapshot_grant {
+                    if composer {
+                        "保存复核发送授权"
+                    } else if is_snapshot_grant {
                         "授权读取快照"
+                    } else if listener.is_some() {
+                        "授权查询监听状态"
                     } else if current.is_some() {
                         "更新授权"
                     } else {
@@ -1203,14 +1335,27 @@ impl Plugins {
             "route" => {
                 let (account, chat) = address();
                 let target = text(params, "targetId");
+                let event = text(params, "name");
+                let listener = listener.filter(|kind| kind.event() == event);
+                let event = match listener {
+                    Some(kind) => kind.label(),
+                    None => event,
+                };
+                let disclosure = if params["includeText"] == true {
+                    match listener {
+                        Some(VisibleListener::Commands) => "将转发检测到的指令文字。",
+                        Some(VisibleListener::Incoming) => "将转发识别出的候选文字，可能误识别。",
+                        None => "将向目标发送消息正文和发送者标识。",
+                    }
+                } else {
+                    "只发送事件信息，不转发正文。"
+                };
                 let destination = target
                     .strip_prefix("peer:")
                     .map_or_else(|| target.to_owned(), |peer| peer_caption(&self.state, peer));
                 (
                     "保存转发规则",
-                    format!("插件：{plugin}\n事件：{}\n账号：{account}\n会话：{chat}\n目标：{destination}\n{}",
-                        text(params, "name"), if params["includeText"] == true { "将向目标发送消息正文和发送者标识。" }
-                        else { "只发送事件信息，不转发正文。" }),
+                    format!("插件：{plugin}\n事件：{event}\n账号：{account}\n会话：{chat}\n目标：{destination}\n{disclosure}"),
                     false,
                 )
             }
@@ -1238,11 +1383,23 @@ impl Plugins {
                 ),
                 false,
             ),
-            "approve" => (
-                "继续本人确认",
-                "请在本机确认窗口核对目标和完整正文。若插件需要前台操作，请在验证后立即切回获批会话，保持输入框为空并暂停操作。".into(),
-                false,
-            ),
+            "approve" => {
+                let pending_composer = find(&status["pending"], id)
+                    .and_then(|draft| {
+                        conversation_resource(
+                            &self.state["resources"][text(draft, "pluginId")],
+                            text(draft, "accountId"),
+                            text(draft, "chatId"),
+                        )
+                    })
+                    .is_some_and(owner_composer);
+                let detail = if pending_composer {
+                    OWNER_COMPOSER_HINT
+                } else {
+                    "请在本机确认窗口核对目标和完整正文。若插件需要前台操作，请在验证后立即切回获批会话，保持输入框为空并暂停操作。"
+                };
+                ("继续本人确认", detail.into(), false)
+            }
             "reject" => ("拒绝操作", "拒绝后，当前操作将失效。".into(), true),
             _ => return,
         };
@@ -1429,7 +1586,8 @@ impl Plugins {
                     ..Default::default()
                 };
                 e.load(&self.state["resources"]["wechat"]);
-                e.selected.insert(("sample-window".into(), "sample-image".into()), false);
+                e.selected
+                    .insert(("sample-window".into(), "sample-image".into()), false);
                 self.editor = Some(e)
             }
             "connect" => {
@@ -1458,6 +1616,92 @@ impl Plugins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_composer_is_opt_in_and_binding_can_never_enable_events() {
+        use egui_kittest::{kittest::Queryable, Harness};
+
+        let mut editor = Editor {
+            plugin: "sample".into(),
+            ..Default::default()
+        };
+        let mut data = json!({"accounts":[{"id":"test","status":"online","resources":[
+            {"id":"composer","label":"会话示例","kind":"owner_composer"}]}],"bindings":[]});
+        editor.load(&data);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(346.0, 760.0))
+            .with_context_setup(|ctx| {
+                crate::gfx::install_panel_fonts(ctx);
+                panel::configure(ctx);
+            })
+            .build_ui_state(
+                |ui, editor: &mut Editor| {
+                    editor.draw(ui, &json!({"title":"示例"}), false, true);
+                },
+                editor,
+            );
+        harness.run_steps(3);
+        assert!(harness.state().selected.is_empty());
+        let _ = harness.get_by_label(OWNER_COMPOSER_HINT);
+        harness.get_by_label("会话示例").click();
+        harness.run_steps(3);
+        harness.get_by_label("接收事件").click();
+        harness.run_steps(3);
+        let (_, payload) = harness.state().prepared_binding().unwrap();
+        assert_eq!(
+            payload["resources"],
+            json!([{"accountId":"test","resourceId":"composer","receiveEvents":false}])
+        );
+        data["bindings"] =
+            json!([{"accountId":"test","resourceId":"composer","receiveEvents":true}]);
+        let mut editor = Editor::default();
+        editor.load(&data);
+        assert_eq!(
+            editor.selected.values().copied().collect::<Vec<_>>(),
+            [false]
+        );
+    }
+
+    #[test]
+    fn visible_listener_must_be_selected_and_receive_events_enabled_separately() {
+        use egui_kittest::{kittest::Queryable, Harness};
+
+        let mut editor = Editor {
+            plugin: "sample".into(),
+            ..Default::default()
+        };
+        editor.load(
+            &json!({"accounts":[{"id":"test","status":"online","resources":[
+            {"id":"command","label":"文件助手示例","kind":"visible_commands"}]}],"bindings":[]}),
+        );
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(346.0, 760.0))
+            .with_context_setup(|ctx| {
+                crate::gfx::install_panel_fonts(ctx);
+                panel::configure(ctx);
+            })
+            .build_ui_state(
+                |ui, editor: &mut Editor| {
+                    editor.draw(ui, &json!({"title":"示例"}), false, true);
+                },
+                editor,
+            );
+        harness.run_steps(3);
+        let key = ("test".to_owned(), "command".to_owned());
+        assert!(harness.state().selected.get(&key).is_none());
+        harness.get_by_label("文件助手示例").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().selected.get(&key), Some(&false));
+        harness.get_by_label("接收事件").click();
+        harness.run_steps(3);
+        let (_, payload) = harness.state().prepared_binding().unwrap();
+        assert_eq!(
+            payload["resources"],
+            json!([
+                {"accountId":"test","resourceId":"command","receiveEvents":true}
+            ])
+        );
+    }
     #[test]
     fn invisible_bindings_survive_until_explicit_removal_and_new_ones_default_to_private() {
         let mut e = Editor::default();

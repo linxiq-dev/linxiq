@@ -232,6 +232,8 @@ fn event_name(name: &str) -> &str {
         "conversation.unread" => "未读数量增加",
         "message.updated" => "消息已更新",
         "clipboard.changed" => "剪贴板有变化",
+        "conversation.command" => "指令监听",
+        "conversation.new_text" => "可见来信候选",
         _ => name,
     }
 }
@@ -284,29 +286,24 @@ struct BoundAccount {
 
 fn bound_accounts(data: &Value, routing: bool) -> Vec<BoundAccount> {
     let mut account_labels = HashMap::new();
-    let mut chat_labels = HashMap::new();
+    let mut resources = HashMap::new();
     let mut window_accounts = BTreeSet::new();
-    let mut window_chats = BTreeSet::new();
-    let mut snapshot_accounts = BTreeSet::new();
+    let mut temporary_accounts = BTreeSet::new();
     for account in entries(&data["accounts"]) {
         let account_id = field(account, "id");
         account_labels.insert(account_id, named(account, "label", account_id));
         if account["status"] == "window_read_only" {
             window_accounts.insert(account_id);
         }
-        if super::has_visible_snapshot(account) {
-            snapshot_accounts.insert(account_id);
-        }
         for chat in entries(&account["resources"]) {
             let chat_id = field(chat, "id");
-            let label = named(chat, "label", chat_id);
-            chat_labels.insert(
-                (account_id, chat_id),
-                (label, super::visible_snapshot(chat)),
-            );
-            if super::read_only_window(account, chat) {
-                window_chats.insert((account_id, chat_id));
+            if super::visible_snapshot(chat)
+                || super::visible_listener(chat).is_some()
+                || super::owner_composer(chat)
+            {
+                temporary_accounts.insert(account_id);
             }
+            resources.insert((account_id, chat_id), (account, chat));
         }
     }
     let mut indices = HashMap::<&str, usize>::new();
@@ -314,15 +311,21 @@ fn bound_accounts(data: &Value, routing: bool) -> Vec<BoundAccount> {
     for binding in entries(&data["bindings"]) {
         let account = field(binding, "accountId");
         let chat = field(binding, "resourceId");
+        let details = resources.get(&(account, chat)).copied();
+        if details.is_some_and(|(account, chat)| !super::available_resource(account, chat)) {
+            continue;
+        }
         if !valid_id(account)
             || !valid_id(chat)
             || !account_labels.contains_key(account)
-            || (snapshot_accounts.contains(account) || window_accounts.contains(account))
-                && !chat_labels.contains_key(&(account, chat))
+            || (temporary_accounts.contains(account) || window_accounts.contains(account))
+                && details.is_none()
             || routing
                 && (!flag(binding, "receiveEvents")
                     || window_accounts.contains(account)
-                    || window_chats.contains(&(account, chat)))
+                    || details.is_some_and(|(account, chat)| {
+                        super::read_only_window(account, chat) || super::owner_composer(chat)
+                    }))
         {
             continue;
         }
@@ -335,15 +338,19 @@ fn bound_accounts(data: &Value, routing: bool) -> Vec<BoundAccount> {
             });
             index
         });
-        let (label, snapshot) = chat_labels
-            .get(&(account, chat))
-            .copied()
-            .unwrap_or((chat, false));
-        let label = if snapshot {
-            format!("{label} · 当前屏快照")
+        let resource = details.map_or(&Value::Null, |(_, resource)| resource);
+        let label = named(resource, "label", chat);
+        let category = if super::visible_snapshot(resource) {
+            Some("当前屏快照")
+        } else if super::owner_composer(resource) {
+            Some(super::OWNER_COMPOSER_LABEL)
         } else {
-            label.to_owned()
+            super::visible_listener(resource).map(super::VisibleListener::label)
         };
+        let label = category.map_or_else(
+            || label.to_owned(),
+            |category| format!("{label} · {category}"),
+        );
         result[index].chats.push(Choice::new(chat, label));
     }
     result
@@ -365,6 +372,59 @@ fn scopes_for(plugin: &Value, read_only: bool) -> BTreeSet<&str> {
         }
     }
     available
+}
+
+fn scopes_for_resource(
+    plugin: &Value,
+    read_only: bool,
+    listener: Option<super::VisibleListener>,
+    composer: bool,
+) -> BTreeSet<&str> {
+    let mut available = scopes_for(plugin, read_only || listener.is_some());
+    if composer {
+        available.retain(|scope| {
+            matches!(
+                *scope,
+                "chats.read" | "message.prepare" | "message.send" | "message.status"
+            )
+        });
+    } else if listener.is_some() {
+        available.retain(|scope| *scope == super::LISTENER_STATUS_SCOPE);
+    }
+    available
+}
+
+pub(super) fn scope_label(
+    scope: &str,
+    listener: Option<super::VisibleListener>,
+    composer: bool,
+) -> &str {
+    if composer {
+        match scope {
+            "chats.read" => "查询会话状态",
+            "message.prepare" => "生成单行文本草稿",
+            "message.send" => "提交本人复核发送申请",
+            "message.status" => "查询发送结果",
+            _ => scope_name(scope),
+        }
+    } else if listener.is_some() && scope == super::LISTENER_STATUS_SCOPE {
+        super::LISTENER_STATUS_LABEL
+    } else {
+        scope_name(scope)
+    }
+}
+
+fn events_for(plugin: &Value, listener: Option<super::VisibleListener>) -> Vec<&str> {
+    entries(&plugin["events"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|name| {
+            listener.map_or_else(
+                || !super::listener_event(name),
+                |kind| *name == kind.event(),
+            )
+        })
+        .collect()
 }
 
 pub(super) fn find_grant<'a>(status: &'a Value, parameters: &Value) -> Option<&'a Value> {
@@ -571,6 +631,9 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
     let mut conversation = false;
     let mut read_only = false;
     let mut snapshot = false;
+    let mut listener = None;
+    let mut composer = false;
+    let previous_address = (draft.account.clone(), draft.chat.clone());
     if let Some(plugin) = chosen {
         if flag(plugin, "resources") {
             if flag(plugin, "enabled") {
@@ -606,6 +669,10 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
                                 by_id(&account["resources"], &draft.chat).unwrap_or(&Value::Null);
                             read_only = super::read_only_window(account, resource);
                             snapshot = super::visible_snapshot(resource);
+                            if conversation {
+                                listener = super::visible_listener(resource);
+                                composer = super::owner_composer(resource);
+                            }
                         }
                     }
                 } else {
@@ -628,6 +695,14 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
             );
             conversation = valid_id(draft.account.trim()) && valid_id(draft.chat.trim());
         }
+    }
+
+    if routing
+        && (listener.is_some() || super::listener_event(&draft.event))
+        && (previous_address.0 != draft.account || previous_address.1 != draft.chat)
+    {
+        draft.event.clear();
+        draft.include_text = false;
     }
 
     let destination = draft.resolved_destination(routing, &destinations);
@@ -664,31 +739,42 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
     let mut capability = false;
     if let Some(plugin) = chosen {
         if routing {
-            let events = entries(&plugin["events"])
-                .iter()
-                .filter_map(Value::as_str)
+            let events = events_for(plugin, listener)
+                .into_iter()
                 .map(|name| Choice::new(name, event_name(name)))
                 .collect::<Vec<_>>();
+            if let Some(listener) = listener {
+                quiet(ui, listener.hint());
+                quiet(ui, super::LISTENER_FORWARD_HINT);
+            }
             if events.is_empty() {
-                quiet(ui, "该插件没有可转发的事件。");
+                quiet(ui, "该资源没有可转发的事件。");
             } else {
                 combo(ui, "事件类型", "选择事件", &mut draft.event, &events);
                 capability = events.iter().any(|choice| choice.id == draft.event);
             }
+            let body_label = if listener.is_some() {
+                "转发检测到的文字"
+            } else {
+                "同时转发正文和发送者"
+            };
             ui.horizontal_wrapped(|ui| {
-                if panel::toggle(ui, draft.include_text, true, "转发正文和发送者").clicked()
-                {
+                if panel::toggle(ui, draft.include_text, true, body_label).clicked() {
                     draft.include_text = !draft.include_text;
                 }
-                ui.label("同时转发正文和发送者");
+                ui.label(body_label);
             });
         } else if draft.grant_address.is_some() {
-            if snapshot {
+            if composer {
+                quiet(ui, super::OWNER_COMPOSER_HINT);
+            } else if snapshot {
                 quiet(ui, super::VISIBLE_SNAPSHOT_HINT);
+            } else if listener.is_some() {
+                quiet(ui, "只授予查询监听状态。");
             } else if read_only {
                 quiet(ui, "仅当前窗口 · 只读，切换后需重新连接。");
             }
-            let available = scopes_for(plugin, read_only);
+            let available = scopes_for_resource(plugin, read_only, listener, composer);
             if available.is_empty() {
                 quiet(ui, "该插件没有可授予的工具权限。");
             } else {
@@ -701,7 +787,7 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
                     for scope in available {
                         let mut selected = draft.scopes.contains(scope);
                         if ui
-                            .checkbox(&mut selected, scope_name(scope))
+                            .checkbox(&mut selected, scope_label(scope, listener, composer))
                             .on_hover_text(scope)
                             .changed()
                         {
@@ -855,11 +941,15 @@ fn draw_records(
         let account_label = account.map_or(account_id, |item| named(item, "label", account_id));
         let chat = account.and_then(|item| by_id(&item["resources"], chat_id));
         let chat_label = chat.map_or(chat_id, |item| named(item, "label", chat_id));
+        let listener = chat.and_then(super::visible_listener);
+        let composer = chat.is_some_and(super::owner_composer);
         ui.push_id(index, |ui| {
             panel::card(ui, false, |ui| {
                 let name = plugin_label(state, plugin);
                 let heading = if routing {
                     format!("{name} · {}", event_name(field(record, "name")))
+                } else if composer {
+                    format!("{name} · {}", super::OWNER_COMPOSER_LABEL)
                 } else {
                     name.to_owned()
                 };
@@ -884,7 +974,11 @@ fn draw_records(
                     ui.horizontal_wrapped(|ui| {
                         panel::chip(
                             ui,
-                            if flag(record, "includeText") {
+                            if flag(record, "includeText")
+                                && super::listener_event(field(record, "name"))
+                            {
+                                "含检测到的文字"
+                            } else if flag(record, "includeText") {
                                 "含正文和发送者"
                             } else {
                                 "仅事件信息"
@@ -928,7 +1022,7 @@ fn draw_records(
                         .collect::<Vec<_>>();
                     let scope_labels = scopes
                         .iter()
-                        .map(|scope| scope_name(scope))
+                        .map(|scope| scope_label(scope, listener, composer))
                         .collect::<Vec<_>>()
                         .join("、");
                     quiet(ui, format!("权限：{scope_labels}"));
@@ -958,7 +1052,122 @@ fn draw_records(
 
 #[cfg(test)]
 mod tests {
+    use super::super::VisibleListener;
     use super::*;
+
+    #[test]
+    fn visible_listeners_only_allow_their_own_events_and_status_scope() {
+        let plugin = json!({
+            "events":["message.received","conversation.command","conversation.new_text"],
+            "tools":[{"scope":"chats.read","effect":"read"},{"scope":"history.read","effect":"read"},
+                {"scope":"message.send","effect":"write"},{"scope":"message.prepare","effect":"read","prepares":"send"}]
+        });
+        assert_eq!(events_for(&plugin, None), ["message.received"]);
+        assert_eq!(
+            events_for(&plugin, Some(VisibleListener::Commands)),
+            ["conversation.command"]
+        );
+        assert_eq!(
+            events_for(&plugin, Some(VisibleListener::Incoming)),
+            ["conversation.new_text"]
+        );
+        assert!(events_for(
+            &json!({"events":["message.received"]}),
+            Some(VisibleListener::Commands)
+        )
+        .is_empty());
+        for kind in [VisibleListener::Commands, VisibleListener::Incoming] {
+            assert_eq!(
+                scopes_for_resource(&plugin, false, Some(kind), false),
+                BTreeSet::from(["chats.read"])
+            );
+        }
+        let overbroad = json!({"tools":[{"scope":"chats.read","effect":"write"}]});
+        assert!(
+            scopes_for_resource(&overbroad, false, Some(VisibleListener::Commands), false)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn owner_composer_is_only_a_separate_grant_with_the_four_declared_scopes() {
+        let mut data = json!({"accounts":[{"id":"a","status":"online","resources":[
+            {"id":"composer","label":"已核对会话","kind":"owner_composer"},
+            {"id":"commands","kind":"visible_commands"},
+            {"id":"snapshot","kind":"visible_snapshot"}
+        ]}],"bindings":[
+            {"accountId":"a","resourceId":"composer","receiveEvents":true},
+            {"accountId":"a","resourceId":"commands","receiveEvents":true},
+            {"accountId":"a","resourceId":"snapshot","receiveEvents":false}
+        ]});
+        let routes = bound_accounts(&data, true);
+        assert_eq!(
+            routes[0]
+                .chats
+                .iter()
+                .map(|choice| choice.id.as_str())
+                .collect::<Vec<_>>(),
+            ["commands"]
+        );
+        let grants = bound_accounts(&data, false);
+        assert_eq!(grants[0].chats[0].label, "已核对会话 · 本人复核发送");
+        data["accounts"][0]["status"] = json!("offline");
+        assert!(bound_accounts(&data, false)[0]
+            .chats
+            .iter()
+            .all(|choice| choice.id != "composer"));
+        let plugin = json!({"tools":[{"scope":"chats.read","effect":"read"},
+            {"scope":"message.prepare","effect":"read","prepares":"send"},
+            {"scope":"message.send","effect":"write"},{"scope":"message.status","effect":"read"},
+            {"scope":"history.read","effect":"read"},{"scope":"files.send","effect":"write"}]});
+        assert_eq!(
+            scopes_for_resource(&plugin, false, None, true),
+            BTreeSet::from([
+                "chats.read",
+                "message.prepare",
+                "message.send",
+                "message.status"
+            ])
+        );
+        let status = json!({"grants":[
+            {"pluginId":"sample","accountId":"a","chatId":"commands","peerId":"agent","scopes":["chats.read"]},
+            {"pluginId":"sample","accountId":"a","chatId":"snapshot","peerId":"agent","scopes":["history.read"]}
+        ]});
+        assert!(find_grant(
+            &status,
+            &json!({"pluginId":"sample","accountId":"a","chatId":"composer","peerId":"agent"})
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn listening_resources_do_not_inherit_a_snapshot_grant_or_enable_events_when_offline() {
+        let mut data = json!({
+            "accounts":[{"id":"a","status":"online","resources":[{"id":"snap","kind":"visible_snapshot"},
+                {"id":"command","kind":"visible_commands"},{"id":"incoming","kind":"visible_incoming"}]}],
+            "bindings":[{"accountId":"a","resourceId":"snap","receiveEvents":true},
+                {"accountId":"a","resourceId":"command","receiveEvents":true},
+                {"accountId":"a","resourceId":"incoming","receiveEvents":false}]
+        });
+        let routes = bound_accounts(&data, true);
+        assert_eq!(routes[0].chats.len(), 1);
+        assert_eq!(routes[0].chats[0].id, "command");
+        let status = json!({"grants":[{"pluginId":"sample","accountId":"a","chatId":"snap","peerId":"agent",
+            "scopes":["history.read"]}]});
+        assert!(find_grant(
+            &status,
+            &json!({"pluginId":"sample","accountId":"a","chatId":"command","peerId":"agent"})
+        )
+        .is_none());
+        assert!(find_grant(
+            &status,
+            &json!({"pluginId":"sample","accountId":"a","chatId":"incoming","peerId":"agent"})
+        )
+        .is_none());
+        data["accounts"][0]["status"] = json!("offline");
+        assert!(bound_accounts(&data, true).is_empty());
+        assert_eq!(bound_accounts(&data, false)[0].chats[0].id, "snap");
+    }
 
     #[test]
     fn a_missing_account_cannot_supply_a_new_grant_or_route() {

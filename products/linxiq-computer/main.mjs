@@ -1144,7 +1144,8 @@ async function start() {
     confirm: async text => {
       const signer = approvalSigner({home,scope:'plugin-action'})
       if (!signer || signer.platform !== 'win32') throw Error('需要在装有本机确认组件的 Windows 电脑上核对并确认')
-      await signer.prepare()
+      // The Windows signing helper provisions the key after showing the exact
+      // action. Do not prompt to create a credential before that review.
       await signer.sign(text)
     },
   })

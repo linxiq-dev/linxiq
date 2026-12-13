@@ -12,29 +12,55 @@ use windows::Security::Credentials::{KeyCredential, KeyCredentialCreationOption,
 use windows::Security::Cryptography::Core::CryptographicPublicKeyBlobType;
 use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
-use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDOK, MB_ICONQUESTION, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST};
+use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDOK, MB_DEFBUTTON2, MB_ICONQUESTION, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST};
 
 const NOT_CONFIRMED: i32 = 4;
 const UNAVAILABLE: i32 = 3;
 const NO_KEY: i32 = 5;
+const PRODUCTION_FLAG: &str = "--approval-key";
+const LAB_FLAG: &str = "--lab-approval-key";
+const LAB_CREDENTIAL: &str = "linxiq.lab-plugin-action";
 
-/// `--approval-key …` on the command line: the exit code, after doing it.
-pub fn from_args() -> Option<i32> {
-    let args: Vec<String> = std::env::args().collect();
-    let at = args.iter().position(|arg| arg == "--approval-key")?;
-    Some(run(&args[at + 1..]))
+#[derive(Debug, PartialEq, Eq)]
+struct Request<'a> {
+    method: &'a str,
+    credential: String,
+    lab: bool,
 }
 
-fn run(args: &[String]) -> i32 {
-    let (Some(method), Some(name)) = (args.first(), args.get(1)) else { return 1 };
-    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { return 1 }
+fn helper_request<'a>(executable: &str, args: &'a [String]) -> Option<Result<Request<'a>, i32>> {
+    if !args.iter().any(|arg| arg == PRODUCTION_FLAG || arg == LAB_FLAG) { return None }
+    let [flag, method, scope] = args else { return Some(Err(1)) };
+    if !matches!(method.as_str(), "public" | "prepare" | "sign") { return Some(Err(1)) }
+    let lab = match flag.as_str() {
+        LAB_FLAG if executable.eq_ignore_ascii_case("linxiq-lab.exe") && scope == "plugin-action" => true,
+        PRODUCTION_FLAG if executable.eq_ignore_ascii_case("linxiq-tray.exe") => false,
+        _ => return Some(Err(UNAVAILABLE)),
+    };
+    if scope.is_empty() || scope.len() > 64 || !scope.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+        return Some(Err(1));
+    }
+    // Lab's prefix is outside the production namespace, even when a production scope starts with "lab-".
+    let credential = if lab { LAB_CREDENTIAL.to_string() } else { format!("linxiq-{scope}") };
+    Some(Ok(Request { method, credential, lab }))
+}
+
+/// Native helper execution stays separate from the interactive tray entry point.
+pub fn from_args() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let executable = std::env::current_exe().ok();
+    let name = executable.as_deref().and_then(std::path::Path::file_name).and_then(std::ffi::OsStr::to_str).unwrap_or_default();
+    helper_request(name, &args).map(|request| match request { Ok(request) => run(request), Err(code) => code })
+}
+
+fn run(Request { method, credential, lab }: Request<'_>) -> i32 {
     unsafe { let _ = RoInitialize(RO_INIT_MULTITHREADED); }
     match KeyCredentialManager::IsSupportedAsync().and_then(|op| op.get()) {
         Ok(true) => {}
         _ => { eprintln!("Windows Hello is not set up on this computer"); return UNAVAILABLE }
     }
-    let name = HSTRING::from(format!("linxiq-{name}"));
-    match method.as_str() {
+    let name = HSTRING::from(credential);
+    match method {
         "public" | "prepare" => match open(&name) {
             Ok(Some(credential)) => match public_key(&credential) { Ok(key) => { println!("{key}"); 0 } Err(code) => code },
             Ok(None) if method == "prepare" => match create(&name).and_then(|credential| public_key(&credential)) {
@@ -47,8 +73,8 @@ fn run(args: &[String]) -> i32 {
         "sign" => {
             let mut text = Vec::new();
             if std::io::stdin().take(4097).read_to_end(&mut text).is_err() || text.is_empty() || text.len() > 4096 { return 1 }
-            let Some(shown) = describe(&text) else { return 1 };
-            if !confirm(&shown) { return NOT_CONFIRMED }
+            let Some(shown) = describe(&text, lab) else { return 1 };
+            if !confirm(&shown, lab) { return NOT_CONFIRMED }
             let credential = match open(&name) {
                 Ok(Some(credential)) => credential,
                 Ok(None) => match create(&name) { Ok(credential) => credential, Err(code) => return code },
@@ -112,7 +138,7 @@ fn base64url(data: &[u8]) -> String {
 }
 
 /// What the dialog says, from the text that is signed: "保存这条使用约定（任务去哪）——“…”".
-fn describe(text: &[u8]) -> Option<String> {
+fn describe(text: &[u8], lab: bool) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(text).ok()?;
     if value["purpose"] == "linxiq.plugin.approval" && value["version"] == 1 {
         let field = |name: &str| {
@@ -121,11 +147,15 @@ fn describe(text: &[u8]) -> Option<String> {
             Some(s.to_string())
         };
         let body = value["text"].as_str()?;
-        if body.is_empty() || body.chars().count() > 600 || body.contains('\0') { return None; }
+        if body.is_empty() || body.encode_utf16().count() > 600 || body.contains('\0') { return None; }
+        if lab && body.chars().any(|c| (c != '\n' && c.is_control()) || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+            return None;
+        }
         let tool = if value.get("tool").is_some() { field("tool")? } else { "发送一次".to_string() };
         return Some(format!("只批准本次操作。请核对以下完整内容。\n插件：{}\n操作：{}\n发起端：{}\n账号：{}\n资源：{}\n\n正文开始\n{}\n正文结束\n\n操作编号：{}\n确定后，Windows Hello 会请你验证身份。",
             field("pluginId")?, tool, field("peerId")?, field("accountId")?, field("chatId")?, body, field("id")?));
     }
+    if lab { return None }
     if value["purpose"] == "linxiq.remote.approval" {
         if value["version"] != 1 { return None; }
         let action = &value["action"];
@@ -164,8 +194,52 @@ fn describe(text: &[u8]) -> Option<String> {
 }
 
 /// linxiq's own dialog with the change; the person goes on to Windows Hello from here.
-fn confirm(text: &str) -> bool {
+fn confirm(text: &str, lab: bool) -> bool {
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (body, title) = (wide(text), wide("灵栖：确认操作"));
-    unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDOK }
+    let (body, title) = (wide(text), wide(if lab { "灵栖 Lab：确认插件操作" } else { "灵栖：确认操作" }));
+    let default = if lab { MB_DEFBUTTON2 } else { 0 };
+    unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND | default) == IDOK }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn only_the_lab_binary_can_select_its_fixed_key_name() {
+        let lab = args(&[LAB_FLAG, "sign", "plugin-action"]);
+        let production = args(&[PRODUCTION_FLAG, "sign", "plugin-action"]);
+        let confusing_scope = args(&[PRODUCTION_FLAG, "sign", "lab-plugin-action"]);
+        let lab_request = helper_request("linxiq-lab.exe", &lab).unwrap().unwrap();
+        let production_request = helper_request("linxiq-tray.exe", &production).unwrap().unwrap();
+        let confusing_request = helper_request("linxiq-tray.exe", &confusing_scope).unwrap().unwrap();
+        assert_eq!(lab_request.credential, "linxiq.lab-plugin-action");
+        assert_eq!(production_request.credential, "linxiq-plugin-action");
+        assert_eq!(confusing_request.credential, "linxiq-lab-plugin-action");
+        assert_ne!(lab_request.credential, confusing_request.credential);
+        assert_eq!(helper_request("linxiq-lab.exe", &production), Some(Err(UNAVAILABLE)));
+        assert_eq!(helper_request("linxiq-tray.exe", &lab), Some(Err(UNAVAILABLE)));
+        assert_eq!(helper_request("other.exe", &lab), Some(Err(UNAVAILABLE)));
+        assert_eq!(helper_request("linxiq-lab.exe", &args(&[LAB_FLAG, "prepare", "held-steps"])), Some(Err(UNAVAILABLE)));
+        assert_eq!(helper_request("linxiq-lab.exe", &args(&[LAB_FLAG, "sign", "plugin-action", PRODUCTION_FLAG])), Some(Err(1)));
+        assert_eq!(helper_request("linxiq-lab.exe", &args(&["--background"])), None);
+    }
+
+    #[test]
+    fn lab_requires_a_supported_plugin_preview_and_preserves_the_reviewed_body() {
+        let fixture = |body| serde_json::json!({"purpose":"linxiq.plugin.approval", "version":1,
+            "id":"draft-1", "pluginId":"test", "peerId":"controller", "accountId":"account", "chatId":"chat", "text":body});
+        let text = "第一行\n第二行";
+        let shown = describe(&serde_json::to_vec(&fixture(text)).unwrap(), true).unwrap();
+        assert!(shown.contains("正文开始\n第一行\n第二行\n正文结束"));
+        assert!(shown.contains("操作编号：draft-1"));
+        assert!(describe(&serde_json::to_vec(&fixture("隐藏\u{202e}字符")).unwrap(), true).is_none());
+        let convention = br#"{"scope":"general","text":"fixture"}"#;
+        assert!(describe(convention, true).is_none());
+        assert!(describe(convention, false).is_some());
+    }
 }

@@ -33,7 +33,15 @@ const approvalErrors = {
   not_executed: '操作未执行。发起新操作前，请打开目标应用中的获批会话。确认后切回该会话，并暂时停止输入。',
   unknown: '无法确认操作结果。请在目标应用手动核对，或通过原操作编号查询。请勿重试原操作。',
 }
+const approvalNotices = {
+  verified: '已核验该操作成功。',
+  local_echo: '已在本机看到相符文字。对方是否收到尚未确认。',
+  owner_action_required: '请在目标应用核对会话和草稿，并由本人完成发送。',
+}
 const unexecutedHints = {
+  owner_focus_timeout: '等待点击输入框超时，未填写文字。批准后请在 10 秒内点一下目标会话的空输入框。',
+  owner_action_cancelled: '检测到操作变化，未填写文字。请先核对目标会话和草稿。',
+  owner_composer_unavailable: '无法核实目标会话或空输入框。请在目标应用核对后重新检测。',
   draft_already_present: '输入框已有草稿，插件没有覆盖它。请先在目标应用中处理原草稿。',
   draft_changed: '输入框内容发生变化，未执行发送。请到目标应用核对当前草稿。',
   user_input_detected: '检测到键盘或鼠标操作，已停止发送。请先在目标应用核对当前草稿。',
@@ -338,7 +346,10 @@ export function createPluginsPage({ invoke, scope = () => undefined }) {
       const item = requestId || (action === 'install' && pluginId(result?.id) ? result.id : '')
       if ((changesPlugin.has(action) && selectedPlugin === item) || (action === 'install' && (!item || selectedPlugin === item))) forgetResources()
       active = undefined
-      if (action !== 'resources') notice = action === 'approve' && result.approvalStatus === 'verified' ? '已核验该操作成功。' : '已' + labels[action] + '。'
+      if (action !== 'resources') {
+        notice = action === 'approve' && Object.hasOwn(approvalNotices, result.approvalStatus)
+          ? approvalNotices[result.approvalStatus] : '已' + labels[action] + '。'
+      }
       publish(completed(true, item))
       if (action !== 'resources') await refreshPage({ full: true, force: true })
     }

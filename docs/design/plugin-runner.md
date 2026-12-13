@@ -84,4 +84,14 @@ const runner = createPluginRunner({
 
 可选的 `diagnostics` 字符串数组使用宿主识别的 `APP_*` 诊断码，例如 `APP_HIDDEN`、`APP_SIGN_IN`、`APP_WINDOW_READ_ONLY`、`APP_VISIBLE_SNAPSHOT`、`APP_SNAPSHOT_CHANGED`、`APP_OCR_UNAVAILABLE`、`APP_CAPTURE_UNAVAILABLE` 和 `APP_CHAT_NOT_SELECTED`。未知文本不直接展示。
 
+插件还可在 `online` 账号下以独立资源提供以下类型。类型只从签名插件的本机发现响应中取得，保存于本机策略，不能由调用方自报。新资源不得复用旧快照 ID。
+
+| kind | 支持的事件 | 可授权操作 |
+|---|---|---|
+| `visible_commands` | `conversation.command` | `chats.read` 的状态工具 |
+| `visible_incoming` | `conversation.new_text` | `chats.read` 的状态工具 |
+| `owner_composer` | 无 | 状态、单行草稿、一次性发送申请及原编号查账 |
+
+可见变化事件不能代替带可信原生消息标识的入站消息。正文默认不转发。本人复核路径必须经原有草稿绑定和审批，回执 `local_echo` 只表示本机界面出现匹配文字。结果不明时按原编号核查，不自动提交第二次。Windows Lab 使用独立的程序名、密钥作用域和签名验证。
+
 每条 stdio 消息默认最多 1 MiB，默认启动和绑定请求超时 5 秒，资源发现和事件确认超时 15 秒，工具调用超时 30 秒。已派发的写调用收到撤权取消时，宿主会停止相应进程，按结果未知处理，不自动重放。崩溃、协议错误和请求超时会结束当前会话，并触发 250 毫秒至 30 秒的指数退避重启。监听 `onStatus` 的 `ready` 事件可接收每次恢复后的实际工具列表。`close()` 结束托管并取消自动恢复。

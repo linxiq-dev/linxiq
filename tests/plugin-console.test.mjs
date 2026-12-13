@@ -279,20 +279,22 @@ test('settings shows safe resource diagnostics, known binding failures and prese
   assert.doesNotMatch(JSON.stringify(ui.states), /private path or message body/)
 })
 
-test('approval results distinguish verified, unexecuted and unknown outcomes and refresh pending items', async t => {
+test('approval shows verified, local echo, owner action, unexecuted and unknown outcomes and refreshes pending items', async t => {
   let pending
   const ui = page(t, (action, params) => {
     if (action === 'status') return { ...empty, pending: pending ? [{ id:pending }] : [] }
     if (action === 'approve') { pending = undefined; return { approvalStatus:params.id } }
   })
   await ui.refresh()
-  for (const [seq, status] of ['verified', 'not_executed', 'unknown'].entries()) {
+  for (const [seq, status] of ['verified', 'local_echo', 'owner_action_required', 'not_executed', 'unknown'].entries()) {
     pending = status
     await ui.refresh()
     await ui.act('approve', { id:status }, seq + 1)
     assert.deepEqual(ui.state().status.pending, [])
-    assert.equal(ui.results().at(-1).ok, status === 'verified')
+    assert.equal(ui.results().at(-1).ok, ['verified', 'local_echo', 'owner_action_required'].includes(status))
     if (status === 'verified') assert.match(ui.state().notice, /已核验/)
+    if (status === 'local_echo') assert.match(ui.state().notice, /已在本机看到相符文字.*对方是否收到尚未确认/)
+    if (status === 'owner_action_required') assert.match(ui.state().notice, /核对会话和草稿.*本人完成发送/)
     if (status === 'not_executed') assert.match(ui.state().error, /操作未执行.*暂时停止输入/)
     if (status === 'unknown') assert.match(ui.state().error, /原操作编号.*勿重试/)
   }

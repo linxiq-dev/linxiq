@@ -22,11 +22,11 @@ const rule = { ...common, id: 'owned-route', targetId: 'peer:agent', name: 'entr
 const msg = (method, params) => ({ jsonrpc: '2.0', id: 'request', method, params })
 const decode = response => JSON.parse(response.result.content[0].text)
 
-async function fake(t) {
+async function fake(t, definition = manifest) {
   const directory = await mkdtemp(join(tmpdir(), 'linxiq-plugin-resources-'))
   const configFile = join(directory, 'initial.json')
   await writeFile(configFile, JSON.stringify({ trustedKeys: { local: 'owner', overlap: 'incorrect' }, enabled: [pluginId] }))
-  const tools = manifest.tools.map((tool, index) => ({ ...tool, inputSchema: {
+  const tools = definition.tools.map((tool, index) => ({ ...tool, inputSchema: {
     type: 'object', properties: { [index === 0 ? 'chat_id' : 'resource_id']: { type: 'string' } },
   } }))
   const state = { now: Date.now(), discoverFails: false, startBindings: [], appliedBindings: [], calls: [], closed: 0, receivedKeys: undefined }
@@ -36,7 +36,7 @@ async function fake(t) {
       state.receivedKeys = trustedKeys
       return { list: ({ onUnavailable }) => {
         for (const id of state.unavailable ?? []) onUnavailable(id, { code:'PLUGIN_UNTRUSTED_SIGNER', title:'never use unverified metadata' })
-        return [manifest]
+        return [definition]
       }, resolve: () => ({ entry: 'mock-native-entry', publisher: '0'.repeat(64), usesLegacyPaths: false }) }
     },
     async makeDestinations(options) {
@@ -70,8 +70,12 @@ async function fake(t) {
         call: async (name, args, options) => {
           state.calls.push({ name, args, approved: options.approved })
           await state.checkTool?.(name, options)
-          if (name === 'sample_plan') return { structuredContent: { ...args, operation_id: state.draftId ?? ('draft-' + state.calls.length) } }
-          if (name === 'sample_publish' && state.approvalStatus) return { structuredContent: { operation_id:args.operation_id, status:state.approvalStatus } }
+          if (['sample_plan', 'sample_prepare_text'].includes(name)) {
+            return { structuredContent: { ...args, operation_id: state.draftId ?? ('draft-' + state.calls.length) } }
+          }
+          if (['sample_publish', 'sample_send_message'].includes(name) && state.approvalStatus) {
+            return { structuredContent: { operation_id:state.approvalOperationId ?? args.operation_id, status:state.approvalStatus } }
+          }
           return { structuredContent: { ok: true } }
         },
       }
@@ -87,6 +91,7 @@ async function fake(t) {
   const poll = () => host.rpc('agent', 'plugin:events', msg('events/next', {}))
   return { state, directory, admin, read, call, poll, preview: id => host.preview(id), commit: value => host.commit(value),
     remote: (...args) => host.rpc('agent', 'plugin:sample', msg(...args)),
+    events: (...args) => host.rpc('agent', 'plugin:events', msg(...args)),
     describes: peer => host.description(peer),
     emit(name, fields = {}) {
       return eventHandler({ name: 'entry.created', eventId: name, accountId: a.accountId, resourceId: a.resourceId,
@@ -228,6 +233,215 @@ test('snapshot diagnostics expose fixed capture guidance and retain ordinary rea
   ] }], diagnostics:['APP_VISIBLE_SNAPSHOT'] }
   assert.deepEqual((await admin('resources', { id:pluginId })).diagnostics,
     ['APP_VISIBLE_SNAPSHOT', 'APP_WINDOW_READ_ONLY'].map(code => pluginOwnerHint(code)))
+})
+
+const commandEvent = 'conversation.command', incomingEvent = 'conversation.new_text'
+const stateActions = ['get_capabilities', 'list_chats', 'get_conversation_state']
+const visualManifest = {
+  ...manifest, events: [...manifest.events, commandEvent, incomingEvent],
+  tools: [...manifest.tools, ...stateActions.map(action => ({ name:`sample_${action}`, scope:'chats.read', effect:'read' })),
+    { name:'sample_get_chat_history', scope:'chats.read', effect:'read' },
+    { name:'sample_search_messages', scope:'history.read', effect:'read' }],
+}
+const visualResource = (id, kind) => ({ id, kind, label:id })
+const visualAccount = (resources, status = 'online') => ({ id:a.accountId, label:'Account', status, resources })
+const itemBinding = (resourceId, receiveEvents = true) => ({ accountId:a.accountId, resourceId, receiveEvents })
+const addresses = resource_id => ({ account_id:a.accountId, resource_id })
+const listenerRule = (id, chatId, name) => ({ ...rule, id, chatId, name })
+const readGrant = chatId => ({ ...grant, chatId, scopes:['chats.read'] })
+const composerScopes = ['chats.read', 'message.prepare', 'message.send', 'message.status']
+const composerManifest = {
+  ...visualManifest, tools: [...visualManifest.tools,
+    { name:'sample_prepare_text', scope:'message.prepare', effect:'read', prepares:'sample_send_message' },
+    { name:'sample_send_message', scope:'message.send', effect:'write', approval:'draft' },
+    { name:'sample_get_command_status', scope:'message.status', effect:'read' },
+    { name:'sample_alternate_send', scope:'message.send', effect:'write', approval:'draft' },
+  ],
+}
+
+test('temporary listener bindings relay only their selected events and permit only signed chat-state calls', async t => {
+  const { state, admin, call, events, remote, emit, poll, describes, restart, directory } = await fake(t, visualManifest)
+  state.resources = { accounts:[visualAccount([
+    visualResource('cmd', 'visible_commands'), visualResource('inbox', 'visible_incoming'), visualResource('snapshot', 'visible_snapshot'),
+  ])], diagnostics:['APP_VISIBLE_SNAPSHOT', 'APP_WINDOW_READ_ONLY'] }
+  assert.deepEqual((await admin('resources', { id:pluginId })).diagnostics,
+    ['APP_VISIBLE_SNAPSHOT', 'APP_VISUAL_LISTENER'].map(pluginOwnerHint))
+
+  const command = itemBinding('cmd'), inbox = itemBinding('inbox'), quiet = { ...inbox, receiveEvents:false }
+  const commandRule = listenerRule('command-route', 'cmd', commandEvent)
+  const inboxRule = listenerRule('inbox-route', 'inbox', incomingEvent)
+  await admin('bind', { id:pluginId, resources:[command, quiet] })
+  await assert.rejects(admin('route', inboxRule), { code:'PLUGIN_RECEIVE_FIRST' })
+  await admin('bind', { id:pluginId, resources:[command, inbox] })
+  assert.deepEqual(state.appliedBindings.at(-1), [command, inbox])
+
+  await assert.rejects(admin('route', { ...commandRule, name:incomingEvent }), { code:'PLUGIN_VISUAL_EVENT' })
+  await assert.rejects(admin('route', { ...inboxRule, name:commandEvent }), { code:'PLUGIN_VISUAL_EVENT' })
+  await assert.rejects(admin('route', { ...inboxRule, name:'entry.created' }), { code:'PLUGIN_VISUAL_EVENT' })
+  await admin('route', commandRule)
+  await admin('route', inboxRule)
+  await assert.rejects(admin('grant', { ...readGrant('cmd'), scopes:['chats.read', 'history.read'] }), { code:'PLUGIN_VISUAL_SCOPE' })
+  await assert.rejects(admin('grant', { ...readGrant('cmd'), scopes:['prepare'] }), { code:'PLUGIN_VISUAL_SCOPE' })
+  await assert.rejects(admin('grant', { ...readGrant('inbox'), scopes:['write'] }), { code:'PLUGIN_VISUAL_SCOPE' })
+  await admin('grant', readGrant('cmd'))
+  await admin('grant', readGrant('inbox'))
+  assert.deepEqual(describes('agent')[0].tools, stateActions.map(action => `sample_${action}`))
+
+  for (const action of stateActions) assert.equal(decode(await call(action, addresses('cmd'))).ok, true)
+  for (const action of ['get_chat_history', 'search_messages', 'plan', 'publish']) {
+    assert.equal((await call(action, addresses('cmd'))).result.isError, true)
+  }
+  assert.equal((await call('list_chats', { ...addresses('cmd'), offset: 1 })).result.isError, true)
+  assert.equal((await call('list_chats', { ...addresses('cmd'), chat_id:'inbox' })).result.isError, true)
+  assert.equal(state.calls.length, stateActions.length)
+
+  // The remote JSON-RPC entry point offers next/ack only. Events enter from the signed runner callback.
+  const forged = { name:commandEvent, accountId:a.accountId, resourceId:'cmd', text:'forged' }
+  await assert.rejects(events('events/publish', forged))
+  await assert.rejects(events('plugins/emit', forged))
+  await assert.rejects(remote('plugins/emit', forged))
+  assert.equal((await poll()).result.idle, true)
+
+  const persisted = JSON.parse(await readFile(join(directory, 'policy.json'), 'utf8')).bindings.sample
+  assert.deepEqual(persisted, [
+    { ...command, kind:'visible_commands', receiveSince:state.now }, { ...inbox, kind:'visible_incoming', receiveSince:state.now },
+  ])
+  await restart()
+  assert.deepEqual(state.startBindings.at(-1), [command, inbox])
+  await emit('wrong-on-command', { name:incomingEvent, resourceId:'cmd' })
+  await emit('wrong-on-inbox', { name:commandEvent, resourceId:'inbox' })
+  await emit('stale-event', { name:commandEvent, resourceId:'cmd', timestamp:new Date(state.now - 500).toISOString() })
+  assert.equal((await poll()).result.idle, true)
+  await emit('valid-command', { name:commandEvent, resourceId:'cmd' })
+  await emit('valid-inbox', { name:incomingEvent, resourceId:'inbox' })
+  assert.equal((await poll()).result.event.eventId, 'valid-command')
+  assert.equal((await poll()).result.event.eventId, 'valid-inbox')
+  assert.equal((await poll()).result.idle, true)
+
+  await admin('bind', { id:pluginId, resources:[{ ...command, receiveEvents:false }, inbox] })
+  state.resources = { accounts:[visualAccount([visualResource('cmd', 'visible_incoming'), visualResource('inbox', 'visible_incoming')])] }
+  await assert.rejects(admin('bind', { id:pluginId, resources:[command, inbox] }), { code:'PLUGIN_VISUAL_RESELECT' })
+  assert.deepEqual((await admin('status')).rules, [inboxRule])
+})
+
+test('a caller cannot fabricate or retype a temporary listener and ordinary bindings can still use the same event names', async t => {
+  const { state, admin, call, emit, poll, directory } = await fake(t, visualManifest)
+  const stable = itemBinding('stable'), snapshot = itemBinding('snapshot', false)
+  state.resources = { accounts:[visualAccount([
+    visualResource(stable.resourceId, 'group'), visualResource(snapshot.resourceId, 'visible_snapshot'), visualResource('offline', 'visible_commands'),
+  ], 'busy')] }
+  assert.equal((await admin('resources', { id:pluginId })).accounts[0].resources.some(resource => resource.id === 'offline'), false)
+  await assert.rejects(admin('bind', { id:pluginId, resources:[itemBinding('offline')] }), { code:'PLUGIN_RESOURCE_STALE' })
+  await assert.rejects(admin('bind', { id:pluginId, resources:[{ ...stable, kind:'visible_commands' }] }), /资源绑定无效/)
+  const config = join(directory, 'fabricated.json')
+  await writeFile(config, JSON.stringify({ bindings:{ [pluginId]:[{ ...stable, kind:'visible_commands' }] } }))
+  await assert.rejects(admin('configure', { file:config }), { code:'PLUGIN_VISUAL_RESELECT' })
+  await writeFile(config, JSON.stringify({ bindings:{ [pluginId]:[{ ...stable, kind:'anything-else' }] } }))
+  await assert.rejects(admin('configure', { file:config }), /资源绑定无效/)
+  state.resources = { accounts:[visualAccount([visualResource(stable.resourceId, 'visible_commands')])] }
+  await writeFile(config, JSON.stringify({ bindings:{ [pluginId]:[stable] } }))
+  await assert.rejects(admin('configure', { file:config }), { code:'PLUGIN_VISUAL_RESELECT' })
+  state.resources = { accounts:[visualAccount([visualResource(stable.resourceId, 'group'), visualResource(snapshot.resourceId, 'visible_snapshot')])] }
+
+  await admin('bind', { id:pluginId, resources:[stable, snapshot] })
+  state.resources = { accounts:[visualAccount([visualResource(stable.resourceId, 'group'), visualResource(snapshot.resourceId, 'visible_commands')])] }
+  await assert.rejects(admin('bind', { id:pluginId, resources:[stable, { ...snapshot, receiveEvents:true }] }), { code:'PLUGIN_VISUAL_RESELECT' })
+  await admin('grant', readGrant(stable.resourceId))
+  assert.equal(decode(await call('get_chat_history', addresses(stable.resourceId))).ok, true)
+  await admin('route', listenerRule('ordinary-command-event', stable.resourceId, commandEvent))
+  await emit('ordinary-event', { name:commandEvent, resourceId:stable.resourceId })
+  assert.equal((await poll()).result.event.eventId, 'ordinary-event')
+})
+
+test('a legacy plugin can route the same declared event names without visual bindings', async t => {
+  const { admin, emit, poll } = await fake(t, { ...manifest, manifestVersion:1, events:[commandEvent, incomingEvent] })
+  await admin('route', listenerRule('legacy-command-event', a.resourceId, commandEvent))
+  await admin('route', listenerRule('legacy-incoming-event', a.resourceId, incomingEvent))
+  await emit('legacy-command', { name:commandEvent, resourceId:undefined, chatId:a.resourceId })
+  await emit('legacy-incoming', { name:incomingEvent, resourceId:undefined, chatId:a.resourceId })
+  assert.equal((await poll()).result.event.eventId, 'legacy-command')
+  assert.equal((await poll()).result.event.eventId, 'legacy-incoming')
+})
+
+test('a compose resource limits tools, never routes events and binds approval to its own draft', async t => {
+  const { state, directory, admin, call, remote, emit, poll, describes, preview, commit, restart } = await fake(t, composerManifest)
+  const composer = itemBinding('composer', false), snapshot = itemBinding('snapshot', false), listener = itemBinding('listener')
+  state.resources = { accounts:[visualAccount([
+    visualResource('composer', 'owner_composer'), visualResource('snapshot', 'visible_snapshot'), visualResource('listener', 'visible_commands'),
+  ]), { id:'offline-account', status:'offline', resources:[visualResource('offline-composer', 'owner_composer')] }] }
+  const found = await admin('resources', { id:pluginId })
+  assert.deepEqual(found.accounts[1].resources, [])
+  assert.ok(found.diagnostics.includes(pluginOwnerHint('APP_OWNER_COMPOSER')))
+  await assert.rejects(admin('bind', { id:pluginId, resources:[{ ...composer, receiveEvents:true }] }), { code:'PLUGIN_COMPOSER_EVENTS' })
+  await admin('bind', { id:pluginId, resources:[composer, snapshot, listener] })
+  for (const event of [commandEvent, incomingEvent, 'entry.created']) {
+    await assert.rejects(admin('route', listenerRule('forbidden', composer.resourceId, event)), { code:'PLUGIN_COMPOSER_EVENTS' })
+    await emit(`composer-${event}`, { name:event, resourceId:composer.resourceId })
+  }
+  assert.equal((await poll()).result.idle, true)
+  assert.deepEqual(state.appliedBindings.at(-1), [composer, snapshot, listener])
+  assert.deepEqual(JSON.parse(await readFile(join(directory, 'policy.json'), 'utf8')).bindings.sample[0],
+    { ...composer, kind:'owner_composer' })
+  await restart()
+  assert.deepEqual(state.startBindings.at(-1), [composer, snapshot, listener])
+
+  const scope = { ...readGrant(composer.resourceId), scopes:composerScopes }
+  await assert.rejects(admin('grant', { ...scope, scopes:['chats.read', 'history.read'] }), { code:'PLUGIN_COMPOSER_SCOPE' })
+  await assert.rejects(admin('grant', { ...scope, chatId:listener.resourceId }), { code:'PLUGIN_VISUAL_SCOPE' })
+  await assert.rejects(admin('grant', { ...scope, chatId:snapshot.resourceId }), { code:'APP_WINDOW_READ_ONLY' })
+  await admin('grant', scope)
+  assert.deepEqual(describes('agent')[0].tools,
+    [...stateActions, 'prepare_text', 'send_message', 'get_command_status'].map(action => `sample_${action}`))
+
+  const addr = addresses(composer.resourceId)
+  for (const action of ['get_chat_history', 'search_messages', 'alternate_send', 'lookup', 'plan', 'publish']) {
+    assert.equal((await call(action, addr)).result.isError, true)
+  }
+  assert.equal((await call('prepare_text', { ...addr, recipient:'other', text:'fixture' })).result.isError, true)
+  const prepared = decode(await call('prepare_text', { ...addr, text:'fixture' }))
+  assert.equal((await call('send_message', { ...addresses(listener.resourceId), operation_id:prepared.operation_id })).result.isError, true)
+  const result = await remote('tools/call', { name:'sample_send_message', arguments:{ ...addr, operation_id:prepared.operation_id },
+    _meta:{ 'linxiq.com/approved': true } })
+  assert.equal(decode(result).status, 'pending_approval')
+  assert.equal(state.calls.filter(call => call.name === 'sample_send_message').length, 0)
+  const draft = preview(prepared.operation_id)
+  state.approvalStatus = 'local_echo'
+  assert.equal((await commit(draft)).approvalStatus, 'local_echo')
+  assert.deepEqual(state.calls.at(-1), { name:'sample_send_message', approved:true, args:{ ...addr, operation_id:prepared.operation_id } })
+  await assert.rejects(commit(draft), { code:'PLUGIN_APPROVAL_STALE' })
+  assert.equal(decode(await call('get_command_status', { ...addr, operation_id:prepared.operation_id })).ok, true)
+})
+
+test('a composer cannot inherit another visual binding and only matching explicit receipts qualify as known', async t => {
+  const { state, admin, call, preview, commit, directory } = await fake(t, composerManifest)
+  const composer = itemBinding('composer', false), snapshot = itemBinding('snapshot', false), listener = itemBinding('listener')
+  state.resources = { accounts:[visualAccount([
+    visualResource('composer', 'owner_composer'), visualResource('snapshot', 'visible_snapshot'), visualResource('listener', 'visible_incoming'),
+  ])] }
+  await admin('bind', { id:pluginId, resources:[composer, snapshot, listener] })
+  await admin('grant', { ...readGrant(composer.resourceId), scopes:composerScopes })
+  const addr = addresses(composer.resourceId)
+  for (const [status, receiptId, expected] of [
+    ['owner_action_required', undefined, 'owner_action_required'], ['local_echo', 'wrong-operation', 'unknown'],
+    ['verified', undefined, 'unknown'], ['unknown', undefined, 'unknown'], [undefined, undefined, 'unknown'],
+  ]) {
+    const draft = decode(await call('prepare_text', { ...addr, text:'fixture' }))
+    await call('send_message', { ...addr, operation_id:draft.operation_id })
+    state.approvalStatus = status
+    state.approvalOperationId = receiptId
+    assert.equal((await commit(preview(draft.operation_id))).approvalStatus, expected)
+  }
+
+  state.resources = { accounts:[visualAccount([
+    visualResource('composer', 'visible_commands'), visualResource('snapshot', 'owner_composer'),
+    visualResource('listener', 'owner_composer'), visualResource('new', 'visible_incoming'),
+  ])] }
+  await assert.rejects(admin('bind', { id:pluginId, resources:[{ ...composer, receiveEvents:true }, snapshot, listener] }), { code:'PLUGIN_COMPOSER_RESELECT' })
+  await assert.rejects(admin('bind', { id:pluginId, resources:[snapshot, itemBinding('new')] }), { code:'PLUGIN_COMPOSER_RESELECT' })
+  await assert.rejects(admin('bind', { id:pluginId, resources:[listener, itemBinding('new')] }), { code:'PLUGIN_COMPOSER_RESELECT' })
+  const config = join(directory, 'new-binding.json')
+  await writeFile(config, JSON.stringify({ bindings:{ [pluginId]:[{ ...snapshot, kind:'owner_composer' }] } }))
+  await assert.rejects(admin('configure', { file:config }), { code:'PLUGIN_COMPOSER_RESELECT' })
 })
 
 test('startup keeps a recovering plugin in backoff and exposes a safe reason for a new scan', async t => {

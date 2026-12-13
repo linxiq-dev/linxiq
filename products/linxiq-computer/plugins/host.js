@@ -56,6 +56,21 @@ const resourceKey = ({ accountId, resourceId }) => JSON.stringify([accountId, re
 const bindingFor = (policy, key, accountId, resourceId) => resourcesOf(policy, key).find(binding =>
   binding.accountId === accountId && binding.resourceId === resourceId)
 const visibleBindings = bindings => bindings.map(({ accountId, resourceId, receiveEvents }) => ({ accountId, resourceId, receiveEvents }))
+const listenerEvents = Object.freeze({ visible_commands: 'conversation.command', visible_incoming: 'conversation.new_text' })
+const listenerKind = kind => typeof kind === 'string' && Object.hasOwn(listenerEvents, kind)
+const composerKind = 'owner_composer'
+const restrictedKind = kind => kind === composerKind || listenerKind(kind)
+const listenerScope = 'chats.read'
+const chatStateTools = new Set(['get_capabilities', 'list_chats', 'get_conversation_state'])
+const composerTools = Object.freeze({
+  prepare_text: { scope:'message.prepare', effect:'read', prepares:'send_message' },
+  send_message: { scope:'message.send', effect:'write', approval:'draft' },
+  get_command_status: { scope:'message.status', effect:'read' },
+})
+const composerFields = Object.freeze({ 'message.prepare': 'text', 'message.send': 'operation_id', 'message.status': 'operation_id' })
+const addressFields = new Set(['account_id', 'resource_id', 'chat_id'])
+const bindingReceives = (binding, name) => binding?.receiveEvents === true &&
+  binding.kind !== composerKind && (!listenerKind(binding.kind) || listenerEvents[binding.kind] === name)
 
 const ownerHints = Object.freeze({
   PLUGIN_SIGN_IN: '请先登录灵栖，再打开插件设置。',
@@ -76,6 +91,12 @@ const ownerHints = Object.freeze({
   PLUGIN_RESOURCE_STALE: '只能绑定当前插件发现的会话。请打开目标会话，重新检测后保存。',
   PLUGIN_BIND_FIRST: '请先绑定该账号的会话，再配置授权。',
   PLUGIN_RECEIVE_FIRST: '请先在「连接账号」中为目标会话勾选「接收事件」，再保存转发规则。',
+  PLUGIN_VISUAL_SCOPE: '临时监听仅可授权读取会话状态。',
+  PLUGIN_VISUAL_EVENT: '此临时监听不支持所选事件。请为对应的监听资源选择匹配的事件类型。',
+  PLUGIN_VISUAL_RESELECT: '临时监听绑定已变化。请重新检测，并勾选要使用的监听资源。',
+  PLUGIN_COMPOSER_SCOPE: '本人复核发送只可授权读取会话状态、准备草稿、申请发送和查询操作状态。',
+  PLUGIN_COMPOSER_EVENTS: '本人复核发送资源不接收事件。请在临时监听资源上配置转发。',
+  PLUGIN_COMPOSER_RESELECT: '本人复核发送资源已变化。请重新检测，并勾选当前会话的发送资源。',
   PLUGIN_NO_ROLLBACK: '没有受信的历史版本可供回滚。请安装所需的已签名版本。',
   PLUGIN_SOURCE_CHANGED: '插件包在安装过程中发生变化。请重新选择并安装已签名的插件包。',
   PLUGIN_APPROVAL_STALE: '待审批操作已失效或权限已撤销。请刷新列表。',
@@ -97,7 +118,9 @@ const ownerHints = Object.freeze({
   APP_DESKTOP_UNAVAILABLE: '无法读取当前桌面。请解锁系统，在实际运行目标应用的桌面打开灵栖后重试。',
   APP_ACCESSIBILITY_UNAVAILABLE: '目标应用的可访问性信息不可用。请使用受支持的桌面客户端，在主窗口重新检测。',
   APP_WINDOW_READ_ONLY: '只检测到临时只读会话。切换或关闭窗口后会失效，无法接收事件、创建草稿或执行写操作。',
-  APP_VISIBLE_SNAPSHOT: '仅能识别当前会话这一屏的文字。勾选前请核对，窗口变化后需重新检测。本机识别可能有误，无法自动监听或发送。',
+  APP_VISIBLE_SNAPSHOT: '当前屏快照仅识别这一屏的文字，无法用来监听或发送。勾选前请核对，窗口变化后需重新检测。本机文字识别可能有误。',
+  APP_VISUAL_LISTENER: '可单独选择当前窗口的临时监听。切换聊天或窗口变化后，请重新检测；本机文字识别可能有误。',
+  APP_OWNER_COMPOSER: '可单独绑定当前会话的本人复核发送权限。发送前需由本人核对目标会话和完整正文。',
   APP_OCR_UNAVAILABLE: '本机无法识别这一屏的文字。请确认系统已安装该会话所需的语言识别支持，再重新检测。',
   APP_SNAPSHOT_CHANGED: '当前会话画面已变化。请打开目标会话，重新检测并勾选当前画面。',
   APP_CAPTURE_UNAVAILABLE: '当前桌面无法读取画面。请解锁系统并还原目标应用主窗口，再重新检测。',
@@ -118,10 +141,12 @@ export function pluginResourceDiagnostics(value) {
 
 function checkedBindings(value, persisted = false) {
   check(Array.isArray(value) && value.length <= 512, '插件资源绑定无效')
-  const fields = ['accountId', 'resourceId', 'receiveEvents', ...(persisted ? ['receiveSince', 'readOnly'] : [])]
+  const fields = ['accountId', 'resourceId', 'receiveEvents', ...(persisted ? ['receiveSince', 'readOnly', 'kind'] : [])]
   check(value.every(binding => obj(binding) && Object.keys(binding).every(field => fields.includes(field)) &&
     id(binding.accountId) && id(binding.resourceId) && typeof binding.receiveEvents === 'boolean' &&
     (!Object.hasOwn(binding, 'readOnly') || binding.readOnly === true && !binding.receiveEvents) &&
+    (!Object.hasOwn(binding, 'kind') || restrictedKind(binding.kind) && !Object.hasOwn(binding, 'readOnly') &&
+      (binding.kind !== composerKind || !binding.receiveEvents)) &&
     (!Object.hasOwn(binding, 'receiveSince') || Number.isSafeInteger(binding.receiveSince) && binding.receiveSince >= 0)), '插件资源绑定无效')
   check(new Set(value.map(resourceKey)).size === value.length, '插件资源只能绑定一次')
   return value
@@ -173,7 +198,7 @@ function discoveredResources(result) {
       check(++count <= 512 && id(resource?.id) && !resourceIds.has(resource.id), '插件返回的资源列表无效')
       resourceIds.add(resource.id)
       return { id: resource.id, label: displayText(resource.label, 160) || resource.id, kind: displayText(resource.kind, 48) }
-    })
+    }).filter(resource => !restrictedKind(resource.kind) || account.status === 'online')
     const status = ['online', 'ready', 'offline', 'no_verifiable_chat', 'no_verifiable_resource', 'signed_out', 'busy', 'window_read_only'].includes(account.status) ? account.status : ''
     return { id: account.id, label: displayText(account.label, 160) || account.id, status, resources }
   })
@@ -186,6 +211,10 @@ function discoveredResources(result) {
     if (!diagnostics.includes(ownerHints.APP_VISIBLE_SNAPSHOT)) diagnostics.push(ownerHints.APP_VISIBLE_SNAPSHOT)
   }
   if (hasOrdinaryReadOnly && !diagnostics.includes(ownerHints.APP_WINDOW_READ_ONLY)) diagnostics.push(ownerHints.APP_WINDOW_READ_ONLY)
+  if (accounts.some(account => account.resources.some(resource => listenerKind(resource.kind))) &&
+      !diagnostics.includes(ownerHints.APP_VISUAL_LISTENER)) diagnostics.push(ownerHints.APP_VISUAL_LISTENER)
+  if (accounts.some(account => account.resources.some(resource => resource.kind === composerKind)) &&
+      !diagnostics.includes(ownerHints.APP_OWNER_COMPOSER)) diagnostics.push(ownerHints.APP_OWNER_COMPOSER)
   if (accounts.some(account => ['no_verifiable_chat', 'no_verifiable_resource'].includes(account.status)) &&
       !diagnostics.includes(ownerHints.APP_NO_VERIFIABLE_RESOURCE)) diagnostics.push(ownerHints.APP_NO_VERIFIABLE_RESOURCE)
   if (!diagnostics.length && !accounts.some(account => account.resources.length)) {
@@ -303,13 +332,27 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   const bound = (item, accountId, resourceId) => !hasResources(item?.manifest) || !!bindingFor(policy, item.manifest.id, accountId, resourceId)
   const readTool = tool => tool?.effect === 'read' && !tool.prepares
+  function restrictedTool(kind, key, tool) {
+    if (!tool?.name.startsWith(key + '_')) return false
+    const action = tool.name.slice(key.length + 1)
+    if (chatStateTools.has(action)) return readTool(tool) && tool.scope === listenerScope
+    if (kind !== composerKind || !Object.hasOwn(composerTools, action)) return false
+    const expected = composerTools[action]
+    return tool.scope === expected.scope && tool.effect === expected.effect && tool.approval === expected.approval &&
+      tool.prepares === (expected.prepares ? `${key}_${expected.prepares}` : undefined)
+  }
+  const restrictedScopes = (item, kind, scopes) => scopes.every(scope =>
+    item.manifest.tools.some(tool => tool.scope === scope && restrictedTool(kind, item.manifest.id, tool)))
   function resourceAllows(item, tool, accountId, resourceId) {
     if (!hasResources(item.manifest)) return true
     const binding = bindingFor(policy, item.manifest.id, accountId, resourceId)
-    return !!binding && (!binding.readOnly || readTool(item.manifest.tools.find(spec => spec.name === tool.name)))
+    if (!binding) return false
+    if (!binding.readOnly && !restrictedKind(binding.kind)) return true
+    const declaration = item.manifest.tools.find(spec => spec.name === tool.name)
+    return binding.readOnly ? readTool(declaration) : restrictedTool(binding.kind, item.manifest.id, declaration)
   }
-  const receives = (settings, item, accountId, resourceId) => !hasResources(item?.manifest) ||
-    bindingFor(settings, item.manifest.id, accountId, resourceId)?.receiveEvents === true
+  const receives = (settings, item, { accountId, chatId, name }) => !hasResources(item?.manifest) ||
+    bindingReceives(bindingFor(settings, item.manifest.id, accountId, chatId), name)
   const instanceTools = (item, peer) => item.tools.filter(t => (t.effect !== 'write' || declaredWrite(item, t.name)) && policy.grants.some(g =>
     g.peerId === peer && g.pluginId === item.manifest.id && resourceAllows(item, t, g.accountId, g.chatId) &&
     (!g.expiresAt || Date.parse(g.expiresAt) > now()) && g.scopes.includes(t.scope)))
@@ -318,6 +361,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (!available() || !item || instances.get(item.manifest.id) !== item || !tool || !id(peer)) return undefined
     const address = callAddress(item, args)
     if (!address || !resourceAllows(item, tool, address.accountId, address.resourceId)) return undefined
+    const binding = hasResources(item.manifest) ? bindingFor(policy, item.manifest.id, address.accountId, address.resourceId) : undefined
+    if (restrictedKind(binding?.kind)) {
+      const extra = binding.kind === composerKind ? composerFields[tool.scope] : undefined
+      if (!Object.keys(args).every(key => addressFields.has(key) || key === extra)) return undefined
+    }
     const granted = policy.grants.some(g => g.peerId === peer && g.pluginId === item.manifest.id &&
       g.accountId === address.accountId && g.chatId === address.resourceId && g.scopes.includes(tool.scope) &&
       (!g.expiresAt || Date.parse(g.expiresAt) > now()))
@@ -330,7 +378,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (hasResources(item.manifest)) {
       const binding = bindingFor(policy, item.manifest.id, address.accountId, address.resourceId)
       const timestamp = Date.parse(event.timestamp)
-      if (!binding?.receiveEvents || !Number.isFinite(timestamp) || timestamp < (binding.receiveSince ?? item.startedAt)) return null
+      if (!bindingReceives(binding, event.name) || !Number.isFinite(timestamp) || timestamp < (binding.receiveSince ?? item.startedAt)) return null
     }
     const { resourceId, ...fields } = event
     return { ...fields, chatId: address.resourceId }
@@ -339,7 +387,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const rules = settings.rules.filter(rule => {
       const item = instances.get(rule.pluginId)
       return settings.enabled.includes(rule.pluginId) && item?.manifest.events.includes(rule.name) &&
-        receives(settings, item, rule.accountId, rule.chatId)
+        receives(settings, item, rule)
     })
     const used = new Set(rules.map(rule => rule.targetId))
     return { rules, targets: settings.targets.filter(target => used.has(target.id)) }
@@ -430,16 +478,23 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   function preparePolicy(value) {
     const next = checkPluginPolicy(value)
     for (const [key, bindings] of Object.entries(next.bindings)) {
-      next.bindings[key] = bindings.map(({ accountId, resourceId, receiveEvents, readOnly }) => {
+      next.bindings[key] = bindings.map(({ accountId, resourceId, receiveEvents, readOnly, kind }) => {
         const before = bindingFor(policy, key, accountId, resourceId)
         const binding = { accountId, resourceId, receiveEvents }
         if (readOnly || before?.readOnly) return { ...binding, receiveEvents:false, readOnly:true }
+        const visual = before?.kind ?? kind
+        if (visual) binding.kind = visual
         if (!receiveEvents) return binding
         return { ...binding, receiveSince: before?.receiveEvents ? before.receiveSince ?? now() : now() }
       })
     }
-    next.grants = next.grants.filter(g => !hasResources(instances.get(g.pluginId)?.manifest) || bindingFor(next, g.pluginId, g.accountId, g.chatId))
-    next.rules = next.rules.filter(r => !hasResources(instances.get(r.pluginId)?.manifest) || bindingFor(next, r.pluginId, r.accountId, r.chatId)?.receiveEvents)
+    next.grants = next.grants.filter(g => {
+      const item = instances.get(g.pluginId)
+      if (!hasResources(item?.manifest)) return true
+      const binding = bindingFor(next, g.pluginId, g.accountId, g.chatId)
+      return !!binding && (!restrictedKind(binding.kind) || restrictedScopes(item, binding.kind, g.scopes))
+    })
+    next.rules = next.rules.filter(r => receives(next, instances.get(r.pluginId), r))
     return next
   }
   function persist(settings) {
@@ -631,18 +686,21 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   async function commit({ id, binding }) {
     const d = getDraft(id)
     if (draftBinding(d) !== binding) throw pluginOwnerError('PLUGIN_APPROVAL_STALE')
+    const composer = bindingFor(policy, d.pluginId, d.accountId, d.chatId)?.kind === composerKind
     drafts.delete(id)
     audit('approval.accepted', { id, pluginId:d.pluginId })
     const result = await invoke(instances.get(d.pluginId),d.peerId,d.name,d.args,id,true)
     let status
-    try { status = JSON.parse(result.content[0].text) } catch { return result }
+    try { status = JSON.parse(result.content[0].text) } catch { /* A composer receipt must identify the original operation. */ }
     if (result.isError && ['TARGET_NOT_VISIBLE', 'BINDING_REQUIRED', 'OPERATION_UNAVAILABLE'].includes(status?.code)) throw pluginOwnerError(status.code)
-    if (status?.operation_id === id && ['verified', 'not_executed', 'unknown'].includes(status.status)) {
+    const outcomes = ['local_echo', 'owner_action_required', 'not_executed', 'unknown', ...(composer ? [] : ['verified'])]
+    if (!result.isError && status?.operation_id === id && outcomes.includes(status.status)) {
       const reason = ['draft_already_present','draft_changed','user_input_detected','target_not_verified',
-        'interactive_desktop_unavailable','send_target_changed','send_surface_busy','send_cancelled'].includes(status.reason)
+        'interactive_desktop_unavailable','send_target_changed','send_surface_busy','send_cancelled',
+        'owner_composer_unavailable','owner_action_cancelled','owner_focus_timeout'].includes(status.reason)
       return { ...result, approvalStatus:status.status, ...(reason && { approvalReason:status.reason }) }
     }
-    return result
+    return composer ? { ...result, approvalStatus:'unknown' } : result
   }
   function preview(key) {
     const draft = getDraft(key)
@@ -664,6 +722,40 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (!available() || began !== revision || instances.get(key) !== item) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
     return { ...result, bindings }
   }
+  function needsDiscovery(key, binding) {
+    const before = bindingFor(policy, key, binding.accountId, binding.resourceId)
+    return !before || binding.receiveEvents && !before.receiveEvents
+  }
+  async function verifyBindings(key, resources) {
+    const changed = resources.filter(binding => needsDiscovery(key, binding))
+    const offered = new Map()
+    if (changed.length) {
+      const { accounts, diagnostics } = await discover(key)
+      for (const account of accounts) for (const resource of account.resources) {
+        offered.set(resourceKey({ accountId: account.id, resourceId: resource.id }), {
+          reason: readOnlyReason(account, resource), kind: restrictedKind(resource.kind) ? resource.kind : undefined,
+        })
+      }
+      if (!changed.every(binding => offered.has(resourceKey(binding)))) {
+        const failure = diagnostics?.map(hint => hintCodeByText.get(hint))
+          .find(code => code && !['APP_VISIBLE_SNAPSHOT', 'APP_VISUAL_LISTENER', 'APP_WINDOW_READ_ONLY', 'APP_OWNER_COMPOSER'].includes(code))
+        throw pluginOwnerError(failure ?? 'PLUGIN_RESOURCE_STALE')
+      }
+    }
+    return resources.map(binding => {
+      const previous = bindingFor(policy, key, binding.accountId, binding.resourceId)
+      const live = offered.get(resourceKey(binding))
+      if (previous && live && previous.kind !== live.kind) {
+        throw pluginOwnerError([previous.kind, live.kind].includes(composerKind) ? 'PLUGIN_COMPOSER_RESELECT' : 'PLUGIN_VISUAL_RESELECT')
+      }
+      const reason = live?.reason ?? (previous?.readOnly || binding.readOnly ? 'APP_WINDOW_READ_ONLY' : undefined)
+      if (reason && binding.receiveEvents) throw pluginOwnerError(reason)
+      const kind = previous?.kind ?? live?.kind
+      if (kind === composerKind && binding.receiveEvents) throw pluginOwnerError('PLUGIN_COMPOSER_EVENTS')
+      return { accountId:binding.accountId, resourceId:binding.resourceId, receiveEvents:binding.receiveEvents,
+        ...(reason && { readOnly:true }), ...(kind && { kind }) }
+    })
+  }
   async function admin(action, params = {}) {
     check(!stopped && obj(params))
     if (action === 'status') return status()
@@ -681,6 +773,18 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         case 'configure': {
           check(typeof params.file === 'string' && isAbsolute(params.file))
           const configured = checkPluginPolicy(JSON.parse(readFileSync(params.file, 'utf8').replace(/^\uFEFF/, '')))
+          for (const [key, bindings] of Object.entries(configured.bindings)) {
+            const retyped = bindings.find(binding => binding.kind && binding.kind !== bindingFor(policy, key, binding.accountId, binding.resourceId)?.kind)
+            if (retyped) {
+              throw pluginOwnerError(retyped.kind === composerKind ? 'PLUGIN_COMPOSER_RESELECT' : 'PLUGIN_VISUAL_RESELECT')
+            }
+            if (!hasResources(instances.get(key)?.manifest)) continue
+            const verified = await verifyBindings(key, bindings)
+            // A full reload can invalidate temporary IDs. New visual choices go through the live binding action.
+            const fresh = verified.find(binding => binding.kind && needsDiscovery(key, binding))
+            if (fresh) throw pluginOwnerError(fresh.kind === composerKind ? 'PLUGIN_COMPOSER_RESELECT' : 'PLUGIN_VISUAL_RESELECT')
+            configured.bindings[key] = verified
+          }
           await save(configured)
           audit('policy.changed')
           return { ok:true }
@@ -728,26 +832,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           check(available() && hasResources(item?.manifest), '此插件没有可绑定的资源')
           bindingItem = item
           const resources = checkedBindings(params.resources)
-          const needsDiscovery = resources.filter(binding => {
-            const before = bindingFor(policy, key, binding.accountId, binding.resourceId)
-            return !before || (binding.receiveEvents && !before.receiveEvents)
-          })
-          const offered = new Map()
-          if (needsDiscovery.length) {
-            const { accounts, diagnostics } = await discover(key)
-            for (const account of accounts) for (const resource of account.resources) {
-              offered.set(resourceKey({ accountId: account.id, resourceId: resource.id }), readOnlyReason(account, resource))
-            }
-            if (!needsDiscovery.every(binding => offered.has(resourceKey(binding)))) {
-              throw pluginOwnerError(hintCodeByText.get(diagnostics?.[0]) ?? 'PLUGIN_RESOURCE_STALE')
-            }
-          }
-          if (resources.length) next.bindings[key] = resources.map(binding => {
-            const previous = bindingFor(policy, key, binding.accountId, binding.resourceId)
-            const reason = offered.get(resourceKey(binding)) ?? (previous?.readOnly ? 'APP_WINDOW_READ_ONLY' : undefined)
-            if (reason && binding.receiveEvents) throw pluginOwnerError(reason)
-            return { ...binding, ...(reason && { readOnly:true }) }
-          })
+          if (resources.length) next.bindings[key] = await verifyBindings(key, resources)
           else delete next.bindings[key]
           break
         }
@@ -760,9 +845,13 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
             const item = instances.get(key)
             check(item && Array.isArray(params.scopes) && params.scopes.every(s => item.manifest.tools.some(t => t.scope === s)), '未声明的插件权限')
             if (!bound(item, params.accountId, params.chatId)) throw pluginOwnerError('PLUGIN_BIND_FIRST')
-            if (bindingFor(policy, key, params.accountId, params.chatId)?.readOnly &&
+            const binding = bindingFor(policy, key, params.accountId, params.chatId)
+            if (binding?.readOnly &&
                 !params.scopes.every(scope => item.manifest.tools.some(tool => tool.scope === scope && readTool(tool)))) {
               throw pluginOwnerError('APP_WINDOW_READ_ONLY')
+            }
+            if (restrictedKind(binding?.kind) && !restrictedScopes(item, binding.kind, params.scopes)) {
+              throw pluginOwnerError(binding.kind === composerKind ? 'PLUGIN_COMPOSER_SCOPE' : 'PLUGIN_VISUAL_SCOPE')
             }
             next.grants.push(params)
           }
@@ -786,7 +875,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           if (action === 'route') {
             const item = instances.get(params.pluginId)
             check(item?.manifest.events.includes(params.name),'未声明的事件')
-            if (!receives(policy, item, params.accountId, params.chatId)) throw pluginOwnerError('PLUGIN_RECEIVE_FIRST')
+            if (!receives(policy, item, params)) {
+              const binding = bindingFor(policy, params.pluginId, params.accountId, params.chatId)
+              if (binding?.kind === composerKind) throw pluginOwnerError('PLUGIN_COMPOSER_EVENTS')
+              throw pluginOwnerError(listenerKind(binding?.kind) && binding.receiveEvents ? 'PLUGIN_VISUAL_EVENT' : 'PLUGIN_RECEIVE_FIRST')
+            }
             next.rules.push(params)
           }
           key = undefined
