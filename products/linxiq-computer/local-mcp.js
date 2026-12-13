@@ -70,6 +70,23 @@ const CONVENTIONS_TOOL = { name: CONVENTIONS,
     remove: { type: 'boolean', description: 'For propose: remove the entry id' },
     reason: { type: 'string', description: 'For propose: why, in your user\'s words' } },
     required: ['action'], additionalProperties: false } }
+const FLOWS = `${PREFIX}flows`
+const FLOWS_TOOL = { name: FLOWS,
+  description: 'The account\'s 做法库 (flow library): browser tasks the person allowed in as flows (fixed steps on named sites, with params) that a browser of the account replays by itself, fast; and site memory (what was learnt about a site: notes, and the pace it wants: human where it watches for bots, fast where it does not). list gives the flows (id, name, sites, params) and the site notes; read gives one flow whole. run replays a flow in a browser (device <computer>/<browser>, params): it answers with what it read, or, when a step fails because the page changed, which step and the page as it is now: do the rest yourself, then propose the fixed flow. propose suggests a flow (add: flow; edit: id and the new flow; remove: id) once you have done a task that will be repeated, with reason; the person is shown its steps on their account and allows it on the web, and only then is it in the library. A flow is { name, description?, sites: [host], params?: [{ name, description?, example? }], steps: [{ action: open | click | fill | type | press | hover | check | uncheck | select | scroll | wait | text | value | back | forward | reload | focus | drag, target?: { role?, name?, text?, nth?, exact? }, toTarget?, url?, text?, values?, key?, waitFor?: { text } | { url } | { load: true }, waitMs?, timeoutMs?, note?, optional? }], pace? }: it starts with open, finds elements by role and label as find does (never refs), takes values as {{param}}, acts only on its sites and never runs code. Never write a password, code or key into a flow: make it a param. remember notes a site at once, without asking (host, note; forget drops the notes containing it; pace human or fast, none to clear).',
+  inputSchema: { type: 'object', properties: {
+    action: { type: 'string', enum: ['list', 'read', 'run', 'propose', 'remember'] },
+    id: { type: 'string', description: 'For read, run and propose (edit, remove): the flow\'s id or name' },
+    device: { type: 'string', description: 'For run: the browser to run it in, <computer>/<browser> (link_devices lists them)' },
+    session: { type: 'string', description: 'For run: the session (tab) to run it in; default flow' },
+    params: { type: 'object', additionalProperties: { type: 'string' }, description: 'For run: a value for each param of the flow' },
+    flow: { type: 'object', description: 'For propose (add, edit): the flow' },
+    remove: { type: 'boolean', description: 'For propose: remove the flow id' },
+    reason: { type: 'string', description: 'For propose: why, in your user\'s words' },
+    host: { type: 'string', description: 'For remember: the site, a host name (example.com)' },
+    note: { type: 'string', description: 'For remember: what to know about the site, 1–300 characters' },
+    forget: { type: 'string', description: 'For remember: drop the site\'s notes that contain this' },
+    pace: { type: 'string', enum: ['human', 'fast', 'none'], description: 'For run: human or fast instead of the flow\'s and the site memory\'s. For remember: the pace the site wants (none: no longer)' } },
+    required: ['action'], additionalProperties: false } }
 const SSH = `${PREFIX}ssh`
 const SSH_TOOL = { name: SSH,
   description: 'SSH to the person\'s servers without a password, with linxiq\'s help only once. The account notebook (link_conventions, scope server) lists the servers: address, port, user name, what each is for. A computer of the account reaches a server with its own ssh, git, rsync or scp once its public key is on the server: then use your own shell (`ssh <name>` works where the notebook entry was deployed with a name; run it on the computer itself, or with link_command on that computer). public_key gives a computer\'s public key (made there if it has none). deploy asks the person to put a computer\'s key on a server: linxiq\'s 部署公钥 window opens on this computer, filled in, and the person types the server\'s password there (never you: do not ask for it, and never put it anywhere); it waits up to 3 minutes and says whether it was deployed. With no linxiq on this computer, tell your user to deploy it in linxiq\'s 部署公钥 on any of their computers. Linux and macOS servers.',
@@ -195,6 +212,11 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     const computers = devices.filter(device => !device.browser && device.online !== false && device.describe?.product === 'linxiq' && !device.assistGrant)
     return computers.find(device => masterId && device.describe?.machineId === masterId && device.describe?.conventions)
       ?? computers.filter(device => device.describe?.conventions).sort((a, b) => (b.describe.conventions.count ?? 0) - (a.describe.conventions.count ?? 0))[0]
+  }
+  /** The computer to read the 做法库 from: the Agent's own when it keeps one, else the online one with the most flows. */
+  const flowsSource = devices => {
+    const computers = devices.filter(device => !device.browser && device.online !== false && device.describe?.product === 'linxiq' && !device.assistGrant && device.describe?.flows)
+    return computers.find(device => masterId && device.describe?.machineId === masterId) ?? computers.sort((a, b) => (b.describe.flows.count ?? 0) - (a.describe.flows.count ?? 0))[0]
   }
   const signatureOf = tools => `jev:${jevOn()};` + [...tools].map(([name, entry]) => `${name}:${entry.devices.join(',')}:${entry.version ?? ''}`).join(';')
   const jevLine = () => {
@@ -362,6 +384,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       ...(controller.assist ? [ASSIST_TOOL] : []),
       ...(controller.browserProfiles ? [BROWSER_PROFILES_TOOL] : []),
       ...(controller.conventions ? [CONVENTIONS_TOOL] : []),
+      ...(controller.flows ? [FLOWS_TOOL] : []),
       ...(controller.ssh ? [SSH_TOOL] : []),
       ...(controller.feedback ? [FEEDBACK_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
@@ -421,6 +444,48 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       throw new Error(`No browser "${name}" is connected now (link_devices lists the browsers as <computer>/<browser>)`)
     }
     return controller.resolve(name)
+  }
+
+  /** link_flows: the 做法库 on a computer of the account (flows.js), and a flow run in a browser (its action flow). */
+  async function callFlows(args, signal, context) {
+    const fail = text => ({ content: [{ type: 'text', text }], isError: true })
+    const { action, id, device, session, params, flow, remove, reason, host, note, forget, pace } = args
+    if (!['list', 'read', 'run', 'propose', 'remember'].includes(action)) return fail('action is list, read, run, propose or remember')
+    const { devices } = await discover().catch(() => catalog)
+    const source = flowsSource(devices)
+    if (!source) return fail('No computer of this account that keeps the 做法库 is online (linxiq 0.10.23-rc.16 or later).')
+    if (action === 'remember') {
+      if (typeof host !== 'string' || !host) return fail('remember takes host (example.com) and a note, forget or pace')
+      const { site } = await controller.flows(source.deviceId, { action: 'remember', host, ...(note !== undefined ? { note } : {}), ...(forget !== undefined ? { forget } : {}), ...(pace !== undefined ? { pace: pace === 'none' ? null : pace } : {}) })
+      catalog.at = 0
+      return { content: [{ type: 'text', text: `Remembered for ${site.host}${site.pace ? ` (pace ${site.pace})` : ''}:\n${site.notes.map(text => `- ${text}`).join('\n') || '(no notes)'}` }] }
+    }
+    if (action === 'propose') {
+      const change = remove === true ? { kind: 'remove', id } : id ? { kind: 'edit', id, flow } : { kind: 'add', flow }
+      if (change.kind !== 'remove' && (!flow || typeof flow !== 'object')) return fail('propose takes flow (and id to change one), or id with remove')
+      await controller.flows(source.deviceId, { action: 'propose', change, reason, by: assistant ?? 'Agent' })
+      catalog.at = 0
+      return { content: [{ type: 'text', text: 'Proposed: the person is asked on their account (the web\'s 权限 page opens in their browser), shown each step; it is in the library once they allow it there. Tell your user.' }] }
+    }
+    const { doc, device: from } = await controller.flows(source.deviceId, { action: 'get' })
+    const live = Object.values(doc?.flows ?? {}).filter(entry => !entry.deleted)
+    if (action === 'list') {
+      const sites = Object.values(doc?.sites ?? {}), waiting = Object.values(doc?.proposals ?? {})
+      const lines = [`做法库 from ${from ?? source.name} (${live.length} flows):`,
+        ...live.map(entry => `- [${entry.id}] ${entry.flow.name} (${entry.flow.sites.join(', ')})${entry.flow.params.length ? ` params: ${entry.flow.params.map(param => param.description ? `${param.name} (${param.description})` : param.name).join(', ')}` : ''}${entry.flow.description ? ` — ${entry.flow.description}` : ''}`),
+        ...(sites.length ? ['Site memory:', ...sites.map(site => `- ${site.host}${site.pace ? ` [pace ${site.pace}]` : ''}: ${site.notes.join('; ') || '(no notes)'}`)] : []),
+        ...(waiting.length ? [`Waiting for the person: ${waiting.map(item => `(${item.change.kind}) ${item.change.flow?.name ?? item.change.id} — ${item.by}`).join('; ')}`] : [])]
+      return { content: [{ type: 'text', text: lines.join('\n') }] }
+    }
+    const key = String(id ?? '').trim().toLowerCase()
+    const entry = live.find(item => item.id === id) ?? live.find(item => item.flow.name.toLowerCase() === key)
+    if (!entry) return fail(`No flow ${id ?? ''} in the 做法库 (${FLOWS} list gives them).`)
+    if (action === 'read') return { content: [{ type: 'text', text: `[${entry.id}] version ${entry.version}, by ${entry.by ?? ''}:\n${JSON.stringify(entry.flow, null, 1)}` }] }
+    if (typeof device !== 'string' || !device.includes('/')) return fail('run takes device: a browser of the account, <computer>/<browser> (link_devices lists them)')
+    // The pace: the call's, else the flow's, else what the site memory says of its sites (human where any wants it).
+    const wanted = Object.values(doc?.sites ?? {}).filter(site => entry.flow.sites.some(name => name === site.host || name.endsWith(`.${site.host}`) || site.host.endsWith(`.${name}`))).map(site => site.pace)
+    const chosen = (pace === 'human' || pace === 'fast' ? pace : undefined) ?? entry.flow.pace ?? (wanted.includes('human') ? 'human' : wanted.length && wanted.every(value => value === 'fast') ? 'fast' : undefined)
+    return callTool(`${PREFIX}browser`, { device, session: session ?? 'flow', action: 'flow', flow: entry.flow, params: params ?? {}, ...(chosen ? { pace: chosen } : {}), task: `做法库：${entry.flow.name}`.slice(0, 80) }, signal, context)
   }
 
   async function callTool(name, args = {}, signal, context) {
@@ -488,12 +553,14 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
             ...published.map(service => `  service: ${service.name} → ${service.url} (${service.status})`)].join('\n')
         }).join('\n')
         : 'No linxiq device is online in this account.'
+      const library = flowsSource(devices)?.describe?.flows
+      const flowsText = library?.count ? `\n做法库 (the account's flows, ${library.count}; ${FLOWS} list, then run instead of doing them step by step): ${library.flows.map(item => `${item.name} (${item.sites.join(', ')})`).join('; ')}` : ''
       const conventionsText = brief && (brief.text || brief.pending) ? [`\n账号记事本 (the account notebook, from ${source.name}; follow it, what your user says now goes first):`,
         ...(brief.text ? [brief.text] : []), ...(brief.more ? [`(${brief.more} more: ${CONVENTIONS} read)`] : []),
         ...(brief.pending ? [`${brief.pending} proposal(s) wait for the person to allow on the web (权限).`] : [])].join('\n') : ''
       // Jev may have been turned on or off here since the tools were listed.
       toolsChanged()
-      return { content: [{ type: 'text', text: `${text}${conventionsText}${jev ? `\n${jevLine()}` : ''}` }] }
+      return { content: [{ type: 'text', text: `${text}${conventionsText}${flowsText}${jev ? `\n${jevLine()}` : ''}` }] }
     }
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
     if (name === SSH && controller.ssh) {
@@ -513,6 +580,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         : 'Not deployed within 3 minutes (the person did not type the password, or closed the window). Tell your user; they can do it in linxiq\'s 部署公钥 at any time.'
       return { content: [{ type: 'text', text }] }
     }
+    if (name === FLOWS && controller.flows) return callFlows(args, signal, context)
     if (name === CONVENTIONS && controller.conventions) {
       const { action, scope, text, id, remove, reason } = args
       if (action !== 'read' && action !== 'propose') return { content: [{ type: 'text', text: 'action is read or propose' }], isError: true }

@@ -115,6 +115,7 @@ import { AgentBrowsers } from './agent-browsers.js'
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
+import { approvalLines, FlowLibrary, flowsFile, libraryBrief } from './flows.js'
 import { systemInfo } from './system-info.js'
 /** linxiq's own sites: their /app pages are the person's in every browser here (the extension refuses them to Agents). */
 const LINXIQ_HOSTS = ['linxiq.cn', 'www.linxiq.cn', 'linxiq.com', 'www.linxiq.com']
@@ -600,6 +601,8 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
     // What this computer is (system-info.js) and the account notebook as Agents read it first (conventions.js).
     ...(extras.system ? { system: extras.system } : {}),
     ...(extras.conventions ? { conventions: extras.conventions } : {}),
+    // The account's 做法库 as Agents see it first (flows.js): how many flows, their names and sites.
+    ...(extras.flows ? { flows: extras.flows } : {}),
     // Web services published from here (services.js): their names and public addresses.
     ...(extras.services?.length ? { services: extras.services } : {}),
     // What its owner has to fix before it can be viewed or operated (problems.js), for the Agents to say so.
@@ -808,6 +811,82 @@ async function start() {
   })().catch(error => console.warn(`conventions: ${error.message}`)).finally(() => { conventionsSyncing = null })
   setTimeout(() => void syncConventions(), 20_000).unref?.()
   setInterval(() => void syncConventions(), 15 * 60_000).unref?.()
+  // The account's 做法库 (flows.js): the flows the person allowed in and the site memory; a copy here, synced with the
+  // account's other computers like the notebook. A flow comes in when the person allows an Agent's proposal on the web.
+  let flowsState, flowsTimer, flowsSyncing
+  const flows = () => {
+    const file = flowsFile(home, settings.server, settings.account)
+    if (flowsState?.file !== file) {
+      flowsState = new FlowLibrary({ file, device: () => settings.name, log: line => console.log(line) })
+      flowsState.onChange(() => scheduleFlowsSync())
+    }
+    return flowsState
+  }
+  const flowAsks = new Map()
+  const flowAsksFile = join(home, 'flow-asks.json')
+  const readFlowAsks = () => { try { return JSON.parse(readFileSync(flowAsksFile, 'utf8')) ?? {} } catch { return {} } }
+  const rememberFlowAsk = (proposalId, id) => {
+    const asks = readFlowAsks()
+    if (id) asks[proposalId] = id; else delete asks[proposalId]
+    try { writeFileAtomic(flowAsksFile, JSON.stringify(asks) + '\n', 0o600) } catch (error) { console.warn(`flows: ${error.message}`) }
+  }
+  /**
+   * An Agent's proposal for the 做法库, asked on the account as a notebook change is (askProposal): the person sees
+   * what the flow does, step by step, and allows it on the web; allowed, it is applied here. A Server from before
+   * flows.change asks it as a notebook change.
+   */
+  function askFlowProposal(proposal) {
+    if (flowAsks.has(proposal.id)) return
+    const stop = new AbortController()
+    flowAsks.set(proposal.id, stop)
+    const { kind, flow } = proposal.change
+    const title = kind === 'add' ? `${proposal.by} 想把「${flow.name}」放进做法库` : kind === 'edit' ? `${proposal.by} 想修改做法库里的「${flow.name}」` : `${proposal.by} 想从做法库删掉「${flow.name}」`
+    const step = { kind: 'flows.change', title: title.slice(0, 120), signal: stop.signal, waitMs: 24 * 3600_000,
+      details: kind === 'remove' ? [`网站：${flow.sites.join('、')}`, ...(proposal.reason ? [`理由（Agent 说的）：${proposal.reason}`] : [])] : approvalLines(flow, proposal.reason),
+      onAsked: id => rememberFlowAsk(proposal.id, id) }
+    const ask = current => confirmStep(current).catch(error => {
+      if (current.kind === 'flows.change' && /INVALID_MESSAGE/.test(String(error?.message))) return confirmStep({ ...current, kind: 'conventions.change' })
+      throw error
+    })
+    const earlier = readFlowAsks()[proposal.id]
+    void ask({ ...step, ...(earlier ? { asked: earlier } : {}) })
+      .catch(error => { if (error.code !== 'GONE') throw error; rememberFlowAsk(proposal.id); return ask(step) })
+      .then(() => flows().decide(proposal.id, true), error => {
+        if (error.refused) return flows().decide(proposal.id, false)
+        if (error.expired) rememberFlowAsk(proposal.id)
+        return null
+      })
+      .then(decided => {
+        if (!decided) return
+        rememberFlowAsk(proposal.id)
+        control.audit({ at: new Date().toISOString(), event: `flow-proposal-${decided.outcome}`, proposal: proposal.id, by: 'account' })
+      })
+      .catch(error => { if (error.code !== 'NOT_FOUND') console.warn(`flows: proposal ${proposal.id}: ${error.message}`) })
+      .finally(() => flowAsks.delete(proposal.id))
+  }
+  const askPendingFlowProposals = () => {
+    if (!runtime || !settings.server) return
+    for (const proposal of Object.values(flows().doc.proposals ?? {})) if (proposal.from === settings.name) askFlowProposal(proposal)
+  }
+  setTimeout(askPendingFlowProposals, 30_000).unref?.()
+  setInterval(askPendingFlowProposals, 10 * 60_000).unref?.()
+  const scheduleFlowsSync = (delayMs = 2_000) => { clearTimeout(flowsTimer); flowsTimer = setTimeout(() => void syncFlows(), delayMs); flowsTimer.unref?.() }
+  /** Exchange copies of the 做法库 with each of the account's other online computers that keep one. */
+  const syncFlows = () => flowsSyncing ??= (async () => {
+    if (!remoteServer() || !settings.account) return
+    let link
+    try { link = await desktopController() } catch { return }
+    const current = flows()
+    const others = (await link.devices({ describe: true }).catch(() => [])).filter(device => device.online !== false && device.describe?.product === 'linxiq' && device.describe?.machineId !== settings.machineId && device.describe?.flows)
+    for (const device of others) {
+      try {
+        const reply = await (await link.connect(device.deviceId)).client.rpc('link.flows', { action: 'sync', doc: current.doc }, undefined, { timeoutMs: 20_000 })
+        if (reply?.doc) current.merge(reply.doc)
+      } catch (error) { console.warn(`flows: sync with ${device.name}: ${error.message}`) }
+    }
+  })().catch(error => console.warn(`flows: ${error.message}`)).finally(() => { flowsSyncing = null })
+  setTimeout(() => void syncFlows(), 22_000).unref?.()
+  setInterval(() => void syncFlows(), 15 * 60_000).unref?.()
   // Browser profiles of their own for Agents (agent-browsers.js): created by Agents or the person, started on demand.
   const agentBrowsers = new AgentBrowsers({ home, token: () => browsers.token(), port: () => loopbackPort,
     connected: id => browsers.list().some(item => item.id === id), waitFor: (id, ms) => browsers.waitFor(id, ms),
@@ -1487,7 +1566,7 @@ async function start() {
     const groupServers = new Map()
     const deviceHost = {
       connectionSource: 'linxiq',
-      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), services: services?.brief(), problems: localProblems.list() }),
+      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), flows: libraryBrief(flows().doc), services: services?.brief(), problems: localProblems.list() }),
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
@@ -1740,6 +1819,33 @@ async function start() {
             return { outcome: 'pending', proposal }
           }
           throw new RpcError('INVALID_ARGUMENT', 'link.conventions takes action get, sync or propose')
+        },
+        /**
+         * The account's 做法库 (flows.js): `{ action: 'get' }` (the document), `{ action: 'sync', doc }` (another
+         * computer's copy merged; this one back), `{ action: 'propose', change, reason, by? }` (the person is asked on
+         * the account at once, askFlowProposal), `{ action: 'remember', host, note?, forget?, pace? }` (site memory, in
+         * effect at once).
+         */
+        'link.flows': async (params, peer) => {
+          ownerAllows(peer)
+          const current = flows(), action = params?.action ?? 'get'
+          if (action === 'get') return { doc: current.doc, device: settings.name }
+          if (action === 'sync') { current.merge(params?.doc); return { doc: current.doc } }
+          const by = typeof params?.by === 'string' && params.by ? params.by : control.peerName(peer.deviceId)
+          try {
+            if (action === 'propose') {
+              const proposal = current.propose({ change: params?.change, reason: params?.reason, by, from: settings.name })
+              control.audit({ at: new Date().toISOString(), event: 'flow-proposed', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), proposal: proposal.id })
+              askFlowProposal(proposal)
+              return { outcome: 'pending', proposal: { id: proposal.id, kind: proposal.change.kind, name: proposal.change.flow.name } }
+            }
+            if (action === 'remember') {
+              const site = current.remember({ host: params?.host, note: params?.note, forget: params?.forget, pace: params?.pace })
+              control.audit({ at: new Date().toISOString(), event: 'site-remembered', peer: peer.deviceId, host: site.host })
+              return { site }
+            }
+          } catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
+          throw new RpcError('INVALID_ARGUMENT', 'link.flows takes action get, sync, propose or remember')
         },
         /**
          * SSH public keys (ssh-deploy.js): `{ action: 'publicKey' }` (this computer's, made if there is none), or
@@ -3046,6 +3152,8 @@ else if (command === 'mcp') {
       // The usage conventions on a computer of the account (link.conventions), and a proposal to the person's linxiq
       // here (asked at once where this computer can approve; null when no linxiq runs here).
       conventions: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 })),
+      // The 做法库 on a computer of the account (link.flows): read it, propose a flow, remember a site.
+      flows: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.flows', params, undefined, { timeoutMs: 30_000 })),
       proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
       // SSH public keys on a computer of the account (link.ssh), and asking the person here to deploy one (null when no
       // linxiq runs here: the person deploys it in linxiq's 部署公钥 elsewhere).

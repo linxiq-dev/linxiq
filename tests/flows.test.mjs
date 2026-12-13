@@ -1,0 +1,82 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { FlowLibrary, approvalLines, checkLibraryFlow, flowsFile, libraryBrief, mergeDocs } from '../products/linxiq-computer/flows.js'
+
+const flow = { name: '查车票', sites: ['example.com'], params: [{ name: 'from', description: '出发地' }],
+  steps: [{ action: 'open', url: 'https://example.com/' }, { action: 'fill', target: { name: '出发地' }, text: '{{from}}' }, { action: 'click', target: { name: '查询' } }] }
+
+const library = (dir, name, now) => new FlowLibrary({ file: flowsFile(dir, 'https://example.test', 'acct'), device: () => name, ...(now ? { now } : {}) })
+
+test('a flow comes in only through a proposal the person allows', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'flows-'))
+  try {
+    const here = library(dir, 'DESK-PC')
+    const proposal = here.propose({ change: { kind: 'add', flow }, reason: '每周都查', by: 'Claude Code', from: 'DESK-PC' })
+    assert.equal(libraryBrief(here.doc).count, 0)
+    assert.equal(libraryBrief(here.doc).pending, 1)
+    const { entry } = here.decide(proposal.id, true)
+    assert.equal(entry.version, 1)
+    assert.equal(here.find('查车票').id, entry.id)
+    assert.equal(here.find(entry.id).flow.steps.length, 3)
+    // An edit, then a removal, each a proposal of its own.
+    const edit = here.propose({ change: { kind: 'edit', id: entry.id, flow: { ...flow, name: '查火车票' } }, by: 'Claude Code' })
+    assert.equal(here.decide(edit.id, true).entry.version, 2)
+    const gone = here.propose({ change: { kind: 'remove', id: '查火车票' }, by: 'Claude Code' })
+    assert.equal(here.decide(gone.id, false).outcome, 'rejected')
+    assert.equal(libraryBrief(here.doc).count, 1)
+    // Read back from disk the same.
+    assert.equal(library(dir, 'DESK-PC').find('查火车票').version, 2)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('no secret is written into a flow, and malformed ones are refused', () => {
+  assert.throws(() => checkLibraryFlow({ ...flow, steps: [flow.steps[0], { action: 'fill', target: { name: '密码' }, text: 'password: hunter2hunter2' }] }), { code: 'SECRET_LIKE' })
+  assert.throws(() => checkLibraryFlow({ ...flow, steps: [flow.steps[0], { action: 'fill', target: { name: 'key' }, text: 'sk-abcdefghijklmnopqrstuv' }] }), { code: 'SECRET_LIKE' })
+  assert.throws(() => checkLibraryFlow({ ...flow, sites: ['other.org'] }), /not one of sites/)
+})
+
+test('two computers merge: the later change wins, a decided proposal goes, a malformed flow is not taken', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'flows-'))
+  try {
+    let clock = 1000
+    const a = library(join(dir, 'a'), 'DESK-PC', () => clock++), b = library(join(dir, 'b'), 'TOWER-PC', () => clock++)
+    const { entry } = a.decide(a.propose({ change: { kind: 'add', flow } }).id, true)
+    b.merge(a.doc)
+    assert.equal(b.find(entry.id).flow.name, '查车票')
+    b.decide(b.propose({ change: { kind: 'edit', id: entry.id, flow: { ...flow, name: '新名字' } } }).id, true)
+    a.merge(b.doc)
+    assert.equal(a.find(entry.id).flow.name, '新名字')
+    const bad = { ...a.doc, flows: { ...a.doc.flows, xxxxxxxx: { id: 'xxxxxxxx', version: 1, updatedAt: 5, flow: { name: 'x', sites: ['example.com'], steps: [{ action: 'evaluate' }] } } } }
+    assert.equal(mergeDocs(a.doc, bad).rejected, 1)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('site memory needs no allowing: notes, the pace, forgetting', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'flows-'))
+  try {
+    const here = library(dir, 'DESK-PC')
+    here.remember({ host: 'www.12306.cn', note: '登录要扫码', pace: 'human' })
+    here.remember({ host: 'www.12306.cn', note: '晚上 11 点后维护' })
+    assert.deepEqual(here.doc.sites['www.12306.cn'].notes, ['登录要扫码', '晚上 11 点后维护'])
+    assert.equal(here.doc.sites['www.12306.cn'].pace, 'human')
+    here.remember({ host: 'www.12306.cn', forget: '扫码', pace: null })
+    assert.deepEqual(here.doc.sites['www.12306.cn'].notes, ['晚上 11 点后维护'])
+    assert.equal(here.doc.sites['www.12306.cn'].pace, undefined)
+    assert.equal(here.sitesFor('www.12306.cn').length, 1)
+    assert.throws(() => here.remember({ host: 'example.com', note: 'token: abcdefabcdef' }), { code: 'SECRET_LIKE' })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('the person is shown what the flow does, in at most eight lines', () => {
+  const long = { ...flow, steps: [flow.steps[0], ...Array.from({ length: 39 }, (_, index) => ({ action: 'click', target: { name: `第 ${index + 1} 个${'很长'.repeat(40)}的按钮` } }))] }
+  const lines = approvalLines(checkLibraryFlow(long), '每周都查')
+  assert.ok(lines.length <= 8)
+  assert.ok(lines.every(line => line.length <= 400))
+  assert.match(lines[0], /网站：example\.com；每次填的：from（出发地）/)
+  assert.match(lines.at(-2), /还有 \d+ 步/)
+  assert.match(lines.at(-1), /理由/)
+  assert.match(approvalLines(checkLibraryFlow(flow))[1], /1\. 打开 https:\/\/example\.com\/；2\. 在「出发地」里填 \{\{from\}\}；3\. 点「查询」/)
+})

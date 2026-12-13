@@ -75,6 +75,36 @@ person is asked on their account at once and allows it on the web (the 权限 pa
 scope: `general`, `task`, `server` (one server per entry: address, port, user name, what it is for), `computer:<computer>`,
 `browser:<computer>/<browser>`. 1–1000 characters. No passwords, codes, keys or card numbers.
 
+## link_flows
+
+The account's 做法库 (flow library) and site memory. `{ action: "list" }` — the flows (id, name, sites, params), the
+site notes and what waits for the person. `{ action: "read", id }` — one flow whole (id or name). `{ action: "run", id,
+device: <computer>/<browser>, params?, session?, pace? }` — the browser replays it by itself (one call; fast); it answers
+with what the flow read, or with the step that failed and the page as it is now: do the rest yourself, then propose the
+fixed flow. `{ action: "propose", flow, reason }` (add), `{ action: "propose", id, flow }` (edit), `{ action: "propose",
+id, remove: true }` — after you did a browser task that will be repeated; the person is shown the steps and allows it
+on the web (权限) before it is in the library. `{ action: "remember", host, note?, forget?, pace? }` — site memory, at
+once, no one asked: what to know about a site (登录要扫码, 晚上维护), and `pace: "human"` for a site that watches for bots
+(`"fast"` for one that does not, `"none"` to clear); run takes it from there.
+
+A flow: `{ name, description?, sites: ["example.com"], params?: [{ name, description?, example? }], steps: [...] }`. It
+starts with `open`; steps are `open`, `click`, `fill`, `type`, `press`, `hover`, `check`, `uncheck`, `select`, `scroll`,
+`wait`, `text`, `value`, `back`, `forward`, `reload`, `focus`, `drag`, each with the fields of the `link_browser` action of
+the same name, except that elements are a `target`: `{ role?, name?, text?, nth?, exact? }` (a label or text as `find`
+matches it, never a ref). Values are `{{param}}` (URL-encoded in an address). `optional: true` skips a step whose element
+is not there (a cookie banner); `note` says what a step is for. A flow acts only on its `sites` (a site takes its
+subdomains), runs no code, and holds no passwords, codes or keys: make those params. Example:
+
+```json
+{ "name": "查快递", "sites": ["kuaidi.example.com"], "params": [{ "name": "number", "description": "运单号" }],
+  "steps": [{ "action": "open", "url": "https://kuaidi.example.com/" },
+    { "action": "click", "target": { "name": "同意" }, "optional": true, "note": "第一次来时的提示" },
+    { "action": "fill", "target": { "name": "运单号" }, "text": "{{number}}" },
+    { "action": "click", "target": { "name": "查询", "role": "button" } },
+    { "action": "wait", "waitFor": { "text": "物流信息" } },
+    { "action": "text", "target": { "text": "物流信息" } }] }
+```
+
 ## link_ssh
 
 SSH to the person's servers (listed in the account notebook, scope `server`) with the computer's own `ssh`, `git`,

@@ -25,6 +25,11 @@ example-pc/Edge), under the computer's owner switches, pause, record and screen 
   for capitals and shifted symbols, Chinese through an input method's composition (key 229); scrolling turns the wheel.
   Pace `fast` is the old instant input. Why: linxiq-remote docs/browser-bot-detection-2026-12-13.md. A page that takes
   one event slower than 600 ms gets the rest at once, and a human-pace fill that changed nothing is filled as fast does.
+- `src/flow.js`: a flow of the account's 做法库 (link_flows; the library is products/linxiq-computer/flows.js): declarative
+  steps (open, click, fill, wait, read ...) on named sites, elements by role and label (never refs), values as
+  {{params}}. The tool's action `flow` replays one here: each target is found on the page as it is now, every step
+  only on the flow's sites, and the first step that fails is answered with what it was to do and the page, for the
+  Agent to fix. No step runs code in the page.
 - `tools/detection-check.mjs`: before a release, runs a browser of the account through the public bot-detection pages
   (rebrowser, sannysoft, BrowserScan, deviceandbrowserinfo with its sign-in test, fingerprint-scan's behaviour test;
   the sign-ins get a made-up address) and says which pass: `node products/linxiq-browser/tools/detection-check.mjs

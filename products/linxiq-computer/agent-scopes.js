@@ -23,7 +23,7 @@ const NAMES = { control: '操作桌面', command: '执行命令', files: '读写
 
 /** The ability a controller's call needs here, or null for one that needs none (listing tools, ending a session). */
 export function abilityOf(method, params) {
-  if (method === 'link.end' || method === 'link.conventions') return null
+  if (method === 'link.end' || method === 'link.conventions' || method === 'link.flows') return null
   if (method === 'link.update') return 'command'
   if (method === 'link.browserOpen' || method === 'link.browserProfiles' || method === 'link.reload') return 'browser'
   if (method === 'link.mcp') {
