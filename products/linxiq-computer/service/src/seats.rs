@@ -6,6 +6,11 @@
 //! session off the screen (the screen then shows the sign-in), the person works in that Remote Desktop session: linxiq
 //! serves it there. Before, linxiq served only the screen, so opening it inside a Remote Desktop session found no
 //! background, and restarting the service did not help.
+//!
+//! Who that person is does not depend on the recorded owner (home\service\owner.json): like the screen, the one
+//! Remote Desktop session in use is the person using this computer (a client edition has one at a time). The owner
+//! only picks among several (a Server edition). An owner recorded wrong (an update run as SYSTEM recorded the
+//! computer's own account, `PC$`) made linxiq serve nobody in Remote Desktop.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 /// WTS_CONNECTSTATE_CLASS: WTSActive.
@@ -28,15 +33,22 @@ pub fn in_use(seats: &[Seat], console: u32, owner: Option<&str>) -> Option<u32> 
     if screen.is_some_and(|s| !s.user.is_empty()) {
         return None;
     }
-    let remote: Vec<&Seat> = seats
-        .iter()
-        .filter(|s| s.id != console && s.id != 0 && s.state == ACTIVE && !s.user.is_empty())
-        .filter(|s| owner.map_or(true, |o| o.eq_ignore_ascii_case(s.user)))
-        .collect();
-    match remote.as_slice() {
+    let remote: Vec<&Seat> = seats.iter().filter(|s| s.id != console && s.id != 0 && s.state == ACTIVE && !s.user.is_empty()).collect();
+    if let [one] = remote.as_slice() {
+        return Some(one.id);
+    }
+    let mine: Vec<&&Seat> = remote.iter().filter(|s| owner.is_some_and(|o| o.eq_ignore_ascii_case(s.user))).collect();
+    match mine.as_slice() {
         [one] => Some(one.id),
         _ => None,
     }
+}
+
+/// A person's account (DOMAIN\name): not the computer's own (`name$`, what SYSTEM's USERNAME says) or a service's.
+pub fn is_person(user: &str) -> bool {
+    let name = user.rsplit('\\').next().unwrap_or(user).trim();
+    !name.is_empty() && !name.ends_with('$')
+        && !["SYSTEM", "LOCAL SERVICE", "NETWORK SERVICE"].iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// The session the screen host streams: the person's Remote Desktop session while they work there (what a viewer wants
@@ -69,11 +81,31 @@ mod tests {
         let seats = [seat(0, DISCONNECTED, ""), seat(1, ACTIVE, r"PC\alex"), seat(9, CONNECTED, "")];
         assert_eq!(in_use(&seats, 9, Some(r"PC\Alex")), Some(1));
         assert_eq!(streamed(&seats, 9, Some(r"PC\Alex")), Some(1), "a viewer sees the desktop the person uses");
-        // Not the owner's (another account's Remote Desktop session): the screen as before.
-        assert_eq!(in_use(&seats, 9, Some(r"PC\someone")), None);
-        assert_eq!(streamed(&seats, 9, Some(r"PC\someone")), Some(9));
-        // No owner recorded: the one active session.
+        // The one session in use is the person's, whatever owner was recorded (wrongly, the computer's account) or none.
+        assert_eq!(in_use(&seats, 9, Some(r"WORKGROUP\PC$")), Some(1));
+        assert_eq!(streamed(&seats, 9, Some(r"WORKGROUP\PC$")), Some(1));
         assert_eq!(in_use(&seats, 9, None), Some(1));
+    }
+
+    #[test]
+    fn several_remote_desktop_sessions_the_owners() {
+        // A Server edition: two accounts in Remote Desktop, nobody on the screen.
+        let seats = [seat(5, CONNECTED, ""), seat(2, ACTIVE, r"PC\sam"), seat(3, ACTIVE, r"PC\alex")];
+        assert_eq!(in_use(&seats, 5, Some(r"PC\Alex")), Some(3));
+        assert_eq!(in_use(&seats, 5, Some(r"PC\someone")), None);
+        assert_eq!(in_use(&seats, 5, None), None);
+        assert_eq!(streamed(&seats, 5, None), Some(5));
+    }
+
+    #[test]
+    fn a_person_not_the_computer_or_a_service() {
+        assert!(is_person(r"PC\alex"));
+        assert!(is_person("alex"));
+        assert!(!is_person(r"WORKGROUP\PC$"));
+        assert!(!is_person(r"NT AUTHORITY\SYSTEM"));
+        assert!(!is_person("system"));
+        assert!(!is_person(r"PC\"));
+        assert!(!is_person(""));
     }
 
     #[test]

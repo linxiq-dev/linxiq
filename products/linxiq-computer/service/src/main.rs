@@ -326,9 +326,21 @@ mod win {
         }
     }
 
-    /// The account this install belongs to (home\service\owner.json, written by the installer).
+    /// The account this install belongs to (home\service\owner.json, written by the installer), when it names a person:
+    /// an update run as SYSTEM over an install without one recorded the computer's own account (PC$).
     fn owner(p: &Paths) -> Option<String> {
-        read_json(&p.home.join("service").join("owner.json")).and_then(|v| v["user"].as_str().map(str::to_string)).filter(|u| !u.is_empty())
+        recorded_owner(p).filter(|u| crate::seats::is_person(u))
+    }
+    fn recorded_owner(p: &Paths) -> Option<String> {
+        read_json(&p.home.join("service").join("owner.json")).and_then(|v| v["user"].as_str().map(str::to_string))
+    }
+    /// No owner, or not a person: the person signed in on the screen is (the installer would have recorded them).
+    fn heal_owner(p: &Paths, person: &str) {
+        if owner(p).is_some() || !crate::seats::is_person(person) { return }
+        let was = recorded_owner(p);
+        if fs::write(p.home.join("service").join("owner.json"), serde_json::json!({ "user": person }).to_string()).is_ok() {
+            log(p, &format!("owner is now {person} (was {})", was.as_deref().unwrap_or("none")));
+        }
     }
 
     // ---------- the session host, in the person's session ----------
@@ -609,7 +621,7 @@ mod win {
         for dir in [p.home.clone(), p.home.join("logs"), p.home.join("service")] {
             let _ = fs::create_dir_all(dir);
         }
-        log(&p, &format!("service started ({})", env!("CARGO_PKG_VERSION")));
+        log(&p, &format!("service started ({}), owner {}", env!("CARGO_PKG_VERSION"), recorded_owner(&p).as_deref().unwrap_or("none")));
         let mut rt = Runtime { child: None, job: kill_on_close_job(), started: Instant::now(), since: SystemTime::now(), retry: Duration::from_secs(2), next: Instant::now() };
         let mut host: Option<Host> = None;
         let mut host_retry = Duration::from_secs(3);
@@ -677,6 +689,9 @@ mod win {
             // The session host follows the session the person uses: the one on the screen, or their Remote Desktop
             // session while Remote Desktop has it (seats.rs).
             let seats: Vec<crate::seats::Seat> = list.iter().map(|s| crate::seats::Seat { id: s.id, state: s.state, user: &s.user }).collect();
+            if let Some(person) = list.iter().find(|s| s.id == console && s.state == crate::seats::ACTIVE && !s.user.is_empty()) {
+                heal_owner(&p, &person.user);
+            }
             let owner_name = owner(&p);
             let in_use = crate::seats::in_use(&seats, console, owner_name.as_deref());
             let target = list.iter().find(|s| Some(s.id) == in_use);
@@ -712,6 +727,9 @@ mod win {
                 };
                 // In home, not home\service: that one is the service's own (SYSTEM only), and the tray runs as the person.
                 let _ = fs::write(p.home.join("serving.json"), text);
+                // Which sessions there were, to tell why (Remote Desktop, the screen changing hands).
+                let seen: Vec<String> = list.iter().map(|s| format!("{}:{}{}", s.id, s.state, if s.user.is_empty() { String::new() } else { format!(":{}", s.user) })).collect();
+                log(&p, &format!("serving {} (screen {console}; sessions {})", now_serving.as_ref().map_or("nobody".to_string(), |(id, _)| format!("session {id}")), seen.join(" ")));
                 serving = now_serving;
             }
 

@@ -104,6 +104,9 @@ Section "linxiq"
     ReadEnvStr $2 USERNAME
     StrCmp $2 "" owned
     StrCmp $2 "SYSTEM" owned
+    ; Run as SYSTEM (the service's update), USERNAME is the computer's own account, PC$: not a person.
+    StrCpy $3 $2 1 -1
+    StrCmp $3 "$$" owned
     FileOpen $0 "${HOME}\service\owner.json" w
     FileWrite $0 `{"user":"$1\\$2"}`
     FileClose $0
