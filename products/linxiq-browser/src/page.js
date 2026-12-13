@@ -7,6 +7,17 @@
  * References: e<n> in the top frame, f<k>e<n> in another frame (k numbers the tab's frames).
  */
 import { withDebugger, nextEvent, DialogUnseen } from './cdp.js'
+import * as human from './human.js'
+
+/**
+ * Pace of input: "human" (the default) moves, presses and types as a person does (human.js) so that sites watching
+ * for bots take it for one; "fast" is instant, for pages that do not care.
+ */
+export const PACES = ['human', 'fast']
+const humanPace = pace => pace !== 'fast'
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+/** Where the pointer is in each tab's viewport (CSS pixels), so the next move starts from there. */
+const pointers = new Map()
 
 const frameNumbers = new Map() // tabId → { next, byK: Map(k → frameId), byFrame: Map(frameId → k) }
 const inputFrames = new Map() // tabId → latest viewport screenshot that can ground input
@@ -20,7 +31,7 @@ const frameK = (tabId, frameId) => {
   if (!entry.byFrame.has(frameId)) { const k = entry.next++; entry.byFrame.set(frameId, k); entry.byK.set(k, frameId) }
   return entry.byFrame.get(frameId)
 }
-chrome.tabs.onRemoved.addListener(tabId => { frameNumbers.delete(tabId); inputFrames.delete(tabId) })
+chrome.tabs.onRemoved.addListener(tabId => { frameNumbers.delete(tabId); inputFrames.delete(tabId); pointers.delete(tabId) })
 
 /** The frame and the frame's own reference of a reference. */
 function parse(tabId, ref) {
@@ -124,9 +135,9 @@ export async function find(tabId, query) {
 }
 
 /** The element's center in the tab's viewport: its frame's point plus each frame's offset in its parent. */
-async function point(tabId, ref, { scroll = true } = {}) {
+async function point(tabId, ref, { scroll = true, spread = false } = {}) {
   const { frameId, local } = parse(tabId, ref)
-  const at = await ask(tabId, frameId, { linxiq: 'rect', ref: local, scroll })
+  const at = await ask(tabId, frameId, { linxiq: 'rect', ref: local, scroll, spread })
   let x = at.x, y = at.y, child = frameId
   if (child !== 0) {
     const { byId } = await frames(tabId)
@@ -224,12 +235,31 @@ async function untilDialog(tabId, work) {
   finally { dialog.cancel() }
 }
 
-async function mouseClick(tabId, { x, y }, { clickCount = 1, button = 'left' } = {}) {
+/** The pointer to `to` in the tab's viewport: along a person's path from where it was (pace human), else at once. */
+async function moveTo(tabId, send, to, { pace, button, buttons = 0 } = {}) {
+  const held = buttons ? { button, buttons } : {}
+  if (humanPace(pace)) {
+    const from = pointers.get(tabId) ?? human.restingPoint(await viewport(tabId).catch(() => undefined))
+    for (const { x, y, wait } of human.pointerPath(from, to)) {
+      await sleep(wait)
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, ...held })
+      pointers.set(tabId, { x, y })
+    }
+  } else await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: to.x, y: to.y, ...held })
+  pointers.set(tabId, { x: to.x, y: to.y })
+}
+const BUTTONS = { left: 1, right: 2, middle: 4 }
+
+async function mouseClick(tabId, { x, y }, { clickCount = 1, button = 'left' } = {}, pace) {
+  const slow = humanPace(pace)
   await untilDialog(tabId, () => withDebugger(tabId, async send => {
-    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
+    await moveTo(tabId, send, { x, y }, { pace })
+    if (slow) await sleep(human.settleMs())
     for (let count = 1; count <= clickCount; count++) {
-      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: count })
-      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: count })
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, buttons: BUTTONS[button], clickCount: count })
+      if (slow) await sleep(human.holdMs())
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, buttons: 0, clickCount: count })
+      if (slow && count < clickCount) await sleep(human.betweenClicksMs())
     }
   }))
 }
@@ -335,26 +365,27 @@ async function withContextMenu(tabId, frameId, options, work) {
 /** A click on a covered target is not sent: it would land on what covers it (another day of a date picker, a modal). */
 export async function click(tabId, ref, options = {}) {
   const how = clickOptions(options)
-  const at = await point(tabId, ref)
+  const at = await point(tabId, ref, { spread: humanPace(options.pace) })
   if (at.covered) throw new Error(`Another element covers the target (${at.covered}); nothing was clicked. Close it first (press Escape or click its close button), then click again`)
-  const note = await withContextMenu(tabId, parse(tabId, ref).frameId, how, () => mouseClick(tabId, at, how))
+  const note = await withContextMenu(tabId, parse(tabId, ref).frameId, how, () => mouseClick(tabId, at, how, options.pace))
   return note ? { note } : {}
 }
-export async function hover(tabId, ref) {
-  const { x, y } = await point(tabId, ref)
-  await withDebugger(tabId, send => send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }))
+export async function hover(tabId, ref, { pace } = {}) {
+  const at = await point(tabId, ref, { spread: humanPace(pace) })
+  await withDebugger(tabId, send => moveTo(tabId, send, at, { pace }))
 }
 
 /** A drag is one gesture in a single viewport, with no scrolling between its endpoints. */
-export async function drag(tabId, ref, toRef) {
+export async function drag(tabId, ref, toRef, { pace } = {}) {
   if (!ref || !toRef || ref === toRef) throw new Error('drag needs distinct source and destination refs')
   const from = await point(tabId, ref, { scroll: false })
   const to = await point(tabId, toRef, { scroll: false })
   if (from.covered || to.covered) throw new Error('A drag target is covered; no drag was sent')
-  await dragPoints(tabId, from, to)
+  await dragPoints(tabId, from, to, pace)
 }
 
-async function dragPoints(tabId, from, to) {
+async function dragPoints(tabId, from, to, pace) {
+  if (humanPace(pace)) return humanDrag(tabId, from, to)
   await withDebugger(tabId, async send => {
     const { cssVisualViewport: view } = await send('Page.getLayoutMetrics')
     if (!view || [from, to].some(p => !(p.x >= 0 && p.x < view.clientWidth && p.y >= 0 && p.y < view.clientHeight))) {
@@ -380,7 +411,134 @@ async function dragPoints(tabId, from, to) {
   })
 }
 
+/** A drag as a hand makes it: to the source, press, a short hold, along a path with the button down, a pause, release. */
+async function humanDrag(tabId, from, to) {
+  await withDebugger(tabId, async send => {
+    const { cssVisualViewport: view } = await send('Page.getLayoutMetrics')
+    if (!view || [from, to].some(p => !(p.x >= 0 && p.x < view.clientWidth && p.y >= 0 && p.y < view.clientHeight))) {
+      throw new Error('Both drag targets must be visible in the same viewport')
+    }
+    await moveTo(tabId, send, from, { pace: 'human' })
+    await sleep(human.settleMs())
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: from.x, y: from.y, button: 'left', buttons: 1, clickCount: 1 })
+    let moved = false
+    try {
+      await sleep(human.holdMs() + 60)
+      await moveTo(tabId, send, to, { pace: 'human', button: 'left', buttons: 1 })
+      await sleep(human.settleMs())
+      moved = true
+    } finally {
+      const at = pointers.get(tabId) ?? to
+      const release = send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', buttons: 0, clickCount: 1 })
+      if (moved) await release
+      else await release.catch(() => {})
+    }
+  })
+}
+
 const PER_KEY_MAX = 1000
+/** Longer than this, a person pastes rather than types (pace human without perKey). */
+const PASTE_FROM = 400
+const MAC = /mac/i.test(globalThis.navigator?.userAgentData?.platform || globalThis.navigator?.platform || '')
+const ENTER = { key: 'Enter', code: 'Enter', keyCode: 13, shift: false }, TAB = { key: 'Tab', code: 'Tab', keyCode: 9, shift: false }
+const SHIFT_KEY = { key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16 }
+
+/** One key down and up as a hand presses it: held `dwell` ms, Shift held around it when the character needs one. */
+async function humanKey(send, { key, code, keyCode, shift }, text, dwell) {
+  if (shift) { await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...SHIFT_KEY, modifiers: 8 }); await sleep(human.duration(Math.random, 45, 0.4, 15, 160)) }
+  const modifiers = shift ? 8 : 0
+  await send('Input.dispatchKeyEvent', { type: text === undefined ? 'rawKeyDown' : 'keyDown', key, code, windowsVirtualKeyCode: keyCode, modifiers,
+    ...(text === undefined ? {} : { text, unmodifiedText: human.unshifted(text) }) })
+  await sleep(dwell)
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: keyCode, modifiers })
+  if (shift) { await sleep(human.duration(Math.random, 30, 0.4, 10, 120)); await send('Input.dispatchKeyEvent', { type: 'keyUp', ...SHIFT_KEY, modifiers: 0 }) }
+}
+
+// The US key a Chinese input method's full-width punctuation is typed on (the key event the page sees with it).
+const IME_KEYS = { '，': ',', '。': '.', '；': ';', '：': ':', '！': '!', '？': '?', '、': '\\', '“': '"', '”': '"', '‘': "'", '’': "'", '（': '(', '）': ')',
+  '《': '<', '》': '>', '【': '[', '】': ']', '…': '^', '—': '_' }
+
+/**
+ * Characters an input method composes, typed through it: the letters of each word go into a composition (key 229,
+ * Process) and Space commits the word; full-width punctuation goes straight in. The page sees composition events as
+ * from a person's input method.
+ */
+async function compose(send, run, length) {
+  for (let at = 0; at < run.length;) {
+    const character = run[at]
+    if (human.imePunctuation(character)) {
+      const on = human.keyOf(IME_KEYS[character] ?? ',') ?? human.keyOf(',')
+      await sleep(human.keyRhythm(character, run[at - 1], length).gap)
+      await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code: on.code, windowsVirtualKeyCode: 229 })
+      await send('Input.insertText', { text: character })
+      await sleep(human.keyRhythm(character, run[at - 1], length).dwell)
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: on.key, code: on.code, windowsVirtualKeyCode: on.keyCode })
+      at++
+      continue
+    }
+    let end = at
+    while (end < run.length && human.composed(run[end])) end++
+    for (const word of human.compositionPlan(run.slice(at, end).join(''))) {
+      let typed = ''
+      for (const letter of word.letters) {
+        const { dwell, gap } = human.keyRhythm(letter, typed.at(-1), length)
+        await sleep(gap)
+        const code = `Key${letter.toUpperCase()}`
+        await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code, windowsVirtualKeyCode: 229 })
+        typed += letter
+        await send('Input.imeSetComposition', { text: typed, selectionStart: typed.length, selectionEnd: typed.length })
+        await sleep(dwell)
+        await send('Input.dispatchKeyEvent', { type: 'keyUp', key: letter, code, windowsVirtualKeyCode: letter.toUpperCase().charCodeAt(0) })
+      }
+      // Space takes the first candidate: the word replaces its letters.
+      const { dwell, gap } = human.keyRhythm(' ', 'x', length)
+      await sleep(gap)
+      await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code: 'Space', windowsVirtualKeyCode: 229 })
+      await send('Input.insertText', { text: word.text })
+      await sleep(dwell)
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 })
+    }
+    at = end
+  }
+}
+
+/** A text typed as a person types it: each key with its rhythm (human.keyRhythm), Chinese through an input method. */
+async function typeHuman(send, text) {
+  const characters = [...text]
+  let previous
+  for (let at = 0; at < characters.length;) {
+    const character = characters[at]
+    if (human.composed(character) || human.imePunctuation(character)) {
+      let end = at
+      while (end < characters.length && (human.composed(characters[end]) || human.imePunctuation(characters[end]))) end++
+      await compose(send, characters.slice(at, end), characters.length)
+      previous = characters[end - 1]; at = end
+      continue
+    }
+    const { dwell, gap } = human.keyRhythm(character, previous, characters.length)
+    await sleep(gap)
+    if (character === '\n' || character === '\r') await humanKey(send, ENTER, '\r', dwell)
+    else if (character === '\t') await humanKey(send, TAB, undefined, dwell)
+    else if (character >= ' ') {
+      const key = human.keyOf(character)
+      if (key) await humanKey(send, key, character, dwell)
+      // No key types it (an emoji, an accented letter): it comes through the input method, as Chinese does (a key
+      // event 229 first, so fields that only take typed text take it too).
+      else {
+        await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code: '', windowsVirtualKeyCode: 229 })
+        await send('Input.insertText', { text: character })
+        await sleep(dwell)
+        await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Process', code: '', windowsVirtualKeyCode: 229 })
+      }
+    }
+    previous = character; at++
+  }
+}
+
+/** A long text pasted: the paste shortcut, the text in at once. */
+async function pasteLike(send, text) {
+  await humanCombo(send, MAC ? 'meta+v' : 'ctrl+v', { run: false, during: () => send('Input.insertText', { text }) })
+}
 
 /** One character typed as a key: a key down carrying its text (letters, digits, Chinese alike), then up. */
 async function typeCharacter(send, character) {
@@ -401,16 +559,33 @@ async function typeCharacter(send, character) {
  * perKey types one key at a time, with a key event for each character, for fields that check every one (code boxes
  * split into one field per digit, masked inputs): slower, and focus may move on to the next field as the page wants.
  */
-export async function fill(tabId, ref, text, { append = false, perKey = false } = {}) {
+export async function fill(tabId, ref, text, { append = false, perKey = false, pace } = {}) {
   const { frameId, local } = parse(tabId, ref)
   if (perKey && [...text].length > PER_KEY_MAX) throw new Error(`perKey types at most ${PER_KEY_MAX} characters`)
-  const at = await point(tabId, ref)
+  const slow = humanPace(pace)
+  const at = await point(tabId, ref, { spread: slow })
   if (at.covered) throw new Error(`Another element covers the field (${at.covered}); nothing was filled`)
   if (!perKey) {
     const typed = await ask(tabId, frameId, { linxiq: 'fillTyped', ref: local, text, append })
     if (typed.handled) return typed.value
   }
-  await mouseClick(tabId, at)
+  await mouseClick(tabId, at, {}, pace)
+  if (slow) {
+    // As a person: the click put the caret in the field; what is there is selected with the keyboard and typed over.
+    await ask(tabId, frameId, { linxiq: 'prepareFill', ref: local, append, select: false })
+    const current = append ? '' : await ask(tabId, frameId, { linxiq: 'value', ref: local }).catch(() => '')
+    await withDebugger(tabId, async send => {
+      if (!append && (Array.isArray(current) ? current.length : current)) {
+        await sleep(human.settleMs())
+        await humanCombo(send, MAC ? 'meta+a' : 'ctrl+a')
+        if (!text) await humanCombo(send, 'Backspace')
+      }
+      if (!text) return
+      if (!perKey && [...text].length > PASTE_FROM) await pasteLike(send, text)
+      else await typeHuman(send, text)
+    })
+    return ask(tabId, frameId, { linxiq: 'value', ref: local })
+  }
   await ask(tabId, frameId, { linxiq: 'prepareFill', ref: local, append })
   await withDebugger(tabId, async send => {
     if (text && perKey) {
@@ -425,11 +600,11 @@ export async function fill(tabId, ref, text, { append = false, perKey = false } 
   return ask(tabId, frameId, { linxiq: 'value', ref: local })
 }
 
-export async function setChecked(tabId, ref, wanted) {
+export async function setChecked(tabId, ref, wanted, { pace } = {}) {
   const { frameId, local } = parse(tabId, ref)
   const read = () => ask(tabId, frameId, { linxiq: 'checked', ref: local })
   if (await read() !== wanted) {
-    await click(tabId, ref)
+    await click(tabId, ref, { pace })
     if (await read() !== wanted) throw new Error('The checkbox state was not confirmed; read it before retrying')
   }
   return wanted
@@ -447,11 +622,42 @@ export async function readText(tabId, ref, { offset, maxChars } = {}) {
   const reply = await ask(tabId, frameId, { linxiq: 'text', ...(local ? { ref: local } : {}), offset, maxChars })
   return typeof reply === 'string' ? { text: reply, total: reply.length, offset: 0 } : reply
 }
-export function scroll(tabId, direction, { ref, amount } = {}) {
+/**
+ * Scroll the page (or one scrollable control): pace human turns the wheel over it, a notch at a time (the page sees
+ * wheel events, then the scroll), from a spot where nothing inside it would take the wheel instead; pace fast, or
+ * where no such spot is in view (a control in another frame, one out of view), it scrolls at once. → its position.
+ */
+export async function scroll(tabId, direction, { ref, amount, pace } = {}) {
   const frame = ref ? parse(tabId, ref) : { frameId: 0 }
-  return ask(tabId, frame.frameId, { linxiq: 'scroll', direction, amount, ref: frame.local })
+  const instant = () => ask(tabId, frame.frameId, { linxiq: 'scroll', direction, amount, ref: frame.local })
+  if (!humanPace(pace) || frame.frameId !== 0) return instant()
+  const size = amount === undefined ? 600 : Number(amount)
+  if (!Number.isFinite(size) || size <= 0 || size > 100000) throw new Error('scroll amount must be greater than 0 and at most 100000 CSS pixels')
+  const spot = await ask(tabId, 0, { linxiq: 'wheelSpot', ref: frame.local, near: pointers.get(tabId) })
+  if (!spot) return instant()
+  const position = () => ask(tabId, 0, { linxiq: 'scrollPosition', ref: frame.local })
+  const horizontal = direction === 'left' || direction === 'right'
+  const signed = direction === 'up' || direction === 'left' ? -size : size
+  await withDebugger(tabId, async send => {
+    await moveTo(tabId, send, spot, { pace })
+    for (const { delta, wait } of human.wheelSteps(signed)) {
+      await sleep(wait)
+      await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: spot.x, y: spot.y, deltaX: horizontal ? delta : 0, deltaY: horizontal ? 0 : delta })
+    }
+  })
+  // The browser scrolls smoothly after the last notch: wait until it stops.
+  let last = await position()
+  for (let check = 0; check < 12; check++) {
+    await sleep(80)
+    const now = await position()
+    if (now.x === last.x && now.y === last.y && check >= 2) break
+    last = now
+  }
+  return last
 }
-export function key(tabId, combination) { return untilDialog(tabId, () => withDebugger(tabId, send => keyEvents(send, combination))) }
+export function key(tabId, combination, { pace } = {}) {
+  return untilDialog(tabId, () => withDebugger(tabId, send => humanPace(pace) ? humanCombo(send, combination) : keyEvents(send, combination)))
+}
 
 /** Wait for text on the page, a URL fragment, a CSS selector, or the load; at most `ms`. */
 export async function waitFor(tabId, condition, ms = 10_000) {
@@ -640,8 +846,8 @@ export async function actOnFrame(tabId, captureId, from, to, options = {}) {
     throw new Error('The tab, page position or viewport changed. Take another viewport screenshot.')
   }
   inputFrames.delete(tabId)
-  if (end) await dragPoints(tabId, start, end)
-  else return withContextMenu(tabId, 0, how, () => mouseClick(tabId, start, how))
+  if (end) await dragPoints(tabId, start, end, options.pace)
+  else return withContextMenu(tabId, 0, how, () => mouseClick(tabId, start, how, options.pace))
   return undefined
 }
 
@@ -656,22 +862,23 @@ const MODIFIER_KEYS = { alt: ['Alt', 'AltLeft', 18], ctrl: ['Control', 'ControlL
 // Editing shortcuts are browser commands: a key event alone does not run them.
 const COMMANDS = { a: 'selectAll', c: 'copy', x: 'cut', v: 'paste', z: 'undo', y: 'redo' }
 
-/** A key or combination such as Enter, ctrl+a, shift+Tab, or a modifier alone. */
-async function keyEvents(send, combination) {
+/** A key or combination such as Enter, ctrl+a, shift+Tab, or a modifier alone: what is pressed. */
+function combinationOf(combination) {
   const parts = String(combination ?? '').split('+').map(part => part.trim()).filter(Boolean)
   if (!parts.length) throw new Error('press needs a key, for example Enter or ctrl+a')
   const last = parts.at(-1)
   if (parts.length === 1 && MODIFIER_KEYS[last.toLowerCase()]) {
     const [key, code, keyCode] = MODIFIER_KEYS[last.toLowerCase()]
-    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: keyCode })
-    await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: keyCode })
-    return
+    return { lone: { key, code, keyCode }, held: [], modifiers: 0 }
   }
   let modifiers = 0
+  const held = []
   for (const part of parts.slice(0, -1)) {
     const bit = MODIFIERS[part.toLowerCase()]
     if (!bit) throw new Error(`Unknown modifier ${part}`)
     modifiers |= bit
+    const [key, code, keyCode] = MODIFIER_KEYS[part.toLowerCase()]
+    held.push({ key, code, keyCode, bit })
   }
   const named = KEYS[last.toLowerCase()]
   let key, code, keyCode, text
@@ -681,6 +888,44 @@ async function keyEvents(send, combination) {
   else throw new Error(`Unknown key ${last}`)
   const typed = text !== undefined && (modifiers & ~8) === 0
   const command = (modifiers & (2 | 4)) && last.length === 1 ? COMMANDS[last.toLowerCase()] : undefined
+  return { held, modifiers, main: { key, code, keyCode, typed, text, command } }
+}
+
+/** The combination at once: one key event carrying its modifiers (pace fast). */
+async function keyEvents(send, combination) {
+  const { lone, modifiers, main } = combinationOf(combination)
+  if (lone) {
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: lone.key, code: lone.code, windowsVirtualKeyCode: lone.keyCode })
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: lone.key, code: lone.code, windowsVirtualKeyCode: lone.keyCode })
+    return
+  }
+  const { key, code, keyCode, typed, text, command } = main
   await send('Input.dispatchKeyEvent', { type: typed ? 'keyDown' : 'rawKeyDown', key, code, windowsVirtualKeyCode: keyCode, modifiers, ...(typed ? { text, unmodifiedText: text } : {}), ...(command ? { commands: [command] } : {}) })
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: keyCode, modifiers })
+}
+
+/**
+ * The combination as a hand presses it (pace human): each modifier down in turn, the key held a moment, then up in
+ * reverse. `during` (with run false) replaces what the key does while it is held (a paste's text, pasteLike).
+ */
+async function humanCombo(send, combination, { run = true, during } = {}) {
+  const { lone, held, main } = combinationOf(combination)
+  if (lone) { await humanKey(send, { ...lone, shift: false }, undefined, human.duration(Math.random, 80, 0.3, 40, 200)); return }
+  let modifiers = 0
+  for (const modifier of held) {
+    modifiers |= modifier.bit
+    await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: modifier.key, code: modifier.code, windowsVirtualKeyCode: modifier.keyCode, modifiers })
+    await sleep(human.duration(Math.random, 60, 0.4, 20, 200))
+  }
+  const { key, code, keyCode, typed, text, command } = main
+  await send('Input.dispatchKeyEvent', { type: typed ? 'keyDown' : 'rawKeyDown', key, code, windowsVirtualKeyCode: keyCode, modifiers,
+    ...(typed ? { text, unmodifiedText: text } : {}), ...(command && run ? { commands: [command] } : {}) })
+  if (during) await during()
+  await sleep(human.duration(Math.random, 80, 0.3, 40, 200))
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: keyCode, modifiers })
+  for (const modifier of [...held].reverse()) {
+    await sleep(human.duration(Math.random, 35, 0.4, 10, 150))
+    modifiers &= ~modifier.bit
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: modifier.key, code: modifier.code, windowsVirtualKeyCode: modifier.keyCode, modifiers })
+  }
 }

@@ -45,6 +45,7 @@ export const SCHEMA = {
     ref: { type: 'string', description: 'Reference from the latest snapshot or find, for example @e1. For snapshot: list only this region; for screenshot: only this element.' },
     toRef: { type: 'string', description: '拖拽目标的引用。与来源 ref 必须同时可见。' },
     text: { type: 'string', description: 'Text for fill and type; for select, the option; for selectText, the text to highlight; for dialog, the answer to a prompt.' },
+    pace: { type: 'string', enum: page.PACES, description: 'How input is made: human (default) moves, presses, types and scrolls as a person does, so sites watching for bots take it for one; fast is instant, for sites that do not care (an internal tool, a page you made). A step may set its own; it takes the call\'s otherwise.' },
     perKey: { type: 'boolean', description: 'For fill and type: one key at a time with a key event for each character (at most 1000), for fields that check every character, such as a code split into one box per digit; slower.' },
     clickCount: { type: 'integer', minimum: 1, maximum: 3, description: 'For click: 2 double-clicks, 3 triple-clicks (selects a paragraph). Default 1.' },
     button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'For click: right opens the page\'s own context menu (the browser\'s own menu is not opened). Default left.' },
@@ -70,7 +71,7 @@ export const SCHEMA = {
   },
 }
 /** What a step takes: the fields of the actions of the same name. */
-const STEP_FIELDS = ['url', 'ref', 'toRef', 'text', 'perKey', 'clickCount', 'button', 'key', 'query', 'direction', 'amount', 'values', 'waitMs', 'waitFor', 'timeoutMs', 'offset', 'maxChars', 'captureId', 'point', 'toPoint']
+const STEP_FIELDS = ['url', 'ref', 'toRef', 'text', 'pace', 'perKey', 'clickCount', 'button', 'key', 'query', 'direction', 'amount', 'values', 'waitMs', 'waitFor', 'timeoutMs', 'offset', 'maxChars', 'captureId', 'point', 'toPoint']
 SCHEMA.properties.steps.items = { type: 'object', required: ['action'], properties: { action: { type: 'string', enum: STEP_ACTIONS }, ...Object.fromEntries(STEP_FIELDS.map(name => [name, SCHEMA.properties[name]])) } }
 
 // One operation at a time per session; different sessions run side by side.
@@ -137,32 +138,34 @@ async function act(session, step, reads) {
   // Input goes to the tab shown in its window.
   if (['click', 'drag', 'fill', 'type', 'press', 'focus', 'selectText', 'hover', 'check', 'uncheck', 'select', 'scroll'].includes(action)) await show(tab)
   const id = tab.id, ref = step.ref
+  if (step.pace !== undefined && !page.PACES.includes(step.pace)) throw new Error(`pace is ${page.PACES.join(' or ')}`)
+  const pace = step.pace ?? 'human'
   if (step.captureId !== undefined || step.point !== undefined || step.toPoint !== undefined) {
     if (!['click', 'drag'].includes(action) || ref !== undefined || step.toRef !== undefined ||
         !step.captureId || !step.point || (action === 'drag') !== (step.toPoint !== undefined)) {
       throw new Error('Use captureId with point for a click, or with point and toPoint for a drag. Supply refs separately.')
     }
-    const note = await page.actOnFrame(id, step.captureId, step.point, step.toPoint, action === 'click' ? { clickCount: step.clickCount, button: step.button } : {})
+    const note = await page.actOnFrame(id, step.captureId, step.point, step.toPoint, action === 'click' ? { clickCount: step.clickCount, button: step.button, pace } : { pace })
     if (note) reads.push({ action, note })
     if (action === 'click') await new Promise(resolve => setTimeout(resolve, 300))
     return { tabId: id }
   }
   switch (action) {
-    case 'click': { const done = await page.click(id, ref, { clickCount: step.clickCount, button: step.button }); if (done.note) reads.push({ action, ref, note: done.note }); break }
-    case 'drag': await page.drag(id, ref, step.toRef); break
-    case 'hover': await page.hover(id, ref); break
-    case 'fill': reads.push({ action, ref, value: await page.fill(id, ref, String(step.text ?? ''), { perKey: step.perKey === true }) }); break
-    case 'type': reads.push({ action, ref, value: await page.fill(id, ref, String(step.text ?? ''), { append: true, perKey: step.perKey === true }) }); break
-    case 'check': case 'uncheck': reads.push({ action, ref, checked: await page.setChecked(id, ref, action === 'check') }); break
+    case 'click': { const done = await page.click(id, ref, { clickCount: step.clickCount, button: step.button, pace }); if (done.note) reads.push({ action, ref, note: done.note }); break }
+    case 'drag': await page.drag(id, ref, step.toRef, { pace }); break
+    case 'hover': await page.hover(id, ref, { pace }); break
+    case 'fill': reads.push({ action, ref, value: await page.fill(id, ref, String(step.text ?? ''), { perKey: step.perKey === true, pace }) }); break
+    case 'type': reads.push({ action, ref, value: await page.fill(id, ref, String(step.text ?? ''), { append: true, perKey: step.perKey === true, pace }) }); break
+    case 'check': case 'uncheck': reads.push({ action, ref, checked: await page.setChecked(id, ref, action === 'check', { pace }) }); break
     case 'select': {
       if (step.values !== undefined && (step.text !== undefined || !Array.isArray(step.values))) throw new Error('Use text for a single option or values for a multi-select list')
       reads.push({ action, ref, selected: await page.select(id, ref, step.values ?? step.text) })
       break
     }
-    case 'press': await page.key(id, step.key); break
+    case 'press': await page.key(id, step.key, { pace }); break
     case 'focus': await page.focus(id, ref); break
     case 'selectText': await page.selectText(id, ref, step.text === undefined ? undefined : String(step.text)); break
-    case 'scroll': reads.push({ action, ref, position: await page.scroll(id, step.direction, { ref, amount: step.amount }) }); break
+    case 'scroll': reads.push({ action, ref, position: await page.scroll(id, step.direction, { ref, amount: step.amount, pace }) }); break
     case 'wait': if (!await page.waitFor(id, step.waitFor, step.timeoutMs ?? 10_000)) throw new Error(`Timed out waiting for ${JSON.stringify(step.waitFor)}`); break
     case 'snapshot': reads.push({ action, ...(ref ? { ref } : {}), snapshot: await page.snapshot(id, { offset: step.offset, ref }) }); break
     case 'find': reads.push({ action, query: step.query, found: await page.find(id, step.query) }); break
@@ -365,7 +368,7 @@ async function runAction(args) {
       for (const [index, step] of steps.entries()) {
         if (!STEP_ACTIONS.includes(step?.action)) { failed = { step: index + 1, error: `Unknown step action ${step?.action}` }; break }
         try {
-          ({ tabId } = await act(session, step, reads))
+          ({ tabId } = await act(session, { pace: args.pace, ...step }, reads))
           // A step that opened a new tab: the following steps work in it.
           const followed = await takeFollowNote(tabId)
           if (followed) { notes.push(followed); tabId = (await sessionTab(session))?.id ?? tabId; await loaded(tabId, 10_000) }

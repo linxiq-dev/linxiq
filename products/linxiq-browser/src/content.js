@@ -274,17 +274,42 @@
     return box.contains(el)
   }
 
-  /** The element's center in this frame's viewport, after scrolling it into view; whether it is covered. */
-  function rect(ref, scroll = true) {
+  /**
+   * The element's center in this frame's viewport, after scrolling it into view; whether it is covered. `spread`:
+   * a point a person would click instead, scattered around the center (pace human, page.js), only where the element
+   * itself is under it; the center when no such point is found.
+   */
+  function rect(ref, scroll = true, spread = false) {
     const el = element(ref)
     if (scroll) el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
-    const { x, y, top } = hit(el, scroll)
+    let { x, y, top } = hit(el, scroll)
     // A linked label also delivers input to its control, and so does the control's own visible part drawn
     // over it (a styled radio's text, the icon of a button, the drop zone of a file field).
-    const related = top && (top === el || el.contains(top) || [...(el.labels ?? [])].some(label => label.contains(top)) || sameControl(el, top))
+    const relatedTo = node => node && (node === el || el.contains(node) || [...(el.labels ?? [])].some(label => label.contains(node)) || sameControl(el, node))
+    const related = relatedTo(top)
     const covered = top && !related ? short(top.innerText || top.getAttribute('aria-label') || top.localName, 60) : undefined
     const r = el.getBoundingClientRect()
+    if (spread && related && r.width >= 8 && r.height >= 8) {
+      const normal = () => Math.sqrt(-2 * Math.log(Math.random() || 1e-9)) * Math.cos(2 * Math.PI * Math.random())
+      for (let attempt = 0; attempt < 6; attempt++) {
+        // Within the middle 70% of the visible box, most often near the center.
+        const left = Math.max(r.left, 0), right = Math.min(r.right, innerWidth), upper = Math.max(r.top, 0), lower = Math.min(r.bottom, innerHeight)
+        const cx = (left + right) / 2, cy = (upper + lower) / 2, hw = (right - left) * 0.35, hh = (lower - upper) * 0.35
+        const px = Math.round(cx + Math.max(-1, Math.min(1, normal() * 0.45)) * hw), py = Math.round(cy + Math.max(-1, Math.min(1, normal() * 0.45)) * hh)
+        if (relatedTo(deepest(px, py))) { x = px; y = py; break }
+      }
+    }
     return { x, y, box: { x: r.left, y: r.top, width: r.width, height: r.height }, ...(covered ? { covered } : {}) }
+  }
+  /** The element at a point, into open shadow roots. */
+  function deepest(x, y) {
+    let top = document.elementFromPoint(x, y)
+    while (top?.shadowRoot) {
+      const inner = top.shadowRoot.elementFromPoint(x, y)
+      if (!inner || inner === top) break
+      top = inner
+    }
+    return top
   }
 
   /** The element's center and what is on top there. */
@@ -361,11 +386,13 @@
     return true
   }
 
-  function prepareFill(ref, append) {
+  // select false (pace human): the field keeps the caret where the click put it; page.js selects with the keyboard.
+  function prepareFill(ref, append, select = true) {
     const el = element(ref)
     if (el.matches(':disabled, [aria-disabled="true"], [readonly]')) throw new Error('The field is disabled or read-only')
-    el.focus()
+    if (document.activeElement !== el) el.focus()
     if (append) { if (el.setSelectionRange && typeof el.value === 'string') el.setSelectionRange(el.value.length, el.value.length); return true }
+    if (!select) return true
     if (typeof el.select === 'function') el.select()
     else if (el.isContentEditable) { const range = document.createRange(); range.selectNodeContents(el); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range) }
     return true
@@ -437,6 +464,30 @@
     target.scrollBy({ left: dx, top: dy, behavior: 'instant' })
     return target === window ? { x: scrollX, y: scrollY } : { x: target.scrollLeft, y: target.scrollTop }
   }
+  const scrollPosition = ref => { const target = ref ? element(ref) : null; return target ? { x: target.scrollLeft, y: target.scrollTop } : { x: scrollX, y: scrollY } }
+  /**
+   * Where a wheel over the page scrolls `ref` (or the page itself, without it) and nothing inside: the element under
+   * the point has no scrollable box of its own between it and the target. The pointer's spot (`near`) when it is
+   * one, else a spot in view; null when none is (page.js then scrolls without the wheel).
+   */
+  function wheelSpot(ref, near) {
+    const page = document.scrollingElement ?? document.documentElement
+    const target = ref ? element(ref) : page
+    const scroller = node => {
+      for (let n = node; n && n !== document.documentElement && n !== document.body; n = n.parentElement) {
+        if (n === target) return n
+        const style = getComputedStyle(n)
+        if (/(auto|scroll|overlay)/.test(style.overflowY + style.overflowX) && (n.scrollHeight > n.clientHeight + 1 || n.scrollWidth > n.clientWidth + 1)) return n
+      }
+      return page
+    }
+    const r = ref ? target.getBoundingClientRect() : { left: 0, top: 0, right: innerWidth, bottom: innerHeight }
+    const left = Math.max(r.left, 0) + 4, right = Math.min(r.right, innerWidth) - 4, upper = Math.max(r.top, 0) + 4, lower = Math.min(r.bottom, innerHeight) - 4
+    if (right <= left || lower <= upper) return null
+    const spots = near && near.x >= left && near.x <= right && near.y >= upper && near.y <= lower ? [{ x: Math.round(near.x), y: Math.round(near.y) }] : []
+    for (let n = 0; n < 8; n++) spots.push({ x: Math.round(left + (right - left) * (0.2 + 0.6 * Math.random())), y: Math.round(upper + (lower - upper) * (0.2 + 0.6 * Math.random())) })
+    return spots.find(spot => { const el = deepest(spot.x, spot.y); return el && scroller(el) === target }) ?? null
+  }
 
   const uploads = new Map() // token → the file field of an upload in progress
   const handlers = {
@@ -445,12 +496,12 @@
     armContextMenu: () => armContextMenu(),
     contextMenuSeen: message => { const state = contextMenus.get(String(message.token)); contextMenus.delete(String(message.token)); return state ?? { seen: false, pageHandled: false } },
     find: message => find(message.query),
-    rect: message => rect(message.ref, message.scroll !== false),
+    rect: message => rect(message.ref, message.scroll !== false, message.spread === true),
     announce: message => { parent.postMessage({ __linxiqFrameProbe: message.token }, '*'); return true },
     frameOffset: message => frameOffset(message.token),
     focus: message => { focus(message.ref); return true },
     selectText: message => selectText(message.ref, message.text),
-    prepareFill: message => prepareFill(message.ref, message.append),
+    prepareFill: message => prepareFill(message.ref, message.append, message.select !== false),
     fillTyped: message => fillTyped(message.ref, message.text, message.append),
     value: message => readValue(message.ref),
     // A part of the text (maxChars from offset) and how long the whole is, so a long page is read on, never cut silently.
@@ -465,6 +516,8 @@
     checked: message => checked(message.ref),
     test: message => test(message.condition),
     scroll: message => scroll(message.direction, message.amount, message.ref),
+    scrollPosition: message => scrollPosition(message.ref),
+    wheelSpot: message => wheelSpot(message.ref, message.near),
     viewport: () => ({ documentId, url: location.href, width: innerWidth, height: innerHeight, scrollX, scrollY, scrollRevision,
       scale: visualViewport?.scale ?? 1, offsetX: visualViewport?.offsetLeft ?? 0, offsetY: visualViewport?.offsetTop ?? 0, dpr: devicePixelRatio }),
     page: () => ({ title: document.title, url: location.href }),
