@@ -622,6 +622,7 @@ pub struct Plugins {
     path: String,
     picker: Option<Receiver<Option<String>>>,
     expanded: Option<String>,
+    tool_query: String,
     confirm: Option<Action>,
     seq: u64,
     pending: Option<u64>,
@@ -646,6 +647,7 @@ impl Plugins {
                 self.access = access::Access::default();
                 self.targets = targets::Targets::default();
                 self.expanded = None;
+                self.tool_query.clear();
                 self.installing = false;
                 self.path.clear();
                 self.picker = None;
@@ -1109,21 +1111,12 @@ impl Plugins {
                         .clicked()
                         {
                             self.expanded = if open { None } else { Some(id.to_owned()) };
+                            self.tool_query.clear();
                         }
                     });
                     if open {
                         ui.weak(format!("插件标识  {id}"));
-                        for tool in array(&item["tools"]) {
-                            ui.horizontal_wrapped(|ui| {
-                                if tool["effect"] == "write" {
-                                    panel::chip(ui, "写入", Tone::Warning);
-                                } else {
-                                    panel::chip(ui, "读取", Tone::Neutral);
-                                }
-                                ui.label(text(tool, "name"));
-                                ui.weak(text(tool, "scope"));
-                            });
-                        }
+                        access::tool_catalog(ui, item, &mut self.tool_query);
                         for event in array(&item["events"]).iter().filter_map(Value::as_str) {
                             ui.horizontal_wrapped(|ui| {
                                 panel::chip(ui, "事件", Tone::Accent);
@@ -1307,6 +1300,15 @@ impl Plugins {
                 } else if is_snapshot_grant {
                     detail = format!("{VISIBLE_SNAPSHOT_HINT}\n\n{detail}");
                 }
+                let allows_execution = array(&params["scopes"])
+                    .iter()
+                    .any(|scope| scope == "driver.execute");
+                if allows_execution {
+                    detail.push_str(&format!(
+                        "\n\n{}\n请核对所选操作，尤其是发送、撤回、删除和更改。",
+                        access::DRIVER_WORKFLOW
+                    ));
+                }
                 (
                     if composer {
                         "保存复核发送授权"
@@ -1320,7 +1322,7 @@ impl Plugins {
                         "保存授权"
                     },
                     detail,
-                    false,
+                    allows_execution,
                 )
             }
             "revoke" => (
@@ -1384,21 +1386,42 @@ impl Plugins {
                 false,
             ),
             "approve" => {
-                let pending_composer = find(&status["pending"], id)
-                    .and_then(|draft| {
-                        conversation_resource(
-                            &self.state["resources"][text(draft, "pluginId")],
-                            text(draft, "accountId"),
-                            text(draft, "chatId"),
-                        )
-                    })
-                    .is_some_and(owner_composer);
-                let detail = if pending_composer {
+                let Some(draft) = find(&status["pending"], id) else {
+                    return;
+                };
+                let resources = &self.state["resources"][text(draft, "pluginId")];
+                let (account, chat) = conversation_caption(
+                    resources,
+                    text(draft, "accountId"),
+                    text(draft, "chatId"),
+                );
+                let operation = text(draft, "operation");
+                let body = text(draft, "text");
+                let action = if !operation.is_empty() {
+                    operation
+                } else {
+                    text(draft, "tool")
+                };
+                let composer = conversation_resource(
+                    resources,
+                    text(draft, "accountId"),
+                    text(draft, "chatId"),
+                )
+                .is_some_and(owner_composer);
+                let hint = if !operation.is_empty() {
+                    "请核对目标和完整摘要，确认了解这项操作的后果后，再通过 Windows Hello 批准。"
+                } else if composer {
                     OWNER_COMPOSER_HINT
                 } else {
                     "请在本机确认窗口核对目标和完整正文。若插件需要前台操作，请在验证后立即切回获批会话，保持输入框为空并暂停操作。"
                 };
-                ("继续本人确认", detail.into(), false)
+                let action = if action.is_empty() {
+                    String::new()
+                } else {
+                    format!("操作：{action}\n")
+                };
+                let detail = format!("{action}账号：{account}\n会话：{chat}\n\n{body}\n\n{hint}");
+                ("继续本人确认", detail, !operation.is_empty())
             }
             "reject" => ("拒绝操作", "拒绝后，当前操作将失效。".into(), true),
             _ => return,
@@ -1466,7 +1489,7 @@ fn approvals_panel(ui: &mut Ui, state: &Value, busy: bool) -> Option<Action> {
     if pending.is_empty() {
         panel::card(ui, false, |ui| {
             ui.strong("没有待确认操作");
-            ui.weak("主控提交发送申请后，这里会显示目标和正文。仅生成草稿时不会出现在确认列表。");
+            ui.weak("主控提交申请后，这里会显示目标和完整摘要。只生成预览时不会出现在确认列表。");
         });
     }
     for entry in pending {
@@ -1491,7 +1514,19 @@ fn approvals_panel(ui: &mut Ui, state: &Value, busy: bool) -> Option<Action> {
                 ] {
                     ui.add(egui::Label::new(RichText::new(detail).weak()).wrap());
                 }
-                ui.strong("待发送正文");
+                let operation = text(entry, "operation");
+                let tool = text(entry, "tool");
+                if !operation.is_empty() {
+                    ui.add(egui::Label::new(format!("操作：{operation}")).wrap());
+                }
+                if !tool.is_empty() && tool != operation {
+                    ui.add(egui::Label::new(RichText::new(format!("工具：{tool}")).weak()).wrap());
+                }
+                ui.strong(if operation.is_empty() {
+                    "待发送正文"
+                } else {
+                    "完整操作摘要"
+                });
                 egui::ScrollArea::vertical()
                     .id_salt(("plugin-draft", id))
                     .max_height(152.0)
@@ -1868,6 +1903,76 @@ mod tests {
             harness.state().pending.is_none(),
             "review does not execute the send"
         );
+    }
+
+    #[test]
+    fn driver_review_shows_the_signed_action_and_whole_summary_before_confirmation() {
+        use egui_kittest::{kittest::Queryable, Harness};
+        let mut plugins = Plugins {
+            tab: Tab::Approvals,
+            ..Default::default()
+        };
+        let summary = "在示例会话撤回选中的消息。\n请核对待操作的消息和可能的影响。";
+        plugins.line(json!({"type":"state","status":{"running":true,"plugins":[{"id":"sample","title":"示例插件"}],"pending":[
+            {"id":"review-id","pluginId":"sample","peerId":"demo-peer","accountId":"demo-account","chatId":"demo-room",
+             "tool":"sample_message_recall","operation":"message.recall","text":summary,"expiresAt":"2026-12-31T01:00:00Z"}
+        ]}}));
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(430.0, 850.0))
+            .with_context_setup(|ctx| {
+                crate::gfx::install_panel_fonts(ctx);
+                panel::configure(ctx);
+            })
+            .build_ui_state(|ui, plugins: &mut Plugins| plugins.draw(ui), plugins);
+        harness.run_steps(3);
+        assert!(harness.query_by_label("操作：message.recall").is_some());
+        assert!(harness
+            .query_by_label("工具：sample_message_recall")
+            .is_some());
+        assert!(harness.query_by_label("完整操作摘要").is_some());
+        assert!(harness.query_by_label(summary).is_some());
+        harness.get_by_label("本人确认").click();
+        harness.run_steps(3);
+        let detail = format!("操作：message.recall\n账号：demo-account\n会话：demo-room\n\n{summary}\n\n请核对目标和完整摘要，确认了解这项操作的后果后，再通过 Windows Hello 批准。");
+        assert!(harness.query_by_label(&detail).is_some());
+        assert_eq!(
+            harness.state().confirm,
+            Some(("approve", json!({"id":"review-id"})))
+        );
+        assert!(harness.state().pending.is_none());
+    }
+
+    #[test]
+    fn tool_library_groups_and_finds_signed_names_and_scopes() {
+        use egui::accesskit::Role;
+        use egui_kittest::{kittest::Queryable, Harness};
+        let mut plugins = Plugins::default();
+        plugins.line(json!({"type":"state","status":{"running":true,"plugins":[{"id":"sample","title":"示例插件",
+             "version":"1.0.0","enabled":true,"state":"ready","tools":[
+            {"name":"sample_message_recall","scope":"driver.message.recall","effect":"read","prepares":"sample_execute_operation"},
+            {"name":"sample_history_list","scope":"driver.history.list","effect":"read"},
+            {"name":"sample_execute_operation","scope":"driver.execute","effect":"write"}
+        ]}]}}));
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(720.0, 800.0))
+            .with_context_setup(|ctx| {
+                crate::gfx::install_panel_fonts(ctx);
+                panel::configure(ctx);
+            })
+            .build_ui_state(|ui, plugins: &mut Plugins| plugins.draw(ui), plugins);
+        harness.run_steps(3);
+        harness.get_by_label("工具与管理").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("历史记录（1）").is_some());
+        assert!(harness.query_by_label("消息（1）").is_some());
+        let search = harness.get_by_role(Role::TextInput);
+        search.focus();
+        search.type_text("driver.message.recall");
+        harness.run_steps(3);
+        assert!(harness.query_by_label("sample_message_recall").is_some());
+        assert!(harness.query_by_label("driver.message.recall").is_some());
+        assert!(harness.query_by_label("发起审批").is_some());
+        assert!(harness.query_by_label("历史记录（1）").is_none());
     }
 
     #[test]

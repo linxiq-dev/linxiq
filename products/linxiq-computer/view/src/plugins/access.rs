@@ -1,12 +1,25 @@
 use crate::panel_style::{self as panel, ActionTone, Palette, Tone};
 use egui::{RichText, Ui};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type Action = (&'static str, Value);
 const MANUAL_PEER: &str = "\0manual-peer";
+const EXECUTE_SCOPE: &str = "driver.execute";
+const SNAPSHOT_DRIVER_SCOPES: [&str; 6] = [
+    "driver.chat.current",
+    "driver.chat.sessions",
+    "driver.chat.info",
+    "driver.chat.message_by_hash",
+    "driver.history.list",
+    "driver.history.search_text",
+];
+pub(super) const DRIVER_WORKFLOW: &str = "主控先发起操作并生成预览，再提交执行申请。本人核对目标和完整摘要后，通过 Windows Hello 批准本次执行。";
+const DRIVER_PERMISSION_HINT: &str =
+    "按任务需要勾选具体操作。发送、撤回、删除或更改会产生实际影响。";
+const EXECUTE_DEPENDENCY: &str = "至少勾选一项可发起审批的操作，才能授予批准后执行权限。";
 
 #[derive(Default)]
 pub(super) struct Access {
@@ -24,6 +37,7 @@ struct Draft {
     manual_peer: String,
     event: String,
     scopes: BTreeSet<String>,
+    scope_query: String,
     grant_address: Option<(String, String, String, String)>,
     grant_snapshot: Option<Value>,
     include_text: bool,
@@ -40,6 +54,7 @@ impl Draft {
         self.chat.clear();
         self.event.clear();
         self.scopes.clear();
+        self.scope_query.clear();
         self.grant_address = None;
         self.grant_snapshot = None;
         self.include_text = false;
@@ -390,6 +405,18 @@ fn scopes_for_resource(
         });
     } else if listener.is_some() {
         available.retain(|scope| *scope == super::LISTENER_STATUS_SCOPE);
+    } else if read_only {
+        available.retain(|scope| {
+            !scope.starts_with("driver.")
+                || (SNAPSHOT_DRIVER_SCOPES.contains(scope)
+                    && entries(&plugin["tools"]).iter().any(|tool| {
+                        field(tool, "scope") == *scope
+                            && tool["effect"] == "read"
+                            && field(tool, "prepares").is_empty()
+                            && action_tool_name(plugin, scope)
+                                .is_some_and(|name| field(tool, "name") == name)
+                    }))
+        });
     }
     available
 }
@@ -409,8 +436,312 @@ pub(super) fn scope_label(
         }
     } else if listener.is_some() && scope == super::LISTENER_STATUS_SCOPE {
         super::LISTENER_STATUS_LABEL
+    } else if scope == EXECUTE_SCOPE {
+        "批准后执行"
     } else {
         scope_name(scope)
+    }
+}
+
+fn driver_scope(scope: &str) -> Option<&str> {
+    scope
+        .strip_prefix("driver.")
+        .filter(|action| !action.is_empty())
+}
+
+fn action_tool_name(plugin: &Value, scope: &str) -> Option<String> {
+    let id = field(plugin, "id");
+    (!id.is_empty())
+        .then_some(id)
+        .zip(driver_scope(scope))
+        .map(|(id, action)| format!("{id}_{}", action.replace('.', "_")))
+}
+
+fn executable_preview(plugin: &Value, tool: &Value) -> bool {
+    let scope = field(tool, "scope");
+    tool["effect"] == "read"
+        && scope != EXECUTE_SCOPE
+        && field(tool, "prepares") == format!("{}_execute_operation", field(plugin, "id"))
+        && action_tool_name(plugin, scope).is_some_and(|name| field(tool, "name") == name)
+}
+
+fn can_grant_execute(plugin: &Value, selected: &BTreeSet<String>) -> bool {
+    entries(&plugin["tools"])
+        .iter()
+        .any(|tool| selected.contains(field(tool, "scope")) && executable_preview(plugin, tool))
+}
+
+fn tool_group(scope: &str) -> &str {
+    if scope == EXECUTE_SCOPE {
+        return "审批执行";
+    }
+    let Some(action) = driver_scope(scope) else {
+        return "通用操作";
+    };
+    match action.split_once('.').map(|(domain, _)| domain) {
+        Some("chat" | "conversation") => "conversation",
+        Some("contact" | "contacts" | "friend") => "contact",
+        Some("group" | "member") => "group",
+        Some("message" | "send") => "message",
+        Some("media" | "file") => "media",
+        Some(domain) => domain,
+        None => "驱动查询和辅助",
+    }
+}
+
+fn group_label(group: &str) -> &str {
+    match group {
+        "account" => "账号",
+        "chat" | "conversation" => "会话",
+        "contact" | "contacts" | "friend" => "联系人",
+        "group" | "member" => "群组与成员",
+        "history" => "历史记录",
+        "message" | "send" => "消息",
+        "media" | "file" => "文件与媒体",
+        "profile" => "个人资料",
+        _ => group,
+    }
+}
+
+fn tool_mode(tool: &Value) -> (&'static str, Tone) {
+    if field(tool, "scope") == EXECUTE_SCOPE {
+        ("批准后执行", Tone::Warning)
+    } else if !field(tool, "prepares").is_empty() {
+        ("发起审批", Tone::Warning)
+    } else if tool["effect"] == "write" {
+        ("写入", Tone::Warning)
+    } else {
+        ("只读", Tone::Neutral)
+    }
+}
+
+fn mode_chip(ui: &mut Ui, label: &str, tone: Tone) {
+    panel::chip(ui, label, tone)
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label));
+}
+
+fn search_input(ui: &mut Ui, query: &mut String) {
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.label("搜索操作");
+        ui.add(
+            egui::TextEdit::singleline(query)
+                .hint_text("操作名、权限或分组")
+                .desired_width(180.0),
+        )
+        .labelled_by(label.id);
+        if !query.is_empty()
+            && panel::link_action(ui, "清除搜索", ActionTone::Secondary, true).clicked()
+        {
+            query.clear();
+        }
+    });
+}
+
+fn matches_tool(tool: &Value, query: &str) -> bool {
+    let scope = field(tool, "scope");
+    [
+        field(tool, "name"),
+        scope,
+        scope_name(scope),
+        tool_mode(tool).0,
+        group_label(tool_group(scope)),
+        tool_group(scope),
+    ]
+    .into_iter()
+    .any(|value| value.to_lowercase().contains(query))
+}
+
+pub(super) fn tool_catalog(ui: &mut Ui, plugin: &Value, query: &mut String) {
+    let tools = entries(&plugin["tools"]);
+    if tools.is_empty() {
+        return;
+    }
+    if tools.iter().any(|tool| executable_preview(plugin, tool)) {
+        quiet(ui, DRIVER_WORKFLOW);
+    }
+    search_input(ui, query);
+    let search = query.trim().to_lowercase();
+    let mut groups = BTreeMap::<&str, Vec<&Value>>::new();
+    for tool in tools.iter().filter(|tool| matches_tool(tool, &search)) {
+        groups
+            .entry(tool_group(field(tool, "scope")))
+            .or_default()
+            .push(tool);
+    }
+    if groups.is_empty() {
+        quiet(ui, "没有匹配的操作。");
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("plugin-tool-catalog")
+        .max_height(330.0)
+        .show(ui, |ui| {
+            for (group, mut tools) in groups {
+                tools.sort_by_key(|tool| field(tool, "name"));
+                egui::CollapsingHeader::new(format!("{}（{}）", group_label(group), tools.len()))
+                    .id_salt(group)
+                    .default_open(group == "通用操作")
+                    .open((!search.is_empty()).then_some(true))
+                    .show(ui, |ui| {
+                        for tool in tools {
+                            let (mode, tone) = tool_mode(tool);
+                            ui.horizontal_wrapped(|ui| {
+                                mode_chip(ui, mode, tone);
+                                ui.label(field(tool, "name"));
+                                ui.weak(field(tool, "scope"));
+                            });
+                        }
+                    });
+            }
+        });
+}
+
+fn draw_scope_choice(
+    ui: &mut Ui,
+    plugin: &Value,
+    draft: &mut Draft,
+    scope: &str,
+    tools: &[&Value],
+    listener: Option<super::VisibleListener>,
+    composer: bool,
+) {
+    let execute = scope == EXECUTE_SCOPE;
+    let enabled = !execute || can_grant_execute(plugin, &draft.scopes);
+    let mut selected = draft.scopes.contains(scope);
+    let names = tools
+        .iter()
+        .map(|tool| field(tool, "name"))
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    let label = if execute || driver_scope(scope).is_none() || names.is_empty() {
+        scope_label(scope, listener, composer).to_owned()
+    } else {
+        names.join("、")
+    };
+    ui.horizontal_wrapped(|ui| {
+        let response = ui.add_enabled(enabled, egui::Checkbox::new(&mut selected, label));
+        if response
+            .on_disabled_hover_text(EXECUTE_DEPENDENCY)
+            .changed()
+        {
+            if selected {
+                draft.scopes.insert(scope.to_owned());
+            } else {
+                draft.scopes.remove(scope);
+            }
+        }
+        if !execute {
+            for mode in ["发起审批", "写入", "只读"] {
+                if let Some((label, tone)) = tools
+                    .iter()
+                    .map(|tool| tool_mode(tool))
+                    .find(|(label, _)| *label == mode)
+                {
+                    mode_chip(ui, label, tone);
+                    break;
+                }
+            }
+        }
+        ui.weak(scope);
+    });
+}
+
+fn grant_scopes(
+    ui: &mut Ui,
+    plugin: &Value,
+    draft: &mut Draft,
+    available: &BTreeSet<&str>,
+    listener: Option<super::VisibleListener>,
+    composer: bool,
+) {
+    draft
+        .scopes
+        .retain(|scope| available.contains(scope.as_str()));
+    if !can_grant_execute(plugin, &draft.scopes) {
+        draft.scopes.remove(EXECUTE_SCOPE);
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("允许的操作");
+        ui.weak(format!("已勾选 {} 项", draft.scopes.len()));
+    });
+    if available.contains(EXECUTE_SCOPE) {
+        quiet(ui, DRIVER_WORKFLOW);
+        quiet(ui, DRIVER_PERMISSION_HINT);
+        if !can_grant_execute(plugin, &draft.scopes) {
+            quiet(ui, EXECUTE_DEPENDENCY);
+        }
+        let executor = entries(&plugin["tools"])
+            .iter()
+            .filter(|tool| field(tool, "scope") == EXECUTE_SCOPE)
+            .collect::<Vec<_>>();
+        draw_scope_choice(
+            ui,
+            plugin,
+            draft,
+            EXECUTE_SCOPE,
+            &executor,
+            listener,
+            composer,
+        );
+    }
+    let search_enabled =
+        available.len() > 8 || available.iter().any(|scope| driver_scope(scope).is_some());
+    if search_enabled {
+        search_input(ui, &mut draft.scope_query);
+    }
+    let search = if search_enabled {
+        draft.scope_query.trim().to_lowercase()
+    } else {
+        String::new()
+    };
+    let mut groups = BTreeMap::<&str, BTreeMap<&str, Vec<&Value>>>::new();
+    for tool in entries(&plugin["tools"])
+        .iter()
+        .filter(|tool| available.contains(field(tool, "scope")))
+    {
+        let scope = field(tool, "scope");
+        if scope == EXECUTE_SCOPE {
+            continue;
+        }
+        groups
+            .entry(tool_group(scope))
+            .or_default()
+            .entry(scope)
+            .or_default()
+            .push(tool);
+    }
+    for scopes in groups.values_mut() {
+        scopes.retain(|_, tools| tools.iter().any(|tool| matches_tool(tool, &search)));
+    }
+    groups.retain(|_, scopes| !scopes.is_empty());
+    if groups.is_empty() {
+        quiet(ui, "没有匹配的操作。");
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("grant-scope-list")
+        .max_height(320.0)
+        .show(ui, |ui| {
+            for (group, scopes) in groups {
+                let count = scopes.len();
+                let rows = |ui: &mut Ui| {
+                    for (scope, tools) in scopes {
+                        draw_scope_choice(ui, plugin, draft, scope, &tools, listener, composer);
+                    }
+                };
+                if search_enabled {
+                    egui::CollapsingHeader::new(format!("{}（{count}）", group_label(group)))
+                        .id_salt(group)
+                        .default_open(group == "通用操作")
+                        .open((!search.is_empty()).then_some(true))
+                        .show(ui, rows);
+                } else {
+                    rows(ui);
+                }
+            }
+        });
+    if !can_grant_execute(plugin, &draft.scopes) {
+        draft.scopes.remove(EXECUTE_SCOPE);
     }
 }
 
@@ -778,27 +1109,7 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
             if available.is_empty() {
                 quiet(ui, "该插件没有可授予的工具权限。");
             } else {
-                ui.label(RichText::new("允许的操作").strong().size(13.0));
-                draft
-                    .scopes
-                    .retain(|scope| available.contains(scope.as_str()));
-                ui.horizontal_wrapped(|ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    for scope in available {
-                        let mut selected = draft.scopes.contains(scope);
-                        if ui
-                            .checkbox(&mut selected, scope_label(scope, listener, composer))
-                            .on_hover_text(scope)
-                            .changed()
-                        {
-                            if selected {
-                                draft.scopes.insert(scope.to_owned());
-                            } else {
-                                draft.scopes.remove(scope);
-                            }
-                        }
-                    }
-                });
+                grant_scopes(ui, plugin, draft, &available, listener, composer);
                 capability = !draft.scopes.is_empty() && !grant_changed;
             }
         } else {
@@ -1054,6 +1365,146 @@ fn draw_records(
 mod tests {
     use super::super::VisibleListener;
     use super::*;
+
+    fn driver_plugin() -> Value {
+        let mut tools = vec![
+            json!({"name":"sample_message_recall","scope":"driver.message.recall","effect":"read","prepares":"sample_execute_operation"}),
+            json!({"name":"sample_history_list","scope":"driver.history.list","effect":"read"}),
+            json!({"name":"sample_execute_operation","scope":"driver.execute","effect":"write"}),
+        ];
+        tools.extend((0..112).map(|index| {
+            json!({"name":format!("sample_history_fixture_{index}"),
+            "scope":format!("driver.history.fixture_{index}"),"effect":"read"})
+        }));
+        json!({"id":"sample","title":"通用驱动插件","resources":true,"enabled":true,"tools":tools})
+    }
+
+    #[test]
+    fn grant_search_and_execute_dependency_work_in_the_native_page() {
+        use egui::{accesskit::Role, vec2};
+        use egui_kittest::{
+            kittest::{NodeT, Queryable},
+            Harness,
+        };
+
+        struct Flow {
+            access: Access,
+            state: Value,
+            action: Option<Action>,
+        }
+        let flow = Flow {
+            access: Access {
+                grant: Draft {
+                    plugin: "sample".into(),
+                    account: "account".into(),
+                    chat: "room".into(),
+                    destination: "agent".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            state: json!({"status":{"running":true,"plugins":[driver_plugin()]},"peers":{"items":[{"id":"agent","name":"主控"}]},
+                "resources":{"sample":{"accounts":[{"id":"account","status":"online","resources":[{"id":"room","kind":"group"}]}],
+                "bindings":[{"accountId":"account","resourceId":"room","receiveEvents":false}]}}}),
+            action: None,
+        };
+        let mut harness = Harness::builder()
+            .with_size(vec2(900.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::gfx::install_panel_fonts(ctx);
+                panel::configure(ctx);
+            })
+            .build_ui_state(
+                |ui, flow: &mut Flow| {
+                    if let Some(action) = flow.access.draw(ui, &flow.state, false, false) {
+                        flow.action = Some(action);
+                    }
+                },
+                flow,
+            );
+        harness.run_steps(3);
+        assert!(harness
+            .get_by_label("批准后执行")
+            .accesskit_node()
+            .is_disabled());
+        assert!(harness.state().access.grant.scopes.is_empty());
+
+        let search = harness.get_by_role(Role::TextInput);
+        search.focus();
+        search.type_text("driver.history.list");
+        harness.run_steps(3);
+        assert!(harness.query_by_label("sample_message_recall").is_none());
+        harness.get_by_label("sample_history_list").click();
+        harness.run_steps(3);
+        assert!(harness
+            .get_by_label("批准后执行")
+            .accesskit_node()
+            .is_disabled());
+        harness.get_by_label("sample_history_list").click();
+        harness.run_steps(2);
+
+        harness.get_by_label("清除搜索").click();
+        harness.run_steps(2);
+        let search = harness.get_by_role(Role::TextInput);
+        search.focus();
+        search.type_text("message.recall");
+        harness.run_steps(3);
+        assert!(harness.query_by_label("driver.message.recall").is_some());
+        assert!(harness.query_by_label("发起审批").is_some());
+        assert!(harness.query_by_label("sample_history_list").is_none());
+        harness.get_by_label("sample_message_recall").click();
+        harness.run_steps(3);
+        assert!(!harness
+            .get_by_label("批准后执行")
+            .accesskit_node()
+            .is_disabled());
+        harness.get_by_label("批准后执行").click();
+        harness.run_steps(3);
+        harness.get_by_label("保存授权").click();
+        harness.run_steps(3);
+        let (action, value) = harness.state().action.as_ref().unwrap();
+        assert_eq!(*action, "grant");
+        assert_eq!(
+            value["scopes"],
+            json!(["driver.execute", "driver.message.recall"])
+        );
+
+        harness.get_by_label("sample_message_recall").click();
+        harness.run_steps(3);
+        assert!(harness
+            .get_by_label("批准后执行")
+            .accesskit_node()
+            .is_disabled());
+        assert!(harness.state().access.grant.scopes.is_empty());
+    }
+
+    #[test]
+    fn driver_snapshot_allowlist_cannot_expose_files_or_approval_actions() {
+        let mut plugin = driver_plugin();
+        let tools = plugin["tools"].as_array_mut().unwrap();
+        tools.extend(
+            SNAPSHOT_DRIVER_SCOPES
+                .iter()
+                .filter(|scope| **scope != "driver.history.list")
+                .map(|scope| {
+                    let name = scope.strip_prefix("driver.").unwrap().replace('.', "_");
+                    json!({"name":format!("sample_{name}"), "scope":scope, "effect":"read"})
+                }),
+        );
+        tools.push(json!({"name":"sample_artifact", "scope":"driver.artifact", "effect":"read"}));
+        assert_eq!(
+            scopes_for_resource(&plugin, true, None, false),
+            BTreeSet::from(SNAPSHOT_DRIVER_SCOPES)
+        );
+        let tool = plugin["tools"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|tool| tool["scope"] == "driver.chat.info")
+            .unwrap();
+        tool["prepares"] = json!("sample_execute_operation");
+        assert!(!scopes_for_resource(&plugin, true, None, false).contains("driver.chat.info"));
+    }
 
     #[test]
     fn visible_listeners_only_allow_their_own_events_and_status_scope() {

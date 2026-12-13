@@ -27,7 +27,7 @@ async function fake(t, definition = manifest) {
   const configFile = join(directory, 'initial.json')
   await writeFile(configFile, JSON.stringify({ trustedKeys: { local: 'owner', overlap: 'incorrect' }, enabled: [pluginId] }))
   const tools = definition.tools.map((tool, index) => ({ ...tool, inputSchema: {
-    type: 'object', properties: { [index === 0 ? 'chat_id' : 'resource_id']: { type: 'string' } },
+    type: 'object', properties: { [index === 0 || tool.name === 'sample_execute_operation' ? 'chat_id' : 'resource_id']: { type: 'string' } },
   } }))
   const state = { now: Date.now(), discoverFails: false, startBindings: [], appliedBindings: [], calls: [], closed: 0, receivedKeys: undefined }
   let eventHandler
@@ -70,6 +70,8 @@ async function fake(t, definition = manifest) {
         call: async (name, args, options) => {
           state.calls.push({ name, args, approved: options.approved })
           await state.checkTool?.(name, options)
+          const reply = await state.reply?.(name, args, options)
+          if (reply) return reply
           if (['sample_plan', 'sample_prepare_text'].includes(name)) {
             return { structuredContent: { ...args, operation_id: state.draftId ?? ('draft-' + state.calls.length) } }
           }
@@ -92,6 +94,7 @@ async function fake(t, definition = manifest) {
   return { state, directory, admin, read, call, poll, preview: id => host.preview(id), commit: value => host.commit(value),
     remote: (...args) => host.rpc('agent', 'plugin:sample', msg(...args)),
     events: (...args) => host.rpc('agent', 'plugin:events', msg(...args)),
+    policyStamp: () => host.policyStamp(),
     describes: peer => host.description(peer),
     emit(name, fields = {}) {
       return eventHandler({ name: 'entry.created', eventId: name, accountId: a.accountId, resourceId: a.resourceId,
@@ -258,6 +261,235 @@ const composerManifest = {
     { name:'sample_alternate_send', scope:'message.send', effect:'write', approval:'draft' },
   ],
 }
+const recallScope = 'driver.message.recall', removeScope = 'driver.message.delete'
+const snapshotReads = ['chat.current', 'chat.sessions', 'chat.info', 'chat.message_by_hash', 'history.list', 'history.search_text']
+const driverManifest = { ...composerManifest, tools:[...composerManifest.tools,
+  ...snapshotReads.map(operation => ({ name:`sample_${operation.replaceAll('.', '_')}`, scope:`driver.${operation}`, effect:'read' })),
+  { name:'sample_message_recall', scope:recallScope, effect:'read', prepares:'sample_execute_operation' },
+  { name:'sample_message_delete', scope:removeScope, effect:'read', prepares:'sample_execute_operation' },
+  { name:'sample_execute_operation', scope:'driver.execute', effect:'write', approval:'draft' },
+  { name:'sample_driver_inspect', scope:'driver.inspect', effect:'read' },
+  { name:'sample_artifact', scope:'driver.artifact', effect:'read' },
+  { name:'sample_profile_file', scope:'driver.profile.file', effect:'read' },
+  { name:'sample_wrong_pin', scope:'driver.conversation.pin', effect:'read', prepares:'sample_execute_operation' },
+  { name:'sample_wrong_write', scope:'driver.conversation.lock', effect:'write', approval:'draft' },
+  { name:'sample_wrong_exec_prep', scope:'message.prepare', effect:'read', prepares:'sample_execute_operation' },
+  { name:'sample_send_text_to', scope:'message.prepare', effect:'read', prepares:'sample_send_message' },
+] }
+
+test('driver previews bind the signed action, exact scope, peer and conversation to a single approved execution', async t => {
+  const { state, admin, call, remote, preview, commit, describes } = await fake(t, driverManifest)
+  const second = 'other-chat'
+  state.resources = { accounts:[visualAccount([visualResource(a.resourceId, 'group'), visualResource(second, 'group')])] }
+  await admin('bind', { id:pluginId, resources:[itemBinding(a.resourceId, false), itemBinding(second, false)] })
+  const grants = { ...grant, scopes:[recallScope, removeScope, 'driver.execute', 'driver.inspect'] }
+  await admin('grant', grants)
+  await admin('grant', { ...grants, chatId:second })
+  await admin('grant', { ...grants, peerId:'another-agent' })
+  state.reply = (name, args) => {
+    if (name === 'sample_driver_inspect') return { structuredContent:{ operation:args.operation, supported:true } }
+    if (name === 'sample_message_recall') return { structuredContent:{ operation_id:'recall-1', account_id:args.account_id,
+      chat_id:args.resource_id, text:'撤回已选消息。请核对会话和原消息。', operation:'message.recall' } }
+    if (name === 'sample_execute_operation') return { structuredContent:{ operation_id:args.operation_id, status:'verified' } }
+  }
+  const addr = addresses(a.resourceId)
+  assert.deepEqual(decode(await call('driver_inspect', { ...addr, operation:'message.recall', arguments:{ message_id:'fixture-id' } })),
+    { operation:'message.recall', supported:true })
+  assert.deepEqual((await admin('status')).pending, [])
+  assert.ok(describes('agent')[0].tools.includes('sample_execute_operation'))
+  const preparation = decode(await call('message_recall', { ...addr, message_id:'fixture-id', reason:{ human:'demo' } }))
+  assert.equal(preparation.operation, 'message.recall')
+  assert.equal(state.calls.at(-1).args.message_id, 'fixture-id')
+  const execute = { ...addr, operation_id:preparation.operation_id }
+  assert.equal((await call('execute_operation', { ...execute, operation:'message.delete' })).result.isError, true)
+  assert.equal((await call('execute_operation', { ...execute, resource_id:second })).result.isError, true)
+  assert.equal((await call('execute_operation', execute, 'another-agent')).result.isError, true)
+  assert.equal((await call('execute_operation', { ...execute, operation_id:'unissued-operation' })).result.isError, true)
+  const request = await remote('tools/call', { name:'sample_execute_operation', arguments:execute, _meta:{ 'linxiq.com/approved':true } })
+  assert.equal(decode(request).status, 'pending_approval')
+  assert.equal(state.calls.filter(item => item.name === 'sample_execute_operation').length, 0)
+  const pending = preview(preparation.operation_id)
+  assert.equal(pending.operation, 'message.recall')
+  assert.equal(pending.tool, 'sample_message_recall')
+  assert.equal(pending.text, preparation.text)
+  assert.equal((await commit(pending)).approvalStatus, 'verified')
+  assert.deepEqual(state.calls.at(-1), { name:'sample_execute_operation', approved:true,
+    args:{ operation_id:preparation.operation_id, account_id:a.accountId, chat_id:a.resourceId } })
+  await assert.rejects(commit(pending), { code:'PLUGIN_APPROVAL_STALE' })
+  assert.equal((await call('execute_operation', execute)).result.isError, true)
+})
+
+test('driver approvals reject malformed declarations and unsafe previews and require both live scopes', async t => {
+  const { state, admin, call, describes, preview, commit } = await fake(t, driverManifest)
+  state.resources = { accounts:[visualAccount([
+    visualResource(a.resourceId, 'group'), visualResource('snapshot', 'visible_snapshot'),
+    visualResource('listener', 'visible_commands'), visualResource('composer', 'owner_composer'),
+  ])] }
+  await admin('bind', { id:pluginId, resources:[itemBinding(a.resourceId, false), itemBinding('snapshot', false),
+    itemBinding('listener', true), itemBinding('composer', false)] })
+  for (const chatId of ['snapshot', 'listener', 'composer']) {
+    await assert.rejects(admin('grant', { ...grant, chatId, scopes:['driver.inspect', recallScope] }), { code:'PLUGIN_DRIVER_RESOURCE' })
+  }
+  await assert.rejects(admin('grant', { ...grant, chatId:'missing', scopes:[recallScope] }), { code:'PLUGIN_BIND_FIRST' })
+  await assert.rejects(admin('grant', { ...grant, scopes:['driver.conversation.pin'] }), /未声明/)
+  await assert.rejects(admin('grant', { ...grant, scopes:['driver.conversation.lock'] }), /未声明/)
+  const legitimate = id => ({ operation_id:id, account_id:a.accountId, chat_id:a.resourceId, text:'请核对待撤回的消息。', operation:'message.recall' })
+  const addr = addresses(a.resourceId)
+  state.reply = name => name === 'sample_message_recall' ? { structuredContent:legitimate('draft-without-execute') } : undefined
+  await admin('grant', { ...grant, scopes:[recallScope] })
+  assert.equal(decode(await call('message_recall', { ...addr, message_id:'fixture' })).operation_id, 'draft-without-execute')
+  assert.ok(!describes('agent')[0].tools.includes('sample_execute_operation'))
+  assert.equal((await call('execute_operation', { ...addr, operation_id:'draft-without-execute' })).result.isError, true)
+
+  const scopes = [recallScope, 'driver.execute', 'message.prepare']
+  await admin('grant', { ...grant, scopes })
+  for (const [index, patch] of [
+    { operation:'message.delete' }, { chat_id:'other' }, { account_id:'elsewhere' }, { text:'字'.repeat(601) },
+    { text:'确\u202e认' }, { text:'确认\u0000' }, { text:'   ' }, { text:'\ud800' },
+  ].entries()) {
+    const original = legitimate('refused-' + index)
+    state.reply = name => name === 'sample_message_recall' ? { structuredContent:{ ...original, ...patch } } : undefined
+    assert.equal((await call('message_recall', { ...addr, message_id:'fixture' })).result.isError, true)
+    assert.equal((await call('execute_operation', { ...addr, operation_id:original.operation_id })).result.isError, true)
+  }
+  state.reply = name => name === 'sample_message_recall'
+    ? { isError:true, structuredContent:legitimate('failed-preview') } : undefined
+  assert.equal((await call('message_recall', { ...addr, message_id:'fixture' })).result.isError, true)
+  assert.equal((await call('execute_operation', { ...addr, operation_id:'failed-preview' })).result.isError, true)
+  assert.equal((await call('wrong_exec_prep', { ...addr, text:'test' })).result.isError, true)
+
+  const makeDraft = async id => {
+    state.reply = name => name === 'sample_message_recall' ? { structuredContent:legitimate(id) } : undefined
+    await call('message_recall', { ...addr, message_id:'fixture' })
+    assert.equal(decode(await call('execute_operation', { ...addr, operation_id:id })).status, 'pending_approval')
+    return preview(id)
+  }
+  const withdrawn = await makeDraft('withdrawn')
+  await admin('grant', { ...grant, scopes:[removeScope, 'driver.execute'] })
+  await assert.rejects(commit(withdrawn), { code:'PLUGIN_APPROVAL_STALE' })
+  await admin('grant', { ...grant, scopes, expiresAt:new Date(state.now + 5_000).toISOString() })
+  const expiring = await makeDraft('expiring')
+  state.now += 6_000
+  await assert.rejects(commit(expiring), { code:'PLUGIN_APPROVAL_STALE' })
+  assert.equal(state.calls.filter(item => item.name === 'sample_execute_operation').length, 0)
+})
+
+test('the direct text prepare tool keeps the text draft contract and cannot borrow composer access', async t => {
+  const { state, admin, call, preview } = await fake(t, driverManifest)
+  const standard = addresses(a.resourceId)
+  state.resources = { accounts:[visualAccount([
+    visualResource(a.resourceId, 'group'), visualResource('composer', 'owner_composer'),
+  ])] }
+  await admin('bind', { id:pluginId, resources:[itemBinding(a.resourceId, false), itemBinding('composer', false)] })
+  await admin('grant', { ...grant, scopes:['message.prepare', 'message.send'] })
+  await admin('grant', { ...grant, chatId:'composer', scopes:['message.prepare', 'message.send'] })
+  state.reply = (name, args) => name === 'sample_send_text_to' ? { structuredContent:{ operation_id:'direct-text', ...args } } : undefined
+  assert.equal((await call('send_text_to', { ...addresses('composer'), text:'test' })).result.isError, true)
+  const drafted = decode(await call('send_text_to', { ...standard, text:'synthetic note' }))
+  const submitted = decode(await call('send_message', { ...standard, operation_id:drafted.operation_id }))
+  assert.equal(submitted.status, 'pending_approval')
+  assert.equal(preview(drafted.operation_id).text, 'synthetic note')
+})
+
+test('inspect needs both declared scopes in the current conversation and rejects unscoped parameters', async t => {
+  const { state, admin, call } = await fake(t, driverManifest)
+  state.resources = { accounts:[visualAccount([visualResource(a.resourceId, 'group'), visualResource('other', 'group')])] }
+  await admin('bind', { id:pluginId, resources:[itemBinding(a.resourceId, false), itemBinding('other', false)] })
+  await admin('grant', { ...grant, scopes:['driver.inspect'] })
+  await admin('grant', { ...grant, chatId:'other', scopes:['driver.inspect', recallScope, 'message.prepare'] })
+  const inspect = { operation:'message.recall', arguments:{ message_id:'synthetic-id' } }
+  assert.equal((await call('driver_inspect', { ...addresses(a.resourceId), ...inspect })).result.isError, true)
+  assert.equal((await call('driver_inspect', { ...addresses('other'), ...inspect, force:true })).result.isError, true)
+  assert.equal((await call('driver_inspect', { ...addresses('other'), ...inspect, arguments:{ account_id:'foreign' } })).result.isError, true)
+  assert.equal((await call('driver_inspect', { ...addresses('other'), ...inspect, arguments:{ chat_id:a.resourceId } })).result.isError, true)
+  assert.equal((await call('driver_inspect', { ...addresses('other'), ...inspect, arguments:[] })).result.isError, true)
+  assert.equal((await call('driver_inspect', { ...addresses('other'), ...inspect, operation:'message.delete' })).result.isError, true)
+  assert.equal((await call('driver_inspect', { ...addresses('other'), ...inspect, operation:'unknown.operation' })).result.isError, true)
+  assert.equal((await call('driver_inspect', { ...addresses(a.resourceId), operation:'send.text_to', arguments:{ text:'demo' } })).result.isError, true)
+  assert.equal(state.calls.length, 0)
+  assert.equal(decode(await call('driver_inspect', { ...addresses('other'), ...inspect })).ok, true)
+  assert.equal(decode(await call('driver_inspect', { ...addresses('other'), operation:'send.text_to', arguments:{ text:'demo' } })).ok, true)
+  assert.deepEqual(state.calls.map(item => item.args.arguments), [{ message_id:'synthetic-id' }, { text:'demo' }])
+})
+
+test('status returns driver output only while the original signed operation remains authorized', async t => {
+  const { state, admin, call, policyStamp } = await fake(t, driverManifest)
+  await admin('bind', { id:pluginId, resources:[itemBinding(a.resourceId, false)] })
+  await admin('grant', { ...grant, scopes:['message.status', recallScope] })
+  const receipt = { operation_id:'retained-receipt', status:'verified', no_resend:true, gateway_status:'acknowledged' }
+  const driverOutput = { operation:'message.recall', selection:['fixture-private-output'] }
+  const full = { ...receipt, driver_output:driverOutput }
+  let shape = 'both'
+  state.reply = name => {
+    if (name !== 'sample_get_command_status') return undefined
+    const content = [{ type:'text', text:JSON.stringify(full) }]
+    if (shape === 'text') return { content }
+    if (shape === 'structured') return { structuredContent:full }
+    return { content:[...content, { type:'text', text:'fixture-private-output' }], structuredContent:full }
+  }
+  const args = { ...addresses(a.resourceId), operation_id:receipt.operation_id }
+  for (const mode of ['both', 'text', 'structured']) {
+    shape = mode
+    const permitted = await call('get_command_status', args)
+    assert.deepEqual(decode(permitted), full)
+    assert.equal(permitted.result.content.length, 1)
+  }
+
+  await admin('grant', { ...grant, scopes:['message.status', 'driver.execute', removeScope] })
+  for (const mode of ['both', 'text', 'structured']) {
+    shape = mode
+    const limited = await call('get_command_status', args)
+    assert.deepEqual(decode(limited), receipt)
+    assert.equal(limited.result.content.length, 1)
+    assert.doesNotMatch(JSON.stringify(limited), /fixture-private-output|driver_output/)
+  }
+  await admin('grant', { ...grant, scopes:['message.status', recallScope] })
+  assert.deepEqual(decode(await call('get_command_status', args)), full)
+  const wrongReceipt = await call('get_command_status', { ...args, operation_id:'another-receipt' })
+  assert.equal(wrongReceipt.result.isError, true)
+  assert.doesNotMatch(JSON.stringify(wrongReceipt), /fixture-private-output/)
+
+  state.reply = () => ({ structuredContent:receipt, content:[{ type:'text', text:JSON.stringify(full) }] })
+  assert.deepEqual(decode(await call('get_command_status', args)), receipt)
+
+  await admin('grant', { ...grant, scopes:['message.status', recallScope], expiresAt:new Date(state.now + 1000).toISOString() })
+  const beforeExpiry = policyStamp()
+  state.reply = () => ({ structuredContent:full })
+  assert.deepEqual(decode(await call('get_command_status', args)), full)
+  state.now += 1001
+  assert.notEqual(policyStamp(), beforeExpiry, 'a result waiting on the bridge must be invalidated after expiry')
+  await assert.rejects(call('get_command_status', args))
+})
+
+test('snapshot driver grants expose only the six signed reads and cannot share artifact or inspection scope', async t => {
+  const { state, admin, call, describes } = await fake(t, driverManifest)
+  state.resources = { accounts:[visualAccount([visualResource(a.resourceId, 'visible_snapshot'), visualResource('ordinary', 'group')])] }
+  await admin('bind', { id:pluginId, resources:[itemBinding(a.resourceId, false), itemBinding('ordinary', false)] })
+  for (const scope of ['driver.inspect', 'driver.artifact', 'driver.profile.file', recallScope, 'driver.execute']) {
+    await assert.rejects(admin('grant', { ...grant, scopes:[scope] }), { code:'PLUGIN_DRIVER_RESOURCE' })
+  }
+  await admin('grant', { ...grant, scopes:snapshotReads.map(operation => `driver.${operation}`) })
+  assert.deepEqual(describes('agent')[0].tools, snapshotReads.map(operation => `sample_${operation.replaceAll('.', '_')}`))
+  for (const operation of snapshotReads) {
+    assert.equal(decode(await call(operation.replaceAll('.', '_'), addresses(a.resourceId))).ok, true)
+  }
+  const began = state.calls.length
+  await admin('grant', { ...grant, chatId:'ordinary', scopes:['driver.artifact', 'driver.profile.file', 'driver.inspect'] })
+  for (const method of ['artifact', 'profile_file', 'driver_inspect']) {
+    assert.equal((await call(method, addresses(a.resourceId))).result.isError, true)
+  }
+  assert.equal(state.calls.length, began)
+  assert.equal(decode(await call('artifact', { ...addresses('ordinary'), artifact_id:'authorized-fixture' })).ok, true)
+})
+
+test('a nominal snapshot read that prepares an operation cannot be granted to a snapshot', async t => {
+  const definition = { ...driverManifest, tools: driverManifest.tools.map(tool => tool.scope === 'driver.chat.info'
+    ? { ...tool, prepares:'sample_execute_operation' } : tool) }
+  const { state, admin } = await fake(t, definition)
+  state.resources = { accounts:[visualAccount([visualResource(a.resourceId, 'visible_snapshot')])] }
+  await admin('bind', { id:pluginId, resources:[itemBinding(a.resourceId, false)] })
+  await assert.rejects(admin('grant', { ...grant, scopes:['driver.chat.info'] }), { code:'PLUGIN_DRIVER_RESOURCE' })
+})
 
 test('temporary listener bindings relay only their selected events and permit only signed chat-state calls', async t => {
   const { state, admin, call, events, remote, emit, poll, describes, restart, directory } = await fake(t, visualManifest)

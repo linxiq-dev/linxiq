@@ -74,6 +74,7 @@ function safeStatus(status) {
     targets: projection(status?.targets, value => ({ id: boundedText(value.id, 64), type: boundedText(value.type, 32) })),
     pending: projection(status?.pending, value => ({ ...idFields(value, ['id', 'pluginId', 'peerId', 'accountId', 'chatId']),
       ...(toolName(value.tool) && { tool: value.tool }),
+      ...(toolName(value.operation) && { operation: value.operation }),
       text: boundedText(value.text, 4096), expiresAt: boundedText(value.expiresAt, 48) })),
     diagnostics: {
       configurationError: !!diagnostics?.error,

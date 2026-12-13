@@ -75,7 +75,8 @@ test('the native state projects plugin, catalog, peer and resource fields withou
       rules: [{ id: 'rule', name: 'message.received', pluginId: 'native-chat', accountId: 'a', chatId: 'b', targetId: 'target',
         includeText: false, contains: 'private-filter-fixture' }],
       pending: [{ id: 'request', pluginId: 'native-chat', peerId: 'main', accountId: 'a', chatId: 'b', text: '<img onerror=alert(1)>',
-        expiresAt: '2026-12-12T12:00:00Z', previewToken: 'private-preview-token' }],
+        operation: 'message.recall', expiresAt: '2026-12-12T12:00:00Z', previewToken: 'private-preview-token' },
+      { id: 'malformed', operation: 'private : arbitrary path' }],
       diagnostics: { error: 'private-path-fixture', events: { pending: 2, unknown: 1, secret: 'private-diagnostic-fixture' } },
     }
     if (action === 'catalog') return { items: [{ id: 'native-chat', title: 'Chat', version: '1.2.3', description: 'Demo chat',
@@ -97,6 +98,8 @@ test('the native state projects plugin, catalog, peer and resource fields withou
   assert.equal(data.status.grants[0].expiresAt, '2030-12-13T00:00:00.000Z')
   assert.deepEqual(data.status.targets, [{ id: 'target', type: 'webhook' }])
   assert.equal(data.status.pending[0].text, '<img onerror=alert(1)>')
+  assert.equal(data.status.pending[0].operation, 'message.recall')
+  assert.equal(data.status.pending[1].operation, undefined)
   assert.deepEqual(data.status.diagnostics, { configurationError: true, events: { storageError: false, pending: 2, unknown: 1 } })
   assert.deepEqual(data.catalog.items, [{ id: 'native-chat', title: 'Chat', version: '1.2.3', description: 'Demo chat',
     installed: false, available: true }])

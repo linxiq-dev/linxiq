@@ -69,8 +69,26 @@ const composerTools = Object.freeze({
 })
 const composerFields = Object.freeze({ 'message.prepare': 'text', 'message.send': 'operation_id', 'message.status': 'operation_id' })
 const addressFields = new Set(['account_id', 'resource_id', 'chat_id'])
+const driverPrefix = 'driver.'
+const executeScope = 'driver.execute'
+const executeTool = key => `${key}_execute_operation`
+const snapshotDriverScopes = new Set(['driver.chat.current', 'driver.chat.sessions', 'driver.chat.info',
+  'driver.chat.message_by_hash', 'driver.history.list', 'driver.history.search_text'])
 const bindingReceives = (binding, name) => binding?.receiveEvents === true &&
   binding.kind !== composerKind && (!listenerKind(binding.kind) || listenerEvents[binding.kind] === name)
+
+const operationName = value => typeof value === 'string' && value.length <= 128 &&
+  /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*$/.test(value)
+
+function driverOperation(key, tool) {
+  if (tool?.effect !== 'read' || tool.prepares !== executeTool(key) || !tool.scope.startsWith(driverPrefix) || tool.scope === executeScope) return undefined
+  const operation = tool.scope.slice(driverPrefix.length)
+  return operationName(operation) &&
+    tool.name === `${key}_${operation.replaceAll('.', '_')}` ? operation : undefined
+}
+
+const approvalSummary = value => typeof value === 'string' && !!value.trim() && value.length <= 600 &&
+  !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value.replace(/\n/g, ''))
 
 const ownerHints = Object.freeze({
   PLUGIN_SIGN_IN: '请先登录灵栖，再打开插件设置。',
@@ -97,6 +115,7 @@ const ownerHints = Object.freeze({
   PLUGIN_COMPOSER_SCOPE: '本人复核发送只可授权读取会话状态、准备草稿、申请发送和查询操作状态。',
   PLUGIN_COMPOSER_EVENTS: '本人复核发送资源不接收事件。请在临时监听资源上配置转发。',
   PLUGIN_COMPOSER_RESELECT: '本人复核发送资源已变化。请重新检测，并勾选当前会话的发送资源。',
+  PLUGIN_DRIVER_RESOURCE: '此能力需要符合权限要求的会话绑定。请打开目标会话并重新检测。',
   PLUGIN_NO_ROLLBACK: '没有受信的历史版本可供回滚。请安装所需的已签名版本。',
   PLUGIN_SOURCE_CHANGED: '插件包在安装过程中发生变化。请重新选择并安装已签名的插件包。',
   PLUGIN_APPROVAL_STALE: '待审批操作已失效或权限已撤销。请刷新列表。',
@@ -294,7 +313,13 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   let instances = new Map(), drafts = new Map(), unavailable = new Map(), transitioning = false, error
   let revision = 0, failedClosed = false
   const instanceId = randomUUID()
-  const policyStamp = () => available() ? instanceId + '/' + revision : null
+  const policyStamp = () => {
+    if (!available()) return null
+    // The bridge also compares this stamp after the Remote scope check, which can outlast a local grant.
+    const at = now()
+    const expired = policy.grants.filter(grant => grant.expiresAt && Date.parse(grant.expiresAt) <= at).length
+    return `${instanceId}/${revision}/${expired}`
+  }
   let policyLifetime = new AbortController()
   let mutations = Promise.resolve()
   const available = () => !stopped && enabled() && !transitioning && !failedClosed
@@ -343,19 +368,50 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   const restrictedScopes = (item, kind, scopes) => scopes.every(scope =>
     item.manifest.tools.some(tool => tool.scope === scope && restrictedTool(kind, item.manifest.id, tool)))
+  function driverResourceTool(item, declaration) {
+    if (!isV2(item.manifest)) return false
+    const key = item.manifest.id
+    return declaration.scope.startsWith(driverPrefix) || declaration.name === executeTool(key) ||
+      declaration.prepares === executeTool(key) || declaration.name === `${key}_send_text_to`
+  }
   function resourceAllows(item, tool, accountId, resourceId) {
-    if (!hasResources(item.manifest)) return true
+    const declaration = item.manifest.tools.find(spec => spec.name === tool.name)
+    if (!declaration || !validToolDeclaration(item, declaration)) return false
+    const driver = driverResourceTool(item, declaration)
+    if (!hasResources(item.manifest)) return !driver
     const binding = bindingFor(policy, item.manifest.id, accountId, resourceId)
     if (!binding) return false
+    if (driver) {
+      if (binding.readOnly) {
+        const operation = declaration.scope.slice(driverPrefix.length)
+        return snapshotDriverScopes.has(declaration.scope) && readTool(declaration) &&
+          declaration.name === `${item.manifest.id}_${operation.replaceAll('.', '_')}`
+      }
+      return !restrictedKind(binding.kind)
+    }
     if (!binding.readOnly && !restrictedKind(binding.kind)) return true
-    const declaration = item.manifest.tools.find(spec => spec.name === tool.name)
     return binding.readOnly ? readTool(declaration) : restrictedTool(binding.kind, item.manifest.id, declaration)
   }
   const receives = (settings, item, { accountId, chatId, name }) => !hasResources(item?.manifest) ||
     bindingReceives(bindingFor(settings, item.manifest.id, accountId, chatId), name)
   const instanceTools = (item, peer) => item.tools.filter(t => (t.effect !== 'write' || declaredWrite(item, t.name)) && policy.grants.some(g =>
     g.peerId === peer && g.pluginId === item.manifest.id && resourceAllows(item, t, g.accountId, g.chatId) &&
-    (!g.expiresAt || Date.parse(g.expiresAt) > now()) && g.scopes.includes(t.scope)))
+    (!g.expiresAt || Date.parse(g.expiresAt) > now()) && g.scopes.includes(t.scope) &&
+    (!isV2(item.manifest) || t.name !== executeTool(item.manifest.id) || item.manifest.tools.some(spec =>
+      g.scopes.includes(spec.scope) && driverOperation(item.manifest.id, spec)))))
+  const grantedScope = (item, peer, { accountId, resourceId }, scope) => policy.grants.some(g =>
+    g.peerId === peer && g.pluginId === item.manifest.id && g.accountId === accountId && g.chatId === resourceId &&
+    g.scopes.includes(scope) && (!g.expiresAt || Date.parse(g.expiresAt) > now()))
+  function inspectAccess(item, peer, address, args) {
+    const { operation, arguments: details } = args
+    if (!operationName(operation) || !Object.keys(args).every(key => addressFields.has(key) || ['operation', 'arguments'].includes(key))) return false
+    if (details !== undefined && (!obj(details) || Object.keys(details).some(key => addressFields.has(key) &&
+        details[key] !== (key === 'account_id' ? address.accountId : address.resourceId)))) return false
+    const scope = operation === 'send.text_to' ? 'message.prepare' : `${driverPrefix}${operation}`
+    const name = `${item.manifest.id}_${operation.replaceAll('.', '_')}`
+    const declaration = item.manifest.tools.find(tool => tool.name === name && tool.scope === scope)
+    return !!declaration && resourceAllows(item, declaration, address.accountId, address.resourceId) && grantedScope(item, peer, address, scope)
+  }
   function allowed(item, peer, name, args) {
     const tool = item?.tools.find(t => t.name === name)
     if (!available() || !item || instances.get(item.manifest.id) !== item || !tool || !id(peer)) return undefined
@@ -366,10 +422,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       const extra = binding.kind === composerKind ? composerFields[tool.scope] : undefined
       if (!Object.keys(args).every(key => addressFields.has(key) || key === extra)) return undefined
     }
-    const granted = policy.grants.some(g => g.peerId === peer && g.pluginId === item.manifest.id &&
-      g.accountId === address.accountId && g.chatId === address.resourceId && g.scopes.includes(tool.scope) &&
-      (!g.expiresAt || Date.parse(g.expiresAt) > now()))
-    return granted ? { tool, address } : undefined
+    if (isV2(item.manifest) && tool.scope === 'driver.inspect' && !inspectAccess(item, peer, address, args)) return undefined
+    return grantedScope(item, peer, address, tool.scope) ? { tool, address } : undefined
   }
   function allowedEvent(item, event) {
     if (!isV2(item.manifest)) return event
@@ -573,33 +627,95 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     for (const [key, d] of drafts) if (d.until <= now()) drafts.delete(key)
   }
   const publicDraft = d => ({ id: d.id, pluginId: d.pluginId, peerId: d.peerId, accountId: d.accountId,
-    chatId: d.chatId, ...(d.modern && { tool: d.name, resourceId: d.chatId }), text: d.text, expiresAt: new Date(d.until).toISOString() })
+    chatId: d.chatId, ...(d.modern && { tool: d.driver?.name ?? d.name, resourceId: d.chatId }),
+    ...(d.driver && { operation: d.driver.operation }), text: d.text, expiresAt: new Date(d.until).toISOString() })
   const draftBinding = draft => digest([draft.challenge, publicDraft(draft)])
+  function draftAuthorized(item, d) {
+    const access = allowed(item, d.peerId, d.name, d.args)
+    if (!access) return false
+    if (!d.driver) return !isV2(item.manifest) || d.name !== executeTool(item.manifest.id)
+    const source = item.manifest.tools.find(tool => tool.name === d.driver.name)
+    return driverOperation(item.manifest.id, source) === d.driver.operation && source?.scope === d.driver.scope &&
+      grantedScope(item, d.peerId, access.address, d.driver.scope)
+  }
   function getDraft(key) {
     expire()
     const d = drafts.get(key)
-    if (!d?.pending || !available() || !allowed(instances.get(d.pluginId), d.peerId, d.name, d.args)) throw pluginOwnerError('PLUGIN_APPROVAL_STALE')
+    if (!d?.pending || !draftAuthorized(instances.get(d.pluginId), d)) throw pluginOwnerError('PLUGIN_APPROVAL_STALE')
     return d
   }
   function declaredWrite(item, name) {
-    return item.manifest.tools.find(tool => tool.name === name && tool.effect === 'write' &&
-      (!isV2(item.manifest) || tool.approval === 'draft'))
+    const tool = item.manifest.tools.find(tool => tool.name === name && tool.effect === 'write')
+    if (!tool || !isV2(item.manifest)) return tool
+    if (tool.approval !== 'draft') return undefined
+    if (name === executeTool(item.manifest.id) || tool.scope.startsWith(driverPrefix)) {
+      return name === executeTool(item.manifest.id) && tool.scope === executeScope ? tool : undefined
+    }
+    return tool
   }
-  async function invoke(item, peer, name, args, requestId, approved = false) {
+  function validToolDeclaration(item, tool) {
+    if (!isV2(item.manifest)) return true
+    const key = item.manifest.id
+    if (tool.name === executeTool(key) || tool.scope === executeScope || tool.effect === 'write' && tool.scope.startsWith(driverPrefix)) {
+      return !!declaredWrite(item, tool.name)
+    }
+    if (tool.scope === 'driver.inspect' || tool.name === `${key}_driver_inspect`) {
+      return tool.name === `${key}_driver_inspect` && tool.scope === 'driver.inspect' && readTool(tool)
+    }
+    if (tool.scope === 'driver.artifact' || tool.name === `${key}_artifact`) {
+      return tool.name === `${key}_artifact` && tool.scope === 'driver.artifact' && readTool(tool)
+    }
+    if (tool.name === `${key}_send_text_to`) {
+      return tool.effect === 'read' && tool.scope === 'message.prepare' && tool.prepares === `${key}_send_message` &&
+        !!declaredWrite(item, tool.prepares)
+    }
+    if (tool.prepares === executeTool(key) || tool.prepares && tool.scope.startsWith(driverPrefix)) {
+      return !!driverOperation(key, tool) && !!declaredWrite(item, executeTool(key))
+    }
+    return true
+  }
+  function commandReceipt(item, peer, address, operationId, result, content) {
+    // The native gateway can send the same data as structured content and text. Use exactly one receipt.
+    let receipt = result.structuredContent
+    if (!obj(receipt)) {
+      try { receipt = JSON.parse(content[0]?.text) } catch { /* Reject unrecognized status responses below. */ }
+    }
+    check(obj(receipt), '插件没有返回有效的操作回执')
+    if (!Object.hasOwn(receipt, 'driver_output')) return toolText(receipt).content
+
+    if (!id(operationId) || receipt.operation_id !== operationId) throw pluginOwnerError('OPERATION_UNAVAILABLE')
+    const operation = receipt.driver_output?.operation
+    const key = item.manifest.id
+    const source = operationName(operation) && item.manifest.tools.find(tool =>
+      tool.scope === `${driverPrefix}${operation}` && driverOperation(key, tool) === operation)
+    if (!result.isError && source &&
+        resourceAllows(item, source, address.accountId, address.resourceId) && grantedScope(item, peer, address, source.scope)) {
+      return toolText(receipt).content
+    }
+    const status = Object.fromEntries(['operation_id', 'status', 'no_resend', 'reason', 'gateway_status', 'ok', 'code']
+      .filter(key => Object.hasOwn(receipt, key) && ['boolean', 'string'].includes(typeof receipt[key]))
+      .map(key => [key, receipt[key]]))
+    return toolText(status).content
+  }
+  async function invoke(item, peer, name, args, requestId, approvedDraft) {
+    const approved = !!approvedDraft
     const access = allowed(item, peer, name, args)
     check(access, denied)
     const { tool, address } = access
     const { accountId, resourceId } = address
     const key = item.manifest.id
+    const declaration = item.manifest.tools.find(spec => spec.name === name)
     const auditMeta = { pluginId: key, peer: digest(peer), tool: name, resource: digest([accountId, resourceId]) }
     if (tool.effect === 'write') check(declaredWrite(item, name), denied)
+    if (approved) check(draftAuthorized(item, approvedDraft), denied)
     if (tool.effect === 'write' && !approved) {
       // Untrusted requests can request a preview; a device call can never approve itself.
       expire()
       const d = drafts.get(args.operation_id)
       const fields = ['operation_id', 'account_id', 'chat_id', ...(isV2(item.manifest) ? ['resource_id'] : [])]
       check(d && d.pluginId === key && d.peerId === peer && name === d.name &&
-        accountId === d.accountId && resourceId === d.chatId && Object.keys(args).every(field => fields.includes(field)), '请先生成当前账号和会话的草稿')
+        accountId === d.accountId && resourceId === d.chatId && Object.keys(args).every(field => fields.includes(field)) &&
+        draftAuthorized(item, d), '请先生成当前账号和会话的操作预览')
       if (!d.pending) {
         d.pending = true
         d.until = Math.min(d.until, now() + 120_000)
@@ -611,28 +727,38 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const signal = AbortSignal.any([item.stop.signal, policyLifetime.signal])
     const ownerHandoff = approved && tool.effect === 'write' && bindingFor(policy, key, accountId, resourceId)?.kind === composerKind
     const result = await item.runner.call(name, resourceArgs(item, tool, args, address), { caller: peer, approved, requestId, signal, ownerHandoff })
-    check(began === revision && allowed(item, peer, name, args), denied)
+    check(began === revision && allowed(item, peer, name, args) && (!approved || draftAuthorized(item, approvedDraft)), denied)
     check(Buffer.byteLength(JSON.stringify(result)) <= 3_500_000, '响应过大，请缩小查询范围')
+    const modern = isV2(item.manifest)
     // Never return arbitrary plugin _meta to a controller (task invitations, handoff tickets, etc.).
-    const content = result.content?.filter(c => c.type === 'text' && typeof c.text === 'string').map(c => ({type:'text',text:c.text})) ?? []
-    if (!content.length && result.structuredContent) content.push({ type:'text', text:JSON.stringify(result.structuredContent) })
+    let content = result.content?.filter(c => c.type === 'text' && typeof c.text === 'string').map(c => ({type:'text',text:c.text})) ?? []
+    if (modern && name === `${key}_get_command_status`) {
+      content = commandReceipt(item, peer, address, args.operation_id, result, content)
+    } else if (!content.length && result.structuredContent) {
+      content.push({ type:'text', text:JSON.stringify(result.structuredContent) })
+    }
     check(content.length > 0, '插件没有返回文本结果')
-    const prepares = isV2(item.manifest)
-      ? item.manifest.tools.find(definition => definition.name === name)?.prepares
-      : (name === key + '_prepare_text' ? key + '_send_message' : undefined)
+    const prepares = modern ? declaration?.prepares : (name === key + '_prepare_text' ? key + '_send_message' : undefined)
     if (!result.isError && prepares && tool.effect === 'read') {
       check(declaredWrite(item, prepares), denied)
       expire()
-      const structuredPreview = isV2(item.manifest) && obj(result.structuredContent) ? result.structuredContent : undefined
+      const structuredPreview = modern && obj(result.structuredContent) ? result.structuredContent : undefined
       const preview = structuredPreview ?? JSON.parse(content[0].text)
       const previewAddress = callAddress(item, preview)
-      check(id(preview.operation_id) && !drafts.has(preview.operation_id) && drafts.size < 128 &&
-        previewAddress?.accountId === accountId && previewAddress.resourceId === resourceId &&
-        typeof args.text === 'string' && preview.text === args.text && args.text.trim() && args.text.length <= 4096, '预览与原请求不一致')
+      check(id(preview?.operation_id) && !drafts.has(preview.operation_id) && drafts.size < 128 &&
+        previewAddress?.accountId === accountId && previewAddress.resourceId === resourceId, '预览与原请求不一致')
+      const operation = modern ? driverOperation(key, declaration) : undefined
+      if (operation) {
+        check(preview.chat_id === resourceId && preview.operation === operation, '预览与签名操作不一致')
+        if (!approvalSummary(preview.text)) throw pluginOwnerError('PLUGIN_APPROVAL_TEXT')
+      } else {
+        check(typeof args.text === 'string' && preview.text === args.text && args.text.trim() && args.text.length <= 4096, '预览与原请求不一致')
+      }
       drafts.set(preview.operation_id, { id: preview.operation_id, pluginId: key, name: prepares, peerId: peer,
-        accountId, chatId: resourceId, modern: isV2(item.manifest), text: args.text, pending: false, until: now() + 15 * 60_000,
+        accountId, chatId: resourceId, modern, text: preview.text, pending: false, until: now() + 15 * 60_000,
+        ...(operation && { driver:{ operation, name, scope:declaration.scope } }),
         challenge: randomUUID(),
-        args: { operation_id: preview.operation_id, account_id: accountId, [isV2(item.manifest) ? 'resource_id' : 'chat_id']: resourceId } })
+        args: { operation_id: preview.operation_id, account_id: accountId, [modern ? 'resource_id' : 'chat_id']: resourceId } })
       if (structuredPreview) content[0] = { type:'text', text:JSON.stringify(structuredPreview) }
     }
     audit(approved ? 'write.returned' : 'tool.returned', { ...auditMeta, isError: !!result.isError })
@@ -677,7 +803,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     }))
     for (const [id, reason] of unavailable) plugins.push({ id, enabled:false, state:'unavailable', canRollback:canRollback(id), problem:pluginOwnerHint(reason) })
     return { running:available(), plugins, grants:policy.grants, rules:policy.rules, targets:policy.targets.map(({id,type}) => ({id,type})),
-    pending:[...drafts.values()].filter(d => d.pending).map(publicDraft),
+      pending:[...drafts.values()].filter(d => d.pending && (!d.driver || draftAuthorized(instances.get(d.pluginId), d))).map(publicDraft),
     diagnostics:{ ...(error && { error }), events:await destinations?.status() } }
   }
   function canRollback(key) {
@@ -690,7 +816,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const composer = bindingFor(policy, d.pluginId, d.accountId, d.chatId)?.kind === composerKind
     drafts.delete(id)
     audit('approval.accepted', { id, pluginId:d.pluginId })
-    const result = await invoke(instances.get(d.pluginId),d.peerId,d.name,d.args,id,true)
+    const result = await invoke(instances.get(d.pluginId),d.peerId,d.name,d.args,id,d)
     let status
     try { status = JSON.parse(result.content[0].text) } catch { /* A composer receipt must identify the original operation. */ }
     if (result.isError && ['TARGET_NOT_VISIBLE', 'BINDING_REQUIRED', 'OPERATION_UNAVAILABLE'].includes(status?.code)) throw pluginOwnerError(status.code)
@@ -701,7 +827,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         'owner_composer_unavailable','owner_action_cancelled','owner_focus_timeout'].includes(status.reason)
       return { ...result, approvalStatus:status.status, ...(reason && { approvalReason:status.reason }) }
     }
-    return composer ? { ...result, approvalStatus:'unknown' } : result
+    return composer || d.driver ? { ...result, approvalStatus:'unknown' } : result
   }
   function preview(key) {
     const draft = getDraft(key)
@@ -844,9 +970,14 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           next.grants = next.grants.filter(g => !same(g,params))
           if (action === 'grant') {
             const item = instances.get(key)
-            check(item && Array.isArray(params.scopes) && params.scopes.every(s => item.manifest.tools.some(t => t.scope === s)), '未声明的插件权限')
+            check(item && Array.isArray(params.scopes) && params.scopes.every(scope =>
+              item.manifest.tools.some(tool => tool.scope === scope && validToolDeclaration(item, tool))), '未声明的插件权限')
             if (!bound(item, params.accountId, params.chatId)) throw pluginOwnerError('PLUGIN_BIND_FIRST')
             const binding = bindingFor(policy, key, params.accountId, params.chatId)
+            if (isV2(item.manifest) && params.scopes.some(scope => scope.startsWith(driverPrefix) &&
+                !item.manifest.tools.some(tool => tool.scope === scope && resourceAllows(item, tool, params.accountId, params.chatId)))) {
+              throw pluginOwnerError('PLUGIN_DRIVER_RESOURCE')
+            }
             if (binding?.readOnly &&
                 !params.scopes.every(scope => item.manifest.tools.some(tool => tool.scope === scope && readTool(tool)))) {
               throw pluginOwnerError('APP_WINDOW_READ_ONLY')
