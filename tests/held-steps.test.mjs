@@ -38,7 +38,7 @@ test('电脑策略：只认签名对的答复，第一次见到的钥匙固定�
   assert.equal(again.value('command.each'), 'confirm', 'kept on disk')
 })
 
-test('本人确认：推到账号上，在任何一台电脑的「权限」或网页点同意或拒绝；本机弹通知；两分钟没人答复就不做；没连上服务器直接拒绝', async () => {
+test('本人确认：推到账号上，在网页的「权限」里同意或拒绝；本机弹通知、打开浏览器；到时没人答复就不做；没连上服务器直接拒绝', async () => {
   const calls = []
   let decision = 'pending'
   const fetch = async (url, init = {}) => {
@@ -61,7 +61,7 @@ test('本人确认：推到账号上，在任何一台电脑的「权限」或�
   decision = 'denied'
   await assert.rejects(confirm({ kind: 'agent.new', title: '新 Agent' }), error => error.code === 'NOT_CONFIRMED' && error.refused === true && /拒绝.*MacBook/.test(error.message))
   decision = 'pending'
-  await assert.rejects(confirm({ kind: 'conventions.change', title: 'Codex 想在账号记事本里新增一条' }), error => error.refused !== true && /没有在两分钟内确认/.test(error.message))
+  await assert.rejects(confirm({ kind: 'conventions.change', title: 'Codex 想在账号记事本里新增一条' }), error => error.refused !== true && error.expired === true && /没有在 \d+ 分钟内确认/.test(error.message))
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.ok(calls.includes('DELETE /api/v1/device/confirmations/00000000-0000-4000-8000-000000000001'), 'an unanswered one leaves the account\'s list')
   // Answered another way meanwhile (the notebook window): it stops asking.
@@ -74,4 +74,19 @@ test('本人确认：推到账号上，在任何一台电脑的「权限」或�
   await assert.rejects(nowhere({ kind: 'command.each', title: 'x' }), error => error.code === 'NOT_CONFIRMED')
   const old = createConfirm({ server: () => 'https://remote.example', token: async () => 'x', fetch: async () => Response.json({ error: { code: 'INVALID_MESSAGE' } }, { status: 400 }) })
   await assert.rejects(old({ kind: 'ssh.deploy', title: 'x' }), /没能把请求推给你/)
+  // One asked before a restart is waited for again, not asked twice; gone from the Server, the caller is told (GONE).
+  const seen = []
+  const again = createConfirm({ server: () => 'https://remote.example', token: async () => 'host', here: step => seen.push(step), waitMs: 300,
+    fetch: async (url, init = {}) => {
+      const { pathname } = new URL(url)
+      if (init.method === 'POST') { seen.push('POST'); return Response.json({ id: '00000000-0000-4000-8000-000000000009', expiresAt: Date.now() + 1000 }) }
+      if (pathname.endsWith('0000000000aa')) return Response.json({ error: { code: 'CONFIRMATION_NOT_FOUND' } }, { status: 404 })
+      return Response.json({ status: 'allowed', by: '网页' })
+    } })
+  const asked = []
+  assert.deepEqual(await again({ kind: 'conventions.change', title: 'x', asked: '00000000-0000-4000-8000-000000000001' }), { allowed: true, by: '网页' })
+  assert.deepEqual(seen, [], 'neither asked again nor told again')
+  await assert.rejects(again({ kind: 'conventions.change', title: 'x', asked: '00000000-0000-4000-8000-0000000000aa' }), error => error.code === 'GONE')
+  assert.deepEqual(await again({ kind: 'conventions.change', title: 'x', onAsked: id => asked.push(id) }), { allowed: true, by: '网页' })
+  assert.deepEqual(asked, ['00000000-0000-4000-8000-000000000009'])
 })

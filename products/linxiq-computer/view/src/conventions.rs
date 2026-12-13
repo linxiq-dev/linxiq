@@ -1,7 +1,7 @@
 //! The account notebook (账号记事本, conventions-window.js; the usage conventions merged into it): what the person wants
 //! all their AIs to know — general preferences, which task goes where, their servers, what each computer and browser is
 //! for — and the Agents' proposals waiting for the person. Changes made here are the person's (an Agent cannot operate
-//! linxiq's windows); an Agent's proposal is also asked on the account, where they allow it with a click.
+//! linxiq's windows); an Agent's proposal is answered on the web, signed in (this window approves nothing).
 use crate::manage::{divider, feedback, line};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette, Tone};
 use crate::stream::emit;
@@ -56,11 +56,11 @@ impl Conventions {
                 });
             });
             let hint = if !can { "这台电脑上只能查看。" }
-                else { "你所有的 AI 连上灵栖时都会读到这里记的共识，包括你登记的服务器（地址、端口、用户名，不记密码和钥匙）。只有你能在这里修改；Agent 的提议会推到你的账号上，在「权限」或这里点确认才生效。" };
+                else { "你所有的 AI 连上灵栖时都会读到这里记的共识，包括你登记的服务器（地址、端口、用户名，不记密码和钥匙）。只有你能在这里修改；Agent 的提议要你在浏览器打开的网页「权限」里同意才生效。" };
             ui.label(RichText::new(hint).weak().size(12.0));
 
             if !proposals.is_empty() {
-                panel::section(ui, &format!("待你确认（{}）", proposals.len()));
+                panel::section(ui, &format!("待你确认（{}）· 在网页的「权限」里同意或拒绝", proposals.len()));
                 panel::card(ui, true, |ui| {
                     for (index, proposal) in proposals.iter().enumerate() {
                         if index > 0 { divider(ui); }
@@ -76,9 +76,7 @@ impl Conventions {
                                 }
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let id = proposal["id"].clone();
-                                if panel::device_action(ui, Icon::Check, "确认", ActionTone::Primary, can && !busy).clicked() { send = Some(json!({ "type": "decide", "id": id, "approve": true })); }
-                                if panel::link_action(ui, "拒绝", ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "decide", "id": id, "approve": false })); }
+                                if panel::device_action(ui, Icon::Browser, "在浏览器里确认", ActionTone::Primary, !busy).clicked() { send = Some(json!({ "type": "approvals" })); }
                             });
                         });
                     }

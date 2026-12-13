@@ -243,7 +243,7 @@ impl Manage {
                     ui.label(RichText::new("本人确认").color(colors.ink).size(15.0).strong());
                 });
                 ui.add_space(4.0);
-                ui.label(RichText::new("要你本人确认的事（Agent 改账号记事本、远程协助、每条远程命令等）会推到你的账号上：在这里的「权限」、其他电脑的灵栖或网页上点“同意”就行，不用触控 ID 或 Windows Hello。").weak());
+                ui.label(RichText::new("要你本人确认的事（Agent 改账号记事本、远程协助、每条远程命令等）会推到你的账号上：电脑会弹通知，并在浏览器里打开网页的「权限」页，你在网页上登录后点“同意”或“拒绝”。灵栖客户端本身不做审批，也不用触控 ID 或 Windows Hello。").weak());
                 ui.add_space(4.0);
                 ui.label(RichText::new("以后接入灵栖 App，可以直接在手机上一键确认。").weak().size(12.0));
             });
@@ -741,7 +741,7 @@ impl Manage {
         let (agents, connectors, shared, suspended, computers, activity) = (list("agents"), list("connectors"), list("shared"), list("suspended"), list("computers"), list("activity"));
         self.heading(ui, &format!("{} 个 Agent · {} 个云端连接器 · {} 个分享出去的服务 · {} 项已停用", agents.len(), connectors.len(), shared.len(), suspended.len()), busy);
 
-        // Steps a computer holds for the person (confirm.js): answered here with one click.
+        // Steps a computer holds for the person (confirm.js): answered on the web, signed in (this window approves nothing).
         let waiting = list("waiting");
         if !waiting.is_empty() {
             section(ui, "等你确认");
@@ -757,11 +757,8 @@ impl Manage {
                         ui.label(RichText::new(detail).weak().size(12.5));
                     }
                     ui.horizontal(|ui| {
-                        if panel::device_action(ui, Icon::Check, "同意", ActionTone::Primary, !busy).clicked() {
-                            self.send(json!({ "type": "answer", "id": id, "allow": true }));
-                        }
-                        if panel::link_action(ui, "拒绝", ActionTone::Destructive, !busy).clicked() {
-                            self.send(json!({ "type": "answer", "id": id, "allow": false }));
+                        if panel::device_action(ui, Icon::Browser, "在浏览器里确认", ActionTone::Primary, !busy).clicked() {
+                            self.send(json!({ "type": "approvals", "id": id }));
                         }
                     });
                 });
@@ -783,7 +780,7 @@ impl Manage {
                     panel::chip(ui, "逐项改过", Tone::Neutral);
                 }
             });
-            ui.label(RichText::new("逐项设置在“安全增强”和网页的“安全”页。收紧马上生效，放宽要本人确认。").weak().size(12.0));
+            ui.label(RichText::new("逐项设置在网页的“安全”页。收紧马上生效。").weak().size(12.0));
         });
 
         section(ui, "Agent");

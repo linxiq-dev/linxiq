@@ -61,7 +61,7 @@ const BROWSER_FALLBACK = { name: 'browser', description: 'Operate this browser t
   inputSchema: { type: 'object', properties: { session: { type: 'string' }, action: { type: 'string' }, url: { type: 'string' } }, required: ['session', 'action'] } }
 const CONVENTIONS = `${PREFIX}conventions`
 const CONVENTIONS_TOOL = { name: CONVENTIONS,
-  description: 'The account notebook of this linxiq account (账号记事本, which the usage conventions 使用约定 are part of): what the person wants all their AIs to know — general preferences, which computer or browser to use for which task, what each computer is for, and their servers (address, port, user name, what each is for: use them with your own ssh; the notebook never holds a password or key). link_devices shows the main entries; read gives all, with IDs and the proposals waiting. Follow them; what your user says now goes first, and then propose updating the entry. propose suggests a change (add: scope and text; edit: id and the new text; remove: id) when your user states a habit or preference (以后…都…) or asks you to note something (a server, for example), with reason; the person is asked at once on their account and allows it in linxiq or a browser — it takes effect only then. Never put passwords, codes, keys or card numbers in it. scope: general (preferences), task (which task goes where), server (one server per entry), computer:<computer>, browser:<computer>/<browser>.',
+  description: 'The account notebook of this linxiq account (账号记事本, which the usage conventions 使用约定 are part of): what the person wants all their AIs to know — general preferences, which computer or browser to use for which task, what each computer is for, and their servers (address, port, user name, what each is for: use them with your own ssh; the notebook never holds a password or key). link_devices shows the main entries; read gives all, with IDs and the proposals waiting. Follow them; what your user says now goes first, and then propose updating the entry. propose suggests a change (add: scope and text; edit: id and the new text; remove: id) when your user states a habit or preference (以后…都…) or asks you to note something (a server, for example), with reason; the person is asked at once on their account and allows it on the web (the 权限 page opens in their browser) — it takes effect only then. Never put passwords, codes, keys or card numbers in it. scope: general (preferences), task (which task goes where), server (one server per entry), computer:<computer>, browser:<computer>/<browser>.',
   inputSchema: { type: 'object', properties: {
     action: { type: 'string', enum: ['read', 'propose'] },
     scope: { type: 'string', description: 'general | task | server | computer:<computer> | browser:<computer>/<browser>' },
@@ -490,7 +490,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         : 'No linxiq device is online in this account.'
       const conventionsText = brief && (brief.text || brief.pending) ? [`\n账号记事本 (the account notebook, from ${source.name}; follow it, what your user says now goes first):`,
         ...(brief.text ? [brief.text] : []), ...(brief.more ? [`(${brief.more} more: ${CONVENTIONS} read)`] : []),
-        ...(brief.pending ? [`${brief.pending} proposal(s) wait for the person to allow (linxiq 账号记事本, or 权限).`] : [])].join('\n') : ''
+        ...(brief.pending ? [`${brief.pending} proposal(s) wait for the person to allow on the web (权限).`] : [])].join('\n') : ''
       // Jev may have been turned on or off here since the tools were listed.
       toolsChanged()
       return { content: [{ type: 'text', text: `${text}${conventionsText}${jev ? `\n${jevLine()}` : ''}` }] }
@@ -537,7 +537,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       }
       catalog.at = 0
       const textOut = reply?.outcome === 'approved' ? `The person approved it; the entry is in effect: ${reply.entry?.scope}: ${reply.entry?.text}`
-        : `Proposed; the person is asked on their account and it takes effect once they allow it (linxiq 权限 or 账号记事本, or the web). Tell your user.`
+        : `Proposed; the person is asked on their account (the web's 权限 page opens in their browser) and it takes effect once they allow it there. Tell your user.`
       return { content: [{ type: 'text', text: textOut }] }
     }
     if (name === BROWSER_PROFILES && controller.browserProfiles) {

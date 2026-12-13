@@ -1,16 +1,17 @@
 /**
  * The 账号记事本 page of the device panel (conventions.js; the usage conventions merged into it): the account notebook,
  * the Agents' proposals waiting, and the person's changes. This window is the person's (an Agent cannot operate it):
- * saving, removing and approving here take effect at once, with no Touch ID or Windows Hello (since 2026-12-13).
+ * saving and removing here take effect at once. Proposals are answered on the web, signed in (OAuth: since 2026-12-13
+ * linxiq's own windows approve nothing): `approvals` opens the web's 权限 page in the browser.
  *
- *   view → here    { type: 'refresh' } | { type: 'save', scope, text } | { type: 'remove', id } | { type: 'decide', id, approve }
+ *   view → here    { type: 'refresh' } | { type: 'save', scope, text } | { type: 'remove', id } | { type: 'approvals' }
  *   here → view    { type: 'state', entries, proposals, canApprove, computer, busy?, notice?, error? }
  */
 
 /**
- * @param {{ view: () => object, save: (request: object) => Promise<object>, decide: (request: object) => Promise<object>, log?: (line: string) => void }} options
+ * @param {{ view: () => object, save: (request: object) => Promise<object>, approvals: () => string | undefined, log?: (line: string) => void }} options
  */
-export function createConventionsPage({ view, save, decide, log = () => {} }) {
+export function createConventionsPage({ view, save, approvals, log = () => {} }) {
   let busy = null, notice, error
 
   function open(send) {
@@ -33,7 +34,11 @@ export function createConventionsPage({ view, save, decide, log = () => {} }) {
       const confirming = '正在处理…'
       if (m?.type === 'save' && typeof m.scope === 'string' && typeof m.text === 'string') await run(confirming, () => save({ scope: m.scope, text: m.text }), () => '已保存，会同步到账号里的其他电脑')
       else if (m?.type === 'remove' && typeof m.id === 'string') await run(confirming, () => save({ id: m.id, remove: true }), () => '已删除')
-      else if (m?.type === 'decide' && typeof m.id === 'string') await run(m.approve ? confirming : '正在处理…', () => decide({ id: m.id, approve: m.approve === true }), result => result.outcome === 'approved' ? '已确认，提议生效' : '已拒绝这条提议')
+      else if (m?.type === 'approvals') {
+        const url = approvals()
+        notice = url ? `已在浏览器里打开「权限」：${url}，在那里同意或拒绝` : undefined; error = url ? undefined : '还没登录灵栖服务器'
+        refresh()
+      }
     }
     refresh()
     return { handle, refresh }

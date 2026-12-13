@@ -8,7 +8,8 @@
 import { activityText, actorText } from './activity-text.js'
 
 const TEXT = {
-  AUTH_INVALID: '密码不正确',
+  // Refused credentials: this computer's sign-in (a password is checked only when one is typed: unlock).
+  AUTH_INVALID: '灵栖登录已失效，请重新登录这台电脑',
   ACCOUNT_AUTH_REQUIRED: '需要确认账号密码',
   ACCOUNT_DISABLED: '这个账号已停用',
   RATE_LIMITED: '操作太频繁，请稍后再试',
@@ -100,7 +101,7 @@ const permissionsOf = m => m?.mode === 'control'
  *           self?: () => string | undefined, fetch?: typeof fetch, log?: (line: string) => void, now?: () => number,
  *           open?: (url: string) => void, approvals?: ReturnType<import('./service-sharing.js').createServiceSharing> }} options
  */
-export function createAccountManage({ server, account, deviceToken, self = () => undefined, fetch: request = fetch, log = () => {}, now = Date.now, open, approvals }) {
+export function createAccountManage({ server, account, deviceToken, self = () => undefined, fetch: request = fetch, log = () => {}, now = Date.now, open, approvals, approvalsUrl = () => undefined }) {
   /** The account session for changes: { token, expiresAt, server, account }. */
   let session
   /** The Server's sign-in and signup methods (GET /api/v1/auth/methods), read now and then. */
@@ -248,7 +249,7 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
                 if (pending) { pending = undefined; error = 'Remote 没有接受刚确认的账号会话，请稍后再试'; publish() }
               } else publish()
             }
-            catch (problem) { busy = null; error = problem?.code === 'AUTH_INVALID' ? TEXT.AUTH_INVALID : message(problem); publish() }
+            catch (problem) { busy = null; error = problem?.code === 'AUTH_INVALID' ? '账号密码不正确' : message(problem); publish() }
             return
           }
           if (Object.hasOwn(actions, m?.type)) await run(m)
@@ -396,9 +397,12 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
       workbench: `${new URL(server()).origin}/app/services`, history: `${new URL(server()).origin}/app/activity`,
     }
   }, {
-    answer: async m => {
-      await change(`/api/v1/account/confirmations/${encodeURIComponent(String(m.id ?? ''))}`, 'POST', { allow: m.allow === true })
-      return m.allow === true ? '已同意，那台电脑马上接着做' : '已拒绝'
+    // What waits for the person is answered on the web, signed in (OAuth): this page opens it, it approves nothing itself.
+    approvals: async () => {
+      const url = approvalsUrl()
+      if (!url) throw new Error('还没登录灵栖服务器')
+      open?.(url)
+      return `已在浏览器里打开「权限」：${url}，在那里同意或拒绝`
     },
     narrow: async m => {
       const scopes = m.scopes === null ? null : { devices: m.scopes?.devices === '*' ? '*' : [...(m.scopes?.devices ?? [])].map(String),

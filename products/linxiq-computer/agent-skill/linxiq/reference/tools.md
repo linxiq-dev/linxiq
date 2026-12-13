@@ -64,7 +64,7 @@ one (tray, 浏览器管理).
 The account notebook (账号记事本, with the usage conventions). `{ action: "read" }` — all its entries with their IDs,
 and the proposals waiting. `{ action: "propose", scope, text, reason }` (add), `{ action: "propose", id, text }` (edit),
 `{ action: "propose", id, remove: true }` (remove) — when your user states a habit or asks you to note something; the
-person is asked on their account at once and allows it with a click (linxiq's 权限, or the web) before it takes effect.
+person is asked on their account at once and allows it on the web (the 权限 page opens in their browser) before it takes effect.
 scope: `general`, `task`, `server` (one server per entry: address, port, user name, what it is for), `computer:<computer>`,
 `browser:<computer>/<browser>`. 1–1000 characters. No passwords, codes, keys or card numbers.
 

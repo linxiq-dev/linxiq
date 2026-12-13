@@ -87,7 +87,7 @@ test('查看用本机凭据；修改先要密码，确认后用账号会话补�
   assert.equal(remote.requests.some(r => r.key.startsWith('PUT')), false)
 
   await panel.handle({ type: 'unlock', password: 'wrong' })
-  assert.equal(states.at(-1).error, '密码不正确')
+  assert.equal(states.at(-1).error, '账号密码不正确')
   assert.deepEqual(states.at(-1).password, { action: 'share' })
 
   await panel.handle({ type: 'unlock', password: 'right-password' })
@@ -304,4 +304,23 @@ test('权限页：按电脑列出 Agent（收窄的写明范围）、连接器�
     ['DELETE', '/api/v1/oauth/grants/g1', undefined],
     ['POST', '/api/v1/account/devices/old/restore', {}],
   ])
+})
+
+test('权限页的等你确认：客户端不审批，“在浏览器里确认”只打开网页的「权限」', async () => {
+  const remote = server({ 'GET /api/v1/account/confirmations': () => [200, { items: [{ id: 'c1', title: 'Claude Code 想在账号记事本里新增一条', deviceName: 'MacBook', details: ['服务器：hk-relay'], expiresAt: Date.now() + 3600_000 }] }],
+    'GET /api/v1/account/policy': () => [200, { preset: 'recommended', canConfirm: false }] })
+  // Every other read of the page: nothing there.
+  const fetch = async (url, init = {}) => { const response = await remote.fetch(url, init); return response.status === 404 && (init.method ?? 'GET') === 'GET' ? new Response(JSON.stringify({ items: [] })) : response }
+  const opened = []
+  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device', fetch,
+    open: url => opened.push(url), approvalsUrl: () => `${SERVER}/app/access` })
+  const states = []
+  const panel = manage.permissions.open(state => states.push(state))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(states.at(-1).waiting[0].title, 'Claude Code 想在账号记事本里新增一条')
+  await panel.handle({ type: 'answer', id: 'c1', allow: true })
+  await panel.handle({ type: 'approvals', id: 'c1' })
+  assert.deepEqual(opened, [`${SERVER}/app/access`])
+  assert.match(states.at(-1).notice, /已在浏览器里打开「权限」/)
+  assert.equal(remote.requests.some(r => r.key.startsWith('POST /api/v1/account/confirmations')), false, 'nothing is answered from here')
 })

@@ -706,25 +706,54 @@ async function start() {
     }
     return conventionsState
   }
-  /** Proposals being asked on the account now (askProposal): answered in linxiq's window instead, the ask stops. */
+  /** Proposals being asked on the account now (askProposal). */
   const proposalAsks = new Map()
+  /** Which request on the Server each proposal of this computer is waiting on: asked again after a restart. */
+  const asksFile = join(home, 'notebook-asks.json')
+  const readAsks = () => { try { return JSON.parse(readFileSync(asksFile, 'utf8')) ?? {} } catch { return {} } }
+  const rememberAsk = (proposalId, id) => {
+    const asks = readAsks()
+    if (id) asks[proposalId] = id; else delete asks[proposalId]
+    try { writeFileAtomic(asksFile, JSON.stringify(asks) + '\n', 0o600) } catch (error) { console.warn(`notebook: ${error.message}`) }
+  }
   /**
-   * An Agent's proposal: the person is asked on the account at once (confirm.js: any of their computers' 权限, the web;
-   * a notification here). Allowed there, it is applied here; refused, it is dropped; no answer, it waits in the notebook.
+   * An Agent's proposal: the person is asked on the account at once (confirm.js: the web's 权限 page, in their browser;
+   * a notification here) and it waits there until they get to it (a day). Allowed, it is applied here; refused, it is
+   * dropped. Asked before (a restart) it is waited for again; gone from the Server (it restarted), it is asked again.
    */
   function askProposal(proposal) {
+    if (proposalAsks.has(proposal.id)) return
     const stop = new AbortController()
     proposalAsks.set(proposal.id, stop)
     const { kind, scope = '', text = '' } = proposal.change
     const what = kind === 'add' ? '新增' : kind === 'edit' ? '修改' : '删除'
     const where = SCOPE_NAMES[scope.split(':')[0]] ?? scope
-    void confirmStep({ kind: 'conventions.change', title: `${proposal.by} 想在账号记事本里${what}一条`, signal: stop.signal,
-      details: [`${where}${scope.includes(':') ? ` ${scope.slice(scope.indexOf(':') + 1)}` : ''}：${text}`, ...(proposal.reason ? [`理由（Agent 说的）：${proposal.reason}`] : [])] })
-      .then(() => conventions().decide(proposal.id, true), error => error.refused ? conventions().decide(proposal.id, false) : null)
-      .then(decided => { if (decided) control.audit({ at: new Date().toISOString(), event: `convention-proposal-${decided.outcome}`, proposal: proposal.id, by: 'account' }) })
+    const step = { kind: 'conventions.change', title: `${proposal.by} 想在账号记事本里${what}一条`, signal: stop.signal, waitMs: 24 * 3600_000,
+      details: [`${where}${scope.includes(':') ? ` ${scope.slice(scope.indexOf(':') + 1)}` : ''}：${text}`, ...(proposal.reason ? [`理由（Agent 说的）：${proposal.reason}`] : [])],
+      onAsked: id => rememberAsk(proposal.id, id) }
+    const earlier = readAsks()[proposal.id]
+    void confirmStep({ ...step, ...(earlier ? { asked: earlier } : {}) })
+      .catch(error => { if (error.code !== 'GONE') throw error; rememberAsk(proposal.id); return confirmStep(step) })
+      .then(() => conventions().decide(proposal.id, true), error => {
+        if (error.refused) return conventions().decide(proposal.id, false)
+        if (error.expired) rememberAsk(proposal.id)
+        return null
+      })
+      .then(decided => {
+        if (!decided) return
+        rememberAsk(proposal.id)
+        control.audit({ at: new Date().toISOString(), event: `convention-proposal-${decided.outcome}`, proposal: proposal.id, by: 'account' })
+      })
       .catch(error => { if (error.code !== 'NOT_FOUND') console.warn(`notebook: proposal ${proposal.id}: ${error.message}`) })
       .finally(() => proposalAsks.delete(proposal.id))
   }
+  /** This computer's proposals still waiting (after a restart, or a day without an answer): asked on the account again. */
+  const askPendingProposals = () => {
+    if (!runtime || !settings.server) return
+    for (const proposal of Object.values(conventions().doc.proposals ?? {})) if (proposal.from === settings.name) askProposal(proposal)
+  }
+  setTimeout(askPendingProposals, 25_000).unref?.()
+  setInterval(askPendingProposals, 10 * 60_000).unref?.()
   /** What Agents read first (link_devices): general preferences and tasks, the purposes, how many proposals wait. */
   const conventionsBrief = () => {
     const doc = conventions().doc
@@ -868,7 +897,7 @@ async function start() {
       const proposal = conventions().propose({ change, reason, by, from: settings.name })
       control.audit({ at: new Date().toISOString(), event: 'convention-proposed', proposal: proposal.id, by: proposal.by })
       askProposal(proposal)
-      return { outcome: 'pending', proposal, note: '已推给本人确认：在灵栖或网页的「权限」里同意后生效，也可以在灵栖的「账号记事本」里批准' }
+      return { outcome: 'pending', proposal, note: '已推给本人确认：本人在浏览器打开的网页「权限」里同意后生效' }
     },
   }
   const ownerAllows = peer => {
@@ -1037,7 +1066,7 @@ async function start() {
     recent: desktopRecents.get, onPresented: desktopRecents.record, localAddresses: iceAddresses })
   let accountPage, browsersPage, agentsPage
   const conventionsPage = createConventionsPage({ view: () => control.conventions.conventions(), save: request => control.conventions.conventionsSave(request),
-    decide: request => control.conventions.conventionsDecide(request), log: line => console.log(line) })
+    approvals: () => openApprovals(), log: line => console.log(line) })
   // SSH public keys (ssh-deploy.js): this computer's own key, deployed to a server with the password the person types
   // in linxiq's 部署公钥 page, here or on another of their computers (it comes over the end-to-end link, link.ssh).
   // As the person (the session host on a Windows service install): the key and ~/.ssh are theirs. linxiq is not in the
@@ -1196,7 +1225,7 @@ async function start() {
   const accountManage = createAccountManage({
     server: () => settings.server, account: () => settings.account ?? runtime?.hostStatus().account, self: () => hostId,
     deviceToken: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')),
-    log: line => console.log(line), open: url => openInBrowser(url), approvals: serviceSharing,
+    log: line => console.log(line), open: url => openInBrowser(url), approvals: serviceSharing, approvalsUrl: () => approvalsUrl(),
   })
   control.invitesAvailable = () => accountManage.invitesAvailable()
   control.servicesAvailable = () => accountManage.servicesAvailable()
@@ -1214,9 +1243,15 @@ async function start() {
   // computer's 权限 page opened, where they allow it with a click (no Touch ID or Windows Hello since 2026-12-13).
   const devicePolicy = createDevicePolicy({ home, server: () => runtime && settings.server ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
+  /** The web's 权限 page, where the person answers, in their browser (once a minute at most: several asked at once). */
+  let approvalsShownAt = 0
+  const approvalsUrl = () => { const base = remoteServer(); return base ? `${new URL(base).origin}/app/access` : undefined }
+  const openApprovals = () => { const url = approvalsUrl(); if (url && !LAB) openInBrowser(url); return url }
   const askHere = ({ title }) => {
-    showNotification('灵栖：有一步等你确认', `${title} · 在「权限」里点“同意”或“拒绝”`)
-    if (!LAB) void desktopWindow.show('permissions').catch(error => console.warn(`confirm: could not open 权限: ${error.message}`))
+    if (Date.now() - approvalsShownAt < 60_000) return
+    approvalsShownAt = Date.now()
+    showNotification('灵栖：有一项等你确认', `${title} · 在浏览器打开的「权限」页里同意或拒绝`)
+    openApprovals()
   }
   const confirmStep = createConfirm({ server: () => runtime && settings.server ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), here: askHere, log: line => console.log(line) })
