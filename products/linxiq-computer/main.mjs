@@ -204,6 +204,12 @@ const dshJevFile = () => { try { return jevConfigFile(jevEnvironment) } catch { 
 // The device tools keep drivers and settings under DSH_HOME; a runtime keeps them in its own home,
 // apart from any DSH on this computer.
 process.env.DSH_HOME = home
+// The desktop driver linxiq.app carries beside this runtime (macos/bundle.sh), as the Windows installer carries its
+// own: a Mac never lacks it, and it is always the version this runtime pins (computer/drivers.js).
+if (process.env.LINXIQ_BUNDLED_DRIVERS === undefined) {
+  const bundled = join(dirname(resolve(process.argv[1] ?? '.')), 'drivers')
+  if (existsSync(join(bundled, 'node_modules'))) process.env.LINXIQ_BUNDLED_DRIVERS = bundled
+}
 // The UIAccess desktop worker, when installed (Program Files, signed): the desktop driver runs in it so
 // the foreground lock does not refuse it and elevated windows can be driven (core/sdk/desktop/worker.mjs).
 if (process.platform === 'win32' && !LAB && !process.env.DSH_CUA_UIA) {
