@@ -499,9 +499,14 @@ async function base64(blob) {
   return btoa(binary)
 }
 
+/** The widest a marked screenshot is sent (pixels): a high-density screen's capture is two or three times wider. */
+const MARKED_WIDTH = 1600
+
 /**
  * A capture of the visible part (a data URL, `width` CSS pixels wide) as a JPEG (base64): cropped to `box` (CSS
- * pixels of the viewport) and with `marks` (boxes with their references) drawn on it.
+ * pixels of the viewport) and with `marks` (boxes with their references) drawn on it. With marks it is drawn at CSS
+ * pixels (at most MARKED_WIDTH wide), not the screen's own: the boxes and labels say what is there, the extra
+ * pixels of a high-density screen only make it larger (3584 pixels and 1.5 MB on a Retina MacBook).
  */
 async function edited(url, width, { box, marks } = {}) {
   const bitmap = await createImageBitmap(await (await fetch(url)).blob())
@@ -512,18 +517,22 @@ async function edited(url, width, { box, marks } = {}) {
     right = Math.min(bitmap.width, Math.ceil((box.x + box.width) * scale)); bottom = Math.min(bitmap.height, Math.ceil((box.y + box.height) * scale))
     if (right - left < 1 || bottom - top < 1) throw new Error('The element is not in view; take a snapshot again')
   }
-  const canvas = new OffscreenCanvas(right - left, bottom - top)
+  // Pixels of the image for one pixel of the capture, and for one CSS pixel of the page.
+  const shrink = marks?.length ? Math.min(1, 1 / scale, MARKED_WIDTH / (right - left)) : 1
+  const unit = scale * shrink
+  const canvas = new OffscreenCanvas(Math.max(1, Math.round((right - left) * shrink)), Math.max(1, Math.round((bottom - top) * shrink)))
   const context = canvas.getContext('2d')
-  context.drawImage(bitmap, left, top, right - left, bottom - top, 0, 0, right - left, bottom - top)
+  context.imageSmoothingQuality = 'high'
+  context.drawImage(bitmap, left, top, right - left, bottom - top, 0, 0, canvas.width, canvas.height)
   bitmap.close()
   if (marks?.length) {
-    const size = Math.max(10, Math.round(11 * scale))
+    const size = Math.max(10, Math.round(11 * unit))
     context.font = `bold ${size}px sans-serif`
-    context.lineWidth = Math.max(1, Math.round(1.5 * scale))
+    context.lineWidth = Math.max(1, Math.round(1.5 * unit))
     for (const mark of marks) {
-      const x = mark.x * scale, y = mark.y * scale, label = mark.ref
+      const x = mark.x * unit, y = mark.y * unit, label = mark.ref
       context.strokeStyle = '#e5484d'
-      context.strokeRect(x, y, mark.width * scale, mark.height * scale)
+      context.strokeRect(x, y, mark.width * unit, mark.height * unit)
       const labelWidth = context.measureText(label).width + size * 0.5
       const labelY = Math.max(0, y - size - 2)
       context.fillStyle = '#e5484d'
