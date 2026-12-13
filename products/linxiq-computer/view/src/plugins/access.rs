@@ -287,15 +287,23 @@ fn bound_accounts(data: &Value, routing: bool) -> Vec<BoundAccount> {
     let mut chat_labels = HashMap::new();
     let mut window_accounts = BTreeSet::new();
     let mut window_chats = BTreeSet::new();
+    let mut snapshot_accounts = BTreeSet::new();
     for account in entries(&data["accounts"]) {
         let account_id = field(account, "id");
         account_labels.insert(account_id, named(account, "label", account_id));
         if account["status"] == "window_read_only" {
             window_accounts.insert(account_id);
         }
+        if super::has_visible_snapshot(account) {
+            snapshot_accounts.insert(account_id);
+        }
         for chat in entries(&account["resources"]) {
             let chat_id = field(chat, "id");
-            chat_labels.insert((account_id, chat_id), named(chat, "label", chat_id));
+            let label = named(chat, "label", chat_id);
+            chat_labels.insert(
+                (account_id, chat_id),
+                (label, super::visible_snapshot(chat)),
+            );
             if super::read_only_window(account, chat) {
                 window_chats.insert((account_id, chat_id));
             }
@@ -308,6 +316,9 @@ fn bound_accounts(data: &Value, routing: bool) -> Vec<BoundAccount> {
         let chat = field(binding, "resourceId");
         if !valid_id(account)
             || !valid_id(chat)
+            || !account_labels.contains_key(account)
+            || (snapshot_accounts.contains(account) || window_accounts.contains(account))
+                && !chat_labels.contains_key(&(account, chat))
             || routing
                 && (!flag(binding, "receiveEvents")
                     || window_accounts.contains(account)
@@ -324,7 +335,15 @@ fn bound_accounts(data: &Value, routing: bool) -> Vec<BoundAccount> {
             });
             index
         });
-        let label = chat_labels.get(&(account, chat)).copied().unwrap_or(chat);
+        let (label, snapshot) = chat_labels
+            .get(&(account, chat))
+            .copied()
+            .unwrap_or((chat, false));
+        let label = if snapshot {
+            format!("{label} · 当前屏快照")
+        } else {
+            label.to_owned()
+        };
         result[index].chats.push(Choice::new(chat, label));
     }
     result
@@ -551,6 +570,7 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
     let mut requested = None;
     let mut conversation = false;
     let mut read_only = false;
+    let mut snapshot = false;
     if let Some(plugin) = chosen {
         if flag(plugin, "resources") {
             if flag(plugin, "enabled") {
@@ -560,9 +580,20 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
                 if let Some(data) = data {
                     let accounts = bound_accounts(data, routing);
                     if accounts.is_empty() {
+                        let has_snapshot = entries(&data["accounts"])
+                            .iter()
+                            .any(super::has_visible_snapshot);
                         quiet(
                             ui,
-                            if routing {
+                            if has_snapshot && routing {
+                                "当前屏快照只供读取，无法加入事件转发。"
+                            } else if has_snapshot {
+                                "请先到「连接账号」重新检测并勾选当前屏快照，再回来授予读取权限。"
+                            } else if entries(&data["accounts"]).is_empty()
+                                && !entries(&data["bindings"]).is_empty()
+                            {
+                                "请重新读取账号和会话，再新增配置。已有配置仍可撤销。"
+                            } else if routing {
                                 "先在插件的「连接账号」中选择会话并开启接收事件。"
                             } else {
                                 "先在插件的「连接账号」中选择要授权的会话。"
@@ -574,6 +605,7 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
                             let resource =
                                 by_id(&account["resources"], &draft.chat).unwrap_or(&Value::Null);
                             read_only = super::read_only_window(account, resource);
+                            snapshot = super::visible_snapshot(resource);
                         }
                     }
                 } else {
@@ -651,7 +683,9 @@ fn draw_form(ui: &mut Ui, state: &Value, draft: &mut Draft, routing: bool) -> Op
                 ui.label("同时转发正文和发送者");
             });
         } else if draft.grant_address.is_some() {
-            if read_only {
+            if snapshot {
+                quiet(ui, super::VISIBLE_SNAPSHOT_HINT);
+            } else if read_only {
                 quiet(ui, "仅当前窗口 · 只读，切换后需重新连接。");
             }
             let available = scopes_for(plugin, read_only);
@@ -927,6 +961,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_missing_account_cannot_supply_a_new_grant_or_route() {
+        let data = json!({"accounts":[],
+            "bindings":[{"accountId":"missing","resourceId":"old","receiveEvents":true}]});
+        assert!(bound_accounts(&data, false).is_empty());
+        assert!(bound_accounts(&data, true).is_empty());
+    }
+
+    #[test]
+    fn only_the_discovered_snapshot_is_eligible_for_read_access_and_neither_can_route() {
+        let data = json!({
+            "accounts":[{"id":"a","resources":[{"id":"screen-2","label":"当前会话","kind":"visible_snapshot"}]}],
+            "bindings":[{"accountId":"a","resourceId":"screen-1","receiveEvents":true},
+                {"accountId":"a","resourceId":"screen-2","receiveEvents":true}]
+        });
+        assert!(bound_accounts(&data, true).is_empty());
+        let grants = bound_accounts(&data, false);
+        assert_eq!(grants[0].chats.len(), 1);
+        assert_eq!(grants[0].chats[0].id, "screen-2");
+        assert_eq!(grants[0].chats[0].label, "当前会话 · 当前屏快照");
+        assert!(super::super::read_only_window(
+            &data["accounts"][0],
+            &data["accounts"][0]["resources"][0]
+        ));
+    }
+
+    #[test]
     fn editing_permission_scopes_preserves_the_original_expiry() {
         let mut draft = Draft {
             plugin: "chat".into(),
@@ -978,7 +1038,7 @@ mod tests {
         let data = json!({
             "accounts": [{ "id": "account", "label": "个人账号", "resources": [
                 { "id": "bound", "label": "协作群" }, { "id": "unbound", "label": "私人聊天" }
-            ] }],
+            ] }, { "id": "another", "resources": [{ "id": "armed" }] }],
             "bindings": [
                 { "accountId": "account", "resourceId": "bound", "receiveEvents": false },
                 { "accountId": "another", "resourceId": "armed", "receiveEvents": true }

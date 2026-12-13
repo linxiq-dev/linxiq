@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 type Action = (&'static str, Value);
 type Bindings = BTreeMap<(String, String), bool>;
+const VISIBLE_SNAPSHOT_HINT: &str = "仅能读取绑定时这屏可见的文字。本机 OCR 可能有误。聊天变化后，请重新检测并勾选新快照。自动监听和发送不可用。";
 
 fn array(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
@@ -99,7 +100,17 @@ fn discovered(data: &Value) -> BTreeSet<(String, String)> {
 }
 
 fn read_only_window(account: &Value, resource: &Value) -> bool {
-    account["status"] == "window_read_only" || resource["kind"] == "window_read_only"
+    account["status"] == "window_read_only"
+        || resource["kind"] == "window_read_only"
+        || visible_snapshot(resource)
+}
+
+fn visible_snapshot(resource: &Value) -> bool {
+    resource["kind"] == "visible_snapshot"
+}
+
+fn has_visible_snapshot(account: &Value) -> bool {
+    array(&account["resources"]).iter().any(visible_snapshot)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -122,12 +133,14 @@ struct Editor {
     snapshot: Option<Arc<Value>>,
     known: BTreeSet<(String, String)>,
     read_only: BTreeSet<(String, String)>,
+    visible_snapshots: BTreeSet<(String, String)>,
     preparing_save: bool,
     conflicts: usize,
 }
 impl Editor {
     fn load(&mut self, data: &Value) {
         let latest = read_bindings(data);
+        let known = discovered(data);
         let mut selected = latest.clone();
         self.conflicts = 0;
         for key in self
@@ -167,6 +180,32 @@ impl Editor {
                     })
             })
             .collect();
+        self.visible_snapshots
+            .retain(|key| latest.contains_key(key) || selected.contains_key(key));
+        for account in array(&data["accounts"])
+            .iter()
+            .filter(|account| has_visible_snapshot(account))
+        {
+            let account_id = text(account, "id");
+            for resource in array(&account["resources"])
+                .iter()
+                .filter(|resource| visible_snapshot(resource))
+            {
+                self.visible_snapshots
+                    .insert((account_id.to_owned(), text(resource, "id").to_owned()));
+            }
+            if account["status"] == "window_read_only" {
+                // The earlier snapshot may no longer be returned by discovery while its binding is still saved.
+                self.visible_snapshots.extend(
+                    latest
+                        .keys()
+                        .filter(|key| key.0 == account_id && !known.contains(*key))
+                        .cloned(),
+                );
+            }
+        }
+        self.read_only
+            .extend(self.visible_snapshots.iter().cloned());
         for key in &self.read_only {
             if let Some(receive) = selected.get_mut(key) {
                 *receive = false;
@@ -174,7 +213,7 @@ impl Editor {
         }
         self.original = latest;
         self.selected = selected;
-        self.known = discovered(data);
+        self.known = known;
         self.snapshot = Some(Arc::new(data.clone()));
     }
 
@@ -189,6 +228,17 @@ impl Editor {
                         .is_none_or(|before| **events && !*before)
             })
             .count()
+    }
+
+    fn has_unavailable_snapshots(&self) -> bool {
+        self.selected
+            .keys()
+            .any(|key| self.visible_snapshots.contains(key) && !self.known.contains(key))
+    }
+
+    fn discard_unavailable_snapshots(&mut self) {
+        self.selected
+            .retain(|key, _| !self.visible_snapshots.contains(key) || self.known.contains(key));
     }
 
     fn prepared_binding(&self) -> Option<Action> {
@@ -219,6 +269,9 @@ impl Editor {
                     return None;
                 }
                 let change = match (before, after) {
+                    (None, Some(false)) if self.visible_snapshots.contains(key) => {
+                        "绑定当前屏只读快照"
+                    }
                     (_, None) => "取消绑定",
                     (None, Some(false)) => "绑定",
                     (None, Some(true)) => "绑定并接收事件",
@@ -245,9 +298,12 @@ impl Editor {
         let selection = self.selected.get(&key).copied();
         let mut bound = selection.is_some();
         let read_only = self.read_only.contains(&key);
+        let snapshot = self.visible_snapshots.contains(&key);
         let mut receive = !read_only && selection.unwrap_or_default();
         let label = if name.is_empty() { &key.1 } else { name };
         let caption = match kind {
+            _ if snapshot && !available => "旧快照当前不可见",
+            _ if snapshot => "当前屏快照 · 只读",
             "group" => "群聊",
             "private" | "direct" => "私聊",
             "visible" => "临时",
@@ -259,7 +315,7 @@ impl Editor {
         ui.push_id(&key, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             ui.add_enabled(
-                available || bound || previous.is_some(),
+                available || bound || previous.is_some() && !snapshot,
                 egui::Checkbox::new(&mut bound, label),
             )
             .on_hover_text(format!("{label}\n账号：{}\n会话：{}", key.0, key.1));
@@ -284,7 +340,7 @@ impl Editor {
                     egui::Checkbox::new(&mut receive, "接收事件"),
                 );
             });
-            if read_only {
+            if read_only && !snapshot {
                 ui.weak("仅当前窗口 · 只读，切换后需重新连接。");
             }
         });
@@ -332,6 +388,22 @@ impl Editor {
         };
         for issue in array(&data["diagnostics"]).iter().filter_map(Value::as_str) {
             ui.colored_label(Palette::get(ui).warning, issue);
+        }
+        if !self.visible_snapshots.is_empty() && array(&data["diagnostics"]).is_empty() {
+            ui.add(egui::Label::new(RichText::new(VISIBLE_SNAPSHOT_HINT).weak()).wrap());
+        }
+        if self.has_unavailable_snapshots() {
+            ui.weak("旧快照当前不可见。重新检测会列出新快照，需由你勾选。");
+            if panel::link_action(
+                ui,
+                "取消选中旧快照",
+                ActionTone::Secondary,
+                !busy && running,
+            )
+            .clicked()
+            {
+                self.discard_unavailable_snapshots();
+            }
         }
         if self.conflicts > 0 {
             ui.colored_label(
@@ -1023,6 +1095,12 @@ impl Plugins {
                 text(params, "chatId"),
             )
         };
+        let is_snapshot_grant = find(
+            &self.state["resources"][text(params, "pluginId")]["accounts"],
+            text(params, "accountId"),
+        )
+        .and_then(|account| find(&account["resources"], text(params, "chatId")))
+        .is_some_and(visible_snapshot);
         let (caption, detail, destructive) = match *action {
             "installCatalog" if find(&status["plugins"], id).is_none() => (
                 "安装插件",
@@ -1076,7 +1154,11 @@ impl Plugins {
                     .editor
                     .as_ref()
                     .map_or_else(String::new, Editor::changes_summary);
-                ("保存会话",format!("「{plugin}」将接入 {} 个会话，其中 {receiving} 个接收事件。取消绑定或关闭事件接收会清除相关授权或转发规则。\n\n{changes}",rows.len()),removed>0)
+                let snapshot_note = if self.editor.as_ref().is_some_and(|editor| editor.selected.keys().any(|key|
+                    editor.visible_snapshots.contains(key) && !editor.original.contains_key(key))) {
+                    format!("{VISIBLE_SNAPSHOT_HINT}\n\n")
+                } else { String::new() };
+                ("保存会话",format!("{snapshot_note}「{plugin}」将接入 {} 个会话，其中 {receiving} 个接收事件。取消绑定或关闭事件接收会清除相关授权或转发规则。\n\n{changes}",rows.len()),removed>0)
             }
             "grant" => {
                 let (account, chat) = address();
@@ -1094,8 +1176,13 @@ impl Plugins {
                 if let Some(expiry) = params["expiresAt"].as_str() {
                     detail.push_str(&format!("\n\n授权有效期仍为 {}。", display_time(expiry)));
                 }
+                if is_snapshot_grant {
+                    detail = format!("{VISIBLE_SNAPSHOT_HINT}\n\n{detail}");
+                }
                 (
-                    if current.is_some() {
+                    if is_snapshot_grant {
+                        "授权读取快照"
+                    } else if current.is_some() {
                         "更新授权"
                     } else {
                         "保存授权"
@@ -1325,6 +1412,26 @@ impl Plugins {
                 self.state["status"]["targets"] = json!([]);
                 self.state["catalog"]["items"][0]["installed"] = json!(false);
             }
+            "snapshot" => {
+                self.state["status"]["plugins"][0]["version"] = json!("1.2.0");
+                self.state["catalog"]["items"][0]["version"] = json!("1.2.0");
+                self.state["status"]["grants"] = json!([]);
+                self.state["status"]["rules"] = json!([]);
+                self.state["resources"]["wechat"] = json!({
+                    "accounts":[{"id":"sample-window","label":"微信当前窗口 · 本机文字识别","status":"window_read_only",
+                        "resources":[{"id":"sample-image","label":"文件传输助手","kind":"visible_snapshot"}]}],
+                    "diagnostics":["仅能识别当前会话这一屏的文字。勾选前请核对，窗口变化后需重新检测。本机识别可能有误，无法自动监听或发送。"],
+                    "bindings":[]
+                });
+                let mut e = Editor {
+                    plugin: "wechat".to_owned(),
+                    version: "1.2.0".to_owned(),
+                    ..Default::default()
+                };
+                e.load(&self.state["resources"]["wechat"]);
+                e.selected.insert(("sample-window".into(), "sample-image".into()), false);
+                self.editor = Some(e)
+            }
             "connect" => {
                 let mut e = Editor {
                     plugin: "wechat".to_owned(),
@@ -1427,6 +1534,34 @@ mod tests {
         assert!(editor.selected.values().all(|value| !value));
         assert_eq!(editor.unavailable_selections(), 0);
         assert!(editor.prepared_binding().is_some());
+    }
+
+    #[test]
+    fn changing_the_visible_screen_requires_an_explicit_new_snapshot_selection() {
+        let mut editor = Editor::default();
+        let mut data = json!({
+            "accounts":[{"id":"a","status":"window_read_only","resources":[{"id":"screen-1","kind":"visible_snapshot"}]}],
+            "bindings":[{"accountId":"a","resourceId":"screen-1","receiveEvents":true}]
+        });
+        editor.load(&data);
+        let first = ("a".to_owned(), "screen-1".to_owned());
+        let next = ("a".to_owned(), "screen-2".to_owned());
+        assert_eq!(editor.selected.get(&first), Some(&false));
+        data["accounts"][0]["resources"][0]["id"] = json!("screen-2");
+        editor.load(&data);
+        assert!(editor.has_unavailable_snapshots());
+        assert!(!editor.selected.contains_key(&next));
+        editor.discard_unavailable_snapshots();
+        assert!(editor.selected.is_empty());
+        editor.selected.insert(next.clone(), false);
+        editor.load(&data);
+        assert_eq!(editor.selected.get(&next), Some(&false));
+        assert!(editor.changes_summary().contains("绑定当前屏只读快照"));
+        let (_, payload) = editor.prepared_binding().unwrap();
+        assert_eq!(
+            payload["resources"],
+            json!([{"accountId":"a","resourceId":"screen-2","receiveEvents":false}])
+        );
     }
 
     #[test]

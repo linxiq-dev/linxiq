@@ -181,6 +181,55 @@ test('the host exposes fixed discovery guidance and restricts a temporary read-o
   assert.deepEqual(state.appliedBindings.at(-1), [{ ...a, receiveEvents:false }])
 })
 
+test('a current-screen snapshot is read-only and its expired binding can be replaced or removed', async t => {
+  const { state, admin, read, describes, directory } = await fake(t)
+  const account = (resourceId, status = 'window_read_only') => ({ id:a.accountId, label:'Account', status,
+    resources:[{ id:resourceId, label:'Open conversation', kind:'visible_snapshot' }] })
+  state.resources = { accounts:[account(a.resourceId, 'online')],
+    diagnostics:['APP_VISIBLE_SNAPSHOT', 'APP_WINDOW_READ_ONLY', 'arbitrary secret text'] }
+  const snapshot = await admin('resources', { id:pluginId })
+  assert.equal(snapshot.accounts[0].resources[0].kind, 'visible_snapshot')
+  assert.deepEqual(snapshot.diagnostics, [pluginOwnerHint('APP_VISIBLE_SNAPSHOT')])
+  await assert.rejects(admin('bind', { id:pluginId, resources:[a] }), { code:'APP_VISIBLE_SNAPSHOT' })
+  const previous = { ...a, receiveEvents:false }
+  await admin('bind', { id:pluginId, resources:[previous] })
+  await assert.rejects(admin('grant', grant), { code:'APP_WINDOW_READ_ONLY' })
+  await admin('grant', { ...grant, scopes:['read'] })
+  assert.deepEqual(describes('agent')[0].tools, ['sample_lookup'])
+  assert.equal((await read({ account_id:a.accountId, resource_id:a.resourceId })).result.isError, undefined)
+
+  const replacement = { ...previous, resourceId:'snapshot-after-window-changed' }
+  state.resources = { accounts:[account(replacement.resourceId)] }
+  assert.deepEqual((await admin('resources', { id:pluginId })).diagnostics, [pluginOwnerHint('APP_VISIBLE_SNAPSHOT')])
+  // Only the new selection must still be visible. The old ID is already absent from discovery.
+  await admin('bind', { id:pluginId, resources:[replacement] })
+  assert.deepEqual((await admin('status')).grants, [])
+  assert.deepEqual(state.appliedBindings.at(-1), [replacement])
+  assert.deepEqual(JSON.parse(await readFile(join(directory, 'policy.json'), 'utf8')).bindings.sample,
+    [{ ...replacement, readOnly:true }])
+
+  state.resources = { accounts:[], diagnostics:['APP_SNAPSHOT_CHANGED'] }
+  const expired = await admin('resources', { id:pluginId })
+  assert.deepEqual(expired.diagnostics, [pluginOwnerHint('APP_SNAPSHOT_CHANGED')])
+  assert.deepEqual(expired.bindings, [replacement])
+  await admin('bind', { id:pluginId, resources:[] })
+  assert.deepEqual((await admin('resources', { id:pluginId })).bindings, [])
+})
+
+test('snapshot diagnostics expose fixed capture guidance and retain ordinary read-only guidance for separate resources', async t => {
+  const { state, admin } = await fake(t)
+  const codes = ['APP_OCR_UNAVAILABLE', 'APP_CAPTURE_UNAVAILABLE', 'APP_CHAT_NOT_SELECTED']
+  state.resources = { accounts:[], diagnostics:[...codes, { code:'APP_NOT_VISIBLE' }, 'opaque error text'] }
+  const failures = await admin('resources', { id:pluginId })
+  assert.deepEqual(failures.diagnostics, codes.map(code => pluginOwnerHint(code)))
+  assert.ok(failures.diagnostics.every(Boolean))
+  state.resources = { accounts:[{ id:a.accountId, label:'Account', status:'window_read_only', resources:[
+    { id:a.resourceId, kind:'visible_snapshot' }, { id:'ordinary', kind:'window_read_only' },
+  ] }], diagnostics:['APP_VISIBLE_SNAPSHOT'] }
+  assert.deepEqual((await admin('resources', { id:pluginId })).diagnostics,
+    ['APP_VISIBLE_SNAPSHOT', 'APP_WINDOW_READ_ONLY'].map(code => pluginOwnerHint(code)))
+})
+
 test('startup keeps a recovering plugin in backoff and exposes a safe reason for a new scan', async t => {
   const { state, admin, restart } = await fake(t)
   state.backoff = true

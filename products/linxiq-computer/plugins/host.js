@@ -97,6 +97,11 @@ const ownerHints = Object.freeze({
   APP_DESKTOP_UNAVAILABLE: '无法读取当前桌面。请解锁系统，在实际运行目标应用的桌面打开灵栖后重试。',
   APP_ACCESSIBILITY_UNAVAILABLE: '目标应用的可访问性信息不可用。请使用受支持的桌面客户端，在主窗口重新检测。',
   APP_WINDOW_READ_ONLY: '只检测到临时只读会话。切换或关闭窗口后会失效，无法接收事件、创建草稿或执行写操作。',
+  APP_VISIBLE_SNAPSHOT: '仅能识别当前会话这一屏的文字。勾选前请核对，窗口变化后需重新检测。本机识别可能有误，无法自动监听或发送。',
+  APP_OCR_UNAVAILABLE: '本机无法识别这一屏的文字。请确认系统已安装该会话所需的语言识别支持，再重新检测。',
+  APP_SNAPSHOT_CHANGED: '当前会话画面已变化。请打开目标会话，重新检测并勾选当前画面。',
+  APP_CAPTURE_UNAVAILABLE: '当前桌面无法读取画面。请解锁系统并还原目标应用主窗口，再重新检测。',
+  APP_CHAT_NOT_SELECTED: '尚未选中会话。请在目标应用打开要读取的会话，再重新检测。',
 })
 const safeOwnerHints = new Set(Object.values(ownerHints))
 const hintCodeByText = new Map(Object.entries(ownerHints).map(([code, hint]) => [hint, code]))
@@ -151,6 +156,11 @@ function resourceArgs(item, tool, args, address) {
 
 const displayText = (value, size) => typeof value === 'string' ? value.replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim().slice(0, size) : ''
 
+function readOnlyReason(account, resource) {
+  if (resource.kind === 'visible_snapshot') return 'APP_VISIBLE_SNAPSHOT'
+  return account.status === 'window_read_only' || resource.kind === 'window_read_only' ? 'APP_WINDOW_READ_ONLY' : undefined
+}
+
 function discoveredResources(result) {
   check(Array.isArray(result?.accounts) && result.accounts.length <= 64, '插件返回的资源列表无效')
   const accountIds = new Set()
@@ -167,9 +177,15 @@ function discoveredResources(result) {
     const status = ['online', 'ready', 'offline', 'no_verifiable_chat', 'no_verifiable_resource', 'signed_out', 'busy', 'window_read_only'].includes(account.status) ? account.status : ''
     return { id: account.id, label: displayText(account.label, 160) || account.id, status, resources }
   })
-  const diagnostics = pluginResourceDiagnostics(result.diagnostics)
-  if (accounts.some(account => account.status === 'window_read_only' || account.resources.some(resource => resource.kind === 'window_read_only')) &&
-      !diagnostics.includes(ownerHints.APP_WINDOW_READ_ONLY)) diagnostics.push(ownerHints.APP_WINDOW_READ_ONLY)
+  let diagnostics = pluginResourceDiagnostics(result.diagnostics)
+  const readOnly = new Set(accounts.flatMap(account => account.resources.map(resource => readOnlyReason(account, resource))))
+  const hasSnapshot = readOnly.has('APP_VISIBLE_SNAPSHOT') || diagnostics.includes(ownerHints.APP_VISIBLE_SNAPSHOT)
+  const hasOrdinaryReadOnly = readOnly.has('APP_WINDOW_READ_ONLY') || !hasSnapshot && accounts.some(account => account.status === 'window_read_only')
+  if (hasSnapshot) {
+    if (!hasOrdinaryReadOnly) diagnostics = diagnostics.filter(hint => hint !== ownerHints.APP_WINDOW_READ_ONLY)
+    if (!diagnostics.includes(ownerHints.APP_VISIBLE_SNAPSHOT)) diagnostics.push(ownerHints.APP_VISIBLE_SNAPSHOT)
+  }
+  if (hasOrdinaryReadOnly && !diagnostics.includes(ownerHints.APP_WINDOW_READ_ONLY)) diagnostics.push(ownerHints.APP_WINDOW_READ_ONLY)
   if (accounts.some(account => ['no_verifiable_chat', 'no_verifiable_resource'].includes(account.status)) &&
       !diagnostics.includes(ownerHints.APP_NO_VERIFIABLE_RESOURCE)) diagnostics.push(ownerHints.APP_NO_VERIFIABLE_RESOURCE)
   if (!diagnostics.length && !accounts.some(account => account.resources.length)) {
@@ -720,8 +736,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           if (needsDiscovery.length) {
             const { accounts, diagnostics } = await discover(key)
             for (const account of accounts) for (const resource of account.resources) {
-              offered.set(resourceKey({ accountId: account.id, resourceId: resource.id }),
-                account.status === 'window_read_only' || resource.kind === 'window_read_only')
+              offered.set(resourceKey({ accountId: account.id, resourceId: resource.id }), readOnlyReason(account, resource))
             }
             if (!needsDiscovery.every(binding => offered.has(resourceKey(binding)))) {
               throw pluginOwnerError(hintCodeByText.get(diagnostics?.[0]) ?? 'PLUGIN_RESOURCE_STALE')
@@ -729,9 +744,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           }
           if (resources.length) next.bindings[key] = resources.map(binding => {
             const previous = bindingFor(policy, key, binding.accountId, binding.resourceId)
-            const readOnly = offered.get(resourceKey(binding)) || previous?.readOnly
-            if (readOnly && binding.receiveEvents) throw pluginOwnerError('APP_WINDOW_READ_ONLY')
-            return { ...binding, ...(readOnly && { readOnly:true }) }
+            const reason = offered.get(resourceKey(binding)) ?? (previous?.readOnly ? 'APP_WINDOW_READ_ONLY' : undefined)
+            if (reason && binding.receiveEvents) throw pluginOwnerError(reason)
+            return { ...binding, ...(reason && { readOnly:true }) }
           })
           else delete next.bindings[key]
           break

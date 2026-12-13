@@ -2004,6 +2004,8 @@ mod ui_preview {
             ("install",760.,480.,false),
             ("library",760.,480.,false),
             ("connect",860.,634.,false),
+            ("snapshot",860.,570.,false),
+            ("snapshot",560.,620.,true),
             ("grant",760.,620.,false),
             ("events",760.,636.,false),
             ("targets",760.,480.,false),

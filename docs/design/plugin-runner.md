@@ -80,6 +80,8 @@ const runner = createPluginRunner({
 
 子进程通过带 `id` 的 JSON-RPC `plugins/emit` 请求提交签名清单中声明的事件。`params` 包含 `eventId`、`name`、`accountId`、`chatId`、ISO 8601 `timestamp`，以及可选的 `senderId` 和不超过 16 KiB 的 `text`。V2 可以用 `resourceId`，运行器转为宿主的 `chatId` 字段。宿主等待事件处理器后才返回 `{accepted:true}`。处理器抛错、超时或返回 `false` 时，子进程收到通用错误。需重试的发布端应保留同一个 `eventId`。
 
-资源发现返回的账号 `status` 或资源 `kind` 可以是 `window_read_only`。此类绑定不得启用事件、写入及带 `prepares` 的工具。可选的 `diagnostics` 字符串数组使用宿主识别的 `APP_*` 诊断码，例如 `APP_HIDDEN`、`APP_SIGN_IN`、`APP_WINDOW_READ_ONLY` 和 `APP_NO_VERIFIABLE_RESOURCE`。未知文本不直接展示。
+资源发现返回的账号 `status` 或资源 `kind` 可以是 `window_read_only`。当权限只适用于当前屏的一次快照时，资源使用 `kind: "visible_snapshot"`，即使账号可用也必须只读。两类绑定均不得启用事件、写入及带 `prepares` 的工具。插件需要在画面变化后让旧快照失效，重新检测时为新画面提供不同的资源标识。主控不得凭同名会话取得新资源的权限。
+
+可选的 `diagnostics` 字符串数组使用宿主识别的 `APP_*` 诊断码，例如 `APP_HIDDEN`、`APP_SIGN_IN`、`APP_WINDOW_READ_ONLY`、`APP_VISIBLE_SNAPSHOT`、`APP_SNAPSHOT_CHANGED`、`APP_OCR_UNAVAILABLE`、`APP_CAPTURE_UNAVAILABLE` 和 `APP_CHAT_NOT_SELECTED`。未知文本不直接展示。
 
 每条 stdio 消息默认最多 1 MiB，默认启动和绑定请求超时 5 秒，资源发现和事件确认超时 15 秒，工具调用超时 30 秒。已派发的写调用收到撤权取消时，宿主会停止相应进程，按结果未知处理，不自动重放。崩溃、协议错误和请求超时会结束当前会话，并触发 250 毫秒至 30 秒的指数退避重启。监听 `onStatus` 的 `ready` 事件可接收每次恢复后的实际工具列表。`close()` 结束托管并取消自动恢复。
