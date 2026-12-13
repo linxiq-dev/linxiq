@@ -62,7 +62,7 @@ test('Edge starts with its own data folder and the extension, no sync, no window
   assert.equal(second, first)
   assert.equal(launched.length, 1)
   const data = join(home, 'agent-browsers', made.id), extension = join(home, 'browsers', made.browser)
-  assert.deepEqual(launched[0], { brand: 'edge', args: [`--user-data-dir=${data}`, `--load-extension=${extension}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-features=msImplicitSignin,msEdgeMacImplicitSignin', '--no-startup-window'] })
+  assert.deepEqual(launched[0], { brand: 'edge', args: [`--user-data-dir=${data}`, `--load-extension=${extension}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--silent-debugger-extension-api', '--disable-features=msImplicitSignin,msEdgeMacImplicitSignin', '--no-startup-window'] })
   // Set up once (developer mode) before its first start; not again.
   assert.deepEqual(setups, [data])
   const link = JSON.parse(readFileSync(join(extension, 'link.json'), 'utf8'))
@@ -73,7 +73,7 @@ test('Edge starts with its own data folder and the extension, no sync, no window
   assert.equal(launched.length, 1)
   await agents.open('小红书', { window: true })
   assert.deepEqual(launched[1].args.slice(-1), ['about:blank'])
-  assert.deepEqual(agentLaunchArgs({ brand: 'chrome', data: 'd', extension: 'e', window: true }), ['--user-data-dir=d', '--no-first-run', '--no-default-browser-check', '--disable-sync', 'about:blank'])
+  assert.deepEqual(agentLaunchArgs({ brand: 'chrome', data: 'd', extension: 'e', window: true }), ['--user-data-dir=d', '--no-first-run', '--no-default-browser-check', '--disable-sync', '--silent-debugger-extension-api', 'about:blank'])
   assert.deepEqual(agentLaunchArgs({ brand: 'edge', data: 'd', extension: 'e', window: true, extra: ['--remote-debugging-port=0'] }).slice(-2), ['--remote-debugging-port=0', 'about:blank'])
   running.clear()
   await agents.open('小红书')
@@ -99,7 +99,7 @@ test('Chrome gets the extension through its extensions page once, then starts wi
   running.clear()
   assert.equal((await agents.open('工作')).connected, true)
   assert.equal(installs.length, 1)
-  assert.deepEqual(launched.at(-1).args, [`--user-data-dir=${data}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--no-startup-window'])
+  assert.deepEqual(launched.at(-1).args, [`--user-data-dir=${data}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--silent-debugger-extension-api', '--no-startup-window'])
 })
 
 test('removing an Agent browser is refused while it runs, then takes its folders and sign-ins', async t => {

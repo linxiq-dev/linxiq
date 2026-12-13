@@ -56,8 +56,14 @@ export function agentName(value) {
  */
 export function agentLaunchArgs({ brand, data, extension, window = false, extra = [] }) {
   return [`--user-data-dir=${data}`, ...(LOADS_EXTENSION.has(brand) ? [`--load-extension=${extension}`] : []),
-    '--no-first-run', '--no-default-browser-check', '--disable-sync', ...(brand === 'edge' ? [EDGE_NO_IMPLICIT_SIGNIN] : []), ...extra, ...(window ? ['about:blank'] : ['--no-startup-window'])]
+    '--no-first-run', '--no-default-browser-check', '--disable-sync', SILENT_DEBUGGER, ...(brand === 'edge' ? [EDGE_NO_IMPLICIT_SIGNIN] : []), ...extra, ...(window ? ['about:blank'] : ['--no-startup-window'])]
 }
+/**
+ * No "linxiq started debugging this browser" bar in an Agent browser: the extension's input goes through the debugger,
+ * and each time the bar came the pages got shorter, which they see (resize events, 613 → 557 px in 9 steps; with the
+ * switch none: ext-test silent.mjs, Chromium 1228, 2026-12-13). The person's own browsers keep the bar.
+ */
+const SILENT_DEBUGGER = '--silent-debugger-extension-api'
 /**
  * Edge signs a new profile in to the Microsoft account of the computer by itself (implicit sign-in: Windows
  * msImplicitSignin, macOS msEdgeMacImplicitSignin; TOWER-PC and MacBook, Edge 158, 2026-12-07): not in an Agent browser.
