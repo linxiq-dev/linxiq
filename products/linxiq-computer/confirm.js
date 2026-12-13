@@ -1,23 +1,23 @@
 /**
- * A step held for the person (the policy's device items, device-policy.js; 一键确认): asked here and on the account at
- * once, whichever answers first.
+ * A step held for the person (the policy's device items, device-policy.js; 一键确认; an Agent's change to the account
+ * notebook; an SSH key deployment an Agent asks for): asked on the account, where the person allows it with a click
+ * wherever they are signed in (since 2026-12-13: no Touch ID or Windows Hello on the computer).
  *
- *   here     the approval key's dialog (approval-key.js: Touch ID or the login password on a Mac, Windows Hello), showing
- *            the step; the person confirming it allows it, cancelling it refuses it
- *   account  POST /api/v1/device/confirmations: linxiq's 权限 on the person's other computers and the web on a phone
- *            show it with 同意 / 拒绝 (linxiq-remote confirmations.ts); this computer waits for the answer
+ *   account  POST /api/v1/device/confirmations: linxiq's 权限 on any of the person's computers, this one included, and
+ *            the web (a phone) show it with 同意 / 拒绝 (linxiq-remote confirmations.ts); this computer waits for the answer
+ *   here     `here({ kind, title, details })` once it is asked: this computer tells its person (a notification, and its
+ *            权限 page opened where they answer)
  *
- * Two minutes at most; no answer refuses the step. Where neither can ask (no approval key here, no Server), it is refused
- * at once, saying why.
+ * Two minutes at most; no answer refuses the step. Without the Server it cannot be asked: refused at once, saying why.
  */
 const WAIT_MS = 120_000
-const failure = (message, code) => Object.assign(new Error(message), { code })
+const failure = (message, code, extra = {}) => Object.assign(new Error(message), { code, ...extra })
 
 /**
- * @param {{ server: () => string | undefined, token: () => Promise<string>, signer?: () => ({ sign(text: string, options?: { signal?: AbortSignal }): Promise<unknown> } | null),
+ * @param {{ server: () => string | undefined, token: () => Promise<string>, here?: (step: { kind: string, title: string, details: string[] }) => void,
  *   fetch?: typeof fetch, log?: (line: string) => void, waitMs?: number }} options
  */
-export function createConfirm({ server, token, signer = () => null, fetch: request = globalThis.fetch, log = () => {}, waitMs = WAIT_MS }) {
+export function createConfirm({ server, token, here = () => {}, fetch: request = globalThis.fetch, log = () => {}, waitMs = WAIT_MS }) {
   async function api(path, { method = 'GET', body } = {}) {
     const base = server()
     if (!base) throw failure('这台电脑没有连上灵栖服务器', 'UNAVAILABLE')
@@ -29,41 +29,33 @@ export function createConfirm({ server, token, signer = () => null, fetch: reque
   }
 
   /**
-   * Asks for one step: { kind, title, details } for the account's list, `text` for the dialog here.
-   * Resolves { allowed: true, by } or throws NOT_CONFIRMED (refused, or no answer in time).
+   * Asks for one step: { kind, title, details } for the account's list. `signal`: the step went away (answered
+   * another way): stop asking. Resolves { allowed: true, by } or throws NOT_CONFIRMED (`refused` when the person said
+   * no, else no answer in time).
    */
-  return async function confirm({ kind, title, details = [], text = [title, ...details].join('\n') }) {
-    const local = signer()
-    if (!local && !server()) throw failure('这一步要本人确认，但这台电脑既不能在本机确认，也没有连上灵栖服务器', 'NOT_CONFIRMED')
-    const stop = new AbortController(), deadline = Date.now() + waitMs, never = new Promise(() => {})
-    const answers = []
-    // Here: the dialog (where this computer has an approval key).
-    if (local) {
-      answers.push(local.sign(text, { signal: stop.signal }).then(() => ({ allowed: true, by: '本机' }),
-        error => error.code === 'NOT_CONFIRMED' && !stop.signal.aborted ? { allowed: false, by: '本机' } : never))
-    }
-    // The account: the person's other computers and phone.
+  return async function confirm({ kind, title, details = [], signal }) {
+    if (!server()) throw failure('这一步要本人确认，但这台电脑没有连上灵栖服务器，没法把请求推给你', 'NOT_CONFIRMED')
+    const items = details.map(item => String(item).slice(0, 400)).slice(0, 8)
     let asked
-    answers.push((async () => {
-      try { asked = await api('/api/v1/device/confirmations', { method: 'POST', body: { kind, title: title.slice(0, 120), details: details.map(item => String(item).slice(0, 400)).slice(0, 8) } }) }
-      catch (error) { log(`confirm: not asked on the account (${error.code ?? error.message})`); return never }
-      while (!stop.signal.aborted && Date.now() < deadline) {
-        try {
-          const answer = await api(`/api/v1/device/confirmations/${asked.id}?wait=25000`)
-          if (answer.status === 'allowed' || answer.status === 'denied') return { allowed: answer.status === 'allowed', by: answer.by ?? '账号', remote: true }
-          if (answer.status === 'expired' || answer.status === 'cancelled') break
-        } catch (error) { log(`confirm: ${error.code ?? error.message}`); await new Promise(resolve => setTimeout(resolve, 3000)) }
-      }
-      return never
-    })())
-    let timer
-    const timeout = new Promise(resolve => { timer = setTimeout(() => resolve({ allowed: false, by: null }), waitMs) })
-    const answer = await Promise.race([...answers, timeout])
-    clearTimeout(timer)
-    stop.abort()
-    // Answered here (or not at all): the account's list drops it.
-    if (asked && !answer.remote) void api(`/api/v1/device/confirmations/${asked.id}`, { method: 'DELETE' }).catch(() => {})
-    if (!answer.allowed) throw failure(answer.by === null ? '本人没有在两分钟内确认，这一步没有执行' : `本人拒绝了这一步（${answer.by}）`, 'NOT_CONFIRMED')
+    try { asked = await api('/api/v1/device/confirmations', { method: 'POST', body: { kind, title: title.slice(0, 120), details: items } }) }
+    catch (error) {
+      log(`confirm: not asked on the account (${error.code ?? error.message})`)
+      throw failure(`这一步要本人确认，但没能把请求推给你（${error.code ?? error.message}）`, 'NOT_CONFIRMED')
+    }
+    try { here({ kind, title, details: items }) } catch (error) { log(`confirm: ${error.message}`) }
+    const deadline = Date.now() + waitMs
+    let answer
+    while (!signal?.aborted && Date.now() < deadline) {
+      try {
+        const reply = await api(`/api/v1/device/confirmations/${asked.id}?wait=${Math.max(1000, Math.min(25_000, deadline - Date.now()))}`)
+        if (reply.status === 'allowed' || reply.status === 'denied') { answer = { allowed: reply.status === 'allowed', by: reply.by ?? '账号' }; break }
+        if (reply.status === 'expired' || reply.status === 'cancelled') break
+      } catch (error) { log(`confirm: ${error.code ?? error.message}`); await new Promise(resolve => setTimeout(resolve, 3000)) }
+    }
+    // Answered another way, or no answer: the account's list drops it.
+    if (!answer) void api(`/api/v1/device/confirmations/${asked.id}`, { method: 'DELETE' }).catch(() => {})
+    if (!answer) throw failure(signal?.aborted ? '这一步已经在别处处理了' : '本人没有在两分钟内确认，这一步没有执行', 'NOT_CONFIRMED')
+    if (!answer.allowed) throw failure(`本人拒绝了这一步（${answer.by}）`, 'NOT_CONFIRMED', { refused: true })
     return { allowed: true, by: answer.by }
   }
 }

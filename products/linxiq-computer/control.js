@@ -380,11 +380,15 @@ export class OwnerControl {
       if (!this.agentSetup) throw new Error('Agent setup is not available')
       return this.agentSetup[method](params ?? {})
     }
-    // The account's usage conventions (conventions.js): the tray's 使用约定 page, `linxiq conventions`, and a proposal
-    // of an Agent on this computer (approved at once where the person confirms with Touch ID).
-    if (['conventions', 'conventionsSave', 'conventionsDecide', 'conventionsPropose'].includes(method)) {
+    // The account notebook (conventions.js): reading it, and proposals (`linxiq conventions add`, an Agent here). Any
+    // program of this person can reach this pipe, an Agent too: a change from here is a proposal the person allows on
+    // the account, and nothing is decided from here (linxiq's own window changes and decides: main.mjs).
+    if (method === 'conventions' || method === 'conventionsPropose') {
       if (!this.conventions) throw new Error('Conventions are not available')
       return this.conventions[method](params ?? {})
+    }
+    if (method === 'conventionsSave' || method === 'conventionsDecide') {
+      throw Object.assign(new Error('账号记事本只能在灵栖自己的窗口里修改和批准；从这里只能提议（conventionsPropose），要本人在「权限」里同意'), { code: 'PERMISSION_DENIED' })
     }
     // The service workbench (services.js): services | servicePublish { name, url } | serviceRemove { key }; calling the
     // account's services from here (service-access.js): serviceToken | serviceConnect | serviceDisconnect | serviceConnections; the tray's

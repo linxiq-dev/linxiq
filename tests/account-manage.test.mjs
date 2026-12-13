@@ -243,6 +243,17 @@ test('安全增强页：Linux 上只说明要到 Mac 或 Windows 上用', async 
   assert.equal(states.at(-1).supported, false)
 })
 
+test('本人确认页：服务端停用了确认钥匙时，只说明现在在账号上点同意，不再登记或打开安全增强', async () => {
+  const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device',
+    fetch: server({}).fetch, approvals: { platformSupportsApproval: true, protection: async () => ({ enabled: false, retired: true, computers: [] }),
+      approvalState: async () => { throw new Error('not asked when retired') } } })
+  const states = []
+  manage.security.open(state => states.push(state))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(states.at(-1).retired, true)
+  assert.equal(states.at(-1).supported, true)
+})
+
 test('权限页：按电脑列出 Agent（收窄的写明范围）、连接器、分享出去的服务、已停用、操作记录；收窄、停用、收回、恢复都发到对的接口', async () => {
   const sent = []
   const fetch = async (url, init = {}) => {

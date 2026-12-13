@@ -14,10 +14,12 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
 1. Call `link_devices` first. It lists the computers (`HOME-PC`), their browsers (`HOME-PC/Edge`, and Agent browsers
    such as `HOME-PC/Agent·小红书`) and the tools each offers, and says whether Jev 增强 is on. Use the names it prints as
    `device`. A browser marked "not running" starts by itself when you call it. It also says what each computer is
-   (`system:`), what computers and browsers are for (`用途：`), and the account's usage conventions (使用约定): which
-   computer or browser to use for which task and the person's preferences. Follow them; what your user says now goes
-   first. When your user states a habit ("以后…都…"), propose it with `link_conventions` (`action: "propose"`): it takes
-   effect only after the person approves it (Touch ID on a Mac, Windows Hello on Windows). Never put passwords or codes in a convention.
+   (`system:`), what computers and browsers are for (`用途：`), and the account notebook (账号记事本, which holds the usage
+   conventions, 使用约定): which computer or browser to use for which task, the person's preferences and their servers
+   (address, port, user name: connect with your own `ssh`; the notebook never holds a password or key). Follow it; what
+   your user says now goes first. When your user states a habit ("以后…都…") or asks you to note something (a server),
+   propose it with `link_conventions` (`action: "propose"`): the person is asked on their account at once and it takes
+   effect only once they allow it. Never put passwords or codes in it.
 2. With no `link_*` tools at all, the MCP server is not set up for you: ask the user to run `linxiq agent setup`
    (or the install command on their linxiq site), then reload your MCP servers. See "Without MCP" below meanwhile.
 3. "Not signed in": the answer carries a sign-in link and a code. Give both to the person exactly as they are: they
@@ -129,8 +131,8 @@ linxiq feedback send --kind problem --title '<一句话>' --details '<说明>' -
 - The person may have narrowed what you may do (权限): a call refused with "本人给这个 Agent 的权限范围不包括…" is theirs to
   change in linxiq's 权限 page; tell your user, do not look for another way to do the same.
 - Some steps wait for the person (their security policy): a remote command, your first call on a computer, a browser
-  they signed in to. The call then waits up to two minutes while they confirm with Touch ID or Windows Hello there, or
-  with one click on another computer or their phone. Refused or not answered ("本人拒绝了这一步", "没有在两分钟内确认"):
+  they signed in to. The call then waits up to two minutes while they allow it with one click in linxiq's 权限 (that
+  computer's or another's) or on the web, a phone for example. Refused or not answered ("本人拒绝了这一步", "没有在两分钟内确认"):
   stop and tell your user; do not repeat it to wear them down.
 
 See `reference/tools.md` for the arguments of each tool.

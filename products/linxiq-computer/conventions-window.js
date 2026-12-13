@@ -1,7 +1,7 @@
 /**
- * The 使用约定 page of the device panel (conventions.js): the account's usage conventions, the Agents' proposals
- * waiting, and the person's changes. Saving, removing and approving ask the person to confirm on this computer
- * (Touch ID on a Mac); where this computer cannot approve, the page shows the conventions and says where to change them.
+ * The 账号记事本 page of the device panel (conventions.js; the usage conventions merged into it): the account notebook,
+ * the Agents' proposals waiting, and the person's changes. This window is the person's (an Agent cannot operate it):
+ * saving, removing and approving here take effect at once, with no Touch ID or Windows Hello (since 2026-12-13).
  *
  *   view → here    { type: 'refresh' } | { type: 'save', scope, text } | { type: 'remove', id } | { type: 'decide', id, approve }
  *   here → view    { type: 'state', entries, proposals, canApprove, computer, busy?, notice?, error? }
@@ -30,7 +30,7 @@ export function createConventionsPage({ view, save, decide, log = () => {} }) {
     async function handle(m) {
       if (m?.type === 'refresh') { refresh(); return }
       if (busy) return
-      const confirming = !data?.canApprove ? '正在处理…' : data.platform === 'win32' ? '请在弹出的灵栖窗口里核对并确定，再用 Windows Hello（PIN、指纹或人脸）验证…' : '请在弹出的窗口里用触控 ID 或密码确认…'
+      const confirming = '正在处理…'
       if (m?.type === 'save' && typeof m.scope === 'string' && typeof m.text === 'string') await run(confirming, () => save({ scope: m.scope, text: m.text }), () => '已保存，会同步到账号里的其他电脑')
       else if (m?.type === 'remove' && typeof m.id === 'string') await run(confirming, () => save({ id: m.id, remove: true }), () => '已删除')
       else if (m?.type === 'decide' && typeof m.id === 'string') await run(m.approve ? confirming : '正在处理…', () => decide({ id: m.id, approve: m.approve === true }), result => result.outcome === 'approved' ? '已确认，提议生效' : '已拒绝这条提议')

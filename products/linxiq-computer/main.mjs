@@ -102,7 +102,7 @@ import { createActivityUpload, createCallCounter } from './activity-upload.js'
 import { abilityOf, createAgentScopes } from './agent-scopes.js'
 import { createDevicePolicy } from './device-policy.js'
 import { createConfirm } from './confirm.js'
-import { createNotices } from './notices.js'
+import { createNotices, showNotification } from './notices.js'
 import { createServiceAccess } from './service-access.js'
 import { runMcpBridge } from './service-mcp-bridge.js'
 import { createServicesPage } from './services-window.js'
@@ -112,8 +112,7 @@ import { createServiceSharing } from './service-sharing.js'
 import { AgentBrowsers } from './agent-browsers.js'
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
-import { Conventions, conventionsFiles, liveEntries, purposes, summaryFor } from './conventions.js'
-import { approvalSigner } from './approval-key.js'
+import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
 import { systemInfo } from './system-info.js'
 /** linxiq's own sites: their /app pages are the person's in every browser here (the extension refuses them to Agents). */
 const LINXIQ_HOSTS = ['linxiq.cn', 'www.linxiq.cn', 'linxiq.com', 'www.linxiq.com']
@@ -590,11 +589,9 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
     // Profiles with the extension installed whose browser is not running, and the Agent browsers not running
     // (agent-browsers.js): controllers start them with link.browserOpen.
     browsersClosed: [...closedBrowsers(browsers), ...(agentBrowsers?.closed() ?? [])],
-    // What this computer is (system-info.js), the account's usage conventions as Agents read them first, and the key
-    // this computer approves conventions with (conventions.js; other computers pin it from here).
+    // What this computer is (system-info.js) and the account notebook as Agents read it first (conventions.js).
     ...(extras.system ? { system: extras.system } : {}),
     ...(extras.conventions ? { conventions: extras.conventions } : {}),
-    ...(extras.approvalKey ? { approvalKey: { key: extras.approvalKey } } : {}),
     // Web services published from here (services.js): their names and public addresses.
     ...(extras.services?.length ? { services: extras.services } : {}),
     // What its owner has to fix before it can be viewed or operated (problems.js), for the Agents to say so.
@@ -696,31 +693,35 @@ async function start() {
     const desktop = async (tool, args) => desktopAction({ tool, args, sdk, session: 'linxiq-install' })
     return installExtension({ desktop, connected: (which, ms) => browsers.waitFor(which, ms), home, token: browsers.token(), port: loopbackPort, log: line => console.log(line), ...options })
   }
-  // The account's usage conventions (conventions.js): a copy here, synced with the account's other computers; changed
-  // only with the person's approval (approval-key.js: Touch ID on a Mac).
-  let conventionsState, approvalKeyCache, systemCache, conventionsTimer, conventionsSyncing, conventionsSyncedAt = 0
+  // The account notebook (conventions.js; the usage conventions merged into it): a copy here, synced with the account's
+  // other computers; changed by the person in linxiq's window, or by an Agent's proposal they allowed on the account.
+  let conventionsState, systemCache, conventionsTimer, conventionsSyncing, conventionsSyncedAt = 0
   const conventions = () => {
     const files = conventionsFiles(home, settings.server, settings.account)
     if (conventionsState?.file !== files.file) {
-      conventionsState = new Conventions({ ...files, signer: approvalSigner({ home, scope: /([0-9a-f]{24})\.json$/.exec(files.file)[1] }), device: () => settings.name, log: line => console.log(line) })
+      conventionsState = new Conventions({ ...files, device: () => settings.name, log: line => console.log(line) })
       conventionsState.onChange(() => scheduleConventionsSync())
     }
     return conventionsState
   }
+  /** Proposals being asked on the account now (askProposal): answered in linxiq's window instead, the ask stops. */
+  const proposalAsks = new Map()
   /**
-   * This computer's approval key for the other computers to pin: the one it signed with, else looked up (a Mac makes it
-   * at once, asking nothing; Windows has none until the first approval) at most once a minute. Never asks the person.
+   * An Agent's proposal: the person is asked on the account at once (confirm.js: any of their computers' 权限, the web;
+   * a notification here). Allowed there, it is applied here; refused, it is dropped; no answer, it waits in the notebook.
    */
-  const approvalKeyNow = () => {
-    const current = conventions()
-    if (!current.signer) return undefined
-    const own = current.ownKey()
-    if (own) return own
-    if (approvalKeyCache?.file !== current.file || (!approvalKeyCache.key && Date.now() - approvalKeyCache.at > 60_000)) {
-      approvalKeyCache = { file: current.file, at: Date.now() }
-      void current.signer.key().then(key => { if (approvalKeyCache?.file === current.file) approvalKeyCache.key = key }).catch(error => console.warn(`conventions: approval key: ${error.message}`))
-    }
-    return approvalKeyCache.key
+  function askProposal(proposal) {
+    const stop = new AbortController()
+    proposalAsks.set(proposal.id, stop)
+    const { kind, scope = '', text = '' } = proposal.change
+    const what = kind === 'add' ? '新增' : kind === 'edit' ? '修改' : '删除'
+    const where = SCOPE_NAMES[scope.split(':')[0]] ?? scope
+    void confirmStep({ kind: 'conventions.change', title: `${proposal.by} 想在账号记事本里${what}一条`, signal: stop.signal,
+      details: [`${where}${scope.includes(':') ? ` ${scope.slice(scope.indexOf(':') + 1)}` : ''}：${text}`, ...(proposal.reason ? [`理由（Agent 说的）：${proposal.reason}`] : [])] })
+      .then(() => conventions().decide(proposal.id, true), error => error.refused ? conventions().decide(proposal.id, false) : null)
+      .then(decided => { if (decided) control.audit({ at: new Date().toISOString(), event: `convention-proposal-${decided.outcome}`, proposal: proposal.id, by: 'account' }) })
+      .catch(error => { if (error.code !== 'NOT_FOUND') console.warn(`notebook: proposal ${proposal.id}: ${error.message}`) })
+      .finally(() => proposalAsks.delete(proposal.id))
   }
   /** What Agents read first (link_devices): general preferences and tasks, the purposes, how many proposals wait. */
   const conventionsBrief = () => {
@@ -747,7 +748,7 @@ async function start() {
   }
   void systemInfo().then(info => { systemCache = info; void reportSystem() }).catch(() => {})
   const scheduleConventionsSync = (delayMs = 2_000) => { clearTimeout(conventionsTimer); conventionsTimer = setTimeout(() => void syncConventions(), delayMs); conventionsTimer.unref?.() }
-  /** Pin the other computers' approval keys (from their own description) and exchange copies with each online one. */
+  /** Pin the other computers' approval keys (older linxiq describes one; for entries signed before 2026-12-13) and exchange copies with each online one. */
   const syncConventions = () => conventionsSyncing ??= (async () => {
     if (!remoteServer() || !settings.account) return
     let link
@@ -840,14 +841,14 @@ async function start() {
   }
   connectors.screens.subscribe(() => cards.hudState())
   control.coordinator = coordinator
-  // 使用约定 for the tray, `linxiq conventions` and the Agents here (conventions.js). Changing one needs the person's
-  // approval key (Touch ID on a Mac): whoever calls this, the signature is the person's.
+  // 账号记事本 for linxiq's window (conventionsSave, conventionsDecide: the person's own), `linxiq conventions` and the
+  // Agents here (conventions.js). Over the control pipe (control.js) a change is only a proposal and nothing is decided:
+  // an Agent can call that pipe too.
   control.conventions = {
     conventions: () => {
       const current = conventions(), doc = current.doc
-      return { entries: liveEntries(doc).map(({ id, scope, text, updatedAt, approval }) => ({ id, scope, text, updatedAt, by: approval?.device })),
-        proposals: Object.values(doc.proposals).sort((a, b) => b.at - a.at), canApprove: Boolean(current.signer), platform: process.platform, computer: settings.name,
-        trustedComputers: Object.values(current.keys()).map(item => item.name) }
+      return { entries: liveEntries(doc).map(({ id, scope, text, updatedAt, by, approval }) => ({ id, scope, text, updatedAt, by: by ?? approval?.device })),
+        proposals: Object.values(doc.proposals).sort((a, b) => b.at - a.at), canApprove: true, platform: process.platform, computer: settings.name }
     },
     conventionsSave: async ({ id, scope, text, remove } = {}) => {
       const entry = await conventions().apply({ id, scope, text, remove: remove === true })
@@ -855,21 +856,17 @@ async function start() {
       return entry
     },
     conventionsDecide: async ({ id, approve } = {}) => {
+      proposalAsks.get(String(id ?? ''))?.abort()
       const decided = await conventions().decide(String(id ?? ''), approve === true)
       control.audit({ at: new Date().toISOString(), event: `convention-proposal-${decided.outcome}`, proposal: id })
       return decided
     },
-    /** An Agent on this computer proposes: recorded, then (where this computer can approve) the person is asked now. */
+    /** An Agent on this computer (or `linxiq conventions add`) proposes: recorded, and the person is asked on the account now. */
     conventionsPropose: async ({ change, reason, by } = {}) => {
-      const current = conventions()
-      const proposal = current.propose({ change, reason, by, from: settings.name })
+      const proposal = conventions().propose({ change, reason, by, from: settings.name })
       control.audit({ at: new Date().toISOString(), event: 'convention-proposed', proposal: proposal.id, by: proposal.by })
-      if (!current.signer) return { outcome: 'pending', proposal }
-      try { return await current.decide(proposal.id, true) }
-      catch (error) {
-        if (error.code === 'NOT_CONFIRMED') return { outcome: 'pending', proposal, note: error.message }
-        throw error
-      }
+      askProposal(proposal)
+      return { outcome: 'pending', proposal, note: '已推给本人确认：在灵栖或网页的「权限」里同意后生效，也可以在灵栖的「账号记事本」里批准' }
     },
   }
   const ownerAllows = peer => {
@@ -1149,15 +1146,16 @@ async function start() {
   const agentScopes = createAgentScopes({ home, server: () => runtime && settings.server ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   // The policy's items this computer enforces (device-policy.js, read signed), and the person's answer to a step they
-  // hold (confirm.js): the approval key's dialog here and the account's list (other computers, the web) at once.
+  // hold (confirm.js): asked on the account (any of their computers' 权限, the web); here a notification and this
+  // computer's 权限 page opened, where they allow it with a click (no Touch ID or Windows Hello since 2026-12-13).
   const devicePolicy = createDevicePolicy({ home, server: () => runtime && settings.server ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
-  const confirmSigner = () => {
-    const signer = approvalSigner({ home, scope: 'held-steps' })
-    return signer && { sign: async (text, options) => { await signer.prepare(); return signer.sign(text, options) } }
+  const askHere = ({ title }) => {
+    showNotification('灵栖：有一步等你确认', `${title} · 在「权限」里点“同意”或“拒绝”`)
+    if (!LAB) void desktopWindow.show('permissions').catch(error => console.warn(`confirm: could not open 权限: ${error.message}`))
   }
   const confirmStep = createConfirm({ server: () => runtime && settings.server ? remoteServer() : undefined,
-    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), signer: confirmSigner, log: line => console.log(line) })
+    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), here: askHere, log: line => console.log(line) })
   control.devicePolicy = devicePolicy
   control.confirmStep = confirmStep
   // The account's notices on this screen (notices.js): a new device signed in, a step waiting for the person.
@@ -1380,7 +1378,7 @@ async function start() {
     const groupServers = new Map()
     const deviceHost = {
       connectionSource: 'linxiq',
-      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), approvalKey: approvalKeyNow(), services: services?.brief(), problems: localProblems.list() }),
+      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), services: services?.brief(), problems: localProblems.list() }),
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
@@ -1610,14 +1608,14 @@ async function start() {
           return { opened: true, connected: await browsers.waitFor(entry.id, 30_000) }
         },
         /**
-         * The account's usage conventions (conventions.js): `{ action: 'get' }` (the document), `{ action: 'sync', doc }`
-         * (another computer's copy merged; this one back), `{ action: 'propose', change, reason, by? }` (an Agent's
-         * proposal: the person approves it, signed, on a computer that can).
+         * The account notebook (conventions.js): `{ action: 'get' }` (the document), `{ action: 'sync', doc }` (another
+         * computer's copy merged; this one back), `{ action: 'propose', change, reason, by? }` (an Agent's proposal: the
+         * person is asked on the account at once, askProposal).
          */
         'link.conventions': async (params, peer) => {
           ownerAllows(peer)
           const current = conventions(), action = params?.action ?? 'get'
-          if (action === 'get') return { doc: current.doc, device: settings.name, canApprove: Boolean(current.signer) }
+          if (action === 'get') return { doc: current.doc, device: settings.name, canApprove: true }
           if (action === 'sync') {
             const merged = current.merge(params?.doc)
             // Changes approved by a key not pinned here yet: look at the other computers soon (their descriptions name it).
@@ -1629,6 +1627,7 @@ async function start() {
             try { proposal = current.propose({ change: params?.change, reason: params?.reason, by: typeof params?.by === 'string' && params.by ? params.by : control.peerName(peer.deviceId), from: control.peerName(peer.deviceId) }) }
             catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
             control.audit({ at: new Date().toISOString(), event: 'convention-proposed', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), proposal: proposal.id })
+            askProposal(proposal)
             return { outcome: 'pending', proposal }
           }
           throw new RpcError('INVALID_ARGUMENT', 'link.conventions takes action get, sync or propose')
@@ -1935,14 +1934,9 @@ async function start() {
     login: credentials => control.account.login(credentials), loginBrowser: request => control.account.loginBrowser(request),
     logout: () => control.account.logout(),
     signedIn: () => Boolean(settings.server && !runtime?.hostStatus().accountRequired), account: () => runtime?.hostStatus().account, log: line => console.log(line),
-    // 自动登记本人确认 (identity-and-access.md 十一.6): at a password login, this computer's approval key, once online.
-    protectAvailable: () => serviceSharing.platformSupportsApproval === true,
-    protect: async password => {
-      for (let i = 0; i < 60 && !runtime?.hostStatus().online; i++) await new Promise(resolve => setTimeout(resolve, 500))
-      if (!runtime?.hostStatus().online) throw new Error('灵栖还没连上服务器')
-      await serviceSharing.enroll(password)
-      return '这台电脑已登记为本人确认设备（安全增强已打开）'
-    },
+    // No 用触控 ID / Windows Hello 保护账号 at a password login since 2026-12-13: steps are confirmed on the account
+    // (the person allows them where they are signed in), not with an approval key here.
+    protectAvailable: () => false,
   })
   process.once('SIGINT', stop); process.once('SIGTERM', stop)
   control.agents = {
@@ -2413,14 +2407,14 @@ const USAGE = `linxiq — 灵栖
 
   browsers [install <brand> [profile] | adopt <brand> <profile> <folder>]
   browsers agent [list | create <名称> [--brand edge|chrome] | open <名称> | remove <名称>]
-  conventions [list | add <scope> <文字> | remove <id> | approve <提议 id> | reject <提议 id>]
+  conventions [list | add <scope> <文字> | remove <id>]   账号记事本：add、remove 是提议，要你在「权限」或「账号记事本」里同意
   feedback [list | send --kind problem|suggestion|other --title <一句话> [--details <说明>] [--area <工具>]] [--as <名称>]
                                          给灵栖团队的反馈：发一条、看本账号的反馈和回复（Agent 用 link_feedback）
   feedback all [--status new|seen|planned|done|declined] | answer <id> [--status <状态>] [--reply <回复>]
                                          管理员：看所有账号的反馈、标状态、写回复（账号看得到回复）；--json、--limit N
   service [list | publish|update <名称> --url http://127.0.0.1:<端口> [--authorization -] | publish|update <名称> --command "<命令>" [--cwd <目录>]
           | pause|resume|remove <名称> | protocol <http2|quic|auto>]   --command：只支持 stdio 的 MCP 服务，每个会话在这台电脑上运行一份命令
-                                         使用约定：scope 是 general、task、computer:<电脑>、browser:<电脑>/<浏览器>；修改要本人确认（Mac：触控 ID）
+                                         账号记事本：scope 是 general、task、server、computer:<电脑>、browser:<电脑>/<浏览器>；不记密码和钥匙
                                          Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
   control <method> [<json>]              托盘的控制管道`
 
@@ -2661,13 +2655,14 @@ else if (command === 'assist') {
   } catch (error) { console.error(`远程协助：${error.message}`); process.exitCode = 1 }
 }
 else if (command === 'conventions') {
-  // The account's usage conventions here (the running runtime answers; a change asks the person to confirm).
+  // The account notebook here (the running runtime answers). From here a change is a proposal: the person allows it on
+  // the account, or in linxiq's 账号记事本; it is not approved from a command line (an Agent can run one).
   const [what = 'list', first, ...rest] = positional
+  if (what === 'approve' || what === 'reject') fail('批准或拒绝提议请在灵栖的「账号记事本」或「权限」里做，网页的「权限」也可以；命令行不能批准')
   const request = what === 'list' ? ['conventions', {}, 10_000]
-    : what === 'add' ? ['conventionsSave', { scope: first, text: rest.join(' ') }, 150_000]
-    : what === 'remove' ? ['conventionsSave', { id: first, remove: true }, 150_000]
-    : what === 'approve' || what === 'reject' ? ['conventionsDecide', { id: first, approve: what === 'approve' }, 150_000] : null
-  if (!request) fail('Usage: linxiq conventions [list | add <scope> <文字> | remove <id> | approve <提议 id> | reject <提议 id>]')
+    : what === 'add' ? ['conventionsPropose', { change: { kind: 'add', scope: first, text: rest.join(' ') }, by: '命令行' }, 20_000]
+    : what === 'remove' ? ['conventionsPropose', { change: { kind: 'remove', id: first }, by: '命令行' }, 20_000] : null
+  if (!request) fail('Usage: linxiq conventions [list | add <scope> <文字> | remove <id>]   （add、remove 是提议，要你在「权限」或「账号记事本」里同意）')
   try {
     const reply = await requestControl(request[0], request[1], home, request[2])
     if (reply === null) fail('linxiq is not running on this computer')

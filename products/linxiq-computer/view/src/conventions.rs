@@ -1,13 +1,14 @@
-//! The account's usage conventions (conventions-window.js): what Agents follow — general preferences, which task goes
-//! where, what each computer and browser is for — and the Agents' proposals waiting for the person. Saving, removing
-//! and approving ask the person to confirm on this computer (Touch ID on a Mac).
+//! The account notebook (账号记事本, conventions-window.js; the usage conventions merged into it): what the person wants
+//! all their AIs to know — general preferences, which task goes where, their servers, what each computer and browser is
+//! for — and the Agents' proposals waiting for the person. Changes made here are the person's (an Agent cannot operate
+//! linxiq's windows); an Agent's proposal is also asked on the account, where they allow it with a click.
 use crate::manage::{divider, feedback, line};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette, Tone};
 use crate::stream::emit;
 use egui::{Align, Layout, RichText};
 use serde_json::{json, Value};
 
-const KINDS: [(&str, &str); 4] = [("general", "通用偏好"), ("task", "任务去哪"), ("computer", "电脑"), ("browser", "浏览器")];
+const KINDS: [(&str, &str); 5] = [("general", "通用偏好"), ("task", "任务去哪"), ("server", "服务器"), ("computer", "电脑"), ("browser", "浏览器")];
 
 #[derive(Default)]
 pub struct Conventions {
@@ -49,14 +50,13 @@ impl Conventions {
             let entries = state["entries"].as_array().cloned().unwrap_or_default();
             let proposals = state["proposals"].as_array().cloned().unwrap_or_default();
             line(ui, 30.0, |ui| {
-                ui.label(RichText::new(format!("{} 条约定 · 账号里的灵栖电脑之间同步", entries.len())).weak().size(13.0));
+                ui.label(RichText::new(format!("{} 条 · 在你的灵栖电脑之间加密同步，服务器看不到", entries.len())).weak().size(13.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if panel::link_action(ui, "刷新", ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "refresh" })); }
                 });
             });
-            let hint = if !can { "这台电脑不能确认修改（没有触控 ID 或 Windows Hello）：可以在这里查看，修改和批准请在能确认的电脑上做。" }
-                else if state["platform"] == "win32" { "Agent 连上灵栖时会先读到这些约定。修改和批准时，灵栖会先弹窗给你核对内容，再用 Windows Hello（PIN、指纹或人脸）验证。" }
-                else { "Agent 连上灵栖时会先读到这些约定。修改和批准都要你在这台电脑上用触控 ID 或密码确认。" };
+            let hint = if !can { "这台电脑上只能查看。" }
+                else { "你所有的 AI 连上灵栖时都会读到这里记的共识，包括你登记的服务器（地址、端口、用户名，不记密码和钥匙）。只有你能在这里修改；Agent 的提议会推到你的账号上，在「权限」或这里点确认才生效。" };
             ui.label(RichText::new(hint).weak().size(12.0));
 
             if !proposals.is_empty() {
@@ -85,10 +85,10 @@ impl Conventions {
                 });
             }
 
-            panel::section(ui, "约定");
+            panel::section(ui, "记事本");
             panel::card(ui, false, |ui| {
                 if entries.is_empty() {
-                    line(ui, 32.0, |ui| { ui.label(RichText::new("还没有。在下面新增，或者对 Agent 说出你的习惯（比如“以后小红书都用 HOME-PC 的 Agent·小红书”），它会提议给你确认。").weak()); });
+                    line(ui, 32.0, |ui| { ui.label(RichText::new("还没有。在下面新增，或者对 Agent 说出你的习惯（比如“以后小红书都用家里那台电脑的 Agent·小红书”），它会提议给你确认。").weak()); });
                 }
                 let mut last_scope = String::new();
                 for entry in &entries {
@@ -127,13 +127,14 @@ impl Conventions {
                     if let Some(hint) = hint { panel::field(ui, &mut self.target, hint, 180.0, false, can && !busy); }
                 });
                 line(ui, 40.0, |ui| {
-                    panel::field(ui, &mut self.text, "约定的内容，比如：付款、发布、删除前先问我", 360.0, false, can && !busy);
+                    let placeholder = if KINDS[self.kind].0 == "server" { "服务器，比如：hk-relay 203.0.113.10 端口 22 用户 root，中转用" } else { "内容，比如：付款、发布、删除前先问我" };
+                    panel::field(ui, &mut self.text, placeholder, 360.0, false, can && !busy);
                     let kind = KINDS[self.kind].0;
                     let target = self.target.trim().to_string();
                     let text = self.text.trim().to_string();
-                    let ready = !text.is_empty() && (matches!(kind, "general" | "task") || !target.is_empty());
+                    let ready = !text.is_empty() && (matches!(kind, "general" | "task" | "server") || !target.is_empty());
                     if panel::device_action(ui, Icon::Check, "保存", ActionTone::Primary, can && !busy && ready).clicked() {
-                        let scope = if matches!(kind, "general" | "task") { kind.to_string() } else { format!("{kind}:{target}") };
+                        let scope = if matches!(kind, "general" | "task" | "server") { kind.to_string() } else { format!("{kind}:{target}") };
                         send = Some(json!({ "type": "save", "scope": scope, "text": text }));
                         self.text.clear();
                     }

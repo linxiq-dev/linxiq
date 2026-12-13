@@ -234,6 +234,21 @@ impl Manage {
         let colors = Palette::get(ui);
         // 用触控 ID / 用 Windows Hello, a space after the Latin letters (要用触控 ID 确认).
         let hello = if cfg!(target_os = "macos") { "用触控 ID " } else { "用 Windows Hello " };
+        // Since 2026-12-13 no approval keys (the Server says retired): steps are allowed on the account with a click.
+        if state["retired"] == true {
+            panel::card(ui, false, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                    panel::paint_icon(ui, Icon::Lock, rect.center(), colors.muted);
+                    ui.label(RichText::new("本人确认").color(colors.ink).size(15.0).strong());
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("要你本人确认的事（Agent 改账号记事本、部署公钥、远程协助等）会推到你的账号上：在这里的「权限」、其他电脑的灵栖或网页上点“同意”就行，不用触控 ID 或 Windows Hello。").weak());
+                ui.add_space(4.0);
+                ui.label(RichText::new("以后接入灵栖 App，可以直接在手机上一键确认。").weak().size(12.0));
+            });
+            return;
+        }
         if state["supported"] != true {
             panel::card(ui, false, |ui| {
                 ui.label("安全增强要在 Mac 或 Windows 上的灵栖里打开和使用。");

@@ -17,7 +17,7 @@ use winit::window::{Theme, Window, WindowId};
 
 const SECTIONS: [(&str, &str, Icon); 13] = [
     ("account", "账户", Icon::Person),
-    ("security", "安全增强", Icon::Lock),
+    ("security", "本人确认", Icon::Lock),
     ("permissions", "权限", Icon::Shield),
     ("assist", "远程协助", Icon::Assist),
     ("clients", "设备与客户端", Icon::Computer),
@@ -26,7 +26,7 @@ const SECTIONS: [(&str, &str, Icon); 13] = [
     ("access", "本机接入", Icon::Shield),
     ("browsers", "浏览器管理", Icon::Browser),
     ("agents", "Agent 接入", Icon::Agent),
-    ("conventions", "使用约定", Icon::Check),
+    ("conventions", "账号记事本", Icon::Check),
     ("general", "通用", Icon::Settings),
     ("about", "关于与诊断", Icon::Info),
 ];

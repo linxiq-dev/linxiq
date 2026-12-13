@@ -38,43 +38,40 @@ test('电脑策略：只认签名对的答复，第一次见到的钥匙固定�
   assert.equal(again.value('command.each'), 'confirm', 'kept on disk')
 })
 
-test('本人确认：本机对话框和账号上的待确认同时问，先答复的算；本机取消就是拒绝；别处同意后本机对话框收起；两分钟没人答复就不做', async () => {
+test('本人确认：推到账号上，在任何一台电脑的「权限」或网页点同意或拒绝；本机弹通知；两分钟没人答复就不做；没连上服务器直接拒绝', async () => {
   const calls = []
-  let decision = 'pending', localAnswer
+  let decision = 'pending'
   const fetch = async (url, init = {}) => {
-    const { pathname } = new URL(url)
+    const { pathname, searchParams } = new URL(url)
     calls.push(`${init.method ?? 'GET'} ${pathname}`)
-    if (init.method === 'POST') return Response.json({ id: '00000000-0000-4000-8000-000000000001', expiresAt: Date.now() + 120_000 })
+    if (init.method === 'POST') { calls.push(JSON.parse(init.body)); return Response.json({ id: '00000000-0000-4000-8000-000000000001', expiresAt: Date.now() + 120_000 }) }
     if (init.method === 'DELETE') return Response.json({ status: 'cancelled' })
-    await new Promise(resolve => setTimeout(resolve, 20))
+    await new Promise(resolve => setTimeout(resolve, Math.min(20, Number(searchParams.get('wait')) || 0)))
     return Response.json(decision === 'pending' ? { status: 'pending' } : { status: decision, by: 'MacBook' })
   }
-  const dialogs = []
-  const local = () => ({ sign: (text, { signal }) => new Promise((resolve, reject) => {
-    dialogs.push(text)
-    signal.addEventListener('abort', () => reject(Object.assign(new Error('gone'), { code: 'NOT_CONFIRMED' })))
-    if (localAnswer === 'yes') setTimeout(resolve, 10)
-    if (localAnswer === 'no') setTimeout(() => reject(Object.assign(new Error('cancelled'), { code: 'NOT_CONFIRMED' })), 10)
-  }) })
-  const confirm = createConfirm({ server: () => 'https://remote.example', token: async () => 'host', fetch, signer: local, waitMs: 2000 })
+  const told = []
+  const confirm = createConfirm({ server: () => 'https://remote.example', token: async () => 'host', fetch, here: step => told.push(step), waitMs: 300 })
 
-  localAnswer = 'yes'
-  assert.deepEqual(await confirm({ kind: 'command.each', title: '执行远程命令', details: ['Agent「codex」', 'ls'] }), { allowed: true, by: '本机' })
-  assert.equal(dialogs[0], '执行远程命令\nAgent「codex」\nls')
-  await new Promise(resolve => setTimeout(resolve, 30))
-  assert.ok(calls.includes('DELETE /api/v1/device/confirmations/00000000-0000-4000-8000-000000000001'), 'the account no longer lists it')
+  decision = 'allowed'
+  assert.deepEqual(await confirm({ kind: 'command.each', title: '执行远程命令', details: ['Agent「codex」', 'ls'] }), { allowed: true, by: 'MacBook' })
+  assert.deepEqual(calls[1], { kind: 'command.each', title: '执行远程命令', details: ['Agent「codex」', 'ls'] })
+  assert.deepEqual(told[0], { kind: 'command.each', title: '执行远程命令', details: ['Agent「codex」', 'ls'] }, 'told here once it is asked')
+  assert.ok(!calls.includes('DELETE /api/v1/device/confirmations/00000000-0000-4000-8000-000000000001'), 'an answered one is not withdrawn')
 
-  localAnswer = 'no'
-  await assert.rejects(confirm({ kind: 'command.each', title: '执行远程命令' }), /拒绝.*本机/)
-
-  localAnswer = undefined; decision = 'allowed'
-  assert.deepEqual(await confirm({ kind: 'agent.new', title: '新 Agent' }), { allowed: true, by: 'MacBook' })
   decision = 'denied'
-  await assert.rejects(confirm({ kind: 'agent.new', title: '新 Agent' }), /拒绝.*MacBook/)
+  await assert.rejects(confirm({ kind: 'agent.new', title: '新 Agent' }), error => error.code === 'NOT_CONFIRMED' && error.refused === true && /拒绝.*MacBook/.test(error.message))
   decision = 'pending'
-  await assert.rejects(confirm({ kind: 'agent.new', title: '新 Agent' }), /没有在两分钟内确认/)
+  await assert.rejects(confirm({ kind: 'conventions.change', title: 'Codex 想在账号记事本里新增一条' }), error => error.refused !== true && /没有在两分钟内确认/.test(error.message))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.ok(calls.includes('DELETE /api/v1/device/confirmations/00000000-0000-4000-8000-000000000001'), 'an unanswered one leaves the account\'s list')
+  // Answered another way meanwhile (the notebook window): it stops asking.
+  const stop = new AbortController()
+  setTimeout(() => stop.abort(), 30)
+  await assert.rejects(createConfirm({ server: () => 'https://remote.example', token: async () => 'host', fetch, waitMs: 5000 })({ kind: 'conventions.change', title: 'x', signal: stop.signal }), /别处处理了/)
 
-  // No approval key here and no Server: refused at once.
-  const nowhere = createConfirm({ server: () => undefined, token: async () => 'x', fetch, signer: () => null })
+  // No Server, or the Server refuses to hold it: refused at once.
+  const nowhere = createConfirm({ server: () => undefined, token: async () => 'x', fetch })
   await assert.rejects(nowhere({ kind: 'command.each', title: 'x' }), error => error.code === 'NOT_CONFIRMED')
+  const old = createConfirm({ server: () => 'https://remote.example', token: async () => 'x', fetch: async () => Response.json({ error: { code: 'INVALID_MESSAGE' } }, { status: 400 }) })
+  await assert.rejects(old({ kind: 'ssh.deploy', title: 'x' }), /没能把请求推给你/)
 })

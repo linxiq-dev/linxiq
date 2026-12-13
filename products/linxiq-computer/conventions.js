@@ -1,29 +1,29 @@
 /**
- * The account's usage conventions (使用约定, 2026-12-07): what the person wants Agents to know — which computer or
- * browser for which task, what each computer is for, general preferences. Every linxiq computer of the account keeps a
- * copy and they sync over the end-to-end links (the Server relays ciphertext only); an Agent reads them from any
- * online computer.
+ * The account notebook (账号记事本; the usage conventions, 使用约定, from 2026-12-07, merged into it on 2026-12-13): what
+ * the person wants all their AIs to know — general preferences, which computer or browser for which task, what each
+ * computer is for, their servers (address, port, user name, what it is for; never a password or a key). Every linxiq
+ * computer of the account keeps a copy and they sync over the end-to-end links (the Server relays ciphertext only, so
+ * it never sees the notebook); an Agent reads it from any online computer.
  *
- * Only the person changes them. Every change carries an approval: a signature by the approval key of the computer
- * where the person confirmed it (macOS: a Secure Enclave P-256 key that signs only after Touch ID or the login password;
- * Windows: a Windows Hello RSA key that signs only after PIN, fingerprint or face). The signed bytes are what the
- * person was shown. A computer takes an entry only with a
- * valid signature by a key it trusts; keys are learned from each computer's own description over its end-to-end link
- * (never from a synced document) and pinned by computer: a key that changes is not taken.
+ * Only the person changes it: in linxiq's own window on one of their computers, or by allowing an Agent's proposal
+ * (on the account, where they are signed in: confirm.js). A change records the computer it was made on (`by`). Since
+ * 2026-12-13 there is no signature by a Touch ID or Windows Hello key: a computer takes the entries of the account's
+ * other computers as they come over the end-to-end links (the Server cannot add any). Entries signed by an approval key
+ * before then keep their signature and are still checked against the keys pinned from each computer's description.
  *
  *   doc    { version: 1, entries: { id → entry }, proposals: { id → proposal }, decided: { proposal id → { at, outcome } } }
- *   entry  { id, scope, text, updatedAt, deleted?, proposal?, approval: { key, device, sig } }
- *   scope  general | task | computer:<computer> | browser:<computer>/<browser>
- *   proposal { id, by, from, at, reason, change: { kind: add | edit | remove, id?, scope?, text? } }   (an Agent's; unsigned)
+ *   entry  { id, scope, text, updatedAt, deleted?, proposal?, by?, approval?: { key, device, sig } }
+ *   scope  general | task | server | computer:<computer> | browser:<computer>/<browser>
+ *   proposal { id, by, from, at, reason, change: { kind: add | edit | remove, id?, scope?, text? } }   (an Agent's)
  */
 import { createHash, createPublicKey, randomUUID, verify as verifySignature } from 'node:crypto'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 
-export const LIMITS = { text: 300, entries: 200, proposals: 50, decided: 500 }
-const SCOPE = /^(?:general|task|computer:[^\n/]{1,64}|browser:[^\n/]{1,64}\/[^\n]{1,64})$/
-export const SCOPE_NAMES = { general: '通用偏好', task: '任务去哪', computer: '电脑', browser: '浏览器' }
+export const LIMITS = { text: 1000, entries: 200, proposals: 50, decided: 500 }
+const SCOPE = /^(?:general|task|server|computer:[^\n/]{1,64}|browser:[^\n/]{1,64}\/[^\n]{1,64})$/
+export const SCOPE_NAMES = { general: '通用偏好', task: '任务去哪', server: '服务器', computer: '电脑', browser: '浏览器' }
 
 const invalid = (message, code = 'INVALID_ARGUMENT') => Object.assign(new Error(message), { code })
 
@@ -40,10 +40,10 @@ export const looksSecret = text => SECRET.some(pattern => pattern.test(text))
 
 /** A scope and a text the person could approve: within the limits, and nothing that looks like a secret. */
 export function checkEntry({ scope, text }) {
-  if (typeof scope !== 'string' || !SCOPE.test(scope)) throw invalid('scope is general, task, computer:<computer> or browser:<computer>/<browser>')
+  if (typeof scope !== 'string' || !SCOPE.test(scope)) throw invalid('scope is general, task, server, computer:<computer> or browser:<computer>/<browser>')
   const clean = typeof text === 'string' ? text.trim() : ''
-  if (!clean || [...clean].length > LIMITS.text) throw invalid(`A convention is 1–${LIMITS.text} characters`)
-  if (looksSecret(clean)) throw invalid('Conventions hold no passwords, codes, keys, tokens or card numbers', 'SECRET_LIKE')
+  if (!clean || [...clean].length > LIMITS.text) throw invalid(`A notebook entry is 1–${LIMITS.text} characters`)
+  if (looksSecret(clean)) throw invalid('The notebook holds no passwords, codes, keys, tokens or card numbers', 'SECRET_LIKE')
   return { scope, text: clean }
 }
 
@@ -82,11 +82,15 @@ export function signedBy(entry, key) {
 
 export const emptyDoc = () => ({ version: 1, entries: {}, proposals: {}, decided: {} })
 
-/** A well-formed entry (signature not checked here). */
+/** A well-formed entry (a signature, where there is one, not checked here). */
 function entryShape(entry) {
-  return entry && typeof entry.id === 'string' && /^[A-Za-z0-9_-]{6,64}$/.test(entry.id) && typeof entry.scope === 'string' && typeof entry.text === 'string'
-    && Number.isSafeInteger(entry.updatedAt) && typeof entry.approval?.key === 'string' && typeof entry.approval?.sig === 'string'
+  return entry && typeof entry.id === 'string' && /^[A-Za-z0-9_-]{6,64}$/.test(entry.id) && typeof entry.scope === 'string' && SCOPE.test(entry.scope)
+    && typeof entry.text === 'string' && Number.isSafeInteger(entry.updatedAt) && (entry.by === undefined || typeof entry.by === 'string')
+    && (entry.approval === undefined || (typeof entry.approval?.key === 'string' && typeof entry.approval?.sig === 'string'))
 }
+
+/** Which of two versions of an entry with the same updatedAt wins, the same on every computer. */
+const tieKey = entry => JSON.stringify([entry.approval?.sig ?? '', entry.by ?? '', entry.scope, entry.text, entry.deleted === true])
 
 function proposalShape(proposal) {
   const change = proposal?.change
@@ -95,20 +99,23 @@ function proposalShape(proposal) {
 }
 
 /**
- * Merge `incoming` into `local`: for each entry the later change (updatedAt; a tie by signature) among those whose
- * approval is valid by a trusted key (`trusted(keyId)` → the key, or undefined); proposals by ID unless decided.
- * Returns { doc, changed, rejected (entries not taken: unsigned, signed by an unknown key, or invalid) }.
+ * Merge `incoming` into `local`: for each entry the later change (updatedAt; a tie by tieKey). An entry signed by an
+ * approval key (before 2026-12-13) is taken only with a valid signature by a trusted key (`trusted(keyId)` → the key,
+ * or undefined); proposals by ID unless decided.
+ * Returns { doc, changed, rejected (entries not taken: malformed, or signed by an unknown key or badly) }.
  */
 export function mergeDocs(local, incoming, trusted) {
   const doc = { version: 1, entries: { ...local.entries }, proposals: { ...local.proposals }, decided: { ...local.decided } }
   let changed = false, rejected = 0
   for (const entry of Object.values(incoming?.entries ?? {})) {
     if (!entryShape(entry)) { rejected++; continue }
-    const key = trusted(entry.approval.key)
-    if (!key || !signedBy(entry, key)) { rejected++; continue }
+    if (entry.approval) {
+      const key = trusted(entry.approval.key)
+      if (!key || !signedBy(entry, key)) { rejected++; continue }
+    }
     const mine = doc.entries[entry.id]
-    if (!mine || entry.updatedAt > mine.updatedAt || (entry.updatedAt === mine.updatedAt && entry.approval.sig > mine.approval.sig)) {
-      if (!mine || mine.approval.sig !== entry.approval.sig) { doc.entries[entry.id] = entry; changed = true }
+    if (!mine || entry.updatedAt > mine.updatedAt || (entry.updatedAt === mine.updatedAt && tieKey(entry) > tieKey(mine))) {
+      doc.entries[entry.id] = entry; changed = true
     }
   }
   for (const [id, decision] of Object.entries(incoming?.decided ?? {})) {
@@ -128,18 +135,19 @@ function bounded(doc) {
   return { ...doc, proposals: newest(doc.proposals, 'at', LIMITS.proposals), decided: newest(doc.decided, 'at', LIMITS.decided) }
 }
 
-/** The live entries (not deleted), grouped in order: general, task, computer:…, browser:…. */
+/** The live entries (not deleted), grouped in order: general, task, server, computer:…, browser:…. */
 export function liveEntries(doc) {
-  const order = scope => ['general', 'task'].includes(scope) ? (scope === 'general' ? 0 : 1) : scope.startsWith('computer:') ? 2 : 3
+  const order = scope => ({ general: 0, task: 1, server: 2 })[scope] ?? (scope.startsWith('computer:') ? 3 : 4)
   return Object.values(doc.entries).filter(entry => !entry.deleted).sort((a, b) => order(a.scope) - order(b.scope) || a.scope.localeCompare(b.scope) || a.updatedAt - b.updatedAt)
 }
 
 /**
- * What an Agent reads first (link_devices): general preferences and which task goes where, within `limit` characters;
- * the purposes of computers and browsers go beside them in the device list (purposes()).
+ * What an Agent reads first (link_devices): general preferences, which task goes where and the servers, within `limit`
+ * characters; the purposes of computers and browsers go beside them in the device list (purposes()).
  */
 export function summaryFor(doc, limit = 3000) {
-  const lines = liveEntries(doc).filter(entry => entry.scope === 'general' || entry.scope === 'task').map(entry => `- ${entry.scope === 'general' ? '通用' : '任务'}：${entry.text}`)
+  const label = { general: '通用', task: '任务', server: '服务器' }
+  const lines = liveEntries(doc).filter(entry => label[entry.scope]).map(entry => `- ${label[entry.scope]}：${entry.text}`)
   let text = '', shown = 0
   for (const line of lines) { if (text.length + line.length + 1 > limit) break; text += `${line}\n`; shown++ }
   return { text: text.trimEnd(), more: lines.length - shown }
@@ -153,17 +161,14 @@ export function purposes(doc) {
 }
 
 /**
- * One computer's conventions: its copy of the document, its pinned approval keys and its own signer.
+ * One computer's notebook: its copy of the document and the approval keys pinned before 2026-12-13 (for the entries
+ * signed then).
  *
- * @param {{ file: string, keysFile: string, signer?: { key: () => Promise<string | undefined>, sign: (text: string) => Promise<{ key: string, sig: string }> },
- *   device: () => string, now?: () => number, log?: (line: string) => void }} options
- *   signer: this computer's approval key (key: its public key, or none yet — Windows makes it with the first approval;
- *   sign: the public key and the signature, after the person confirmed what they were shown); none where this computer
- *   cannot approve.
+ * @param {{ file: string, keysFile: string, device: () => string, now?: () => number, log?: (line: string) => void }} options
  */
 export class Conventions {
-  constructor({ file, keysFile, signer, device, now = Date.now, log = () => {} }) {
-    Object.assign(this, { file, keysFile, signer, device, now, log })
+  constructor({ file, keysFile, device, now = Date.now, log = () => {} }) {
+    Object.assign(this, { file, keysFile, device, now, log })
     this.listeners = new Set()
     this.doc = this.load()
   }
@@ -171,10 +176,7 @@ export class Conventions {
   readJson(file, fallback) { try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return fallback } }
   writeJson(file, value) { mkdirSync(dirname(file), { recursive: true, mode: 0o700 }); writeFileAtomic(file, JSON.stringify(value, null, 1) + '\n', 0o600) }
 
-  /** This computer's own approval key, once it signed here (Windows makes it with the first approval). */
-  ownKey() { return Object.values(this.keys()).find(item => item.device === `self:${this.device()}`)?.key }
-
-  /** The pinned approval keys: keyId → { key, device, name, at }. */
+  /** The approval keys pinned before 2026-12-13: keyId → { key, device, name, at }. */
   keys() { return this.readJson(this.keysFile, {}) }
   trusted = keyId => this.keys()[keyId]?.key
 
@@ -202,7 +204,7 @@ export class Conventions {
   /** Merge another computer's copy; true when this one changed. */
   merge(incoming) {
     const { doc, changed, rejected } = mergeDocs(this.doc, incoming, this.trusted)
-    if (rejected) this.log(`conventions: ${rejected} change(s) without a valid approval were not taken`)
+    if (rejected) this.log(`notebook: ${rejected} change(s) not taken (malformed, or an old signature that does not hold)`)
     if (changed) { this.doc = doc; this.save() }
     return { changed, rejected }
   }
@@ -214,7 +216,7 @@ export class Conventions {
     const target = kind === 'add' ? undefined : this.doc.entries[change.id]
     if (kind !== 'add' && (!target || target.deleted)) throw invalid(`No convention ${change.id}`)
     const checked = kind === 'remove' ? { scope: target.scope, text: target.text } : checkEntry({ scope: change.scope ?? target?.scope, text: change.text ?? target?.text })
-    if (Object.keys(this.doc.proposals).length >= LIMITS.proposals) throw invalid('Too many proposals wait for the person; ask them to look at 使用约定 in linxiq first', 'LIMIT_REACHED')
+    if (Object.keys(this.doc.proposals).length >= LIMITS.proposals) throw invalid('Too many proposals wait for the person; ask them to look at 账号记事本 in linxiq first', 'LIMIT_REACHED')
     const proposal = { id: randomUUID().replaceAll('-', ''), by: String(by ?? 'Agent').slice(0, 80), from: String(from ?? '').slice(0, 80), at: this.now(),
       reason: String(reason ?? '').slice(0, 300), change: { kind, ...(target ? { id: target.id } : {}), ...checked } }
     this.doc = { ...this.doc, proposals: { ...this.doc.proposals, [proposal.id]: proposal } }
@@ -222,25 +224,19 @@ export class Conventions {
     return proposal
   }
 
-  /** A change made and signed here (the person in the tray, or approving a proposal): { id?, scope, text, remove? }. */
+  /** A change made here (the person in linxiq's window, or a proposal they allowed): { id?, scope, text, remove? }. */
   async apply({ id, scope, text, remove = false, proposal }) {
-    if (!this.signer) throw invalid('This computer cannot approve conventions (no Touch ID or Windows Hello): approve on one that can, in linxiq 使用约定', 'APPROVAL_UNAVAILABLE')
     const current = id ? this.doc.entries[id] : undefined
     if (id && !current) throw invalid(`No convention ${id}`)
     const checked = remove ? { scope: current.scope, text: current.text } : checkEntry({ scope: scope ?? current?.scope, text: text ?? current?.text })
     const entry = { id: id ?? randomUUID().replaceAll('-', '').slice(0, 24), ...checked, updatedAt: Math.max(this.now(), (current?.updatedAt ?? 0) + 1),
-      ...(remove ? { deleted: true } : {}), ...(proposal ? { proposal } : {}) }
-    const { key, sig } = await this.signer.sign(approvalText(entry))
-    if (!validKey(key)) throw invalid('The approval key gave no valid public key', 'APPROVAL_FAILED')
-    const signed = { ...entry, approval: { key: keyIdOf(key), device: this.device(), sig } }
-    this.pin({ device: `self:${this.device()}`, name: this.device(), key })
-    if (!signedBy(signed, key)) throw invalid('The approval key gave an invalid signature', 'APPROVAL_FAILED')
-    this.doc = { ...this.doc, entries: { ...this.doc.entries, [signed.id]: signed } }
+      ...(remove ? { deleted: true } : {}), ...(proposal ? { proposal } : {}), by: String(this.device() ?? '').slice(0, 64) }
+    this.doc = { ...this.doc, entries: { ...this.doc.entries, [entry.id]: entry } }
     this.save()
-    return signed
+    return entry
   }
 
-  /** The person decides a proposal: approve (signed here) or reject. */
+  /** The person decides a proposal: approve (applied here) or reject. */
   async decide(proposalId, approve) {
     const proposal = this.doc.proposals[proposalId]
     if (!proposal) throw invalid('That proposal was decided already or does not exist', 'NOT_FOUND')

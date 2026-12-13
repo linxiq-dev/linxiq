@@ -338,8 +338,11 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
    * password turns it on; turning it off is confirmed like any widening change.
    */
   const security = page('security', async () => {
+    // A Server since 2026-12-13 uses no approval keys (retired): the page only says how steps are confirmed now.
+    const protection = await approvals?.protection?.().catch(() => undefined)
+    if (protection?.retired) return { supported: true, retired: true, email: account() }
     if (!approvals?.platformSupportsApproval) return { supported: false }
-    const [state, protection] = await Promise.all([approvals.approvalState(), approvals.protection().catch(() => undefined)])
+    const state = await approvals.approvalState()
     return { supported: true, key: state.key, items: state.items ?? [], enabled: protection?.enabled ?? state.key?.protected === true,
       computers: protection?.computers ?? [], self: self(), email: account() }
   }, {
