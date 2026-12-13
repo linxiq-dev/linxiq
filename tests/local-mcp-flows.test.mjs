@@ -78,3 +78,50 @@ test('propose and remember go to the computer that keeps the library', async t =
   await request('tools/call', { name: 'link_flows', arguments: { action: 'remember', host: 'example.com', pace: 'none' } })
   assert.equal(calls.flows.at(-1).params.pace, null)
 })
+
+test('a browser call naming no pace takes the one the site memory wants, by the site its session is on', async t => {
+  const { controller, calls } = account()
+  controller.call = async (deviceId, connector, tool, input) => {
+    calls.call.push({ input })
+    return { content: [{ type: 'text', text: JSON.stringify({ success: true, page: { url: input.url ?? 'https://www.example.com/list' } }) }] }
+  }
+  const request = serve(t, controller, { masterId: 'machine-home' })
+  await request('tools/call', { name: 'link_browser', arguments: { device: 'TOWER-PC/Edge', session: 's', action: 'open', url: 'https://www.example.com/' } })
+  assert.equal(calls.call.at(-1).input.pace, 'human')
+  await request('tools/call', { name: 'link_browser', arguments: { device: 'TOWER-PC/Edge', session: 's', action: 'click', ref: '@e1' } })
+  assert.equal(calls.call.at(-1).input.pace, 'human')
+  await request('tools/call', { name: 'link_browser', arguments: { device: 'TOWER-PC/Edge', session: 's', action: 'click', ref: '@e1', pace: 'fast' } })
+  assert.equal(calls.call.at(-1).input.pace, 'fast')
+  await request('tools/call', { name: 'link_browser', arguments: { device: 'TOWER-PC/Edge', session: 'other', action: 'open', url: 'https://other.org/' } })
+  assert.equal(calls.call.at(-1).input.pace, undefined)
+})
+
+test('draft writes a flow from what the session did: refs become role and label, secrets stay out', async t => {
+  const { controller } = account()
+  const snapshot = '- textbox "出发地" [ref=e2]\n- textbox "密码" [ref=e4]\n- button "查询" [ref=e3]'
+  controller.call = async (deviceId, connector, tool, input) => ({ content: [{ type: 'text', text: JSON.stringify(
+    input.action === 'find' ? { success: true, found: [{ ref: '@e9', role: 'text', name: '共 3 趟' }] }
+      : { success: true, page: { url: input.url ?? 'https://www.example.com/search' }, ...(input.action === 'open' ? { snapshot } : {}) }) }] })
+  const request = serve(t, controller, { masterId: 'machine-home' })
+  const browse = args => request('tools/call', { name: 'link_browser', arguments: { device: 'TOWER-PC/Edge', session: 'job', ...args } })
+  await browse({ action: 'open', url: 'https://www.example.com/search' })
+  await browse({ action: 'fill', ref: '@e2', text: '北京' })
+  await browse({ action: 'fill', ref: '@e4', text: 'not-for-flows' })
+  await browse({ action: 'click', ref: '@e3' })
+  await browse({ action: 'find', query: '共' })
+  await browse({ action: 'text', ref: '@e9' })
+  const text = (await request('tools/call', { name: 'link_flows', arguments: { action: 'draft', device: 'TOWER-PC/Edge', session: 'job', name: '查车票' } })).result.content[0].text
+  const draft = JSON.parse(text.slice(0, text.indexOf('\n\n')))
+  assert.equal(draft.name, '查车票')
+  assert.deepEqual(draft.sites, ['example.com'])
+  assert.deepEqual(draft.steps, [
+    { action: 'open', url: 'https://www.example.com/search' },
+    { action: 'fill', target: { role: 'textbox', name: '出发地' }, text: '北京' },
+    { action: 'click', target: { role: 'button', name: '查询' } },
+    { action: 'text', target: { name: '共 3 趟' } },
+  ])
+  assert.doesNotMatch(text, /not-for-flows/)
+  assert.match(text, /1 step\(s\) could not be written/)
+  const nothing = (await request('tools/call', { name: 'link_flows', arguments: { action: 'draft', device: 'TOWER-PC/Edge', session: 'none' } })).result
+  assert.equal(nothing.isError, true)
+})

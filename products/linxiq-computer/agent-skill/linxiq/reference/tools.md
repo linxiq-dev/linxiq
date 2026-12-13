@@ -81,11 +81,14 @@ The account's 做法库 (flow library) and site memory. `{ action: "list" }` —
 site notes and what waits for the person. `{ action: "read", id }` — one flow whole (id or name). `{ action: "run", id,
 device: <computer>/<browser>, params?, session?, pace? }` — the browser replays it by itself (one call; fast); it answers
 with what the flow read, or with the step that failed and the page as it is now: do the rest yourself, then propose the
-fixed flow. `{ action: "propose", flow, reason }` (add), `{ action: "propose", id, flow }` (edit), `{ action: "propose",
+fixed flow. `{ action: "draft", device, session, name }` — the flow written from what you just did in that browser
+session (opens, clicks, fills, waits, reads; refs turned into role and label; what went into a password field left
+out): make the values that change params, drop what is not needed, then propose it. `{ action: "propose", flow, reason }` (add), `{ action: "propose", id, flow }` (edit), `{ action: "propose",
 id, remove: true }` — after you did a browser task that will be repeated; the person is shown the steps and allows it
 on the web (权限) before it is in the library. `{ action: "remember", host, note?, forget?, pace? }` — site memory, at
 once, no one asked: what to know about a site (登录要扫码, 晚上维护), and `pace: "human"` for a site that watches for bots
-(`"fast"` for one that does not, `"none"` to clear); run takes it from there.
+(`"fast"` for one that does not, `"none"` to clear); run takes it from there, and so does any `link_browser` call that
+names no pace, by the site its session is on.
 
 A flow: `{ name, description?, sites: ["example.com"], params?: [{ name, description?, example? }], steps: [...] }`. It
 starts with `open`; steps are `open`, `click`, `fill`, `type`, `press`, `hover`, `check`, `uncheck`, `select`, `scroll`,

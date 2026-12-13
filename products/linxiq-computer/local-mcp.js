@@ -72,12 +72,13 @@ const CONVENTIONS_TOOL = { name: CONVENTIONS,
     required: ['action'], additionalProperties: false } }
 const FLOWS = `${PREFIX}flows`
 const FLOWS_TOOL = { name: FLOWS,
-  description: 'The account\'s 做法库 (flow library): browser tasks the person allowed in as flows (fixed steps on named sites, with params) that a browser of the account replays by itself, fast; and site memory (what was learnt about a site: notes, and the pace it wants: human where it watches for bots, fast where it does not). list gives the flows (id, name, sites, params) and the site notes; read gives one flow whole. run replays a flow in a browser (device <computer>/<browser>, params): it answers with what it read, or, when a step fails because the page changed, which step and the page as it is now: do the rest yourself, then propose the fixed flow. propose suggests a flow (add: flow; edit: id and the new flow; remove: id) once you have done a task that will be repeated, with reason; the person is shown its steps on their account and allows it on the web, and only then is it in the library. A flow is { name, description?, sites: [host], params?: [{ name, description?, example? }], steps: [{ action: open | click | fill | type | press | hover | check | uncheck | select | scroll | wait | text | value | back | forward | reload | focus | drag, target?: { role?, name?, text?, nth?, exact? }, toTarget?, url?, text?, values?, key?, waitFor?: { text } | { url } | { load: true }, waitMs?, timeoutMs?, note?, optional? }], pace? }: it starts with open, finds elements by role and label as find does (never refs), takes values as {{param}}, acts only on its sites and never runs code. Never write a password, code or key into a flow: make it a param. remember notes a site at once, without asking (host, note; forget drops the notes containing it; pace human or fast, none to clear).',
+  description: 'The account\'s 做法库 (flow library): browser tasks the person allowed in as flows (fixed steps on named sites, with params) that a browser of the account replays by itself, fast; and site memory (what was learnt about a site: notes, and the pace it wants: human where it watches for bots, fast where it does not). list gives the flows (id, name, sites, params) and the site notes; read gives one flow whole. run replays a flow in a browser (device <computer>/<browser>, params): it answers with what it read, or, when a step fails because the page changed, which step and the page as it is now: do the rest yourself, then propose the fixed flow. draft writes a flow from what you just did in a browser session (device, session, name): your opens, clicks, fills, waits and reads with their elements by label; turn the values that change into params ({{name}} and params), drop what is not needed, then propose it. propose suggests a flow (add: flow; edit: id and the new flow; remove: id) once you have done a task that will be repeated, with reason; the person is shown its steps on their account and allows it on the web, and only then is it in the library. A flow is { name, description?, sites: [host], params?: [{ name, description?, example? }], steps: [{ action: open | click | fill | type | press | hover | check | uncheck | select | scroll | wait | text | value | back | forward | reload | focus | drag, target?: { role?, name?, text?, nth?, exact? }, toTarget?, url?, text?, values?, key?, waitFor?: { text } | { url } | { load: true }, waitMs?, timeoutMs?, note?, optional? }], pace? }: it starts with open, finds elements by role and label as find does (never refs), takes values as {{param}}, acts only on its sites and never runs code. Never write a password, code or key into a flow: make it a param. remember notes a site at once, without asking (host, note; forget drops the notes containing it; pace human or fast, none to clear).',
   inputSchema: { type: 'object', properties: {
-    action: { type: 'string', enum: ['list', 'read', 'run', 'propose', 'remember'] },
+    action: { type: 'string', enum: ['list', 'read', 'run', 'draft', 'propose', 'remember'] },
     id: { type: 'string', description: 'For read, run and propose (edit, remove): the flow\'s id or name' },
-    device: { type: 'string', description: 'For run: the browser to run it in, <computer>/<browser> (link_devices lists them)' },
-    session: { type: 'string', description: 'For run: the session (tab) to run it in; default flow' },
+    name: { type: 'string', description: 'For draft: the flow\'s name' },
+    device: { type: 'string', description: 'For run: the browser to run it in; for draft: the browser you did the task in (<computer>/<browser>, link_devices lists them)' },
+    session: { type: 'string', description: 'For run: the session (tab) to run it in (default flow); for draft: the session you did the task in' },
     params: { type: 'object', additionalProperties: { type: 'string' }, description: 'For run: a value for each param of the flow' },
     flow: { type: 'object', description: 'For propose (add, edit): the flow' },
     remove: { type: 'boolean', description: 'For propose: remove the flow id' },
@@ -446,11 +447,90 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     return controller.resolve(name)
   }
 
+  // What each browser session of this Agent did and is on (by device, browser and session): its site, for the pace the
+  // site memory wants; the elements its snapshots and finds named (ref → role and label); its steps, for draft.
+  const sessions = new Map()
+  const sessionOf = key => { let state = sessions.get(key); if (!state) { sessions.set(key, state = { host: undefined, refs: new Map(), steps: [], skipped: 0 }); if (sessions.size > 50) sessions.delete(sessions.keys().next().value) } return state }
+  let siteMemory = { at: 0, sites: [] }
+  /** The sites the site memory names a pace for (read from the library at most once a minute). */
+  async function sitePaces() {
+    if (!controller.flows || Date.now() - siteMemory.at < 60_000) return siteMemory.sites
+    siteMemory.at = Date.now()
+    try {
+      const source = flowsSource(catalog.devices)
+      if (source) siteMemory.sites = Object.values((await controller.flows(source.deviceId, { action: 'get' }))?.doc?.sites ?? {}).filter(site => site.pace)
+    } catch { /* keep the last */ }
+    return siteMemory.sites
+  }
+  const hostOf = url => { try { const parsed = new URL(url); return /^https?:$/.test(parsed.protocol) ? parsed.hostname.toLowerCase() : undefined } catch { return undefined } }
+  /** The elements a browser answer named: snapshot lines (- role "label" [ref=e7]) and find results. */
+  function learnRefs(state, body) {
+    const texts = [body?.snapshot, ...(body?.reads ?? []).map(read => read.snapshot)].filter(text => typeof text === 'string')
+    for (const text of texts) for (const match of text.matchAll(/^\s*- ([\w-]+) "((?:[^"\\]|\\.)*)" \[ref=(f?\d*e\d+)/gm)) state.refs.set(`@${match[3]}`, { role: match[1], name: match[2].replace(/\\"/g, '"') })
+    for (const found of [...(body?.found ?? []), ...(body?.reads ?? []).flatMap(read => read.found ?? [])]) if (found?.ref && found.name) state.refs.set(found.ref.startsWith('@') ? found.ref : `@${found.ref}`, { role: found.role, name: found.name })
+  }
+  const DRAFTED = new Set(['open', 'click', 'fill', 'type', 'press', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'text', 'value', 'back', 'forward', 'reload', 'focus', 'drag'])
+  /** A browser step as a flow step: its refs as targets (role and label), or null when it cannot be one. */
+  function draftStep(state, step) {
+    if (!DRAFTED.has(step?.action)) return null
+    const target = ref => { const known = state.refs.get(ref?.startsWith('@') ? ref : `@${ref}`); return known && { ...(known.role && !['text', 'clickable', 'generic'].includes(known.role) ? { role: known.role } : {}), name: known.name } }
+    const out = { action: step.action }
+    if (step.ref) { const found = target(step.ref); if (!found) return null; out.target = found }
+    if (step.toRef) { const found = target(step.toRef); if (!found) return null; out.toTarget = found }
+    if (step.ref === undefined && ['click', 'fill', 'type', 'hover', 'check', 'uncheck', 'select', 'focus', 'drag', 'value'].includes(step.action)) return null
+    for (const key of ['url', 'text', 'values', 'key', 'waitFor', 'waitMs', 'timeoutMs', 'direction', 'amount', 'clickCount', 'button', 'perKey', 'maxChars']) if (step[key] !== undefined) out[key] = step[key]
+    if (out.waitFor?.selector !== undefined) return null
+    // What was typed into a secret field is the person's: it never goes into a flow (the flow expects them signed in).
+    if ((out.action === 'fill' || out.action === 'type') && /密码|口令|password|passcode|验证码|one-time|otp/i.test(out.target?.name ?? '')) return null
+    return out
+  }
+  /** Before a browser call: the pace the site memory wants, when the call names none (not for a flow: run chose it). */
+  async function paceForCall(target, rest) {
+    if (rest.pace !== undefined || rest.action === 'flow' || typeof rest.session !== 'string') return rest
+    const state = sessionOf(`${target.deviceId}/${target.browser}/${rest.session}`)
+    const opening = rest.action === 'open' ? rest.url : rest.action === 'steps' && rest.steps?.[0]?.action === 'open' ? rest.steps[0].url : undefined
+    const host = hostOf(opening) ?? state.host
+    const site = host && (await sitePaces()).find(entry => host === entry.host || host.endsWith(`.${entry.host}`))
+    return site ? { ...rest, pace: site.pace } : rest
+  }
+  /** After a browser call: where the session is now, the elements it named, and its steps for draft. */
+  function afterBrowserCall(target, rest, result, stateBefore) {
+    if (typeof rest.session !== 'string') return
+    const state = sessionOf(`${target.deviceId}/${target.browser}/${rest.session}`)
+    let body
+    try { body = JSON.parse(result?.content?.find(item => item.type === 'text')?.text ?? '') } catch { return }
+    if (rest.action === 'close') { sessions.delete(`${target.deviceId}/${target.browser}/${rest.session}`); return }
+    if (body?.success !== false && rest.action !== 'flow') {
+      for (const step of rest.action === 'steps' ? (rest.steps ?? []).slice(0, body?.completed ?? rest.steps?.length ?? 0) : [rest]) {
+        const drafted = draftStep(stateBefore, step)
+        if (drafted) state.steps.push(drafted); else if (!['snapshot', 'find', 'screenshot', 'tabs', 'downloads', 'window', 'tools'].includes(step.action)) state.skipped++
+      }
+      if (state.steps.length > 60) state.steps.splice(0, state.steps.length - 60)
+    }
+    const host = hostOf(body?.page?.url)
+    if (host) state.host = host
+    learnRefs(state, body)
+  }
+
   /** link_flows: the 做法库 on a computer of the account (flows.js), and a flow run in a browser (its action flow). */
   async function callFlows(args, signal, context) {
     const fail = text => ({ content: [{ type: 'text', text }], isError: true })
-    const { action, id, device, session, params, flow, remove, reason, host, note, forget, pace } = args
-    if (!['list', 'read', 'run', 'propose', 'remember'].includes(action)) return fail('action is list, read, run, propose or remember')
+    const { action, id, device, session, params, flow, remove, reason, host, note, forget, pace, name: flowName } = args
+    if (!['list', 'read', 'run', 'draft', 'propose', 'remember'].includes(action)) return fail('action is list, read, run, draft, propose or remember')
+    if (action === 'draft') {
+      if (typeof device !== 'string' || !device.includes('/') || typeof session !== 'string') return fail('draft takes device (<computer>/<browser>) and session: the browser session you did the task in')
+      const target = await resolveDevice(device)
+      const state = sessions.get(`${target.deviceId}/${target.browser}/${session}`)
+      if (!state?.steps.length) return fail(`Nothing to draft from: this conversation did nothing in ${device} session ${session} that a flow can repeat (open first, then click, fill and read by refs from a snapshot or find).`)
+      const steps = state.steps.at(0).action === 'open' ? [...state.steps] : [{ action: 'open', url: 'https://' + (state.host ?? 'example.com') + '/' }, ...state.steps]
+      const sites = [...new Set(steps.filter(step => step.action === 'open').map(step => hostOf(step.url)).filter(Boolean).map(name => name.replace(/^www\./, '')))]
+      const draft = { name: String(flowName ?? '').trim().slice(0, 80) || '（起个名字）', sites, params: [], steps }
+      const notes = ['Turn the values that change each time into params: write {{name}} where they go and list them in params ({ name, description }).',
+        'Drop steps that are not needed; add a wait for the text the page shows when a step has done its work; mark a step that is only sometimes needed optional.',
+        ...(state.skipped ? [`${state.skipped} step(s) could not be written (an element without a label, a point on a screenshot, a secret field): add them by hand, or leave them to the person.`] : []),
+        'Then propose it (link_flows propose, with reason). Sign-in and secrets stay with the person: a flow expects them signed in.']
+      return { content: [{ type: 'text', text: `${JSON.stringify(draft, null, 1)}\n\n${notes.join('\n')}` }] }
+    }
     const { devices } = await discover().catch(() => catalog)
     const source = flowsSource(devices)
     if (!source) return fail('No computer of this account that keeps the 做法库 is online (linxiq 0.10.23-rc.16 or later).')
@@ -639,7 +719,8 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     // A known tool goes ahead without the list (it may be unavailable for a moment); the device answers for itself.
     if (!entry && CONNECTOR_OF[toolName]) entry = { connector: CONNECTOR_OF[toolName], devices: [] }
     if (!entry) return { content: [{ type: 'text', text: `No online device offers ${toolName}.` }], isError: true }
-    const { device, task, conversation, plannedApps, ...rest } = args
+    const { device, task, conversation, plannedApps, ...given } = args
+    let rest = given
     const operator = operatorFor(conversationInfo(conversation) ?? conversationInfo(context) ?? clientConversation)
     if (typeof task === 'string' && task.trim()) operator.task = task.trim().slice(0, 80)
     if (typeof device !== 'string' || !device) return { content: [{ type: 'text', text: `device is required: ${entry.devices.join(', ')}` }], isError: true }
@@ -705,8 +786,16 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       }
       // Notify the master before waiting: the person there may answer this very call.
       const waitForTask = toolName === SHOW_CARD && (rest.tree !== undefined || rest.treePatch !== undefined) && rest.wait > 0
+      // A browser: the pace the site memory wants (when the call names none); what it did, for link_flows draft.
+      let stateBefore
+      if (toolName === 'browser' && target.browser) {
+        rest = await paceForCall(target, rest)
+        const known = typeof rest.session === 'string' ? sessions.get(`${target.deviceId}/${target.browser}/${rest.session}`) : undefined
+        stateBefore = { refs: new Map(known?.refs ?? []) }
+      }
       const input = waitForTask ? { ...rest, wait: 0 } : rest
       const result = await callAgentTool({ toolName, args: input, target, invoke, openJevSettings, signal })
+      if (stateBefore && !result.isError) { try { afterBrowserCall(target, rest, result, stateBefore) } catch { /* the answer goes back as it is */ } }
       operation?.finish(signal.aborted ? 'cancelled' : result.isError ? 'failed' : 'returned')
       const content = compactResult(result.content)
       if (target.hereNote) { content.unshift({ type: 'text', text: target.hereNote }); delete target.hereNote }
