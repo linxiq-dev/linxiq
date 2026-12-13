@@ -4,7 +4,7 @@
  * saving and removing here take effect at once. Proposals are answered on the web, signed in (OAuth: since 2026-12-13
  * linxiq's own windows approve nothing): `approvals` opens the web's 权限 page in the browser.
  *
- *   view → here    { type: 'refresh' } | { type: 'save', scope, text } | { type: 'remove', id } | { type: 'approvals' }
+ *   view → here    { type: 'refresh' } | { type: 'save', id?, scope, text } (id: change that entry) | { type: 'remove', id } | { type: 'approvals' }
  *   here → view    { type: 'state', entries, proposals, canApprove, computer, busy?, notice?, error? }
  */
 
@@ -32,7 +32,10 @@ export function createConventionsPage({ view, save, approvals, log = () => {} })
       if (m?.type === 'refresh') { refresh(); return }
       if (busy) return
       const confirming = '正在处理…'
-      if (m?.type === 'save' && typeof m.scope === 'string' && typeof m.text === 'string') await run(confirming, () => save({ scope: m.scope, text: m.text }), () => '已保存，会同步到账号里的其他电脑')
+      if (m?.type === 'save' && typeof m.scope === 'string' && typeof m.text === 'string') {
+        const edit = typeof m.id === 'string' && m.id ? { id: m.id } : {}
+        await run(confirming, () => save({ ...edit, scope: m.scope, text: m.text }), () => edit.id ? '已修改，会同步到账号里的其他电脑' : '已保存，会同步到账号里的其他电脑')
+      }
       else if (m?.type === 'remove' && typeof m.id === 'string') await run(confirming, () => save({ id: m.id, remove: true }), () => '已删除')
       else if (m?.type === 'approvals') {
         const url = approvals()

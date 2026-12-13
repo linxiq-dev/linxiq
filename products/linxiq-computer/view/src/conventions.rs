@@ -19,6 +19,10 @@ pub struct Conventions {
     text: String,
     /// The convention whose removal waits for a second click.
     confirm: Option<String>,
+    /// The convention being changed here: its ID and the text as typed so far.
+    editing: Option<(String, String)>,
+    /// A change sent: the editor closes once it is saved, and stays open (with the text) if it was refused.
+    saving: bool,
 }
 
 /// "通用偏好", "任务去哪", "电脑 HOME-PC", "浏览器 HOME-PC/Edge".
@@ -29,8 +33,18 @@ fn scope_label(scope: &str) -> String {
 }
 
 impl Conventions {
+    /// The look of 修改 open on one entry (desktop.rs ui_preview).
+    #[cfg(test)]
+    pub fn preview_edit(&mut self, id: &str, text: &str) {
+        self.editing = Some((id.to_string(), text.to_string()));
+    }
+
     pub fn line(&mut self, message: Value) {
         if message["type"] == "state" {
+            if self.saving && !message["busy"].is_string() {
+                self.saving = false;
+                if !message["error"].is_string() { self.editing = None; }
+            }
             self.state = Some(message);
         }
     }
@@ -97,8 +111,27 @@ impl Conventions {
                         ui.label(RichText::new(scope_label(&scope)).weak().size(12.0).strong());
                         last_scope = scope.clone();
                     }
+                    let text = entry["text"].as_str().unwrap_or("");
+                    // 修改: the entry's text in a box where it was, 保存 or 取消 under it (its category stays).
+                    if let Some((_, draft)) = self.editing.as_mut().filter(|(editing, _)| *editing == id) {
+                        ui.add_space(4.0);
+                        ui.add_enabled(can && !busy, egui::TextEdit::multiline(draft).hint_text("这一条的内容").desired_rows(3)
+                            .desired_width(ui.available_width()).margin(egui::Margin::symmetric(8, 7)));
+                        let changed = draft.trim().to_string();
+                        let mut cancel = false;
+                        line(ui, 36.0, |ui| {
+                            let ready = !changed.is_empty() && changed != text;
+                            if panel::device_action(ui, Icon::Check, "保存修改", ActionTone::Primary, can && !busy && ready).clicked() {
+                                send = Some(json!({ "type": "save", "id": id, "scope": scope, "text": changed }));
+                                self.saving = true;
+                            }
+                            if panel::link_action(ui, "取消", ActionTone::Secondary, !busy).clicked() { cancel = true; }
+                        });
+                        if cancel { self.editing = None; }
+                        continue;
+                    }
                     line(ui, 34.0, |ui| {
-                        ui.label(RichText::new(entry["text"].as_str().unwrap_or("")).color(colors.ink));
+                        ui.label(RichText::new(text).color(colors.ink));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if self.confirm.as_deref() == Some(id.as_str()) {
                                 if panel::link_action(ui, "取消", ActionTone::Secondary, true).clicked() { self.confirm = None; }
@@ -106,8 +139,14 @@ impl Conventions {
                                     send = Some(json!({ "type": "remove", "id": id }));
                                     self.confirm = None;
                                 }
-                            } else if panel::link_action(ui, "删除", ActionTone::Destructive, can && !busy).clicked() {
-                                self.confirm = Some(id.clone());
+                            } else {
+                                if panel::link_action(ui, "删除", ActionTone::Destructive, can && !busy).clicked() {
+                                    self.confirm = Some(id.clone());
+                                }
+                                if panel::link_action(ui, "修改", ActionTone::Secondary, can && !busy).clicked() {
+                                    self.editing = Some((id.clone(), text.to_string()));
+                                    self.confirm = None;
+                                }
                             }
                             if let Some(by) = entry["by"].as_str() { panel::chip(ui, by, Tone::Neutral); }
                         });

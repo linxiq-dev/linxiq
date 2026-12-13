@@ -1800,7 +1800,7 @@ mod ui_preview {
                     { "id": "a2", "scope": "task", "text": "小红书依依号 → HOME-PC/Agent·小红书", "by": "MacBook" },
                     { "id": "a3", "scope": "task", "text": "X 的查询和发帖 → HOME-PC/Edge", "by": "MacBook" },
                     { "id": "a4", "scope": "computer:HOME-PC", "text": "主力机：短视频、小红书、Unity；RTX 3060", "by": "MacBook" },
-                    { "id": "a5", "scope": "browser:HOME-PC/Edge", "text": "已登录 X、Google（zhipengshu474）", "by": "MacBook" }],
+                    { "id": "a5", "scope": "browser:HOME-PC/Edge", "text": "已登录 X、Google", "by": "MacBook" }],
                 "proposals": [
                     { "id": "p1", "by": "Codex", "at": 1, "reason": "用户说以后渲染都放 26 主机", "change": { "kind": "add", "scope": "task", "text": "Blender 渲染、训练 → 26 主机（RTX 4090）" } }] }),
             "ssh" => json!({ "type": "state", "notice": "已把 DESK-PC 的公钥加到 root@203.0.113.10",
@@ -1935,6 +1935,7 @@ mod ui_preview {
             render_with("workbench", "workbench", dark, egui::vec2(1000.0, 1000.0), |_| {});
             render_with("workbench-share", "workbench", dark, egui::vec2(1000.0, 1100.0), |desktop| desktop.services.preview_open("s1", true));
             render_with("workbench-narrow", "workbench", dark, egui::vec2(560.0, 1200.0), |_| {});
+            render_with("conventions-edit", "conventions", dark, egui::vec2(820.0, 900.0), |desktop| desktop.conventions.preview_edit("a2", "小红书依依号 → HOME-PC/Agent·小红书，发布前先给我看一眼"));
             render_with("permissions", "permissions", dark, egui::vec2(820.0, 1500.0), |_| {});
             render_with("permissions-narrow", "permissions", dark, egui::vec2(820.0, 1000.0), |desktop| desktop.manage.preview_narrow("muse"));
             render_with("workbench-mcp", "workbench", dark, egui::vec2(1000.0, 1100.0), |desktop| desktop.services.preview_command());
