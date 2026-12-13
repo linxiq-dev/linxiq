@@ -609,7 +609,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     }
     const began = revision
     const signal = AbortSignal.any([item.stop.signal, policyLifetime.signal])
-    const result = await item.runner.call(name, resourceArgs(item, tool, args, address), { caller: peer, approved, requestId, signal })
+    const ownerHandoff = approved && tool.effect === 'write' && bindingFor(policy, key, accountId, resourceId)?.kind === composerKind
+    const result = await item.runner.call(name, resourceArgs(item, tool, args, address), { caller: peer, approved, requestId, signal, ownerHandoff })
     check(began === revision && allowed(item, peer, name, args), denied)
     check(Buffer.byteLength(JSON.stringify(result)) <= 3_500_000, '响应过大，请缩小查询范围')
     // Never return arbitrary plugin _meta to a controller (task invitations, handoff tickets, etc.).

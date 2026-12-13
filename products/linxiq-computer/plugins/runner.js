@@ -840,7 +840,7 @@ export function createPluginRunner({
       bindingWork = operation.catch(() => {})
       return operation
     },
-    async call(name, args = {}, { caller = 'local', approved = false, signal, requestId } = {}) {
+    async call(name, args = {}, { caller = 'local', approved = false, signal, requestId, ownerHandoff = false } = {}) {
       const tool = allowed.get(name)
       if (!tool) throw fail('PLUGIN_TOOL_UNAVAILABLE', 'Unknown plugin tool')
       if (tool.effect === 'write' && approved !== true) throw fail('PLUGIN_APPROVAL_REQUIRED', 'Plugin write requires approval')
@@ -854,7 +854,8 @@ export function createPluginRunner({
         name, arguments: args,
         _meta: { 'linxiq.com/caller': caller, 'linxiq.com/approved': approved === true,
           ...(requestId === undefined ? {} : { 'linxiq.com/requestId': requestId }) },
-      }, callTimeoutMs, { signal, stopOnAbort: tool.effect === 'write' })
+      }, ownerHandoff === true && tool.effect === 'write' && approved === true ? 105_000 : callTimeoutMs,
+        { signal, stopOnAbort: tool.effect === 'write' })
       if (!object(result) || (!Array.isArray(result.content) && !object(result.structuredContent)) ||
           (result.content !== undefined && !Array.isArray(result.content)) ||
           (result.isError !== undefined && typeof result.isError !== 'boolean')) {

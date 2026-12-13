@@ -39,7 +39,7 @@ const approvalNotices = {
   owner_action_required: '请在目标应用核对会话和草稿，并由本人完成发送。',
 }
 const unexecutedHints = {
-  owner_focus_timeout: '等待点击输入框超时，未填写文字。批准后请在 10 秒内点一下目标会话的空输入框。',
+  owner_focus_timeout: '等待点击输入框超时，未填写文字。批准后请在 60 秒内点一下目标会话的空输入框。',
   owner_action_cancelled: '检测到操作变化，未填写文字。请先核对目标会话和草稿。',
   owner_composer_unavailable: '无法核实目标会话或空输入框。请在目标应用核对后重新检测。',
   draft_already_present: '输入框已有草稿，插件没有覆盖它。请先在目标应用中处理原草稿。',
