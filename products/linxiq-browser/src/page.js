@@ -235,17 +235,36 @@ async function untilDialog(tabId, work) {
   finally { dialog.cancel() }
 }
 
+/**
+ * A page that takes longer than this to take one input event is not keeping up with a person's pace (a tab the
+ * browser put to sleep, a page busy with its own work): the rest goes in at once rather than one slow event at a time.
+ */
+const SLOW_INPUT_MS = 600
+/** `send`, timed: `slow` turns true once one command took longer than SLOW_INPUT_MS. */
+function timedSend(send) {
+  const timed = async (method, params) => {
+    const started = Date.now()
+    try { return await send(method, params) } finally { if (Date.now() - started > SLOW_INPUT_MS) timed.slow = true }
+  }
+  timed.slow = false
+  return timed
+}
+
 /** The pointer to `to` in the tab's viewport: along a person's path from where it was (pace human), else at once. */
 async function moveTo(tabId, send, to, { pace, button, buttons = 0 } = {}) {
   const held = buttons ? { button, buttons } : {}
+  let at
   if (humanPace(pace)) {
     const from = pointers.get(tabId) ?? human.restingPoint(await viewport(tabId).catch(() => undefined))
+    const move = timedSend(send)
     for (const { x, y, wait } of human.pointerPath(from, to)) {
       await sleep(wait)
-      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, ...held })
-      pointers.set(tabId, { x, y })
+      await move('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, ...held })
+      pointers.set(tabId, at = { x, y })
+      if (move.slow) break
     }
-  } else await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: to.x, y: to.y, ...held })
+  }
+  if (at?.x !== to.x || at?.y !== to.y) await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: to.x, y: to.y, ...held })
   pointers.set(tabId, { x: to.x, y: to.y })
 }
 const BUTTONS = { left: 1, right: 2, middle: 4 }
@@ -503,10 +522,13 @@ async function compose(send, run, length) {
 }
 
 /** A text typed as a person types it: each key with its rhythm (human.keyRhythm), Chinese through an input method. */
-async function typeHuman(send, text) {
+async function typeHuman(untimed, text) {
   const characters = [...text]
+  const send = timedSend(untimed)
   let previous
   for (let at = 0; at < characters.length;) {
+    // The page takes keys slower than a person types them: the rest at once.
+    if (send.slow) { await untimed('Input.insertText', { text: characters.slice(at).join('') }); return }
     const character = characters[at]
     if (human.composed(character) || human.imePunctuation(character)) {
       let end = at
@@ -573,7 +595,7 @@ export async function fill(tabId, ref, text, { append = false, perKey = false, p
   if (slow) {
     // As a person: the click put the caret in the field; what is there is selected with the keyboard and typed over.
     await ask(tabId, frameId, { linxiq: 'prepareFill', ref: local, append, select: false })
-    const current = append ? '' : await ask(tabId, frameId, { linxiq: 'value', ref: local }).catch(() => '')
+    const current = await ask(tabId, frameId, { linxiq: 'value', ref: local }).catch(() => '')
     await withDebugger(tabId, async send => {
       if (!append && (Array.isArray(current) ? current.length : current)) {
         await sleep(human.settleMs())
@@ -584,8 +606,23 @@ export async function fill(tabId, ref, text, { append = false, perKey = false, p
       if (!perKey && [...text].length > PASTE_FROM) await pasteLike(send, text)
       else await typeHuman(send, text)
     })
-    return ask(tabId, frameId, { linxiq: 'value', ref: local })
+    const value = await ask(tabId, frameId, { linxiq: 'value', ref: local })
+    // Nothing reached the field (the keys went elsewhere, the page dropped them): filled at once instead, as pace
+    // fast does, and refused if even that changes nothing.
+    if (!text || !unchanged(current, value, text)) return value
+    const again = await fillAtOnce(tabId, frameId, local, text, { append, perKey })
+    if (unchanged(current, again, text)) throw new Error(`Typing did not reach the field (it still reads ${JSON.stringify(again)}): see what the page shows, a dialog or another field holding the keys, before retrying`)
+    return again
   }
+  return fillAtOnce(tabId, frameId, local, text, { append, perKey })
+}
+/** A field's value (readValue's) after typing `text` is the one it had before, and not because it already held `text`. */
+function unchanged(before, after, text) {
+  const same = Array.isArray(before) ? JSON.stringify(before) === JSON.stringify(after) : before === after
+  return same && after !== text && after !== `(hidden: ${text.length} characters)`
+}
+/** The field filled as pace fast does: the text inserted at once (one key at a time with perKey). */
+async function fillAtOnce(tabId, frameId, local, text, { append, perKey }) {
   await ask(tabId, frameId, { linxiq: 'prepareFill', ref: local, append })
   await withDebugger(tabId, async send => {
     if (text && perKey) {
@@ -638,13 +675,19 @@ export async function scroll(tabId, direction, { ref, amount, pace } = {}) {
   const position = () => ask(tabId, 0, { linxiq: 'scrollPosition', ref: frame.local })
   const horizontal = direction === 'left' || direction === 'right'
   const signed = direction === 'up' || direction === 'left' ? -size : size
+  let sent = 0
   await withDebugger(tabId, async send => {
     await moveTo(tabId, send, spot, { pace })
+    const wheel = timedSend(send)
     for (const { delta, wait } of human.wheelSteps(signed)) {
+      if (wheel.slow) break
       await sleep(wait)
-      await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: spot.x, y: spot.y, deltaX: horizontal ? delta : 0, deltaY: horizontal ? 0 : delta })
+      await wheel('Input.dispatchMouseEvent', { type: 'mouseWheel', x: spot.x, y: spot.y, deltaX: horizontal ? delta : 0, deltaY: horizontal ? 0 : delta })
+      sent += Math.abs(delta)
     }
   })
+  // The page took the wheel slower than a person turns it: the rest at once.
+  if (sent < size) return ask(tabId, 0, { linxiq: 'scroll', direction, amount: size - sent, ref: frame.local })
   // The browser scrolls smoothly after the last notch: wait until it stops.
   let last = await position()
   for (let check = 0; check < 12; check++) {
