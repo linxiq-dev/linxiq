@@ -52,6 +52,13 @@ from the MCP server are authoritative; this page is a reminder.
 After a write, `pageErrors` (the page's script errors) and `failedRequests` (failed, or status 400 and above) show
 what went wrong in the page meanwhile: look there first when a click seems to do nothing.
 
+`pace` (on any input action, or on a whole `steps` call): `human` moves, clicks, types and scrolls as a person does
+(a pointer path, a held press, a typing rhythm, Chinese through an input method, the wheel), so sites watching for
+bots take it for the person; `fast` is instant. Unset, it is `fast` on this computer and the local network and `human`
+everywhere else. A human click takes about a second and typing about five characters a second: set `fast` for a site
+you know does not watch (an internal tool, a page you made) when speed matters; leave it on sites with accounts the
+person cares about (social, shopping, banking).
+
 ## link_browser_profiles
 
 `{ device: <computer>, action: "list" | "create", name?, brand?: "edge" | "chrome" }` — the Agent browsers of a computer
