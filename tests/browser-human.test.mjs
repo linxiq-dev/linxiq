@@ -94,3 +94,11 @@ test('a wheel scroll: notches of 100 px that add up to the amount, in either dir
   const resting = human.restingPoint({ width: 1000, height: 800 }, rng)
   assert.ok(resting.x >= 350 && resting.x <= 650 && resting.y >= 440 && resting.y <= 680)
 })
+
+test('the pace when a call names none: fast on this computer and the local network, human on the internet', () => {
+  for (const url of ['http://localhost:3000/', 'http://127.0.0.1:18431/x', 'http://192.168.1.2/', 'http://10.0.0.5:8080/', 'http://172.20.1.1/',
+    'http://printer.local/', 'http://app.localhost/', 'http://[::1]:9000/', 'http://100.101.102.103/', 'http://169.254.1.1/'])
+    assert.equal(human.paceFor(url), 'fast', url)
+  for (const url of ['https://www.xiaohongshu.com/', 'https://x.com/home', 'https://203.0.113.29/', 'http://172.32.0.1/', 'https://example.com', 'not a url'])
+    assert.equal(human.paceFor(url), 'human', url)
+})

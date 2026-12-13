@@ -144,3 +144,21 @@ export function wheelSteps(amount, rng = Math.random) {
   }
   return steps
 }
+
+/**
+ * The pace for a page when the call names none: fast on this computer and the local network (a page you made, a
+ * router, an internal tool: nothing there watches for bots), human anywhere else.
+ */
+export function paceFor(url) {
+  let host
+  try { host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '') } catch { return 'human' }
+  if (!host) return 'fast'
+  if (host === 'localhost' || /\.(localhost|local|test|internal|lan|home\.arpa)$/.test(host) || host === '::1' || host === '0.0.0.0') return 'fast'
+  const ip = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host)
+  if (ip) {
+    const [a, b] = [Number(ip[1]), Number(ip[2])]
+    if (a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127)) return 'fast'
+  }
+  if (/^f[cd][0-9a-f]{2}:/.test(host) || /^fe80:/.test(host)) return 'fast'
+  return 'human'
+}

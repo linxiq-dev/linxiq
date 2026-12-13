@@ -24,7 +24,7 @@ example-pc/Edge), under the computer's owner switches, pause, record and screen 
   settles, presses for 45–180 ms at a point scattered inside the element; keys come with a person's rhythm, Shift
   for capitals and shifted symbols, Chinese through an input method's composition (key 229); scrolling turns the wheel.
   Pace `fast` is the old instant input. Why: linxiq-remote docs/browser-bot-detection-2026-12-13.md.
-- `src/cdp.js`: `chrome.debugger` attached only while acting and detached a few seconds later, so the
+- `src/cdp.js`: `chrome.debugger` attached only while acting and detached 30 s after the last action, so the
   "started debugging this browser" bar shows only then. A policy-installed (store) build shows none.
 
 Build: `node products/linxiq-browser/build.mjs [--out <dir>]` → `.artifacts/linxiq-browser/extension`; the published public

@@ -328,13 +328,17 @@
   }
 
   // Which iframe of this document a child frame is: the child posts a token to its parent (this frame),
-  // whose iframe element has that window as contentWindow, cross-origin included.
+  // whose iframe element has that window as contentWindow, cross-origin included. The token is a bare random UUID,
+  // so the page's own listeners see nothing that names linxiq.
   const probes = new Map() // token → iframe element
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
   addEventListener('message', event => {
-    const token = event.data?.__linxiqFrameProbe
-    if (typeof token !== 'string') return
+    const token = event.data
+    if (typeof token !== 'string' || !UUID.test(token) || !event.source) return
     const frame = [...document.querySelectorAll('iframe, frame')].find(item => item.contentWindow === event.source)
-    if (frame) probes.set(token, frame)
+    if (!frame) return
+    probes.set(token, frame)
+    if (probes.size > 50) probes.delete(probes.keys().next().value)
   })
   async function frameOffset(token) {
     for (let i = 0; i < 20 && !probes.has(token); i++) await new Promise(resolve => setTimeout(resolve, 25))
@@ -489,6 +493,21 @@
     return spots.find(spot => { const el = deepest(spot.x, spot.y); return el && scroller(el) === target }) ?? null
   }
 
+  // The page's own script errors (page.js installs the listeners in the page's world, which posts each error to this
+  // world as a DOM event of a random name): the latest 20 of this document, with when they came.
+  let errorBridge
+  const pageErrors = []
+  function armPageErrors(name) {
+    if (errorBridge) return { armed: true }
+    errorBridge = name
+    document.addEventListener(name, event => {
+      try { pageErrors.push({ ...JSON.parse(String(event.detail)), at: Date.now() }) } catch { return }
+      if (pageErrors.length > 20) pageErrors.shift()
+    }, true)
+    return { armed: false }
+  }
+  const pageErrorsSince = since => pageErrors.filter(entry => entry.at >= since).slice(-5).map(({ at: _at, ...entry }) => entry)
+
   const uploads = new Map() // token → the file field of an upload in progress
   const handlers = {
     snapshot: message => snapshot({ offset: message.offset, ref: message.ref }),
@@ -497,7 +516,9 @@
     contextMenuSeen: message => { const state = contextMenus.get(String(message.token)); contextMenus.delete(String(message.token)); return state ?? { seen: false, pageHandled: false } },
     find: message => find(message.query),
     rect: message => rect(message.ref, message.scroll !== false, message.spread === true),
-    announce: message => { parent.postMessage({ __linxiqFrameProbe: message.token }, '*'); return true },
+    armPageErrors: message => armPageErrors(String(message.name)),
+    pageErrors: message => pageErrorsSince(Number(message.since) || 0),
+    announce: message => { parent.postMessage(String(message.token), '*'); return true },
     frameOffset: message => frameOffset(message.token),
     focus: message => { focus(message.ref); return true },
     selectText: message => selectText(message.ref, message.text),

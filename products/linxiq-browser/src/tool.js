@@ -9,6 +9,7 @@
  */
 import { allTabs, bindSession, closeSession, listTabs, loaded, openTab, sessionTab, show, takeFollowNote } from './tabs.js'
 import * as page from './page.js'
+import { paceFor } from './human.js'
 import { withDebugger, pendingDialog, DialogUnseen, problemsSince } from './cdp.js'
 import * as downloads from './downloads.js'
 import { screens, screenOf, TARGET } from './screen.js'
@@ -45,7 +46,7 @@ export const SCHEMA = {
     ref: { type: 'string', description: 'Reference from the latest snapshot or find, for example @e1. For snapshot: list only this region; for screenshot: only this element.' },
     toRef: { type: 'string', description: '拖拽目标的引用。与来源 ref 必须同时可见。' },
     text: { type: 'string', description: 'Text for fill and type; for select, the option; for selectText, the text to highlight; for dialog, the answer to a prompt.' },
-    pace: { type: 'string', enum: page.PACES, description: 'How input is made: human (default) moves, presses, types and scrolls as a person does, so sites watching for bots take it for one; fast is instant, for sites that do not care (an internal tool, a page you made). A step may set its own; it takes the call\'s otherwise.' },
+    pace: { type: 'string', enum: page.PACES, description: 'How input is made: human moves, presses, types and scrolls as a person does, so sites watching for bots take it for one; fast is instant. Unset: fast on this computer and the local network, human on any other site. Set fast for a site you know does not watch (an internal tool, a page you made), human to be careful anywhere. A step may set its own; it takes the call\'s otherwise.' },
     perKey: { type: 'boolean', description: 'For fill and type: one key at a time with a key event for each character (at most 1000), for fields that check every character, such as a code split into one box per digit; slower.' },
     clickCount: { type: 'integer', minimum: 1, maximum: 3, description: 'For click: 2 double-clicks, 3 triple-clicks (selects a paragraph). Default 1.' },
     button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'For click: right opens the page\'s own context menu (the browser\'s own menu is not opened). Default left.' },
@@ -139,7 +140,8 @@ async function act(session, step, reads) {
   if (['click', 'drag', 'fill', 'type', 'press', 'focus', 'selectText', 'hover', 'check', 'uncheck', 'select', 'scroll'].includes(action)) await show(tab)
   const id = tab.id, ref = step.ref
   if (step.pace !== undefined && !page.PACES.includes(step.pace)) throw new Error(`pace is ${page.PACES.join(' or ')}`)
-  const pace = step.pace ?? 'human'
+  // Unnamed: fast on this computer and the local network, human on any other site (human.js paceFor).
+  const pace = step.pace ?? paceFor(tab.url ?? tab.pendingUrl ?? '')
   if (step.captureId !== undefined || step.point !== undefined || step.toPoint !== undefined) {
     if (!['click', 'drag'].includes(action) || ref !== undefined || step.toRef !== undefined ||
         !step.captureId || !step.point || (action === 'drag') !== (step.toPoint !== undefined)) {

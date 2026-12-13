@@ -1,12 +1,15 @@
 /**
- * chrome.debugger on demand: attached for a call, detached a few seconds after the last one, so the
- * browser's "… started debugging this browser" bar shows only while the Agent acts (docs 5.3.5).
+ * chrome.debugger on demand: attached for a call, detached 30 s after the last one, so the browser's "… started
+ * debugging this browser" bar shows while the Agent works on a task (docs 5.3.5), once rather than with each action.
  *
  * The browser detaches by itself at times (some navigations, the page's process replaced); the next
  * command then attaches again and is sent once more. When the person cancels on the browser's bar,
  * the extension stops for this tab for a while and says so, instead of attaching again.
  */
-const IDLE_MS = 4000
+// How long the debugger stays after the last action: an Agent's next action usually comes within it, so through a
+// task the "started debugging" bar shows once rather than coming and going with each action (each time it does, the
+// pages get shorter and taller again, which they can see, and a screenshot's points no longer match).
+const IDLE_MS = 30_000
 const CANCEL_HOLD_MS = 60_000
 const tabs = new Map() // tabId → { attached, busy, timer }
 const cancelled = new Map() // tabId → time the person cancelled

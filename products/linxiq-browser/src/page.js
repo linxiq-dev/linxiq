@@ -773,27 +773,26 @@ export async function markedScreenshot(tab) {
 /**
  * Errors of the page's own scripts (uncaught exceptions, rejected promises), seen by listeners in the page itself (the
  * extension's own world does not see them): watchErrors puts them there before an input, errorsSince reads them after.
- * The top page only; a new page starts without them.
+ * The listeners keep nothing in the page: each error goes to the content script (content.js) as a DOM event whose name
+ * is random, so the page finds no linxiq object or marker. The top page only; a new page starts without them.
  */
-function pageErrorRecorder(since) {
-  const key = Symbol.for('linxiq.pageErrors')
-  let box = window[key]
-  if (!box) {
-    const list = []
-    box = { list }
-    Object.defineProperty(window, key, { value: box })
-    const push = entry => { list.push({ ...entry, at: Date.now() }); if (list.length > 20) list.shift() }
-    addEventListener('error', event => {
-      if (!(event instanceof ErrorEvent)) return
-      push({ message: String(event.message || 'Script error').slice(0, 300), ...(event.filename ? { source: `${String(event.filename).split(/[?#]/)[0].slice(0, 160)}:${event.lineno}` } : {}) })
-    }, true)
-    addEventListener('unhandledrejection', event => { const reason = event.reason; push({ message: `Unhandled promise rejection: ${String(reason?.message ?? reason).slice(0, 280)}` }) })
-  }
-  return since === null ? [] : box.list.filter(entry => entry.at >= since).slice(-5).map(({ at, ...entry }) => entry)
+function pageErrorRecorder(name) {
+  const post = entry => { try { document.dispatchEvent(new CustomEvent(name, { detail: JSON.stringify(entry) })) } catch { /* the page is going */ } }
+  addEventListener('error', event => {
+    if (!(event instanceof ErrorEvent)) return
+    post({ message: String(event.message || 'Script error').slice(0, 300), ...(event.filename ? { source: `${String(event.filename).split(/[?#]/)[0].slice(0, 160)}:${event.lineno}` } : {}) })
+  }, true)
+  addEventListener('unhandledrejection', event => { const reason = event.reason; post({ message: `Unhandled promise rejection: ${String(reason?.message ?? reason).slice(0, 280)}` }) })
 }
-const inPage = (tabId, since) => within(3000, chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN', injectImmediately: true, func: pageErrorRecorder, args: [since] }), 'The page')
-export async function watchErrors(tabId) { await inPage(tabId, null).catch(() => {}) }
-export async function errorsSince(tabId, since) { return (await inPage(tabId, since).catch(() => undefined))?.[0]?.result ?? [] }
+/** The random name of the error events, one for this run of the extension. */
+const ERROR_EVENT = crypto.randomUUID().replaceAll('-', '').replace(/^\d+/, '')
+export async function watchErrors(tabId) {
+  try {
+    const { armed } = await ask(tabId, 0, { linxiq: 'armPageErrors', name: ERROR_EVENT })
+    if (!armed) await within(3000, chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN', injectImmediately: true, func: pageErrorRecorder, args: [ERROR_EVENT] }), 'The page')
+  } catch { /* a page without them (a browser page, one still loading) */ }
+}
+export async function errorsSince(tabId, since) { return (await ask(tabId, 0, { linxiq: 'pageErrors', since }).catch(() => undefined)) ?? [] }
 
 const viewport = tabId => ask(tabId, 0, { linxiq: 'viewport' })
 const sameViewport = (a, b) => Object.keys(a).every(key => a[key] === b[key])
