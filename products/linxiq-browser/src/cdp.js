@@ -22,14 +22,60 @@ const listeners = new Set() // (tabId, method, params) => void, for nextEvent
  * it, and holds Page.enable until it closes (Edge 2026-11-28): attaching then reports it as unseen (DialogUnseen), and
  * the person or the desktop tool answers it in the browser window (drawn inside it, or a small window of its own in front).
  */
+/**
+ * What went wrong in the page while the debugger was attached (during and a few seconds after each input): requests that
+ * failed or answered 400 and above, and the browser's error messages for the page (Log). A click that seems to do nothing
+ * often shows why there. Runtime is never enabled: pages can tell when it is (sites that look for automation do).
+ */
+const problems = new Map() // tabId → { requests: Map(requestId → { url, method }), failed: [], errors: [] }
+const PROBLEMS_KEPT = 30
+const problemsOf = tabId => { let entry = problems.get(tabId); if (!entry) problems.set(tabId, entry = { requests: new Map(), failed: [], errors: [] }); return entry }
+/** An address without its query (it may carry tokens) and not too long. */
+export const shortUrl = value => { const text = String(value ?? ''); const cut = text.split(/[?#]/)[0]; return cut.length > 160 ? `${cut.slice(0, 159)}…` : cut }
+const keep = (list, item) => { list.push({ ...item, at: Date.now() }); if (list.length > PROBLEMS_KEPT) list.shift() }
+function recordProblem(tabId, method, params) {
+  if (method === 'Network.requestWillBeSent') {
+    const entry = problemsOf(tabId)
+    entry.requests.set(params.requestId, { url: params.request?.url, method: params.request?.method })
+    if (entry.requests.size > 500) entry.requests.delete(entry.requests.keys().next().value)
+  } else if (method === 'Network.responseReceived') {
+    const status = params.response?.status
+    if (status >= 400) {
+      const entry = problemsOf(tabId), request = entry.requests.get(params.requestId)
+      keep(entry.failed, { url: shortUrl(params.response.url), status, ...(request?.method && request.method !== 'GET' ? { method: request.method } : {}), ...(params.type ? { type: params.type } : {}) })
+    }
+  } else if (method === 'Network.loadingFailed') {
+    const entry = problemsOf(tabId), request = entry.requests.get(params.requestId)
+    entry.requests.delete(params.requestId)
+    // Cancelled loads (a navigation replacing them) and what an ad blocker holds back are not the page's problems.
+    if (params.canceled || /ERR_ABORTED|ERR_BLOCKED_BY_CLIENT/.test(String(params.errorText))) return
+    keep(entry.failed, { url: shortUrl(request?.url), error: String(params.errorText ?? '').slice(0, 80), ...(request?.method && request.method !== 'GET' ? { method: request.method } : {}), ...(params.type ? { type: params.type } : {}) })
+  } else if (method === 'Network.loadingFinished') problems.get(tabId)?.requests.delete(params.requestId)
+  else if (method === 'Log.entryAdded') {
+    const entry = params.entry
+    // Network errors are listed as requests already.
+    if (entry?.level !== 'error' || entry.source === 'network') return
+    keep(problemsOf(tabId).errors, { message: String(entry.text ?? '').replace(/\s+/g, ' ').slice(0, 300), ...(entry.url ? { source: shortUrl(entry.url) } : {}) })
+  }
+}
+
+/** The page's problems the debugger saw since `since` (ms): { failedRequests, pageErrors }, the last few of each. */
+export function problemsSince(tabId, since) {
+  const entry = problems.get(tabId)
+  if (!entry) return { failedRequests: [], pageErrors: [] }
+  const recent = list => list.filter(item => item.at >= since).slice(-5).map(({ at, ...item }) => item)
+  return { failedRequests: recent(entry.failed), pageErrors: recent(entry.errors) }
+}
+
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (source.tabId === undefined) return
+  if (method.startsWith('Network.') || method === 'Log.entryAdded') { recordProblem(source.tabId, method, params); return }
   if (method === 'Page.javascriptDialogOpening') {
     dialogs.set(source.tabId, { type: params.type, message: String(params.message ?? '').slice(0, 500), ...(params.type === 'prompt' ? { defaultPrompt: String(params.defaultPrompt ?? '') } : {}), url: params.url, at: Date.now() })
   } else if (method === 'Page.javascriptDialogClosed') dialogs.delete(source.tabId)
   for (const listener of listeners) { try { listener(source.tabId, method, params) } catch { /* a waiter's own problem */ } }
 })
-chrome.tabs.onRemoved.addListener(tabId => dialogs.delete(tabId))
+chrome.tabs.onRemoved.addListener(tabId => { dialogs.delete(tabId); problems.delete(tabId) })
 
 /** The page's own dialog open in the tab now, if the debugger saw it open. */
 export const pendingDialog = tabId => dialogs.get(tabId)
@@ -79,7 +125,11 @@ async function attach(tabId, entry) {
   const enabled = chrome.debugger.sendCommand({ tabId }, 'Page.enable').then(() => true, () => true)
   let timer
   const inTime = await Promise.race([enabled, new Promise(resolve => { timer = setTimeout(() => resolve(false), ENABLE_MS) })]).finally(() => clearTimeout(timer))
-  if (inTime) return
+  if (inTime) {
+    // Failed requests and the browser's error messages while attached (problemsSince); neither shows to the page.
+    for (const domain of ['Network.enable', 'Log.enable']) chrome.debugger.sendCommand({ tabId }, domain).catch(() => {})
+    return
+  }
   dialogs.set(tabId, { type: 'unknown', message: '', unseen: true, at: Date.now() })
   enabled.then(() => { if (dialogs.get(tabId)?.unseen) dialogs.delete(tabId) })
   throw new DialogUnseen()

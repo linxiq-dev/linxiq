@@ -9,8 +9,11 @@
  * the top one.
  */
 (() => {
-  if (globalThis.__linxiqContent) return
-  globalThis.__linxiqContent = true
+  // Once per frame and version: a copy left by an earlier version of the extension (its tabs outlive an update) does
+  // not keep this one from answering with what the service worker now asks for.
+  const VERSION = 2
+  if (globalThis.__linxiqContent >= VERSION) return
+  globalThis.__linxiqContent = VERSION
 
   const refs = new Map() // e<n> → WeakRef(element)
   const ids = new WeakMap() // element → e<n>
@@ -123,11 +126,16 @@
   /** Children including open shadow roots (custom elements' insides). */
   const childrenOf = el => [...(el.shadowRoot ? el.shadowRoot.children : []), ...el.children]
 
-  function snapshot() {
+  /**
+   * The controls of the page (or of one region, `ref`), MAX_LINES at a time: `offset` is the first line to list, so a
+   * long page is read on where the previous listing stopped. Elements keep their references from one listing to the next.
+   */
+  function snapshot({ offset = 0, ref } = {}) {
     const lines = [], extra = []
+    const start = Math.max(0, Math.floor(Number(offset) || 0)), limit = start + MAX_LINES
     let truncated = false
     const walk = (el, depth) => {
-      if (lines.length >= MAX_LINES) { truncated = true; return }
+      if (lines.length >= limit) { truncated = true; return }
       if (el.localName === 'script' || el.localName === 'style' || el.localName === 'template') return
       const style = getComputedStyle(el)
       if (style.display === 'none' || style.visibility === 'hidden' && !el.children.length) return
@@ -171,16 +179,53 @@
       if (el.localName === 'iframe' || el.localName === 'frame') { lines.push(`${'  '.repeat(depth)}- iframe${el.title ? ` ${JSON.stringify(short(el.title))}` : ''} (its content is listed as a frame below)`); return }
       for (const child of childrenOf(el)) walk(child, depth + (shown ? 1 : 0))
     }
-    if (document.body) walk(document.body, 0)
+    const root = ref ? element(ref) : document.body
+    if (root) walk(root, 0)
+    // A later part of a long listing: only its own lines (what follows the controls comes with the last part).
+    if (start && truncated) return { lines: lines.slice(start), truncated, offset: start, next: limit, title: document.title, url: location.href }
+    lines.splice(0, start)
     if (extra.length) lines.push('- clickable elements without a control role (click by ref):', ...extra)
     // File fields, hidden ones too (pages often hide the real one behind an "Upload" button): upload puts files into them.
-    const fileFields = [...document.querySelectorAll('input[type=file]')].slice(0, 20)
+    const fileFields = ref ? [] : [...document.querySelectorAll('input[type=file]')].slice(0, 20)
     if (fileFields.length) lines.push('- file fields (upload {ref, files}; a hidden one works too):', ...fileFields.map(el => {
       const name = short(labelText(el) || el.getAttribute('aria-label') || el.title || el.name || el.id, 60)
       const fields = [`ref=${refOf(el)}`, ...(el.accept ? [`accept=${JSON.stringify(el.accept)}`] : []), ...(el.multiple ? ['multiple'] : []), ...(visible(el) ? [] : ['hidden']), ...(el.files?.length ? [`chosen=${JSON.stringify([...el.files].map(file => file.name).join(', ').slice(0, 80))}`] : [])]
       return `  - file${name ? ` ${JSON.stringify(name)}` : ''} [${fields.join(', ')}]`
     }))
-    return { lines, truncated, title: document.title, url: location.href }
+    return { lines, truncated, offset: start, ...(truncated ? { next: limit } : {}), title: document.title, url: location.href }
+  }
+
+  /** The visible controls in this frame's viewport with their boxes, for a screenshot that shows their references. */
+  function marks() {
+    const found = []
+    const walk = el => {
+      if (found.length >= 150 || ['script', 'style', 'template'].includes(el.localName)) return
+      const style = getComputedStyle(el)
+      if (style.display === 'none') return
+      const kind = role(el)
+      const control = kind && INTERACTIVE.has(kind) || !kind && clickable(el, style)
+      if (control && visible(el)) {
+        const r = el.getBoundingClientRect()
+        if (r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight) {
+          found.push({ ref: refOf(el), role: kind || 'clickable', name: short(nameOf(el, kind), 60), x: r.left, y: r.top, width: r.width, height: r.height })
+          if (['button', 'link', 'option'].includes(kind) || !kind) return
+        }
+      }
+      for (const child of childrenOf(el)) walk(child)
+    }
+    if (document.body) walk(document.body)
+    return { marks: found, width: innerWidth, height: innerHeight }
+  }
+
+  // A right-click: the page's own menu opens; the browser's own (which only the desktop reaches) is held back.
+  const contextMenus = new Map() // token → { seen, pageHandled }
+  function armContextMenu() {
+    const token = crypto.randomUUID(), state = { seen: false, pageHandled: false }
+    contextMenus.set(token, state)
+    const listener = event => { state.seen = true; state.pageHandled = event.defaultPrevented; event.preventDefault() }
+    addEventListener('contextmenu', listener, { once: true })
+    setTimeout(() => { removeEventListener('contextmenu', listener); contextMenus.delete(token) }, 5000)
+    return token
   }
 
   function find(query) {
@@ -238,7 +283,8 @@
     // over it (a styled radio's text, the icon of a button, the drop zone of a file field).
     const related = top && (top === el || el.contains(top) || [...(el.labels ?? [])].some(label => label.contains(top)) || sameControl(el, top))
     const covered = top && !related ? short(top.innerText || top.getAttribute('aria-label') || top.localName, 60) : undefined
-    return { x, y, ...(covered ? { covered } : {}) }
+    const r = el.getBoundingClientRect()
+    return { x, y, box: { x: r.left, y: r.top, width: r.width, height: r.height }, ...(covered ? { covered } : {}) }
   }
 
   /** The element's center and what is on top there. */
@@ -394,7 +440,10 @@
 
   const uploads = new Map() // token → the file field of an upload in progress
   const handlers = {
-    snapshot: () => snapshot(),
+    snapshot: message => snapshot({ offset: message.offset, ref: message.ref }),
+    marks: () => marks(),
+    armContextMenu: () => armContextMenu(),
+    contextMenuSeen: message => { const state = contextMenus.get(String(message.token)); contextMenus.delete(String(message.token)); return state ?? { seen: false, pageHandled: false } },
     find: message => find(message.query),
     rect: message => rect(message.ref, message.scroll !== false),
     announce: message => { parent.postMessage({ __linxiqFrameProbe: message.token }, '*'); return true },
@@ -404,9 +453,13 @@
     prepareFill: message => prepareFill(message.ref, message.append),
     fillTyped: message => fillTyped(message.ref, message.text, message.append),
     value: message => readValue(message.ref),
+    // A part of the text (maxChars from offset) and how long the whole is, so a long page is read on, never cut silently.
     text: message => {
       const el = message.ref ? element(message.ref) : document.body
-      return (el?.innerText ?? el?.textContent ?? '').slice(0, 20000)
+      const all = el?.innerText ?? el?.textContent ?? ''
+      const offset = Math.min(Math.max(0, Math.floor(Number(message.offset) || 0)), all.length)
+      const limit = Math.min(Math.max(1, Math.floor(Number(message.maxChars) || 20000)), 100000)
+      return { text: all.slice(offset, offset + limit), total: all.length, offset }
     },
     select: message => select(message.ref, message.option),
     checked: message => checked(message.ref),

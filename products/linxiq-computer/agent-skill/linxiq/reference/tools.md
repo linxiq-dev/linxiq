@@ -34,16 +34,23 @@ from the MCP server are authoritative; this page is a reminder.
 | action | arguments |
 |---|---|
 | `open` | `url` → snapshot with refs (`@e1`) |
-| `snapshot` / `text` / `screenshot` | — (`text` with `tabId` reads another tab without switching) |
-| `click` / `fill` / `press` | `ref` (and `text` for fill, `key` for press) |
+| `snapshot` | — ; a long page stops after 600 lines and says which `offset` lists the next part; `ref` lists one region |
+| `text` | — ; at most `maxChars` (20000): a longer page answers `truncated` with `nextOffset`, read on with `offset`. `tabId` reads another tab without switching |
+| `screenshot` | — ; `ref`: one element; `marks: true`: every visible control boxed with its ref; `fullPage`; `forInput` (then `click` with `captureId` and `point`) |
+| `click` | `ref`; `clickCount: 2` double-clicks, `button: "right"` opens the page's own menu |
+| `fill` / `type` | `ref`, `text` (type appends); `perKey: true` types key by key, for fields that check every character |
+| `press` | `key` (`Enter`, `ctrl+a`; `ctrl+c` / `ctrl+v` copy and paste in the page) |
 | `find` | `query` (words of a label) → refs |
-| `steps` | `steps: [{ action, … }]` up to 20; end with a `wait` for the text or URL you expect |
+| `steps` | `steps: [{ action, … }]` up to 20, each step with the fields of its action; end with a `wait` for the text or URL you expect |
 | `wait` | `waitFor: { text } | { url } | { selector } | { load: true }` |
 | `upload` | `ref`, `files: [absolute paths on that computer]` |
 | `dialog` | `accept`, `text` |
 | `tabs` / `switch` / `close` / `downloads` | — / `tabId` / — / `waitMs` |
 | `handoff` | `reason` |
 | `intent` / `goals` (Jev on) | `intent` on find, click, fill and steps; `goals: [{ goal, expect? }]` |
+
+After a write, `pageErrors` (the page's script errors) and `failedRequests` (failed, or status 400 and above) show
+what went wrong in the page meanwhile: look there first when a click seems to do nothing.
 
 ## link_browser_profiles
 

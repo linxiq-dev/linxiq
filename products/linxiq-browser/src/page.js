@@ -76,19 +76,35 @@ async function frames(tabId) {
   return { list: ordered, byId: new Map(all.map(frame => [frame.frameId, frame])) }
 }
 
-/** The snapshot text of the whole tab: the top page, then each frame (its refs carry the frame). */
-export async function snapshot(tabId) {
+/** What to say after a listing that stops before the end. */
+const moreNote = (shot, region) => `- (more controls than listed: snapshot with offset ${shot.next ?? 600}${region ? ` and ref ${region}` : ''} lists the next ones; snapshot with the ref of a region lists only that region; find looks for one by its words)`
+
+/**
+ * The snapshot text of the whole tab: the top page, then each frame (its refs carry the frame). `ref` lists only that
+ * element (a region, a dialog, a frame's element); `offset` goes on with a listing that stopped (in the top page, or in
+ * the frame of `ref`), and then the other frames, listed with the first part, are left out.
+ */
+export async function snapshot(tabId, { offset, ref } = {}) {
+  const start = Math.max(0, Math.floor(Number(offset) || 0))
+  if (ref) {
+    const { frameId, local } = parse(tabId, ref)
+    const shot = await ask(tabId, frameId, { linxiq: 'snapshot', ref: local, offset: start })
+    const k = frameId === 0 ? 0 : frameK(tabId, frameId)
+    const lines = shot.lines.map(line => prefixed(line, k))
+    if (shot.truncated) lines.push(moreNote(shot, ref))
+    return lines.join('\n') || (start ? '(no more controls in this region)' : '(no controls in this region)')
+  }
   const { list } = await frames(tabId)
-  await inject(tabId, list.map(frame => frame.frameId))
+  await inject(tabId, (start ? list.filter(frame => frame.frameId === 0) : list).map(frame => frame.frameId))
   const sections = []
-  for (const frame of list) {
+  for (const frame of start ? list.filter(item => item.frameId === 0) : list) {
     let shot
-    try { shot = await ask(tabId, frame.frameId, { linxiq: 'snapshot' }) }
+    try { shot = await ask(tabId, frame.frameId, { linxiq: 'snapshot', offset: start }) }
     catch { if (frame.frameId === 0) throw new Error('The page did not answer (it may be loading); try again'); continue }
     const k = frame.frameId === 0 ? 0 : frameK(tabId, frame.frameId)
-    if (!k) sections.push(...(shot.lines.length ? shot.lines : ['(no controls)']))
+    if (!k) sections.push(...(shot.lines.length ? shot.lines : [start ? '(no more controls)' : '(no controls)']))
     else if (shot.lines.length) sections.push(`- frame ${JSON.stringify(shot.title || new URL(shot.url).host)} (f${k}, ${new URL(shot.url).host}):`, ...shot.lines.map(line => `  ${prefixed(line, k)}`))
-    if (shot.truncated) sections.push(`${k ? '  ' : ''}- (more controls than listed: use find with words of the one you need)`)
+    if (shot.truncated) sections.push(k ? `  - (more controls than listed: snapshot with the ref of one of this frame's regions lists it; find looks for one by its words)` : moreNote(shot))
   }
   return sections.join('\n') || '(no controls on this page)'
 }
@@ -123,7 +139,7 @@ async function point(tabId, ref, { scroll = true } = {}) {
       x += offset.x; y += offset.y; child = parent
     }
   }
-  return { x, y, covered: at.covered }
+  return { x, y, covered: at.covered, box: at.box && { ...at.box, x: at.box.x + x - at.x, y: at.box.y + y - at.y } }
 }
 
 /**
@@ -292,12 +308,37 @@ export function answerDialog(tabId, accept = true, text) {
   return withDebugger(tabId, send => send('Page.handleJavaScriptDialog', { accept: accept !== false, ...(typeof text === 'string' ? { promptText: text } : {}) }))
 }
 
+/** How a click is made: clickCount 1–3 (2 is a double-click), button left, right or middle. */
+export function clickOptions({ clickCount, button } = {}) {
+  const count = clickCount === undefined ? 1 : Number(clickCount)
+  if (!Number.isInteger(count) || count < 1 || count > 3) throw new Error('clickCount is 1, 2 (double-click) or 3 (triple-click)')
+  const which = button === undefined ? 'left' : String(button)
+  if (!['left', 'right', 'middle'].includes(which)) throw new Error('button is left, right or middle')
+  return { clickCount: count, button: which }
+}
+
+/**
+ * A right-click opens the page's own menu; the browser's own menu, which only the desktop could answer, is held back
+ * (content.js). → a note when the page has no menu of its own there.
+ */
+async function withContextMenu(tabId, frameId, options, work) {
+  if (options.button !== 'right') { await work(); return undefined }
+  const token = await ask(tabId, frameId, { linxiq: 'armContextMenu' })
+  await work()
+  await new Promise(resolve => setTimeout(resolve, 100))
+  const seen = await ask(tabId, frameId, { linxiq: 'contextMenuSeen', token }).catch(() => undefined)
+  if (seen && !seen.seen) return 'The page saw no right-click there.'
+  if (seen && !seen.pageHandled) return 'The page has no menu of its own there (the browser\'s own menu was not opened; it only offers what the browser does, such as copy or save).'
+  return undefined
+}
+
 /** A click on a covered target is not sent: it would land on what covers it (another day of a date picker, a modal). */
-export async function click(tabId, ref) {
+export async function click(tabId, ref, options = {}) {
+  const how = clickOptions(options)
   const at = await point(tabId, ref)
   if (at.covered) throw new Error(`Another element covers the target (${at.covered}); nothing was clicked. Close it first (press Escape or click its close button), then click again`)
-  await mouseClick(tabId, at)
-  return {}
+  const note = await withContextMenu(tabId, parse(tabId, ref).frameId, how, () => mouseClick(tabId, at, how))
+  return note ? { note } : {}
 }
 export async function hover(tabId, ref) {
   const { x, y } = await point(tabId, ref)
@@ -339,17 +380,43 @@ async function dragPoints(tabId, from, to) {
   })
 }
 
-/** Replace the field's text (append: add to it) by typing, as a person would; the value is read back (secrets hidden). */
-export async function fill(tabId, ref, text, { append = false } = {}) {
+const PER_KEY_MAX = 1000
+
+/** One character typed as a key: a key down carrying its text (letters, digits, Chinese alike), then up. */
+async function typeCharacter(send, character) {
+  if (character === '\n' || character === '\r') return keyEvents(send, 'Enter')
+  if (character === '\t') return keyEvents(send, 'Tab')
+  if (character < ' ') return undefined
+  const upper = character.toUpperCase()
+  const code = /^[A-Z]$/.test(upper) ? `Key${upper}` : /^[0-9]$/.test(character) ? `Digit${character}` : character === ' ' ? 'Space' : undefined
+  const keyCode = /^[A-Z0-9 ]$/.test(upper) ? upper.charCodeAt(0) : undefined
+  const which = { key: character, ...(code ? { code } : {}), ...(keyCode ? { windowsVirtualKeyCode: keyCode } : {}) }
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', ...which, text: character, unmodifiedText: character })
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', ...which })
+  return undefined
+}
+
+/**
+ * Replace the field's text (append: add to it) by typing, as a person would; the value is read back (secrets hidden).
+ * perKey types one key at a time, with a key event for each character, for fields that check every one (code boxes
+ * split into one field per digit, masked inputs): slower, and focus may move on to the next field as the page wants.
+ */
+export async function fill(tabId, ref, text, { append = false, perKey = false } = {}) {
   const { frameId, local } = parse(tabId, ref)
+  if (perKey && [...text].length > PER_KEY_MAX) throw new Error(`perKey types at most ${PER_KEY_MAX} characters`)
   const at = await point(tabId, ref)
   if (at.covered) throw new Error(`Another element covers the field (${at.covered}); nothing was filled`)
-  const typed = await ask(tabId, frameId, { linxiq: 'fillTyped', ref: local, text, append })
-  if (typed.handled) return typed.value
+  if (!perKey) {
+    const typed = await ask(tabId, frameId, { linxiq: 'fillTyped', ref: local, text, append })
+    if (typed.handled) return typed.value
+  }
   await mouseClick(tabId, at)
   await ask(tabId, frameId, { linxiq: 'prepareFill', ref: local, append })
   await withDebugger(tabId, async send => {
-    if (text) {
+    if (text && perKey) {
+      if (!append) await keyEvents(send, 'Delete')
+      for (const character of text) { await typeCharacter(send, character); await new Promise(resolve => setTimeout(resolve, 12)) }
+    } else if (text) {
       await send('Input.insertText', { text })
       // Widgets that react to typing on key events (12306's station search) see a key go up too.
       await keyEvents(send, 'End')
@@ -371,9 +438,14 @@ export function select(tabId, ref, option) { const { frameId, local } = parse(ta
 export function focus(tabId, ref) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'focus', ref: local }) }
 export function selectText(tabId, ref, text) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'selectText', ref: local, text }) }
 export function readValue(tabId, ref) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'value', ref: local }) }
-export function readText(tabId, ref) {
-  if (!ref) return ask(tabId, 0, { linxiq: 'text' })
-  const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'text', ref: local })
+/**
+ * The text of the page (or of one element): at most `maxChars` (20000) from `offset` → { text, total, offset }; the
+ * caller says when it is cut (total beyond what was read) and where to read on.
+ */
+export async function readText(tabId, ref, { offset, maxChars } = {}) {
+  const { frameId, local } = ref ? parse(tabId, ref) : { frameId: 0, local: undefined }
+  const reply = await ask(tabId, frameId, { linxiq: 'text', ...(local ? { ref: local } : {}), offset, maxChars })
+  return typeof reply === 'string' ? { text: reply, total: reply.length, offset: 0 } : reply
 }
 export function scroll(tabId, direction, { ref, amount } = {}) {
   const frame = ref ? parse(tabId, ref) : { frameId: 0 }
@@ -419,6 +491,95 @@ export async function screenshot(tab, { fullPage = false } = {}) {
   return url.slice(url.indexOf(',') + 1)
 }
 
+/** Base64 of a blob. */
+async function base64(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer())
+  let binary = ''
+  for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000))
+  return btoa(binary)
+}
+
+/**
+ * A capture of the visible part (a data URL, `width` CSS pixels wide) as a JPEG (base64): cropped to `box` (CSS
+ * pixels of the viewport) and with `marks` (boxes with their references) drawn on it.
+ */
+async function edited(url, width, { box, marks } = {}) {
+  const bitmap = await createImageBitmap(await (await fetch(url)).blob())
+  const scale = bitmap.width / width
+  let left = 0, top = 0, right = bitmap.width, bottom = bitmap.height
+  if (box) {
+    left = Math.max(0, Math.floor(box.x * scale)); top = Math.max(0, Math.floor(box.y * scale))
+    right = Math.min(bitmap.width, Math.ceil((box.x + box.width) * scale)); bottom = Math.min(bitmap.height, Math.ceil((box.y + box.height) * scale))
+    if (right - left < 1 || bottom - top < 1) throw new Error('The element is not in view; take a snapshot again')
+  }
+  const canvas = new OffscreenCanvas(right - left, bottom - top)
+  const context = canvas.getContext('2d')
+  context.drawImage(bitmap, left, top, right - left, bottom - top, 0, 0, right - left, bottom - top)
+  bitmap.close()
+  if (marks?.length) {
+    const size = Math.max(10, Math.round(11 * scale))
+    context.font = `bold ${size}px sans-serif`
+    context.lineWidth = Math.max(1, Math.round(1.5 * scale))
+    for (const mark of marks) {
+      const x = mark.x * scale, y = mark.y * scale, label = mark.ref
+      context.strokeStyle = '#e5484d'
+      context.strokeRect(x, y, mark.width * scale, mark.height * scale)
+      const labelWidth = context.measureText(label).width + size * 0.5
+      const labelY = Math.max(0, y - size - 2)
+      context.fillStyle = '#e5484d'
+      context.fillRect(x, labelY, labelWidth, size + 2)
+      context.fillStyle = '#ffffff'
+      context.fillText(label, x + size * 0.25, labelY + size - 1)
+    }
+  }
+  return { data: await base64(await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.8 })) }
+}
+
+/** One element of the page, scrolled into view, as a JPEG (base64); clipped: it is larger than the visible part. */
+export async function elementScreenshot(tab, ref) {
+  const at = await point(tab.id, ref)
+  if (!at.box) throw new Error('The page did not give the element\'s box (it may be loading); try again')
+  const state = await viewport(tab.id), box = at.box
+  const { data } = await edited(await captureTab(tab, 85), state.width, { box })
+  const clipped = box.x < -1 || box.y < -1 || box.x + box.width > state.width + 1 || box.y + box.height > state.height + 1
+  return { data, ...(clipped ? { clipped: true } : {}) }
+}
+
+/**
+ * The visible part with each visible control of the top page boxed and labeled with its reference (e12, for @e12), for
+ * pages the snapshot names little (icons, drawn apps) → { data, marks: [{ ref, role, name }] }.
+ */
+export async function markedScreenshot(tab) {
+  const found = await ask(tab.id, 0, { linxiq: 'marks' })
+  const { data } = await edited(await captureTab(tab, 85), found.width, { marks: found.marks })
+  return { data, marks: found.marks.map(mark => ({ ref: `@${mark.ref}`, role: mark.role, ...(mark.name ? { name: mark.name } : {}) })) }
+}
+
+/**
+ * Errors of the page's own scripts (uncaught exceptions, rejected promises), seen by listeners in the page itself (the
+ * extension's own world does not see them): watchErrors puts them there before an input, errorsSince reads them after.
+ * The top page only; a new page starts without them.
+ */
+function pageErrorRecorder(since) {
+  const key = Symbol.for('linxiq.pageErrors')
+  let box = window[key]
+  if (!box) {
+    const list = []
+    box = { list }
+    Object.defineProperty(window, key, { value: box })
+    const push = entry => { list.push({ ...entry, at: Date.now() }); if (list.length > 20) list.shift() }
+    addEventListener('error', event => {
+      if (!(event instanceof ErrorEvent)) return
+      push({ message: String(event.message || 'Script error').slice(0, 300), ...(event.filename ? { source: `${String(event.filename).split(/[?#]/)[0].slice(0, 160)}:${event.lineno}` } : {}) })
+    }, true)
+    addEventListener('unhandledrejection', event => { const reason = event.reason; push({ message: `Unhandled promise rejection: ${String(reason?.message ?? reason).slice(0, 280)}` }) })
+  }
+  return since === null ? [] : box.list.filter(entry => entry.at >= since).slice(-5).map(({ at, ...entry }) => entry)
+}
+const inPage = (tabId, since) => within(3000, chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'MAIN', injectImmediately: true, func: pageErrorRecorder, args: [since] }), 'The page')
+export async function watchErrors(tabId) { await inPage(tabId, null).catch(() => {}) }
+export async function errorsSince(tabId, since) { return (await inPage(tabId, since).catch(() => undefined))?.[0]?.result ?? [] }
+
 const viewport = tabId => ask(tabId, 0, { linxiq: 'viewport' })
 const sameViewport = (a, b) => Object.keys(a).every(key => a[key] === b[key])
 const INPUT_FRAME_MS = 30_000
@@ -453,7 +614,8 @@ export async function captureInputFrame(tabId) {
 }
 
 /** A frame can ground one gesture on its own tab, document and viewport. */
-export async function actOnFrame(tabId, captureId, from, to) {
+export async function actOnFrame(tabId, captureId, from, to, options = {}) {
+  const how = clickOptions(options)
   const frame = inputFrames.get(tabId)
   if (!frame || frame.captureId !== captureId || Date.now() - frame.time > INPUT_FRAME_MS) {
     throw new Error('The input screenshot expired or was already used. Take another viewport screenshot.')
@@ -470,7 +632,8 @@ export async function actOnFrame(tabId, captureId, from, to) {
   }
   inputFrames.delete(tabId)
   if (end) await dragPoints(tabId, start, end)
-  else await mouseClick(tabId, start)
+  else return withContextMenu(tabId, 0, how, () => mouseClick(tabId, start, how))
+  return undefined
 }
 
 const KEYS = {

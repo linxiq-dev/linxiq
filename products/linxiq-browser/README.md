@@ -39,6 +39,14 @@ SVG 文本和可见图形的快照带有引用与视口位置（`bounds=x:y:widt
 `values`。快照标有 `scrollable` 的控件可用 `scroll` 的 `ref` 和 `amount` 按 CSS 像素单独滚动。
 主控端的 Jev 浏览器目标可用 `expect` 指定可独立核对的文本、地址或选择器。
 
+读长页面不会被悄悄截断：`text` 默认最多 20000 字，超出时返回 `truncated`、`totalChars` 和 `nextOffset`，
+用 `offset` 接着读（`maxChars` 最多 100000）；`snapshot` 超过 600 行时说明下一段的 `offset`，带 `ref` 只列这一块。
+`click` 支持 `clickCount`（2 为双击）和 `button`（`right` 打开网页自己的菜单，浏览器自带的菜单不弹出）。
+`fill`、`type` 加 `perKey` 逐键输入，给逐字校验的输入框用。`screenshot` 带 `ref` 只截这个元素，带 `marks`
+在每个可见控件上画框并标出引用。写操作期间网页脚本的报错和失败请求（状态码 ≥ 400）放进结果的 `pageErrors`、
+`failedRequests`：报错由页面里的监听器记录（`chrome.scripting` 注入到页面自己的环境），请求和浏览器的报错信息
+由调试器挂接期间的 Network、Log 记录；始终不开 Runtime，网页察觉不到。地址去掉查询参数后再返回。
+
 Installing and updating: by linxiq (products/linxiq-computer/browser-install.js): developer mode, "Load unpacked" of the
 folder it prepared; a new linxiq version refreshes the folder and reloads the extension. The popup only shows the
 connection.
