@@ -137,12 +137,17 @@ export async function mixedSteps({ connector, message, relay }) {
   const steps = [], reads = [], notes = []
   let error, page, seen, extra = {}
   // Each part is a call of its own: its own request id (a browser answers a request id it has seen with that answer again).
+  // (letters, digits, _ and -, at most 64: as the desktop tool takes them).
   const meta = message.params._meta ?? {}, requestId = meta['linxiq.com/requestId']
+  let part = 0
   const ask = async (name, id, argumentsOf) => {
-    const _meta = { ...meta, ...(requestId !== undefined ? { 'linxiq.com/requestId': `${requestId}:${id}` } : {}) }
+    const own = typeof requestId === 'string' ? `${requestId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 56)}-p${++part}` : undefined
+    const _meta = { ...meta, ...(own ? { 'linxiq.com/requestId': own } : {}) }
     const reply = await relay(name, { jsonrpc: '2.0', id, method: 'tools/call', params: { ...message.params, _meta, name: name === connector ? message.params.name : 'computer', arguments: argumentsOf } })
     const found = body(reply)
-    return { reply, value: found?.value, isError: reply?.message?.result?.isError === true || Boolean(reply?.message?.error), text: found?.text?.text ?? reply?.message?.error?.message }
+    // A refusal in words (not JSON) is said as it is.
+    const said = reply?.message?.result?.content?.find?.(item => item.type === 'text')?.text
+    return { reply, value: found?.value, isError: reply?.message?.result?.isError === true || Boolean(reply?.message?.error), text: found?.text?.text ?? said ?? reply?.message?.error?.message }
   }
   const common = Object.fromEntries(['session', 'pace', 'conversation', 'task'].filter(key => args[key] !== undefined).map(key => [key, args[key]]))
   for (const [n, part] of parts.entries()) {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mixedSteps } from '../products/linxiq-computer/browser-desktop.js'
 
 const reply = (value, isError = false) => ({ message: { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: JSON.stringify(value) }], ...(isError ? { isError } : {}) } } })
-const call = steps => ({ jsonrpc: '2.0', id: 'm1', method: 'tools/call', params: { name: 'browser', arguments: { session: 'job', action: 'steps', steps, conversation: { id: 'c1' } }, _meta: { x: 1, 'linxiq.com/requestId': 'r9' } } })
+const call = steps => ({ jsonrpc: '2.0', id: 'm1', method: 'tools/call', params: { name: 'browser', arguments: { session: 'job', action: 'steps', steps, conversation: { id: 'c1' } }, _meta: { x: 1, 'linxiq.com/requestId': 'request-id-r9' } } })
 
 test('steps with a desktop step: the page parts to the browser, the window part to the desktop, one answer in order', async () => {
   const sent = []
@@ -26,7 +26,9 @@ test('steps with a desktop step: the page parts to the browser, the window part 
   assert.equal(sent[1].args.action, 'window')
   // Each part has a request id of its own: a browser answers one it has seen with that answer again.
   assert.equal(new Set(sent.map(item => item.meta['linxiq.com/requestId'])).size, sent.length)
-  assert.deepEqual(sent[2], { connector: 'computer', name: 'computer', meta: { x: 1, 'linxiq.com/requestId': 'r9:m1-1d0' }, args: { conversation: { id: 'c1' }, action: 'run_steps', args: { pid: 41, window_id: 7, steps: [{ tool: 'click', args: { role: 'button', name: '取消' } }], observe: {} } } })
+  // In the shape the desktop tool takes (connectors.js: letters, digits, _ and -, 8–64).
+  assert.ok(sent.every(item => /^[A-Za-z0-9_-]{8,64}$/.test(item.meta['linxiq.com/requestId'])))
+  assert.deepEqual(sent[2], { connector: 'computer', name: 'computer', meta: { x: 1, 'linxiq.com/requestId': 'request-id-r9-p3' }, args: { conversation: { id: 'c1' }, action: 'run_steps', args: { pid: 41, window_id: 7, steps: [{ tool: 'click', args: { role: 'button', name: '取消' } }], observe: {} } } })
   assert.equal(sent[3].args.observe, undefined)
 })
 
@@ -64,4 +66,15 @@ test('a dialog in a window of its own (an alert on a Mac): the steps go to that 
   assert.equal(answer.success, true)
   assert.deepEqual(answer.reads[0].window.dialog, { window_id: 9, title: '127.0.0.1:18434 says' })
   assert.deepEqual(sent.filter(item => item.connector === 'computer').map(item => [item.action, item.window]), [['run_steps', 7], ['list_windows', undefined], ['run_steps', 9]])
+})
+
+test('a desktop refusal in words (not JSON) comes back as it is', async () => {
+  const relay = async (connector, message) => {
+    const args = message.params.arguments
+    if (connector === 'computer') return { message: { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'The owner paused remote control' }], isError: true } } }
+    if (args.action === 'window') return reply({ success: true, desktop: { pid: 41, window_id: 7 } })
+    return reply({ success: true, steps: [] })
+  }
+  const answer = JSON.parse((await mixedSteps({ connector: 'browser:edge', message: call([{ action: 'desktop', desktop: [{ tool: 'press_key', args: { key: 'escape' } }] }]), relay })).message.result.content[0].text)
+  assert.match(answer.error, /The owner paused remote control/)
 })
