@@ -1978,7 +1978,7 @@ mod ui_preview {
             render_with("vault-locked", "vault", dark, egui::vec2(820.0, 520.0), |desktop| { desktop.vault.line(json!({ "type": "state", "state": "locked", "error": "打不开：密码或救援码不对" })); desktop.vault.preview_rescue() });
             render_with("vault-open", "vault", dark, egui::vec2(820.0, 1700.0), |_| {});
             render_with("vault-rotate", "vault", dark, egui::vec2(820.0, 900.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "open", "items": 2, "passwordLock": true,
-                "rotation": { "removed": 1 }, "passkeys": [] })));
+                "rotation": { "removed": 1, "recipients": ["DESK-PC", "TOWER-PC"], "refused": [{ "name": "MacBook", "why": "removed" }, { "name": "未知电脑 7f3a90c2", "why": "unverified" }] }, "passkeys": [] })));
             render_with("vault-locked-passkey", "vault", dark, egui::vec2(820.0, 560.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "locked", "passkeys": [{ "id": "Xk3pQ9zL" }] })));
             render_with("conventions-edit", "conventions", dark, egui::vec2(820.0, 900.0), |desktop| desktop.conventions.preview_edit("a2", "小红书依依号 → TOWER-PC/Agent·小红书，发布前先给我看一眼"));
             render_with("permissions", "permissions", dark, egui::vec2(820.0, 1500.0), |_| {});

@@ -911,7 +911,7 @@ async function start() {
   }
   const vault = () => {
     const file = vaultFile(home, settings.server, settings.account)
-    if (vaultState?.file !== file) vaultState = new AccountVault({ file, account: () => settings.account, api: vaultApi, keeper: localKeeper({ home }), log: line => console.log(line) })
+    if (vaultState?.file !== file) vaultState = new AccountVault({ file, account: () => settings.account, name: () => settings.name, api: vaultApi, keeper: localKeeper({ home }), log: line => console.log(line) })
     return vaultState
   }
   /** The vault's items and the copies here they mirror: the account notebook and the 做法库, each merged both ways. */

@@ -13,15 +13,21 @@ function fakeServer(password) {
   const handle = async (deviceId, method, path, body) => {
     const vault = account.vault
     if (path === '/api/v1/device/vault' && method === 'GET') return vault ? { enabled: true, kdf: account.kdf, origin: 'https://example.test', keyVersion: vault.keyVersion, wraps: vault.wraps, seq: vault.seq, items: Object.keys(vault.items).length, bytes: 0,
-      devices: Object.entries(vault.devices).map(([id, d]) => ({ id, publicKey: d.publicKey })), ...(vault.devices[deviceId] ? { device: { registered: true, ...(vault.devices[deviceId].box ? { box: vault.devices[deviceId].box, keyVersion: vault.devices[deviceId].keyVersion } : {}) } } : {}),
+      devices: Object.entries(vault.devices).map(([id, d]) => ({ id, publicKey: d.publicKey, name: d.name, endorsement: d.endorsement, endorsedVersion: d.endorsedVersion })), ...(vault.commit ? { commit: vault.commit } : {}),
+      ...(vault.devices[deviceId] ? { device: { registered: true, ...(vault.devices[deviceId].box ? { box: vault.devices[deviceId].box, keyVersion: vault.devices[deviceId].keyVersion } : {}) } } : {}),
       ...(vault.rotation ? { rotation: vault.rotation } : {}), passkeys: Object.entries(vault.passkeys).map(([id, p]) => ({ id, ...p })) } : { enabled: false, canEnable: true }
-    if (path === '/api/v1/device/vault/device' && method === 'PUT') { vault.devices[deviceId] = { publicKey: body.publicKey }; return {} }
+    if (path === '/api/v1/device/vault/device' && method === 'PUT') {
+      if (body.keyVersion !== vault.keyVersion) throw error('VAULT_KEY_STALE')
+      const kept = vault.devices[deviceId]?.publicKey === body.publicKey ? { box: vault.devices[deviceId].box, keyVersion: vault.devices[deviceId].keyVersion } : {}
+      vault.devices[deviceId] = { publicKey: body.publicKey, name: body.name, endorsement: body.endorsement, endorsedVersion: body.keyVersion, ...kept }; return {}
+    }
     if (path === '/api/v1/device/vault/rotate' && method === 'POST') {
       if (body.verifier !== account.login) throw error('PASSWORD_INVALID')
       if (body.keyVersion !== vault.keyVersion + 1) throw error('VAULT_KEY_STALE')
-      vault.keyVersion = body.keyVersion; vault.wraps = body.wraps; vault.passkeys = {}; delete vault.rotation
+      if (!body.commit) throw error('INVALID_MESSAGE')
+      vault.keyVersion = body.keyVersion; vault.wraps = body.wraps; vault.passkeys = {}; vault.commit = body.commit; delete vault.rotation
       for (const [id, box] of Object.entries(body.items)) vault.items[id] = { version: vault.items[id].version + 1, box }
-      for (const [id, device] of Object.entries(vault.devices)) vault.devices[id] = { publicKey: device.publicKey, ...(body.devices[id] ? { box: body.devices[id], keyVersion: body.keyVersion } : {}) }
+      for (const id of Object.keys(vault.devices)) { if (body.devices[id]) vault.devices[id] = { ...vault.devices[id], box: body.devices[id], keyVersion: body.keyVersion }; else delete vault.devices[id] }
       return {}
     }
     const passkey = /^\/api\/v1\/device\/vault\/passkeys\/(.+)$/.exec(path)
@@ -60,7 +66,7 @@ function fakeServer(password) {
     removed: deviceId => { delete account.vault.devices[deviceId]; account.vault.rotation = { requestedAt: Date.now(), devices: [deviceId] } } }
 }
 
-const computer = (dir, name, server) => new AccountVault({ file: vaultFile(join(dir, name), 'https://example.test', 'Alex@Example.test'), account: () => 'Alex@Example.test',
+const computer = (dir, name, server) => new AccountVault({ file: vaultFile(join(dir, name), 'https://example.test', 'Alex@Example.test'), account: () => 'Alex@Example.test', name: () => name,
   api: server.as(name), keeper: localKeeper({ home: join(dir, name), platform: 'linux' }) })
 
 test('open the vault for the account, then on another computer with the password or the rescue code', async () => {
@@ -208,5 +214,56 @@ test('a passkey added where the vault is open opens it on another computer (the 
     const tower = computer(dir, 'tower', server)
     await tower.unlockWithPasskey(page)
     assert.deepEqual((await tower.read('notebook')).value, { a: 1 })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a Server that slips in a key of its own gets nothing: not in the list, nor as a new key it seals itself', async () => {
+  const { newDeviceKey, sealToDevice, openWithDeviceKey } = await import('../products/linxiq-computer/vault-crypto.js')
+  const { randomBytes } = await import('node:crypto')
+  const dir = mkdtempSync(join(tmpdir(), 'vault-'))
+  try {
+    const server = fakeServer('a long enough password')
+    const desk = computer(dir, 'desk', server), tower = computer(dir, 'tower', server), laptop = computer(dir, 'laptop', server)
+    await desk.enable('a long enough password'); await tower.unlock('a long enough password'); await laptop.unlock('a long enough password')
+    await desk.update('notebook', () => ({ a: 1 }))
+    // The Server adds a computer of its own (a key it holds), with a made-up endorsement and a friendly name.
+    const evil = newDeviceKey()
+    server.account.vault.devices.evil = { publicKey: evil.publicKey, name: 'TOWER-PC', endorsement: randomBytes(32).toString('base64url'), endorsedVersion: 1 }
+    server.removed('laptop')
+    const plan = await desk.rotationPlan()
+    // The names shown are the ones each computer's endorsement covers: the Server's 'TOWER-PC' is not among them.
+    assert.deepEqual(plan.recipients.map(item => [item.id, item.name]).sort(), [['desk', 'desk'], ['tower', 'tower']])
+    assert.deepEqual(plan.refused.map(item => [item.id, item.why]).sort(), [['evil', 'unverified'], ['laptop', 'removed']])
+    const { recipients } = await desk.rotate('a long enough password')
+    assert.equal(recipients.length, 2)
+    assert.equal(server.account.vault.devices.evil, undefined, 'no box for it, and it is gone from the list')
+    // Tower takes the real new key; then the Server seals tower a key of its own choosing: refused, and tower locks.
+    assert.deepEqual((await tower.read('notebook')).value, { a: 1 })
+    const towerKey = server.account.vault.devices.tower.publicKey
+    server.account.vault.keyVersion = 3
+    server.account.vault.devices.tower.box = sealToDevice(towerKey, randomBytes(32)); server.account.vault.devices.tower.keyVersion = 3
+    assert.equal((await tower.status()).open, false, 'a key that does not match its commitment is not taken')
+    assert.throws(() => openWithDeviceKey(evil.privateKey, server.account.vault.devices.desk.box ?? { iv: 'AAAAAAAAAAAAAAAA', ct: 'A'.repeat(120) }), { code: 'VAULT_TAMPERED' })
+    // Opened again with the password, it reads as before (the forged version aside).
+    server.account.vault.keyVersion = 2
+    await tower.unlock('a long enough password')
+    assert.deepEqual((await tower.read('notebook')).value, { a: 1 })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a computer two new keys behind cannot check the newest: it locks until the password opens it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vault-'))
+  try {
+    const server = fakeServer('a long enough password')
+    const desk = computer(dir, 'desk', server), tower = computer(dir, 'tower', server)
+    await desk.enable('a long enough password'); await tower.unlock('a long enough password')
+    // Tower is away for two new keys (it is listed, so it gets a box each time, but its key is version 1).
+    await desk.rotate('a long enough password')
+    server.account.vault.devices.tower = { ...server.account.vault.devices.tower, endorsedVersion: 2, endorsement: (await import('../products/linxiq-computer/vault-crypto.js')).endorseDevice(await desk.vaultKey(), { account: desk.who, keyVersion: 2, publicKey: server.account.vault.devices.tower.publicKey, name: server.account.vault.devices.tower.name }) }
+    await desk.rotate('a long enough password')
+    assert.equal(server.account.vault.keyVersion, 3)
+    assert.equal((await tower.status()).open, false)
+    await tower.unlock('a long enough password')
+    assert.equal((await tower.status()).open, true)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

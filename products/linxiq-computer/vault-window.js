@@ -34,6 +34,11 @@ export function createVaultPage({ vault, secrets, exportVault, openUrl, synced =
         data = !status.enabled ? { state: 'off', canEnable: status.canEnable } : { state: status.open ? 'open' : 'locked', passwordLock: status.passwordLock, items: status.items,
           ...(status.rotation ? { rotation: { removed: status.rotation.devices.length, since: status.rotation.requestedAt } } : {}),
           passkeys: (status.passkeys ?? []).map(item => ({ id: item.id, label: `通行密钥 ${item.id.slice(0, 6)}`, addedAt: item.addedAt })) }
+        if (data.state === 'open' && data.rotation) {
+          // Who the new key would go to (endorsed by the vault key) and who not: the person sees it before typing the password.
+          const plan = await vault().rotationPlan().catch(() => null)
+          if (plan) Object.assign(data.rotation, { recipients: plan.recipients.map(item => item.name), refused: plan.refused.map(item => ({ name: item.name ?? (item.why === 'removed' ? '已移除的那台电脑' : `未知电脑 ${item.id.slice(0, 8)}`), why: item.why })) })
+        }
         if (data.state === 'open') {
           const [list, grants] = await Promise.all([secrets.list(), secrets.grants()])
           const names = Object.fromEntries(list.map(item => [item.id, item.name]))
@@ -55,7 +60,8 @@ export function createVaultPage({ vault, secrets, exportVault, openUrl, synced =
       const password = typeof m?.password === 'string' ? m.password : ''
       if (m?.type === 'saved') { rescueCode = undefined; notice = '好的。救援码只在开通和更换时显示'; return refresh() }
       if (['enable', 'unlock', 'relock', 'rescueNew', 'rotate'].includes(m?.type) && !password) { error = '请输入账号密码'; return publish() }
-      if (m?.type === 'rotate') return run('正在换新钥匙…', async () => { rescueCode = (await vault().rotate(password)).rescueCode; synced() }, () => '换好了：其余电脑会自己拿到新钥匙，被移除的那台拿不到。通行密钥要重新添加。先把新的救援码存好')
+      if (m?.type === 'rotate') return run('正在换新钥匙…', async () => { const done = await vault().rotate(password); rescueCode = done.rescueCode; synced(); return done },
+        done => `换好了：新钥匙交给了 ${done.recipients.join('、')}，它们会自己拿到；别的电脑拿不到。通行密钥要重新添加。先把新的救援码存好`)
       if (m?.type === 'passkeyAdd') return run('在浏览器里用通行密钥确认…', () => vault().addPasskey(openUrl), () => '加好了：新电脑登录后可以用这个通行密钥打开保险箱')
       if (m?.type === 'passkeyUnlock') return run('在浏览器里用通行密钥确认…', async () => { await vault().unlockWithPasskey(openUrl); synced() }, () => '已用通行密钥在这台电脑打开')
       if (m?.type === 'passkeyRemove' && typeof m.id === 'string') return run('正在移除…', () => vault().removePasskey(m.id), () => '已移除，这个通行密钥不能再开保险箱')

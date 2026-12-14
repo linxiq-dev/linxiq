@@ -14,7 +14,7 @@
  * Argon2id and WebCrypto HKDF give the same bytes), and never opens the vault.
  */
 import { argon2id } from 'hash-wasm'
-import { createCipheriv, createDecipheriv, createECDH, hkdfSync, randomBytes } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createECDH, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto'
 
 export const KDF_DEFAULT = { alg: 'argon2id', memoryKiB: 65536, iterations: 3, parallelism: 4 }
 const LIMITS = { memoryKiB: [19456, 1048576], iterations: [1, 10], parallelism: [1, 8] }
@@ -157,3 +157,18 @@ export function openRelayAnswer(privateKey, answer) {
 }
 /** The key a passkey's PRF output (for `salt`) locks the vault key with. */
 export const passkeyKey = (prf, salt) => Buffer.from(hkdfSync('sha256', prf, fromB64u(salt), 'linxiq vault v1 passkey', 32))
+
+/**
+ * What the vault key vouches for, so a Server cannot slip in a key of its own (account-vault 六, rotation): a
+ * computer's key it registers (the name it had then, for that key version), and each new vault key (its hash, MACed
+ * with the key before it). Only a holder of the vault key can make these; the Server never has it.
+ */
+const endorseKey = vaultKey => Buffer.from(hkdfSync('sha256', vaultKey, Buffer.alloc(0), 'linxiq vault v1 endorse', 32))
+const mac = (vaultKey, fields) => b64u(createHmac('sha256', endorseKey(vaultKey)).update(JSON.stringify(fields)).digest())
+const same = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b))
+/** A computer's key, endorsed with the vault key of `keyVersion`. */
+export const endorseDevice = (vaultKey, { account, keyVersion, publicKey, name }) => mac(vaultKey, ['linxiq vault device v1', account, keyVersion, publicKey, name])
+export const endorsed = (vaultKey, account, device) => same(device?.endorsement, endorseDevice(vaultKey, { account, keyVersion: device?.endorsedVersion, publicKey: device?.publicKey, name: device?.name }))
+/** The commitment to the next vault key, made with the one before it. */
+export const commitNextKey = (oldKey, newKey, account, keyVersion) => mac(oldKey, ['linxiq vault next v1', account, keyVersion, createHash('sha256').update(newKey).digest('hex')])
+export const committed = (oldKey, newKey, account, keyVersion, commit) => same(commit, commitNextKey(oldKey, newKey, account, keyVersion))

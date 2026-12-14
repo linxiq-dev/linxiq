@@ -137,7 +137,13 @@ impl Vault {
                     if rotation {
                         panel::section(ui, "换一把新钥匙");
                         panel::card(ui, true, |ui| {
-                            ui.label(RichText::new(format!("有 {} 台打开过保险箱的电脑被移除了。换一把新钥匙，它就打不开以后放进来的内容。输一次账号密码：会重新加密全部内容、出一个新的救援码，其余电脑会自己拿到新钥匙。", state["rotation"]["removed"].as_u64().unwrap_or(1))).size(12.0));
+                            ui.label(RichText::new(format!("有 {} 台打开过保险箱的电脑被移除了。换一把新钥匙，它就打不开以后放进来的内容。输一次账号密码：会重新加密全部内容、出一个新的救援码，下面这些电脑会自己拿到新钥匙。", state["rotation"]["removed"].as_u64().unwrap_or(1))).size(12.0));
+                            let names = |key: &str| -> Vec<String> { state["rotation"][key].as_array().cloned().unwrap_or_default().iter().filter_map(|item| item.as_str().map(str::to_string)).collect() };
+                            let recipients = names("recipients");
+                            if !recipients.is_empty() { ui.label(RichText::new(format!("新钥匙交给：{}", recipients.join("、"))).color(colors.ink).size(12.0)); }
+                            let refused: Vec<String> = state["rotation"]["refused"].as_array().cloned().unwrap_or_default().iter().map(|item| format!("{}（{}）", item["name"].as_str().unwrap_or("未知电脑"),
+                                if item["why"] == "removed" { "已移除" } else { "没法确认是你的电脑" })).collect();
+                            if !refused.is_empty() { ui.label(RichText::new(format!("不交给：{}。如果上面那行里有你不认识或已经不用的电脑，先别换，去「设备与客户端」移除它。", refused.join("、"))).weak().size(12.0)); }
                             line(ui, 40.0, |ui| {
                                 panel::field(ui, &mut self.password, "账号密码", 260.0, true, !busy);
                                 if panel::device_action(ui, Icon::Shield, "换新钥匙", ActionTone::Primary, !busy && !self.password.is_empty()).clicked() { send = Some(json!({ "type": "rotate", "password": self.password })); }

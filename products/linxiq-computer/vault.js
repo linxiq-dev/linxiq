@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
-import { b64u, checkKdf, deriveKeys, deviceBoxHex, fromB64u, lockVaultKey, newDeviceKey, newKdf, newRescueCode, openItem, openRelayAnswer, openWithDeviceKey, passkeyKey, rescueKey, sealItem, sealToDevice, unlockVaultKey } from './vault-crypto.js'
+import { b64u, checkKdf, commitNextKey, committed, deriveKeys, deviceBoxHex, endorseDevice, endorsed, fromB64u, lockVaultKey, newDeviceKey, newKdf, newRescueCode, openItem, openRelayAnswer, openWithDeviceKey, passkeyKey, rescueKey, sealItem, sealToDevice, unlockVaultKey } from './vault-crypto.js'
 
 const run = promisify(execFile)
 /** JSON with its keys in order: two copies merged on two computers compare equal whatever order they were built in. */
@@ -76,12 +76,12 @@ export function vaultFile(home, server, account) {
 }
 
 /**
- * @param {{ file: string, account: () => string, api: (method: string, path: string, body?: object) => Promise<any>,
+ * @param {{ file: string, account: () => string, name?: () => string, api: (method: string, path: string, body?: object) => Promise<any>,
  *   keeper: ReturnType<typeof localKeeper>, log?: (line: string) => void }} options
  */
 export class AccountVault {
-  constructor({ file, account, api, keeper, log = () => {} }) {
-    Object.assign(this, { file, account, api, keeper, log })
+  constructor({ file, account, name = () => 'linxiq', api, keeper, log = () => {} }) {
+    Object.assign(this, { file, account, name, api, keeper, log })
     this.key = undefined
   }
 
@@ -106,9 +106,12 @@ export class AccountVault {
     await this.keeper.prepare?.(dirname(this.file))
     const before = this.readLocal()
     this.writeLocal({ version: 1, account: this.who, keyVersion, key: await this.keeper.keep(key), seq: before?.seq ?? 0, ...(before?.device ? { device: before.device } : {}) })
-    // Its own key on the account: a new vault key (after a computer was removed) reaches this one sealed to it.
-    try { await this.api('PUT', '/api/v1/device/vault/device', { publicKey: (await this.deviceKey()).publicKey }) }
-    catch (error) { this.log(`vault: this computer's key not registered (${error.code ?? error.message})`) }
+    // Its own key on the account, endorsed with the vault key it has: a new vault key (after a computer was removed)
+    // reaches this one sealed to it, and a key the Server added itself has no endorsement.
+    try {
+      const publicKey = (await this.deviceKey()).publicKey, name = String(this.name() ?? 'linxiq').slice(0, 128) || 'linxiq'
+      await this.api('PUT', '/api/v1/device/vault/device', { publicKey, name, keyVersion, endorsement: endorseDevice(key, { account: this.who, keyVersion, publicKey, name }) })
+    } catch (error) { this.log(`vault: this computer's key not registered (${error.code ?? error.message})`) }
   }
   /** This computer's key for the vault: the Secure Enclave's on a Mac, else a software one kept beside the vault key. */
   async deviceKey() {
@@ -126,13 +129,18 @@ export class AccountVault {
   async follow(server) {
     const local = this.readLocal()
     if (!local?.key || !server?.enabled || server.keyVersion <= (local.keyVersion ?? 1)) return false
-    if (server.device?.box && server.device.keyVersion === server.keyVersion) {
-      const key = await (await this.deviceKey()).open(server.device.box)
-      if (key.length !== 32) throw Object.assign(new Error('The new vault key is not 32 bytes'), { code: 'VAULT_TAMPERED' })
-      await this.keepHere(key, server.keyVersion)
-      this.log(`vault: took the new key (version ${server.keyVersion})`)
-      return true
-    }
+    // One step only: the new key's commitment is made with the key before it, which is the one here.
+    if (server.keyVersion === (local.keyVersion ?? 1) + 1 && server.device?.box && server.device.keyVersion === server.keyVersion && server.commit) {
+      const old = await this.vaultKey()
+      const key = await (await this.deviceKey()).open(server.device.box).catch(() => Buffer.alloc(0))
+      if (key.length === 32 && committed(old, key, this.who, server.keyVersion, server.commit)) {
+        await this.keepHere(key, server.keyVersion)
+        this.log(`vault: took the new key (version ${server.keyVersion})`)
+        return true
+      }
+      // Not the key the computer that made it committed to: not taken (a Server's own key would end here).
+      this.log(`vault: a new key (version ${server.keyVersion}) did not match its commitment; locked here until the password opens it`)
+    } else this.log(`vault: the account has a newer key (version ${server.keyVersion}) this computer cannot take by itself; locked here until the password opens it`)
     this.key = undefined
     const { key: _old, ...rest } = local
     this.writeLocal(rest)
@@ -158,17 +166,37 @@ export class AccountVault {
    * sealed again, the password's lock and a new rescue code, and the key sealed to each computer still registered,
    * which take it by themselves. Passkeys are added again afterwards.
    */
+  /**
+   * Who a new vault key would go to: the computers whose key the current vault key endorsed, but those removed (the
+   * account's rotation request names them); the others are named, not given it.
+   */
+  async rotationPlan(server) {
+    const old = await this.vaultKey(), current = server ?? await this.api('GET', '/api/v1/device/vault')
+    const removed = new Set(current.rotation?.devices ?? []), recipients = [], refused = []
+    for (const device of current.devices ?? []) {
+      const valid = device.endorsedVersion === current.keyVersion && endorsed(old, this.who, device)
+      if (removed.has(device.id)) refused.push({ id: device.id, name: valid ? device.name : undefined, why: 'removed' })
+      else if (!valid) refused.push({ id: device.id, name: undefined, why: 'unverified' })
+      else recipients.push({ id: device.id, name: device.name, publicKey: device.publicKey })
+    }
+    for (const id of removed) if (!refused.some(item => item.id === id)) refused.push({ id, why: 'removed' })
+    return { recipients, refused }
+  }
+
   async rotate(password) {
     const old = await this.vaultKey(), server = await this.api('GET', '/api/v1/device/vault')
+    const plan = await this.rotationPlan(server)
     const { verifier, unlockKey } = await deriveKeys(password, checkKdf(server.kdf))
     const { items } = await this.api('GET', '/api/v1/device/vault/items?since=0')
     const key = randomBytes(32), keyVersion = server.keyVersion + 1, rescueCode = newRescueCode()
     const sealed = Object.fromEntries(items.filter(item => !item.deleted).map(item => [item.id, sealItem(key, { id: item.id, keyVersion }, openItem(old, { id: item.id }, item.box))]))
     const wraps = { password: lockVaultKey(key, unlockKey, 'password', this.who), rescue: lockVaultKey(key, rescueKey(rescueCode, this.who), 'rescue', this.who) }
-    const devices = Object.fromEntries((server.devices ?? []).map(device => [device.id, sealToDevice(device.publicKey, key)]))
-    await this.api('POST', '/api/v1/device/vault/rotate', { verifier, keyVersion, wraps, devices, items: sealed })
+    // Only to the computers the vault key endorsed, removed ones aside; and a commitment to the new key, with the old.
+    const devices = Object.fromEntries(plan.recipients.map(device => [device.id, sealToDevice(device.publicKey, key)]))
+    const commit = commitNextKey(old, key, this.who, keyVersion)
+    await this.api('POST', '/api/v1/device/vault/rotate', { verifier, keyVersion, commit, wraps, devices, items: sealed })
     await this.keepHere(key, keyVersion)
-    return { rescueCode }
+    return { rescueCode, recipients: plan.recipients.map(device => device.name) }
   }
 
   /**
