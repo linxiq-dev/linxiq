@@ -60,8 +60,11 @@ export async function probeBrowserProxy(network, address, { credentials, request
       if (network.url.startsWith('http:')) config.push('proxy-anyauth')
       config.push(`proxy-user = ${doubleQuote(username + ':' + password)}`)
     }
-    const { ip } = JSON.parse(await request(config.join('\n') + '\n'))
+    const { ip, country } = JSON.parse(await request(config.join('\n') + '\n'))
     if (!isIP(ip ?? '')) throw failure()
-    return { ip, region: /^(::1$|127\.|::ffff:127\.)/i.test(ip) ? '本机' : undefined }
+    const local = /^(::1$|127\.|::ffff:127\.)/i.test(ip)
+    const region = local ? '本机' : typeof country === 'string' && /^[A-Z]{2}$/.test(country) && country !== 'ZZ' ?
+      new Intl.DisplayNames(['zh-CN'], { type: 'region', fallback: 'none' }).of(country) : undefined
+    return { ip, region }
   } catch { throw failure() }
 }

@@ -172,9 +172,10 @@ test('proxy launch flags, hostname-based SOCKS probing, and authentication scope
   assert.deepEqual(browserNetworkArgs({ mode: 'direct' })[0], '--no-proxy-server')
   const result = await probeBrowserProxy(socks, 'https://remote.example.test', { request: async config => {
     assert.match(config, /socks5h:\/\/proxy\.example\.test/)
-    return '{"ip":"192.0.2.12"}'
+    return '{"ip":"192.0.2.12","country":"JP"}'
   } })
   assert.equal(result.ip, '192.0.2.12')
+  assert.equal(result.region, '日本')
 })
 
 test('only the selected Agent browser gets its authenticated SOCKS5 relay', async t => {
