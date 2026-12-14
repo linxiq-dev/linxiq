@@ -120,6 +120,7 @@ import { createBrowserVerification } from './browser-verification.js'
 import { BrowserSignins } from './browser-signins.js'
 import { authorizeVaultFill } from './browser-vault.js'
 import { matchProxyChallenge, probeBrowserProxy } from './browser-network.js'
+import { openSocksRelay } from './socks-relay.js'
 import { chooseFlowRunner, connectFlowTab, runPlaywrightFlow, withFlowNavigation } from './playwright-flow.js'
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
@@ -732,7 +733,7 @@ async function start() {
     connected: browser => browsers.list().some(item => item.id === browser),
   })
   const browsers = new BrowserHub({ file: browsersFile(home), log: line => console.log(line),
-    onChange: () => verification.refresh(),
+    onChange: () => { verification.refresh(); agentBrowsers.refreshRelays() },
     computer: () => ({ name: settings.name, platform: process.platform, protected: ownBrowserPages(settings) }), onConnect: reloadOutdated,
     onForeground: (id, bounds) => {
       if (process.platform !== 'darwin') return false
@@ -1095,6 +1096,7 @@ async function start() {
     connected: id => browsers.list().some(item => item.id === id), waitFor: (id, ms) => browsers.waitFor(id, ms),
     privateProfile: id => signins.has(id) || privateVaultProfiles().includes(id) || Boolean(agentBrowsers.find(id)?.network?.secret),
     probeProxy: network => probeBrowserProxy(network, remoteServer(), { credentials: proxyCredentials }),
+    createRelay: async network => openSocksRelay(network.url, await proxyCredentials(network)),
     install: desktopInstall, log: line => console.log(line) })
   const signinCall = (id, request) => browsers.call(id, 'link.cookies', request, null, { timeoutMs: 30_000 })
   const signins = new BrowserSignins({ file: () => join(home, 'browser-signins.json'),
@@ -2555,6 +2557,7 @@ async function start() {
     taskBoard.close()
     desktopWindow.close()
     assistBanner?.close()
+    agentBrowsers.closeRelays()
     browsers.close()
     pet.close()
     services?.close()

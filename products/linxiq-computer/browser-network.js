@@ -13,7 +13,6 @@ export function checkBrowserNetwork(input = {}) {
     !url.hostname || url.search || url.hash || !['', '/'].includes(url.pathname)) throw new Error('代理地址只接受 http:// 或 socks5://，账号密码请放在保险箱')
   const secret = typeof input.secret === 'string' ? input.secret.trim() : ''
   if (secret.length > 64) throw new Error('保险箱条目名称过长')
-  if (secret && url.protocol === 'socks5:') throw new Error('这个浏览器的 SOCKS5 代理只支持免密码连接')
   return { mode, url: `${url.protocol}//${url.host}`, ...(secret ? { secret } : {}) }
 }
 
@@ -58,7 +57,8 @@ export async function probeBrowserProxy(network, address, { credentials, request
     if (network.secret) {
       const { username, password } = await credentials(network)
       if (username.includes(':')) throw failure()
-      config.push('proxy-anyauth', `proxy-user = ${doubleQuote(username + ':' + password)}`)
+      if (network.url.startsWith('http:')) config.push('proxy-anyauth')
+      config.push(`proxy-user = ${doubleQuote(username + ':' + password)}`)
     }
     const { ip } = JSON.parse(await request(config.join('\n') + '\n'))
     if (!isIP(ip ?? '')) throw failure()

@@ -165,7 +165,7 @@ test('proxy launch flags, hostname-based SOCKS probing, and authentication scope
   assert.equal(matchProxyChallenge(http, { host: 'else.example.test', port: 8080 }), false)
   assert.equal(matchProxyChallenge(http, { host: 'proxy.example.test', port: 9090 }), false)
   assert.throws(() => checkBrowserNetwork({ mode: 'proxy', url: 'https://proxy.example.test' }), /代理地址/)
-  assert.throws(() => checkBrowserNetwork({ mode: 'proxy', url: 'socks5://proxy.example.test', secret: '演示代理' }), /免密码/)
+  assert.equal(checkBrowserNetwork({ mode: 'proxy', url: 'socks5://proxy.example.test', secret: '演示代理' }).secret, '演示代理')
   const socks = checkBrowserNetwork({ mode: 'proxy', url: 'socks5://proxy.example.test:1080' })
   assert.ok(browserNetworkArgs(socks).includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'))
   assert.ok(browserNetworkArgs(socks).some(arg => arg.includes('~NOTFOUND')))
@@ -175,6 +175,27 @@ test('proxy launch flags, hostname-based SOCKS probing, and authentication scope
     return '{"ip":"192.0.2.12"}'
   } })
   assert.equal(result.ip, '192.0.2.12')
+})
+
+test('only the selected Agent browser gets its authenticated SOCKS5 relay', async t => {
+  const { agents, launched, running } = setup(t)
+  const chosen = agents.create({ name: '测试' }), other = agents.create({ name: '工作' })
+  let closed = 0
+  agents.probeProxy = async () => ({ ip: '192.0.2.12' })
+  agents.createRelay = async network => {
+    assert.equal(network.secret, '演示代理')
+    return { url: 'socks5://localhost:1081', close: () => { closed++ } }
+  }
+  await agents.setNetwork(chosen.id, { mode: 'proxy', url: 'socks5://proxy.example.test', secret: '演示代理' })
+  await agents.open(chosen.id)
+  await agents.open(other.id)
+  assert.deepEqual(launched[0].args.filter(flag => flag.startsWith('--proxy-server')), ['--proxy-server=socks5://localhost:1081'])
+  assert.ok(!launched[1].args.some(flag => flag.startsWith('--proxy-server')))
+  running.delete(chosen.browser)
+  agents.refreshRelays()
+  await new Promise(resolve => setTimeout(resolve, 3120))
+  assert.equal(closed, 1)
+  assert.equal(agents.find(other.id).running, true)
 })
 
 test('devtools: an Agent browser for Playwright on this computer starts with a debugging port; one running without it starts again only when asked', async t => {

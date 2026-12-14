@@ -160,13 +160,15 @@ export class AgentBrowsers {
    */
   constructor({ home, token, port = () => undefined, connected, waitFor, install, launch = launchBrowser, installed = browserInstalled,
     source = extensionSource, setup = enableDeveloperMode, now = Date.now, log = () => {}, kill = killDataFolder,
-    privateProfile = () => false, probeProxy = async () => { throw new Error('无法检测代理') } }) {
-    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log, kill, privateProfile, probeProxy })
+    privateProfile = () => false, probeProxy = async () => { throw new Error('无法检测代理') },
+    createRelay = async () => { throw new Error('无法启动本机 SOCKS5 转接') } }) {
+    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log, kill, privateProfile, probeProxy, createRelay })
     this.file = agentBrowsersFile(home)
     this.opening = new Map()
     this.exposing = new Set()
     this.networkChanges = new Set()
     this.exits = new Map()
+    this.relays = new Map()
   }
 
   read() {
@@ -242,6 +244,27 @@ export class AgentBrowsers {
 
   async start(profile, window) {
     const network = await this.prepareNetwork(profile)
+    if (network.mode !== 'proxy' || !network.secret || !network.url.startsWith('socks5:')) {
+      return this.launchProfile(profile, window, network)
+    }
+    const relay = await this.createRelay(network)
+    this.releaseRelay(profile.id)
+    const entry = { relay, browser: profile.browser, opening: true }
+    this.relays.set(profile.id, entry)
+    try {
+      const result = await this.launchProfile(profile, window, { mode: 'proxy', url: relay.url })
+      if (result.connected === false) this.releaseRelay(profile.id)
+      return result
+    } catch (error) {
+      this.releaseRelay(profile.id)
+      throw error
+    } finally {
+      entry.opening = false
+      this.refreshRelays()
+    }
+  }
+
+  async launchProfile(profile, window, network) {
     const extension = this.prepare(profile), data = agentDataFolder(this.home, profile.id)
     const args = agentLaunchArgs({ brand: profile.brand, data, extension, window, network })
     if (!LOADS_EXTENSION.has(profile.brand) && !samePath(extensionIn(join(data, 'Default')).path, extension)) {
@@ -330,6 +353,29 @@ export class AgentBrowsers {
     return network
   }
 
+  releaseRelay(id) {
+    const entry = this.relays.get(id)
+    if (!entry) return
+    this.relays.delete(id)
+    clearTimeout(entry.timer)
+    entry.relay.close()
+  }
+
+  refreshRelays() {
+    for (const [id, entry] of this.relays) {
+      if (entry.opening || this.connected(entry.browser)) {
+        clearTimeout(entry.timer); entry.timer = undefined
+      } else if (!entry.timer) {
+        entry.timer = setTimeout(() => {
+          if (this.relays.get(id) === entry && !this.connected(entry.browser)) this.releaseRelay(id)
+        }, 3000)
+        entry.timer.unref?.()
+      }
+    }
+  }
+
+  closeRelays() { for (const id of this.relays.keys()) this.releaseRelay(id) }
+
   async setNetwork(which, input) {
     const profile = this.find(which)
     if (!profile) throw new Error('没有这个 Agent 浏览器')
@@ -344,6 +390,7 @@ export class AgentBrowsers {
         await this.kill(agentDataFolder(this.home, profile.id))
         for (let i = 0; i < 40 && this.connected(profile.browser); i++) await sleep(100)
         if (this.connected(profile.browser)) throw new Error('浏览器尚未退出，请关闭后重新打开')
+        this.releaseRelay(profile.id)
         await this.start({ ...profile, network }, true)
       }
       return { network, exit, restarted: profile.running }
@@ -363,6 +410,7 @@ export class AgentBrowsers {
     }
     rmSync(extensionFolder(this.home, profile.browser), { recursive: true, force: true })
     this.write(this.read().filter(item => item.id !== profile.id))
+    this.releaseRelay(profile.id)
     this.log(`browsers: Agent browser ${profile.name} (${profile.id}) removed`)
     return { removed: profile.id, name: profile.name }
   }
