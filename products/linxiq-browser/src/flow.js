@@ -50,7 +50,7 @@ export function onSites(address, sites) {
 }
 const hostOf = address => { try { return new URL(address).hostname } catch { return String(address).slice(0, 80) } }
 
-function checkTarget(target, what) {
+export function checkTarget(target, what) {
   only(target, TARGET_KEYS, what)
   const checked = {}
   if (target.role !== undefined) checked.role = string(target.role, 40, `${what}.role`).trim().toLowerCase()
@@ -187,15 +187,23 @@ const fold = value => String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCas
  * exact), the nth of them.
  */
 export function pickTarget(found, target, action) {
+  return rankTargets(found, target, action)[(target.nth ?? 1) - 1]?.item.ref
+}
+
+/**
+ * What find found for a target's words, best first → [{ item, closeness, rank }]: its role when it names one, an exact
+ * label before one that contains the words before the rest (only exact ones with exact), then the roles its action
+ * means (a field to fill, something to click), then the page's order.
+ */
+export function rankTargets(found, target, action) {
   const wanted = fold(target.name ?? target.text)
-  let matches = found.filter(item => !target.role || fold(item.role) === target.role)
   const closeness = item => fold(item.name) === wanted ? 0 : fold(item.name).includes(wanted) ? 1 : 2
-  matches = target.exact ? matches.filter(item => closeness(item) === 0) : matches.map((item, index) => ({ item, index })).sort((a, b) => closeness(a.item) - closeness(b.item) || a.index - b.index).map(({ item }) => item)
-  if (!target.role && PREFERRED[action]) {
-    const rank = item => { const at = PREFERRED[action].indexOf(fold(item.role)); return at < 0 ? PREFERRED[action].length : at }
-    matches = matches.map((item, index) => ({ item, index })).sort((a, b) => closeness(a.item) - closeness(b.item) || rank(a.item) - rank(b.item) || a.index - b.index).map(({ item }) => item)
-  }
-  return matches[(target.nth ?? 1) - 1]?.ref
+  const roles = !target.role && PREFERRED[action]
+  const rank = item => { if (!roles) return 0; const at = roles.indexOf(fold(item.role)); return at < 0 ? roles.length : at }
+  return found.filter(item => !target.role || fold(item.role) === target.role)
+    .map((item, index) => ({ item, index, closeness: closeness(item), rank: rank(item) }))
+    .filter(entry => !target.exact || entry.closeness === 0)
+    .sort((a, b) => a.closeness - b.closeness || a.rank - b.rank || a.index - b.index)
 }
 
 const label = target => `「${target.name ?? target.text}」${target.role ? `（${target.role}）` : ''}${target.nth > 1 ? `第 ${target.nth} 个` : ''}`

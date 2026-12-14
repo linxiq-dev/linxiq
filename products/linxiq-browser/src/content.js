@@ -11,7 +11,7 @@
 (() => {
   // Once per frame and version: a copy left by an earlier version of the extension (its tabs outlive an update) does
   // not keep this one from answering with what the service worker now asks for.
-  const VERSION = 2
+  const VERSION = 3
   if (globalThis.__linxiqContent >= VERSION) return
   globalThis.__linxiqContent = VERSION
 
@@ -192,7 +192,23 @@
       const fields = [`ref=${refOf(el)}`, ...(el.accept ? [`accept=${JSON.stringify(el.accept)}`] : []), ...(el.multiple ? ['multiple'] : []), ...(visible(el) ? [] : ['hidden']), ...(el.files?.length ? [`chosen=${JSON.stringify([...el.files].map(file => file.name).join(', ').slice(0, 80))}`] : [])]
       return `  - file${name ? ` ${JSON.stringify(name)}` : ''} [${fields.join(', ')}]`
     }))
-    return { lines, truncated, offset: start, ...(truncated ? { next: limit } : {}), title: document.title, url: location.href }
+    return { lines, truncated, offset: start, ...(truncated ? { next: limit } : {}), title: document.title, url: location.href, doc: documentId }
+  }
+
+  /**
+   * Until the page stops changing: no change to its document for `quietMs` (default 150), at most `maxMs` (default
+   * 1500) → { quiet, ms }. What a click or a key set going (a menu opening, results coming in) is then on the page.
+   */
+  function quiet({ quietMs = 150, maxMs = 1500 } = {}) {
+    const started = performance.now(), wanted = Math.min(Math.max(Number(quietMs) || 150, 50), 2000), most = Math.min(Math.max(Number(maxMs) || 1500, wanted), 10_000)
+    return new Promise(resolve => {
+      let timer
+      const done = value => { observer.disconnect(); clearTimeout(timer); clearTimeout(cap); resolve({ quiet: value, ms: Math.round(performance.now() - started) }) }
+      const observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(() => done(true), wanted) })
+      observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true })
+      timer = setTimeout(() => done(true), wanted)
+      const cap = setTimeout(() => done(false), most)
+    })
   }
 
   /** The visible controls in this frame's viewport with their boxes, for a screenshot that shows their references. */
@@ -461,7 +477,8 @@
     if (condition.url !== undefined) return location.href.includes(String(condition.url))
     if (condition.selector !== undefined) return Boolean(document.querySelector(String(condition.selector)))
     if (condition.load !== undefined) return document.readyState === 'complete'
-    throw new Error('waitFor takes one of text, url, selector, load')
+    if (condition.gone !== undefined) return !(document.body?.innerText ?? '').includes(String(condition.gone))
+    throw new Error('waitFor takes one of text, gone, url, selector, load')
   }
   function scroll(direction, amount = 600, ref) {
     if (!Number.isFinite(amount) || amount <= 0 || amount > 100000) throw new Error('scroll amount must be greater than 0 and at most 100000 CSS pixels')
@@ -539,6 +556,7 @@
     select: message => select(message.ref, message.option),
     checked: message => checked(message.ref),
     test: message => test(message.condition),
+    quiet: message => quiet(message),
     scroll: message => scroll(message.direction, message.amount, message.ref),
     scrollPosition: message => scrollPosition(message.ref),
     wheelSpot: message => wheelSpot(message.ref, message.near),

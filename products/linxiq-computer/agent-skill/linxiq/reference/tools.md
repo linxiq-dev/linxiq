@@ -33,21 +33,37 @@ from the MCP server are authoritative; this page is a reminder.
 
 | action | arguments |
 |---|---|
-| `open` | `url` → snapshot with refs (`@e1`) |
+| `open` | `url` → snapshot with refs (`@e1`), once the page can be used (pictures may still be loading) |
 | `snapshot` | — ; a long page stops after 600 lines and says which `offset` lists the next part; `ref` lists one region |
 | `text` | — ; at most `maxChars` (20000): a longer page answers `truncated` with `nextOffset`, read on with `offset`. `tabId` reads another tab without switching |
 | `screenshot` | — ; `ref`: one element; `marks: true`: every visible control boxed with its ref; `fullPage`; `forInput` (then `click` with `captureId` and `point`) |
-| `click` | `ref`; `clickCount: 2` double-clicks, `button: "right"` opens the page's own menu |
-| `fill` / `type` | `ref`, `text` (type appends); `perKey: true` types key by key, for fields that check every character |
+| `click` | `ref` or `target`; `clickCount: 2` double-clicks, `button: "right"` opens the page's own menu |
+| `fill` / `type` | `ref` or `target`, `text` (type appends); `perKey: true` types key by key, for fields that check every character |
+| `form` | `fields: { "邮箱": "a@example.com", "城市": "杭州", "同意条款": true }` — every field by its label at once (text, a list option, true/false for a checkbox) |
 | `press` | `key` (`Enter`, `ctrl+a`; `ctrl+c` / `ctrl+v` copy and paste in the page) |
 | `find` | `query` (words of a label) → refs |
 | `steps` | `steps: [{ action, … }]` up to 20, each step with the fields of its action; end with a `wait` for the text or URL you expect |
-| `wait` | `waitFor: { text } | { url } | { selector } | { load: true }` |
+| `wait` | `waitFor: { text } | { gone } | { url } | { selector } | { load: true }` (`gone`: a text such as 加载中 no longer on the page) |
 | `upload` | `ref`, `files: [absolute paths on that computer]` |
 | `dialog` | `accept`, `text` |
 | `tabs` / `switch` / `close` / `downloads` | — / `tabId` / — / `waitMs` |
 | `handoff` | `reason` |
 | `intent` / `goals` (Jev on) | `intent` on find, click, fill and steps; `goals: [{ goal, expect? }]` |
+
+**What comes back after `open`, `click`, `press`, `back`, `forward`, `reload` and `steps`.** A new page comes as a
+snapshot. The same page comes as `changes`: the snapshot lines `added`, `changed` (a state such as `expanded`,
+`checked`, a new value) and `removed`, and the lines of text that came (`textAdded`, such as 提交成功) or went
+(`textRemoved`). Every ref not listed is as it was and still works. `"Nothing on the page changed."` means the action
+had no visible effect: look at `pageErrors` and `failedRequests`, or try another element. `fullSnapshot: true` lists
+the whole page anyway; `observe: false` answers without looking.
+
+**Name elements instead of reading refs.** Every action on an element takes `target` instead of `ref`: its role and
+label (or text) as the snapshot shows them, `{ "role": "button", "name": "提交" }` or `{ "name": "搜索" }`; `nth`
+picks among several alike. So a task whose labels you know needs no snapshot first: `steps` with `open`, then
+`form` and a `click` by target, then a `wait` for the text you expect, is one call. When several elements match
+equally (a 删除 button on every row), nothing is done and the error lists them with their refs: add `role` or `nth`,
+or use a ref. A ref the page drew again (a re-rendered list) is found again by its role and label when only one
+element matches; the answer says so.
 
 After a write, `pageErrors` (the page's script errors) and `failedRequests` (failed, or status 400 and above) show
 what went wrong in the page meanwhile: look there first when a click seems to do nothing.

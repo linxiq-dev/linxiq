@@ -95,7 +95,7 @@ const moreNote = (shot, region) => `- (more controls than listed: snapshot with 
  * element (a region, a dialog, a frame's element); `offset` goes on with a listing that stopped (in the top page, or in
  * the frame of `ref`), and then the other frames, listed with the first part, are left out.
  */
-export async function snapshot(tabId, { offset, ref } = {}) {
+export async function snapshot(tabId, { offset, ref, withDoc = false } = {}) {
   const start = Math.max(0, Math.floor(Number(offset) || 0))
   if (ref) {
     const { frameId, local } = parse(tabId, ref)
@@ -108,16 +108,29 @@ export async function snapshot(tabId, { offset, ref } = {}) {
   const { list } = await frames(tabId)
   await inject(tabId, (start ? list.filter(frame => frame.frameId === 0) : list).map(frame => frame.frameId))
   const sections = []
+  let doc
   for (const frame of start ? list.filter(item => item.frameId === 0) : list) {
     let shot
     try { shot = await ask(tabId, frame.frameId, { linxiq: 'snapshot', offset: start }) }
     catch { if (frame.frameId === 0) throw new Error('The page did not answer (it may be loading); try again'); continue }
     const k = frame.frameId === 0 ? 0 : frameK(tabId, frame.frameId)
+    if (!k) doc = shot.doc
     if (!k) sections.push(...(shot.lines.length ? shot.lines : [start ? '(no more controls)' : '(no controls)']))
     else if (shot.lines.length) sections.push(`- frame ${JSON.stringify(shot.title || new URL(shot.url).host)} (f${k}, ${new URL(shot.url).host}):`, ...shot.lines.map(line => `  ${prefixed(line, k)}`))
     if (shot.truncated) sections.push(k ? `  - (more controls than listed: snapshot with the ref of one of this frame's regions lists it; find looks for one by its words)` : moreNote(shot))
   }
-  return sections.join('\n') || '(no controls on this page)'
+  const text = sections.join('\n') || '(no controls on this page)'
+  return withDoc ? { text, doc } : text
+}
+
+/**
+ * After an action: until the page stops changing (content.js quiet), at most `maxMs`. A page that does not answer (it
+ * is being replaced by a navigation) is left to the caller, which waits for the next page.
+ */
+export async function settle(tabId, { quietMs = 150, maxMs = 1500 } = {}) {
+  // A page held by a dialog of its own, or too busy to answer, is not waited for longer than the wait itself.
+  const answer = ask(tabId, 0, { linxiq: 'quiet', quietMs, maxMs }).catch(() => ({ quiet: false, ms: 0, gone: true }))
+  return within(maxMs + 1000, answer, 'The page').catch(() => ({ quiet: false, ms: maxMs + 1000, stuck: true }))
 }
 
 /** Elements whose label or text contains every word of `query`, in every frame. */
@@ -705,7 +718,7 @@ export function key(tabId, combination, { pace } = {}) {
 /** Wait for text on the page, a URL fragment, a CSS selector, or the load; at most `ms`. */
 export async function waitFor(tabId, condition, ms = 10_000) {
   const wanted = Object.fromEntries(Object.entries(condition ?? {}).filter(([, value]) => value !== undefined).slice(0, 1))
-  if (!Object.keys(wanted).length) throw new Error('waitFor takes one of text, url, selector, load')
+  if (!Object.keys(wanted).length) throw new Error('waitFor takes one of text, gone, url, selector, load')
   const deadline = Date.now() + Math.min(Math.max(ms, 0), 30_000)
   while (Date.now() < deadline) {
     // A navigation replaces the page (and its content script) meanwhile: keep asking.

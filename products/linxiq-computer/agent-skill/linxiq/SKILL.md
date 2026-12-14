@@ -41,7 +41,7 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
 
 | Want | Tool | Notes |
 |---|---|---|
-| A web page, a site with their sign-in | `link_browser` (device `<computer>/<browser>`) | Faster and quieter than the desktop. Keep one `session` name per task; `open`, then `snapshot` / `click` / `fill` by `ref`. |
+| A web page, a site with their sign-in | `link_browser` (device `<computer>/<browser>`) | Faster and quieter than the desktop. Keep one `session` name per task; `open`, then act by `target` (role and label) or `ref`; several actions in one `steps` call. Answers on the same page list only what changed. |
 | A site under an account apart from the person's own | `link_browser` on an Agent browser (`<computer>/Agent·<name>`) | See "Agent browsers" below. |
 | A desktop app, a dialog, the file picker | `link_computer` | `list_windows` → `get_window_state {pid, window_id, query}` → `run_steps` with `element_token`s. |
 | A command, a script, logs | `link_command` | Only when the owner switched commands on for that computer. |
