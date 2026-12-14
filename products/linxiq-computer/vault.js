@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
-import { checkKdf, deriveKeys, lockVaultKey, newKdf, newRescueCode, openItem, rescueKey, sealItem, unlockVaultKey } from './vault-crypto.js'
+import { b64u, checkKdf, deriveKeys, deviceBoxHex, fromB64u, lockVaultKey, newDeviceKey, newKdf, newRescueCode, openItem, openRelayAnswer, openWithDeviceKey, passkeyKey, rescueKey, sealItem, sealToDevice, unlockVaultKey } from './vault-crypto.js'
 
 const run = promisify(execFile)
 /** JSON with its keys in order: two copies merged on two computers compare equal whatever order they were built in. */
@@ -47,6 +47,16 @@ export function localKeeper({ home, platform = process.platform, helper = join(d
         } catch (error) { if (error.code !== 3) throw error }
       }
       return { via: 'file', data: key.toString('base64url') }
+    },
+    /** This computer's own key for the vault (a new vault key reaches it sealed to it): the Secure Enclave's, or none (vault.js keeps a software one). */
+    async enclaveKey() {
+      if (!enclave) return undefined
+      try {
+        mkdirSync(dirname(sealer), { recursive: true, mode: 0o700 })
+        const { stdout } = await run(helper, ['kxpublic', sealer], { timeout: 10_000, maxBuffer: 65536 })
+        return { publicKey: Buffer.from(stdout.trim(), 'hex').toString('base64url'),
+          open: async box => Buffer.from((await run(helper, ['open', sealer, deviceBoxHex(box)], { timeout: 10_000, maxBuffer: 65536 })).stdout.trim(), 'hex') }
+      } catch (error) { if (error.code === 3) return undefined; throw error }
     },
     async take(kept) {
       if (kept?.via === 'file') return Buffer.from(kept.data, 'base64url')
@@ -94,7 +104,39 @@ export class AccountVault {
   async keepHere(key, keyVersion) {
     this.key = key
     await this.keeper.prepare?.(dirname(this.file))
-    this.writeLocal({ version: 1, account: this.who, keyVersion, key: await this.keeper.keep(key), seq: this.readLocal()?.seq ?? 0 })
+    const before = this.readLocal()
+    this.writeLocal({ version: 1, account: this.who, keyVersion, key: await this.keeper.keep(key), seq: before?.seq ?? 0, ...(before?.device ? { device: before.device } : {}) })
+    // Its own key on the account: a new vault key (after a computer was removed) reaches this one sealed to it.
+    try { await this.api('PUT', '/api/v1/device/vault/device', { publicKey: (await this.deviceKey()).publicKey }) }
+    catch (error) { this.log(`vault: this computer's key not registered (${error.code ?? error.message})`) }
+  }
+  /** This computer's key for the vault: the Secure Enclave's on a Mac, else a software one kept beside the vault key. */
+  async deviceKey() {
+    const enclave = await this.keeper.enclaveKey?.()
+    if (enclave) return enclave
+    const local = this.readLocal()
+    let device = local?.device
+    if (!device) { device = newDeviceKey(); if (local) this.writeLocal({ ...local, device }) }
+    return { publicKey: device.publicKey, open: async box => openWithDeviceKey(device.privateKey, box) }
+  }
+  /**
+   * When the account has a newer vault key than the one here (another computer made one, rotate): it is taken from
+   * the box sealed to this computer; without one (this computer was not registered) the vault is locked here.
+   */
+  async follow(server) {
+    const local = this.readLocal()
+    if (!local?.key || !server?.enabled || server.keyVersion <= (local.keyVersion ?? 1)) return false
+    if (server.device?.box && server.device.keyVersion === server.keyVersion) {
+      const key = await (await this.deviceKey()).open(server.device.box)
+      if (key.length !== 32) throw Object.assign(new Error('The new vault key is not 32 bytes'), { code: 'VAULT_TAMPERED' })
+      await this.keepHere(key, server.keyVersion)
+      this.log(`vault: took the new key (version ${server.keyVersion})`)
+      return true
+    }
+    this.key = undefined
+    const { key: _old, ...rest } = local
+    this.writeLocal(rest)
+    return false
   }
   /** Signing out: the key is forgotten here (the vault stays on the account). */
   forget() { this.key = undefined; rmSync(this.file, { force: true }) }
@@ -106,7 +148,61 @@ export class AccountVault {
   async status() {
     const server = await this.api('GET', '/api/v1/device/vault')
     if (!server.enabled) return { enabled: false, canEnable: server.canEnable !== false, open: false }
-    return { enabled: true, open: this.isOpen(), passwordLock: Boolean(server.wraps?.password), items: server.items ?? 0, bytes: server.bytes ?? 0, kdf: server.kdf }
+    await this.follow(server).catch(error => this.log(`vault: new key not taken (${error.code ?? error.message})`))
+    return { enabled: true, open: this.isOpen(), passwordLock: Boolean(server.wraps?.password), items: server.items ?? 0, bytes: server.bytes ?? 0, kdf: server.kdf,
+      ...(server.rotation ? { rotation: server.rotation } : {}), passkeys: (server.passkeys ?? []).map(({ id, addedAt }) => ({ id, addedAt })), devices: (server.devices ?? []).length }
+  }
+
+  /**
+   * A new vault key after a computer that had it was removed (the person typed the password here): every item
+   * sealed again, the password's lock and a new rescue code, and the key sealed to each computer still registered,
+   * which take it by themselves. Passkeys are added again afterwards.
+   */
+  async rotate(password) {
+    const old = await this.vaultKey(), server = await this.api('GET', '/api/v1/device/vault')
+    const { verifier, unlockKey } = await deriveKeys(password, checkKdf(server.kdf))
+    const { items } = await this.api('GET', '/api/v1/device/vault/items?since=0')
+    const key = randomBytes(32), keyVersion = server.keyVersion + 1, rescueCode = newRescueCode()
+    const sealed = Object.fromEntries(items.filter(item => !item.deleted).map(item => [item.id, sealItem(key, { id: item.id, keyVersion }, openItem(old, { id: item.id }, item.box))]))
+    const wraps = { password: lockVaultKey(key, unlockKey, 'password', this.who), rescue: lockVaultKey(key, rescueKey(rescueCode, this.who), 'rescue', this.who) }
+    const devices = Object.fromEntries((server.devices ?? []).map(device => [device.id, sealToDevice(device.publicKey, key)]))
+    await this.api('POST', '/api/v1/device/vault/rotate', { verifier, keyVersion, wraps, devices, items: sealed })
+    await this.keepHere(key, keyVersion)
+    return { rescueCode }
+  }
+
+  /**
+   * A passkey asked in the browser (the web's vault-passkey page, opened by `openUrl`): its PRF output comes back
+   * sealed to a one-time key of this computer through the Server's relay, which cannot open it.
+   */
+  async askPasskey(server, mode, fields, openUrl) {
+    const once = newDeviceKey()
+    const { id: relay } = await this.api('POST', '/api/v1/device/vault/relay', {})
+    const hash = new URLSearchParams({ mode, relay, key: once.publicKey, account: this.who, ...fields })
+    openUrl(`${server.origin}/app/vault-passkey#${hash}`)
+    for (const until = Date.now() + 5 * 60_000; Date.now() < until;) {
+      const reply = await this.api('GET', `/api/v1/device/vault/relay/${relay}?wait=25000`)
+      if (reply.status === 'answered') return openRelayAnswer(once.privateKey, reply.answer)
+    }
+    throw Object.assign(new Error('No passkey answered within 5 minutes'), { code: 'VAULT_PASSKEY_TIMEOUT' })
+  }
+  /** A passkey of the account added to open the vault (it is open here). */
+  async addPasskey(openUrl) {
+    const key = await this.vaultKey(), server = await this.api('GET', '/api/v1/device/vault')
+    const salt = b64u(randomBytes(32))
+    const { credential, prf } = await this.askPasskey(server, 'enroll', { salt }, openUrl)
+    await this.api('PUT', `/api/v1/device/vault/passkeys/${credential}`, { salt, box: lockVaultKey(key, passkeyKey(fromB64u(prf), salt), `passkey:${credential}`, this.who) })
+    return { credential }
+  }
+  async removePasskey(credential) { await this.api('DELETE', `/api/v1/device/vault/passkeys/${encodeURIComponent(credential)}`) }
+  /** Opens it here with one of the passkeys added to it. */
+  async unlockWithPasskey(openUrl) {
+    const server = await this.api('GET', '/api/v1/device/vault')
+    if (!server.passkeys?.length) throw Object.assign(new Error('No passkey opens this vault yet: add one where it is open'), { code: 'VAULT_NO_PASSKEY' })
+    const { credential, prf } = await this.askPasskey(server, 'unlock', { creds: server.passkeys.map(item => `${item.id}.${item.salt}`).join(',') }, openUrl)
+    const entry = server.passkeys.find(item => item.id === credential)
+    if (!entry) throw Object.assign(new Error('That passkey does not open this vault'), { code: 'VAULT_NO_PASSKEY' })
+    await this.keepHere(unlockVaultKey(entry.box, passkeyKey(fromB64u(prf), entry.salt), `passkey:${credential}`, this.who), server.keyVersion)
   }
 
   /** Opens a vault for the account: its key and a rescue code made here, the login turned into the verifier. */
@@ -157,8 +253,10 @@ export class AccountVault {
 
   /** One item: { value, version } (version 0 and value undefined: there is none). */
   async read(id) {
-    const key = await this.vaultKey(), { items } = await this.api('GET', '/api/v1/device/vault/items?since=0')
+    let key = await this.vaultKey(), { items } = await this.api('GET', '/api/v1/device/vault/items?since=0')
     const item = items.find(entry => entry.id === id)
+    // Sealed with a newer key than the one here: take it first.
+    if (item?.box?.keyVersion > (this.readLocal()?.keyVersion ?? 1)) { await this.follow(await this.api('GET', '/api/v1/device/vault')); key = await this.vaultKey() }
     if (!item || item.deleted) return { version: item?.version ?? 0, value: undefined }
     return { version: item.version, value: openItem(key, { id }, item.box) }
   }
@@ -174,7 +272,11 @@ export class AccountVault {
       if (next === undefined || canonical(next) === canonical(value)) return value
       const keyVersion = this.readLocal()?.keyVersion ?? 1
       try { await this.api('PUT', `/api/v1/device/vault/items/${encodeURIComponent(id)}`, { baseVersion: version, box: sealItem(key, { id, keyVersion }, next) }); return next }
-      catch (error) { if (error.code !== 'VAULT_CONFLICT') throw error }
+      catch (error) {
+        // Another computer made a new key meanwhile: take it (or the vault is locked here now), then again.
+        if (error.code === 'VAULT_KEY_STALE') { if (!await this.follow(await this.api('GET', '/api/v1/device/vault'))) throw Object.assign(new Error('The vault has a new key this computer was not given'), { code: 'VAULT_LOCKED' }); return this.update(id, merge) }
+        if (error.code !== 'VAULT_CONFLICT') throw error
+      }
     }
     throw fail('Other computers kept writing this vault item; try again', 'VAULT_CONFLICT')
   }

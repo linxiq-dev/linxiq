@@ -98,6 +98,12 @@ impl Vault {
                                 if panel::link_action(ui, if self.by_rescue { "改用密码" } else { "用救援码打开" }, ActionTone::Secondary, !busy).clicked() { self.by_rescue = !self.by_rescue; }
                             });
                         });
+                        if state["passkeys"].as_array().is_some_and(|items| !items.is_empty()) {
+                            line(ui, 40.0, |ui| {
+                                if panel::device_action(ui, Icon::Person, "用通行密钥打开", ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "passkeyUnlock" })); }
+                                ui.label(RichText::new("会打开浏览器，用你给保险箱加过的通行密钥确认。").weak().size(12.0));
+                            });
+                        }
                     });
                 }
                 "open" => {
@@ -108,7 +114,18 @@ impl Vault {
                             if panel::link_action(ui, "刷新", ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "refresh" })); }
                         });
                     });
-                    if state["passwordLock"] == false {
+                    let rotation = state["rotation"].is_object();
+                    if rotation {
+                        panel::section(ui, "换一把新钥匙");
+                        panel::card(ui, true, |ui| {
+                            ui.label(RichText::new(format!("有 {} 台打开过保险箱的电脑被移除了。换一把新钥匙，它就打不开以后放进来的内容。输一次账号密码：会重新加密全部内容、出一个新的救援码，其余电脑会自己拿到新钥匙。", state["rotation"]["removed"].as_u64().unwrap_or(1))).size(12.0));
+                            line(ui, 40.0, |ui| {
+                                panel::field(ui, &mut self.password, "账号密码", 260.0, true, !busy);
+                                if panel::device_action(ui, Icon::Shield, "换新钥匙", ActionTone::Primary, !busy && !self.password.is_empty()).clicked() { send = Some(json!({ "type": "rotate", "password": self.password })); }
+                            });
+                        });
+                    }
+                    if state["passwordLock"] == false && !rotation {
                         panel::section(ui, "重新上锁");
                         panel::card(ui, true, |ui| {
                             ui.label(RichText::new("账号密码在网页上或用邮箱改过：新电脑暂时只能用救援码打开。在这里输一次现在的密码，重新上锁以后新电脑登录就会自动打开。").size(12.0));
@@ -118,11 +135,27 @@ impl Vault {
                             });
                         });
                     }
+                    panel::section(ui, "通行密钥");
+                    panel::card(ui, false, |ui| {
+                        ui.label(RichText::new("加一个这个账号的通行密钥（Mac 的触控 ID、Windows Hello、手机、安全密钥）以后，新电脑登录灵栖时可以用它打开保险箱，不用输密码。会打开浏览器确认。").weak().size(12.0));
+                        for passkey in state["passkeys"].as_array().cloned().unwrap_or_default() {
+                            let id = passkey["id"].as_str().unwrap_or("").to_string();
+                            line(ui, 30.0, |ui| {
+                                ui.label(RichText::new(passkey["label"].as_str().unwrap_or("通行密钥")).color(colors.ink));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if panel::link_action(ui, "移除", ActionTone::Destructive, !busy).clicked() { send = Some(json!({ "type": "passkeyRemove", "id": id })); }
+                                });
+                            });
+                        }
+                        line(ui, 40.0, |ui| {
+                            if panel::device_action(ui, Icon::Person, "添加通行密钥", ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "passkeyAdd" })); }
+                        });
+                    });
                     panel::section(ui, "换救援码");
                     panel::card(ui, false, |ui| {
                         ui.label(RichText::new("觉得救援码可能被别人看到了，就换一个：旧的立刻作废。").weak().size(12.0));
                         line(ui, 40.0, |ui| {
-                            if state["passwordLock"] != false { panel::field(ui, &mut self.password, "账号密码", 260.0, true, !busy); }
+                            if state["passwordLock"] != false && !rotation { panel::field(ui, &mut self.password, "账号密码", 260.0, true, !busy); }
                             if panel::device_action(ui, Icon::Check, "换一个救援码", ActionTone::Secondary, !busy && !self.password.is_empty()).clicked() { send = Some(json!({ "type": "rescueNew", "password": self.password })); }
                         });
                     });

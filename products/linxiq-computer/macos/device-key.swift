@@ -37,12 +37,14 @@ func sealing(_ path: String, command: String, input: String) throws {
     if FileManager.default.fileExists(atPath: path) {
         key = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: Data(contentsOf: location))
     } else {
-        guard command == "seal" else { throw DeviceKeyError.invalidRequest }
+        guard command == "seal" || command == "kxpublic" else { throw DeviceKeyError.invalidRequest }
         key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: accessControl())
         try key.dataRepresentation.write(to: location, options: .withoutOverwriting)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: location.path)
     }
     let info = Data("linxiq vault local v1".utf8)
+    // This Mac's public key: another of the person's computers seals a new vault key to it (vault.js, rotate).
+    if command == "kxpublic" { print(hex(key.publicKey.x963Representation)); return }
     if command == "seal" {
         let plain = try bytes(input, limit: 4096)
         let ephemeral = P256.KeyAgreement.PrivateKey()
@@ -66,6 +68,7 @@ func deviceKey() throws {
     guard args.count >= 3 else { throw DeviceKeyError.invalidRequest }
     guard SecureEnclave.isAvailable else { throw DeviceKeyError.unavailable }
     if (args[1] == "seal" || args[1] == "open") && args.count == 4 { return try sealing(args[2], command: args[1], input: args[3]) }
+    if args[1] == "kxpublic" && args.count == 3 { return try sealing(args[2], command: "kxpublic", input: "") }
     let location = URL(fileURLWithPath: args[2])
     let key: SecureEnclave.P256.Signing.PrivateKey
     if FileManager.default.fileExists(atPath: args[2]) {

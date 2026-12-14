@@ -1810,7 +1810,8 @@ mod ui_preview {
                           "recentCalls": { "summary": "最近调用 · 7 天内 46 次请求", "callers": ["Agent「Claude Code」· 刚刚", "连接器「claude.ai」· 1 天前"] } }],
                     "shared": [{ "id": "x1", "name": "团队看板", "url": "https://board-p2k8sd-dev.linxiq.com/", "device": "LAB-PC", "status": "online", "owner": "se***@example.test",
                         "organizations": [{ "id": "org", "name": "示例团队" }] }] } }),
-            "vault" => json!({ "type": "state", "state": "open", "items": 2, "passwordLock": false, "rescueCode": "7KQ2M-X9PDR-4TNWB-HC3ZV-8EYGF-J" }),
+            "vault" => json!({ "type": "state", "state": "open", "items": 2, "passwordLock": false, "rescueCode": "7KQ2M-X9PDR-4TNWB-HC3ZV-8EYGF-J",
+                "passkeys": [{ "id": "Xk3pQ9zL", "label": "通行密钥 Xk3pQ9" }] }),
             "flows" => json!({ "type": "state", "computer": "MacBook",
                 "flows": [
                     { "id": "f1", "name": "看 GitHub 项目的最新发布", "description": "打开项目的发布页，读出最近几个版本", "sites": ["github.com"], "version": 1, "by": "MacBook",
@@ -1972,7 +1973,10 @@ mod ui_preview {
             render_with("workbench-narrow", "workbench", dark, egui::vec2(560.0, 1200.0), |_| {});
             render_with("vault-off", "vault", dark, egui::vec2(820.0, 520.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "off", "canEnable": true })));
             render_with("vault-locked", "vault", dark, egui::vec2(820.0, 520.0), |desktop| { desktop.vault.line(json!({ "type": "state", "state": "locked", "error": "打不开：密码或救援码不对" })); desktop.vault.preview_rescue() });
-            render_with("vault-open", "vault", dark, egui::vec2(820.0, 900.0), |_| {});
+            render_with("vault-open", "vault", dark, egui::vec2(820.0, 1100.0), |_| {});
+            render_with("vault-rotate", "vault", dark, egui::vec2(820.0, 900.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "open", "items": 2, "passwordLock": true,
+                "rotation": { "removed": 1 }, "passkeys": [] })));
+            render_with("vault-locked-passkey", "vault", dark, egui::vec2(820.0, 560.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "locked", "passkeys": [{ "id": "Xk3pQ9zL" }] })));
             render_with("conventions-edit", "conventions", dark, egui::vec2(820.0, 900.0), |desktop| desktop.conventions.preview_edit("a2", "小红书依依号 → TOWER-PC/Agent·小红书，发布前先给我看一眼"));
             render_with("permissions", "permissions", dark, egui::vec2(820.0, 1500.0), |_| {});
             render_with("permissions-narrow", "permissions", dark, egui::vec2(820.0, 1000.0), |desktop| desktop.manage.preview_narrow("muse"));

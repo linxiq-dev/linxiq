@@ -9,13 +9,30 @@ import { AccountVault, localKeeper, vaultFile } from '../products/linxiq-compute
 function fakeServer(password) {
   const account = { login: 'password:' + password, kdf: null, vault: null }
   const error = code => Object.assign(new Error(code), { code })
-  return { account, api: async (method, path, body) => {
+  const relays = new Map()
+  const handle = async (deviceId, method, path, body) => {
     const vault = account.vault
-    if (path === '/api/v1/device/vault' && method === 'GET') return vault ? { enabled: true, kdf: account.kdf, keyVersion: 1, wraps: vault.wraps, seq: vault.seq, items: Object.keys(vault.items).length, bytes: 0 } : { enabled: false, canEnable: true }
+    if (path === '/api/v1/device/vault' && method === 'GET') return vault ? { enabled: true, kdf: account.kdf, origin: 'https://example.test', keyVersion: vault.keyVersion, wraps: vault.wraps, seq: vault.seq, items: Object.keys(vault.items).length, bytes: 0,
+      devices: Object.entries(vault.devices).map(([id, d]) => ({ id, publicKey: d.publicKey })), ...(vault.devices[deviceId] ? { device: { registered: true, ...(vault.devices[deviceId].box ? { box: vault.devices[deviceId].box, keyVersion: vault.devices[deviceId].keyVersion } : {}) } } : {}),
+      ...(vault.rotation ? { rotation: vault.rotation } : {}), passkeys: Object.entries(vault.passkeys).map(([id, p]) => ({ id, ...p })) } : { enabled: false, canEnable: true }
+    if (path === '/api/v1/device/vault/device' && method === 'PUT') { vault.devices[deviceId] = { publicKey: body.publicKey }; return {} }
+    if (path === '/api/v1/device/vault/rotate' && method === 'POST') {
+      if (body.verifier !== account.login) throw error('PASSWORD_INVALID')
+      if (body.keyVersion !== vault.keyVersion + 1) throw error('VAULT_KEY_STALE')
+      vault.keyVersion = body.keyVersion; vault.wraps = body.wraps; vault.passkeys = {}; delete vault.rotation
+      for (const [id, box] of Object.entries(body.items)) vault.items[id] = { version: vault.items[id].version + 1, box }
+      for (const [id, device] of Object.entries(vault.devices)) vault.devices[id] = { publicKey: device.publicKey, ...(body.devices[id] ? { box: body.devices[id], keyVersion: body.keyVersion } : {}) }
+      return {}
+    }
+    const passkey = /^\/api\/v1\/device\/vault\/passkeys\/(.+)$/.exec(path)
+    if (passkey && method === 'PUT') { vault.passkeys[passkey[1]] = { salt: body.salt, box: body.box }; return {} }
+    if (path === '/api/v1/device/vault/relay' && method === 'POST') { const id = 'r' + relays.size + 'x'.repeat(41); relays.set(id, { deviceId }); return { id } }
+    const relay = /^\/api\/v1\/device\/vault\/relay\/([^?]+)/.exec(path)
+    if (relay) { const entry = relays.get(relay[1]); if (entry.deviceId !== deviceId) throw error('VAULT_RELAY_NOT_FOUND'); return entry.answer ? { status: 'answered', answer: entry.answer } : { status: 'waiting' } }
     if (path === '/api/v1/device/vault' && method === 'POST') {
       if (vault) throw error('VAULT_EXISTS')
       if (account.login !== 'password:' + body.password) throw error('PASSWORD_INVALID')
-      account.login = body.verifier; account.kdf = body.kdf; account.vault = { wraps: body.wraps, seq: 0, items: {} }
+      account.login = body.verifier; account.kdf = body.kdf; account.vault = { keyVersion: 1, wraps: body.wraps, seq: 0, items: {}, devices: {}, passkeys: {} }
       return { enabled: true }
     }
     if (path.startsWith('/api/v1/device/vault/items?')) return { seq: vault.seq, items: Object.entries(vault.items).map(([id, item]) => ({ id, ...item })) }
@@ -23,6 +40,7 @@ function fakeServer(password) {
     if (item && method === 'PUT') {
       const id = decodeURIComponent(item[1]), current = vault.items[id]
       if ((current?.version ?? 0) !== body.baseVersion) throw error('VAULT_CONFLICT')
+      if (body.box.keyVersion !== vault.keyVersion) throw error('VAULT_KEY_STALE')
       vault.items[id] = { version: (current?.version ?? 0) + 1, box: body.box }
       return { version: vault.items[id].version, seq: ++vault.seq }
     }
@@ -37,11 +55,13 @@ function fakeServer(password) {
       return {}
     }
     throw error('METHOD_NOT_FOUND')
-  } }
+  }
+  return { account, relays, api: (method, path, body) => handle('one', method, path, body), as: deviceId => (method, path, body) => handle(deviceId, method, path, body),
+    removed: deviceId => { delete account.vault.devices[deviceId]; account.vault.rotation = { requestedAt: Date.now(), devices: [deviceId] } } }
 }
 
 const computer = (dir, name, server) => new AccountVault({ file: vaultFile(join(dir, name), 'https://example.test', 'Alex@Example.test'), account: () => 'Alex@Example.test',
-  api: server.api, keeper: localKeeper({ home: join(dir, name), platform: 'linux' }) })
+  api: server.as(name), keeper: localKeeper({ home: join(dir, name), platform: 'linux' }) })
 
 test('open the vault for the account, then on another computer with the password or the rescue code', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'vault-'))
@@ -131,5 +151,62 @@ test('on Windows the vault folder keeps SYSTEM and administrators only', async (
     writeFileSync(fake, `#!/bin/sh\necho "$@" > '${log}'\n`); chmodSync(fake, 0o755)
     await localKeeper({ home: dir, platform: 'win32', icacls: fake, serviceFolder: true }).prepare(join(dir, 'vault'))
     assert.equal(readFileSync(log, 'utf8').trim(), `${join(dir, 'vault')} /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F`)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a computer removed: the next one where the password is typed makes a new key, the others take it by themselves', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vault-'))
+  try {
+    const server = fakeServer('a long enough password')
+    const desk = computer(dir, 'desk', server), tower = computer(dir, 'tower', server), laptop = computer(dir, 'laptop', server)
+    const { rescueCode: first } = await desk.enable('a long enough password')
+    await tower.unlock('a long enough password'); await laptop.unlock('a long enough password')
+    await desk.update('notebook', () => ({ a: 1 }))
+    assert.deepEqual(Object.keys(server.account.vault.devices).sort(), ['desk', 'laptop', 'tower'])
+    server.removed('laptop')
+    assert.ok((await desk.status()).rotation)
+    await assert.rejects(desk.rotate('not the password at all'), { code: 'PASSWORD_INVALID' })
+    const { rescueCode } = await desk.rotate('a long enough password')
+    assert.notEqual(rescueCode, first)
+    assert.equal(server.account.vault.keyVersion, 2)
+    // Tower took the new key from its box: it reads and writes as before.
+    assert.equal((await tower.status()).open, true)
+    assert.deepEqual((await tower.read('notebook')).value, { a: 1 })
+    await tower.update('notebook', value => ({ ...value, b: 2 }))
+    assert.deepEqual((await desk.read('notebook')).value, { a: 1, b: 2 })
+    // The removed laptop has no box: its old key opens nothing new, and it counts as locked.
+    assert.equal((await laptop.status()).open, false)
+    await assert.rejects(computer(dir, 'other', server).unlockWithRescue(first), { code: 'VAULT_TAMPERED' })
+    await computer(dir, 'other2', server).unlockWithRescue(rescueCode)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a passkey added where the vault is open opens it on another computer (the browser page simulated)', async () => {
+  const { createECDH, createCipheriv, createHmac, hkdfSync, randomBytes } = await import('node:crypto')
+  const dir = mkdtempSync(join(tmpdir(), 'vault-'))
+  try {
+    const server = fakeServer('a long enough password')
+    const credentialSecret = randomBytes(32), credential = randomBytes(16).toString('base64url')
+    // The web's vault-passkey page: PRF output for the salt asked, sealed to the key in its address, posted to the relay.
+    const page = url => {
+      const params = new URLSearchParams(new URL(url).hash.slice(1))
+      const salt = params.get('mode') === 'enroll' ? params.get('salt') : params.get('creds').split(',').map(pair => pair.split('.')).find(([id]) => id === credential)[1]
+      const prf = createHmac('sha256', credentialSecret).update(Buffer.from(salt, 'base64url')).digest()
+      const eph = createECDH('prime256v1'); eph.generateKeys(); const epk = eph.getPublicKey()
+      const key = Buffer.from(hkdfSync('sha256', eph.computeSecret(Buffer.from(params.get('key'), 'base64url')), epk, 'linxiq vault local v1', 32))
+      const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv)
+      const ct = Buffer.concat([cipher.update(JSON.stringify({ credential, prf: prf.toString('base64url') })), cipher.final(), cipher.getAuthTag()])
+      server.relays.get(params.get('relay')).answer = { epk: epk.toString('base64url'), iv: iv.toString('base64url'), ct: ct.toString('base64url') }
+      assert.equal(new URL(url).origin, 'https://example.test')
+      assert.equal(new URL(url).search, '', 'all it needs is after #, never sent to the Server')
+    }
+    const desk = computer(dir, 'desk', server)
+    await desk.enable('a long enough password')
+    await desk.update('notebook', () => ({ a: 1 }))
+    assert.deepEqual(await desk.addPasskey(page), { credential })
+    assert.deepEqual((await desk.status()).passkeys.map(item => item.id), [credential])
+    const tower = computer(dir, 'tower', server)
+    await tower.unlockWithPasskey(page)
+    assert.deepEqual((await tower.read('notebook')).value, { a: 1 })
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

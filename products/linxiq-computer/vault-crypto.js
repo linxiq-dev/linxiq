@@ -14,7 +14,7 @@
  * Argon2id and WebCrypto HKDF give the same bytes), and never opens the vault.
  */
 import { argon2id } from 'hash-wasm'
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createECDH, hkdfSync, randomBytes } from 'node:crypto'
 
 export const KDF_DEFAULT = { alg: 'argon2id', memoryKiB: 65536, iterations: 3, parallelism: 4 }
 const LIMITS = { memoryKiB: [19456, 1048576], iterations: [1, 10], parallelism: [1, 8] }
@@ -115,3 +115,45 @@ export async function newPasswordProof(origin, email, password, request) {
   const kdf = newKdf()
   return { verifier: (await deriveKeys(password, kdf)).verifier, kdf }
 }
+
+/**
+ * Sealing to a computer's own key (P-256; a Mac's in its Secure Enclave, linxiq-device-key): an ephemeral key, ECDH,
+ * HKDF-SHA256 with the ephemeral public key as salt, AES-256-GCM — what CryptoKit's seal and open in device-key.swift
+ * do, and what the web's vault-passkey page does to answer. A box { iv, ct }: ct is the ephemeral key (65 bytes)
+ * and the ciphertext with its tag.
+ */
+const LOCAL_INFO = 'linxiq vault local v1'
+export function newDeviceKey() {
+  const ecdh = createECDH('prime256v1'); ecdh.generateKeys()
+  return { publicKey: b64u(ecdh.getPublicKey()), privateKey: b64u(ecdh.getPrivateKey()) }
+}
+const agree = (privateKey, peer) => { const ecdh = createECDH('prime256v1'); ecdh.setPrivateKey(fromB64u(privateKey)); return ecdh.computeSecret(peer) }
+function openAgreed(shared, epk, iv, body) {
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', Buffer.from(hkdfSync('sha256', shared, epk, LOCAL_INFO, 32)), iv)
+    decipher.setAuthTag(body.subarray(body.length - 16))
+    return Buffer.concat([decipher.update(body.subarray(0, body.length - 16)), decipher.final()])
+  } catch { throw fail('This was not sealed to this computer', 'VAULT_TAMPERED') }
+}
+/** `plaintext` sealed to a computer's public key (base64url, 65 bytes). */
+export function sealToDevice(publicKey, plaintext) {
+  const eph = createECDH('prime256v1'); eph.generateKeys()
+  const epk = eph.getPublicKey(), iv = randomBytes(12)
+  const cipher = createCipheriv('aes-256-gcm', Buffer.from(hkdfSync('sha256', eph.computeSecret(fromB64u(publicKey)), epk, LOCAL_INFO, 32)), iv)
+  const body = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()])
+  return { iv: b64u(iv), ct: b64u(Buffer.concat([epk, body])) }
+}
+/** A box sealed to this computer, opened with its software key. */
+export function openWithDeviceKey(privateKey, box) {
+  const all = fromB64u(box?.ct), epk = all.subarray(0, 65)
+  return openAgreed(agree(privateKey, epk), epk, fromB64u(box?.iv), all.subarray(65))
+}
+/** The same box as linxiq-device-key open takes it (hex: ephemeral key, nonce, ciphertext and tag). */
+export const deviceBoxHex = box => { const all = fromB64u(box.ct); return Buffer.concat([all.subarray(0, 65), fromB64u(box.iv), all.subarray(65)]).toString('hex') }
+/** The vault-passkey page's answer ({ epk, iv, ct }), opened with the one-time key whose public half was in its address. */
+export function openRelayAnswer(privateKey, answer) {
+  const epk = fromB64u(answer?.epk)
+  return JSON.parse(openAgreed(agree(privateKey, epk), epk, fromB64u(answer?.iv), fromB64u(answer?.ct)).toString('utf8'))
+}
+/** The key a passkey's PRF output (for `salt`) locks the vault key with. */
+export const passkeyKey = (prf, salt) => Buffer.from(hkdfSync('sha256', prf, fromB64u(salt), 'linxiq vault v1 passkey', 32))

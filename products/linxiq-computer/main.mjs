@@ -1219,7 +1219,7 @@ async function start() {
     forget: (host, note) => flows().remember({ host, forget: note ?? '', ...(note === undefined ? { pace: null } : {}) }),
     approvals: () => openApprovals(), log: line => console.log(line) })
   // 保险箱 (vault-window.js): the person opens the account's vault here, or opens it on this computer.
-  const vaultPage = createVaultPage({ vault: () => vault(), synced: () => scheduleVaultSync(500), log: line => console.log(line) })
+  const vaultPage = createVaultPage({ vault: () => vault(), openUrl: url => openInBrowser(url), synced: () => scheduleVaultSync(500), log: line => console.log(line) })
   // SSH public keys (ssh-deploy.js): this computer's own key, deployed to a server with the password the person types
   // in linxiq's 部署公钥 page, here or on another of their computers (it comes over the end-to-end link, link.ssh).
   // As the person (the session host on a Windows service install): the key and ~/.ssh are theirs. linxiq is not in the

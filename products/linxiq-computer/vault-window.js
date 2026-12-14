@@ -4,17 +4,20 @@
  * the password typed here goes to vault.js and is not kept. A rescue code is shown once, until the person says they
  * saved it.
  *
- *   view → here  { type: 'refresh' } | { type: 'enable' | 'unlock' | 'relock' | 'rescueNew', password } | { type: 'rescue', code } | { type: 'saved' }
- *   here → view  { type: 'state', state: unavailable | off | locked | open, canEnable?, passwordLock?, items?, rescueCode?, busy?, notice?, error? }
+ *   view → here  { type: 'refresh' } | { type: 'enable' | 'unlock' | 'relock' | 'rescueNew' | 'rotate', password } | { type: 'rescue', code } | { type: 'saved' }
+ *                | { type: 'passkeyAdd' | 'passkeyUnlock' } | { type: 'passkeyRemove', id }
+ *   here → view  { type: 'state', state: unavailable | off | locked | open, canEnable?, passwordLock?, items?, rotation?, passkeys?, rescueCode?, busy?, notice?, error? }
  */
 const TEXT = {
   PASSWORD_INVALID: '密码不正确', VAULT_TAMPERED: '打不开：密码或救援码不对', VAULT_PASSWORD_LOCK_MISSING: '密码在别处改过，这台电脑现在只能用救援码打开，或在已经打开保险箱的电脑上输一次新密码重新上锁',
   VAULT_EXISTS: '这个账号已经开通了保险箱', ADMIN_PASSWORD_MANAGED: '管理员账号的密码由服务器配置管理，不能开通保险箱', RATE_LIMITED: '操作太频繁，请稍后再试',
   VAULT_INVALID: '救援码是 26 个字母和数字', UNAVAILABLE: '灵栖还没连上服务器', VAULT_LOCKED: '保险箱还没在这台电脑上打开',
+  VAULT_NO_PASSKEY: '还没有能开保险箱的通行密钥：先在已经打开保险箱的电脑上添加', VAULT_PASSKEY_TIMEOUT: '5 分钟里没有在浏览器里用通行密钥确认，再点一次',
+  VAULT_CONFLICT: '另一台电脑正在改保险箱，稍后再试', VAULT_KEY_STALE: '另一台电脑刚换了钥匙，刷新后再试',
 }
 
-/** @param {{ vault: () => import('./vault.js').AccountVault, synced?: () => void, log?: (line: string) => void }} options */
-export function createVaultPage({ vault, synced = () => {}, log = () => {} }) {
+/** @param {{ vault: () => import('./vault.js').AccountVault, openUrl: (url: string) => void, synced?: () => void, log?: (line: string) => void }} options */
+export function createVaultPage({ vault, openUrl, synced = () => {}, log = () => {} }) {
   let rescueCode
   function open(send) {
     let data = { state: 'unavailable' }, busy, notice, error
@@ -22,7 +25,9 @@ export function createVaultPage({ vault, synced = () => {}, log = () => {} }) {
     async function refresh() {
       try {
         const status = await vault().status()
-        data = !status.enabled ? { state: 'off', canEnable: status.canEnable } : { state: status.open ? 'open' : 'locked', passwordLock: status.passwordLock, items: status.items }
+        data = !status.enabled ? { state: 'off', canEnable: status.canEnable } : { state: status.open ? 'open' : 'locked', passwordLock: status.passwordLock, items: status.items,
+          ...(status.rotation ? { rotation: { removed: status.rotation.devices.length, since: status.rotation.requestedAt } } : {}),
+          passkeys: (status.passkeys ?? []).map(item => ({ id: item.id, label: `通行密钥 ${item.id.slice(0, 6)}`, addedAt: item.addedAt })) }
       } catch (problem) { data = { state: 'unavailable', reason: problem.code === 'METHOD_NOT_FOUND' ? '这个灵栖服务器还不支持保险箱' : TEXT[problem.code] ?? problem.message } }
       publish()
     }
@@ -37,7 +42,11 @@ export function createVaultPage({ vault, synced = () => {}, log = () => {} }) {
       if (busy) return
       const password = typeof m?.password === 'string' ? m.password : ''
       if (m?.type === 'saved') { rescueCode = undefined; notice = '好的。救援码只在开通和更换时显示'; return refresh() }
-      if (['enable', 'unlock', 'relock', 'rescueNew'].includes(m?.type) && !password) { error = '请输入账号密码'; return publish() }
+      if (['enable', 'unlock', 'relock', 'rescueNew', 'rotate'].includes(m?.type) && !password) { error = '请输入账号密码'; return publish() }
+      if (m?.type === 'rotate') return run('正在换新钥匙…', async () => { rescueCode = (await vault().rotate(password)).rescueCode; synced() }, () => '换好了：其余电脑会自己拿到新钥匙，被移除的那台拿不到。通行密钥要重新添加。先把新的救援码存好')
+      if (m?.type === 'passkeyAdd') return run('在浏览器里用通行密钥确认…', () => vault().addPasskey(openUrl), () => '加好了：新电脑登录后可以用这个通行密钥打开保险箱')
+      if (m?.type === 'passkeyUnlock') return run('在浏览器里用通行密钥确认…', async () => { await vault().unlockWithPasskey(openUrl); synced() }, () => '已用通行密钥在这台电脑打开')
+      if (m?.type === 'passkeyRemove' && typeof m.id === 'string') return run('正在移除…', () => vault().removePasskey(m.id), () => '已移除，这个通行密钥不能再开保险箱')
       if (m?.type === 'enable') return run('正在开通…', async () => { rescueCode = (await vault().enable(password)).rescueCode; synced() }, () => '保险箱开通了。先把下面的救援码存好')
       if (m?.type === 'unlock') return run('正在打开…', async () => { await vault().unlock(password); synced() }, () => '已在这台电脑打开')
       if (m?.type === 'rescue') return run('正在打开…', async () => { await vault().unlockWithRescue(String(m.code ?? '')); synced() }, () => '已用救援码在这台电脑打开')
