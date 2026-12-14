@@ -113,11 +113,11 @@ node products/linxiq-computer/agent-cli/build.mjs     # → .artifacts/linxiq/ag
 卡片的用法如下，每行是一次 `show_card` 的参数：
 
 ```jsonl
-{"target":"screen:HOME-PC","catalog":true}
-{"target":"screen:HOME-PC","task":"旅行素材归档","id":"collision","tree":{"version":1,"title":"处理同名照片","root":{"id":"body","type":"stack","children":[{"id":"file","type":"heading","props":{"text":"海岸_01.jpg"}},{"id":"keep","type":"button","props":{"label":"保留两份","action":"keep","params":{"fileId":17}}}]}}}
-{"target":"screen:HOME-PC","id":"collision","treePatch":{"revision":1,"changes":[{"id":"file","props":{"text":"海岸_01.jpg · 已核对尺寸"}}]}}
-{"target":"screen:HOME-PC","id":"collision","wait":120,"waitFor":"keep","after":0}
-{"target":"screen:HOME-PC","id":"collision","close":true}
+{"target":"screen:TOWER-PC","catalog":true}
+{"target":"screen:TOWER-PC","task":"旅行素材归档","id":"collision","tree":{"version":1,"title":"处理同名照片","root":{"id":"body","type":"stack","children":[{"id":"file","type":"heading","props":{"text":"海岸_01.jpg"}},{"id":"keep","type":"button","props":{"label":"保留两份","action":"keep","params":{"fileId":17}}}]}}}
+{"target":"screen:TOWER-PC","id":"collision","treePatch":{"revision":1,"changes":[{"id":"file","props":{"text":"海岸_01.jpg · 已核对尺寸"}}]}}
+{"target":"screen:TOWER-PC","id":"collision","wait":120,"waitFor":"keep","after":0}
+{"target":"screen:TOWER-PC","id":"collision","close":true}
 ```
 
 回执里的两个字段：

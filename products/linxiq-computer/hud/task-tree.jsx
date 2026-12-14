@@ -1,7 +1,25 @@
 import React, { useEffect,useRef,useState } from 'react'
+import { liveCards, stillAt, takeSpinner } from './live-cards.js'
+export { liveCards }
+
+/** Renders again when the first of these live cards stands still (live-cards.js), so its spinners stop then. */
+export function useStillCards(cards, changes) {
+  const [, render] = useState(0)
+  const at = stillAt(cards, changes)
+  useEffect(() => {
+    if (at === undefined) return
+    const timer = setTimeout(() => render(n => n + 1), Math.max(0, at - Date.now()) + 20)
+    return () => clearTimeout(timer)
+  }, [at])
+}
 import { JHudFrame,JHudFrameCard,JCard,JFormField,JSpinner,JBadge,JHudLabel,JStatCard,JArcMeter,JWaveform,JOrb,JBarChart,JLineChart,JDonutChart,JRadarChart,JTable,JAlert,JButton,JDataRow,JDivider,JGaugeChart,JProgress,JSparkline,JStatusPill,JActivityFeed,JHeatmap } from '@masterdeepak15/jarvis-ui'
 
 const jarvisViews = {JHudFrame,JHudFrameCard,JCard,JFormField,JSpinner,JBadge,JHudLabel,JStatCard,JArcMeter,JWaveform,JOrb,JProgress,JSparkline,JBarChart,JLineChart,JDonutChart,JGaugeChart,JRadarChart,JTable,JDataRow}
+
+function Spinner({card,...props}) {
+  const live = takeSpinner(card)
+  return <span className={'tree-spinner'+(live?' live':'')}><JSpinner {...props}/></span>
+}
 
 function ActivityFeed({hud,items,maxRows=5,...props}) {
   return <JActivityFeed {...props} maxRows={maxRows} items={hud?items.slice(-maxRows):items} autoScroll={!hud}/>
@@ -37,6 +55,7 @@ export function TreeNode({node,card,invoke,hud=false}){
   const View = Object.hasOwn(jarvisViews,node.type) && jarvisViews[node.type]
   if(View){
     if(node.type==='JBadge'){const {text,...badge}=p;return <View {...badge}>{text}</View>}
+    if(node.type==='JSpinner')return <Spinner {...p} card={card}/>
     if(node.type==='JHudFrameCard')return <View {...p} height="auto">{children}</View>
     return <View {...p}>{children}</View>
   }

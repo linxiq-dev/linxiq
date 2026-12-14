@@ -1,4 +1,5 @@
 /** WebRTC media is independent of the Cua input channel and runs in the same OS user desktop. */
+import { inputInterfaceAddress } from '../ice-addresses.js'
 import { RTCPeerConnection, RTCIceCandidate, MediaStreamTrack, useVP8 } from 'werift'
 import { spawn } from 'node:child_process'
 import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
@@ -82,32 +83,70 @@ function desktopUnavailable(error) {
  * "input"), answered here rather than by dsh-screen: GStreamer's data channels proved unreliable
  * (Windows 1.28: an SCTP packet with nowhere to go stops the whole stream).
  */
-export async function openInputPeer({ offer, iceServers, fastLan = false, onMessage, onFiles, onOpen }) {
-  let input = null
+/**
+ * Input from both of a viewer's channels in the order it was made: each message may lead with its number (q, viewers
+ * since 0.10.22-rc.33), and a pointer move from the unreliable channel older than one already passed on is dropped (it
+ * would pull the pointer back); everything from the reliable channel goes on. The number is taken off.
+ */
+export function inputSequencer(onMessage) {
+  let last = 0
+  return (text, unreliable = false) => {
+    const lead = /^\{"q":(\d+),/.exec(text)
+    if (!lead) { onMessage(text); return }
+    const seq = Number(lead[1])
+    if (unreliable && seq <= last) return
+    if (seq > last) last = seq
+    onMessage('{' + text.slice(lead[0].length))
+  }
+}
+
+export { inputInterfaceAddress }
+
+export async function openInputPeer({ offer, iceServers, fastLan = false, quick = false, interfaceAddress, onMessage, onFiles, onOpen }) {
   if (!offer || offer.type !== 'offer' || typeof offer.sdp !== 'string' || offer.sdp.length > 50_000) throw new Error('Invalid input offer')
+  // Bound to the interface first; where that fails (the address gone meanwhile, say), on the wildcard as before.
+  if (interfaceAddress) {
+    try { return await answerInputPeer({ offer, iceServers, fastLan, quick, interfaceAddress, onMessage, onFiles, onOpen }) } catch { /* below */ }
+  }
+  return answerInputPeer({ offer, iceServers, fastLan, quick, onMessage, onFiles, onOpen })
+}
+
+async function answerInputPeer({ offer, iceServers, fastLan, quick, interfaceAddress, onMessage, onFiles, onOpen }) {
+  let input = null
+  const deliver = inputSequencer(onMessage)
   const servers = validateIceServers(iceServers || [])
   const pc = new RTCPeerConnection({ iceServers: servers, iceUseIpv4: true, iceUseIpv6: false,
     ...(fastLan ? { iceStunGatherTimeout: iceServers?.length ? 1 : 0.25 } : {}),
+    ...(interfaceAddress ? { iceInterfaceAddresses: { udp4: interfaceAddress } } : {}),
     ...(process.env.DSH_DEVICE_ICE_ADDRESSES ? { iceAdditionalHostAddresses: process.env.DSH_DEVICE_ICE_ADDRESSES.split(',').map(s => s.trim()).filter(Boolean) } : {}) })
   pc.onDataChannel.subscribe(channel => {
     // "files": file transfer while the viewer controls this screen (file-transfer.js).
     if (channel.label === 'files') { onFiles?.(channel); return }
+    // "moves": pointer moves, unordered and never sent again (a lost one is behind the next anyway).
+    if (channel.label === 'moves') {
+      channel.onMessage.subscribe(data => { const text = typeof data === 'string' ? data : Buffer.from(data).toString('utf8'); if (text.length <= 512) deliver(text, true) })
+      return
+    }
     if (channel.label !== 'input') return
     input = channel
     // Open: the viewer is told what it draws now (the pointer and its shape).
     if (channel.readyState === 'open') queueMicrotask(() => onOpen?.())
     else channel.stateChanged.subscribe(state => { if (state === 'open' && input === channel) onOpen?.() })
     // Input messages are small; clipboard pieces (clip-chunks.js) up to about 30 KB.
-    channel.onMessage.subscribe(data => { const text = typeof data === 'string' ? data : Buffer.from(data).toString('utf8'); if (text.length <= 65_536) onMessage(text) })
+    channel.onMessage.subscribe(data => { const text = typeof data === 'string' ? data : Buffer.from(data).toString('utf8'); if (text.length <= 65_536) deliver(text) })
   })
   let description
   try {
     await pc.setRemoteDescription(offer); await pc.setLocalDescription(await pc.createAnswer())
+    // werift binding an address it cannot use makes no candidate rather than failing.
+    if (interfaceAddress && !/ typ host/.test(pc.localDescription?.sdp ?? '')) throw new Error(`no socket on ${interfaceAddress}`)
     // Off the LAN the answer carries this computer's STUN and TURN candidates too (sent once, no trickle).
-    description = fastLan ? pc.localDescription : await gatheredDescription(pc, { iceServers: servers, timeoutMs: 3000 })
+    // `quick` (a viewer that falls back to a full gathering itself): once a server reflexive candidate is in.
+    description = fastLan ? pc.localDescription : await gatheredDescription(pc, { iceServers: servers, timeoutMs: 3000, quick })
   } catch (error) { void pc.close(); throw error }
   // send: messages back to the viewer on the same channel (the pointer and its shape); false when not sent.
   const send = text => { try { if (input?.readyState === 'open') { input.send(text); return true } } catch { /* the channel is closing */ } return false }
-  return { answer: { type: 'answer', sdp: description.sdp }, close: () => { void pc.close() }, send }
+  // moves: this computer takes pointer moves on a channel of their own (the viewer opens it only then).
+  return { answer: { type: 'answer', sdp: description.sdp }, moves: true, ...(interfaceAddress ? { interfaceAddress } : {}), close: () => { void pc.close() }, send }
 }
 export function closeVideo() { for (const id of streams.keys()) stop(id); closeDesktopWorkers() }

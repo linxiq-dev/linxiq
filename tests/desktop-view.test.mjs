@@ -10,8 +10,8 @@ import { createDesktopRecents } from '../products/linxiq-computer/desktop-window
 
 test('only the selected offline registration is removed, regardless of duplicate names', async () => {
   const rows = [
-    { name: 'HOME-PC', deviceId: 'new', platform: 'win32', online: true },
-    { name: 'HOME-PC', deviceId: 'old', platform: 'win32', online: false },
+    { name: 'TOWER-PC', deviceId: 'new', platform: 'win32', online: true },
+    { name: 'TOWER-PC', deviceId: 'old', platform: 'win32', online: false },
     { name: 'shared', deviceId: 'shared', platform: 'win32', online: false, organizationShare: {} },
     { name: 'this machine', deviceId: 'application', endpointId: 'self', platform: 'darwin', online: false },
   ]
@@ -326,4 +326,41 @@ test('the video ICE servers are reused while their TURN credentials have half an
   assert.equal(videoIceReusableUntil([{ urls: ['stun:203.0.113.7:3478'] }], now), Infinity)
   assert.equal(videoIceReusableUntil([{ urls: ['stun:203.0.113.7:3478'] }, { urls: ['turn:203.0.113.7:3478'], username: `${expiry}:device`, credential: 'c' }], now), now + 30 * 60_000)
   assert.equal(videoIceReusableUntil([{ urls: ['turn:203.0.113.7:3478'], username: 'someone', credential: 'c' }], now), now + 10 * 60_000)
+})
+
+test('the video checks the address the control link reaches first; relay candidates and the end follow in order', async () => {
+  const { holdsCandidate } = await import('../products/linxiq-computer/viewer.js')
+  const at = (address, type = 'host') => `candidate:1 1 UDP 2015363327 ${address} 50000 typ ${type}`
+  assert.equal(holdsCandidate(at('192.168.1.2'), '192.168.1.2', false), false, 'the known address goes at once')
+  assert.equal(holdsCandidate(at('192.168.1.2'), '192.168.1.2', true), false, 'also while others wait')
+  assert.equal(holdsCandidate(at('10.0.0.5'), '192.168.1.2', false), true, 'another address waits a moment')
+  assert.equal(holdsCandidate(at('198.51.100.7', 'relay'), '192.168.1.2', false), false, 'a relay one is never held')
+  assert.equal(holdsCandidate('', '192.168.1.2', true), true, 'the end waits behind the held ones')
+  assert.equal(holdsCandidate('', '192.168.1.2', false), false)
+})
+
+test('the device list someone looks at asks its computers to have their screen ready; the tray\'s background reads do not', async t => {
+  const rows = [{ name: 'pc', deviceId: 'pc', platform: 'win32', online: true }]
+  const asked = []
+  const link = {
+    listed: async () => rows, connections: new Map(),
+    connect(deviceId) {
+      const pending = Promise.resolve({ client: { rpc: async method => { asked.push(method); return {} } } })
+      this.connections.set(deviceId, pending)
+      return pending
+    },
+  }
+  const previous = process.env.LINXIQ_VIEW_BIN
+  process.env.LINXIQ_VIEW_BIN = join(tmpdir(), 'no-such-linxiq-view') // no window started here
+  t.after(() => { if (previous === undefined) delete process.env.LINXIQ_VIEW_BIN; else process.env.LINXIQ_VIEW_BIN = previous })
+  const background = createDesktopViewer({ controller: async () => link, name: 'viewer' })
+  await background.peers({ background: true })
+  await delay(10)
+  assert.deepEqual(asked.filter(method => method === 'deviceTools/screenRtcFeatures'), [], 'the tray polling every 2 s asks nothing')
+  const looking = createDesktopViewer({ controller: async () => link, name: 'viewer' })
+  await looking.peers()
+  await delay(10)
+  await looking.peers()
+  await delay(10)
+  assert.deepEqual(asked.filter(method => method === 'deviceTools/screenRtcFeatures'), ['deviceTools/screenRtcFeatures'], 'once a minute')
 })

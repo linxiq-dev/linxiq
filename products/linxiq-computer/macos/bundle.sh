@@ -101,8 +101,6 @@ else
 fi
 cp "$tray/linxiq-app" "$tray/linxiq-tray" "$card" "$macos/"
 swiftc -O -target "$(uname -m)-apple-macos${minimum}" "$root/products/linxiq-computer/macos/device-key.swift" -o "$macos/linxiq-device-key"
-# The approval key (conventions.js): signs a change of the usage conventions after Touch ID or the login password.
-swiftc -O -target "$(uname -m)-apple-macos${minimum}" "$root/products/linxiq-computer/macos/approval-key.swift" -o "$macos/linxiq-approval-key"
 # Give the device and remote windows their own application identity so LaunchServices can
 # launch the menu bar app even when a window is already open.
 cat > "$viewer_app/Info.plist" <<PLIST
@@ -141,6 +139,16 @@ cat > "$helper/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 cp "$runtime" "$resources/linxiq.mjs"
+# The vault guard (vault-guard-main.mjs): installed by the person from the 保险箱 page, as root, from this signed copy.
+cp "$(dirname "$runtime")/linxiq-vault-guard.mjs" "$resources/linxiq-vault-guard.mjs"
+# The desktop driver exactly as the lockfile pins it, as the Windows installer carries it: the runtime uses it from
+# here (LINXIQ_BUNDLED_DRIVERS, computer/drivers.js), so a Mac never needs "linxiq drivers" (nor npm) for it.
+drivers="$resources/drivers"
+rm -rf "$drivers" && mkdir -p "$drivers"
+cp "$root/products/linxiq-computer/computer/driver-deps/package.json" "$root/products/linxiq-computer/computer/driver-deps/package-lock.json" "$drivers/"
+[ "$(uname -m | sed 's/x86_64/x64/')" = "$arch" ] || { echo "The desktop driver is installed for this Mac's own chip: build $arch on such a Mac" >&2; exit 1; }
+(cd "$drivers" && npm ci --ignore-scripts --no-audit --no-fund >/dev/null)
+[ -f "$drivers/node_modules/@trycua/cua-driver/dist/index.js" ] && [ -d "$drivers/node_modules/@trycua/cua-driver-darwin-$arch" ] || { echo 'The Mac desktop driver package is missing' >&2; exit 1; }
 cp -R "$extension" "$resources/browser-extension"
 # Beside the runtime (build.mjs writes them there): an Agent's live preview page and the linxiq skill.
 for part in preview skills; do rm -rf "$resources/$part" && cp -R "$(dirname "$runtime")/$part" "$resources/$part"; done

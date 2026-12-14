@@ -1,6 +1,6 @@
 .conversation-panel { position:absolute; overflow:hidden; pointer-events:none; user-select:none; }
 #hud .conversation-panel .j-hfc {
-  --j-bg-card:rgba(9,27,37,.71);
+  --j-bg-card:rgba(9,27,37,.36);
   text-shadow:0 1px 2px #051923;
   font:13px/1.25 "Segoe UI","Microsoft YaHei UI",sans-serif;
 }
@@ -16,8 +16,8 @@
 .conversation-agent { margin-left:6px; padding-left:8px; border-left:1px solid #31515e; }
 .conversation-agent h4 { height:17px; line-height:17px; margin:0; color:#b9d2de; font-size:11.5px; }
 .conversation-agent ul { list-style:none; margin:0; padding:0; display:grid; gap:3px; }
-.conversation-row { padding:4px 6px; border:1px solid #304c59; border-radius:4px; background:#142b37; transition:background-color 180ms ease,border-color 180ms ease; }
-.conversation-row.keyboard { border-color:#568496; background:#1a3a48; }
+.conversation-row { padding:4px 6px; border:1px solid #304c59; border-radius:4px; background:rgba(20,43,55,.45); transition:background-color 180ms ease,border-color 180ms ease; }
+.conversation-row.keyboard { border-color:#568496; background:rgba(26,58,72,.55); }
 .conversation-row-heading { height:17px; }
 .conversation-title,.conversation-goal { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .conversation-title { color:#b4cdd9; font-size:11px; }

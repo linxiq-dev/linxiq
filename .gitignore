@@ -39,6 +39,7 @@ coverage/
 /core/runtime/src/servers.ts
 /core/runtime/src/service.ts
 /core/runtime/src/types.ts
+/core/runtime/src/vault-login.ts
 /core/runtime/src/werift-rtc.ts
 /core/runtime/src/web-socket.ts
 /core/runtime/tsconfig.json

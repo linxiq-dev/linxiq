@@ -235,6 +235,22 @@ fn percent(value: &str) -> String {
     value.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
+/// A candidate line's kind: 0 host, 1 server reflexive, 2 relay (peer reflexive and others: None).
+fn candidate_kind(candidate: &str) -> Option<usize> {
+    let mut words = candidate.split_whitespace();
+    words.find(|word| *word == "typ")?;
+    match words.next()? { "host" => Some(0), "srflx" => Some(1), "relay" => Some(2), _ => None }
+}
+
+#[cfg(test)]
+#[test]
+fn candidate_kinds() {
+    assert_eq!(candidate_kind("candidate:1 1 UDP 2015363327 192.168.1.2 57615 typ host"), Some(0));
+    assert_eq!(candidate_kind("candidate:2 1 UDP 1679819007 203.0.113.7 9047 typ srflx raddr 192.168.1.2 rport 57615"), Some(1));
+    assert_eq!(candidate_kind("candidate:3 1 UDP 505413887 198.51.100.20 49196 typ relay raddr 192.168.1.2 rport 62929"), Some(2));
+    assert_eq!(candidate_kind(""), None);
+}
+
 fn configure_ice(webrtc: &gst::Element, servers: &[IceServer], ice_tcp: bool) {
     let mut stun_set = false;
     for server in servers {
@@ -271,6 +287,11 @@ fn pace_checks(ice: &glib::Object) {
     let agent = ice.property::<glib::Object>("agent");
     let ta = std::env::var("DSH_SCREEN_ICE_TA_MS").ok().and_then(|ms| ms.parse::<u32>().ok()).unwrap_or(2).clamp(1, 50);
     if agent.find_property("stun-pacing-timer").is_some_and(writable) { agent.set_property("stun-pacing-timer", ta) }
+    // A check lost before the NAT opened for it is tried again 50 ms on, then doubling, instead of after 200 ms (video
+    // ICE across networks came up about 2 s after the answer in some opens). DSH_SCREEN_STUN_RTO_MS overrides it.
+    let rto = std::env::var("DSH_SCREEN_STUN_RTO_MS").ok().and_then(|ms| ms.parse::<u32>().ok()).unwrap_or(50).clamp(10, 500);
+    if agent.find_property("stun-initial-timeout").is_some_and(writable) { agent.set_property("stun-initial-timeout", rto) }
+    if agent.find_property("stun-max-retransmissions").is_some_and(writable) { agent.set_property("stun-max-retransmissions", if rto < 200 { 9u32 } else { 7u32 }) }
 }
 
 
@@ -642,11 +663,27 @@ impl Stream {
             });
         }
         if trickle {
+            // The kinds gathered (host, srflx, relay), told once the gathering is done: a TURN server given and no relay
+            // candidate (its allocation refused or unanswered) is said there, without the credentials (relay-missing).
+            let kinds = Arc::new(Mutex::new([0u32; 3]));
             let peer = id.clone();
+            let counted = kinds.clone();
             webrtc.connect("on-ice-candidate", false, move |values| {
                 let mline = values[1].get::<u32>().unwrap_or(0);
-                if let Ok(candidate) = values[2].get::<String>() { emit(json!({ "type": "candidate", "peer": peer, "sdpMLineIndex": mline, "candidate": candidate })) }
+                if let Ok(candidate) = values[2].get::<String>() {
+                    if let Some(kind) = candidate_kind(&candidate) { if let Ok(mut kinds) = counted.lock() { kinds[kind] += 1 } }
+                    emit(json!({ "type": "candidate", "peer": peer, "sdpMLineIndex": mline, "candidate": candidate }))
+                }
                 None
+            });
+            let peer = id.clone();
+            let turn = ice_servers.iter().any(|server| match &server.urls { Urls::One(u) => u.starts_with("turn"), Urls::Many(v) => v.iter().any(|u| u.starts_with("turn")) });
+            let told = std::sync::atomic::AtomicBool::new(false);
+            webrtc.connect_notify(Some("ice-gathering-state"), move |w, _| {
+                if w.property::<gst_webrtc::WebRTCICEGatheringState>("ice-gathering-state") != gst_webrtc::WebRTCICEGatheringState::Complete || told.swap(true, Ordering::AcqRel) { return }
+                let [host, srflx, relay] = kinds.lock().map(|kinds| *kinds).unwrap_or_default();
+                emit(json!({ "type": "gathered", "peer": peer, "host": host, "srflx": srflx, "relay": relay, "turn": turn,
+                    "problem": if turn && relay == 0 { Some("relay-missing") } else { None } }));
             });
         }
         self.pipeline.add(&webrtc)?;
@@ -731,6 +768,14 @@ impl Stream {
                         if gate.pass(key) { gst::PadProbeReturn::Ok } else { gst::PadProbeReturn::Drop }
                     });
                 }
+                // An ALLOCATION query (the encoder asks every branch again when a viewer joins) is serialized: the
+                // branch's queue holds it until its buffers are out. A viewer whose DTLS never came up never takes them
+                // (webrtcbin keeps its first packet until then), so the query and the shared encoder behind it waited for
+                // good: every viewer joining after it got no picture, and the branch could not be unlinked either. The
+                // RTP branch has nothing to say about the encoder's buffers: answered here, it never waits.
+                media.static_pad("sink").context("payloader input")?.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |_, info| {
+                    if info.query().is_some_and(|query| matches!(query.view(), gst::QueryView::Allocation(_))) { gst::PadProbeReturn::Handled } else { gst::PadProbeReturn::Ok }
+                });
                 if let Some(id) = twcc_id {
                     let pay = media.by_name("pay").context("payloader")?;
                     let ext = gst_rtp::RTPHeaderExtension::create_from_uri(TWCC_URI).context("TWCC header extension (rtpmanager)")?;
@@ -945,7 +990,7 @@ fn preload_plugins() {
     for name in names.iter().chain(common.iter()) {
         if let Some(factory) = gst::ElementFactory::find(name) { let _ = factory.load(); }
     }
-    // The DTLS certificate: the first dtlsdec of a process generates it (about 8 ms, HOME-PC) and every later one
+    // The DTLS certificate: the first dtlsdec of a process generates it (about 8 ms, TOWER-PC) and every later one
     // shares it. Made here, applying the offer does not wait for it.
     let _ = gst::ElementFactory::make("dtlsdec").build();
 }
@@ -986,7 +1031,7 @@ fn warm_encoder() -> Option<gst::Element> {
 
 /// Encodes two small frames on the warmed encoder's device and closes again. A stream's capture takes its first frame
 /// only once the encoder has opened its session (the caps reach it first), and NVENC's first session in a process takes
-/// about 45 ms to open (HOME-PC); the ones after it open faster.
+/// about 45 ms to open (TOWER-PC); the ones after it open faster.
 fn warm_session(encoder: &encoders::Encoder, device: Option<&gst::Context>) -> Result<()> {
     let upload = if encoder.d3d11 { "d3d11upload ! video/x-raw(memory:D3D11Memory),format=NV12 ! " } else { "" };
     let launch = format!("videotestsrc num-buffers=2 ! video/x-raw,format=NV12,width=640,height=360,framerate=30/1 ! {upload}{} ! fakesink", encoder.launch);

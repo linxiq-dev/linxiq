@@ -46,7 +46,8 @@ async function fakeServer(t, decide) {
       seen.push({ method: req.method, url: req.url, auth: req.headers.authorization, source: req.headers['x-remote-connection-source'], body: body ? JSON.parse(body) : undefined })
       const reply = (status, value) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
       if (req.method === 'POST' && req.url === '/api/v1/auth/device-login') {
-        return reply(200, { requestId: '6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f', code: 'ABCD-EFGH', pollToken: 'poll-token-for-tests', verificationUrl: 'https://linxiq.example/app/authorize?code=ABCD-EFGH', expiresAt: Date.now() + 600_000, interval: 1 })
+        return reply(200, { requestId: '6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f', code: 'ABCD-EFGH', pollToken: 'poll-token-for-tests', verificationUrl: 'https://linxiq.example/app/authorize?code=ABCD-EFGH', expiresAt: Date.now() + 600_000, interval: 1,
+          ...(body && JSON.parse(body).email ? { emailSent: true } : {}) })
       }
       if (req.method === 'GET' && req.url.startsWith('/api/v1/auth/device-login/')) {
         const [status, value] = decide(seen.filter(item => item.method === 'GET' && item.url.startsWith('/api/v1/auth/device-login/')).length)
@@ -86,6 +87,20 @@ test('sign-in in a browser: the Server API asks with this identity, waits while 
   assert.deepEqual(api.currentAuthorization(), { method: 'account', account: 'me@example.test' })
 })
 
+test('sign-in in a browser with the account\'s email: it goes with the request, and the answer says it was mailed', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lx-browser-sign-in-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { ClientServerApi, IdentityStore, ServerCredentialStore } = await runtime(dir)
+  const { url, seen } = await fakeServer(t, () => [200, { status: 'pending', expiresAt: Date.now() + 600_000 }])
+  const identity = await new IdentityStore({ directory: join(dir, 'client') }).loadOrCreate('muse-agent')
+  const api = new ClientServerApi(url, new ServerCredentialStore(join(dir, 'client')), fetch, true)
+  const request = await api.beginBrowserSignIn(identity, undefined, { email: 'me@example.test' })
+  assert.equal(request.emailed, true)
+  assert.equal(seen.find(item => item.method === 'POST').body.email, 'me@example.test')
+  const plain = await api.beginBrowserSignIn(identity)
+  assert.equal(plain.emailed, undefined)
+})
+
 test('sign-in in a browser: refused, expired, a device the account could not add, and a Server without it', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'lx-browser-sign-in-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -116,7 +131,7 @@ test('an Agent signed in nowhere gets the sign-in link when it calls a tool, not
   let asked = 0
   const controller = {
     devices: notSignedIn, tools: notSignedIn, resolve: notSignedIn, call: notSignedIn,
-    signInHelp: async () => { asked++; return 'Give the person this link: https://linxiq.example/app/authorize?code=ABCD-EFGH' },
+    signInHelp: async ({ email } = {}) => { asked++; return email ? `A link to allow it was emailed to ${email}` : 'Give the person this link: https://linxiq.example/app/authorize?code=ABCD-EFGH' },
   }
   const served = serveLocalMcp({ controller, version: 'test', input, output })
   t.after(() => { input.end(); return served })
@@ -131,4 +146,7 @@ test('an Agent signed in nowhere gets the sign-in link when it calls a tool, not
   assert.equal(listed.result.isError, true)
   assert.match(listed.result.content[0].text, /app\/authorize\?code=ABCD-EFGH/)
   assert.equal(asked, 1)
+  // With the person's email, the link goes to their mailbox.
+  const mailed = await request('tools/call', { name: 'link_devices', arguments: { email: 'owner@example.test' } })
+  assert.match(mailed.result.content[0].text, /emailed to owner@example\.test/)
 })

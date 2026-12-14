@@ -62,7 +62,7 @@ test('Edge starts with its own data folder and the extension, no sync, no window
   assert.equal(second, first)
   assert.equal(launched.length, 1)
   const data = join(home, 'agent-browsers', made.id), extension = join(home, 'browsers', made.browser)
-  assert.deepEqual(launched[0], { brand: 'edge', args: [`--user-data-dir=${data}`, `--load-extension=${extension}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-features=msImplicitSignin,msEdgeMacImplicitSignin', '--no-startup-window'] })
+  assert.deepEqual(launched[0], { brand: 'edge', args: [`--user-data-dir=${data}`, `--load-extension=${extension}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--silent-debugger-extension-api', '--disable-features=msImplicitSignin,msEdgeMacImplicitSignin', '--no-startup-window'] })
   // Set up once (developer mode) before its first start; not again.
   assert.deepEqual(setups, [data])
   const link = JSON.parse(readFileSync(join(extension, 'link.json'), 'utf8'))
@@ -73,7 +73,7 @@ test('Edge starts with its own data folder and the extension, no sync, no window
   assert.equal(launched.length, 1)
   await agents.open('小红书', { window: true })
   assert.deepEqual(launched[1].args.slice(-1), ['about:blank'])
-  assert.deepEqual(agentLaunchArgs({ brand: 'chrome', data: 'd', extension: 'e', window: true }), ['--user-data-dir=d', '--no-first-run', '--no-default-browser-check', '--disable-sync', 'about:blank'])
+  assert.deepEqual(agentLaunchArgs({ brand: 'chrome', data: 'd', extension: 'e', window: true }), ['--user-data-dir=d', '--no-first-run', '--no-default-browser-check', '--disable-sync', '--silent-debugger-extension-api', 'about:blank'])
   assert.deepEqual(agentLaunchArgs({ brand: 'edge', data: 'd', extension: 'e', window: true, extra: ['--remote-debugging-port=0'] }).slice(-2), ['--remote-debugging-port=0', 'about:blank'])
   running.clear()
   await agents.open('小红书')
@@ -99,7 +99,7 @@ test('Chrome gets the extension through its extensions page once, then starts wi
   running.clear()
   assert.equal((await agents.open('工作')).connected, true)
   assert.equal(installs.length, 1)
-  assert.deepEqual(launched.at(-1).args, [`--user-data-dir=${data}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--no-startup-window'])
+  assert.deepEqual(launched.at(-1).args, [`--user-data-dir=${data}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--silent-debugger-extension-api', '--no-startup-window'])
 })
 
 test('removing an Agent browser is refused while it runs, then takes its folders and sign-ins', async t => {
@@ -141,4 +141,58 @@ test("the browser hub names an Agent browser by its own name and does not count 
   hub.register(socket(), { type: 'hello', token: hub.token(), brand: 'edge', profile: 'Default', profileName: '个人' })
   hub.register(socket(), { type: 'hello', token: hub.token(), brand: 'edge', profile: 'agent-3f9a2c', profileName: '小红书' })
   assert.deepEqual(hub.list().map(item => [item.id, item.name, item.agent ?? false]), [['edge-default', 'Edge', false], ['edge-agent-3f9a2c', 'Agent·小红书', true]])
+})
+
+test('devtools: an Agent browser for Playwright on this computer starts with a debugging port; one running without it starts again only when asked', async t => {
+  const { createServer } = await import('node:http')
+  const { once } = await import('node:events')
+  const home = mkdtempSync(join(tmpdir(), 'lx-agent-devtools-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const source = join(home, 'shipped'); mkdirSync(source, { recursive: true })
+  writeFileSync(join(source, 'manifest.json'), JSON.stringify({ version: '0.10.0' })); writeFileSync(join(source, 'background.js'), '// worker')
+  // The browser's DevTools as a browser with a debugging port answers it.
+  const devtools = createServer((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${devtools.address().port}/devtools/browser/abc` })) })
+  devtools.listen(0, '127.0.0.1'); await once(devtools, 'listening'); t.after(() => devtools.close())
+  const running = new Set(), launched = [], killed = []
+  const agents = new AgentBrowsers({ home, token: () => 't'.repeat(43), source: () => source, installed: () => true,
+    connected: id => running.has(id), waitFor: async id => { running.add(id); return true },
+    launch: (brand, args) => {
+      launched.push(args)
+      const data = args.find(arg => arg.startsWith('--user-data-dir=')).slice('--user-data-dir='.length)
+      if (args.includes('--remote-debugging-port=0')) { mkdirSync(data, { recursive: true }); writeFileSync(join(data, 'DevToolsActivePort'), `${devtools.address().port}\n/devtools/browser/abc\n`) }
+    },
+    setup: async ({ data }) => { mkdirSync(join(data, 'Default'), { recursive: true }); writeFileSync(join(data, 'Default', 'Secure Preferences'), JSON.stringify({ extensions: { ui: { developer_mode: true } } })) },
+    kill: async data => { killed.push(data); running.clear() } })
+  const made = agents.create({ name: '测试' })
+  // Started now with the port: the address comes back.
+  const first = await agents.devtools('测试')
+  assert.equal(first.url, `ws://127.0.0.1:${devtools.address().port}/devtools/browser/abc`)
+  assert.ok(launched.at(-1).includes('--remote-debugging-port=0') && launched.at(-1).includes('--remote-debugging-address=127.0.0.1'))
+  // Running with it: the same address, nothing started.
+  const count = launched.length
+  assert.equal((await agents.devtools(made.id)).url, first.url)
+  assert.equal(launched.length, count)
+  // Running without it (started as usual): refused unless restart, then its processes end and it starts with it.
+  rmSync(join(home, 'agent-browsers'), { recursive: true, force: true })
+  const data = launched.at(-1).find(arg => arg.startsWith('--user-data-dir=')).slice('--user-data-dir='.length)
+  rmSync(join(data, 'DevToolsActivePort'), { force: true })
+  await assert.rejects(agents.devtools('测试'), { code: 'BROWSER_RESTART_NEEDED' })
+  const again = await agents.devtools('测试', { restart: true })
+  assert.equal(again.restarted, true); assert.deepEqual(killed, [data])
+  await assert.rejects(agents.devtools('没有'), { code: 'BROWSER_NOT_FOUND' })
+})
+
+test('the processes of one Agent browser end: those of its data folder only', async () => {
+  const { killDataFolder } = await import('../products/linxiq-computer/agent-browsers.js')
+  const signals = []
+  const ps = ['  101 /Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge --user-data-dir=/u/agent-1 --no-first-run',
+    '  102 /Applications/Microsoft Edge.app/Contents/Frameworks/Helper --type=renderer --user-data-dir=/u/agent-1',
+    '  103 /Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge --user-data-dir=/u/agent-10 --no-first-run',
+    '  104 /Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'].join('\n')
+  await killDataFolder('/u/agent-1', { platform: 'darwin', exec: async () => ps, kill: (pid, signal) => { signals.push([pid, signal]); if (signal === 0) throw new Error('gone') } })
+  assert.deepEqual(signals.filter(([, signal]) => signal === 'SIGTERM').map(([pid]) => pid), [101, 102])
+  const commands = []
+  await killDataFolder('C:\\Users\\Alex\\AppData\\Local\\linxiq\\agent-browsers\\agent-1', { platform: 'win32', exec: async (file, args) => { commands.push([file, args.at(-1)]); return '' } })
+  assert.equal(commands[0][0], 'powershell.exe')
+  assert.match(commands[0][1], /CommandLine -like '\*--user-data-dir=C:\\Users\\Alex\\AppData\\Local\\linxiq\\agent-browsers\\agent-1\*'/)
 })

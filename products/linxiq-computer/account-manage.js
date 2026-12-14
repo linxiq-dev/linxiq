@@ -1,14 +1,15 @@
 /**
  * The account in the device panel: its devices and the clients on each, organizations, and signup invites.
  * Reading and changing use this computer's own linxiq credentials (the Server lets the account's Mac or Windows linxiq
- * manage it). With 安全增强 on, a change that widens access is confirmed with Windows Hello or Touch ID here or on another
- * registered computer (service-sharing.js). A Server that still wants the account session gets the password once, kept
- * in memory only for as long as the Server keeps it (8 hours).
+ * manage it: service-sharing.js). A Server that still wants the account session gets the password once, kept in memory
+ * only for as long as the Server keeps it (8 hours). What waits for the person is allowed on the web, never here.
  */
 import { activityText, actorText } from './activity-text.js'
+import { passwordProof } from './vault-crypto.js'
 
 const TEXT = {
-  AUTH_INVALID: '密码不正确',
+  // Refused credentials: this computer's sign-in (a password is checked only when one is typed: unlock).
+  AUTH_INVALID: '灵栖登录已失效，请重新登录这台电脑',
   ACCOUNT_AUTH_REQUIRED: '需要确认账号密码',
   ACCOUNT_DISABLED: '这个账号已停用',
   RATE_LIMITED: '操作太频繁，请稍后再试',
@@ -33,7 +34,7 @@ export const SOURCES = {
   'linxiq-browser': '浏览器扩展', 'linxiq-mobile': '灵栖 App', app: '其他应用',
 }
 const SYSTEMS = { win32: 'Windows', darwin: 'macOS', linux: 'Linux', ios: 'iOS', android: 'Android', browser: '浏览器' }
-/** A client's label: its kind, and for an Agent the name after the computer's (HOME-PC-antigravity → Agent · antigravity). */
+/** A client's label: its kind, and for an Agent the name after the computer's (TOWER-PC-antigravity → Agent · antigravity). */
 function clientLabel(item, computer) {
   // Registrations from before clients declared their source: a browser's is its extension.
   const kind = SOURCES[item.connectionSource] ?? (item.platform === 'browser' ? SOURCES['linxiq-browser'] : '客户端')
@@ -98,9 +99,10 @@ const permissionsOf = m => m?.mode === 'control'
 /**
  * @param {{ server: () => string | undefined, account: () => string | undefined, deviceToken: () => Promise<string>,
  *           self?: () => string | undefined, fetch?: typeof fetch, log?: (line: string) => void, now?: () => number,
- *           open?: (url: string) => void, approvals?: ReturnType<import('./service-sharing.js').createServiceSharing> }} options
+ *           open?: (url: string) => void, sharing?: ReturnType<import('./service-sharing.js').createServiceSharing>,
+ *           approvalsUrl?: () => string | undefined }} options
  */
-export function createAccountManage({ server, account, deviceToken, self = () => undefined, fetch: request = fetch, log = () => {}, now = Date.now, open, approvals }) {
+export function createAccountManage({ server, account, deviceToken, self = () => undefined, fetch: request = fetch, log = () => {}, now = Date.now, open, sharing, approvalsUrl = () => undefined }) {
   /** The account session for changes: { token, expiresAt, server, account }. */
   let session
   /** The Server's sign-in and signup methods (GET /api/v1/auth/methods), read now and then. */
@@ -157,8 +159,8 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     return data
   }
   const change = async (path, method, body) => {
-    if (approvals) {
-      try { return await approvals.change(path, method, body) }
+    if (sharing) {
+      try { return await sharing.change(path, method, body) }
       catch (error) { if (error.code !== 'ACCOUNT_AUTH_REQUIRED') throw error }
     }
     return call(path, { method, body, as: 'session' })
@@ -170,8 +172,10 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     if (!origin) throw Object.assign(new Error('请先登录灵栖'), { code: 'NOT_SIGNED_IN' })
     if (!email) throw new Error('请填写账号邮箱')
     if (typeof password !== 'string' || !password) throw new Error('请输入账号密码')
+    // An account with a vault takes the verifier derived from the password, not the password (vault-crypto).
+    const proof = await passwordProof(origin, email, password, request)
     const response = await request(new URL('/api/v1/auth/login', origin), { method: 'POST', signal: AbortSignal.timeout(10_000),
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password }) })
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, ...proof }) })
     const data = await response.json().catch(() => ({}))
     if (!response.ok || typeof data.token !== 'string') throw Object.assign(new Error(data?.error?.message ?? `HTTP ${response.status}`), { code: data?.error?.code })
     // How long the session lasts, by the Server's own clock (its Date header), counted on this computer's clock:
@@ -246,7 +250,7 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
                 if (pending) { pending = undefined; error = 'Remote 没有接受刚确认的账号会话，请稍后再试'; publish() }
               } else publish()
             }
-            catch (problem) { busy = null; error = problem?.code === 'AUTH_INVALID' ? TEXT.AUTH_INVALID : message(problem); publish() }
+            catch (problem) { busy = null; error = problem?.code === 'AUTH_INVALID' ? '账号密码不正确' : message(problem); publish() }
             return
           }
           if (Object.hasOwn(actions, m?.type)) await run(m)
@@ -262,12 +266,6 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     return { devices: list, organizations: orgs.map(({ id, name }) => ({ id, name })),
       deviceCount: list.length, clientCount: list.reduce((sum, device) => sum + device.clients.length, 0) }
   }, {
-    admitDevice: async m => {
-      const code = String(m.code ?? '').trim().toUpperCase()
-      if (!/^[A-Z0-9]{4}-?[A-Z0-9]{4}$/.test(code)) throw new Error('请输入终端上显示的 8 位确认码')
-      await change('/api/v1/account/device-login/decision', 'POST', { code, allow: true })
-      return '已批准设备加入'
-    },
     signOut: async m => {
       await change(`/api/v1/account/devices/${encodeURIComponent(String(m.deviceId ?? ''))}?identity=application&scope=application`, 'DELETE')
       return '已让这个客户端退出登录'
@@ -330,24 +328,6 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     },
   })
 
-  /**
-   * 安全增强 (off by default): on, changes that widen access (remote terminal and files, shares, new devices, members)
-   * need Windows Hello or Touch ID on a registered computer; narrowing ones never do. Registering this computer with the
-   * password turns it on; turning it off is confirmed like any widening change.
-   */
-  const security = page('security', async () => {
-    if (!approvals?.platformSupportsApproval) return { supported: false }
-    const [state, protection] = await Promise.all([approvals.approvalState(), approvals.protection().catch(() => undefined)])
-    return { supported: true, key: state.key, items: state.items ?? [], enabled: protection?.enabled ?? state.key?.protected === true,
-      computers: protection?.computers ?? [], self: self(), email: account() }
-  }, {
-    enable: async m => { await approvals.enroll(m.password, m.recoveryCode); return '已打开安全增强，这台电脑已登记' },
-    register: async m => { await approvals.enroll(m.password, m.recoveryCode); return '这台电脑已登记' },
-    disable: async () => { await change('/api/v1/account/protection', 'DELETE'); return '已关闭安全增强' },
-    approve: async m => { await approvals.answer(String(m.id), m.allow === true); return m.allow ? '已批准' : '已拒绝' },
-    sendRecoveryCode: async () => { await approvals.sendRecoveryCode(account()); return '如果账号可接收邮件，验证码已发出' },
-  })
-
   /** 14:05 today, 12-10 14:05 another day (this computer's time zone). */
   const shortTime = (at, today) => {
     const date = new Date(at), pad = value => String(value).padStart(2, '0')
@@ -383,7 +363,7 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     return {
       // Steps a computer holds for the person (confirm.js): 同意 / 拒绝 here.
       waiting: (waiting.items ?? []).map(item => ({ id: item.id, title: item.title, device: item.deviceName, details: item.details ?? [], expiresAt: item.expiresAt })),
-      policy: policy ? { preset: policy.preset, canConfirm: policy.canConfirm === true } : undefined,
+      policy: policy ? { preset: policy.preset } : undefined,
       computers: computers.map(({ physical: _physical, ...computer }) => computer), agents,
       connectors: (grants.items ?? []).map(grant => ({ id: grant.id, client: grant.client, service: grant.service?.name ?? grant.service?.host ?? '', usedAt: grant.usedAt })),
       shared, suspended: suspended.items ?? [], device: extra.device,
@@ -391,9 +371,12 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
       workbench: `${new URL(server()).origin}/app/services`, history: `${new URL(server()).origin}/app/activity`,
     }
   }, {
-    answer: async m => {
-      await change(`/api/v1/account/confirmations/${encodeURIComponent(String(m.id ?? ''))}`, 'POST', { allow: m.allow === true })
-      return m.allow === true ? '已同意，那台电脑马上接着做' : '已拒绝'
+    // What waits for the person is answered on the web, signed in (OAuth): this page opens it, it approves nothing itself.
+    approvals: async () => {
+      const url = approvalsUrl()
+      if (!url) throw new Error('还没登录灵栖服务器')
+      open?.(url)
+      return `已在浏览器里打开「权限」：${url}，在那里同意或拒绝`
     },
     narrow: async m => {
       const scopes = m.scopes === null ? null : { devices: m.scopes?.devices === '*' ? '*' : [...(m.scopes?.devices ?? [])].map(String),
@@ -409,6 +392,6 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     open: async m => { if (typeof m.url === 'string' && /^https?:\/\//.test(m.url)) open?.(m.url) },
   })
 
-  return { clients, organizations: orgs, invites, security, permissions, unlock, invitesAvailable, servicesAvailable, organizationServicesAvailable,
+  return { clients, organizations: orgs, invites, permissions, unlock, invitesAvailable, servicesAvailable, organizationServicesAvailable,
     forget: () => { session = undefined } }
 }

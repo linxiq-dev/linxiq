@@ -54,10 +54,12 @@ async function recentActivity(home) {
 /** Hosts the native device and settings window. Only its fixed, local actions are dispatched. */
 export function createDesktopWindow({ home, viewer, control, service, lab, pages = {}, log = () => {} }) {
   let current
-  const tabs = new Set(['devices', 'settings', 'account', 'clients', 'organizations', 'invites', 'assist', 'access', 'general', 'about', 'connections', 'browsers', 'agents', 'plugins', 'conventions', 'services', 'workbench', 'security', 'permissions'])
+  const tabs = new Set(['devices', 'settings', 'account', 'clients', 'organizations', 'invites', 'assist', 'access', 'general', 'about', 'connections', 'browsers', 'agents', 'plugins', 'conventions', 'flows', 'vault', 'ssh', 'services', 'workbench', 'permissions'])
 
   async function show(tab = 'devices', { page } = {}) {
     if (tab === 'extensions') tab = control.browsers ? 'browsers' : 'access'
+    // 本人确认 is gone (approval keys, 2026-12-13): what waits for the person is listed on 权限.
+    if (tab === 'security') tab = 'permissions'
     if (!tabs.has(tab)) throw new Error('未知的窗口页面')
     if (tab === 'plugins' && !pages.plugins) throw new Error('插件中心不可用')
     if (tab === 'browsers' && !control.browsers) throw new Error('浏览器管理不可用')
@@ -145,7 +147,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
     }
     child.once('error', error => { stopped(); reject(error) })
     child.once('close', code => { stopped(); reject(new Error(`设备窗口已退出（${code ?? '已关闭'}）`)) })
-    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', async line => {
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('error', () => {}).on('line', async line => {
       let request
       try { request = JSON.parse(line) } catch { return }
       if (!request || typeof request !== 'object') return

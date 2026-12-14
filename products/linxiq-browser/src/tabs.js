@@ -269,6 +269,47 @@ export async function show(tab) {
   if (!tab.active) await chrome.tabs.update(tab.id, { active: true })
 }
 
+// The top document of each tab: when it was committed and when it was parsed (DOMContentLoaded).
+const documents = new Map() // tabId → { committed, ready }
+chrome.webNavigation.onCommitted.addListener(({ tabId, frameId }) => { if (frameId === 0) documents.set(tabId, { committed: Date.now(), ready: 0 }) })
+chrome.webNavigation.onDOMContentLoaded.addListener(({ tabId, frameId }) => {
+  if (frameId !== 0) return
+  const entry = documents.get(tabId)
+  if (entry) entry.ready = Date.now(); else documents.set(tabId, { committed: 0, ready: Date.now() })
+})
+chrome.tabs.onRemoved.addListener(tabId => { documents.delete(tabId); navigations.delete(tabId) })
+// When each tab's top frame last started to go to another page (a tab whose pictures still load is "loading" too).
+const navigations = new Map() // tabId → time
+chrome.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId }) => { if (frameId === 0) navigations.set(tabId, Date.now()) })
+/** Whether the tab's top frame started to go to another page since `since`. */
+export const navigatedSince = (tabId, since) => (navigations.get(tabId) ?? 0) >= since
+
+/**
+ * Until the tab's page can be used, at most `ms`: its document parsed (DOMContentLoaded) since `since`, or the whole
+ * page loaded. Pictures and other slow parts of a page do not hold it (loaded waits for them). True when it did.
+ */
+export function ready(tabId, since, ms = 15_000) {
+  return new Promise(resolve => {
+    let done = false
+    const finish = value => {
+      if (done) return
+      done = true; clearTimeout(timer); clearInterval(poll)
+      chrome.webNavigation.onDOMContentLoaded.removeListener(parsed); chrome.tabs.onUpdated.removeListener(updated)
+      resolve(value)
+    }
+    const parsed = details => { if (details.tabId === tabId && details.frameId === 0) finish(true) }
+    const updated = (id, change) => { if (id === tabId && change.status === 'complete') finish(true) }
+    const check = () => {
+      const entry = documents.get(tabId)
+      if (entry?.ready && entry.ready >= since && entry.ready >= entry.committed) { finish(true); return }
+      chrome.tabs.get(tabId).then(tab => { if (tab.status === 'complete') finish(true) }, () => finish(false))
+    }
+    chrome.webNavigation.onDOMContentLoaded.addListener(parsed); chrome.tabs.onUpdated.addListener(updated)
+    const timer = setTimeout(() => finish(false), ms), poll = setInterval(check, 250)
+    check()
+  })
+}
+
 /** Wait until the tab finished loading, at most `ms`; true when it did. */
 export function loaded(tabId, ms = 15_000) {
   return new Promise(resolve => {

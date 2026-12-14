@@ -1,6 +1,6 @@
 ---
 name: linxiq
-description: Operate the user's computers and browsers through linxiq (灵栖) — remote control of their Windows/Mac desktop, terminal, files and browsers (with their sign-ins), on this computer or any other in their linxiq account, and one-time remote assistance on someone else's computer with a device code. Use when the user asks to do something on a computer or in a browser (远程控制, 操作电脑, 打开浏览器, 远程协助, 帮我在电脑上…, HOME-PC, MacBook), or mentions linxiq / 灵栖 / link_devices.
+description: Operate the user's computers and browsers through linxiq (灵栖) — remote control of their Windows/Mac desktop, terminal, files and browsers (with their sign-ins), on this computer or any other in their linxiq account, and one-time remote assistance on someone else's computer with a device code. Use when the user asks to do something on a computer or in a browser (远程控制, 操作电脑, 打开浏览器, 远程协助, 帮我在电脑上…, TOWER-PC, MacBook), or mentions linxiq / 灵栖 / link_devices.
 ---
 
 # linxiq (灵栖)
@@ -11,19 +11,33 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
 
 ## Start
 
-1. Call `link_devices` first. It lists the computers (`HOME-PC`), their browsers (`HOME-PC/Edge`, and Agent browsers
-   such as `HOME-PC/Agent·小红书`) and the tools each offers, and says whether Jev 增强 is on. Use the names it prints as
+1. Call `link_devices` first. It lists the computers (`TOWER-PC`), their browsers (`TOWER-PC/Edge`, and Agent browsers
+   such as `TOWER-PC/Agent·小红书`) and the tools each offers, and says whether Jev 增强 is on. Use the names it prints as
    `device`. A browser marked "not running" starts by itself when you call it. It also says what each computer is
-   (`system:`), what computers and browsers are for (`用途：`), and the account's usage conventions (使用约定): which
-   computer or browser to use for which task and the person's preferences. Follow them; what your user says now goes
-   first. When your user states a habit ("以后…都…"), propose it with `link_conventions` (`action: "propose"`): it takes
-   effect only after the person approves it (Touch ID on a Mac, Windows Hello on Windows). Never put passwords or codes in a convention.
+   (`system:`), what computers and browsers are for (`用途：`), and the account notebook (账号记事本, which holds the usage
+   conventions, 使用约定): which computer or browser to use for which task, the person's preferences and their servers
+   (address, port, user name: connect with your own `ssh`; the notebook never holds a password or key). Follow it; what
+   your user says now goes first. When your user states a habit ("以后…都…") or asks you to note something (a server),
+   propose it with `link_conventions` (`action: "propose"`): the person is asked on their account at once and it takes
+   effect only once they allow it. Never put passwords or codes in it.
+   It also names the flows of the account's 做法库: before doing a browser task step by step, see whether
+   `link_flows` has it (`list`) and `run` it; after doing one that will come again, `draft` a flow from your session,
+   make its changing values params, and `propose` it. Note what
+   you learn about a site with `link_flows` `remember` (`pace: "human"` where the site watches for bots).
+   For an API key, a token or a database password, use `link_secrets` (`list`, then `request` with `{{secret}}`, or
+   `run` with it in the environment): you never see the value. Never ask your user to paste one to you; they add it
+   on linxiq's 保险箱 page.
+   To reach one of the person's servers, use your own `ssh` on the computer whose key is deployed there (`ssh <name>`);
+   if it asks for a password, ask for the key to be deployed with `link_ssh` (`action: "deploy"`) — the person types the
+   password in linxiq, never you.
 2. With no `link_*` tools at all, the MCP server is not set up for you: ask the user to run `linxiq agent setup`
    (or the install command on their linxiq site), then reload your MCP servers. See "Without MCP" below meanwhile.
-3. "Not signed in": the answer carries a sign-in link and a code. Give both to the person exactly as they are: they
-   open the link in any browser (a phone works too), sign in, check the code and click 允许; then call `link_devices`
-   again. Signing linxiq in on this computer (the tray icon → 登录灵栖) works too. Never ask for their password, and
-   never type one.
+3. "Not signed in": easiest for the person is their mailbox. Ask for the email of their linxiq account and call
+   `link_devices` with `email`: the link to allow the sign-in is mailed there ("灵栖：确认登录"); they open it, sign in
+   to linxiq in the browser, check the code and click 允许, then you call `link_devices` again. Without an email the answer carries a sign-in link
+   and a code: give both exactly as they are; they open the link in any browser (a phone works too), sign in, check
+   the code and click 允许. Signing linxiq in on this computer (the tray icon → 登录灵栖) works too. Never ask for
+   their password, and never type one.
 
 ## Which tool
 
@@ -37,7 +51,7 @@ explains the event boundary.
 
 | Want | Tool | Notes |
 |---|---|---|
-| A web page, a site with their sign-in | `link_browser` (device `<computer>/<browser>`) | Faster and quieter than the desktop. Keep one `session` name per task; `open`, then `snapshot` / `click` / `fill` by `ref`. |
+| A web page, a site with their sign-in | `link_browser` (device `<computer>/<browser>`) | Faster and quieter than the desktop. Keep one `session` name per task; `open`, then act by `target` (role and label) or `ref`; several actions in one `steps` call. Answers on the same page list only what changed. |
 | A site under an account apart from the person's own | `link_browser` on an Agent browser (`<computer>/Agent·<name>`) | See "Agent browsers" below. |
 | A desktop app, a dialog, the file picker | `link_computer` | `list_windows` → `get_window_state {pid, window_id, query}` → `run_steps` with `element_token`s. |
 | A command, a script, logs | `link_command` | Only when the owner switched commands on for that computer. |
@@ -59,7 +73,7 @@ Besides the person's own browsers, a computer can have Agent browsers: browser p
 with sign-ins of its own (a second account of a site, a work account), named for what they are for (`Agent·小红书`).
 Several run at once, and each Agent works in a window of its own there.
 
-- The person's own accounts: their browser (`HOME-PC/Edge`). An account kept apart: the Agent browser for it.
+- The person's own accounts: their browser (`TOWER-PC/Edge`). An account kept apart: the Agent browser for it.
 - `link_browser_profiles {device: <computer>, action: "list"}` shows them. Create one (`action: "create", name`) only
   when your user wants a browser or account apart from theirs; name it for its purpose.
 - Its first sign-in is the person's: `link_browser` `handoff` with what to sign in to. Never ask for a password or code.
@@ -87,6 +101,17 @@ When `link_devices` says Jev 增强 is on, `link_computer` and `link_browser` al
 - `find` — locate only; then act on what it returns.
 - `goals` — sub-goals Jev carries out, each a result that can be checked: `{"goal": "把搜索结果切换到最近一周"}`.
 - `visual: true` with a desktop `click` + `intent` locates on the window's screenshot; `expectText` checks the result.
+
+The fastest way, cheapest first (a Jev request takes about half a second; a round trip of yours takes seconds):
+
+1. A control you can name as it reads (`提交`, `Sign in`): `target` `{ role, name }` in the browser, `{ role, name }` in
+   desktop `run_steps`. No request at all.
+2. Several controls on one screen described in your words: put them all in one `steps` call with an `intent` each.
+   They are resolved together in one request (an intent that plainly names one control, `登录` for a 登陆 button,
+   needs none), then run.
+3. A piece of work whose steps you cannot foresee (pages you have not seen, a form you know only the values for):
+   `goals`, each a checkable result, with the `values` to enter. Jev fills a form's fields in one round. Do not use
+   goals for a single click or a page you already read.
 
 Read the receipt: candidates, scores, `unconfirmed`, `expected_state`. When it is off, use tokens and refs; to turn
 it on the person sets the environment variable `JEV_API_KEY` or runs `linxiq jev key` (or fills it in 灵栖设置 →
@@ -137,8 +162,8 @@ linxiq feedback send --kind problem --title '<一句话>' --details '<说明>' -
 - The person may have narrowed what you may do (权限): a call refused with "本人给这个 Agent 的权限范围不包括…" is theirs to
   change in linxiq's 权限 page; tell your user, do not look for another way to do the same.
 - Some steps wait for the person (their security policy): a remote command, your first call on a computer, a browser
-  they signed in to. The call then waits up to two minutes while they confirm with Touch ID or Windows Hello there, or
-  with one click on another computer or their phone. Refused or not answered ("本人拒绝了这一步", "没有在两分钟内确认"):
+  they signed in to. The call then waits up to three minutes while they allow it on the web (the 权限 page opens in their
+  browser; a phone works too). Refused or not answered ("本人拒绝了这一步", "没有在两分钟内确认"):
   stop and tell your user; do not repeat it to wear them down.
 
 See `reference/tools.md` for the arguments of each tool.

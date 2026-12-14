@@ -111,7 +111,7 @@ test('控制端：识别设备码和协助码', () => {
 })
 
 test('控制端：兑换（等对方确认）、拒绝，以及本机令牌过期时刷新一次', async () => {
-  const device = { deviceId: 'identity-1', name: 'HOME-PC', platform: 'win32' }
+  const device = { deviceId: 'identity-1', name: 'TOWER-PC', platform: 'win32' }
   const active = { status: 'active', grantId: 'g', device, permissions: PRESETS.assist, endsAt: Date.now() + 3600_000, source: 'password' }
   let tokens = 0
   const link = { cache: { at: 1, devices: [] }, api: { baseUrl: 'https://remote.test',

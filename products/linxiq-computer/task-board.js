@@ -6,8 +6,8 @@ import { readFileSync } from 'node:fs'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 
 export class TaskBoard {
-  constructor({page,localState,localAction,localPaint,remote,view,launch,file,scope}){
-    Object.assign(this,{page,localState,localAction,localPaint,remote,view,launch,file,scope})
+  constructor({page,localState,localAction,localPaint,remote,view,launch,file,scope,motion}){
+    Object.assign(this,{page,localState,localAction,localPaint,remote,view,launch,file,scope,motion})
     this.refs=new Map();this.links=new Map()
     if(file)try{
       const saved=JSON.parse(readFileSync(file,'utf8'));if(saved.scope===scope)for(const ref of saved.refs)if(ref.until>Date.now())this.refs.set(ref.instance,ref)
@@ -53,7 +53,8 @@ export class TaskBoard {
       }catch{return {device,cards:[],offline:true}}
     }))
     const mirrored=new Set(results.flatMap(d=>d.cards.map(c=>c.instance)))
-    return {interactive:scope==='owner',local:local.filter(c=>!mirrored.has(c.instance)),devices:results}
+    // motion: the owner's 提示动效, as on the HUD (hud/motion.css): off, nothing decorative loops.
+    return {interactive:scope==='owner',local:local.filter(c=>!mirrored.has(c.instance)),devices:results,motion:this.motion?.()===true}
   }
   async handle(req,res){
     res.setHeader('Cache-Control','no-store');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('X-Frame-Options','DENY')

@@ -5,6 +5,9 @@ packages:
 
 allowBuilds:
   esbuild: true
+  # ssh2 runs in pure JavaScript (deploying SSH public keys): its optional native speed-ups are not built.
+  cpu-features: false
+  ssh2: false
 
 patchedDependencies:
   werift@0.26.0: patches/werift@0.26.0.patch

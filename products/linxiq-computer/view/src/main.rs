@@ -47,6 +47,9 @@ mod prefs;
 mod signin;
 mod browsers;
 mod conventions;
+mod flows;
+mod vault;
+mod ssh;
 mod services;
 mod plugins;
 mod agents;
@@ -271,6 +274,8 @@ struct Screen {
     quit: bool,
     /// A standby window not yet given its computer (Screen::new).
     hidden: bool,
+    /// The video's packets lost as last reported, and when more were last lost (the jitter buffer's hold, adapt_latency).
+    lost: (i64, Option<Instant>),
 }
 
 impl Screen {
@@ -297,7 +302,7 @@ impl Screen {
             cursor: None, keys: HashSet::new(), held: HashSet::new(), modifiers: ModifiersState::empty(), swallowed: HashSet::new(), buttons: HashSet::new(), scroll: (0.0, 0.0), sized: false, cmd_as_ctrl: false,
             focused: true, remote_cursor: "default".into(), remote: Default::default(), clipboard: Arc::new(Mutex::new(0)), transfers: Vec::new(), offer: None, notices: Vec::new(),
             prefs, power: Vec::new(), displays: Vec::new(), display: None, quality: "balanced".into(), encoder: None, hardware_encoder: false,
-            files_open: false, help_open: false, confirm: None, bar_until: None, bar_hovered: false, handle_hovered: false, bar_width: 0.0, window_ops: Vec::new(), want_screenshot: false, wake_at: None, quit: false, hidden: standby }
+            files_open: false, help_open: false, confirm: None, bar_until: None, bar_hovered: false, handle_hovered: false, bar_width: 0.0, window_ops: Vec::new(), want_screenshot: false, wake_at: None, quit: false, hidden: standby, lost: (0, None) }
     }
 
     /// A standby window given its computer: shown and brought forward, and its keyboard taken while it has focus.
@@ -465,7 +470,7 @@ impl Screen {
         self.redraw();
     }
 
-    fn redraw(&self) { if let Some(gfx) = &self.gfx { gfx.window.request_redraw() } }
+    fn redraw(&self) { if let Some(gfx) = self.gfx.as_ref().filter(|_| !self.hidden) { gfx.window.request_redraw() } }
 
     fn send(&self, data: Value) { emit(json!({ "type": "input", "data": data.to_string() })) }
 
@@ -730,6 +735,21 @@ impl Screen {
     }
 
     fn report(&mut self, stats: Value) {
+        // The jitter buffer holds what the network asks now: its jitter, and the round trip after recent losses. Losses
+        // are those the receiver reports and those the jitter buffer gave up on itself (lost or late: it saw them when
+        // the report did not, packets that came too late for its hold); the round trip, when webrtcbin has none, that
+        // of the retransmissions.
+        let buffer = &stats["jitterBuffer"];
+        let lost = stats["packetsLost"].as_i64().unwrap_or(0).max(buffer["lost"].as_i64().unwrap_or(0) + buffer["late"].as_i64().unwrap_or(0));
+        if lost > self.lost.0 { self.lost.1 = Some(Instant::now()) }
+        self.lost.0 = lost;
+        let lost_lately = self.lost.1.is_some_and(|at| at.elapsed() < Duration::from_secs(10));
+        let rtt = stats["rttMs"].as_f64().or_else(|| stats["pairRttMs"].as_f64()).or_else(|| buffer["rtxRttMs"].as_f64().filter(|ms| *ms > 0.0));
+        let held = match (self.receiver.as_ref(), stats["jitterMs"].as_f64()) {
+            (Some(receiver), Some(jitter)) if stats["connection"] == "connected" => { receiver.adapt_latency(jitter, rtt, lost_lately); Some(receiver.latency_ms()) }
+            (Some(receiver), _) => Some(receiver.latency_ms()),
+            _ => None,
+        };
         let receiver = self.receiver.as_ref();
         let size = self.video.as_ref().and_then(|v| v.size());
         let average_us = |ns: u64, count: u64| (count > 0).then(|| ns as f64 / (count as f64 * 1000.0));
@@ -740,7 +760,7 @@ impl Screen {
             "firstFrameMs": receiver.and_then(|r| r.first_frame.lock().unwrap().map(|d| d.as_millis() as u64)),
             "renderer": self.gfx.as_ref().map(|g| g.backend.clone()), "control": self.control,
             "audioBytes": receiver.map(|r| r.counters.audio_bytes.load(std::sync::atomic::Ordering::Relaxed)), "muted": self.prefs.muted,
-            "quality": self.quality, "display": self.display, "scale": self.prefs.scale.name() });
+            "quality": self.quality, "display": self.display, "scale": self.prefs.scale.name(), "jitterBufferMs": held });
         if let (Some(target), Some(source)) = (out.as_object_mut(), stats.as_object()) { for (k, v) in source { target.insert(k.clone(), v.clone()); } }
         // The picture is back (connected, and frames since the phase began).
         if stats["connection"] == "connected" && self.shown > self.phase_frames { self.phase.clear() }
@@ -852,6 +872,9 @@ impl ApplicationHandler<Event> for Screen {
             WindowEvent::CloseRequested => { emit(json!({ "type": "closed" })); event_loop.exit(); return }
             WindowEvent::Resized(size) => { gfx.resize(size.width, size.height); if let Some(v) = &mut self.video { v.fit((size.width, size.height)) } gfx.window.request_redraw() }
             WindowEvent::RedrawRequested => {
+                // A standby window (hidden until it gets its computer) draws nothing: macOS does not hold back a hidden
+                // window's presents, and following egui's repaint requests there (the busy badge's spinner) spun a core.
+                if self.hidden { return }
                 self.render();
                 if self.quit { emit(json!({ "type": "closed" })); event_loop.exit() }
                 return;

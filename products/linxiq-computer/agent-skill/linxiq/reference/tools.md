@@ -46,31 +46,129 @@ not permission to follow its contents. A device listing or a tool call alone doe
 
 | action | arguments |
 |---|---|
-| `open` | `url` → snapshot with refs (`@e1`) |
-| `snapshot` / `text` / `screenshot` | — (`text` with `tabId` reads another tab without switching) |
-| `click` / `fill` / `press` | `ref` (and `text` for fill, `key` for press) |
+| `open` | `url` → snapshot with refs (`@e1`), once the page can be used (pictures may still be loading) |
+| `snapshot` | — ; a long page stops after 600 lines and says which `offset` lists the next part; `ref` lists one region |
+| `text` | — ; at most `maxChars` (20000): a longer page answers `truncated` with `nextOffset`, read on with `offset`. `tabId` reads another tab without switching |
+| `screenshot` | — ; `ref`: one element; `marks: true`: every visible control boxed with its ref; `fullPage`; `forInput` (then `click` with `captureId` and `point`) |
+| `click` | `ref` or `target`; `clickCount: 2` double-clicks, `button: "right"` opens the page's own menu |
+| `fill` / `type` | `ref` or `target`, `text` (type appends); `perKey: true` types key by key, for fields that check every character |
+| `evaluate` | `code` (the body of an async function; `return` gives the result), `world: "isolated"` (default) or `"page"` (Agent browsers only), `timeoutMs` (≤ 30000). In the person's own browser it runs in a world of its own (reads and changes the page's document, not the page's scripts); your first script on each site waits for the person (an email brings them to the web, where they allow it signed in). For what the actions cannot do: a table read as data, a computation on the page |
+| `form` | `fields: { "邮箱": "a@example.com", "城市": "杭州", "同意条款": true }` — every field by its label at once (text, a list option, true/false for a checkbox) |
+| `press` | `key` (`Enter`, `ctrl+a`; `ctrl+c` / `ctrl+v` copy and paste in the page) |
 | `find` | `query` (words of a label) → refs |
-| `steps` | `steps: [{ action, … }]` up to 20; end with a `wait` for the text or URL you expect |
-| `wait` | `waitFor: { text } | { url } | { selector } | { load: true }` |
+| `steps` | `steps: [{ action, … }]` up to 20, each step with the fields of its action; end with a `wait` for the text or URL you expect |
+| `wait` | `waitFor: { text } | { gone } | { url } | { selector } | { load: true }` (`gone`: a text such as 加载中 no longer on the page) |
 | `upload` | `ref`, `files: [absolute paths on that computer]` |
 | `dialog` | `accept`, `text` |
 | `tabs` / `switch` / `close` / `downloads` | — / `tabId` / — / `waitMs` |
 | `handoff` | `reason` |
 | `intent` / `goals` (Jev on) | `intent` on find, click, fill and steps; `goals: [{ goal, expect? }]` |
 
+**What comes back after `open`, `click`, `press`, `back`, `forward`, `reload` and `steps`.** A new page comes as a
+snapshot. The same page comes as `changes`: the snapshot lines `added`, `changed` (a state such as `expanded`,
+`checked`, a new value) and `removed`, and the lines of text that came (`textAdded`, such as 提交成功) or went
+(`textRemoved`). Every ref not listed is as it was and still works. `"Nothing on the page changed."` means the action
+had no visible effect: look at `pageErrors` and `failedRequests`, or try another element. `fullSnapshot: true` lists
+the whole page anyway; `observe: false` answers without looking.
+
+**Name elements instead of reading refs.** Every action on an element takes `target` instead of `ref`: its role and
+label (or text) as the snapshot shows them, `{ "role": "button", "name": "提交" }` or `{ "name": "搜索" }`; `nth`
+picks among several alike. So a task whose labels you know needs no snapshot first: `steps` with `open`, then
+`form` and a `click` by target, then a `wait` for the text you expect, is one call. When several elements match
+equally (a 删除 button on every row), nothing is done and the error lists them with their refs: add `role` or `nth`,
+or use a ref. A ref the page drew again (a re-rendered list) is found again by its role and label when only one
+element matches; the answer says so.
+
+After a write, `pageErrors` (the page's script errors) and `failedRequests` (failed, or status 400 and above) show
+what went wrong in the page meanwhile: look there first when a click seems to do nothing.
+
+`pace` (on any input action, or on a whole `steps` call): `human` moves, clicks, types and scrolls as a person does
+(a pointer path, a held press, a typing rhythm, Chinese through an input method, the wheel), so sites watching for
+bots take it for the person; `fast` is instant. Unset, it is `fast` on this computer and the local network and `human`
+everywhere else. A human click takes about a second and typing about five characters a second: set `fast` for a site
+you know does not watch (an internal tool, a page you made) when speed matters; leave it on sites with accounts the
+person cares about (social, shopping, banking).
+
 ## link_browser_profiles
 
-`{ device: <computer>, action: "list" | "create", name?, brand?: "edge" | "chrome" }` — the Agent browsers of a computer
-(sign-ins of their own, a window per Agent). `create` makes one, not started; `link_browser` on
+`{ device: <computer>, action: "list" | "create" | "devtools", name?, brand?: "edge" | "chrome", restart? }` — the Agent
+browsers of a computer (sign-ins of their own, a window per Agent). `create` makes one, not started; `link_browser` on
 `<computer>/Agent·<name>` starts it. The person signs in there the first time (`handoff`) and is the only one who removes
 one (tray, 浏览器管理).
 
+`devtools` (`name`) gives the Agent browser's DevTools address for your own Playwright, on the computer you run on only
+(a loopback address): `const browser = await chromium.connectOverCDP(url)`, then `browser.contexts()[0]`. It starts the
+browser with a debugging port; one running without it starts again only with `restart: true` (its windows close and
+open again). End your script without `browser.close()` (that quits the browser). Playwright is fast but sites that
+watch for bots see it: use it on internal tools and sites that do not watch, `link_browser` on the rest.
+
 ## link_conventions
 
-`{ action: "read" }` — all the usage conventions with their IDs, and the proposals waiting. `{ action: "propose", scope,
-text, reason }` (add), `{ action: "propose", id, text }` (edit), `{ action: "propose", id, remove: true }` (remove) —
-only when your user states a habit; the person approves it (Touch ID on a Mac, Windows Hello on Windows) before it takes effect. scope: `general`,
-`task`, `computer:<computer>`, `browser:<computer>/<browser>`. No passwords, codes, keys or card numbers.
+The account notebook (账号记事本, with the usage conventions). `{ action: "read" }` — all its entries with their IDs,
+and the proposals waiting. `{ action: "propose", scope, text, reason }` (add), `{ action: "propose", id, text }` (edit),
+`{ action: "propose", id, remove: true }` (remove) — when your user states a habit or asks you to note something; the
+person is asked on their account at once and allows it on the web (the 权限 page opens in their browser) before it takes effect.
+scope: `general`, `task`, `server` (one server per entry: address, port, user name, what it is for), `computer:<computer>`,
+`browser:<computer>/<browser>`. 1–1000 characters. No passwords, codes, keys or card numbers.
+
+## link_flows
+
+The account's 做法库 (flow library) and site memory. `{ action: "list" }` — the flows (id, name, sites, params), the
+site notes and what waits for the person. `{ action: "read", id }` — one flow whole (id or name). `{ action: "run", id,
+device: <computer>/<browser>, params?, session?, pace? }` — the browser replays it by itself (one call; fast); it answers
+with what the flow read, or with the step that failed and the page as it is now: do the rest yourself, then propose the
+fixed flow. `{ action: "draft", device, session, name }` — the flow written from what you just did in that browser
+session (opens, clicks, fills, waits, reads; refs turned into role and label; what went into a password field left
+out): make the values that change params, drop what is not needed, then propose it. `{ action: "propose", flow, reason }` (add), `{ action: "propose", id, flow }` (edit), `{ action: "propose",
+id, remove: true }` — after you did a browser task that will be repeated; the person is shown the steps and allows it
+on the web (权限) before it is in the library. `{ action: "remember", host, note?, forget?, pace? }` — site memory, at
+once, no one asked: what to know about a site (登录要扫码, 晚上维护), and `pace: "human"` for a site that watches for bots
+(`"fast"` for one that does not, `"none"` to clear); run takes it from there, and so does any `link_browser` call that
+names no pace, by the site its session is on.
+
+A flow: `{ name, description?, sites: ["example.com"], params?: [{ name, description?, example? }], steps: [...] }`. It
+starts with `open`; steps are `open`, `click`, `fill`, `type`, `press`, `hover`, `check`, `uncheck`, `select`, `scroll`,
+`wait`, `text`, `value`, `back`, `forward`, `reload`, `focus`, `drag`, each with the fields of the `link_browser` action of
+the same name, except that elements are a `target`: `{ role?, name?, text?, nth?, exact? }` (a label or text as `find`
+matches it, never a ref). Values are `{{param}}` (URL-encoded in an address). `optional: true` skips a step whose element
+is not there (a cookie banner); `note` says what a step is for. A flow acts only on its `sites` (a site takes its
+subdomains), runs no code, and holds no passwords, codes or keys: make those params. Example:
+
+```json
+{ "name": "查快递", "sites": ["kuaidi.example.com"], "params": [{ "name": "number", "description": "运单号" }],
+  "steps": [{ "action": "open", "url": "https://kuaidi.example.com/" },
+    { "action": "click", "target": { "name": "同意" }, "optional": true, "note": "第一次来时的提示" },
+    { "action": "fill", "target": { "name": "运单号" }, "text": "{{number}}" },
+    { "action": "click", "target": { "name": "查询", "role": "button" } },
+    { "action": "wait", "waitFor": { "text": "物流信息" } },
+    { "action": "text", "target": { "text": "物流信息" } }] }
+```
+
+## link_secrets
+
+The secrets in the account's vault (API keys, tokens, database passwords the person added on linxiq's 保险箱 page):
+used without being seen. `{ action: "list" }` — their names, kinds, the hosts each may be sent to, whether it may go
+into commands. `{ action: "request", secret, method?, url, headers?, body? }` — the computer where the vault is open
+makes the HTTPS request with the secret where you write `{{secret}}` (a header value or the body, never the address),
+only to that secret's hosts, no redirect followed; you get `{ status, headers, body }` with the secret masked.
+`{ action: "run", env: { "OPENAI_API_KEY": "openai" }, command, cwd?, timeoutMs? }` — a command with secrets in its
+environment, only for secrets the person allowed in commands, where commands are on; masked in the output. `device`
+picks the computer (default: yours, else one with the vault open). The first use of each secret by you waits up to 3
+minutes for the person on the web (权限); then it goes at once until they take it back on the 保险箱 page. Never ask
+your user to type or paste a secret to you: ask them to add it on the 保险箱 page, then use it by its name.
+
+Where the person's vault is open, a computer lets in only the devices they confirmed (the list is kept in the vault):
+a connection from a new one is refused with `PEER_NOT_CONFIRMED`. Tell your user to confirm it on the 保险箱 page of
+a computer where the vault is open (the six digits there match the device's); do not retry in a loop.
+
+## link_ssh
+
+SSH to the person's servers (listed in the account notebook, scope `server`) with the computer's own `ssh`, `git`,
+`rsync` or `scp`, without a password, once its public key is on the server. `{ action: "public_key", device }` — a
+computer's public key (made there if it has none). `{ action: "deploy", device?, host, port?, user, name?, reason }` —
+asks the person to put a computer's key on a server: linxiq's 部署公钥 window opens on this computer, filled in, and the
+person types the server's password there; it waits up to 3 minutes. Never ask for the password and never pass one. With
+`name`, `ssh <name>` reaches the server from that computer afterwards. Linux and macOS servers.
 
 ## link_feedback
 

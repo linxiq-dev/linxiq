@@ -9,66 +9,45 @@ function remote(answers) {
   const requests = []
   const request = async (url, init = {}) => {
     const key = `${init.method ?? 'GET'} ${new URL(url).pathname}`
-    requests.push(key)
+    requests.push([key, init.headers?.authorization])
     const [status, data] = answers[key] ?? [404, { error: { code: 'METHOD_NOT_FOUND' } }]
     return new Response(JSON.stringify(data), { status })
   }
   return { request, requests }
 }
 
-test('共享到组织：安全增强关闭时服务端直接共享，不签名', async () => {
-  const { request, requests } = remote({ [`POST ${PATH}`]: [200, { status: 'shared' }] })
-  const sharing = createServiceSharing({ home: '/nonexistent', server: () => SERVER, token: async () => 'device', request,
-    signer: () => { throw new Error('不该签名') } })
+test('共享到组织：本机凭自己的登录直接共享，不签名、不等批准', async () => {
+  const { request, requests } = remote({ [`POST ${PATH}`]: [200, { status: 'shared' }], [`DELETE ${PATH}`]: [200, { status: 'revoked' }] })
+  const sharing = createServiceSharing({ server: () => SERVER, token: async () => 'device', request })
   await sharing.share('s1', 'o1')
-  assert.deepEqual(requests, [`POST ${PATH}`])
+  await sharing.revoke('s1', 'o1')
+  assert.deepEqual(requests, [[`POST ${PATH}`, 'Bearer device'], [`DELETE ${PATH}`, 'Bearer device']])
 })
 
-test('关闭安全增强：服务端要确认时，本机已登记就本机签名后重发', async () => {
-  const id = '0f1e2d3c-4b5a-4987-a654-3210fedcba98'
-  let approved = false
-  const text = JSON.stringify({ purpose: 'linxiq.remote.approval', version: 1, origin: SERVER, id, expiresAt: 1, userId: 'u', deviceId: 'd',
-    action: { type: 'account.change', title: '关闭安全增强' } })
-  const requests = []
-  const request = async (url, init = {}) => {
-    const key = `${init.method ?? 'GET'} ${new URL(url).pathname}`, approval = init.headers?.['x-linxiq-approval']
-    requests.push([key, approval])
-    let answer = [404, { error: { code: 'METHOD_NOT_FOUND' } }]
-    if (key === 'DELETE /api/v1/account/protection') {
-      answer = approval === id && approved ? [200, { enabled: false }] : [428, { approval: { id }, error: { code: 'APPROVAL_REQUIRED' } }]
-    } else if (key === `GET /api/v1/account/approvals/${id}`) answer = [200, { status: approved ? 'approved' : 'pending' }]
-    else if (key === 'GET /api/v1/account/approval-key') answer = [200, { registered: true, protected: true }]
-    else if (key === `GET /api/v1/account/approvals/${id}/sign`) answer = [200, { id, text }]
-    else if (key === `PUT /api/v1/account/approvals/${id}`) { approved = true; answer = [200, {}] }
-    return new Response(JSON.stringify(answer[1]), { status: answer[0] })
-  }
-  const sharing = createServiceSharing({ home: '/nonexistent', server: () => SERVER, token: async () => 'device', request,
-    signer: () => ({ sign: async () => ({ sig: 'ab'.repeat(64), key: 'k' }) }) })
-  assert.ok(sharing.platformSupportsApproval)
-  assert.deepEqual(await sharing.change('/api/v1/account/protection', 'DELETE'), { enabled: false })
-  assert.deepEqual(requests.map(([key]) => key), ['DELETE /api/v1/account/protection', `GET /api/v1/account/approvals/${id}`,
-    'GET /api/v1/account/approval-key', `GET /api/v1/account/approvals/${id}/sign`, `PUT /api/v1/account/approvals/${id}`,
-    'DELETE /api/v1/account/protection'])
-  assert.equal(requests.at(-1)[1], id)
+test('账号上的修改：本机凭自己的登录直接发，服务端拒绝时说明原因', async () => {
+  const { request, requests } = remote({
+    'PUT /api/v1/account/policy': [200, { preset: 'strict' }],
+    'POST /api/v1/workbench/services/s1/shares': [403, { error: { code: 'APPROVAL_DEVICE_REQUIRED' } }],
+  })
+  const sharing = createServiceSharing({ server: () => SERVER, token: async () => 'device', request })
+  assert.deepEqual(await sharing.change('/api/v1/account/policy', 'PUT', { preset: 'strict' }), { preset: 'strict' })
+  await assert.rejects(sharing.issuePersonal('s1', 'link'), /Mac 或 Windows/)
+  assert.deepEqual(requests.map(([key]) => key), ['PUT /api/v1/account/policy', 'POST /api/v1/workbench/services/s1/shares'])
 })
 
-test('经 IP 连接时，确认内容里是服务器自报的地址也认；别的地址不认', async () => {
-  const IP = 'https://121.41.121.29:20443', PUBLIC = 'https://linxiq.cn:20443'
-  const pending = origin => ({ id: '0f1e2d3c-4b5a-4987-a654-3210fedcba98', text: JSON.stringify({ purpose: 'linxiq.remote.approval', version: 1,
-    origin, id: '0f1e2d3c-4b5a-4987-a654-3210fedcba98', expiresAt: 1, userId: 'u', deviceId: 'd',
-    action: { type: 'service.organization.share', serviceId: 's1', organizationId: 'o1' } }) })
-  for (const [stated, ok] of [[PUBLIC, true], [IP, true], ['https://evil.example', false]]) {
-    const signed = []
-    const request = async (url, init = {}) => {
-      const key = `${init.method ?? 'GET'} ${new URL(url).pathname}`
-      if (key === `POST ${PATH}`) return new Response(JSON.stringify(pending(stated)))
-      if (key === 'GET /api/v1/account/devices') return new Response(JSON.stringify({ items: [], serverUrl: PUBLIC }))
-      if (key === `PUT ${PATH}`) { signed.push(JSON.parse(init.body)); return new Response('{}') }
-      return new Response('{}', { status: 404 })
-    }
-    const sharing = createServiceSharing({ home: '/nonexistent', server: () => IP, token: async () => 'device', request,
-      signer: () => ({ sign: async () => ({ sig: 'ab'.repeat(64), key: 'k' }) }) })
-    if (ok) { await sharing.share('s1', 'o1'); assert.equal(signed.length, 1) }
-    else await assert.rejects(sharing.share('s1', 'o1'), /确认内容与请求不一致/)
-  }
+test('服务列表：说明这台电脑能不能管理账号（Mac、Windows 能）', async () => {
+  const { request } = remote({
+    'GET /api/v1/workbench/services': [200, { items: [{ id: 's1' }], shared: [] }],
+    'GET /api/v1/organizations': [200, { items: [{ id: 'o1' }] }],
+  })
+  const listed = await createServiceSharing({ server: () => SERVER, token: async () => 'device', request }).list()
+  assert.deepEqual(listed, { owned: [{ id: 's1' }], shared: [], organizations: [{ id: 'o1' }], canManage: ['darwin', 'win32'].includes(process.platform) })
+})
+
+test('服务器换了：不发请求', async () => {
+  let server = SERVER
+  const { request, requests } = remote({})
+  const sharing = createServiceSharing({ server: () => server, token: async () => { server = 'https://other.example.test'; return 'device' }, request })
+  await assert.rejects(sharing.share('s1', 'o1'), /服务器已切换/)
+  assert.equal(requests.length, 0)
 })

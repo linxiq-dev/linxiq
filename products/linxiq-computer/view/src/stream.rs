@@ -39,6 +39,56 @@ pub struct Receiver {
     pub counters: Arc<Counters>,
     pub decoder: Arc<Mutex<String>>,
     pub first_frame: Arc<Mutex<Option<Duration>>>,
+    /// The jitter buffers (one per stream) and how long they hold packets now (adapt_latency).
+    buffers: Arc<Mutex<Vec<gst::glib::WeakRef<gst::Element>>>>,
+    latency: Arc<std::sync::atomic::AtomicU32>,
+    /// LINXIQ_VIEW_JITTER_MS given: held there, not adapted.
+    fixed_latency: bool,
+}
+
+/// The jitter buffer's hold (ms) for what the network does now: a few times its jitter, 8 to 30 ms. On a link that lost
+/// packets lately, long enough for a lost one to come back by NACK: the round trip and a little (60 ms when it is not
+/// known yet), up to 100 ms. Held at 30, a retransmission from across the internet came after its deadline every time
+/// (counted late, never recovered). The change is made only when it is at least 3 ms off.
+pub fn latency_for(jitter_ms: f64, rtt_ms: Option<f64>, lost_lately: bool) -> u32 {
+    let wanted = 2.5 * jitter_ms.max(0.0) + 4.0;
+    if !lost_lately { return wanted.round().clamp(8.0, 30.0) as u32 }
+    let repair = rtt_ms.filter(|rtt| *rtt > 0.0).map_or(60.0, |rtt| 1.2 * rtt + 10.0);
+    wanted.max(repair).round().clamp(8.0, 100.0) as u32
+}
+
+/// GST_RTP_BUFFER_FLAG_RETRANSMISSION (GST_BUFFER_FLAG_LAST): a packet rtprtxreceive took from a retransmission.
+const RTP_RETRANSMISSION: u32 = 1 << 20;
+
+/// The SSRCs of the remote description's video m-lines (its a=ssrc lines).
+fn remote_video_ssrcs(webrtc: &gst::Element) -> Vec<u32> {
+    let Some(remote) = webrtc.property::<Option<gst_webrtc::WebRTCSessionDescription>>("remote-description") else { return Vec::new() };
+    video_ssrcs(remote.sdp())
+}
+
+fn video_ssrcs(sdp: &gst_sdp::SDPMessageRef) -> Vec<u32> {
+    sdp.medias().filter(|media| media.media() == Some("video"))
+        .flat_map(|media| media.attributes().filter(|a| a.key() == "ssrc").filter_map(|a| a.value()?.split_whitespace().next()?.parse().ok()).collect::<Vec<u32>>())
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn the_video_ssrcs_are_those_of_its_m_line() {
+    gst::init().unwrap();
+    let sdp = gst_sdp::SDPMessage::parse_buffer(b"v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102 96\r\na=ssrc-group:FID 11 12\r\na=ssrc:11 cname:a\r\na=ssrc:12 cname:a\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ssrc:21 cname:a\r\n").unwrap();
+    assert_eq!(video_ssrcs(&sdp), vec![11, 12], "the sound's SSRC is not the picture's");
+}
+
+#[cfg(test)]
+#[test]
+fn the_hold_follows_the_network() {
+    assert_eq!(latency_for(0.0, Some(2.0), false), 8, "a quiet LAN: the least");
+    assert_eq!(latency_for(4.0, Some(30.0), false), 14, "jitter, no losses: a few times it");
+    assert_eq!(latency_for(30.0, None, false), 30, "no losses: at most 30");
+    assert_eq!(latency_for(1.0, Some(18.0), true), 32, "losses: room for a retransmission");
+    assert_eq!(latency_for(1.0, None, true), 60, "losses, the round trip not known yet");
+    assert_eq!(latency_for(1.0, Some(200.0), true), 100, "losses: at most 100");
 }
 
 /// Candidates worth sending: UDP over IPv4 (the remote side gathers IPv4 only; a Mac lists dozens of
@@ -146,6 +196,16 @@ fn pace_checks(ice: &gst::glib::Object) {
     let agent = ice.property::<gst::glib::Object>("agent");
     let ta = std::env::var("LINXIQ_VIEW_ICE_TA_MS").ok().and_then(|ms| ms.parse::<u32>().ok()).unwrap_or(2).clamp(1, 50);
     if agent.find_property("stun-pacing-timer").is_some_and(writable) { agent.set_property("stun-pacing-timer", ta) }
+    retransmit_soon(&agent);
+}
+
+/// A check through a NAT that had not opened for it yet is lost; libnice tried it again 200 ms on, then 400, 800…, and
+/// video ICE across networks came up about 2 s after the answer in some opens. First again after 50 ms, then doubling
+/// (50, 100, 200, 400, 800, 1600: the same 3 s in all). LINXIQ_VIEW_STUN_RTO_MS overrides it, to measure.
+fn retransmit_soon(agent: &gst::glib::Object) {
+    let rto = std::env::var("LINXIQ_VIEW_STUN_RTO_MS").ok().and_then(|ms| ms.parse::<u32>().ok()).unwrap_or(50).clamp(10, 500);
+    if agent.find_property("stun-initial-timeout").is_some_and(writable) { agent.set_property("stun-initial-timeout", rto) }
+    if agent.find_property("stun-max-retransmissions").is_some_and(writable) { agent.set_property("stun-max-retransmissions", if rto < 200 { 9u32 } else { 7u32 }) }
 }
 
 /// Where the remote computer's answer and candidates go: a receiver's webrtcbin.
@@ -183,10 +243,41 @@ impl Receiver {
         // The first packet waited that long too (its deadline) before anything went on: each jitter buffer starts once
         // two packets in a row are in (the first keyframe comes as a burst). LINXIQ_VIEW_FASTSTART=0 turns it off.
         let faststart = std::env::var("LINXIQ_VIEW_FASTSTART").ok().and_then(|n| n.parse::<u32>().ok()).unwrap_or(2);
-        if let Some(rtpbin) = webrtc.downcast_ref::<gst::Bin>().and_then(|bin| bin.by_name("rtpbin")).filter(|_| faststart > 0) {
+        let fixed_latency = std::env::var("LINXIQ_VIEW_JITTER_MS").is_ok();
+        let buffers: Arc<Mutex<Vec<gst::glib::WeakRef<gst::Element>>>> = Arc::new(Mutex::new(Vec::new()));
+        // LINXIQ_VIEW_TEST_DROP=N drops every Nth picture packet (not the retransmitted ones) on its way into the jitter
+        // buffer, to see NACK repair it (jitterBuffer.nackRecovered in the stats).
+        let test_drop = std::env::var("LINXIQ_VIEW_TEST_DROP").ok().and_then(|n| n.parse::<u64>().ok()).filter(|n| *n >= 2);
+        if let Some(rtpbin) = webrtc.downcast_ref::<gst::Bin>().and_then(|bin| bin.by_name("rtpbin")) {
+            let buffers = buffers.clone();
+            let owner = webrtc.downgrade();
             rtpbin.connect("new-jitterbuffer", false, move |values| {
                 if let Some(buffer) = values.get(1).and_then(|value| value.get::<gst::Element>().ok()) {
-                    if buffer.find_property("faststart-min-packets").is_some() { buffer.set_property("faststart-min-packets", faststart) }
+                    // The picture's NACKs: webrtcbin turns retransmission on only for an SSRC it maps to its transceiver,
+                    // and with the remote computer's sound in the same bundle (Windows) it left the picture's off: a lost
+                    // packet was never asked again. On here for an SSRC of the answer's video.
+                    let ssrc = values.get(3).and_then(|value| value.get::<u32>().ok());
+                    let video = ssrc.is_some_and(|ssrc| owner.upgrade().is_some_and(|webrtc| remote_video_ssrcs(&webrtc).contains(&ssrc)));
+                    if video && buffer.find_property("do-retransmission").is_some() { buffer.set_property("do-retransmission", true) }
+                    // The NACK itself goes out within ~10 ms: AVPF lets early feedback out once per regular RTCP interval,
+                    // which with the RTCP share left at 5% of a quiet desktop's few hundred kbit/s was 150 ms and more, and
+                    // the retransmission came after its deadline. A quarter, at least 10 ms apart: a few KB/s of reports.
+                    if video {
+                        let session = values.get(2).and_then(|value| value.get::<u32>().ok()).unwrap_or(0);
+                        if let Some(rtpsession) = values.first().and_then(|value| value.get::<gst::Element>().ok()).and_then(|rtpbin| rtpbin.emit_by_name::<Option<gst::Element>>("get-session", &[&session])) {
+                            rtpsession.set_property("rtcp-fraction", 0.25f64);
+                            rtpsession.set_property("rtcp-min-interval", 10_000_000u64);
+                        }
+                    }
+                    if let (true, Some(every), Some(pad)) = (video, test_drop, buffer.static_pad("sink")) {
+                        let count = AtomicU64::new(0);
+                        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                            let retransmitted = info.buffer().is_some_and(|b| b.flags().bits() & RTP_RETRANSMISSION != 0);
+                            if !retransmitted && (count.fetch_add(1, Ordering::Relaxed) + 1) % every == 0 { gst::PadProbeReturn::Drop } else { gst::PadProbeReturn::Ok }
+                        });
+                    }
+                    if faststart > 0 && buffer.find_property("faststart-min-packets").is_some() { buffer.set_property("faststart-min-packets", faststart) }
+                    if let Ok(mut list) = buffers.lock() { list.retain(|weak| weak.upgrade().is_some()); list.push(buffer.downgrade()) }
                 }
                 None
             });
@@ -367,7 +458,7 @@ impl Receiver {
             emit(json!({ "type": "ice-state", "generation": generation, "state": format!("{state:?}").to_lowercase() }));
         });
         pipeline.set_state(gst::State::Playing).context("starting the pipeline")?;
-        Ok(Receiver { pipeline, webrtc, audio, muted, counters, decoder: decoder_name, first_frame })
+        Ok(Receiver { pipeline, webrtc, audio, muted, counters, decoder: decoder_name, first_frame, buffers, latency: Arc::new(std::sync::atomic::AtomicU32::new(jitter)), fixed_latency })
     }
 
     pub fn answer(&self, sdp: &str) -> Result<()> { self.signaling().answer(sdp) }
@@ -381,6 +472,21 @@ impl Receiver {
     /// Connection details from webrtcbin's statistics: state, round trip, losses, candidate types.
     pub fn stats(&self, done: impl FnOnce(Value) + Send + 'static) {
         let done = Mutex::new(Some(done));
+        // The jitter buffers' own counts: what NACK asked again and got back, what came too late or never. webrtcbin's
+        // nack-count stays 0 for received video (it counts NACKs received), so these are the ones that say it works.
+        let buffers = self.buffers.clone();
+        let repair = move || {
+            let (mut pushed, mut lost, mut late, mut asked, mut back, mut rtt, mut retransmission) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, false);
+            for buffer in buffers.lock().map(|list| list.iter().filter_map(|weak| weak.upgrade()).collect::<Vec<_>>()).unwrap_or_default() {
+                if buffer.find_property("stats").is_none() { continue }
+                let stats = buffer.property::<gst::Structure>("stats");
+                let get = |key: &str| stats.get::<u64>(key).unwrap_or(0);
+                pushed += get("num-pushed"); lost += get("num-lost"); late += get("num-late"); asked += get("rtx-count"); back += get("rtx-success-count");
+                rtt = rtt.max(get("rtx-rtt"));
+                if buffer.find_property("do-retransmission").is_some() { retransmission |= buffer.property::<bool>("do-retransmission") }
+            }
+            json!({ "pushed": pushed, "lost": lost, "late": late, "nackAsked": asked, "nackRecovered": back, "retransmission": retransmission, "rtxRttMs": rtt / 1_000_000 })
+        };
         let state = format!("{:?}", self.webrtc.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state")).to_lowercase();
         let promise = gst::Promise::with_change_func(move |reply| {
             let mut out = json!({ "connection": state });
@@ -431,6 +537,7 @@ impl Receiver {
                     if let Ok(rtt) = pair.get::<f64>("current-round-trip-time") { if rtt > 0.0 { out["pairRttMs"] = json!((rtt * 1000.0).round()) } }
                 }
             }
+            out["jitterBuffer"] = repair();
             if let Some(done) = done.lock().unwrap().take() { done(out) }
         });
         self.webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
@@ -438,10 +545,46 @@ impl Receiver {
 
     pub fn stop(&self) { let _ = self.pipeline.set_state(gst::State::Null); }
 
+    pub fn latency_ms(&self) -> u32 { self.latency.load(Ordering::Relaxed) }
+
+    /// The jitter buffers' hold moved to what the network does now (latency_for), when it is at least 3 ms off; the
+    /// new hold, if it changed. Not with LINXIQ_VIEW_JITTER_MS.
+    pub fn adapt_latency(&self, jitter_ms: f64, rtt_ms: Option<f64>, lost_lately: bool) -> Option<u32> {
+        if self.fixed_latency { return None }
+        let wanted = latency_for(jitter_ms, rtt_ms, lost_lately);
+        let now = self.latency.load(Ordering::Relaxed);
+        if wanted.abs_diff(now) < 3 { return None }
+        let buffers = self.buffers.lock().ok()?;
+        for buffer in buffers.iter().filter_map(|weak| weak.upgrade()) {
+            if buffer.find_property("latency").is_some() { buffer.set_property("latency", wanted) }
+        }
+        self.latency.store(wanted, Ordering::Relaxed);
+        Some(wanted)
+    }
+
     /// Whether the remote computer's sound plays here (it is there once it arrived).
     pub fn has_audio(&self) -> bool { self.audio.lock().unwrap().is_some() }
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
         if let Some(volume) = self.audio.lock().unwrap().as_ref() { volume.set_property("mute", muted) }
+    }
+}
+
+#[cfg(test)]
+mod ice_pacing {
+    use gst::prelude::*;
+
+    #[test]
+    fn checks_go_again_soon_after_a_loss() {
+        if gst::init().is_err() { return }
+        let Ok(webrtc) = gst::ElementFactory::make("webrtcbin").build() else { return };
+        let ice = webrtc.property::<gst::glib::Object>("ice-agent");
+        super::pace_checks(&ice);
+        let agent = ice.property::<gst::glib::Object>("agent");
+        assert_eq!(agent.property::<u32>("stun-pacing-timer"), 2);
+        if agent.find_property("stun-initial-timeout").is_some() {
+            assert_eq!(agent.property::<u32>("stun-initial-timeout"), 50);
+            assert_eq!(agent.property::<u32>("stun-max-retransmissions"), 9);
+        }
     }
 }

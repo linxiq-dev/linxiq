@@ -62,8 +62,8 @@ export function hudLook(settings) {
 
 export class OwnerControl {
   /** @param {{ home: string, version: string, settings: object, writeSettings: (s: object) => void, runtime: () => any, screens?: any }} options */
-  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop }) {
-    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop })
+  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink }) {
+    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink })
     this.paused = settings.paused === true
     this.activity = new Map()  // peer device ID → { name, at, tool, action, calls }
     this.blocked = new Map()   // peer device ID → { name, until }
@@ -173,6 +173,8 @@ export class OwnerControl {
       online: host?.online === true, reconnecting: host?.reconnecting === true, accountRequired: host?.accountRequired === true, error: host?.error,
       configured: !!this.settings.server, ...(this.guest?.() ? { guest: true } : {}), ...(this.assist ? { assist: this.assist.status() } : {}), paused: this.paused, switches: { exec: this.settings.connectors?.computer?.exec === true, files: this.settings.connectors?.computer?.files === true, ...(this.secureDesktop ? { secureDesktop: this.secureDesktop.allowed() } : {}), ...(process.platform === 'win32' ? { lockAfterRemote: this.settings.lockAfterRemote === true } : {}) },
       controllers, active: controllers.some(controller => controller.active), hudEndVersion: this.hudEndVersion, hud: hudLook(this.settings),
+      // What the person here has to fix (problems.js): the tray marks it and offers the fix.
+      problems: this.problems?.list() ?? [], ...(this.agentLink ? { agentLinks: 1 } : {}), ...(this.problems?.installState ? { driverInstall: this.problems.installState } : {}),
       screen: screen ? { holder: screen.holder, ...(screen.human ? { human: screen.human.from } : {}) } : undefined,
       // What the on-screen HUD shows: an Agent operating the desktop, who, its current step, and
       // whether the person here took it over (interrupt) or is asked to do something (handoff).
@@ -241,9 +243,11 @@ export class OwnerControl {
     this.onSwitches?.(computer)
   }
 
-  async handle(method, params = {}) {
+  async handle(method, params = {}, signal) {
     if (method === 'plugins' && this.plugins) return this.plugins(params)
     if (method === 'status') {
+      // The tray reads the macOS permissions (it runs as linxiq) and sends them with its reads.
+      if (params.permissions) this.problems?.report(params.permissions)
       await this.waitForHudEnd(params.hudEndVersion, params.waitMs)
       return { ...this.status(), hudCard: this.hudCards?.hudState(), taskCards:this.hudCards?.taskStates?.()??[] }
     }
@@ -266,6 +270,18 @@ export class OwnerControl {
       return this.status()
     }
     if (method === 'disconnect') return this.disconnect()
+    // An Agent's link through this runtime (main.mjs agentLinks): its `linxiq mcp` processes share one per Agent.
+    if (method === 'agentLink') {
+      if (!this.agentLink) throw new Error('This linxiq does not keep Agent links')
+      return this.agentLink(params, signal)
+    }
+    // The tray's 安装桌面驱动: the same installation as `linxiq drivers`, started when the person clicks it.
+    if (method === 'installDrivers') {
+      if (!this.installDrivers) throw new Error('The desktop driver cannot be installed from here')
+      void this.installDrivers()
+      this.audit({ at: new Date().toISOString(), event: 'drivers-install-by-owner' })
+      return this.status()
+    }
     // Remote assistance here (assist.js): assist { password? } · assistSettings { enabled?, confirm?, permissions? } ·
     // assistPassword (a new one) · assistInvite { preset | permissions, recipient?, redeemMinutes?, sessionMinutes? } ·
     // assistInviteWithdraw { id } · assistEnd { grantId? } (every assistance without one) · assistDecide { requestId, allow }.
@@ -366,11 +382,21 @@ export class OwnerControl {
       if (!this.agentSetup) throw new Error('Agent setup is not available')
       return this.agentSetup[method](params ?? {})
     }
-    // The account's usage conventions (conventions.js): the tray's 使用约定 page, `linxiq conventions`, and a proposal
-    // of an Agent on this computer (approved at once where the person confirms with Touch ID).
-    if (['conventions', 'conventionsSave', 'conventionsDecide', 'conventionsPropose'].includes(method)) {
+    // The account notebook (conventions.js): reading it, and proposals (`linxiq conventions add`, an Agent here). Any
+    // program of this person can reach this pipe, an Agent too: a change from here is a proposal the person allows on
+    // the account, and nothing is decided from here (linxiq's own window changes and decides: main.mjs).
+    if (method === 'conventions' || method === 'conventionsPropose') {
       if (!this.conventions) throw new Error('Conventions are not available')
       return this.conventions[method](params ?? {})
+    }
+    // An Agent here asks for a computer's SSH key to be deployed (main.mjs): the 部署公钥 page opens filled in; the person
+    // types the password there. Nothing is deployed from the pipe itself.
+    if (method === 'sshDeployRequest') {
+      if (!this.sshDeployRequest) throw new Error('SSH key deployment is not available')
+      return this.sshDeployRequest(params ?? {})
+    }
+    if (method === 'conventionsSave' || method === 'conventionsDecide') {
+      throw Object.assign(new Error('账号记事本只能在灵栖自己的窗口里修改和批准；从这里只能提议（conventionsPropose），要本人在「权限」里同意'), { code: 'PERMISSION_DENIED' })
     }
     // The service workbench (services.js): services | servicePublish { name, url } | serviceRemove { key }; calling the
     // account's services from here (service-access.js): serviceToken | serviceConnect | serviceDisconnect | serviceConnections; the tray's
@@ -445,11 +471,15 @@ export class OwnerControl {
     }
     this.server = createServer(socket => {
       socket.on('error', () => {})
-      createInterface({ input: socket, crlfDelay: Infinity }).on('line', async line => {
+      // A request ends with its socket: an Agent's call through agentLink is cancelled when its process lets go of it.
+      const closed = new AbortController()
+      socket.once('close', () => closed.abort())
+      // readline passes its input's errors on: a reply written after the caller went (EPIPE) must not end linxiq.
+      createInterface({ input: socket, crlfDelay: Infinity }).on('error', () => {}).on('line', async line => {
         let request
         try { request = JSON.parse(line) } catch { return }
-        try { socket.write(JSON.stringify({ id: request.id, result: await this.handle(request.method, request.params) }) + '\n') }
-        catch (error) { socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error) }) + '\n') }
+        try { socket.write(JSON.stringify({ id: request.id, result: await this.handle(request.method, request.params, closed.signal) }) + '\n') }
+        catch (error) { if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error), ...(typeof error?.code === 'string' ? { code: error.code } : {}) }) + '\n') }
       })
     })
     await new Promise((resolve, reject) => { this.server.once('error', reject); this.server.listen(path, resolve) })

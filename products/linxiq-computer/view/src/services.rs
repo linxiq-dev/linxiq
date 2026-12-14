@@ -405,13 +405,8 @@ impl Services {
     /// One service's sharing: organizations and personal links, codes and visitors.
     fn sharing(&mut self, ui: &mut egui::Ui, service: &Value, organizations: &[Value], account: &Value, busy: bool, send: &mut Option<Value>) {
         let Some(id) = service["id"].as_str() else { return };
-        let approval = &account["approval"];
-        // With 安全增强 off any of the account's computers shares; on, a registered one (it confirms with its key).
-        let registered = approval["protected"] != true || approval["registered"] == true;
-        let supported = account["platformSupportsApproval"] == true;
-        if !registered {
-            ui.label(RichText::new("安全增强已打开，这台电脑还没登记：在设置的「安全增强」里登记后才能发起分享。").weak().size(12.0));
-        }
+        // The account's own Mac or Windows computers share and revoke (the Server checks that too).
+        let supported = account["canManage"] == true;
         let grants = service["organizations"].as_array().map(Vec::as_slice).unwrap_or_default();
         for grant in grants {
             line(ui, 28.0, |ui| {
@@ -437,7 +432,7 @@ impl Services {
                 });
             }
         }
-        if !registered || service["disabled"] == true {
+        if !supported || service["disabled"] == true {
             return;
         }
         ui.horizontal_wrapped(|ui| {

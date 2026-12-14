@@ -236,7 +236,7 @@ mod tests {
         let mut banner = Banner::model();
         banner.line(json!({ "type": "state",
             "request": { "id": "r", "controller": { "name": "MacBook", "kind": "person", "guest": true }, "permissions": { "mode": "view" }, "source": "password", "expiresAt": now + 25_000 },
-            "sessions": [{ "grantId": "g", "controller": { "name": "HOME-PC-claude-code", "kind": "agent", "guest": false },
+            "sessions": [{ "grantId": "g", "controller": { "name": "TOWER-PC-claude-code", "kind": "agent", "guest": false },
                 "permissions": { "mode": "control", "files": true, "commands": true }, "endsAt": now + 60 * 60_000 }] }));
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(380.0, 320.0))), ..Default::default() },
@@ -246,7 +246,7 @@ mod tests {
             egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
             _ => None,
         }).collect();
-        for expected in ["MacBook（未登录） 请求连接", "允许", "拒绝", "秒后自动拒绝", "正在被远程协助", "HOME-PC-claude-code（AI）", "结束"] {
+        for expected in ["MacBook（未登录） 请求连接", "允许", "拒绝", "秒后自动拒绝", "正在被远程协助", "TOWER-PC-claude-code（AI）", "结束"] {
             assert!(texts.iter().any(|text| text.contains(expected)), "{expected} missing in {texts:?}");
         }
         assert!(banner.height() > 200.0);

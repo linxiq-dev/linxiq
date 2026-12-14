@@ -108,7 +108,6 @@ pub enum Icon {
     Person,
     Shield,
     Plugins,
-    Lock,
     Browser,
     Info,
     Chevron,
@@ -212,14 +211,6 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
                 stroke,
             );
             painter.line(vec![at(-2.7, 0.0), at(-0.7, 2.1), at(3.0, -2.0)], stroke);
-        }
-        Icon::Lock => {
-            rect(-6.0, -1.5, 12.0, 9.0, 2.0);
-            painter.line(
-                vec![at(-3.6, -1.5), at(-3.6, -4.2), at(-2.6, -6.6), at(0.0, -7.6), at(2.6, -6.6), at(3.6, -4.2), at(3.6, -1.5)],
-                stroke,
-            );
-            line(0.0, 1.8, 0.0, 4.2);
         }
         Icon::Browser => {
             rect(-8.0, -6.5, 16.0, 13.0, 2.0);

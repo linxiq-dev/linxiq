@@ -1,7 +1,7 @@
 //! Windows: the network adapter list libnice asks for, read once per request.
 //!
 //! libnice reads the adapters (GetAdaptersAddresses) for each host candidate's priority and for each UDP socket it
-//! opens. On a computer with many adapters (HOME-PC: 28, VPNs and Hyper-V switches among them) each answer takes 3–5 ms:
+//! opens. On a computer with many adapters (TOWER-PC: 28, VPNs and Hyper-V switches among them) each answer takes 3–5 ms:
 //! about 8 ms of the gathering a viewer waits for. libnice's import of the function (nice-10.dll) is pointed here; the
 //! list is read when the request comes, while the capture starts, and libnice's calls in the next seconds are answered
 //! from it. Turned off with DSH_SCREEN_ADAPTER_CACHE=0.

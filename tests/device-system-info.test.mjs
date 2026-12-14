@@ -20,7 +20,7 @@ test('托盘「设备与客户端」：每台电脑下面一行它报告的系�
   assert.equal(systemLine(undefined), '')
   const [mac, pc] = devicesOf([
     { deviceId: 'h1', identityId: 'i1', name: 'MacBook', role: 'host', platform: 'darwin', connectionSource: 'linxiq', online: true, system },
-    { deviceId: 'h2', identityId: 'i2', name: 'HOME-PC', role: 'host', platform: 'win32', connectionSource: 'linxiq', online: false },
+    { deviceId: 'h2', identityId: 'i2', name: 'TOWER-PC', role: 'host', platform: 'win32', connectionSource: 'linxiq', online: false },
   ])
   assert.equal(mac.system, 'macOS 26.5.2 · MacBook Pro (MacBookPro18,3) · Apple M1 Pro · 16 GB')
   assert.equal(pc.system, undefined)

@@ -1,6 +1,6 @@
 {
   "name": "@linxiq/remote-sdk",
-  "version": "0.1.1-rc.14",
+  "version": "0.1.1-rc.20",
   "files": [
     "core/runtime/LICENSE.upstream",
     "core/runtime/README.md",
@@ -27,6 +27,7 @@
     "core/runtime/src/servers.ts",
     "core/runtime/src/service.ts",
     "core/runtime/src/types.ts",
+    "core/runtime/src/vault-login.ts",
     "core/runtime/src/web-socket.ts",
     "core/runtime/src/werift-rtc.ts",
     "core/runtime/tsconfig.json",

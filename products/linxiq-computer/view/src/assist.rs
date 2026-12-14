@@ -440,12 +440,12 @@ mod tests {
             "password": { "state": "set", "ready": true },
             "request": { "id": "r", "controller": { "name": "MacBook", "kind": "person", "guest": true }, "permissions": { "mode": "control", "files": true },
                 "source": "password", "expiresAt": now + 20_000 },
-            "sessions": [{ "grantId": "g", "controller": { "name": "HOME-PC-claude-code", "kind": "agent", "guest": false },
+            "sessions": [{ "grantId": "g", "controller": { "name": "TOWER-PC-claude-code", "kind": "agent", "guest": false },
                 "permissions": { "mode": "control", "files": true, "commands": true, "agents": true }, "endsAt": now + 90 * 60_000 }],
             "invites": [{ "id": "i", "recipient": "bob@example.test", "permissions": { "mode": "view" }, "redeemBy": now + 3_600_000 }],
             "created": { "code": "abcde-fghjk-mnpqr-stuvw", "redeemBy": now + 3_600_000, "sessionMinutes": 120 } });
         let texts = texts(state, 560.0);
-        for expected in ["482 913 576", "••••••", "MacBook（未登录） 请求连接这台电脑", "允许", "拒绝", "HOME-PC-claude-code（AI）",
+        for expected in ["482 913 576", "••••••", "MacBook（未登录） 请求连接这台电脑", "允许", "拒绝", "TOWER-PC-claude-code（AI）",
             "结束协助", "连接前需要我确认", "abcde-fghjk-mnpqr-stuvw", "复制给 AI", "只显示这一次", "bob@example.test"] {
             assert!(texts.iter().any(|text| text.contains(expected)), "{expected} missing in {texts:?}");
         }

@@ -19,8 +19,6 @@ mod hud;
 mod mark;
 #[cfg(windows)]
 mod service_control;
-#[cfg(windows)]
-mod approval;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
 #[path = "../../native-settings.rs"]
@@ -115,6 +113,8 @@ struct Shared {
     status: Option<Value>,
     /// The account's other computers, including this owner's successful connection history.
     peers: Option<Value>,
+    /// A service install serving another Windows session than this tray's (served_elsewhere).
+    elsewhere: bool,
 }
 
 impl Shared {
@@ -249,6 +249,57 @@ mod tests {
     }
 }
 
+/// macOS: the Screen Recording and Accessibility permissions as the system has them for linxiq (this tray is linxiq),
+/// sent with the status reads so the runtime tells viewers and Agents (problems.js). Read every 10 s at most.
+#[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+fn with_permissions(mut params: Value) -> Value {
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::OnceLock;
+        static LAST: OnceLock<Mutex<Option<(Instant, bool, bool)>>> = OnceLock::new();
+        let mut last = LAST.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        let (screen, input) = match *last {
+            Some((at, screen, input)) if at.elapsed() < Duration::from_secs(10) => (screen, input),
+            _ => { let read = (privacy::screen(), privacy::input()); *last = Some((Instant::now(), read.0, read.1)); read }
+        };
+        params["permissions"] = json!({ "screen": screen, "input": input });
+    }
+    params
+}
+
+/// macOS: the app opened again once this one (its tray and app process) has gone, up to 30 s; elsewhere nothing.
+fn relaunch_after_exit() {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(exe) = std::env::current_exe() else { return };
+        // <app>/Contents/MacOS/linxiq-tray → <app>
+        let Some(app) = exe.parent().and_then(|dir| dir.parent()).and_then(|dir| dir.parent()) else { return };
+        let app = app.display().to_string();
+        let wait = "for i in $(seq 1 60); do pgrep -f \"$1/Contents/MacOS/linxiq-(app|tray)\" >/dev/null || break; sleep 0.5; done; open \"$1\"";
+        let _ = Command::new("/bin/sh").args(["-c", wait, "relaunch", &app]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
+}
+
+/// What the person here has to fix (the runtime's problems.js): (id, menu label).
+fn problems(status: &Option<Value>) -> Vec<(String, String)> {
+    let installing = status.as_ref().and_then(|s| s["driverInstall"]["state"].as_str().map(str::to_owned));
+    status.as_ref().and_then(|s| s["problems"].as_array()).into_iter().flatten().filter_map(|problem| {
+        let id = problem["id"].as_str()?;
+        let label = match id {
+            "screen-recording" => "需要处理：允许灵栖录制屏幕…".to_string(),
+            "accessibility" => "需要处理：允许灵栖使用辅助功能…".to_string(),
+            "restart-needed" => "需要处理：重启灵栖（已更新）".to_string(),
+            "desktop-driver" => match installing.as_deref() {
+                Some("running") => "正在安装桌面驱动…".to_string(),
+                Some("failed") => "安装桌面驱动失败，点击重试".to_string(),
+                _ => "需要处理：安装桌面驱动".to_string(),
+            },
+            _ => format!("需要处理：{}", problem["text"].as_str().unwrap_or(id)),
+        };
+        Some((id.to_string(), label))
+    }).collect()
+}
+
 fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
     // The tray keeps the background alive: when its runtime and supervisor are both gone (killed with the
     // session, an update that did not finish, a crash), start it again. A second start is harmless: the
@@ -283,7 +334,7 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
         if shared.lock().unwrap().exit == ExitState::Finished {
             return;
         }
-        let status = ask(&p.home, "status", params);
+        let status = ask(&p.home, "status", with_permissions(params));
         if status.is_some() {
             misses = 0;
         } else {
@@ -294,7 +345,9 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
                 misses = 0;
             }
         }
+        let elsewhere = status.is_none() && served_elsewhere(&p);
         let mut state = shared.lock().unwrap();
+        state.elsewhere = elsewhere;
         state.runtime = match status.as_ref() {
             // Signed in to no account, a guest still runs: its device code lets others help (remote assistance).
             Some(v) if v["configured"].as_bool() == Some(false) && v["guest"] != true => Runtime::SignedOut,
@@ -317,7 +370,8 @@ fn poll_peers(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()
         if exiting { return; }
         // The runtime asks the Server at most every 15 s; asking it here is cheap.
         // Keep the directory off the HUD's status poll so a network round trip cannot delay it.
-        let peers = if running { ask(&p.home, "peers", json!({})) } else { None };
+        // In the background: these reads keep no standby window and ask no computer to have its screen ready (viewer.js).
+        let peers = if running { ask(&p.home, "peers", json!({ "background": true })) } else { None };
         shared.lock().unwrap().peers = peers;
         if wake.send_event(()).is_err() { return }
         thread::sleep(Duration::from_secs(2));
@@ -567,7 +621,7 @@ fn ended_desktop_has_no_hud_even_with_stale_tasks_and_views() {
 fn the_terminal_files_and_browsers_show_like_the_desktop() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     // A command running (nothing on the screen): the HUD says who and what, the tray turns orange.
-    let status = Some(json!({ "online": true, "name": "HOME-PC", "controllers": [{"deviceId":"m", "name":"MacBook"}],
+    let status = Some(json!({ "online": true, "name": "TOWER-PC", "controllers": [{"deviceId":"m", "name":"MacBook"}],
         "desktop": { "agentActive": false, "operators": [{ "label": "Claude Code", "status": "running", "step": "运行命令 · dir", "target": {"kind": "computer"}, "at": now }] } }));
     let model = hud_model(Runtime::Running, &status);
     assert!(model.mode == hud::Mode::Agent);
@@ -577,9 +631,9 @@ fn the_terminal_files_and_browsers_show_like_the_desktop() {
     assert_eq!(shown.mark, Mark::Busy);
     assert_eq!(shown.activity, "正在被 Claude Code 操作");
     // A browser step a moment ago still shows; one long gone does not.
-    let browser = Some(json!({ "online": true, "name": "HOME-PC", "desktop": { "operators": [{ "label": "Codex", "status": "idle", "step": "打开 · example.com", "target": {"kind": "browser"}, "at": now - 5_000 }] } }));
+    let browser = Some(json!({ "online": true, "name": "TOWER-PC", "desktop": { "operators": [{ "label": "Codex", "status": "idle", "step": "打开 · example.com", "target": {"kind": "browser"}, "at": now - 5_000 }] } }));
     assert_eq!(hud_model(Runtime::Running, &browser).detail, "刚才：打开 · example.com");
-    let gone = Some(json!({ "online": true, "name": "HOME-PC", "desktop": { "operators": [{ "label": "Codex", "status": "idle", "step": "读取文件 · a.txt", "at": now - 40_000 }] } }));
+    let gone = Some(json!({ "online": true, "name": "TOWER-PC", "desktop": { "operators": [{ "label": "Codex", "status": "idle", "step": "读取文件 · a.txt", "at": now - 40_000 }] } }));
     assert!(hud_model(Runtime::Running, &gone).mode != hud::Mode::Agent || !hud_model(Runtime::Running, &gone).title.contains("正在操作"));
 }
 
@@ -589,11 +643,11 @@ fn an_assistance_shows_who_assists_and_how_to_end_it() {
     let status = Some(json!({
         "views": [{"deviceId":"g", "name":"MacBook", "source":"desktop", "mode":"view"}],
         "controllers": [{"deviceId":"g", "name":"MacBook", "authorization":"assist", "assist": {"kind":"person", "guest": true}},
-            {"deviceId":"a", "name":"HOME-PC-claude-code", "authorization":"assist", "assist": {"kind":"agent", "guest": false}}],
+            {"deviceId":"a", "name":"TOWER-PC-claude-code", "authorization":"assist", "assist": {"kind":"agent", "guest": false}}],
     }));
     let model = hud_model(Runtime::Running, &status);
     assert_eq!(model.badge, "协助中");
-    assert_eq!(model.title, "MacBook（未登录）、HOME-PC-claude-code（AI） 正在协助这台电脑");
+    assert_eq!(model.title, "MacBook（未登录）、TOWER-PC-claude-code（AI） 正在协助这台电脑");
     assert_eq!(model.buttons.len(), 1);
     assert_eq!(model.buttons[0].action, "assistEnd");
     // Operating the screen, the usual controls come with 结束协助.
@@ -626,14 +680,14 @@ fn only_viewing_shows_a_passive_hud_without_takeover() {
 #[test]
 fn human_control_and_viewing_share_the_same_hud_device() {
     let mut status = json!({
-        "desktop":{"heldBy":"HOME-PC"},
+        "desktop":{"heldBy":"TOWER-PC"},
         "views":[
-            {"deviceId":"home","name":"HOME-PC","source":"desktop","mode":"control"},
-            {"deviceId":"home","name":"HOME-PC","source":"desktop","mode":"view"}
+            {"deviceId":"home","name":"TOWER-PC","source":"desktop","mode":"control"},
+            {"deviceId":"home","name":"TOWER-PC","source":"desktop","mode":"view"}
         ]
     });
     let remote = hud_model(Runtime::Running, &Some(status.clone()));
-    assert_eq!(remote.context["remoteController"], json!({"deviceId":"home","name":"HOME-PC"}));
+    assert_eq!(remote.context["remoteController"], json!({"deviceId":"home","name":"TOWER-PC"}));
     assert_eq!(remote.context["watchers"][0]["deviceId"], "home");
     status["desktop"] = json!({"ownerHolds":true});
     status["views"][0]["mode"] = json!("view");
@@ -786,6 +840,12 @@ fn view(runtime: Runtime, status: &Option<Value>) -> View {
                 v.tooltip = format!("灵栖 linxiq · {}", v.activity);
                 if v.mark == Mark::Online { v.mark = Mark::Watched }
             }
+            // Something to fix before this computer can be viewed or operated: marked until it is (the menu offers the fix).
+            let needs = problems(status);
+            if !needs.is_empty() && matches!(v.mark, Mark::Online | Mark::Idle | Mark::Watched) {
+                v.mark = Mark::Alert;
+                v.tooltip = format!("{} · 需要处理", v.tooltip);
+            }
             v.paused = Some(paused);
             v
         }
@@ -849,6 +909,25 @@ fn start_background(p: &Paths) {
     let _ = command.spawn();
 }
 
+/// A service install whose service serves another Windows session than this tray's (service/src/seats.rs writes
+/// home\serving.json): the screen or a Remote Desktop session changing hands. The service starts a tray of its
+/// own beside the session host it serves; this one neither starts nor stops the service (before, 退出灵栖 in a Remote
+/// Desktop session stopped linxiq for every session, and opening it again did not bring the background there).
+#[cfg(windows)]
+fn served_elsewhere(p: &Paths) -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    if !p.service { return false }
+    let serving = fs::read_to_string(p.home.join("serving.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    // Nobody served (the screen changes hands, nobody signed in): nothing to defer to.
+    let Some(session) = serving.as_ref().and_then(|v| v["session"].as_u64()) else { return false };
+    let mut mine = 0u32;
+    let known = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut mine) } != 0;
+    known && session != u64::from(mine)
+}
+#[cfg(not(windows))]
+fn served_elsewhere(_: &Paths) -> bool { false }
+
 /// Start the runtime: the tray's own, or in a service install the service, when it is stopped (the service restarts
 /// a runtime of its own that ends). False while the tray is quitting or nothing was started.
 fn start_background_if_allowed(p: &Paths, shared: &Mutex<Shared>) -> bool {
@@ -903,9 +982,6 @@ fn open_device_window(p: &Paths, shared: &Mutex<Shared>, tab: &str) {
 }
 
 fn main() {
-    // The approval key for the usage conventions (approval.rs): a helper the runtime runs as the person, not the tray.
-    #[cfg(windows)]
-    if let Some(code) = approval::from_args() { std::process::exit(code) }
     if std::env::args().any(|arg| arg == "--background") {
         // A service install's runtime is the service's: start the service if it is stopped.
         let p = paths();
@@ -931,7 +1007,7 @@ fn main() {
         }));
     }
     let event_loop = EventLoopBuilder::<()>::with_user_event().build();
-    let shared = Arc::new(Mutex::new(Shared { runtime: Runtime::Starting, exit: ExitState::Available, status: None, peers: None }));
+    let shared = Arc::new(Mutex::new(Shared { runtime: Runtime::Starting, exit: ExitState::Available, status: None, peers: None, elsewhere: false }));
     {
         let (p, shared) = (p.clone(), shared.clone());
         let wake = event_loop.create_proxy();
@@ -966,6 +1042,11 @@ fn main() {
     #[cfg(windows)]
     let plugins_item = MenuItem::new("插件中心…", true, None);
     let end_assist_item = MenuItem::new("结束协助", true, None);
+    // What needs the person here (problems.js): one item each, their fix on click.
+    let screen_fix_item = MenuItem::new("需要处理：允许灵栖录制屏幕…", true, None);
+    let input_fix_item = MenuItem::new("需要处理：允许灵栖使用辅助功能…", true, None);
+    let driver_item = MenuItem::new("需要处理：安装桌面驱动", true, None);
+    let restart_item = MenuItem::new("需要处理：重启灵栖（已更新）", true, None);
     let mut recent: Option<RecentDevice> = None;
     #[cfg(target_os = "macos")]
     if !privacy::screen() { privacy::request_screen(); }
@@ -1059,18 +1140,22 @@ fn main() {
                 continue;
             }
             let home = p.home.clone();
-            if id == *quit.id() {
+            // 重启灵栖 (an update not restarted yet): quit as 退出灵栖 does, the app opened again once this one is gone.
+            if id == *restart_item.id() { relaunch_after_exit() }
+            if id == *quit.id() || id == *restart_item.id() {
                 shared.lock().unwrap().exit = ExitState::Waiting;
                 let shared = shared.clone();
                 let wake = wake.clone();
-                let service = p.service;
+                // In a session the service does not serve, quitting closes this tray only.
+                let service = p.service && !served_elsewhere(&p);
+                let tray_only = p.service && !service;
                 thread::spawn(move || {
                     // A service install quits by stopping the service (it starts again at boot, or when linxiq is
                     // opened from Start); otherwise the tray's runtime quits.
                     #[cfg(windows)]
-                    let done = if service { service_control::stop() } else { quit_background(&home) };
+                    let done = if tray_only { true } else if service { service_control::stop() } else { quit_background(&home) };
                     #[cfg(not(windows))]
-                    let done = { let _ = service; quit_background(&home) };
+                    let done = { let _ = (service, tray_only); quit_background(&home) };
                     shared.lock().unwrap().exit = if done { ExitState::Finished } else { ExitState::Failed };
                     let _ = wake.send_event(());
                 });
@@ -1083,6 +1168,15 @@ fn main() {
                 thread::spawn(move || ask(&home, "pause", json!({ "paused": paused })));
             } else if id == *end_assist_item.id() {
                 thread::spawn(move || ask(&home, "assistEnd", json!({})));
+            } else if id == *screen_fix_item.id() || id == *input_fix_item.id() {
+                #[cfg(target_os = "macos")]
+                {
+                    if id == *screen_fix_item.id() { privacy::request_screen() }
+                    privacy::open(if id == *screen_fix_item.id() { "Privacy_ScreenCapture" } else { "Privacy_Accessibility" });
+                }
+            } else if id == *driver_item.id() {
+                // The same installation as `linxiq drivers`, only when the person clicks it.
+                thread::spawn(move || ask(&home, "installDrivers", json!({})));
             } else if id == *devices_item.id() || id == *settings_item.id() || id == *connections_item.id() || id == *account_item.id() || id == *assist_item.id() || id == *agents_item.id() {
                 let tab = if id == *devices_item.id() { "devices" }
                     else if id == *settings_item.id() { "settings" }
@@ -1141,6 +1235,10 @@ fn main() {
         hud::set_card(status.as_ref().and_then(hud::HudCard::from_status));
         hud::set(model);
         let mut v = view(runtime, &status);
+        if runtime == Runtime::Failed && shared.lock().unwrap().elsewhere {
+            v.title = "灵栖 linxiq · 正在另一个 Windows 会话里运行，稍候会接管这里".to_string();
+            v.tooltip = v.title.clone();
+        }
         if p.lab {
             v.tooltip = v.tooltip.replacen("灵栖 linxiq", brand, 1);
             v.title = v.title.replacen("灵栖 linxiq", brand, 1);
@@ -1185,7 +1283,15 @@ fn main() {
         let desktop_active = status.as_ref().is_some_and(|s| s["desktop"]["agentActive"] == true || s["desktop"]["heldBy"].is_string() || s["hudCard"].is_object()) || pending_help;
         let assist_available = runtime == Runtime::Running && status.as_ref().is_some_and(|s| s["assist"]["available"] == true);
         let assisting = status.as_ref().is_some_and(|s| s["controllers"].as_array().is_some_and(|list| list.iter().any(|c| c["authorization"] == "assist")));
-        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting);
+        let needs = problems(&status);
+        let need = |id: &str| needs.iter().find(|(key, _)| key == id).map(|(_, label)| label.clone());
+        let (screen_fix, input_fix, driver_fix, restart_fix) = (need("screen-recording"), need("accessibility"), need("desktop-driver"), need("restart-needed"));
+        if let Some(label) = &driver_fix {
+            if driver_item.text() != *label { driver_item.set_text(label); }
+            let running = label.starts_with("正在");
+            if driver_item.is_enabled() == running { driver_item.set_enabled(!running); }
+        }
+        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some()));
         if menu_structure != Some(structure) {
             while menu.remove_at(0).is_some() {}
             let _ = menu.append(&title);
@@ -1193,6 +1299,10 @@ fn main() {
             if pending_help || (desktop_active && !local_holds) { let _ = menu.append(&take_item); }
             if local_holds { let _ = menu.append(&return_item); }
             if assisting { let _ = menu.append(&end_assist_item); }
+            if screen_fix.is_some() { let _ = menu.append(&screen_fix_item); }
+            if input_fix.is_some() { let _ = menu.append(&input_fix_item); }
+            if driver_fix.is_some() { let _ = menu.append(&driver_item); }
+            if restart_fix.is_some() { let _ = menu.append(&restart_item); }
             let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &devices_item]);
             if recent.is_some() { let _ = menu.append(&recent_item); }
             if login_needed { let _ = menu.append(&account_item); }
@@ -1222,4 +1332,25 @@ fn main() {
             if quit.is_enabled() != (exit != ExitState::Waiting) { quit.set_enabled(exit != ExitState::Waiting); }
         }
     });
+}
+
+#[test]
+fn what_needs_fixing_marks_the_tray_and_offers_the_fix() {
+    let mut status = json!({ "name": "MacBook", "online": true, "paused": false,
+        "problems": [{ "id": "screen-recording", "text": "没有允许灵栖录制屏幕" }, { "id": "desktop-driver", "text": "桌面驱动没有安装" }] });
+    let shown = view(Runtime::Running, &Some(status.clone()));
+    assert_eq!(shown.mark, Mark::Alert);
+    assert!(shown.tooltip.ends_with("需要处理"));
+    let labels: Vec<String> = problems(&Some(status.clone())).into_iter().map(|(_, label)| label).collect();
+    assert_eq!(labels, ["需要处理：允许灵栖录制屏幕…", "需要处理：安装桌面驱动"]);
+    status["driverInstall"] = json!({ "state": "running" });
+    assert_eq!(problems(&Some(status.clone()))[1].1, "正在安装桌面驱动…");
+    // Someone operating it still shows first (orange); nothing to fix, the usual mark.
+    status["desktop"] = json!({ "agentActive": true, "by": ["Claude Code"] });
+    assert_eq!(view(Runtime::Running, &Some(status)).mark, Mark::Busy);
+    assert_eq!(view(Runtime::Running, &Some(json!({ "name": "MacBook", "online": true, "problems": [] }))).mark, Mark::Online);
+    // Updated on disk and not restarted: the fix is a restart.
+    let stale = Some(json!({ "name": "MacBook", "online": true, "problems": [{ "id": "restart-needed", "text": "灵栖已经更新" }] }));
+    assert_eq!(problems(&stale)[0].1, "需要处理：重启灵栖（已更新）");
+    assert_eq!(view(Runtime::Running, &stale).mark, Mark::Alert);
 }

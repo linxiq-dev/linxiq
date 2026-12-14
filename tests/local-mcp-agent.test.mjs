@@ -27,7 +27,7 @@ function client(input, output) {
 
 test('the tools offer intent and goals only while Jev is on here, and tell the Agent when that changes', async t => {
   const input = new PassThrough(), output = new PassThrough()
-  const computer = { deviceId: 'pc', name: 'HOME-PC', platform: 'win32', online: true,
+  const computer = { deviceId: 'pc', name: 'TOWER-PC', platform: 'win32', online: true,
     describe: { product: 'linxiq', appVersion: '0.10.22', connectors: [{ type: 'computer', tools: ['computer'] }] } }
   const controller = {
     devices: async () => [computer],

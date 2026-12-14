@@ -3,7 +3,7 @@ use crate::gfx::{self, Blank, Gfx};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
 use crate::stream::emit;
 use crate::plugins::Plugins;
-use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, manage::Manage, services::Services, signin::SignIn};
+use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, flows::Flows, manage::Manage, services::Services, signin::SignIn, ssh::Ssh, vault::Vault};
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Button, Layout, RichText, Ui};
 use serde_json::{json, Value};
@@ -16,9 +16,8 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 14] = [
+const SECTIONS: [(&str, &str, Icon); 16] = [
     ("account", "账户", Icon::Person),
-    ("security", "安全增强", Icon::Lock),
     ("permissions", "权限", Icon::Shield),
     ("plugins", "插件中心", Icon::Plugins),
     ("assist", "远程协助", Icon::Assist),
@@ -28,7 +27,10 @@ const SECTIONS: [(&str, &str, Icon); 14] = [
     ("access", "本机接入", Icon::Shield),
     ("browsers", "浏览器管理", Icon::Browser),
     ("agents", "Agent 接入", Icon::Agent),
-    ("conventions", "使用约定", Icon::Check),
+    ("conventions", "账号记事本", Icon::Check),
+    ("flows", "做法库", Icon::Folder),
+    ("vault", "保险箱", Icon::Shield),
+    ("ssh", "部署公钥", Icon::Connect),
     ("general", "通用", Icon::Settings),
     ("about", "关于与诊断", Icon::Info),
 ];
@@ -106,6 +108,9 @@ pub struct Desktop {
     account: SignIn,
     browsers: Browsers,
     conventions: Conventions,
+    flows: Flows,
+    vault: Vault,
+    ssh: Ssh,
     services: Services,
     plugins: Plugins,
     agents: Agents,
@@ -149,6 +154,9 @@ impl Desktop {
             account: SignIn::new(),
             browsers: Browsers::default(),
             conventions: Conventions::default(),
+            flows: Flows::default(),
+            vault: Vault::default(),
+            ssh: Ssh::default(),
             services: Services::default(),
             plugins: Plugins::default(),
             agents: Agents::default(),
@@ -195,6 +203,12 @@ impl Desktop {
         }
         if page == "conventions" {
             self.conventions = Conventions::default();
+        }
+        if page == "flows" {
+            self.flows = Flows::default();
+        }
+        if page == "vault" {
+            self.vault = Vault::default();
         }
         // 服务 keeps its form and open cards while the window stays on the home page.
         if page == "workbench" && self.page != "devices" {
@@ -260,10 +274,13 @@ impl Desktop {
                 "account" => self.account.line(message["data"].clone()),
                 "browsers" => self.browsers.line(message["data"].clone()),
                 "conventions" => self.conventions.line(message["data"].clone()),
+                "flows" => self.flows.line(message["data"].clone()),
+                "vault" => self.vault.line(message["data"].clone()),
+                "ssh" => self.ssh.line(message["data"].clone()),
                 "workbench" => self.services.line(message["data"].clone()),
                 "plugins" => self.plugins.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
-                "clients" | "organizations" | "invites" | "security" | "permissions" => self.manage.line(message["data"].clone()),
+                "clients" | "organizations" | "invites" | "permissions" => self.manage.line(message["data"].clone()),
                 "assist" => self.assist.line(message["data"].clone()),
                 _ => {}
             },
@@ -728,7 +745,9 @@ impl Desktop {
                     },
                 );
                 // Room for the row's buttons: 连接 and 仅查看, and 结束 for an assistance.
-                let buttons = if peer["assist"].is_object() { 310.0 } else { 205.0 };
+                // 部署公钥 beside the others for the account's own computers online.
+                let own = online && peer["assist"].is_null() && peer["organizationShare"].is_null();
+                let buttons = if peer["assist"].is_object() { 310.0 } else if own { 285.0 } else { 205.0 };
                 let label_width = (ui.available_width() - buttons).max(90.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(label_width, 39.0),
@@ -819,6 +838,13 @@ impl Desktop {
                             && panel::device_action(ui, Icon::Connect, "连接", primary, enabled).clicked()
                         {
                             self.open(peer, true);
+                        }
+                        // Its SSH public key onto a server (ssh.rs): the 部署公钥 page with this computer chosen.
+                        if peer["assist"].is_null() && peer["organizationShare"].is_null()
+                            && panel::link_action(ui, "部署公钥", ActionTone::Secondary, enabled).clicked()
+                        {
+                            self.ssh.select(text(peer, "deviceId"));
+                            self.switch_page("ssh");
                         }
                     } else if peer["canRemove"] == true {
                         let device = text(peer, "deviceId");
@@ -1047,7 +1073,7 @@ impl Desktop {
                     if key == "browsers" && state["browserAvailable"] != true {
                         continue;
                     }
-                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions") && !signed_in(status) {
+                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "flows" || key == "vault" || key == "ssh") && !signed_in(status) {
                         continue;
                     }
                     // A Server with open signup has no signup invites (organization invites are under 组织).
@@ -1108,13 +1134,16 @@ impl Desktop {
                         });
                     }
                 }
-                "clients" | "organizations" | "invites" | "security" | "permissions" => {
+                "clients" | "organizations" | "invites" | "permissions" => {
                     self.manage.draw(ui);
                     if let Some(page) = self.manage.goto.take() { self.switch_page(page) }
                 }
                 "assist" => self.assist.draw(ui),
                 "browsers" => self.browsers.draw(ui),
                 "conventions" => self.conventions.draw(ui),
+                "flows" => self.flows.draw(ui),
+                "vault" => self.vault.draw(ui),
+                "ssh" => self.ssh.draw(ui),
                 "agents" => self.agents.draw(ui),
                 "access" => {
                     self.access_row(ui, status);
@@ -1308,7 +1337,7 @@ impl Desktop {
 }
 
 /// The pages of the account (account-manage.js): only while this computer is signed in.
-const ACCOUNT_PAGES: [&str; 5] = ["clients", "organizations", "invites", "security", "permissions"];
+const ACCOUNT_PAGES: [&str; 4] = ["clients", "organizations", "invites", "permissions"];
 fn signed_in(status: &Value) -> bool {
     status["configured"] == true && status["accountRequired"] != true
 }
@@ -1794,14 +1823,14 @@ mod ui_preview {
 
     fn state() -> Value {
         json!({ "type": "state", "service": true, "browserAvailable": true, "services": true, "loading": false,
-            "status": { "name": "HOME-PC", "version": "0.10.21-rc.42", "configured": true, "online": true, "account": "me@example.test",
+            "status": { "name": "TOWER-PC", "version": "0.10.21-rc.42", "configured": true, "online": true, "account": "me@example.test",
                 "server": "https://remote.example.test", "switches": { "files": true, "exec": true, "lockAfterRemote": false },
                 "hud": { "theme": "jarvis", "motion": false } },
             "devices": [
                 { "deviceId": "mac", "name": "MacBook", "platform": "darwin", "online": true, "physicalDeviceId": "7392330c-0000-4000-8000-00000000abcd" },
-                { "deviceId": "k50", "name": "DESKTOP-K50EIET", "platform": "win32", "online": true },
-                { "deviceId": "wt", "name": "wtgeo-pc", "platform": "win32", "online": true,
-                  "organizationShare": { "organizationName": "kairos team", "permissions": { "mode": "control" } } }] })
+                { "deviceId": "k50", "name": "OFFICE-PC", "platform": "win32", "online": true },
+                { "deviceId": "wt", "name": "LAB-PC", "platform": "win32", "online": true,
+                  "organizationShare": { "organizationName": "示例团队", "permissions": { "mode": "control" } } }] })
     }
 
     fn panel(tab: &str) -> Value {
@@ -1809,18 +1838,18 @@ mod ui_preview {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         match tab {
             "clients" => json!({ "type": "state", "deviceCount": 3, "clientCount": 9, "unlocked": false,
-                "organizations": [{ "id": "org", "name": "kairos team" }],
+                "organizations": [{ "id": "org", "name": "示例团队" }],
                 "devices": [
-                    { "name": "HOME-PC", "self": true, "online": true, "platform": "Windows", "clients": [
+                    { "name": "TOWER-PC", "self": true, "online": true, "platform": "Windows", "clients": [
                         { "deviceId": "a", "label": "灵栖", "source": "linxiq", "online": true, "version": "0.10.21-rc.42", "own": true },
                         { "deviceId": "b", "label": "DSH", "source": "dsh", "online": true, "version": "1.11.0" },
                         { "deviceId": "c", "label": "浏览器扩展 · Edge", "source": "linxiq-browser", "online": false, "lastSeenAt": now - 9 * 24 * hour },
                         { "deviceId": "d", "label": "Agent · antigravity", "source": "linxiq-agent", "online": false, "lastSeenAt": now - hour / 2 },
                         { "deviceId": "e", "label": "Codex", "source": "codex", "online": false, "lastSeenAt": now - 2 * hour }],
                       "share": { "deviceId": "home", "organizations": [] } },
-                    { "name": "DESKTOP-K50EIET", "online": true, "platform": "Windows", "clients": [
+                    { "name": "OFFICE-PC", "online": true, "platform": "Windows", "clients": [
                         { "deviceId": "f", "label": "灵栖", "source": "linxiq", "online": true, "version": "0.10.21-rc.42" }],
-                      "share": { "deviceId": "k50", "organizations": [{ "organizationId": "org", "organizationName": "kairos team",
+                      "share": { "deviceId": "k50", "organizations": [{ "organizationId": "org", "organizationName": "示例团队",
                         "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } }] } },
                     { "name": "MacBook", "online": true, "platform": "macOS", "clients": [
                         { "deviceId": "g", "label": "灵栖", "source": "linxiq", "online": true, "version": "0.10.21-rc.42" },
@@ -1828,33 +1857,31 @@ mod ui_preview {
                         { "deviceId": "i", "label": "Codex", "source": "codex", "online": false, "lastSeenAt": now - 5 * hour }],
                       "share": { "deviceId": "mac", "organizations": [] } }] }),
             "organizations" => json!({ "type": "state", "selected": "org",
-                "organizations": [{ "id": "org", "name": "kairos team", "role": "admin", "memberCount": 2, "deviceCount": 2 },
+                "organizations": [{ "id": "org", "name": "示例团队", "role": "admin", "memberCount": 2, "deviceCount": 2 },
                     { "id": "home", "name": "家里", "role": "member", "memberCount": 3, "deviceCount": 1 }],
-                "detail": { "name": "kairos team", "role": "admin",
+                "detail": { "name": "示例团队", "role": "admin",
                     "members": [{ "email": "me@example.test", "role": "admin" }, { "email": "second@example.test", "role": "member" }],
                     "devices": [
-                        { "name": "DESKTOP-K50EIET", "online": true, "mine": true, "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } },
-                        { "name": "wtgeo-pc", "online": true, "owner": "second@example.test", "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } }] },
-                "computers": [{ "name": "HOME-PC", "self": true, "deviceId": "home", "organizations": [] },
-                    { "name": "DESKTOP-K50EIET", "deviceId": "k50", "organizations": [{ "organizationId": "org", "organizationName": "kairos team",
+                        { "name": "OFFICE-PC", "online": true, "mine": true, "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } },
+                        { "name": "LAB-PC", "online": true, "owner": "second@example.test", "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } }] },
+                "computers": [{ "name": "TOWER-PC", "self": true, "deviceId": "home", "organizations": [] },
+                    { "name": "OFFICE-PC", "deviceId": "k50", "organizations": [{ "organizationId": "org", "organizationName": "示例团队",
                         "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } }] }] }),
-            "security" => json!({ "type": "state", "supported": true, "enabled": false, "self": "home",
-                "key": { "protected": false, "registered": false, "canEnroll": true }, "computers": [], "items": [] }),
-            "permissions" => json!({ "type": "state", "policy": { "preset": "recommended", "canConfirm": true },
-                "waiting": [{ "id": "w1", "title": "执行远程命令", "device": "HOME-PC", "details": ["Agent「HOME-PC-codex」", "Get-ChildItem C:\\Users\\shu72\\Desktop"], "expiresAt": now + 90_000 }],
-                "computers": [{ "id": "home", "name": "HOME-PC", "online": true, "self": true }, { "id": "mac", "name": "MacBook", "online": true },
+            "permissions" => json!({ "type": "state", "policy": { "preset": "recommended" },
+                "waiting": [{ "id": "w1", "title": "执行远程命令", "device": "TOWER-PC", "details": ["Agent「TOWER-PC-codex」", "Get-ChildItem C:\\Users\\Alex\\Desktop"], "expiresAt": now + 90_000 }],
+                "computers": [{ "id": "home", "name": "TOWER-PC", "online": true, "self": true }, { "id": "mac", "name": "MacBook", "online": true },
                     { "id": "muse-box", "name": "muse-sandbox", "online": true, "addedBy": "muse" }],
                 "agents": [
                     { "id": "cc", "name": "MacBook-claude-code", "online": true, "on": "MacBook", "added": [] },
                     { "id": "muse", "name": "muse", "online": true, "added": ["muse-box"], "scopes": { "devices": ["muse-box"], "abilities": ["control", "services"] } },
-                    { "id": "codex", "name": "HOME-PC-codex", "online": false, "on": "HOME-PC", "added": [] }],
+                    { "id": "codex", "name": "TOWER-PC-codex", "online": false, "on": "TOWER-PC", "added": [] }],
                 "connectors": [{ "id": "g1", "client": "claude.ai", "service": "知识库", "usedAt": now - 3 * hour }],
                 "shared": [{ "id": "s1", "name": "OpenGame", "people": 1, "links": 1, "organizations": 1 }],
                 "suspended": [{ "id": "old", "name": "旧笔记本", "agent": false, "restoreUntil": now + 20 * 24 * hour }],
                 "activity": [
                     { "at": now - 60_000, "when": "14:05", "who": "Agent「muse」", "what": "调用了服务「知识库」 ×12", "where": "muse-sandbox" },
-                    { "at": now - 120_000, "when": "14:04", "who": "Agent「MacBook-claude-code」", "what": "执行命令", "where": "HOME-PC" },
-                    { "at": now - 180_000, "when": "14:03", "who": "Agent「muse」", "what": "超出了权限范围，被拦下", "where": "HOME-PC", "ok": false },
+                    { "at": now - 120_000, "when": "14:04", "who": "Agent「MacBook-claude-code」", "what": "执行命令", "where": "TOWER-PC" },
+                    { "at": now - 180_000, "when": "14:03", "who": "Agent「muse」", "what": "超出了权限范围，被拦下", "where": "TOWER-PC", "ok": false },
                     { "at": now - 3 * hour, "when": "11:02", "who": "你", "what": "授权了云端连接器「claude.ai → 知识库」" }],
                 "workbench": "https://remote.example.test/app/services", "history": "https://remote.example.test/app/activity" }),
             "invites" => json!({ "type": "state", "limit": 10, "signupUrl": "https://remote.example.test/app/signup",
@@ -1865,7 +1892,7 @@ mod ui_preview {
                 "password": { "state": "set", "ready": true },
                 "request": { "id": "r", "controller": { "name": "MacBook", "kind": "person", "guest": true },
                     "permissions": { "mode": "control", "files": true }, "source": "password", "expiresAt": now + 20_000 },
-                "sessions": [{ "grantId": "g", "controller": { "name": "HOME-PC-claude-code", "kind": "agent", "guest": false },
+                "sessions": [{ "grantId": "g", "controller": { "name": "TOWER-PC-claude-code", "kind": "agent", "guest": false },
                     "permissions": { "mode": "control", "files": true, "commands": true, "agents": true }, "endsAt": now + 90 * 60_000 }],
                 "invites": [{ "id": "i", "recipient": "bob@example.test", "permissions": { "mode": "control", "files": true, "commands": true, "agents": true }, "redeemBy": now + hour }],
                 "created": { "code": "k7m2p-x9q4r-abcde-fghjk", "redeemBy": now + hour, "sessionMinutes": 120 } }),
@@ -1890,32 +1917,61 @@ mod ui_preview {
                     { "key": "comfyui", "name": "ComfyUI", "target": "http://192.168.1.20:8188", "status": "pending" },
                     { "key": "fs", "name": "文件系统", "target": "stdio://localhost/3f2a9c0d1e2b4a5c", "mcp": "stdio", "command": "npx -y @modelcontextprotocol/server-filesystem ~/Documents",
                       "url": "https://fs-q8w2e1-dev.linxiq.com/", "status": "online", "sessions": 1 }],
-                "accountServices": { "platformSupportsApproval": true, "approval": { "protected": false },
-                    "organizations": [{ "id": "org", "name": "kairos team" }, { "id": "home", "name": "家里" }],
+                "accountServices": { "canManage": true,
+                    "organizations": [{ "id": "org", "name": "示例团队" }, { "id": "home", "name": "家里" }],
                     "owned": [
                         { "id": "s1", "name": "OpenGame", "host": "opengame-k3x9q2-dev.linxiq.com", "url": "https://opengame-k3x9q2-dev.linxiq.com/play?level=2", "target": "http://localhost:3000", "entry": "/play?level=2",
                           "device": "MacBook", "status": "online", "paused": false, "grants": [{ "userId": "u2", "email": "bob@example.test" }], "shares": [{ "id": "sh1", "kind": "link" }],
-                          "organizations": [{ "id": "org", "name": "kairos team" }], "recentCalls": { "summary": "最近调用 · 7 天内 128 次请求", "callers": ["你（浏览器）· 3 分钟前", "bob@example.test（账号外）· 2 小时前"] } },
+                          "organizations": [{ "id": "org", "name": "示例团队" }], "recentCalls": { "summary": "最近调用 · 7 天内 128 次请求", "callers": ["你（浏览器）· 3 分钟前", "bob@example.test（账号外）· 2 小时前"] } },
                         { "id": "s2", "name": "小红书预览", "host": "app-sadgx3-dev.linxiq.com", "url": "https://app-sadgx3-dev.linxiq.com/", "target": "http://127.0.0.1:8790",
-                          "device": "HOME-PC", "status": "online", "paused": false, "grants": [], "shares": [], "by": { "kind": "agent", "name": "Antigravity" } },
+                          "device": "TOWER-PC", "status": "online", "paused": false, "grants": [], "shares": [], "by": { "kind": "agent", "name": "Antigravity" } },
                         { "id": "s3", "name": "dsh-local", "host": "dsh-local-irxrux-dev.linxiq.com", "url": "https://dsh-local-irxrux-dev.linxiq.com/", "target": "http://127.0.0.1:3443",
-                          "device": "HOME-PC", "status": "app-down", "error": "连接被拒绝（应用没启动？）", "paused": false, "grants": [], "shares": [] },
+                          "device": "TOWER-PC", "status": "app-down", "error": "连接被拒绝（应用没启动？）", "paused": false, "grants": [], "shares": [] },
                         { "id": "s4", "name": "雾隐荒原-demo", "host": "demo-krxuj5-dev.linxiq.com", "url": "https://demo-krxuj5-dev.linxiq.com/", "target": "http://127.0.0.1:5173",
                           "device": "gcp-tw", "status": "paused", "paused": true, "grants": [], "shares": [], "by": { "kind": "cli", "name": "命令行" } },
                         { "id": "s5", "name": "文件系统", "host": "fs-q8w2e1-dev.linxiq.com", "url": "https://fs-q8w2e1-dev.linxiq.com/", "target": "stdio://localhost/3f2a9c0d1e2b4a5c",
                           "device": "MacBook", "status": "online", "paused": false, "grants": [], "shares": [], "by": { "kind": "cli", "name": "命令行" },
                           "recentCalls": { "summary": "最近调用 · 7 天内 46 次请求", "callers": ["Agent「Claude Code」· 刚刚", "连接器「claude.ai」· 1 天前"] } }],
-                    "shared": [{ "id": "x1", "name": "团队看板", "url": "https://board-p2k8sd-dev.linxiq.com/", "device": "wtgeo-pc", "status": "online", "owner": "se***@example.test",
-                        "organizations": [{ "id": "org", "name": "kairos team" }] }] } }),
+                    "shared": [{ "id": "x1", "name": "团队看板", "url": "https://board-p2k8sd-dev.linxiq.com/", "device": "LAB-PC", "status": "online", "owner": "se***@example.test",
+                        "organizations": [{ "id": "org", "name": "示例团队" }] }] } }),
+            "vault" => json!({ "type": "state", "state": "open", "items": 2, "passwordLock": false, "rescueCode": "7KQ2M-X9PDR-4TNWB-HC3ZV-8EYGF-J",
+                "passkeys": [{ "id": "Xk3pQ9zL", "label": "通行密钥 Xk3pQ9" }],
+                "secrets": [{ "id": "s1", "name": "openai", "kind": "api-key", "hosts": ["api.openai.com"], "command": false },
+                    { "id": "s2", "name": "数据库", "kind": "database", "hosts": [], "command": true }],
+                "grants": [{ "secret": "s1", "name": "openai", "agent": "MacBook · Claude Code", "at": 0 }],
+                "handoffs": [{ "id": "h1", "name": "TOWER-PC", "code": "482 913", "at": 0 }],
+                "guard": { "installed": false },
+                "devices": { "confirmed": 6, "pending": [{ "id": "d1", "name": "LAB-PC · Claude Code", "platform": "linux", "role": "client", "agent": true, "code": "305 117", "changed": false }] },
+                "uses": [{ "at": crate::manage::now_ms() - 180_000, "agent": "MacBook · Claude Code", "name": "openai", "mode": "request", "host": "api.openai.com", "device": "DESK-PC", "ok": true },
+                    { "at": crate::manage::now_ms() - 7_200_000, "agent": "MacBook · Codex", "name": "openai", "mode": "request", "host": "example.com", "device": "DESK-PC", "ok": false, "refused": "SECRET_HOST_REFUSED" }] }),
+            "flows" => json!({ "type": "state", "computer": "MacBook",
+                "flows": [
+                    { "id": "f1", "name": "看 GitHub 项目的最新发布", "description": "打开项目的发布页，读出最近几个版本", "sites": ["github.com"], "version": 1, "by": "MacBook",
+                      "params": [{ "name": "repo", "description": "仓库，例如 trycua/cua" }],
+                      "steps": ["打开 https://github.com/{{repo}}/releases", "等页面出现「Releases」", "读页面的文字"] },
+                    { "id": "f2", "name": "查快递", "sites": ["kuaidi.example.com"], "version": 3, "by": "TOWER-PC",
+                      "params": [{ "name": "number", "description": "运单号" }],
+                      "steps": ["打开 https://kuaidi.example.com/", "点「同意」（找不到就跳过）（第一次来时的提示）", "在「运单号」里填 {{number}}", "点「查询」（button）", "等页面出现「物流信息」", "读「物流信息」的文字"] }],
+                "sites": [
+                    { "host": "github.com", "notes": ["公开仓库的页面不用登录就能看"] },
+                    { "host": "xiaohongshu.com", "pace": "human", "notes": ["发布前先给本人看一眼", "登录要扫码"] }],
+                "proposals": [{ "id": "p1", "by": "Claude Code", "kind": "add", "name": "在 12306 查余票", "reason": "每周五都要查回家的票" }] }),
             "conventions" => json!({ "type": "state", "canApprove": true, "computer": "MacBook", "notice": "已保存，会同步到账号里的其他电脑",
                 "entries": [
                     { "id": "a1", "scope": "general", "text": "付款、发布、删除前先问我", "by": "MacBook" },
-                    { "id": "a2", "scope": "task", "text": "小红书依依号 → HOME-PC/Agent·小红书", "by": "MacBook" },
-                    { "id": "a3", "scope": "task", "text": "X 的查询和发帖 → HOME-PC/Edge", "by": "MacBook" },
-                    { "id": "a4", "scope": "computer:HOME-PC", "text": "主力机：短视频、小红书、Unity；RTX 3060", "by": "MacBook" },
-                    { "id": "a5", "scope": "browser:HOME-PC/Edge", "text": "已登录 X、Google（zhipengshu474）", "by": "MacBook" }],
+                    { "id": "a2", "scope": "task", "text": "小红书依依号 → TOWER-PC/Agent·小红书", "by": "MacBook" },
+                    { "id": "a3", "scope": "task", "text": "X 的查询和发帖 → TOWER-PC/Edge", "by": "MacBook" },
+                    { "id": "a4", "scope": "computer:TOWER-PC", "text": "主力机：短视频、小红书、Unity；RTX 3060", "by": "MacBook" },
+                    { "id": "a5", "scope": "browser:TOWER-PC/Edge", "text": "已登录 X、Google", "by": "MacBook" }],
                 "proposals": [
                     { "id": "p1", "by": "Codex", "at": 1, "reason": "用户说以后渲染都放 26 主机", "change": { "kind": "add", "scope": "task", "text": "Blender 渲染、训练 → 26 主机（RTX 4090）" } }] }),
+            "ssh" => json!({ "type": "state", "notice": "已把 DESK-PC 的公钥加到 root@203.0.113.10",
+                "computers": [{ "deviceId": "mac", "name": "MacBook", "platform": "darwin", "self": true }, { "deviceId": "pc", "name": "DESK-PC", "platform": "win32", "self": false }],
+                "prefill": { "request": "r1", "device": "pc", "deviceName": "DESK-PC", "host": "203.0.113.10", "port": 22, "user": "root", "name": "hk-relay", "by": "Codex",
+                    "reason": "用户说以后在 DESK-PC 上直接连中转机" },
+                "publicKey": { "device": "pc", "name": "DESK-PC", "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExample0000 linxiq:DESK-PC" },
+                "result": { "device": "pc", "name": "DESK-PC", "host": "203.0.113.10", "port": 22, "user": "root", "added": true, "made": true, "verified": true,
+                    "fingerprint": "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEfG", "config": "hk-relay" } }),
             "agents" => json!({ "type": "state", "skill": true, "notice": "Codex 已接入。在 Agent 里重新加载 MCP（或重启它）后生效。",
                 "agents": [
                     { "id": "claude-code", "name": "Claude Code", "detected": true, "ready": true, "mcp": { "state": "ours" }, "skills": [{ "state": "ours" }] },
@@ -1955,6 +2011,15 @@ mod ui_preview {
         }
         if page == "conventions" {
             desktop.conventions.line(panel(page));
+        }
+        if page == "flows" {
+            desktop.flows.line(panel(page));
+        }
+        if page == "vault" {
+            desktop.vault.line(panel(page));
+        }
+        if page == "ssh" {
+            desktop.ssh.line(panel(page));
         }
         if page == "workbench" {
             desktop.services.line(panel(page));
@@ -2026,23 +2091,11 @@ mod ui_preview {
             for page in ["devices", "account", "clients", "organizations", "invites", "access", "general", "about"] {
                 render(page, page, dark, 480.0);
             }
-            // 安全增强: off, on with this computer registered and a request waiting, on with this one not registered.
-            render("security-off", "security", dark, 560.0);
-            render_with("security-on", "security", dark, egui::vec2(760.0, 640.0), |desktop| {
-                desktop.manage.line(json!({ "type": "state", "supported": true, "enabled": true, "self": "home",
-                    "key": { "protected": true, "registered": true },
-                    "computers": [{ "deviceId": "home", "name": "HOME-PC", "platform": "win32" }, { "deviceId": "mac", "name": "MacBook", "platform": "darwin" }],
-                    "items": [{ "id": "r1", "action": { "title": "开启设备远程权限", "details": ["DESKTOP-K50EIET", "远程命令", "文件访问"] } }] }));
-            });
-            render_with("security-unregistered", "security", dark, egui::vec2(760.0, 560.0), |desktop| {
-                desktop.manage.line(json!({ "type": "state", "supported": true, "enabled": true, "self": "k50",
-                    "key": { "protected": true, "registered": false, "needsSponsor": true },
-                    "computers": [{ "deviceId": "home", "name": "HOME-PC", "platform": "win32" }], "items": [] }));
-            });
+            render("ssh", "ssh", dark, 900.0);
             // Signed out: the login page, remote commands and files ticked.
             render_with("account-signin", "account", dark, egui::vec2(760.0, 640.0), |desktop| {
-                desktop.account.line(json!({ "type": "init", "signedIn": false, "server": "https://remote.example.test", "name": "HOME-PC",
-                    "methods": { "approvals": true, "passwordReset": true }, "protectAvailable": true }));
+                desktop.account.line(json!({ "type": "init", "signedIn": false, "server": "https://remote.example.test", "name": "TOWER-PC",
+                    "methods": { "passwordReset": true } }));
             });
             render("assist-tall", "assist", dark, 1300.0);
             render_with("assist-narrow", "assist", dark, egui::vec2(560.0, 1300.0), |_| {});
@@ -2053,7 +2106,7 @@ mod ui_preview {
                 desktop.state["status"]["assist"] = json!({ "available": true, "code": "482 913 576", "enabled": true, "sessions": 0 });
                 desktop.state["devices"].as_array_mut().unwrap().insert(0, json!({ "deviceId": "mom", "name": "妈妈的笔记本", "platform": "win32", "online": true,
                     "assist": { "grantId": "g", "permissions": { "mode": "control", "files": true }, "endsAt": now + 100 * 60_000 } }));
-                desktop.state["assistIncoming"] = json!([{ "inviteId": "x", "hostName": "DESKTOP-K50EIET", "from": "second@example.test", "online": true,
+                desktop.state["assistIncoming"] = json!([{ "inviteId": "x", "hostName": "OFFICE-PC", "from": "second@example.test", "online": true,
                     "permissions": { "mode": "control", "files": true, "commands": true, "agents": true }, "redeemBy": now + hour, "sessionMinutes": 60 }]);
             };
             render_with("devices-assist", "devices", dark, egui::vec2(760.0, 640.0), assisting);
@@ -2061,17 +2114,26 @@ mod ui_preview {
             render_with("devices-assist-narrow", "devices", dark, egui::vec2(560.0, 640.0), assisting);
             // Signed in to no account: a guest, who can still help and be helped.
             render_with("devices-guest", "devices", dark, egui::vec2(760.0, 480.0), |desktop| {
-                desktop.state["status"] = json!({ "name": "HOME-PC", "configured": false, "guest": true, "online": true,
+                desktop.state["status"] = json!({ "name": "TOWER-PC", "configured": false, "guest": true, "online": true,
                     "assist": { "available": true, "code": "482 913 576", "enabled": true, "sessions": 0 } });
                 desktop.state["devices"] = json!([]);
             });
-            for page in ["clients", "organizations", "browsers", "agents", "conventions"] {
+            for page in ["clients", "organizations", "browsers", "agents", "conventions", "flows"] {
                 render(&format!("{page}-tall"), page, dark, 900.0);
             }
             // 服务 on the home page: cards, sharing open on one, the publish form.
             render_with("workbench", "workbench", dark, egui::vec2(1000.0, 1000.0), |_| {});
             render_with("workbench-share", "workbench", dark, egui::vec2(1000.0, 1100.0), |desktop| desktop.services.preview_open("s1", true));
             render_with("workbench-narrow", "workbench", dark, egui::vec2(560.0, 1200.0), |_| {});
+            render_with("vault-off", "vault", dark, egui::vec2(820.0, 520.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "off", "canEnable": true })));
+            render_with("vault-locked", "vault", dark, egui::vec2(820.0, 520.0), |desktop| { desktop.vault.line(json!({ "type": "state", "state": "locked", "error": "打不开：密码或救援码不对" })); desktop.vault.preview_rescue() });
+            render_with("vault-open", "vault", dark, egui::vec2(820.0, 2500.0), |_| {});
+            render_with("vault-rotate", "vault", dark, egui::vec2(820.0, 900.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "open", "items": 2, "passwordLock": true,
+                "rotation": { "removed": 1, "recipients": ["DESK-PC", "TOWER-PC"], "refused": [{ "name": "MacBook", "why": "removed" }, { "name": "未知电脑 7f3a90c2", "why": "unverified" }] }, "passkeys": [] })));
+            render_with("vault-off-closed", "vault", dark, egui::vec2(820.0, 420.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "off", "canEnable": false, "closedUnverified": true })));
+            render_with("vault-locked-asked", "vault", dark, egui::vec2(820.0, 640.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "locked", "asked": { "code": "482 913", "at": 0 }, "myCode": "771 024" })));
+            render_with("vault-locked-passkey", "vault", dark, egui::vec2(820.0, 560.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "locked", "passkeys": [{ "id": "Xk3pQ9zL" }] })));
+            render_with("conventions-edit", "conventions", dark, egui::vec2(820.0, 900.0), |desktop| desktop.conventions.preview_edit("a2", "小红书依依号 → TOWER-PC/Agent·小红书，发布前先给我看一眼"));
             render_with("permissions", "permissions", dark, egui::vec2(820.0, 1500.0), |_| {});
             render_with("permissions-narrow", "permissions", dark, egui::vec2(820.0, 1000.0), |desktop| desktop.manage.preview_narrow("muse"));
             render_with("workbench-mcp", "workbench", dark, egui::vec2(1000.0, 1100.0), |desktop| desktop.services.preview_command());

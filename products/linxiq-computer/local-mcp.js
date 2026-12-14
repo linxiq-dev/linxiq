@@ -26,14 +26,25 @@ import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { agentFromClient } from './agent-names.js'
 import { checkProblem } from './agent-jev.js'
 import { systemLine } from './system-info.js'
+import { problemsLine } from './problems.js'
 import { SERVICES_TOOL } from './services-tool.js'
 import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
 
 const DISCOVERY_TTL_MS = 30_000
+/** What one link_files read or write request takes (computer/operations.js on the computer). */
+const FILE_PIECE_BYTES = 1_048_576
+/** The bytes a write's data makes: base64 decoded without decoding it, utf8 as it is. */
+function writeBytes(data, encoding) {
+  if (encoding !== 'base64') return Buffer.byteLength(data)
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
+  return Math.floor(data.replace(/\s/g, '').length * 3 / 4) - padding
+}
 /** The first tool list without a saved one: how long to wait for the devices before answering with what is known. */
 const FIRST_LIST_WAIT_MS = 5_000
-/** How long the list waits for one device's tools before keeping the ones it offered last time. */
+/** How long one device's tool list may take, answered behind the list when it is late (LOOKUP_BUDGET_MS). */
 const TOOLS_TIMEOUT_MS = 6_000
+/** How long link_devices waits for the devices in all: those slower keep what they said last time until they answer. */
+const LOOKUP_BUDGET_MS = 1_500
 /** Never ask the Server for the device list more often than this, even when asked to refresh (it rate-limits). */
 const LOOKUP_GAP_MS = 5_000
 /** link_services' device for the computer the Agent itself runs on. */
@@ -51,22 +62,69 @@ const BROWSER_FALLBACK = { name: 'browser', description: 'Operate this browser t
   inputSchema: { type: 'object', properties: { session: { type: 'string' }, action: { type: 'string' }, url: { type: 'string' } }, required: ['session', 'action'] } }
 const CONVENTIONS = `${PREFIX}conventions`
 const CONVENTIONS_TOOL = { name: CONVENTIONS,
-  description: 'The usage conventions of this linxiq account (使用约定): which computer or browser to use for which task, what each computer is for, the person\'s general preferences. link_devices shows the main ones; read gives all, with IDs and the proposals waiting. Follow them; what your user says now goes first, and then propose updating the convention. propose suggests a change (add: scope and text; edit: id and the new text; remove: id) only when your user states a habit or preference (以后…都…), with reason; the person approves it (Touch ID on a Mac, Windows Hello on Windows) — it takes effect only then. Never put passwords, codes, keys or card numbers in a convention. scope: general (preferences), task (which task goes where), computer:<computer>, browser:<computer>/<browser>.',
+  description: 'The account notebook of this linxiq account (账号记事本, which the usage conventions 使用约定 are part of): what the person wants all their AIs to know — general preferences, which computer or browser to use for which task, what each computer is for, and their servers (address, port, user name, what each is for: use them with your own ssh; the notebook never holds a password or key). link_devices shows the main entries; read gives all, with IDs and the proposals waiting. Follow them; what your user says now goes first, and then propose updating the entry. propose suggests a change (add: scope and text; edit: id and the new text; remove: id) when your user states a habit or preference (以后…都…) or asks you to note something (a server, for example), with reason; the person is asked at once on their account and allows it on the web (the 权限 page opens in their browser) — it takes effect only then. Never put passwords, codes, keys or card numbers in it. scope: general (preferences), task (which task goes where), server (one server per entry), computer:<computer>, browser:<computer>/<browser>.',
   inputSchema: { type: 'object', properties: {
     action: { type: 'string', enum: ['read', 'propose'] },
-    scope: { type: 'string', description: 'general | task | computer:<computer> | browser:<computer>/<browser>' },
-    text: { type: 'string', description: 'For propose: the convention, 1–300 characters' },
-    id: { type: 'string', description: 'For propose: the convention to change or remove (from read)' },
-    remove: { type: 'boolean', description: 'For propose: remove the convention id' },
+    scope: { type: 'string', description: 'general | task | server | computer:<computer> | browser:<computer>/<browser>' },
+    text: { type: 'string', description: 'For propose: the entry, 1–1000 characters' },
+    id: { type: 'string', description: 'For propose: the entry to change or remove (from read)' },
+    remove: { type: 'boolean', description: 'For propose: remove the entry id' },
     reason: { type: 'string', description: 'For propose: why, in your user\'s words' } },
+    required: ['action'], additionalProperties: false } }
+const FLOWS = `${PREFIX}flows`
+const FLOWS_TOOL = { name: FLOWS,
+  description: 'The account\'s 做法库 (flow library): browser tasks the person allowed in as flows (fixed steps on named sites, with params) that a browser of the account replays by itself, fast; and site memory (what was learnt about a site: notes, and the pace it wants: human where it watches for bots, fast where it does not). list gives the flows (id, name, sites, params) and the site notes; read gives one flow whole. run replays a flow in a browser (device <computer>/<browser>, params): it answers with what it read, or, when a step fails because the page changed, which step and the page as it is now: do the rest yourself, then propose the fixed flow. draft writes a flow from what you just did in a browser session (device, session, name): your opens, clicks, fills, waits and reads with their elements by label; turn the values that change into params ({{name}} and params), drop what is not needed, then propose it. propose suggests a flow (add: flow; edit: id and the new flow; remove: id) once you have done a task that will be repeated, with reason; the person is shown its steps on their account and allows it on the web, and only then is it in the library. A flow is { name, description?, sites: [host], params?: [{ name, description?, example? }], steps: [{ action: open | click | fill | type | press | hover | check | uncheck | select | scroll | wait | text | value | back | forward | reload | focus | drag, target?: { role?, name?, text?, nth?, exact? }, toTarget?, url?, text?, values?, key?, waitFor?: { text } | { url } | { load: true }, waitMs?, timeoutMs?, note?, optional? }], pace? }: it starts with open, finds elements by role and label as find does (never refs), takes values as {{param}}, acts only on its sites and never runs code. Never write a password, code or key into a flow: make it a param. remember notes a site at once, without asking (host, note; forget drops the notes containing it; pace human or fast, none to clear).',
+  inputSchema: { type: 'object', properties: {
+    action: { type: 'string', enum: ['list', 'read', 'run', 'draft', 'propose', 'remember'] },
+    id: { type: 'string', description: 'For read, run and propose (edit, remove): the flow\'s id or name' },
+    name: { type: 'string', description: 'For draft: the flow\'s name' },
+    device: { type: 'string', description: 'For run: the browser to run it in; for draft: the browser you did the task in (<computer>/<browser>, link_devices lists them)' },
+    session: { type: 'string', description: 'For run: the session (tab) to run it in (default flow); for draft: the session you did the task in' },
+    params: { type: 'object', additionalProperties: { type: 'string' }, description: 'For run: a value for each param of the flow' },
+    flow: { type: 'object', description: 'For propose (add, edit): the flow' },
+    remove: { type: 'boolean', description: 'For propose: remove the flow id' },
+    reason: { type: 'string', description: 'For propose: why, in your user\'s words' },
+    host: { type: 'string', description: 'For remember: the site, a host name (example.com)' },
+    note: { type: 'string', description: 'For remember: what to know about the site, 1–300 characters' },
+    forget: { type: 'string', description: 'For remember: drop the site\'s notes that contain this' },
+    pace: { type: 'string', enum: ['human', 'fast', 'none'], description: 'For run: human or fast instead of the flow\'s and the site memory\'s. For remember: the pace the site wants (none: no longer)' } },
+    required: ['action'], additionalProperties: false } }
+const SECRETS = `${PREFIX}secrets`
+const SECRETS_TOOL = { name: SECRETS,
+  description: 'The secrets in the account\'s vault (API keys, tokens, database passwords the person put in linxiq\'s 保险箱 page): use one without getting it — you never see its value, and never ask your user for one (tell them to add it on the 保险箱 page). list gives them (name, kind, the hosts each may be sent to, whether it may go into commands) from a computer where the vault is open. request makes an HTTP request from that computer with the secret put in where you write {{secret}} (in a header value or the body, not the address), only to its hosts and over https; you get the status, a few headers and the body, with the secret masked. run runs a command there with secrets in its environment ({ "OPENAI_API_KEY": "openai" }), only for secrets the person allowed in commands, where commands are switched on; the output has them masked. The first use of each secret by you waits for the person to allow it on the web (the 权限 page opens in their browser, up to 3 minutes); after that it goes at once until they take it back.',
+  inputSchema: { type: 'object', properties: {
+    action: { type: 'string', enum: ['list', 'request', 'run'] },
+    device: { type: 'string', description: 'The computer to use it on (one where the vault is open; link_devices says which); default: yours, or one that has it open' },
+    secret: { type: 'string', description: 'For request: the secret\'s name or id' },
+    method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'], description: 'For request (default GET)' },
+    url: { type: 'string', description: 'For request: https address on one of the secret\'s hosts' },
+    headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'For request: e.g. { "Authorization": "Bearer {{secret}}" }' },
+    body: { description: 'For request: text or JSON; may contain {{secret}}' },
+    env: { type: 'object', additionalProperties: { type: 'string' }, description: 'For run: environment variable → secret name' },
+    command: { type: 'string', description: 'For run: the shell command (PowerShell on Windows, sh elsewhere)' },
+    cwd: { type: 'string', description: 'For run: working directory' },
+    timeoutMs: { type: 'integer', minimum: 1, maximum: 3600000, description: 'For run (default 30000)' } },
+    required: ['action'], additionalProperties: false } }
+const SSH = `${PREFIX}ssh`
+const SSH_TOOL = { name: SSH,
+  description: 'SSH to the person\'s servers without a password, with linxiq\'s help only once. The account notebook (link_conventions, scope server) lists the servers: address, port, user name, what each is for. A computer of the account reaches a server with its own ssh, git, rsync or scp once its public key is on the server: then use your own shell (`ssh <name>` works where the notebook entry was deployed with a name; run it on the computer itself, or with link_command on that computer). public_key gives a computer\'s public key (made there if it has none). deploy asks the person to put a computer\'s key on a server: linxiq\'s 部署公钥 window opens on this computer, filled in, and the person types the server\'s password there (never you: do not ask for it, and never put it anywhere); it waits up to 3 minutes and says whether it was deployed. With no linxiq on this computer, tell your user to deploy it in linxiq\'s 部署公钥 on any of their computers. Linux and macOS servers.',
+  inputSchema: { type: 'object', properties: {
+    action: { type: 'string', enum: ['public_key', 'deploy'] },
+    device: { type: 'string', description: 'The computer whose key it is (a name from link_devices); for deploy, this computer by default' },
+    host: { type: 'string', description: 'For deploy: the server\'s address (from the notebook)' },
+    port: { type: 'integer', description: 'For deploy: its SSH port, 22 by default' },
+    user: { type: 'string', description: 'For deploy: the user name on the server' },
+    name: { type: 'string', description: 'For deploy: a name to reach it with (`ssh <name>`), e.g. the notebook\'s' },
+    reason: { type: 'string', description: 'For deploy: why, in your user\'s words (shown to the person)' } },
     required: ['action'], additionalProperties: false } }
 const BROWSER_PROFILES = `${PREFIX}browser_profiles`
 const BROWSER_PROFILES_TOOL = { name: BROWSER_PROFILES,
-  description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Each has its own sign-ins (for example a second account of a site) and each Agent works in a window of its own there. list shows them; create makes a new one, named for what it is for (it is not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it. The first sign-in is the person\'s: use link_browser handoff, never ask for a password. Only the person removes an Agent browser (linxiq tray, 浏览器管理), as its sign-ins go with it. Create one only when your user wants a browser or account apart from theirs.',
+  description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Each has its own sign-ins (for example a second account of a site) and each Agent works in a window of its own there. list shows them; create makes a new one, named for what it is for (it is not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it. The first sign-in is the person\'s: use link_browser handoff, never ask for a password. Only the person removes an Agent browser (linxiq tray, 浏览器管理), as its sign-ins go with it. Create one only when your user wants a browser or account apart from theirs. devtools (name) gives the Agent browser\'s DevTools address on the computer you run on, for your own Playwright: chromium.connectOverCDP(url); it starts the browser with a debugging port on loopback (restart true when it runs without one: its windows close and open again). Playwright is fast and leaves automation traces that sites watching for bots see: use it on sites that do not watch, link_browser on the rest.',
   inputSchema: { type: 'object', properties: {
     device: { type: 'string', description: 'The computer (a name from link_devices)' },
-    action: { type: 'string', enum: ['list', 'create'] },
-    name: { type: 'string', description: 'For create: 1–24 characters, what it is for (小红书, 工作)' },
+    action: { type: 'string', enum: ['list', 'create', 'devtools'] },
+    name: { type: 'string', description: 'For create: 1–24 characters, what it is for (小红书, 工作). For devtools: the Agent browser (its name or title).' },
+    restart: { type: 'boolean', description: 'For devtools: start it again with a debugging port when it runs without one (its windows close and open again).' },
     brand: { type: 'string', enum: ['edge', 'chrome'], description: 'For create: Edge by default where it is installed (Chrome needs a one-time setup of about half a minute on that desktop)' } },
     required: ['device', 'action'], additionalProperties: false } }
 /**
@@ -258,7 +316,7 @@ function writeCatalog(file, catalog) {
 export function serveLocalMcp({ controller, version, preview, jev, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, offerTask, masterName, masterId, authorizeDevice, input = process.stdin, output = process.stdout }) {
   const write = message => output.write(JSON.stringify(message) + '\n')
   const cacheFile = controller.home ? join(controller.home, 'mcp-catalog.json') : null
-  let catalog = cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() }, sent = null, inflight = null, lastLookup = 0, lastError = null
+  let catalog = cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() }, sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0
   // Jev on this computer (agent-jev.js) decides whether the tools offer intent and goals; without a control, they do.
   const jevOn = () => { try { return jev ? jev.status().enabled : true } catch { return false } }
   /** The computer to read the conventions from: the Agent's own (masterId) when it is one, else the online one that has the most. */
@@ -267,7 +325,12 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     return computers.find(device => masterId && device.describe?.machineId === masterId && device.describe?.conventions)
       ?? computers.filter(device => device.describe?.conventions).sort((a, b) => (b.describe.conventions.count ?? 0) - (a.describe.conventions.count ?? 0))[0]
   }
-  const signatureOf = listed => [listed, [...catalog.tools].map(([name, entry]) => [name, entry.version, entry.routes])]
+  /** The computer to read the 做法库 from: the Agent's own when it keeps one, else the online one with the most flows. */
+  const flowsSource = devices => {
+    const computers = devices.filter(device => !device.browser && device.online !== false && device.describe?.product === 'linxiq' && !device.assistGrant && device.describe?.flows)
+    return computers.find(device => masterId && device.describe?.machineId === masterId) ?? computers.sort((a, b) => (b.describe.flows.count ?? 0) - (a.describe.flows.count ?? 0))[0]
+  }
+  const signatureOf = listed => [jevOn(), listed, [...catalog.tools].map(([name, entry]) => [name, entry.version, entry.routes])]
   const jevLine = () => {
     const state = jev.status()
     if (state.enabled) return 'Jev 增强：已开启（link_computer 和 link_browser 可用 intent 定位控件、用 goals 交给 Jev 完成子目标）。'
@@ -285,13 +348,22 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   const calls = new Map()
   const operators = new Map()
   let assistant, agentId, clientConversation
+  // A call that names no conversation is the last one's (as its task carries on): calls with and without the id were
+  // two operators on the computer, each told the other was there. One that names it first takes over the calls before.
+  let lastOperator
   function operatorFor(conversation) {
     const id = conversation?.id ?? ''
-    let operator = operators.get(id)
+    let operator = operators.get(id) ?? (id ? undefined : lastOperator)
+    if (!operator && id && operators.has('') && !operators.get('').conversation) {
+      operator = operators.get('')
+      operators.delete('')
+      operators.set(id, operator)
+    }
     if (!operator) {
       operator = { session: `agent-${randomUUID()}`, targets: new Map() }
       operators.set(id, operator)
     }
+    lastOperator = operator
     if (conversation) {
       const { title, goal } = operator.conversation ?? {}
       operator.conversation = { id, title: conversation.title || title, goal: conversation.goal || goal }
@@ -321,17 +393,9 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     return inflight
   }
 
-  async function lookup() {
-    // A device that is online but did not describe itself this time (it just restarted, a slow answer) keeps
-    // what it said last; it is still callable and answers for itself.
-    const known = new Map(catalog.devices.filter(device => !device.browser).map(device => [device.deviceId, device]))
-    const listed = (await controller.devices({ describe: true })).map(device => {
-      if (device.describe) return device
-      return withoutPluginConnectors({ ...device, describe: known.get(device.deviceId)?.describe })
-    })
-    // Computers (the linxiq runtime), and the browsers on each (the linxiq extension, through the computer).
-    const computers = listed.filter(device => device.describe?.product === 'linxiq')
-    const devices = computers.flatMap(computer => [computer, ...(computer.online === false ? [] : (computer.describe.browsers ?? []).map(browser => ({
+  /** A computer and the browsers on it (the linxiq extension, through the computer), each a device of its own. */
+  function expand(computer) {
+    return [computer, ...(computer.online === false ? [] : (computer.describe.browsers ?? []).map(browser => ({
       deviceId: computer.deviceId, name: `${computer.name}/${browser.name}`, platform: 'browser', online: true, browser: browser.id, computer: computer.name,
       ...(browser.agent ? { agent: true, profileName: browser.profileName } : {}),
       describe: { product: 'linxiq-browser', appVersion: browser.version, connectors: [{ type: 'browser', connector: browser.connector, tools: browser.tools ?? ['browser'] }] },
@@ -340,23 +404,71 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       deviceId: computer.deviceId, name: `${computer.name}/${browser.name}`, platform: 'browser', online: true, closed: true, browser: browser.id, computer: computer.name,
       ...(browser.agent ? { agent: true, profileName: browser.profileName } : {}),
       describe: { product: 'linxiq-browser', connectors: [{ type: 'browser', connector: `browser:${browser.id}`, tools: ['browser'] }] },
-    })))])
+    })))]
+  }
+
+  /**
+   * The list waits LOOKUP_BUDGET_MS in all: each computer's tool lists are asked for as soon as it described itself,
+   * and one still connecting (a relay-only network, a link falling back) keeps what it said and offered last time.
+   * Its answers, when they come, are merged in behind and the Agent is told the tools changed.
+   */
+  async function lookup() {
+    const deadline = Date.now() + LOOKUP_BUDGET_MS, mine = ++lookups
+    // A device that is online but did not describe itself this time (it just restarted, a slow answer) keeps
+    // what it said last; it is still callable and answers for itself.
+    const known = new Map(catalog.devices.filter(device => !device.browser).map(device => [device.deviceId, device]))
+    const results = new Map() // device name → [{ connector, offered }] once its lists are in
+    const asked = new Set()
+    let current = null // the devices of the list given, for answers merged in behind
+    const within = promise => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), TOOLS_TIMEOUT_MS).unref?.())])
+    const pending = []
+    const ask = device => {
+      if (device.closed || asked.has(device.name)) return
+      asked.add(device.name)
+      const lists = Promise.all((device.describe.connectors ?? []).flatMap(connector => {
+        const route = connectorFor(device, connector)
+        return route ? [{ connector, route }] : []
+      }).map(async ({ connector, route }) => {
+        try {
+          const { tools: offered } = await within(controller.tools(device.deviceId, route))
+          return { device, connector, route, offered: Array.isArray(offered) ? offered : null }
+        } catch { return { device, connector, route, offered: null } }
+      })).then(found => { results.set(device.name, found); if (current) behind() })
+      pending.push(lists)
+    }
+    let behindTimer = null
+    // Only into the latest list: a newer lookup has the newer answers.
+    const behind = () => { behindTimer ??= setTimeout(() => { behindTimer = null; if (current && mine === lookups) merge(current, results, known) }, 50); behindTimer.unref?.() }
+    const listed = (await controller.devices({ describe: true, describeTimeoutMs: Math.max(250, deadline - Date.now()),
+      onDescribed: described => {
+        if (described.describe?.product !== 'linxiq') return
+        const fresh = expand(described)
+        if (current) {
+          // Late: it takes the place of what it said last time (or joins the list), and its tools follow.
+          current = [...current.filter(device => device.deviceId !== described.deviceId), ...fresh]
+          behind()
+        }
+        for (const device of fresh) ask(device)
+      } })).map(device => device.describe || !known.get(device.deviceId)?.describe ? device : withoutPluginConnectors({ ...device, describe: known.get(device.deviceId).describe }))
+    const devices = listed.filter(device => device.describe?.product === 'linxiq').flatMap(expand)
+    // Those described from memory (and any a controller described without telling as it went) are asked now.
+    for (const device of devices) ask(device)
+    const left = deadline - Date.now()
+    if (left > 0) await Promise.race([Promise.all(pending), new Promise(resolve => setTimeout(resolve, left).unref?.())])
+    current = devices
+    return merge(devices, results, known)
+  }
+
+  /** The catalog from the devices and the tool lists in so far; a device without its lists keeps the tools it had. */
+  function merge(devices, results, known) {
     const tools = new Map()
-    // Every device's tool lists at once, each bounded: a slow device keeps the tools it had last time.
-    const sources = devices.filter(device => !device.closed).flatMap(device => (device.describe.connectors ?? []).flatMap(connector => {
+    const lists = []
+    for (const device of devices.filter(device => !device.closed)) for (const connector of device.describe.connectors ?? []) {
       const route = connectorFor(device, connector)
-      return route ? [{ device, connector, route }] : []
-    }))
-    const lists = await Promise.all(sources.map(async source => {
-      let timer
-      try {
-        const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), TOOLS_TIMEOUT_MS) })
-        const { tools: offered } = await Promise.race([controller.tools(source.device.deviceId, source.route), timeout])
-        return { ...source, offered: Array.isArray(offered) ? offered : null }
-      } catch { return { ...source, offered: null } }
-      finally { clearTimeout(timer) }
-    }))
-    for (const { device, connector, route, offered } of lists) {
+      if (!route) continue
+      const same = item => item.route === route && item.connector.type === connector.type
+      const offered = results.get(device.name)?.find(same)?.offered ?? null
+      lists.push({ device, connector, route, offered })
       if (isPlugin(route)) continue
       if (connector.type === 'computer') {
         device.hudCards = offered
@@ -416,10 +528,13 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     // declaration stays discoverable. Calls still check the selected host and grant.
     const card = catalog.tools.get(SHOW_CARD) ?? {tool: cardDefinition, devices: []}
     return [
-      { name: `${PREFIX}devices`, description: 'List the devices of the linxiq account and the connectors each offers: computer on a linxiq computer, and browser on each of its browsers with the linxiq extension, named <computer>/<browser> (example-pc/Edge). Pass a device name to the other link_* tools.', inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Look again now instead of using the list from the last 30 seconds.' } }, additionalProperties: false } },
+      { name: `${PREFIX}devices`, description: 'List the devices of the linxiq account and the connectors each offers: computer on a linxiq computer, and browser on each of its browsers with the linxiq extension, named <computer>/<browser> (example-pc/Edge). Pass a device name to the other link_* tools.', inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Look again now instead of using the list from the last 30 seconds.' }, email: { type: 'string', description: 'Only while this Agent is not signed in: the email of the person\'s linxiq account. The link to allow the sign-in is mailed there, and they allow it from their mailbox.' } }, additionalProperties: false } },
       ...(controller.assist ? [ASSIST_TOOL] : []),
       ...(controller.browserProfiles ? [BROWSER_PROFILES_TOOL] : []),
       ...(controller.conventions ? [CONVENTIONS_TOOL] : []),
+      ...(controller.flows ? [FLOWS_TOOL] : []),
+      ...(controller.secrets ? [SECRETS_TOOL] : []),
+      ...(controller.ssh ? [SSH_TOOL] : []),
       ...(controller.feedback ? [FEEDBACK_TOOL] : []),
       ...(controller.pluginEvents ? [PLUGIN_EVENTS_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
@@ -481,6 +596,157 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     return controller.resolve(name)
   }
 
+  // What each browser session of this Agent did and is on (by device, browser and session): its site, for the pace the
+  // site memory wants; the elements its snapshots and finds named (ref → role and label); its steps, for draft.
+  const sessions = new Map()
+  const sessionOf = key => { let state = sessions.get(key); if (!state) { sessions.set(key, state = { host: undefined, refs: new Map(), steps: [], skipped: 0 }); if (sessions.size > 50) sessions.delete(sessions.keys().next().value) } return state }
+  let siteMemory = { at: 0, sites: [] }
+  /** The sites the site memory names a pace for (read from the library at most once a minute). */
+  async function sitePaces() {
+    if (!controller.flows || Date.now() - siteMemory.at < 60_000) return siteMemory.sites
+    siteMemory.at = Date.now()
+    try {
+      const source = flowsSource(catalog.devices)
+      if (source) siteMemory.sites = Object.values((await controller.flows(source.deviceId, { action: 'get' }))?.doc?.sites ?? {}).filter(site => site.pace)
+    } catch { /* keep the last */ }
+    return siteMemory.sites
+  }
+  const hostOf = url => { try { const parsed = new URL(url); return /^https?:$/.test(parsed.protocol) ? parsed.hostname.toLowerCase() : undefined } catch { return undefined } }
+  /** The elements a browser answer named: snapshot lines (- role "label" [ref=e7]) and find results. */
+  function learnRefs(state, body) {
+    const changed = body?.changes && typeof body.changes === 'object' ? [...(body.changes.added ?? []), ...(body.changes.changed ?? [])].join('\n') : undefined
+    const texts = [body?.snapshot, changed, ...(body?.reads ?? []).map(read => read.snapshot)].filter(text => typeof text === 'string')
+    for (const text of texts) for (const match of text.matchAll(/^\s*- ([\w-]+) "((?:[^"\\]|\\.)*)" \[ref=(f?\d*e\d+)/gm)) state.refs.set(`@${match[3]}`, { role: match[1], name: match[2].replace(/\\"/g, '"') })
+    for (const found of [...(body?.found ?? []), ...(body?.reads ?? []).flatMap(read => read.found ?? [])]) if (found?.ref && found.name) state.refs.set(found.ref.startsWith('@') ? found.ref : `@${found.ref}`, { role: found.role, name: found.name })
+  }
+  const DRAFTED = new Set(['open', 'click', 'fill', 'form', 'type', 'press', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'text', 'value', 'back', 'forward', 'reload', 'focus', 'drag'])
+  /** A browser step as a flow step: its refs as targets (role and label), or null when it cannot be one. */
+  function draftStep(state, step) {
+    if (!DRAFTED.has(step?.action)) return null
+    const target = ref => { const known = state.refs.get(ref?.startsWith('@') ? ref : `@${ref}`); return known && { ...(known.role && !['text', 'clickable', 'generic'].includes(known.role) ? { role: known.role } : {}), name: known.name } }
+    const out = { action: step.action }
+    const named = value => value && typeof value === 'object' && (value.name || value.text) ? Object.fromEntries(Object.entries(value).filter(([key]) => ['role', 'name', 'text', 'nth', 'exact'].includes(key))) : undefined
+    if (step.ref) { const found = target(step.ref); if (!found) return null; out.target = found }
+    else if (step.target) { const found = named(step.target); if (!found) return null; out.target = found }
+    if (step.toRef) { const found = target(step.toRef); if (!found) return null; out.toTarget = found }
+    else if (step.toTarget) { const found = named(step.toTarget); if (!found) return null; out.toTarget = found }
+    if (step.action === 'form') {
+      // What was typed into a secret field is the person's: those fields stay out of the flow.
+      const fields = Object.entries(step.fields ?? {}).filter(([label, value]) => (typeof value === 'string' || typeof value === 'boolean') && !/密码|口令|password|passcode|验证码|one-time|otp/i.test(label))
+      return fields.length ? { action: 'form', fields: Object.fromEntries(fields) } : null
+    }
+    if (out.target === undefined && ['click', 'fill', 'type', 'hover', 'check', 'uncheck', 'select', 'focus', 'drag', 'value'].includes(step.action)) return null
+    for (const key of ['url', 'text', 'values', 'key', 'waitFor', 'waitMs', 'timeoutMs', 'direction', 'amount', 'clickCount', 'button', 'perKey', 'maxChars']) if (step[key] !== undefined) out[key] = step[key]
+    if (out.waitFor?.selector !== undefined) return null
+    // What was typed into a secret field is the person's: it never goes into a flow (the flow expects them signed in).
+    if ((out.action === 'fill' || out.action === 'type') && /密码|口令|password|passcode|验证码|one-time|otp/i.test(out.target?.name ?? '')) return null
+    return out
+  }
+  /** Before a browser call: the pace the site memory wants, when the call names none (not for a flow: run chose it). */
+  async function paceForCall(target, rest) {
+    if (rest.pace !== undefined || rest.action === 'flow' || typeof rest.session !== 'string') return rest
+    const state = sessionOf(`${target.deviceId}/${target.browser}/${rest.session}`)
+    const opening = rest.action === 'open' ? rest.url : rest.action === 'steps' && rest.steps?.[0]?.action === 'open' ? rest.steps[0].url : undefined
+    const host = hostOf(opening) ?? state.host
+    const site = host && (await sitePaces()).find(entry => host === entry.host || host.endsWith(`.${entry.host}`))
+    return site ? { ...rest, pace: site.pace } : rest
+  }
+  /** After a browser call: where the session is now, the elements it named, and its steps for draft. */
+  function afterBrowserCall(target, rest, result, stateBefore) {
+    if (typeof rest.session !== 'string') return
+    const state = sessionOf(`${target.deviceId}/${target.browser}/${rest.session}`)
+    let body
+    try { body = JSON.parse(result?.content?.find(item => item.type === 'text')?.text ?? '') } catch { return }
+    if (rest.action === 'close') { sessions.delete(`${target.deviceId}/${target.browser}/${rest.session}`); return }
+    if (body?.success !== false && rest.action !== 'flow') {
+      for (const step of rest.action === 'steps' ? (rest.steps ?? []).slice(0, body?.completed ?? rest.steps?.length ?? 0) : [rest]) {
+        const drafted = draftStep(stateBefore, step)
+        if (drafted) state.steps.push(drafted); else if (!['snapshot', 'find', 'screenshot', 'tabs', 'downloads', 'window', 'tools'].includes(step.action)) state.skipped++
+      }
+      if (state.steps.length > 60) state.steps.splice(0, state.steps.length - 60)
+    }
+    const host = hostOf(body?.page?.url)
+    if (host) state.host = host
+    learnRefs(state, body)
+  }
+
+  /** link_secrets: the vault's secrets used on a computer where it is open (vault-secrets.js), never shown. */
+  async function callSecrets(args) {
+    const fail = text => ({ content: [{ type: 'text', text }], isError: true })
+    const { action, device, ...rest } = args
+    if (!['list', 'request', 'run'].includes(action)) return fail('action is list, request or run')
+    const { devices } = await discover().catch(() => catalog)
+    const open = devices.filter(item => !item.browser && item.online !== false && item.describe?.product === 'linxiq' && item.describe?.vault?.open)
+    let target
+    if (device) {
+      target = await resolveDevice(device).catch(() => undefined)
+      if (!target) return fail(`No computer ${device} in this account`)
+    } else target = open.find(item => masterId && item.describe?.machineId === masterId) ?? open[0]
+    if (!target) return fail('The vault is not open on any computer of this account that is online: the person opens it on linxiq\'s 保险箱 page (signing in with the password opens it there).')
+    const reply = await controller.secrets(target.deviceId, { action, ...rest })
+    if (action === 'list') {
+      const lines = reply.secrets?.length ? reply.secrets.map(item => `- ${item.name} (${item.kind}): ${item.hosts.length ? `requests to ${item.hosts.join(', ')}` : 'no hosts'}${item.command ? '; may go into commands' : ''}${item.note ? ` — ${item.note}` : ''}`) : ['(none yet: the person adds them on linxiq\'s 保险箱 page)']
+      return { content: [{ type: 'text', text: `Secrets in the vault, usable on ${reply.device ?? target.name}${reply.commands ? '' : ' (commands are off there: requests only)'}:\n${lines.join('\n')}` }] }
+    }
+    return { content: [{ type: 'text', text: JSON.stringify(reply) }] }
+  }
+
+  /** link_flows: the 做法库 on a computer of the account (flows.js), and a flow run in a browser (its action flow). */
+  async function callFlows(args, signal, context) {
+    const fail = text => ({ content: [{ type: 'text', text }], isError: true })
+    const { action, id, device, session, params, flow, remove, reason, host, note, forget, pace, name: flowName } = args
+    if (!['list', 'read', 'run', 'draft', 'propose', 'remember'].includes(action)) return fail('action is list, read, run, draft, propose or remember')
+    if (action === 'draft') {
+      if (typeof device !== 'string' || !device.includes('/') || typeof session !== 'string') return fail('draft takes device (<computer>/<browser>) and session: the browser session you did the task in')
+      const target = await resolveDevice(device)
+      const state = sessions.get(`${target.deviceId}/${target.browser}/${session}`)
+      if (!state?.steps.length) return fail(`Nothing to draft from: this conversation did nothing in ${device} session ${session} that a flow can repeat (open first, then click, fill and read by refs from a snapshot or find).`)
+      const steps = state.steps.at(0).action === 'open' ? [...state.steps] : [{ action: 'open', url: 'https://' + (state.host ?? 'example.com') + '/' }, ...state.steps]
+      const sites = [...new Set(steps.filter(step => step.action === 'open').map(step => hostOf(step.url)).filter(Boolean).map(name => name.replace(/^www\./, '')))]
+      const draft = { name: String(flowName ?? '').trim().slice(0, 80) || '（起个名字）', sites, params: [], steps }
+      const notes = ['Turn the values that change each time into params: write {{name}} where they go and list them in params ({ name, description }).',
+        'Drop steps that are not needed; add a wait for the text the page shows when a step has done its work; mark a step that is only sometimes needed optional.',
+        ...(state.skipped ? [`${state.skipped} step(s) could not be written (an element without a label, a point on a screenshot, a secret field): add them by hand, or leave them to the person.`] : []),
+        'Then propose it (link_flows propose, with reason). Sign-in and secrets stay with the person: a flow expects them signed in.']
+      return { content: [{ type: 'text', text: `${JSON.stringify(draft, null, 1)}\n\n${notes.join('\n')}` }] }
+    }
+    const { devices } = await discover().catch(() => catalog)
+    const source = flowsSource(devices)
+    if (!source) return fail('No computer of this account that keeps the 做法库 is online (linxiq 0.10.23-rc.16 or later).')
+    if (action === 'remember') {
+      if (typeof host !== 'string' || !host) return fail('remember takes host (example.com) and a note, forget or pace')
+      const { site } = await controller.flows(source.deviceId, { action: 'remember', host, ...(note !== undefined ? { note } : {}), ...(forget !== undefined ? { forget } : {}), ...(pace !== undefined ? { pace: pace === 'none' ? null : pace } : {}) })
+      catalog.at = 0
+      return { content: [{ type: 'text', text: `Remembered for ${site.host}${site.pace ? ` (pace ${site.pace})` : ''}:\n${site.notes.map(text => `- ${text}`).join('\n') || '(no notes)'}` }] }
+    }
+    if (action === 'propose') {
+      const change = remove === true ? { kind: 'remove', id } : id ? { kind: 'edit', id, flow } : { kind: 'add', flow }
+      if (change.kind !== 'remove' && (!flow || typeof flow !== 'object')) return fail('propose takes flow (and id to change one), or id with remove')
+      await controller.flows(source.deviceId, { action: 'propose', change, reason, by: assistant ?? 'Agent' })
+      catalog.at = 0
+      return { content: [{ type: 'text', text: 'Proposed: the person is asked on their account (the web\'s 权限 page opens in their browser), shown each step; it is in the library once they allow it there. Tell your user.' }] }
+    }
+    const { doc, device: from } = await controller.flows(source.deviceId, { action: 'get' })
+    const live = Object.values(doc?.flows ?? {}).filter(entry => !entry.deleted)
+    if (action === 'list') {
+      const sites = Object.values(doc?.sites ?? {}), waiting = Object.values(doc?.proposals ?? {})
+      const lines = [`做法库 from ${from ?? source.name} (${live.length} flows):`,
+        ...live.map(entry => `- [${entry.id}] ${entry.flow.name} (${entry.flow.sites.join(', ')})${entry.flow.params.length ? ` params: ${entry.flow.params.map(param => param.description ? `${param.name} (${param.description})` : param.name).join(', ')}` : ''}${entry.flow.description ? ` — ${entry.flow.description}` : ''}`),
+        ...(sites.length ? ['Site memory:', ...sites.map(site => `- ${site.host}${site.pace ? ` [pace ${site.pace}]` : ''}: ${site.notes.join('; ') || '(no notes)'}`)] : []),
+        ...(waiting.length ? [`Waiting for the person: ${waiting.map(item => `(${item.change.kind}) ${item.change.flow?.name ?? item.change.id} — ${item.by}`).join('; ')}`] : [])]
+      return { content: [{ type: 'text', text: lines.join('\n') }] }
+    }
+    const key = String(id ?? '').trim().toLowerCase()
+    const entry = live.find(item => item.id === id) ?? live.find(item => item.flow.name.toLowerCase() === key)
+    if (!entry) return fail(`No flow ${id ?? ''} in the 做法库 (${FLOWS} list gives them).`)
+    if (action === 'read') return { content: [{ type: 'text', text: `[${entry.id}] version ${entry.version}, by ${entry.by ?? ''}:\n${JSON.stringify(entry.flow, null, 1)}` }] }
+    if (typeof device !== 'string' || !device.includes('/')) return fail('run takes device: a browser of the account, <computer>/<browser> (link_devices lists them)')
+    // The pace: the call's, else the flow's, else what the site memory says of its sites (human where any wants it).
+    const wanted = Object.values(doc?.sites ?? {}).filter(site => entry.flow.sites.some(name => name === site.host || name.endsWith(`.${site.host}`) || site.host.endsWith(`.${name}`))).map(site => site.pace)
+    const chosen = (pace === 'human' || pace === 'fast' ? pace : undefined) ?? entry.flow.pace ?? (wanted.includes('human') ? 'human' : wanted.length && wanted.every(value => value === 'fast') ? 'fast' : undefined)
+    return callTool(`${PREFIX}browser`, { device, session: session ?? 'flow', action: 'flow', flow: entry.flow, params: params ?? {}, ...(chosen ? { pace: chosen } : {}), task: `做法库：${entry.flow.name}`.slice(0, 80) }, signal, context)
+  }
+
   async function callTool(name, args = {}, signal, context) {
     if (name === PREVIEW && preview) {
       if (typeof args.device !== 'string' || !args.device) throw new Error('请指定要预览的电脑')
@@ -525,7 +791,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       // A list that could not be fetched now is not "all offline": say why, and show the old list only as last seen.
       failure ??= lastError && Date.now() - catalog.at >= DISCOVERY_TTL_MS ? lastError : undefined
       // Not signed in: a link the person allows in a browser (main.mjs signInHelp), not an error to retry.
-      if (failure?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp) return { content: [{ type: 'text', text: await controller.signInHelp() }], isError: true }
+      if (failure?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp) return { content: [{ type: 'text', text: await controller.signInHelp({ email: args.email }) }], isError: true }
       if (failure) {
         const seen = devices.map(device => `${device.name} (${device.platform}): ${(device.describe?.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`)
         return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\nLast seen (whether they are online now is unknown):\n${seen.join('\n')}` : ''}` }], isError: true }
@@ -540,16 +806,20 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
           const uses = purpose[`${device.browser ? 'browser' : 'computer'}:${device.name}`] ?? []
           // Web services published from this computer (the service workbench): open only signed in to linxiq.
           const published = !device.browser && Array.isArray(device.describe.services) ? device.describe.services : []
-          return [line, ...(system ? [`  system: ${system}`] : []), ...uses.map(use => `  用途：${use}`),
+          // What its owner has to fix first (problems.js): tell the user, an Agent cannot do it.
+          const problems = !device.browser && problemsLine(device.describe.problems)
+          return [line, ...(system ? [`  system: ${system}`] : []), ...(problems ? [problems] : []), ...uses.map(use => `  用途：${use}`),
             ...published.map(service => `  service: ${service.name} → ${service.url} (${service.status})`)].join('\n')
         }).join('\n')
         : 'No linxiq device is online in this account.'
-      const conventionsText = brief && (brief.text || brief.pending) ? [`\n使用约定 (usage conventions, from ${source.name}; follow them, what your user says now goes first):`,
+      const library = flowsSource(devices)?.describe?.flows
+      const flowsText = library?.count ? `\n做法库 (the account's flows, ${library.count}; ${FLOWS} list, then run instead of doing them step by step): ${library.flows.map(item => `${item.name} (${item.sites.join(', ')})`).join('; ')}` : ''
+      const conventionsText = brief && (brief.text || brief.pending) ? [`\n账号记事本 (the account notebook, from ${source.name}; follow it, what your user says now goes first):`,
         ...(brief.text ? [brief.text] : []), ...(brief.more ? [`(${brief.more} more: ${CONVENTIONS} read)`] : []),
-        ...(brief.pending ? [`${brief.pending} proposal(s) wait for the person to approve (linxiq 使用约定).`] : [])].join('\n') : ''
+        ...(brief.pending ? [`${brief.pending} proposal(s) wait for the person to allow on the web (权限).`] : [])].join('\n') : ''
       // Jev may have been turned on or off here since the tools were listed.
       toolsChanged()
-      return { content: [{ type: 'text', text: `${text}${conventionsText}${jev ? `\n${jevLine()}` : ''}` }] }
+      return { content: [{ type: 'text', text: `${text}${conventionsText}${flowsText}${jev ? `\n${jevLine()}` : ''}` }] }
     }
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
     if (name === PLUGIN_EVENTS && controller.pluginEvents) {
@@ -592,39 +862,68 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       }
       return { content: [{ type: 'text', text: JSON.stringify({ device: computer.name, device_id: computer.deviceId, idle: events.length === 0, count: events.length, events }) }] }
     }
+    if (name === SSH && controller.ssh) {
+      const { action, device, host, port, user, name: alias, reason } = args
+      if (action === 'public_key') {
+        if (typeof device !== 'string' || !device) return { content: [{ type: 'text', text: 'public_key needs device (a computer from link_devices)' }], isError: true }
+        const target = await resolveDevice(device)
+        const key = await controller.ssh(target.deviceId, { action: 'publicKey' })
+        return { content: [{ type: 'text', text: `${target.name}'s public key${key.made ? ' (just made)' : ''}:\n${key.publicKey}` }] }
+      }
+      if (action !== 'deploy') return { content: [{ type: 'text', text: 'action is public_key or deploy' }], isError: true }
+      if (!controller.sshDeployHere) return { content: [{ type: 'text', text: 'No linxiq runs on this computer to ask the person: tell your user to deploy the key in linxiq\'s 部署公钥 on any of their computers.' }], isError: true }
+      const reply = await controller.sshDeployHere({ ...(device ? { device } : {}), host, port, user, ...(alias ? { name: alias } : {}), reason, by: assistant ?? 'Agent' })
+      if (!reply) return { content: [{ type: 'text', text: 'No linxiq runs on this computer to ask the person: tell your user to deploy the key in linxiq\'s 部署公钥 on any of their computers.' }], isError: true }
+      const text = reply.deployed
+        ? `Deployed: ${reply.added ? 'the key was added' : 'the key was there already'}${reply.config ? `; \`ssh ${reply.config}\` reaches it` : ''}${reply.verified ? ' (the key signed in)' : reply.note ? ` (${reply.note})` : ''}. Host key ${reply.fingerprint}.`
+        : 'Not deployed within 3 minutes (the person did not type the password, or closed the window). Tell your user; they can do it in linxiq\'s 部署公钥 at any time.'
+      return { content: [{ type: 'text', text }] }
+    }
+    if (name === FLOWS && controller.flows) return callFlows(args, signal, context)
+    if (name === SECRETS && controller.secrets) return callSecrets(args)
     if (name === CONVENTIONS && controller.conventions) {
       const { action, scope, text, id, remove, reason } = args
       if (action !== 'read' && action !== 'propose') return { content: [{ type: 'text', text: 'action is read or propose' }], isError: true }
       const { devices } = await discover().catch(() => catalog)
       const source = conventionsSource(devices)
       if (action === 'read') {
-        if (!source) return { content: [{ type: 'text', text: 'No computer of this account is online to read the conventions from.' }], isError: true }
+        if (!source) return { content: [{ type: 'text', text: 'No computer of this account is online to read the notebook from.' }], isError: true }
         const { doc, device: from } = await controller.conventions(source.deviceId, { action: 'get' })
         const live = Object.values(doc?.entries ?? {}).filter(entry => !entry.deleted)
         const proposals = Object.values(doc?.proposals ?? {})
-        const lines = [`使用约定 from ${from ?? source.name} (${live.length}):`, ...live.map(entry => `- [${entry.id}] ${entry.scope}: ${entry.text}`),
+        const lines = [`账号记事本 from ${from ?? source.name} (${live.length}):`, ...live.map(entry => `- [${entry.id}] ${entry.scope}: ${entry.text}`),
           ...(proposals.length ? ['Waiting for the person:', ...proposals.map(item => `- (${item.change.kind}) ${item.change.scope ?? ''}: ${item.change.text ?? item.change.id} — ${item.by}`)] : [])]
         return { content: [{ type: 'text', text: lines.join('\n') }] }
       }
       const change = remove === true ? { kind: 'remove', id } : id ? { kind: 'edit', id, ...(scope ? { scope } : {}), ...(text !== undefined ? { text } : {}) } : { kind: 'add', scope, text }
       const asked = { change, reason, by: assistant ?? 'Agent' }
-      // The person's linxiq on this computer first: where it can approve, the person is asked right now.
+      // The person's linxiq on this computer first (it asks them on the account at once), else an online computer of the account.
       let reply = await controller.proposeHere?.(asked).catch(error => { if (error?.code === 'SECRET_LIKE' || error?.code === 'INVALID_ARGUMENT') throw error; return null })
       if (!reply) {
         if (!source) return { content: [{ type: 'text', text: 'No computer of this account is online to take the proposal.' }], isError: true }
         reply = await controller.conventions(source.deviceId, { action: 'propose', ...asked })
       }
       catalog.at = 0
-      const textOut = reply?.outcome === 'approved' ? `The person approved it; the convention is in effect: ${reply.entry?.scope}: ${reply.entry?.text}`
-        : `Proposed; it takes effect when the person approves it (linxiq 使用约定${reply?.note ? `; ${reply.note}` : ''}). Tell your user.`
+      const textOut = reply?.outcome === 'approved' ? `The person approved it; the entry is in effect: ${reply.entry?.scope}: ${reply.entry?.text}`
+        : `Proposed; the person is asked on their account (the web's 权限 page opens in their browser) and it takes effect once they allow it there. Tell your user.`
       return { content: [{ type: 'text', text: textOut }] }
     }
     if (name === BROWSER_PROFILES && controller.browserProfiles) {
       const { device, action, name: profileName, brand } = args
       if (typeof device !== 'string' || !device || device.includes('/')) return { content: [{ type: 'text', text: 'device is a computer of the account (link_devices lists them), not a browser' }], isError: true }
-      if (action !== 'list' && action !== 'create') return { content: [{ type: 'text', text: 'action is list or create' }], isError: true }
+      if (!['list', 'create', 'devtools'].includes(action)) return { content: [{ type: 'text', text: 'action is list, create or devtools' }], isError: true }
       const computer = await controller.resolve(device)
       await authorizeDevice?.(computer, signal)
+      if (action === 'devtools') {
+        // A loopback address: only a program on that computer reaches it, so only the computer this Agent runs on.
+        const here = await hereDevice(signal).catch(() => undefined)
+        if (!here || here.deviceId !== computer.deviceId) return { content: [{ type: 'text', text: `devtools gives an address on the computer itself: only an Agent running on ${computer.name} can use it. On another computer, use link_browser (evaluate runs scripts there).` }], isError: true }
+        const { devtools } = await controller.browserProfiles(computer.deviceId, { action, name: profileName, ...(args.restart === true ? { restart: true } : {}) })
+        catalog.at = 0
+        return { content: [{ type: 'text', text: [`${computer.name}/${devtools.title}: DevTools at ${devtools.url}${devtools.restarted ? ' (started again with a debugging port)' : ''}.`,
+          `Playwright on this computer: const browser = await chromium.connectOverCDP('${devtools.url}'); const context = browser.contexts()[0]; then context.newPage() or context.pages().`,
+          'Leave the browser open when done (browser.close() would quit it): disconnect by ending your script. Its sign-ins are the Agent browser\'s; never ask for passwords.'].join('\n') }] }
+      }
       const reply = await controller.browserProfiles(computer.deviceId, action === 'create' ? { action, name: profileName, ...(brand ? { brand } : {}) } : { action })
       catalog.at = 0
       const listed = action === 'create' ? [reply.created] : reply.browsers ?? []
@@ -650,8 +949,15 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     // A known tool goes ahead without the list (it may be unavailable for a moment); the device answers for itself.
     if (!entry && Object.hasOwn(CONNECTOR_OF, toolName)) entry = { connector: CONNECTOR_OF[toolName], devices: [] }
     if (!entry && !catalog.rejected?.has(toolName)) return { content: [{ type: 'text', text: `No online device offers ${toolName}.` }], isError: true }
-    const { device, task, conversation, plannedApps, ...rest } = args
+    const { device, task, conversation, plannedApps, ...given } = args
+    let rest = given
+    const operator = operatorFor(conversationInfo(conversation) ?? conversationInfo(context) ?? clientConversation)
+    if (typeof task === 'string' && task.trim()) operator.task = task.trim().slice(0, 80)
     if (typeof device !== 'string' || !device) return { content: [{ type: 'text', text: `device is required: ${entry?.devices.join(', ') ?? ''}` }], isError: true }
+    // A write over the 1 MiB a request takes is refused here, before its data goes anywhere (it went all the way to be refused).
+    if (toolName === 'files' && rest.action === 'write' && typeof rest.data === 'string' && writeBytes(rest.data, rest.encoding) > FILE_PIECE_BYTES) {
+      return { content: [{ type: 'text', text: `This write is ${writeBytes(rest.data, rest.encoding)} bytes, more than the 1 MiB (1048576 bytes) one request takes: write the file in pieces of at most 1 MiB, append: true after the first. Nothing was sent.` }], isError: true }
+    }
     const target = toolName === 'services' && HERE.has(device.trim().toLowerCase()) && controller.here ? await hereDevice(signal) : await resolveDevice(device)
     await authorizeDevice?.(target.browser ? (catalog.devices.find(d => !d.browser && d.deviceId === target.deviceId) ?? target) : target, signal)
     if (!entry || entry.routes) {
@@ -665,8 +971,6 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       return controller.call(target.deviceId, connector, toolName, rest, { signal })
     }
     if (Boolean(target.browser) !== (entry.connector === 'browser')) throw new Error(`${target.name ?? device} does not offer ${toolName}.`)
-    const operator = operatorFor(conversationInfo(conversation) ?? conversationInfo(context) ?? clientConversation)
-    if (typeof task === 'string' && task.trim()) operator.task = task.trim().slice(0, 80)
     // A tool the device does not offer (commands and files are off until its owner switches them on in the tray).
     const known = target.browser ? target : catalog.devices.find(row => row.deviceId === target.deviceId && !row.browser)
     if (toolName === SHOW_CARD && (rest.tree || rest.treePatch || rest.catalog || rest.inspect) && known?.describe && known.describe.taskUiVersion !== 1) {
@@ -723,8 +1027,16 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       }
       // Notify the master before waiting: the person there may answer this very call.
       const waitForTask = toolName === SHOW_CARD && (rest.tree !== undefined || rest.treePatch !== undefined) && rest.wait > 0
+      // A browser: the pace the site memory wants (when the call names none); what it did, for link_flows draft.
+      let stateBefore
+      if (toolName === 'browser' && target.browser) {
+        rest = await paceForCall(target, rest)
+        const known = typeof rest.session === 'string' ? sessions.get(`${target.deviceId}/${target.browser}/${rest.session}`) : undefined
+        stateBefore = { refs: new Map(known?.refs ?? []) }
+      }
       const input = waitForTask ? { ...rest, wait: 0 } : rest
       const result = await callAgentTool({ toolName, args: input, target, invoke, openJevSettings, signal })
+      if (stateBefore && !result.isError) { try { afterBrowserCall(target, rest, result, stateBefore) } catch { /* the answer goes back as it is */ } }
       operation?.finish(signal.aborted ? 'cancelled' : result.isError ? 'failed' : 'returned')
       const content = compactResult(result.content)
       if (target.hereNote) { content.unshift({ type: 'text', text: target.hereNote }); delete target.hereNote }
@@ -777,7 +1089,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         clientConversation = conversationInfo(params._meta?.['linxiq.com/conversation'])
         // Jev may come on now (a key the service accepts, agent-jev.js): the tools then offer intent and goals.
         if (jev) void jev.check().then(toolsChanged, () => {})
-        const instructions = 'linxiq: operate the computers and browsers of your account. Call link_devices first: it also gives what each computer is and the account\'s usage conventions (使用约定) — which computer or browser for which task and the person\'s preferences; follow them. The linxiq skill, when installed, has the full guide.'
+        const instructions = 'linxiq: operate the computers and browsers of your account. Call link_devices first: it also gives what each computer is and the account notebook (账号记事本, with the usage conventions) — which computer or browser for which task, the person\'s preferences and their servers; follow it. The linxiq skill, when installed, has the full guide.'
           + (controller.assist ? ' To help someone else, link_assist connects once with the device code and password (or the assist code) the user gives you.' : '')
           + (preview ? ` 开始桌面操作前调用 link_preview：返回本地预览地址时，${agentId === 'codex' ? '用 Codex 桌面端的内置浏览器' : '在你自己的浏览器面板里'}打开并复用同一个标签页，否则把链接给用户。` : '')
         return write({ jsonrpc: '2.0', id, result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : MCP_PROTOCOL_VERSION, capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'linxiq', version }, instructions } })
@@ -819,6 +1131,9 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   const discoveryWatch = setInterval(() => { if (sent !== null) void discover(true).catch(() => {}) }, DISCOVERY_TTL_MS)
   discoveryWatch.unref?.()
   const lines = createInterface({ input, crlfDelay: Infinity })
+  // The Agent went (its end of the pipe closed): what is still written is dropped, not an error that ends this process.
+  lines.on('error', () => {})
+  output.on?.('error', () => {})
   lines.on('line', line => {
     if (!line.trim()) return
     let message

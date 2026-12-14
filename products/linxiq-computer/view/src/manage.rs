@@ -1,6 +1,6 @@
 //! The account inside the device panel (products/linxiq-computer/account-manage.js): its devices with the clients
-//! signed in on each, organizations, signup invites and 安全增强. A change a Server wants the account session for asks
-//! for the account password here, then runs.
+//! signed in on each, organizations, signup invites and 权限. A change a Server wants the account session for asks
+//! for the account password here, then runs. What waits for the person is allowed on the web, not here.
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette, Tone};
 use crate::stream::emit;
 use egui::{Align, Color32, Layout, RichText, Ui};
@@ -33,9 +33,6 @@ pub struct Manage {
     tab: &'static str,
     state: Option<Value>,
     password: String,
-    approval_password: String,
-    recovery_code: String,
-    device_code: String,
     /// The account's email, asked with the password on a computer that does not know it.
     account: String,
     name: String,
@@ -52,8 +49,8 @@ pub struct Manage {
 
 impl Manage {
     pub fn new(tab: &'static str) -> Self {
-        Self { tab, state: None, password: String::new(), approval_password: String::new(), recovery_code: String::new(),
-            device_code: String::new(), account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None, narrow: None, goto: None }
+        Self { tab, state: None, password: String::new(),
+            account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None, narrow: None, goto: None }
     }
 
     pub fn line(&mut self, message: Value) {
@@ -81,7 +78,6 @@ impl Manage {
             match self.tab {
                 "clients" => self.clients(ui, &state, busy),
                 "organizations" => self.organizations(ui, &state, busy),
-                "security" => self.security(ui, &state, busy),
                 "permissions" => self.permissions(ui, &state, busy),
                 _ => self.invites(ui, &state, busy),
             }
@@ -138,7 +134,6 @@ impl Manage {
         let organizations = state["organizations"].as_array().cloned().unwrap_or_default();
         let choices: Vec<(String, String)> = organizations.iter().map(|org| (text(org, "id").to_owned(), text(org, "name").to_owned())).collect();
         self.heading(ui, &format!("{} 台设备 · {} 个客户端", state["deviceCount"].as_u64().unwrap_or(0), state["clientCount"].as_u64().unwrap_or(0)), busy);
-        self.admit(ui, busy);
         if devices.is_empty() {
             ui.label(RichText::new("账号里还没有设备。").weak());
         }
@@ -213,146 +208,6 @@ impl Manage {
                 }
             });
             ui.add_space(10.0);
-        }
-    }
-
-    /// 批准新设备: the code a new computer or server shows while it signs in (`linxiq login`).
-    fn admit(&mut self, ui: &mut Ui, busy: bool) {
-        ui.horizontal_wrapped(|ui| {
-            panel::field(ui, &mut self.device_code, "新设备显示的确认码", 170.0, false, !busy);
-            if panel::link_action(ui, "批准设备加入", ActionTone::Primary, !busy && !self.device_code.trim().is_empty()).clicked() {
-                let code = std::mem::take(&mut self.device_code);
-                self.send(json!({ "type": "admitDevice", "code": code }));
-            }
-        });
-        ui.add_space(8.0);
-    }
-
-    /// 安全增强: off by default. On, changes that widen access need Windows Hello or Touch ID on a registered computer;
-    /// turning something off, revoking or removing never does.
-    fn security(&mut self, ui: &mut Ui, state: &Value, busy: bool) {
-        let colors = Palette::get(ui);
-        // 用触控 ID / 用 Windows Hello, a space after the Latin letters (要用触控 ID 确认).
-        let hello = if cfg!(target_os = "macos") { "用触控 ID " } else { "用 Windows Hello " };
-        if state["supported"] != true {
-            panel::card(ui, false, |ui| {
-                ui.label("安全增强要在 Mac 或 Windows 上的灵栖里打开和使用。");
-            });
-            return;
-        }
-        let enabled = state["enabled"] == true;
-        let key = &state["key"];
-        let registered = key["registered"] == true;
-        panel::card(ui, enabled, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-                panel::paint_icon(ui, Icon::Lock, rect.center(), if enabled { colors.accent } else { colors.muted });
-                ui.label(RichText::new("安全增强").color(colors.ink).size(15.0).strong());
-                panel::chip(ui, if enabled { "已打开" } else { "未打开" }, if enabled { Tone::Success } else { Tone::Neutral });
-            });
-            ui.add_space(4.0);
-            ui.label(RichText::new(format!("{}开启终端、文件、分享和新设备等操作要{hello}确认。", if enabled { "" } else { "打开后，" })).weak());
-            ui.add_space(6.0);
-            if !enabled {
-                ui.horizontal_wrapped(|ui| {
-                    panel::field(ui, &mut self.approval_password, "灵栖账号密码", 180.0, true, !busy);
-                    if panel::device_action(ui, Icon::Lock, "打开安全增强", ActionTone::Primary, !busy && !self.approval_password.is_empty()).clicked() {
-                        let password = std::mem::take(&mut self.approval_password);
-                        self.send(json!({ "type": "enable", "password": password }));
-                    }
-                });
-                return;
-            }
-            // The computers that confirm.
-            let computers = state["computers"].as_array().cloned().unwrap_or_default();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("确认设备").weak());
-                for computer in &computers {
-                    let own = computer["deviceId"] == state["self"];
-                    panel::chip(ui, &format!("{}{}", text(computer, "name"), if own { "（本机）" } else { "" }), if own { Tone::Accent } else { Tone::Neutral });
-                }
-                if computers.is_empty() {
-                    ui.label(RichText::new("没有在线的确认设备").color(colors.warning));
-                }
-            });
-            if !registered {
-                ui.add_space(4.0);
-                self.register(ui, key, state["email"].is_string(), busy);
-            }
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if self.confirm.as_deref() == Some("disable") {
-                    if panel::link_action(ui, "确认关闭", ActionTone::Destructive, !busy).clicked() {
-                        self.confirm = None;
-                        self.send(json!({ "type": "disable" }));
-                    }
-                    if panel::link_action(ui, "取消", ActionTone::Secondary, true).clicked() {
-                        self.confirm = None;
-                    }
-                    ui.label(RichText::new(if registered { format!("要{hello}确认") } else { "要在已登记的电脑上批准".to_owned() }).weak());
-                } else if panel::link_action(ui, "关闭安全增强", ActionTone::Secondary, !busy).clicked() {
-                    self.confirm = Some("disable".into());
-                }
-            });
-        });
-        if !enabled || !registered {
-            return;
-        }
-        // Requests this computer confirms: from the web, another computer, an Agent.
-        panel::section(ui, "待批准的请求");
-        let items = state["items"].as_array().cloned().unwrap_or_default();
-        panel::card(ui, false, |ui| {
-            if items.is_empty() {
-                ui.label(RichText::new("现在没有待批准的请求。").weak());
-            }
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 { divider(ui); }
-                ui.label(RichText::new(text(&item["action"], "title")).strong());
-                let details: Vec<&str> = item["action"]["details"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                if !details.is_empty() {
-                    ui.label(RichText::new(details.join(" · ")).weak());
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if panel::link_action(ui, &format!("{hello}批准"), ActionTone::Primary, !busy).clicked() {
-                        self.send(json!({ "type": "approve", "id": item["id"], "allow": true }));
-                    }
-                    if panel::link_action(ui, "拒绝", ActionTone::Secondary, !busy).clicked() {
-                        self.send(json!({ "type": "approve", "id": item["id"], "allow": false }));
-                    }
-                });
-            }
-        });
-    }
-
-    /// 登记这台电脑 while 安全增强 is on: a registered computer approves it first, or, with none left, the password
-    /// and a code sent to the account's email.
-    fn register(&mut self, ui: &mut Ui, key: &Value, can_email: bool, busy: bool) {
-        let recovered = key["recoveryApproved"] == true;
-        let recover = !recovered && key["canRecover"] == true && can_email;
-        let needs_password = !recovered && (key["needsSponsor"] != true || recover);
-        ui.label(RichText::new(if recover {
-            "已登记的电脑都不在了：用账号密码和邮箱验证码登记这台电脑。"
-        } else if key["needsSponsor"] == true {
-            "这台电脑还没登记。点「登记这台电脑」后，在已登记的电脑上批准，再点一次。"
-        } else {
-            "这台电脑还没登记。"
-        }).weak());
-        if needs_password {
-            panel::field(ui, &mut self.approval_password, "灵栖账号密码", 180.0, true, !busy);
-        }
-        if recover {
-            ui.horizontal_wrapped(|ui| {
-                panel::field(ui, &mut self.recovery_code, "邮箱验证码", 150.0, false, !busy);
-                if panel::link_action(ui, "发送验证码", ActionTone::Secondary, !busy).clicked() {
-                    self.send(json!({ "type": "sendRecoveryCode" }));
-                }
-            });
-        }
-        let ready = !busy && (!needs_password || !self.approval_password.is_empty()) && (!recover || !self.recovery_code.is_empty());
-        if panel::link_action(ui, "登记这台电脑", ActionTone::Primary, ready).clicked() {
-            let password = std::mem::take(&mut self.approval_password);
-            let code = std::mem::take(&mut self.recovery_code);
-            self.send(json!({ "type": "register", "password": password, "recoveryCode": code }));
         }
     }
 
@@ -726,7 +581,7 @@ impl Manage {
         let (agents, connectors, shared, suspended, computers, activity) = (list("agents"), list("connectors"), list("shared"), list("suspended"), list("computers"), list("activity"));
         self.heading(ui, &format!("{} 个 Agent · {} 个云端连接器 · {} 个分享出去的服务 · {} 项已停用", agents.len(), connectors.len(), shared.len(), suspended.len()), busy);
 
-        // Steps a computer holds for the person (confirm.js): answered here with one click.
+        // Steps a computer holds for the person (confirm.js): answered on the web, signed in (this window approves nothing).
         let waiting = list("waiting");
         if !waiting.is_empty() {
             section(ui, "等你确认");
@@ -742,11 +597,8 @@ impl Manage {
                         ui.label(RichText::new(detail).weak().size(12.5));
                     }
                     ui.horizontal(|ui| {
-                        if panel::device_action(ui, Icon::Check, "同意", ActionTone::Primary, !busy).clicked() {
-                            self.send(json!({ "type": "answer", "id": id, "allow": true }));
-                        }
-                        if panel::link_action(ui, "拒绝", ActionTone::Destructive, !busy).clicked() {
-                            self.send(json!({ "type": "answer", "id": id, "allow": false }));
+                        if panel::device_action(ui, Icon::Browser, "在浏览器里确认", ActionTone::Primary, !busy).clicked() {
+                            self.send(json!({ "type": "approvals", "id": id }));
                         }
                     });
                 });
@@ -768,7 +620,7 @@ impl Manage {
                     panel::chip(ui, "逐项改过", Tone::Neutral);
                 }
             });
-            ui.label(RichText::new("逐项设置在“安全增强”和网页的“安全”页。收紧马上生效，放宽要本人确认。").weak().size(12.0));
+            ui.label(RichText::new("逐项设置在网页的“安全”页。").weak().size(12.0));
         });
 
         section(ui, "Agent");
@@ -1043,7 +895,7 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 /// How long ago, in words (“3 分钟前”).
-fn ago(at: u64) -> String {
+pub(crate) fn ago(at: u64) -> String {
     let minutes = now_ms().saturating_sub(at) / 60_000;
     match minutes {
         0 => "刚刚".into(),
@@ -1093,15 +945,15 @@ mod tests {
                     { "deviceId": "m", "label": "灵栖", "online": true, "own": true },
                     { "deviceId": "c", "label": "Codex", "online": false, "lastSeenAt": 1 }],
                   "share": { "deviceId": "m", "organizations": [] } },
-                { "name": "HOME-PC", "online": true, "platform": "Windows", "clients": [
+                { "name": "TOWER-PC", "online": true, "platform": "Windows", "clients": [
                     { "deviceId": "h", "label": "灵栖", "online": true }],
                   "share": { "deviceId": "h", "organizations": [{ "organizationId": "org", "organizationName": "设计组",
                     "permissions": { "mode": "control", "files": true, "commands": false, "agents": false } }] } }] });
         let shown = texts(state, "clients", 520.0);
-        for expected in ["2 台设备 · 3 个客户端", "MacBook", "本机", "Codex", "HOME-PC", "设计组 · 可控制", "确认账号密码", "退出登录", "共享到组织"] {
+        for expected in ["2 台设备 · 3 个客户端", "MacBook", "本机", "Codex", "TOWER-PC", "设计组 · 可控制", "确认账号密码", "退出登录", "共享到组织"] {
             assert!(shown.iter().any(|text| text == expected), "missing {expected}: {shown:?}");
         }
-        // Codex and HOME-PC sign out here; this computer's own linxiq goes to the account page to sign out.
+        // Codex and TOWER-PC sign out here; this computer's own linxiq goes to the account page to sign out.
         assert_eq!(shown.iter().filter(|text| *text == "退出登录").count(), 3);
     }
 
@@ -1110,10 +962,10 @@ mod tests {
         let organizations = json!({ "type": "state", "selected": "org",
             "organizations": [{ "id": "org", "name": "设计组", "role": "admin", "memberCount": 2, "deviceCount": 1 }],
             "detail": { "name": "设计组", "role": "admin", "members": [{ "email": "a@example.test", "role": "admin" }, { "email": "b@example.test", "role": "member" }],
-                "devices": [{ "name": "wtgeo-pc", "online": true, "owner": "b@example.test", "permissions": { "mode": "view" } }] },
+                "devices": [{ "name": "LAB-PC", "online": true, "owner": "b@example.test", "permissions": { "mode": "view" } }] },
             "computers": [{ "name": "MacBook", "self": true, "deviceId": "m", "organizations": [] }] });
         let shown = texts(organizations, "organizations", 520.0);
-        for expected in ["设计组", "管理员", "2 位成员 · 1 台共享设备", "a@example.test", "wtgeo-pc", "· b@example.test", "仅查看", "MacBook", "本机", "未共享", "共享", "生成邀请链接", "退出组织"] {
+        for expected in ["设计组", "管理员", "2 位成员 · 1 台共享设备", "a@example.test", "LAB-PC", "· b@example.test", "仅查看", "MacBook", "本机", "未共享", "共享", "生成邀请链接", "退出组织"] {
             assert!(shown.iter().any(|text| text == expected), "missing {expected}: {shown:?}");
         }
         let invites = json!({ "type": "state", "limit": 10, "signupUrl": "https://remote.example.test/app/signup",

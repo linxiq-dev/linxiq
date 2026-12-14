@@ -1,0 +1,199 @@
+{
+ "about": "A fixed set of task cards for the HUD and the task panel: what loops in the library (spinners, waves, orbs, meters, frames, glows) in cards in progress and done. tests/hud-motion.test.mjs keeps them valid; hud/samples/preview.mjs serves them in the task panel to measure what it draws.",
+ "cards": [
+  {
+   "instance": "11111111-1111-4111-8111-111111111111",
+   "token": "a1",
+   "seq": 1,
+   "device": "这台电脑",
+   "origin": "示例 Agent",
+   "task": "整理素材（进行中）",
+   "fields": {},
+   "used": [],
+   "tree": {
+    "version": 1,
+    "title": "正在整理素材",
+    "root": {
+     "id": "root",
+     "type": "stack",
+     "children": [
+      {
+       "id": "spin1",
+       "type": "JSpinner",
+       "props": {
+        "label": "处理中",
+        "showLabel": true
+       }
+      },
+      {
+       "id": "p1",
+       "type": "progress",
+       "props": {
+        "label": "已处理 4 / 10",
+        "value": 40
+       }
+      },
+      {
+       "id": "wave",
+       "type": "JWaveform",
+       "props": {
+        "active": true
+       }
+      },
+      {
+       "id": "orb",
+       "type": "JOrb",
+       "props": {
+        "state": "processing",
+        "systemName": "示例"
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "instance": "22222222-2222-4222-8222-222222222222",
+   "token": "b1",
+   "seq": 1,
+   "device": "这台电脑",
+   "origin": "示例 Agent",
+   "task": "检查报表（进行中）",
+   "fields": {},
+   "used": [],
+   "tree": {
+    "version": 1,
+    "title": "正在检查报表",
+    "root": {
+     "id": "root",
+     "type": "stack",
+     "children": [
+      {
+       "id": "spin2",
+       "type": "JSpinner",
+       "props": {
+        "label": "读取中"
+       }
+      },
+      {
+       "id": "spin3",
+       "type": "JSpinner",
+       "props": {
+        "label": "核对中"
+       }
+      },
+      {
+       "id": "arc",
+       "type": "JArcMeter",
+       "props": {
+        "level": 62,
+        "label": "完成度",
+        "showLabel": true
+       }
+      },
+      {
+       "id": "feed",
+       "type": "JActivityFeed",
+       "props": {
+        "items": [
+         {
+          "id": "a1",
+          "message": "读取 3 月数据",
+          "time": "10:01"
+         },
+         {
+          "id": "a2",
+          "message": "比对合计",
+          "time": "10:02"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "instance": "33333333-3333-4333-8333-333333333333",
+   "token": "c1",
+   "seq": 1,
+   "device": "这台电脑",
+   "origin": "示例 Agent",
+   "task": "上传视频（进行中）",
+   "fields": {},
+   "used": [],
+   "tree": {
+    "version": 1,
+    "title": "正在上传",
+    "root": {
+     "id": "root",
+     "type": "JHudFrameCard",
+     "props": {
+      "title": "上传"
+     },
+     "children": [
+      {
+       "id": "spin4",
+       "type": "JSpinner",
+       "props": {
+        "label": "上传中"
+       }
+      },
+      {
+       "id": "spin5",
+       "type": "JSpinner",
+       "props": {
+        "label": "转码中"
+       }
+      },
+      {
+       "id": "note",
+       "type": "notice",
+       "props": {
+        "title": "第 3 期",
+        "detail": "已上传 62%",
+        "state": "active"
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "instance": "44444444-4444-4444-8444-444444444444",
+   "token": "d1",
+   "seq": 1,
+   "device": "这台电脑",
+   "origin": "示例 Agent",
+   "task": "已完成",
+   "fields": {},
+   "used": [],
+   "detached": true,
+   "tree": {
+    "version": 1,
+    "title": "已完成（连接已断开）",
+    "root": {
+     "id": "root",
+     "type": "stack",
+     "children": [
+      {
+       "id": "spin6",
+       "type": "JSpinner",
+       "props": {
+        "label": "不应再转"
+       }
+      },
+      {
+       "id": "done",
+       "type": "status",
+       "props": {
+        "label": "完成",
+        "state": "success"
+       }
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

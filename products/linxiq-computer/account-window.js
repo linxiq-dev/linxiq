@@ -1,6 +1,10 @@
 /** Account form providers for the device panel. Authentication stays in the runtime. */
+import { newPasswordProof } from './vault-crypto.js'
+
 const TEXT = {
   AUTH_INVALID: '账号或密码不正确',
+  PASSWORD_LOGIN_UPGRADE: '这个账号开通了保险箱，请先把灵栖更新到最新版',
+  VAULT_TAMPERED: '保险箱打不开：密码或救援码不对',
   EMAIL_CODE_INVALID: '验证码不正确或已过期',
   REQUEST_CONFLICT: '这个邮箱已经注册过了，请直接登录',
   INVITE_INVALID: '邀请码无效或已用过',
@@ -20,12 +24,7 @@ const message = error => TEXT[error?.code] ?? error?.message ?? String(error)
  *           loginBrowser?: (request: object) => Promise<object>, logout: () => Promise<object>, signedIn: () => boolean,
  *           account?: () => string | undefined, log?: (line: string) => void, fetch?: typeof fetch }} options
  */
-/**
- * protect(password): registers this computer's approval key right after a password login (Touch ID, Windows Hello), what
- * it says done; protectAvailable(): whether this computer has one (the page shows the choice).
- */
-export function createAccountPage({ settings, defaults, login, loginBrowser, logout, signedIn, fixedServer, account: currentAccount = () => undefined, log = () => {}, fetch: request = fetch,
-  protect, protectAvailable = () => false }) {
+export function createAccountPage({ settings, defaults, login, loginBrowser, logout, signedIn, fixedServer, account: currentAccount = () => undefined, log = () => {}, fetch: request = fetch }) {
   let busy = false, active, joining
 
   async function api(server, path, body) {
@@ -47,7 +46,7 @@ export function createAccountPage({ settings, defaults, login, loginBrowser, log
       server = fixedServer || latest.server || fallback.server
       send({ type: 'init', signedIn: signedIn(), ...(form ? { page: form } : {}),
         ...(account ? { account } : {}), server,
-        name: latest.name || fallback.name, methods, busy, protectAvailable: protectAvailable() })
+        name: latest.name || fallback.name, methods, busy })
     }
     const panel = { init, send }
     active = panel
@@ -78,25 +77,18 @@ export function createAccountPage({ settings, defaults, login, loginBrowser, log
         } else if (m.type === 'login-browser' && loginBrowser) {
           joining = new AbortController()
           const result = await loginBrowser({ server: target, name, remote, signal: joining.signal, onCode: code => active?.send({
-            type: 'joining', text: `确认码 ${code}。请在已登记的客户端批准，或者在打开的网页上发起确认。`,
+            type: 'joining', text: `确认码 ${code}。请在打开的网页上登录灵栖，核对确认码后点“允许”。`,
           }) })
           active?.init()
           active?.send({ type: 'done', text: `已登录 ${result.account}` })
         } else {
           if (m.type === 'signup') await api(target, '/api/v1/auth/signup', m.invite ? { invite: m.invite, email: m.email, password: m.password } : { email: m.email, code: m.code, password: m.password })
-          if (m.type === 'reset') await api(target, '/api/v1/auth/password-reset', { email: m.email, code: m.code, newPassword: m.password })
+          if (m.type === 'reset') await api(target, '/api/v1/auth/password-reset', { email: m.email, code: m.code, ...await newPasswordProof(target, m.email, m.password) })
           const account = m.type === 'login' ? m.account : m.email
           const result = await login({ account, password: m.password, server: target, name, remote })
           log(`account page: signed in as ${result.account}`)
-          // 用触控 ID / Windows Hello 保护账号, ticked: this computer's approval key registered with the password just typed.
-          let protectedText = ''
-          if (m.type === 'login' && m.protect === true && protect) {
-            active?.send({ type: 'joining', text: '已登录，正在登记本人确认（会弹一次触控 ID 或 Windows Hello）…' })
-            try { protectedText = `；${await protect(m.password)}` }
-            catch (error) { protectedText = `；本人确认没有登记：${message(error)}（可以在「安全增强」里再登记）` }
-          }
           active?.init()
-          active?.send({ type: 'done', text: `已登录 ${result.account}${protectedText}` })
+          active?.send({ type: 'done', text: `已登录 ${result.account}` })
         }
       } catch (error) {
         active?.send({ type: 'error', message: message(error) })

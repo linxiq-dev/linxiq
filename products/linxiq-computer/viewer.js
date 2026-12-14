@@ -31,6 +31,7 @@ import { randomUUID } from 'node:crypto'
 import readline from 'node:readline'
 import { bundleEnvironment, gstreamerEnvironment, screenEngineBinary } from './computer/screen-engine.js'
 import { gatheredDescription } from './computer/ice.js'
+import { inputInterfaceAddress } from './ice-addresses.js'
 
 const EXE = process.platform === 'win32' ? 'linxiq-view.exe' : 'linxiq-view'
 const RPC_MS = 30_000
@@ -42,7 +43,8 @@ const LISTED_ONLINE_MS = 5 * 60_000
 // once a new process has started (about 150 ms). One is kept for this long after the last sign someone may open a
 // computer (the device list read, a remote window closed); it holds about 150 MB while it waits.
 // LINXIQ_VIEW_STANDBY=0 starts every window when it is opened.
-const STANDBY_MS = 5 * 60_000
+/** The standby window is kept while the device window was open in the last ten minutes (or a computer opened). */
+const STANDBY_MS = 10 * 60_000
 // Links opened as the device list is read, to the computers most likely opened next: this account's own ones online, the
 // most recently viewed first. Opening one then skips the link (some 200–300 ms on a LAN, more over the Internet): the
 // Host shows nothing for a link alone, and links are kept once open anyway. A computer is linked ahead at most once a
@@ -55,7 +57,22 @@ const LINK_AHEAD_RETRY_MS = 60_000
 const LINK_CHECK_MS = 5_000
 const LINK_CHECK_TIMEOUT_MS = 1_500
 const LINK_DEAD = new Set(['RPC_TIMEOUT', 'TRANSPORT_CLOSED', 'CLIENT_CLOSED'])
-const KEEPALIVE_MS = 10_000
+/** How often a computer in the device list is asked to have its screen ready (readyAhead). */
+const READY_AHEAD_MS = 60_000
+/** A view tells the computer it is there this often; the computer ends a stream not heard from in three (screen-engine.js). */
+const KEEPALIVE_MS = 3_000
+/** How long the video's candidates other than the control link's direct address wait (remoteCandidate). */
+const PREFER_MS = 300
+
+/**
+ * Whether a remote video candidate waits a moment (remoteCandidate): one at another address than `preferred` (the
+ * control link's direct path), not a relay one; and the end of the candidates while others wait, so it goes after them.
+ */
+export function holdsCandidate(text, preferred, holding) {
+  if (text === '') return holding
+  const address = text.split(' ')[4]
+  return !!address && address !== preferred && !/ typ relay\b/.test(text)
+}
 // The video's ICE servers: the server's STUN and TURN credentials made out to this computer, valid an hour (their
 // username names the expiry, `<unix seconds>:<device>`). Fetched on an open, they are used at once by later opens while
 // half an hour of them is left (a relayed picture refreshes its allocation with them), STUN servers alone however old,
@@ -75,6 +92,24 @@ export function videoIceReusableUntil(servers, at = Date.now()) {
 }
 
 const running = child => child.exitCode === null && child.signalCode === null
+
+/**
+ * A keepalive's stream counts (flow, timed by the computer: flowAt): the last counts kept, and the rates since the ones
+ * before when these are new (a keepalive may bring the same counts again) and at least a second after them.
+ */
+export function hostRateSample(last, flow, flowAt) {
+  if (!flow || !Number.isFinite(flow.captured) || !Number.isFinite(flow.encoded) || !Number.isFinite(flowAt) || last?.at === flowAt) return { last }
+  const next = { at: flowAt, flow }
+  if (!last || flowAt - last.at < 1_000 || flow.captured < last.flow.captured) return { last: next }
+  return { last: next, host: hostRatesBetween(last, next) }
+}
+
+/** The capture, encoder-input and encode rates (per second) between two of a stream's counts timed by its computer. */
+export function hostRatesBetween(before, after) {
+  const seconds = (after.at - before.at) / 1000
+  const per = key => Math.round(((after.flow[key] ?? 0) - (before.flow[key] ?? 0)) / seconds * 10) / 10
+  return { capturedFps: per('captured'), encodedFps: per('encoded'), toEncoderFps: per('toEncoder'), bitrateSets: (after.flow.bitrateSets ?? 0) - (before.flow.bitrateSets ?? 0) }
+}
 
 /** The kinds of candidates a description carries (host, srflx, relay), for the timing log. */
 function candidateTypes(sdp) {
@@ -178,9 +213,10 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
   }
 
   const aheadAt = new Map() // device ID → when it was last linked ahead
+  const readyAt = new Map() // device ID → when it was last asked to have its screen ready
   const checked = new Map() // device ID → when its kept link was last checked
   let iceAhead // the runtime whose video ICE servers are being fetched ahead
-  function linkAhead(link, devices) {
+  function linkAhead(link, devices, { ready = false } = {}) {
     if (process.env.LINXIQ_VIEW_LINK_AHEAD === '0' || typeof link.connect !== 'function' || !link.connections) return
     const seen = device => (recent(device.physicalDeviceId ?? device.deviceId) ?? recent(device.deviceId))?.at ?? 0
     // Not someone else's computer (shared or assisted): a link kept ahead would keep an assistance from ending when idle.
@@ -190,7 +226,17 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
       const kept = link.connections.get(deviceId)
       if (kept) checkLink(link, deviceId, kept)
       else connectAhead(link, deviceId)
+      // Someone is looking at the device list: each likely computer has its screen ready for ten minutes (its standby
+      // stream, screen-engine.js), asked at most once a minute. Computers nobody lists keep no standby.
+      if (ready) readyAhead(deviceId, link.connections.get(deviceId))
     }
+  }
+
+  /** On the link kept (or being opened) ahead, never one more. */
+  function readyAhead(deviceId, kept) {
+    if (!kept || process.env.LINXIQ_VIEW_STANDBY === '0' || Date.now() - (readyAt.get(deviceId) ?? -Infinity) < READY_AHEAD_MS) return
+    readyAt.set(deviceId, Date.now())
+    void kept.then(remote => remote.client.rpc('deviceTools/screenRtcFeatures', { request: {} }, undefined, { timeoutMs: 5_000 })).catch(() => {})
   }
 
   function connectAhead(link, deviceId) {
@@ -217,12 +263,16 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     })
   }
 
-  async function peers() {
-    // The device list is read: a computer may be opened from it.
-    prepareWindow()
+  /**
+   * `background`: the tray's reads every 2 s (its menu's recent computer), not someone looking at the device list: they
+   * keep no standby window, and the computers listed are not asked to have their screen ready.
+   */
+  async function peers({ background = false } = {}) {
+    // The device list is read in the device window: a computer may be opened from it.
+    if (!background) prepareWindow()
     const link = await controller()
     const devices = await retry(() => link.listed())
-    linkAhead(link, devices.filter(eligible))
+    linkAhead(link, devices.filter(eligible), { ready: !background })
     return devices.filter(eligible)
       .map(device => ({ deviceId: device.deviceId, name: device.name, platform: device.platform, online: device.online === true,
         organizationShare: device.organizationShare, needsUpgrade: device.needsUpgrade, physicalDeviceId: device.physicalDeviceId,
@@ -410,6 +460,12 @@ class Session {
     }
     this.viewId = opened.id
     if (this.closed) { await this.rpc('screenClose', { viewId: this.viewId }).catch(() => {}); return }
+    // The address the control link reaches this computer at, when it is direct (LAN, P2P): its video candidates first.
+    void Promise.resolve(this.remote.transport?.connectionDetails?.()).then(details => {
+      const path = details?.webRtc, mode = this.remote.client.getStats().mode
+      const address = typeof path?.remoteAddress === 'string' ? path.remoteAddress.replace(/^\[|\]$/g, '').replace(/:\d+$/, '') : ''
+      if ((mode === 'LAN' || mode === 'P2P') && path?.remoteCandidateType !== 'relay' && address) this.preferAddress = address
+    }).catch(() => {})
     this.canControl = opened.canControl !== false
     this.fileExchange = opened.fileExchange !== false
     this.unsubscribeClose = this.remote.client.onClose(error => this.close(error?.code === 'ORGANIZATION_ACCESS_REVOKED'
@@ -503,8 +559,64 @@ class Session {
     if (this.closed || generation !== this.generation) return
     if (reply?.timings?.firstKeyUnit !== undefined) this.mark('hostTimings', { host: reply.timings })
     if (reply?.candidates?.length && this.stages.remoteCandidates === undefined) this.mark('remoteCandidates', { count: reply.candidates.length })
-    for (const candidate of reply?.candidates ?? []) this.send({ type: 'candidate', generation, candidate: candidate.candidate, sdpMLineIndex: candidate.sdpMLineIndex ?? 0 })
+    for (const candidate of reply?.candidates ?? []) {
+      if (/ typ relay\b/.test(candidate.candidate)) this.remoteRelay = generation
+      if (candidate.candidate === '') this.remoteGathered = generation
+      this.remoteCandidate(generation, { candidate: candidate.candidate, sdpMLineIndex: candidate.sdpMLineIndex ?? 0 })
+    }
+    this.checkRelay(generation, reply?.gathered)
+    this.hostRates(reply?.flow, reply?.flowAt)
     return reply
+  }
+
+  /**
+   * The computer's capture and encode rates (per second) between two of its stream's counts, timed by the computer
+   * (flowAt: when its dsh-screen gave them, every 2 s). Timed here instead, by the keepalives every 3 s, one or two counts
+   * fell between them and the rates went 40, 80, 40 for a steady 60. A computer that does not time them: no rates.
+   */
+  hostRates(flow, flowAt) {
+    const { last, host } = hostRateSample(this.lastFlow, flow, flowAt)
+    this.lastFlow = last
+    if (host) this.host = host
+  }
+
+  /**
+   * A remote candidate to the window. The control link already reaches this computer directly at one address: while the
+   * video's ICE is not up, the candidates of that address go at once and the others (not the relay ones) PREFER_MS
+   * later, so the first checks go where a path is known to work (and the end of the candidates after them).
+   */
+  remoteCandidate(generation, candidate) {
+    const hold = this.preferAddress && this.stages.videoIce === undefined && holdsCandidate(String(candidate.candidate ?? ''), this.preferAddress, this.heldCandidates?.length > 0) &&
+      performance.now() < (this.preferUntil ??= performance.now() + PREFER_MS)
+    if (!hold) { this.send({ type: 'candidate', generation, ...candidate }); return }
+    ;(this.heldCandidates ??= []).push({ generation, candidate })
+    this.heldTimer ??= setTimeout(() => this.releaseCandidates(), PREFER_MS)
+  }
+
+  releaseCandidates() {
+    clearTimeout(this.heldTimer); this.heldTimer = null
+    for (const { generation, candidate } of (this.heldCandidates ?? []).splice(0)) if (generation === this.generation) this.send({ type: 'candidate', generation, ...candidate })
+  }
+
+  /**
+   * The remote computer gathered no TURN relay candidate although it was given a TURN server (its allocation refused or
+   * not answered; dsh-screen 0.12.1+ says so, an older one is seen from its candidates): logged, and when the video is
+   * not up 5 s on, it is opened once more, which makes the computer allocate again.
+   */
+  checkRelay(generation, gathered) {
+    if (this.relayChecked === generation) return
+    const turn = (this.iceServers ?? []).some(server => [server?.urls].flat().some(url => typeof url === 'string' && /^turns?:/i.test(url)))
+    const missing = gathered?.problem === 'relay-missing' || (turn && this.remoteGathered === generation && this.remoteRelay !== generation)
+    if (!missing) return
+    this.relayChecked = generation
+    this.mark('hostRelayMissing', gathered ? { host: { gathered } } : {})
+    this.log(`view ${this.device.name}: the remote computer has no TURN relay candidate${gathered ? ` (host ${gathered.host}, srflx ${gathered.srflx})` : ''}`)
+    if (this.relayRetried) return
+    setTimeout(() => {
+      if (this.closed || generation !== this.generation || this.stages.videoIce !== undefined || this.relayRetried) return
+      this.relayRetried = true
+      void this.restartVideo('no TURN relay on the remote computer', Date.now(), '正在重新建立画面通道…', true)
+    }, 5_000).unref?.()
   }
 
   /**
@@ -520,6 +632,8 @@ class Session {
     this.generation++
     this.generationStart = performance.now()
     this.stages = {}
+    this.preferUntil = undefined
+    this.releaseCandidates()
     this.legacyFrameBase = this.stats?.framesShown ?? 0
     this.stats = undefined
     this.mark('renegotiating')
@@ -536,7 +650,7 @@ class Session {
   /** The window's offer answered by the remote dsh-screen, then its input channel and who holds the screen. */
   async openVideo(sdp, generation, { display, quality } = {}) {
     const stale = () => generation !== (this.generation ?? 0) || this.closed
-    const opened = await this.rpc('screenRtcOpen', { viewId: this.viewId, offer: { type: 'offer', sdp }, owner: this.videoOwner, previousOwner: this.previousOwner, iceServers: this.iceServers, trickle: this.trickle, inlineCandidates: true, officeProfile: process.env.LINXIQ_OFFICE_PROFILE === '1',
+    const opened = await this.rpc('screenRtcOpen', { viewId: this.viewId, offer: { type: 'offer', sdp }, owner: this.videoOwner, previousOwner: this.previousOwner, iceServers: this.iceServers, trickle: this.trickle, inlineCandidates: true, officeProfile: process.env.LINXIQ_OFFICE_PROFILE === '1', keepaliveMs: KEEPALIVE_MS,
       ...(this.videoUdp ? { iceTcp: false, lan: true } : {}),
       ...(typeof display === 'string' ? { display } : {}), ...(typeof quality === 'string' ? { quality } : {}) })
     if (stale()) return
@@ -553,7 +667,7 @@ class Session {
       encoder: opened.encoder ?? null, hardwareEncoder: opened.hardwareEncoder === true, shared: opened.shared === true })
     this.send({ type: 'answer', generation, sdp: opened.answer.sdp })
     if (opened.candidates?.length) this.mark('remoteCandidates', { count: opened.candidates.length, withAnswer: true })
-    for (const candidate of opened.candidates ?? []) this.send({ type: 'candidate', generation, ...candidate })
+    for (const candidate of opened.candidates ?? []) this.remoteCandidate(generation, candidate)
     for (const candidate of this.pending.splice(0)) void this.rpc('screenRtcCandidate', { viewId: this.viewId, owner: this.videoOwner, candidate }).catch(() => {})
     // The remote candidates arrive with keepalives: ask often until the picture is there.
     if (this.trickle) {
@@ -594,7 +708,7 @@ class Session {
       }
     } else if (message.type === 'ice-state') {
       if (message.state === 'connected' || message.state === 'completed') {
-        clearTimeout(this.iceRecovery); this.mark('videoIce')
+        clearTimeout(this.iceRecovery); this.mark('videoIce'); this.releaseCandidates()
       } else if (['disconnected', 'failed'].includes(message.state)) {
         clearTimeout(this.iceRecovery)
         const generation = this.generation
@@ -631,7 +745,13 @@ class Session {
       if (!this.videoOpen) this.pending.push(candidate)
       else await this.rpc('screenRtcCandidate', { viewId: this.viewId, owner: this.videoOwner, candidate })
     } else if (message.type === 'input') {
-      if (this.videoOpen && this.control && this.channel?.readyState === 'open') this.channel.send(message.data)
+      if (this.videoOpen && this.control && this.channel?.readyState === 'open') {
+        if (!this.movesTaken) { this.channel.send(message.data); return }
+        // Numbered, so the computer passes on a late move only if nothing after it went first (video.js inputSequencer).
+        const data = typeof message.data === 'string' && message.data.startsWith('{') ? `{"q":${this.inputSeq = (this.inputSeq ?? 0) + 1},${message.data.slice(1)}` : message.data
+        const move = typeof message.data === 'string' && message.data.startsWith('{"t":"m"') && this.moves?.readyState === 'open'
+        ;(move ? this.moves : this.channel).send(data)
+      }
     } else if (message.type === 'drop') {
       // Files and folders dropped onto the window: to the remote desktop, while this window controls it.
       const paths = Array.isArray(message.paths) ? message.paths.filter(path => typeof path === 'string') : []
@@ -677,6 +797,8 @@ class Session {
       } catch (error) { this.send({ type: 'notice', error: true, text: String(error?.message ?? error).replace(/^SCREEN_FAILED:\s*/, '') }) }
     } else if (message.type === 'stats') {
       const { type: _type, ...stats } = message
+      // What the computer captured and encoded meanwhile (its keepalive answers): a low rate here is that computer.
+      if (this.host) stats.host = this.host
       if (this.stages.presented !== undefined) stats.firstPresentedMs = this.stages.presented
       if (this.stages.inputReady !== undefined) stats.inputReadyMs = this.stages.inputReady
       this.stats = stats
@@ -707,9 +829,25 @@ class Session {
     const { RTCPeerConnection } = await import('werift')
     if (this.closed || generation !== this.generation) return
     const fast = !this.fullInputGather && this.remote.client.getStats().mode === 'LAN'
+    // Off the LAN on the interface the video gathers on, not on the wildcard address, whose STUN and TURN requests a
+    // proxy's TUN interface took (no server reflexive candidate: the whole 3 s gathering waited); failing that, as before.
+    const bound = inputInterfaceAddress(this.addresses, fast)
+    if (bound) {
+      try { return await this.offerInput(RTCPeerConnection, fast, bound) } catch (error) { if (this.closed) throw error }
+      this.log(`view ${this.device.name}: the input connection could not use ${bound}; on every address`)
+    }
+    return this.offerInput(RTCPeerConnection, fast)
+  }
+
+  async offerInput(RTCPeerConnection, fast, bound) {
     const pc = this.inputPeer = new RTCPeerConnection({ iceServers: this.iceServers, iceUseIpv4: true, iceUseIpv6: false,
-      ...(fast ? { iceStunGatherTimeout: this.iceServers.length ? 1 : 0.25 } : {}) })
+      ...(fast ? { iceStunGatherTimeout: this.iceServers.length ? 1 : 0.25 } : {}),
+      ...(bound ? { iceInterfaceAddresses: { udp4: bound } } : {}) })
     this.channel = pc.createDataChannel('input', { ordered: true })
+    // Pointer moves on a channel of their own, unordered and not sent again (a lost one is behind the next anyway, and
+    // waiting for it held every move after it): used once the computer says it takes them (moves in its answer).
+    this.moves = pc.createDataChannel('moves', { ordered: false, maxRetransmits: 0 })
+    this.movesTaken = false
     // Back from the remote computer: its cursor's shape, which the window's own pointer takes over the picture,
     // and what is copied there while this window controls it (to this computer's clipboard).
     const clipboardIn = clipJoiner(({ kind, data }) => this.send({ type: 'clipboard', kind, data }))
@@ -735,14 +873,21 @@ class Session {
       else if (this.fileExchange && message?.t === 'files' && Array.isArray(message.files)) { this.offer = message; this.send({ type: 'files-offer', offer: message.offer, files: message.files.slice(0, 500) }) }
     })
     if (this.fileExchange) this.transfer = createFileTransfer({ channel: pc.createDataChannel('files', { ordered: true }), toWindow: message => this.send(message), log: line => this.log(`view ${this.device.name}: ${line}`) })
-    await pc.setLocalDescription(await pc.createOffer())
+    try {
+      await pc.setLocalDescription(await pc.createOffer())
+      // werift binding an address it cannot use makes no candidate rather than failing.
+      if (bound && !/ typ host/.test(pc.localDescription?.sdp ?? '')) throw new Error(`no socket on ${bound}`)
+    } catch (error) { void pc.close(); throw error }
     if (this.closed || this.inputPeer !== pc) return
     // Off the LAN the offer carries the STUN and TURN candidates too (sent once, no trickle): a computer reached only
     // through the relay connects to them, never to this one's private addresses. A second try waits longer.
-    const description = fast ? pc.localDescription : await gatheredDescription(pc, { iceServers: this.iceServers, timeoutMs: this.inputRetried ? 8000 : 3000 })
+    // The first try goes once a server reflexive candidate is in (the relay's has a moment more); the second, after it
+    // did not connect, waits for every kind its servers give.
+    const quick = !this.inputRetried
+    const description = fast ? pc.localDescription : await gatheredDescription(pc, { iceServers: this.iceServers, timeoutMs: this.inputRetried ? 8000 : 3000, quick })
     if (this.closed || this.inputPeer !== pc) return
-    this.mark('inputGathered', fast ? {} : { candidates: candidateTypes(description.sdp) })
-    return { pc, fast, offer: { type: 'offer', sdp: description.sdp } }
+    this.mark('inputGathered', fast ? {} : { candidates: candidateTypes(description.sdp), ...(bound ? { bound: true } : {}) })
+    return { pc, fast, quick: !fast && quick, offer: { type: 'offer', sdp: description.sdp } }
   }
 
   ensureInput() {
@@ -758,9 +903,11 @@ class Session {
   async connectInput() {
     const prepared = await this.prepareInput()
     if (!prepared || this.closed || this.inputPeer !== prepared.pc) return
-    const { pc, fast, offer } = prepared
-    const { answer } = await this.rpc('screenInputOpen', { viewId: this.viewId, owner: this.videoOwner, offer, iceServers: this.iceServers, fastLan: fast })
+    const { pc, fast, quick, offer } = prepared
+    // gather quick: the computer answers once its server reflexive candidate is in too (older ones wait as before).
+    const { answer, moves } = await this.rpc('screenInputOpen', { viewId: this.viewId, owner: this.videoOwner, offer, iceServers: this.iceServers, fastLan: fast, ...(quick ? { gather: 'quick' } : {}) })
     if (this.closed || this.inputPeer !== pc) return
+    this.movesTaken = moves === true
     this.mark('inputAnswer')
     await pc.setRemoteDescription(answer)
     if (!fast) this.mark('inputRemote', { candidates: candidateTypes(answer.sdp) })
@@ -778,7 +925,7 @@ class Session {
         if (fast) this.fullInputGather = true
         else this.inputRetried = true
         void this.ensureInput().catch(error => this.send({ type: 'notice', error: true, text: error.message }))
-      }, fast ? 4000 : 12_000)
+      }, fast ? 4000 : quick ? 5000 : 12_000)
     }
   }
 

@@ -9,8 +9,11 @@
  * the top one.
  */
 (() => {
-  if (globalThis.__linxiqContent) return
-  globalThis.__linxiqContent = true
+  // Once per frame and version: a copy left by an earlier version of the extension (its tabs outlive an update) does
+  // not keep this one from answering with what the service worker now asks for.
+  const VERSION = 3
+  if (globalThis.__linxiqContent >= VERSION) return
+  globalThis.__linxiqContent = VERSION
 
   const refs = new Map() // e<n> → WeakRef(element)
   const ids = new WeakMap() // element → e<n>
@@ -123,11 +126,16 @@
   /** Children including open shadow roots (custom elements' insides). */
   const childrenOf = el => [...(el.shadowRoot ? el.shadowRoot.children : []), ...el.children]
 
-  function snapshot() {
+  /**
+   * The controls of the page (or of one region, `ref`), MAX_LINES at a time: `offset` is the first line to list, so a
+   * long page is read on where the previous listing stopped. Elements keep their references from one listing to the next.
+   */
+  function snapshot({ offset = 0, ref } = {}) {
     const lines = [], extra = []
+    const start = Math.max(0, Math.floor(Number(offset) || 0)), limit = start + MAX_LINES
     let truncated = false
     const walk = (el, depth) => {
-      if (lines.length >= MAX_LINES) { truncated = true; return }
+      if (lines.length >= limit) { truncated = true; return }
       if (el.localName === 'script' || el.localName === 'style' || el.localName === 'template') return
       const style = getComputedStyle(el)
       if (style.display === 'none' || style.visibility === 'hidden' && !el.children.length) return
@@ -171,16 +179,69 @@
       if (el.localName === 'iframe' || el.localName === 'frame') { lines.push(`${'  '.repeat(depth)}- iframe${el.title ? ` ${JSON.stringify(short(el.title))}` : ''} (its content is listed as a frame below)`); return }
       for (const child of childrenOf(el)) walk(child, depth + (shown ? 1 : 0))
     }
-    if (document.body) walk(document.body, 0)
+    const root = ref ? element(ref) : document.body
+    if (root) walk(root, 0)
+    // A later part of a long listing: only its own lines (what follows the controls comes with the last part).
+    if (start && truncated) return { lines: lines.slice(start), truncated, offset: start, next: limit, title: document.title, url: location.href }
+    lines.splice(0, start)
     if (extra.length) lines.push('- clickable elements without a control role (click by ref):', ...extra)
     // File fields, hidden ones too (pages often hide the real one behind an "Upload" button): upload puts files into them.
-    const fileFields = [...document.querySelectorAll('input[type=file]')].slice(0, 20)
+    const fileFields = ref ? [] : [...document.querySelectorAll('input[type=file]')].slice(0, 20)
     if (fileFields.length) lines.push('- file fields (upload {ref, files}; a hidden one works too):', ...fileFields.map(el => {
       const name = short(labelText(el) || el.getAttribute('aria-label') || el.title || el.name || el.id, 60)
       const fields = [`ref=${refOf(el)}`, ...(el.accept ? [`accept=${JSON.stringify(el.accept)}`] : []), ...(el.multiple ? ['multiple'] : []), ...(visible(el) ? [] : ['hidden']), ...(el.files?.length ? [`chosen=${JSON.stringify([...el.files].map(file => file.name).join(', ').slice(0, 80))}`] : [])]
       return `  - file${name ? ` ${JSON.stringify(name)}` : ''} [${fields.join(', ')}]`
     }))
-    return { lines, truncated, title: document.title, url: location.href }
+    return { lines, truncated, offset: start, ...(truncated ? { next: limit } : {}), title: document.title, url: location.href, doc: documentId }
+  }
+
+  /**
+   * Until the page stops changing: no change to its document for `quietMs` (default 150), at most `maxMs` (default
+   * 1500) → { quiet, ms }. What a click or a key set going (a menu opening, results coming in) is then on the page.
+   */
+  function quiet({ quietMs = 150, maxMs = 1500 } = {}) {
+    const started = performance.now(), wanted = Math.min(Math.max(Number(quietMs) || 150, 50), 2000), most = Math.min(Math.max(Number(maxMs) || 1500, wanted), 10_000)
+    return new Promise(resolve => {
+      let timer
+      const done = value => { observer.disconnect(); clearTimeout(timer); clearTimeout(cap); resolve({ quiet: value, ms: Math.round(performance.now() - started) }) }
+      const observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(() => done(true), wanted) })
+      observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true })
+      timer = setTimeout(() => done(true), wanted)
+      const cap = setTimeout(() => done(false), most)
+    })
+  }
+
+  /** The visible controls in this frame's viewport with their boxes, for a screenshot that shows their references. */
+  function marks() {
+    const found = []
+    const walk = el => {
+      if (found.length >= 150 || ['script', 'style', 'template'].includes(el.localName)) return
+      const style = getComputedStyle(el)
+      if (style.display === 'none') return
+      const kind = role(el)
+      const control = kind && INTERACTIVE.has(kind) || !kind && clickable(el, style)
+      if (control && visible(el)) {
+        const r = el.getBoundingClientRect()
+        if (r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight) {
+          found.push({ ref: refOf(el), role: kind || 'clickable', name: short(nameOf(el, kind), 60), x: r.left, y: r.top, width: r.width, height: r.height })
+          if (['button', 'link', 'option'].includes(kind) || !kind) return
+        }
+      }
+      for (const child of childrenOf(el)) walk(child)
+    }
+    if (document.body) walk(document.body)
+    return { marks: found, width: innerWidth, height: innerHeight }
+  }
+
+  // A right-click: the page's own menu opens; the browser's own (which only the desktop reaches) is held back.
+  const contextMenus = new Map() // token → { seen, pageHandled }
+  function armContextMenu() {
+    const token = crypto.randomUUID(), state = { seen: false, pageHandled: false }
+    contextMenus.set(token, state)
+    const listener = event => { state.seen = true; state.pageHandled = event.defaultPrevented; event.preventDefault() }
+    addEventListener('contextmenu', listener, { once: true })
+    setTimeout(() => { removeEventListener('contextmenu', listener); contextMenus.delete(token) }, 5000)
+    return token
   }
 
   function find(query) {
@@ -229,16 +290,45 @@
     return box.contains(el)
   }
 
-  /** The element's center in this frame's viewport, after scrolling it into view; whether it is covered. */
-  function rect(ref, scroll = true) {
+  /**
+   * The element's center in this frame's viewport, after scrolling it into view; whether it is covered. `spread`:
+   * a point a person would click instead, scattered around the center (pace human, page.js), only where the element
+   * itself is under it; the center when no such point is found.
+   */
+  function rect(ref, scroll = true, spread = false) {
     const el = element(ref)
     if (scroll) el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
-    const { x, y, top } = hit(el, scroll)
+    let { x, y, top } = hit(el, scroll)
     // A linked label also delivers input to its control, and so does the control's own visible part drawn
     // over it (a styled radio's text, the icon of a button, the drop zone of a file field).
-    const related = top && (top === el || el.contains(top) || [...(el.labels ?? [])].some(label => label.contains(top)) || sameControl(el, top))
+    const relatedTo = node => node && (node === el || el.contains(node) || [...(el.labels ?? [])].some(label => label.contains(node)) || sameControl(el, node))
+    const related = relatedTo(top)
     const covered = top && !related ? short(top.innerText || top.getAttribute('aria-label') || top.localName, 60) : undefined
-    return { x, y, ...(covered ? { covered } : {}) }
+    const r = el.getBoundingClientRect()
+    if (spread && related && r.width >= 8 && r.height >= 8) {
+      const normal = () => Math.sqrt(-2 * Math.log(Math.random() || 1e-9)) * Math.cos(2 * Math.PI * Math.random())
+      for (let attempt = 0; attempt < 6; attempt++) {
+        // Within the middle 70% of the visible box, most often near the center.
+        const left = Math.max(r.left, 0), right = Math.min(r.right, innerWidth), upper = Math.max(r.top, 0), lower = Math.min(r.bottom, innerHeight)
+        const cx = (left + right) / 2, cy = (upper + lower) / 2, hw = (right - left) * 0.35, hh = (lower - upper) * 0.35
+        const px = Math.round(cx + Math.max(-1, Math.min(1, normal() * 0.45)) * hw), py = Math.round(cy + Math.max(-1, Math.min(1, normal() * 0.45)) * hh)
+        // Never right on the center: detectors count a click within a few pixels of it as a bot's (a flat field's
+        // vertical middle is hit often, so both offsets must be small to be refused).
+        if (Math.abs(px - cx) < 6 && Math.abs(py - cy) < 6) continue
+        if (relatedTo(deepest(px, py))) { x = px; y = py; break }
+      }
+    }
+    return { x, y, box: { x: r.left, y: r.top, width: r.width, height: r.height }, ...(covered ? { covered } : {}) }
+  }
+  /** The element at a point, into open shadow roots. */
+  function deepest(x, y) {
+    let top = document.elementFromPoint(x, y)
+    while (top?.shadowRoot) {
+      const inner = top.shadowRoot.elementFromPoint(x, y)
+      if (!inner || inner === top) break
+      top = inner
+    }
+    return top
   }
 
   /** The element's center and what is on top there. */
@@ -257,13 +347,17 @@
   }
 
   // Which iframe of this document a child frame is: the child posts a token to its parent (this frame),
-  // whose iframe element has that window as contentWindow, cross-origin included.
+  // whose iframe element has that window as contentWindow, cross-origin included. The token is a bare random UUID,
+  // so the page's own listeners see nothing that names linxiq.
   const probes = new Map() // token → iframe element
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
   addEventListener('message', event => {
-    const token = event.data?.__linxiqFrameProbe
-    if (typeof token !== 'string') return
+    const token = event.data
+    if (typeof token !== 'string' || !UUID.test(token) || !event.source) return
     const frame = [...document.querySelectorAll('iframe, frame')].find(item => item.contentWindow === event.source)
-    if (frame) probes.set(token, frame)
+    if (!frame) return
+    probes.set(token, frame)
+    if (probes.size > 50) probes.delete(probes.keys().next().value)
   })
   async function frameOffset(token) {
     for (let i = 0; i < 20 && !probes.has(token); i++) await new Promise(resolve => setTimeout(resolve, 25))
@@ -315,11 +409,13 @@
     return true
   }
 
-  function prepareFill(ref, append) {
+  // select false (pace human): the field keeps the caret where the click put it; page.js selects with the keyboard.
+  function prepareFill(ref, append, select = true) {
     const el = element(ref)
     if (el.matches(':disabled, [aria-disabled="true"], [readonly]')) throw new Error('The field is disabled or read-only')
-    el.focus()
+    if (document.activeElement !== el) el.focus()
     if (append) { if (el.setSelectionRange && typeof el.value === 'string') el.setSelectionRange(el.value.length, el.value.length); return true }
+    if (!select) return true
     if (typeof el.select === 'function') el.select()
     else if (el.isContentEditable) { const range = document.createRange(); range.selectNodeContents(el); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range) }
     return true
@@ -381,7 +477,8 @@
     if (condition.url !== undefined) return location.href.includes(String(condition.url))
     if (condition.selector !== undefined) return Boolean(document.querySelector(String(condition.selector)))
     if (condition.load !== undefined) return document.readyState === 'complete'
-    throw new Error('waitFor takes one of text, url, selector, load')
+    if (condition.gone !== undefined) return !(document.body?.innerText ?? '').includes(String(condition.gone))
+    throw new Error('waitFor takes one of text, gone, url, selector, load')
   }
   function scroll(direction, amount = 600, ref) {
     if (!Number.isFinite(amount) || amount <= 0 || amount > 100000) throw new Error('scroll amount must be greater than 0 and at most 100000 CSS pixels')
@@ -391,27 +488,78 @@
     target.scrollBy({ left: dx, top: dy, behavior: 'instant' })
     return target === window ? { x: scrollX, y: scrollY } : { x: target.scrollLeft, y: target.scrollTop }
   }
+  const scrollPosition = ref => { const target = ref ? element(ref) : null; return target ? { x: target.scrollLeft, y: target.scrollTop } : { x: scrollX, y: scrollY } }
+  /**
+   * Where a wheel over the page scrolls `ref` (or the page itself, without it) and nothing inside: the element under
+   * the point has no scrollable box of its own between it and the target. The pointer's spot (`near`) when it is
+   * one, else a spot in view; null when none is (page.js then scrolls without the wheel).
+   */
+  function wheelSpot(ref, near) {
+    const page = document.scrollingElement ?? document.documentElement
+    const target = ref ? element(ref) : page
+    const scroller = node => {
+      for (let n = node; n && n !== document.documentElement && n !== document.body; n = n.parentElement) {
+        if (n === target) return n
+        const style = getComputedStyle(n)
+        if (/(auto|scroll|overlay)/.test(style.overflowY + style.overflowX) && (n.scrollHeight > n.clientHeight + 1 || n.scrollWidth > n.clientWidth + 1)) return n
+      }
+      return page
+    }
+    const r = ref ? target.getBoundingClientRect() : { left: 0, top: 0, right: innerWidth, bottom: innerHeight }
+    const left = Math.max(r.left, 0) + 4, right = Math.min(r.right, innerWidth) - 4, upper = Math.max(r.top, 0) + 4, lower = Math.min(r.bottom, innerHeight) - 4
+    if (right <= left || lower <= upper) return null
+    const spots = near && near.x >= left && near.x <= right && near.y >= upper && near.y <= lower ? [{ x: Math.round(near.x), y: Math.round(near.y) }] : []
+    for (let n = 0; n < 8; n++) spots.push({ x: Math.round(left + (right - left) * (0.2 + 0.6 * Math.random())), y: Math.round(upper + (lower - upper) * (0.2 + 0.6 * Math.random())) })
+    return spots.find(spot => { const el = deepest(spot.x, spot.y); return el && scroller(el) === target }) ?? null
+  }
+
+  // The page's own script errors (page.js installs the listeners in the page's world, which posts each error to this
+  // world as a DOM event of a random name): the latest 20 of this document, with when they came.
+  let errorBridge
+  const pageErrors = []
+  function armPageErrors(name) {
+    if (errorBridge) return { armed: true }
+    errorBridge = name
+    document.addEventListener(name, event => {
+      try { pageErrors.push({ ...JSON.parse(String(event.detail)), at: Date.now() }) } catch { return }
+      if (pageErrors.length > 20) pageErrors.shift()
+    }, true)
+    return { armed: false }
+  }
+  const pageErrorsSince = since => pageErrors.filter(entry => entry.at >= since).slice(-5).map(({ at: _at, ...entry }) => entry)
 
   const uploads = new Map() // token → the file field of an upload in progress
   const handlers = {
-    snapshot: () => snapshot(),
+    snapshot: message => snapshot({ offset: message.offset, ref: message.ref }),
+    marks: () => marks(),
+    armContextMenu: () => armContextMenu(),
+    contextMenuSeen: message => { const state = contextMenus.get(String(message.token)); contextMenus.delete(String(message.token)); return state ?? { seen: false, pageHandled: false } },
     find: message => find(message.query),
-    rect: message => rect(message.ref, message.scroll !== false),
-    announce: message => { parent.postMessage({ __linxiqFrameProbe: message.token }, '*'); return true },
+    rect: message => rect(message.ref, message.scroll !== false, message.spread === true),
+    armPageErrors: message => armPageErrors(String(message.name)),
+    pageErrors: message => pageErrorsSince(Number(message.since) || 0),
+    announce: message => { parent.postMessage(String(message.token), '*'); return true },
     frameOffset: message => frameOffset(message.token),
     focus: message => { focus(message.ref); return true },
     selectText: message => selectText(message.ref, message.text),
-    prepareFill: message => prepareFill(message.ref, message.append),
+    prepareFill: message => prepareFill(message.ref, message.append, message.select !== false),
     fillTyped: message => fillTyped(message.ref, message.text, message.append),
     value: message => readValue(message.ref),
+    // A part of the text (maxChars from offset) and how long the whole is, so a long page is read on, never cut silently.
     text: message => {
       const el = message.ref ? element(message.ref) : document.body
-      return (el?.innerText ?? el?.textContent ?? '').slice(0, 20000)
+      const all = el?.innerText ?? el?.textContent ?? ''
+      const offset = Math.min(Math.max(0, Math.floor(Number(message.offset) || 0)), all.length)
+      const limit = Math.min(Math.max(1, Math.floor(Number(message.maxChars) || 20000)), 100000)
+      return { text: all.slice(offset, offset + limit), total: all.length, offset }
     },
     select: message => select(message.ref, message.option),
     checked: message => checked(message.ref),
     test: message => test(message.condition),
+    quiet: message => quiet(message),
     scroll: message => scroll(message.direction, message.amount, message.ref),
+    scrollPosition: message => scrollPosition(message.ref),
+    wheelSpot: message => wheelSpot(message.ref, message.near),
     viewport: () => ({ documentId, url: location.href, width: innerWidth, height: innerHeight, scrollX, scrollY, scrollRevision,
       scale: visualViewport?.scale ?? 1, offsetX: visualViewport?.offsetLeft ?? 0, offsetY: visualViewport?.offsetTop ?? 0, dpr: devicePixelRatio }),
     page: () => ({ title: document.title, url: location.href }),

@@ -77,7 +77,7 @@ index 814782e3f4a6cc1e733549b5d5c36d4e58ec7198..138f9478c69547984293934fadfa7f20
      // 7.2.  STUN Server Procedures
      // 7.2.1.3、7.2.1.4、および7.2.1.5
 diff --git a/lib/index.mjs b/lib/index.mjs
-index 22fe4751597f6f99016108a540cf0c86e4b806ea..a76ce0a0c08a17cb7b3d2f66b7dd69ed27759a86 100644
+index 22fe4751597f6f99016108a540cf0c86e4b806ea..8ddf121cb25e38c71e7536f717c2ae7e84bd9cf7 100644
 --- a/lib/index.mjs
 +++ b/lib/index.mjs
 @@ -12875,6 +12875,8 @@ var Connection = class {
@@ -145,6 +145,17 @@ index 22fe4751597f6f99016108a540cf0c86e4b806ea..a76ce0a0c08a17cb7b3d2f66b7dd69ed
    }
    // 7.2.  STUN Server Procedures
    // 7.2.1.3、7.2.1.4、および7.2.1.5
+@@ -15324,8 +15344,8 @@ var SCTP_MAX_ASSOCIATION_RETRANS = 10;
+ var SCTP_MAX_INIT_RETRANS = 8;
+ var SCTP_RTO_ALPHA = 1 / 8;
+ var SCTP_RTO_BETA = 1 / 4;
+-var SCTP_RTO_INITIAL = 3;
+-var SCTP_RTO_MIN = 1;
++var SCTP_RTO_INITIAL = 1; // linxiq: 3 s (RFC 4960) held a lost first message that long
++var SCTP_RTO_MIN = 0.2; // linxiq: a lost RPC packet waited a whole second (sporadic messages, no fast retransmit)
+ var SCTP_RTO_MAX = 60;
+ var SCTP_TSN_MODULO = 2 ** 32;
+ var SCTP_SACK_DELAY_MS = 200;
 @@ -17849,7 +17869,7 @@ var RTCDtlsTransport = class _RTCDtlsTransport {
          f(error);
        });
@@ -187,6 +198,51 @@ index 22fe4751597f6f99016108a540cf0c86e4b806ea..a76ce0a0c08a17cb7b3d2f66b7dd69ed
        this.assertOpenAfterYield();
        if (description.type === "answer" || description.type === "pranswer") {
          if (description.type === "pranswer") {
+diff --git a/lib/polyfill/dom.mjs b/lib/polyfill/dom.mjs
+index 983b542b81b6dbb0fb50456a1fb2cdf597a8b8fb..ea31a4bd181645e585f42b764903afc4fe953700 100644
+--- a/lib/polyfill/dom.mjs
++++ b/lib/polyfill/dom.mjs
+@@ -2208,8 +2208,8 @@ var SCTP_MAX_ASSOCIATION_RETRANS = 10;
+ var SCTP_MAX_INIT_RETRANS = 8;
+ var SCTP_RTO_ALPHA = 1 / 8;
+ var SCTP_RTO_BETA = 1 / 4;
+-var SCTP_RTO_INITIAL = 3;
+-var SCTP_RTO_MIN = 1;
++var SCTP_RTO_INITIAL = 1; // linxiq: 3 s (RFC 4960) held a lost first message that long
++var SCTP_RTO_MIN = 0.2; // linxiq: a lost RPC packet waited a whole second (sporadic messages, no fast retransmit)
+ var SCTP_RTO_MAX = 60;
+ var SCTP_TSN_MODULO = 2 ** 32;
+ var SCTP_SACK_DELAY_MS = 200;
+diff --git a/lib/polyfill/index.mjs b/lib/polyfill/index.mjs
+index 983b542b81b6dbb0fb50456a1fb2cdf597a8b8fb..ea31a4bd181645e585f42b764903afc4fe953700 100644
+--- a/lib/polyfill/index.mjs
++++ b/lib/polyfill/index.mjs
+@@ -2208,8 +2208,8 @@ var SCTP_MAX_ASSOCIATION_RETRANS = 10;
+ var SCTP_MAX_INIT_RETRANS = 8;
+ var SCTP_RTO_ALPHA = 1 / 8;
+ var SCTP_RTO_BETA = 1 / 4;
+-var SCTP_RTO_INITIAL = 3;
+-var SCTP_RTO_MIN = 1;
++var SCTP_RTO_INITIAL = 1; // linxiq: 3 s (RFC 4960) held a lost first message that long
++var SCTP_RTO_MIN = 0.2; // linxiq: a lost RPC packet waited a whole second (sporadic messages, no fast retransmit)
+ var SCTP_RTO_MAX = 60;
+ var SCTP_TSN_MODULO = 2 ** 32;
+ var SCTP_SACK_DELAY_MS = 200;
+diff --git a/lib/sctp/src/sctp.js b/lib/sctp/src/sctp.js
+index 37fb9f9838efa25fa844f1ae3bffe951be5a59dd..a6bb3e8dbfcc4f33cf46b52489497bbe6aec450e 100644
+--- a/lib/sctp/src/sctp.js
++++ b/lib/sctp/src/sctp.js
+@@ -40,8 +40,8 @@ const SCTP_MAX_INIT_RETRANS = 8;
+ const SCTP_RTO_ALPHA = 1 / 8;
+ const SCTP_RTO_BETA = 1 / 4;
+ // RFC 9260 RTO.Initial/RTO.Min/RTO.Max defaults and bounds are in seconds.
+-const SCTP_RTO_INITIAL = 3;
+-const SCTP_RTO_MIN = 1;
++const SCTP_RTO_INITIAL = 1; // linxiq: 3 s (RFC 4960) held a lost first message that long
++const SCTP_RTO_MIN = 0.2; // linxiq: a lost RPC packet waited a whole second (sporadic messages, no fast retransmit)
+ const SCTP_RTO_MAX = 60;
+ const SCTP_TSN_MODULO = 2 ** 32;
+ // RFC 9260 delayed ACK guidance: send SACK within 200ms at the latest.
 diff --git a/lib/webrtc/src/peerConnection.js b/lib/webrtc/src/peerConnection.js
 index 6dc9cfa3e5c671d2a9a9604d6ac742539cdb4006..8a0ce19773597570b2bd003f30a305215602c1f4 100644
 --- a/lib/webrtc/src/peerConnection.js
