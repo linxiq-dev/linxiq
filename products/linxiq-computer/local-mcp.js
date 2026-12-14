@@ -81,6 +81,7 @@ const FLOWS_TOOL = { name: FLOWS,
     name: { type: 'string', description: "For draft and export: the flow's name" },
     guide: { type: 'string', maxLength: 4000, description: 'For draft or propose: what to do, requirements, expected result and alternatives' },
     format: { type: 'string', enum: ['playwright', 'skill'], description: 'For export: TypeScript or Markdown' },
+    runner: { type: 'string', enum: ['extension', 'playwright'], description: 'For run: choose the replay runner' },
     device: { type: 'string', description: 'For run: the browser to run it in; for draft: the browser you did the task in (<computer>/<browser>, link_devices lists them)' },
     session: { type: 'string', description: 'For run: the session (tab) to run it in (default flow); for draft: the session you did the task in' },
     params: { type: 'object', additionalProperties: { type: 'string' }, description: 'For run: a value for each param of the flow' },
@@ -567,7 +568,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   /** link_flows: the 做法库 on a computer of the account (flows.js), and a flow run in a browser (its action flow). */
   async function callFlows(args, signal, context) {
     const fail = text => ({ content: [{ type: 'text', text }], isError: true })
-    const { action, id, device, session, params, flow, remove, reason, host, note, forget, pace, guide, format, name: flowName } = args
+    const { action, id, device, session, params, flow, remove, reason, host, note, forget, pace, guide, format, runner, name: flowName } = args
     if (!['list', 'read', 'run', 'draft', 'propose', 'remember', 'export'].includes(action)) return fail('action is list, read, run, draft, propose, remember or export')
     if (action === 'export' && (typeof flowName !== 'string' || !flowName.trim() || !['playwright', 'skill'].includes(format))) return fail('export takes the flow name and format: playwright or skill')
     if (action === 'draft') {
@@ -626,6 +627,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       return { content: [{ type: 'text', text: JSON.stringify(result) }] }
     }
     if (typeof device !== 'string' || !device.includes('/')) return fail('run takes device: a browser of the account, <computer>/<browser> (link_devices lists them)')
+    if (runner !== undefined && !['extension', 'playwright'].includes(runner)) return fail('runner is extension or playwright')
     // The pace: the call's, else the flow's, else what the site memory says of its sites (human where any wants it).
     const wanted = Object.values(doc?.sites ?? {}).filter(site => entry.flow.sites.some(name => name === site.host || name.endsWith(`.${site.host}`) || site.host.endsWith(`.${name}`))).map(site => site.pace)
     const chosen = (pace === 'human' || pace === 'fast' ? pace : undefined) ?? entry.flow.pace ?? (wanted.includes('human') ? 'human' : wanted.length && wanted.every(value => value === 'fast') ? 'fast' : undefined)
@@ -634,7 +636,8 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     const vaultFills = entry.flow.steps.filter(step => step.action === 'fill' && typeof step.text === 'object').length
     const flowRef = { id: entry.id, version: entry.version, updatedAt: entry.updatedAt }
     return callTool(`${PREFIX}browser`, { device, session: session ?? 'flow', action: 'flow', flow: entry.flow, flowRef,
-      timeoutMs: flowReplayMs(entry.flow.steps.length, held, handoffs, vaultFills), params: params ?? {}, ...(chosen ? { pace: chosen } : {}), task: `做法库：${entry.flow.name}`.slice(0, 80) }, signal, context)
+      timeoutMs: flowReplayMs(entry.flow.steps.length, held, handoffs, vaultFills), params: params ?? {}, ...(runner ? { runner } : {}),
+      ...(chosen ? { pace: chosen } : {}), task: `做法库：${entry.flow.name}`.slice(0, 80) }, signal, context)
   }
 
   async function callTool(name, args = {}, signal, context) {
@@ -852,7 +855,8 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         catalog.at = 0
         if (opened?.connected === false) throw new Error(`${target.name ?? device} was started, but its linxiq extension did not connect in time; call again in a moment`)
       }
-      if (target.browser && target.closed && controller.browserOpen) await start()
+      if (target.browser && target.closed && controller.browserOpen &&
+        !(target.agent && rest.action === 'flow' && rest.runner !== 'extension')) await start()
       let restarted = false
       const invoke = async input => {
         try { return await controller.call(target.deviceId, connector, toolName, input, { signal, meta }) }

@@ -104,7 +104,7 @@ scope: `general`, `task`, `server` (one server per entry: address, port, user na
 
 The account's 做法库 (flow library) and site memory. `{ action: "list" }` — the flows (id, name, sites, params), the
 site notes and what waits for the person. `{ action: "read", id }` — one flow whole (id or name), including its guide and version. `{ action: "run", id,
-device: <computer>/<browser>, params?, session?, pace? }` — the browser replays it by itself (one call; fast); it answers
+device: <computer>/<browser>, params?, session?, pace?, runner? }` — the browser replays it by itself (one call; fast); it answers
 with its version, what it read, or the stopped step and the current page. A guide-only flow needs no device. `{ action: "draft", device, session, name, guide? }` writes a draft from a browser
 session. Use params for changing non-sensitive values and check the draft before proposing it.
 `{ action: "propose", flow, reason }` (add), `{ action: "propose", id, flow }` (edit), `{ action: "propose",
@@ -115,6 +115,8 @@ once, no one asked: what to know about a site (登录要扫码, 晚上维护), a
 names no pace, by the site its session is on. `{ action: "export", name, format: "playwright" | "skill" }` returns
 TypeScript or Markdown text. The script requires `params.allowIrreversible: true` for other irreversible steps, stops for
 payments and transfers, and uses `page.pause()` for a `person` step (run in a headed browser).
+The runner can be `extension` or `playwright`. Playwright is chosen for compatible flows in a dedicated Agent browser.
+Flows with sensitive input, payment, or personal steps use the extension.
 
 A flow: `{ name, description?, guide?, sites: ["example.com"], params?: [{ name, description?, example? }], steps?: [...] }`.
 Use `guide` (up to 4000 characters) for the task, prerequisites, successful outcome and common alternatives. If present,

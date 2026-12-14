@@ -146,7 +146,7 @@ export function replayFlow(library, args) {
     entry.updatedAt !== ref.updatedAt || tieKey(checkLibraryFlow(entry.flow)) !== tieKey(flow))) {
     throw invalid('当前电脑还没有这条已批准的做法版本，请同步后重试', 'FLOW_CHANGED')
   }
-  return { steps, heldSteps, entry: heldSteps ? entry : undefined }
+  return { flow, steps, heldSteps, entry: heldSteps ? entry : undefined }
 }
 
 export function flowReplayMs(steps, heldSteps, handoffs = 0, vaultFills = 0) {

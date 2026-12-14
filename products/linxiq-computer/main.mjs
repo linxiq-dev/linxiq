@@ -118,6 +118,7 @@ import { AgentBrowsers } from './agent-browsers.js'
 import { BrowserSignins } from './browser-signins.js'
 import { authorizeVaultFill } from './browser-vault.js'
 import { matchProxyChallenge, probeBrowserProxy } from './browser-network.js'
+import { chooseFlowRunner, connectFlowTab, runPlaywrightFlow, withFlowNavigation } from './playwright-flow.js'
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
@@ -1976,7 +1977,7 @@ async function start() {
                       await syncFlows()
                       replay = replayFlow(library, args)
                     }
-                    const { entry, steps, heldSteps } = replay
+                    const { entry, flow, steps, heldSteps } = replay
                     if (steps.some(step => step.action === 'open' && protectedPage(step.url, ownPages))) return ownPage(message)
                     const confirmFlowStep = entry && (({ step, url, signal }) => {
                       ownerAllows(peer)
@@ -1986,13 +1987,41 @@ async function start() {
                       }
                       return allowFlowStep({ library, entry, steps, step, url, agent, computer: settings.name, confirm: confirmStep, signal })
                     })
+                    const profile = agentBrowsers.find(id)
+                    let runner = chooseFlowRunner({ requested: args.runner, profile, privateProfile: profile && agentBrowsers.privateProfile(profile.id), steps })
+                    let prepared, connection
+                    const flowTab = (options = {}) => browsers.call(id, 'link.flow-tab', { session, rules: ownPages, ...options }, peerOf(peer), { timeoutMs: 8000, signal })
+                    if (runner === 'playwright') {
+                      try {
+                        const endpoint = profile.running ? await agentBrowsers.debugEndpoint(profile.id) : (await agentBrowsers.devtools(profile.id)).url
+                        if (!endpoint) throw new Error('当前 Agent 浏览器未开启本机调试')
+                        prepared = await flowTab({ operator: sent.params._meta?.['linxiq.com/operator'] })
+                        connection = await connectFlowTab(endpoint, prepared.targetId)
+                      } catch (error) {
+                        if (args.runner === 'playwright') throw error
+                        runner = 'extension'
+                      }
+                    }
+                    if (connection) {
+                      try {
+                        const { page, document } = connection
+                        result = await withFlowNavigation(page, flow.sites, ownPages, () => runPlaywrightFlow({
+                          page, document, flow, steps, version, rules: ownPages, confirmFlowStep, signal,
+                          ensureTab: async () => {
+                            const active = await flowTab({ check: true })
+                            if (active.tabId !== prepared.tabId) throw new Error('会话标签页已更换')
+                          },
+                        }))
+                        if (result.page) result.page.tabId = prepared.tabId
+                        return { message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify(result) }] } } }
+                      } finally { await connection.close().catch(() => {}) }
+                    }
+                    if (profile && !agentBrowsers.find(id)?.running) await agentBrowsers.open(id)
                     const vaultSteps = steps.filter(step => step.action === 'fill' && typeof step.text === 'object')
                     const response = await call({ timeoutMs: flowReplayMs(steps.length, heldSteps, steps.filter(step => step.action === 'person').length, vaultSteps.length),
-                      confirmFlowStep, signal, ...(vaultSteps.length ? vaultOptions(vaultSteps, args.flow.sites) : {}) }).finally(finishVault)
+                      confirmFlowStep, signal, ...(vaultSteps.length ? vaultOptions(vaultSteps, flow.sites) : {}) }).finally(finishVault)
                     try { result = JSON.parse(response?.message?.result?.content?.[0]?.text) } catch { /* An extension may return a transport error. */ }
-                    if (result && version !== undefined && result.version === undefined) {
-                      response.message.result.content[0].text = JSON.stringify({ ...result, version })
-                    }
+                    if (result) response.message.result.content[0].text = JSON.stringify({ ...result, runner, version: result.version ?? version })
                     return response
                   } catch (error) {
                     const reply = refused(message, error.message)

@@ -5,12 +5,14 @@
  * first result.
  */
 import { DESCRIPTION, SCHEMA, runTool } from './tool.js'
-import { RpcError } from './link.js'
+import { isAgentBrowser, RpcError } from './link.js'
 import { cookies } from './cookies.js'
 import { screens, screenMethods, peerClosed, TARGET } from './screen.js'
 import * as hud from './hud.js'
-import { claim, operatorOf, sessionTab } from './tabs.js'
+import { claim, openTab, operatorOf, sessionTab } from './tabs.js'
 import { protectedPage, ruleOf } from './protected.js'
+import { handoffFor } from './handoff.js'
+import { sensitiveTab } from './vault-fill.js'
 
 const PROTECTED_TEXT = '这是灵栖自己的页面（账号、设备、授权），只能由本人操作；没有执行。This is a page of linxiq itself: only the person operates it; nothing was done.'
 /** Actions that do not act on the session's page. */
@@ -125,6 +127,26 @@ export function device(identity, peerName = deviceId => String(deviceId ?? '').s
       'link.events': params => screens.events({ after: params?.after, boot: params?.boot, waitMs: params?.waitMs }),
       'deviceTools/capabilities': () => ({ platform: 'browser', appVersion: VERSION, product: 'linxiq-browser', browser: true, computer: false, shell: false, files: false }),
       'link.status': () => ({ version: VERSION, name: identity().name, browser: family() }),
+      'link.flow-tab': async ({ session, operator, rules, check = false }) => {
+        if (!isAgentBrowser() || !/^[A-Za-z0-9_.-]{1,64}$/.test(session ?? '')) throw new RpcError('INVALID_ARGUMENT', 'Playwright 需要 Agent 浏览器会话')
+        if (!check) await claim(session, operatorOf(operator))
+        let tab = await sessionTab(session)
+        if (handoffFor(session, tab?.id) || await sensitiveTab(tab?.id) ||
+          screens.status(TARGET, `browser:${session}`).holder === 'human' || protectedPage(tab?.url, ruleOf(rules))) {
+          throw new RpcError('FLOW_STOPPED', '这个标签页需要本人操作')
+        }
+        if (check) {
+          if (!tab) throw new RpcError('FLOW_STOPPED', '会话标签页已关闭')
+          return { tabId: tab.id }
+        }
+        tab ??= await openTab(session, 'about:blank')
+        for (let attempt = 0; attempt < 20; attempt++) {
+          const target = (await chrome.debugger.getTargets()).find(item => item.tabId === tab.id && item.type === 'page')
+          if (target?.id) return { targetId: target.id, tabId: tab.id }
+          await new Promise(resolve => setTimeout(resolve, 100))
+        }
+        throw new RpcError('FLOW_STOPPED', '没有找到这个标签页的调试目标')
+      },
       /** Sign-ins of sites here, for linxiq's 登录同步 (cookies.js); only linxiq on this computer calls it. */
       'link.cookies': params => cookies(params),
       /** Reload the extension from its files (an unpacked development install takes a new version this way). */
