@@ -96,6 +96,12 @@ enum Event {
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    if mode == "move-browser-window" {
+        let values: Result<Vec<i32>, _> = std::env::args().skip(2).map(|value| value.parse()).collect();
+        let moved = values.ok().is_some_and(|values| mac_spaces::move_browser_window(&values));
+        std::process::exit(if moved { 0 } else { 1 });
+    }
     let event_loop = EventLoop::<Event>::with_user_event().build().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
@@ -107,6 +113,9 @@ fn main() {
     };
     if let Err(error) = result { eprintln!("{error}"); std::process::exit(1) }
 }
+
+#[cfg(target_os = "macos")]
+mod mac_spaces;
 
 /// The runtime's JSON lines, read on their own thread. `prestart` (the remote screen): the first init's receiver is
 /// started here as soon as it arrives, and its answer and candidates are applied here too (marked `applied` for the

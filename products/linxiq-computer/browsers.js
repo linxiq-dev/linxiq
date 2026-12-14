@@ -52,9 +52,10 @@ export class BrowserHub {
    *   screen journal event (takeover, handback …) for this computer's journal; computer: who this computer is, told to
    *   each browser that connects (its popup shows it); onConnect: a browser connected ({ id, brand, profile, version }).
    */
-  constructor({ file, log = () => {}, onChange = () => {}, onEvent = () => {}, onConnect = () => {}, computer = () => null, onProxyAuth }) {
+  constructor({ file, log = () => {}, onChange = () => {}, onEvent = () => {}, onConnect = () => {}, computer = () => null, onProxyAuth, onForeground }) {
     this.onConnect = onConnect
     this.onProxyAuth = onProxyAuth
+    this.onForeground = onForeground
     this.file = file
     this.computer = computer
     this.log = log
@@ -141,6 +142,16 @@ export class BrowserHub {
   receive(entry, message) {
     if (message?.type === 'ping') { this.send(entry, { type: 'pong' }); return }
     if (message?.type === 'pong') return
+    if (message?.type === 'handoff.foreground') {
+      const { id, bounds } = message
+      if (typeof id !== 'string' || !/^[\da-f-]{36}$/i.test(id) || !isAgentProfile(entry.profile)) return
+      if (entry.foreground) { this.send(entry, { type: 'handoff.foreground-result', id, moved: false }); return }
+      entry.foreground = true
+      void Promise.resolve().then(() => this.onForeground?.(entry.id, bounds)).catch(() => false)
+        .then(moved => this.send(entry, { type: 'handoff.foreground-result', id, moved: moved === true }))
+        .finally(() => { entry.foreground = false })
+      return
+    }
     if (message?.type === 'proxy.auth') {
       const { id, challenge } = message
       if (typeof id !== 'string' || !/^[\da-f-]{36}$/i.test(id) || !isAgentProfile(entry.profile) || !this.onProxyAuth) return

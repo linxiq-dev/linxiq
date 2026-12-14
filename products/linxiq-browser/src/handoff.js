@@ -1,6 +1,7 @@
 import * as page from './page.js'
 import { screens, screenOf, TARGET } from './screen.js'
 import { sessionTab, show } from './tabs.js'
+import { foregroundAgentWindow } from './link.js'
 
 export const HANDOFF_MS = 600_000
 const pending = new Map()
@@ -15,9 +16,16 @@ export function handoffFor(session, tabId) {
 
 async function foreground(tab) {
   const window = await chrome.windows.get(tab.windowId)
+  const { left, top, width, height } = window
+  const moved = await foregroundAgentWindow({ left, top, width, height })
+  if (moved === false) {
+    await show(tab)
+    return false
+  }
   if (window.state === 'minimized') await chrome.windows.update(window.id, { state: 'normal' })
   await show(tab)
-  if (!window.focused) await chrome.windows.update(window.id, { focused: true })
+  if (moved || !window.focused) await chrome.windows.update(window.id, { focused: true })
+  return true
 }
 
 export async function askPerson(session, { reason, code, signal, expect, checkUrl, waitMs = HANDOFF_MS } = {}) {
@@ -39,11 +47,11 @@ export async function askPerson(session, { reason, code, signal, expect, checkUr
   const timeout = setTimeout(() => request.finish('timeout'), request.expiresAt - Date.now())
   let poll
   signal?.addEventListener('abort', cancel, { once: true })
-  screens.emit({ kind: 'handoff', key: `${TARGET}|${where}`, title: 'Agent 请求协助', body: request.reason,
-    data: { screen: where, url: address.href, id: request.id, needsCode: request.needsCode, expiresAt: request.expiresAt } })
   try {
-    await foreground(tab).catch(() => {})
-    void chrome.action.openPopup?.({ windowId: tab.windowId }).catch(() => {})
+    const raised = await foreground(tab).catch(() => false)
+    screens.emit({ kind: 'handoff', key: `${TARGET}|${where}`, title: 'Agent 请求协助', body: request.reason,
+      data: { screen: where, url: address.href, id: request.id, needsCode: request.needsCode, expiresAt: request.expiresAt, ...(!raised ? { windowElsewhere: true } : {}) } })
+    if (raised) void chrome.action.openPopup?.({ windowId: tab.windowId }).catch(() => {})
     if (expect && !request.needsCode) {
       const observe = async () => {
         if (pending.get(session) !== request || request.answering) return

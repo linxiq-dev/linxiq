@@ -29,6 +29,7 @@ const flowChecks = new Map()
 const flowRuns = new Map()
 const vaultChecks = new Map()
 const proxyChecks = new Map()
+const foregroundChecks = new Map()
 let socket = null, connecting = null, device = null, retry = 1_000, config, pinger
 
 /** What the popup shows: connected or not, to which computer, as which browser. */
@@ -61,6 +62,17 @@ export async function proxyCredentials(challenge) {
     const timer = setTimeout(finish, 5000)
     proxyChecks.set(id, finish)
     if (!send({ type: 'proxy.auth', id, challenge })) finish()
+  })
+}
+
+export function foregroundAgentWindow(bounds) {
+  if (!isAgentBrowser() || state.computer?.platform !== 'darwin') return Promise.resolve(undefined)
+  const id = crypto.randomUUID()
+  return new Promise(resolve => {
+    const finish = moved => { clearTimeout(timer); foregroundChecks.delete(id); resolve(moved === true) }
+    const timer = setTimeout(finish, 2600)
+    foregroundChecks.set(id, finish)
+    if (!send({ type: 'handoff.foreground', id, bounds })) finish(false)
   })
 }
 
@@ -170,6 +182,10 @@ export function connect() {
           proxyChecks.get(message.id)?.(message.credentials)
           return
         }
+        if (message?.type === 'handoff.foreground-result') {
+          foregroundChecks.get(message.id)?.(message.moved)
+          return
+        }
         if (message?.type === 'flow.step.result') {
           const waiting = flowChecks.get(message.id)
           if (waiting?.ws === ws && waiting.step === message.step) waiting.finish(message)
@@ -195,6 +211,7 @@ export function connect() {
         for (const waiting of flowChecks.values()) if (waiting.ws === ws) waiting.finish()
         for (const waiting of vaultChecks.values()) if (waiting.ws === ws) waiting.finish()
         for (const finish of proxyChecks.values()) finish()
+        for (const finish of foregroundChecks.values()) finish(false)
         socket = null
         clearInterval(pinger)
         Object.assign(state, { connected: false, error: 'disconnected' })

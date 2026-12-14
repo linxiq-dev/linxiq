@@ -114,7 +114,8 @@ import { createServicesPage } from './services-window.js'
 import { createServicesTool, SERVICES_TOOL } from './services-tool.js'
 import { callFeedback, feedbackLine, FEEDBACK_STATUS } from './feedback-tool.js'
 import { createServiceSharing } from './service-sharing.js'
-import { AgentBrowsers } from './agent-browsers.js'
+import { AgentBrowsers, agentDataFolder } from './agent-browsers.js'
+import { bringAgentWindowHere } from './browser-foreground.js'
 import { BrowserSignins } from './browser-signins.js'
 import { authorizeVaultFill } from './browser-vault.js'
 import { matchProxyChallenge, probeBrowserProxy } from './browser-network.js'
@@ -141,7 +142,7 @@ const BROWSER_OFF_TAB = new Set(['tabs', 'close', 'downloads', 'handoff', 'contr
 const knowsAllow = version => { const [a = 0, b = 0, c = 0] = String(version ?? '').split('.').map(part => Number.parseInt(part, 10) || 0); return a > 0 || b > 8 || (b === 8 && c >= 8) }
 import { desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
 import { createScreenHost } from './screen-host.js'
-import { createDesktopViewer } from './viewer.js'
+import { createDesktopViewer, viewBinary } from './viewer.js'
 import { createDesktopRecents, createDesktopWindow } from './desktop-window.js'
 import { createAgentPreview } from './agent-preview.js'
 import { createAccountPage } from './account-window.js'
@@ -724,14 +725,23 @@ async function start() {
     setTimeout(() => { void browsers.call(entry.id, 'link.reload', {}, null).catch(() => {}) }, 1_000).unref?.()
   }
   const browsers = new BrowserHub({ file: browsersFile(home), log: line => console.log(line),
-    computer: () => ({ name: settings.name, protected: ownBrowserPages(settings) }), onConnect: reloadOutdated,
+    computer: () => ({ name: settings.name, platform: process.platform, protected: ownBrowserPages(settings) }), onConnect: reloadOutdated,
+    onForeground: (id, bounds) => {
+      if (process.platform !== 'darwin') return false
+      const profile = agentBrowsers.find(id)
+      return profile && bringAgentWindowHere({ profile, folder: agentDataFolder(home, profile.id), bounds, binary: viewBinary() })
+    },
     onProxyAuth: (id, challenge) => {
       const network = agentBrowsers.find(id)?.network
       return matchProxyChallenge(network, challenge) ? proxyCredentials(network) : undefined
     },
     onEvent: (id, event) => {
       connectors.screens.emit(browserEvent(id, event, () => browsers.list().find(item => item.id === id)?.name ?? id))
-      if (event.kind === 'handoff') showNotification(event.title, [event.body, event.data?.url].filter(Boolean).join('\n'))
+      if (event.kind === 'handoff') {
+        const browser = browsers.list().find(item => item.id === id)
+        const elsewhere = event.data?.windowElsewhere && browser?.agent ? `请在调度中心找到「${browser.name}」的窗口` : undefined
+        showNotification(event.title, [event.body, event.data?.url, elsewhere].filter(Boolean).join('\n'))
+      }
     } })
   // The loopback port the extensions reach this linxiq on, when none of the usual ones (computer-id.js; set below).
   let loopbackPort
