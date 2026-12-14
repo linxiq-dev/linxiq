@@ -17,7 +17,7 @@ function serve(t, controller, options = {}) {
 const FLOW = { name: '查车票', sites: ['example.com'], params: [{ name: 'from', description: '出发地' }],
   steps: [{ action: 'open', url: 'https://example.com/' }, { action: 'fill', target: { name: '出发地' }, text: '{{from}}' }, { action: 'click', target: { name: '查询' } }] }
 
-function account() {
+function account(definition = FLOW) {
   const calls = { flows: [], call: [] }
   const home = { deviceId: 'home-id', name: 'TOWER-PC', platform: 'win32', online: true,
     describe: { product: 'linxiq', machineId: 'machine-home', appVersion: '0.10.23', connectors: [{ type: 'computer', tools: ['computer'] }],
@@ -30,9 +30,10 @@ function account() {
     call: async (deviceId, connector, tool, input) => { calls.call.push({ deviceId, connector, tool, input }); return { content: [{ type: 'text', text: '{"success":true}' }] } },
     flows: async (deviceId, params) => {
       calls.flows.push({ deviceId, params })
-      if (params.action === 'get') return { device: 'TOWER-PC', doc: { flows: { f1aaaaaa: { id: 'f1aaaaaa', version: 2, by: 'TOWER-PC', flow: FLOW }, gone0000: { id: 'gone0000', deleted: true } },
+      if (params.action === 'get') return { device: 'TOWER-PC', doc: { flows: { f1aaaaaa: { id: 'f1aaaaaa', version: 2, updatedAt: 100, by: 'TOWER-PC', flow: definition }, gone0000: { id: 'gone0000', deleted: true } },
         sites: { 'example.com': { host: 'example.com', notes: ['登录要扫码'], pace: 'human' } }, proposals: {} } }
       if (params.action === 'remember') return { site: { host: params.host, notes: params.note ? [params.note] : [], ...(params.pace ? { pace: params.pace } : {}) } }
+      if (params.action === 'guide') return { success: true, flow: definition.name, version: 2, total: 0, completed: 0, guide: definition.guide }
       return { outcome: 'pending', proposal: { id: 'p1' } }
     },
   }
@@ -58,6 +59,7 @@ test('run gives the browser the flow, its params and the pace the site memory wa
   assert.equal(sent.connector, 'browser:edge-default')
   assert.equal(sent.input.action, 'flow')
   assert.deepEqual(sent.input.flow, FLOW)
+  assert.deepEqual(sent.input.flowRef, { id: 'f1aaaaaa', version: 2, updatedAt: 100 })
   assert.deepEqual(sent.input.params, { from: '北京' })
   assert.equal(sent.input.pace, 'human')
   assert.equal(sent.input.session, 'flow')
@@ -110,9 +112,10 @@ test('draft writes a flow from what the session did: refs become role and label,
   await browse({ action: 'click', ref: '@e3' })
   await browse({ action: 'find', query: '共' })
   await browse({ action: 'text', ref: '@e9' })
-  const text = (await request('tools/call', { name: 'link_flows', arguments: { action: 'draft', device: 'TOWER-PC/Edge', session: 'job', name: '查车票' } })).result.content[0].text
+  const text = (await request('tools/call', { name: 'link_flows', arguments: { action: 'draft', device: 'TOWER-PC/Edge', session: 'job', name: '查车票', guide: '先登录再查询。' } })).result.content[0].text
   const draft = JSON.parse(text.slice(0, text.indexOf('\n\n')))
   assert.equal(draft.name, '查车票')
+  assert.equal(draft.guide, '先登录再查询。')
   assert.deepEqual(draft.sites, ['example.com'])
   assert.deepEqual(draft.steps, [
     { action: 'open', url: 'https://www.example.com/search' },
@@ -124,6 +127,54 @@ test('draft writes a flow from what the session did: refs become role and label,
   assert.match(text, /1 step\(s\) could not be written/)
   const nothing = (await request('tools/call', { name: 'link_flows', arguments: { action: 'draft', device: 'TOWER-PC/Edge', session: 'none' } })).result
   assert.equal(nothing.isError, true)
+})
+
+test('read returns the full guide, and guide-only run does not call a browser', async t => {
+  const manual = { ...FLOW, guide: '先用浏览器登录。\n看到回执时结束。', steps: [] }
+  const { controller, calls } = account(manual)
+  const request = serve(t, controller, { masterId: 'machine-home' })
+  const call = async args => (await request('tools/call', { name: 'link_flows', arguments: args })).result
+  const read = (await call({ action: 'read', id: '查车票' })).content[0].text
+  assert.match(read, /version 2/)
+  assert.equal(JSON.parse(read.slice(read.indexOf('\n'))).guide, manual.guide)
+  const result = JSON.parse((await call({ action: 'run', id: '查车票' })).content[0].text)
+  assert.deepEqual(result, { success: true, flow: '查车票', version: 2, total: 0, completed: 0, guide: manual.guide })
+  assert.equal(calls.call.length, 0)
+  assert.deepEqual(calls.flows.at(-1).params, { action: 'guide', id: 'f1aaaaaa' })
+  await call({ action: 'propose', flow: { ...manual, guide: undefined }, guide: manual.guide })
+  assert.equal(calls.flows.at(-1).params.change.flow.guide, manual.guide)
+})
+
+test('export returns the expected Playwright and Markdown text through link_flows', async t => {
+  const definition = { ...FLOW, guide: '先登录。\n看到回执就完成。', steps: [FLOW.steps[0], FLOW.steps[1],
+    { action: 'click', target: { role: 'button', name: '查询', nth: 2, exact: true }, irreversible: true, expect: { text: '回执', url: '/done', gone: '处理中' } },
+    { action: 'person', note: '请扫码' },
+    { action: 'click', target: { text: '付款' }, irreversible: 'payment' }] }
+  const { controller, calls } = account(definition)
+  const request = serve(t, controller, { masterId: 'machine-home' })
+  const call = async format => (await request('tools/call', { name: 'link_flows', arguments: { action: 'export', name: '查车票', format } })).result
+  const script = (await call('playwright')).content[0].text
+  for (const expected of [
+    'export async function run(page: Page, params: Params)',
+    '.fill(String(params.from),',
+    'if (params.allowIrreversible !== true) throw new Error',
+    'page.getByRole("button" as Parameters<Page["getByRole"]>[0], { name: "查询", exact: true }).nth(1).click(',
+    '.toBeVisible({ timeout: 5000 })',
+    '.toHaveURL(url => url.href.includes("/done"), { timeout: 5000 })',
+    '.toBeHidden({ timeout: 5000 })',
+    'await page.pause()',
+    'throw new Error("需要本人确认并执行本次付款")',
+  ]) assert.ok(script.includes(expected), expected)
+  assert.doesNotMatch(script, /getByText\("付款"\).*click/)
+  const markdown = (await call('skill')).content[0].text
+  assert.equal(markdown, [
+    '# 查车票', '', '先登录。\n看到回执就完成。', '', '适用网站：example.com', '',
+    '1. 打开 https://example.com/', '2. 在「出发地」里填 {{from}}',
+    '3. 点「查询」（button）第 2 个（不可逆，回放前先问你）。做完应看到：出现「回执」、网址包含「/done」、消失「处理中」',
+    '4. 请扫码（由你来做）', '5. 点「付款」（付款，每次都问）', '',
+  ].join('\n'))
+  assert.equal((await call('unknown')).isError, true)
+  assert.equal(calls.call.length, 0)
 })
 
 test('draft takes targets, form fields (not the secret ones) and the refs an answer of changes named', async t => {

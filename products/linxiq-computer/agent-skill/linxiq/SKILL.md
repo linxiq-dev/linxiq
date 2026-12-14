@@ -22,7 +22,9 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
    effect only once they allow it. Never put passwords or codes in it.
    It also names the flows of the account's 做法库: before doing a browser task step by step, see whether
    `link_flows` has it (`list`) and `run` it; after doing one that will come again, `draft` a flow from your session,
-   make its changing values params, and `propose` it. Note what
+   add a `guide` and step checks (`expect`), make changing non-sensitive values params, and `propose` it.
+   A guide-only flow returns instructions. Replay asks the person before an irreversible step, every time for a payment
+   or transfer. If it stops at a `person` step, ask for browser `handoff` with its note; leave passwords and verification codes to the person. Note what
    you learn about a site with `link_flows` `remember` (`pace: "human"` where the site watches for bots).
    For an API key, a token or a database password, use `link_secrets` (`list`, then `request` with `{{secret}}`, or
    `run` with it in the environment): you never see the value. Never ask your user to paste one to you; they add it

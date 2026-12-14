@@ -28,6 +28,8 @@ import { systemLine } from './system-info.js'
 import { problemsLine } from './problems.js'
 import { SERVICES_TOOL } from './services-tool.js'
 import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
+import { checkLibraryFlow, flowReplayMs } from './flows.js'
+import { exportFlow } from './flow-export.js'
 
 const DISCOVERY_TTL_MS = 30_000
 /** What one link_files read or write request takes (computer/operations.js on the computer). */
@@ -72,11 +74,13 @@ const CONVENTIONS_TOOL = { name: CONVENTIONS,
     required: ['action'], additionalProperties: false } }
 const FLOWS = `${PREFIX}flows`
 const FLOWS_TOOL = { name: FLOWS,
-  description: 'The account\'s 做法库 (flow library): browser tasks the person allowed in as flows (fixed steps on named sites, with params) that a browser of the account replays by itself, fast; and site memory (what was learnt about a site: notes, and the pace it wants: human where it watches for bots, fast where it does not). list gives the flows (id, name, sites, params) and the site notes; read gives one flow whole. run replays a flow in a browser (device <computer>/<browser>, params): it answers with what it read, or, when a step fails because the page changed, which step and the page as it is now: do the rest yourself, then propose the fixed flow. draft writes a flow from what you just did in a browser session (device, session, name): your opens, clicks, fills, waits and reads with their elements by label; turn the values that change into params ({{name}} and params), drop what is not needed, then propose it. propose suggests a flow (add: flow; edit: id and the new flow; remove: id) once you have done a task that will be repeated, with reason; the person is shown its steps on their account and allows it on the web, and only then is it in the library. A flow is { name, description?, sites: [host], params?: [{ name, description?, example? }], steps: [{ action: open | click | fill | type | press | hover | check | uncheck | select | scroll | wait | text | value | back | forward | reload | focus | drag, target?: { role?, name?, text?, nth?, exact? }, toTarget?, url?, text?, values?, key?, waitFor?: { text } | { url } | { load: true }, waitMs?, timeoutMs?, note?, optional? }], pace? }: it starts with open, finds elements by role and label as find does (never refs), takes values as {{param}}, acts only on its sites and never runs code. Never write a password, code or key into a flow: make it a param. remember notes a site at once, without asking (host, note; forget drops the notes containing it; pace human or fast, none to clear).',
+  description: 'The account’s 做法库 (flow library): list flows and site memory, read a flow with its guide, run its browser steps, or export it as Playwright TypeScript or Markdown. A guide-only flow returns its guide for you to follow. draft summarizes a browser session; propose adds, edits or removes a flow after the person approves on the web. A flow has name, sites, optional description, guide (up to 4000 characters), params, steps and pace. Steps start with open, use role and label or text instead of refs, and can bind {{param}}. An expect ({ text?, url?, gone? }) checks the result of a step. Mark submit, delete or send irreversible: true, and payment or transfer irreversible: "payment". Replay waits for the person before a marked step. A person step ({ action: "person", note }) stops for you to request handoff. Never take passwords or verification codes, even as params. remember takes a site note or its preferred pace.',
   inputSchema: { type: 'object', properties: {
-    action: { type: 'string', enum: ['list', 'read', 'run', 'draft', 'propose', 'remember'] },
+    action: { type: 'string', enum: ['list', 'read', 'run', 'draft', 'propose', 'remember', 'export'] },
     id: { type: 'string', description: 'For read, run and propose (edit, remove): the flow\'s id or name' },
-    name: { type: 'string', description: 'For draft: the flow\'s name' },
+    name: { type: 'string', description: "For draft and export: the flow's name" },
+    guide: { type: 'string', maxLength: 4000, description: 'For draft or propose: what to do, requirements, expected result and alternatives' },
+    format: { type: 'string', enum: ['playwright', 'skill'], description: 'For export: TypeScript or Markdown' },
     device: { type: 'string', description: 'For run: the browser to run it in; for draft: the browser you did the task in (<computer>/<browser>, link_devices lists them)' },
     session: { type: 'string', description: 'For run: the session (tab) to run it in (default flow); for draft: the session you did the task in' },
     params: { type: 'object', additionalProperties: { type: 'string' }, description: 'For run: a value for each param of the flow' },
@@ -563,8 +567,9 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   /** link_flows: the 做法库 on a computer of the account (flows.js), and a flow run in a browser (its action flow). */
   async function callFlows(args, signal, context) {
     const fail = text => ({ content: [{ type: 'text', text }], isError: true })
-    const { action, id, device, session, params, flow, remove, reason, host, note, forget, pace, name: flowName } = args
-    if (!['list', 'read', 'run', 'draft', 'propose', 'remember'].includes(action)) return fail('action is list, read, run, draft, propose or remember')
+    const { action, id, device, session, params, flow, remove, reason, host, note, forget, pace, guide, format, name: flowName } = args
+    if (!['list', 'read', 'run', 'draft', 'propose', 'remember', 'export'].includes(action)) return fail('action is list, read, run, draft, propose, remember or export')
+    if (action === 'export' && (typeof flowName !== 'string' || !flowName.trim() || !['playwright', 'skill'].includes(format))) return fail('export takes the flow name and format: playwright or skill')
     if (action === 'draft') {
       if (typeof device !== 'string' || !device.includes('/') || typeof session !== 'string') return fail('draft takes device (<computer>/<browser>) and session: the browser session you did the task in')
       const target = await resolveDevice(device)
@@ -572,11 +577,12 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       if (!state?.steps.length) return fail(`Nothing to draft from: this conversation did nothing in ${device} session ${session} that a flow can repeat (open first, then click, fill and read by refs from a snapshot or find).`)
       const steps = state.steps.at(0).action === 'open' ? [...state.steps] : [{ action: 'open', url: 'https://' + (state.host ?? 'example.com') + '/' }, ...state.steps]
       const sites = [...new Set(steps.filter(step => step.action === 'open').map(step => hostOf(step.url)).filter(Boolean).map(name => name.replace(/^www\./, '')))]
-      const draft = { name: String(flowName ?? '').trim().slice(0, 80) || '（起个名字）', sites, params: [], steps }
+      const draft = { name: String(flowName ?? '').trim().slice(0, 80) || '（起个名字）', sites, params: [], steps, ...(guide !== undefined ? { guide } : {}) }
+      if (guide !== undefined) checkLibraryFlow(draft)
       const notes = ['Turn the values that change each time into params: write {{name}} where they go and list them in params ({ name, description }).',
-        'Drop steps that are not needed; add a wait for the text the page shows when a step has done its work; mark a step that is only sometimes needed optional.',
+        'Keep the needed steps, add expect where the page should show an outcome, and mark irreversible steps before proposing.',
         ...(state.skipped ? [`${state.skipped} step(s) could not be written (an element without a label, a point on a screenshot, a secret field): add them by hand, or leave them to the person.`] : []),
-        'Then propose it (link_flows propose, with reason). Sign-in and secrets stay with the person: a flow expects them signed in.']
+        'Then propose it (link_flows propose, with reason). Use person steps for sign-in, passwords and codes.']
       return { content: [{ type: 'text', text: `${JSON.stringify(draft, null, 1)}\n\n${notes.join('\n')}` }] }
     }
     const { devices } = await discover().catch(() => catalog)
@@ -591,6 +597,10 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     if (action === 'propose') {
       const change = remove === true ? { kind: 'remove', id } : id ? { kind: 'edit', id, flow } : { kind: 'add', flow }
       if (change.kind !== 'remove' && (!flow || typeof flow !== 'object')) return fail('propose takes flow (and id to change one), or id with remove')
+      if (guide !== undefined && change.kind !== 'remove') {
+        change.flow = { ...flow, guide }
+        checkLibraryFlow(change.flow)
+      }
       await controller.flows(source.deviceId, { action: 'propose', change, reason, by: assistant ?? 'Agent' })
       catalog.at = 0
       return { content: [{ type: 'text', text: 'Proposed: the person is asked on their account (the web\'s 权限 page opens in their browser), shown each step; it is in the library once they allow it there. Tell your user.' }] }
@@ -605,15 +615,24 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         ...(waiting.length ? [`Waiting for the person: ${waiting.map(item => `(${item.change.kind}) ${item.change.flow?.name ?? item.change.id} — ${item.by}`).join('; ')}`] : [])]
       return { content: [{ type: 'text', text: lines.join('\n') }] }
     }
-    const key = String(id ?? '').trim().toLowerCase()
-    const entry = live.find(item => item.id === id) ?? live.find(item => item.flow.name.toLowerCase() === key)
-    if (!entry) return fail(`No flow ${id ?? ''} in the 做法库 (${FLOWS} list gives them).`)
+    const requested = action === 'export' ? flowName : id
+    const key = String(requested ?? '').trim().toLowerCase()
+    const entry = live.find(item => item.id === requested) ?? live.find(item => item.flow.name.toLowerCase() === key)
+    if (!entry) return fail(`No flow ${requested ?? ''} in the 做法库 (${FLOWS} list gives them).`)
     if (action === 'read') return { content: [{ type: 'text', text: `[${entry.id}] version ${entry.version}, by ${entry.by ?? ''}:\n${JSON.stringify(entry.flow, null, 1)}` }] }
+    if (action === 'export') return { content: [{ type: 'text', text: exportFlow(entry.flow, format) }] }
+    if (!entry.flow.steps?.length && entry.flow.guide) {
+      const result = await controller.flows(source.deviceId, { action: 'guide', id: entry.id })
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] }
+    }
     if (typeof device !== 'string' || !device.includes('/')) return fail('run takes device: a browser of the account, <computer>/<browser> (link_devices lists them)')
     // The pace: the call's, else the flow's, else what the site memory says of its sites (human where any wants it).
     const wanted = Object.values(doc?.sites ?? {}).filter(site => entry.flow.sites.some(name => name === site.host || name.endsWith(`.${site.host}`) || site.host.endsWith(`.${name}`))).map(site => site.pace)
     const chosen = (pace === 'human' || pace === 'fast' ? pace : undefined) ?? entry.flow.pace ?? (wanted.includes('human') ? 'human' : wanted.length && wanted.every(value => value === 'fast') ? 'fast' : undefined)
-    return callTool(`${PREFIX}browser`, { device, session: session ?? 'flow', action: 'flow', flow: entry.flow, params: params ?? {}, ...(chosen ? { pace: chosen } : {}), task: `做法库：${entry.flow.name}`.slice(0, 80) }, signal, context)
+    const held = entry.flow.steps.filter(step => step.irreversible).length
+    const flowRef = { id: entry.id, version: entry.version, updatedAt: entry.updatedAt }
+    return callTool(`${PREFIX}browser`, { device, session: session ?? 'flow', action: 'flow', flow: entry.flow, flowRef,
+      timeoutMs: flowReplayMs(entry.flow.steps.length, held), params: params ?? {}, ...(chosen ? { pace: chosen } : {}), task: `做法库：${entry.flow.name}`.slice(0, 80) }, signal, context)
   }
 
   async function callTool(name, args = {}, signal, context) {

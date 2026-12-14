@@ -87,6 +87,36 @@ async function frames(tabId) {
   return { list: ordered, byId: new Map(all.map(frame => [frame.frameId, frame])) }
 }
 
+export async function flowInput(tabId, ref, checkUrl, mayType) {
+  const { list, byId } = await frames(tabId)
+  if (ref) {
+    const { frameId, local } = parse(tabId, ref)
+    checkUrl(byId.get(frameId)?.url)
+    if (mayType) await ask(tabId, frameId, { linxiq: 'checkFlowInput', ref: local })
+    return
+  }
+  if (!mayType) return
+  for (const frame of list) {
+    if (await ask(tabId, frame.frameId, { linxiq: 'checkFlowInput' })) checkUrl(frame.url)
+  }
+}
+
+export function testFlowExpect(tabId, expect, remaining, checkUrl) {
+  return within(remaining, (async () => {
+    const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 })
+    if (!frame?.documentId) return undefined
+    checkUrl(frame.url)
+    const send = () => chrome.tabs.sendMessage(tabId, { linxiq: 'flowExpect', expect }, { documentId: frame.documentId })
+    let reply
+    try { reply = await send() } catch (error) {
+      if (!/Receiving end does not exist|Could not establish connection/i.test(String(error?.message))) throw error
+      await chrome.scripting.executeScript({ target: { tabId, documentIds: [frame.documentId] }, files: ['content.js'], injectImmediately: true })
+      reply = await send()
+    }
+    return reply?.ok ? reply.value : undefined
+  })(), 'The flow check')
+}
+
 /** What to say after a listing that stops before the end. */
 const moreNote = (shot, region) => `- (more controls than listed: snapshot with offset ${shot.next ?? 600}${region ? ` and ref ${region}` : ''} lists the next ones; snapshot with the ref of a region lists only that region; find looks for one by its words)`
 

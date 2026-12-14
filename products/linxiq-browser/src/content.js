@@ -420,6 +420,17 @@
     else if (el.isContentEditable) { const range = document.createRange(); range.selectNodeContents(el); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range) }
     return true
   }
+  function checkFlowInput(ref) {
+    if (!ref && !document.hasFocus()) return false
+    const el = ref ? element(ref) : document.activeElement
+    if (!el) return false
+    if (!el.matches('input, textarea, [contenteditable], [role="textbox"]')) return true
+    const wording = [nameOf(el), el.getAttribute('placeholder'), el.getAttribute('name'), el.id].join(' ')
+    if (secret(el) || /密码|验证码|动态码|安全码|卡号|password|passcode|one[ -]?time[ -]?(?:code|password)|verification[ -]?code|\botp\b/i.test(wording)) {
+      throw new Error('需要本人填写密码、验证码或支付信息')
+    }
+    return true
+  }
   function fillTyped(ref, text, append) {
     const el = element(ref)
     if (!(el instanceof HTMLInputElement) || !TYPED_INPUTS.has(el.type)) return { handled: false }
@@ -543,6 +554,7 @@
     focus: message => { focus(message.ref); return true },
     selectText: message => selectText(message.ref, message.text),
     prepareFill: message => prepareFill(message.ref, message.append, message.select !== false),
+    checkFlowInput: message => checkFlowInput(message.ref),
     fillTyped: message => fillTyped(message.ref, message.text, message.append),
     value: message => readValue(message.ref),
     // A part of the text (maxChars from offset) and how long the whole is, so a long page is read on, never cut silently.
@@ -556,6 +568,7 @@
     select: message => select(message.ref, message.option),
     checked: message => checked(message.ref),
     test: message => test(message.condition),
+    flowExpect: message => Object.fromEntries(Object.entries(message.expect).map(([key, value]) => [key, test({ [key]: value })])),
     quiet: message => quiet(message),
     scroll: message => scroll(message.direction, message.amount, message.ref),
     scrollPosition: message => scrollPosition(message.ref),

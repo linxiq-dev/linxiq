@@ -101,33 +101,39 @@ scope: `general`, `task`, `server` (one server per entry: address, port, user na
 ## link_flows
 
 The account's 做法库 (flow library) and site memory. `{ action: "list" }` — the flows (id, name, sites, params), the
-site notes and what waits for the person. `{ action: "read", id }` — one flow whole (id or name). `{ action: "run", id,
+site notes and what waits for the person. `{ action: "read", id }` — one flow whole (id or name), including its guide and version. `{ action: "run", id,
 device: <computer>/<browser>, params?, session?, pace? }` — the browser replays it by itself (one call; fast); it answers
-with what the flow read, or with the step that failed and the page as it is now: do the rest yourself, then propose the
-fixed flow. `{ action: "draft", device, session, name }` — the flow written from what you just did in that browser
-session (opens, clicks, fills, waits, reads; refs turned into role and label; what went into a password field left
-out): make the values that change params, drop what is not needed, then propose it. `{ action: "propose", flow, reason }` (add), `{ action: "propose", id, flow }` (edit), `{ action: "propose",
+with its version, what it read, or the stopped step and the current page. A guide-only flow needs no device. `{ action: "draft", device, session, name, guide? }` writes a draft from a browser
+session. Use params for changing non-sensitive values and check the draft before proposing it.
+`{ action: "propose", flow, reason }` (add), `{ action: "propose", id, flow }` (edit), `{ action: "propose",
 id, remove: true }` — after you did a browser task that will be repeated; the person is shown the steps and allows it
 on the web (权限) before it is in the library. `{ action: "remember", host, note?, forget?, pace? }` — site memory, at
 once, no one asked: what to know about a site (登录要扫码, 晚上维护), and `pace: "human"` for a site that watches for bots
 (`"fast"` for one that does not, `"none"` to clear); run takes it from there, and so does any `link_browser` call that
-names no pace, by the site its session is on.
+names no pace, by the site its session is on. `{ action: "export", name, format: "playwright" | "skill" }` returns
+TypeScript or Markdown text. The script requires `params.allowIrreversible: true` for other irreversible steps, stops for
+payments and transfers, and uses `page.pause()` for a `person` step (run in a headed browser).
 
-A flow: `{ name, description?, sites: ["example.com"], params?: [{ name, description?, example? }], steps: [...] }`. It
-starts with `open`; steps are `open`, `click`, `fill`, `type`, `press`, `hover`, `check`, `uncheck`, `select`, `scroll`,
+A flow: `{ name, description?, guide?, sites: ["example.com"], params?: [{ name, description?, example? }], steps?: [...] }`.
+Use `guide` (up to 4000 characters) for the task, prerequisites, successful outcome and common alternatives. If present,
+the steps can be empty. Browser steps start with `open`; they include `open`, `click`, `fill`, `form`, `type`, `press`, `hover`, `check`, `uncheck`, `select`, `scroll`,
 `wait`, `text`, `value`, `back`, `forward`, `reload`, `focus`, `drag`, each with the fields of the `link_browser` action of
 the same name, except that elements are a `target`: `{ role?, name?, text?, nth?, exact? }` (a label or text as `find`
 matches it, never a ref). Values are `{{param}}` (URL-encoded in an address). `optional: true` skips a step whose element
-is not there (a cookie banner); `note` says what a step is for. A flow acts only on its `sites` (a site takes its
-subdomains), runs no code, and holds no passwords, codes or keys: make those params. Example:
+is not there (a cookie banner); `note` says what a step is for. After a step, `expect: { text?, url?, gone? }` waits
+for all named conditions within `timeoutMs` (5 seconds by default). A mismatch stops replay and reports the check and
+what the browser found. Mark submit, delete and send steps `irreversible: true`; the person allows each marked step
+once per version and can take it back in 做法库. Mark payment and transfer steps `irreversible: "payment"`; the person
+allows each one every time. If confirmation is missing, refused or expires, stop. `{ action: "person", note }` stops
+for you to call `link_browser handoff`. Passwords, verification codes and payment credentials stay with the person
+and are never flow parameters. Replay takes actions only on its declared sites and subdomains.
 
 ```json
 { "name": "查快递", "sites": ["kuaidi.example.com"], "params": [{ "name": "number", "description": "运单号" }],
   "steps": [{ "action": "open", "url": "https://kuaidi.example.com/" },
     { "action": "click", "target": { "name": "同意" }, "optional": true, "note": "第一次来时的提示" },
     { "action": "fill", "target": { "name": "运单号" }, "text": "{{number}}" },
-    { "action": "click", "target": { "name": "查询", "role": "button" } },
-    { "action": "wait", "waitFor": { "text": "物流信息" } },
+    { "action": "click", "target": { "name": "查询", "role": "button" }, "expect": { "text": "物流信息" } },
     { "action": "text", "target": { "text": "物流信息" } }] }
 ```
 

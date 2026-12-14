@@ -118,7 +118,7 @@ import { AgentBrowsers } from './agent-browsers.js'
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
-import { approvalLines, FlowLibrary, flowsFile, libraryBrief, liveFlows } from './flows.js'
+import { allowFlowStep, approvalLines, FlowLibrary, flowReplayMs, flowsFile, guidePreview, libraryBrief, liveFlows, replayFlow } from './flows.js'
 import { AccountVault, localKeeper, vaultFile } from './vault.js'
 import { mask, SecretUses, VaultSecrets } from './vault-secrets.js'
 import { useVaultHooks, VaultDevices } from './vault-devices.js'
@@ -1304,8 +1304,9 @@ async function start() {
     view: () => {
       const doc = flows().doc
       return { computer: settings.name,
-        flows: liveFlows(doc).map(({ id, flow, version, by }) => ({ id, name: flow.name, ...(flow.description ? { description: flow.description } : {}), sites: flow.sites,
-          params: flow.params, steps: flow.steps.map(describeStep), version, by })),
+        flows: liveFlows(doc).map(({ id, flow, version, updatedAt, by, stepApprovals }) => ({ id, name: flow.name, ...(flow.description ? { description: flow.description } : {}), sites: flow.sites,
+          guide: guidePreview(flow.guide), params: flow.params, steps: flow.steps.map(describeStep), version, updatedAt, by,
+          allowedSteps: Object.entries(stepApprovals ?? {}).filter(([, grant]) => grant.allowed).map(([step]) => Number(step)) })),
         sites: Object.values(doc.sites).filter(site => site.notes.length || site.pace).sort((a, b) => a.host.localeCompare(b.host)),
         proposals: Object.values(doc.proposals).sort((a, b) => b.at - a.at).map(item => ({ id: item.id, by: item.by, kind: item.change.kind, name: item.change.flow?.name ?? '', reason: item.reason })) }
     },
@@ -1313,6 +1314,13 @@ async function start() {
       const entry = flows().apply({ id, remove: true })
       control.audit({ at: new Date().toISOString(), event: 'flow-removed', id: entry.id })
       return entry
+    },
+    revoke: (id, version, updatedAt, step) => {
+      const library = flows(), entry = library.find(id)
+      if (!entry || entry.version !== version || entry.updatedAt !== updatedAt) throw new Error('做法版本已更新')
+      library.setStepApproval(entry, step, false)
+      control.audit({ at: new Date().toISOString(), event: 'flow-step-revoked', id, version, step,
+        target: `${entry.flow.name.slice(0, 80)} · 第 ${version} 版 · 第 ${step} 步` })
     },
     forget: (host, note) => flows().remember({ host, forget: note ?? '', ...(note === undefined ? { pace: null } : {}) }),
     approvals: () => openApprovals(), log: line => console.log(line) })
@@ -1763,6 +1771,7 @@ async function start() {
   const assistGrants = new Set()
   async function connectRemote() {
     const groupServers = new Map()
+    const flowRuns = new Map()
     const deviceHost = {
       connectionSource: 'linxiq',
       describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), flows: libraryBrief(flows().doc), vault: vaultState?.isOpen() ? { open: true } : undefined, services: services?.brief(), problems: localProblems.list() }),
@@ -1796,9 +1805,16 @@ async function start() {
             // Steps that also act on this browser's own window: the page's parts to the browser, the window's to the
             // desktop tool, each through this same entry with all of its checks.
             const asked = message?.params?.arguments
+            if (message?.method === 'notifications/cancelled') {
+              flowRuns.get(`${peer.connectionId}:${message.params?.requestId}`)?.abort()
+              return { message: null }
+            }
             if (message?.method === 'tools/call' && asked?.action === 'steps' && Array.isArray(asked.steps) && asked.steps.some(step => step?.action === 'desktop')) {
               return await mixedSteps({ connector, message, relay: (name, sent) => deviceHost.methods['link.mcp']({ connector: name, message: sent }, peer) })
             }
+            const flowKey = message?.method === 'tools/call' && asked?.action === 'flow' ? `${peer.connectionId}:${message.id}` : undefined
+            const flowCancel = flowKey && new AbortController()
+            if (flowCancel) flowRuns.set(flowKey, flowCancel)
             try {
               return await operated(peer, message, target, async op => {
                 const asked = message?.params?.arguments ?? {}, calling = message?.method === 'tools/call'
@@ -1846,7 +1862,50 @@ async function start() {
                 const sent = op ? { ...withRules, params: { ...withRules.params, _meta: { ...withRules.params._meta, 'linxiq.com/operator': coordinator.browserMeta(op, message.params?._meta?.['linxiq.com/operator']) } } } : withRules
                 const closing = args.action === 'close'
                 const app = { edge: 'Edge 浏览器', chrome: 'Chrome 浏览器', brave: 'Brave 浏览器', firefox: 'Firefox 浏览器' }[browser?.brand] ?? '浏览器'
-                const invoke = () => browsers.call(id, 'link.mcp', { connector: 'browser', message: sent }, peerOf(peer), { timeoutMs: browserCallMs(message) })
+                const invoke = async () => {
+                  const call = options => browsers.call(id, 'link.mcp', { connector: 'browser', message: sent }, peerOf(peer), options)
+                  if (!flowCancel) return call({ timeoutMs: browserCallMs(message) })
+                  const signal = AbortSignal.any([flowCancel.signal, peer.signal])
+                  const agent = op?.assistant ?? control.peerName(peer.deviceId)
+                  let result
+                  const version = Number.isSafeInteger(args.flowRef?.version) ? args.flowRef.version : undefined
+                  try {
+                    signal.throwIfAborted()
+                    const library = flows()
+                    let replay
+                    try { replay = replayFlow(library, args) } catch (error) {
+                      if (error.code !== 'FLOW_CHANGED' || !args.flowRef) throw error
+                      await syncFlows()
+                      replay = replayFlow(library, args)
+                    }
+                    const { entry, steps, heldSteps } = replay
+                    if (steps.some(step => step.action === 'open' && protectedPage(step.url, ownPages))) return ownPage(message)
+                    const confirmFlowStep = entry && (({ step, url, signal }) => {
+                      ownerAllows(peer)
+                      const definition = steps[step - 1]
+                      if (!onSites(url, entry.flow.sites) || protectedPage(url, ownPages) || (definition?.action === 'open' && definition.url !== url)) {
+                        throw new Error('确认请求的地址不在做法的适用范围内')
+                      }
+                      return allowFlowStep({ library, entry, steps, step, url, agent, computer: settings.name, confirm: confirmStep, signal })
+                    })
+                    const response = await call({ timeoutMs: flowReplayMs(steps.length, heldSteps), confirmFlowStep, signal })
+                    try { result = JSON.parse(response?.message?.result?.content?.[0]?.text) } catch { /* An extension may return a transport error. */ }
+                    if (result && version !== undefined && result.version === undefined) {
+                      response.message.result.content[0].text = JSON.stringify({ ...result, version })
+                    }
+                    return response
+                  } catch (error) {
+                    const reply = refused(message, error.message)
+                    if (version !== undefined) reply.message.result.content[0].text = JSON.stringify({ success: false, flow: args.flow?.name, version, error: error.message })
+                    return reply
+                  } finally {
+                    const stoppedAt = result?.stoppedAt ?? result?.steps?.find(step => !step.ok && !step.skipped)?.step
+                    const reached = stoppedAt ?? result?.total
+                    const suffix = `${version === undefined ? '' : ` · 第 ${version} 版`}${reached ? ` · 第 ${reached} 步` : ''}`
+                    control.audit({ at: new Date().toISOString(), event: 'flow-run', peer: peer.deviceId, peerName: agent,
+                      target: `${String(args.flow?.name ?? '做法').slice(0, 80)}${suffix}`, version, step: reached, ok: result?.success === true })
+                  }
+                }
                 const reply = await control.guard(peer, connector, sent, () => coordinator.browserSession(id, session,
                   () => calling ? coordinator.usingApp(app, 'browser', invoke) : invoke(), { closing }))
                 // What only the desktop reaches goes with the browser window for link_computer.
@@ -1854,6 +1913,7 @@ async function start() {
                 return calling ? withDesktop(reply, { brand: browsers.list().find(item => item.id === id)?.brand, computer: settings.name, listWindows }) : reply
               })
             } catch (error) { throw toRpcError(fromBrowser(error)) }
+            finally { if (flowCancel && flowRuns.get(flowKey) === flowCancel) flowRuns.delete(flowKey) }
           }
           let server = servers.get(connector)
           const grant = peerGrant(peer)
@@ -2044,7 +2104,20 @@ async function start() {
           ownerAllows(peer)
           const current = flows(), action = params?.action ?? 'get'
           if (action === 'get') return { doc: current.doc, device: settings.name }
-          if (action === 'sync') { current.merge(params?.doc); return { doc: current.doc } }
+          if (action === 'guide') {
+            const entry = current.find(params?.id)
+            if (!entry?.flow.guide || entry.flow.steps?.length) throw new RpcError('FLOW_CHANGED', '做法已更新，请重新读取')
+            const { id, version, flow } = entry
+            control.audit({ at: new Date().toISOString(), event: 'flow-run', peer: peer.deviceId, peerName: control.peerName(peer.deviceId),
+              id, version, target: `${flow.name.slice(0, 80)} · 第 ${version} 版`, ok: true })
+            return { success: true, flow: flow.name, version, total: 0, completed: 0, guide: flow.guide }
+          }
+          if (action === 'sync') {
+            const identity = !peerGrant(peer) && await peerKind(peer.deviceId, peer.signal).catch(() => undefined)
+            if (identity?.agent !== false) throw new RpcError('PERMISSION_DENIED', '只有账号本人的电脑可以同步做法库')
+            current.merge(params?.doc)
+            return { doc: current.doc }
+          }
           const by = typeof params?.by === 'string' && params.by ? params.by : control.peerName(peer.deviceId)
           try {
             if (action === 'propose') {
@@ -2059,7 +2132,7 @@ async function start() {
               return { site }
             }
           } catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
-          throw new RpcError('INVALID_ARGUMENT', 'link.flows takes action get, sync, propose or remember')
+          throw new RpcError('INVALID_ARGUMENT', 'link.flows takes action get, guide, sync, propose or remember')
         },
         /**
          * Secrets of the vault open here (vault-secrets.js): `{ action: 'list' }` (without values), `{ action: 'request',
@@ -3439,7 +3512,7 @@ else if (command === 'mcp') {
       call: healed(async (link, deviceId, connector, name, args, options) => {
         try { return await link.call(deviceId, connector, name, args, options) }
         catch (error) {
-          if (!/Control socket failed|connection (?:closed|lost)|CONNECTION_(?:FAILED|CLOSED|LOST)|ECONNRESET/i.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) throw error
+          if (args?.action === 'flow' || !/Control socket failed|connection (?:closed|lost)|CONNECTION_(?:FAILED|CLOSED|LOST)|ECONNRESET/i.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) throw error
           link.drop(deviceId)
           return link.call(deviceId, connector, name, args, options)
         }

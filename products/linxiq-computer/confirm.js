@@ -35,12 +35,13 @@ export function createConfirm({ server, token, here = () => {}, fetch: request =
    * another way): stop asking. Resolves { allowed: true, by } or throws NOT_CONFIRMED (`refused` when the person said
    * no, else no answer in time).
    */
-  return async function confirm({ kind, title, details = [], signal, waitMs: wait = waitMs, asked: earlier, onAsked = () => {} }) {
+  async function confirm({ kind, title, details = [], payment, scope, signal, waitMs: wait = waitMs, asked: earlier, onAsked = () => {} }) {
     if (!server()) throw failure('这一步要本人确认，但这台电脑没有连上灵栖服务器，没法把请求推给你', 'NOT_CONFIRMED')
     const items = details.map(item => String(item).slice(0, 400)).slice(0, 8)
     let asked = earlier ? { id: earlier } : undefined
     if (!asked) {
-      try { asked = await api('/api/v1/device/confirmations', { method: 'POST', body: { kind, title: title.slice(0, 120), details: items } }) }
+      try { asked = await api('/api/v1/device/confirmations', { method: 'POST', body: { kind, title: title.slice(0, 120), details: items,
+        ...(payment === true ? { payment } : {}), ...(scope ? { scope } : {}) } }) }
       catch (error) {
         log(`confirm: not asked on the account (${error.code ?? error.message})`)
         throw failure(`这一步要本人确认，但没能把请求推给你（${error.code ?? error.message}）`, 'NOT_CONFIRMED')
@@ -53,7 +54,11 @@ export function createConfirm({ server, token, here = () => {}, fetch: request =
     while (!signal?.aborted && Date.now() < deadline) {
       try {
         const reply = await api(`/api/v1/device/confirmations/${asked.id}?wait=${Math.max(1000, Math.min(25_000, deadline - Date.now()))}`)
-        if (reply.status === 'allowed' || reply.status === 'denied') { answer = { allowed: reply.status === 'allowed', by: reply.by ?? '账号' }; break }
+        if (!signal?.aborted && (reply.status === 'allowed' || reply.status === 'denied')) {
+          answer = { allowed: reply.status === 'allowed', by: reply.by ?? '账号',
+            ...(scope && reply.receipt ? { receipt: reply.receipt, approvedAt: reply.approvedAt } : {}) }
+          break
+        }
         if (reply.status === 'expired' || reply.status === 'cancelled') break
       } catch (error) {
         // The Server no longer has it (it restarted): the caller asks again.
@@ -65,6 +70,9 @@ export function createConfirm({ server, token, here = () => {}, fetch: request =
     if (!answer) void api(`/api/v1/device/confirmations/${asked.id}`, { method: 'DELETE' }).catch(() => {})
     if (!answer) throw failure(signal?.aborted ? '这一步已经在别处处理了' : `本人没有在 ${Math.round(wait / 60_000)} 分钟内确认，这一步没有执行`, 'NOT_CONFIRMED', { expired: !signal?.aborted })
     if (!answer.allowed) throw failure(`本人拒绝了这一步（${answer.by}）`, 'NOT_CONFIRMED', { refused: true })
-    return { allowed: true, by: answer.by }
+    return answer
   }
+  confirm.verifyFlowReceipt = async ({ scope, receipt, approvedAt }) =>
+    (await api('/api/v1/device/confirmations/flow-receipt', { method: 'POST', body: { scope, receipt, approvedAt } })).valid === true
+  return confirm
 }

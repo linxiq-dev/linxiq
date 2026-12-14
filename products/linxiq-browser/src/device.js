@@ -61,7 +61,7 @@ function once(id, run) {
   return recent.get(id)
 }
 
-async function callTool(params, by) {
+async function callTool(params, by, context) {
   if (params?.name !== 'browser') return { content: [{ type: 'text', text: `Unknown tool ${params?.name}` }], isError: true }
   // The HUD on the session's tab: who (the controller and the assistant the call names) and the step.
   const args = params.arguments ?? {}, step = params._meta?.['linxiq.com/step'] ?? {}
@@ -74,7 +74,7 @@ async function callTool(params, by) {
   let ok = false
   try {
     if (await protectedTarget(args, params._meta?.['linxiq.com/protected'])) return { content: [{ type: 'text', text: JSON.stringify({ success: false, errorCode: 'LINXIQ_OWN_UI', error: PROTECTED_TEXT }) }], isError: true }
-    const { text, images = [] } = await runTool(args, label)
+    const { text, images = [] } = await runTool(args, label, { ...context, protectedPages: params._meta?.['linxiq.com/protected'] })
     try { ok = JSON.parse(text)?.success !== false } catch { ok = true }
     if (!images.length) return { content: [{ type: 'text', text }] }
     // Images go with an ID the text names; a controller stores each and puts its own attachment ID there
@@ -91,7 +91,7 @@ async function callTool(params, by) {
   }
 }
 
-async function mcp(message, peer, peerName) {
+async function mcp(message, peer, peerName, context) {
   const { id, method, params } = message ?? {}
   const reply = result => ({ jsonrpc: '2.0', id, result })
   if (method === 'initialize') return reply({ protocolVersion: params?.protocolVersion ?? MCP_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'linxiq-browser', version: VERSION } })
@@ -101,7 +101,7 @@ async function mcp(message, peer, peerName) {
       ended.told.add(peer.deviceId)
       return reply({ content: [{ type: 'text', text: JSON.stringify({ success: false, code: 'ENDED_BY_OWNER', error: `${ended.by ?? 'The user'} ended the remote control of this browser; nothing was run. Stop and tell your user.` }) }], isError: true })
     }
-    return reply(await once(params?._meta?.['linxiq.com/requestId'], () => callTool(params, peerName(peer?.deviceId))))
+    return reply(await once(params?._meta?.['linxiq.com/requestId'], () => callTool(params, peerName(peer?.deviceId), context)))
   }
   if (id === undefined) return null
   return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } }
@@ -129,9 +129,9 @@ export function device(identity, peerName = deviceId => String(deviceId ?? '').s
       'link.cookies': params => cookies(params),
       /** Reload the extension from its files (an unpacked development install takes a new version this way). */
       'link.reload': () => { setTimeout(() => chrome.runtime.reload(), 300); return { reloading: true, version: VERSION } },
-      'link.mcp': async (params, peer) => {
+      'link.mcp': async (params, peer, context) => {
         if (params?.connector !== 'browser') throw new RpcError('CONNECTOR_NOT_FOUND', `This device has no ${params?.connector} connector`)
-        return { message: await mcp(params.message, peer, peerName) }
+        return { message: await mcp(params.message, peer, peerName, context) }
       },
       /**
        * A controller's take, release or state of one session's screen (browser:<session>) without a view: the

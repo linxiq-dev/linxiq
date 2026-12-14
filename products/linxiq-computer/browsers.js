@@ -15,6 +15,8 @@
  *   extension → here   { id, result } | { id, error: { code, message } }
  *   here → extension   { type: 'peerClosed', connectionId }                               a controller left
  *   extension → here   { type: 'event', event }                                           its screen journal (takeovers …)
+ *   extension → here   { type: 'flow.step', id, step, url }                               confirmation within a call
+ *   here → extension   { type: 'flow.step.result', id, step, allowed?, error? }
  *   both               { type: 'ping' } / { type: 'pong' }                                every 20 s (keeps its worker up)
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto'
@@ -129,8 +131,7 @@ export class BrowserHub {
     clearInterval(entry.ping)
     if (this.browsers.get(entry.id) !== entry) return
     this.browsers.delete(entry.id)
-    for (const { reject, timer } of entry.pending.values()) { clearTimeout(timer); reject(new BrowserError('BROWSER_GONE', `${this.name(entry)} disconnected (the browser closed or its extension restarted)`)) }
-    entry.pending.clear()
+    for (const { reject } of entry.pending.values()) reject(new BrowserError('BROWSER_GONE', `${this.name(entry)} disconnected (the browser closed or its extension restarted)`))
     for (const [view, owner] of this.views) if (owner === entry.id) this.views.delete(view)
     this.log(`browsers: ${this.name(entry)} disconnected`)
     this.onChange()
@@ -141,9 +142,23 @@ export class BrowserHub {
     if (message?.type === 'pong') return
     if (message?.type === 'event' && message.event && typeof message.event === 'object') { this.onEvent(entry.id, message.event); return }
     const waiting = message?.id !== undefined ? entry.pending.get(message.id) : undefined
+    if (message?.type === 'flow.step') {
+      const { id, step, url } = message
+      const send = result => this.send(entry, { type: 'flow.step.result', id, step, ...result })
+      if (!waiting?.confirmFlowStep || waiting.confirming || !Number.isInteger(step) || step <= waiting.lastStep ||
+        typeof url !== 'string' || url.length > 16_384) {
+        send({ error: '这一步没有可用的回放授权' })
+        return
+      }
+      waiting.confirming = true
+      waiting.lastStep = step
+      void Promise.resolve().then(() => waiting.confirmFlowStep({ step, url, signal: waiting.signal })).then(
+        answer => { if (!waiting.signal.aborted) send({ allowed: answer?.allowed === true }) },
+        error => { if (!waiting.signal.aborted) send({ error: error.message }) },
+      ).finally(() => { waiting.confirming = false })
+      return
+    }
     if (!waiting) return
-    entry.pending.delete(message.id)
-    clearTimeout(waiting.timer)
     if (message.error) waiting.reject(new BrowserError(String(message.error.code ?? 'BROWSER_FAILED'), String(message.error.message ?? 'The browser call failed')))
     else waiting.resolve(message.result)
   }
@@ -173,15 +188,31 @@ export class BrowserHub {
   }
 
   /** One call to a browser: the extension's method with the calling controller. */
-  call(id, method, params, peer, { timeoutMs = CALL_MS } = {}) {
+  call(id, method, params, peer, { timeoutMs = CALL_MS, confirmFlowStep, signal } = {}) {
     let entry
     try { entry = this.get(id) } catch (error) { return Promise.reject(error) }
     const requestId = this.next++
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { entry.pending.delete(requestId); reject(new BrowserError('BROWSER_TIMEOUT', `${this.name(entry)} did not answer ${method} within ${Math.round(timeoutMs / 1000)} s`)) }, timeoutMs)
-      entry.pending.set(requestId, { resolve, reject, timer })
+      const lifetime = new AbortController()
+      const stop = () => {
+        clearTimeout(timer)
+        entry.pending.delete(requestId)
+        signal?.removeEventListener('abort', abort)
+        lifetime.abort()
+      }
+      const fail = error => {
+        if (signal) this.send(entry, { type: 'flow.cancel', id: requestId })
+        stop()
+        reject(error)
+      }
+      const abort = () => fail(new BrowserError('BROWSER_CANCELLED', '这次浏览器操作已取消'))
+      const timer = setTimeout(() => fail(new BrowserError('BROWSER_TIMEOUT', `${this.name(entry)} did not answer ${method} within ${Math.round(timeoutMs / 1000)} s`)), timeoutMs)
+      entry.pending.set(requestId, { resolve: result => { stop(); resolve(result) }, reject: fail,
+        ...(confirmFlowStep ? { confirmFlowStep, signal: lifetime.signal, lastStep: 0, confirming: false } : {}) })
+      if (signal?.aborted) return abort()
+      signal?.addEventListener('abort', abort, { once: true })
       const sent = this.send(entry, { id: requestId, method, params: params ?? {}, peer: peer ? { deviceId: peer.deviceId, connectionId: peer.connectionId, name: peer.name } : undefined })
-      if (!sent) { entry.pending.delete(requestId); clearTimeout(timer); reject(new BrowserError('BROWSER_GONE', `${this.name(entry)} is not reachable`)) }
+      if (!sent) fail(new BrowserError('BROWSER_GONE', `${this.name(entry)} is not reachable`))
     })
   }
 

@@ -73,8 +73,10 @@ impl Flows {
                 for (index, flow) in flows.iter().enumerate() {
                     if index > 0 { divider(ui); }
                     let id = flow["id"].as_str().unwrap_or("").to_string();
+                    let version = flow["version"].as_u64().unwrap_or(0);
                     line(ui, 36.0, |ui| {
                         ui.label(RichText::new(flow["name"].as_str().unwrap_or("")).color(colors.ink).strong());
+                        ui.label(RichText::new(format!("第 {version} 版")).weak().size(12.0));
                         for site in flow["sites"].as_array().cloned().unwrap_or_default() {
                             panel::chip(ui, site.as_str().unwrap_or(""), Tone::Neutral);
                         }
@@ -93,6 +95,9 @@ impl Flows {
                     if let Some(description) = flow["description"].as_str().filter(|text| !text.is_empty()) {
                         ui.label(RichText::new(description).weak().size(12.0));
                     }
+                    if let Some(guide) = flow["guide"].as_str().filter(|text| !text.is_empty()) {
+                        ui.label(RichText::new(guide).size(12.0));
+                    }
                     let params = flow["params"].as_array().cloned().unwrap_or_default();
                     if !params.is_empty() {
                         let names: Vec<String> = params.iter().map(|param| match param["description"].as_str() {
@@ -102,9 +107,21 @@ impl Flows {
                         ui.label(RichText::new(format!("每次填：{}", names.join("、"))).weak().size(12.0));
                     }
                     let steps = flow["steps"].as_array().cloned().unwrap_or_default();
-                    egui::CollapsingHeader::new(RichText::new(format!("{} 步", steps.len())).size(12.0)).id_salt(format!("flow_steps_{id}")).show(ui, |ui| {
+                    if steps.is_empty() { continue; }
+                    let allowed = flow["allowedSteps"].as_array().cloned().unwrap_or_default();
+                    let summary = if allowed.is_empty() { format!("{} 步", steps.len()) } else { format!("{} 步 · {} 步已授权", steps.len(), allowed.len()) };
+                    egui::CollapsingHeader::new(RichText::new(summary).size(12.0)).id_salt(format!("flow_steps_{id}")).show(ui, |ui| {
                         for (number, step) in steps.iter().enumerate() {
-                            ui.label(RichText::new(format!("{}. {}", number + 1, step.as_str().unwrap_or(""))).size(12.0));
+                            let number = number + 1;
+                            ui.label(RichText::new(format!("{number}. {}", step.as_str().unwrap_or(""))).size(12.0));
+                            if allowed.iter().any(|value| value.as_u64() == Some(number as u64)) {
+                                ui.horizontal(|ui| {
+                                    panel::chip(ui, "本版本已授权", Tone::Neutral);
+                                    if panel::link_action(ui, "收回授权", ActionTone::Destructive, !busy).clicked() {
+                                        send = Some(json!({ "type": "revoke", "id": id, "version": version, "updatedAt": flow["updatedAt"], "step": number }));
+                                    }
+                                });
+                            }
                         }
                     });
                 }
