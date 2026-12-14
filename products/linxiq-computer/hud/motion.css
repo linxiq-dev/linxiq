@@ -15,7 +15,7 @@
 /* No glass: the panels keep their translucent colour, plain. */
 #hud *, #hud *::before, #hud *::after { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
 #hud { --os-backdrop: none; }
-#hud :is(.j-os-window, .j-os-taskbar, .j-os-notif-center, .j-os-startmenu, .j-os-dock, .j-os-menubar, .j-os-menubar__dropdown, .j-os-notif) { background-color: rgba(8, 22, 30, .86) !important; }
+#hud :is(.j-os-window, .j-os-taskbar, .j-os-notif-center, .j-os-startmenu, .j-os-dock, .j-os-menubar, .j-os-menubar__dropdown, .j-os-notif) { background-color: rgba(8, 22, 30, .5) !important; }
 
 /* 提示动效 on: glows breathe by opacity (composited, no repaint), the rest moves in steps. */
 @keyframes j-glow-pulse { 0%, 100% { opacity: .82; } 50% { opacity: 1; } }
