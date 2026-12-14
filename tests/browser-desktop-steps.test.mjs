@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mixedSteps } from '../products/linxiq-computer/browser-desktop.js'
 
 const reply = (value, isError = false) => ({ message: { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: JSON.stringify(value) }], ...(isError ? { isError } : {}) } } })
-const call = steps => ({ jsonrpc: '2.0', id: 'm1', method: 'tools/call', params: { name: 'browser', arguments: { session: 'job', action: 'steps', steps, conversation: { id: 'c1' } }, _meta: { x: 1 } } })
+const call = steps => ({ jsonrpc: '2.0', id: 'm1', method: 'tools/call', params: { name: 'browser', arguments: { session: 'job', action: 'steps', steps, conversation: { id: 'c1' } }, _meta: { x: 1, 'linxiq.com/requestId': 'r9' } } })
 
 test('steps with a desktop step: the page parts to the browser, the window part to the desktop, one answer in order', async () => {
   const sent = []
@@ -24,7 +24,9 @@ test('steps with a desktop step: the page parts to the browser, the window part 
   // The first browser part does not look at the page; the last one does. The desktop step acts on the session's window.
   assert.equal(sent[0].args.observe, false)
   assert.equal(sent[1].args.action, 'window')
-  assert.deepEqual(sent[2], { connector: 'computer', name: 'computer', meta: { x: 1 }, args: { conversation: { id: 'c1' }, action: 'run_steps', args: { pid: 41, window_id: 7, steps: [{ tool: 'click', args: { role: 'button', name: '取消' } }], observe: {} } } })
+  // Each part has a request id of its own: a browser answers one it has seen with that answer again.
+  assert.equal(new Set(sent.map(item => item.meta['linxiq.com/requestId'])).size, sent.length)
+  assert.deepEqual(sent[2], { connector: 'computer', name: 'computer', meta: { x: 1, 'linxiq.com/requestId': 'r9:m1-1d0' }, args: { conversation: { id: 'c1' }, action: 'run_steps', args: { pid: 41, window_id: 7, steps: [{ tool: 'click', args: { role: 'button', name: '取消' } }], observe: {} } } })
   assert.equal(sent[3].args.observe, undefined)
 })
 

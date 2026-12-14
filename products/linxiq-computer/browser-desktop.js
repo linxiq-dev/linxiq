@@ -136,8 +136,11 @@ export async function mixedSteps({ connector, message, relay }) {
   const lastBrowser = parts.findLastIndex(part => part.kind === 'browser')
   const steps = [], reads = [], notes = []
   let error, page, seen, extra = {}
+  // Each part is a call of its own: its own request id (a browser answers a request id it has seen with that answer again).
+  const meta = message.params._meta ?? {}, requestId = meta['linxiq.com/requestId']
   const ask = async (name, id, argumentsOf) => {
-    const reply = await relay(name, { jsonrpc: '2.0', id, method: 'tools/call', params: { ...message.params, name: name === connector ? message.params.name : 'computer', arguments: argumentsOf } })
+    const _meta = { ...meta, ...(requestId !== undefined ? { 'linxiq.com/requestId': `${requestId}:${id}` } : {}) }
+    const reply = await relay(name, { jsonrpc: '2.0', id, method: 'tools/call', params: { ...message.params, _meta, name: name === connector ? message.params.name : 'computer', arguments: argumentsOf } })
     const found = body(reply)
     return { reply, value: found?.value, isError: reply?.message?.result?.isError === true || Boolean(reply?.message?.error), text: found?.text?.text ?? reply?.message?.error?.message }
   }
