@@ -33,7 +33,6 @@ pub struct Manage {
     tab: &'static str,
     state: Option<Value>,
     password: String,
-    device_code: String,
     /// The account's email, asked with the password on a computer that does not know it.
     account: String,
     name: String,
@@ -51,7 +50,7 @@ pub struct Manage {
 impl Manage {
     pub fn new(tab: &'static str) -> Self {
         Self { tab, state: None, password: String::new(),
-            device_code: String::new(), account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None, narrow: None, goto: None }
+            account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None, narrow: None, goto: None }
     }
 
     pub fn line(&mut self, message: Value) {
@@ -135,7 +134,6 @@ impl Manage {
         let organizations = state["organizations"].as_array().cloned().unwrap_or_default();
         let choices: Vec<(String, String)> = organizations.iter().map(|org| (text(org, "id").to_owned(), text(org, "name").to_owned())).collect();
         self.heading(ui, &format!("{} 台设备 · {} 个客户端", state["deviceCount"].as_u64().unwrap_or(0), state["clientCount"].as_u64().unwrap_or(0)), busy);
-        self.admit(ui, busy);
         if devices.is_empty() {
             ui.label(RichText::new("账号里还没有设备。").weak());
         }
@@ -211,18 +209,6 @@ impl Manage {
             });
             ui.add_space(10.0);
         }
-    }
-
-    /// 批准新设备: the code a new computer or server shows while it signs in (`linxiq login`).
-    fn admit(&mut self, ui: &mut Ui, busy: bool) {
-        ui.horizontal_wrapped(|ui| {
-            panel::field(ui, &mut self.device_code, "新设备显示的确认码", 170.0, false, !busy);
-            if panel::link_action(ui, "批准设备加入", ActionTone::Primary, !busy && !self.device_code.trim().is_empty()).clicked() {
-                let code = std::mem::take(&mut self.device_code);
-                self.send(json!({ "type": "admitDevice", "code": code }));
-            }
-        });
-        ui.add_space(8.0);
     }
 
     /// One client on a device: its kind, presence and version; 退出登录 on the right.

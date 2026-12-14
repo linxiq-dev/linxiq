@@ -355,8 +355,8 @@ async function login() {
 }
 
 async function loginHostInBrowser(previous, server, name, announce = ({ code, verificationUrl, emailed, email: to }) => {
-  console.log(emailed ? `允许登录的链接已发到 ${to}（如果它是灵栖账号的邮箱）：在邮件里打开链接，核对确认码 ${code} 后点“允许”。\n也可以在已登记的客户端「设备与客户端」批准，或打开 ${verificationUrl}`
-    : `确认码：${code}\n在已登记的客户端「设备与客户端」批准，或打开 ${verificationUrl}`)
+  console.log(emailed ? `允许登录的链接已发到 ${to}（如果它是灵栖账号的邮箱）：打开邮件里的链接，在浏览器里登录灵栖，核对确认码 ${code} 后点“允许”。\n没收到的话，也可以在任意浏览器打开：${verificationUrl}`
+    : `确认码：${code}\n在任意浏览器打开下面的链接，登录灵栖，核对确认码后点“允许”：${verificationUrl}\n（加上 --email <你的灵栖邮箱>，链接会直接发到你的邮箱）`)
 }, signal, email) {
   if (previous.server) throw new Error('本机已经登录，请先退出当前账号')
   const endpoint = new URL(server)
@@ -1514,13 +1514,15 @@ async function start() {
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   /** The web's 权限 page, where the person answers, in their browser (once a minute at most: several asked at once). */
   let approvalsShownAt = 0
-  const approvalsUrl = () => { const base = remoteServer(); return base ? `${new URL(base).origin}/app/access` : undefined }
-  const openApprovals = () => { const url = approvalsUrl(); if (url && !LAB) openInBrowser(url); return url }
-  const askHere = ({ title }) => {
+  const approvalsUrl = id => { const base = remoteServer(); return base ? `${new URL(base).origin}/app/access${id ? `?confirm=${encodeURIComponent(id)}` : ''}` : undefined }
+  const openApprovals = id => { const url = approvalsUrl(id); if (url && !LAB) openInBrowser(url); return url }
+  // The person allows it in a browser, signed in to linxiq (the only way since 2026-12-14): the email brings them
+  // there, and this computer opens that page too.
+  const askHere = ({ title, id, emailed }) => {
     if (Date.now() - approvalsShownAt < 60_000) return
     approvalsShownAt = Date.now()
-    showNotification('灵栖：有一项等你确认', `${title} · 在浏览器打开的「权限」页里同意或拒绝`)
-    openApprovals()
+    showNotification('灵栖：有一项等你确认', `${title} · ${emailed ? '确认链接也发到了你的邮箱。' : ''}在浏览器里登录灵栖，在「权限」页同意或拒绝`)
+    openApprovals(id)
   }
   const confirmStep = createConfirm({ server: () => runtime && settings.server ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), here: askHere, log: line => console.log(line) })
@@ -2720,7 +2722,7 @@ async function connect() {
       await link.signInWithBrowser({ email, onCode: request => {
         const minutes = Math.max(1, Math.round((request.expiresAt - Date.now()) / 60_000))
         console.log(request.emailed
-          ? `允许登录的链接已发到 ${email}（如果它是灵栖账号的邮箱）：在邮件里打开链接，核对确认码 ${request.code} 后点“允许”（${minutes} 分钟内有效）。\n没收到的话，也可以在任意浏览器打开：${request.verificationUrl}\n正在等待确认…（Ctrl+C 取消）`
+          ? `允许登录的链接已发到 ${email}（如果它是灵栖账号的邮箱）：打开邮件里的链接，在浏览器里登录灵栖，核对确认码 ${request.code} 后点“允许”（${minutes} 分钟内有效）。\n没收到的话，也可以在任意浏览器打开：${request.verificationUrl}\n正在等待确认…（Ctrl+C 取消）`
           : `在任意一台设备的浏览器里打开下面的链接，登录灵栖账号，核对确认码后点“允许”：\n  ${request.verificationUrl}\n确认码：${request.code}（${minutes} 分钟内有效）\n正在等待确认…（Ctrl+C 取消）`)
       } })
     } catch (error) { fail(browserSignInError(error)) }
@@ -3390,7 +3392,7 @@ else if (command === 'mcp') {
     }
     const minutes = Math.max(1, Math.round((request.expiresAt - Date.now()) / 60_000))
     if (browserSignIn.email && request.emailed) return [
-      `This Agent is not signed in to linxiq yet. A link to allow it was emailed to ${browserSignIn.email} (if that is the person's linxiq account): tell them to open the email "灵栖：确认登录", check that the page shows the code ${request.code} and click 允许 (Allow). It works for ${minutes} minutes. Then call link_devices again.`,
+      `This Agent is not signed in to linxiq yet. A link to allow it was emailed to ${browserSignIn.email} (if that is the person's linxiq account): tell them to open the email "灵栖：确认登录", sign in to linxiq in the browser it opens, check that the page shows the code ${request.code} and click 允许 (Allow). It works for ${minutes} minutes. Then call link_devices again.`,
       `If it does not come, they can open this in any browser instead: ${request.verificationUrl}. Never ask for their password.`,
     ].join('\n')
     return [

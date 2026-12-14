@@ -55,7 +55,7 @@ test('本人确认：推到账号上，在网页的「权限」里同意或拒�
   decision = 'allowed'
   assert.deepEqual(await confirm({ kind: 'command.each', title: '执行远程命令', details: ['Agent「codex」', 'ls'] }), { allowed: true, by: 'MacBook' })
   assert.deepEqual(calls[1], { kind: 'command.each', title: '执行远程命令', details: ['Agent「codex」', 'ls'] })
-  assert.deepEqual(told[0], { kind: 'command.each', title: '执行远程命令', details: ['Agent「codex」', 'ls'] }, 'told here once it is asked')
+  assert.deepEqual(told[0], { kind: 'command.each', title: '执行远程命令', details: ['Agent「codex」', 'ls'], id: '00000000-0000-4000-8000-000000000001', emailed: false }, 'told here once it is asked, with its id (the 权限 page opens at it)')
   assert.ok(!calls.includes('DELETE /api/v1/device/confirmations/00000000-0000-4000-8000-000000000001'), 'an answered one is not withdrawn')
 
   decision = 'denied'

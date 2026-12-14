@@ -77,7 +77,7 @@ export function createAccountPage({ settings, defaults, login, loginBrowser, log
         } else if (m.type === 'login-browser' && loginBrowser) {
           joining = new AbortController()
           const result = await loginBrowser({ server: target, name, remote, signal: joining.signal, onCode: code => active?.send({
-            type: 'joining', text: `确认码 ${code}。请在打开的网页上确认，或在已登录的灵栖里输入这个确认码批准。`,
+            type: 'joining', text: `确认码 ${code}。请在打开的网页上登录灵栖，核对确认码后点“允许”。`,
           }) })
           active?.init()
           active?.send({ type: 'done', text: `已登录 ${result.account}` })

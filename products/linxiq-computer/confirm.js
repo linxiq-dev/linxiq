@@ -46,7 +46,7 @@ export function createConfirm({ server, token, here = () => {}, fetch: request =
         throw failure(`这一步要本人确认，但没能把请求推给你（${error.code ?? error.message}）`, 'NOT_CONFIRMED')
       }
       try { onAsked(asked.id) } catch (error) { log(`confirm: ${error.message}`) }
-      try { here({ kind, title, details: items }) } catch (error) { log(`confirm: ${error.message}`) }
+      try { here({ kind, title, details: items, id: asked.id, emailed: asked.emailed === true }) } catch (error) { log(`confirm: ${error.message}`) }
     }
     const deadline = Date.now() + wait
     let answer

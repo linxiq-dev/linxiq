@@ -266,12 +266,6 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     return { devices: list, organizations: orgs.map(({ id, name }) => ({ id, name })),
       deviceCount: list.length, clientCount: list.reduce((sum, device) => sum + device.clients.length, 0) }
   }, {
-    admitDevice: async m => {
-      const code = String(m.code ?? '').trim().toUpperCase()
-      if (!/^[A-Z0-9]{4}-?[A-Z0-9]{4}$/.test(code)) throw new Error('请输入终端上显示的 8 位确认码')
-      await change('/api/v1/account/device-login/decision', 'POST', { code, allow: true })
-      return '已批准设备加入'
-    },
     signOut: async m => {
       await change(`/api/v1/account/devices/${encodeURIComponent(String(m.deviceId ?? ''))}?identity=application&scope=application`, 'DELETE')
       return '已让这个客户端退出登录'
