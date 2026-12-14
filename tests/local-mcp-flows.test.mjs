@@ -125,3 +125,25 @@ test('draft writes a flow from what the session did: refs become role and label,
   const nothing = (await request('tools/call', { name: 'link_flows', arguments: { action: 'draft', device: 'TOWER-PC/Edge', session: 'none' } })).result
   assert.equal(nothing.isError, true)
 })
+
+test('draft takes targets, form fields (not the secret ones) and the refs an answer of changes named', async t => {
+  const { controller } = account()
+  controller.call = async (deviceId, connector, tool, input) => ({ content: [{ type: 'text', text: JSON.stringify(
+    input.action === 'click' && input.target ? { success: true, page: { url: 'https://www.example.com/a' }, changes: { added: ['- menuitem "导出" [ref=e7]'] } }
+      : { success: true, page: { url: input.url ?? 'https://www.example.com/a' }, ...(input.action === 'open' ? { snapshot: '- button "更多" [ref=e1]' } : {}) }) }] })
+  const request = serve(t, controller, { masterId: 'machine-home' })
+  const browse = args => request('tools/call', { name: 'link_browser', arguments: { device: 'TOWER-PC/Edge', session: 'job', ...args } })
+  await browse({ action: 'open', url: 'https://www.example.com/a' })
+  await browse({ action: 'steps', steps: [{ action: 'form', fields: { 邮箱: '{{email}}', 密码: 'not-for-flows', 同意条款: true } }] })
+  await browse({ action: 'click', target: { role: 'button', name: '更多', extra: 1 } })
+  await browse({ action: 'click', ref: '@e7' })
+  const text = (await request('tools/call', { name: 'link_flows', arguments: { action: 'draft', device: 'TOWER-PC/Edge', session: 'job', name: '导出' } })).result.content[0].text
+  const draft = JSON.parse(text.slice(0, text.indexOf('\n\n')))
+  assert.deepEqual(draft.steps, [
+    { action: 'open', url: 'https://www.example.com/a' },
+    { action: 'form', fields: { 邮箱: '{{email}}', 同意条款: true } },
+    { action: 'click', target: { role: 'button', name: '更多' } },
+    { action: 'click', target: { role: 'menuitem', name: '导出' } },
+  ])
+  assert.doesNotMatch(text, /not-for-flows/)
+})

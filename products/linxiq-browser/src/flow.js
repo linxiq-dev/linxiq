@@ -3,7 +3,7 @@
  * the computer whose browser runs them (tool.js, action flow) and only handed back to the Agent when a step fails.
  *
  *   flow   { name, description?, sites: [host], params?: [{ name, description?, example? }], steps: [step], pace? }
- *   step   { action, target?, toTarget?, url?, text?, values?, key?, waitFor?, waitMs?, timeoutMs?, direction?, amount?,
+ *   step   { action, target?, toTarget?, fields? (form: { label: text | true | false }), url?, text?, values?, key?, waitFor?, waitMs?, timeoutMs?, direction?, amount?,
  *            clickCount?, button?, perKey?, maxChars?, offset?, pace?, note?, optional? }
  *   target { role?, name?, text?, nth?, exact? }: found on the page by its label or text, as find finds it, never by a
  *            reference (references end with the page)
@@ -14,13 +14,13 @@
  * flows with the same checkFlow before the person is asked.
  */
 
-export const FLOW_ACTIONS = ['open', 'click', 'fill', 'type', 'press', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'text', 'value', 'back', 'forward', 'reload', 'focus', 'drag']
+export const FLOW_ACTIONS = ['open', 'click', 'fill', 'form', 'type', 'press', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'text', 'value', 'back', 'forward', 'reload', 'focus', 'drag']
 export const FLOW_LIMITS = { name: 80, description: 500, sites: 10, params: 20, steps: 40, note: 200, text: 2000, label: 200, bytes: 16384 }
 const TARGETED = new Set(['click', 'fill', 'type', 'hover', 'check', 'uncheck', 'select', 'focus', 'drag', 'value'])
 const PARAM = /^[A-Za-z][A-Za-z0-9_]{0,31}$/
 const PLACEHOLDER = /\{\{\s*([A-Za-z][A-Za-z0-9_]{0,31})\s*\}\}/g
 const HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$|^localhost$|^(?:\d{1,3}\.){3}\d{1,3}$/
-const STEP_KEYS = new Set(['action', 'target', 'toTarget', 'url', 'text', 'values', 'key', 'waitFor', 'waitMs', 'timeoutMs', 'direction', 'amount', 'clickCount', 'button', 'perKey', 'maxChars', 'offset', 'pace', 'note', 'optional'])
+const STEP_KEYS = new Set(['action', 'target', 'toTarget', 'fields', 'url', 'text', 'values', 'key', 'waitFor', 'waitMs', 'timeoutMs', 'direction', 'amount', 'clickCount', 'button', 'perKey', 'maxChars', 'offset', 'pace', 'note', 'optional'])
 const TARGET_KEYS = new Set(['role', 'name', 'text', 'nth', 'exact'])
 const FLOW_KEYS = new Set(['name', 'description', 'sites', 'params', 'steps', 'pace'])
 
@@ -77,6 +77,12 @@ function checkStep(step, index) {
   }
   for (const key of ['text', 'key']) if (step[key] !== undefined) checked[key] = string(step[key], FLOW_LIMITS.text, `${what}.${key}`)
   if ((step.action === 'fill' || step.action === 'type') && checked.text === undefined) throw invalid(`${what} (${step.action}) needs text`)
+  if (step.action === 'form') {
+    const fields = step.fields
+    if (!fields || typeof fields !== 'object' || Array.isArray(fields) || !Object.keys(fields).length || Object.keys(fields).length > 30) throw invalid(`${what} (form) needs fields: 1–30 { label: value }`)
+    checked.fields = Object.fromEntries(Object.entries(fields).map(([label, value]) => [string(label, FLOW_LIMITS.label, `${what}.fields label`).trim(),
+      typeof value === 'boolean' ? value : string(value, FLOW_LIMITS.text, `${what}.fields.${label}`)]))
+  } else if (step.fields !== undefined) throw invalid(`${what}: fields is for form`)
   if (step.action === 'press' && !checked.key) throw invalid(`${what} (press) needs key`)
   if (step.values !== undefined) {
     if (!Array.isArray(step.values) || !step.values.length || step.values.length > 20) throw invalid(`${what}.values is 1–20 options`)
@@ -108,7 +114,7 @@ function checkStep(step, index) {
 /** The placeholders a value uses. */
 const placeholders = value => [...String(value).matchAll(PLACEHOLDER)].map(match => match[1])
 /** Every string of a step that takes {{params}}. */
-const templated = step => [step.url, step.text, step.key, ...(step.values ?? []), step.target?.name, step.target?.text, step.toTarget?.name, step.toTarget?.text, step.waitFor?.text, step.waitFor?.url].filter(value => typeof value === 'string')
+const templated = step => [step.url, step.text, step.key, ...(step.values ?? []), ...Object.values(step.fields ?? {}), step.target?.name, step.target?.text, step.toTarget?.name, step.toTarget?.text, step.waitFor?.text, step.waitFor?.url].filter(value => typeof value === 'string')
 
 /** A flow as the library keeps it and the extension runs it, or INVALID_ARGUMENT saying what is wrong. */
 export function checkFlow(flow) {
@@ -171,6 +177,7 @@ export function bindParams(flow, params = {}) {
     ...(step.url !== undefined ? { url: address(step.url) } : {}), ...(step.text !== undefined ? { text: put(step.text) } : {}),
     ...(step.key !== undefined ? { key: put(step.key) } : {}), ...(step.values ? { values: step.values.map(value => put(value)) } : {}),
     ...(step.target ? { target: target(step.target) } : {}), ...(step.toTarget ? { toTarget: target(step.toTarget) } : {}),
+    ...(step.fields ? { fields: Object.fromEntries(Object.entries(step.fields).map(([label, value]) => [label, typeof value === 'string' ? put(value) : value])) } : {}),
     ...(step.waitFor?.text !== undefined ? { waitFor: { text: put(step.waitFor.text) } } : step.waitFor?.url !== undefined ? { waitFor: { url: put(step.waitFor.url) } } : {}) }))
 }
 
@@ -212,7 +219,8 @@ export function describeStep(step) {
   const t = step.target ? label(step.target) : ''
   const said = {
     open: () => `打开 ${step.url}`, click: () => `${step.clickCount === 2 ? '双击' : step.button === 'right' ? '右键点' : '点'}${t}`,
-    fill: () => `在${t}里填 ${step.text}`, type: () => `在${t}里接着输入 ${step.text}`, press: () => `按 ${step.key}`, hover: () => `把鼠标移到${t}上`,
+    fill: () => `在${t}里填 ${step.text}`,
+    form: () => `填表：${Object.entries(step.fields ?? {}).map(([label, value]) => value === true ? `勾选「${label}」` : value === false ? `不勾「${label}」` : `「${label}」填 ${value}`).join('，')}`, type: () => `在${t}里接着输入 ${step.text}`, press: () => `按 ${step.key}`, hover: () => `把鼠标移到${t}上`,
     check: () => `勾选${t}`, uncheck: () => `取消勾选${t}`, select: () => `在${t}里选 ${step.values?.join('、') ?? step.text}`,
     scroll: () => `${t ? `在${t}里` : ''}往${{ up: '上', down: '下', left: '左', right: '右' }[step.direction ?? 'down']}滚${step.amount ? ` ${step.amount} 像素` : ''}`,
     wait: () => step.waitFor?.text !== undefined ? `等页面出现「${step.waitFor.text}」` : step.waitFor?.url !== undefined ? `等地址变成 ${step.waitFor.url}` : step.waitFor ? '等页面加载完' : `等 ${Math.round(step.waitMs / 100) / 10} 秒`,

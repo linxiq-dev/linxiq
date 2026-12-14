@@ -482,19 +482,28 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   const hostOf = url => { try { const parsed = new URL(url); return /^https?:$/.test(parsed.protocol) ? parsed.hostname.toLowerCase() : undefined } catch { return undefined } }
   /** The elements a browser answer named: snapshot lines (- role "label" [ref=e7]) and find results. */
   function learnRefs(state, body) {
-    const texts = [body?.snapshot, ...(body?.reads ?? []).map(read => read.snapshot)].filter(text => typeof text === 'string')
+    const changed = body?.changes && typeof body.changes === 'object' ? [...(body.changes.added ?? []), ...(body.changes.changed ?? [])].join('\n') : undefined
+    const texts = [body?.snapshot, changed, ...(body?.reads ?? []).map(read => read.snapshot)].filter(text => typeof text === 'string')
     for (const text of texts) for (const match of text.matchAll(/^\s*- ([\w-]+) "((?:[^"\\]|\\.)*)" \[ref=(f?\d*e\d+)/gm)) state.refs.set(`@${match[3]}`, { role: match[1], name: match[2].replace(/\\"/g, '"') })
     for (const found of [...(body?.found ?? []), ...(body?.reads ?? []).flatMap(read => read.found ?? [])]) if (found?.ref && found.name) state.refs.set(found.ref.startsWith('@') ? found.ref : `@${found.ref}`, { role: found.role, name: found.name })
   }
-  const DRAFTED = new Set(['open', 'click', 'fill', 'type', 'press', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'text', 'value', 'back', 'forward', 'reload', 'focus', 'drag'])
+  const DRAFTED = new Set(['open', 'click', 'fill', 'form', 'type', 'press', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'text', 'value', 'back', 'forward', 'reload', 'focus', 'drag'])
   /** A browser step as a flow step: its refs as targets (role and label), or null when it cannot be one. */
   function draftStep(state, step) {
     if (!DRAFTED.has(step?.action)) return null
     const target = ref => { const known = state.refs.get(ref?.startsWith('@') ? ref : `@${ref}`); return known && { ...(known.role && !['text', 'clickable', 'generic'].includes(known.role) ? { role: known.role } : {}), name: known.name } }
     const out = { action: step.action }
+    const named = value => value && typeof value === 'object' && (value.name || value.text) ? Object.fromEntries(Object.entries(value).filter(([key]) => ['role', 'name', 'text', 'nth', 'exact'].includes(key))) : undefined
     if (step.ref) { const found = target(step.ref); if (!found) return null; out.target = found }
+    else if (step.target) { const found = named(step.target); if (!found) return null; out.target = found }
     if (step.toRef) { const found = target(step.toRef); if (!found) return null; out.toTarget = found }
-    if (step.ref === undefined && ['click', 'fill', 'type', 'hover', 'check', 'uncheck', 'select', 'focus', 'drag', 'value'].includes(step.action)) return null
+    else if (step.toTarget) { const found = named(step.toTarget); if (!found) return null; out.toTarget = found }
+    if (step.action === 'form') {
+      // What was typed into a secret field is the person's: those fields stay out of the flow.
+      const fields = Object.entries(step.fields ?? {}).filter(([label, value]) => (typeof value === 'string' || typeof value === 'boolean') && !/密码|口令|password|passcode|验证码|one-time|otp/i.test(label))
+      return fields.length ? { action: 'form', fields: Object.fromEntries(fields) } : null
+    }
+    if (out.target === undefined && ['click', 'fill', 'type', 'hover', 'check', 'uncheck', 'select', 'focus', 'drag', 'value'].includes(step.action)) return null
     for (const key of ['url', 'text', 'values', 'key', 'waitFor', 'waitMs', 'timeoutMs', 'direction', 'amount', 'clickCount', 'button', 'perKey', 'maxChars']) if (step[key] !== undefined) out[key] = step[key]
     if (out.waitFor?.selector !== undefined) return null
     // What was typed into a secret field is the person's: it never goes into a flow (the flow expects them signed in).

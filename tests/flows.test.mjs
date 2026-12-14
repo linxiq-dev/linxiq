@@ -100,3 +100,11 @@ test('the 做法库 page: removing a flow and a site note is the person\'s, at o
   panel.handle({ type: 'approvals' })
   assert.match(sent.at(-1).error, /还没登录/)
 })
+
+test('a form step: its fields by label, params in their values, and said in words', () => {
+  const formFlow = { name: '注册', sites: ['example.com'], params: [{ name: 'email' }], steps: [{ action: 'open', url: 'https://example.com/' }, { action: 'form', fields: { 邮箱: '{{email}}', 同意条款: true } }] }
+  assert.deepEqual(checkLibraryFlow(formFlow).steps[1], { action: 'form', fields: { 邮箱: '{{email}}', 同意条款: true } })
+  assert.match(approvalLines(checkLibraryFlow(formFlow)).join('\n'), /填表：「邮箱」填 \{\{email\}\}，勾选「同意条款」/)
+  assert.throws(() => checkLibraryFlow({ ...formFlow, steps: [formFlow.steps[0], { action: 'form', fields: {} }] }), /needs fields/)
+  assert.throws(() => checkLibraryFlow({ ...formFlow, steps: [formFlow.steps[0], { action: 'click', target: { name: 'x' }, fields: { a: 'b' } }] }), /fields is for form/)
+})
