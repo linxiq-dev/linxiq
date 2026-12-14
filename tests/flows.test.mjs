@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { FlowLibrary, approvalLines, checkLibraryFlow, flowsFile, libraryBrief, mergeDocs } from '../products/linxiq-computer/flows.js'
+import { FlowLibrary, approvalLines, checkLibraryFlow, flowChangeLines, flowsFile, libraryBrief, mergeDocs } from '../products/linxiq-computer/flows.js'
 
 const flow = { name: '查车票', sites: ['example.com'], params: [{ name: 'from', description: '出发地' }],
   steps: [{ action: 'open', url: 'https://example.com/' }, { action: 'fill', target: { name: '出发地' }, text: '{{from}}' }, { action: 'click', target: { name: '查询' } }] }
@@ -79,6 +79,35 @@ test('the person is shown what the flow does, in at most eight lines', () => {
   assert.match(lines.at(-2), /还有 \d+ 步/)
   assert.match(lines.at(-1), /理由/)
   assert.match(approvalLines(checkLibraryFlow(flow))[1], /1\. 打开 https:\/\/example\.com\/；2\. 在「出发地」里填 \{\{from\}\}；3\. 点「查询」/)
+})
+
+test('a repair changes only existing locators and is displayed for approval; restore creates a new version', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'flows-repair-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const here = library(dir, 'DESK-PC')
+  const original = { ...flow, steps: [...flow.steps.slice(0, 2), { ...flow.steps[2], expect: { text: '完成' }, irreversible: true }] }
+  const first = here.apply({ flow: original })
+  const changed = { ...original, steps: [...original.steps.slice(0, 2), { ...original.steps[2], target: { name: '查找' } }] }
+  const repair = definition => here.propose({ change: { kind: 'repair', id: first.id, flow: definition }, by: 'Alex' })
+  for (const step of [{ expect: { text: '失败' } }, { irreversible: 'payment' }, { optional: true }]) {
+    assert.throws(() => repair({ ...changed, steps: [...changed.steps.slice(0, 2), { ...changed.steps[2], ...step }] }), /只能调整已有的定位/)
+  }
+  const proposal = repair(changed)
+  assert.match(flowChangeLines(proposal.change).join(' '), /第 3 步.*查询.*查找/)
+  assert.equal(here.find(first.id).version, 1)
+  const { entry } = here.decide(proposal.id, true)
+  assert.equal(entry.version, 2)
+  assert.equal(entry.history[0].version, 1)
+  const restoring = here.propose({ change: { kind: 'restore', id: first.id, version: 1 }, by: 'Alex' })
+  assert.match(flowChangeLines(restoring.change).join(' '), /恢复第 1 版/)
+  const restored = here.decide(restoring.id, true).entry
+  assert.equal(restored.version, 3)
+  assert.deepEqual(restored.flow, first.flow)
+  assert.equal(restored.stepApprovals, undefined)
+  const stale = repair(changed)
+  here.apply({ id: first.id, flow: { ...original, guide: '后来修改' } })
+  assert.equal(here.decide(stale.id, true).stale, true)
+  assert.equal(here.find(first.id).flow.guide, '后来修改')
 })
 
 test('the 做法库 page: removing a flow and a site note is the person\'s, at once; proposals go to the web', async () => {

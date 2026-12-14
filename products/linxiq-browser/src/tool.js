@@ -20,8 +20,9 @@ import * as downloads from './downloads.js'
 import { screens, screenOf, TARGET } from './screen.js'
 import { askPerson, handoffFor } from './handoff.js'
 import { fillFromVault, MASKED, protectTab, sensitiveTab } from './vault-fill.js'
+import { isRecordingTab, recordedDraft } from './recording.js'
 
-export const ACTIONS = ['open', 'snapshot', 'find', 'click', 'drag', 'fill', 'form', 'evaluate', 'text', 'value', 'press', 'scroll', 'wait', 'steps', 'flow', 'upload', 'dialog', 'downloads', 'window', 'back', 'forward', 'reload', 'tabs', 'switch', 'screenshot', 'close', 'control', 'handoff', 'signin', 'tools']
+export const ACTIONS = ['open', 'snapshot', 'find', 'click', 'drag', 'fill', 'form', 'evaluate', 'text', 'value', 'press', 'scroll', 'wait', 'steps', 'flow', 'upload', 'dialog', 'downloads', 'window', 'back', 'forward', 'reload', 'tabs', 'switch', 'screenshot', 'close', 'control', 'handoff', 'signin', 'recording', 'tools']
 export const STEP_ACTIONS = ['open', 'click', 'drag', 'fill', 'form', 'desktop', 'type', 'press', 'focus', 'selectText', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'back', 'forward', 'reload', 'snapshot', 'text', 'value', 'find']
 const OBSERVES = new Set(['open', 'click', 'press', 'back', 'forward', 'reload'])
 const MAX_STEPS = 20
@@ -396,6 +397,13 @@ export async function runTool(args = {}, label = args.action, context = {}) {
   if (args.action === 'flow' && args.flow?.guide && !args.flow.steps?.length) return runFlow(session, args, context)
   const screen = screenOf(session)
   if (args.action === 'control') return json({ success: true, screen, ...await screens.tool(TARGET, screen, args), handoff: handoffFor(session) })
+  if (args.action === 'recording') {
+    const draft = await recordedDraft()
+    return json(draft ? { success: true, draft } : { success: false, error: '这个浏览器还没有录制草稿' })
+  }
+  if (await isRecordingTab(args.tabId ?? (await sessionTab(session).catch(() => undefined))?.id)) {
+    return json({ success: false, error: '本人正在录制这个标签页' })
+  }
   if (handoffFor(session, args.tabId)) return json({ success: false, error: '等本人做完', handoff: handoffFor(session, args.tabId) })
   if (['snapshot', 'text', 'value', 'find', 'screenshot', 'evaluate', 'window', 'downloads', 'switch', 'steps', 'dialog'].includes(args.action)) {
     const tabId = args.tabId ?? (await sessionTab(session).catch(() => undefined))?.id

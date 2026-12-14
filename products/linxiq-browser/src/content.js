@@ -544,7 +544,27 @@
   const pageErrorsSince = since => pageErrors.filter(entry => entry.at >= since).slice(-5).map(({ at: _at, ...entry }) => entry)
 
   const uploads = new Map() // token → the file field of an upload in progress
+  let recording = false
+  function recordInteraction(event) {
+    if (!recording || !event.isTrusted || !(event.target instanceof Element)) return
+    const el = event.target.closest('input,textarea,select,[contenteditable],button,a[href],[role],summary')
+    if (!el || secret(el) || verificationField(el) || el.matches('input[type=file]')) return
+    const kind = role(el), name = short(nameOf(el, kind), 180)
+    if (!name) return
+    let action
+    if (event.type === 'click' && ['button', 'link', 'menuitem', 'tab'].includes(kind)) action = 'click'
+    else if (event.type === 'change') {
+      if (kind === 'checkbox' || kind === 'radio') action = el.checked ? 'check' : 'uncheck'
+      else if (el.localName === 'select') action = 'select'
+      else if (['textbox', 'searchbox', 'spinbutton'].includes(kind)) action = 'fill'
+    }
+    if (action) void chrome.runtime.sendMessage({ type: 'recorded-input', action, target: { role: kind, name, exact: true } }).catch(() => {})
+  }
+  addEventListener('click', recordInteraction, true)
+  addEventListener('change', recordInteraction, true)
+
   const handlers = {
+    recordFlow: message => { recording = message.enabled === true; return true },
     snapshot: message => snapshot({ offset: message.offset, ref: message.ref }),
     marks: () => marks(),
     armContextMenu: () => armContextMenu(),

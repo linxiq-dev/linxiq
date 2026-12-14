@@ -107,6 +107,18 @@ impl Flows {
                         ui.label(RichText::new(format!("每次填：{}", names.join("、"))).weak().size(12.0));
                     }
                     let steps = flow["steps"].as_array().cloned().unwrap_or_default();
+                    if let Some(history) = flow["history"].as_array().filter(|versions| !versions.is_empty()) {
+                        egui::CollapsingHeader::new("历史版本").id_salt(format!("flow_history_{id}")).show(ui, |ui| {
+                            for version in history.iter().filter_map(|version| version.as_u64()) {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(format!("第 {version} 版")).weak().size(12.0));
+                                    if panel::link_action(ui, "申请恢复", ActionTone::Secondary, !busy).clicked() {
+                                        send = Some(json!({ "type": "restore", "id": id, "version": version }));
+                                    }
+                                });
+                            }
+                        });
+                    }
                     if steps.is_empty() { continue; }
                     let allowed = flow["allowedSteps"].as_array().cloned().unwrap_or_default();
                     let summary = if allowed.is_empty() { format!("{} 步", steps.len()) } else { format!("{} 步 · {} 步已授权", steps.len(), allowed.len()) };

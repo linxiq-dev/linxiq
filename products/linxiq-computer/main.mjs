@@ -122,7 +122,7 @@ import { chooseFlowRunner, connectFlowTab, runPlaywrightFlow, withFlowNavigation
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
-import { allowFlowStep, approvalLines, FlowLibrary, flowReplayMs, flowsFile, guidePreview, libraryBrief, liveFlows, replayFlow } from './flows.js'
+import { allowFlowStep, flowChangeLines, FlowLibrary, flowReplayMs, flowsFile, guidePreview, libraryBrief, liveFlows, replayFlow } from './flows.js'
 import { AccountVault, localKeeper, vaultFile } from './vault.js'
 import { mask, SecretUses, VaultSecrets } from './vault-secrets.js'
 import { useVaultHooks, VaultDevices } from './vault-devices.js'
@@ -595,6 +595,12 @@ function browserCallMs(message) {
   return Math.min(10 * 60_000, Math.max(120_000, own + 30_000))
 }
 
+function ownBrowserPages(settings) {
+  return { hosts: [...new Set([settings.server, settings.lastServer].flatMap(origin => {
+    try { return [new URL(origin).hostname.toLowerCase()] } catch { return [] }
+  }).concat(LINXIQ_HOSTS))], paths: ['/app'] }
+}
+
 function describe(settings, connectors, grant, browsers, agentBrowsers, extras = {}) {
   // Someone from outside the account sees the computer tools it was granted and nothing else.
   if (grant) {
@@ -717,7 +723,8 @@ async function start() {
     console.log(`browsers: ${entry.id} runs ${running ?? entry.version ?? '?'}, its folder has ${onDisk}: reloading it`)
     setTimeout(() => { void browsers.call(entry.id, 'link.reload', {}, null).catch(() => {}) }, 1_000).unref?.()
   }
-  const browsers = new BrowserHub({ file: browsersFile(home), log: line => console.log(line), computer: () => ({ name: settings.name }), onConnect: reloadOutdated,
+  const browsers = new BrowserHub({ file: browsersFile(home), log: line => console.log(line),
+    computer: () => ({ name: settings.name, protected: ownBrowserPages(settings) }), onConnect: reloadOutdated,
     onProxyAuth: (id, challenge) => {
       const network = agentBrowsers.find(id)?.network
       return matchProxyChallenge(network, challenge) ? proxyCredentials(network) : undefined
@@ -870,9 +877,10 @@ async function start() {
     const stop = new AbortController()
     flowAsks.set(proposal.id, stop)
     const { kind, flow } = proposal.change
-    const title = kind === 'add' ? `${proposal.by} 想把「${flow.name}」放进做法库` : kind === 'edit' ? `${proposal.by} 想修改做法库里的「${flow.name}」` : `${proposal.by} 想从做法库删掉「${flow.name}」`
+    const action = { add: '添加', edit: '修改', repair: '修补定位', restore: '恢复旧版', remove: '删除' }[kind]
+    const title = `${proposal.by} 申请${action}做法「${flow.name}」`
     const step = { kind: 'flows.change', title: title.slice(0, 120), signal: stop.signal, waitMs: 24 * 3600_000,
-      details: kind === 'remove' ? [`网站：${flow.sites.join('、')}`, ...(proposal.reason ? [`理由（Agent 说的）：${proposal.reason}`] : [])] : approvalLines(flow, proposal.reason),
+      details: kind === 'remove' ? [`网站：${flow.sites.join('、')}`, ...(proposal.reason ? [`理由（Agent 说的）：${proposal.reason}`] : [])] : flowChangeLines(proposal.change, proposal.reason),
       onAsked: id => rememberFlowAsk(proposal.id, id) }
     const ask = current => confirmStep(current).catch(error => {
       if (current.kind === 'flows.change' && /INVALID_MESSAGE/.test(String(error?.message))) return confirmStep({ ...current, kind: 'conventions.change' })
@@ -1340,8 +1348,9 @@ async function start() {
     view: () => {
       const doc = flows().doc
       return { computer: settings.name,
-        flows: liveFlows(doc).map(({ id, flow, version, updatedAt, by, stepApprovals }) => ({ id, name: flow.name, ...(flow.description ? { description: flow.description } : {}), sites: flow.sites,
+        flows: liveFlows(doc).map(({ id, flow, version, updatedAt, by, stepApprovals, history }) => ({ id, name: flow.name, ...(flow.description ? { description: flow.description } : {}), sites: flow.sites,
           guide: guidePreview(flow.guide), params: flow.params, steps: flow.steps.map(describeStep), version, updatedAt, by,
+          history: history?.map(item => item.version),
           allowedSteps: Object.entries(stepApprovals ?? {}).filter(([, grant]) => grant.allowed).map(([step]) => Number(step)) })),
         sites: Object.values(doc.sites).filter(site => site.notes.length || site.pace).sort((a, b) => a.host.localeCompare(b.host)),
         proposals: Object.values(doc.proposals).sort((a, b) => b.at - a.at).map(item => ({ id: item.id, by: item.by, kind: item.change.kind, name: item.change.flow?.name ?? '', reason: item.reason })) }
@@ -1357,6 +1366,10 @@ async function start() {
       library.setStepApproval(entry, step, false)
       control.audit({ at: new Date().toISOString(), event: 'flow-step-revoked', id, version, step,
         target: `${entry.flow.name.slice(0, 80)} · 第 ${version} 版 · 第 ${step} 步` })
+    },
+    restore: (id, version) => {
+      const proposal = flows().propose({ change: { kind: 'restore', id, version }, by: '本人', from: settings.name })
+      askFlowProposal(proposal)
     },
     forget: (host, note) => flows().remember({ host, forget: note ?? '', ...(note === undefined ? { pace: null } : {}) }),
     approvals: () => openApprovals(), log: line => console.log(line) })
@@ -1880,7 +1893,7 @@ async function start() {
                 // The browser is told who the operator is (its tab group and toolbar badge: name and colour).
                 // linxiq's own pages on this computer's Server (account, devices, sign-in allow) are the person's (the extension refuses them).
                 // The one-use link of a service (serviceLink) is the one address of them this call may open.
-                const ownPages = { hosts: [...new Set([settings.server, settings.lastServer].flatMap(origin => { try { return [new URL(origin).hostname.toLowerCase()] } catch { return [] } }).concat(LINXIQ_HOSTS))], paths: ['/app'] }
+                const ownPages = ownBrowserPages(settings)
                 const protectedPages = !serviceLink ? ownPages : knowsAllow(browser?.version) ? { ...ownPages, allow: serviceLink } : { hosts: [], paths: [] }
                 // Refused here too, not only by the extension (one that lost the rule on the way, or runs older code):
                 // opening one of these pages, and acting on a session's tab while it shows one.

@@ -22,6 +22,7 @@ import { bindParams, checkFlow, describeStep, FLOW_CONFIRM_MS, siteOf } from '..
 import { looksSecret } from './conventions.js'
 
 export const LIMITS = { flows: 100, proposals: 50, decided: 500, sites: 300, notes: 10, note: 300 }
+const HISTORY = 5
 const ID = /^[A-Za-z0-9_-]{6,64}$/
 const RECEIPT = /^[0-9a-f]{64}$/
 const invalid = (message, code = 'INVALID_ARGUMENT') => Object.assign(new Error(message), { code })
@@ -44,6 +45,8 @@ function entryShape(entry) {
   if (entry.deleted) return true
   try {
     const flow = checkLibraryFlow(entry.flow)
+    if (entry.history !== undefined && (!Array.isArray(entry.history) || entry.history.length > HISTORY ||
+      entry.history.some(old => !Number.isSafeInteger(old.version) || old.version >= entry.version || !checkLibraryFlow(old.flow)))) return false
     const grants = entry.stepApprovals
     return grants === undefined || (grants && typeof grants === 'object' && !Array.isArray(grants) &&
       Object.entries(grants).every(([number, grant]) => /^[1-9]\d?$/.test(number) &&
@@ -56,7 +59,7 @@ function siteShape(site) {
     && Number.isSafeInteger(site.updatedAt) && (site.pace === undefined || ['human', 'fast'].includes(site.pace)) } catch { return false }
 }
 function proposalShape(proposal) {
-  return proposal && typeof proposal.id === 'string' && ID.test(proposal.id) && Number.isSafeInteger(proposal.at) && ['add', 'edit', 'remove'].includes(proposal.change?.kind)
+  return proposal && typeof proposal.id === 'string' && ID.test(proposal.id) && Number.isSafeInteger(proposal.at) && ['add', 'edit', 'remove', 'repair', 'restore'].includes(proposal.change?.kind)
 }
 /** Which of two versions with the same updatedAt wins, the same on every computer. */
 const tieKey = value => JSON.stringify(value)
@@ -134,6 +137,33 @@ export function guidePreview(guide) {
   const lines = guide.split(/\r?\n/)
   const first = lines.slice(0, 3).join('\n')
   return lines.length > 3 || first.length > 390 ? `${first.slice(0, 389)}…` : first
+}
+
+function changedTargets(previous, next) {
+  const strip = ({ steps, ...rest }) => ({ ...rest, steps: steps.map(({ target, toTarget, ...step }) =>
+    ({ ...step, hasTarget: Boolean(target), hasDestination: Boolean(toTarget) })) })
+  if (tieKey(strip(previous)) !== tieKey(strip(next))) throw invalid('修补只能调整已有的定位，核对条件和其他内容需要重新提议')
+  const changes = []
+  const name = target => target && `${target.role ?? '控件'}「${target.name ?? target.text}」${target.nth ? ` #${target.nth}` : ''}${target.exact ? '（精确）' : ''}`
+  for (const [index, step] of next.steps.entries()) {
+    for (const key of ['target', 'toTarget']) {
+      const prior = previous.steps[index][key]
+      if (tieKey(prior) !== tieKey(step[key])) changes.push({ step: index + 1, key, before: name(prior), after: name(step[key]) })
+    }
+  }
+  if (!changes.length) throw invalid('没有修改定位')
+  return changes
+}
+
+export function flowChangeLines(change, reason) {
+  if (change.kind === 'repair') {
+    const numbers = [...new Set(change.targets.map(item => item.step))]
+    return [`变更：第 ${numbers.join('、')} 步的定位`,
+      ...change.targets.slice(0, 6).map(({ step, key, before, after }) => `第 ${step} 步${key === 'toTarget' ? '的拖放终点' : ''}：${before} → ${after}`.slice(0, 400)),
+      ...(reason ? [String(reason).slice(0, 400)] : [])]
+  }
+  if (change.kind === 'restore') return [`恢复第 ${change.restoreVersion} 版的内容，批准后生成新版本`, ...approvalLines(change.flow, reason).slice(0, 7)]
+  return approvalLines(change.flow, reason)
 }
 
 export function replayFlow(library, args) {
@@ -248,14 +278,19 @@ export class FlowLibrary {
   /** An Agent's proposal (the person decides): { kind: add, flow } | { kind: edit, id, flow } | { kind: remove, id }. */
   propose({ change, reason, by, from }) {
     const kind = change?.kind
-    if (!['add', 'edit', 'remove'].includes(kind)) throw invalid('change.kind is add, edit or remove')
+    if (!['add', 'edit', 'remove', 'repair', 'restore'].includes(kind)) throw invalid('change.kind is add, edit, remove, repair or restore')
     const target = kind === 'add' ? undefined : this.find(change.id)
     if (kind !== 'add' && !target) throw invalid(`No flow ${change.id} in the library`)
     if (kind === 'add' && liveFlows(this.doc).length >= LIMITS.flows) throw invalid(`The library holds at most ${LIMITS.flows} flows`, 'LIMIT_REACHED')
-    const flow = kind === 'remove' ? target.flow : checkLibraryFlow(change.flow)
+    const previous = kind === 'restore' ? target.history?.find(item => item.version === change.version) : undefined
+    if (kind === 'restore' && !previous) throw invalid('该做法的这个旧版本已经不可用')
+    const flow = kind === 'remove' ? target.flow : checkLibraryFlow(previous?.flow ?? change.flow)
+    const base = kind === 'repair' || kind === 'restore' ? { version: target.version, updatedAt: target.updatedAt } : undefined
+    const targets = kind === 'repair' ? changedTargets(checkLibraryFlow(target.flow), flow) : undefined
     if (Object.keys(this.doc.proposals).length >= LIMITS.proposals) throw invalid('Too many proposals wait for the person; ask them to look at the 权限 page on the web first', 'LIMIT_REACHED')
     const proposal = { id: randomUUID().replaceAll('-', ''), by: String(by ?? 'Agent').slice(0, 80), from: String(from ?? '').slice(0, 80), at: this.now(),
-      reason: String(reason ?? '').slice(0, 300), change: { kind, ...(target ? { id: target.id } : {}), flow } }
+      reason: String(reason ?? '').slice(0, 300), change: { kind, ...(target ? { id: target.id } : {}), flow,
+        ...(base ? { base } : {}), ...(targets ? { targets } : {}), ...(previous ? { restoreVersion: previous.version } : {}) } }
     this.doc = { ...this.doc, proposals: { ...this.doc.proposals, [proposal.id]: proposal } }
     this.save()
     return proposal
@@ -266,8 +301,10 @@ export class FlowLibrary {
     const current = id ? this.doc.flows[id] : undefined
     if (id && !current) throw invalid(`No flow ${id}`)
     const checked = remove ? current.flow : checkLibraryFlow(flow)
+    const history = current && !current.deleted ? [{ version: current.version, flow: current.flow }, ...(current.history ?? [])].slice(0, HISTORY) : undefined
     const entry = { id: id ?? randomUUID().replaceAll('-', '').slice(0, 24), flow: checked, version: (current?.version ?? 0) + 1,
-      updatedAt: Math.max(this.now(), (current?.updatedAt ?? 0) + 1), ...(remove ? { deleted: true } : {}), ...(proposal ? { proposal } : {}), by: String(this.device() ?? '').slice(0, 64) }
+      updatedAt: Math.max(this.now(), (current?.updatedAt ?? 0) + 1), ...(history ? { history } : {}),
+      ...(remove ? { deleted: true } : {}), ...(proposal ? { proposal } : {}), by: String(this.device() ?? '').slice(0, 64) }
     this.doc = { ...this.doc, flows: { ...this.doc.flows, [entry.id]: entry } }
     this.save()
     return entry
@@ -279,7 +316,11 @@ export class FlowLibrary {
     if (!proposal) throw invalid('That proposal was decided already or does not exist', 'NOT_FOUND')
     let entry
     if (approve) {
-      const { kind, id, flow } = proposal.change
+      const { kind, id, flow, base } = proposal.change
+      const current = id ? this.doc.flows[id] : undefined
+      if (base && (current?.deleted || current?.version !== base.version || current?.updatedAt !== base.updatedAt)) {
+        return { ...this.decide(proposalId, false), stale: true }
+      }
       entry = this.apply({ ...(kind === 'add' ? {} : { id }), flow, remove: kind === 'remove', proposal: proposalId })
     }
     const { [proposalId]: _gone, ...proposals } = this.doc.proposals

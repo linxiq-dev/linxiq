@@ -11,7 +11,7 @@
 /**
  * @param {{ view: () => object, remove: (id: string) => object, revoke: (id: string, version: number, updatedAt: number, step: number) => void, forget: (host: string, note?: string) => object, approvals: () => string | undefined, log?: (line: string) => void }} options
  */
-export function createFlowsPage({ view, remove, revoke, forget, approvals, log = () => {} }) {
+export function createFlowsPage({ view, remove, revoke, restore, forget, approvals, log = () => {} }) {
   function open(send) {
     let data = {}, notice, error
     const publish = () => send({ type: 'state', ...data, ...(notice ? { notice } : {}), ...(error ? { error } : {}) })
@@ -25,6 +25,9 @@ export function createFlowsPage({ view, remove, revoke, forget, approvals, log =
         if (m?.type === 'remove' && typeof m.id === 'string') { remove(m.id); notice = '已删除，会同步到账号里的其他电脑' }
         else if (m?.type === 'revoke' && typeof m.id === 'string' && [m.version, m.updatedAt, m.step].every(Number.isSafeInteger)) {
           revoke(m.id, m.version, m.updatedAt, m.step); notice = '已收回授权'
+        }
+        else if (m?.type === 'restore' && typeof m.id === 'string' && Number.isSafeInteger(m.version)) {
+          restore(m.id, m.version); notice = '恢复申请已提交，请在网页「权限」同意'
         }
         else if (m?.type === 'forget' && typeof m.host === 'string') { forget(m.host, typeof m.note === 'string' ? m.note : undefined); notice = '已删除' }
         else if (m?.type === 'approvals') {

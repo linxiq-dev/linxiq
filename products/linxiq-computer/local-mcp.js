@@ -76,12 +76,13 @@ const FLOWS = `${PREFIX}flows`
 const FLOWS_TOOL = { name: FLOWS,
   description: 'The account’s 做法库 (flow library): list flows and site memory, read a flow with its guide, run its browser steps, or export it as Playwright TypeScript or Markdown. A guide-only flow returns its guide for you to follow. draft summarizes a browser session; propose adds, edits or removes a flow after the person approves on the web. A flow has name, sites, optional description, guide (up to 4000 characters), params, steps and pace. Steps start with open, use role and label or text instead of refs, and can bind {{param}}. An expect ({ text?, url?, gone? }) checks the result of a step. Mark submit, delete or send irreversible: true, and payment or transfer irreversible: "payment". Replay waits for the person before a marked step. A person step ({ action: "person", note }) stops for you to request handoff. Never take passwords or verification codes, even as params. remember takes a site note or its preferred pace.',
   inputSchema: { type: 'object', properties: {
-    action: { type: 'string', enum: ['list', 'read', 'run', 'draft', 'propose', 'remember', 'export'] },
+    action: { type: 'string', enum: ['list', 'read', 'run', 'draft', 'propose', 'repair', 'remember', 'export'] },
     id: { type: 'string', description: 'For read, run and propose (edit, remove): the flow\'s id or name' },
     name: { type: 'string', description: "For draft and export: the flow's name" },
     guide: { type: 'string', maxLength: 4000, description: 'For draft or propose: what to do, requirements, expected result and alternatives' },
     format: { type: 'string', enum: ['playwright', 'skill'], description: 'For export: TypeScript or Markdown' },
     runner: { type: 'string', enum: ['extension', 'playwright'], description: 'For run: choose the replay runner' },
+    recorded: { type: 'boolean', description: 'For draft: read the most recent recording the person finished' },
     device: { type: 'string', description: 'For run: the browser to run it in; for draft: the browser you did the task in (<computer>/<browser>, link_devices lists them)' },
     session: { type: 'string', description: 'For run: the session (tab) to run it in (default flow); for draft: the session you did the task in' },
     params: { type: 'object', additionalProperties: { type: 'string' }, description: 'For run: a value for each param of the flow' },
@@ -568,10 +569,18 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   /** link_flows: the 做法库 on a computer of the account (flows.js), and a flow run in a browser (its action flow). */
   async function callFlows(args, signal, context) {
     const fail = text => ({ content: [{ type: 'text', text }], isError: true })
-    const { action, id, device, session, params, flow, remove, reason, host, note, forget, pace, guide, format, runner, name: flowName } = args
-    if (!['list', 'read', 'run', 'draft', 'propose', 'remember', 'export'].includes(action)) return fail('action is list, read, run, draft, propose, remember or export')
+    const { action, id, device, session, params, flow, remove, reason, host, note, forget, pace, guide, format, runner, recorded, name: flowName } = args
+    if (!['list', 'read', 'run', 'draft', 'propose', 'repair', 'remember', 'export'].includes(action)) return fail('action is list, read, run, draft, propose, repair, remember or export')
     if (action === 'export' && (typeof flowName !== 'string' || !flowName.trim() || !['playwright', 'skill'].includes(format))) return fail('export takes the flow name and format: playwright or skill')
     if (action === 'draft') {
+      if (recorded === true) {
+        if (typeof device !== 'string' || !device.includes('/')) return fail('recorded draft takes a browser device')
+        const response = await callTool(`${PREFIX}browser`, { device, session: 'recording', action: 'recording', task: '读取本人录制的草稿' }, signal, context)
+        const result = response.content.map(item => { try { return JSON.parse(item.text) } catch { return undefined } }).find(item => item?.draft)
+        if (!result) return response
+        const draft = checkLibraryFlow({ ...result.draft, ...(flowName ? { name: flowName } : {}), ...(guide !== undefined ? { guide } : {}) })
+        return { content: [{ type: 'text', text: JSON.stringify(draft, null, 1) }] }
+      }
       if (typeof device !== 'string' || !device.includes('/') || typeof session !== 'string') return fail('draft takes device (<computer>/<browser>) and session: the browser session you did the task in')
       const target = await resolveDevice(device)
       const state = sessions.get(`${target.deviceId}/${target.browser}/${session}`)
@@ -595,8 +604,10 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       catalog.at = 0
       return { content: [{ type: 'text', text: `Remembered for ${site.host}${site.pace ? ` (pace ${site.pace})` : ''}:\n${site.notes.map(text => `- ${text}`).join('\n') || '(no notes)'}` }] }
     }
-    if (action === 'propose') {
-      const change = remove === true ? { kind: 'remove', id } : id ? { kind: 'edit', id, flow } : { kind: 'add', flow }
+    if (action === 'propose' || action === 'repair') {
+      if (action === 'repair' && !id) return fail('repair needs an existing flow id')
+      const change = action === 'repair' ? { kind: 'repair', id, flow } :
+        remove === true ? { kind: 'remove', id } : id ? { kind: 'edit', id, flow } : { kind: 'add', flow }
       if (change.kind !== 'remove' && (!flow || typeof flow !== 'object')) return fail('propose takes flow (and id to change one), or id with remove')
       if (guide !== undefined && change.kind !== 'remove') {
         change.flow = { ...flow, guide }

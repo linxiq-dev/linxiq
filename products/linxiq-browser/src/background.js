@@ -13,6 +13,7 @@ import { list as operatedTabs } from './hud.js'
 import { startLink, connect, isAgentBrowser, linkStatus, peerName, proxyCredentials, send } from './link.js'
 import { screens } from './screen.js'
 import { answerPerson } from './handoff.js'
+import { recordInput, recordingStatus, startRecording, stopRecording } from './recording.js'
 
 const methods = device(() => ({ name: linkStatus().id ?? 'browser' }), peerName)
 // This browser's screen journal (takeovers, handbacks, handoff requests) joins its computer's.
@@ -40,6 +41,10 @@ chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'linxiq-keepaliv
 chrome.runtime.onStartup.addListener(() => {})
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message?.type === 'recorded-input' && sender.id === chrome.runtime.id && sender.tab) {
+    void recordInput(message, sender).catch(() => {})
+    return false
+  }
   if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(''))) return false // only the extension's own pages
   const run = async () => {
     await starting
@@ -49,6 +54,13 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       // The popup: the tabs an assistant operates, and the person's buttons for one of them.
       case 'operated': return operatedTabs()
       case 'press': return pressHud(Number(message.tabId), String(message.action))
+      case 'recording': {
+        if (sender.url !== chrome.runtime.getURL('popup.html')) throw new Error('请在灵栖扩展弹窗操作')
+        if (message.action === 'stop') return stopRecording()
+        const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true })
+        if (message.action === 'start') return startRecording(tab?.id, message.name)
+        return recordingStatus(tab?.id)
+      }
       case 'answer-person':
         if (sender.url !== chrome.runtime.getURL('popup.html')) throw new Error('请在灵栖扩展弹窗中答复')
         await answerPerson(message.session, message.id, message.action, message.value)

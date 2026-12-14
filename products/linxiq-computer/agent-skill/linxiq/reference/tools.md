@@ -107,6 +107,8 @@ site notes and what waits for the person. `{ action: "read", id }` — one flow 
 device: <computer>/<browser>, params?, session?, pace?, runner? }` — the browser replays it by itself (one call; fast); it answers
 with its version, what it read, or the stopped step and the current page. A guide-only flow needs no device. `{ action: "draft", device, session, name, guide? }` writes a draft from a browser
 session. Use params for changing non-sensitive values and check the draft before proposing it.
+Use `{ action: "draft", recorded: true, device }` for a recording completed by the person. Its fields are parameters.
+`{ action: "repair", id, flow, reason }` proposes locator-only edits; the web shows which steps change.
 `{ action: "propose", flow, reason }` (add), `{ action: "propose", id, flow }` (edit), `{ action: "propose",
 id, remove: true }` — after you did a browser task that will be repeated; the person is shown the steps and allows it
 on the web (权限) before it is in the library. `{ action: "remember", host, note?, forget?, pace? }` — site memory, at

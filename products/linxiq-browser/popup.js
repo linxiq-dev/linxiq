@@ -78,9 +78,22 @@ async function refresh() {
     const status = await ask({ type: 'status' })
     render(status)
     renderOps(status.connected ? await ask({ type: 'operated' }) : [])
+    renderRecording(await ask({ type: 'recording' }))
     $('error').textContent = ''
   } catch (error) { $('error').textContent = error.message }
 }
+let recordingActive = false
+function renderRecording(state) {
+  recordingActive = state.active
+  $('record').textContent = state.active ? '结束录制' : '录制此标签页'
+  $('record-state').textContent = state.active ? `已录 ${state.steps} 步` : state.latest ? `草稿已就绪 · ${state.latest.steps} 步` : ''
+}
+$('record').addEventListener('click', async () => {
+  $('record').disabled = true
+  try { renderRecording(await ask({ type: 'recording', action: recordingActive ? 'stop' : 'start' })) }
+  catch (error) { $('error').textContent = error.message }
+  finally { $('record').disabled = false }
+})
 $('reconnect').addEventListener('click', async () => { try { render(await ask({ type: 'reconnect' })) } catch (error) { $('error').textContent = error.message } })
 
 // Where the group's tabs open (tabs.js reads it when a session opens a tab).
