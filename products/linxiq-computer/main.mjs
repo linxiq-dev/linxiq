@@ -912,8 +912,17 @@ async function start() {
   /** The vault's items and the copies here they mirror: the account notebook and the 做法库, each merged both ways. */
   const VAULT_DOCS = [['notebook', () => conventions()], ['flows', () => flows()]]
   const scheduleVaultSync = (delayMs = 3_000) => { clearTimeout(vaultTimer); vaultTimer = setTimeout(() => void syncVault(), delayMs); vaultTimer.unref?.() }
+  let rotationShown
   const syncVault = () => vaultSyncing ??= (async () => {
     if (!runtime || !settings.server || !settings.account || !vault().isOpen()) return
+    // A computer that had the vault was removed: the person is told once, here, where it is open (the page makes the new key).
+    try {
+      const status = await vault().status()
+      if (status.rotation && rotationShown !== status.rotation.requestedAt) {
+        rotationShown = status.rotation.requestedAt
+        showNotification('灵栖：保险箱要换一把新钥匙', '有打开过保险箱的电脑从账号里移除了。在灵栖设备窗口的「保险箱」页输一次账号密码，换一把新钥匙。')
+      }
+    } catch (error) { if (error.code !== 'METHOD_NOT_FOUND') console.warn(`vault: ${error.code ?? error.message}`) }
     for (const [id, local] of VAULT_DOCS) {
       try {
         const copy = local()
