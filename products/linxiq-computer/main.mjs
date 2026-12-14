@@ -121,7 +121,8 @@ import { BrowserSignins } from './browser-signins.js'
 import { authorizeVaultFill } from './browser-vault.js'
 import { matchProxyChallenge, probeBrowserProxy } from './browser-network.js'
 import { openSocksRelay } from './socks-relay.js'
-import { chooseFlowRunner, connectFlowTab, runPlaywrightFlow, withFlowNavigation } from './playwright-flow.js'
+import { prepareFlowRunner, runPlaywrightFlow, withFlowNavigation } from './playwright-flow.js'
+import { resolveToolTarget, withFlowStartupTime } from './browser-target.js'
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
@@ -1892,9 +1893,14 @@ async function start() {
           if (typeof connector === 'string' && connector.startsWith('browser:')) {
             if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接只开放已授权的电脑工具')
             const id = connector.slice('browser:'.length)
+            if (message?.method === 'tools/call' && message.params?.name === 'browser' &&
+              message.params.arguments?.action === 'flow' && message.params.arguments.session === undefined) {
+              const caller = createHash('sha256').update(peer.deviceId).digest('hex').slice(0, 16)
+              message = { ...message, params: { ...message.params, arguments: { ...message.params.arguments, session: `flow-${caller}` } } }
+            }
             const session = message?.params?.arguments?.session
-          const browser = browsers.list().find(item => item.id === id)
-          const target = { kind: 'browser', browser: id, name: browser?.name ?? id, ...(typeof session === 'string' ? { session } : {}) }
+            const browser = browsers.list().find(item => item.id === id)
+            const target = { kind: 'browser', browser: id, name: browser?.name ?? id, ...(typeof session === 'string' ? { session } : {}) }
             // Steps that also act on this browser's own window: the page's parts to the browser, the window's to the
             // desktop tool, each through this same entry with all of its checks.
             const asked = message?.params?.arguments
@@ -2027,6 +2033,7 @@ async function start() {
                   const version = Number.isSafeInteger(args.flowRef?.version) ? args.flowRef.version : undefined
                   try {
                     signal.throwIfAborted()
+                    if (typeof session !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(session)) throw new Error('做法回放需要有效的浏览器会话')
                     const library = flows()
                     let replay
                     try { replay = replayFlow(library, args) } catch (error) {
@@ -2054,22 +2061,15 @@ async function start() {
                       }
                       return allowFlowStep({ library, entry, steps, step, url, agent, computer: settings.name, confirm: confirmStep, signal })
                     })
-                    const profile = agentBrowsers.find(id)
+                    const profile = agentBrowsers.list().find(item => item.browser === id)
                     const needsPlaywright = steps.some(step => step.action === 'script' && step.engine === 'playwright')
-                    let runner = chooseFlowRunner({ requested: args.runner, profile, privateProfile: profile && agentBrowsers.privateProfile(profile.id), steps })
-                    let prepared, connection
                     const flowTab = (options = {}) => browsers.call(id, 'link.flow-tab', { session, rules: ownPages, ...options }, peerOf(peer), { timeoutMs: 8000, signal })
-                    if (runner === 'playwright') {
-                      try {
-                        const endpoint = profile.running ? await agentBrowsers.debugEndpoint(profile.id) : (await agentBrowsers.devtools(profile.id)).url
-                        if (!endpoint) throw new Error('当前 Agent 浏览器未开启本机调试')
-                        prepared = await flowTab({ operator: sent.params._meta?.['linxiq.com/operator'] })
-                        connection = await connectFlowTab(endpoint, prepared.targetId)
-                      } catch (error) {
-                        if (args.runner === 'playwright' || needsPlaywright) throw error
-                        runner = 'extension'
-                      }
-                    }
+                    const { runner, prepared, connection } = await prepareFlowRunner({
+                      requested: args.runner, profile, steps, agentBrowsers, signal,
+                      borrowing: () => signins.busy(profile.id),
+                      restartStatus: () => browsers.call(id, 'link.flow-restart', {}, null, { timeoutMs: 3000, signal }),
+                      flowTab: () => flowTab({ operator: sent.params._meta?.['linxiq.com/operator'] }),
+                    })
                     if (connection) {
                       try {
                         const { page, document } = connection
@@ -3057,17 +3057,6 @@ async function withController(fn) {
 
 const positional = process.argv.slice(3).filter((value, i, all) => !value.startsWith('--') && !(i > 0 && all[i - 1].startsWith('--')))
 
-/** A device, or a browser on a computer (<computer>/<browser>): the device to call and the connector there. */
-async function target(link, device, connector) {
-  if (!String(device).includes('/')) return { target: await link.resolve(device), connector }
-  const { computer, browser, closed } = await link.resolveBrowser(device)
-  // Not running (a profile with the extension, or an Agent browser): start it first.
-  if (closed) {
-    const opened = await link.browserOpen(computer.deviceId, browser.id)
-    if (opened?.connected === false) throw new Error(`${computer.name}/${browser.name} was started, but its linxiq extension did not connect in time; try again in a moment`)
-  }
-  return { target: computer, connector: browser.connector }
-}
 /**
  * The person's own linxiq folder: their Agents' sign-ins and Jev (agent-jev.js). A Windows service install keeps its
  * runtime in %ProgramData%; the person's is in their %LOCALAPPDATA%, where `linxiq mcp` of their Agents runs too.
@@ -3825,16 +3814,17 @@ else if (command === 'devices') await withController(async link => {
 })
 else if (command === 'tools') await withController(async link => {
   const [device, connector] = positional
-  const routed = await target(link, device, connector)
+  const routed = await resolveToolTarget(link, device, connector)
   for (const tool of (await link.tools(routed.target.deviceId, routed.connector)).tools) console.log(`${tool.name}: ${tool.description.slice(0, 160)}…`)
 })
 else if (command === 'call') await withController(async link => {
   const [device, connector, name, json] = positional
-  const routed = await target(link, device, connector)
+  const args = json ? JSON.parse(json) : {}
+  const routed = await resolveToolTarget(link, device, connector, name, args)
   timing('device resolved')
   await link.connect(routed.target.deviceId)
   timing('connected')
-  const result = await link.call(routed.target.deviceId, routed.connector, name, json ? JSON.parse(json) : {})
+  const result = await link.call(routed.target.deviceId, routed.connector, name, routed.hostStarts ? withFlowStartupTime(args) : args)
   timing('called')
   const out = option('--out') || join(tmpdir(), 'linxiq')
   for (const item of result.content ?? []) {

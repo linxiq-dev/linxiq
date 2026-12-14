@@ -221,7 +221,7 @@ test('devtools: an Agent browser for Playwright on this computer starts with a d
     kill: async data => { killed.push(data); running.clear() } })
   const made = agents.create({ name: '测试' })
   // Started now with the port: the address comes back.
-  const first = await agents.devtools('测试')
+  const first = await agents.devtools('测试', { beforeRestart: () => assert.fail('a stopped browser needs no restart reservation') })
   assert.equal(first.url, `ws://127.0.0.1:${devtools.address().port}/devtools/browser/abc`)
   assert.ok(launched.at(-1).includes('--remote-debugging-port=0') && launched.at(-1).includes('--remote-debugging-address=127.0.0.1'))
   // Running with it: the same address, nothing started.
@@ -233,9 +233,16 @@ test('devtools: an Agent browser for Playwright on this computer starts with a d
   const data = launched.at(-1).find(arg => arg.startsWith('--user-data-dir=')).slice('--user-data-dir='.length)
   rmSync(join(data, 'DevToolsActivePort'), { force: true })
   await assert.rejects(agents.devtools('测试'), { code: 'BROWSER_RESTART_NEEDED' })
+  await assert.rejects(agents.devtools('测试', { restart: true, beforeRestart: () => { throw new Error('等待本人协助') } }), /等待本人协助/)
+  assert.deepEqual(killed, [])
   const again = await agents.devtools('测试', { restart: true })
   assert.equal(again.restarted, true); assert.deepEqual(killed, [data])
   await assert.rejects(agents.devtools('没有'), { code: 'BROWSER_NOT_FOUND' })
+  const chrome = agents.create({ name: '新浏览器', brand: 'chrome' })
+  agents.install = async options => { options.launch(); running.add(chrome.browser) }
+  await agents.devtools(chrome.id, { autoSetup: true })
+  assert.equal(launched.at(-1).at(-1), 'about:blank')
+  assert.ok(launched.at(-1).includes('--remote-debugging-address=127.0.0.1'))
 })
 
 test('the processes of one Agent browser end: those of its data folder only', async () => {
@@ -250,5 +257,7 @@ test('the processes of one Agent browser end: those of its data folder only', as
   const commands = []
   await killDataFolder('C:\\Users\\Alex\\AppData\\Local\\linxiq\\agent-browsers\\agent-1', { platform: 'win32', exec: async (file, args) => { commands.push([file, args.at(-1)]); return '' } })
   assert.equal(commands[0][0], 'powershell.exe')
-  assert.match(commands[0][1], /CommandLine -like '\*--user-data-dir=C:\\Users\\Alex\\AppData\\Local\\linxiq\\agent-browsers\\agent-1\*'/)
+  assert.match(commands[0][1], /Name = 'msedge\.exe' OR Name = 'chrome\.exe'/)
+  assert.match(commands[0][1], /\[regex\]::Escape\('C:\\Users\\Alex\\AppData\\Local\\linxiq\\agent-browsers\\agent-1'\)/)
+  assert.ok(commands[0][1].includes('(?:\\s|$)'))
 })

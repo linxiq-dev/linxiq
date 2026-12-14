@@ -33,6 +33,7 @@ export class BrowserSignins {
 
   list(target) { return this.read().filter(grant => grant.target === target) }
   has(target) { return this.list(target).length > 0 }
+  busy(target) { return [...this.inflight.values()].includes(target) }
 
   borrow({ target, from, site, rule, actor, actorId, computer, signal, existingOnly = false }) {
     const profile = this.profiles.find(target), origin = signinOrigin(site)
@@ -40,7 +41,7 @@ export class BrowserSignins {
     const key = JSON.stringify([profile.id, origin])
     if (this.inflight.has(key)) throw new Error('已在处理这个网站的登录，请稍后再试')
     const task = this.transfer({ profile, from, origin, actor, actorId, computer, signal, existingOnly }).finally(() => this.inflight.delete(key))
-    this.inflight.set(key, task)
+    this.inflight.set(key, profile.id)
     return task
   }
 
@@ -89,7 +90,7 @@ export class BrowserSignins {
       this.save(grant, true)
       this.audit({ event: 'browser-signin-revoked', target: `${origin} · ${profile.title}`.slice(0, 200), ok: true })
     })().finally(() => this.inflight.delete(key))
-    this.inflight.set(key, task)
+    this.inflight.set(key, profile.id)
     return task
   }
 }

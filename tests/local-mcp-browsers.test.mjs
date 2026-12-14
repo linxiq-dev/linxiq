@@ -111,3 +111,25 @@ test('link_browser_profiles lists and creates Agent browsers on a computer; a br
   const removing = await request('tools/call', { name: 'link_browser_profiles', arguments: { device: 'HOME', action: 'remove', name: '小红书' } })
   assert.equal(removing.result.isError, true)
 })
+
+test('Agent flow startup is deferred on both catalog and direct resolution and never retried as a normal open', async t => {
+  const { controller, calls, opened } = account()
+  const computer = (await controller.devices())[0]
+  computer.name = 'DESK-PC'
+  const request = serve(t, controller)
+  const args = { device: 'DESK-PC/Agent·小红书', session: 'flow-fixture', action: 'flow',
+    flow: { name: '查车票', sites: ['example.test'], steps: [{ action: 'open', url: 'https://example.test/' }] } }
+  const flow = extra => request('tools/call', { name: 'link_browser', arguments: { ...args, ...extra } })
+  assert.equal((await flow({ runner: 'playwright' })).result.isError, undefined)
+  assert.equal(calls.at(-1).args.runner, 'playwright')
+  assert.equal(opened.length, 0)
+  const browser = { id: 'edge-agent-aabbcd', connector: 'browser:edge-agent-aabbcd', agent: true, name: 'Agent·工作' }
+  controller.resolveBrowser = async () => ({ computer, browser, closed: true })
+  assert.equal((await flow({ device: 'DESK-PC/Agent·工作' })).result.isError, undefined)
+  assert.equal(opened.length, 0)
+  controller.call = async () => { throw Object.assign(new Error('浏览器没有连接'), { code: 'BROWSER_NOT_CONNECTED' }) }
+  assert.equal((await flow({ runner: 'playwright' })).result.isError, true)
+  assert.equal(opened.length, 0)
+  await flow({ runner: 'extension' })
+  assert.equal(opened.length, 2)
+})

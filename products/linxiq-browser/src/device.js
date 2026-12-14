@@ -11,9 +11,10 @@ import { screens, screenMethods, peerClosed, TARGET } from './screen.js'
 import * as hud from './hud.js'
 import { claim, openTab, operatorOf, sessionTab } from './tabs.js'
 import { protectedPage, ruleOf } from './protected.js'
-import { answerPerson, handoffFor } from './handoff.js'
+import { answerPerson, handoffFor, hasPendingHandoff } from './handoff.js'
 import { sensitiveTab } from './vault-fill.js'
-import { isRecordingTab } from './recording.js'
+import { isRecordingTab, recordingForRestart } from './recording.js'
+import { reserveFlowRestart } from './flow-restart.js'
 import { flowPageScript } from './flow-page-script.js'
 
 const PROTECTED_TEXT = '这是灵栖自己的页面（账号、设备、授权），只能由本人操作；没有执行。This is a page of linxiq itself: only the person operates it; nothing was done.'
@@ -134,6 +135,15 @@ export function device(identity, peerName = deviceId => String(deviceId ?? '').s
         return { accepted: true }
       },
       'link.flow-page-script': async ({ session, ...request }) => ({ value: await flowPageScript(session, request) }),
+      'link.flow-restart': () => {
+        if (!isAgentBrowser()) throw new RpcError('INVALID_ARGUMENT', '只有 Agent 浏览器可以自动重启')
+        return recordingForRestart(recording => {
+          if (hasPendingHandoff()) return { busy: 'handoff' }
+          if (recording) return { busy: 'recording' }
+          if ([...screens.screens.values()].some(screen => screen.holder === 'human')) return { busy: 'takeover' }
+          return reserveFlowRestart()
+        })
+      },
       'link.flow-tab': async ({ session, operator, rules, check = false }) => {
         if (!isAgentBrowser() || !/^[A-Za-z0-9_.-]{1,64}$/.test(session ?? '')) throw new RpcError('INVALID_ARGUMENT', 'Playwright 需要 Agent 浏览器会话')
         if (!check) await claim(session, operatorOf(operator))

@@ -90,7 +90,7 @@ export function developerModeOn(profileDir) {
 export async function enableDeveloperMode({ data, start, timeoutMs = 30_000 }) {
   const portFile = join(data, 'DevToolsActivePort')
   rmSync(portFile, { force: true })
-  start(['--remote-debugging-port=0'])
+  start(DEVTOOLS_ARGS)
   const deadline = Date.now() + timeoutMs
   let port
   while (!port && Date.now() < deadline) {
@@ -133,21 +133,42 @@ export async function enableDeveloperMode({ data, start, timeoutMs = 30_000 }) {
 /** An Agent browser started for Playwright: a debugging port of its choosing (DevToolsActivePort), on loopback. */
 const DEVTOOLS_ARGS = ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1']
 const run = (file, args) => new Promise((resolve, reject) => execFile(file, args, { timeout: 15_000, windowsHide: true, maxBuffer: 8 << 20 }, (error, stdout) => error && !stdout ? reject(error) : resolve(String(stdout ?? ''))))
-/** End the processes of a browser whose data folder is `data` (its --user-data-dir), and only those. */
+function windowsProfileProcesses(data) {
+  const quoted = data.replace(/'/g, "''")
+  return "$pattern = '(?:^|\\s)\"?--user-data-dir=\"?' + [regex]::Escape('" + quoted + "') + '\"?(?:\\s|$)'; " +
+    "Get-CimInstance Win32_Process -Filter \"Name = 'msedge.exe' OR Name = 'chrome.exe'\" | " +
+    'Where-Object { $_.CommandLine -match $pattern }'
+}
+
+async function posixProfilePids(data, exec) {
+  const flag = " --user-data-dir=" + data
+  const list = await exec('ps', ['-axww', '-o', 'pid=,command=']).catch(() => '')
+  return list.split('\n').map(line => /^\s*(\d+)\s+(.*)$/.exec(line))
+    .filter(match => match && (match[2].includes(flag + ' ') || match[2].endsWith(flag))).map(match => Number(match[1]))
+}
+
+async function profilePids(data) {
+  if (process.platform !== 'win32') return posixProfilePids(data, run)
+  const list = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    windowsProfileProcesses(data) + ' | Select-Object -ExpandProperty ProcessId']).catch(() => '')
+  return list.split(/\s+/).filter(value => /^\d+$/.test(value)).map(Number)
+}
+
+/** End the processes of a browser whose data folder is data (its --user-data-dir), and only those. */
 export async function killDataFolder(data, { platform = process.platform, exec = run, kill = process.kill.bind(process) } = {}) {
-  const flag = `--user-data-dir=${data}`
   if (platform === 'win32') {
-    const quoted = flag.replace(/'/g, "''").replace(/[[\]*?]/g, '`$&')
     await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${quoted}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`]).catch(() => '')
+      windowsProfileProcesses(data) + ' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }']).catch(() => '')
     return
   }
-  const list = await exec('ps', ['-axo', 'pid=,command=']).catch(() => '')
-  const pids = list.split('\n').map(line => /^\s*(\d+)\s+(.*)$/.exec(line)).filter(match => match && (match[2].includes(`${flag} `) || match[2].endsWith(flag))).map(match => Number(match[1]))
+  const pids = await posixProfilePids(data, exec)
   for (const pid of pids) { try { kill(pid, 'SIGTERM') } catch { /* gone already */ } }
   if (!pids.length) return
   await sleep(3000)
-  for (const pid of pids) { try { kill(pid, 0); kill(pid, 'SIGKILL') } catch { /* ended */ } }
+  const remaining = await posixProfilePids(data, exec)
+  for (const pid of pids) {
+    if (remaining.includes(pid)) { try { kill(pid, 'SIGKILL') } catch { /* ended */ } }
+  }
 }
 
 export class AgentBrowsers {
@@ -165,7 +186,7 @@ export class AgentBrowsers {
     Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log, kill, privateProfile, probeProxy, createRelay })
     this.file = agentBrowsersFile(home)
     this.opening = new Map()
-    this.exposing = new Set()
+    this.debugOpening = new Map()
     this.networkChanges = new Set()
     this.exits = new Map()
     this.relays = new Map()
@@ -229,6 +250,8 @@ export class AgentBrowsers {
     const profile = this.find(which)
     if (!profile) return Promise.reject(Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' }))
     if (this.networkChanges.has(profile.id)) return Promise.reject(new Error('正在更新这个浏览器的网络设置'))
+    const debugging = this.debugOpening.get(profile.id)
+    if (debugging) return debugging.then(() => this.open(which, { window }))
     if (profile.running) {
       // The person asks to see it: a new window in the running browser (it takes the arguments of a second start).
       if (window) this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data: agentDataFolder(this.home, profile.id), extension: extensionFolder(this.home, profile.browser), window }))
@@ -264,15 +287,16 @@ export class AgentBrowsers {
     }
   }
 
-  async launchProfile(profile, window, network) {
+  async launchProfile(profile, window, network, extra = []) {
     const extension = this.prepare(profile), data = agentDataFolder(this.home, profile.id)
-    const args = agentLaunchArgs({ brand: profile.brand, data, extension, window, network })
+    const args = agentLaunchArgs({ brand: profile.brand, data, extension, window, network, extra })
     if (!LOADS_EXTENSION.has(profile.brand) && !samePath(extensionIn(join(data, 'Default')).path, extension)) {
       // Chrome, the first time: the extension through its extensions page (the person's desktop, about half a minute).
       if (!this.install) throw Object.assign(new Error('Chrome needs the extension installed once, on the desktop of this computer'), { code: 'BROWSER_SETUP_NEEDED' })
       this.log(`browsers: Agent browser ${profile.name}: installing the extension in Chrome`)
       await this.install({ brand: profile.brand, profile: profile.id, profileName: profile.name, link: { agent: true },
-        launch: () => this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension, window: true, network })) })
+        launch: () => this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension, window: true, network, extra })),
+        ...(extra.length ? { launchPids: () => profilePids(data) } : {}) })
       return { opened: true, connected: true, browser: profile.browser, installed: true }
     }
     if (LOADS_EXTENSION.has(profile.brand) && !developerModeOn(join(data, 'Default'))) {
@@ -290,47 +314,52 @@ export class AgentBrowsers {
    * with a debugging port on loopback. Not running, it starts with one; running without one, it starts again with one
    * when `restart` (its windows close and open again). → { url, browser, title, restarted? }
    */
-  async devtools(which, { restart = false } = {}) {
+  async devtools(which, { restart = false, beforeRestart, signal, autoSetup = false } = {}) {
     const profile = this.find(which)
     if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
     if (this.privateProfile(profile.id)) throw new Error('这个浏览器包含受保护的登录或代填状态，不能公开调试地址')
-    if (this.exposing.has(profile.id) || this.networkChanges.has(profile.id)) throw new Error('浏览器正在开启调试或修改网络')
-    this.exposing.add(profile.id)
-    try { return await this.openDebugProfile(profile, restart) }
-    finally { this.exposing.delete(profile.id) }
+    if (this.debugOpening.has(profile.id) || this.networkChanges.has(profile.id)) throw new Error('浏览器正在开启调试或修改网络')
+    const opening = this.openDebugProfile(profile, { restart, beforeRestart, signal, autoSetup })
+      .finally(() => this.debugOpening.delete(profile.id))
+    this.debugOpening.set(profile.id, opening)
+    return opening
   }
 
-  async openDebugProfile(profile, restart) {
-    if (!LOADS_EXTENSION.has(profile.brand) && !samePath(extensionIn(join(agentDataFolder(this.home, profile.id), 'Default')).path, this.prepare(profile))) {
-      throw Object.assign(new Error(`${profile.title} is not set up yet: open it once with link_browser first`), { code: 'BROWSER_SETUP_NEEDED' })
-    }
+  async openDebugProfile(profile, { restart, beforeRestart, signal, autoSetup }) {
     const data = agentDataFolder(this.home, profile.id), portFile = join(data, 'DevToolsActivePort')
     const endpoint = () => this.debugEndpoint(profile.id)
-    let restarted = false
-    if (profile.running || this.opening.has(profile.id)) {
-      await this.opening.get(profile.id)?.catch(() => {})
+    await this.opening.get(profile.id)?.catch(() => {})
+    signal?.throwIfAborted()
+    const running = this.connected(profile.browser)
+    if (running) {
       const url = await endpoint()
       if (url) return { url, browser: profile.browser, title: profile.title }
       if (!restart) throw Object.assign(new Error(`${profile.title} is running without a debugging port: call again with restart true (its windows close and open again)`), { code: 'BROWSER_RESTART_NEEDED' })
-      await this.kill(data)
-      for (let i = 0; i < 40 && this.connected(profile.browser); i++) await sleep(250)
-      await sleep(500)
-      restarted = true
+    }
+    if (!LOADS_EXTENSION.has(profile.brand) && (!autoSetup || running) &&
+      !samePath(extensionIn(join(data, 'Default')).path, this.prepare(profile))) {
+      throw Object.assign(new Error(`${profile.title} is not set up yet: open it once with link_browser first`), { code: 'BROWSER_SETUP_NEEDED' })
     }
     const network = await this.prepareNetwork(profile)
-    const extension = this.prepare(profile)
-    if (LOADS_EXTENSION.has(profile.brand) && !developerModeOn(join(data, 'Default'))) {
-      // A new Edge Agent browser: developer mode on first, as start() does, so it keeps the extension later.
-      await this.setup({ data, start: extra => this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension, window: true, extra, network })) })
+    if (running) {
+      await beforeRestart?.()
+      signal?.throwIfAborted()
+      if (this.privateProfile(profile.id)) throw new Error('这个浏览器包含受保护的登录或代填状态，不能开启调试')
+      await this.kill(data)
+      for (let i = 0; i < 40 && this.connected(profile.browser); i++) await sleep(250)
+      if (this.connected(profile.browser)) throw new Error('这个 Agent 浏览器尚未退出，无法开启本机调试')
+      await sleep(500)
     }
+    // Once a restart has closed the browser, finish reopening it even if the requesting call ends meanwhile.
+    if (!running) signal?.throwIfAborted()
+    if (this.privateProfile(profile.id)) throw new Error('这个浏览器包含受保护的登录或代填状态，不能开启调试')
     rmSync(portFile, { force: true })
-    this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension, extra: DEVTOOLS_ARGS, network }))
+    await this.launchProfile(profile, false, network, DEVTOOLS_ARGS)
     let url
     for (const until = this.now() + 30_000; !url && this.now() < until;) { url = await endpoint(); if (!url) await sleep(300) }
     if (!url) throw Object.assign(new Error(`${profile.title} did not start with a debugging port`), { code: 'BROWSER_START_FAILED' })
-    await this.waitFor(profile.browser, 30_000)
-    this.log(`browsers: Agent browser ${profile.name} started for Playwright${restarted ? ' (again)' : ''}`)
-    return { url, browser: profile.browser, title: profile.title, ...(restarted ? { restarted } : {}) }
+    this.log(`browsers: Agent browser ${profile.name} started for Playwright${running ? ' (again)' : ''}`)
+    return { url, browser: profile.browser, title: profile.title, ...(running ? { restarted: true } : {}) }
   }
 
   async debugEndpoint(id) {
@@ -344,7 +373,7 @@ export class AgentBrowsers {
     } catch { return undefined }
   }
 
-  async debugActive(id) { return this.exposing.has(id) || Boolean(await this.debugEndpoint(id)) }
+  async debugActive(id) { return this.debugOpening.has(id) || Boolean(await this.debugEndpoint(id)) }
 
   async prepareNetwork(profile) {
     const network = checkBrowserNetwork(profile.network)
@@ -379,7 +408,7 @@ export class AgentBrowsers {
   async setNetwork(which, input) {
     const profile = this.find(which)
     if (!profile) throw new Error('没有这个 Agent 浏览器')
-    if (this.networkChanges.has(profile.id) || this.opening.has(profile.id) || this.exposing.has(profile.id)) throw new Error('浏览器正在启动或修改网络')
+    if (this.networkChanges.has(profile.id) || this.opening.has(profile.id) || this.debugOpening.has(profile.id)) throw new Error('浏览器正在启动或修改网络')
     this.networkChanges.add(profile.id)
     try {
       const network = checkBrowserNetwork(input)
@@ -403,7 +432,7 @@ export class AgentBrowsers {
   remove(which) {
     const profile = this.find(which)
     if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
-    if (profile.running || this.opening.has(profile.id)) throw Object.assign(new Error(`${profile.title} is open: close its windows first`), { code: 'BROWSER_RUNNING' })
+    if (profile.running || this.opening.has(profile.id) || this.debugOpening.has(profile.id)) throw Object.assign(new Error(`${profile.title} is open: close its windows first`), { code: 'BROWSER_RUNNING' })
     const data = agentDataFolder(this.home, profile.id)
     try { rmSync(data, { recursive: true, force: true }) } catch (error) {
       throw Object.assign(new Error(`${profile.title} could not be removed (${error.code ?? error.message}); is it still open?`), { code: 'BROWSER_RUNNING' })

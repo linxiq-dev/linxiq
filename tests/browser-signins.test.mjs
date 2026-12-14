@@ -57,3 +57,15 @@ test('sign-in borrowing fails closed for refusal, account switches, protected si
   await assert.rejects(store.borrow(request), /账号已切换/)
   assert.deepEqual(actions, [])
 })
+
+test('the target browser stays busy while a sign-in borrow awaits the person', async t => {
+  const { store, request } = fixture(t)
+  const answer = Promise.withResolvers()
+  store.confirm = () => answer.promise
+  const borrow = store.borrow(request)
+  assert.equal(store.busy(request.target), true)
+  assert.equal(store.busy('agent-ddeeff'), false)
+  answer.resolve({ allowed: false })
+  await assert.rejects(borrow, /没有同意/)
+  assert.equal(store.busy(request.target), false)
+})

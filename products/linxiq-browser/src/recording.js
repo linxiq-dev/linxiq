@@ -1,6 +1,7 @@
 import { checkFlow, checkTarget, FLOW_LIMITS } from './flow.js'
 import { linkStatus } from './link.js'
 import { protectedPage, ruleOf } from './protected.js'
+import { checkFlowRestart } from './flow-restart.js'
 
 const KEY = 'linxiq-recording'
 let pending = Promise.resolve()
@@ -43,11 +44,14 @@ export async function recordingStatus(tabId) {
 export const isRecordingTab = async tabId => Number.isInteger(tabId) && (await read()).active?.id === tabId
 export const recordedDraft = async () => (await read()).latest
 
+export const recordingForRestart = afterward => serial(async () => afterward(Boolean((await read()).active)))
+
 export function startRecording(tabId, name) {
   return serial(async () => {
     const state = await read()
     if (state.active) throw new Error('已有一个标签页正在录制')
     const tab = await chrome.tabs.get(tabId)
+    checkFlowRestart()
     const { origin, host, url } = address(tab.url)
     const title = typeof name === 'string' && name.trim() ? [...name.trim()].slice(0, 80).join('') : '录制的做法'
     const active = { id: tabId, origin, flow: title, sites: [host], params: [], steps: [{ action: 'open', url }] }

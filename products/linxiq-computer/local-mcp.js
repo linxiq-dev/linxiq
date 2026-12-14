@@ -31,6 +31,7 @@ import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
 import { checkLibraryFlow, flowReplayMs, flowStats, suggestFlows } from './flows.js'
 import { importPlaywrightFlow } from './flow-import.js'
 import { exportFlow } from './flow-export.js'
+import { hostStartsFlowBrowser, withFlowStartupTime } from './browser-target.js'
 
 const DISCOVERY_TTL_MS = 30_000
 /** What one link_files read or write request takes (computer/operations.js on the computer). */
@@ -469,6 +470,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       if (row) return row
       const { computer, browser, closed } = await controller.resolveBrowser?.(name) ?? {}
       if (computer && browser) return { deviceId: computer.deviceId, name: `${computer.name}/${browser.name}`, platform: 'browser', browser: browser.id, computer: computer.name, ...(closed ? { closed: true } : {}),
+        ...(browser.agent ? { agent: true, profileName: browser.profileName } : {}),
         describe: { product: 'linxiq-browser', connectors: [{ type: 'browser', connector: browser.connector, tools: browser.tools ?? ['browser'] }] } }
       throw new Error(`No browser "${name}" is connected now (link_devices lists the browsers as <computer>/<browser>)`)
     }
@@ -885,14 +887,16 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         catalog.at = 0
         if (opened?.connected === false) throw new Error(`${target.name ?? device} was started, but its linxiq extension did not connect in time; call again in a moment`)
       }
-      if (target.browser && target.closed && controller.browserOpen &&
-        !(target.agent && rest.action === 'flow' && rest.runner !== 'extension')) await start()
+      const hostStarts = hostStartsFlowBrowser(target, toolName, rest)
+      const startHere = target.browser && controller.browserOpen && !hostStarts
+      if (startHere && target.closed) await start()
       let restarted = false
       const invoke = async input => {
+        if (hostStarts) input = withFlowStartupTime(input)
         try { return await controller.call(target.deviceId, connector, toolName, input, { signal, meta }) }
         catch (error) {
           const gone = error?.code === 'BROWSER_NOT_CONNECTED' || /No browser \S+ is connected to this computer/.test(String(error?.message))
-          if (!gone || !target.browser || !controller.browserOpen || restarted) throw error
+          if (!gone || !startHere || restarted) throw error
           restarted = true
           await start()
           return controller.call(target.deviceId, connector, toolName, input, { signal, meta })

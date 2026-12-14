@@ -2,10 +2,15 @@ import * as page from './page.js'
 import { screens, screenOf, TARGET } from './screen.js'
 import { sessionTab, show } from './tabs.js'
 import { foregroundAgentWindow } from './link.js'
+import { checkFlowRestart } from './flow-restart.js'
 
 export const HANDOFF_MS = 600_000
 const pending = new Map()
 const error = message => Object.assign(new Error(message), { code: 'HANDOFF_FAILED' })
+
+export function hasPendingHandoff() {
+  return [...pending.values()].some(request => !request.settled)
+}
 
 export function handoffFor(session, tabId) {
   const request = pending.get(session) ?? [...pending.values()].find(item => item.tabId === tabId)
@@ -33,6 +38,7 @@ export async function askPerson(session, { reason, code, signal, expect, checkUr
   const tab = await sessionTab(session)
   if (!tab?.id || handoffFor(session, tab.id)) throw error('这个标签页还未打开，或正在等待本人')
   if (signal?.aborted) throw error('已取消求助')
+  checkFlowRestart()
   checkUrl?.(tab.url)
   const address = new URL(tab.url)
   address.username = address.password = address.search = address.hash = ''

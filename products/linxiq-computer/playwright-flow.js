@@ -19,6 +19,45 @@ export function chooseFlowRunner({ requested, profile, privateProfile, steps }) 
   return compatible ? 'playwright' : 'extension'
 }
 
+const BORROWING = '这个 Agent 浏览器正在处理借登录，暂不能重启并开启本机调试'
+
+async function requireIdleFlowBrowser({ borrowing, restartStatus, signal }) {
+  if (borrowing()) throw blocked(BORROWING)
+  let status
+  try { status = await restartStatus() }
+  catch {
+    signal?.throwIfAborted()
+    throw blocked('无法确认这个 Agent 浏览器没有待处理的人工求助或录制，暂不能重启')
+  }
+  if (borrowing()) throw blocked(BORROWING)
+  if (status?.busy === 'handoff') throw blocked('这个 Agent 浏览器正在等待本人协助，暂不能重启')
+  if (status?.busy === 'recording') throw blocked('本人正在这个 Agent 浏览器录制做法，暂不能重启')
+  if (status?.busy === 'takeover') throw blocked('本人正在操作这个 Agent 浏览器，暂不能重启')
+  if (status?.ready !== true) throw blocked('这个 Agent 浏览器暂时无法安全重启')
+}
+
+export async function prepareFlowRunner({ requested, profile, steps, agentBrowsers, borrowing, restartStatus, flowTab, signal, connect = connectFlowTab }) {
+  const needsPlaywright = steps.some(step => step.action === 'script' && step.engine === 'playwright')
+  const privateProfile = profile && agentBrowsers.privateProfile(profile.id)
+  if (privateProfile && (requested === 'playwright' || needsPlaywright && requested !== 'extension') && borrowing()) throw blocked(BORROWING)
+  const runner = chooseFlowRunner({ requested, profile, privateProfile, steps })
+  if (runner === 'extension') return { runner }
+  try {
+    if (borrowing()) throw blocked(BORROWING)
+    const { url } = await agentBrowsers.devtools(profile.id, {
+      restart: true, autoSetup: true, signal,
+      beforeRestart: () => requireIdleFlowBrowser({ borrowing, restartStatus, signal }),
+    })
+    signal?.throwIfAborted()
+    const prepared = await flowTab()
+    return { runner, prepared, connection: await connect(url, prepared.targetId) }
+  } catch (error) {
+    signal?.throwIfAborted()
+    if (requested === 'playwright' || needsPlaywright) throw error
+    return { runner: 'extension' }
+  }
+}
+
 export function locatorFor(page, target, action) {
   const exact = target.exact ? { exact: true } : {}
   const name = target.name ?? target.text
