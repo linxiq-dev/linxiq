@@ -7,7 +7,7 @@ import { AccountVault, localKeeper, vaultFile } from '../products/linxiq-compute
 
 /** The Server's vault routes, in memory (linxiq-remote products/remote-server/src/vault.ts does them for real). */
 function fakeServer(password) {
-  const account = { login: 'password:' + password, kdf: null, vault: null }
+  const account = { login: 'password:' + password, kdf: null, vault: null, closed: null, directory: [] }
   const error = code => Object.assign(new Error(code), { code })
   const relays = new Map()
   const handle = async (deviceId, method, path, body) => {
@@ -15,7 +15,23 @@ function fakeServer(password) {
     if (path === '/api/v1/device/vault' && method === 'GET') return vault ? { enabled: true, kdf: account.kdf, origin: 'https://example.test', keyVersion: vault.keyVersion, wraps: vault.wraps, seq: vault.seq, items: Object.keys(vault.items).length, bytes: 0,
       devices: Object.entries(vault.devices).map(([id, d]) => ({ id, publicKey: d.publicKey, name: d.name, endorsement: d.endorsement, endorsedVersion: d.endorsedVersion })), ...(vault.commit ? { commit: vault.commit } : {}),
       ...(vault.devices[deviceId] ? { device: { registered: true, ...(vault.devices[deviceId].box ? { box: vault.devices[deviceId].box, keyVersion: vault.devices[deviceId].keyVersion } : {}) } } : {}),
-      ...(vault.rotation ? { rotation: vault.rotation } : {}), passkeys: Object.entries(vault.passkeys).map(([id, p]) => ({ id, ...p })) } : { enabled: false, canEnable: true }
+      ...(vault.rotation ? { rotation: vault.rotation } : {}), passkeys: Object.entries(vault.passkeys).map(([id, p]) => ({ id, ...p })),
+      handoffs: Object.entries(vault.handoffs ?? {}).map(([id, ask]) => ({ id, ...ask })) } : { enabled: false, canEnable: true, ...(account.closed ? { closed: account.closed } : {}) }
+    if (path === '/api/v1/device/vault/directory') return { devices: account.directory }
+    if (path === '/api/v1/device/vault/handoff' && method === 'POST') { vault.handoffs = { ...(vault.handoffs ?? {}), [deviceId]: { publicKey: body.publicKey, name: body.name, at: Date.now() } }; return {} }
+    const handoff = /^\/api\/v1\/device\/vault\/handoff\/(.+)$/.exec(path)
+    if (handoff) {
+      const id = decodeURIComponent(handoff[1]), ask = vault.handoffs?.[id]
+      if (!ask) throw error('VAULT_HANDOFF_NOT_FOUND')
+      delete vault.handoffs[id]
+      if (method === 'POST') vault.devices[id] = { publicKey: ask.publicKey, name: ask.name, endorsement: body.endorsement, endorsedVersion: body.keyVersion, box: { ...body.box, keyVersion: body.keyVersion }, keyVersion: body.keyVersion }
+      return {}
+    }
+    if (path === '/api/v1/device/vault/close' && method === 'POST') {
+      if (body.verifier !== account.login) throw error('PASSWORD_INVALID')
+      account.closed = { at: Date.now(), keyVersion: body.keyVersion, statement: body.statement }; account.vault = null; account.login = 'password:' + body.password; account.kdf = null
+      return { closed: true }
+    }
     if (path === '/api/v1/device/vault/device' && method === 'PUT') {
       if (body.keyVersion !== vault.keyVersion) throw error('VAULT_KEY_STALE')
       const kept = vault.devices[deviceId]?.publicKey === body.publicKey ? { box: vault.devices[deviceId].box, keyVersion: vault.devices[deviceId].keyVersion } : {}
@@ -209,7 +225,7 @@ test('a passkey added where the vault is open opens it on another computer (the 
     const desk = computer(dir, 'desk', server)
     await desk.enable('a long enough password')
     await desk.update('notebook', () => ({ a: 1 }))
-    assert.deepEqual(await desk.addPasskey(page), { credential })
+    assert.deepEqual(await desk.addPasskey(page, 'a long enough password'), { credential })
     assert.deepEqual((await desk.status()).passkeys.map(item => item.id), [credential])
     const tower = computer(dir, 'tower', server)
     await tower.unlockWithPasskey(page)
@@ -265,5 +281,145 @@ test('a computer two new keys behind cannot check the newest: it locks until the
     assert.equal((await tower.status()).open, false)
     await tower.unlock('a long enough password')
     assert.equal((await tower.status()).open, true)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a new computer asks for the key; one where it is open hands it over once the person confirms with the password', async () => {
+  const { sealToDevice, handoffCode } = await import('../products/linxiq-computer/vault-crypto.js')
+  const { randomBytes } = await import('node:crypto')
+  const dir = mkdtempSync(join(tmpdir(), 'vault-'))
+  try {
+    const server = fakeServer('a long enough password')
+    const desk = computer(dir, 'desk', server), tower = computer(dir, 'tower', server), lab = computer(dir, 'lab', server)
+    await desk.enable('a long enough password')
+    await desk.update('notebook', () => ({ a: '付款前先问我' }))
+    const asked = await tower.askHandoff()
+    const seen = (await desk.status()).handoffs
+    assert.deepEqual(seen.map(item => [item.id, item.name, item.code]), [['tower', 'tower', asked.code]], 'the same six digits on both screens')
+    assert.equal((await tower.status()).asked.code, asked.code)
+    // Not without the person: a wrong password hands nothing over.
+    await assert.rejects(desk.approveHandoff('tower', { password: 'not the password' }), { code: 'PASSWORD_INVALID' })
+    await assert.rejects(desk.approveHandoff('tower', {}), { code: 'PASSWORD_REQUIRED' })
+    await desk.approveHandoff('tower', { password: 'a long enough password' })
+    assert.equal((await tower.status()).open, true)
+    assert.deepEqual((await tower.read('notebook')).value, { a: '付款前先问我' })
+    assert.equal(tower.readLocal().asked, undefined)
+    // A key the Server seals to a computer itself opens none of the items: not taken.
+    await lab.askHandoff()
+    delete server.account.vault.handoffs.lab
+    server.account.vault.devices.lab = { publicKey: (await lab.deviceKey()).publicKey, name: 'lab', box: { ...sealToDevice((await lab.deviceKey()).publicKey, randomBytes(32)), keyVersion: 1 }, keyVersion: 1 }
+    assert.equal((await lab.status()).open, false)
+    assert.match(handoffCode('a', 'b'), /^\d{3} \d{3}$/)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('closing the vault: the others forget it on the statement made with the key; a Server that only says so is not believed', async () => {
+  const { passwordProof } = await import('../products/linxiq-computer/vault-crypto.js')
+  const { useVaultHooks, VaultDevices } = await import('../products/linxiq-computer/vault-devices.js')
+  const dir = mkdtempSync(join(tmpdir(), 'vault-'))
+  try {
+    const server = fakeServer('a long enough password')
+    const desk = computer(dir, 'desk', server), tower = computer(dir, 'tower', server)
+    await desk.enable('a long enough password'); await tower.unlock('a long enough password')
+    await assert.rejects(desk.close('the wrong password'), { code: 'PASSWORD_INVALID' })
+    await desk.close('a long enough password')
+    assert.equal(desk.expected(), false)
+    assert.equal((await tower.status()).closed, 'verified')
+    assert.equal(tower.expected(), false)
+
+    // Again, but the Server claims it closed (no statement it could make): the computer keeps it, and refuses to send the password.
+    const other = fakeServer('a long enough password')
+    const a = computer(dir, 'a', other), b = computer(dir, 'b', other)
+    await a.enable('a long enough password'); await b.unlock('a long enough password')
+    other.account.closed = { at: Date.now(), keyVersion: 1, statement: 'A'.repeat(43) }; other.account.vault = null
+    assert.equal((await b.status()).closed, 'unverified')
+    assert.equal(b.expected(), true)
+    const undo = useVaultHooks({ devices: new VaultDevices({ vault: () => b, device: () => 'b' }), vault: () => b, account: () => 'Alex@Example.test' })
+    try {
+      const noVault = async () => new Response(JSON.stringify({ kdf: null }), { status: 200, headers: { 'content-type': 'application/json' } })
+      await assert.rejects(passwordProof('https://example.test', 'alex@example.test', 'a long enough password', noVault), { code: 'VAULT_DOWNGRADE' })
+      assert.deepEqual(await passwordProof('https://example.test', 'someone@example.test', 'a long enough password', noVault), { password: 'a long enough password' })
+      b.forgetClosed()
+      assert.deepEqual(await passwordProof('https://example.test', 'alex@example.test', 'a long enough password', noVault), { password: 'a long enough password' })
+    } finally { undo() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('what takes the key or the secrets away asks for the person: a passkey added, the password checked here', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vault-'))
+  try {
+    const server = fakeServer('a long enough password')
+    const desk = computer(dir, 'desk', server)
+    await desk.enable('a long enough password')
+    await assert.rejects(desk.addPasskey(() => {}, 'not the password'), { code: 'PASSWORD_INVALID' })
+    await assert.rejects(desk.confirmPerson({}), { code: 'PASSWORD_REQUIRED' })
+    assert.ok(await desk.confirmPerson({ password: 'a long enough password' }))
+    // A password lock the Server swapped for one of a key it chose: not this vault's key.
+    const { deriveKeys, lockVaultKey } = await import('../products/linxiq-computer/vault-crypto.js')
+    const { randomBytes } = await import('node:crypto')
+    const { unlockKey } = await deriveKeys('a password of the server', server.account.kdf)
+    server.account.vault.wraps.password = lockVaultKey(randomBytes(32), unlockKey, 'password', 'alex@example.test')
+    await assert.rejects(desk.confirmPerson({ password: 'a password of the server' }), { code: 'VAULT_TAMPERED' })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('the device list the person confirmed: started from the account, a new device or a swapped key refused until confirmed', async () => {
+  const { VaultDevices } = await import('../products/linxiq-computer/vault-devices.js')
+  const dir = mkdtempSync(join(tmpdir(), 'vault-'))
+  try {
+    const server = fakeServer('a long enough password')
+    const desk = computer(dir, 'desk', server)
+    server.account.directory = [{ deviceId: 'mac', name: 'MacBook', platform: 'darwin', role: 'client', identityKey: 'k-mac' }, { deviceId: 'desk', name: 'DESK-PC', platform: 'win32', role: 'host', identityKey: 'k-desk' }]
+    const told = []
+    const devices = new VaultDevices({ vault: () => desk, device: () => 'DESK-PC', notify: item => told.push(item.name) })
+    // Not open here: nobody refused for it.
+    assert.equal(await devices.refusal({ deviceId: 'evil', identityKey: 'x', organization: false, assist: false }), undefined)
+    await desk.enable('a long enough password')
+    const first = await devices.review()
+    assert.deepEqual([first.confirmed.length, first.pending.length], [2, 0], 'started from the devices the account has')
+    assert.equal(await devices.refusal({ deviceId: 'mac', identityKey: 'k-mac', organization: false, assist: false }), undefined)
+    // The Server adds a device, and swaps the MacBook's key.
+    server.account.directory.push({ deviceId: 'evil', name: 'TOWER-PC', platform: 'win32', role: 'client', identityKey: 'k-evil' })
+    server.account.directory[0] = { ...server.account.directory[0], identityKey: 'k-swapped' }
+    assert.equal((await devices.refusal({ deviceId: 'evil', identityKey: 'k-evil', organization: false, assist: false }))?.code, 'PEER_NOT_CONFIRMED')
+    assert.equal((await devices.refusal({ deviceId: 'mac', identityKey: 'k-swapped', organization: false, assist: false }))?.code, 'PEER_NOT_CONFIRMED')
+    // Members of an organization and assistance have their own grant.
+    assert.equal(await devices.refusal({ deviceId: 'evil', identityKey: 'k-evil', organization: true, assist: false }), undefined)
+    assert.equal(await devices.refusal({ deviceId: 'guest', identityKey: 'g', organization: false, assist: true }), undefined)
+    const second = await devices.review()
+    assert.deepEqual(second.pending.map(item => [item.id, item.changed]).sort(), [['evil', false], ['mac', true]])
+    assert.ok(told.includes('TOWER-PC'))
+    // Another computer, with the vault open too, reads the same list (it is in the vault).
+    const tower = computer(dir, 'tower', server)
+    await tower.unlock('a long enough password')
+    const there = new VaultDevices({ vault: () => tower, device: () => 'TOWER-PC' })
+    assert.equal((await there.refusal({ deviceId: 'evil', identityKey: 'k-evil', organization: false, assist: false }))?.code, 'PEER_NOT_CONFIRMED')
+    await devices.confirm('mac')
+    there.forget()
+    assert.equal(await there.refusal({ deviceId: 'mac', identityKey: 'k-swapped', organization: false, assist: false }), undefined)
+    // A device gone from the account leaves the list.
+    server.account.directory = server.account.directory.filter(item => item.deviceId !== 'desk')
+    assert.deepEqual((await devices.review()).confirmed.map(item => item.id), ['mac'])
+    assert.equal((await desk.read('devices')).value.devices.desk, undefined)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('secret uses are kept in the vault, a few at once, newest first; two computers\' writes merge', async () => {
+  const { SecretUses } = await import('../products/linxiq-computer/vault-secrets.js')
+  const dir = mkdtempSync(join(tmpdir(), 'vault-'))
+  try {
+    const server = fakeServer('a long enough password')
+    const desk = computer(dir, 'desk', server), tower = computer(dir, 'tower', server)
+    await desk.enable('a long enough password'); await tower.unlock('a long enough password')
+    const here = new SecretUses({ vault: () => desk, device: () => 'DESK-PC', delayMs: 60_000 }), there = new SecretUses({ vault: () => tower, device: () => 'TOWER-PC', delayMs: 60_000 })
+    here.record({ agent: 'MacBook · Claude Code', secret: 's1', name: 'openai', mode: 'request', host: 'api.openai.com', ok: true })
+    await new Promise(resolve => setTimeout(resolve, 5))
+    there.record({ agent: 'MacBook · Codex', secret: 's1', name: 'openai', mode: 'request', host: 'example.com', ok: false, refused: 'SECRET_HOST_REFUSED' })
+    assert.equal((await here.list()).length, 1, 'a use not written yet is listed too')
+    await here.flush(); await there.flush()
+    clearTimeout(here.timer); clearTimeout(there.timer)
+    const all = await here.list()
+    assert.deepEqual(all.map(use => [use.device, use.ok]), [['TOWER-PC', false], ['DESK-PC', true]])
+    assert.equal(all[0].refused, 'SECRET_HOST_REFUSED')
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

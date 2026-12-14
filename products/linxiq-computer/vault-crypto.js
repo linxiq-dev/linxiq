@@ -104,14 +104,21 @@ export async function prelogin(origin, email, request = globalThis.fetch) {
   if (!response.ok) throw Object.assign(new Error(data?.error?.code ?? `HTTP ${response.status}`), { code: data?.error?.code })
   return data.kdf ? checkKdf(data.kdf) : null
 }
+/**
+ * A Server that says an account has no vault, where this computer opened that account's vault (`expectVault`), would
+ * be sent the password as it is: a downgrade a tampered Server could try, refused (the SDK's sign-in does the same).
+ */
+const expectedHere = email => { try { return globalThis[Symbol.for('linxiq.vaultExpected')]?.(email) === true } catch { return false } }
+const downgrade = () => Object.assign(new Error('This computer opened the vault of this account, but the Server now says it has none: the password is not sent'), { code: 'VAULT_DOWNGRADE' })
 /** What proves the password to the Server: { password } as it is, or { verifier } for an account with a vault. */
-export async function passwordProof(origin, email, password, request) {
+export async function passwordProof(origin, email, password, request, { expectVault = expectedHere(email) } = {}) {
   const kdf = await prelogin(origin, email, request)
+  if (!kdf && expectVault) throw downgrade()
   return kdf ? { verifier: (await deriveKeys(password, kdf)).verifier } : { password }
 }
 /** A new password for the Server: { newPassword }, or { verifier, kdf } (fresh parameters) for an account with a vault. */
-export async function newPasswordProof(origin, email, password, request) {
-  if (!await prelogin(origin, email, request)) return { newPassword: password }
+export async function newPasswordProof(origin, email, password, request, { expectVault = expectedHere(email) } = {}) {
+  if (!await prelogin(origin, email, request)) { if (expectVault) throw downgrade(); return { newPassword: password } }
   const kdf = newKdf()
   return { verifier: (await deriveKeys(password, kdf)).verifier, kdf }
 }
@@ -172,3 +179,11 @@ export const endorsed = (vaultKey, account, device) => same(device?.endorsement,
 /** The commitment to the next vault key, made with the one before it. */
 export const commitNextKey = (oldKey, newKey, account, keyVersion) => mac(oldKey, ['linxiq vault next v1', account, keyVersion, createHash('sha256').update(newKey).digest('hex')])
 export const committed = (oldKey, newKey, account, keyVersion, commit) => same(commit, commitNextKey(oldKey, newKey, account, keyVersion))
+/** The vault closed by the person on a computer where it was open: what the others, which have the key, check. */
+export const closeStatement = (vaultKey, account, keyVersion) => mac(vaultKey, ['linxiq vault closed v1', account, keyVersion])
+export const closedByPerson = (vaultKey, account, closed) => Boolean(closed) && same(closed.statement, closeStatement(vaultKey, account, closed.keyVersion))
+
+/** Six digits from a key, to compare on two screens ("123 456"): the new computer's and the one handing it the vault. */
+const digits = text => String(parseInt(createHash('sha256').update(text).digest('hex').slice(0, 12), 16) % 1_000_000).padStart(6, '0').replace(/^(\d{3})/, '$1 ')
+export const handoffCode = (account, publicKey, identityKey = '') => digits(`linxiq vault handoff v1|${account}|${publicKey}|${identityKey}`)
+export const deviceCode = identityKey => digits(`linxiq device v1|${identityKey}`)

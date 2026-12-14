@@ -121,6 +121,10 @@ picks the computer (default: yours, else one with the vault open). The first use
 minutes for the person on the web (权限); then it goes at once until they take it back on the 保险箱 page. Never ask
 your user to type or paste a secret to you: ask them to add it on the 保险箱 page, then use it by its name.
 
+Where the person's vault is open, a computer lets in only the devices they confirmed (the list is kept in the vault):
+a connection from a new one is refused with `PEER_NOT_CONFIRMED`. Tell your user to confirm it on the 保险箱 page of
+a computer where the vault is open (the six digits there match the device's); do not retry in a loop.
+
 ## link_ssh
 
 SSH to the person's servers (listed in the account notebook, scope `server`) with the computer's own `ssh`, `git`,

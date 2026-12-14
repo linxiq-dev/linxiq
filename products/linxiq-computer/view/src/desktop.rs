@@ -1814,7 +1814,11 @@ mod ui_preview {
                 "passkeys": [{ "id": "Xk3pQ9zL", "label": "通行密钥 Xk3pQ9" }],
                 "secrets": [{ "id": "s1", "name": "openai", "kind": "api-key", "hosts": ["api.openai.com"], "command": false },
                     { "id": "s2", "name": "数据库", "kind": "database", "hosts": [], "command": true }],
-                "grants": [{ "secret": "s1", "name": "openai", "agent": "MacBook · Claude Code", "at": 0 }] }),
+                "grants": [{ "secret": "s1", "name": "openai", "agent": "MacBook · Claude Code", "at": 0 }],
+                "handoffs": [{ "id": "h1", "name": "TOWER-PC", "code": "482 913", "at": 0 }],
+                "devices": { "confirmed": 6, "pending": [{ "id": "d1", "name": "LAB-PC · Claude Code", "platform": "linux", "role": "client", "agent": true, "code": "305 117", "changed": false }] },
+                "uses": [{ "at": crate::manage::now_ms() - 180_000, "agent": "MacBook · Claude Code", "name": "openai", "mode": "request", "host": "api.openai.com", "device": "DESK-PC", "ok": true },
+                    { "at": crate::manage::now_ms() - 7_200_000, "agent": "MacBook · Codex", "name": "openai", "mode": "request", "host": "example.com", "device": "DESK-PC", "ok": false, "refused": "SECRET_HOST_REFUSED" }] }),
             "flows" => json!({ "type": "state", "computer": "MacBook",
                 "flows": [
                     { "id": "f1", "name": "看 GitHub 项目的最新发布", "description": "打开项目的发布页，读出最近几个版本", "sites": ["github.com"], "version": 1, "by": "MacBook",
@@ -1976,9 +1980,11 @@ mod ui_preview {
             render_with("workbench-narrow", "workbench", dark, egui::vec2(560.0, 1200.0), |_| {});
             render_with("vault-off", "vault", dark, egui::vec2(820.0, 520.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "off", "canEnable": true })));
             render_with("vault-locked", "vault", dark, egui::vec2(820.0, 520.0), |desktop| { desktop.vault.line(json!({ "type": "state", "state": "locked", "error": "打不开：密码或救援码不对" })); desktop.vault.preview_rescue() });
-            render_with("vault-open", "vault", dark, egui::vec2(820.0, 1700.0), |_| {});
+            render_with("vault-open", "vault", dark, egui::vec2(820.0, 2500.0), |_| {});
             render_with("vault-rotate", "vault", dark, egui::vec2(820.0, 900.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "open", "items": 2, "passwordLock": true,
                 "rotation": { "removed": 1, "recipients": ["DESK-PC", "TOWER-PC"], "refused": [{ "name": "MacBook", "why": "removed" }, { "name": "未知电脑 7f3a90c2", "why": "unverified" }] }, "passkeys": [] })));
+            render_with("vault-off-closed", "vault", dark, egui::vec2(820.0, 420.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "off", "canEnable": false, "closedUnverified": true })));
+            render_with("vault-locked-asked", "vault", dark, egui::vec2(820.0, 640.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "locked", "asked": { "code": "482 913", "at": 0 }, "myCode": "771 024" })));
             render_with("vault-locked-passkey", "vault", dark, egui::vec2(820.0, 560.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "locked", "passkeys": [{ "id": "Xk3pQ9zL" }] })));
             render_with("conventions-edit", "conventions", dark, egui::vec2(820.0, 900.0), |desktop| desktop.conventions.preview_edit("a2", "小红书依依号 → TOWER-PC/Agent·小红书，发布前先给我看一眼"));
             render_with("permissions", "permissions", dark, egui::vec2(820.0, 1500.0), |_| {});

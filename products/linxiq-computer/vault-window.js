@@ -7,7 +7,8 @@
  *   view → here  { type: 'refresh' } | { type: 'enable' | 'unlock' | 'relock' | 'rescueNew' | 'rotate', password } | { type: 'rescue', code } | { type: 'saved' }
  *                | { type: 'passkeyAdd' | 'passkeyUnlock' } | { type: 'passkeyRemove', id }
  *                | { type: 'secretSave', name, kind, value, hosts, command, note } | { type: 'secretRemove', id } | { type: 'grantRevoke', secret, agent }
- *                | { type: 'export', password }
+ *                | { type: 'export', password, account } | { type: 'passkeyAdd', password } | { type: 'close', password } | { type: 'forgetClosed' }
+ *                | { type: 'handoffAsk' } | { type: 'handoffApprove', id, password? | passkey: true } | { type: 'handoffRefuse', id } | { type: 'deviceConfirm', id }
  *   here → view  { type: 'state', state: unavailable | off | locked | open, canEnable?, passwordLock?, items?, rotation?, passkeys?, rescueCode?, busy?, notice?, error? }
  */
 const TEXT = {
@@ -17,13 +18,16 @@ const TEXT = {
   VAULT_NO_PASSKEY: '还没有能开保险箱的通行密钥：先在已经打开保险箱的电脑上添加', VAULT_PASSKEY_TIMEOUT: '5 分钟里没有在浏览器里用通行密钥确认，再点一次',
   VAULT_CONFLICT: '另一台电脑正在改保险箱，稍后再试', VAULT_KEY_STALE: '另一台电脑刚换了钥匙，刷新后再试',
   NO_PERSON: '这台电脑上还没有人登录，没法存进“下载”文件夹',
+  PASSWORD_REQUIRED: '请输入账号密码', VAULT_HANDOFF_NOT_FOUND: '那台电脑已经不再请求了（10 分钟内有效），让它再点一次',
+  VAULT_OPEN: '保险箱已经在这台电脑打开了', DEVICE_NOT_FOUND: '这台设备已经不在账号里了',
+  VAULT_DOWNGRADE: '服务器说这个账号没有保险箱，但这台电脑打开过它：为安全起见没有发出密码。到「保险箱」页看看',
 }
 
 /**
  * @param {{ vault: () => import('./vault.js').AccountVault, secrets: import('./vault-secrets.js').VaultSecrets, exportVault: (password: string) => Promise<{ path: string, secrets: number }>,
  *   openUrl: (url: string) => void, synced?: () => void, log?: (line: string) => void }} options
  */
-export function createVaultPage({ vault, secrets, exportVault, openUrl, synced = () => {}, log = () => {} }) {
+export function createVaultPage({ vault, secrets, uses, devices, exportVault, ownCode = async () => undefined, openUrl, synced = () => {}, log = () => {} }) {
   let rescueCode
   function open(send) {
     let data = { state: 'unavailable' }, busy, notice, error
@@ -31,7 +35,8 @@ export function createVaultPage({ vault, secrets, exportVault, openUrl, synced =
     async function refresh() {
       try {
         const status = await vault().status()
-        data = !status.enabled ? { state: 'off', canEnable: status.canEnable } : { state: status.open ? 'open' : 'locked', passwordLock: status.passwordLock, items: status.items,
+        data = !status.enabled ? { state: 'off', canEnable: status.canEnable, ...(status.closed === 'unverified' ? { closedUnverified: true } : {}) } : { state: status.open ? 'open' : 'locked', passwordLock: status.passwordLock, items: status.items,
+          ...(status.asked ? { asked: status.asked } : {}), handoffs: status.handoffs ?? [],
           ...(status.rotation ? { rotation: { removed: status.rotation.devices.length, since: status.rotation.requestedAt } } : {}),
           passkeys: (status.passkeys ?? []).map(item => ({ id: item.id, label: `通行密钥 ${item.id.slice(0, 6)}`, addedAt: item.addedAt })) }
         if (data.state === 'open' && data.rotation) {
@@ -39,8 +44,12 @@ export function createVaultPage({ vault, secrets, exportVault, openUrl, synced =
           const plan = await vault().rotationPlan().catch(() => null)
           if (plan) Object.assign(data.rotation, { recipients: plan.recipients.map(item => item.name), refused: plan.refused.map(item => ({ name: item.name ?? (item.why === 'removed' ? '已移除的那台电脑' : `未知电脑 ${item.id.slice(0, 8)}`), why: item.why })) })
         }
+        if (data.state === 'locked') data.myCode = await ownCode().catch(() => undefined)
         if (data.state === 'open') {
-          const [list, grants] = await Promise.all([secrets.list(), secrets.grants()])
+          const [list, grants, recent, review] = await Promise.all([secrets.list(), secrets.grants(), uses?.list(20).catch(() => []) ?? [], devices?.review().catch(() => null)])
+          data.uses = (recent ?? []).map(use => ({ at: use.at, agent: use.agent, name: use.name, mode: use.mode, ...(use.host ? { host: use.host } : {}), ...(use.command ? { command: use.command } : {}),
+            device: use.device, ok: use.ok, ...(use.refused ? { refused: use.refused } : {}) }))
+          if (review) data.devices = { confirmed: review.confirmed.length, pending: review.pending }
           const names = Object.fromEntries(list.map(item => [item.id, item.name]))
           data.secrets = list.map(({ id, name, kind, hosts, command, note }) => ({ id, name, kind, hosts, command, ...(note ? { note } : {}) }))
           data.grants = grants.filter(grant => names[grant.secret]).map(grant => ({ secret: grant.secret, name: names[grant.secret], agent: grant.agent, at: grant.at }))
@@ -62,7 +71,23 @@ export function createVaultPage({ vault, secrets, exportVault, openUrl, synced =
       if (['enable', 'unlock', 'relock', 'rescueNew', 'rotate'].includes(m?.type) && !password) { error = '请输入账号密码'; return publish() }
       if (m?.type === 'rotate') return run('正在换新钥匙…', async () => { const done = await vault().rotate(password); rescueCode = done.rescueCode; synced(); return done },
         done => `换好了：新钥匙交给了 ${done.recipients.join('、')}，它们会自己拿到；别的电脑拿不到。通行密钥要重新添加。先把新的救援码存好`)
-      if (m?.type === 'passkeyAdd') return run('在浏览器里用通行密钥确认…', () => vault().addPasskey(openUrl), () => '加好了：新电脑登录后可以用这个通行密钥打开保险箱')
+      if (m?.type === 'passkeyAdd') {
+        if (!password) { error = '请输入账号密码：加通行密钥要确认是你本人'; return publish() }
+        return run('在浏览器里用通行密钥确认…', () => vault().addPasskey(openUrl, password), () => '加好了：新电脑登录后可以用这个通行密钥打开保险箱')
+      }
+      if (m?.type === 'close') {
+        if (!password) { error = '请输入账号密码'; return publish() }
+        return run('正在关闭…', async () => { await vault().close(password); devices?.forget(); synced() }, () => '保险箱关了：登录换回账号密码。账号记事本和做法库还在各台电脑上')
+      }
+      if (m?.type === 'forgetClosed') return run('正在处理…', async () => vault().forgetClosed(), () => '好的，这台电脑不再记着这个保险箱')
+      if (m?.type === 'handoffAsk') return run('正在请求…', () => vault().askHandoff(), asked => `已请求。到一台开着保险箱的电脑上，核对数字 ${asked.code} 后允许`)
+      if (m?.type === 'handoffApprove' && typeof m.id === 'string') {
+        if (!password && m.passkey !== true) { error = '输入账号密码，或用通行密钥确认是你本人'; return publish() }
+        return run(m.passkey ? '在浏览器里用通行密钥确认…' : '正在交给它…', async () => { const ask = await vault().approveHandoff(m.id, m.passkey ? { openUrl } : { password }); await devices?.confirm(m.id).catch(() => {}); return ask },
+          ask => `已交给 ${ask.name}：它几秒内就会打开保险箱`)
+      }
+      if (m?.type === 'handoffRefuse' && typeof m.id === 'string') return run('正在拒绝…', () => vault().refuseHandoff(m.id), () => '已拒绝')
+      if (m?.type === 'deviceConfirm' && typeof m.id === 'string') return run('正在确认…', () => devices.confirm(m.id), item => `已确认 ${item.name}：它可以连你开着保险箱的电脑了`)
       if (m?.type === 'passkeyUnlock') return run('在浏览器里用通行密钥确认…', async () => { await vault().unlockWithPasskey(openUrl); synced() }, () => '已用通行密钥在这台电脑打开')
       if (m?.type === 'passkeyRemove' && typeof m.id === 'string') return run('正在移除…', () => vault().removePasskey(m.id), () => '已移除，这个通行密钥不能再开保险箱')
       if (m?.type === 'secretSave') return run('正在保存…', () => secrets.save({ name: m.name, kind: m.kind, value: m.value, note: m.note, command: m.command === true,
@@ -71,7 +96,8 @@ export function createVaultPage({ vault, secrets, exportVault, openUrl, synced =
       if (m?.type === 'grantRevoke' && typeof m.secret === 'string' && typeof m.agent === 'string') return run('正在收回…', () => secrets.revoke(m.secret, m.agent), () => `已收回：${m.agent} 下次用它要重新问你`)
       if (m?.type === 'export') {
         if (typeof m.password !== 'string' || [...m.password].length < 12) { error = '文件密码至少 12 个字符'; return publish() }
-        return run('正在导出…', () => exportVault(m.password), saved => `已导出到 ${saved.path}（${saved.secrets} 个秘密，还有账号记事本和做法库）。用 KeePass、KeePassXC 或别的支持 KDBX 4 的软件，输入刚设的文件密码打开`)
+        if (typeof m.account !== 'string' || !m.account) { error = '请输入账号密码：导出的文件里有秘密的原文，要确认是你本人'; return publish() }
+        return run('正在导出…', () => exportVault(m.password, m.account), saved => `已导出到 ${saved.path}（${saved.secrets} 个秘密，还有账号记事本和做法库）。用 KeePass、KeePassXC 或别的支持 KDBX 4 的软件，输入刚设的文件密码打开`)
       }
       if (m?.type === 'enable') return run('正在开通…', async () => { rescueCode = (await vault().enable(password)).rescueCode; synced() }, () => '保险箱开通了。先把下面的救援码存好')
       if (m?.type === 'unlock') return run('正在打开…', async () => { await vault().unlock(password); synced() }, () => '已在这台电脑打开')

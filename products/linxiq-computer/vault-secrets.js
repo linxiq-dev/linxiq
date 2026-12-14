@@ -126,3 +126,37 @@ export async function requestWithSecret(secret, { method = 'GET', url, headers =
   return { status: response.status, headers: Object.fromEntries(keep.filter(name => response.headers.get(name)).map(name => [name, mask(response.headers.get(name), [secret])])),
     body: mask(text, [secret]), ...(raw.length > 1_048_576 ? { truncated: true } : {}) }
 }
+
+/**
+ * Where the secrets were used, kept in the vault too (item 'secret-uses', the last 500, every computer's): which
+ * Agent, which secret, how (a request to a host, a command), from which computer, and whether it went through or was
+ * refused. Written a few seconds after, several at once; two computers' writes merge.
+ */
+const USES = 'secret-uses', KEEP = 500
+export class SecretUses {
+  /** @param {{ vault: () => import('./vault.js').AccountVault, device: () => string, delayMs?: number, log?: (line: string) => void }} options */
+  constructor({ vault, device, delayMs = 5_000, log = () => {} }) {
+    Object.assign(this, { vault, device, delayMs, log })
+    this.pending = []
+    this.timer = undefined
+  }
+  record({ agent, secret, name, mode, host, command, ok, refused }) {
+    this.pending.push({ id: randomUUID().replaceAll('-', '').slice(0, 16), at: Date.now(), device: this.device(), agent: String(agent ?? '').slice(0, 80),
+      secret, name, mode, ...(host ? { host: String(host).slice(0, 200) } : {}), ...(command ? { command: String(command).slice(0, 160) } : {}), ok: ok === true, ...(refused ? { refused: String(refused).slice(0, 120) } : {}) })
+    clearTimeout(this.timer)
+    this.timer = setTimeout(() => void this.flush().catch(error => this.log(`vault: secret uses not written (${error.code ?? error.message})`)), this.delayMs)
+    this.timer.unref?.()
+  }
+  async flush() {
+    if (!this.pending.length) return
+    const adding = this.pending.splice(0)
+    try {
+      await this.vault().update(USES, current => {
+        const seen = new Set((current?.uses ?? []).map(use => use.id))
+        return { version: 1, uses: [...(current?.uses ?? []), ...adding.filter(use => !seen.has(use.id))].sort((a, b) => b.at - a.at).slice(0, KEEP) }
+      })
+    } catch (error) { this.pending.unshift(...adding); throw error }
+  }
+  /** The most recent uses, newest first. */
+  async list(limit = 30) { return [...this.pending].reverse().concat(((await this.vault().read(USES)).value?.uses ?? [])).slice(0, limit) }
+}

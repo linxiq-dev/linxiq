@@ -26,9 +26,16 @@ pub struct Vault {
     secret_note: String,
     /// The secret whose removal waits for a second click.
     confirm_secret: Option<String>,
-    /// The KeePass file's password, twice.
+    /// The KeePass file's password, twice, and the account password that says it is the person.
     export_password: String,
     export_again: String,
+    export_account: String,
+    /// The account password for adding a passkey, handing the vault to a computer, closing it.
+    passkey_password: String,
+    approve_password: String,
+    close_password: String,
+    /// Closing: the person said they exported it (or need not).
+    close_ready: bool,
 }
 
 const KINDS: [(&str, &str); 6] = [("api-key", "API key"), ("token", "令牌"), ("password", "密码"), ("database", "数据库密码"), ("private-key", "私钥"), ("other", "其它")];
@@ -38,7 +45,8 @@ impl Vault {
         if message["type"] == "state" {
             // A step done: what was typed for it goes.
             if !message["busy"].is_string() && !message["error"].is_string() {
-                self.password.clear(); self.code.clear(); self.export_password.clear(); self.export_again.clear();
+                self.password.clear(); self.code.clear(); self.export_password.clear(); self.export_again.clear(); self.export_account.clear();
+                self.passkey_password.clear(); self.approve_password.clear(); self.close_password.clear(); self.close_ready = false;
                 if self.secret_value.is_empty() || message["notice"].as_str().is_some_and(|text| text.starts_with("已保存")) {
                     self.secret_name.clear(); self.secret_value.clear(); self.secret_hosts.clear(); self.secret_note.clear(); self.secret_command = false;
                 }
@@ -83,6 +91,16 @@ impl Vault {
             }
 
             match state["state"].as_str().unwrap_or("unavailable") {
+                "off" if state["closedUnverified"] == true => {
+                    panel::section(ui, "保险箱");
+                    panel::card(ui, true, |ui| {
+                        ui.label(RichText::new("服务器说这个账号的保险箱已经关了，但没有你电脑上的确认。为安全起见，这台电脑用密码登录时不会把密码原文发出去。").size(12.0));
+                        ui.label(RichText::new("如果是你自己在别的电脑上关的（那台的灵栖可能太旧，没留下确认），点下面的按钮；否则先别点，可能是服务器出了问题。").weak().size(12.0));
+                        line(ui, 40.0, |ui| {
+                            if panel::device_action(ui, Icon::Check, "是我关的，这台电脑也忘掉它", ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "forgetClosed" })); }
+                        });
+                    });
+                }
                 "off" if state["canEnable"] == false => {
                     panel::section(ui, "开通");
                     panel::card(ui, false, |ui| { line(ui, 32.0, |ui| { ui.label(RichText::new("管理员账号的密码由服务器配置管理，不能开通保险箱。").weak()); }); });
@@ -124,6 +142,20 @@ impl Vault {
                             });
                         }
                     });
+                    panel::section(ui, "从已打开的电脑接过来");
+                    panel::card(ui, false, |ui| {
+                        if let Some(code) = state["asked"]["code"].as_str() {
+                            ui.label(RichText::new("已请求。到一台开着保险箱的电脑，打开灵栖设备窗口的「保险箱」页，那里会显示这台电脑和一串数字：和下面的一样再允许。允许后这里几秒内自动打开（10 分钟内有效）。").size(12.0));
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(code).monospace().size(22.0).color(colors.ink).strong());
+                        } else {
+                            ui.label(RichText::new("不想在这里输密码：请一台已经打开保险箱的电脑把钥匙交过来。那台要你输账号密码或用通行密钥确认一下。").weak().size(12.0));
+                        }
+                        line(ui, 40.0, |ui| {
+                            if panel::device_action(ui, Icon::Connect, if state["asked"].is_object() { "再请求一次" } else { "请求交过来" }, ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "handoffAsk" })); }
+                            if let Some(code) = state["myCode"].as_str() { ui.label(RichText::new(format!("这台设备的核对码 {}", code)).weak().size(12.0)); }
+                        });
+                    });
                 }
                 "open" => {
                     line(ui, 34.0, |ui| {
@@ -148,6 +180,48 @@ impl Vault {
                                 panel::field(ui, &mut self.password, "账号密码", 260.0, true, !busy);
                                 if panel::device_action(ui, Icon::Shield, "换新钥匙", ActionTone::Primary, !busy && !self.password.is_empty()).clicked() { send = Some(json!({ "type": "rotate", "password": self.password })); }
                             });
+                        });
+                    }
+                    let handoffs = state["handoffs"].as_array().cloned().unwrap_or_default();
+                    if !handoffs.is_empty() {
+                        panel::section(ui, "有电脑想打开保险箱");
+                        panel::card(ui, true, |ui| {
+                            ui.label(RichText::new("核对数字：和那台电脑上显示的一样，才是它本人在请求。确认是你本人：输账号密码，或用通行密钥。不认识就拒绝。").size(12.0));
+                            let passkeys = state["passkeys"].as_array().is_some_and(|items| !items.is_empty());
+                            for ask in handoffs {
+                                let id = ask["id"].as_str().unwrap_or("").to_string();
+                                line(ui, 34.0, |ui| {
+                                    ui.label(RichText::new(ask["name"].as_str().unwrap_or("电脑")).color(colors.ink).strong());
+                                    ui.label(RichText::new(ask["code"].as_str().unwrap_or("")).monospace().size(16.0).color(colors.ink));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if panel::link_action(ui, "拒绝", ActionTone::Destructive, !busy).clicked() { send = Some(json!({ "type": "handoffRefuse", "id": id })); }
+                                    });
+                                });
+                                line(ui, 40.0, |ui| {
+                                    panel::field(ui, &mut self.approve_password, "账号密码", 220.0, true, !busy);
+                                    if panel::device_action(ui, Icon::Check, "允许", ActionTone::Primary, !busy && !self.approve_password.is_empty()).clicked() { send = Some(json!({ "type": "handoffApprove", "id": id, "password": self.approve_password })); }
+                                    if passkeys && panel::device_action(ui, Icon::Person, "用通行密钥允许", ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "handoffApprove", "id": id, "passkey": true })); }
+                                });
+                            }
+                        });
+                    }
+                    let pending = state["devices"]["pending"].as_array().cloned().unwrap_or_default();
+                    if !pending.is_empty() {
+                        panel::section(ui, "待确认的设备");
+                        panel::card(ui, true, |ui| {
+                            ui.label(RichText::new("开着保险箱的电脑只让你确认过的设备连进来，这样服务器自己加的设备连不进来。核对数字：在那台设备的「保险箱」页能看到它的核对码（Agent 和网页这类设备看不到的话，确认是你刚加的就行）。不认识就去「设备与客户端」移除。").size(12.0));
+                            for device in pending {
+                                let id = device["id"].as_str().unwrap_or("").to_string();
+                                line(ui, 34.0, |ui| {
+                                    ui.label(RichText::new(device["name"].as_str().unwrap_or("设备")).color(colors.ink).strong());
+                                    let kind = if device["agent"] == true { "Agent" } else if device["role"] == "client" { "主控端" } else { "电脑" };
+                                    ui.label(RichText::new(format!("{} · {}{}", kind, device["platform"].as_str().unwrap_or(""), if device["changed"] == true { " · 身份换过了" } else { "" })).weak().size(12.0));
+                                    ui.label(RichText::new(device["code"].as_str().unwrap_or("")).monospace().color(colors.ink));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if panel::device_action(ui, Icon::Check, "确认", ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "deviceConfirm", "id": id })); }
+                                    });
+                                });
+                            }
                         });
                     }
                     if state["passwordLock"] == false && !rotation {
@@ -231,17 +305,21 @@ impl Vault {
                             });
                         }
                         line(ui, 40.0, |ui| {
-                            if panel::device_action(ui, Icon::Person, "添加通行密钥", ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "passkeyAdd" })); }
+                            panel::field(ui, &mut self.passkey_password, "账号密码", 220.0, true, !busy);
+                            if panel::device_action(ui, Icon::Person, "添加通行密钥", ActionTone::Secondary, !busy && !self.passkey_password.is_empty()).clicked() { send = Some(json!({ "type": "passkeyAdd", "password": self.passkey_password })); }
                         });
                     });
                     panel::section(ui, "导出 KeePass 文件");
                     panel::card(ui, false, |ui| {
-                        ui.label(RichText::new("把秘密、账号记事本和做法库存成一个 KeePass 文件（KDBX 4）放进“下载”文件夹，用 KeePass、KeePassXC 等软件打开。给这个文件另设一个密码；文件里有秘密的原文，收好。").weak().size(12.0));
+                        ui.label(RichText::new("把秘密、账号记事本和做法库存成一个 KeePass 文件（KDBX 4）放进“下载”文件夹，用 KeePass、KeePassXC 等软件打开。给这个文件另设一个密码；文件里有秘密的原文，收好。导出要输账号密码，确认是你本人。").weak().size(12.0));
                         line(ui, 40.0, |ui| {
                             panel::field(ui, &mut self.export_password, "文件密码（至少 12 个字符）", 220.0, true, !busy);
                             panel::field(ui, &mut self.export_again, "再输一次", 160.0, true, !busy);
-                            let ready = self.export_password.chars().count() >= 12 && self.export_password == self.export_again;
-                            if panel::device_action(ui, Icon::Folder, "导出", ActionTone::Secondary, !busy && ready).clicked() { send = Some(json!({ "type": "export", "password": self.export_password })); }
+                        });
+                        line(ui, 40.0, |ui| {
+                            panel::field(ui, &mut self.export_account, "账号密码", 220.0, true, !busy);
+                            let ready = self.export_password.chars().count() >= 12 && self.export_password == self.export_again && !self.export_account.is_empty();
+                            if panel::device_action(ui, Icon::Folder, "导出", ActionTone::Secondary, !busy && ready).clicked() { send = Some(json!({ "type": "export", "password": self.export_password, "account": self.export_account })); }
                         });
                     });
                     panel::section(ui, "换救援码");
@@ -250,6 +328,39 @@ impl Vault {
                         line(ui, 40.0, |ui| {
                             if state["passwordLock"] != false && !rotation { panel::field(ui, &mut self.password, "账号密码", 260.0, true, !busy); }
                             if panel::device_action(ui, Icon::Check, "换一个救援码", ActionTone::Secondary, !busy && !self.password.is_empty()).clicked() { send = Some(json!({ "type": "rescueNew", "password": self.password })); }
+                        });
+                    });
+                    if state["devices"]["confirmed"].is_u64() {
+                        panel::section(ui, "设备清单");
+                        panel::card(ui, false, |ui| {
+                            line(ui, 32.0, |ui| { ui.label(RichText::new(format!("你确认过的设备 {} 台：只有它们能连开着保险箱的电脑。清单放在保险箱里，服务器改不了。", state["devices"]["confirmed"].as_u64().unwrap_or(0))).weak().size(12.0)); });
+                        });
+                    }
+                    let uses = state["uses"].as_array().cloned().unwrap_or_default();
+                    if !uses.is_empty() {
+                        panel::section(ui, "秘密的使用记录");
+                        panel::card(ui, false, |ui| {
+                            for (index, use_) in uses.iter().enumerate() {
+                                if index > 0 { divider(ui); }
+                                line(ui, 28.0, |ui| {
+                                    let when = use_["at"].as_u64().map(crate::manage::ago).unwrap_or_default();
+                                    let what = if use_["mode"] == "run" { format!("命令：{}", use_["command"].as_str().unwrap_or("")) } else { format!("请求 {}", use_["host"].as_str().unwrap_or("")) };
+                                    ui.label(RichText::new(format!("{} · {}", use_["agent"].as_str().unwrap_or(""), use_["name"].as_str().unwrap_or(""))).color(colors.ink));
+                                    ui.label(RichText::new(format!("{} · 在 {} · {}", what, use_["device"].as_str().unwrap_or(""), when)).weak().size(12.0));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if use_["ok"] == true { panel::chip(ui, "用了", Tone::Success); } else { panel::chip(ui, "被拒", Tone::Warning); }
+                                    });
+                                });
+                            }
+                        });
+                    }
+                    panel::section(ui, "关闭保险箱");
+                    panel::card(ui, false, |ui| {
+                        ui.label(RichText::new("关闭后：登录换回账号密码；秘密会删掉（先导出一份）；账号记事本和做法库留在各台电脑上，照旧在电脑之间同步。别的电脑下次连上时自己忘掉钥匙。").weak().size(12.0));
+                        line(ui, 40.0, |ui| {
+                            panel::field(ui, &mut self.close_password, "账号密码", 220.0, true, !busy);
+                            ui.checkbox(&mut self.close_ready, "已经导出了，或者不需要");
+                            if panel::device_action(ui, Icon::Shield, "关闭保险箱", ActionTone::Destructive, !busy && self.close_ready && !self.close_password.is_empty()).clicked() { send = Some(json!({ "type": "close", "password": self.close_password })); }
                         });
                     });
                 }

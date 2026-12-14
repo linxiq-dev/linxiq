@@ -10,12 +10,12 @@
  * user). It is never locked again by itself: Agents work while the person is away. Signing out forgets it.
  */
 import { execFile } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
-import { b64u, checkKdf, commitNextKey, committed, deriveKeys, deviceBoxHex, endorseDevice, endorsed, fromB64u, lockVaultKey, newDeviceKey, newKdf, newRescueCode, openItem, openRelayAnswer, openWithDeviceKey, passkeyKey, rescueKey, sealItem, sealToDevice, unlockVaultKey } from './vault-crypto.js'
+import { b64u, checkKdf, closedByPerson, closeStatement, commitNextKey, committed, deriveKeys, deviceBoxHex, endorseDevice, endorsed, handoffCode, fromB64u, lockVaultKey, newDeviceKey, newKdf, newRescueCode, openItem, openRelayAnswer, openWithDeviceKey, passkeyKey, rescueKey, sealItem, sealToDevice, unlockVaultKey } from './vault-crypto.js'
 
 const run = promisify(execFile)
 /** JSON with its keys in order: two copies merged on two computers compare equal whatever order they were built in. */
@@ -119,7 +119,7 @@ export class AccountVault {
     if (enclave) return enclave
     const local = this.readLocal()
     let device = local?.device
-    if (!device) { device = newDeviceKey(); if (local) this.writeLocal({ ...local, device }) }
+    if (!device) { device = newDeviceKey(); this.writeLocal({ ...(local ?? { version: 1, account: this.who }), device }) }
     return { publicKey: device.publicKey, open: async box => openWithDeviceKey(device.privateKey, box) }
   }
   /**
@@ -155,10 +155,115 @@ export class AccountVault {
    */
   async status() {
     const server = await this.api('GET', '/api/v1/device/vault')
-    if (!server.enabled) return { enabled: false, canEnable: server.canEnable !== false, open: false }
+    if (!server.enabled) return this.noVault(server)
     await this.follow(server).catch(error => this.log(`vault: new key not taken (${error.code ?? error.message})`))
+    if (!this.isOpen()) await this.takeHandoff(server).catch(error => this.log(`vault: handed key not taken (${error.code ?? error.message})`))
+    const local = this.readLocal()
     return { enabled: true, open: this.isOpen(), passwordLock: Boolean(server.wraps?.password), items: server.items ?? 0, bytes: server.bytes ?? 0, kdf: server.kdf,
-      ...(server.rotation ? { rotation: server.rotation } : {}), passkeys: (server.passkeys ?? []).map(({ id, addedAt }) => ({ id, addedAt })), devices: (server.devices ?? []).length }
+      ...(server.rotation ? { rotation: server.rotation } : {}), passkeys: (server.passkeys ?? []).map(({ id, addedAt }) => ({ id, addedAt })), devices: (server.devices ?? []).length,
+      handoffs: (server.handoffs ?? []).map(ask => ({ id: ask.id, name: ask.name, at: ask.at, code: handoffCode(this.who, ask.publicKey) })),
+      ...(!this.isOpen() && local?.asked && local.asked.at + 10 * 60_000 > Date.now() ? { asked: local.asked } : {}) }
+  }
+  /**
+   * The Server says the account has no vault. Where this computer had it, that is believed only when the computer
+   * that closed it said so with the vault key (closeStatement); else this computer keeps signing in with the
+   * verifier (no password sent as it is) until the person says they closed it themselves (forgetClosed).
+   */
+  async noVault(server) {
+    const local = this.readLocal()
+    if (!local) return { enabled: false, canEnable: server.canEnable !== false, open: false }
+    if (local.key && server.closed) {
+      const key = await this.vaultKey().catch(() => undefined)
+      if (key && closedByPerson(key, this.who, server.closed)) { this.log('vault: closed on another computer (its statement checks); forgotten here'); this.forget(); return { enabled: false, canEnable: server.canEnable !== false, open: false, closed: 'verified' } }
+    }
+    this.log('vault: the Server says this account has no vault, without the statement of a computer that closed it')
+    return { enabled: false, canEnable: false, open: false, closed: 'unverified' }
+  }
+  /** The person says they closed it (on a computer too old to say so with the key): this computer forgets it. */
+  forgetClosed() { this.forget() }
+  /** Whether this computer knows the account to have a vault (signing in must not send the password as it is). */
+  expected() { return Boolean(this.readLocal()) }
+
+  /**
+   * This computer (where the vault is not open) asks for its key: one where it is open shows the request with the
+   * same six digits as here, and hands it over once the person confirmed there (approveHandoff).
+   */
+  async askHandoff() {
+    const server = await this.api('GET', '/api/v1/device/vault')
+    if (!server.enabled) throw fail('This account has no vault', 'VAULT_NOT_ENABLED')
+    if (this.isOpen()) throw fail('The vault is open here already', 'VAULT_OPEN')
+    const { publicKey } = await this.deviceKey(), name = String(this.name() ?? 'linxiq').slice(0, 128) || 'linxiq'
+    await this.api('POST', '/api/v1/device/vault/handoff', { publicKey, name })
+    const asked = { at: Date.now(), code: handoffCode(this.who, publicKey) }
+    this.writeLocal({ ...this.readLocal(), asked })
+    return asked
+  }
+  /**
+   * A key sealed to this computer at the account's key version (a handoff, or a new key it could not check step by
+   * step): taken only when it opens every item there is — a key the Server chose itself opens none of them.
+   */
+  async takeHandoff(server) {
+    const local = this.readLocal()
+    // Only where this computer asked for it, or had an older key (a new one it could not check step by step).
+    if (!server.device?.box || server.device.keyVersion !== server.keyVersion || !(local?.asked || (local?.keyVersion && local.keyVersion < server.keyVersion))) return false
+    const key = await (await this.deviceKey()).open(server.device.box).catch(() => Buffer.alloc(0))
+    if (key.length !== 32) return false
+    const { items } = await this.api('GET', '/api/v1/device/vault/items?since=0')
+    const live = items.filter(entry => !entry.deleted && entry.box)
+    // Nothing to check it against: only when this computer asked (the person confirmed it on the other one).
+    if (!live.length && !local.asked) return false
+    for (const item of live) {
+      try { openItem(key, { id: item.id }, item.box) }
+      catch { this.log('vault: a key sealed to this computer does not open the vault\'s items; not taken'); return false }
+    }
+    const { asked: _asked, ...kept } = this.readLocal() ?? {}
+    if (Object.keys(kept).length) this.writeLocal(kept)
+    await this.keepHere(key, server.keyVersion)
+    this.log(`vault: opened here with the key handed over (version ${server.keyVersion})`)
+    return true
+  }
+  /**
+   * The person confirms it is them, here: the account password, or a passkey added to the vault (opens the browser).
+   * What an Agent working on this computer could not do: what takes the key or the secrets away asks for it.
+   */
+  async confirmPerson({ password, openUrl } = {}) {
+    const key = await this.vaultKey(), server = await this.api('GET', '/api/v1/device/vault')
+    let theirs
+    if (password) {
+      if (!server.wraps?.password) throw fail('The password changed where the vault was not open: lock it again with the new password first', 'VAULT_PASSWORD_LOCK_MISSING')
+      const { unlockKey } = await deriveKeys(password, checkKdf(server.kdf))
+      try { theirs = unlockVaultKey(server.wraps.password, unlockKey, 'password', this.who) } catch { throw fail('The password is not right', 'PASSWORD_INVALID') }
+    } else if (openUrl) {
+      if (!server.passkeys?.length) throw fail('No passkey opens this vault yet', 'VAULT_NO_PASSKEY')
+      const { credential, prf } = await this.askPasskey(server, 'unlock', { creds: server.passkeys.map(item => `${item.id}.${item.salt}`).join(',') }, openUrl)
+      const entry = server.passkeys.find(item => item.id === credential)
+      if (!entry) throw fail('That passkey does not open this vault', 'VAULT_NO_PASSKEY')
+      theirs = unlockVaultKey(entry.box, passkeyKey(fromB64u(prf), entry.salt), `passkey:${credential}`, this.who)
+    } else throw fail('Type the account password, or use a passkey', 'PASSWORD_REQUIRED')
+    if (theirs.length !== key.length || !timingSafeEqual(theirs, key)) throw fail('That does not open this vault', 'VAULT_TAMPERED')
+    return server
+  }
+  /** Hands the key to a computer that asked (the person compared the six digits and confirmed it is them). */
+  async approveHandoff(id, confirm) {
+    const server = await this.confirmPerson(confirm), key = await this.vaultKey()
+    const ask = (server.handoffs ?? []).find(item => item.id === id)
+    if (!ask) throw fail('That computer no longer asks', 'VAULT_HANDOFF_NOT_FOUND')
+    await this.api('POST', `/api/v1/device/vault/handoff/${encodeURIComponent(id)}`, { keyVersion: server.keyVersion, box: sealToDevice(ask.publicKey, key),
+      endorsement: endorseDevice(key, { account: this.who, keyVersion: server.keyVersion, publicKey: ask.publicKey, name: ask.name }) })
+    return ask
+  }
+  async refuseHandoff(id) { await this.api('DELETE', `/api/v1/device/vault/handoff/${encodeURIComponent(id)}`) }
+
+  /**
+   * Closes the vault for the account (the person typed the password): the login is the password again, the items go
+   * (the secrets with them: export them first), and the other computers forget the key once they read the
+   * statement made here with it.
+   */
+  async close(password) {
+    const server = await this.confirmPerson({ password }), key = await this.vaultKey()
+    const { verifier } = await deriveKeys(password, checkKdf(server.kdf))
+    await this.api('POST', '/api/v1/device/vault/close', { verifier, password, keyVersion: server.keyVersion, statement: closeStatement(key, this.who, server.keyVersion) })
+    this.forget()
   }
 
   /**
@@ -214,9 +319,9 @@ export class AccountVault {
     }
     throw Object.assign(new Error('No passkey answered within 5 minutes'), { code: 'VAULT_PASSKEY_TIMEOUT' })
   }
-  /** A passkey of the account added to open the vault (it is open here). */
-  async addPasskey(openUrl) {
-    const key = await this.vaultKey(), server = await this.api('GET', '/api/v1/device/vault')
+  /** A passkey of the account added to open the vault (it is open here; the person typed the password). */
+  async addPasskey(openUrl, password) {
+    const server = await this.confirmPerson({ password }), key = await this.vaultKey()
     const salt = b64u(randomBytes(32))
     const { credential, prf } = await this.askPasskey(server, 'enroll', { salt }, openUrl)
     await this.api('PUT', `/api/v1/device/vault/passkeys/${credential}`, { salt, box: lockVaultKey(key, passkeyKey(fromB64u(prf), salt), `passkey:${credential}`, this.who) })

@@ -908,7 +908,7 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 /// How long ago, in words (“3 分钟前”).
-fn ago(at: u64) -> String {
+pub(crate) fn ago(at: u64) -> String {
     let minutes = now_ms().saturating_sub(at) / 60_000;
     match minutes {
         0 => "刚刚".into(),
