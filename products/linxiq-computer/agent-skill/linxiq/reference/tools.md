@@ -39,6 +39,7 @@ from the MCP server are authoritative; this page is a reminder.
 | `screenshot` | — ; `ref`: one element; `marks: true`: every visible control boxed with its ref; `fullPage`; `forInput` (then `click` with `captureId` and `point`) |
 | `click` | `ref` or `target`; `clickCount: 2` double-clicks, `button: "right"` opens the page's own menu |
 | `fill` / `type` | `ref` or `target`, `text` (type appends); `perKey: true` types key by key, for fields that check every character |
+| `evaluate` | `code` (the body of an async function; `return` gives the result), `world: "isolated"` (default) or `"page"` (Agent browsers only), `timeoutMs` (≤ 30000). In the person's own browser it runs in a world of its own (reads and changes the page's document, not the page's scripts); your first script on each site waits for the person (emailed to them, and on the web). For what the actions cannot do: a table read as data, a computation on the page |
 | `form` | `fields: { "邮箱": "a@example.com", "城市": "杭州", "同意条款": true }` — every field by its label at once (text, a list option, true/false for a checkbox) |
 | `press` | `key` (`Enter`, `ctrl+a`; `ctrl+c` / `ctrl+v` copy and paste in the page) |
 | `find` | `query` (words of a label) → refs |
@@ -77,10 +78,16 @@ person cares about (social, shopping, banking).
 
 ## link_browser_profiles
 
-`{ device: <computer>, action: "list" | "create", name?, brand?: "edge" | "chrome" }` — the Agent browsers of a computer
-(sign-ins of their own, a window per Agent). `create` makes one, not started; `link_browser` on
+`{ device: <computer>, action: "list" | "create" | "devtools", name?, brand?: "edge" | "chrome", restart? }` — the Agent
+browsers of a computer (sign-ins of their own, a window per Agent). `create` makes one, not started; `link_browser` on
 `<computer>/Agent·<name>` starts it. The person signs in there the first time (`handoff`) and is the only one who removes
 one (tray, 浏览器管理).
+
+`devtools` (`name`) gives the Agent browser's DevTools address for your own Playwright, on the computer you run on only
+(a loopback address): `const browser = await chromium.connectOverCDP(url)`, then `browser.contexts()[0]`. It starts the
+browser with a debugging port; one running without it starts again only with `restart: true` (its windows close and
+open again). End your script without `browser.close()` (that quits the browser). Playwright is fast but sites that
+watch for bots see it: use it on internal tools and sites that do not watch, `link_browser` on the rest.
 
 ## link_conventions
 

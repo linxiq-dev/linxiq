@@ -17,6 +17,7 @@
  * history into it (MacBook, Edge 158, 2026-12-07).
  * Agents can create Agent browsers and start them; only the person removes one (it takes its sign-ins with it).
  */
+import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
@@ -128,6 +129,26 @@ export async function enableDeveloperMode({ data, start, timeoutMs = 30_000 }) {
   await sleep(500)
 }
 
+/** An Agent browser started for Playwright: a debugging port of its choosing (DevToolsActivePort), on loopback. */
+const DEVTOOLS_ARGS = ['--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1']
+const run = (file, args) => new Promise((resolve, reject) => execFile(file, args, { timeout: 15_000, windowsHide: true, maxBuffer: 8 << 20 }, (error, stdout) => error && !stdout ? reject(error) : resolve(String(stdout ?? ''))))
+/** End the processes of a browser whose data folder is `data` (its --user-data-dir), and only those. */
+export async function killDataFolder(data, { platform = process.platform, exec = run, kill = process.kill.bind(process) } = {}) {
+  const flag = `--user-data-dir=${data}`
+  if (platform === 'win32') {
+    const quoted = flag.replace(/'/g, "''").replace(/[[\]*?]/g, '`$&')
+    await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${quoted}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`]).catch(() => '')
+    return
+  }
+  const list = await exec('ps', ['-axo', 'pid=,command=']).catch(() => '')
+  const pids = list.split('\n').map(line => /^\s*(\d+)\s+(.*)$/.exec(line)).filter(match => match && (match[2].includes(`${flag} `) || match[2].endsWith(flag))).map(match => Number(match[1]))
+  for (const pid of pids) { try { kill(pid, 'SIGTERM') } catch { /* gone already */ } }
+  if (!pids.length) return
+  await sleep(3000)
+  for (const pid of pids) { try { kill(pid, 0); kill(pid, 'SIGKILL') } catch { /* ended */ } }
+}
+
 export class AgentBrowsers {
   /**
    * @param {{ home: string, token: () => string, port?: () => number | undefined, connected: (id: string) => boolean,
@@ -137,8 +158,8 @@ export class AgentBrowsers {
    *   install: the extensions page flow (installExtension with this computer's desktop driver), for Chrome.
    */
   constructor({ home, token, port = () => undefined, connected, waitFor, install, launch = launchBrowser, installed = browserInstalled,
-    source = extensionSource, setup = enableDeveloperMode, now = Date.now, log = () => {} }) {
-    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log })
+    source = extensionSource, setup = enableDeveloperMode, now = Date.now, log = () => {}, kill = killDataFolder }) {
+    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log, kill })
     this.file = agentBrowsersFile(home)
     this.opening = new Map()
   }
@@ -232,6 +253,45 @@ export class AgentBrowsers {
     this.launch(profile.brand, args)
     this.log(`browsers: Agent browser ${profile.name} started (${profile.brand})`)
     return { opened: true, connected: await this.waitFor(profile.browser, 30_000), browser: profile.browser }
+  }
+
+  /**
+   * The DevTools endpoint of an Agent browser, for Playwright on this computer (chromium.connectOverCDP(url)): it runs
+   * with a debugging port on loopback. Not running, it starts with one; running without one, it starts again with one
+   * when `restart` (its windows close and open again). → { url, browser, title, restarted? }
+   */
+  async devtools(which, { restart = false } = {}) {
+    const profile = this.find(which)
+    if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
+    if (!LOADS_EXTENSION.has(profile.brand) && !samePath(extensionIn(join(agentDataFolder(this.home, profile.id), 'Default')).path, this.prepare(profile))) {
+      throw Object.assign(new Error(`${profile.title} is not set up yet: open it once with link_browser first`), { code: 'BROWSER_SETUP_NEEDED' })
+    }
+    const data = agentDataFolder(this.home, profile.id), portFile = join(data, 'DevToolsActivePort')
+    const endpoint = async () => {
+      let port
+      try { port = Number.parseInt(readFileSync(portFile, 'utf8').split('\n')[0], 10) } catch { return undefined }
+      if (!port) return undefined
+      try { return (await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000) })).json()).webSocketDebuggerUrl } catch { return undefined }
+    }
+    let restarted = false
+    if (profile.running || this.opening.has(profile.id)) {
+      await this.opening.get(profile.id)?.catch(() => {})
+      const url = await endpoint()
+      if (url) return { url, browser: profile.browser, title: profile.title }
+      if (!restart) throw Object.assign(new Error(`${profile.title} is running without a debugging port: call again with restart true (its windows close and open again)`), { code: 'BROWSER_RESTART_NEEDED' })
+      await this.kill(data)
+      for (let i = 0; i < 40 && this.connected(profile.browser); i++) await sleep(250)
+      await sleep(500)
+      restarted = true
+    }
+    rmSync(portFile, { force: true })
+    this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension: this.prepare(profile), extra: DEVTOOLS_ARGS }))
+    let url
+    for (const until = this.now() + 30_000; !url && this.now() < until;) { url = await endpoint(); if (!url) await sleep(300) }
+    if (!url) throw Object.assign(new Error(`${profile.title} did not start with a debugging port`), { code: 'BROWSER_START_FAILED' })
+    await this.waitFor(profile.browser, 30_000)
+    this.log(`browsers: Agent browser ${profile.name} started for Playwright${restarted ? ' (again)' : ''}`)
+    return { url, browser: profile.browser, title: profile.title, ...(restarted ? { restarted } : {}) }
   }
 
   /** Remove an Agent browser and everything in it (its sign-ins too). The person's call; refused while it runs. */

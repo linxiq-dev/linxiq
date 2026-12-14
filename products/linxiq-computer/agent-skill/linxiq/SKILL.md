@@ -32,10 +32,12 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
    password in linxiq, never you.
 2. With no `link_*` tools at all, the MCP server is not set up for you: ask the user to run `linxiq agent setup`
    (or the install command on their linxiq site), then reload your MCP servers. See "Without MCP" below meanwhile.
-3. "Not signed in": the answer carries a sign-in link and a code. Give both to the person exactly as they are: they
-   open the link in any browser (a phone works too), sign in, check the code and click 允许; then call `link_devices`
-   again. Signing linxiq in on this computer (the tray icon → 登录灵栖) works too. Never ask for their password, and
-   never type one.
+3. "Not signed in": easiest for the person is their mailbox. Ask for the email of their linxiq account and call
+   `link_devices` with `email`: the link to allow the sign-in is mailed there ("灵栖：确认登录"); they open it, check
+   the code and click 允许, then you call `link_devices` again. Without an email the answer carries a sign-in link
+   and a code: give both exactly as they are; they open the link in any browser (a phone works too), sign in, check
+   the code and click 允许. Signing linxiq in on this computer (the tray icon → 登录灵栖) works too. Never ask for
+   their password, and never type one.
 
 ## Which tool
 

@@ -12,9 +12,10 @@
  *
  * The same program controls the account's devices from a computer without DSH (docs/device-connectors.md, 9.3):
  *
- *   linxiq connect [--auth url|password] [--server <url>] [--account <email>]
+ *   linxiq connect [--auth url|password] [--email <email>] [--server <url>] [--account <email>]
  *                                                                sign in as the account's controller: a link to allow in any
- *                                                                browser (url), or the account and password here
+ *                                                                browser (url; with --email it is mailed there), or the
+ *                                                                account and password here
  *   linxiq devices [--describe]                               the account's devices (and their connectors)
  *   linxiq tools <device> <connector>                          the connector's MCP tools
  *   linxiq call <device> <connector> <tool> [<json arguments>] [--out <dir>]
@@ -329,11 +330,11 @@ async function login() {
   const server = option('--server') || defaultServer(previous)
   // Not the bare computer name: a DSH Host on the same computer is usually listed under it already.
   const name = option('--name') || previous.name || defaultName()
-  const mode = option('--auth')
+  const mode = option('--auth') ?? (option('--email') ? 'url' : undefined)
   if (mode && !['url', 'password'].includes(mode)) fail('登录方式仅支持 --auth url 或 --auth password')
   if (mode === 'url' || (!mode && process.platform === 'linux' && !option('--account') && !process.env.LINXIQ_PASSWORD)) {
     try {
-      const signedIn = await loginHostInBrowser(previous, server, name)
+      const signedIn = await loginHostInBrowser(previous, server, name, undefined, undefined, option('--email'))
       console.log(`已加入 ${signedIn.server}，设备名称为「${signedIn.name}」。`)
     }
     catch (error) { console.error(`登录失败：${error.message}`); process.exitCode = 1 }
@@ -353,9 +354,10 @@ async function login() {
   } catch (error) { console.error(`登录失败：${error.message}`); process.exitCode = 1 }
 }
 
-async function loginHostInBrowser(previous, server, name, announce = ({ code, verificationUrl }) => {
-  console.log(`确认码：${code}\n在已登记的客户端「设备与客户端」批准，或打开 ${verificationUrl}`)
-}, signal) {
+async function loginHostInBrowser(previous, server, name, announce = ({ code, verificationUrl, emailed, email: to }) => {
+  console.log(emailed ? `允许登录的链接已发到 ${to}（如果它是灵栖账号的邮箱）：在邮件里打开链接，核对确认码 ${code} 后点“允许”。\n也可以在已登记的客户端「设备与客户端」批准，或打开 ${verificationUrl}`
+    : `确认码：${code}\n在已登记的客户端「设备与客户端」批准，或打开 ${verificationUrl}`)
+}, signal, email) {
   if (previous.server) throw new Error('本机已经登录，请先退出当前账号')
   const endpoint = new URL(server)
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/'
@@ -389,10 +391,11 @@ async function loginHostInBrowser(previous, server, name, announce = ({ code, ve
     ? { device: pathOf(metadata.device_authorization_endpoint), token: pathOf(metadata.token_endpoint) } : undefined
   const begin = async () => {
     const device = { deviceId: host.deviceId, identityKey: host.publicKey, name: host.name, role: 'host', platform: process.platform, clientVersion: VERSION }
-    if (!oauth) return request('/api/v1/auth/device-login', { method: 'POST', payload: { v: 1, hostJoin: true, device } })
-    const { status, data } = await form(oauth.device, { client_id: 'linxiq', device: JSON.stringify(device) })
+    if (!oauth) return request('/api/v1/auth/device-login', { method: 'POST', payload: { v: 1, hostJoin: true, device, ...(email ? { email } : {}) } })
+    // login_hint: the account's email, where the Server mails the link to allow it.
+    const { status, data } = await form(oauth.device, { client_id: 'linxiq', device: JSON.stringify(device), ...(email ? { login_hint: email } : {}) })
     if (status !== 200) throw new Error(data.error_description ?? data.error ?? `HTTP ${status}`)
-    return { requestId: String(data.device_code ?? '').split('.')[0], code: data.user_code, pollToken: data.device_code, verificationUrl: data.verification_uri_complete }
+    return { requestId: String(data.device_code ?? '').split('.')[0], code: data.user_code, pollToken: data.device_code, verificationUrl: data.verification_uri_complete, emailSent: data.email_sent }
   }
   let initial
   try { initial = await begin() }
@@ -401,10 +404,10 @@ async function loginHostInBrowser(previous, server, name, announce = ({ code, ve
     host = await identitiesForHost.reset(settings.name)
     initial = await begin()
   }
-  const { requestId, code, pollToken, verificationUrl } = initial
+  const { requestId, code, pollToken, verificationUrl, emailSent } = initial
   if (!/^[0-9a-f-]{36}$/.test(requestId) || !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)
     || new URL(verificationUrl).origin !== endpoint.origin || typeof pollToken !== 'string') throw new Error('Remote 返回了无效的加入请求')
-  announce({ code, verificationUrl })
+  announce({ code, verificationUrl, emailed: emailSent === true, email })
   const deadline = Date.now() + 10 * 60_000
   try {
     while (Date.now() < deadline) {
@@ -1532,6 +1535,21 @@ async function start() {
   try { admitted = new Set(JSON.parse(readFileSync(admittedFile, 'utf8'))) } catch { /* none yet */ }
   const browserAllowed = new Map()
   const peerKinds = new Map()
+  /**
+   * Scripts of Agents in the person's own browsers (the evaluate action), by Agent and site: the first waits for the
+   * person (browser.script: by email and on the web); allowed, that Agent runs scripts on that site without asking again.
+   */
+  const scriptGrantsFile = join(home, 'script-grants.json')
+  const scriptGrants = () => { try { const saved = JSON.parse(readFileSync(scriptGrantsFile, 'utf8')); return Array.isArray(saved?.grants) ? saved.grants : [] } catch { return [] } }
+  async function allowScript(agent, host, browserName, code) {
+    if (scriptGrants().some(grant => grant.agent === agent && grant.host === host)) return
+    await confirmStep({ kind: 'browser.script', title: `${agent} 想在 ${host} 上运行脚本`.slice(0, 120),
+      details: [`浏览器：${browserName}（你自己的浏览器）`, `脚本开头：${code.replace(/\s+/g, ' ').slice(0, 300)}`,
+        '脚本在独立的环境里运行：能读、能改这个网站的页面内容，也能以这个网站的身份发请求；碰不到网页自己的脚本。',
+        '允许后，这个 Agent 在这个网站上再运行脚本不再问。'] })
+    writeFileAtomic(scriptGrantsFile, JSON.stringify({ version: 1, grants: [...scriptGrants(), { agent, host, at: new Date().toISOString() }].slice(-500) }, null, 2) + '\n', 0o600)
+    control.audit({ at: new Date().toISOString(), event: 'script-granted', agent, host })
+  }
   /** One step the person holds (the policy's device items): refused unless they confirm; recorded either way. */
   async function held(kind, title, details, peer) {
     try {
@@ -1789,6 +1807,15 @@ async function start() {
                   ? await services.agentOpenLink(asked.url).catch(error => { console.warn(`services: agent open link: ${error.message}`); return undefined }) : undefined
                 const args = serviceLink ? { ...asked, url: serviceLink } : asked
                 if (serviceLink) message = { ...message, params: { ...message.params, arguments: args } }
+                // An Agent's script in the person's own browser (a world of its own there): its first on each site waits for the person.
+                if (calling && args.action === 'evaluate' && !browser?.agent) {
+                  let host
+                  try { host = new URL(sessionPages.get(`${id}:${args.session}`) ?? '').hostname } catch { host = undefined }
+                  if (!host) return refused(message, 'Open the page first (open), then run the script on it.')
+                  const agent = String(op?.assistant ?? control.peerName(peer.deviceId) ?? 'Agent').slice(0, 60)
+                  try { await allowScript(agent, host, browser?.name ?? id, String(args.code ?? '')) }
+                  catch (error) { return refused(message, `The script did not run: ${error.message}`) }
+                }
                 // Files of this computer into a page: only when its owner allows files, and only files the person here can read.
                 if (calling && args.action === 'upload') {
                   const checked = await checkUpload(args.files, { filesAllowed: settings.connectors?.computer?.files === true, readable: paths => asPerson('readable', paths, readableFiles) })
@@ -2110,7 +2137,14 @@ async function start() {
           ownerAllows(peer)
           const action = params?.action ?? 'list'
           if (action === 'list') return { browsers: agentBrowsers.list().map(({ id, name, brand, browser, title, running, createdAt }) => ({ id, name, brand, browser, title, running, createdAt })) }
-          if (action !== 'create') throw new RpcError('INVALID_ARGUMENT', 'link.browserProfiles takes action list or create')
+          if (action === 'devtools') {
+            // Playwright on this computer (the Agent's own): the Agent browser's DevTools endpoint on loopback.
+            let found
+            try { found = await agentBrowsers.devtools(params?.name, { restart: params?.restart === true }) } catch (error) { throw new RpcError(error.code ?? 'BROWSER_START_FAILED', error.message) }
+            control.audit({ at: new Date().toISOString(), event: 'agent-browser-devtools', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), browser: found.browser, restarted: found.restarted === true })
+            return { devtools: found }
+          }
+          if (action !== 'create') throw new RpcError('INVALID_ARGUMENT', 'link.browserProfiles takes action list, create or devtools')
           let created
           try { created = agentBrowsers.create({ name: params?.name, brand: params?.brand }) } catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
           control.audit({ at: new Date().toISOString(), event: 'agent-browser-created', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), browser: created.browser, name: created.name })
@@ -2636,7 +2670,7 @@ function signInThroughLinxiq({ renew = false } = {}) {
  * password here). Unset: an account named means password; else this computer's linxiq first, then a link.
  */
 function connectAuth() {
-  const value = option('--auth')
+  const value = option('--auth') ?? (option('--email') ? 'url' : undefined)
   if (value !== undefined && !['url', 'password'].includes(value)) fail('--auth 只能是 url（在浏览器里打开链接授权）或 password（在这里输入账号和密码）')
   return value ?? (option('--account') ? 'password' : undefined)
 }
@@ -2681,10 +2715,13 @@ async function connect() {
       console.log(`Signed in to ${server} as ${account}; controller "${name}".`)
       return
     }
+    const email = option('--email')
     try {
-      await link.signInWithBrowser({ onCode: request => {
+      await link.signInWithBrowser({ email, onCode: request => {
         const minutes = Math.max(1, Math.round((request.expiresAt - Date.now()) / 60_000))
-        console.log(`在任意一台设备的浏览器里打开下面的链接，登录灵栖账号，核对确认码后点“允许”：\n  ${request.verificationUrl}\n确认码：${request.code}（${minutes} 分钟内有效）\n正在等待确认…（Ctrl+C 取消）`)
+        console.log(request.emailed
+          ? `允许登录的链接已发到 ${email}（如果它是灵栖账号的邮箱）：在邮件里打开链接，核对确认码 ${request.code} 后点“允许”（${minutes} 分钟内有效）。\n没收到的话，也可以在任意浏览器打开：${request.verificationUrl}\n正在等待确认…（Ctrl+C 取消）`
+          : `在任意一台设备的浏览器里打开下面的链接，登录灵栖账号，核对确认码后点“允许”：\n  ${request.verificationUrl}\n确认码：${request.code}（${minutes} 分钟内有效）\n正在等待确认…（Ctrl+C 取消）`)
       } })
     } catch (error) { fail(browserSignInError(error)) }
     writeSettings({ ...settings, version: 1, controller: { server, name } })
@@ -3326,17 +3363,19 @@ else if (command === 'mcp') {
   const healed = run => sharedOr(healing_(run))
   // A sign-in the person allows in a browser, for an Agent signed in nowhere: one at a time, a new one once it ended.
   let browserSignIn = null
-  const signInHelp = async () => {
+  const signInHelp = async ({ email } = {}) => {
     if (readSettings()?.controller?.server) return 'This Agent is signed in to linxiq now: call link_devices again.'
-    if (!browserSignIn || browserSignIn.ended) {
+    // An email the Agent names (its person's account): a new request, its link mailed there.
+    const mailed = typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) ? email.trim() : undefined
+    if (!browserSignIn || browserSignIn.ended || (mailed && browserSignIn.email !== mailed)) {
       const settings = readSettings() ?? {}, local = readSettings(join(baseHome, 'settings.json')) ?? {}
       const server = new URL(settings.controller?.server || local.server || local.lastServer || process.env.LINXIQ_SERVER || DEFAULT_SERVER).origin
       const name = settings.controller?.name || `${hostname()}-${agentName ?? 'controller'}`
       await reachServer(server)
       const pending = new LinkController({ home, server, name, logger: quietLogger(), connectionSource: linkConnectionSource(agentName) })
-      const entry = { ended: false }
+      const entry = { ended: false, email: mailed }
       entry.request = new Promise((resolve, reject) => {
-        void (async () => { await pending.start(); await pending.signInWithBrowser({ onCode: resolve }) })()
+        void (async () => { await pending.start(); await pending.signInWithBrowser({ onCode: resolve, ...(mailed ? { email: mailed } : {}) }) })()
           .then(async () => { await pending.close().catch(() => {}); writeSettings({ ...(readSettings() ?? {}), version: 1, controller: { server, name } }) },
             async error => { reject(error); await pending.close().catch(() => {}) })
           .finally(() => { entry.ended = true })
@@ -3350,12 +3389,17 @@ else if (command === 'mcp') {
       return `This Agent is not signed in to linxiq yet, and a sign-in link could not be made (${browserSignInError(error)}). Ask the person to sign in linxiq on this computer, or to run this in a terminal: ${signIn} --auth password`
     }
     const minutes = Math.max(1, Math.round((request.expiresAt - Date.now()) / 60_000))
+    if (browserSignIn.email && request.emailed) return [
+      `This Agent is not signed in to linxiq yet. A link to allow it was emailed to ${browserSignIn.email} (if that is the person's linxiq account): tell them to open the email "灵栖：确认登录", check that the page shows the code ${request.code} and click 允许 (Allow). It works for ${minutes} minutes. Then call link_devices again.`,
+      `If it does not come, they can open this in any browser instead: ${request.verificationUrl}. Never ask for their password.`,
+    ].join('\n')
     return [
       'This Agent is not signed in to linxiq yet. Give the person this link and code exactly as they are:',
       `  ${request.verificationUrl}`,
       `  确认码 (code): ${request.code}`,
       `They open the link in any browser (a phone works too), sign in to linxiq, check that the page shows the same code and click 允许 (Allow). The link works for ${minutes} minutes. Then call link_devices again.`,
       `Never ask for their password. (They can also sign in linxiq on this computer, or run in a terminal: ${signIn} --auth password)`,
+      'Easier for them: ask for the email of their linxiq account and call link_devices with email; the link then comes to their mailbox and they allow it there.',
     ].join('\n')
   }
   // A computer this Agent added here in an earlier session: kept running from the start.

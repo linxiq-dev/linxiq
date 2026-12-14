@@ -118,11 +118,12 @@ const SSH_TOOL = { name: SSH,
     required: ['action'], additionalProperties: false } }
 const BROWSER_PROFILES = `${PREFIX}browser_profiles`
 const BROWSER_PROFILES_TOOL = { name: BROWSER_PROFILES,
-  description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Each has its own sign-ins (for example a second account of a site) and each Agent works in a window of its own there. list shows them; create makes a new one, named for what it is for (it is not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it. The first sign-in is the person\'s: use link_browser handoff, never ask for a password. Only the person removes an Agent browser (linxiq tray, 浏览器管理), as its sign-ins go with it. Create one only when your user wants a browser or account apart from theirs.',
+  description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Each has its own sign-ins (for example a second account of a site) and each Agent works in a window of its own there. list shows them; create makes a new one, named for what it is for (it is not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it. The first sign-in is the person\'s: use link_browser handoff, never ask for a password. Only the person removes an Agent browser (linxiq tray, 浏览器管理), as its sign-ins go with it. Create one only when your user wants a browser or account apart from theirs. devtools (name) gives the Agent browser\'s DevTools address on the computer you run on, for your own Playwright: chromium.connectOverCDP(url); it starts the browser with a debugging port on loopback (restart true when it runs without one: its windows close and open again). Playwright is fast and leaves automation traces that sites watching for bots see: use it on sites that do not watch, link_browser on the rest.',
   inputSchema: { type: 'object', properties: {
     device: { type: 'string', description: 'The computer (a name from link_devices)' },
-    action: { type: 'string', enum: ['list', 'create'] },
-    name: { type: 'string', description: 'For create: 1–24 characters, what it is for (小红书, 工作)' },
+    action: { type: 'string', enum: ['list', 'create', 'devtools'] },
+    name: { type: 'string', description: 'For create: 1–24 characters, what it is for (小红书, 工作). For devtools: the Agent browser (its name or title).' },
+    restart: { type: 'boolean', description: 'For devtools: start it again with a debugging port when it runs without one (its windows close and open again).' },
     brand: { type: 'string', enum: ['edge', 'chrome'], description: 'For create: Edge by default where it is installed (Chrome needs a one-time setup of about half a minute on that desktop)' } },
     required: ['device', 'action'], additionalProperties: false } }
 /**
@@ -397,7 +398,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     // declaration stays discoverable. Calls still check the selected host and grant.
     const card = catalog.tools.get(SHOW_CARD) ?? {tool: cardDefinition, devices: []}
     return [
-      { name: `${PREFIX}devices`, description: 'List the devices of the linxiq account and the connectors each offers: computer on a linxiq computer, and browser on each of its browsers with the linxiq extension, named <computer>/<browser> (example-pc/Edge). Pass a device name to the other link_* tools.', inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Look again now instead of using the list from the last 30 seconds.' } }, additionalProperties: false } },
+      { name: `${PREFIX}devices`, description: 'List the devices of the linxiq account and the connectors each offers: computer on a linxiq computer, and browser on each of its browsers with the linxiq extension, named <computer>/<browser> (example-pc/Edge). Pass a device name to the other link_* tools.', inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Look again now instead of using the list from the last 30 seconds.' }, email: { type: 'string', description: 'Only while this Agent is not signed in: the email of the person\'s linxiq account. The link to allow the sign-in is mailed there, and they allow it from their mailbox.' } }, additionalProperties: false } },
       ...(controller.assist ? [ASSIST_TOOL] : []),
       ...(controller.browserProfiles ? [BROWSER_PROFILES_TOOL] : []),
       ...(controller.conventions ? [CONVENTIONS_TOOL] : []),
@@ -659,7 +660,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       // A list that could not be fetched now is not "all offline": say why, and show the old list only as last seen.
       failure ??= lastError && Date.now() - catalog.at >= DISCOVERY_TTL_MS ? lastError : undefined
       // Not signed in: a link the person allows in a browser (main.mjs signInHelp), not an error to retry.
-      if (failure?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp) return { content: [{ type: 'text', text: await controller.signInHelp() }], isError: true }
+      if (failure?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp) return { content: [{ type: 'text', text: await controller.signInHelp({ email: args.email }) }], isError: true }
       if (failure) {
         const seen = devices.map(device => `${device.name} (${device.platform}): ${(device.describe?.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`)
         return { content: [{ type: 'text', text: `The device list could not be fetched now: ${failure.message}${seen.length ? `\nLast seen (whether they are online now is unknown):\n${seen.join('\n')}` : ''}` }], isError: true }
@@ -739,9 +740,19 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     if (name === BROWSER_PROFILES && controller.browserProfiles) {
       const { device, action, name: profileName, brand } = args
       if (typeof device !== 'string' || !device || device.includes('/')) return { content: [{ type: 'text', text: 'device is a computer of the account (link_devices lists them), not a browser' }], isError: true }
-      if (action !== 'list' && action !== 'create') return { content: [{ type: 'text', text: 'action is list or create' }], isError: true }
+      if (!['list', 'create', 'devtools'].includes(action)) return { content: [{ type: 'text', text: 'action is list, create or devtools' }], isError: true }
       const computer = await controller.resolve(device)
       await authorizeDevice?.(computer, signal)
+      if (action === 'devtools') {
+        // A loopback address: only a program on that computer reaches it, so only the computer this Agent runs on.
+        const here = await hereDevice(signal).catch(() => undefined)
+        if (!here || here.deviceId !== computer.deviceId) return { content: [{ type: 'text', text: `devtools gives an address on the computer itself: only an Agent running on ${computer.name} can use it. On another computer, use link_browser (evaluate runs scripts there).` }], isError: true }
+        const { devtools } = await controller.browserProfiles(computer.deviceId, { action, name: profileName, ...(args.restart === true ? { restart: true } : {}) })
+        catalog.at = 0
+        return { content: [{ type: 'text', text: [`${computer.name}/${devtools.title}: DevTools at ${devtools.url}${devtools.restarted ? ' (started again with a debugging port)' : ''}.`,
+          `Playwright on this computer: const browser = await chromium.connectOverCDP('${devtools.url}'); const context = browser.contexts()[0]; then context.newPage() or context.pages().`,
+          'Leave the browser open when done (browser.close() would quit it): disconnect by ending your script. Its sign-ins are the Agent browser\'s; never ask for passwords.'].join('\n') }] }
+      }
       const reply = await controller.browserProfiles(computer.deviceId, action === 'create' ? { action, name: profileName, ...(brand ? { brand } : {}) } : { action })
       catalog.at = 0
       const listed = action === 'create' ? [reply.created] : reply.browsers ?? []

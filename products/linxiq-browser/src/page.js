@@ -123,6 +123,43 @@ export async function snapshot(tabId, { offset, ref, withDoc = false } = {}) {
   return withDoc ? { text, doc } : text
 }
 
+/** At most this much of a script's result goes back (JSON). */
+const SCRIPT_RESULT_CHARS = 100_000
+/**
+ * A script of the Agent's in the tab's top page (the evaluate action): in a world of its own (`isolated`: it sees and
+ * changes the page's document, never the page's own scripts or their variables), or in the page's own (`page`: an
+ * Agent browser only, tool.js says). Its code is the body of an async function: `return` gives the result (anything
+ * JSON can hold). At most `timeoutMs` (30 s at most) → { result, type } or { error }.
+ */
+export async function evaluate(tabId, code, { world = 'isolated', timeoutMs = 10_000 } = {}) {
+  const ms = Math.min(Math.max(Number(timeoutMs) || 10_000, 100), 30_000)
+  return withDebugger(tabId, async send => {
+    let contextId
+    if (world === 'isolated') {
+      const { frameTree } = await send('Page.getFrameTree')
+      ;({ executionContextId: contextId } = await send('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'linxiq-script', grantUniveralAccess: false }))
+    }
+    const expression = `(async () => {\n${code}\n})()`
+    const started = Date.now()
+    let reply
+    try { reply = await send('Runtime.evaluate', { expression, ...(contextId ? { contextId } : {}), awaitPromise: true, returnByValue: true, timeout: ms, userGesture: false, silent: true }) }
+    catch (error) {
+      if (Date.now() - started >= ms - 50) return { error: `The script ran longer than ${ms} ms and was stopped (timeoutMs, at most 30000)` }
+      throw error
+    }
+    if (reply.exceptionDetails) {
+      const detail = reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text ?? 'the script threw'
+      return { error: String(detail).split('\n').slice(0, 4).join('\n').slice(0, 1000) }
+    }
+    const value = reply.result?.value
+    const type = reply.result?.type === 'object' && reply.result?.subtype ? reply.result.subtype : reply.result?.type
+    let text
+    try { text = JSON.stringify(value) } catch { text = undefined }
+    if (text !== undefined && text.length > SCRIPT_RESULT_CHARS) return { type, truncated: true, totalChars: text.length, result: text.slice(0, SCRIPT_RESULT_CHARS) }
+    return { type, ...(value !== undefined ? { result: value } : {}) }
+  })
+}
+
 /**
  * After an action: until the page stops changing (content.js quiet), at most `maxMs`. A page that does not answer (it
  * is being replaced by a navigation) is left to the caller, which waits for the next page.
