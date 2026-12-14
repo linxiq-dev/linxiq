@@ -245,7 +245,8 @@ export class AccountVault {
     const { publicKey } = await this.deviceKey(), name = String(this.name() ?? 'linxiq').slice(0, 128) || 'linxiq'
     await this.api('POST', '/api/v1/device/vault/handoff', { publicKey, name })
     const asked = { at: Date.now(), code: handoffCode(this.who, publicKey) }
-    this.writeLocal({ ...this.readLocal(), asked })
+    // A Mac's key is the Secure Enclave's: nothing was written here for it yet.
+    this.writeLocal({ ...(this.readLocal() ?? { version: 1, account: this.who }), asked })
     return asked
   }
   /**

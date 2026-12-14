@@ -507,3 +507,22 @@ test('the guard\'s install script checks a copy of linxiq.app in root\'s folder,
   assert.match(ran[1][1], /^do shell script "echo [A-Za-z0-9+/=]+ \| \/usr\/bin\/base64 -D \| \/bin\/sh" with administrator privileges with prompt "灵栖要"$/)
   await assert.rejects(asAdministrator('x', 'p', { exec: async () => { throw Object.assign(new Error('x'), { stderr: 'execution error: User canceled. (-128)' }) } }), { code: 'GUARD_CANCELLED' })
 })
+
+test('a Mac (its key in the Secure Enclave, nothing written here yet) asks for the key and takes it', async () => {
+  const { newDeviceKey, openWithDeviceKey } = await import('../products/linxiq-computer/vault-crypto.js')
+  const dir = mkdtempSync(join(tmpdir(), 'vault-'))
+  try {
+    const server = fakeServer('a long enough password')
+    const desk = computer(dir, 'desk', server)
+    await desk.enable('a long enough password')
+    await desk.update('notebook', () => ({ a: 1 }))
+    const enclave = newDeviceKey(), file = localKeeper({ home: join(dir, 'mac'), platform: 'linux' })
+    const keeper = { ...file, kind: 'secure-enclave', enclaveKey: async () => ({ publicKey: enclave.publicKey, open: async box => openWithDeviceKey(enclave.privateKey, box) }) }
+    const mac = new AccountVault({ file: vaultFile(join(dir, 'mac'), 'https://example.test', 'Alex@Example.test'), account: () => 'Alex@Example.test', name: () => 'mac', api: server.as('mac'), keeper })
+    const asked = await mac.askHandoff()
+    assert.equal(mac.readLocal()?.asked?.code, asked.code)
+    await desk.approveHandoff('mac', { password: 'a long enough password' })
+    assert.equal((await mac.status()).open, true)
+    assert.deepEqual((await mac.read('notebook')).value, { a: 1 })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
