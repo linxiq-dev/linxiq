@@ -199,6 +199,48 @@ test('only explicitly selected resources are refreshed and late resource request
   assert.doesNotMatch(JSON.stringify(ui.states), /private binding error/)
 })
 
+test('the native settings offers wake only after WeChat reports a hidden window and never forwards it on refresh or bind', async t => {
+  let hidden = true
+  const ui = page(t, (action, params) => {
+    if (action === 'status') return { ...empty, plugins: [enabled('wechat'), enabled('notes')] }
+    if (action === 'bind') return { ok:true }
+    if (action !== 'resources') return undefined
+    if (params.wake === true) {
+      assert.equal(params.id, 'wechat')
+      hidden = false
+      return { accounts:[], diagnostics:['APP_WINDOW_RESTORED'] }
+    }
+    return { accounts:[], diagnostics:hidden || params.id === 'notes' ? ['APP_HIDDEN'] : [] }
+  })
+  await ui.refresh()
+  await ui.act('resources', { id:'wechat', wake:true }, 1)
+  assert.equal(ui.results().at(-1).ok, false)
+  assert.deepEqual(actionCalls(ui), [])
+
+  await ui.act('resources', { id:'notes' }, 2)
+  assert.equal(ui.state().resources.notes.wakeAvailable, undefined)
+  await ui.act('resources', { id:'notes', wake:true }, 3)
+  await ui.act('resources', { id:'wechat', wake:false }, 4)
+  await ui.act('resources', { id:'wechat', wake:'true' }, 5)
+  await ui.act('resources', { id:'wechat' }, 6)
+  assert.equal(ui.state().resources.wechat.wakeAvailable, true)
+  await ui.refresh()
+  await ui.act('bind', { id:'wechat', resources:[] }, 7)
+  assert.equal(ui.state().resources.wechat.wakeAvailable, true)
+  await ui.act('resources', { id:'wechat', wake:true }, 8)
+  assert.equal(ui.state().resources.wechat.wakeAvailable, undefined)
+  assert.deepEqual(ui.state().resources.wechat.diagnostics, ['已恢复最小化的主窗口，请核对当前会话。'])
+  await ui.act('resources', { id:'wechat', wake:true }, 9)
+  assert.equal(ui.results().at(-1).ok, false)
+  assert.deepEqual(actionCalls(ui), [
+    { action:'resources', params:{ id:'notes' } },
+    { action:'resources', params:{ id:'wechat' } },
+    { action:'bind', params:{ id:'wechat', resources:[] } },
+    { action:'resources', params:{ id:'wechat' } },
+    { action:'resources', params:{ id:'wechat', wake:true } },
+  ])
+})
+
 test('a newer refresh takes precedence and peer failures preserve the other native data', async t => {
   let version = 'current'
   const slow = Promise.withResolvers()
@@ -327,4 +369,55 @@ test('settings visibly requests sign-in and resets its epoch when the owner chan
   assert.equal(ui.state().scopeEpoch, 1)
   assert.equal(ui.state().status.availabilityMessage, undefined)
   assert.doesNotMatch(JSON.stringify(ui.states), /private session unavailable/)
+})
+
+test('plugin settings actions inject peers and targets context, sanitize pages, and clear cache on disable', async t => {
+  const settingsCalls = []
+  let enabled = true
+  const ui = page(t, (action, params) => {
+    if (action === 'status') {
+      return {
+        ...empty,
+        plugins: [{ id: 'sample', title: '示例插件', version: '1.0.0', enabled, state: enabled ? 'ready' : 'disabled', settings: true, tools: [], events: ['entry.created'] }],
+        targets: [{ id: 'local-1', type: 'codex' }],
+      }
+    }
+    if (action === 'peers') return { items: [{ id: 'peer-1', name: 'Antigravity' }] }
+    if (action === 'settingsGet' || action === 'settingsSet') {
+      settingsCalls.push({ action, params })
+      return {
+        title: '示例设置',
+        subtitle: '插件自定义配置页',
+        notice: action === 'settingsSet' ? '已保存' : undefined,
+        actions: [{ id: 'refresh', label: '刷新', tone: 'secondary' }, { id: 'bad id with space', label: '跳过' }],
+        sections: [{
+          id: 'main',
+          title: '选项',
+          items: [
+            { kind: 'toggle', key: 'cap:write', label: '允许写入', value: action === 'settingsSet' ? params.change.value === true : false },
+            { kind: 'select', key: 'route:agent', label: '路由', value: 'peer:peer-1', options: [{ value: '', label: '关闭' }, { value: 'peer:peer-1', label: 'Antigravity' }] },
+            { kind: 'unknown_kind', key: 'drop', label: '忽略' },
+          ],
+        }],
+        sync: { bindings: [{ accountId: 'secret', resourceId: 'should-not-leak' }] },
+      }
+    }
+    if (action === 'disable') { enabled = false; return { ok: true } }
+  })
+  await ui.refresh()
+  await ui.act('settingsGet', { id: 'sample' }, 1)
+  assert.equal(settingsCalls[0].params.context.peers[0].id, 'peer-1')
+  assert.equal(settingsCalls[0].params.context.targets[0].id, 'local-1')
+  const pageState = ui.state().settings.sample
+  assert.equal(pageState.title, '示例设置')
+  assert.equal(pageState.actions.length, 1)
+  assert.equal(pageState.sections[0].items.length, 2)
+  assert.equal(pageState.sync, undefined)
+
+  await ui.act('settingsSet', { id: 'sample', change: { key: 'cap:write', value: true } }, 2)
+  assert.equal(ui.state().settings.sample.sections[0].items[0].value, true)
+  assert.equal(ui.state().settings.sample.notice, '已保存')
+
+  await ui.act('disable', { id: 'sample' }, 3)
+  assert.equal(ui.state().settings.sample, undefined)
 })

@@ -139,7 +139,7 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       if (!active() || scope() !== key || !allowed(d.peerId)) throw pluginOwnerError('PLUGIN_APPROVAL_STALE')
       // The local key helper displays these exact values. The Remote never receives a message body.
       const text = JSON.stringify({purpose:'linxiq.plugin.approval',version:1, ...d})
-      if (Buffer.byteLength(text) > 4096 || d.text.length > 600 || /[\p{Cc}\p{Cf}]/u.test(d.text.replace(/\n/g,''))) {
+      if (Buffer.byteLength(text) > 16384 || d.text.length > 4096 || /[\p{Cc}\p{Cf}]/u.test(d.text.replace(/\n/g,''))) {
         throw pluginOwnerError('PLUGIN_APPROVAL_TEXT')
       }
       try { await confirm(text) }

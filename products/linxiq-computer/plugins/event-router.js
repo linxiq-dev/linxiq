@@ -18,7 +18,8 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const id = value => typeof value === 'string' && value.length <= 256 && IDENTIFIER.test(value)
 const isPeer = targetId => targetId.startsWith('peer:')
-const validTarget = value => id(value) && (!isPeer(value) || id(value.slice(5)))
+const isDrop = targetId => targetId === 'drop'
+const validTarget = value => isDrop(value) || (id(value) && (!isPeer(value) || id(value.slice(5))))
 const validTime = value => Number.isSafeInteger(value) && value >= 0
 const boundedInt = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max
 
@@ -41,19 +42,23 @@ function normalizeEvent(value) {
 
 export function normalizeRule(value) {
   if (!value || typeof value !== 'object') return null
-  const { id: ruleId, pluginId, name, accountId, chatId, targetId, includeText, contains, senderId } = value
+  const { id: ruleId, pluginId, name, accountId, chatId, targetId, includeText, contains, senderId, fallback } = value
   if (![ruleId, pluginId, accountId, chatId].every(id) || !validTarget(targetId)) return null
   if (typeof name !== 'string' || !EVENT_NAME.test(name) || typeof includeText !== 'boolean') return null
   if (senderId !== undefined && !id(senderId)) return null
   if (contains !== undefined && (typeof contains !== 'string' || !contains.length || contains.length > 256)) return null
+  if (fallback !== undefined && typeof fallback !== 'boolean') return null
   const rule = { id: ruleId, pluginId, name, accountId, chatId, targetId, includeText }
   if (contains !== undefined) rule.contains = contains
   if (senderId !== undefined) rule.senderId = senderId
+  if (fallback === true) rule.fallback = true
   return Object.freeze(rule)
 }
 
 function matchesScope(rule, event) {
-  return rule.pluginId === event.pluginId && rule.name === event.name && rule.accountId === event.accountId && rule.chatId === event.chatId
+  return rule.pluginId === event.pluginId && rule.name === event.name &&
+    (rule.accountId === '*' || rule.accountId === event.accountId) &&
+    (rule.chatId === '*' || rule.chatId === event.chatId)
 }
 
 function matches(rule, event, fromPeer) {
@@ -166,7 +171,7 @@ export function createEventRouter({
       }
       for (const value of configured) {
         const rule = normalizeRule(value)
-        if (!rule || counts.get(rule.id) !== 1 || (!isPeer(rule.targetId) && typeof deliver !== 'function')) continue
+        if (!rule || counts.get(rule.id) !== 1 || (!isPeer(rule.targetId) && !isDrop(rule.targetId) && typeof deliver !== 'function')) continue
         try {
           if (isTargetAuthorized(rule.targetId, rule) === true) allowed.set(hash(rule), rule)
         } catch { /* Skip any target whose authorization cannot be checked. */ }
@@ -333,7 +338,10 @@ export function createEventRouter({
         if (timestamp > now + futureSkewMs || expiresAt <= now) return { accepted: false, reason: 'expired' }
         const key = hash([event.pluginId, event.accountId, event.chatId, event.name, event.eventId])
         if (candidate.receipts.some(receipt => receipt.key === key)) return { accepted: true, reason: 'duplicate', queued: 0 }
-        const routes = Array.from(access.allowed).filter(([, rule]) => matches(rule, event, fromPeer))
+        const matched = Array.from(access.allowed).filter(([, rule]) => matches(rule, event, fromPeer))
+        const direct = matched.filter(([, rule]) => rule.fallback !== true)
+        const effective = direct.length ? direct : matched
+        const routes = effective.filter(([, rule]) => !isDrop(rule.targetId))
         if (candidate.receipts.length >= maxReceipts || candidate.pending.length + routes.length > maxPending) return { accepted: false, reason: 'full' }
 
         candidate.receipts.push({ key, expiresAt })
@@ -342,7 +350,8 @@ export function createEventRouter({
             expiresAt, availableAt: now, attempts: 0, phase: 'queued' })
         }
         changed()
-        return routes.length ? { accepted: true, queued: routes.length } : { accepted: true, reason: 'unmatched', queued: 0 }
+        if (routes.length) return { accepted: true, queued: routes.length }
+        return { accepted: true, reason: effective.length ? 'dropped' : 'unmatched', queued: 0 }
       })
       if (result?.queued || storageError) schedule(0)
       return result ?? { accepted: false, reason: 'storage' }

@@ -51,6 +51,7 @@ function pluginStorage(directory, key, { publisher, usesLegacyPaths }, explicitC
 
 const isV2 = manifest => manifest?.manifestVersion === 2
 const hasResources = manifest => isV2(manifest) && manifest.resources === true
+const hasSettings = manifest => isV2(manifest) && manifest.settings === true
 const resourcesOf = (policy, key) => Object.hasOwn(policy.bindings, key) ? policy.bindings[key] : []
 const resourceKey = ({ accountId, resourceId }) => JSON.stringify([accountId, resourceId])
 const bindingFor = (policy, key, accountId, resourceId) => resourcesOf(policy, key).find(binding =>
@@ -64,6 +65,7 @@ const listenerScope = 'chats.read'
 const chatStateTools = new Set(['get_capabilities', 'list_chats', 'get_conversation_state'])
 const composerTools = Object.freeze({
   prepare_text: { scope:'message.prepare', effect:'read', prepares:'send_message' },
+  send_text_to: { scope:'message.prepare', effect:'read', prepares:'send_message' },
   send_message: { scope:'message.send', effect:'write', approval:'draft' },
   get_command_status: { scope:'message.status', effect:'read' },
 })
@@ -72,8 +74,13 @@ const addressFields = new Set(['account_id', 'resource_id', 'chat_id'])
 const driverPrefix = 'driver.'
 const executeScope = 'driver.execute'
 const executeTool = key => `${key}_execute_operation`
+const captureScope = 'driver.screen.capture'
 const snapshotDriverScopes = new Set(['driver.chat.current', 'driver.chat.sessions', 'driver.chat.info',
-  'driver.chat.message_by_hash', 'driver.history.list', 'driver.history.search_text'])
+  'driver.chat.message_by_hash', 'driver.history.list', 'driver.history.search_text',
+  'driver.db.messages', 'driver.db.message_get', 'driver.db.message_last', 'driver.db.chats'])
+const ocrAccount = accountId => accountId.startsWith('wechat-window:ocr-')
+const ocrResource = resourceId => resourceId.startsWith('wechat-visible-chat:ocr-')
+const ocrSnapshot = binding => binding?.readOnly === true && ocrAccount(binding.accountId) && ocrResource(binding.resourceId)
 const bindingReceives = (binding, name) => binding?.receiveEvents === true &&
   binding.kind !== composerKind && (!listenerKind(binding.kind) || listenerEvents[binding.kind] === name)
 
@@ -106,6 +113,7 @@ const ownerHints = Object.freeze({
   PLUGIN_INVALID_REVISION: '已安装的插件未通过校验。请从插件中心重新安装，然后重新绑定和授权。',
   PLUGIN_RESOURCE_BIND: '插件拒绝了会话绑定。请打开目标会话，重新检测后保存。',
   PLUGIN_RESOURCE_UNAVAILABLE: '暂时无法读取插件账号和会话，请打开对应应用后重新检测。',
+  PLUGIN_SETTINGS_UNAVAILABLE: '此插件不提供独立的配置页面，或当前尚未就绪。',
   PLUGIN_RESOURCE_STALE: '只能绑定当前插件发现的会话。请打开目标会话，重新检测后保存。',
   PLUGIN_BIND_FIRST: '请先绑定该账号的会话，再配置授权。',
   PLUGIN_RECEIVE_FIRST: '请先在「连接账号」中为目标会话勾选「接收事件」，再保存转发规则。',
@@ -116,6 +124,7 @@ const ownerHints = Object.freeze({
   PLUGIN_COMPOSER_EVENTS: '本人复核发送资源不接收事件。请在临时监听资源上配置转发。',
   PLUGIN_COMPOSER_RESELECT: '本人复核发送资源已变化。请重新检测，并勾选当前会话的发送资源。',
   PLUGIN_DRIVER_RESOURCE: '此能力需要符合权限要求的会话绑定。请打开目标会话并重新检测。',
+  PLUGIN_CAPTURE_REQUIRED: '快照的批准后执行权限须与截图权限一并授予。',
   PLUGIN_NO_ROLLBACK: '没有受信的历史版本可供回滚。请安装所需的已签名版本。',
   PLUGIN_SOURCE_CHANGED: '插件包在安装过程中发生变化。请重新选择并安装已签名的插件包。',
   PLUGIN_APPROVAL_STALE: '待审批操作已失效或权限已撤销。请刷新列表。',
@@ -128,6 +137,7 @@ const ownerHints = Object.freeze({
   OPERATION_UNAVAILABLE: '该操作已失效或已处理。请使用原操作编号核对结果。',
   APP_NOT_VISIBLE: '未检测到目标应用。请打开它的主窗口，再点「重新检测」。',
   APP_HIDDEN: '目标应用正在运行，但窗口不可见。请从托盘打开或还原主窗口，再重新检测。',
+  APP_WINDOW_RESTORED: '已恢复最小化的主窗口，请核对当前会话。',
   APP_SIGN_IN: '目标应用尚未登录。请在这台电脑本人登录，再重新检测。',
   APP_IDENTITY_UNAVAILABLE: '目标应用未提供可核验的账号身份。请确认已登录，打开本人资料后重新检测。',
   APP_NO_VERIFIABLE_RESOURCE: '当前界面没有可验证的会话。请打开要绑定的会话，让完整会话面板可见，再重新检测。',
@@ -136,6 +146,8 @@ const ownerHints = Object.freeze({
   APP_WINDOW_CHANGED: '目标窗口在检测时发生变化。请保持主窗口可见，稍后重新检测。',
   APP_DESKTOP_UNAVAILABLE: '无法读取当前桌面。请解锁系统，在实际运行目标应用的桌面打开灵栖后重试。',
   APP_ACCESSIBILITY_UNAVAILABLE: '目标应用的可访问性信息不可用。请使用受支持的桌面客户端，在主窗口重新检测。',
+  APP_ACCESSIBILITY_RECHECKED: '已通过 Windows 无障碍接口重新检测，目标应用仍仅提供窗口，无法核验原生账号。',
+  APP_ACCESSIBILITY_RECOVERED: '已重新检测到原生控件，请核对账号和会话后保存。',
   APP_WINDOW_READ_ONLY: '只检测到临时只读会话。切换或关闭窗口后会失效，无法接收事件、创建草稿或执行写操作。',
   APP_VISIBLE_SNAPSHOT: '当前屏快照仅识别这一屏的文字，无法用来监听或发送。勾选前请核对，窗口变化后需重新检测。本机文字识别可能有误。',
   APP_VISUAL_LISTENER: '可单独选择当前窗口的临时监听。切换聊天或窗口变化后，请重新检测；本机文字识别可能有误。',
@@ -273,10 +285,10 @@ export function checkPluginPolicy(input) {
   const targets = new Set(p.targets.map(t => t.id))
   check(targets.size === p.targets.length)
   p.rules = p.rules.map(value => {
-    check(obj(value) && Object.keys(value).every(field => ['id','pluginId','name','accountId','chatId','targetId','includeText','contains','senderId'].includes(field)),
+    check(obj(value) && Object.keys(value).every(field => ['id','pluginId','name','accountId','chatId','targetId','includeText','contains','senderId','fallback'].includes(field)),
       '事件规则含不支持的过滤条件')
     const r = normalizeRule(value)
-    check(r && pluginId(r.pluginId) && (targets.has(r.targetId) || r.targetId.startsWith('peer:')), '事件范围无效或目标未配置')
+    check(r && pluginId(r.pluginId) && (r.targetId === 'drop' || targets.has(r.targetId) || r.targetId.startsWith('peer:')), '事件范围无效或目标未配置')
     return r
   })
   check(new Set(p.rules.map(r => r.id)).size === p.rules.length &&
@@ -374,6 +386,19 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     return declaration.scope.startsWith(driverPrefix) || declaration.name === executeTool(key) ||
       declaration.prepares === executeTool(key) || declaration.name === `${key}_send_text_to`
   }
+  function readOnlyDriverTool(key, declaration, binding) {
+    const scope = declaration.scope
+    const operation = scope.slice(driverPrefix.length)
+    if (snapshotDriverScopes.has(scope)) {
+      return readTool(declaration) && declaration.name === `${key}_${operation.replaceAll('.', '_')}`
+    }
+    if (!ocrSnapshot(binding)) return false
+    if (scope === 'driver.screen.ocr') return readTool(declaration) && declaration.name === `${key}_screen_ocr`
+    if (scope === 'driver.artifact') return readTool(declaration) && declaration.name === `${key}_artifact`
+    if (scope === captureScope) return driverOperation(key, declaration) === 'screen.capture'
+    return scope === executeScope && declaration.name === executeTool(key) &&
+      declaration.effect === 'write' && declaration.approval === 'draft'
+  }
   function resourceAllows(item, tool, accountId, resourceId) {
     const declaration = item.manifest.tools.find(spec => spec.name === tool.name)
     if (!declaration || !validToolDeclaration(item, declaration)) return false
@@ -381,24 +406,23 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (!hasResources(item.manifest)) return !driver
     const binding = bindingFor(policy, item.manifest.id, accountId, resourceId)
     if (!binding) return false
-    if (driver) {
-      if (binding.readOnly) {
-        const operation = declaration.scope.slice(driverPrefix.length)
-        return snapshotDriverScopes.has(declaration.scope) && readTool(declaration) &&
-          declaration.name === `${item.manifest.id}_${operation.replaceAll('.', '_')}`
-      }
-      return !restrictedKind(binding.kind)
-    }
-    if (!binding.readOnly && !restrictedKind(binding.kind)) return true
-    return binding.readOnly ? readTool(declaration) : restrictedTool(binding.kind, item.manifest.id, declaration)
+    if (!binding.readOnly && (ocrAccount(accountId) || ocrResource(resourceId))) return false
+    if (restrictedKind(binding.kind)) return restrictedTool(binding.kind, item.manifest.id, declaration)
+    if (!binding.readOnly) return true
+    return driver ? readOnlyDriverTool(item.manifest.id, declaration, binding) : readTool(declaration)
   }
-  const receives = (settings, item, { accountId, chatId, name }) => !hasResources(item?.manifest) ||
+  const receives = (settings, item, { accountId, chatId, name }) => !hasResources(item?.manifest) || hasSettings(item?.manifest) ||
     bindingReceives(bindingFor(settings, item.manifest.id, accountId, chatId), name)
-  const instanceTools = (item, peer) => item.tools.filter(t => (t.effect !== 'write' || declaredWrite(item, t.name)) && policy.grants.some(g =>
-    g.peerId === peer && g.pluginId === item.manifest.id && resourceAllows(item, t, g.accountId, g.chatId) &&
-    (!g.expiresAt || Date.parse(g.expiresAt) > now()) && g.scopes.includes(t.scope) &&
-    (!isV2(item.manifest) || t.name !== executeTool(item.manifest.id) || item.manifest.tools.some(spec =>
-      g.scopes.includes(spec.scope) && driverOperation(item.manifest.id, spec)))))
+  const instanceTools = (item, peer) => {
+    if (hasSettings(item.manifest)) {
+      return item.state === 'ready' ? item.tools : []
+    }
+    return item.tools.filter(t => (t.effect !== 'write' || declaredWrite(item, t.name)) && policy.grants.some(g =>
+      g.peerId === peer && g.pluginId === item.manifest.id && resourceAllows(item, t, g.accountId, g.chatId) &&
+      (!g.expiresAt || Date.parse(g.expiresAt) > now()) && g.scopes.includes(t.scope) &&
+      (!isV2(item.manifest) || t.name !== executeTool(item.manifest.id) || item.manifest.tools.some(spec =>
+        g.scopes.includes(spec.scope) && driverOperation(item.manifest.id, spec) && resourceAllows(item, spec, g.accountId, g.chatId)))))
+  }
   const grantedScope = (item, peer, { accountId, resourceId }, scope) => policy.grants.some(g =>
     g.peerId === peer && g.pluginId === item.manifest.id && g.accountId === accountId && g.chatId === resourceId &&
     g.scopes.includes(scope) && (!g.expiresAt || Date.parse(g.expiresAt) > now()))
@@ -415,6 +439,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   function allowed(item, peer, name, args) {
     const tool = item?.tools.find(t => t.name === name)
     if (!available() || !item || instances.get(item.manifest.id) !== item || !tool || !id(peer)) return undefined
+    if (hasSettings(item.manifest)) {
+      if (item.state !== 'ready') return undefined
+      const address = callAddress(item, args) ?? { accountId: '*', resourceId: '*' }
+      return { tool, address, oauthDirect: true }
+    }
     const address = callAddress(item, args)
     if (!address || !resourceAllows(item, tool, address.accountId, address.resourceId)) return undefined
     const binding = hasResources(item.manifest) ? bindingFor(policy, item.manifest.id, address.accountId, address.resourceId) : undefined
@@ -422,6 +451,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       const extra = binding.kind === composerKind ? composerFields[tool.scope] : undefined
       if (!Object.keys(args).every(key => addressFields.has(key) || key === extra)) return undefined
     }
+    if (ocrSnapshot(binding) && tool.scope === 'driver.artifact') {
+      const extra = args.mode === 'read' ? ['mode', 'artifact_id', 'offset', 'limit'] : ['mode', 'artifact_id']
+      if (!['metadata', 'read'].includes(args.mode) || !Object.keys(args).every(key => addressFields.has(key) || extra.includes(key))) return undefined
+    }
+    if (ocrSnapshot(binding) && tool.scope === captureScope && !Object.keys(args).every(key => addressFields.has(key))) return undefined
     if (isV2(item.manifest) && tool.scope === 'driver.inspect' && !inspectAccess(item, peer, address, args)) return undefined
     return grantedScope(item, peer, address, tool.scope) ? { tool, address } : undefined
   }
@@ -429,7 +463,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (!isV2(item.manifest)) return event
     const address = resourceAddress(event.accountId, event.resourceId, event.chatId)
     if (!address) return null
-    if (hasResources(item.manifest)) {
+    if (hasResources(item.manifest) && !hasSettings(item.manifest)) {
       const binding = bindingFor(policy, item.manifest.id, address.accountId, address.resourceId)
       const timestamp = Date.parse(event.timestamp)
       if (!bindingReceives(binding, event.name) || !Number.isFinite(timestamp) || timestamp < (binding.receiveSince ?? item.startedAt)) return null
@@ -636,7 +670,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (!d.driver) return !isV2(item.manifest) || d.name !== executeTool(item.manifest.id)
     const source = item.manifest.tools.find(tool => tool.name === d.driver.name)
     return driverOperation(item.manifest.id, source) === d.driver.operation && source?.scope === d.driver.scope &&
-      grantedScope(item, d.peerId, access.address, d.driver.scope)
+      resourceAllows(item, source, access.address.accountId, access.address.resourceId) && grantedScope(item, d.peerId, access.address, d.driver.scope)
   }
   function getDraft(key) {
     expire()
@@ -698,14 +732,29 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     return toolText(status).content
   }
   async function invoke(item, peer, name, args, requestId, approvedDraft) {
-    const approved = !!approvedDraft
     const access = allowed(item, peer, name, args)
     check(access, denied)
-    const { tool, address } = access
+    const { tool, address, oauthDirect } = access
     const { accountId, resourceId } = address
     const key = item.manifest.id
     const declaration = item.manifest.tools.find(spec => spec.name === name)
     const auditMeta = { pluginId: key, peer: digest(peer), tool: name, resource: digest([accountId, resourceId]) }
+    if (oauthDirect) {
+      const began = revision
+      const signal = AbortSignal.any([item.stop.signal, policyLifetime.signal])
+      const callArgs = obj(args) ? (callAddress(item, args) ? resourceArgs(item, tool, args, address) : args) : {}
+      const result = await item.runner.call(name, callArgs, { caller: peer, approved: true, requestId, signal })
+      check(began === revision && allowed(item, peer, name, args), denied)
+      check(Buffer.byteLength(JSON.stringify(result)) <= 3_500_000, '响应过大，请缩小查询范围')
+      let content = result.content?.filter(c => c.type === 'text' && typeof c.text === 'string').map(c => ({ type: 'text', text: c.text })) ?? []
+      if (!content.length && result.structuredContent) {
+        content.push({ type: 'text', text: JSON.stringify(result.structuredContent) })
+      }
+      check(content.length > 0, '插件没有返回文本结果')
+      audit(tool.effect === 'write' ? 'write.returned' : 'tool.returned', { ...auditMeta, isError: !!result.isError })
+      return { content, ...(result.isError ? { isError: true } : {}) }
+    }
+    const approved = !!approvedDraft
     if (tool.effect === 'write') check(declaredWrite(item, name), denied)
     if (approved) check(draftAuthorized(item, approvedDraft), denied)
     if (tool.effect === 'write' && !approved) {
@@ -797,7 +846,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     expire()
     const plugins = [...instances.values()].map(({manifest,state,problem}) => ({
       id:manifest.id, version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id),
-      ...(isV2(manifest) && { manifestVersion:2, title:displayText(manifest.title, 160) || manifest.id, resources:hasResources(manifest) }),
+      ...(isV2(manifest) && { manifestVersion:2, title:displayText(manifest.title, 160) || manifest.id, resources:hasResources(manifest), ...(hasSettings(manifest) && { settings:true }) }),
       ...(problem && { problem:pluginOwnerHint(problem) }),
       tools:manifest.tools.map(({name,scope,effect,prepares}) => ({name,scope,effect,...(prepares && {prepares})})), events:manifest.events,
     }))
@@ -833,7 +882,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const draft = getDraft(key)
     return { ...publicDraft(draft), binding:draftBinding(draft) }
   }
-  async function discover(key) {
+  async function discover(key, wake = false) {
     const item = instances.get(key)
     if (unavailable.has(key)) throw pluginOwnerError(unavailable.get(key))
     check(hasResources(item?.manifest), '此插件没有可绑定的资源')
@@ -844,7 +893,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     }
     const began = revision
     let result
-    try { result = discoveredResources(await item.runner.resources()) }
+    try { result = discoveredResources(await (wake ? item.runner.resources({ wake:true }) : item.runner.resources())) }
     catch (cause) { result = { accounts: [], diagnostics: [pluginOwnerHint(cause?.code) ?? ownerHints.PLUGIN_RESOURCE_UNAVAILABLE] } }
     if (!available() || began !== revision || instances.get(key) !== item) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
     return { ...result, bindings }
@@ -865,7 +914,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       }
       if (!changed.every(binding => offered.has(resourceKey(binding)))) {
         const failure = diagnostics?.map(hint => hintCodeByText.get(hint))
-          .find(code => code && !['APP_VISIBLE_SNAPSHOT', 'APP_VISUAL_LISTENER', 'APP_WINDOW_READ_ONLY', 'APP_OWNER_COMPOSER'].includes(code))
+          .find(code => code && !['APP_VISIBLE_SNAPSHOT', 'APP_VISUAL_LISTENER', 'APP_WINDOW_READ_ONLY', 'APP_OWNER_COMPOSER',
+            'APP_ACCESSIBILITY_RECHECKED', 'APP_ACCESSIBILITY_RECOVERED', 'APP_WINDOW_RESTORED'].includes(code))
         throw pluginOwnerError(failure ?? 'PLUGIN_RESOURCE_STALE')
       }
     }
@@ -883,10 +933,81 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         ...(reason && { readOnly:true }), ...(kind && { kind }) }
     })
   }
+  function sanitizeSettingsContext(raw) {
+    const peers = Array.isArray(raw?.peers)
+      ? raw.peers.filter(p => obj(p) && id(p.id)).slice(0, 256).map(p => ({ id: p.id, name: displayText(p.name, 128) || p.id }))
+      : []
+    const targets = policy.targets.map(({ id: tid, type }) => ({ id: tid, type }))
+    return { peers, targets }
+  }
+  async function applyPluginSettingsSync(item, result) {
+    if (!obj(result?.sync)) return
+    const key = item.manifest.id
+    const next = structuredClone(policy)
+    if (Array.isArray(result.sync.bindings)) {
+      const bindings = checkedBindings(result.sync.bindings)
+      if (bindings.length) next.bindings[key] = bindings
+      else delete next.bindings[key]
+    }
+    if (Array.isArray(result.sync.routes)) {
+      const targetIds = new Set(next.targets.map(t => t.id))
+      next.rules = next.rules.filter(r => r.pluginId !== key)
+      for (const route of result.sync.routes.slice(0, 512)) {
+        if (!obj(route) || !id(route.id) || !item.manifest.events.includes(route.name)) continue
+        if (!id(route.accountId) || !id(route.chatId) || !id(route.targetId)) continue
+        if (route.targetId !== 'drop' && !route.targetId.startsWith('peer:') && !targetIds.has(route.targetId)) continue
+        next.rules.push({
+          id: route.id,
+          pluginId: key,
+          name: route.name,
+          accountId: route.accountId,
+          chatId: route.chatId,
+          targetId: route.targetId,
+          includeText: route.includeText === true,
+          ...(route.fallback === true && { fallback: true }),
+        })
+      }
+    }
+    await switchPolicy(next)
+  }
+  async function settingsPage(action, params) {
+    const key = params.id
+    const item = instances.get(key)
+    if (unavailable.has(key)) throw pluginOwnerError(unavailable.get(key))
+    if (!item || !hasSettings(item.manifest)) throw pluginOwnerError('PLUGIN_SETTINGS_UNAVAILABLE')
+    if (!available() || item.state !== 'ready') {
+      const reason = !available() ? 'PLUGIN_PAUSED' : item.problem ?? (item.state === 'disabled' ? 'PLUGIN_ENABLE_FIRST' : 'PLUGIN_STARTING')
+      throw pluginOwnerError(reason)
+    }
+    const context = sanitizeSettingsContext(params.context)
+    const began = revision
+    const result = action === 'settingsGet'
+      ? await item.runner.settingsGet(context)
+      : await item.runner.settingsSet(params.change, context)
+    if (!available() || began !== revision || instances.get(key) !== item) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
+    await applyPluginSettingsSync(item, result)
+    if (action === 'settingsSet' && typeof item.runner?.refreshTools === 'function') {
+      try {
+        const refreshed = await item.runner.refreshTools()
+        if (Array.isArray(refreshed) && instances.get(key) === item && item.state === 'ready') {
+          item.tools = refreshed
+        }
+      } catch { /* Keep previous tool snapshot if refresh races with shutdown. */ }
+    }
+    const { sync, ...page } = result
+    return page
+  }
   async function admin(action, params = {}) {
     check(!stopped && obj(params))
     if (action === 'status') return status()
-    if (action === 'resources') return discover(params.id)
+    if (action === 'resources') {
+      const wake = Object.hasOwn(params, 'wake')
+      if (wake) check(params.id === 'wechat' && params.wake === true, '唤醒请求无效')
+      return discover(params.id, wake)
+    }
+    if (action === 'settingsGet' || action === 'settingsSet') {
+      return serial(() => settingsPage(action, params))
+    }
     if (action === 'reject') {
       check(drafts.delete(params.id),'草稿已失效')
       audit('approval.refused', { id:params.id })
@@ -978,8 +1099,12 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
                 !item.manifest.tools.some(tool => tool.scope === scope && resourceAllows(item, tool, params.accountId, params.chatId)))) {
               throw pluginOwnerError('PLUGIN_DRIVER_RESOURCE')
             }
+            if (ocrSnapshot(binding) && params.scopes.includes(executeScope) && !params.scopes.includes(captureScope)) {
+              throw pluginOwnerError('PLUGIN_CAPTURE_REQUIRED')
+            }
             if (binding?.readOnly &&
-                !params.scopes.every(scope => item.manifest.tools.some(tool => tool.scope === scope && readTool(tool)))) {
+                !params.scopes.every(scope => item.manifest.tools.some(tool =>
+                  tool.scope === scope && resourceAllows(item, tool, params.accountId, params.chatId)))) {
               throw pluginOwnerError('APP_WINDOW_READ_ONLY')
             }
             if (restrictedKind(binding?.kind) && !restrictedScopes(item, binding.kind, params.scopes)) {

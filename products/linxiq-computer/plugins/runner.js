@@ -11,7 +11,7 @@ import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 import { LXP_MAX_BYTES, MAX_PACKAGE_ENTRIES, METADATA_BYTES, PACKAGE_BYTES, SIGNATURE_FILE, decodeLxp, lxpBlocks, packagePath } from './lxp.js'
 
 const LEGACY_PACKAGE_BYTES = 32 * 1024 * 1024
-const MAX_TOOLS = 128
+const MAX_TOOLS = 256
 const MAX_PENDING = 64
 const PLUGIN_ID = /^[a-z][a-z0-9-]{0,63}$/
 const KEY_ID = /^[A-Za-z0-9_-]{1,128}$/
@@ -49,13 +49,14 @@ function validateManifest(manifest) {
     throw new Error('Invalid plugin runtime or entry')
   }
   if (modern) {
-    const { platforms, title, resources } = manifest
+    const { platforms, title, resources, settings } = manifest
     if (!Array.isArray(platforms) || !platforms.length || platforms.some(platform => !PLATFORMS.has(platform)) ||
         new Set(platforms).size !== platforms.length || (extension === '.exe' && !platforms.every(platform => platform.startsWith('win32-')))) {
       throw new Error('Invalid plugin platform declarations')
     }
     if ((title !== undefined && (typeof title !== 'string' || !title.trim() || title.length > 128 || /[\u0000-\u001f]/.test(title))) ||
-        (resources !== undefined && typeof resources !== 'boolean')) throw new Error('Invalid plugin title or resources declaration')
+        (resources !== undefined && typeof resources !== 'boolean') ||
+        (settings !== undefined && typeof settings !== 'boolean')) throw new Error('Invalid plugin title, resources or settings declaration')
   }
   if (!Array.isArray(manifest.tools) || manifest.tools.length > MAX_TOOLS ||
       !manifest.tools.every(tool => object(tool) && matches(tool.name, NAME) && matches(tool.scope, NAME) &&
@@ -713,16 +714,7 @@ export function createPluginRunner({
     })
   }
 
-  async function discover(current) {
-    const initialized = await request(current, 'initialize', {
-      protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'linxiq-plugin-runner', version: '1' },
-    }, requestTimeoutMs)
-    if (!object(initialized) || !PROTOCOL_VERSIONS.has(initialized.protocolVersion) || !object(initialized.capabilities) ||
-        !object(initialized.serverInfo) || typeof initialized.serverInfo.name !== 'string' || typeof initialized.serverInfo.version !== 'string') {
-      throw fail('PLUGIN_PROTOCOL', 'Invalid plugin initialization response')
-    }
-    current.initialized = true
-    send(current, { method: 'notifications/initialized' })
+  async function listTools(current) {
     const tools = new Map(), cursors = new Set()
     let cursor
     do {
@@ -745,6 +737,19 @@ export function createPluginRunner({
       cursors.add(cursor)
     } while (cursor !== undefined)
     return tools
+  }
+
+  async function discover(current) {
+    const initialized = await request(current, 'initialize', {
+      protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'linxiq-plugin-runner', version: '1' },
+    }, requestTimeoutMs)
+    if (!object(initialized) || !PROTOCOL_VERSIONS.has(initialized.protocolVersion) || !object(initialized.capabilities) ||
+        !object(initialized.serverInfo) || typeof initialized.serverInfo.name !== 'string' || typeof initialized.serverInfo.version !== 'string') {
+      throw fail('PLUGIN_PROTOCOL', 'Invalid plugin initialization response')
+    }
+    current.initialized = true
+    send(current, { method: 'notifications/initialized' })
+    return listTools(current)
   }
 
   async function resourceRequest(current, method, params, options) {
@@ -824,10 +829,39 @@ export function createPluginRunner({
       const current = await startSession()
       return structuredClone([...current.tools.values()])
     },
-    async resources({ signal } = {}) {
-      if (!usesResources) throw fail('PLUGIN_RESOURCE_UNAVAILABLE', 'Plugin does not declare resource management')
+    async refreshTools({ signal } = {}) {
       if (signal?.aborted) throw cancelled()
-      return resourceRequest(await awaitSignal(startSession(), signal), 'plugins/resources', {}, { signal })
+      const current = await awaitSignal(startSession(), signal)
+      const tools = await listTools(current)
+      if (session !== current) throw fail('PLUGIN_UNAVAILABLE', 'Plugin session is unavailable')
+      current.tools = tools
+      const list = structuredClone([...current.tools.values()])
+      status('ready', { tools: list })
+      return list
+    },
+    async resources(options = {}) {
+      const { signal } = options
+      const wake = Object.hasOwn(options, 'wake') ? options.wake : false
+      if (!usesResources) throw fail('PLUGIN_RESOURCE_UNAVAILABLE', 'Plugin does not declare resource management')
+      if (typeof wake !== 'boolean' || wake && pluginId !== 'wechat') throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid plugin wake request')
+      if (signal?.aborted) throw cancelled()
+      return resourceRequest(await awaitSignal(startSession(), signal), 'plugins/resources', wake ? { wake:true } : {}, { signal })
+    },
+    async settingsGet(context = {}, { signal } = {}) {
+      if (manifest.manifestVersion !== 2 || manifest.settings !== true) {
+        throw fail('PLUGIN_SETTINGS_UNAVAILABLE', 'Plugin does not provide a settings page')
+      }
+      if (!object(context)) throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid plugin settings context')
+      if (signal?.aborted) throw cancelled()
+      return resourceRequest(await awaitSignal(startSession(), signal), 'plugins/settings.get', { context }, { signal })
+    },
+    async settingsSet(change = {}, context = {}, { signal } = {}) {
+      if (manifest.manifestVersion !== 2 || manifest.settings !== true) {
+        throw fail('PLUGIN_SETTINGS_UNAVAILABLE', 'Plugin does not provide a settings page')
+      }
+      if (!object(change) || !object(context)) throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid plugin settings update')
+      if (signal?.aborted) throw cancelled()
+      return resourceRequest(await awaitSignal(startSession(), signal), 'plugins/settings.set', { change, context }, { signal })
     },
     async bind(resources) {
       if (!usesResources) throw fail('PLUGIN_RESOURCE_UNAVAILABLE', 'Plugin does not declare resource management')

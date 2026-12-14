@@ -2904,6 +2904,15 @@ else if (command === 'mcp') {
       proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
       // Feedback to the linxiq team (feedback-tool.js), sent and read as this Agent.
       feedback: healed((link, method, path, body) => serverRequest(link, method, path, body)),
+      // Routed plugin events (events/next and events/ack on plugin:events) for real-time Agent wake-up.
+      pluginEvents: healed(async (link, deviceId, method, params, options) => {
+        try { return await link.mcp(deviceId, 'plugin:events', method, params, options) }
+        catch (error) {
+          if (!/Control socket failed|connection (?:closed|lost)|CONNECTION_(?:FAILED|CLOSED|LOST)|ECONNRESET/i.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) throw error
+          link.drop(deviceId)
+          return link.mcp(deviceId, 'plugin:events', method, params, options)
+        }
+      }),
       // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.
       here: async () => { const found = await hereComputer(await signedIn()); keepHere(); return found },
       // Not healed: a code that does not work is the user's to fix, not a lost sign-in of this Agent.

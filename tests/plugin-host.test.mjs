@@ -257,3 +257,64 @@ test('the owner can add narrowly typed targets without allowing arbitrary comman
     assert.equal((await host.status()).targets.length,1)
   } finally {await host.close()}
 })
+
+test('settingsSet dynamically refreshes exposed tools when a settings-enabled plugin toggles capabilities', async t => {
+  const f = setup(t)
+  const keys = generateKeyPairSync('ed25519')
+  const pub = keys.publicKey.export({ type: 'spki', format: 'pem' })
+  const dir = join(f.root, 'pkg-dyn')
+  mkdirSync(dir, { recursive: true })
+  const manifest = {
+    manifestVersion: 2,
+    id: 'dyn',
+    version: '1.0.0',
+    runtime: 'node',
+    platforms: [`${process.platform}-${process.arch}`],
+    entry: 'index.mjs',
+    title: 'Dynamic',
+    resources: true,
+    settings: true,
+    tools: [
+      { name: 'dyn_core', scope: 'dyn.core', effect: 'read' },
+      { name: 'dyn_extra', scope: 'dyn.extra', effect: 'read' },
+    ],
+    events: [],
+  }
+  writeFileSync(join(dir, 'plugin.json'), JSON.stringify(manifest))
+  writeFileSync(join(dir, 'index.mjs'), `
+    import { createInterface } from 'node:readline'
+    let extra = false
+    const out = value => process.stdout.write(JSON.stringify(value) + '\\n')
+    createInterface({ input: process.stdin }).on('line', line => {
+      const msg = JSON.parse(line)
+      if (msg.id === undefined) return
+      if (msg.method === 'initialize') return out({ jsonrpc:'2.0', id:msg.id, result:{ protocolVersion:'2025-06-18', capabilities:{ tools:{} }, serverInfo:{ name:'dyn', version:'1.0.0' } } })
+      if (msg.method === 'plugins/bind') return out({ jsonrpc:'2.0', id:msg.id, result:{ ok:true } })
+      if (msg.method === 'tools/list') {
+        const list = [{ name:'dyn_core', description:'core', inputSchema:{ type:'object', properties:{} } }]
+        if (extra) list.push({ name:'dyn_extra', description:'extra', inputSchema:{ type:'object', properties:{} } })
+        return out({ jsonrpc:'2.0', id:msg.id, result:{ tools: list } })
+      }
+      if (msg.method === 'plugins/settings.set') {
+        extra = !!msg.params?.change?.value
+        return out({ jsonrpc:'2.0', id:msg.id, result:{ title:'Dynamic', sections:[], sync:{ bindings:[], routes:[] } } })
+      }
+      out({ jsonrpc:'2.0', id:msg.id, result:{} })
+    })
+  `)
+  signPlugin(dir, 'test-key', keys.privateKey.export({ type: 'pkcs8', format: 'pem' }))
+  const host = createPluginHost({ directory: join(f.root, 'host-dyn'), builtinKeys: { 'test-key': pub } })
+  try {
+    await host.start()
+    await host.admin('install', { sourceDir: dir })
+    await host.admin('enable', { id: 'dyn' })
+    const before = (await host.rpc('agent', 'plugin:dyn', message('tools/list'))).result.tools.map(x => x.name)
+    assert.deepEqual(before, ['dyn_core'])
+    await host.admin('settingsSet', { id: 'dyn', change: { key: 'extra', value: true }, context: {} })
+    const after = (await host.rpc('agent', 'plugin:dyn', message('tools/list'))).result.tools.map(x => x.name)
+    assert.deepEqual(after, ['dyn_core', 'dyn_extra'])
+    await host.admin('settingsSet', { id: 'dyn', change: { key: 'extra', value: false }, context: {} })
+    const trimmed = (await host.rpc('agent', 'plugin:dyn', message('tools/list'))).result.tools.map(x => x.name)
+    assert.deepEqual(trimmed, ['dyn_core'])
+  } finally { await host.close() }
+})

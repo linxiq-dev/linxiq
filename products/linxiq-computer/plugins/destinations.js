@@ -46,12 +46,12 @@ function configuredDestinations(targets, rules, env) {
   for (const rule of rules) {
     const value = normalizeRule(rule)
     if (!value || ids.has(value.id)) throw new TypeError('Invalid or duplicate plugin routing rule')
-    if (!value.targetId.startsWith('peer:') && !byId.has(value.targetId)) throw new TypeError('Plugin routing rule references an unknown destination')
+    if (!value.targetId.startsWith('peer:') && value.targetId !== 'drop' && !byId.has(value.targetId)) throw new TypeError('Plugin routing rule references an unknown destination')
     ids.add(value.id)
     normalized.push(value)
   }
 
-  const referenced = Map.groupBy(normalized.filter(rule => !rule.targetId.startsWith('peer:')), rule => rule.targetId)
+  const referenced = Map.groupBy(normalized.filter(rule => !rule.targetId.startsWith('peer:') && rule.targetId !== 'drop'), rule => rule.targetId)
   const specifications = new Map()
   const ports = new Set()
   const mcpTokens = new Set()

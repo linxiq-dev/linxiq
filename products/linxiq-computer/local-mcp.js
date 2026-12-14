@@ -95,7 +95,25 @@ function conversationInfo(value) {
 const PREVIEW = 'link_preview'
 /** Remote assistance: connect once to someone else's computer with the code they gave (assist-client.js). */
 const ASSIST = 'link_assist'
-const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'devices', 'assist', 'browser_profiles', 'conventions', 'preview', 'feedback'])
+const PLUGIN_EVENTS = `${PREFIX}plugin_events`
+const PLUGIN_EVENTS_TOOL = {
+  name: PLUGIN_EVENTS,
+  description: 'Receive and acknowledge routed real-time plugin events (such as WeChat new messages and unread alerts) from a linxiq computer over the encrypted peer channel — works both locally and remotely without accessing local files. action="poll" (default) waits up to wait_ms (0–25000 ms) for the first event and drains up to limit (1–20) queued events with auto_ack=true by default. action="ack" confirms delivery_ids polled with auto_ack=false.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      device: { type: 'string', description: 'The computer name or device ID (from link_devices)' },
+      action: { type: 'string', enum: ['poll', 'ack'], description: 'poll (default): wait for and drain queued events; ack: manually confirm delivery_ids' },
+      wait_ms: { type: 'integer', minimum: 0, maximum: 25_000, description: 'For poll: long-poll wait in milliseconds for the first event (default 20000; 0 returns immediately)' },
+      limit: { type: 'integer', minimum: 1, maximum: 20, description: 'For poll: maximum events to drain in one call (default 10)' },
+      auto_ack: { type: 'boolean', description: 'For poll: automatically acknowledge delivered events (default true)' },
+      delivery_ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20, description: 'For ack: deliveryId strings returned by a prior poll' },
+    },
+    required: ['device'],
+    additionalProperties: false,
+  },
+}
+const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'devices', 'assist', 'browser_profiles', 'conventions', 'preview', 'feedback', 'plugin_events'])
 const ASSIST_TOOL = {
   name: ASSIST,
   description: [
@@ -403,6 +421,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       ...(controller.browserProfiles ? [BROWSER_PROFILES_TOOL] : []),
       ...(controller.conventions ? [CONVENTIONS_TOOL] : []),
       ...(controller.feedback ? [FEEDBACK_TOOL] : []),
+      ...(controller.pluginEvents ? [PLUGIN_EVENTS_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
         inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' } }, required: ['device'], additionalProperties: false } }] : []),
       ...[card].map(({ tool, devices }) => ({
@@ -533,6 +552,46 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       return { content: [{ type: 'text', text: `${text}${conventionsText}${jev ? `\n${jevLine()}` : ''}` }] }
     }
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
+    if (name === PLUGIN_EVENTS && controller.pluginEvents) {
+      const { device, action = 'poll', wait_ms, limit, auto_ack, delivery_ids } = args
+      if (typeof device !== 'string' || !device || device.includes('/')) {
+        return { content: [{ type: 'text', text: 'device must be a computer name or device ID (from link_devices), not a browser' }], isError: true }
+      }
+      if (action !== 'poll' && action !== 'ack') {
+        return { content: [{ type: 'text', text: 'action must be "poll" or "ack"' }], isError: true }
+      }
+      const computer = await controller.resolve(device)
+      await authorizeDevice?.(computer, signal)
+      if (action === 'ack') {
+        if (!Array.isArray(delivery_ids) || !delivery_ids.length || delivery_ids.length > 20 || delivery_ids.some(id => typeof id !== 'string' || !id)) {
+          return { content: [{ type: 'text', text: 'delivery_ids must be a non-empty array of up to 20 deliveryId strings' }], isError: true }
+        }
+        const acknowledged = [], failed = []
+        for (const deliveryId of delivery_ids) {
+          signal.throwIfAborted()
+          const reply = await controller.pluginEvents(computer.deviceId, 'events/ack', { deliveryId }, { signal })
+          if (reply?.accepted === true) acknowledged.push(deliveryId)
+          else failed.push(deliveryId)
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ device: computer.name, device_id: computer.deviceId, acknowledged, failed, total: delivery_ids.length }) }] }
+      }
+      const waitMs = Number.isInteger(wait_ms) ? Math.max(0, Math.min(25_000, wait_ms)) : 20_000
+      const maxItems = Number.isInteger(limit) ? Math.max(1, Math.min(20, limit)) : 10
+      const shouldAck = auto_ack !== false
+      const events = []
+      for (let i = 0; i < maxItems; i++) {
+        signal.throwIfAborted()
+        const delivery = await controller.pluginEvents(computer.deviceId, 'events/next', { waitMs: i === 0 ? waitMs : 0 }, { signal })
+        if (!delivery || delivery.idle === true || typeof delivery.deliveryId !== 'string' || !delivery.event) break
+        let acked = false
+        if (shouldAck) {
+          const reply = await controller.pluginEvents(computer.deviceId, 'events/ack', { deliveryId: delivery.deliveryId }, { signal })
+          acked = reply?.accepted === true
+        }
+        events.push({ deliveryId: delivery.deliveryId, acked, event: delivery.event })
+      }
+      return { content: [{ type: 'text', text: JSON.stringify({ device: computer.name, device_id: computer.deviceId, idle: events.length === 0, count: events.length, events }) }] }
+    }
     if (name === CONVENTIONS && controller.conventions) {
       const { action, scope, text, id, remove, reason } = args
       if (action !== 'read' && action !== 'propose') return { content: [{ type: 'text', text: 'action is read or propose' }], isError: true }

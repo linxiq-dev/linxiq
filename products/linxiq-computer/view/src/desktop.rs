@@ -2000,22 +2000,13 @@ mod ui_preview {
     #[test]
     #[ignore = "writes images for reviewing the look; set LINXIQ_UI_PREVIEW"]
     fn native_plugins_preview() {
-        for (mode, w,h,dark) in [
-            ("install",760.,480.,false),
-            ("library",760.,480.,false),
-            ("connect",860.,634.,false),
-            ("snapshot",860.,570.,false),
-            ("snapshot",560.,620.,true),
-            ("grant",760.,620.,false),
-            ("events",760.,636.,false),
-            ("targets",760.,480.,false),
-            ("approval",760.,500.,true),
-            ("library",560.,400.,true),
-            ("install",560.,400.,true),
-            ("connect",560.,580.,true),
-            ("grant",560.,620.,true),
-            ("events",560.,640.,true),
-            ("targets",560.,480.,true)
+        for (mode, w, h, dark) in [
+            ("install", 760., 480., false),
+            ("library", 760., 480., false),
+            ("settings", 860., 760., false),
+            ("install", 560., 440., true),
+            ("library", 560., 440., true),
+            ("settings", 560., 760., true),
         ] {
             render_with(&format!("settings-{mode}"),"plugins",dark,egui::vec2(w,h), |desktop| {
                 desktop.state["plugins"] = json!(true);

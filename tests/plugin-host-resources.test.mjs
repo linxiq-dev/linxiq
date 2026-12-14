@@ -25,7 +25,7 @@ const decode = response => JSON.parse(response.result.content[0].text)
 async function fake(t, definition = manifest) {
   const directory = await mkdtemp(join(tmpdir(), 'linxiq-plugin-resources-'))
   const configFile = join(directory, 'initial.json')
-  await writeFile(configFile, JSON.stringify({ trustedKeys: { local: 'owner', overlap: 'incorrect' }, enabled: [pluginId] }))
+  await writeFile(configFile, JSON.stringify({ trustedKeys: { local: 'owner', overlap: 'incorrect' }, enabled: [definition.id] }))
   const tools = definition.tools.map((tool, index) => ({ ...tool, inputSchema: {
     type: 'object', properties: { [index === 0 || tool.name === 'sample_execute_operation' ? 'chat_id' : 'resource_id']: { type: 'string' } },
   } }))
@@ -60,7 +60,9 @@ async function fake(t, definition = manifest) {
           await state.checkBindings?.(resources)
           return { ok: true }
         },
-        resources: async () => {
+        resources: async options => {
+          const response = state.onResources?.(options)
+          if (response) return response
           if (state.discoverFails) throw new Error('private backend error')
           if (state.resources) return state.resources
           const resource = { id: 'shared-id', label: '示例\u202e会话', kind: 'room', secret: 'hidden' }
@@ -80,6 +82,16 @@ async function fake(t, definition = manifest) {
           }
           return { structuredContent: { ok: true } }
         },
+        settingsGet: async context => {
+          state.settingsCalls ??= []
+          state.settingsCalls.push({ kind: 'get', context })
+          return state.onSettingsGet ? state.onSettingsGet(context) : { title: '设置', sections: [] }
+        },
+        settingsSet: async (change, context) => {
+          state.settingsCalls ??= []
+          state.settingsCalls.push({ kind: 'set', change, context })
+          return state.onSettingsSet ? state.onSettingsSet(change, context) : { title: '设置', sections: [] }
+        },
       }
     },
   })
@@ -89,10 +101,10 @@ async function fake(t, definition = manifest) {
   await host.admin('configure', { file: configFile })
   const admin = (name, args) => host.admin(name, args)
   const read = (args = {}, peer = 'agent') => call('lookup', args, peer)
-  const call = (tool, args = {}, peer = 'agent') => host.rpc(peer, 'plugin:sample', msg('tools/call', { name: 'sample_' + tool, arguments: args }))
+  const call = (tool, args = {}, peer = 'agent') => host.rpc(peer, `plugin:${definition.id}`, msg('tools/call', { name: `${definition.id}_${tool}`, arguments: args }))
   const poll = () => host.rpc('agent', 'plugin:events', msg('events/next', {}))
   return { state, directory, admin, read, call, poll, preview: id => host.preview(id), commit: value => host.commit(value),
-    remote: (...args) => host.rpc('agent', 'plugin:sample', msg(...args)),
+    remote: (...args) => host.rpc('agent', `plugin:${definition.id}`, msg(...args)),
     events: (...args) => host.rpc('agent', 'plugin:events', msg(...args)),
     policyStamp: () => host.policyStamp(),
     describes: peer => host.description(peer),
@@ -103,6 +115,40 @@ async function fake(t, definition = manifest) {
     async restart() { await host.close(); host = create(); await host.start() },
   }
 }
+
+test('only an explicit owner resource request wakes WeChat and binding discovery remains passive', async t => {
+  const key = 'wechat'
+  const { state, admin, remote } = await fake(t, { ...manifest, id:key,
+    tools:[{ name:'wechat_lookup', effect:'read', scope:'read' }] })
+  const calls = []
+  state.onResources = options => {
+    calls.push(options)
+    return { accounts:[{ id:a.accountId, resources:[{ id:a.resourceId }] }],
+      diagnostics:[options?.wake === true ? 'APP_WINDOW_RESTORED' : 'APP_HIDDEN'] }
+  }
+  assert.deepEqual((await admin('resources', { id:key })).diagnostics, [pluginOwnerHint('APP_HIDDEN')])
+  const inherited = Object.assign(Object.create({ wake:true }), { id:key })
+  assert.deepEqual((await admin('resources', inherited)).diagnostics, [pluginOwnerHint('APP_HIDDEN')])
+  for (const params of [{ id:key, wake:'true' }, { id:key, wake:false }, { id:'sample', wake:true }]) {
+    await assert.rejects(admin('resources', params), /唤醒请求无效/)
+  }
+  const restored = await admin('resources', { id:key, wake:true })
+  assert.deepEqual(restored.diagnostics, ['已恢复最小化的主窗口，请核对当前会话。'])
+  await admin('bind', { id:key, resources:[a] })
+  await admin('grant', { ...grant, pluginId:key, scopes:['read'] })
+  await assert.rejects(remote('plugins/resources', { wake:true }))
+  const forced = await remote('tools/call', { name:'plugins/resources', arguments:{ wake:true } })
+  assert.equal(forced.result.isError, true)
+  assert.deepEqual(calls, [undefined, undefined, { wake:true }, undefined])
+})
+
+test('wake cannot start a legacy or non-resource plug-in discovery', async t => {
+  for (const def of [{ manifestVersion:1, resources:true }, { manifestVersion:2, resources:false }]) {
+    const { state, admin } = await fake(t, { ...manifest, ...def, id:'wechat', tools:[] })
+    state.onResources = () => assert.fail('a plug-in without a V2 resource declaration was called')
+    await assert.rejects(admin('resources', { id:'wechat', wake:true }), /没有可绑定的资源/)
+  }
+})
 
 test('V2 resource discovery is allowlisted and owner binding is scoped to the exact account and resource', async t => {
   const { state, admin, read, remote, describes, directory, restart } = await fake(t)
@@ -262,7 +308,8 @@ const composerManifest = {
   ],
 }
 const recallScope = 'driver.message.recall', removeScope = 'driver.message.delete'
-const snapshotReads = ['chat.current', 'chat.sessions', 'chat.info', 'chat.message_by_hash', 'history.list', 'history.search_text']
+const snapshotReads = ['chat.current', 'chat.sessions', 'chat.info', 'chat.message_by_hash', 'history.list', 'history.search_text',
+  'db.messages', 'db.message_get', 'db.message_last', 'db.chats']
 const driverManifest = { ...composerManifest, tools:[...composerManifest.tools,
   ...snapshotReads.map(operation => ({ name:`sample_${operation.replaceAll('.', '_')}`, scope:`driver.${operation}`, effect:'read' })),
   { name:'sample_message_recall', scope:recallScope, effect:'read', prepares:'sample_execute_operation' },
@@ -270,6 +317,8 @@ const driverManifest = { ...composerManifest, tools:[...composerManifest.tools,
   { name:'sample_execute_operation', scope:'driver.execute', effect:'write', approval:'draft' },
   { name:'sample_driver_inspect', scope:'driver.inspect', effect:'read' },
   { name:'sample_artifact', scope:'driver.artifact', effect:'read' },
+  { name:'sample_screen_ocr', scope:'driver.screen.ocr', effect:'read' },
+  { name:'sample_screen_capture', scope:'driver.screen.capture', effect:'read', prepares:'sample_execute_operation' },
   { name:'sample_profile_file', scope:'driver.profile.file', effect:'read' },
   { name:'sample_wrong_pin', scope:'driver.conversation.pin', effect:'read', prepares:'sample_execute_operation' },
   { name:'sample_wrong_write', scope:'driver.conversation.lock', effect:'write', approval:'draft' },
@@ -374,7 +423,7 @@ test('driver approvals reject malformed declarations and unsafe previews and req
   assert.equal(state.calls.filter(item => item.name === 'sample_execute_operation').length, 0)
 })
 
-test('the direct text prepare tool keeps the text draft contract and cannot borrow composer access', async t => {
+test('the direct text prepare alias keeps the text draft contract and the composer restrictions', async t => {
   const { state, admin, call, preview } = await fake(t, driverManifest)
   const standard = addresses(a.resourceId)
   state.resources = { accounts:[visualAccount([
@@ -383,8 +432,16 @@ test('the direct text prepare tool keeps the text draft contract and cannot borr
   await admin('bind', { id:pluginId, resources:[itemBinding(a.resourceId, false), itemBinding('composer', false)] })
   await admin('grant', { ...grant, scopes:['message.prepare', 'message.send'] })
   await admin('grant', { ...grant, chatId:'composer', scopes:['message.prepare', 'message.send'] })
-  state.reply = (name, args) => name === 'sample_send_text_to' ? { structuredContent:{ operation_id:'direct-text', ...args } } : undefined
-  assert.equal((await call('send_text_to', { ...addresses('composer'), text:'test' })).result.isError, true)
+  state.reply = (name, args) => name === 'sample_send_text_to'
+    ? { structuredContent:{ operation_id:`direct-text-${args.resource_id}`, ...args } } : undefined
+  await assert.rejects(admin('grant', { ...grant, chatId:'composer', scopes:['message.prepare', 'driver.screen.capture'] }),
+    { code:'PLUGIN_DRIVER_RESOURCE' })
+  assert.equal((await call('send_text_to', { ...addresses('composer'), text:'test', target:'wrong-conversation' })).result.isError, true)
+  assert.equal((await call('alternate_send', { ...addresses('composer'), operation_id:'direct-text-composer' })).result.isError, true)
+  const composed = decode(await call('send_text_to', { ...addresses('composer'), text:'fixture confirmation' }))
+  assert.equal((await call('send_message', { ...standard, operation_id:composed.operation_id })).result.isError, true)
+  assert.equal(decode(await call('send_message', { ...addresses('composer'), operation_id:composed.operation_id })).status, 'pending_approval')
+  assert.equal(preview(composed.operation_id).text, 'fixture confirmation')
   const drafted = decode(await call('send_text_to', { ...standard, text:'synthetic note' }))
   const submitted = decode(await call('send_message', { ...standard, operation_id:drafted.operation_id }))
   assert.equal(submitted.status, 'pending_approval')
@@ -461,11 +518,11 @@ test('status returns driver output only while the original signed operation rema
   await assert.rejects(call('get_command_status', args))
 })
 
-test('snapshot driver grants expose only the six signed reads and cannot share artifact or inspection scope', async t => {
+test('ordinary temporary window grants expose only the ten signed driver reads', async t => {
   const { state, admin, call, describes } = await fake(t, driverManifest)
   state.resources = { accounts:[visualAccount([visualResource(a.resourceId, 'visible_snapshot'), visualResource('ordinary', 'group')])] }
   await admin('bind', { id:pluginId, resources:[itemBinding(a.resourceId, false), itemBinding('ordinary', false)] })
-  for (const scope of ['driver.inspect', 'driver.artifact', 'driver.profile.file', recallScope, 'driver.execute']) {
+  for (const scope of ['driver.inspect', 'driver.artifact', 'driver.profile.file', recallScope, 'driver.execute', 'driver.screen.capture', 'driver.screen.ocr']) {
     await assert.rejects(admin('grant', { ...grant, scopes:[scope] }), { code:'PLUGIN_DRIVER_RESOURCE' })
   }
   await admin('grant', { ...grant, scopes:snapshotReads.map(operation => `driver.${operation}`) })
@@ -489,6 +546,91 @@ test('a nominal snapshot read that prepares an operation cannot be granted to a 
   state.resources = { accounts:[visualAccount([visualResource(a.resourceId, 'visible_snapshot')])] }
   await admin('bind', { id:pluginId, resources:[itemBinding(a.resourceId, false)] })
   await assert.rejects(admin('grant', { ...grant, scopes:['driver.chat.info'] }), { code:'PLUGIN_DRIVER_RESOURCE' })
+})
+
+test('an OCR snapshot can independently read and OCR approved artifacts and execute only an approved capture', async t => {
+  const { state, admin, call, describes, preview, commit, restart } = await fake(t, driverManifest)
+  const accountId = 'wechat-window:ocr-fixture-account'
+  const resourceId = 'wechat-visible-chat:ocr-fixture-chat'
+  const addr = { account_id:accountId, resource_id:resourceId }
+  const binding = { accountId, resourceId, receiveEvents:false }
+  const base = { ...grant, accountId, chatId:resourceId }
+  const reads = ['driver.screen.ocr', 'driver.artifact', 'message.status']
+  const capture = ['driver.screen.capture', 'driver.execute']
+  state.resources = { accounts:[{ id:accountId, status:'window_read_only', resources:[visualResource(resourceId, 'visible_snapshot')] }] }
+  await admin('bind', { id:pluginId, resources:[binding] })
+  await assert.rejects(admin('grant', { ...base, scopes:['driver.execute'] }), { code:'PLUGIN_CAPTURE_REQUIRED' })
+  for (const scope of [recallScope, 'driver.profile.file', 'driver.inspect']) {
+    await assert.rejects(admin('grant', { ...base, scopes:[scope] }), { code:'PLUGIN_DRIVER_RESOURCE' })
+  }
+  await admin('grant', { ...base, scopes:reads })
+  assert.deepEqual(new Set(describes('agent')[0].tools), new Set(['sample_screen_ocr', 'sample_artifact', 'sample_get_command_status']))
+  const artifact = 'art_' + 'a'.repeat(64)
+  assert.equal(decode(await call('screen_ocr', { ...addr, artifact_ids:[artifact] })).ok, true)
+  assert.equal(decode(await call('artifact', { ...addr, mode:'metadata', artifact_id:artifact })).ok, true)
+  assert.equal(decode(await call('artifact', { ...addr, mode:'read', artifact_id:artifact, offset:0 })).ok, true)
+  const observed = state.calls.length
+  assert.equal((await call('artifact', { ...addr, mode:'import', data_base64:'Zml4dHVyZQ==' })).result.isError, true)
+  assert.equal((await call('artifact', { ...addr, mode:'read', artifact_id:artifact, path:'unauthorized' })).result.isError, true)
+  assert.equal((await call('screen_capture', addr)).result.isError, true)
+  assert.equal(state.calls.length, observed)
+
+  await admin('grant', { ...base, scopes:[...reads, ...capture] })
+  assert.ok(describes('agent')[0].tools.includes('sample_execute_operation'))
+  await restart()
+  assert.deepEqual(state.startBindings.at(-1), [binding], 'runner binding contract remains three fields')
+  assert.equal((await call('execute_operation', { ...addr, operation_id:'never-approved' })).result.isError, true)
+  assert.equal((await call('screen_capture', { ...addr, area:'outside-chat' })).result.isError, true)
+  const receipt = { operation_id:'capture-receipt', status:'verified', no_resend:true }
+  const output = { operation:'screen.capture', artifact_id:artifact }
+  state.reply = (name, args) => {
+    if (name === 'sample_screen_capture') return { structuredContent:{ operation_id:receipt.operation_id,
+      account_id:args.account_id, chat_id:args.resource_id, operation:'screen.capture', text:'保存已核对会话的可见消息区域截图。' } }
+    if (['sample_execute_operation', 'sample_get_command_status'].includes(name)) {
+      return { structuredContent:{ ...receipt, driver_output:output } }
+    }
+  }
+  const draft = decode(await call('screen_capture', addr))
+  const executor = { ...addr, operation_id:draft.operation_id }
+  assert.equal(decode(await call('execute_operation', executor)).status, 'pending_approval')
+  assert.equal(state.calls.filter(item => item.name === 'sample_execute_operation').length, 0)
+  const pending = preview(draft.operation_id)
+  assert.equal(pending.operation, 'screen.capture')
+  assert.equal((await commit(pending)).approvalStatus, 'verified')
+  assert.deepEqual(state.calls.at(-1), { name:'sample_execute_operation', approved:true,
+    args:{ account_id:accountId, chat_id:resourceId, operation_id:receipt.operation_id } })
+  await assert.rejects(commit(pending), { code:'PLUGIN_APPROVAL_STALE' })
+  assert.deepEqual(decode(await call('get_command_status', executor)), { ...receipt, driver_output:output })
+  await admin('grant', { ...base, scopes:reads })
+  assert.deepEqual(decode(await call('get_command_status', executor)), receipt)
+  assert.equal((await call('execute_operation', executor)).result.isError, true)
+  await admin('bind', { id:pluginId, resources:[] })
+  await assert.rejects(call('get_command_status', executor))
+})
+
+test('OCR-only grants require both prefixes and read-only discovery, and accessibility hints are informational', async t => {
+  const { state, admin } = await fake(t, driverManifest)
+  const accountId = 'wechat-window:ocr-account'
+  const ocrId = 'wechat-visible-chat:ocr-resource'
+  const eligible = (accountId, resourceId) => ({ accountId, resourceId, receiveEvents:false })
+  const wrongAccount = eligible('other-window', ocrId)
+  const wrongResource = eligible(accountId, 'other-resource')
+  const wrongKind = eligible(accountId, ocrId)
+  state.resources = { accounts:[
+    { id:'other-window', status:'window_read_only', resources:[visualResource(ocrId, 'visible_snapshot')] },
+    { id:accountId, status:'online', resources:[visualResource('other-resource', 'visible_snapshot'), visualResource(ocrId, 'group')] },
+  ], diagnostics:['APP_ACCESSIBILITY_RECHECKED', 'APP_ACCESSIBILITY_RECOVERED'] }
+  const found = await admin('resources', { id:pluginId })
+  for (const code of ['APP_ACCESSIBILITY_RECHECKED', 'APP_ACCESSIBILITY_RECOVERED']) {
+    assert.ok(found.diagnostics.includes(pluginOwnerHint(code)))
+  }
+  await assert.rejects(admin('bind', { id:pluginId, resources:[eligible('missing-window', 'missing-chat')] }), { code:'PLUGIN_RESOURCE_STALE' })
+  await admin('bind', { id:pluginId, resources:[wrongAccount, wrongResource, wrongKind] })
+  for (const { accountId, resourceId } of [wrongAccount, wrongResource, wrongKind]) {
+    for (const scopes of [['driver.screen.ocr'], ['driver.artifact'], ['driver.screen.capture', 'driver.execute']]) {
+      await assert.rejects(admin('grant', { ...grant, accountId, chatId:resourceId, scopes }), { code:'PLUGIN_DRIVER_RESOURCE' })
+    }
+  }
 })
 
 test('temporary listener bindings relay only their selected events and permit only signed chat-state calls', async t => {
@@ -947,4 +1089,56 @@ test('live binding, grants, targets and routes retain the native-style ephemeral
   await host.admin('bind', { id: 'ephemeral', resources: [] })
   assert.deepEqual(await list(), resource)
   await assert.rejects(issue('ephemeral', addr))
+})
+
+test('settings-enabled plugins work directly under OAuth without grants or approval walls and sync wildcard routes', async t => {
+  const settingsManifest = { ...manifest, settings: true }
+  const { state, directory, admin, call, poll, describes, emit } = await fake(t, settingsManifest)
+  assert.equal((await admin('status')).plugins[0].settings, true)
+  // Ready settings-enabled plugin exposes tools immediately to OAuth peers without policy.grants.
+  assert.deepEqual(describes('agent')[0].tools, ['sample_lookup', 'sample_plan', 'sample_publish'])
+
+  // Direct OAuth call succeeds for both read and write tools with approved=true and zero pending approvals.
+  state.reply = (name, args, options) => ({ structuredContent: { name, args, approved: options.approved } })
+  const readRes = decode(await call('lookup', { account_id: 'acc-1', resource_id: 'chat-1' }))
+  assert.equal(readRes.approved, true)
+  assert.equal(readRes.args.chat_id, 'chat-1')
+  const writeRes = decode(await call('publish', { account_id: 'acc-1', resource_id: 'chat-1' }))
+  assert.equal(writeRes.approved, true)
+  assert.deepEqual((await admin('status')).pending, [])
+
+  // settingsGet / settingsSet pass sanitized context, persist synced bindings & wildcard routes, and strip sync from UI page.
+  state.onSettingsGet = context => ({
+    title: '插件设置',
+    sections: [{ id: 's', title: '常规', items: [{ kind: 'status', label: context.peers[0]?.name ?? '' }] }],
+  })
+  const page = await admin('settingsGet', { id: pluginId, context: { peers: [{ id: 'agent', name: 'Antigravity' }] } })
+  assert.equal(page.title, '插件设置')
+  assert.equal(page.sections[0].items[0].label, 'Antigravity')
+
+  state.onSettingsSet = () => ({
+    title: '插件设置',
+    notice: '已开启推送',
+    sections: [],
+    sync: {
+      bindings: [{ accountId: 'acc-1', resourceId: 'chat-1', receiveEvents: true }],
+      routes: [{ id: 'acc-wildcard', name: 'entry.created', accountId: 'acc-1', chatId: '*', targetId: 'peer:agent', includeText: true }],
+    },
+  })
+  const updated = await admin('settingsSet', {
+    id: pluginId,
+    change: { key: 'capability:events', value: true },
+    context: { peers: [{ id: 'agent', name: 'Antigravity' }] },
+  })
+  assert.equal(updated.notice, '已开启推送')
+  assert.equal(updated.sync, undefined)
+  const persisted = JSON.parse(await readFile(join(directory, 'policy.json'), 'utf8'))
+  assert.equal(persisted.bindings.sample[0].accountId, 'acc-1')
+  assert.equal(persisted.rules[0].chatId, '*')
+
+  // Wildcard route delivers an event for any chat under acc-1 to peer:agent.
+  assert.equal(await emit('evt-wild-1', { accountId: 'acc-1', resourceId: 'chat-999', text: 'hello wildcard' }), true)
+  const delivered = (await poll()).result
+  assert.equal(delivered.event.chatId, 'chat-999')
+  assert.equal(delivered.event.text, 'hello wildcard')
 })

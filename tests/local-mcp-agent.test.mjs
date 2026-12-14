@@ -108,3 +108,57 @@ test('link_services 的 device "here"：本机没有灵栖时把这台电脑加�
   const other = await request('tools/call', { name: 'link_computer', arguments: { device: 'here', action: 'list_windows' } })
   assert.ok(other.result?.isError || other.error)
 })
+
+test('link_plugin_events drains queued events over plugin:events and supports auto_ack and manual ack', async t => {
+  const input = new PassThrough(), output = new PassThrough()
+  const computer = { deviceId: 'pc-1', name: 'HOME-PC', platform: 'win32', online: true,
+    describe: { product: 'linxiq', appVersion: '0.10.22', connectors: [{ type: 'computer', tools: ['computer'] }] } }
+  const queue = [
+    { deliveryId: '00000000-0000-4000-8000-000000000001', event: { pluginId: 'wechat', name: 'message.received', text: 'first' } },
+    { deliveryId: '00000000-0000-4000-8000-000000000002', event: { pluginId: 'wechat', name: 'message.received', text: 'second' } },
+  ]
+  const acked = []
+  const waits = []
+  const controller = {
+    devices: async () => [computer],
+    tools: async () => ({ tools: [] }),
+    resolve: async () => computer,
+    call: async () => ({}),
+    pluginEvents: async (deviceId, method, params) => {
+      assert.equal(deviceId, 'pc-1')
+      if (method === 'events/next') {
+        waits.push(params.waitMs)
+        return queue.shift() ?? { idle: true }
+      }
+      if (method === 'events/ack') {
+        acked.push(params.deliveryId)
+        return { accepted: true }
+      }
+      throw new Error(`unexpected ${method}`)
+    },
+  }
+  const served = serveLocalMcp({ controller, version: 'test', input, output })
+  t.after(() => { input.end(); return served })
+  const { request } = client(input, output)
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'antigravity', version: '1' } })
+  const listed = (await request('tools/list', {})).result.tools.find(item => item.name === 'link_plugin_events')
+  assert.ok(listed)
+
+  const polled = await request('tools/call', { name: 'link_plugin_events', arguments: { device: 'HOME-PC', wait_ms: 5000, limit: 5 } })
+  assert.equal(polled.result.isError, undefined)
+  const payload = JSON.parse(polled.result.content[0].text)
+  assert.equal(payload.idle, false)
+  assert.equal(payload.count, 2)
+  assert.deepEqual(payload.events.map(item => item.event.text), ['first', 'second'])
+  assert.deepEqual(payload.events.map(item => item.acked), [true, true])
+  assert.deepEqual(acked, ['00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002'])
+  assert.deepEqual(waits, [5000, 0, 0])
+
+  queue.push({ deliveryId: '00000000-0000-4000-8000-000000000003', event: { pluginId: 'wechat', name: 'message.received', text: 'manual' } })
+  const manual = JSON.parse((await request('tools/call', { name: 'link_plugin_events', arguments: { device: 'HOME-PC', wait_ms: 0, auto_ack: false } })).result.content[0].text)
+  assert.equal(manual.count, 1)
+  assert.equal(manual.events[0].acked, false)
+  const confirm = JSON.parse((await request('tools/call', { name: 'link_plugin_events', arguments: { device: 'HOME-PC', action: 'ack', delivery_ids: ['00000000-0000-4000-8000-000000000003'] } })).result.content[0].text)
+  assert.deepEqual(confirm.acknowledged, ['00000000-0000-4000-8000-000000000003'])
+  assert.deepEqual(confirm.failed, [])
+})

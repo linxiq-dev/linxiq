@@ -100,10 +100,10 @@ function temporary(t) {
     rmSync(root, { recursive: true, force: true })
   })
   const store = createPluginStore({ directory: join(root, 'store'), trustedKeys })
-  const run = options => {
-    const plugin = store.resolve('fixture')
+  const run = (options, id = 'fixture') => {
+    const plugin = store.resolve(id)
     const runner = createPluginRunner({ ...plugin, home: join(root, 'data'), restartBaseMs: 30, restartMaxMs: 80,
-      requestTimeoutMs: 10_000, verifyEntry: () => store.resolve('fixture')?.entry === plugin.entry, ...options })
+      requestTimeoutMs: 10_000, verifyEntry: () => store.resolve(id)?.entry === plugin.entry, ...options })
     runners.push(runner)
     return runner
   }
@@ -204,6 +204,7 @@ test('stdio resource capabilities stay local and approved bindings survive a plu
   assert.equal(advertised[0].prepares, 'fixture_send')
   assert.equal(advertised[1].approval, 'draft')
   assert.equal((await runner.resources()).accounts[0].resources[0].id, 'first')
+  await assert.rejects(runner.resources({ wake:true }), { code:'PLUGIN_INVALID_ARGUMENTS' })
   await assert.rejects(runner.call('plugins/bind', {}), { code: 'PLUGIN_TOOL_UNAVAILABLE' })
   await assert.rejects(runner.call('fixture_send', {}), { code: 'PLUGIN_APPROVAL_REQUIRED' })
   assert.deepEqual((await runner.call('fixture_prepare')).structuredContent.bindings, [firstBinding])
@@ -218,6 +219,29 @@ test('stdio resource capabilities stay local and approved bindings survive a plu
   assert.deepEqual(result.structuredContent.bindings, [secondBinding])
   assert.equal(result.structuredContent.meta['linxiq.com/approved'], true)
   assert.equal(received.at(-1).chatId, 'second')
+})
+
+test('the signed WeChat fixture receives the wake flag only on a valid explicit resource request', async t => {
+  const { root, store, run } = temporary(t)
+  const source = makePackage(join(root, 'package'), { ...manifest, id:'wechat', tools:[] }, `
+    import { createInterface } from 'node:readline'
+    for await (const line of createInterface({ input:process.stdin })) {
+      const { id, method, params } = JSON.parse(line)
+      const result = method === 'initialize' ? { protocolVersion:params.protocolVersion, capabilities:{tools:{}}, serverInfo:{name:'fixture',version:'1'} }
+        : method === 'tools/list' ? { tools:[] }
+        : method === 'plugins/bind' ? { accepted:true }
+        : method === 'plugins/resources' ? { accounts:[], received:params } : undefined
+      if (result) console.log(JSON.stringify({ jsonrpc:'2.0', id, result }))
+    }
+  `)
+  signPlugin(source, 'fake', privatePem)
+  store.install(source)
+  const runner = run({}, 'wechat')
+  await assert.rejects(runner.resources({ wake:'true' }), { code:'PLUGIN_INVALID_ARGUMENTS' })
+  assert.deepEqual((await runner.resources()).received, {})
+  assert.deepEqual((await runner.resources({ wake:true })).received, { wake:true })
+  assert.deepEqual((await runner.resources({ wake:false })).received, {})
+  await assert.rejects(runner.call('plugins/resources', { wake:true }), { code:'PLUGIN_TOOL_UNAVAILABLE' })
 })
 
 test('resource discovery can take longer than the stdio initialization timeout', async t => {

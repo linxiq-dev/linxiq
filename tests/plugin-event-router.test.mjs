@@ -280,3 +280,33 @@ test('撤销本机目标会中止进行中的投递，待处理的对等事件�
   assert.equal(await router.poll('agent'), null)
   assert.ok(!JSON.stringify(await disk()).includes('internal question'))
 })
+
+test('默认路由（fallback）与按会话自定义路由、屏蔽（drop）优先级正确', async t => {
+  const { make } = await workspace(t)
+  const rules = [
+    rule('default-all', 'peer:agent-default', { chatId: '*', includeText: true, fallback: true }),
+    rule('vip-chat', 'peer:agent-vip', { chatId: 'chat:vip', includeText: true }),
+    rule('muted-chat', 'drop', { chatId: 'chat:muted', includeText: false }),
+  ]
+  const router = make({ rules })
+
+  // 1. 普通会话命中默认路由
+  const normal = await router.publish(event({ eventId: 'e-normal', chatId: 'chat:normal', text: 'hello normal' }))
+  assert.deepEqual(normal, { accepted: true, queued: 1 })
+  const normalDelivery = await router.poll('agent-default')
+  assert.equal(normalDelivery?.event?.chatId, 'chat:normal')
+  assert.equal(await router.poll('agent-vip'), null)
+
+  // 2. 指定会话命中自定义路由，不重复投递给默认路由
+  const vip = await router.publish(event({ eventId: 'e-vip', chatId: 'chat:vip', text: 'hello vip' }))
+  assert.deepEqual(vip, { accepted: true, queued: 1 })
+  const vipDelivery = await router.poll('agent-vip')
+  assert.equal(vipDelivery?.event?.chatId, 'chat:vip')
+  assert.equal(await router.poll('agent-default'), null)
+
+  // 3. 显式屏蔽会话（drop）压制默认路由，不向任何目标投递
+  const muted = await router.publish(event({ eventId: 'e-muted', chatId: 'chat:muted', text: 'noise' }))
+  assert.deepEqual(muted, { accepted: true, reason: 'dropped', queued: 0 })
+  assert.equal(await router.poll('agent-default'), null)
+  assert.equal(await router.poll('agent-vip'), null)
+})
