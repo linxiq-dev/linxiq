@@ -145,7 +145,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
     }
     child.once('error', error => { stopped(); reject(error) })
     child.once('close', code => { stopped(); reject(new Error(`设备窗口已退出（${code ?? '已关闭'}）`)) })
-    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', async line => {
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('error', () => {}).on('line', async line => {
       let request
       try { request = JSON.parse(line) } catch { return }
       if (!request || typeof request !== 'object') return

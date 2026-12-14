@@ -33,7 +33,7 @@ export function createAssistBanner({ decide, end, log = () => {}, spawn = deskto
       // Closed by the person: not shown again until something new comes (a request, another assistance).
       dismissed = last
     })
-    createInterface({ input: process.stdout, crlfDelay: Infinity }).on('line', line => {
+    createInterface({ input: process.stdout, crlfDelay: Infinity }).on('error', () => {}).on('line', line => {
       let message
       try { message = JSON.parse(line) } catch { return }
       if (message?.type === 'decide' && typeof message.requestId === 'string') {

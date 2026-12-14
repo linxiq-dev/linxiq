@@ -472,7 +472,8 @@ export class OwnerControl {
       // A request ends with its socket: an Agent's call through agentLink is cancelled when its process lets go of it.
       const closed = new AbortController()
       socket.once('close', () => closed.abort())
-      createInterface({ input: socket, crlfDelay: Infinity }).on('line', async line => {
+      // readline passes its input's errors on: a reply written after the caller went (EPIPE) must not end linxiq.
+      createInterface({ input: socket, crlfDelay: Infinity }).on('error', () => {}).on('line', async line => {
         let request
         try { request = JSON.parse(line) } catch { return }
         try { socket.write(JSON.stringify({ id: request.id, result: await this.handle(request.method, request.params, closed.signal) }) + '\n') }

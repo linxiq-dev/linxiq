@@ -883,6 +883,9 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   const jevWatch = jev ? setInterval(() => { void jev.check().then(toolsChanged, () => {}) }, 60_000) : null
   jevWatch?.unref?.()
   const lines = createInterface({ input, crlfDelay: Infinity })
+  // The Agent went (its end of the pipe closed): what is still written is dropped, not an error that ends this process.
+  lines.on('error', () => {})
+  output.on?.('error', () => {})
   lines.on('line', line => {
     if (!line.trim()) return
     let message

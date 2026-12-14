@@ -186,7 +186,7 @@ export function createPet({ home, settings, writeSettings, server, authorization
       // She went without being asked (a crash, the person's session ended): back again while she is switched on.
       if (!unstarted && !closing && prefs().enabled === true) restartLater()
     })
-    readline.createInterface({ input: spawned.stdout }).on('line', line => {
+    readline.createInterface({ input: spawned.stdout }).on('error', () => {}).on('line', line => {
       let message; try { message = JSON.parse(line) } catch { return }
       if (message.type === 'prefs' && message.prefs && typeof message.prefs === 'object') save({ prefs: message.prefs })
       // The person said goodbye from her own menu: she stays off until switched on again.

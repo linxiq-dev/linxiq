@@ -183,7 +183,7 @@ export function createCards({ home, taskCards, hudSession = () => null, log = ()
           settle(card, { closed: true, closedBy: 'host-exit' })
         }
       })
-      readline.createInterface({ input: child.stdout }).on('line', line => {
+      readline.createInterface({ input: child.stdout }).on('error', () => {}).on('line', line => {
         let message; try { message = JSON.parse(line) } catch { return }
         if (message.type === 'ready') { host = child; starting = null; resolve(child); return }
         const card = [...cards.values()].find(c => c.hostId === message.id)
