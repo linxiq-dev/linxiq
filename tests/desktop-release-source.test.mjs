@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createAutoUpdate, newerVersion } from '../products/linxiq-computer/update.js'
+import { testReleaseKey } from './release-test-key.mjs'
 
 test('same-version stable builds supersede RCs and RC identifiers compare numerically', () => {
   assert.equal(newerVersion('0.10.21', '0.10.21-rc.16'), true)
@@ -32,11 +33,12 @@ test('Windows update accepts the dev resource URL and the exact stable GitHub as
   ]) {
     const paths = []
     const home = join(directory, id)
-    const updater = createAutoUpdate({ home, server: () => remote, platform: 'win32', version: '0.10.21-rc.16',
+    const key = testReleaseKey()
+    const updater = createAutoUpdate({ home, server: () => remote, platform: 'win32', version: '0.10.21-rc.16', releaseKeys: key.keys,
       busy: () => true, run: () => assert.fail('must not launch an installer'),
       fetch: async resource => {
         paths.push(resource.href)
-        return resource.href === pointer ? Response.json({ version, installer, sha256, url }) : new Response(bytes)
+        return resource.href === pointer ? Response.json(key.signManifest({ version, installer, sha256, url })) : new Response(bytes)
       },
     })
     const status = await updater.check()
@@ -66,11 +68,12 @@ test('a failed GitHub download falls back to the server copy, which must match t
   ]) {
     const paths = []
     const home = join(directory, id)
-    const updater = createAutoUpdate({ home, server: () => remote, platform: 'win32', version: '0.10.21',
+    const key = testReleaseKey()
+    const updater = createAutoUpdate({ home, server: () => remote, platform: 'win32', version: '0.10.21', releaseKeys: key.keys,
       busy: () => true, run: () => assert.fail('must not launch an installer'),
       fetch: async resource => {
         paths.push(resource.href)
-        if (resource.href === pointer) return Response.json({ version, installer, sha256, url: github })
+        if (resource.href === pointer) return Response.json(key.signManifest({ version, installer, sha256, url: github }))
         if (resource.href === github) return githubAnswer()
         return new Response(mirrorBytes)
       },
@@ -82,3 +85,40 @@ test('a failed GitHub download falls back to the server copy, which must match t
     if (state === 'waiting') assert.deepEqual(await readFile(join(home, 'updates', installer)), bytes)
   }
 })
+
+test('Windows installs only a release.json signed with a release key: unsigned, altered or signed by another key gets nothing', async t => {
+  const bytes = Buffer.from('test installer')
+  const sha256 = createHash('sha256').update(bytes).digest('hex')
+  const version = '0.10.23', installer = `linxiq-setup-${version}.exe`, remote = 'https://remote.example.test'
+  const pointer = remote + '/api/v1/resources/linxiq-windows/current/release.json'
+  const directory = await mkdtemp(join(tmpdir(), 'linxiq-release-signed-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const ours = testReleaseKey('ours'), spare = testReleaseKey('spare'), theirs = testReleaseKey('ours')
+  const manifest = { version, installer, sha256 }
+  for (const [id, published, state] of [
+    ['signed', ours.signManifest(manifest), 'waiting'],
+    ['spare key', spare.signManifest(manifest), 'waiting'],
+    ['unsigned', manifest, 'error'],
+    ['altered', { ...ours.signManifest(manifest), version: '0.10.99' }, 'error'],
+    ['another key under our name', theirs.signManifest(manifest), 'error'],
+    ['a signature of no known key', testReleaseKey('unknown').signManifest(manifest), 'error'],
+  ]) {
+    const paths = []
+    const updater = createAutoUpdate({ home: join(directory, id.replaceAll(' ', '-')), server: () => remote, platform: 'win32', version: '0.10.22',
+      releaseKeys: [...ours.keys, ...spare.keys], busy: () => true, run: () => assert.fail('must not launch an installer'),
+      fetch: async resource => { paths.push(resource.href); return resource.href === pointer ? Response.json(published) : new Response(bytes) } })
+    const status = await updater.check()
+    updater.stop()
+    assert.equal(status.state, state, id)
+    if (state === 'error') {
+      assert.match(status.error, /签名不对/, id)
+      assert.deepEqual(paths, [pointer], `${id}: nothing downloaded`)
+    }
+  }
+  // An up-to-date computer reads an unsigned pointer of its own version without complaint.
+  const current = createAutoUpdate({ home: join(directory, 'current'), server: () => remote, platform: 'win32', version, releaseKeys: ours.keys,
+    fetch: async () => Response.json(manifest) })
+  assert.equal((await current.check()).state, 'current')
+  current.stop()
+})
+
