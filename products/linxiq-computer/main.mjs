@@ -97,6 +97,7 @@ import { browserHint, browserPids, checkUpload, FOREGROUND_IN_BROWSERS, mixedSte
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
 import { createBrowsersPage } from './browsers-window.js'
+import { createScriptGrants } from './script-grants.js'
 import { createConventionsPage } from './conventions-window.js'
 import { createFlowsPage } from './flows-window.js'
 import { createVaultPage } from './vault-window.js'
@@ -1630,16 +1631,15 @@ async function start() {
    * Scripts of Agents in the person's own browsers (the evaluate action), by Agent and site: the first waits for the
    * person (browser.script: by email and on the web); allowed, that Agent runs scripts on that site without asking again.
    */
-  const scriptGrantsFile = join(home, 'script-grants.json')
-  const scriptGrants = () => { try { const saved = JSON.parse(readFileSync(scriptGrantsFile, 'utf8')); return Array.isArray(saved?.grants) ? saved.grants : [] } catch { return [] } }
+  // Script grants (script-grants.js): shown and revoked on the tray's 浏览器管理 page.
+  const scripts = createScriptGrants({ home, audit: entry => control.audit(entry) })
   async function allowScript(agent, host, browserName, code, signal) {
-    if (scriptGrants().some(grant => grant.agent === agent && grant.host === host)) return
+    if (scripts.has(agent, host)) return
     const answer = await confirmStep({ kind: 'browser.script', signal, title: `${agent} 想在 ${host} 上运行脚本`.slice(0, 120),
       details: [`浏览器：${browserName}（你自己的浏览器）`, `脚本开头：${code.replace(/\s+/g, ' ').slice(0, 300)}`,
         '脚本在独立的环境里运行：能读、能改这个网站的页面内容，也能以这个网站的身份发请求；碰不到网页自己的脚本。',
-        '允许后，这个 Agent 在这个网站上再运行脚本不再问。'] })
-    writeFileAtomic(scriptGrantsFile, JSON.stringify({ version: 1, grants: [...scriptGrants(), { agent, host, at: new Date().toISOString() }].slice(-500) }, null, 2) + '\n', 0o600)
-    control.audit({ at: new Date().toISOString(), event: 'script-granted', agent, host, ...(answer?.by ? { by: answer.by } : {}) })
+        '允许后，这个 Agent 在这个网站上再运行脚本不再问；可在「浏览器管理」收回。'] })
+    scripts.add(agent, host, answer?.by)
   }
   /** One step the person holds (the policy's device items): refused unless they confirm; recorded either way. */
   async function held(kind, title, details, peer) {
@@ -2624,7 +2624,8 @@ async function start() {
     // Browser management in the device panel: the extension in each browser.
     browsersPage = createBrowsersPage({ list: () => ({ ...control.browsers.browsers(), agentBrowsers: agentBrowsers.list().map(profile => ({
       ...profile, signins: signins.list(profile.id).map(({ site, revoking }) => ({ site, revoking })),
-    })) }), install: request => control.browsers.browserInstall(request),
+    })), scriptGrants: scripts.list() }), install: request => control.browsers.browserInstall(request),
+      scripts: { revoke: (agent, host) => scripts.revoke(agent, host) },
       agents: { create: request => control.browsers.agentBrowserCreate(request), open: request => control.browsers.agentBrowserOpen(request),
         remove: request => control.browsers.agentBrowserRemove(request), revoke: (id, site) => signins.revoke(id, site),
         network: (id, network) => agentBrowsers.setNetwork(id, network) },
