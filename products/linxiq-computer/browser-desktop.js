@@ -162,17 +162,37 @@ export async function mixedSteps({ connector, message, relay }) {
     const where = await ask(connector, `${message.id}-${n}w`, { ...common, action: 'window' })
     const win = where.value?.desktop
     if (!Number.isSafeInteger(win?.pid) || !Number.isSafeInteger(win?.window_id)) { error = `Step ${part.start + 1} (desktop): the browser window of this session was not found (${String(where.value?.error ?? win?.note ?? where.text ?? '').slice(0, 200)})`; steps.push({ step: part.start + 1, action: 'desktop', ok: false }); break }
-    let done
-    try {
-      done = await ask('computer', `${message.id}-${n}d`, { ...(args.conversation ? { conversation: args.conversation } : {}), ...(args.task ? { task: args.task } : {}),
-        action: 'run_steps', args: { pid: win.pid, window_id: win.window_id, steps: actions.map(item => ({ tool: item.tool, args: item.args ?? {} })), observe: {} } })
-    } catch (failure) { done = { isError: true, text: failure?.message ?? String(failure) } }
+    const owned = { ...(args.conversation ? { conversation: args.conversation } : {}), ...(args.task ? { task: args.task } : {}) }
+    const runOn = async (where, k) => {
+      try {
+        return await ask('computer', `${message.id}-${n}d${k}`, { ...owned, action: 'run_steps', args: { pid: where.pid, window_id: where.window_id, steps: actions.map(item => ({ tool: item.tool, args: item.args ?? {} })), observe: {} } })
+      } catch (failure) { return { isError: true, text: failure?.message ?? String(failure) } }
+    }
+    let done = await runOn(win, 0)
+    // A dialog the browser shows as a small window of its own (an alert on a Mac, "Leave site?" while a tab closes)
+    // holds the browser window behind it: the same steps go to that window.
+    if ((done.isError || done.value?.ok === false) && ['foreground_unavailable', 'dialog_in_front'].includes(done.value?.errorCode)) {
+      const front = await dialogWindow({ win, error: done.value, list: () => ask('computer', `${message.id}-${n}l`, { ...owned, action: 'list_windows', args: {} }).then(found => found.value) })
+      if (front) { done = await runOn(front, 1); win.dialog = { window_id: front.window_id, title: front.title } }
+    }
     const ok = !done.isError && done.value?.ok !== false
     steps.push({ step: part.start + 1, action: 'desktop', ok })
-    reads.push({ action: 'desktop', window: { pid: win.pid, window_id: win.window_id, title: win.title }, ok, ...(done.value?.text ? { result: String(done.value.text).slice(0, 2000) } : done.text ? { result: String(done.text).slice(0, 600) } : {}) })
+    reads.push({ action: 'desktop', window: { pid: win.pid, window_id: win.window_id, title: win.title, ...(win.dialog ? { dialog: win.dialog } : {}) }, ok, ...(done.value?.text ? { result: String(done.value.text).slice(0, 2000) } : done.text ? { result: String(done.text).slice(0, 600) } : {}) })
     if (!ok) { error = `Step ${part.start + 1} (desktop) failed: ${String(done.value?.error ?? done.text ?? 'the desktop tool refused').slice(0, 300)}`; break }
   }
   const answer = { success: !error, completed: steps.filter(item => item.ok).length, total: args.steps.length, steps, ...(reads.length ? { reads } : {}),
     ...(notes.length ? { note: notes.join(' ') } : {}), ...(error ? { error } : {}), ...extra, ...(page ? { page } : {}), ...(seen ?? {}) }
   return { message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify(answer) }], ...(error ? { isError: true } : {}) } } }
+}
+
+const DIALOG_TITLE = /says$|显示$|網頁顯示|says:|對話方塊|对话框|dialog|leave site|离开此网站|離開網站/i
+/**
+ * The window of the browser's own process in front of its window: the one the desktop tool named (dialog_in_front), or
+ * another window of that process, a dialog's title first.
+ */
+export async function dialogWindow({ win, error, list }) {
+  const named = error?.dialog_window ?? error?.dialog ?? error?.front_window
+  if (Number.isSafeInteger(named?.window_id)) return { pid: named.pid ?? win.pid, window_id: named.window_id, title: String(named.title ?? '') }
+  const rows = windowRows(await list().catch(() => undefined)).filter(row => row.pid === win.pid && row.window_id !== win.window_id)
+  return rows.find(row => DIALOG_TITLE.test(row.title)) ?? (rows.length === 1 ? rows[0] : undefined)
 }

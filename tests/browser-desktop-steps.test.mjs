@@ -45,3 +45,21 @@ test('a desktop step that fails stops the steps after it; one without a window o
     relay: async () => reply({ success: true, desktop: { device: 'DESK-PC', why: 'x', note: 'The browser window was not found' } }) })).message.result.content[0].text)
   assert.match(nowhere.error, /browser window of this session was not found/)
 })
+
+test('a dialog in a window of its own (an alert on a Mac): the steps go to that window', async () => {
+  const sent = []
+  const relay = async (connector, message) => {
+    const args = message.params.arguments
+    sent.push({ connector, action: args.action, window: args.args?.window_id })
+    if (connector === 'computer' && args.action === 'list_windows') return reply({ ok: true, text: 'Found 2 window(s).', data: { windows: [
+      { app_name: 'Microsoft Edge', pid: 41, window_id: 9, title: '127.0.0.1:18434 says' }, { app_name: 'Microsoft Edge', pid: 41, window_id: 7, title: '延迟弹窗' }] } })
+    if (connector === 'computer' && args.args.window_id === 7) return reply({ error: 'could not be kept in front', errorCode: 'foreground_unavailable', steps: [] }, true)
+    if (connector === 'computer') return reply({ ok: true, text: 'Ran 1 step.' })
+    if (args.action === 'window') return reply({ success: true, desktop: { device: 'DESK-PC', pid: 41, window_id: 7, title: '延迟弹窗' } })
+    return reply({ success: true, steps: [] })
+  }
+  const answer = JSON.parse((await mixedSteps({ connector: 'browser:edge', message: call([{ action: 'desktop', desktop: [{ tool: 'click', args: { role: 'button', name: 'OK' } }] }]), relay })).message.result.content[0].text)
+  assert.equal(answer.success, true)
+  assert.deepEqual(answer.reads[0].window.dialog, { window_id: 9, title: '127.0.0.1:18434 says' })
+  assert.deepEqual(sent.filter(item => item.connector === 'computer').map(item => [item.action, item.window]), [['run_steps', 7], ['list_windows', undefined], ['run_steps', 9]])
+})
