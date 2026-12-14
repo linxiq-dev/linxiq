@@ -1,6 +1,6 @@
 {
   "name": "@linxiq/remote-sdk",
-  "version": "0.1.1-rc.20",
+  "version": "0.1.1-rc.21",
   "files": [
     "core/runtime/LICENSE.upstream",
     "core/runtime/README.md",
@@ -54,6 +54,7 @@
     "core/sdk/jev/goal/page-model.js",
     "core/sdk/jev/goal/run.js",
     "core/sdk/jev/proxy.js",
+    "core/sdk/jev/stats.js",
     "core/sdk/jev/vision.js",
     "core/sdk/jev/workflow.js",
     "core/sdk/legacy-plugin-path.js",

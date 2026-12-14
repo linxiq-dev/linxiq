@@ -407,6 +407,11 @@ export class OwnerControl {
       if (!this.browsers) throw new Error('Browsers are not available')
       return this.browsers[method](params)
     }
+    // The goal loop's calibration records (jev-stats.js): jevStats { days?, enabled? } — `linxiq jev stats`.
+    if (method === 'jevStats') {
+      if (!this.jevStats) throw new Error('Jev stats are not available')
+      return this.jevStats(params ?? {})
+    }
     // The desktop pet 小糯米 (pet.js): pet { enabled?, download?, remove? } — the tray's 小糯米 menu.
     if (method === 'pet') {
       if (!this.pet) throw new Error('The desktop pet is not available')

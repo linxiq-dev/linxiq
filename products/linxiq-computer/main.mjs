@@ -158,6 +158,8 @@ import { bindDeviceContinuity, createRefreshProver } from './device-continuity.j
 import { InputLock } from './input-lock.js'
 import { setForegroundGuard } from '../../core/sdk/desktop/index.js'
 import { jevConfigFile } from '../../core/sdk/device/jev-settings.js'
+import { setJevRecorder } from '../../core/sdk/jev/stats.js'
+import { createJevStatsStore, jevStatsText, summarizeJevStats } from './jev-stats.js'
 import { AGENT_NAME, agentFromClient } from './agent-names.js'
 import { checkProblem, createJevControl, jevKeyHelp } from './agent-jev.js'
 import { agentContext, manualConfig, refreshSkills, removeAgent, removeShared, scanAgents, setupAgent, setupShared, skillSourceNear } from './agent-setup.js'
@@ -1777,6 +1779,14 @@ async function start() {
   }
   const pet = createPet({ home, settings, writeSettings, server: () => defaultServer(settings), authorization: petAuthorization, log: line => console.log(line) })
   control.pet = pet
+  // The goal loop's calibration records (jev-stats.js): numbers and hosts only, on this computer; `linxiq jev stats`.
+  const jevStats = createJevStatsStore({ dir: join(home, 'jev-stats'), enabled: () => settings.jevStats !== false })
+  setJevRecorder(entry => jevStats.record(entry))
+  control.jevStats = ({ days, enabled } = {}) => {
+    if (typeof enabled === 'boolean') { settings.jevStats = enabled; writeSettings(settings) }
+    const span = Math.min(Math.max(Math.trunc(Number(days)) || 30, 1), 30)
+    return { enabled: settings.jevStats !== false, ...summarizeJevStats(jevStats.read(span), { days: span }) }
+  }
   pet.start()
   // In a service install the person's session host connects a few seconds after the runtime starts (and again after
   // they sign in): only then can she be started there.
@@ -3302,7 +3312,17 @@ async function jevCommand() {
       const mode = ['system', 'none'].includes(extra) ? extra : 'custom'
       return show(await jevOperation({ op: 'proxy', mode, url: mode === 'custom' ? extra : undefined }))
     }
-    if (!['status', 'on', 'off', 'auto', 'test'].includes(sub)) fail('Usage: linxiq jev [status | on | off | auto | test | key [--clear] | proxy [system | none | <地址>]]')
+    if (sub === 'stats') {
+      // The calibration records' summary, from the running linxiq (it keeps them; the service's are not the person's to read).
+      const at = process.argv.indexOf('--days'), days = at > 0 ? Number(process.argv[at + 1]) : undefined
+      const enabled = process.argv.includes('--off') ? false : process.argv.includes('--on') ? true : undefined
+      const reply = await requestControl('jevStats', { ...(days ? { days } : {}), ...(enabled !== undefined ? { enabled } : {}) }, home, 30_000)
+      if (reply === null) fail('linxiq is not running on this computer')
+      if (json) return console.log(JSON.stringify(reply, null, 2))
+      if (enabled !== undefined) console.log(enabled ? '已开启 Jev 记录（只在这台电脑上，只记数字和网站主机名）' : '已关闭 Jev 记录')
+      return console.log(`${jevStatsText(reply)}${reply.enabled ? '' : '\n（记录已关闭：linxiq jev stats --on 打开）'}`)
+    }
+    if (!['status', 'on', 'off', 'auto', 'test'].includes(sub)) fail('Usage: linxiq jev [status | on | off | auto | test | stats [--days N] [--on | --off] | key [--clear] | proxy [system | none | <地址>]]')
     show(await jevOperation({ op: sub }))
   } catch (error) { fail(error.message) }
 }
