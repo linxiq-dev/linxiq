@@ -117,6 +117,7 @@ import { createServiceSharing } from './service-sharing.js'
 import { AgentBrowsers } from './agent-browsers.js'
 import { BrowserSignins } from './browser-signins.js'
 import { authorizeVaultFill } from './browser-vault.js'
+import { matchProxyChallenge, probeBrowserProxy } from './browser-network.js'
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
@@ -716,6 +717,10 @@ async function start() {
     setTimeout(() => { void browsers.call(entry.id, 'link.reload', {}, null).catch(() => {}) }, 1_000).unref?.()
   }
   const browsers = new BrowserHub({ file: browsersFile(home), log: line => console.log(line), computer: () => ({ name: settings.name }), onConnect: reloadOutdated,
+    onProxyAuth: (id, challenge) => {
+      const network = agentBrowsers.find(id)?.network
+      return matchProxyChallenge(network, challenge) ? proxyCredentials(network) : undefined
+    },
     onEvent: (id, event) => {
       connectors.screens.emit(browserEvent(id, event, () => browsers.list().find(item => item.id === id)?.name ?? id))
       if (event.kind === 'handoff') showNotification(event.title, [event.body, event.data?.url].filter(Boolean).join('\n'))
@@ -1043,9 +1048,18 @@ async function start() {
   const privateVaultProfiles = () => {
     try { return JSON.parse(readFileSync(privateVaultFile, 'utf8')).filter(id => /^agent-[\da-f]{6}$/.test(id)) } catch { return [] }
   }
+  const proxyCredentials = async network => {
+    const item = await vaultSecrets.find(network.secret)
+    if (item.kind !== 'proxy' || !item.hosts.includes(new URL(network.url).hostname)) throw new Error('保险箱条目未绑定这个代理')
+    const [username, password] = await Promise.all(['username', 'password'].map(field => vaultSecrets.browserField(item.id, field)))
+    if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) throw new Error('代理条目缺少登录字段')
+    return { username, password }
+  }
   const agentBrowsers = new AgentBrowsers({ home, token: () => browsers.token(), port: () => loopbackPort,
     connected: id => browsers.list().some(item => item.id === id), waitFor: (id, ms) => browsers.waitFor(id, ms),
-    privateProfile: id => signins.has(id) || privateVaultProfiles().includes(id), install: desktopInstall, log: line => console.log(line) })
+    privateProfile: id => signins.has(id) || privateVaultProfiles().includes(id) || Boolean(agentBrowsers.find(id)?.network?.secret),
+    probeProxy: network => probeBrowserProxy(network, remoteServer(), { credentials: proxyCredentials }),
+    install: desktopInstall, log: line => console.log(line) })
   const signinCall = (id, request) => browsers.call(id, 'link.cookies', request, null, { timeoutMs: 30_000 })
   const signins = new BrowserSignins({ file: () => join(home, 'browser-signins.json'),
     owner: () => settings.account && createHash('sha256').update(JSON.stringify([settings.server, settings.account])).digest('hex'),
@@ -2297,7 +2311,9 @@ async function start() {
         'link.browserProfiles': async (params, peer) => {
           ownerAllows(peer)
           const action = params?.action ?? 'list'
-          if (action === 'list') return { browsers: agentBrowsers.list().map(({ id, name, brand, browser, title, running, createdAt }) => ({ id, name, brand, browser, title, running, createdAt })) }
+          if (action === 'list') return { browsers: agentBrowsers.list().map(({ id, name, brand, browser, title, running, createdAt, exit }) => ({
+            id, name, brand, browser, title, running, createdAt, ...(exit ? { region: exit.region ?? '未知' } : {}),
+          })) }
           if (action === 'devtools') {
             // Playwright on this computer (the Agent's own): the Agent browser's DevTools endpoint on loopback.
             let found
@@ -2503,7 +2519,8 @@ async function start() {
       ...profile, signins: signins.list(profile.id).map(({ site, revoking }) => ({ site, revoking })),
     })) }), install: request => control.browsers.browserInstall(request),
       agents: { create: request => control.browsers.agentBrowserCreate(request), open: request => control.browsers.agentBrowserOpen(request),
-        remove: request => control.browsers.agentBrowserRemove(request), revoke: (id, site) => signins.revoke(id, site) },
+        remove: request => control.browsers.agentBrowserRemove(request), revoke: (id, site) => signins.revoke(id, site),
+        network: (id, network) => agentBrowsers.setNetwork(id, network) },
       log: line => console.log(line) })
     control.browsers.browsersWindow = () => desktopWindow.show('browsers')
     // A new linxiq version brings a new extension: the folders it installed get the new files and reload.

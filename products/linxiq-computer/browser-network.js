@@ -1,0 +1,67 @@
+import { execFile } from 'node:child_process'
+import { isIP } from 'node:net'
+
+const failure = () => new Error('代理未通过连通性检查，浏览器未启动')
+
+export function checkBrowserNetwork(input = {}) {
+  const mode = input.mode ?? 'system'
+  if (!['system', 'direct', 'proxy'].includes(mode)) throw new Error('请选择跟随系统、直连或代理')
+  if (mode !== 'proxy') return { mode }
+  let url
+  try { url = new URL(input.url) } catch { throw new Error('请输入代理地址') }
+  if (!['http:', 'socks5:'].includes(url.protocol) || url.username || url.password ||
+    !url.hostname || url.search || url.hash || !['', '/'].includes(url.pathname)) throw new Error('代理地址只接受 http:// 或 socks5://，账号密码请放在保险箱')
+  const secret = typeof input.secret === 'string' ? input.secret.trim() : ''
+  if (secret.length > 64) throw new Error('保险箱条目名称过长')
+  if (secret && url.protocol === 'socks5:') throw new Error('这个浏览器的 SOCKS5 代理只支持免密码连接')
+  return { mode, url: `${url.protocol}//${url.host}`, ...(secret ? { secret } : {}) }
+}
+
+const WEBRTC = '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'
+
+export function browserNetworkArgs(network = { mode: 'system' }) {
+  switch (network.mode) {
+    case 'direct': return ['--no-proxy-server', WEBRTC]
+    case 'proxy': {
+      const url = new URL(network.url)
+      return [`--proxy-server=${network.url}`, WEBRTC, ...(url.protocol === 'socks5:' ?
+        [`--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE ${url.hostname}`] : [])]
+    }
+    default: return []
+  }
+}
+
+export function matchProxyChallenge(network, challenge) {
+  if (network?.mode !== 'proxy' || !network.secret || !challenge) return false
+  const url = new URL(network.url)
+  const host = value => String(value).replace(/^\[|\]$/g, '').toLowerCase()
+  return url.protocol === 'http:' && host(url.hostname) === host(challenge.host) && Number(challenge.port) === Number(url.port || 80)
+}
+
+function curlProbe(config, { call = execFile } = {}) {
+  return new Promise((resolve, reject) => {
+    const proc = call(process.platform === 'win32' ? 'curl.exe' : 'curl', ['--disable', '--config', '-'],
+      { timeout: 10_000, maxBuffer: 8192, windowsHide: true }, (error, output) => error ? reject(failure()) : resolve(output))
+    proc.stdin.on('error', () => {})
+    proc.stdin.end(config)
+  })
+}
+
+export async function probeBrowserProxy(network, address, { credentials, request = curlProbe } = {}) {
+  try {
+    const doubleQuote = (value) => {
+      if (typeof value !== 'string' || /[\u0000-\u001f\u007f]/.test(value)) throw failure()
+      return JSON.stringify(value)
+    }
+    const config = ['silent', 'fail', 'connect-timeout = 5', 'max-time = 8', 'noproxy = ""',
+      `proxy = ${doubleQuote(network.url.replace(/^socks5:/, 'socks5h:'))}`, `url = ${doubleQuote(new URL('/api/v1/network/source-ip', address).href)}`]
+    if (network.secret) {
+      const { username, password } = await credentials(network)
+      if (username.includes(':')) throw failure()
+      config.push('proxy-anyauth', `proxy-user = ${doubleQuote(username + ':' + password)}`)
+    }
+    const { ip } = JSON.parse(await request(config.join('\n') + '\n'))
+    if (!isIP(ip ?? '')) throw failure()
+    return { ip, region: /^(::1$|127\.|::ffff:127\.)/i.test(ip) ? '本机' : undefined }
+  } catch { throw failure() }
+}

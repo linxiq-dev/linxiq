@@ -777,7 +777,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       const reply = await controller.browserProfiles(computer.deviceId, action === 'create' ? { action, name: profileName, ...(brand ? { brand } : {}) } : { action })
       catalog.at = 0
       const listed = action === 'create' ? [reply.created] : reply.browsers ?? []
-      const lines = listed.map(item => `${computer.name}/${item.title} (${item.brand}, ${item.running ? 'running' : 'not running: link_browser starts it'})`)
+      const lines = listed.map(item => `${computer.name}/${item.title} (${item.brand}, ${item.running ? 'running' : 'not running: link_browser starts it'}${item.region ? `, region: ${item.region}` : ''})`)
       const text = action === 'create'
         ? `Created ${lines[0]}. Use link_browser with device "${computer.name}/${reply.created.title}"; its first sign-in is the person's (link_browser handoff).`
         : lines.length ? `Agent browsers on ${computer.name}:\n${lines.join('\n')}` : `${computer.name} has no Agent browser yet (create makes one).`

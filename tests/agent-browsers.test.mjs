@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AgentBrowsers, agentLaunchArgs, agentName } from '../products/linxiq-computer/agent-browsers.js'
 import { BrowserHub, browsersFile } from '../products/linxiq-computer/browsers.js'
+import { browserNetworkArgs, checkBrowserNetwork, matchProxyChallenge, probeBrowserProxy } from '../products/linxiq-computer/browser-network.js'
 
 /** A linxiq home, the shipped extension (version `version`), and an AgentBrowsers with fakes for the browser side. */
 function setup(t, { installed = ['edge', 'chrome'], version = '0.8.6' } = {}) {
@@ -141,6 +142,39 @@ test("the browser hub names an Agent browser by its own name and does not count 
   hub.register(socket(), { type: 'hello', token: hub.token(), brand: 'edge', profile: 'Default', profileName: '个人' })
   hub.register(socket(), { type: 'hello', token: hub.token(), brand: 'edge', profile: 'agent-3f9a2c', profileName: '小红书' })
   assert.deepEqual(hub.list().map(item => [item.id, item.name, item.agent ?? false]), [['edge-default', 'Edge', false], ['edge-agent-3f9a2c', 'Agent·小红书', true]])
+})
+
+test('per-profile proxy settings validate before launch and an unreachable proxy prevents launch', async t => {
+  const { agents, launched } = setup(t)
+  const chosen = agents.create({ name: '工作' })
+  const other = agents.create({ name: '测试' })
+  const network = { mode: 'proxy', url: 'socks5://proxy.example.test:1080' }
+  agents.probeProxy = async () => ({ ip: '192.0.2.12' })
+  await agents.setNetwork(chosen.id, network)
+  assert.equal(agents.find(other.id).network, undefined)
+  agents.probeProxy = async () => { throw new Error('模拟代理连接失败') }
+  await assert.rejects(agents.open(chosen.id), /模拟代理连接失败/)
+  assert.equal(launched.length, 0)
+  await agents.open(other.id)
+  assert.equal(launched.some(({ args }) => args.some(value => value.startsWith('--proxy-server='))), false)
+})
+
+test('proxy launch flags, hostname-based SOCKS probing, and authentication scope are explicit', async () => {
+  const http = checkBrowserNetwork({ mode: 'proxy', url: 'http://proxy.example.test:8080', secret: '演示代理' })
+  assert.ok(matchProxyChallenge(http, { host: 'proxy.example.test', port: 8080 }))
+  assert.equal(matchProxyChallenge(http, { host: 'else.example.test', port: 8080 }), false)
+  assert.equal(matchProxyChallenge(http, { host: 'proxy.example.test', port: 9090 }), false)
+  assert.throws(() => checkBrowserNetwork({ mode: 'proxy', url: 'https://proxy.example.test' }), /代理地址/)
+  assert.throws(() => checkBrowserNetwork({ mode: 'proxy', url: 'socks5://proxy.example.test', secret: '演示代理' }), /免密码/)
+  const socks = checkBrowserNetwork({ mode: 'proxy', url: 'socks5://proxy.example.test:1080' })
+  assert.ok(browserNetworkArgs(socks).includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'))
+  assert.ok(browserNetworkArgs(socks).some(arg => arg.includes('~NOTFOUND')))
+  assert.deepEqual(browserNetworkArgs({ mode: 'direct' })[0], '--no-proxy-server')
+  const result = await probeBrowserProxy(socks, 'https://remote.example.test', { request: async config => {
+    assert.match(config, /socks5h:\/\/proxy\.example\.test/)
+    return '{"ip":"192.0.2.12"}'
+  } })
+  assert.equal(result.ip, '192.0.2.12')
 })
 
 test('devtools: an Agent browser for Playwright on this computer starts with a debugging port; one running without it starts again only when asked', async t => {

@@ -14,6 +14,10 @@ pub struct Browsers {
     name: String,
     /// The Agent browser whose removal waits for a second click.
     confirm: Option<String>,
+    network_id: Option<String>,
+    network_mode: String,
+    network_url: String,
+    network_item: String,
 }
 
 impl Browsers {
@@ -120,9 +124,41 @@ impl Browsers {
                             if panel::link_action(ui, "打开", ActionTone::Primary, !busy).clicked() {
                                 *send = Some(json!({ "type": "agent-open", "name": id }));
                             }
+                            if panel::link_action(ui, "网络", ActionTone::Secondary, !busy).clicked() {
+                                self.network_id = Some(id.clone());
+                                self.network_mode = agent["network"]["mode"].as_str().unwrap_or("system").into();
+                                self.network_url = agent["network"]["url"].as_str().unwrap_or("").into();
+                                self.network_item = agent["network"]["secret"].as_str().unwrap_or("").into();
+                            }
                         }
                     });
                 });
+                if let Some(ip) = agent["exit"]["ip"].as_str() {
+                    ui.label(RichText::new(format!("出口 {ip} · {}", agent["exit"]["region"].as_str().unwrap_or("地区未知"))).weak().size(12.0));
+                }
+                if self.network_id.as_deref() == Some(id.as_str()) {
+                    ui.push_id(("network", &id), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (value, label) in [("system", "跟随系统"), ("direct", "直连"), ("proxy", "代理")] {
+                                ui.selectable_value(&mut self.network_mode, value.to_string(), label);
+                            }
+                        });
+                        if self.network_mode == "proxy" {
+                            ui.horizontal_wrapped(|ui| {
+                                panel::field(ui, &mut self.network_url, "代理地址（http:// 或 socks5://）", 240.0, false, !busy);
+                                panel::field(ui, &mut self.network_item, "保险箱代理条目（可选）", 180.0, false, !busy);
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            if panel::link_action(ui, "取消", ActionTone::Secondary, !busy).clicked() { self.network_id = None; }
+                            if panel::link_action(ui, "保存网络设置", ActionTone::Primary, !busy).clicked() {
+                                *send = Some(json!({ "type": "agent-network", "name": id,
+                                    "network": { "mode": self.network_mode, "url": self.network_url.trim(), "secret": self.network_item.trim() } }));
+                                self.network_id = None;
+                            }
+                        });
+                    });
+                }
                 if let Some(signins) = agent["signins"].as_array() {
                     for signin in signins {
                         let Some(site) = signin["site"].as_str() else { continue; };

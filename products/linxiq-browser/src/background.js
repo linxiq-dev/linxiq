@@ -10,7 +10,7 @@
  */
 import { device, pressHud } from './device.js'
 import { list as operatedTabs } from './hud.js'
-import { startLink, connect, linkStatus, peerName, send } from './link.js'
+import { startLink, connect, isAgentBrowser, linkStatus, peerName, proxyCredentials, send } from './link.js'
 import { screens } from './screen.js'
 import { answerPerson } from './handoff.js'
 
@@ -19,6 +19,21 @@ const methods = device(() => ({ name: linkStatus().id ?? 'browser' }), peerName)
 const emit = screens.emit.bind(screens)
 screens.emit = event => { emit(event); send({ type: 'event', event: { kind: event.kind, key: event.key, title: event.title, body: event.body, data: event.data } }) }
 let starting = startLink(methods).catch(error => { console.error('linxiq: start failed', error); return linkStatus() })
+const proxyAttempts = new Set()
+chrome.webRequest?.onAuthRequired.addListener((details, reply) => {
+  if (!details.isProxy) { reply({}); return }
+  void starting.then(async () => {
+    if (!isAgentBrowser()) { reply({}); return }
+    if (proxyAttempts.has(details.requestId)) { reply({ cancel: true }); return }
+    if (proxyAttempts.size >= 300) proxyAttempts.delete(proxyAttempts.values().next().value)
+    proxyAttempts.add(details.requestId)
+    const credentials = await proxyCredentials(details.challenger)
+    reply(credentials ? { authCredentials: credentials } : { cancel: true })
+  }).catch(() => reply({ cancel: true }))
+}, { urls: ['<all_urls>'] }, ['asyncBlocking'])
+for (const event of [chrome.webRequest?.onCompleted, chrome.webRequest?.onErrorOccurred]) {
+  event?.addListener(details => proxyAttempts.delete(details.requestId), { urls: ['<all_urls>'] })
+}
 
 chrome.alarms.create('linxiq-keepalive', { periodInMinutes: 1 })
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'linxiq-keepalive') starting = starting.then(() => connect()) })

@@ -40,6 +40,16 @@ export function createBrowsersPage({ list, install, agents, log = () => {} }) {
     async function handle(m) {
       if (m?.type === 'refresh') { await refresh(); return }
       if (busy) return
+      if (m?.type === 'agent-network' && typeof m.name === 'string' && agents?.network) {
+        busy = '正在检查网络…'; notice = error = undefined
+        await publish()
+        try {
+          const result = await agents.network(m.name, m.network)
+          notice = result.restarted ? '已保存并重启这个浏览器' : '已保存网络设置'
+        } catch (problem) { error = problem.message }
+        finally { busy = null; await refresh() }
+        return
+      }
       if (m?.type === 'agent-revoke-signin' && typeof m.name === 'string' && typeof m.site === 'string' && agents?.revoke) {
         busy = '正在收回登录授权…'; notice = error = undefined
         await publish()

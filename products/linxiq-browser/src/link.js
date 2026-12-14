@@ -28,6 +28,7 @@ const peerNames = new Map() // controller device ID → its name, as linxiq says
 const flowChecks = new Map()
 const flowRuns = new Map()
 const vaultChecks = new Map()
+const proxyChecks = new Map()
 let socket = null, connecting = null, device = null, retry = 1_000, config, pinger
 
 /** What the popup shows: connected or not, to which computer, as which browser. */
@@ -49,6 +50,18 @@ async function readConfig() {
 export function send(message) {
   if (!socket || socket.readyState !== WebSocket.OPEN) return false
   try { socket.send(JSON.stringify(message)); return true } catch { return false }
+}
+
+export async function proxyCredentials(challenge) {
+  await connect()
+  if (!isAgentBrowser() || !socket) return undefined
+  const id = crypto.randomUUID()
+  return new Promise(resolve => {
+    const finish = credentials => { clearTimeout(timer); proxyChecks.delete(id); resolve(credentials) }
+    const timer = setTimeout(finish, 5000)
+    proxyChecks.set(id, finish)
+    if (!send({ type: 'proxy.auth', id, challenge })) finish()
+  })
 }
 
 /** One port: open, say hello, wait for the welcome. */
@@ -153,6 +166,10 @@ export function connect() {
         try { message = JSON.parse(event.data) } catch { return }
         if (message?.type === 'ping') { send({ type: 'pong' }); return }
         if (message?.type === 'pong') return
+        if (message?.type === 'proxy.answer') {
+          proxyChecks.get(message.id)?.(message.credentials)
+          return
+        }
         if (message?.type === 'flow.step.result') {
           const waiting = flowChecks.get(message.id)
           if (waiting?.ws === ws && waiting.step === message.step) waiting.finish(message)
@@ -177,6 +194,7 @@ export function connect() {
         flowRuns.clear()
         for (const waiting of flowChecks.values()) if (waiting.ws === ws) waiting.finish()
         for (const waiting of vaultChecks.values()) if (waiting.ws === ws) waiting.finish()
+        for (const finish of proxyChecks.values()) finish()
         socket = null
         clearInterval(pinger)
         Object.assign(state, { connected: false, error: 'disconnected' })

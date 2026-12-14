@@ -52,8 +52,9 @@ export class BrowserHub {
    *   screen journal event (takeover, handback …) for this computer's journal; computer: who this computer is, told to
    *   each browser that connects (its popup shows it); onConnect: a browser connected ({ id, brand, profile, version }).
    */
-  constructor({ file, log = () => {}, onChange = () => {}, onEvent = () => {}, onConnect = () => {}, computer = () => null }) {
+  constructor({ file, log = () => {}, onChange = () => {}, onEvent = () => {}, onConnect = () => {}, computer = () => null, onProxyAuth }) {
     this.onConnect = onConnect
+    this.onProxyAuth = onProxyAuth
     this.file = file
     this.computer = computer
     this.log = log
@@ -140,6 +141,15 @@ export class BrowserHub {
   receive(entry, message) {
     if (message?.type === 'ping') { this.send(entry, { type: 'pong' }); return }
     if (message?.type === 'pong') return
+    if (message?.type === 'proxy.auth') {
+      const { id, challenge } = message
+      if (typeof id !== 'string' || !/^[\da-f-]{36}$/i.test(id) || !isAgentProfile(entry.profile) || !this.onProxyAuth) return
+      void Promise.resolve().then(() => this.onProxyAuth(entry.id, challenge)).then(
+        credentials => this.send(entry, { type: 'proxy.answer', id, credentials }),
+        () => this.send(entry, { type: 'proxy.answer', id }),
+      )
+      return
+    }
     if (message?.type === 'event' && message.event && typeof message.event === 'object') { this.onEvent(entry.id, message.event); return }
     const waiting = message?.id !== undefined ? entry.pending.get(message.id) : undefined
     if (message?.type === 'vault.fill') {
