@@ -116,6 +116,7 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod mac_spaces;
+mod verification;
 
 /// The runtime's JSON lines, read on their own thread. `prestart` (the remote screen): the first init's receiver is
 /// started here as soon as it arrives, and its answer and candidates are applied here too (marked `applied` for the
@@ -218,6 +219,7 @@ struct Screen {
     who: Option<String>,
     agent_step: Option<String>,
     assistance: Value,
+    verification: verification::Verification,
     takeover_blocked: bool,
     /// Connecting, switching display or quality, reconnecting: shown until the picture is back.
     phase: String,
@@ -305,7 +307,7 @@ impl Screen {
 
     fn blank(proxy: Option<EventLoopProxy<Event>>, prefs: Prefs, standby: bool) -> Self {
         Screen { proxy, gfx: None, video: None, receiver: None, slot: Arc::new(Mutex::new(None)), title: "远程桌面".into(), device_id: String::new(), remote_platform: String::new(),
-            control: false, input_ready: false, can_control: true, file_exchange: true, holder: "none".into(), who: None, agent_step: None, assistance: Value::Null, takeover_blocked: false, phase: "正在连接…".into(), phase_frames: 0, error: None, stats: json!({}), shown: 0, generation: 0, first_presented: false, first_dequeued: false, upload_base_ns: 0, shown_base: 0,
+            control: false, input_ready: false, can_control: true, file_exchange: true, holder: "none".into(), who: None, agent_step: None, assistance: Value::Null, verification: Default::default(), takeover_blocked: false, phase: "正在连接…".into(), phase_frames: 0, error: None, stats: json!({}), shown: 0, generation: 0, first_presented: false, first_dequeued: false, upload_base_ns: 0, shown_base: 0,
             last_tick: (Instant::now(), 0, 0, 0), fps: 0.0, kbps: 0.0, audio_kbps: 0.0,
             cursor: None, keys: HashSet::new(), held: HashSet::new(), modifiers: ModifiersState::empty(), swallowed: HashSet::new(), buttons: HashSet::new(), scroll: (0.0, 0.0), sized: false, cmd_as_ctrl: false,
             focused: true, remote_cursor: "default".into(), remote: Default::default(), clipboard: Arc::new(Mutex::new(0)), transfers: Vec::new(), offer: None, notices: Vec::new(),
@@ -406,6 +408,12 @@ impl Screen {
             Some("input-ready") if message["generation"].as_u64() == Some(self.generation) => {
                 self.input_ready = true;
             }
+            Some("verification") => {
+                if self.verification.update(&message["request"]) { self.release_all(); }
+                self.sync_capture();
+                self.redraw();
+            }
+            Some("verification-error") => { self.verification.failed(&message); self.redraw(); }
             Some("state") => {
                 let control = message["control"].as_bool() == Some(true);
                 if self.control && !control { self.release_all() }
@@ -690,7 +698,7 @@ impl Screen {
 
     /// The keyboard hook takes the keyboard while this window has focus and controls the remote computer, unless the
     /// person turned 发送系统快捷键 off.
-    fn sync_capture(&self) { capture::set_active(self.focused && self.control && self.receiver.is_some() && self.prefs.system_keys) }
+    fn sync_capture(&self) { capture::set_active(!self.verification.visible() && self.focused && self.control && self.receiver.is_some() && self.prefs.system_keys) }
 
     /// Over the picture, while in control, this window's pointer takes the remote cursor's shape.
     fn apply_cursor(&self) {
@@ -904,11 +912,13 @@ impl ApplicationHandler<Event> for Screen {
             // Dropped files and folders go to the remote desktop (the runtime sends them, while in control).
             WindowEvent::DroppedFile(path) => emit(json!({ "type": "drop", "paths": [path.to_string_lossy()] })),
             WindowEvent::KeyboardInput { event, .. } => {
-                if let PhysicalKey::Code(code) = event.physical_key { if let Some(name) = keys::code(code) { self.on_key(name, event.state == ElementState::Pressed) } }
+                if !self.verification.visible() {
+                    if let PhysicalKey::Code(code) = event.physical_key { if let Some(name) = keys::code(code) { self.on_key(name, event.state == ElementState::Pressed) } }
+                }
             }
             _ => {}
         }
-        self.input(&event);
+        if !self.verification.visible() { self.input(&event); }
         if matches!(event, WindowEvent::CursorMoved { .. }) { self.apply_cursor() }
     }
 
@@ -924,7 +934,7 @@ impl ApplicationHandler<Event> for Screen {
             Event::Frame => self.redraw(),
             Event::Tick => self.tick(),
             Event::Stats(generation, stats) => { if generation == self.generation { self.report(stats) } },
-            Event::Key(code, down) => self.on_key(code.to_string(), down),
+            Event::Key(code, down) => { if !self.verification.visible() { self.on_key(code.to_string(), down); } }
             Event::Notice(text, error) => self.notice(&text, error),
         }
     }

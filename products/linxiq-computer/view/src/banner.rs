@@ -31,6 +31,7 @@ pub struct Banner {
     /// The assistance whose 结束 waits for a second click.
     confirm: Option<String>,
     wake_at: Option<Instant>,
+    verification: crate::verification::Verification,
 }
 
 impl Banner {
@@ -40,10 +41,15 @@ impl Banner {
     }
 
     fn model() -> Self {
-        Self { gfx: None, state: Value::Null, answered: None, confirm: None, wake_at: None }
+        Self { gfx: None, state: Value::Null, answered: None, confirm: None, wake_at: None, verification: Default::default() }
     }
 
     fn line(&mut self, message: Value) {
+        if message["type"] == "verification-error" {
+            self.verification.failed(&message);
+            if let Some(gfx) = &self.gfx { gfx.window.request_redraw(); }
+            return;
+        }
         if message["type"] != "state" {
             return;
         }
@@ -52,10 +58,11 @@ impl Banner {
         if asked.is_none() || asked != self.answered {
             self.answered = None;
         }
+        let verifying = self.verification.update(&message["verification"]);
         self.state = message;
         if let Some(gfx) = &self.gfx {
             let _ = gfx.window.request_inner_size(LogicalSize::new(WIDTH, self.height()));
-            if new_request {
+            if new_request || verifying {
                 // Someone asks to connect: bring the banner forward so the person here sees it.
                 gfx.window.set_minimized(false);
                 gfx.window.focus_window();
@@ -67,13 +74,15 @@ impl Banner {
     fn height(&self) -> f64 {
         let sessions = self.state["sessions"].as_array().map_or(0, Vec::len) as f64;
         let request = if self.state["request"].is_object() { 132.0 } else { 0.0 };
-        (request + if sessions > 0.0 { 46.0 + sessions * 50.0 + if sessions > 1.0 { 34.0 } else { 0.0 } } else { 0.0 }).max(90.0) + 16.0
+        (request + if sessions > 0.0 { 46.0 + sessions * 50.0 + if sessions > 1.0 { 34.0 } else { 0.0 } } else { 0.0 }).max(90.0)
+            + 16.0 + if self.verification.visible() { 126.0 } else { 0.0 }
     }
 
     fn draw(&mut self, ui: &mut Ui) {
         let colors = Palette::get(ui);
         ui.painter().rect_filled(ui.ctx().content_rect(), 0.0, ui.visuals().panel_fill);
         egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+            if self.verification.visible() { self.verification.draw(ui); }
             let state = self.state.clone();
             let request = &state["request"];
             if request.is_object() {

@@ -116,6 +116,7 @@ import { callFeedback, feedbackLine, FEEDBACK_STATUS } from './feedback-tool.js'
 import { createServiceSharing } from './service-sharing.js'
 import { AgentBrowsers, agentDataFolder } from './agent-browsers.js'
 import { bringAgentWindowHere } from './browser-foreground.js'
+import { createBrowserVerification } from './browser-verification.js'
 import { BrowserSignins } from './browser-signins.js'
 import { authorizeVaultFill } from './browser-vault.js'
 import { matchProxyChallenge, probeBrowserProxy } from './browser-network.js'
@@ -724,7 +725,14 @@ async function start() {
     console.log(`browsers: ${entry.id} runs ${running ?? entry.version ?? '?'}, its folder has ${onDisk}: reloading it`)
     setTimeout(() => { void browsers.call(entry.id, 'link.reload', {}, null).catch(() => {}) }, 1_000).unref?.()
   }
+  let verificationHud
+  const verification = createBrowserVerification({
+    call: (browser, request) => browsers.call(browser, 'link.handoff-code', request, undefined, { timeoutMs: 25_000 }),
+    show: request => verificationHud?.verify(request),
+    connected: browser => browsers.list().some(item => item.id === browser),
+  })
   const browsers = new BrowserHub({ file: browsersFile(home), log: line => console.log(line),
+    onChange: () => verification.refresh(),
     computer: () => ({ name: settings.name, platform: process.platform, protected: ownBrowserPages(settings) }), onConnect: reloadOutdated,
     onForeground: (id, bounds) => {
       if (process.platform !== 'darwin') return false
@@ -736,6 +744,7 @@ async function start() {
       return matchProxyChallenge(network, challenge) ? proxyCredentials(network) : undefined
     },
     onEvent: (id, event) => {
+      verification.event(id, event)
       connectors.screens.emit(browserEvent(id, event, () => browsers.list().find(item => item.id === id)?.name ?? id))
       if (event.kind === 'handoff') {
         const browser = browsers.list().find(item => item.id === id)
@@ -1720,7 +1729,9 @@ async function start() {
   // Above the other windows while someone asks to connect or assists here (assist-banner.js).
   const assistBanner = createAssistBanner({ log: line => console.warn(line),
     decide: (requestId, allow) => assistHost.actions.decide({ requestId, allow }),
-    end: grantId => assistHost.actions.end(grantId ? { grantId } : {}) })
+    end: grantId => assistHost.actions.end(grantId ? { grantId } : {}),
+    answerVerification: (id, value) => verification.answer(id, value) })
+  verificationHud = assistBanner
   const assistChanged = state => assistBanner?.show(state)
   const assistHost = createAssistHost({ home, server: () => runtime ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')),
@@ -1847,6 +1858,17 @@ async function start() {
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
       methods: {
+        'link.browserVerification': async (params, peer) => {
+          ownerAllows(peer)
+          const kind = !peerGrant(peer) && await peerKind(peer.deviceId, peer.signal).catch(() => undefined)
+          if (kind?.agent !== false) throw new RpcError('PERMISSION_DENIED', '仅本人查看器可以处理验证码')
+          if (params?.action === 'status') return { request: verification.status(params.id) }
+          if (params?.action === 'answer') {
+            try { return await verification.answer(params.id, params.value) }
+            catch { throw new RpcError('VERIFICATION_REFUSED', '验证码未填入，请检查目标页面') }
+          }
+          throw new RpcError('INVALID_ARGUMENT', '无效的验证码操作')
+        },
         ...screenMethods,
         // The browsers' sessions (tabs of their linxiq group) and a person's own session in one of them.
         ...Object.fromEntries(['screenSessions', 'screenStart'].map(name => [`deviceTools/${name}`, async (params, peer) => {
@@ -2769,7 +2791,8 @@ async function start() {
       if (typeof deviceId === 'string' && invitation?.phase === 'browser' && uuid(invitation.id) &&
         typeof invitation.reason === 'string' && invitation.reason.length <= 500 && typeof invitation.url === 'string' && invitation.url.length <= 2000) {
         if (deviceId === hostId || endpointId === hostId || (physicalDeviceId && physicalDeviceId === continuity?.physicalDeviceId)) return { surface: 'local' }
-        await viewer.open(deviceId, { control: false })
+        const opened = await viewer.open(deviceId, { control: false })
+        if (invitation.needsCode) viewer.session(opened.deviceId)?.offerVerification(invitation.id)
         showNotification(invitation.needsCode ? '需要验证码' : 'Agent 请求协助', `${invitation.reason}\n${invitation.url}`)
         return { surface: 'viewer' }
       }

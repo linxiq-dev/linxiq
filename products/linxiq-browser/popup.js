@@ -24,7 +24,8 @@ function render(status) {
 
 /** The tabs an assistant operates, each with the person's buttons (接管, 交还给 AI, 结束远控). */
 function renderOps(ops) {
-  if (document.activeElement?.dataset.handoffCode) return
+  const editing = document.activeElement?.dataset.handoffCode
+  if (editing && ops.some(op => op.request?.id === editing)) return
   $('ops').replaceChildren(...ops.map(op => {
     const item = document.createElement('div')
     item.className = `op${op.attention ? ' attention' : ''}`

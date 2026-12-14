@@ -11,8 +11,8 @@ import { viewBinary, viewEnvironment } from './viewer.js'
  * @param {{ decide: (requestId: string, allow: boolean) => Promise<unknown>, end: (grantId?: string) => Promise<unknown>,
  *           log?: (line: string) => void, spawn?: typeof desktopSpawn, binary?: () => string | undefined }} options
  */
-export function createAssistBanner({ decide, end, log = () => {}, spawn = desktopSpawn, binary = viewBinary }) {
-  let child, last, dismissed
+export function createAssistBanner({ decide, end, answerVerification, log = () => {}, spawn = desktopSpawn, binary = viewBinary }) {
+  let child, last, dismissed, verification, lastStatus
 
   function close() {
     const current = child
@@ -25,7 +25,7 @@ export function createAssistBanner({ decide, end, log = () => {}, spawn = deskto
     if (!file) { log('assist banner: linxiq-view is missing'); return undefined }
     const process = spawn(file, ['banner'], { stdio: ['pipe', 'pipe', 'pipe'], env: viewEnvironment(), windowsHide: false })
     process.stdin.on('error', () => {})
-    process.stderr.on('data', bytes => log(`assist banner: ${String(bytes).trim()}`))
+    process.stderr.on('data', bytes => { if (!verification) log(`assist banner: ${String(bytes).trim()}`) })
     process.once('error', error => { log(`assist banner: ${error.message}`); if (child === process) child = undefined })
     process.once('close', () => {
       if (child !== process) return
@@ -40,6 +40,12 @@ export function createAssistBanner({ decide, end, log = () => {}, spawn = deskto
         void decide(message.requestId, message.allow === true).catch(error => log(`assist banner: ${error.message}`))
       } else if (message?.type === 'end') {
         void end(typeof message.grantId === 'string' ? message.grantId : undefined).catch(error => log(`assist banner: ${error.message}`))
+      } else if (message?.type === 'verification-answer' && verification?.id === message.id && answerVerification) {
+        void answerVerification(message.id, message.value).catch(() => {
+          if (child === process && verification?.id === message.id) {
+            process.stdin.write(JSON.stringify({ type: 'verification-error', id: message.id }) + '\n')
+          }
+        })
       }
     })
     return process
@@ -47,16 +53,17 @@ export function createAssistBanner({ decide, end, log = () => {}, spawn = deskto
 
   /** Show what the assistance state calls for (assist.js status()), or nothing. */
   function show(status) {
+    lastStatus = status
     const request = status?.request && status.request.expiresAt > Date.now() ? status.request : undefined
     const sessions = (status?.sessions ?? []).map(({ grantId, controller, permissions, endsAt }) => ({ grantId, controller, permissions, endsAt }))
-    const key = JSON.stringify([request?.id ?? null, sessions.map(session => session.grantId)])
-    if (!request && !sessions.length) { last = key; dismissed = undefined; close(); return }
+    const key = JSON.stringify([request?.id ?? null, sessions.map(session => session.grantId), verification?.id ?? null])
+    if (!request && !sessions.length && !verification) { last = key; dismissed = undefined; close(); return }
     if (!child && key === dismissed) return
     last = key
     child ??= start()
     if (!child) return
-    child.stdin.write(JSON.stringify({ type: 'state', ...(request ? { request } : {}), sessions }) + '\n')
+    child.stdin.write(JSON.stringify({ type: 'state', ...(request ? { request } : {}), sessions, verification }) + '\n')
   }
 
-  return { show, close }
+  return { show, close, verify(request) { verification = request; show(lastStatus) } }
 }

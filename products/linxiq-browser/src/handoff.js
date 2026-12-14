@@ -41,7 +41,11 @@ export async function askPerson(session, { reason, code, signal, expect, checkUr
     needsCode: typeof code === 'function', code, expiresAt: Date.now() + Math.min(HANDOFF_MS, Math.max(100, Number(waitMs) || HANDOFF_MS)),
   }
   const where = screenOf(session)
-  const result = new Promise(resolve => { request.finish = resolve })
+  const result = new Promise(resolve => { request.finish = outcome => {
+    if (request.settled) return
+    request.settled = true
+    resolve(outcome)
+  } })
   pending.set(session, request)
   const cancel = () => request.finish('cancelled')
   const timeout = setTimeout(() => request.finish('timeout'), request.expiresAt - Date.now())
@@ -70,6 +74,7 @@ export async function askPerson(session, { reason, code, signal, expect, checkUr
     clearTimeout(poll)
     signal?.removeEventListener('abort', cancel)
     if (pending.get(session) === request) pending.delete(session)
+    screens.emit({ kind: 'handoff.completed', key: `${TARGET}|${where}`, title: '人工求助已结束', data: { id: request.id, screen: where } })
     screens.changed()
   }
 }
@@ -77,7 +82,7 @@ export async function askPerson(session, { reason, code, signal, expect, checkUr
 /** Called only by the extension's own popup. No answer contains the typed value. */
 export async function answerPerson(session, id, action, value) {
   const request = pending.get(session)
-  if (!request || request.id !== id || request.expiresAt <= Date.now() || request.answering) throw error('求助已结束或正在处理')
+  if (!request || request.id !== id || request.expiresAt <= Date.now() || request.answering || request.settled) throw error('求助已结束或正在处理')
   if (action === 'cancel') { request.finish('cancelled'); return }
   if (action !== 'done') throw error('无效的求助答复')
   if (request.needsCode && value !== undefined) {
@@ -86,7 +91,7 @@ export async function answerPerson(session, id, action, value) {
     try {
       const tab = await sessionTab(session)
       if (tab?.id !== request.tabId) throw error('标签页已经切换')
-      await request.code(tab, value, () => pending.get(session) === request && request.expiresAt > Date.now())
+      await request.code(tab, value, () => pending.get(session) === request && !request.settled && request.expiresAt > Date.now())
     } catch { throw error('验证码未填入，请在页面上操作') }
     finally { request.answering = false }
   }

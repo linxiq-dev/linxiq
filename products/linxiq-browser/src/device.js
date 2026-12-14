@@ -11,7 +11,7 @@ import { screens, screenMethods, peerClosed, TARGET } from './screen.js'
 import * as hud from './hud.js'
 import { claim, openTab, operatorOf, sessionTab } from './tabs.js'
 import { protectedPage, ruleOf } from './protected.js'
-import { handoffFor } from './handoff.js'
+import { answerPerson, handoffFor } from './handoff.js'
 import { sensitiveTab } from './vault-fill.js'
 import { isRecordingTab } from './recording.js'
 
@@ -128,6 +128,10 @@ export function device(identity, peerName = deviceId => String(deviceId ?? '').s
       'link.events': params => screens.events({ after: params?.after, boot: params?.boot, waitMs: params?.waitMs }),
       'deviceTools/capabilities': () => ({ platform: 'browser', appVersion: VERSION, product: 'linxiq-browser', browser: true, computer: false, shell: false, files: false }),
       'link.status': () => ({ version: VERSION, name: identity().name, browser: family() }),
+      'link.handoff-code': async ({ session, id, value }) => {
+        await answerPerson(session, id, 'done', value)
+        return { accepted: true }
+      },
       'link.flow-tab': async ({ session, operator, rules, check = false }) => {
         if (!isAgentBrowser() || !/^[A-Za-z0-9_.-]{1,64}$/.test(session ?? '')) throw new RpcError('INVALID_ARGUMENT', 'Playwright 需要 Agent 浏览器会话')
         if (!check) await claim(session, operatorOf(operator))
