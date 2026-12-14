@@ -27,6 +27,7 @@ const state = { connected: false, id: null, computer: null, error: null, since: 
 const peerNames = new Map() // controller device ID → its name, as linxiq says with each call
 const flowChecks = new Map()
 const flowRuns = new Map()
+const vaultChecks = new Map()
 let socket = null, connecting = null, device = null, retry = 1_000, config, pinger
 
 /** What the popup shows: connected or not, to which computer, as which browser. */
@@ -94,18 +95,41 @@ async function dispatch(message, ws) {
   const { id, method, params, peer } = message
   if (peer?.deviceId && peer.name) peerNames.set(peer.deviceId, String(peer.name).slice(0, 80))
   const action = params?.message?.params?.arguments?.action
-  const flow = method === 'link.mcp' && ['flow', 'handoff'].includes(action) ? new AbortController() : undefined
+  const flow = method === 'link.mcp' &&
+    (['flow', 'handoff'].includes(action) || action === 'fill' && typeof params.message.params.arguments.text === 'object') ? new AbortController() : undefined
   if (flow) flowRuns.set(id, flow)
   try {
     const handler = device.methods[method]
     if (!handler) throw new RpcError('METHOD_NOT_FOUND', `Method not found: ${method}`)
-    const result = await handler(params ?? {}, peer ?? {}, flow ? { confirmFlowStep: step => confirmFlowStep(ws, id, step), signal: flow.signal } : undefined)
+    const result = await handler(params ?? {}, peer ?? {}, flow ? {
+      confirmFlowStep: step => confirmFlowStep(ws, id, step), resolveVault: request => resolveVault(ws, id, request),
+      vaultResult: result => { if (socket === ws) send({ ...result, type: 'vault.result', id }) }, signal: flow.signal,
+    } : undefined)
     if (socket === ws) send({ id, result: result ?? null })
   } catch (error) {
     if (socket === ws) send({ id, error: { code: error?.code ?? 'BROWSER_FAILED', message: String(error?.message ?? error) } })
   } finally {
     if (flowRuns.get(id) === flow) flowRuns.delete(id)
   }
+}
+
+function resolveVault(ws, id, request) {
+  return new Promise((resolve, reject) => {
+    const finish = value => {
+      clearTimeout(timer)
+      vaultChecks.delete(id)
+      if (value?.answer) resolve(value.answer)
+      else reject(new Error(value?.error ?? '保险箱代填已取消'))
+    }
+    const timer = setTimeout(finish, 330_000)
+    if (socket !== ws || flowRuns.get(id)?.signal.aborted || vaultChecks.has(id)) {
+      clearTimeout(timer)
+      reject(new Error('保险箱代填已取消'))
+      return
+    }
+    vaultChecks.set(id, { ws, finish })
+    if (!send({ ...request, type: 'vault.fill', id })) finish()
+  })
 }
 
 /** Connect when not connected (at start, from the minute alarm, after a drop). */
@@ -137,6 +161,12 @@ export function connect() {
         if (message?.type === 'flow.cancel') {
           flowRuns.get(message.id)?.abort()
           flowChecks.get(message.id)?.finish()
+          vaultChecks.get(message.id)?.finish()
+          return
+        }
+        if (message?.type === 'vault.answer') {
+          const waiting = vaultChecks.get(message.id)
+          if (waiting?.ws === ws) waiting.finish(message)
           return
         }
         if (message?.type === 'peerClosed') { device.onPeerClosed?.({ connectionId: message.connectionId }); return }
@@ -146,6 +176,7 @@ export function connect() {
         for (const flow of flowRuns.values()) flow.abort()
         flowRuns.clear()
         for (const waiting of flowChecks.values()) if (waiting.ws === ws) waiting.finish()
+        for (const waiting of vaultChecks.values()) if (waiting.ws === ws) waiting.finish()
         socket = null
         clearInterval(pinger)
         Object.assign(state, { connected: false, error: 'disconnected' })

@@ -19,6 +19,7 @@ import { withDebugger, pendingDialog, DialogUnseen, problemsSince } from './cdp.
 import * as downloads from './downloads.js'
 import { screens, screenOf, TARGET } from './screen.js'
 import { askPerson, handoffFor } from './handoff.js'
+import { fillFromVault, MASKED, protectTab, sensitiveTab } from './vault-fill.js'
 
 export const ACTIONS = ['open', 'snapshot', 'find', 'click', 'drag', 'fill', 'form', 'evaluate', 'text', 'value', 'press', 'scroll', 'wait', 'steps', 'flow', 'upload', 'dialog', 'downloads', 'window', 'back', 'forward', 'reload', 'tabs', 'switch', 'screenshot', 'close', 'control', 'handoff', 'signin', 'tools']
 export const STEP_ACTIONS = ['open', 'click', 'drag', 'fill', 'form', 'desktop', 'type', 'press', 'focus', 'selectText', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'back', 'forward', 'reload', 'snapshot', 'text', 'value', 'find']
@@ -67,7 +68,11 @@ export const SCHEMA = {
       anyOf: [{ type: 'string', maxLength: 20000 }, { type: 'object', required: ['target'], additionalProperties: false, properties: { target: TARGET_INPUT } }] },
     world: { type: 'string', enum: ['isolated', 'page'], description: 'For evaluate: isolated (default) runs it in a world of its own: it reads and changes the page\'s document but not the page\'s own scripts and variables; page runs it in the page\'s own world, in an Agent browser only.' },
     fields: { type: 'object', description: 'For form: each field by its label, and its value: text for a text field, an option for a list, true or false for a checkbox or switch, true for a radio button. At most 30.' },
-    text: { type: 'string', description: 'Text for fill and type; for select, the option; for selectText, the text to highlight; for dialog, the answer to a prompt.' },
+    text: { description: 'Text, or for fill a vault reference { secret, field }.',
+      anyOf: [{ type: 'string' }, { type: 'object', additionalProperties: false, required: ['secret', 'field'],
+        properties: { secret: { type: 'string' }, field: { type: 'string' } } }] },
+    checkout: { type: 'object', description: 'For payment vault fill: targets for the order summary and amount including the currency.',
+      additionalProperties: false, required: ['amount', 'summary'], properties: { amount: TARGET_INPUT, summary: TARGET_INPUT } },
     pace: { type: 'string', enum: page.PACES, description: 'How input is made: human moves, presses, types and scrolls as a person does, so sites watching for bots take it for one; fast is instant. Unset: fast on this computer and the local network, human on any other site. Set fast for a site you know does not watch (an internal tool, a page you made), human to be careful anywhere. A step may set its own; it takes the call\'s otherwise.' },
     perKey: { type: 'boolean', description: 'For fill and type: one key at a time with a key event for each character (at most 1000), for fields that check every character, such as a code split into one box per digit; slower.' },
     clickCount: { type: 'integer', minimum: 1, maximum: 3, description: 'For click: 2 double-clicks, 3 triple-clicks (selects a paragraph). Default 1.' },
@@ -251,7 +256,9 @@ async function act(session, step, reads) {
         reads.push({ action, ref, selected: await page.select(id, ref, step.values ?? step.text) })
         break
       }
-      case 'press': await page.key(id, step.key, { pace }); break
+      case 'press':
+        if (!step.flowCheck) await page.flowInput(id, undefined, () => {}, true)
+        await page.key(id, step.key, { pace }); break
       case 'focus': await page.focus(id, ref); break
       case 'selectText': await page.selectText(id, ref, step.text === undefined ? undefined : String(step.text)); break
       case 'scroll': reads.push({ action, ref, position: await page.scroll(id, step.direction, { ref, amount: step.amount, pace }) }); break
@@ -305,6 +312,7 @@ const MAX_CHANGES = 60, MAX_TEXT = 20
  * lines of text that came or went (a message such as 提交成功 is text, not a control), or a note that nothing changed.
  */
 async function look(session, tabId, args = {}) {
+  if (await sensitiveTab(tabId)) return { snapshot: MASKED }
   if (pendingDialog(tabId)) return { snapshot: '(the page shows a dialog of its own and waits for an answer: dialog)' }
   try {
     const before = shown.get(session)
@@ -345,6 +353,11 @@ const unseenBody = page => ({ success: false, dialog: { type: 'unknown', unseen:
 async function aftermath(result, session, start) {
   const tab = await sessionTab(session).catch(() => undefined)
   if (!tab) return result
+  if (await sensitiveTab(tab.id)) {
+    const body = JSON.parse(result.text)
+    if (body.flow) return result
+    return json({ success: body.success, redacted: true, ...(body.note?.startsWith('已填（来自保险箱') ? { note: body.note } : {}), snapshot: MASKED })
+  }
   const dialog = pendingDialog(tab.id)
   const started = await downloads.startedBy(session, start, tab.url)
   // While a dialog holds the page its scripts do not answer: its errors wait.
@@ -384,6 +397,10 @@ export async function runTool(args = {}, label = args.action, context = {}) {
   const screen = screenOf(session)
   if (args.action === 'control') return json({ success: true, screen, ...await screens.tool(TARGET, screen, args), handoff: handoffFor(session) })
   if (handoffFor(session, args.tabId)) return json({ success: false, error: '等本人做完', handoff: handoffFor(session, args.tabId) })
+  if (['snapshot', 'text', 'value', 'find', 'screenshot', 'evaluate', 'window', 'downloads', 'switch', 'steps', 'dialog'].includes(args.action)) {
+    const tabId = args.tabId ?? (await sessionTab(session).catch(() => undefined))?.id
+    if (await sensitiveTab(tabId)) return json({ success: false, redacted: true, snapshot: MASKED, error: '已遮挡保险箱代填页面' })
+  }
   if (args.action === 'handoff') {
     try {
       const rules = ruleOf(context.protectedPages)
@@ -418,7 +435,7 @@ export async function runTool(args = {}, label = args.action, context = {}) {
   }
 }
 
-async function runAction(args, context) {
+async function runAction(args, context = {}) {
   const session = String(args.session ?? '')
   if (!/^[A-Za-z0-9_.-]{1,64}$/.test(session)) throw new Error('session must be 1–64 letters, digits, _ . or -')
   const action = args.action
@@ -476,7 +493,11 @@ async function runAction(args, context) {
     return json({ success: true, uploaded: done.files, via: done.via, page: await pageInfo(tab.id),
       ...(args.observe !== false ? await look(session, tab.id, args) : {}) })
   }
-  if (action === 'tabs') return json({ success: true, tabs: args.all === true ? await allTabs(session) : await listTabs(session) })
+  if (action === 'tabs') {
+    const tabs = args.all === true ? await allTabs(session) : await listTabs(session)
+    return json({ success: true, tabs: await Promise.all(tabs.map(async tab =>
+      await sensitiveTab(tab.tabId) ? { ...tab, url: undefined, title: MASKED } : tab)) })
+  }
   // Reading another tab (the person's own, in any window): its text only, without switching to it.
   if (action === 'text' && args.tabId !== undefined) {
     const tab = await chrome.tabs.get(Number(args.tabId)).catch(() => undefined)
@@ -492,6 +513,12 @@ async function runAction(args, context) {
     return json({ success: true, page: await pageInfo(tab.id), ...await look(session, tab.id, { fullSnapshot: true }) })
   }
   return serial(session, async () => {
+    if (action === 'fill' && typeof args.text === 'object') {
+      const rules = ruleOf(context.protectedPages)
+      const checkUrl = url => { if (!/^https?:/.test(url ?? '') || protectedPage(url, rules)) throw new Error('这个页面不能代填') }
+      const done = await fillFromVault(session, args, { ...context, locate: locateRef, checkUrl })
+      return json({ success: true, note: done.notice })
+    }
     if (action === 'close') return closeAction(session)
     if (action === 'screenshot') {
       const tab = await requireTab(session)
@@ -522,6 +549,7 @@ async function runAction(args, context) {
       // The page's own world, where its scripts and their data are: in a browser kept for Agents only.
       if (world === 'page' && !isAgentBrowser()) throw new Error('world page is for an Agent browser: in the person\'s own browser a script runs in a world of its own (world isolated)')
       const tab = await requireTab(session)
+      if (await page.containsSensitiveInput(tab.id)) throw new Error('页面上有本人输入的敏感信息，脚本已停')
       const done = await page.evaluate(tab.id, code, { world, timeoutMs: args.timeoutMs })
       return json({ success: !done.error, page: await pageInfo(tab.id), world, ...done })
     }
@@ -649,7 +677,8 @@ async function fillForm(session, tabId, fields, pace, ms, flowCheck) {
  * flow's sites only (an address it opens, and the page it acts on), the params put in. It stops at the first step that
  * fails (an optional one is skipped) and answers with what that step was to do and the page, for the Agent to fix.
  */
-async function runFlow(session, args, { confirmFlowStep, protectedPages, signal }) {
+async function runFlow(session, args, context) {
+  const { confirmFlowStep, protectedPages, signal } = context
   const flow = checkFlow(args.flow)
   const version = Number.isSafeInteger(args.flowRef?.version) ? args.flowRef.version : undefined
   const identity = { flow: flow.name, ...(version !== undefined ? { version } : {}) }
@@ -711,11 +740,21 @@ async function runFlow(session, args, { confirmFlowStep, protectedPages, signal 
         }
       }
       if (signal?.aborted) throw boundary('回放已取消')
-      ;({ tabId } = await act(session, concrete, reads))
+      const alreadyChallenged = irreversible === 'payment' && tab?.id !== undefined && await page.paymentChallenge(tab.id).catch(() => false)
+      if (step.action === 'fill' && typeof step.text === 'object') {
+        const filled = await fillFromVault(session, concrete, { ...context, locate: locateRef, checkUrl })
+        tabId = filled.tabId
+        notes.push(filled.notice)
+      } else if (!['text', 'value'].includes(step.action) || !await sensitiveTab(tab?.id)) {
+        ;({ tabId } = await act(session, concrete, reads))
+      } else reads.push({ action: step.action, text: MASKED })
       if (expect) maySkip = false
       const followed = await takeFollowNote(tabId)
       if (followed) { notes.push(followed); tabId = (await sessionTab(session))?.id ?? tabId; await ready(tabId, 0, 10_000) }
       if (protectedPage((await sessionTab(session))?.url, rules)) throw boundary('这是灵栖自己的页面，只能由本人操作')
+      if (irreversible === 'payment' && !alreadyChallenged && await page.paymentChallenge(tabId).catch(() => false)) {
+        await askPerson(session, { reason: '请本人完成支付平台验证', checkUrl, signal })
+      }
       if (pendingDialog(tabId) && (expect || number < steps.length)) { stop('it opened a dialog of the page'); break }
       if (expect) {
         const mismatch = await verifyFlowExpect(tabId, expect, step.timeoutMs ?? EXPECT_MS, checkUrl)
@@ -730,7 +769,7 @@ async function runFlow(session, args, { confirmFlowStep, protectedPages, signal 
   }
   const tab = await sessionTab(session)
   tabId = tab?.id ?? tabId
-  const accessible = tabId !== undefined && onSites(tab?.url, flow.sites) && !protectedPage(tab?.url, rules)
+  const accessible = tabId !== undefined && onSites(tab?.url, flow.sites) && !protectedPage(tab?.url, rules) && !await sensitiveTab(tabId)
   const seen = accessible && (failed || args.observe === true) ? await look(session, tabId, { fullSnapshot: true }).catch(() => undefined) : undefined
   const note = notes.join(' ') || undefined
   return json({ success: !failed, ...identity, completed: results.filter(item => item.ok).length, total: steps.length, steps: results,
@@ -773,9 +812,12 @@ async function handoffCode(session, instruction, checkUrl) {
     checkUrl(current.url)
     const at = await page.flowTargetDocument(current.id, control, checkUrl)
     if (!active() || at.documentId !== frame.documentId) throw new Error('页面已经切换')
-    await page.fill(current.id, control, value, { perKey: true, pace: 'human' })
+    await protectTab(current.id)
+    await page.fill(current.id, control, value, { perKey: true, pace: 'human', allowPrivate: true })
   }
 }
+
+const locateRef = (session, target, action) => locateFirst(session, checkTarget(target, 'target'), action)
 
 /** Sessions whose close the page held ("Leave site?"): a "leave" answer (dialog) goes on with the close. */
 const closing = new Set()

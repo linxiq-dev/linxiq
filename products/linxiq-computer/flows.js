@@ -30,7 +30,7 @@ const invalid = (message, code = 'INVALID_ARGUMENT') => Object.assign(new Error(
 export function checkLibraryFlow(flow) {
   const checked = checkFlow(flow)
   const written = [checked.name, checked.description, checked.guide, ...checked.params.flatMap(param => [param.description, param.example]),
-    ...checked.steps.flatMap(step => [step.url, step.note, step.text, step.key, step.target?.name, step.target?.text,
+    ...checked.steps.flatMap(step => [step.url, step.note, step.text, step.text?.secret, step.key, step.target?.name, step.target?.text,
       step.toTarget?.name, step.toTarget?.text, step.waitFor?.text, step.waitFor?.url, ...Object.values(step.expect ?? {}),
       ...Object.keys(step.fields ?? {}), ...Object.values(step.fields ?? {}), ...(step.values ?? [])])]
   if (written.some(value => typeof value === 'string' && looksSecret(value))) throw invalid('A flow holds no passwords, codes, keys or tokens. Use a person step when a website needs them.', 'SECRET_LIKE')
@@ -149,8 +149,8 @@ export function replayFlow(library, args) {
   return { steps, heldSteps, entry: heldSteps ? entry : undefined }
 }
 
-export function flowReplayMs(steps, heldSteps, handoffs = 0) {
-  return Math.min(3_600_000, Math.max(120_000, steps * 60_000 + heldSteps * (FLOW_CONFIRM_MS + 60_000) + handoffs * 630_000))
+export function flowReplayMs(steps, heldSteps, handoffs = 0, vaultFills = 0) {
+  return Math.min(3_600_000, Math.max(120_000, steps * 60_000 + heldSteps * (FLOW_CONFIRM_MS + 60_000) + handoffs * 630_000 + vaultFills * 330_000))
 }
 
 /** Hold one marked step while the account's person decides in the web UI. */

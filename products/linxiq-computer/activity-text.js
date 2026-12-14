@@ -46,6 +46,7 @@ export function activityText(entry) {
     if (event === 'flow-step-revoked') return `收回了做法授权${target}`
     if (event === 'browser-signin-borrowed') return `借用了网站登录${target}`
     if (event === 'browser-signin-revoked') return `收回了借用登录${target}`
+    if (event === 'browser-vault-fill') return `${entry.ok === false ? '保险箱代填已停止' : '使用了保险箱代填'}${target}`
     return DEVICE_EVENTS[event] ?? (event.startsWith('power-') ? `电源操作：${event.slice(6)}` : event.startsWith('assist-') ? '远程协助的操作' : event)
   }
   return `${EVENTS[entry.action] ?? entry.action}${target}${count}`

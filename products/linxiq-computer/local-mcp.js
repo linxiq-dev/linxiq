@@ -631,9 +631,10 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     const chosen = (pace === 'human' || pace === 'fast' ? pace : undefined) ?? entry.flow.pace ?? (wanted.includes('human') ? 'human' : wanted.length && wanted.every(value => value === 'fast') ? 'fast' : undefined)
     const held = entry.flow.steps.filter(step => step.irreversible).length
     const handoffs = entry.flow.steps.filter(step => step.action === 'person').length
+    const vaultFills = entry.flow.steps.filter(step => step.action === 'fill' && typeof step.text === 'object').length
     const flowRef = { id: entry.id, version: entry.version, updatedAt: entry.updatedAt }
     return callTool(`${PREFIX}browser`, { device, session: session ?? 'flow', action: 'flow', flow: entry.flow, flowRef,
-      timeoutMs: flowReplayMs(entry.flow.steps.length, held, handoffs), params: params ?? {}, ...(chosen ? { pace: chosen } : {}), task: `做法库：${entry.flow.name}`.slice(0, 80) }, signal, context)
+      timeoutMs: flowReplayMs(entry.flow.steps.length, held, handoffs, vaultFills), params: params ?? {}, ...(chosen ? { pace: chosen } : {}), task: `做法库：${entry.flow.name}`.slice(0, 80) }, signal, context)
   }
 
   async function callTool(name, args = {}, signal, context) {
@@ -869,6 +870,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       let stateBefore
       if (toolName === 'browser' && target.browser) {
         if (rest.action === 'signin' || rest.action === 'handoff') rest = { ...rest, session: rest.session ?? 'signin', timeoutMs: rest.action === 'handoff' ? 630_000 : 250_000 }
+        if (rest.action === 'fill' && typeof rest.text === 'object') rest = { ...rest, timeoutMs: 360_000 }
         rest = await paceForCall(target, rest)
         const known = typeof rest.session === 'string' ? sessions.get(`${target.deviceId}/${target.browser}/${rest.session}`) : undefined
         stateBefore = { refs: new Map(known?.refs ?? []) }

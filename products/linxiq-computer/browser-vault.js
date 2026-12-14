@@ -1,0 +1,51 @@
+import { BROWSER_SECRET_FIELDS } from './vault-secrets.js'
+import { protectedPage } from '../linxiq-browser/src/protected.js'
+
+const denied = message => Object.assign(new Error(message), { code: 'VAULT_FILL_REFUSED' })
+const shownUrl = origin => {
+  try { const url = new URL(origin); return ['https:', 'http:'].includes(url.protocol) && url.origin === origin ? url : null } catch { return null }
+}
+
+/** All values stay in this computer and the local extension link. A request identifies metadata only. */
+export async function authorizeVaultFill({ reference, document, secrets, confirm, agent, agentId, device, rules,
+  signal, protectProfile, record = () => {} }) {
+  const top = shownUrl(document?.top), frame = shownUrl(document?.frame)
+  if (!top || !frame || [top, frame].some(url => protectedPage(url.href + 'app', rules))) throw denied('这个页面不能代填')
+  const item = await secrets.find(reference.secret)
+  if (!(Object.hasOwn(BROWSER_SECRET_FIELDS, item.kind) && BROWSER_SECRET_FIELDS[item.kind].includes(reference.field)) || item.kind === 'proxy') {
+    throw denied('该条目不提供这个代填字段')
+  }
+  if (![top, frame].every(url => item.hosts.includes(url.hostname))) throw denied('页面或输入框不在保险箱条目允许的网站内')
+  const payment = item.kind.startsWith('payment-') || reference.field === 'nationalId'
+  const scope = `${agentId} @ ${top.origin}`
+  try {
+    signal?.throwIfAborted()
+    await protectProfile()
+    if (payment) {
+      const { total, summary } = document.checkout ?? {}
+      if (!/^[A-Z]{3} [0-9]{1,12}(?:\.[0-9]{1,3})?$/.test(total ?? '') ||
+        typeof summary !== 'string' || !summary.trim() || summary.length > 200) throw denied('请指定页面上的订单摘要、金额及币种')
+      const approved = await confirm({ kind: 'payment', title: '确认付款或敏感信息代填', signal, waitMs: 300_000,
+        details: [`网站：${top.origin}`, `订单：${summary}`, `金额：${total}`, `保险箱：${item.name}`, `Agent：${agent}`, `电脑：${device}`, '仅限这一次'] })
+      if (!approved?.allowed) throw denied('本人没有同意')
+    } else if (!await secrets.granted(item.id, scope)) {
+      const answer = await confirm({ kind: 'secret.use', title: '确认保险箱代填', signal,
+        details: [`网站：${top.origin}`, `保险箱：${item.name}`, `Agent：${agent}`, `电脑：${device}`] })
+      if (!answer?.allowed) throw denied('本人没有同意')
+      signal?.throwIfAborted()
+      await secrets.grant(item.id, scope, answer.by)
+    }
+    signal?.throwIfAborted()
+    const current = await secrets.find(item.id)
+    if (current.updatedAt !== item.updatedAt || current.kind !== item.kind) throw denied('保险箱条目已更改，请重试')
+    const value = await secrets.browserField(current.id, reference.field)
+    if (typeof value !== 'string' || !value) throw denied('保险箱条目尚未填写这个字段')
+    signal?.throwIfAborted()
+    return { value, name: item.name, use: { agent, secret: item.id, name: item.name, host: top.hostname,
+      mode: payment ? 'payment' : 'fill', ...(payment ? { amount: document.checkout.total } : {}) } }
+  } catch (error) {
+    record({ agent, secret: item.id, name: item.name, host: top.hostname, mode: payment ? 'payment' : 'fill', ok: false })
+    if (error.code === 'VAULT_FILL_REFUSED') throw error
+    throw denied('保险箱代填未获允许或不可用')
+  }
+}

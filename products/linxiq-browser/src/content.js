@@ -96,7 +96,7 @@
     const style = getComputedStyle(el)
     return style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) > 0.05
   }
-  const secret = el => el.matches?.(SECRET)
+  const secret = el => el.matches?.(SECRET) || el.dataset?.linxiqVaultFilled === 'true'
   function valueOf(el, kind) {
     if (secret(el)) return el.value ? '(hidden)' : ''
     if (el.localName === 'select') return [...el.selectedOptions].map(option => option.text).join(', ')
@@ -431,6 +431,10 @@
     }
     return true
   }
+  function verificationField(el) {
+    return el.matches('input, textarea') && (el.matches('[autocomplete~=one-time-code]') ||
+      /验证码|动态码|verification[ -]?code|one[ -]?time[ -]?code|\botp\b/i.test([nameOf(el, 'textbox'), el.id, el.name].join(' ')))
+  }
   function fillTyped(ref, text, append) {
     const el = element(ref)
     if (!(el instanceof HTMLInputElement) || !TYPED_INPUTS.has(el.type)) return { handled: false }
@@ -555,11 +559,18 @@
     selectText: message => selectText(message.ref, message.text),
     prepareFill: message => prepareFill(message.ref, message.append, message.select !== false),
     checkFlowInput: message => checkFlowInput(message.ref),
-    verificationField: message => {
+    verificationField: message => verificationField(element(message.ref)),
+    vaultField: message => {
       const el = element(message.ref)
-      return el.matches('input:not([type=password]), textarea') &&
-        (el.matches('[autocomplete~=one-time-code]') || /验证码|动态码|verification[ -]?code|one[ -]?time[ -]?code|\\botp\\b/i.test(
-          [nameOf(el, 'textbox'), el.id, el.name].join(' ')))
+      if (verificationField(el) || !el.matches('input:not([type=file], [type=hidden], [type=checkbox], [type=radio]), textarea')) return false
+      if (message.mark) { el.dataset.linxiqVaultFilled = 'true'; el.style.setProperty('-webkit-text-security', 'disc', 'important') }
+      return true
+    },
+    sensitiveInputPresent: () => [...document.querySelectorAll(SECRET)].some(el => el.value),
+    paymentChallenge: () => {
+      const text = document.body?.innerText ?? ''
+      return [...document.querySelectorAll('input')].some(el => verificationField(el) && visible(el)) ||
+        /3-D Secure|3D Secure|请在.{0,12}银行.{0,12}确认|请.{0,12}扫码支付|请在手机上确认支付/i.test(text)
     },
     fillTyped: message => fillTyped(message.ref, message.text, message.append),
     value: message => readValue(message.ref),

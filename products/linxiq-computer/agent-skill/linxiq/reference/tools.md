@@ -50,6 +50,7 @@ from the MCP server are authoritative; this page is a reminder.
 | `tabs` / `switch` / `close` / `downloads` | — / `tabId` / — / `waitMs` |
 | `handoff` | `reason`, optional `code: { target }` for a verification field. Waits for the person, up to ten minutes. |
 | `signin` | `site`, optional personal browser `from` on that computer. Only for an Agent browser, with web approval. |
+| Vault `fill` | `text: { secret, field }` resolves the field on the controlled computer. For payments pass `checkout: { amount, summary }` with targets pointing to the page's exact amount with currency and its order summary. |
 | `intent` / `goals` (Jev on) | `intent` on find, click, fill and steps; `goals: [{ goal, expect? }]` |
 
 **What comes back after `open`, `click`, `press`, `back`, `forward`, `reload` and `steps`.** A new page comes as a

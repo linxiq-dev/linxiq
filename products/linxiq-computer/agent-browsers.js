@@ -162,6 +162,7 @@ export class AgentBrowsers {
     Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log, kill, privateProfile })
     this.file = agentBrowsersFile(home)
     this.opening = new Map()
+    this.exposing = new Set()
   }
 
   read() {
@@ -263,7 +264,14 @@ export class AgentBrowsers {
   async devtools(which, { restart = false } = {}) {
     const profile = this.find(which)
     if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
-    if (this.privateProfile(profile.id)) throw new Error('这个浏览器存有借用的登录状态，不能公开调试地址')
+    if (this.privateProfile(profile.id)) throw new Error('这个浏览器包含受保护的登录或代填状态，不能公开调试地址')
+    if (this.exposing.has(profile.id)) throw new Error('浏览器正在开启调试')
+    this.exposing.add(profile.id)
+    try { return await this.openDebugProfile(profile, restart) }
+    finally { this.exposing.delete(profile.id) }
+  }
+
+  async openDebugProfile(profile, restart) {
     if (!LOADS_EXTENSION.has(profile.brand) && !samePath(extensionIn(join(agentDataFolder(this.home, profile.id), 'Default')).path, this.prepare(profile))) {
       throw Object.assign(new Error(`${profile.title} is not set up yet: open it once with link_browser first`), { code: 'BROWSER_SETUP_NEEDED' })
     }
@@ -305,6 +313,8 @@ export class AgentBrowsers {
       return (await result.json()).webSocketDebuggerUrl
     } catch { return undefined }
   }
+
+  async debugActive(id) { return this.exposing.has(id) || Boolean(await this.debugEndpoint(id)) }
 
   /** Remove an Agent browser and everything in it (its sign-ins too). The person's call; refused while it runs. */
   remove(which) {

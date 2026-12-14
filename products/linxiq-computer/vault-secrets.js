@@ -16,16 +16,31 @@
 import { randomUUID } from 'node:crypto'
 import { onSites, siteOf } from '../linxiq-browser/src/flow.js'
 
-export const SECRET_KINDS = { 'api-key': 'API key', token: '令牌', password: '密码', database: '数据库密码', 'private-key': '私钥', other: '其它' }
+export const BROWSER_SECRET_FIELDS = {
+  'website-login': ['username', 'password'], 'payment-card': ['number', 'expiry', 'holder', 'securityCode'],
+  'payment-password': ['password'], 'personal-info': ['address', 'phone', 'nationalId'], proxy: ['username', 'password'],
+}
+export const SECRET_KINDS = { 'api-key': 'API key', token: '令牌', password: '密码', database: '数据库密码', 'private-key': '私钥',
+  other: '其它', 'website-login': '网站登录', 'payment-card': '支付卡', 'payment-password': '支付密码', 'personal-info': '个人信息', proxy: '代理' }
 const ITEM = 'secrets'
 const invalid = (message, code = 'INVALID_ARGUMENT') => Object.assign(new Error(message), { code })
 const empty = () => ({ version: 1, secrets: {}, grants: {} })
 
 /** A secret as the person typed it, checked. */
-export function checkSecret({ name, kind = 'api-key', value, hosts = [], command = false, note } = {}) {
+export function checkSecret({ name, kind = 'api-key', value, fields, hosts = [], command = false, note } = {}) {
   const clean = String(name ?? '').trim()
   if (!clean || [...clean].length > 64) throw invalid('A secret\'s name is 1–64 characters')
-  if (!SECRET_KINDS[kind]) throw invalid(`kind is one of ${Object.keys(SECRET_KINDS).join(', ')}`)
+  if (!Object.hasOwn(SECRET_KINDS, kind)) throw invalid(`kind is one of ${Object.keys(SECRET_KINDS).join(', ')}`)
+  const keys = Object.hasOwn(BROWSER_SECRET_FIELDS, kind) ? BROWSER_SECRET_FIELDS[kind] : undefined
+  if (keys) {
+    if (fields === undefined) { try { fields = JSON.parse(value) } catch { /* checked below */ } }
+    if (!fields || typeof fields !== 'object' || Array.isArray(fields) || !Object.keys(fields).length ||
+      Object.entries(fields).some(([key, text]) => !keys.includes(key) || typeof text !== 'string' || !text || text.length > 1000)) {
+      throw invalid('请填写该类型的保险箱字段')
+    }
+    if (command) throw invalid('这类保险箱条目不能用于命令')
+    value = JSON.stringify(fields)
+  }
   if (typeof value !== 'string' || !value || value.length > 16384) throw invalid('A secret\'s value is 1–16384 characters')
   if (!Array.isArray(hosts) || hosts.length > 10) throw invalid('At most 10 hosts')
   const sites = [...new Set(hosts.map(host => siteOf(String(host).trim().replace(/^https?:\/\//i, '').split('/')[0])))]
@@ -96,6 +111,13 @@ export class VaultSecrets {
   request(secret, asked) { return requestWithSecret(secret, asked) }
   /** The values of these secrets, for a command's environment and to mask its output. */
   async values(secrets) { return secrets.map(secret => secret.value) }
+  async browserField(id, field) {
+    const item = await this.find(id)
+    if (!Object.hasOwn(BROWSER_SECRET_FIELDS, item.kind) || !BROWSER_SECRET_FIELDS[item.kind].includes(field)) {
+      throw invalid('该条目不提供这个字段')
+    }
+    return JSON.parse(item.value)[field]
+  }
   async revoke(secretId, agent) {
     await this.vault().update(ITEM, current => {
       const doc = current ?? empty(), key = `${secretId}|${agent}`
@@ -112,6 +134,7 @@ const PLACE = /\{\{\s*secret\s*\}\}/g
  * (a redirect elsewhere would carry it there). The answer has the secret masked. → { status, headers, body, truncated? }
  */
 export async function requestWithSecret(secret, { method = 'GET', url, headers = {}, body } = {}, { fetch: request = globalThis.fetch, timeoutMs = 30_000 } = {}) {
+  if (Object.hasOwn(BROWSER_SECRET_FIELDS, secret.kind)) throw invalid('这类保险箱条目不能用于 HTTP 请求')
   let target
   try { target = new URL(String(url)) } catch { throw invalid('url is an address') }
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname)
@@ -144,9 +167,10 @@ export class SecretUses {
     this.pending = []
     this.timer = undefined
   }
-  record({ agent, secret, name, mode, host, command, ok, refused }) {
+  record({ agent, secret, name, mode, host, command, amount, ok, refused }) {
     this.pending.push({ id: randomUUID().replaceAll('-', '').slice(0, 16), at: Date.now(), device: this.device(), agent: String(agent ?? '').slice(0, 80),
-      secret, name, mode, ...(host ? { host: String(host).slice(0, 200) } : {}), ...(command ? { command: String(command).slice(0, 160) } : {}), ok: ok === true, ...(refused ? { refused: String(refused).slice(0, 120) } : {}) })
+      secret, name, mode, ...(host ? { host: String(host).slice(0, 200) } : {}), ...(command ? { command: String(command).slice(0, 160) } : {}),
+      ...(amount ? { amount: String(amount).slice(0, 40) } : {}), ok: ok === true, ...(refused ? { refused: String(refused).slice(0, 120) } : {}) })
     clearTimeout(this.timer)
     this.timer = setTimeout(() => void this.flush().catch(error => this.log(`vault: secret uses not written (${error.code ?? error.message})`)), this.delayMs)
     this.timer.unref?.()

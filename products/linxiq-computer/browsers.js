@@ -142,6 +142,21 @@ export class BrowserHub {
     if (message?.type === 'pong') return
     if (message?.type === 'event' && message.event && typeof message.event === 'object') { this.onEvent(entry.id, message.event); return }
     const waiting = message?.id !== undefined ? entry.pending.get(message.id) : undefined
+    if (message?.type === 'vault.fill') {
+      const { id, reference, document } = message
+      const answer = result => this.send(entry, { type: 'vault.answer', id, ...result })
+      if (!waiting?.resolveVault || waiting.filling) { answer({ error: '没有可用的保险箱代填授权' }); return }
+      waiting.filling = true
+      void Promise.resolve().then(() => waiting.resolveVault({ reference, document, signal: waiting.signal })).then(
+        value => { if (!waiting.signal.aborted) answer({ answer: value }) },
+        error => { if (!waiting.signal.aborted) answer({ error: error.code === 'VAULT_FILL_REFUSED' ? error.message : '保险箱代填未获允许' }) },
+      ).finally(() => { waiting.filling = false })
+      return
+    }
+    if (message?.type === 'vault.result') {
+      if (waiting?.resolveVault && typeof message.ticket === 'string') waiting.vaultResult?.(message.ticket, message.ok === true)
+      return
+    }
     if (message?.type === 'flow.step') {
       const { id, step, url } = message
       const send = result => this.send(entry, { type: 'flow.step.result', id, step, ...result })
@@ -188,7 +203,7 @@ export class BrowserHub {
   }
 
   /** One call to a browser: the extension's method with the calling controller. */
-  call(id, method, params, peer, { timeoutMs = CALL_MS, confirmFlowStep, signal } = {}) {
+  call(id, method, params, peer, { timeoutMs = CALL_MS, confirmFlowStep, resolveVault, vaultResult, signal } = {}) {
     let entry
     try { entry = this.get(id) } catch (error) { return Promise.reject(error) }
     const requestId = this.next++
@@ -208,6 +223,7 @@ export class BrowserHub {
       const abort = () => fail(new BrowserError('BROWSER_CANCELLED', '这次浏览器操作已取消'))
       const timer = setTimeout(() => fail(new BrowserError('BROWSER_TIMEOUT', `${this.name(entry)} did not answer ${method} within ${Math.round(timeoutMs / 1000)} s`)), timeoutMs)
       entry.pending.set(requestId, { resolve: result => { stop(); resolve(result) }, reject: fail,
+        ...(resolveVault ? { resolveVault, vaultResult, signal: lifetime.signal } : {}),
         ...(confirmFlowStep ? { confirmFlowStep, signal: lifetime.signal, lastStep: 0, confirming: false } : {}) })
       if (signal?.aborted) return abort()
       signal?.addEventListener('abort', abort, { once: true })

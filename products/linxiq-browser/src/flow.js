@@ -22,7 +22,7 @@ const TARGETED = new Set(['click', 'fill', 'type', 'hover', 'check', 'uncheck', 
 const PARAM = /^[A-Za-z][A-Za-z0-9_]{0,31}$/
 const PLACEHOLDER = /\{\{\s*([A-Za-z][A-Za-z0-9_]{0,31})\s*\}\}/g
 const HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$|^localhost$|^(?:\d{1,3}\.){3}\d{1,3}$/
-const STEP_KEYS = new Set(['action', 'target', 'toTarget', 'fields', 'url', 'text', 'values', 'key', 'waitFor', 'waitMs', 'timeoutMs', 'direction', 'amount', 'clickCount', 'button', 'perKey', 'maxChars', 'offset', 'pace', 'note', 'optional', 'expect', 'irreversible'])
+const STEP_KEYS = new Set(['action', 'target', 'toTarget', 'fields', 'url', 'text', 'values', 'key', 'waitFor', 'waitMs', 'timeoutMs', 'direction', 'amount', 'clickCount', 'button', 'perKey', 'maxChars', 'offset', 'pace', 'note', 'optional', 'expect', 'irreversible', 'checkout'])
 const PERSON_KEYS = new Set(['action', 'note', 'expect'])
 const EXPECT_KEYS = new Set(['text', 'url', 'gone'])
 const TARGET_KEYS = new Set(['role', 'name', 'text', 'nth', 'exact'])
@@ -78,6 +78,19 @@ export function checkTarget(target, what) {
   return checked
 }
 
+export function checkVaultReference(value) {
+  only(value, new Set(['secret', 'field']), 'Vault reference')
+  const secret = string(value.secret, 64, 'secret').trim()
+  const field = string(value.field, 32, 'field')
+  if (!secret || !/^[A-Za-z][A-Za-z0-9]*$/.test(field)) throw invalid('代填需要保险箱条目及字段')
+  return { secret, field }
+}
+
+export function checkCheckout(value) {
+  only(value, new Set(['amount', 'summary']), 'checkout')
+  return { amount: checkTarget(value.amount, 'checkout.amount'), summary: checkTarget(value.summary, 'checkout.summary') }
+}
+
 function checkStep(step, index) {
   const what = `Step ${index + 1}`
   only(step, STEP_KEYS, what)
@@ -97,7 +110,12 @@ function checkStep(step, index) {
     checked.url = string(step.url ?? '', 2000, `${what}.url`).trim()
     if (!/^https?:\/\//i.test(checked.url)) throw invalid(`${what} (open) needs an http(s) url`)
   }
-  for (const key of ['text', 'key']) if (step[key] !== undefined) checked[key] = string(step[key], FLOW_LIMITS.text, `${what}.${key}`)
+  if (step.text !== undefined) checked.text = step.action === 'fill' && typeof step.text === 'object' ? checkVaultReference(step.text) : string(step.text, FLOW_LIMITS.text, `${what}.text`)
+  if (step.key !== undefined) checked.key = string(step.key, FLOW_LIMITS.text, `${what}.key`)
+  if (step.checkout !== undefined) {
+    if (step.action !== 'fill' || typeof checked.text !== 'object') throw invalid('checkout is for a vault fill')
+    checked.checkout = checkCheckout(step.checkout)
+  }
   if ((step.action === 'fill' || step.action === 'type') && checked.text === undefined) throw invalid(`${what} (${step.action}) needs text`)
   if (step.action === 'form') {
     const fields = step.fields
@@ -203,7 +221,7 @@ export function bindParams(flow, params = {}) {
   }
   const target = target => target && { ...target, ...(target.name !== undefined ? { name: put(target.name) } : {}), ...(target.text !== undefined ? { text: put(target.text) } : {}) }
   return flow.steps.map(step => ({ ...step,
-    ...(step.url !== undefined ? { url: address(step.url) } : {}), ...(step.text !== undefined ? { text: put(step.text) } : {}),
+    ...(step.url !== undefined ? { url: address(step.url) } : {}), ...(typeof step.text === 'string' ? { text: put(step.text) } : {}),
     ...(step.key !== undefined ? { key: put(step.key) } : {}), ...(step.values ? { values: step.values.map(value => put(value)) } : {}),
     ...(step.target ? { target: target(step.target) } : {}), ...(step.toTarget ? { toTarget: target(step.toTarget) } : {}),
     ...(step.fields ? { fields: Object.fromEntries(Object.entries(step.fields).map(([label, value]) => [label, typeof value === 'string' ? put(value) : value])) } : {}),
@@ -252,7 +270,7 @@ export function describeStep(step) {
   const t = step.target ? label(step.target) : ''
   const said = {
     open: () => `打开 ${step.url}`, click: () => `${step.clickCount === 2 ? '双击' : step.button === 'right' ? '右键点' : '点'}${t}`,
-    fill: () => `在${t}里填 ${step.text}`,
+    fill: () => `在${t}里填 ${typeof step.text === 'object' ? `保险箱「${step.text.secret}」的 ${step.text.field}` : step.text}`,
     form: () => `填表：${Object.entries(step.fields ?? {}).map(([label, value]) => value === true ? `勾选「${label}」` : value === false ? `不勾「${label}」` : `「${label}」填 ${value}`).join('，')}`, type: () => `在${t}里接着输入 ${step.text}`, press: () => `按 ${step.key}`, hover: () => `把鼠标移到${t}上`,
     check: () => `勾选${t}`, uncheck: () => `取消勾选${t}`, select: () => `在${t}里选 ${step.values?.join('、') ?? step.text}`,
     scroll: () => `${t ? `在${t}里` : ''}往${{ up: '上', down: '下', left: '左', right: '右' }[step.direction ?? 'down']}滚${step.amount ? ` ${step.amount} 像素` : ''}`,

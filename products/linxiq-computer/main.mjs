@@ -116,6 +116,7 @@ import { callFeedback, feedbackLine, FEEDBACK_STATUS } from './feedback-tool.js'
 import { createServiceSharing } from './service-sharing.js'
 import { AgentBrowsers } from './agent-browsers.js'
 import { BrowserSignins } from './browser-signins.js'
+import { authorizeVaultFill } from './browser-vault.js'
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
@@ -126,7 +127,7 @@ import { useVaultHooks, VaultDevices } from './vault-devices.js'
 import { GUARD_SOCKET, GuardSecrets, GuardVault } from './vault-guard-client.js'
 import { asAdministrator, guardInstalled, installScript, removeScript } from './vault-guard-install.js'
 import { exportKeePass, readKeePass } from './vault-export.js'
-import { onSites } from '../linxiq-browser/src/flow.js'
+import { checkVaultReference, onSites } from '../linxiq-browser/src/flow.js'
 import { deviceCode, newPasswordProof, passwordProof } from './vault-crypto.js'
 import { describeStep } from '../linxiq-browser/src/flow.js'
 import { systemInfo } from './system-info.js'
@@ -585,6 +586,7 @@ const BROWSER_SCREEN = /^browser:([a-z0-9-]{1,48})\/([A-Za-z0-9_.-]{1,64})$/
 /** How long to wait for a browser's tool call: two minutes, or its own wait plus a margin. */
 function browserCallMs(message) {
   const args = message?.params?.arguments ?? {}
+  if (args.action === 'fill' && typeof args.text === 'object') return 360_000
   if (args.action === 'handoff') return 630_000
   if (args.action === 'signin') return 250_000
   const own = Math.max(Number(args.timeoutMs) || 0, Number(args.waitMs) || 0)
@@ -1037,13 +1039,17 @@ async function start() {
     } catch (error) { if (error.code !== 'METHOD_NOT_FOUND') console.warn(`vault: not opened here (${error.code ?? error.message})`) }
   }
   // Browser profiles of their own for Agents (agent-browsers.js): created by Agents or the person, started on demand.
+  const privateVaultFile = join(home, 'browser-vault-profiles.json')
+  const privateVaultProfiles = () => {
+    try { return JSON.parse(readFileSync(privateVaultFile, 'utf8')).filter(id => /^agent-[\da-f]{6}$/.test(id)) } catch { return [] }
+  }
   const agentBrowsers = new AgentBrowsers({ home, token: () => browsers.token(), port: () => loopbackPort,
     connected: id => browsers.list().some(item => item.id === id), waitFor: (id, ms) => browsers.waitFor(id, ms),
-    privateProfile: id => signins.has(id), install: desktopInstall, log: line => console.log(line) })
+    privateProfile: id => signins.has(id) || privateVaultProfiles().includes(id), install: desktopInstall, log: line => console.log(line) })
   const signinCall = (id, request) => browsers.call(id, 'link.cookies', request, null, { timeoutMs: 30_000 })
   const signins = new BrowserSignins({ file: () => join(home, 'browser-signins.json'),
     owner: () => settings.account && createHash('sha256').update(JSON.stringify([settings.server, settings.account])).digest('hex'),
-    profiles: agentBrowsers, connected: () => browsers.list(), debugActive: id => agentBrowsers.debugEndpoint(id),
+    profiles: agentBrowsers, connected: () => browsers.list(), debugActive: id => agentBrowsers.debugActive(id),
     confirm: request => confirmStep(request),
     call: async (id, request) => {
       try { return await signinCall(id, request) } catch { throw new Error('浏览器未能复制或清除网站登录状态') }
@@ -1827,7 +1833,9 @@ async function start() {
             if (message?.method === 'tools/call' && asked?.action === 'steps' && Array.isArray(asked.steps) && asked.steps.some(step => step?.action === 'desktop')) {
               return await mixedSteps({ connector, message, relay: (name, sent) => deviceHost.methods['link.mcp']({ connector: name, message: sent }, peer) })
             }
-            const flowKey = message?.method === 'tools/call' && ['flow', 'handoff', 'signin'].includes(asked?.action) ? `${peer.connectionId}:${message.id}` : undefined
+            const directVault = asked?.action === 'fill' && typeof asked.text === 'object'
+            const flowKey = message?.method === 'tools/call' && (['flow', 'handoff', 'signin'].includes(asked?.action) || directVault) ?
+              `${peer.connectionId}:${message.id}` : undefined
             const flowCancel = flowKey && new AbortController()
             if (flowCancel) flowRuns.set(flowKey, flowCancel)
             try {
@@ -1881,6 +1889,42 @@ async function start() {
                   const call = (options, body = sent) => browsers.call(id, 'link.mcp', { connector: 'browser', message: body }, peerOf(peer), options)
                   const signal = flowCancel ? AbortSignal.any([flowCancel.signal, peer.signal]) : peer.signal
                   const agent = op?.assistant ?? control.peerName(peer.deviceId)
+                  const pendingVault = new Map()
+                  const record = meta => {
+                    secretUses.record(meta)
+                    control.audit({ at: new Date().toISOString(), event: 'browser-vault-fill', peer: peer.deviceId, peerName: agent,
+                      target: [meta.host, meta.name, meta.amount].filter(Boolean).join(' · ').slice(0, 200), ok: meta.ok })
+                  }
+                  const vaultOptions = (steps, sites) => ({
+                    resolveVault: async ({ reference, document, signal }) => {
+                      ownerAllows(peer)
+                      const checked = checkVaultReference(reference)
+                      if (!steps.some(step => step?.action === 'fill' && step.text?.secret === checked.secret && step.text?.field === checked.field) ||
+                        sites && (!onSites(document?.top, sites) || !onSites(document?.frame, sites))) throw new Error('无效的代填请求')
+                      const answer = await authorizeVaultFill({ reference: checked, document, secrets: vaultSecrets, confirm: confirmStep,
+                        agent, agentId: peer.deviceId, device: settings.name, rules: ownPages, signal, record,
+                        protectProfile: async () => {
+                          const profile = agentBrowsers.find(id)
+                          if (!profile) return
+                          if (await agentBrowsers.debugActive(profile.id)) throw new Error('关闭调试会话后才能代填')
+                          const privateProfiles = privateVaultProfiles()
+                          if (!privateProfiles.includes(profile.id)) writeFileAtomic(privateVaultFile, JSON.stringify([...privateProfiles, profile.id]) + '\n', 0o600)
+                          if (await agentBrowsers.debugActive(profile.id)) throw new Error('关闭调试会话后才能代填')
+                        } })
+                      const ticket = randomUUID()
+                      pendingVault.set(ticket, answer.use)
+                      return { value: answer.value, name: answer.name, ticket }
+                    },
+                    vaultResult: (ticket, ok) => {
+                      const use = pendingVault.get(ticket)
+                      if (use) record({ ...use, ok })
+                      pendingVault.delete(ticket)
+                    },
+                  })
+                  const finishVault = () => {
+                    for (const use of pendingVault.values()) record({ ...use, ok: false })
+                    pendingVault.clear()
+                  }
                   const borrow = (site, existingOnly = false) => signins.borrow({ target: id, site, from: args.from, rule: ownPages,
                     actor: agent, actorId: peer.deviceId, computer: settings.name, signal, existingOnly })
                   if (calling && args.action === 'signin') {
@@ -1890,8 +1934,9 @@ async function start() {
                     } catch (error) { return refused(message, error.message) }
                   }
                   if (!calling || args.action !== 'flow') {
-                    const options = { timeoutMs: browserCallMs(message), ...(flowCancel ? { signal } : {}) }
-                    const reply = await call(options)
+                    const options = { timeoutMs: browserCallMs(message), ...(flowCancel ? { signal } : {}),
+                      ...(directVault ? vaultOptions([args]) : {}) }
+                    const reply = await call(options).finally(finishVault)
                     if (calling && ['open', 'reload', 'back', 'forward'].includes(args.action) && browser?.agent &&
                       signins.has(agentBrowsers.find(id)?.id)) {
                       try {
@@ -1927,7 +1972,9 @@ async function start() {
                       }
                       return allowFlowStep({ library, entry, steps, step, url, agent, computer: settings.name, confirm: confirmStep, signal })
                     })
-                    const response = await call({ timeoutMs: flowReplayMs(steps.length, heldSteps, steps.filter(step => step.action === 'person').length), confirmFlowStep, signal })
+                    const vaultSteps = steps.filter(step => step.action === 'fill' && typeof step.text === 'object')
+                    const response = await call({ timeoutMs: flowReplayMs(steps.length, heldSteps, steps.filter(step => step.action === 'person').length, vaultSteps.length),
+                      confirmFlowStep, signal, ...(vaultSteps.length ? vaultOptions(vaultSteps, args.flow.sites) : {}) }).finally(finishVault)
                     try { result = JSON.parse(response?.message?.result?.content?.[0]?.text) } catch { /* An extension may return a transport error. */ }
                     if (result && version !== undefined && result.version === undefined) {
                       response.message.result.content[0].text = JSON.stringify({ ...result, version })
