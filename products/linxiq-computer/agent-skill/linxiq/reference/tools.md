@@ -119,6 +119,10 @@ TypeScript or Markdown text. The script requires `params.allowIrreversible: true
 payments and transfers, and uses `page.pause()` for a `person` step (run in a headed browser).
 The runner can be `extension` or `playwright`. Playwright is chosen for compatible flows in a dedicated Agent browser.
 Flows with sensitive input, payment, or personal steps use the extension.
+Read-only scripts use `{ action: "script", engine, code }`. Playwright script blocks are approved separately and run only
+in the dedicated Agent browser. Page scripts run in the extension's isolated world with the site's existing script approval.
+Use a single returning expression with the supported readers, for example `return document.title` or
+`return await page.getByText("物流信息").count()`. Use normal declarative steps for writes.
 
 A flow: `{ name, description?, guide?, sites: ["example.com"], params?: [{ name, description?, example? }], steps?: [...] }`.
 Use `guide` (up to 4000 characters) for the task, prerequisites, successful outcome and common alternatives. If present,

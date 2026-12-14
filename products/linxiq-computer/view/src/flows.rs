@@ -98,6 +98,9 @@ impl Flows {
                     if let Some(guide) = flow["guide"].as_str().filter(|text| !text.is_empty()) {
                         ui.label(RichText::new(guide).size(12.0));
                     }
+                    if let (Some(runs), Some(passed), Some(percent)) = (flow["stats"]["runs"].as_u64(), flow["stats"]["passed"].as_u64(), flow["stats"]["percent"].as_u64()) {
+                        ui.label(RichText::new(format!("本版回放成功 {passed}/{runs} · {percent}%")).weak().size(12.0));
+                    }
                     let params = flow["params"].as_array().cloned().unwrap_or_default();
                     if !params.is_empty() {
                         let names: Vec<String> = params.iter().map(|param| match param["description"].as_str() {

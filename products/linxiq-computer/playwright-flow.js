@@ -1,5 +1,6 @@
 import { describeExpect, describeStep, EXPECT_MS, onSites } from '../linxiq-browser/src/flow.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
+import { flowScriptPlan, runPlaywrightScript } from '../linxiq-browser/src/flow-script.js'
 
 const FIELDS = new Set(['fill', 'type', 'check', 'uncheck', 'select', 'focus', 'value'])
 const blocked = message => Object.assign(new Error(message), { code: 'FLOW_STOPPED' })
@@ -8,7 +9,7 @@ export function chooseFlowRunner({ requested, profile, privateProfile, steps }) 
   if (requested !== undefined && !['extension', 'playwright'].includes(requested)) throw blocked('请选择扩展或 Playwright 执行器')
   if (requested === 'extension') return 'extension'
   const compatible = profile && !privateProfile && !steps.some(step => step.action === 'person' ||
-    step.action === 'fill' && typeof step.text === 'object' || step.irreversible === 'payment')
+    step.action === 'fill' && typeof step.text === 'object' || step.irreversible === 'payment' || step.action === 'script' && step.engine !== 'playwright')
   if (!compatible && requested === 'playwright') throw blocked('此浏览器或做法需要使用扩展执行器')
   return compatible ? 'playwright' : 'extension'
 }
@@ -46,6 +47,8 @@ async function selectOption(locator, values, timeout) {
 async function perform(page, step, loc, reads, timeout, policy) {
   const options = { timeout }
   switch (step.action) {
+    case 'script':
+      reads.push({ action: 'script', value: await runPlaywrightScript(page, flowScriptPlan(step.engine, step.code), policy, timeout) }); return
     case 'open': await page.goto(step.url, { ...options, waitUntil: 'domcontentloaded' }); return
     case 'click': await loc.click({ ...options, button: step.button, clickCount: step.clickCount }); return
     case 'drag': await loc.dragTo(locatorFor(page, step.toTarget, 'drag'), options); return

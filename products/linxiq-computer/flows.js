@@ -21,7 +21,7 @@ import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { bindParams, checkFlow, describeStep, FLOW_CONFIRM_MS, siteOf } from '../linxiq-browser/src/flow.js'
 import { looksSecret } from './conventions.js'
 
-export const LIMITS = { flows: 100, proposals: 50, decided: 500, sites: 300, notes: 10, note: 300 }
+export const LIMITS = { flows: 100, proposals: 50, decided: 500, sites: 300, notes: 10, note: 300, runs: 500 }
 const HISTORY = 5
 const ID = /^[A-Za-z0-9_-]{6,64}$/
 const RECEIPT = /^[0-9a-f]{64}$/
@@ -31,7 +31,7 @@ const invalid = (message, code = 'INVALID_ARGUMENT') => Object.assign(new Error(
 export function checkLibraryFlow(flow) {
   const checked = checkFlow(flow)
   const written = [checked.name, checked.description, checked.guide, ...checked.params.flatMap(param => [param.description, param.example]),
-    ...checked.steps.flatMap(step => [step.url, step.note, step.text, step.text?.secret, step.key, step.target?.name, step.target?.text,
+    ...checked.steps.flatMap(step => [step.url, step.note, step.code, step.text, step.text?.secret, step.key, step.target?.name, step.target?.text,
       step.toTarget?.name, step.toTarget?.text, step.waitFor?.text, step.waitFor?.url, ...Object.values(step.expect ?? {}),
       ...Object.keys(step.fields ?? {}), ...Object.values(step.fields ?? {}), ...(step.values ?? [])])]
   if (written.some(value => typeof value === 'string' && looksSecret(value))) throw invalid('A flow holds no passwords, codes, keys or tokens. Use a person step when a website needs them.', 'SECRET_LIKE')
@@ -68,6 +68,9 @@ const later = (mine, theirs) => !mine || theirs.updatedAt > mine.updatedAt || (t
 const withoutApprovals = ({ stepApprovals, ...entry }) => entry
 const revision = entry => entry && !entry.deleted ? tieKey(withoutApprovals(entry)) : undefined
 const newerApproval = (mine, theirs) => !mine || theirs.at > mine.at || (theirs.at === mine.at && !theirs.allowed && mine.allowed)
+const runShape = (key, run) => /^[a-f\d]{32}$/.test(key) && run && ID.test(run.flowId) &&
+  Number.isSafeInteger(run.version) && run.version > 0 && Number.isSafeInteger(run.at) && typeof run.success === 'boolean'
+const recentRuns = runs => Object.fromEntries(Object.entries(runs).sort(([id, a], [other, b]) => b.at - a.at || id.localeCompare(other)).slice(0, LIMITS.runs))
 
 /** Merge another computer's copy: for each flow and site the later change; proposals by ID unless decided. */
 export function mergeDocs(local, incoming) {
@@ -99,12 +102,36 @@ export function mergeDocs(local, incoming) {
     doc.proposals[proposal.id] = proposal; changed = true
   }
   for (const id of Object.keys(doc.proposals)) if (doc.decided[id]) { delete doc.proposals[id]; changed = true }
+  const runs = { ...local.runs }
+  for (const [key, run] of Object.entries(incoming?.runs ?? {})) {
+    if (runShape(key, run) && (!runs[key] || tieKey(run) > tieKey(runs[key]))) runs[key] = run
+  }
+  const kept = recentRuns(runs)
+  if (Object.keys(kept).length) doc.runs = kept
+  if (tieKey(kept) !== tieKey(local.runs ?? {})) changed = true
   const newest = (map, field, limit) => Object.fromEntries(Object.entries(map).sort(([, a], [, b]) => b[field] - a[field]).slice(0, limit))
   return { doc: { ...doc, proposals: newest(doc.proposals, 'at', LIMITS.proposals), decided: newest(doc.decided, 'at', LIMITS.decided), sites: newest(doc.sites, 'updatedAt', LIMITS.sites) }, changed, rejected }
 }
 
 /** The flows in effect, by name. */
 export const liveFlows = doc => Object.values(doc.flows).filter(entry => !entry.deleted).sort((a, b) => a.flow.name.localeCompare(b.flow.name))
+
+export function flowStats(doc, id, version) {
+  const results = Object.values(doc?.runs ?? {}).filter(run => run.flowId === id && run.version === version)
+  const passed = results.filter(run => run.success).length
+  return { runs: results.length, passed, ...(results.length ? { percent: Math.round(passed * 100 / results.length) } : {}) }
+}
+
+export function suggestFlows(doc, host, task) {
+  const normalize = value => String(value ?? '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+  const match = normalize(task)
+  if (!doc || !host || match.length < 2) return []
+  return liveFlows(doc).filter(({ flow }) => {
+    const name = normalize(flow.name)
+    return name.length >= 2 && (match.includes(name) || name.includes(match)) &&
+      flow.sites.some(site => host === site || host.endsWith('.' + site))
+  }).slice(0, 3).map(({ id, flow }) => ({ id, name: flow.name }))
+}
 
 /** What Agents see of the library first (link_devices): how many flows, their names and sites. */
 export function libraryBrief(doc) {
@@ -171,12 +198,14 @@ export function replayFlow(library, args) {
   const steps = bindParams(flow, args.params ?? {})
   const ref = args.flowRef
   const entry = ref && library.doc.flows[ref.id]
-  const heldSteps = steps.filter(step => step.irreversible).length
-  if (heldSteps && (!entry || entry.deleted || entry.version !== ref.version ||
-    entry.updatedAt !== ref.updatedAt || tieKey(checkLibraryFlow(entry.flow)) !== tieKey(flow))) {
+  const heldSteps = steps.filter(step => step.irreversible || step.action === 'script' && step.engine === 'page').length
+  const needsApproved = heldSteps || steps.some(step => step.action === 'script')
+  const matched = entry && !entry.deleted && entry.version === ref.version &&
+    entry.updatedAt === ref.updatedAt && tieKey(checkLibraryFlow(entry.flow)) === tieKey(flow)
+  if (needsApproved && !matched) {
     throw invalid('当前电脑还没有这条已批准的做法版本，请同步后重试', 'FLOW_CHANGED')
   }
-  return { flow, steps, heldSteps, entry: heldSteps ? entry : undefined }
+  return { flow, steps, heldSteps, entry: matched ? entry : undefined }
 }
 
 export function flowReplayMs(steps, heldSteps, handoffs = 0, vaultFills = 0) {
@@ -245,6 +274,13 @@ export class FlowLibrary {
     if (rejected) this.log(`flows: ${rejected} malformed change(s) not taken`)
     if (changed) { this.doc = doc; this.save() }
     return { changed, rejected }
+  }
+
+  recordRun(id, entry, success) {
+    const run = { flowId: entry.id, version: entry.version, success: success === true, at: this.now() }
+    if (this.doc.runs?.[id] || !runShape(id, run)) return
+    this.doc = { ...this.doc, runs: recentRuns({ ...this.doc.runs, [id]: run }) }
+    this.save()
   }
 
   /** A flow in effect: by its ID, or by its name (case and spaces aside). */

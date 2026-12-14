@@ -89,6 +89,7 @@ function actionLines(step, target) {
 function stepLines(step, index) {
   const comment = `// ${index + 1}. ${describeStep(step).replace(/[\r\n\u2028\u2029]+/g, ' ')}`
   if (step.irreversible === 'payment') return [comment, 'throw new Error("需要本人确认并执行本次付款")']
+  if (step.action === 'script') return [comment, 'throw new Error("这一步需要灵栖内的脚本授权")']
   if (step.action === 'fill' && typeof step.text === 'object') return [comment, 'throw new Error("这一步需要灵栖本机保险箱")']
   const target = step.target ? locator(step.target, step.action) : undefined
   const lines = [comment]

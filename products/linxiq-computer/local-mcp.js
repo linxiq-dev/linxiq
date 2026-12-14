@@ -28,7 +28,7 @@ import { systemLine } from './system-info.js'
 import { problemsLine } from './problems.js'
 import { SERVICES_TOOL } from './services-tool.js'
 import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
-import { checkLibraryFlow, flowReplayMs } from './flows.js'
+import { checkLibraryFlow, flowReplayMs, flowStats, suggestFlows } from './flows.js'
 import { exportFlow } from './flow-export.js'
 
 const DISCOVERY_TTL_MS = 30_000
@@ -476,13 +476,17 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   const sessions = new Map()
   const sessionOf = key => { let state = sessions.get(key); if (!state) { sessions.set(key, state = { host: undefined, refs: new Map(), steps: [], skipped: 0 }); if (sessions.size > 50) sessions.delete(sessions.keys().next().value) } return state }
   let siteMemory = { at: 0, sites: [] }
+  const hintedFlows = new Set()
   /** The sites the site memory names a pace for (read from the library at most once a minute). */
   async function sitePaces() {
     if (!controller.flows || Date.now() - siteMemory.at < 60_000) return siteMemory.sites
     siteMemory.at = Date.now()
     try {
       const source = flowsSource(catalog.devices)
-      if (source) siteMemory.sites = Object.values((await controller.flows(source.deviceId, { action: 'get' }))?.doc?.sites ?? {}).filter(site => site.pace)
+      if (source) {
+        siteMemory.doc = (await controller.flows(source.deviceId, { action: 'get' }))?.doc
+        siteMemory.sites = Object.values(siteMemory.doc?.sites ?? {}).filter(site => site.pace)
+      }
     } catch { /* keep the last */ }
     return siteMemory.sites
   }
@@ -631,7 +635,12 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     const key = String(requested ?? '').trim().toLowerCase()
     const entry = live.find(item => item.id === requested) ?? live.find(item => item.flow.name.toLowerCase() === key)
     if (!entry) return fail(`No flow ${requested ?? ''} in the 做法库 (${FLOWS} list gives them).`)
-    if (action === 'read') return { content: [{ type: 'text', text: `[${entry.id}] version ${entry.version}, by ${entry.by ?? ''}:\n${JSON.stringify(entry.flow, null, 1)}` }] }
+    if (action === 'read') {
+      const stats = flowStats(doc, entry.id, entry.version)
+      const content = [{ type: 'text', text: `[${entry.id}] version ${entry.version}, by ${entry.by ?? ''}:\n${JSON.stringify(entry.flow, null, 1)}` }]
+      if (stats.runs) content.push({ type: 'text', text: `本版回放成功 ${stats.passed}/${stats.runs} 次（${stats.percent}%）。` })
+      return { content }
+    }
     if (action === 'export') return { content: [{ type: 'text', text: exportFlow(entry.flow, format) }] }
     if (!entry.flow.steps?.length && entry.flow.guide) {
       const result = await controller.flows(source.deviceId, { action: 'guide', id: entry.id })
@@ -642,7 +651,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     // The pace: the call's, else the flow's, else what the site memory says of its sites (human where any wants it).
     const wanted = Object.values(doc?.sites ?? {}).filter(site => entry.flow.sites.some(name => name === site.host || name.endsWith(`.${site.host}`) || site.host.endsWith(`.${name}`))).map(site => site.pace)
     const chosen = (pace === 'human' || pace === 'fast' ? pace : undefined) ?? entry.flow.pace ?? (wanted.includes('human') ? 'human' : wanted.length && wanted.every(value => value === 'fast') ? 'fast' : undefined)
-    const held = entry.flow.steps.filter(step => step.irreversible).length
+    const held = entry.flow.steps.filter(step => step.irreversible || step.action === 'script' && step.engine === 'page').length
     const handoffs = entry.flow.steps.filter(step => step.action === 'person').length
     const vaultFills = entry.flow.steps.filter(step => step.action === 'fill' && typeof step.text === 'object').length
     const flowRef = { id: entry.id, version: entry.version, updatedAt: entry.updatedAt }
@@ -914,6 +923,18 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       if (stateBefore && !result.isError) { try { afterBrowserCall(target, rest, result, stateBefore) } catch { /* the answer goes back as it is */ } }
       operation?.finish(signal.aborted ? 'cancelled' : result.isError ? 'failed' : 'returned')
       const content = compactResult(result.content)
+      if (stateBefore && !result.isError && operator.task && ['open', 'click', 'navigate', 'reload'].includes(rest.action)) {
+        const current = sessions.get(`${target.deviceId}/${target.browser}/${rest.session}`)
+        if (current?.host) {
+          await sitePaces()
+          const suggested = suggestFlows(siteMemory.doc, current.host, operator.task).filter(flow => !hintedFlows.has(`${operator.session}:${current.host}:${flow.id}`))
+          if (suggested.length) {
+            for (const flow of suggested) hintedFlows.add(`${operator.session}:${current.host}:${flow.id}`)
+            while (hintedFlows.size > 256) hintedFlows.delete(hintedFlows.values().next().value)
+            content.push({ type: 'text', text: `这个网站有现成做法：${suggested.map(flow => `「${flow.name}」（${flow.id}）`).join('、')}。可以用 link_flows 读取。` })
+          }
+        }
+      }
       if (target.hereNote) { content.unshift({ type: 'text', text: target.hereNote }); delete target.hereNote }
       const taskView=result._meta?.['linxiq.com/task-view']
       if(!result.isError&&taskView){

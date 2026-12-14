@@ -98,6 +98,16 @@ test('a browser call naming no pace takes the one the site memory wants, by the 
   assert.equal(calls.call.at(-1).input.pace, undefined)
 })
 
+test('a matching flow is suggested once for the current browser task', async t => {
+  const { controller } = account()
+  controller.call = async () => ({ content: [{ type: 'text', text: '{"success":true,"page":{"url":"https://example.com/query"}}' }] })
+  const request = serve(t, controller, { masterId: 'machine-home' })
+  const call = args => request('tools/call', { name: 'link_browser', arguments: { device: 'TOWER-PC/Edge', session: 'route', ...args } })
+  const text = reply => reply.result.content.map(item => item.text).join('\n')
+  assert.match(text(await call({ action: 'open', url: 'https://example.com/query', task: '请查车票' })), /有现成做法.*查车票/)
+  assert.doesNotMatch(text(await call({ action: 'reload' })), /有现成做法/)
+})
+
 test('draft writes a flow from what the session did: refs become role and label, secrets stay out', async t => {
   const { controller } = account()
   const snapshot = '- textbox "出发地" [ref=e2]\n- textbox "密码" [ref=e4]\n- button "查询" [ref=e3]'

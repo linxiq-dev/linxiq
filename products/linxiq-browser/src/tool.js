@@ -21,6 +21,7 @@ import { screens, screenOf, TARGET } from './screen.js'
 import { askPerson, handoffFor } from './handoff.js'
 import { fillFromVault, MASKED, protectTab, sensitiveTab } from './vault-fill.js'
 import { isRecordingTab, recordedDraft } from './recording.js'
+import { flowScriptPlan, pageScriptSource } from './flow-script.js'
 
 export const ACTIONS = ['open', 'snapshot', 'find', 'click', 'drag', 'fill', 'form', 'evaluate', 'text', 'value', 'press', 'scroll', 'wait', 'steps', 'flow', 'upload', 'dialog', 'downloads', 'window', 'back', 'forward', 'reload', 'tabs', 'switch', 'screenshot', 'close', 'control', 'handoff', 'signin', 'recording', 'tools']
 export const STEP_ACTIONS = ['open', 'click', 'drag', 'fill', 'form', 'desktop', 'type', 'press', 'focus', 'selectText', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'back', 'forward', 'reload', 'snapshot', 'text', 'value', 'find']
@@ -749,7 +750,22 @@ async function runFlow(session, args, context) {
       }
       if (signal?.aborted) throw boundary('回放已取消')
       const alreadyChallenged = irreversible === 'payment' && tab?.id !== undefined && await page.paymentChallenge(tab.id).catch(() => false)
-      if (step.action === 'fill' && typeof step.text === 'object') {
+      if (step.action === 'script') {
+        if (step.engine !== 'page' || await sensitiveTab(tab.id) || await page.containsSensitiveInput(tab.id)) throw boundary('这个页面不能运行做法脚本')
+        const before = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
+        const answer = await confirmFlowStep?.({ step: number, url: tab.url })
+        const after = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
+        if (signal?.aborted || !answer?.allowed || !before?.documentId || after?.documentId !== before.documentId || after.url !== before.url) {
+          throw boundary('页面脚本未获允许或页面已切换')
+        }
+        checkUrl(after.url)
+        const result = await page.evaluate(tab.id, pageScriptSource(flowScriptPlan('page', step.code)), { world: 'isolated', timeoutMs: 5000 })
+        const now = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
+        if (result.error || !now || now.documentId !== before.documentId) throw boundary('页面脚本没有完成')
+        checkUrl(now.url)
+        reads.push({ action: 'script', value: result.result })
+        tabId = tab.id
+      } else if (step.action === 'fill' && typeof step.text === 'object') {
         const filled = await fillFromVault(session, concrete, { ...context, locate: locateRef, checkUrl })
         tabId = filled.tabId
         notes.push(filled.notice)

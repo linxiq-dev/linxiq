@@ -11,6 +11,9 @@ importers:
 
   .:
     dependencies:
+      acorn:
+        specifier: 8.16.0
+        version: 8.16.0
       chromium-bidi:
         specifier: 11.0.0
         version: 11.0.0(devtools-protocol@0.0.1770789)
@@ -509,6 +512,11 @@ packages:
     resolution: {integrity: sha512-lm2GW5PkosIzccsaZIz7tp8cPADSIlIHWDFTR1N0SzfinhhYgeIQjFMz4rYzanCScr3DqQLeomUDArp6MWKm+g==}
     engines: {node: '>=10.0.0'}
     deprecated: this version is no longer supported, please update to at least 0.8.*
+
+  acorn@8.16.0:
+    resolution: {integrity: sha512-UVJyE9MttOsBQIDKw1skb9nAwQuR5wuGD3+82K6JgJlm/Y+KI92oNsMNGZCYdDsVtRHSak0pcV5Dno5+4jh9sw==}
+    engines: {node: '>=0.4.0'}
+    hasBin: true
 
   ansi-regex@5.0.1:
     resolution: {integrity: sha512-quJQXlTSUGL2LH9SUXo8VwsY4soanhgo6LNSm84E1LBcE8s3O0wpdiRzyR9z/ZZJMlMWv37qOOb9pdJlMUEKFQ==}
@@ -1173,6 +1181,8 @@ snapshots:
       '@types/node': 22.20.1
 
   '@xmldom/xmldom@0.7.13': {}
+
+  acorn@8.16.0: {}
 
   ansi-regex@5.0.1: {}
 

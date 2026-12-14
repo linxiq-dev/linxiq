@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { FlowLibrary, approvalLines, checkLibraryFlow, flowChangeLines, flowsFile, libraryBrief, mergeDocs } from '../products/linxiq-computer/flows.js'
+import { FlowLibrary, approvalLines, checkLibraryFlow, flowChangeLines, flowStats, flowsFile, libraryBrief, mergeDocs, suggestFlows } from '../products/linxiq-computer/flows.js'
 
 const flow = { name: '查车票', sites: ['example.com'], params: [{ name: 'from', description: '出发地' }],
   steps: [{ action: 'open', url: 'https://example.com/' }, { action: 'fill', target: { name: '出发地' }, text: '{{from}}' }, { action: 'click', target: { name: '查询' } }] }
@@ -108,6 +108,23 @@ test('a repair changes only existing locators and is displayed for approval; res
   here.apply({ id: first.id, flow: { ...original, guide: '后来修改' } })
   assert.equal(here.decide(stale.id, true).stale, true)
   assert.equal(here.find(first.id).flow.guide, '后来修改')
+})
+
+test('replay statistics deduplicate and merge copies, and suggestions need both site and task', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'flows-stats-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const a = library(join(dir, 'a'), 'DESK-PC'), b = library(join(dir, 'b'), 'TOWER-PC')
+  const entry = a.apply({ flow })
+  b.merge(a.doc)
+  a.recordRun('a'.repeat(32), entry, true)
+  a.recordRun('a'.repeat(32), entry, false)
+  b.recordRun('b'.repeat(32), entry, false)
+  a.merge(b.doc)
+  assert.deepEqual(flowStats(a.doc, entry.id, 1), { runs: 2, passed: 1, percent: 50 })
+  assert.deepEqual(flowStats(a.doc, entry.id, 2), { runs: 0, passed: 0 })
+  assert.deepEqual(suggestFlows(a.doc, 'shop.example.com', '明天查车票'), [{ id: entry.id, name: flow.name }])
+  assert.deepEqual(suggestFlows(a.doc, 'shop.example.test', '明天查车票'), [])
+  assert.deepEqual(suggestFlows(a.doc, 'shop.example.com', '查询快递'), [])
 })
 
 test('the 做法库 page: removing a flow and a site note is the person\'s, at once; proposals go to the web', async () => {

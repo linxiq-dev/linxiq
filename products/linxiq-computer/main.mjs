@@ -122,7 +122,7 @@ import { chooseFlowRunner, connectFlowTab, runPlaywrightFlow, withFlowNavigation
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
-import { allowFlowStep, flowChangeLines, FlowLibrary, flowReplayMs, flowsFile, guidePreview, libraryBrief, liveFlows, replayFlow } from './flows.js'
+import { allowFlowStep, flowChangeLines, FlowLibrary, flowReplayMs, flowsFile, flowStats, guidePreview, libraryBrief, liveFlows, replayFlow } from './flows.js'
 import { AccountVault, localKeeper, vaultFile } from './vault.js'
 import { mask, SecretUses, VaultSecrets } from './vault-secrets.js'
 import { useVaultHooks, VaultDevices } from './vault-devices.js'
@@ -889,6 +889,14 @@ async function start() {
     const earlier = readFlowAsks()[proposal.id]
     void ask({ ...step, ...(earlier ? { asked: earlier } : {}) })
       .catch(error => { if (error.code !== 'GONE') throw error; rememberFlowAsk(proposal.id); return ask(step) })
+      .then(async () => {
+        if (kind === 'remove') return
+        for (const [index, block] of flow.steps.entries()) {
+          if (block.action !== 'script' || block.engine !== 'playwright') continue
+          await confirmStep({ kind: 'flow.script', title: `审阅「${flow.name.slice(0, 65)}」第 ${index + 1} 步的 Playwright 脚本`, signal: stop.signal,
+            waitMs: 24 * 3600_000, details: [`网站：${flow.sites.join('、')}`, '只读脚本，在 Agent 浏览器运行。'], script: block.code })
+        }
+      })
       .then(() => flows().decide(proposal.id, true), error => {
         if (error.refused) return flows().decide(proposal.id, false)
         if (error.expired) rememberFlowAsk(proposal.id)
@@ -1351,6 +1359,7 @@ async function start() {
         flows: liveFlows(doc).map(({ id, flow, version, updatedAt, by, stepApprovals, history }) => ({ id, name: flow.name, ...(flow.description ? { description: flow.description } : {}), sites: flow.sites,
           guide: guidePreview(flow.guide), params: flow.params, steps: flow.steps.map(describeStep), version, updatedAt, by,
           history: history?.map(item => item.version),
+          stats: flowStats(doc, id, version),
           allowedSteps: Object.entries(stepApprovals ?? {}).filter(([, grant]) => grant.allowed).map(([step]) => Number(step)) })),
         sites: Object.values(doc.sites).filter(site => site.notes.length || site.pace).sort((a, b) => a.host.localeCompare(b.host)),
         proposals: Object.values(doc.proposals).sort((a, b) => b.at - a.at).map(item => ({ id: item.id, by: item.by, kind: item.change.kind, name: item.change.flow?.name ?? '', reason: item.reason })) }
@@ -1600,9 +1609,9 @@ async function start() {
    */
   const scriptGrantsFile = join(home, 'script-grants.json')
   const scriptGrants = () => { try { const saved = JSON.parse(readFileSync(scriptGrantsFile, 'utf8')); return Array.isArray(saved?.grants) ? saved.grants : [] } catch { return [] } }
-  async function allowScript(agent, host, browserName, code) {
+  async function allowScript(agent, host, browserName, code, signal) {
     if (scriptGrants().some(grant => grant.agent === agent && grant.host === host)) return
-    const answer = await confirmStep({ kind: 'browser.script', title: `${agent} 想在 ${host} 上运行脚本`.slice(0, 120),
+    const answer = await confirmStep({ kind: 'browser.script', signal, title: `${agent} 想在 ${host} 上运行脚本`.slice(0, 120),
       details: [`浏览器：${browserName}（你自己的浏览器）`, `脚本开头：${code.replace(/\s+/g, ' ').slice(0, 300)}`,
         '脚本在独立的环境里运行：能读、能改这个网站的页面内容，也能以这个网站的身份发请求；碰不到网页自己的脚本。',
         '允许后，这个 Agent 在这个网站上再运行脚本不再问。'] })
@@ -1979,7 +1988,7 @@ async function start() {
                     }
                     return reply
                   }
-                  let result
+                  let result, entryForStats, libraryForStats
                   const version = Number.isSafeInteger(args.flowRef?.version) ? args.flowRef.version : undefined
                   try {
                     signal.throwIfAborted()
@@ -1991,16 +2000,26 @@ async function start() {
                       replay = replayFlow(library, args)
                     }
                     const { entry, flow, steps, heldSteps } = replay
+                    entryForStats = entry
+                    libraryForStats = library
                     if (steps.some(step => step.action === 'open' && protectedPage(step.url, ownPages))) return ownPage(message)
-                    const confirmFlowStep = entry && (({ step, url, signal }) => {
+                    const confirmFlowStep = entry && (async ({ step, url, signal }) => {
                       ownerAllows(peer)
                       const definition = steps[step - 1]
                       if (!onSites(url, entry.flow.sites) || protectedPage(url, ownPages) || (definition?.action === 'open' && definition.url !== url)) {
                         throw new Error('确认请求的地址不在做法的适用范围内')
                       }
+                      if (definition?.action === 'script' && definition.engine === 'page') {
+                        library.currentRevision(entry)
+                        await allowScript(agent, new URL(url).hostname, browser?.name ?? id, definition.code, signal)
+                        signal?.throwIfAborted()
+                        library.currentRevision(entry)
+                        return { allowed: true }
+                      }
                       return allowFlowStep({ library, entry, steps, step, url, agent, computer: settings.name, confirm: confirmStep, signal })
                     })
                     const profile = agentBrowsers.find(id)
+                    const needsPlaywright = steps.some(step => step.action === 'script' && step.engine === 'playwright')
                     let runner = chooseFlowRunner({ requested: args.runner, profile, privateProfile: profile && agentBrowsers.privateProfile(profile.id), steps })
                     let prepared, connection
                     const flowTab = (options = {}) => browsers.call(id, 'link.flow-tab', { session, rules: ownPages, ...options }, peerOf(peer), { timeoutMs: 8000, signal })
@@ -2011,7 +2030,7 @@ async function start() {
                         prepared = await flowTab({ operator: sent.params._meta?.['linxiq.com/operator'] })
                         connection = await connectFlowTab(endpoint, prepared.targetId)
                       } catch (error) {
-                        if (args.runner === 'playwright') throw error
+                        if (args.runner === 'playwright' || needsPlaywright) throw error
                         runner = 'extension'
                       }
                     }
@@ -2021,6 +2040,7 @@ async function start() {
                         result = await withFlowNavigation(page, flow.sites, ownPages, () => runPlaywrightFlow({
                           page, document, flow, steps, version, rules: ownPages, confirmFlowStep, signal,
                           ensureTab: async () => {
+                            if (entry) library.currentRevision(entry)
                             const active = await flowTab({ check: true })
                             if (active.tabId !== prepared.tabId) throw new Error('会话标签页已更换')
                           },
@@ -2029,6 +2049,7 @@ async function start() {
                         return { message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify(result) }] } } }
                       } finally { await connection.close().catch(() => {}) }
                     }
+                    if (needsPlaywright) throw new Error('这个做法的脚本只能在兼容的 Agent 浏览器中执行')
                     if (profile && !agentBrowsers.find(id)?.running) await agentBrowsers.open(id)
                     const vaultSteps = steps.filter(step => step.action === 'fill' && typeof step.text === 'object')
                     const response = await call({ timeoutMs: flowReplayMs(steps.length, heldSteps, steps.filter(step => step.action === 'person').length, vaultSteps.length),
@@ -2043,6 +2064,11 @@ async function start() {
                   } finally {
                     const stoppedAt = result?.stoppedAt ?? result?.steps?.find(step => !step.ok && !step.skipped)?.step
                     const reached = stoppedAt ?? result?.total
+                    if (entryForStats && result?.total > 0) {
+                      const requestId = sent.params?._meta?.['linxiq.com/requestId'] ?? message.id
+                      const runId = createHash('sha256').update(JSON.stringify([peer.deviceId, requestId])).digest('hex').slice(0, 32)
+                      try { libraryForStats.recordRun(runId, entryForStats, result.success) } catch { /* Keep the replay result even if statistics cannot be saved. */ }
+                    }
                     const suffix = `${version === undefined ? '' : ` · 第 ${version} 版`}${reached ? ` · 第 ${reached} 步` : ''}`
                     control.audit({ at: new Date().toISOString(), event: 'flow-run', peer: peer.deviceId, peerName: agent,
                       target: `${String(args.flow?.name ?? '做法').slice(0, 80)}${suffix}`, version, step: reached, ok: result?.success === true })
