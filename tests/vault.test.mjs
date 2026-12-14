@@ -209,7 +209,7 @@ test('a passkey added where the vault is open opens it on another computer (the 
   const dir = mkdtempSync(join(tmpdir(), 'vault-'))
   try {
     const server = fakeServer('a long enough password')
-    const credentialSecret = randomBytes(32), credential = randomBytes(16).toString('base64url')
+    let credentialSecret = randomBytes(32), credential = randomBytes(16).toString('base64url')
     // The web's vault-passkey page: PRF output for the salt asked, sealed to the key in its address, posted to the relay.
     const page = url => {
       const params = new URLSearchParams(new URL(url).hash.slice(1))
@@ -228,6 +228,13 @@ test('a passkey added where the vault is open opens it on another computer (the 
     await desk.update('notebook', () => ({ a: 1 }))
     assert.deepEqual(await desk.addPasskey(page, 'a long enough password'), { credential })
     assert.deepEqual((await desk.status()).passkeys.map(item => item.id), [credential])
+    // A second passkey (another computer's Windows Hello) gets the vault's salt: opening asks once with it.
+    const first = credential
+    credentialSecret = randomBytes(32); credential = randomBytes(16).toString('base64url')
+    await desk.addPasskey(page, 'a long enough password')
+    const added = (await desk.status()).passkeys
+    assert.deepEqual(added.map(item => item.id), [first, credential])
+    assert.equal(new Set(Object.values(server.account.vault.passkeys).map(item => item.salt)).size, 1, 'one salt')
     const tower = computer(dir, 'tower', server)
     await tower.unlockWithPasskey(page)
     assert.deepEqual((await tower.read('notebook')).value, { a: 1 })

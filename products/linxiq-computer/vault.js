@@ -375,7 +375,10 @@ export class AccountVault {
   /** A passkey of the account added to open the vault (it is open here; the person typed the password). */
   async addPasskey(openUrl, password) {
     const server = await this.confirmPerson({ password }), key = await this.vaultKey()
-    const salt = b64u(randomBytes(32))
+    // One salt for all the vault's passkeys: opening it then asks the browser once with it, which Windows Hello answers
+    // (a salt each it does not). Each passkey's PRF output is its own anyway; the salt is no secret (the Server keeps it).
+    const shared = server.passkeys?.map(item => item.salt).find(salt => /^[A-Za-z0-9_-]{43}$/.test(salt ?? ''))
+    const salt = shared ?? b64u(randomBytes(32))
     const { credential, prf } = await this.askPasskey(server, 'enroll', { salt }, openUrl)
     await this.api('PUT', `/api/v1/device/vault/passkeys/${credential}`, { salt, box: lockVaultKey(key, passkeyKey(fromB64u(prf), salt), `passkey:${credential}`, this.who) })
     return { credential }
