@@ -1543,12 +1543,12 @@ async function start() {
   const scriptGrants = () => { try { const saved = JSON.parse(readFileSync(scriptGrantsFile, 'utf8')); return Array.isArray(saved?.grants) ? saved.grants : [] } catch { return [] } }
   async function allowScript(agent, host, browserName, code) {
     if (scriptGrants().some(grant => grant.agent === agent && grant.host === host)) return
-    await confirmStep({ kind: 'browser.script', title: `${agent} 想在 ${host} 上运行脚本`.slice(0, 120),
+    const answer = await confirmStep({ kind: 'browser.script', title: `${agent} 想在 ${host} 上运行脚本`.slice(0, 120),
       details: [`浏览器：${browserName}（你自己的浏览器）`, `脚本开头：${code.replace(/\s+/g, ' ').slice(0, 300)}`,
         '脚本在独立的环境里运行：能读、能改这个网站的页面内容，也能以这个网站的身份发请求；碰不到网页自己的脚本。',
         '允许后，这个 Agent 在这个网站上再运行脚本不再问。'] })
     writeFileAtomic(scriptGrantsFile, JSON.stringify({ version: 1, grants: [...scriptGrants(), { agent, host, at: new Date().toISOString() }].slice(-500) }, null, 2) + '\n', 0o600)
-    control.audit({ at: new Date().toISOString(), event: 'script-granted', agent, host })
+    control.audit({ at: new Date().toISOString(), event: 'script-granted', agent, host, ...(answer?.by ? { by: answer.by } : {}) })
   }
   /** One step the person holds (the policy's device items): refused unless they confirm; recorded either way. */
   async function held(kind, title, details, peer) {

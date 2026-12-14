@@ -284,8 +284,13 @@ export class AgentBrowsers {
       await sleep(500)
       restarted = true
     }
+    const extension = this.prepare(profile)
+    if (LOADS_EXTENSION.has(profile.brand) && !developerModeOn(join(data, 'Default'))) {
+      // A new Edge Agent browser: developer mode on first, as start() does, so it keeps the extension later.
+      await this.setup({ data, start: extra => this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension, window: true, extra })) })
+    }
     rmSync(portFile, { force: true })
-    this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension: this.prepare(profile), extra: DEVTOOLS_ARGS }))
+    this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension, extra: DEVTOOLS_ARGS }))
     let url
     for (const until = this.now() + 30_000; !url && this.now() < until;) { url = await endpoint(); if (!url) await sleep(300) }
     if (!url) throw Object.assign(new Error(`${profile.title} did not start with a debugging port`), { code: 'BROWSER_START_FAILED' })
