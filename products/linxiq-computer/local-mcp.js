@@ -29,6 +29,7 @@ import { problemsLine } from './problems.js'
 import { SERVICES_TOOL } from './services-tool.js'
 import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
 import { checkLibraryFlow, flowReplayMs, flowStats, suggestFlows } from './flows.js'
+import { importPlaywrightFlow } from './flow-import.js'
 import { exportFlow } from './flow-export.js'
 
 const DISCOVERY_TTL_MS = 30_000
@@ -76,13 +77,16 @@ const FLOWS = `${PREFIX}flows`
 const FLOWS_TOOL = { name: FLOWS,
   description: 'The account’s 做法库 (flow library): list flows and site memory, read a flow with its guide, run its browser steps, or export it as Playwright TypeScript or Markdown. A guide-only flow returns its guide for you to follow. draft summarizes a browser session; propose adds, edits or removes a flow after the person approves on the web. A flow has name, sites, optional description, guide (up to 4000 characters), params, steps and pace. Steps start with open, use role and label or text instead of refs, and can bind {{param}}. An expect ({ text?, url?, gone? }) checks the result of a step. Mark submit, delete or send irreversible: true, and payment or transfer irreversible: "payment". Replay waits for the person before a marked step. A person step ({ action: "person", note }) stops for you to request handoff. Never take passwords or verification codes, even as params. remember takes a site note or its preferred pace.',
   inputSchema: { type: 'object', properties: {
-    action: { type: 'string', enum: ['list', 'read', 'run', 'draft', 'propose', 'repair', 'remember', 'export'] },
+    action: { type: 'string', enum: ['list', 'read', 'run', 'draft', 'propose', 'repair', 'remember', 'export', 'import'] },
     id: { type: 'string', description: 'For read, run and propose (edit, remove): the flow\'s id or name' },
     name: { type: 'string', description: "For draft and export: the flow's name" },
     guide: { type: 'string', maxLength: 4000, description: 'For draft or propose: what to do, requirements, expected result and alternatives' },
     format: { type: 'string', enum: ['playwright', 'skill'], description: 'For export: TypeScript or Markdown' },
     runner: { type: 'string', enum: ['extension', 'playwright'], description: 'For run: choose the replay runner' },
     recorded: { type: 'boolean', description: 'For draft: read the most recent recording the person finished' },
+    code: { type: 'string', maxLength: 16000, description: 'For import: Playwright session JavaScript, parsed without executing it' },
+    sites: { type: 'array', items: { type: 'string' }, description: 'For import: approved host names for the draft. Defaults to literal navigation hosts.' },
+    startUrl: { type: 'string', description: 'For import: original page when the snippet does not begin with page.goto' },
     device: { type: 'string', description: 'For run: the browser to run it in; for draft: the browser you did the task in (<computer>/<browser>, link_devices lists them)' },
     session: { type: 'string', description: 'For run: the session (tab) to run it in (default flow); for draft: the session you did the task in' },
     params: { type: 'object', additionalProperties: { type: 'string' }, description: 'For run: a value for each param of the flow' },
@@ -574,7 +578,13 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   async function callFlows(args, signal, context) {
     const fail = text => ({ content: [{ type: 'text', text }], isError: true })
     const { action, id, device, session, params, flow, remove, reason, host, note, forget, pace, guide, format, runner, recorded, name: flowName } = args
-    if (!['list', 'read', 'run', 'draft', 'propose', 'repair', 'remember', 'export'].includes(action)) return fail('action is list, read, run, draft, propose, repair, remember or export')
+    if (!['list', 'read', 'run', 'draft', 'propose', 'repair', 'remember', 'export', 'import'].includes(action)) return fail('action is list, read, run, draft, propose, repair, remember, export or import')
+    if (action === 'import') {
+      try {
+        const imported = importPlaywrightFlow({ name: flowName ?? '导入的做法', code: args.code, sites: args.sites, startUrl: args.startUrl, guide })
+        return { content: [{ type: 'text', text: JSON.stringify({ ...imported, next: '检查草稿后用 link_flows propose 送给本人审批' }, null, 1) }] }
+      } catch (error) { return fail(error.message) }
+    }
     if (action === 'export' && (typeof flowName !== 'string' || !flowName.trim() || !['playwright', 'skill'].includes(format))) return fail('export takes the flow name and format: playwright or skill')
     if (action === 'draft') {
       if (recorded === true) {

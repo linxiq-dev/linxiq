@@ -108,6 +108,21 @@ test('a matching flow is suggested once for the current browser task', async t =
   assert.doesNotMatch(text(await call({ action: 'reload' })), /有现成做法/)
 })
 
+test('MCP session import makes a draft without running or proposing it', async t => {
+  const { controller, calls } = account()
+  let browserCalls = 0
+  controller.call = async () => { browserCalls++; throw new Error('unexpected browser operation') }
+  const request = serve(t, controller, { masterId: 'machine-home' })
+  const reply = await request('tools/call', { name: 'link_flows', arguments: {
+    action: 'import', name: '导入演示', code: 'await page.goto("https://example.test/"); await page.locator("#search").click();',
+  } })
+  const draft = JSON.parse(reply.result.content[0].text)
+  assert.equal(draft.flow.steps[1].engine, 'playwright')
+  assert.match(draft.next, /propose/)
+  assert.equal(browserCalls, 0)
+  assert.equal(calls.flows.filter(call => call.params.action === 'propose').length, 0)
+})
+
 test('draft writes a flow from what the session did: refs become role and label, secrets stay out', async t => {
   const { controller } = account()
   const snapshot = '- textbox "出发地" [ref=e2]\n- textbox "密码" [ref=e4]\n- button "查询" [ref=e3]'
