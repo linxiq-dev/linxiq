@@ -125,6 +125,10 @@ Playwright evaluation are unavailable. A page script takes an async function bod
 in the extension's isolated world. The person sees the complete code at admission. Possible writes require the step's
 versioned approval. Payment pages and pages with protected values refuse scripts.
 
+Control steps use `{ action: "repeatUntil", target, maxIterations? }` for a pagination control until it goes away or
+becomes disabled, and `{ action: "ifExists", target }` for a one-time click such as closing a page popup.
+`{ action: "extract", selector, fields: { key: ".cell" }, maxItems? }` returns visible text in named records.
+
 A flow: `{ name, description?, guide?, sites: ["example.com"], params?: [{ name, description?, example? }], steps?: [...] }`.
 Use `guide` (up to 4000 characters) for the task, prerequisites, successful outcome and common alternatives. If present,
 the steps can be empty. Browser steps start with `open`; they include `open`, `click`, `fill`, `form`, `type`, `press`, `hover`, `check`, `uncheck`, `select`, `scroll`,

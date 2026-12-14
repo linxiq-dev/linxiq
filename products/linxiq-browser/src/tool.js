@@ -22,6 +22,8 @@ import { askPerson, handoffFor } from './handoff.js'
 import { fillFromVault, MASKED, protectTab, sensitiveTab } from './vault-fill.js'
 import { isRecordingTab, recordedDraft } from './recording.js'
 import { flowPageScript } from './flow-page-script.js'
+import { FLOW_CONTROLS, collectRows, runControl } from './flow-controls.js'
+import { paymentOrSensitiveDocument } from './flow-script.js'
 
 export const ACTIONS = ['open', 'snapshot', 'find', 'click', 'drag', 'fill', 'form', 'evaluate', 'text', 'value', 'press', 'scroll', 'wait', 'steps', 'flow', 'upload', 'dialog', 'downloads', 'window', 'back', 'forward', 'reload', 'tabs', 'switch', 'screenshot', 'close', 'control', 'handoff', 'signin', 'recording', 'tools']
 export const STEP_ACTIONS = ['open', 'click', 'drag', 'fill', 'form', 'desktop', 'type', 'press', 'focus', 'selectText', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'back', 'forward', 'reload', 'snapshot', 'text', 'value', 'find']
@@ -729,7 +731,7 @@ async function runFlow(session, args, context) {
       const { target, toTarget, note: _note, optional: _optional, expect, irreversible, ...rest } = step
       const looking = step.timeoutMs ?? (step.optional ? 2000 : 10_000)
       const concrete = { ...rest, pace: step.pace ?? args.pace ?? flow.pace, flowCheck, flowIrreversible: irreversible,
-        ...(target ? { ref: await locateFirst(session, target, step.action, looking) } : {}),
+        ...(target && !FLOW_CONTROLS.has(step.action) ? { ref: await locateFirst(session, target, step.action, looking) } : {}),
         ...(toTarget ? { toRef: await locateFirst(session, toTarget, step.action, looking) } : {}) }
       if (irreversible && step.action !== 'script') {
         try {
@@ -750,7 +752,11 @@ async function runFlow(session, args, context) {
       }
       if (signal?.aborted) throw boundary('回放已取消')
       const alreadyChallenged = irreversible === 'payment' && tab?.id !== undefined && await page.paymentChallenge(tab.id).catch(() => false)
-      if (step.action === 'script') {
+      if (FLOW_CONTROLS.has(step.action)) {
+        const control = await extensionControl(session, step, checkUrl, flowCheck, signal)
+        tabId = (await sessionTab(session))?.id
+        reads.push({ action: step.action, ...control })
+      } else if (step.action === 'script') {
         if (step.engine !== 'page') throw boundary('Playwright 脚本只能在隔离执行器中运行')
         const before = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
         const answer = await confirmFlowStep?.({ step: number, url: tab.url })
@@ -839,6 +845,42 @@ async function handoffCode(session, instruction, checkUrl) {
 }
 
 const locateRef = (session, target, action) => locateFirst(session, checkTarget(target, 'target'), action)
+
+async function extensionControl(session, step, checkUrl, flowCheck, signal) {
+  const active = async () => {
+    signal?.throwIfAborted()
+    const tab = await requireTab(session)
+    checkUrl(tab.url)
+    if (await sensitiveTab(tab.id)) throw new Error('这个页面有敏感信息，不能运行控制步骤')
+    const frame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
+    if (!frame?.documentId) throw new Error('标签页正在切换')
+    checkUrl(frame.url)
+    return { tab, target: { tabId: tab.id, documentIds: [frame.documentId] } }
+  }
+  return runControl(step, {
+    ready: async () => {
+      const { tab, target } = await active()
+      const wanted = step.target.name ?? step.target.text
+      const ref = pickTarget(await page.find(tab.id, wanted), step.target, 'click')
+      if (!ref) return undefined
+      await flowCheck(tab.id, ref, false)
+      const [guard] = await chrome.scripting.executeScript({ target, func: paymentOrSensitiveDocument })
+      if (guard?.result !== false) throw new Error('付款或敏感页面不能运行点击控制步骤')
+      return await page.controlEnabled(tab.id, ref) ? { id: tab.id, ref } : undefined
+    },
+    click: async ({ id, ref }) => {
+      await act(session, { action: 'click', ref, flowCheck, flowIrreversible: step.irreversible === true, timeoutMs: step.timeoutMs }, [])
+      if (pendingDialog(id)) throw new Error('页面打开了浏览器对话框')
+      await active()
+    },
+    extract: async ({ selector, fields, maxItems }) => {
+      const { target } = await active()
+      const [answer] = await chrome.scripting.executeScript({ target, func: collectRows, args: [selector, fields, maxItems] })
+      if (!Array.isArray(answer?.result)) throw new Error('未能提取列表')
+      return answer.result
+    },
+  })
+}
 
 /** Sessions whose close the page held ("Leave site?"): a "leave" answer (dialog) goes on with the close. */
 const closing = new Set()

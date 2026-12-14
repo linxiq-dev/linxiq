@@ -82,6 +82,24 @@ function actionLines(step, target) {
       return [...(target ? [field('hover')] : []), `await page.mouse.wheel(${x * amount}, ${y * amount})`]
     }
     case 'person': return ['await page.pause()']
+    case 'ifExists':
+      return [`const control = ${target}`, `if (await control.isVisible() && await control.isEnabled()) await control.click(${options})`]
+    case 'repeatUntil':
+      return [`const control = ${target}`, `for (let attempt = 0; attempt < ${step.maxIterations}; attempt++) {`,
+        '  assertSite(page.url())', '  if (!await control.isVisible() || !await control.isEnabled()) break',
+        `  await control.click(${options})`, '}']
+    case 'extract':
+      return [
+        `const rows = await page.evaluate(({ selector, fields, maxItems }) => {`,
+        '  const rows = Array.from(document.querySelectorAll<HTMLElement>(selector))',
+        '    .filter(row => row.getClientRects().length > 0 && getComputedStyle(row).visibility !== "hidden").slice(0, maxItems)',
+        '  return rows.map(row => Object.fromEntries(Object.entries(fields).map(([key, field]) => {',
+        '    const item = field ? row.querySelector<HTMLElement>(field) : row',
+        '    const visible = item && item.getClientRects().length && !item.matches("input, textarea, [contenteditable], [data-linxiq-vault-filled]")',
+        '    return [key, visible ? item.innerText.trim().slice(0, 300) : ""]',
+        '  })))', `}, ${quote({ selector: step.selector, fields: step.fields, maxItems: step.maxItems })})`,
+        'reads.push(JSON.stringify(rows))',
+      ]
     default: throw new Error(`Unknown flow action ${step.action}`)
   }
 }
@@ -128,7 +146,7 @@ const SELECT = [
 function playwright(flow) {
   const active = flow.steps.filter(step => step.irreversible !== 'payment')
   const actions = active.map(step => step.action)
-  const read = actions.some(action => action === 'text' || action === 'value')
+  const read = actions.some(action => ['text', 'value', 'extract'].includes(action))
   const fields = actions.some(action => ['fill', 'type', 'form', 'press', 'value'].includes(action))
   const select = actions.includes('select') || actions.includes('form')
   const optional = active.some(step => step.optional && step.target && !step.irreversible)

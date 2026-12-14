@@ -15,8 +15,9 @@
  */
 
 import { approvedScriptShape } from './flow-script.js'
+import { FLOW_CONTROLS } from './flow-controls.js'
 
-export const FLOW_ACTIONS = ['open', 'click', 'fill', 'form', 'type', 'press', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'text', 'value', 'back', 'forward', 'reload', 'focus', 'drag', 'person', 'script']
+export const FLOW_ACTIONS = ['open', 'click', 'fill', 'form', 'type', 'press', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'text', 'value', 'back', 'forward', 'reload', 'focus', 'drag', 'person', 'script', ...FLOW_CONTROLS]
 export const FLOW_LIMITS = { name: 80, description: 500, guide: 4000, sites: 10, params: 20, steps: 40, note: 200, text: 2000, label: 200, bytes: 24576 }
 export const EXPECT_MS = 5_000
 export const FLOW_CONFIRM_MS = 180_000
@@ -24,7 +25,7 @@ const TARGETED = new Set(['click', 'fill', 'type', 'hover', 'check', 'uncheck', 
 const PARAM = /^[A-Za-z][A-Za-z0-9_]{0,31}$/
 const PLACEHOLDER = /\{\{\s*([A-Za-z][A-Za-z0-9_]{0,31})\s*\}\}/g
 const HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$|^localhost$|^(?:\d{1,3}\.){3}\d{1,3}$/
-const STEP_KEYS = new Set(['action', 'target', 'toTarget', 'fields', 'url', 'text', 'values', 'key', 'waitFor', 'waitMs', 'timeoutMs', 'direction', 'amount', 'clickCount', 'button', 'perKey', 'maxChars', 'offset', 'pace', 'note', 'optional', 'expect', 'irreversible', 'checkout', 'engine', 'code'])
+const STEP_KEYS = new Set(['action', 'target', 'toTarget', 'fields', 'url', 'text', 'values', 'key', 'waitFor', 'waitMs', 'timeoutMs', 'direction', 'amount', 'clickCount', 'button', 'perKey', 'maxChars', 'offset', 'pace', 'note', 'optional', 'expect', 'irreversible', 'checkout', 'engine', 'code', 'maxIterations', 'selector', 'maxItems'])
 const PERSON_KEYS = new Set(['action', 'note', 'expect'])
 const SCRIPT_KEYS = new Set(['action', 'engine', 'code', 'note', 'expect', 'irreversible'])
 const EXPECT_KEYS = new Set(['text', 'url', 'gone'])
@@ -94,10 +95,42 @@ export function checkCheckout(value) {
   return { amount: checkTarget(value.amount, 'checkout.amount'), summary: checkTarget(value.summary, 'checkout.summary') }
 }
 
+function checkControl(step, what) {
+  const common = ['action', 'note', 'expect', 'timeoutMs']
+  const max = (value, fallback, limit) => {
+    if (value === undefined) return fallback
+    if (!Number.isInteger(value) || value < 1 || value > limit) throw invalid(`${what} 上限为 ${limit}`)
+    return value
+  }
+  const result = { action: step.action,
+    ...(step.note !== undefined ? { note: string(step.note, FLOW_LIMITS.note, `${what}.note`).trim() } : {}),
+    ...(step.expect !== undefined ? { expect: checkExpect(step.expect, `${what}.expect`) } : {}) }
+  if (step.timeoutMs !== undefined) {
+    if (!Number.isInteger(step.timeoutMs) || step.timeoutMs < 100 || step.timeoutMs > 30_000) throw invalid(`${what}.timeoutMs is 100–30000`)
+    result.timeoutMs = step.timeoutMs
+  }
+  if (step.action === 'extract') {
+    only(step, new Set([...common, 'selector', 'fields', 'maxItems']), what)
+    const selector = string(step.selector, 240, `${what}.selector`).trim()
+    const fields = Object.entries(step.fields ?? {})
+    if (!selector || !step.fields || Array.isArray(step.fields) || typeof step.fields !== 'object' || !fields.length || fields.length > 8 ||
+      fields.some(([key]) => !/^[A-Za-z][a-zA-Z0-9_]{0,31}$/.test(key) || key === 'constructor')) throw invalid('提取需要行选择器和 1–8 个有名称的字段')
+    return { ...result, selector, fields: Object.fromEntries(fields.map(([key, value]) => [key, string(value, 240, key).trim()])), maxItems: max(step.maxItems, 20, 100) }
+  }
+  only(step, new Set([...common, 'target', 'irreversible', ...(step.action === 'repeatUntil' ? ['maxIterations'] : [])]), what)
+  const target = checkTarget(step.target, `${what}.target`)
+  if (step.irreversible !== undefined && step.irreversible !== true ||
+    /付款|支付|转账|\b(?:pay|transfer)\b/i.test(target.name ?? target.text)) throw invalid('控制步骤不能用于付款或转账')
+  return { ...result, target, ...(step.irreversible ? { irreversible: true } : {}),
+    ...(step.action === 'repeatUntil' ? { maxIterations: max(step.maxIterations, 10, 20) } : {}) }
+}
+
 function checkStep(step, index) {
   const what = `Step ${index + 1}`
   only(step, STEP_KEYS, what)
   if (!FLOW_ACTIONS.includes(step.action)) throw invalid(`${what}: action is one of ${FLOW_ACTIONS.join(', ')}`)
+  if (FLOW_CONTROLS.has(step.action)) return checkControl(step, what)
+  if (step.maxIterations !== undefined || step.selector !== undefined || step.maxItems !== undefined) throw invalid('这些字段用于控制步骤')
   if (step.action === 'person') {
     only(step, PERSON_KEYS, what)
     const note = string(step.note, FLOW_LIMITS.note, `${what}.note`).trim()
@@ -281,6 +314,12 @@ export const describeExpect = expect => Object.entries(expect).map(([key, value]
 export function describeStep(step) {
   if (step.action === 'person') return `${step.note}（由你来做）${step.expect ? `。做完应看到：${describeExpect(step.expect)}` : ''}`
   if (step.action === 'script') return `运行${step.engine === 'page' ? '页面' : ' Playwright '}脚本${step.irreversible ? '（回放前先问你）' : '（只读）'}${step.note ? ` · ${step.note}` : ''}`
+  if (FLOW_CONTROLS.has(step.action)) {
+    const text = step.action === 'extract' ? `提取列表，最多 ${step.maxItems} 条` :
+      step.action === 'ifExists' ? `如果出现${label(step.target)}，点一下` : `重复点${label(step.target)}，最多 ${step.maxIterations} 次`
+    return text + (step.irreversible ? '（回放前先问你）' : '') + (step.note ? `（${step.note}）` : '') +
+      (step.expect ? `。做完应看到：${describeExpect(step.expect)}` : '')
+  }
   const t = step.target ? label(step.target) : ''
   const said = {
     open: () => `打开 ${step.url}`, click: () => `${step.clickCount === 2 ? '双击' : step.button === 'right' ? '右键点' : '点'}${t}`,

@@ -763,6 +763,7 @@ export async function setChecked(tabId, ref, wanted, { pace } = {}) {
 }
 export function select(tabId, ref, option) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'select', ref: local, option: Array.isArray(option) ? option : String(option ?? '') }) }
 export function focus(tabId, ref) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'focus', ref: local }) }
+export function controlEnabled(tabId, ref) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'controlEnabled', ref: local }) }
 export function selectText(tabId, ref, text) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'selectText', ref: local, text }) }
 export function readValue(tabId, ref) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'value', ref: local }) }
 /**

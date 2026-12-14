@@ -3,6 +3,7 @@ import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { approvedScriptShape, paymentOrSensitiveDocument } from '../linxiq-browser/src/flow-script.js'
 import { runIsolatedScript } from './script-sandbox.js'
 import { scriptBrowserDispatch } from './script-browser.js'
+import { FLOW_CONTROLS, collectRows, runControl } from '../linxiq-browser/src/flow-controls.js'
 
 const FIELDS = new Set(['fill', 'type', 'check', 'uncheck', 'select', 'focus', 'value'])
 const blocked = message => Object.assign(new Error(message), { code: 'FLOW_STOPPED' })
@@ -150,7 +151,25 @@ export async function runPlaywrightFlow({ page, steps, flow, version, rules, con
         await ensureTab()
         policy(step.action === 'open' ? step.url : at)
       }
-      if (smallScript) {
+      if (FLOW_CONTROLS.has(step.action)) {
+        const data = await runControl(step, {
+          ready: async () => {
+            await ensureTab()
+            policy(page.url())
+            if (!await loc.count() || !await loc.isVisible() || !await loc.isEnabled()) return undefined
+            if (await page.evaluate(paymentOrSensitiveDocument)) throw blocked('付款或敏感页面不能运行点击控制步骤')
+            return loc
+          },
+          click: async target => {
+            await target.click({ timeout: Math.min(timeout, 2500) })
+            await new Promise(resolve => setTimeout(resolve, 120))
+            policy(page.url())
+          },
+          extract: ({ selector, fields, maxItems }) => page.evaluate(
+            '(' + collectRows.toString() + ')(...' + JSON.stringify([selector, fields, maxItems]) + ')'),
+        })
+        reads.push({ action: step.action, ...data })
+      } else if (smallScript) {
         const url = page.url(), loader = await document()
         const answer = await confirmFlowStep?.({ step: number, url, signal })
         if (!answer?.allowed || url !== page.url() || loader !== await document() || !pageScript) throw blocked('页面脚本未获允许或页面已切换')

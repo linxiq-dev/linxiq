@@ -604,6 +604,10 @@
     },
     select: message => select(message.ref, message.option),
     checked: message => checked(message.ref),
+    controlEnabled: message => {
+      const el = element(message.ref)
+      return visible(el) && !el.matches(':disabled, [aria-disabled="true"]')
+    },
     test: message => test(message.condition),
     flowExpect: message => Object.fromEntries(Object.entries(message.expect).map(([key, value]) => [key, test({ [key]: value })])),
     quiet: message => quiet(message),
