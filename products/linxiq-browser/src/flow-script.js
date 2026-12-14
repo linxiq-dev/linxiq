@@ -80,6 +80,53 @@ export function flowScriptPlan(engine, code) {
   return plan(parsed.body[0].argument, engine)
 }
 
+const scriptWrites = new Set(['goto', 'goBack', 'goForward', 'reload', 'click', 'fill', 'press', 'check', 'uncheck', 'hover', 'selectOption', 'dragTo', 'scrollIntoViewIfNeeded'])
+
+export function approvedScriptShape(engine, code) {
+  if (!['playwright', 'page'].includes(engine) || typeof code !== 'string' || !code.trim() || code.length > 16_000) throw invalid()
+  const expression = source => {
+    const statements = parse('(' + source + ')', { ecmaVersion: 'latest' }).body
+    if (statements.length !== 1 || statements[0].type !== 'ExpressionStatement') throw invalid()
+    return statements[0].expression
+  }
+  if (engine === 'page') {
+    try { flowScriptPlan(engine, code); return { code, readonly: true } } catch { /* Full page snippets are checked below. */ }
+    try { if (expression('async () => {\n' + code + '\n}').type !== 'ArrowFunctionExpression') throw invalid() } catch { throw invalid() }
+    return { code, readonly: false }
+  }
+  let source = code, tree
+  try {
+    tree = expression(source)
+  } catch {
+    try { flowScriptPlan('playwright', code) } catch { throw invalid() }
+    source = 'async ({ page, params }) => {\n' + code + '\n}'
+    tree = expression(source)
+  }
+  if (!tree?.async || !['ArrowFunctionExpression', 'FunctionExpression'].includes(tree.type)) throw invalid()
+  const remains = [tree]
+  let readonly = true
+  for (let count = 0; remains.length; count++) {
+    if (count > 8000) throw invalid()
+    const node = remains.pop()
+    if (node.type === 'ImportExpression') throw invalid()
+    if (node.type === 'MemberExpression' && (node.computed || scriptWrites.has(node.property.name))) readonly = false
+    for (const child of Object.values(node)) {
+      if (Array.isArray(child)) remains.push(...child.filter(value => value?.type))
+      else if (child?.type) remains.push(child)
+    }
+  }
+  return { code: source, readonly }
+}
+
+/** Executed in the controlled document only. */
+export function paymentOrSensitiveDocument() {
+  if (/(?:^|\/)(?:checkout|billing|payment|pay|transfer)(?:[-/_.]|$)/i.test(location.pathname)) return true
+  if (document.querySelector('[data-linxiq-vault-filled="true"], [autocomplete^="cc-"], input[type="password"]')) return true
+  return Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"]')).some(element =>
+    /付款|立即支付|确认支付|转账|\b(?:pay now|make payment|transfer funds|place order)\b/i.test(
+      [element.getAttribute('aria-label'), element.getAttribute('value'), element.textContent].join(' ')))
+}
+
 function math(op, left, right) {
   if (op === '+' && typeof left === 'string' && typeof right === 'string') return (left + right).slice(0, 3000)
   if (!Number.isFinite(left) || !Number.isFinite(right)) throw new Error('脚本计算无效')

@@ -14,6 +14,7 @@ import { protectedPage, ruleOf } from './protected.js'
 import { answerPerson, handoffFor } from './handoff.js'
 import { sensitiveTab } from './vault-fill.js'
 import { isRecordingTab } from './recording.js'
+import { flowPageScript } from './flow-page-script.js'
 
 const PROTECTED_TEXT = '这是灵栖自己的页面（账号、设备、授权），只能由本人操作；没有执行。This is a page of linxiq itself: only the person operates it; nothing was done.'
 /** Actions that do not act on the session's page. */
@@ -132,6 +133,7 @@ export function device(identity, peerName = deviceId => String(deviceId ?? '').s
         await answerPerson(session, id, 'done', value)
         return { accepted: true }
       },
+      'link.flow-page-script': async ({ session, ...request }) => ({ value: await flowPageScript(session, request) }),
       'link.flow-tab': async ({ session, operator, rules, check = false }) => {
         if (!isAgentBrowser() || !/^[A-Za-z0-9_.-]{1,64}$/.test(session ?? '')) throw new RpcError('INVALID_ARGUMENT', 'Playwright 需要 Agent 浏览器会话')
         if (!check) await claim(session, operatorOf(operator))

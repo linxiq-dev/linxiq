@@ -14,7 +14,7 @@
  * flows with the same checkFlow before the person is asked.
  */
 
-import { flowScriptPlan } from './flow-script.js'
+import { approvedScriptShape } from './flow-script.js'
 
 export const FLOW_ACTIONS = ['open', 'click', 'fill', 'form', 'type', 'press', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'text', 'value', 'back', 'forward', 'reload', 'focus', 'drag', 'person', 'script']
 export const FLOW_LIMITS = { name: 80, description: 500, guide: 4000, sites: 10, params: 20, steps: 40, note: 200, text: 2000, label: 200, bytes: 24576 }
@@ -26,7 +26,7 @@ const PLACEHOLDER = /\{\{\s*([A-Za-z][A-Za-z0-9_]{0,31})\s*\}\}/g
 const HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$|^localhost$|^(?:\d{1,3}\.){3}\d{1,3}$/
 const STEP_KEYS = new Set(['action', 'target', 'toTarget', 'fields', 'url', 'text', 'values', 'key', 'waitFor', 'waitMs', 'timeoutMs', 'direction', 'amount', 'clickCount', 'button', 'perKey', 'maxChars', 'offset', 'pace', 'note', 'optional', 'expect', 'irreversible', 'checkout', 'engine', 'code'])
 const PERSON_KEYS = new Set(['action', 'note', 'expect'])
-const SCRIPT_KEYS = new Set(['action', 'engine', 'code', 'note', 'expect'])
+const SCRIPT_KEYS = new Set(['action', 'engine', 'code', 'note', 'expect', 'irreversible'])
 const EXPECT_KEYS = new Set(['text', 'url', 'gone'])
 const TARGET_KEYS = new Set(['role', 'name', 'text', 'nth', 'exact'])
 const FLOW_KEYS = new Set(['name', 'description', 'guide', 'sites', 'params', 'steps', 'pace'])
@@ -106,8 +106,10 @@ function checkStep(step, index) {
   }
   if (step.action === 'script') {
     only(step, SCRIPT_KEYS, what)
-    flowScriptPlan(step.engine, step.code)
+    const { readonly } = approvedScriptShape(step.engine, step.code)
+    if (step.irreversible !== undefined && step.irreversible !== true) throw invalid('脚本不能用于付款或转账')
     return { action: step.action, engine: step.engine, code: step.code,
+      ...(!readonly || step.irreversible === true ? { irreversible: true } : {}),
       ...(step.note !== undefined ? { note: string(step.note, FLOW_LIMITS.note, `${what}.note`).trim() } : {}),
       ...(step.expect !== undefined ? { expect: checkExpect(step.expect, `${what}.expect`) } : {}) }
   }
@@ -278,7 +280,7 @@ export const describeExpect = expect => Object.entries(expect).map(([key, value]
 /** What a step does, in the person's words: what they are shown when asked to allow the flow, and in a failure. */
 export function describeStep(step) {
   if (step.action === 'person') return `${step.note}（由你来做）${step.expect ? `。做完应看到：${describeExpect(step.expect)}` : ''}`
-  if (step.action === 'script') return `运行${step.engine === 'page' ? '页面' : ' Playwright '}脚本（只读）${step.note ? ` · ${step.note}` : ''}`
+  if (step.action === 'script') return `运行${step.engine === 'page' ? '页面' : ' Playwright '}脚本${step.irreversible ? '（回放前先问你）' : '（只读）'}${step.note ? ` · ${step.note}` : ''}`
   const t = step.target ? label(step.target) : ''
   const said = {
     open: () => `打开 ${step.url}`, click: () => `${step.clickCount === 2 ? '双击' : step.button === 'right' ? '右键点' : '点'}${t}`,

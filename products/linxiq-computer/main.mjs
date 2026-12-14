@@ -912,9 +912,10 @@ async function start() {
       .then(async () => {
         if (kind === 'remove') return
         for (const [index, block] of flow.steps.entries()) {
-          if (block.action !== 'script' || block.engine !== 'playwright') continue
-          await confirmStep({ kind: 'flow.script', title: `审阅「${flow.name.slice(0, 65)}」第 ${index + 1} 步的 Playwright 脚本`, signal: stop.signal,
-            waitMs: 24 * 3600_000, details: [`网站：${flow.sites.join('、')}`, '只读脚本，在 Agent 浏览器运行。'], script: block.code })
+          if (block.action !== 'script') continue
+          const type = block.engine === 'playwright' ? 'Playwright 脚本' : '页面脚本'
+          await confirmStep({ kind: 'flow.script', title: `审阅「${flow.name.slice(0, 65)}」第 ${index + 1} 步的${type}`, signal: stop.signal,
+            waitMs: 24 * 3600_000, details: [`网站：${flow.sites.join('、')}`, block.engine === 'playwright' ? '仅在 Agent 浏览器运行。' : '在页面旁边的隔离环境运行。'], script: block.code })
         }
       })
       .then(() => flows().decide(proposal.id, true), error => {
@@ -2045,6 +2046,7 @@ async function start() {
                       }
                       if (definition?.action === 'script' && definition.engine === 'page') {
                         library.currentRevision(entry)
+                        if (definition.irreversible) await allowFlowStep({ library, entry, steps, step, url, agent, computer: settings.name, confirm: confirmStep, signal })
                         await allowScript(agent, new URL(url).hostname, browser?.name ?? id, definition.code, signal)
                         signal?.throwIfAborted()
                         library.currentRevision(entry)
@@ -2072,7 +2074,9 @@ async function start() {
                       try {
                         const { page, document } = connection
                         result = await withFlowNavigation(page, flow.sites, ownPages, () => runPlaywrightFlow({
-                          page, document, flow, steps, version, rules: ownPages, confirmFlowStep, signal,
+                          page, document, flow, steps, version, rules: ownPages, confirmFlowStep, signal, params: args.params ?? {},
+                          pageScript: async (step, url) => (await browsers.call(id, 'link.flow-page-script',
+                            { session, url, code: step.code, sites: flow.sites, rules: ownPages }, peerOf(peer), { timeoutMs: 10_000, signal })).value,
                           ensureTab: async () => {
                             if (entry) library.currentRevision(entry)
                             const active = await flowTab({ check: true })

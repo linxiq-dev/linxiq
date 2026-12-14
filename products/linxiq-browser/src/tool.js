@@ -21,7 +21,7 @@ import { screens, screenOf, TARGET } from './screen.js'
 import { askPerson, handoffFor } from './handoff.js'
 import { fillFromVault, MASKED, protectTab, sensitiveTab } from './vault-fill.js'
 import { isRecordingTab, recordedDraft } from './recording.js'
-import { flowScriptPlan, pageScriptSource } from './flow-script.js'
+import { flowPageScript } from './flow-page-script.js'
 
 export const ACTIONS = ['open', 'snapshot', 'find', 'click', 'drag', 'fill', 'form', 'evaluate', 'text', 'value', 'press', 'scroll', 'wait', 'steps', 'flow', 'upload', 'dialog', 'downloads', 'window', 'back', 'forward', 'reload', 'tabs', 'switch', 'screenshot', 'close', 'control', 'handoff', 'signin', 'recording', 'tools']
 export const STEP_ACTIONS = ['open', 'click', 'drag', 'fill', 'form', 'desktop', 'type', 'press', 'focus', 'selectText', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'back', 'forward', 'reload', 'snapshot', 'text', 'value', 'find']
@@ -731,7 +731,7 @@ async function runFlow(session, args, context) {
       const concrete = { ...rest, pace: step.pace ?? args.pace ?? flow.pace, flowCheck, flowIrreversible: irreversible,
         ...(target ? { ref: await locateFirst(session, target, step.action, looking) } : {}),
         ...(toTarget ? { toRef: await locateFirst(session, toTarget, step.action, looking) } : {}) }
-      if (irreversible) {
+      if (irreversible && step.action !== 'script') {
         try {
           const frame = tab && await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
           if (tab && (!frame?.documentId || frame.url !== tab.url)) throw new Error('页面正在切换，这一步没有执行')
@@ -751,7 +751,7 @@ async function runFlow(session, args, context) {
       if (signal?.aborted) throw boundary('回放已取消')
       const alreadyChallenged = irreversible === 'payment' && tab?.id !== undefined && await page.paymentChallenge(tab.id).catch(() => false)
       if (step.action === 'script') {
-        if (step.engine !== 'page' || await sensitiveTab(tab.id) || await page.containsSensitiveInput(tab.id)) throw boundary('这个页面不能运行做法脚本')
+        if (step.engine !== 'page') throw boundary('Playwright 脚本只能在隔离执行器中运行')
         const before = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
         const answer = await confirmFlowStep?.({ step: number, url: tab.url })
         const after = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
@@ -759,11 +759,8 @@ async function runFlow(session, args, context) {
           throw boundary('页面脚本未获允许或页面已切换')
         }
         checkUrl(after.url)
-        const result = await page.evaluate(tab.id, pageScriptSource(flowScriptPlan('page', step.code)), { world: 'isolated', timeoutMs: 5000 })
-        const now = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
-        if (result.error || !now || now.documentId !== before.documentId) throw boundary('页面脚本没有完成')
-        checkUrl(now.url)
-        reads.push({ action: 'script', value: result.result })
+        const value = await flowPageScript(session, { code: step.code, url: tab.url, sites: flow.sites, rules })
+        reads.push({ action: 'script', value })
         tabId = tab.id
       } else if (step.action === 'fill' && typeof step.text === 'object') {
         const filled = await fillFromVault(session, concrete, { ...context, locate: locateRef, checkUrl })

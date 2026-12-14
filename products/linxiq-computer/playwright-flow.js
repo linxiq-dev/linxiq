@@ -1,6 +1,8 @@
 import { describeExpect, describeStep, EXPECT_MS, onSites } from '../linxiq-browser/src/flow.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
-import { flowScriptPlan, runPlaywrightScript } from '../linxiq-browser/src/flow-script.js'
+import { approvedScriptShape, paymentOrSensitiveDocument } from '../linxiq-browser/src/flow-script.js'
+import { runIsolatedScript } from './script-sandbox.js'
+import { scriptBrowserDispatch } from './script-browser.js'
 
 const FIELDS = new Set(['fill', 'type', 'check', 'uncheck', 'select', 'focus', 'value'])
 const blocked = message => Object.assign(new Error(message), { code: 'FLOW_STOPPED' })
@@ -8,8 +10,10 @@ const blocked = message => Object.assign(new Error(message), { code: 'FLOW_STOPP
 export function chooseFlowRunner({ requested, profile, privateProfile, steps }) {
   if (requested !== undefined && !['extension', 'playwright'].includes(requested)) throw blocked('请选择扩展或 Playwright 执行器')
   if (requested === 'extension') return 'extension'
+  const pwScripts = steps.some(step => step.action === 'script' && step.engine === 'playwright')
   const compatible = profile && !privateProfile && !steps.some(step => step.action === 'person' ||
-    step.action === 'fill' && typeof step.text === 'object' || step.irreversible === 'payment' || step.action === 'script' && step.engine !== 'playwright')
+    step.action === 'fill' && typeof step.text === 'object' || step.irreversible === 'payment' ||
+    step.action === 'script' && step.engine === 'page' && !pwScripts)
   if (!compatible && requested === 'playwright') throw blocked('此浏览器或做法需要使用扩展执行器')
   return compatible ? 'playwright' : 'extension'
 }
@@ -47,8 +51,6 @@ async function selectOption(locator, values, timeout) {
 async function perform(page, step, loc, reads, timeout, policy) {
   const options = { timeout }
   switch (step.action) {
-    case 'script':
-      reads.push({ action: 'script', value: await runPlaywrightScript(page, flowScriptPlan(step.engine, step.code), policy, timeout) }); return
     case 'open': await page.goto(step.url, { ...options, waitUntil: 'domcontentloaded' }); return
     case 'click': await loc.click({ ...options, button: step.button, clickCount: step.clickCount }); return
     case 'drag': await loc.dragTo(locatorFor(page, step.toTarget, 'drag'), options); return
@@ -123,7 +125,7 @@ async function verify(page, expect, timeout, policy) {
 }
 
 /** Run deterministic steps on one prepared, dedicated Agent tab. */
-export async function runPlaywrightFlow({ page, steps, flow, version, rules, confirmFlowStep, document, ensureTab = () => {}, signal }) {
+export async function runPlaywrightFlow({ page, steps, flow, version, rules, confirmFlowStep, document, ensureTab = () => {}, signal, params, pageScript }) {
   const results = [], reads = []
   const policy = url => {
     if (!onSites(url, flow.sites) || protectedPage(url, rules)) throw blocked('页面不在做法允许的网站')
@@ -139,14 +141,27 @@ export async function runPlaywrightFlow({ page, steps, flow, version, rules, con
     try {
       await ensureTab()
       policy(step.action === 'open' ? step.url : page.url())
-      if (step.irreversible) {
+      const smallScript = step.action === 'script' && step.engine === 'page'
+      if (step.action === 'script' && await page.evaluate(paymentOrSensitiveDocument)) throw blocked('付款或敏感页面不能运行脚本')
+      if (step.irreversible && !smallScript) {
         const at = page.url(), loaded = await document()
         const answer = await confirmFlowStep?.({ step: number, url: step.action === 'open' ? step.url : at, signal })
         if (!answer?.allowed || at !== page.url() || loaded !== await document()) throw blocked('未确认或页面已切换')
         await ensureTab()
         policy(step.action === 'open' ? step.url : at)
       }
-      await perform(page, step, loc, reads, timeout, policy)
+      if (smallScript) {
+        const url = page.url(), loader = await document()
+        const answer = await confirmFlowStep?.({ step: number, url, signal })
+        if (!answer?.allowed || url !== page.url() || loader !== await document() || !pageScript) throw blocked('页面脚本未获允许或页面已切换')
+        reads.push({ action: 'script', value: await pageScript(step, url) })
+      } else if (step.action === 'script') {
+        try {
+          const value = await runIsolatedScript({ code: approvedScriptShape('playwright', step.code).code, params, signal,
+            dispatch: scriptBrowserDispatch({ page, policy, ensureTab, mutable: step.irreversible === true, timeout }) })
+          reads.push({ action: 'script', value })
+        } catch (error) { throw blocked(error.message) }
+      } else await perform(page, step, loc, reads, timeout, policy)
       applied = true
       policy(page.url())
       const mismatch = step.expect && await verify(page, step.expect, step.timeoutMs ?? EXPECT_MS, policy)

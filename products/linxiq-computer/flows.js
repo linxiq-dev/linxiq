@@ -198,7 +198,7 @@ export function replayFlow(library, args) {
   const steps = bindParams(flow, args.params ?? {})
   const ref = args.flowRef
   const entry = ref && library.doc.flows[ref.id]
-  const heldSteps = steps.filter(step => step.irreversible || step.action === 'script' && step.engine === 'page').length
+  const heldSteps = steps.reduce((count, step) => count + Number(Boolean(step.irreversible)) + Number(step.action === 'script' && step.engine === 'page'), 0)
   const needsApproved = heldSteps || steps.some(step => step.action === 'script')
   const matched = entry && !entry.deleted && entry.version === ref.version &&
     entry.updatedAt === ref.updatedAt && tieKey(checkLibraryFlow(entry.flow)) === tieKey(flow)

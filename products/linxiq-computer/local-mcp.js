@@ -651,7 +651,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     // The pace: the call's, else the flow's, else what the site memory says of its sites (human where any wants it).
     const wanted = Object.values(doc?.sites ?? {}).filter(site => entry.flow.sites.some(name => name === site.host || name.endsWith(`.${site.host}`) || site.host.endsWith(`.${name}`))).map(site => site.pace)
     const chosen = (pace === 'human' || pace === 'fast' ? pace : undefined) ?? entry.flow.pace ?? (wanted.includes('human') ? 'human' : wanted.length && wanted.every(value => value === 'fast') ? 'fast' : undefined)
-    const held = entry.flow.steps.filter(step => step.irreversible || step.action === 'script' && step.engine === 'page').length
+    const held = entry.flow.steps.reduce((count, step) => count + Number(Boolean(step.irreversible)) + Number(step.action === 'script' && step.engine === 'page'), 0)
     const handoffs = entry.flow.steps.filter(step => step.action === 'person').length
     const vaultFills = entry.flow.steps.filter(step => step.action === 'fill' && typeof step.text === 'object').length
     const flowRef = { id: entry.id, version: entry.version, updatedAt: entry.updatedAt }
