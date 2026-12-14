@@ -115,6 +115,7 @@ import { createServicesTool, SERVICES_TOOL } from './services-tool.js'
 import { callFeedback, feedbackLine, FEEDBACK_STATUS } from './feedback-tool.js'
 import { createServiceSharing } from './service-sharing.js'
 import { AgentBrowsers } from './agent-browsers.js'
+import { BrowserSignins } from './browser-signins.js'
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
@@ -584,6 +585,8 @@ const BROWSER_SCREEN = /^browser:([a-z0-9-]{1,48})\/([A-Za-z0-9_.-]{1,64})$/
 /** How long to wait for a browser's tool call: two minutes, or its own wait plus a margin. */
 function browserCallMs(message) {
   const args = message?.params?.arguments ?? {}
+  if (args.action === 'handoff') return 630_000
+  if (args.action === 'signin') return 250_000
   const own = Math.max(Number(args.timeoutMs) || 0, Number(args.waitMs) || 0)
   return Math.min(10 * 60_000, Math.max(120_000, own + 30_000))
 }
@@ -711,7 +714,10 @@ async function start() {
     setTimeout(() => { void browsers.call(entry.id, 'link.reload', {}, null).catch(() => {}) }, 1_000).unref?.()
   }
   const browsers = new BrowserHub({ file: browsersFile(home), log: line => console.log(line), computer: () => ({ name: settings.name }), onConnect: reloadOutdated,
-    onEvent: (id, event) => connectors.screens.emit(browserEvent(id, event, () => browsers.list().find(item => item.id === id)?.name ?? id)) })
+    onEvent: (id, event) => {
+      connectors.screens.emit(browserEvent(id, event, () => browsers.list().find(item => item.id === id)?.name ?? id))
+      if (event.kind === 'handoff') showNotification(event.title, [event.body, event.data?.url].filter(Boolean).join('\n'))
+    } })
   // The loopback port the extensions reach this linxiq on, when none of the usual ones (computer-id.js; set below).
   let loopbackPort
   /** Load the extension into a browser profile through its extensions page, with this computer's desktop driver. */
@@ -1033,7 +1039,16 @@ async function start() {
   // Browser profiles of their own for Agents (agent-browsers.js): created by Agents or the person, started on demand.
   const agentBrowsers = new AgentBrowsers({ home, token: () => browsers.token(), port: () => loopbackPort,
     connected: id => browsers.list().some(item => item.id === id), waitFor: (id, ms) => browsers.waitFor(id, ms),
-    install: desktopInstall, log: line => console.log(line) })
+    privateProfile: id => signins.has(id), install: desktopInstall, log: line => console.log(line) })
+  const signinCall = (id, request) => browsers.call(id, 'link.cookies', request, null, { timeoutMs: 30_000 })
+  const signins = new BrowserSignins({ file: () => join(home, 'browser-signins.json'),
+    owner: () => settings.account && createHash('sha256').update(JSON.stringify([settings.server, settings.account])).digest('hex'),
+    profiles: agentBrowsers, connected: () => browsers.list(), debugActive: id => agentBrowsers.debugEndpoint(id),
+    confirm: request => confirmStep(request),
+    call: async (id, request) => {
+      try { return await signinCall(id, request) } catch { throw new Error('浏览器未能复制或清除网站登录状态') }
+    },
+    audit: event => control.audit({ at: new Date().toISOString(), ...event }) })
   const servers = new Map([...connectors.connectors.values()].map(entry => [entry.type, mcpServer({
     name: `linxiq-${entry.type}`, version: VERSION, connector: entry.type,
     tools: () => entry.tools.values(),
@@ -1812,7 +1827,7 @@ async function start() {
             if (message?.method === 'tools/call' && asked?.action === 'steps' && Array.isArray(asked.steps) && asked.steps.some(step => step?.action === 'desktop')) {
               return await mixedSteps({ connector, message, relay: (name, sent) => deviceHost.methods['link.mcp']({ connector: name, message: sent }, peer) })
             }
-            const flowKey = message?.method === 'tools/call' && asked?.action === 'flow' ? `${peer.connectionId}:${message.id}` : undefined
+            const flowKey = message?.method === 'tools/call' && ['flow', 'handoff', 'signin'].includes(asked?.action) ? `${peer.connectionId}:${message.id}` : undefined
             const flowCancel = flowKey && new AbortController()
             if (flowCancel) flowRuns.set(flowKey, flowCancel)
             try {
@@ -1863,10 +1878,34 @@ async function start() {
                 const closing = args.action === 'close'
                 const app = { edge: 'Edge 浏览器', chrome: 'Chrome 浏览器', brave: 'Brave 浏览器', firefox: 'Firefox 浏览器' }[browser?.brand] ?? '浏览器'
                 const invoke = async () => {
-                  const call = options => browsers.call(id, 'link.mcp', { connector: 'browser', message: sent }, peerOf(peer), options)
-                  if (!flowCancel) return call({ timeoutMs: browserCallMs(message) })
-                  const signal = AbortSignal.any([flowCancel.signal, peer.signal])
+                  const call = (options, body = sent) => browsers.call(id, 'link.mcp', { connector: 'browser', message: body }, peerOf(peer), options)
+                  const signal = flowCancel ? AbortSignal.any([flowCancel.signal, peer.signal]) : peer.signal
                   const agent = op?.assistant ?? control.peerName(peer.deviceId)
+                  const borrow = (site, existingOnly = false) => signins.borrow({ target: id, site, from: args.from, rule: ownPages,
+                    actor: agent, actorId: peer.deviceId, computer: settings.name, signal, existingOnly })
+                  if (calling && args.action === 'signin') {
+                    try {
+                      const value = await borrow(args.site)
+                      return { message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: value.borrowed, ...value }) }] } } }
+                    } catch (error) { return refused(message, error.message) }
+                  }
+                  if (!calling || args.action !== 'flow') {
+                    const options = { timeoutMs: browserCallMs(message), ...(flowCancel ? { signal } : {}) }
+                    const reply = await call(options)
+                    if (calling && ['open', 'reload', 'back', 'forward'].includes(args.action) && browser?.agent &&
+                      signins.has(agentBrowsers.find(id)?.id)) {
+                      try {
+                        const state = await signinCall(id, { action: 'borrow-login', session })
+                        if (state.needed && (await borrow(state.origin, true)).borrowed) {
+                          const reload = { ...sent, id: `${sent.id}-signin`, params: { ...sent.params, arguments: { action: 'reload', session },
+                            _meta: { ...sent.params._meta, 'linxiq.com/requestId': `${sent.params._meta?.['linxiq.com/requestId'] ?? sent.id}-signin` } } }
+                          const updated = await call(options, reload)
+                          return { ...updated, message: { ...updated.message, id: message.id } }
+                        }
+                      } catch { /* A failed refresh leaves the sign-in page for the person. */ }
+                    }
+                    return reply
+                  }
                   let result
                   const version = Number.isSafeInteger(args.flowRef?.version) ? args.flowRef.version : undefined
                   try {
@@ -1888,7 +1927,7 @@ async function start() {
                       }
                       return allowFlowStep({ library, entry, steps, step, url, agent, computer: settings.name, confirm: confirmStep, signal })
                     })
-                    const response = await call({ timeoutMs: flowReplayMs(steps.length, heldSteps), confirmFlowStep, signal })
+                    const response = await call({ timeoutMs: flowReplayMs(steps.length, heldSteps, steps.filter(step => step.action === 'person').length), confirmFlowStep, signal })
                     try { result = JSON.parse(response?.message?.result?.content?.[0]?.text) } catch { /* An extension may return a transport error. */ }
                     if (result && version !== undefined && result.version === undefined) {
                       response.message.result.content[0].text = JSON.stringify({ ...result, version })
@@ -2413,8 +2452,11 @@ async function start() {
       },
     }
     // Browser management in the device panel: the extension in each browser.
-    browsersPage = createBrowsersPage({ list: () => ({ ...control.browsers.browsers(), agentBrowsers: agentBrowsers.list() }), install: request => control.browsers.browserInstall(request),
-      agents: { create: request => control.browsers.agentBrowserCreate(request), open: request => control.browsers.agentBrowserOpen(request), remove: request => control.browsers.agentBrowserRemove(request) },
+    browsersPage = createBrowsersPage({ list: () => ({ ...control.browsers.browsers(), agentBrowsers: agentBrowsers.list().map(profile => ({
+      ...profile, signins: signins.list(profile.id).map(({ site, revoking }) => ({ site, revoking })),
+    })) }), install: request => control.browsers.browserInstall(request),
+      agents: { create: request => control.browsers.agentBrowserCreate(request), open: request => control.browsers.agentBrowserOpen(request),
+        remove: request => control.browsers.agentBrowserRemove(request), revoke: (id, site) => signins.revoke(id, site) },
       log: line => console.log(line) })
     control.browsers.browsersWindow = () => desktopWindow.show('browsers')
     // A new linxiq version brings a new extension: the folders it installed get the new files and reload.
@@ -2582,6 +2624,13 @@ async function start() {
     taskUiPaint: ({instance,token}) => ({accepted:taskCards.painted(instance,token)}),
     offerHelp: async ({ deviceId, endpointId, physicalDeviceId, invitation }) => {
       const uuid = v => typeof v === 'string' && /^[a-f\d-]{36}$/i.test(v)
+      if (typeof deviceId === 'string' && invitation?.phase === 'browser' && uuid(invitation.id) &&
+        typeof invitation.reason === 'string' && invitation.reason.length <= 500 && typeof invitation.url === 'string' && invitation.url.length <= 2000) {
+        if (deviceId === hostId || endpointId === hostId || (physicalDeviceId && physicalDeviceId === continuity?.physicalDeviceId)) return { surface: 'local' }
+        await viewer.open(deviceId, { control: false })
+        showNotification(invitation.needsCode ? '需要验证码' : 'Agent 请求协助', `${invitation.reason}\n${invitation.url}`)
+        return { surface: 'viewer' }
+      }
       if (typeof deviceId !== 'string' || !deviceId || !invitation || !(invitation.phase
         ? ['preparing','cancelled'].includes(invitation.phase) && uuid(invitation.deliveryId)
         : uuid(invitation.id) && uuid(invitation.ticket))) throw new Error('无效的人工求助')
@@ -3521,6 +3570,8 @@ else if (command === 'mcp') {
       // Browsers not running (link.browserOpen) and the Agent browsers of a computer (link.browserProfiles).
       browserOpen: healed((link, deviceId, browser) => link.browserOpen(deviceId, browser)),
       browserProfiles: healed((link, deviceId, params) => link.browserProfiles(deviceId, params)),
+      browserEvents: healed(async (link, deviceId, params, signal) =>
+        (await link.connect(deviceId)).client.rpc('link.events', params, signal, { timeoutMs: 30_000 })),
       // The usage conventions on a computer of the account (link.conventions), and a proposal to the person's linxiq
       // here (asked at once where this computer can approve; null when no linxiq runs here).
       conventions: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 })),

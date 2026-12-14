@@ -48,7 +48,8 @@ from the MCP server are authoritative; this page is a reminder.
 | `upload` | `ref`, `files: [absolute paths on that computer]` |
 | `dialog` | `accept`, `text` |
 | `tabs` / `switch` / `close` / `downloads` | — / `tabId` / — / `waitMs` |
-| `handoff` | `reason` |
+| `handoff` | `reason`, optional `code: { target }` for a verification field. Waits for the person, up to ten minutes. |
+| `signin` | `site`, optional personal browser `from` on that computer. Only for an Agent browser, with web approval. |
 | `intent` / `goals` (Jev on) | `intent` on find, click, fill and steps; `goals: [{ goal, expect? }]` |
 
 **What comes back after `open`, `click`, `press`, `back`, `forward`, `reload` and `steps`.** A new page comes as a
@@ -124,8 +125,8 @@ is not there (a cookie banner); `note` says what a step is for. After a step, `e
 for all named conditions within `timeoutMs` (5 seconds by default). A mismatch stops replay and reports the check and
 what the browser found. Mark submit, delete and send steps `irreversible: true`; the person allows each marked step
 once per version and can take it back in 做法库. Mark payment and transfer steps `irreversible: "payment"`; the person
-allows each one every time. If confirmation is missing, refused or expires, stop. `{ action: "person", note }` stops
-for you to call `link_browser handoff`. Passwords, verification codes and payment credentials stay with the person
+allows each one every time. If confirmation is missing, refused or expires, stop. `{ action: "person", note, expect? }`
+asks the person automatically. Replay resumes when they finish or the optional check passes. Passwords, verification codes and payment credentials stay with the person
 and are never flow parameters. Replay takes actions only on its declared sites and subdomains.
 
 ```json

@@ -12,6 +12,7 @@ import { device, pressHud } from './device.js'
 import { list as operatedTabs } from './hud.js'
 import { startLink, connect, linkStatus, peerName, send } from './link.js'
 import { screens } from './screen.js'
+import { answerPerson } from './handoff.js'
 
 const methods = device(() => ({ name: linkStatus().id ?? 'browser' }), peerName)
 // This browser's screen journal (takeovers, handbacks, handoff requests) joins its computer's.
@@ -33,6 +34,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       // The popup: the tabs an assistant operates, and the person's buttons for one of them.
       case 'operated': return operatedTabs()
       case 'press': return pressHud(Number(message.tabId), String(message.action))
+      case 'answer-person':
+        if (sender.url !== chrome.runtime.getURL('popup.html')) throw new Error('请在灵栖扩展弹窗中答复')
+        await answerPerson(message.session, message.id, message.action, message.value)
+        return { accepted: true }
       default: throw new Error('Unknown request')
     }
   }

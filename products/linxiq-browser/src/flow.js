@@ -23,7 +23,7 @@ const PARAM = /^[A-Za-z][A-Za-z0-9_]{0,31}$/
 const PLACEHOLDER = /\{\{\s*([A-Za-z][A-Za-z0-9_]{0,31})\s*\}\}/g
 const HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$|^localhost$|^(?:\d{1,3}\.){3}\d{1,3}$/
 const STEP_KEYS = new Set(['action', 'target', 'toTarget', 'fields', 'url', 'text', 'values', 'key', 'waitFor', 'waitMs', 'timeoutMs', 'direction', 'amount', 'clickCount', 'button', 'perKey', 'maxChars', 'offset', 'pace', 'note', 'optional', 'expect', 'irreversible'])
-const PERSON_KEYS = new Set(['action', 'note'])
+const PERSON_KEYS = new Set(['action', 'note', 'expect'])
 const EXPECT_KEYS = new Set(['text', 'url', 'gone'])
 const TARGET_KEYS = new Set(['role', 'name', 'text', 'nth', 'exact'])
 const FLOW_KEYS = new Set(['name', 'description', 'guide', 'sites', 'params', 'steps', 'pace'])
@@ -38,6 +38,18 @@ const only = (value, keys, what) => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid(`${what} must be an object`)
   const unknown = Object.keys(value).filter(key => !keys.has(key))
   if (unknown.length) throw invalid(`${what} has no ${unknown.join(', ')}`)
+}
+
+function checkExpect(expect, what) {
+  only(expect, EXPECT_KEYS, what)
+  const checked = {}
+  for (const [key, value] of Object.entries(expect)) {
+    const condition = string(value, key === 'url' ? 2000 : FLOW_LIMITS.label, `${what}.${key}`)
+    if (!condition.trim()) throw invalid(`${what}.${key} cannot be blank`)
+    checked[key] = condition
+  }
+  if (!Object.keys(checked).length) throw invalid(`${what} needs text, url or gone`)
+  return checked
 }
 
 /** A site of a flow: a host name (example.com, which takes its subdomains too; *.example.com is the same). */
@@ -74,7 +86,7 @@ function checkStep(step, index) {
     only(step, PERSON_KEYS, what)
     const note = string(step.note, FLOW_LIMITS.note, `${what}.note`).trim()
     if (!note) throw invalid(`${what} (person) needs note`)
-    return { action: step.action, note }
+    return { action: step.action, note, ...(step.expect !== undefined ? { expect: checkExpect(step.expect, `${what}.expect`) } : {}) }
   }
   const checked = { action: step.action }
   if (step.target !== undefined) checked.target = checkTarget(step.target, `${what}.target`)
@@ -118,16 +130,7 @@ function checkStep(step, index) {
   if (step.perKey !== undefined) checked.perKey = step.perKey === true
   if (step.optional !== undefined) checked.optional = step.optional === true
   if (step.note !== undefined) checked.note = string(step.note, FLOW_LIMITS.note, `${what}.note`).trim()
-  if (step.expect !== undefined) {
-    only(step.expect, EXPECT_KEYS, `${what}.expect`)
-    checked.expect = {}
-    for (const [key, value] of Object.entries(step.expect)) {
-      const condition = string(value, key === 'url' ? 2000 : FLOW_LIMITS.label, `${what}.expect.${key}`)
-      if (!condition.trim()) throw invalid(`${what}.expect.${key} cannot be blank`)
-      checked.expect[key] = condition
-    }
-    if (!Object.keys(checked.expect).length) throw invalid(`${what}.expect needs text, url or gone`)
-  }
+  if (step.expect !== undefined) checked.expect = checkExpect(step.expect, `${what}.expect`)
   if (step.irreversible !== undefined) {
     if (step.irreversible !== true && step.irreversible !== 'payment') throw invalid(`${what}.irreversible is true or 'payment'`)
     checked.irreversible = step.irreversible
@@ -245,7 +248,7 @@ const EXPECT_LABELS = { text: '出现', url: '网址包含', gone: '消失' }
 export const describeExpect = expect => Object.entries(expect).map(([key, value]) => `${EXPECT_LABELS[key]}「${value}」`).join('、')
 /** What a step does, in the person's words: what they are shown when asked to allow the flow, and in a failure. */
 export function describeStep(step) {
-  if (step.action === 'person') return `${step.note}（由你来做）`
+  if (step.action === 'person') return `${step.note}（由你来做）${step.expect ? `。做完应看到：${describeExpect(step.expect)}` : ''}`
   const t = step.target ? label(step.target) : ''
   const said = {
     open: () => `打开 ${step.url}`, click: () => `${step.clickCount === 2 ? '双击' : step.button === 'right' ? '右键点' : '点'}${t}`,

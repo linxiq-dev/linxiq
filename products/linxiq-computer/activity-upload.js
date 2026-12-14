@@ -26,7 +26,7 @@ export function createActivityUpload({ server, token, fetch: request = globalThi
     if (closed || !record || typeof record !== 'object') return
     const item = { at: typeof record.at === 'number' ? record.at : Date.parse(record.at ?? '') || Date.now() }
     for (const field of FIELDS) if (record[field] !== undefined && record[field] !== null) item[field] = record[field]
-    if (['flow-run', 'flow-step-revoked'].includes(record.event) && typeof record.target === 'string') item.target = record.target.slice(0, 200)
+    if (['flow-run', 'flow-step-revoked', 'browser-signin-borrowed', 'browser-signin-revoked'].includes(record.event) && typeof record.target === 'string') item.target = record.target.slice(0, 200)
     if (typeof item.peerName === 'string') item.peerName = item.peerName.slice(0, 200)
     if (typeof item.ms === 'number') item.ms = Math.max(0, Math.round(item.ms))
     if (!item.tool && !item.event && !item.service) return

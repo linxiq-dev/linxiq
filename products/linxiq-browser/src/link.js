@@ -93,7 +93,8 @@ function confirmFlowStep(ws, id, { step, url }) {
 async function dispatch(message, ws) {
   const { id, method, params, peer } = message
   if (peer?.deviceId && peer.name) peerNames.set(peer.deviceId, String(peer.name).slice(0, 80))
-  const flow = method === 'link.mcp' && params?.message?.params?.arguments?.action === 'flow' ? new AbortController() : undefined
+  const action = params?.message?.params?.arguments?.action
+  const flow = method === 'link.mcp' && ['flow', 'handoff'].includes(action) ? new AbortController() : undefined
   if (flow) flowRuns.set(id, flow)
   try {
     const handler = device.methods[method]

@@ -158,8 +158,8 @@ export class AgentBrowsers {
    *   install: the extensions page flow (installExtension with this computer's desktop driver), for Chrome.
    */
   constructor({ home, token, port = () => undefined, connected, waitFor, install, launch = launchBrowser, installed = browserInstalled,
-    source = extensionSource, setup = enableDeveloperMode, now = Date.now, log = () => {}, kill = killDataFolder }) {
-    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log, kill })
+    source = extensionSource, setup = enableDeveloperMode, now = Date.now, log = () => {}, kill = killDataFolder, privateProfile = () => false }) {
+    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log, kill, privateProfile })
     this.file = agentBrowsersFile(home)
     this.opening = new Map()
   }
@@ -263,16 +263,12 @@ export class AgentBrowsers {
   async devtools(which, { restart = false } = {}) {
     const profile = this.find(which)
     if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
+    if (this.privateProfile(profile.id)) throw new Error('这个浏览器存有借用的登录状态，不能公开调试地址')
     if (!LOADS_EXTENSION.has(profile.brand) && !samePath(extensionIn(join(agentDataFolder(this.home, profile.id), 'Default')).path, this.prepare(profile))) {
       throw Object.assign(new Error(`${profile.title} is not set up yet: open it once with link_browser first`), { code: 'BROWSER_SETUP_NEEDED' })
     }
     const data = agentDataFolder(this.home, profile.id), portFile = join(data, 'DevToolsActivePort')
-    const endpoint = async () => {
-      let port
-      try { port = Number.parseInt(readFileSync(portFile, 'utf8').split('\n')[0], 10) } catch { return undefined }
-      if (!port) return undefined
-      try { return (await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000) })).json()).webSocketDebuggerUrl } catch { return undefined }
-    }
+    const endpoint = () => this.debugEndpoint(profile.id)
     let restarted = false
     if (profile.running || this.opening.has(profile.id)) {
       await this.opening.get(profile.id)?.catch(() => {})
@@ -297,6 +293,17 @@ export class AgentBrowsers {
     await this.waitFor(profile.browser, 30_000)
     this.log(`browsers: Agent browser ${profile.name} started for Playwright${restarted ? ' (again)' : ''}`)
     return { url, browser: profile.browser, title: profile.title, ...(restarted ? { restarted } : {}) }
+  }
+
+  async debugEndpoint(id) {
+    const file = join(agentDataFolder(this.home, id), 'DevToolsActivePort')
+    let port
+    try { port = Number.parseInt(readFileSync(file, 'utf8').split('\n')[0], 10) } catch { return undefined }
+    if (!(port > 0 && port <= 65535)) return undefined
+    try {
+      const result = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000) })
+      return (await result.json()).webSocketDebuggerUrl
+    } catch { return undefined }
   }
 
   /** Remove an Agent browser and everything in it (its sign-ins too). The person's call; refused while it runs. */

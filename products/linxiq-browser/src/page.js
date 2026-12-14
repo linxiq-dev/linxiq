@@ -101,6 +101,15 @@ export async function flowInput(tabId, ref, checkUrl, mayType) {
   }
 }
 
+export async function flowTargetDocument(tabId, ref, checkUrl) {
+  const { frameId, local } = parse(tabId, ref)
+  const frame = await chrome.webNavigation.getFrame({ tabId, frameId })
+  if (!frame?.documentId) throw new Error('输入框已经离开页面')
+  checkUrl(frame.url)
+  if (!await ask(tabId, frameId, { linxiq: 'verificationField', ref: local })) throw new Error('请选择验证码输入框')
+  return frame
+}
+
 export function testFlowExpect(tabId, expect, remaining, checkUrl) {
   return within(remaining, (async () => {
     const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 })

@@ -630,9 +630,10 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     const wanted = Object.values(doc?.sites ?? {}).filter(site => entry.flow.sites.some(name => name === site.host || name.endsWith(`.${site.host}`) || site.host.endsWith(`.${name}`))).map(site => site.pace)
     const chosen = (pace === 'human' || pace === 'fast' ? pace : undefined) ?? entry.flow.pace ?? (wanted.includes('human') ? 'human' : wanted.length && wanted.every(value => value === 'fast') ? 'fast' : undefined)
     const held = entry.flow.steps.filter(step => step.irreversible).length
+    const handoffs = entry.flow.steps.filter(step => step.action === 'person').length
     const flowRef = { id: entry.id, version: entry.version, updatedAt: entry.updatedAt }
     return callTool(`${PREFIX}browser`, { device, session: session ?? 'flow', action: 'flow', flow: entry.flow, flowRef,
-      timeoutMs: flowReplayMs(entry.flow.steps.length, held), params: params ?? {}, ...(chosen ? { pace: chosen } : {}), task: `做法库：${entry.flow.name}`.slice(0, 80) }, signal, context)
+      timeoutMs: flowReplayMs(entry.flow.steps.length, held, handoffs), params: params ?? {}, ...(chosen ? { pace: chosen } : {}), task: `做法库：${entry.flow.name}`.slice(0, 80) }, signal, context)
   }
 
   async function callTool(name, args = {}, signal, context) {
@@ -867,12 +868,32 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       // A browser: the pace the site memory wants (when the call names none); what it did, for link_flows draft.
       let stateBefore
       if (toolName === 'browser' && target.browser) {
+        if (rest.action === 'signin' || rest.action === 'handoff') rest = { ...rest, session: rest.session ?? 'signin', timeoutMs: rest.action === 'handoff' ? 630_000 : 250_000 }
         rest = await paceForCall(target, rest)
         const known = typeof rest.session === 'string' ? sessions.get(`${target.deviceId}/${target.browser}/${rest.session}`) : undefined
         stateBefore = { refs: new Map(known?.refs ?? []) }
       }
       const input = waitForTask ? { ...rest, wait: 0 } : rest
-      const result = await callAgentTool({ toolName, args: input, target, invoke, openJevSettings, signal })
+      const helpWatch = new AbortController()
+      if (target.browser && controller.browserEvents && offerHelp &&
+        (rest.action === 'handoff' || rest.action === 'flow' && rest.flow?.steps?.some(step => step.action === 'person'))) {
+        const read = args => controller.browserEvents(target.deviceId, args, helpWatch.signal)
+        const cursor = await read({ waitMs: 0 }).catch(() => undefined)
+        if (cursor) void (async () => {
+          let status = cursor
+          while (!helpWatch.signal.aborted) {
+            status = await read({ after: status.cursor, boot: status.boot, waitMs: 15_000 })
+            if (helpWatch.signal.aborted) return
+            for (const item of status.events ?? []) {
+              if (item.kind !== 'handoff' || item.data?.screen !== `browser:${target.browser}/${rest.session}`) continue
+              await offerHelp(target, { phase: 'browser', id: item.data.id, reason: item.body, url: item.data.url, needsCode: item.data.needsCode === true })
+            }
+          }
+        })().catch(() => {})
+      }
+      let result
+      try { result = await callAgentTool({ toolName, args: input, target, invoke, openJevSettings, signal }) }
+      finally { helpWatch.abort() }
       if (stateBefore && !result.isError) { try { afterBrowserCall(target, rest, result, stateBefore) } catch { /* the answer goes back as it is */ } }
       operation?.finish(signal.aborted ? 'cancelled' : result.isError ? 'failed' : 'returned')
       const content = compactResult(result.content)

@@ -149,8 +149,8 @@ export function replayFlow(library, args) {
   return { steps, heldSteps, entry: heldSteps ? entry : undefined }
 }
 
-export function flowReplayMs(steps, heldSteps) {
-  return Math.min(3_600_000, Math.max(120_000, steps * 60_000 + heldSteps * (FLOW_CONFIRM_MS + 60_000)))
+export function flowReplayMs(steps, heldSteps, handoffs = 0) {
+  return Math.min(3_600_000, Math.max(120_000, steps * 60_000 + heldSteps * (FLOW_CONFIRM_MS + 60_000) + handoffs * 630_000))
 }
 
 /** Hold one marked step while the account's person decides in the web UI. */

@@ -44,6 +44,8 @@ export function activityText(entry) {
     const event = entry.action.slice(6)
     if (event === 'flow-run') return `${entry.ok === false ? '回放已停止' : '运行了做法'}${target}`
     if (event === 'flow-step-revoked') return `收回了做法授权${target}`
+    if (event === 'browser-signin-borrowed') return `借用了网站登录${target}`
+    if (event === 'browser-signin-revoked') return `收回了借用登录${target}`
     return DEVICE_EVENTS[event] ?? (event.startsWith('power-') ? `电源操作：${event.slice(6)}` : event.startsWith('assist-') ? '远程协助的操作' : event)
   }
   return `${EVENTS[entry.action] ?? entry.action}${target}${count}`

@@ -555,6 +555,12 @@
     selectText: message => selectText(message.ref, message.text),
     prepareFill: message => prepareFill(message.ref, message.append, message.select !== false),
     checkFlowInput: message => checkFlowInput(message.ref),
+    verificationField: message => {
+      const el = element(message.ref)
+      return el.matches('input:not([type=password]), textarea') &&
+        (el.matches('[autocomplete~=one-time-code]') || /验证码|动态码|verification[ -]?code|one[ -]?time[ -]?code|\\botp\\b/i.test(
+          [nameOf(el, 'textbox'), el.id, el.name].join(' ')))
+    },
     fillTyped: message => fillTyped(message.ref, message.text, message.append),
     value: message => readValue(message.ref),
     // A part of the text (maxChars from offset) and how long the whole is, so a long page is read on, never cut silently.

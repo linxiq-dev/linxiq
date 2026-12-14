@@ -18,8 +18,9 @@ import { protectedPage, ruleOf } from './protected.js'
 import { withDebugger, pendingDialog, DialogUnseen, problemsSince } from './cdp.js'
 import * as downloads from './downloads.js'
 import { screens, screenOf, TARGET } from './screen.js'
+import { askPerson, handoffFor } from './handoff.js'
 
-export const ACTIONS = ['open', 'snapshot', 'find', 'click', 'drag', 'fill', 'form', 'evaluate', 'text', 'value', 'press', 'scroll', 'wait', 'steps', 'flow', 'upload', 'dialog', 'downloads', 'window', 'back', 'forward', 'reload', 'tabs', 'switch', 'screenshot', 'close', 'control', 'handoff', 'tools']
+export const ACTIONS = ['open', 'snapshot', 'find', 'click', 'drag', 'fill', 'form', 'evaluate', 'text', 'value', 'press', 'scroll', 'wait', 'steps', 'flow', 'upload', 'dialog', 'downloads', 'window', 'back', 'forward', 'reload', 'tabs', 'switch', 'screenshot', 'close', 'control', 'handoff', 'signin', 'tools']
 export const STEP_ACTIONS = ['open', 'click', 'drag', 'fill', 'form', 'desktop', 'type', 'press', 'focus', 'selectText', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'back', 'forward', 'reload', 'snapshot', 'text', 'value', 'find']
 const OBSERVES = new Set(['open', 'click', 'press', 'back', 'forward', 'reload'])
 const MAX_STEPS = 20
@@ -34,6 +35,8 @@ const INPUT_PROPERTIES = {
   values: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 100, description: '原生多选列表的完整选项集合。' },
   amount: { type: 'number', exclusiveMinimum: 0, maximum: 100000, description: '滚动的 CSS 像素数。带 ref 时只滚动对应控件。' },
 }
+const TARGET_INPUT = { type: 'object', additionalProperties: false,
+  properties: { role: { type: 'string' }, name: { type: 'string' }, text: { type: 'string' }, nth: { type: 'integer', minimum: 1, maximum: 20 }, exact: { type: 'boolean' } } }
 
 export const DESCRIPTION = [
   'Operate this browser (the user\'s own, with their sign-ins) through the linxiq extension. Every call names a session (a short label such as work); a session is one tab in your own linxiq tab group (titled with your name; other Agents on this computer have theirs, and a session name another Agent uses is refused: pick a name of your task). open starts it with a URL. Only your group\'s tabs are operated; the person\'s other tabs can be read, never acted on: tabs with all true lists every tab of the browser, and text with a tabId reads that tab\'s page without switching to it (an asleep tab has no page loaded: report its title and address).',
@@ -60,7 +63,8 @@ export const SCHEMA = {
       properties: { role: { type: 'string' }, name: { type: 'string' }, text: { type: 'string' }, nth: { type: 'integer', minimum: 1, maximum: 20 }, exact: { type: 'boolean' } } },
     desktop: { type: 'array', minItems: 1, maxItems: 20, description: 'For a desktop step of steps: input to this browser\'s own window through the desktop tool of its computer, for what the page cannot reach (a dialog the page opened while unwatched, the browser\'s own prompt or download panel, a system file dialog): [{ tool, args }], tool one of click, double_click, right_click, set_value, type_text, press_key, hotkey, scroll, drag; args name a control by { role, name } (or element_token from link_computer); the window is filled in. Needs the desktop of that computer; the page\'s steps before and after it run as usual.',
       items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string' }, args: { type: 'object' } } } },
-    code: { type: 'string', maxLength: 20000, description: 'For evaluate: JavaScript, the body of an async function run in the page; return gives the result (anything JSON can hold).' },
+    code: { description: 'For evaluate: JavaScript. For handoff: give only { target }, the field the person can fill.',
+      anyOf: [{ type: 'string', maxLength: 20000 }, { type: 'object', required: ['target'], additionalProperties: false, properties: { target: TARGET_INPUT } }] },
     world: { type: 'string', enum: ['isolated', 'page'], description: 'For evaluate: isolated (default) runs it in a world of its own: it reads and changes the page\'s document but not the page\'s own scripts and variables; page runs it in the page\'s own world, in an Agent browser only.' },
     fields: { type: 'object', description: 'For form: each field by its label, and its value: text for a text field, an option for a list, true or false for a checkbox or switch, true for a radio button. At most 30.' },
     text: { type: 'string', description: 'Text for fill and type; for select, the option; for selectText, the text to highlight; for dialog, the answer to a prompt.' },
@@ -87,6 +91,8 @@ export const SCHEMA = {
     observe: { type: 'boolean', description: 'false: do not look at the page after the action.' },
     fullSnapshot: { type: 'boolean', description: 'true: after the action, list the whole page even when only part of it changed.' },
     reason: { type: 'string', description: 'For handoff: what the person should do.' },
+    site: { type: 'string', description: 'For signin: website origin of an Agent browser sign-in to borrow.' },
+    from: { type: 'string', description: 'For signin: optional personal browser on this computer.' },
     flow: { type: 'object', description: 'For flow: { name, sites, guide?, params?, steps? }. Run an approved flow with link_flows for steps requiring confirmation.' },
     params: { type: 'object', additionalProperties: { type: 'string' }, description: 'For flow: a value for each of its params.' },
     steps: { type: 'array', maxItems: MAX_STEPS, description: `For steps: up to ${MAX_STEPS} actions, each { action, ... } with action ${STEP_ACTIONS.join(', ')} and the fields that action takes; type appends text, select chooses list options (text, or values for a multi-select list), selectText highlights text in a field (omit text to select all), hover moves the mouse over ref, focus focuses it, and check and uncheck set a checkbox.` },
@@ -376,7 +382,16 @@ export async function runTool(args = {}, label = args.action, context = {}) {
   if (!/^[A-Za-z0-9_.-]{1,64}$/.test(session)) throw new Error('session must be 1–64 letters, digits, _ . or -')
   if (args.action === 'flow' && args.flow?.guide && !args.flow.steps?.length) return runFlow(session, args, context)
   const screen = screenOf(session)
-  if (args.action === 'control' || args.action === 'handoff') return json({ success: true, screen, ...await screens.tool(TARGET, screen, args) })
+  if (args.action === 'control') return json({ success: true, screen, ...await screens.tool(TARGET, screen, args), handoff: handoffFor(session) })
+  if (handoffFor(session, args.tabId)) return json({ success: false, error: '等本人做完', handoff: handoffFor(session, args.tabId) })
+  if (args.action === 'handoff') {
+    try {
+      const rules = ruleOf(context.protectedPages)
+      const checkUrl = url => { if (!/^https?:/.test(url ?? '') || protectedPage(url, rules)) throw new Error('这个页面只能由本人操作') }
+      const code = args.code === undefined ? undefined : await handoffCode(session, args.code, checkUrl)
+      return json({ success: true, screen, ...await askPerson(session, { reason: args.reason, signal: context.signal, code, checkUrl, waitMs: context.handoffMs }) })
+    } catch (error) { return json({ success: false, screen, error: error.message }) }
+  }
   try {
     if (reads(args)) return withNotes(await runAction(args), session)
     // Answering the page's dialog does not wait behind the session's other steps (one of them may be what it holds).
@@ -668,9 +683,10 @@ async function runFlow(session, args, { confirmFlowStep, protectedPages, signal 
       if (step.action === 'open') checkUrl(step.url)
       else checkUrl(tab?.url)
       if (step.action === 'person') {
-        stop(`需要本人：${step.note}`, { needsPerson: step.note })
-        fix = '请用 link_browser handoff 请本人接手这一步。'
-        break
+        try { await askPerson(session, { reason: step.note, expect: step.expect, checkUrl, signal }) }
+        catch (error) { stop(error.message, { needsPerson: step.note }); break }
+        results.push({ step: number, does, ok: true })
+        continue
       }
       const { target, toTarget, note: _note, optional: _optional, expect, irreversible, ...rest } = step
       const looking = step.timeoutMs ?? (step.optional ? 2000 : 10_000)
@@ -744,6 +760,21 @@ async function verifyFlowExpect(tabId, expect, timeoutMs, checkUrl) {
     expect.gone !== undefined ? (matched.gone ? '指定文字已消失' : '指定文字仍在') : '',
   ].filter(Boolean).join('，') : '页面没有响应'
   return { error: `预期${describeExpect(expect)}。实际网址：${url}${summary ? `，${summary}` : ''}`, details: { expect, actual } }
+}
+
+async function handoffCode(session, instruction, checkUrl) {
+  if (!instruction || typeof instruction !== 'object' || Object.keys(instruction).length !== 1) throw new Error('只需指定验证码输入框')
+  const target = checkTarget(instruction?.target, 'code.target')
+  const tab = await requireTab(session)
+  checkUrl(tab.url)
+  const control = await locateFirst(session, target, 'fill')
+  const frame = await page.flowTargetDocument(tab.id, control, checkUrl)
+  return async (current, value, active) => {
+    checkUrl(current.url)
+    const at = await page.flowTargetDocument(current.id, control, checkUrl)
+    if (!active() || at.documentId !== frame.documentId) throw new Error('页面已经切换')
+    await page.fill(current.id, control, value, { perKey: true, pace: 'human' })
+  }
 }
 
 /** Sessions whose close the page held ("Leave site?"): a "leave" answer (dialog) goes on with the close. */

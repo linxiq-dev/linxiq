@@ -123,6 +123,18 @@ impl Browsers {
                         }
                     });
                 });
+                if let Some(signins) = agent["signins"].as_array() {
+                    for signin in signins {
+                        let Some(site) = signin["site"].as_str() else { continue; };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(site).weak().size(12.0));
+                            let label = if signin["revoking"] == true { "重试清除" } else { "收回登录" };
+                            if panel::link_action(ui, label, ActionTone::Destructive, !busy).clicked() {
+                                *send = Some(json!({ "type": "agent-revoke-signin", "name": id, "site": site }));
+                            }
+                        });
+                    }
+                }
                 divider(ui);
             }
             line(ui, 40.0, |ui| {

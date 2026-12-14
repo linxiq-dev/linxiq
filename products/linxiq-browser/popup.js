@@ -24,6 +24,7 @@ function render(status) {
 
 /** The tabs an assistant operates, each with the person's buttons (接管, 交还给 AI, 结束远控). */
 function renderOps(ops) {
+  if (document.activeElement?.dataset.handoffCode) return
   $('ops').replaceChildren(...ops.map(op => {
     const item = document.createElement('div')
     item.className = `op${op.attention ? ' attention' : ''}`
@@ -33,6 +34,30 @@ function renderOps(ops) {
       const line = document.createElement('div'); line.className = name; line.textContent = text; item.append(line)
     }
     const buttons = document.createElement('div'); buttons.className = 'buttons'
+    if (op.request) {
+      let field
+      if (op.request.needsCode) {
+        field = document.createElement('input')
+        field.type = 'password'; field.autocomplete = 'off'; field.maxLength = 32
+        field.placeholder = '验证码'; field.setAttribute('aria-label', '验证码'); field.dataset.handoffCode = op.request.id
+        item.append(field)
+      }
+      const answer = (label, action, fill = false) => {
+        const button = document.createElement('button')
+        button.textContent = label
+        button.addEventListener('click', async () => {
+          button.disabled = true
+          const value = fill ? field.value : undefined
+          if (field) field.value = ''
+          try { await ask({ type: 'answer-person', session: op.session, id: op.request.id, action, value }); await refresh() }
+          catch (error) { $('error').textContent = error.message; button.disabled = false }
+        })
+        buttons.append(button)
+      }
+      if (field) answer('填写并继续', 'done', true)
+      answer('做完了', 'done')
+      answer('不做了', 'cancel')
+    }
     for (const action of op.buttons ?? []) {
       const button = document.createElement('button')
       button.textContent = action.label; button.disabled = !action.enabled; button.style.background = action.color
