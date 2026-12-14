@@ -24,6 +24,9 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
    `link_flows` has it (`list`) and `run` it; after doing one that will come again, `draft` a flow from your session,
    make its changing values params, and `propose` it. Note what
    you learn about a site with `link_flows` `remember` (`pace: "human"` where the site watches for bots).
+   For an API key, a token or a database password, use `link_secrets` (`list`, then `request` with `{{secret}}`, or
+   `run` with it in the environment): you never see the value. Never ask your user to paste one to you; they add it
+   on linxiq's 保险箱 page.
    To reach one of the person's servers, use your own `ssh` on the computer whose key is deployed there (`ssh <name>`);
    if it asks for a password, ask for the key to be deployed with `link_ssh` (`action: "deploy"`) — the person types the
    password in linxiq, never you.

@@ -6,6 +6,8 @@
  *
  *   view → here  { type: 'refresh' } | { type: 'enable' | 'unlock' | 'relock' | 'rescueNew' | 'rotate', password } | { type: 'rescue', code } | { type: 'saved' }
  *                | { type: 'passkeyAdd' | 'passkeyUnlock' } | { type: 'passkeyRemove', id }
+ *                | { type: 'secretSave', name, kind, value, hosts, command, note } | { type: 'secretRemove', id } | { type: 'grantRevoke', secret, agent }
+ *                | { type: 'export', password }
  *   here → view  { type: 'state', state: unavailable | off | locked | open, canEnable?, passwordLock?, items?, rotation?, passkeys?, rescueCode?, busy?, notice?, error? }
  */
 const TEXT = {
@@ -14,10 +16,14 @@ const TEXT = {
   VAULT_INVALID: '救援码是 26 个字母和数字', UNAVAILABLE: '灵栖还没连上服务器', VAULT_LOCKED: '保险箱还没在这台电脑上打开',
   VAULT_NO_PASSKEY: '还没有能开保险箱的通行密钥：先在已经打开保险箱的电脑上添加', VAULT_PASSKEY_TIMEOUT: '5 分钟里没有在浏览器里用通行密钥确认，再点一次',
   VAULT_CONFLICT: '另一台电脑正在改保险箱，稍后再试', VAULT_KEY_STALE: '另一台电脑刚换了钥匙，刷新后再试',
+  NO_PERSON: '这台电脑上还没有人登录，没法存进“下载”文件夹',
 }
 
-/** @param {{ vault: () => import('./vault.js').AccountVault, openUrl: (url: string) => void, synced?: () => void, log?: (line: string) => void }} options */
-export function createVaultPage({ vault, openUrl, synced = () => {}, log = () => {} }) {
+/**
+ * @param {{ vault: () => import('./vault.js').AccountVault, secrets: import('./vault-secrets.js').VaultSecrets, exportVault: (password: string) => Promise<{ path: string, secrets: number }>,
+ *   openUrl: (url: string) => void, synced?: () => void, log?: (line: string) => void }} options
+ */
+export function createVaultPage({ vault, secrets, exportVault, openUrl, synced = () => {}, log = () => {} }) {
   let rescueCode
   function open(send) {
     let data = { state: 'unavailable' }, busy, notice, error
@@ -28,6 +34,12 @@ export function createVaultPage({ vault, openUrl, synced = () => {}, log = () =>
         data = !status.enabled ? { state: 'off', canEnable: status.canEnable } : { state: status.open ? 'open' : 'locked', passwordLock: status.passwordLock, items: status.items,
           ...(status.rotation ? { rotation: { removed: status.rotation.devices.length, since: status.rotation.requestedAt } } : {}),
           passkeys: (status.passkeys ?? []).map(item => ({ id: item.id, label: `通行密钥 ${item.id.slice(0, 6)}`, addedAt: item.addedAt })) }
+        if (data.state === 'open') {
+          const [list, grants] = await Promise.all([secrets.list(), secrets.grants()])
+          const names = Object.fromEntries(list.map(item => [item.id, item.name]))
+          data.secrets = list.map(({ id, name, kind, hosts, command, note }) => ({ id, name, kind, hosts, command, ...(note ? { note } : {}) }))
+          data.grants = grants.filter(grant => names[grant.secret]).map(grant => ({ secret: grant.secret, name: names[grant.secret], agent: grant.agent, at: grant.at }))
+        }
       } catch (problem) { data = { state: 'unavailable', reason: problem.code === 'METHOD_NOT_FOUND' ? '这个灵栖服务器还不支持保险箱' : TEXT[problem.code] ?? problem.message } }
       publish()
     }
@@ -47,6 +59,14 @@ export function createVaultPage({ vault, openUrl, synced = () => {}, log = () =>
       if (m?.type === 'passkeyAdd') return run('在浏览器里用通行密钥确认…', () => vault().addPasskey(openUrl), () => '加好了：新电脑登录后可以用这个通行密钥打开保险箱')
       if (m?.type === 'passkeyUnlock') return run('在浏览器里用通行密钥确认…', async () => { await vault().unlockWithPasskey(openUrl); synced() }, () => '已用通行密钥在这台电脑打开')
       if (m?.type === 'passkeyRemove' && typeof m.id === 'string') return run('正在移除…', () => vault().removePasskey(m.id), () => '已移除，这个通行密钥不能再开保险箱')
+      if (m?.type === 'secretSave') return run('正在保存…', () => secrets.save({ name: m.name, kind: m.kind, value: m.value, note: m.note, command: m.command === true,
+        hosts: String(m.hosts ?? '').split(/[\s,，、]+/).filter(Boolean) }), saved => `已保存「${saved.name}」：Agent 第一次用它时会在网页上问你`)
+      if (m?.type === 'secretRemove' && typeof m.id === 'string') return run('正在删除…', () => secrets.remove(m.id), () => '已删除，谁都不能再用它')
+      if (m?.type === 'grantRevoke' && typeof m.secret === 'string' && typeof m.agent === 'string') return run('正在收回…', () => secrets.revoke(m.secret, m.agent), () => `已收回：${m.agent} 下次用它要重新问你`)
+      if (m?.type === 'export') {
+        if (typeof m.password !== 'string' || [...m.password].length < 12) { error = '文件密码至少 12 个字符'; return publish() }
+        return run('正在导出…', () => exportVault(m.password), saved => `已导出到 ${saved.path}（${saved.secrets} 个秘密，还有账号记事本和做法库）。用 KeePass、KeePassXC 或别的支持 KDBX 4 的软件，输入刚设的文件密码打开`)
+      }
       if (m?.type === 'enable') return run('正在开通…', async () => { rescueCode = (await vault().enable(password)).rescueCode; synced() }, () => '保险箱开通了。先把下面的救援码存好')
       if (m?.type === 'unlock') return run('正在打开…', async () => { await vault().unlock(password); synced() }, () => '已在这台电脑打开')
       if (m?.type === 'rescue') return run('正在打开…', async () => { await vault().unlockWithRescue(String(m.code ?? '')); synced() }, () => '已用救援码在这台电脑打开')

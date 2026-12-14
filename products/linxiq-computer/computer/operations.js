@@ -8,7 +8,8 @@ import { managedDeviceDrivers } from './drivers.js'
 import { videoOperation, closeVideo } from './video-client.js'
 import { personEnvironment } from '../person-env.js'
 
-export function executeCommand({ command, cwd, timeoutMs = 30_000, shell = 'default' } = {}, { signal } = {}) {
+/** `env`: variables added to the person's environment for this command only (link_secrets run puts its secrets there). */
+export function executeCommand({ command, cwd, timeoutMs = 30_000, shell = 'default', env } = {}, { signal } = {}) {
   if (typeof command !== 'string' || !command.trim() || command.includes('\0') || command.length > 262144) throw new Error('Supply a command')
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000) throw new Error('Invalid command timeout')
   if (cwd !== undefined && (typeof cwd !== 'string' || !cwd || cwd.includes('\0'))) throw new Error('Invalid command directory')
@@ -19,7 +20,7 @@ export function executeCommand({ command, cwd, timeoutMs = 30_000, shell = 'defa
   const args = win ? ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')] : ['-c', script]
   return new Promise((done, reject) => {
     // The person's environment, not linxiq's own (person-env.js); in a service install the session host makes it there.
-    signal?.throwIfAborted(); const child = desktopSpawn(exe, args, { cwd, windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'], env: personEnvironment(), person: true })
+    signal?.throwIfAborted(); const child = desktopSpawn(exe, args, { cwd, windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'], env: { ...personEnvironment(), ...(env ?? {}) }, person: true })
     const output = { stdout: [], stderr: [] }; let bytes = 0, truncated = false, reason = null
     const cancel = value => { reason ||= value; try { if (win) child.kill(); else process.kill(-child.pid, 'SIGTERM') } catch {} }
     const timer = setTimeout(() => cancel('timeout'), timeoutMs), abort = () => cancel('cancelled')

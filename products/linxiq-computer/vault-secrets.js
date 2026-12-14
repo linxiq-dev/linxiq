@@ -1,0 +1,128 @@
+/**
+ * Secrets in the account vault (product-direction 七、14): API keys, tokens, database passwords, private keys the
+ * person puts in on linxiq's 保险箱 page. An Agent uses one without getting it (link_secrets):
+ *
+ *   request  an HTTP request made by this computer with the secret put into its headers or body ({{secret}}), only
+ *            to the hosts the person listed for it; the Agent gets the answer, with the secret masked in it
+ *   run      a command with the secret in its environment, only for a secret the person allowed in commands (a
+ *            command can print it: the page says so); masked in its output
+ *
+ * The first use of each secret by each Agent waits for the person on the web (secret.use, main.mjs); allowed, it
+ * holds until they take it back on the page. One vault item, `secrets`:
+ *
+ *   { version: 1, secrets: { id → secret }, grants: { "<id>|<agent>" → { secret, agent, at, by, revoked? } } }
+ *   secret { id, name, kind, value, hosts: [host], command: bool, note?, createdAt, updatedAt, by }
+ */
+import { randomUUID } from 'node:crypto'
+import { onSites, siteOf } from '../linxiq-browser/src/flow.js'
+
+export const SECRET_KINDS = { 'api-key': 'API key', token: '令牌', password: '密码', database: '数据库密码', 'private-key': '私钥', other: '其它' }
+const ITEM = 'secrets'
+const invalid = (message, code = 'INVALID_ARGUMENT') => Object.assign(new Error(message), { code })
+const empty = () => ({ version: 1, secrets: {}, grants: {} })
+
+/** A secret as the person typed it, checked. */
+export function checkSecret({ name, kind = 'api-key', value, hosts = [], command = false, note } = {}) {
+  const clean = String(name ?? '').trim()
+  if (!clean || [...clean].length > 64) throw invalid('A secret\'s name is 1–64 characters')
+  if (!SECRET_KINDS[kind]) throw invalid(`kind is one of ${Object.keys(SECRET_KINDS).join(', ')}`)
+  if (typeof value !== 'string' || !value || value.length > 16384) throw invalid('A secret\'s value is 1–16384 characters')
+  if (!Array.isArray(hosts) || hosts.length > 10) throw invalid('At most 10 hosts')
+  const sites = [...new Set(hosts.map(host => siteOf(String(host).trim().replace(/^https?:\/\//i, '').split('/')[0])))]
+  if (!sites.length && command !== true) throw invalid('Name the hosts it may be sent to, or allow it in commands')
+  return { name: clean, kind, value, hosts: sites, command: command === true, ...(note ? { note: String(note).trim().slice(0, 300) } : {}) }
+}
+
+/** Every form of a secret that could show it in an answer: as it is, base64, base64url, URL-encoded, hex. */
+function forms(value) {
+  const bytes = Buffer.from(value, 'utf8')
+  return [...new Set([value, bytes.toString('base64'), bytes.toString('base64').replace(/=+$/, ''), bytes.toString('base64url'), encodeURIComponent(value), bytes.toString('hex')])].filter(form => form.length >= 4)
+}
+/** `text` with each of the secrets (and their encodings) replaced by [秘密 name]. */
+export function mask(text, secrets) {
+  let out = String(text ?? '')
+  for (const secret of secrets) for (const form of forms(secret.value).sort((a, b) => b.length - a.length)) out = out.split(form).join(`[秘密 ${secret.name}]`)
+  return out
+}
+
+/** A secret as an Agent sees it: everything but its value. */
+const shown = ({ value: _value, ...rest }) => rest
+
+export class VaultSecrets {
+  /** @param {{ vault: () => import('./vault.js').AccountVault, device: () => string }} options */
+  constructor({ vault, device }) { Object.assign(this, { vault, device }) }
+
+  async doc() { return (await this.vault().read(ITEM)).value ?? empty() }
+  /** The secrets without their values, by name. */
+  async list() { return Object.values((await this.doc()).secrets).sort((a, b) => a.name.localeCompare(b.name)).map(shown) }
+  /** One secret with its value (this computer's own use only), by name or ID. */
+  async find(nameOrId) {
+    const key = String(nameOrId ?? '').trim(), all = Object.values((await this.doc()).secrets)
+    const found = all.find(secret => secret.id === key) ?? all.find(secret => secret.name.toLowerCase() === key.toLowerCase())
+    if (!found) throw invalid(`No secret ${key} in the vault (link_secrets list gives them)`, 'SECRET_NOT_FOUND')
+    return found
+  }
+  /** The person adds or replaces one (by name). */
+  async save(input) {
+    const checked = checkSecret(input), now = Date.now(), by = String(this.device() ?? '').slice(0, 64)
+    let saved
+    await this.vault().update(ITEM, current => {
+      const doc = current ?? empty()
+      const existing = Object.values(doc.secrets).find(secret => secret.name.toLowerCase() === checked.name.toLowerCase())
+      if (!existing && Object.keys(doc.secrets).length >= 200) throw invalid('At most 200 secrets', 'LIMIT_REACHED')
+      saved = { id: existing?.id ?? randomUUID().replaceAll('-', '').slice(0, 16), ...checked, createdAt: existing?.createdAt ?? now, updatedAt: now, by }
+      return { ...doc, secrets: { ...doc.secrets, [saved.id]: saved } }
+    })
+    return shown(saved)
+  }
+  async remove(id) {
+    await this.vault().update(ITEM, current => {
+      const doc = current ?? empty()
+      const { [id]: _gone, ...secrets } = doc.secrets
+      const grants = Object.fromEntries(Object.entries(doc.grants).filter(([, grant]) => grant.secret !== id))
+      return { ...doc, secrets, grants }
+    })
+  }
+  /** Who may use what: the grants in effect. */
+  async grants() { return Object.values((await this.doc()).grants).filter(grant => !grant.revoked) }
+  async granted(secretId, agent) { const grant = (await this.doc()).grants[`${secretId}|${agent}`]; return Boolean(grant && !grant.revoked) }
+  async grant(secretId, agent, by) {
+    await this.vault().update(ITEM, current => {
+      const doc = current ?? empty()
+      return { ...doc, grants: { ...doc.grants, [`${secretId}|${agent}`]: { secret: secretId, agent, at: Date.now(), by: String(by ?? '').slice(0, 64) } } }
+    })
+  }
+  async revoke(secretId, agent) {
+    await this.vault().update(ITEM, current => {
+      const doc = current ?? empty(), key = `${secretId}|${agent}`
+      if (!doc.grants[key]) return doc
+      return { ...doc, grants: { ...doc.grants, [key]: { ...doc.grants[key], revoked: true, at: Date.now() } } }
+    })
+  }
+}
+
+const PLACE = /\{\{\s*secret\s*\}\}/g
+/**
+ * An HTTP request with the secret put in: { method, url, headers, body } where {{secret}} stands for it (in a header's
+ * value or the body). Only https (http for this computer only) and only to the secret's hosts; no redirect followed
+ * (a redirect elsewhere would carry it there). The answer has the secret masked. → { status, headers, body, truncated? }
+ */
+export async function requestWithSecret(secret, { method = 'GET', url, headers = {}, body } = {}, { fetch: request = globalThis.fetch, timeoutMs = 30_000 } = {}) {
+  let target
+  try { target = new URL(String(url)) } catch { throw invalid('url is an address') }
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname)
+  if (target.protocol !== 'https:' && !(target.protocol === 'http:' && local)) throw invalid('A secret goes over https only')
+  if (!secret.hosts.length || !onSites(target.href, secret.hosts)) throw invalid(`「${secret.name}」 may be sent to ${secret.hosts.join(', ') || 'no host'} only (the person set that on the 保险箱 page)`, 'SECRET_HOST_REFUSED')
+  if (!/^(GET|POST|PUT|PATCH|DELETE|HEAD)$/.test(method)) throw invalid('method is GET, POST, PUT, PATCH, DELETE or HEAD')
+  if (typeof headers !== 'object' || Array.isArray(headers)) throw invalid('headers is an object')
+  const put = text => String(text).replace(PLACE, secret.value)
+  const sent = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name, put(value)]))
+  const payload = body === undefined ? undefined : put(typeof body === 'string' ? body : JSON.stringify(body))
+  if (url.match(PLACE)) throw invalid('The secret goes in a header or the body, not in the address (addresses end up in logs)')
+  const response = await request(target, { method, headers: sent, body: payload, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) })
+  const raw = Buffer.from(await response.arrayBuffer())
+  const text = raw.subarray(0, 1_048_576).toString('utf8')
+  const keep = ['content-type', 'location', 'retry-after', 'www-authenticate', 'x-request-id']
+  return { status: response.status, headers: Object.fromEntries(keep.filter(name => response.headers.get(name)).map(name => [name, mask(response.headers.get(name), [secret])])),
+    body: mask(text, [secret]), ...(raw.length > 1_048_576 ? { truncated: true } : {}) }
+}

@@ -88,6 +88,22 @@ const FLOWS_TOOL = { name: FLOWS,
     forget: { type: 'string', description: 'For remember: drop the site\'s notes that contain this' },
     pace: { type: 'string', enum: ['human', 'fast', 'none'], description: 'For run: human or fast instead of the flow\'s and the site memory\'s. For remember: the pace the site wants (none: no longer)' } },
     required: ['action'], additionalProperties: false } }
+const SECRETS = `${PREFIX}secrets`
+const SECRETS_TOOL = { name: SECRETS,
+  description: 'The secrets in the account\'s vault (API keys, tokens, database passwords the person put in linxiq\'s 保险箱 page): use one without getting it — you never see its value, and never ask your user for one (tell them to add it on the 保险箱 page). list gives them (name, kind, the hosts each may be sent to, whether it may go into commands) from a computer where the vault is open. request makes an HTTP request from that computer with the secret put in where you write {{secret}} (in a header value or the body, not the address), only to its hosts and over https; you get the status, a few headers and the body, with the secret masked. run runs a command there with secrets in its environment ({ "OPENAI_API_KEY": "openai" }), only for secrets the person allowed in commands, where commands are switched on; the output has them masked. The first use of each secret by you waits for the person to allow it on the web (the 权限 page opens in their browser, up to 3 minutes); after that it goes at once until they take it back.',
+  inputSchema: { type: 'object', properties: {
+    action: { type: 'string', enum: ['list', 'request', 'run'] },
+    device: { type: 'string', description: 'The computer to use it on (one where the vault is open; link_devices says which); default: yours, or one that has it open' },
+    secret: { type: 'string', description: 'For request: the secret\'s name or id' },
+    method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'], description: 'For request (default GET)' },
+    url: { type: 'string', description: 'For request: https address on one of the secret\'s hosts' },
+    headers: { type: 'object', additionalProperties: { type: 'string' }, description: 'For request: e.g. { "Authorization": "Bearer {{secret}}" }' },
+    body: { description: 'For request: text or JSON; may contain {{secret}}' },
+    env: { type: 'object', additionalProperties: { type: 'string' }, description: 'For run: environment variable → secret name' },
+    command: { type: 'string', description: 'For run: the shell command (PowerShell on Windows, sh elsewhere)' },
+    cwd: { type: 'string', description: 'For run: working directory' },
+    timeoutMs: { type: 'integer', minimum: 1, maximum: 3600000, description: 'For run (default 30000)' } },
+    required: ['action'], additionalProperties: false } }
 const SSH = `${PREFIX}ssh`
 const SSH_TOOL = { name: SSH,
   description: 'SSH to the person\'s servers without a password, with linxiq\'s help only once. The account notebook (link_conventions, scope server) lists the servers: address, port, user name, what each is for. A computer of the account reaches a server with its own ssh, git, rsync or scp once its public key is on the server: then use your own shell (`ssh <name>` works where the notebook entry was deployed with a name; run it on the computer itself, or with link_command on that computer). public_key gives a computer\'s public key (made there if it has none). deploy asks the person to put a computer\'s key on a server: linxiq\'s 部署公钥 window opens on this computer, filled in, and the person types the server\'s password there (never you: do not ask for it, and never put it anywhere); it waits up to 3 minutes and says whether it was deployed. With no linxiq on this computer, tell your user to deploy it in linxiq\'s 部署公钥 on any of their computers. Linux and macOS servers.',
@@ -386,6 +402,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       ...(controller.browserProfiles ? [BROWSER_PROFILES_TOOL] : []),
       ...(controller.conventions ? [CONVENTIONS_TOOL] : []),
       ...(controller.flows ? [FLOWS_TOOL] : []),
+      ...(controller.secrets ? [SECRETS_TOOL] : []),
       ...(controller.ssh ? [SSH_TOOL] : []),
       ...(controller.feedback ? [FEEDBACK_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
@@ -510,6 +527,27 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     const host = hostOf(body?.page?.url)
     if (host) state.host = host
     learnRefs(state, body)
+  }
+
+  /** link_secrets: the vault's secrets used on a computer where it is open (vault-secrets.js), never shown. */
+  async function callSecrets(args) {
+    const fail = text => ({ content: [{ type: 'text', text }], isError: true })
+    const { action, device, ...rest } = args
+    if (!['list', 'request', 'run'].includes(action)) return fail('action is list, request or run')
+    const { devices } = await discover().catch(() => catalog)
+    const open = devices.filter(item => !item.browser && item.online !== false && item.describe?.product === 'linxiq' && item.describe?.vault?.open)
+    let target
+    if (device) {
+      target = await resolveDevice(device).catch(() => undefined)
+      if (!target) return fail(`No computer ${device} in this account`)
+    } else target = open.find(item => masterId && item.describe?.machineId === masterId) ?? open[0]
+    if (!target) return fail('The vault is not open on any computer of this account that is online: the person opens it on linxiq\'s 保险箱 page (signing in with the password opens it there).')
+    const reply = await controller.secrets(target.deviceId, { action, ...rest })
+    if (action === 'list') {
+      const lines = reply.secrets?.length ? reply.secrets.map(item => `- ${item.name} (${item.kind}): ${item.hosts.length ? `requests to ${item.hosts.join(', ')}` : 'no hosts'}${item.command ? '; may go into commands' : ''}${item.note ? ` — ${item.note}` : ''}`) : ['(none yet: the person adds them on linxiq\'s 保险箱 page)']
+      return { content: [{ type: 'text', text: `Secrets in the vault, usable on ${reply.device ?? target.name}${reply.commands ? '' : ' (commands are off there: requests only)'}:\n${lines.join('\n')}` }] }
+    }
+    return { content: [{ type: 'text', text: JSON.stringify(reply) }] }
   }
 
   /** link_flows: the 做法库 on a computer of the account (flows.js), and a flow run in a browser (its action flow). */
@@ -661,6 +699,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       return { content: [{ type: 'text', text }] }
     }
     if (name === FLOWS && controller.flows) return callFlows(args, signal, context)
+    if (name === SECRETS && controller.secrets) return callSecrets(args)
     if (name === CONVENTIONS && controller.conventions) {
       const { action, scope, text, id, remove, reason } = args
       if (action !== 'read' && action !== 'propose') return { content: [{ type: 'text', text: 'action is read or propose' }], isError: true }

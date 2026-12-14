@@ -108,6 +108,19 @@ subdomains), runs no code, and holds no passwords, codes or keys: make those par
     { "action": "text", "target": { "text": "物流信息" } }] }
 ```
 
+## link_secrets
+
+The secrets in the account's vault (API keys, tokens, database passwords the person added on linxiq's 保险箱 page):
+used without being seen. `{ action: "list" }` — their names, kinds, the hosts each may be sent to, whether it may go
+into commands. `{ action: "request", secret, method?, url, headers?, body? }` — the computer where the vault is open
+makes the HTTPS request with the secret where you write `{{secret}}` (a header value or the body, never the address),
+only to that secret's hosts, no redirect followed; you get `{ status, headers, body }` with the secret masked.
+`{ action: "run", env: { "OPENAI_API_KEY": "openai" }, command, cwd?, timeoutMs? }` — a command with secrets in its
+environment, only for secrets the person allowed in commands, where commands are on; masked in the output. `device`
+picks the computer (default: yours, else one with the vault open). The first use of each secret by you waits up to 3
+minutes for the person on the web (权限); then it goes at once until they take it back on the 保险箱 page. Never ask
+your user to type or paste a secret to you: ask them to add it on the 保险箱 page, then use it by its name.
+
 ## link_ssh
 
 SSH to the person's servers (listed in the account notebook, scope `server`) with the computer's own `ssh`, `git`,

@@ -85,7 +85,7 @@ import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './sessi
 import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/sdk/desktop/spawn.js'
 import { createAsThePerson } from './as-the-person.js'
 import { AGENT_AUTH_LOST, healing } from './agent-auth.js'
-import { localFileOperation } from './computer/operations.js'
+import { executeCommand, localFileOperation } from './computer/operations.js'
 import { desktop as desktopFolder, readableFiles } from './computer/file-transfer.js'
 import { createSecureDesktop } from './computer/secure-desktop.js'
 import { COMPUTER_PORTS, serveComputerId } from './computer-id.js'
@@ -119,6 +119,9 @@ import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
 import { approvalLines, FlowLibrary, flowsFile, libraryBrief, liveFlows } from './flows.js'
 import { AccountVault, localKeeper, vaultFile } from './vault.js'
+import { mask, requestWithSecret, VaultSecrets } from './vault-secrets.js'
+import { exportKeePass, readKeePass } from './vault-export.js'
+import { onSites } from '../linxiq-browser/src/flow.js'
 import { newPasswordProof, passwordProof } from './vault-crypto.js'
 import { describeStep } from '../linxiq-browser/src/flow.js'
 import { systemInfo } from './system-info.js'
@@ -608,6 +611,8 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
     ...(extras.conventions ? { conventions: extras.conventions } : {}),
     // The account's 做法库 as Agents see it first (flows.js): how many flows, their names and sites.
     ...(extras.flows ? { flows: extras.flows } : {}),
+    // The account's vault is open here: its secrets can be used here (link_secrets).
+    ...(extras.vault ? { vault: extras.vault } : {}),
     // Web services published from here (services.js): their names and public addresses.
     ...(extras.services?.length ? { services: extras.services } : {}),
     // What its owner has to fix before it can be viewed or operated (problems.js), for the Agents to say so.
@@ -933,6 +938,26 @@ async function start() {
   })().finally(() => { vaultSyncing = null })
   setTimeout(() => void syncVault(), 30_000).unref?.()
   setInterval(() => void syncVault(), 2 * 60_000).unref?.()
+  // Secrets in the vault (vault-secrets.js): an Agent uses one without getting it; its first use by each Agent waits
+  // for the person on the web (secret.use), then holds until they take it back on the 保险箱 page.
+  const vaultSecrets = new VaultSecrets({ vault: () => vault(), device: () => settings.name })
+  async function allowSecret(secret, agent, what, signal) {
+    if (await vaultSecrets.granted(secret.id, agent)) return
+    await confirmStep({ kind: 'secret.use', title: `${agent} 想用保险箱里的「${secret.name}」`.slice(0, 120), signal,
+      details: [what.slice(0, 400), '允许后这个 Agent 以后用它不再问；在灵栖设备窗口的「保险箱」页可以收回。它拿到的是结果，看不到秘密本身。'] })
+    await vaultSecrets.grant(secret.id, agent, 'account')
+    control.audit({ at: new Date().toISOString(), event: 'secret-granted', secret: secret.id, agent })
+  }
+  /** The vault as a KeePass file in the person's Downloads (vault-export.js), read back once to check it opens. */
+  async function exportVault(password) {
+    const secrets = Object.values((await vaultSecrets.doc()).secrets)
+    const bytes = await exportKeePass({ password, account: settings.account, secrets, notebook: liveEntries(conventions().doc), flows: liveFlows(flows().doc).map(entry => entry.flow) })
+    const back = await readKeePass(bytes, password)
+    if ((back.groups['秘密']?.length ?? 0) !== secrets.length) throw new Error('The KeePass file did not read back the same')
+    const saved = await asPerson('download', { name: `灵栖保险箱-${new Date().toISOString().slice(0, 10)}.kdbx`, data: Buffer.from(bytes).toString('base64') }, saveDownload)
+    control.audit({ at: new Date().toISOString(), event: 'vault-exported', secrets: secrets.length })
+    return { ...saved, secrets: secrets.length }
+  }
   /** After signing in with the password: the vault opened here with it, when the account has one (the password is not kept). */
   async function openVaultWith(secret) {
     for (let waited = 0; waited < 30_000 && !runtime; waited += 500) await new Promise(resolve => setTimeout(resolve, 500))
@@ -1228,7 +1253,7 @@ async function start() {
     forget: (host, note) => flows().remember({ host, forget: note ?? '', ...(note === undefined ? { pace: null } : {}) }),
     approvals: () => openApprovals(), log: line => console.log(line) })
   // 保险箱 (vault-window.js): the person opens the account's vault here, or opens it on this computer.
-  const vaultPage = createVaultPage({ vault: () => vault(), openUrl: url => openInBrowser(url), synced: () => scheduleVaultSync(500), log: line => console.log(line) })
+  const vaultPage = createVaultPage({ vault: () => vault(), secrets: vaultSecrets, exportVault, openUrl: url => openInBrowser(url), synced: () => scheduleVaultSync(500), log: line => console.log(line) })
   // SSH public keys (ssh-deploy.js): this computer's own key, deployed to a server with the password the person types
   // in linxiq's 部署公钥 page, here or on another of their computers (it comes over the end-to-end link, link.ssh).
   // As the person (the session host on a Windows service install): the key and ~/.ssh are theirs. linxiq is not in the
@@ -1641,7 +1666,7 @@ async function start() {
     const groupServers = new Map()
     const deviceHost = {
       connectionSource: 'linxiq',
-      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), flows: libraryBrief(flows().doc), services: services?.brief(), problems: localProblems.list() }),
+      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), flows: libraryBrief(flows().doc), vault: vaultState?.isOpen() ? { open: true } : undefined, services: services?.brief(), problems: localProblems.list() }),
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
@@ -1921,6 +1946,46 @@ async function start() {
             }
           } catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
           throw new RpcError('INVALID_ARGUMENT', 'link.flows takes action get, sync, propose or remember')
+        },
+        /**
+         * Secrets of the vault open here (vault-secrets.js): `{ action: 'list' }` (without values), `{ action: 'request',
+         * secret, method, url, headers, body }` (sent from here to the secret's hosts with {{secret}} put in),
+         * `{ action: 'run', env: { NAME: secret }, command, cwd?, timeoutMs? }` (a command with them in its environment,
+         * for secrets allowed in commands, where commands are switched on). The answers have the secrets masked.
+         */
+        'link.secrets': async (params, peer, signal) => {
+          ownerAllows(peer)
+          const agent = control.peerName(peer.deviceId), action = params?.action ?? 'list'
+          try {
+            if (!runtime || !settings.server || !vault().isOpen()) throw new RpcError('VAULT_LOCKED', `${settings.name} 上的保险箱没打开：在这台电脑的灵栖设备窗口「保险箱」页打开`)
+            if (action === 'list') return { device: settings.name, commands: settings.connectors?.computer?.exec === true,
+              secrets: (await vaultSecrets.list()).map(({ id, name, kind, hosts, command, note }) => ({ id, name, kind, hosts, command, ...(note ? { note } : {}) })) }
+            if (action === 'request') {
+              const secret = await vaultSecrets.find(params?.secret)
+              let host = ''
+              try { host = new URL(String(params?.url)).host } catch { throw new RpcError('INVALID_ARGUMENT', 'url is an address') }
+              // Refused before the person is asked: a host it may not go to.
+              if (!onSites(String(params.url), secret.hosts)) throw new RpcError('SECRET_HOST_REFUSED', `「${secret.name}」只能发给 ${secret.hosts.join('、') || '（没有设网站）'}（本人在「保险箱」页设的）`)
+              await allowSecret(secret, agent, `从 ${settings.name} 发 ${String(params.method ?? 'GET').toUpperCase()} 请求到 ${host}`, signal)
+              const answer = await requestWithSecret(secret, { method: String(params.method ?? 'GET').toUpperCase(), url: params.url, headers: params.headers ?? {}, body: params.body })
+              control.audit({ at: new Date().toISOString(), event: 'secret-used', secret: secret.id, agent, host, status: answer.status })
+              return answer
+            }
+            if (action === 'run') {
+              if (settings.connectors?.computer?.exec !== true) throw new RpcError('COMMANDS_OFF', `${settings.name} 没有打开“执行命令”开关`)
+              const pairs = Object.entries(params?.env ?? {})
+              if (!pairs.length || pairs.length > 8 || pairs.some(([name]) => !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name))) throw new RpcError('INVALID_ARGUMENT', 'env maps 1–8 variable names to secrets: { "OPENAI_API_KEY": "openai" }')
+              const found = await Promise.all(pairs.map(([, name]) => vaultSecrets.find(name)))
+              const refused = found.find(secret => !secret.command)
+              if (refused) throw new RpcError('SECRET_COMMAND_REFUSED', `「${refused.name}」不允许在命令里用（本人在「保险箱」页设的：只能用在发给 ${refused.hosts.join('、')} 的请求里，用 action request）`)
+              const command = String(params?.command ?? '')
+              for (const secret of found) await allowSecret(secret, agent, `在 ${settings.name} 上执行命令时放进环境变量：${command.slice(0, 300)}`, signal)
+              const result = await executeCommand({ command, cwd: params?.cwd, timeoutMs: params?.timeoutMs, env: Object.fromEntries(pairs.map(([name], index) => [name, found[index].value])) }, { signal })
+              control.audit({ at: new Date().toISOString(), event: 'secret-used', secrets: found.map(secret => secret.id), agent, command: command.slice(0, 200) })
+              return { ...result, stdout: mask(result.stdout, found), stderr: mask(result.stderr, found) }
+            }
+          } catch (error) { throw error instanceof RpcError ? error : new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
+          throw new RpcError('INVALID_ARGUMENT', 'link.secrets takes action list, request or run')
         },
         /**
          * SSH public keys (ssh-deploy.js): `{ action: 'publicKey' }` (this computer's, made if there is none), or
@@ -2388,7 +2453,7 @@ async function sessionHost() {
   await runSessionHost({
     port, token, role, session: Number(process.env.LINXIQ_SESSION_ID) || null, user,
     folders: role === 'screen' ? {} : { profile: homedir(), desktop: await desktopFolder().catch(() => null) },
-    handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, ssh: sshOperation },
+    handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, ssh: sshOperation, download: saveDownload },
     log: line => console.log(line),
     // The tray, once per session (it refuses a second copy of itself).
     onReady: () => { if (tray && existsSync(tray)) spawnDetached(tray).catch(error => console.warn(`tray: ${error.message}`)) },
@@ -2635,6 +2700,20 @@ function agentsOperation({ op = 'list', id, mcp = true, skills = true } = {}) {
   if (op === 'config') return manualConfig(ctx)
   if (op === 'refresh') return { updated: refreshSkills(ctx) }
   throw new Error(`Unknown Agent operation ${op}`)
+}
+
+/**
+ * A file the person asked for (the vault's KeePass export) put in their Downloads folder, as them: on a service
+ * install the session host runs this. A name that is there already gets (2), (3)…
+ */
+function saveDownload({ name, data } = {}) {
+  const safe = String(name ?? 'linxiq').replace(/[\\/:*?"<>|\0]/g, '_').slice(0, 120) || 'linxiq'
+  const dir = join(homedir(), 'Downloads')
+  mkdirSync(dir, { recursive: true })
+  let file = join(dir, safe)
+  for (let n = 2; existsSync(file) && n < 1000; n++) file = join(dir, safe.replace(/(\.[^.]+)?$/, ` (${n})$1`))
+  writeFileSync(file, Buffer.from(String(data ?? ''), 'base64'), { mode: 0o600 })
+  return { path: file }
 }
 
 /** Jev for the person's Agents (agent-jev.js); run as the person like agentsOperation. */
@@ -3232,6 +3311,8 @@ else if (command === 'mcp') {
       conventions: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 })),
       // The 做法库 on a computer of the account (link.flows): read it, propose a flow, remember a site.
       flows: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.flows', params, undefined, { timeoutMs: 30_000 })),
+      // Secrets of the vault on a computer of the account (link.secrets): the first use waits for the person (up to 3 minutes).
+      secrets: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.secrets', params, undefined, { timeoutMs: params?.action === 'list' ? 30_000 : 300_000 })),
       proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
       // SSH public keys on a computer of the account (link.ssh), and asking the person here to deploy one (null when no
       // linxiq runs here: the person deploys it in linxiq's 部署公钥 elsewhere).

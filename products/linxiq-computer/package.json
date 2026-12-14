@@ -1,6 +1,6 @@
 {
   "name": "linxiq",
-  "version": "0.10.23-rc.19",
+  "version": "0.10.23-rc.20",
   "private": true,
   "description": "linxiq runtime: offers this computer's connector (computer) to the Remote account as an MCP server.",
   "type": "module",
@@ -10,6 +10,7 @@
   "dependencies": {
     "hash-wasm": "4.13.0",
     "jpeg-js": "0.4.4",
+    "kdbxweb": "2.1.1",
     "pngjs": "7.0.0",
     "ssh2": "1.17.0",
     "ws": "8.21.3"
