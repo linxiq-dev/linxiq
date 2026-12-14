@@ -5,7 +5,7 @@ import { once } from 'node:events'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { probeScriptPermissions, runIsolatedScript } from '../products/linxiq-computer/script-sandbox.js'
+import { isolatedCommand, probeScriptPermissions, runIsolatedScript } from '../products/linxiq-computer/script-sandbox.js'
 import { approvedScriptShape } from '../products/linxiq-browser/src/flow-script.js'
 import { checkFlow } from '../products/linxiq-browser/src/flow.js'
 
@@ -24,6 +24,31 @@ test('the same child launch denies read, write, fork, workers and raw networking
     { read: false, write: false, child: false, worker: false, net: false })
   assert.equal(existsSync(write), false)
   assert.equal(connected, false)
+})
+
+// Windows and Linux have no macOS sandbox: Node's permission model alone (Node 25 and later, which linxiq ships) must
+// hold. Run where the test runs on such a Node (the client's tests under Node 26).
+test('without the macOS sandbox, the permission model alone denies read, write, fork, workers and networking', { skip: !process.allowedNodeEnvironmentFlags.has('--allow-net') }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'linxiq-script-fixture-'))
+  const read = join(dir, 'read.txt'), write = join(dir, 'write.txt')
+  writeFileSync(read, 'fixture')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let connected = false
+  const socket = createServer(client => { connected = true; client.destroy() }).listen(0, '127.0.0.1')
+  await once(socket, 'listening')
+  t.after(() => socket.close())
+  assert.deepEqual(await probeScriptPermissions({ read, write, port: socket.address().port, platform: 'win32' }),
+    { read: false, write: false, child: false, worker: false, net: false })
+  assert.equal(existsSync(write), false)
+  assert.equal(connected, false)
+})
+
+test('a Node without network permissions refuses to run scripts off a Mac; a Mac adds its sandbox', () => {
+  const old = new Set(['--permission'])
+  assert.throws(() => isolatedCommand({ platform: 'win32', flags: old }), /Node 25/)
+  assert.equal(isolatedCommand({ platform: 'win32', flags: new Set(['--allow-net']), node: 'node.exe' })[0], 'node.exe')
+  assert.ok(!isolatedCommand({ platform: 'win32', flags: new Set(['--allow-net']), node: 'node.exe' })[1].includes('--allow-net'))
+  assert.equal(isolatedCommand({ platform: 'darwin', flags: old, node: 'node' })[0], '/usr/bin/sandbox-exec')
 })
 
 test('script loops work through a fixed browser bridge without Node or host callbacks', { skip: !available }, async () => {

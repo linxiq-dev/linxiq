@@ -122,18 +122,23 @@ function browserBridge() {
   })
 }
 
-function isolatedCommand() {
+/**
+ * How the child starts: Node's permission model (no file reads or writes, no child processes, workers or addons, and —
+ * Node 25 and later, which linxiq ships — no network: --allow-net is left out). On a Mac, macOS's sandbox denies network
+ * and file writes once more. A Node without network permissions (an Agent package on an older system Node) refuses.
+ */
+export function isolatedCommand({ platform = process.platform, node = process.execPath, flags = process.allowedNodeEnvironmentFlags } = {}) {
   const args = ['--permission', '--no-addons', '--disable-proto=throw', '--max-old-space-size=64', '--input-type=module', '-e', worker]
-  if (process.platform === 'darwin') {
-    return ['/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)(deny network*)(deny file-write*)', process.execPath, ...args]]
+  const permissions = flags.has('--allow-net')
+  if (platform === 'darwin') {
+    return ['/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)(deny network*)(deny file-write*)', node, ...args]]
   }
-  // Older Node versions' permission models do not deny raw network access.
-  if (!process.allowedNodeEnvironmentFlags.has('--allow-net')) throw new Error('此电脑的 Node 尚不能隔离脚本联网')
-  return [process.execPath, args]
+  if (!permissions) throw new Error('此电脑的 Node 尚不能隔离脚本联网（要 Node 25 或更新）')
+  return [node, args]
 }
 
-function isolated(message, { timeoutMs, signal, dispatch }) {
-  const [file, args] = isolatedCommand()
+function isolated(message, { timeoutMs, signal, dispatch, platform }) {
+  const [file, args] = isolatedCommand({ platform })
   if (signal?.aborted) return Promise.reject(new Error('脚本已取消'))
   return new Promise((resolve, reject) => {
     const child = spawn(file, args, { env: {}, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
@@ -190,6 +195,6 @@ export function runIsolatedScript({ code, params, dispatch, signal, timeoutMs = 
     { timeoutMs, signal, dispatch })
 }
 
-export function probeScriptPermissions({ read, write, port }) {
-  return isolated({ kind: 'verify', read, write, port }, { timeoutMs: 5000 })
+export function probeScriptPermissions({ read, write, port, platform }) {
+  return isolated({ kind: 'verify', read, write, port }, { timeoutMs: 5000, platform })
 }
