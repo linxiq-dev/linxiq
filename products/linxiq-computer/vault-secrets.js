@@ -92,6 +92,10 @@ export class VaultSecrets {
       return { ...doc, grants: { ...doc.grants, [`${secretId}|${agent}`]: { secret: secretId, agent, at: Date.now(), by: String(by ?? '').slice(0, 64) } } }
     })
   }
+  /** The request with the secret (vault-guard-client.js GuardSecrets has the same, made by the guard). */
+  request(secret, asked) { return requestWithSecret(secret, asked) }
+  /** The values of these secrets, for a command's environment and to mask its output. */
+  async values(secrets) { return secrets.map(secret => secret.value) }
   async revoke(secretId, agent) {
     await this.vault().update(ITEM, current => {
       const doc = current ?? empty(), key = `${secretId}|${agent}`

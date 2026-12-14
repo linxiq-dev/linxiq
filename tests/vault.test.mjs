@@ -17,6 +17,7 @@ function fakeServer(password) {
       ...(vault.devices[deviceId] ? { device: { registered: true, ...(vault.devices[deviceId].box ? { box: vault.devices[deviceId].box, keyVersion: vault.devices[deviceId].keyVersion } : {}) } } : {}),
       ...(vault.rotation ? { rotation: vault.rotation } : {}), passkeys: Object.entries(vault.passkeys).map(([id, p]) => ({ id, ...p })),
       handoffs: Object.entries(vault.handoffs ?? {}).map(([id, ask]) => ({ id, ...ask })) } : { enabled: false, canEnable: true, ...(account.closed ? { closed: account.closed } : {}) }
+    if (path === '/api/v1/me') return { deviceId }
     if (path === '/api/v1/device/vault/directory') return { devices: account.directory }
     if (path === '/api/v1/device/vault/handoff' && method === 'POST') { vault.handoffs = { ...(vault.handoffs ?? {}), [deviceId]: { publicKey: body.publicKey, name: body.name, at: Date.now() } }; return {} }
     const handoff = /^\/api\/v1\/device\/vault\/handoff\/(.+)$/.exec(path)
@@ -422,4 +423,87 @@ test('secret uses are kept in the vault, a few at once, newest first; two comput
     assert.deepEqual(all.map(use => [use.device, use.ok]), [['TOWER-PC', false], ['DESK-PC', true]])
     assert.equal(all[0].refused, 'SECRET_HOST_REFUSED')
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('the Mac\'s vault guard keeps the key and the secrets: what reaches linxiq (and an Agent beside it), and what does not', async () => {
+  const { runVaultGuard } = await import('../products/linxiq-computer/vault-guard.js')
+  const { GuardVault, GuardSecrets } = await import('../products/linxiq-computer/vault-guard-client.js')
+  const { readKeePass } = await import('../products/linxiq-computer/vault-export.js')
+  const { createServer } = await import('node:http')
+  const dir = mkdtempSync(join(tmpdir(), 'vault-guard-'))
+  const echo = createServer((req, res) => res.end(JSON.stringify({ got: req.headers.authorization }))).listen(0, '127.0.0.1')
+  await new Promise(resolve => echo.once('listening', resolve))
+  try {
+    const server = fakeServer('a long enough password')
+    // The guard reaches "the Server" itself; each token is a device of the account.
+    const request = async (url, init = {}) => {
+      const target = new URL(url), device = /^Bearer token-(.+)$/.exec(init.headers?.authorization ?? '')?.[1]
+      if (!device) return new Response(JSON.stringify({ error: { code: 'AUTH_REQUIRED' } }), { status: 401 })
+      try { return new Response(JSON.stringify(await server.as(device)(init.method ?? 'GET', target.pathname + target.search, init.body ? JSON.parse(init.body) : undefined)), { status: 200 }) }
+      catch (error) { return new Response(JSON.stringify({ error: { code: error.code } }), { status: 409 }) }
+    }
+    const socket = join(dir, 'guard.sock')
+    const guard = await runVaultGuard({ state: join(dir, 'state'), socket, version: 'test', request })
+    const opened = []
+    const client = (device, account = 'Alex@Example.test') => new GuardVault({ socket, origin: () => 'https://example.test', account: () => account, name: () => device, version: 'test',
+      auth: async () => ({ authorization: `Bearer token-${device}` }), open: url => opened.push(url), api: server.as(device) })
+    const mac = client('mac'), secrets = new GuardSecrets(() => mac)
+    await mac.enable('a long enough password')
+    assert.equal(mac.isOpen(), true)
+    await mac.update('notebook', () => ({ a: '付款前先问我' }))
+    assert.deepEqual((await mac.read('notebook')).value, { a: '付款前先问我' })
+    // The secrets item never leaves the guard, either way.
+    await assert.rejects(mac.read('secrets'), { code: 'SECRET_WITHHELD' })
+    await assert.rejects(mac.call('write', { id: 'secrets', baseVersion: 0, value: {} }), { code: 'SECRET_WITHHELD' })
+    const port = echo.address().port
+    await secrets.save({ name: 'openai', kind: 'api-key', value: 'sk-very-secret-value', hosts: ['localhost'] })
+    await secrets.save({ name: 'db', kind: 'database', value: 'db-password-123', command: true })
+    assert.equal((await secrets.find('openai')).value, undefined, 'no value comes out')
+    const answer = await secrets.request(await secrets.find('openai'), { url: `http://localhost:${port}/`, headers: { authorization: 'Bearer {{secret}}' } })
+    assert.match(answer.body, /\[秘密 openai\]/); assert.doesNotMatch(answer.body, /sk-very-secret-value/)
+    await assert.rejects(secrets.request(await secrets.find('openai'), { url: 'https://example.com/', headers: { authorization: '{{secret}}' } }), { code: 'SECRET_HOST_REFUSED' })
+    await assert.rejects(secrets.values([await secrets.find('openai')]), { code: 'SECRET_COMMAND_REFUSED' })
+    assert.deepEqual(await secrets.values([await secrets.find('db')]), ['db-password-123'], 'only one the person allowed in commands')
+    // The KeePass file: only with the account password, made in the guard.
+    await assert.rejects(mac.exportKeePass('a file password 123', 'not the password', [], []), { code: 'PASSWORD_INVALID' })
+    const made = await mac.exportKeePass('a file password 123', 'a long enough password', [], [])
+    assert.equal((await readKeePass(Buffer.from(made.data, 'base64'), 'a file password 123')).groups['秘密'].length, 2)
+    // An Agent with a token of another device (or account) opens another vault in the guard, never this one.
+    const other = client('agent-box')
+    assert.equal((await other.status()).open, false)
+    await assert.rejects(other.read('notebook'), { code: 'VAULT_LOCKED' })
+    // The same device under another account name is refused.
+    await assert.rejects(client('mac', 'someone@example.test').status(), { code: 'GUARD_ACCOUNT_MISMATCH' })
+    // A key handed to it (moved from linxiq) is taken only when it opens the vault's items.
+    const { randomBytes } = await import('node:crypto')
+    const tower = computer(dir, 'tower', server)
+    await tower.unlock('a long enough password')
+    const towerGuard = client('tower')
+    await assert.rejects(towerGuard.adopt(randomBytes(32), 1), { code: 'VAULT_TAMPERED' })
+    assert.deepEqual(await towerGuard.adopt(await tower.vaultKey(), 1), { adopted: true })
+    assert.deepEqual((await towerGuard.read('notebook')).value, { a: '付款前先问我' })
+    // Nothing in the guard's folder is readable as the key in the clear by linxiq's account (here it is the test's own; the mode is what matters).
+    const { statSync } = await import('node:fs')
+    assert.equal(statSync(join(dir, 'state')).mode & 0o077, 0)
+    assert.equal(statSync(socket).mode & 0o077, 0)
+    await guard.close()
+  } finally { echo.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('the guard\'s install script checks a copy of linxiq.app in root\'s folder, and keeps the certificate for updates', async () => {
+  const { installScript, removeScript, asAdministrator } = await import('../products/linxiq-computer/vault-guard-install.js')
+  const script = installScript({ app: "/Users/Alex/Applications/linxiq.app", uid: 501 })
+  const copy = script.indexOf('/usr/bin/ditto'), check = script.indexOf('codesign --verify'), take = script.indexOf('cp "$S/linxiq.app/Contents/Resources/linxiq-vault-guard.mjs"')
+  assert.ok(copy > 0 && check > copy && take > check, 'copied first, checked there, then taken from the copy')
+  assert.match(script, /signed by another certificate/)
+  assert.match(script, /launchctl bootstrap system/)
+  assert.match(script, /<string>--uid<\/string><string>501<\/string>/)
+  assert.throws(() => installScript({ app: '/x.app', uid: -1 }))
+  assert.match(removeScript(), /launchctl bootout system\/com\.linxiq\.vault-guard/)
+  // The script goes to macOS's administrator dialog inside the AppleScript, base64: nothing on disk to change.
+  let ran
+  await asAdministrator('echo hi', '灵栖"要"', { exec: async (file, args) => { ran = [file, args]; return { stdout: '' } } })
+  assert.equal(ran[0], '/usr/bin/osascript')
+  assert.match(ran[1][1], /^do shell script "echo [A-Za-z0-9+/=]+ \| \/usr\/bin\/base64 -D \| \/bin\/sh" with administrator privileges with prompt "灵栖要"$/)
+  await assert.rejects(asAdministrator('x', 'p', { exec: async () => { throw Object.assign(new Error('x'), { stderr: 'execution error: User canceled. (-128)' }) } }), { code: 'GUARD_CANCELLED' })
 })

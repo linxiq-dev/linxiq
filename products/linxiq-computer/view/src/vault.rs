@@ -368,6 +368,22 @@ impl Vault {
                     panel::card(ui, false, |ui| { line(ui, 32.0, |ui| { ui.label(RichText::new(state["reason"].as_str().unwrap_or("保险箱暂时不可用：灵栖还没连上服务器。")).weak()); }); });
                 }
             }
+            if state["guard"].is_object() {
+                panel::section(ui, "这台 Mac 的小帮手");
+                panel::card(ui, false, |ui| {
+                    if state["guard"]["installed"] == true {
+                        ui.label(RichText::new("已装：保险箱钥匙和秘密由一个以管理员身份运行的小帮手保管，这台 Mac 上的 Agent（哪怕能执行命令）只能用、拿不到。").weak().size(12.0));
+                        line(ui, 40.0, |ui| {
+                            if panel::link_action(ui, "卸载小帮手", ActionTone::Destructive, !busy).clicked() { send = Some(json!({ "type": "guardRemove" })); }
+                        });
+                    } else {
+                        ui.label(RichText::new("在 Mac 上，灵栖和你的其它程序（包括 Agent）用同一个身份运行：能执行命令的 Agent 可以拿走保险箱钥匙。装一个以管理员身份运行的小帮手替你保管，以后 Agent 只能用、拿不到。要在 macOS 的窗口里输一次这台 Mac 的管理员密码。").weak().size(12.0));
+                        line(ui, 40.0, |ui| {
+                            if panel::device_action(ui, Icon::Shield, "安装小帮手", ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "guardInstall" })); }
+                        });
+                    }
+                });
+            }
         });
         if let Some(message) = send {
             emit(json!({ "type": "panel-action", "tab": "vault", "data": message }));

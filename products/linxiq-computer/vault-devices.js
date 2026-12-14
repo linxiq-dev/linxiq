@@ -73,7 +73,11 @@ export class VaultDevices {
    * refused for it (the account's own checks still apply).
    */
   async refusal({ deviceId, identityKey, organization, assist }) {
-    if (organization || assist || !this.vault().isOpen()) return undefined
+    if (organization || assist) return undefined
+    // Through the Mac's vault guard, whether it is open is the guard's to say: asked once.
+    const vault = this.vault()
+    if (vault.call && !vault.checked) { vault.checked = true; await Promise.race([vault.status().catch(() => {}), new Promise(resolve => setTimeout(resolve, 5_000).unref?.())]) }
+    if (!vault.isOpen()) return undefined
     if (!this.allowed) {
       this.loading ??= this.read().then(doc => { this.remember(doc); return doc }).finally(() => { this.loading = undefined })
       const doc = await Promise.race([this.loading, new Promise(resolve => setTimeout(resolve, 5_000).unref?.())]).catch(() => undefined)

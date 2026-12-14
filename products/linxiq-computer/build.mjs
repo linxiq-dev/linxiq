@@ -98,6 +98,13 @@ cpSync(join(here, 'agent-cli/preview'), join(beside, 'preview'), { recursive: tr
 cpSync(join(root, 'core/sdk/device/live-video.js'), join(beside, 'preview/live-video.js'))
 rmSync(join(beside, 'skills/linxiq'), { recursive: true, force: true })
 cpSync(join(here, 'agent-skill/linxiq'), join(beside, 'skills/linxiq'), { recursive: true })
+// The Mac's vault guard (vault-guard-main.mjs), a file of its own: it runs as root from its own folder, apart from
+// the runtime (vault-guard-install.js copies it there from linxiq.app once the app's signature checks).
+await build({
+  absWorkingDir: root, entryPoints: [join(here, 'vault-guard-main.mjs')], outfile: join(beside, 'linxiq-vault-guard.mjs'),
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof', logLevel: 'warning',
+  banner: { js: "// linxiq vault guard (linxiq). Built file; source: products/linxiq-computer/vault-guard-main.mjs.\nimport{createRequire as __createRequire}from'node:module';const require=__createRequire(import.meta.url);const __dirname=import.meta.dirname,__filename=import.meta.filename;" },
+})
 if (process.env.LINXIQ_BUILD_METAFILE) {
   writeFileSync(resolve(process.env.LINXIQ_BUILD_METAFILE), JSON.stringify(result.metafile, null, 2) + '\n')
 }

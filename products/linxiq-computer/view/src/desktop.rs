@@ -1816,6 +1816,7 @@ mod ui_preview {
                     { "id": "s2", "name": "数据库", "kind": "database", "hosts": [], "command": true }],
                 "grants": [{ "secret": "s1", "name": "openai", "agent": "MacBook · Claude Code", "at": 0 }],
                 "handoffs": [{ "id": "h1", "name": "TOWER-PC", "code": "482 913", "at": 0 }],
+                "guard": { "installed": false },
                 "devices": { "confirmed": 6, "pending": [{ "id": "d1", "name": "LAB-PC · Claude Code", "platform": "linux", "role": "client", "agent": true, "code": "305 117", "changed": false }] },
                 "uses": [{ "at": crate::manage::now_ms() - 180_000, "agent": "MacBook · Claude Code", "name": "openai", "mode": "request", "host": "api.openai.com", "device": "DESK-PC", "ok": true },
                     { "at": crate::manage::now_ms() - 7_200_000, "agent": "MacBook · Codex", "name": "openai", "mode": "request", "host": "example.com", "device": "DESK-PC", "ok": false, "refused": "SECRET_HOST_REFUSED" }] }),

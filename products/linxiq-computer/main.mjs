@@ -119,8 +119,10 @@ import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
 import { approvalLines, FlowLibrary, flowsFile, libraryBrief, liveFlows } from './flows.js'
 import { AccountVault, localKeeper, vaultFile } from './vault.js'
-import { mask, requestWithSecret, SecretUses, VaultSecrets } from './vault-secrets.js'
+import { mask, SecretUses, VaultSecrets } from './vault-secrets.js'
 import { useVaultHooks, VaultDevices } from './vault-devices.js'
+import { GUARD_SOCKET, GuardSecrets, GuardVault } from './vault-guard-client.js'
+import { asAdministrator, guardInstalled, installScript, removeScript } from './vault-guard-install.js'
 import { exportKeePass, readKeePass } from './vault-export.js'
 import { onSites } from '../linxiq-browser/src/flow.js'
 import { deviceCode, newPasswordProof, passwordProof } from './vault-crypto.js'
@@ -910,10 +912,39 @@ async function start() {
     if (!response.ok) throw Object.assign(new Error(data?.error?.code ?? `HTTP ${response.status}`), { code: data?.error?.code ?? (response.status === 404 ? 'METHOD_NOT_FOUND' : `HTTP_${response.status}`) })
     return data
   }
-  const vault = () => {
+  /**
+   * A Mac with the vault guard installed (vault-guard.js, the 保险箱 page installs it): the guard keeps the key and the
+   * secrets, as root; linxiq answers its requests' authorization (this process's token and DPoP proof).
+   */
+  const guarded = () => process.platform === 'darwin' && existsSync(GUARD_SOCKET)
+  let guardState
+  const localVault = () => {
     const file = vaultFile(home, settings.server, settings.account)
     if (vaultState?.file !== file) vaultState = new AccountVault({ file, account: () => settings.account, name: () => settings.name, api: vaultApi, keeper: localKeeper({ home }), log: line => console.log(line) })
     return vaultState
+  }
+  const vault = () => {
+    if (!guarded()) return localVault()
+    const scope = JSON.stringify([settings.server, settings.account])
+    if (guardState?.scope !== scope) {
+      guardState = { scope, vault: new GuardVault({ origin: () => new URL(settings.server).origin, account: () => settings.account, name: () => settings.name, version: VERSION, api: vaultApi,
+        auth: async (method, url) => {
+          if (!runtime) throw Object.assign(new Error('灵栖还没连上灵栖服务器'), { code: 'UNAVAILABLE' })
+          const token = await runtime.hostAccessToken(), bridge = globalThis[Symbol.for('linxiq.dpop')]
+          return { authorization: `Bearer ${token}`, ...(bridge?.bound(token) ? { dpop: bridge.proof(method, url, token) } : {}) }
+        },
+        open: url => openInBrowser(url), log: line => console.log(line) }) }
+      // A key linxiq kept here before the guard came: moved to it, then forgotten here.
+      const before = localVault()
+      if (before.isOpen()) void (async () => {
+        try {
+          const kept = before.readLocal(), key = await before.vaultKey()
+          await guardState.vault.adopt(key, kept.keyVersion ?? 1)
+          before.forget(); console.log('vault: the key moved to the vault guard')
+        } catch (error) { console.warn(`vault: the key not moved to the vault guard (${error.code ?? error.message})`) }
+      })()
+    }
+    return guardState.vault
   }
   /** The vault's items and the copies here they mirror: the account notebook and the 做法库, each merged both ways. */
   const VAULT_DOCS = [['notebook', () => conventions()], ['flows', () => flows()]]
@@ -922,8 +953,9 @@ async function start() {
   const handoffsShown = new Set()
   const syncVault = () => vaultSyncing ??= (async () => {
     if (!runtime || !settings.server || !settings.account) return
-    // Not open here: only when this computer asked another for the key (askHandoff), whether it was handed over.
-    if (!vault().isOpen() && !vault().readLocal()?.asked) return
+    // Not open here: only when this computer asked another for the key (askHandoff), whether it was handed over (with
+    // the guard, it says).
+    if (!guarded() && !vault().isOpen() && !vault().readLocal()?.asked) return
     // A computer that had the vault was removed: the person is told once, here, where it is open (the page makes the new key).
     try {
       const status = await vault().status()
@@ -951,7 +983,10 @@ async function start() {
   setInterval(() => void syncVault(), 2 * 60_000).unref?.()
   // Secrets in the vault (vault-secrets.js): an Agent uses one without getting it; its first use by each Agent waits
   // for the person on the web (secret.use), then holds until they take it back on the 保险箱 page.
-  const vaultSecrets = new VaultSecrets({ vault: () => vault(), device: () => settings.name })
+  const localSecrets = new VaultSecrets({ vault: () => vault(), device: () => settings.name })
+  const guardSecrets = new GuardSecrets(() => vault())
+  /** The secrets as this computer has them: through the guard on a Mac that has one. */
+  const vaultSecrets = new Proxy({}, { get: (_, name) => { const target = guarded() ? guardSecrets : localSecrets; const value = target[name]; return typeof value === 'function' ? value.bind(target) : value } })
   const secretUses = new SecretUses({ vault: () => vault(), device: () => settings.name, log: line => console.warn(line) })
   // The device list the person confirmed, in the vault (vault-devices.js): where it is open, only those connect.
   const vaultDevices = new VaultDevices({ vault: () => vault(), device: () => settings.name, log: line => console.warn(line),
@@ -966,12 +1001,20 @@ async function start() {
   }
   /** The vault as a KeePass file in the person's Downloads (vault-export.js), read back once to check it opens. */
   async function exportVault(password, accountPassword) {
-    // The person, not an Agent working here: the file holds the secrets as they are.
-    await vault().confirmPerson({ password: accountPassword })
-    const secrets = Object.values((await vaultSecrets.doc()).secrets)
-    const bytes = await exportKeePass({ password, account: settings.account, secrets, notebook: liveEntries(conventions().doc), flows: liveFlows(flows().doc).map(entry => entry.flow) })
-    const back = await readKeePass(bytes, password)
-    if ((back.groups['秘密']?.length ?? 0) !== secrets.length) throw new Error('The KeePass file did not read back the same')
+    const notebook = liveEntries(conventions().doc), flowList = liveFlows(flows().doc).map(entry => entry.flow)
+    let bytes, secrets
+    if (guarded()) {
+      // Made by the guard (it checks the account password); the file comes back sealed by its own password.
+      const made = await vault().exportKeePass(password, accountPassword, notebook, flowList)
+      bytes = Buffer.from(made.data, 'base64'); secrets = { length: made.secrets }
+    } else {
+      // The person, not an Agent working here: the file holds the secrets as they are.
+      await vault().confirmPerson({ password: accountPassword })
+      secrets = Object.values((await localSecrets.doc()).secrets)
+      bytes = await exportKeePass({ password, account: settings.account, secrets, notebook, flows: flowList })
+      const back = await readKeePass(bytes, password)
+      if ((back.groups['秘密']?.length ?? 0) !== secrets.length) throw new Error('The KeePass file did not read back the same')
+    }
     const saved = await asPerson('download', { name: `灵栖保险箱-${new Date().toISOString().slice(0, 10)}.kdbx`, data: Buffer.from(bytes).toString('base64') }, saveDownload)
     control.audit({ at: new Date().toISOString(), event: 'vault-exported', secrets: secrets.length })
     return { ...saved, secrets: secrets.length }
@@ -1271,7 +1314,24 @@ async function start() {
     forget: (host, note) => flows().remember({ host, forget: note ?? '', ...(note === undefined ? { pace: null } : {}) }),
     approvals: () => openApprovals(), log: line => console.log(line) })
   // 保险箱 (vault-window.js): the person opens the account's vault here, or opens it on this computer.
-  const vaultPage = createVaultPage({ vault: () => vault(), secrets: vaultSecrets, uses: secretUses, devices: vaultDevices, exportVault,
+  // The Mac's vault guard, installed or removed by the person (macOS asks for the administrator password).
+  const runningApp = process.platform === 'darwin' && /\.app\/Contents\/Resources$/.test(dirname(process.argv[1] ?? '')) ? resolve(dirname(process.argv[1]), '..', '..') : undefined
+  const guardPage = runningApp ? {
+    installed: () => guardInstalled(),
+    install: async () => {
+      await asAdministrator(installScript({ app: runningApp, uid: process.getuid() }), '灵栖要安装保险箱小帮手，替你保管保险箱钥匙。')
+      for (let waited = 0; waited < 20_000 && !existsSync(GUARD_SOCKET); waited += 500) await new Promise(resolve => setTimeout(resolve, 500))
+      if (!existsSync(GUARD_SOCKET)) throw Object.assign(new Error('小帮手装好了但没有启动：看 /Library/Logs/linxiq-vault-guard.log'), { code: 'GUARD_INSTALL_FAILED' })
+      await vault().status()
+      control.audit({ at: new Date().toISOString(), event: 'vault-guard-installed' })
+    },
+    remove: async () => {
+      await asAdministrator(removeScript(), '灵栖要卸载保险箱小帮手。')
+      guardState = undefined
+      control.audit({ at: new Date().toISOString(), event: 'vault-guard-removed' })
+    },
+  } : undefined
+  const vaultPage = createVaultPage({ vault: () => vault(), secrets: vaultSecrets, uses: secretUses, devices: vaultDevices, exportVault, guard: guardPage,
     ownCode: async () => deviceCode((await hostIdentities().loadOrCreate(settings.name || defaultName())).publicKey), openUrl: url => openInBrowser(url), synced: () => scheduleVaultSync(500), log: line => console.log(line) })
   // SSH public keys (ssh-deploy.js): this computer's own key, deployed to a server with the password the person types
   // in linxiq's 部署公钥 page, here or on another of their computers (it comes over the end-to-end link, link.ssh).
@@ -1988,7 +2048,7 @@ async function start() {
                 // Refused before the person is asked: a host it may not go to.
                 if (!onSites(String(params.url), secret.hosts)) throw new RpcError('SECRET_HOST_REFUSED', `「${secret.name}」只能发给 ${secret.hosts.join('、') || '（没有设网站）'}（本人在「保险箱」页设的）`)
                 await allowSecret(secret, agent, `从 ${settings.name} 发 ${String(params.method ?? 'GET').toUpperCase()} 请求到 ${host}`, signal)
-                const answer = await requestWithSecret(secret, { method: String(params.method ?? 'GET').toUpperCase(), url: params.url, headers: params.headers ?? {}, body: params.body })
+                const answer = await vaultSecrets.request(secret, { method: String(params.method ?? 'GET').toUpperCase(), url: params.url, headers: params.headers ?? {}, body: params.body })
                 control.audit({ at: new Date().toISOString(), event: 'secret-used', secret: secret.id, agent, host, status: answer.status })
                 secretUses.record({ ...use, ok: true })
                 return answer
@@ -2005,6 +2065,8 @@ async function start() {
               const used = ok => refused => found.forEach(secret => secretUses.record({ agent, secret: secret.id, name: secret.name, mode: 'run', command, ok, ...(refused ? { refused } : {}) }))
               try {
                 for (const secret of found) await allowSecret(secret, agent, `在 ${settings.name} 上执行命令时放进环境变量：${command.slice(0, 300)}`, signal)
+                const values = await vaultSecrets.values(found)
+                found.forEach((secret, index) => { found[index] = { ...secret, value: values[index] } })
                 const result = await executeCommand({ command, cwd: params?.cwd, timeoutMs: params?.timeoutMs, env: Object.fromEntries(pairs.map(([name], index) => [name, found[index].value])) }, { signal })
                 control.audit({ at: new Date().toISOString(), event: 'secret-used', secrets: found.map(secret => secret.id), agent, command: command.slice(0, 200) })
                 used(true)()

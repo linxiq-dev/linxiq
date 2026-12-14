@@ -20,6 +20,7 @@ const TEXT = {
   NO_PERSON: '这台电脑上还没有人登录，没法存进“下载”文件夹',
   PASSWORD_REQUIRED: '请输入账号密码', VAULT_HANDOFF_NOT_FOUND: '那台电脑已经不再请求了（10 分钟内有效），让它再点一次',
   VAULT_OPEN: '保险箱已经在这台电脑打开了', DEVICE_NOT_FOUND: '这台设备已经不在账号里了',
+  GUARD_CANCELLED: '没有输管理员密码，没有改动', GUARD_INSTALL_FAILED: '小帮手没装上', GUARD_UNAVAILABLE: '连不上保险箱小帮手：重启这台 Mac 上的灵栖试试', SECRET_WITHHELD: '秘密只在小帮手里',
   VAULT_DOWNGRADE: '服务器说这个账号没有保险箱，但这台电脑打开过它：为安全起见没有发出密码。到「保险箱」页看看',
 }
 
@@ -27,7 +28,7 @@ const TEXT = {
  * @param {{ vault: () => import('./vault.js').AccountVault, secrets: import('./vault-secrets.js').VaultSecrets, exportVault: (password: string) => Promise<{ path: string, secrets: number }>,
  *   openUrl: (url: string) => void, synced?: () => void, log?: (line: string) => void }} options
  */
-export function createVaultPage({ vault, secrets, uses, devices, exportVault, ownCode = async () => undefined, openUrl, synced = () => {}, log = () => {} }) {
+export function createVaultPage({ vault, secrets, uses, devices, exportVault, guard, ownCode = async () => undefined, openUrl, synced = () => {}, log = () => {} }) {
   let rescueCode
   function open(send) {
     let data = { state: 'unavailable' }, busy, notice, error
@@ -45,6 +46,7 @@ export function createVaultPage({ vault, secrets, uses, devices, exportVault, ow
           if (plan) Object.assign(data.rotation, { recipients: plan.recipients.map(item => item.name), refused: plan.refused.map(item => ({ name: item.name ?? (item.why === 'removed' ? '已移除的那台电脑' : `未知电脑 ${item.id.slice(0, 8)}`), why: item.why })) })
         }
         if (data.state === 'locked') data.myCode = await ownCode().catch(() => undefined)
+        if (guard && (data.state === 'open' || data.state === 'locked')) data.guard = { installed: guard.installed() }
         if (data.state === 'open') {
           const [list, grants, recent, review] = await Promise.all([secrets.list(), secrets.grants(), uses?.list(20).catch(() => []) ?? [], devices?.review().catch(() => null)])
           data.uses = (recent ?? []).map(use => ({ at: use.at, agent: use.agent, name: use.name, mode: use.mode, ...(use.host ? { host: use.host } : {}), ...(use.command ? { command: use.command } : {}),
@@ -79,6 +81,8 @@ export function createVaultPage({ vault, secrets, uses, devices, exportVault, ow
         if (!password) { error = '请输入账号密码'; return publish() }
         return run('正在关闭…', async () => { await vault().close(password); devices?.forget(); synced() }, () => '保险箱关了：登录换回账号密码。账号记事本和做法库还在各台电脑上')
       }
+      if (m?.type === 'guardInstall' && guard) return run('等你在 macOS 的窗口里输管理员密码…', () => guard.install(), () => '小帮手装好了：保险箱钥匙交给它保管，这台 Mac 上的 Agent 只能用、拿不到')
+      if (m?.type === 'guardRemove' && guard) return run('等你在 macOS 的窗口里输管理员密码…', () => guard.remove(), () => '小帮手卸了。在这台 Mac 上再输一次账号密码打开保险箱')
       if (m?.type === 'forgetClosed') return run('正在处理…', async () => vault().forgetClosed(), () => '好的，这台电脑不再记着这个保险箱')
       if (m?.type === 'handoffAsk') return run('正在请求…', () => vault().askHandoff(), asked => `已请求。到一台开着保险箱的电脑上，核对数字 ${asked.code} 后允许`)
       if (m?.type === 'handoffApprove' && typeof m.id === 'string') {

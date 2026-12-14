@@ -3,11 +3,14 @@
  * opening it here (with the password, which signing in does by itself, or with the rescue code), keeping its key here,
  * and reading and writing its items. The Server keeps only ciphertext (vault-crypto.js says what is derived from what).
  *
- *   here   <home>/vault/<scope>.json { version: 1, account, keyVersion, key: { via: secure-enclave | file, data }, seq }
+ *   here   <home>/vault/<scope>.json { version: 1, account, keyVersion, key: { via: secure-enclave | dpapi | file, data }, seq,
+ *          device?: { publicKey, privateKey | sealed: { via, data } } }
  *
  * The key kept here: on a Mac sealed by its Secure Enclave (linxiq-device-key seal; a copy of the disk does not open
- * it); elsewhere in the file, which only linxiq's own service account reads (Windows: SYSTEM; Linux: the linxiq
- * user). It is never locked again by itself: Agents work while the person is away. Signing out forgets it.
+ * it); on Windows sealed by DPAPI for the account linxiq runs as (SYSTEM for the service: a copy of the disk does not
+ * open it without that Windows' own secrets), in a folder only SYSTEM and administrators read; on Linux in the file,
+ * which only the linxiq user reads. It is never locked again by itself: Agents work while the person is away. Signing
+ * out forgets it.
  */
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
@@ -26,10 +29,30 @@ const fail = (message, code) => Object.assign(new Error(message), { code })
  * Keeping the vault key here: the Secure Enclave on a Mac that has one, else the file itself. On Windows the service's
  * folder (ProgramData) lets every user read by default: the vault's folder keeps SYSTEM and administrators only.
  */
-export function localKeeper({ home, platform = process.platform, helper = join(dirname(process.argv[1] ?? '.'), '..', 'MacOS', 'linxiq-device-key'), icacls = 'icacls', serviceFolder } = {}) {
+export function localKeeper({ home, platform = process.platform, helper = join(dirname(process.argv[1] ?? '.'), '..', 'MacOS', 'linxiq-device-key'), icacls = 'icacls', serviceFolder,
+  powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), dpapi = platform === 'win32' } = {}) {
   const sealer = join(home, 'device-keys', 'vault.kx.se')
   const enclave = platform === 'darwin' && existsSync(helper)
+  const protect = (bytes, direction) => protectWithDpapi(powershell, bytes, direction)
   return {
+    /** How a key is kept here: what an older one kept in the file is moved to (vault.js vaultKey). */
+    kind: enclave ? 'secure-enclave' : dpapi ? 'dpapi' : 'file',
+    /** A small secret (this computer's own vault key, its private key) sealed the way this computer keeps keys. */
+    async seal(bytes) {
+      // Sealed, and opened again once to be sure; where DPAPI does not work, kept as before (the folder's rights).
+      if (dpapi) {
+        try {
+          const sealed = await protect(bytes, 'Protect')
+          if ((await protect(sealed, 'Unprotect')).equals(Buffer.from(bytes))) return { via: 'dpapi', data: sealed.toString('base64url') }
+        } catch { /* below */ }
+      }
+      return { via: 'file', data: Buffer.from(bytes).toString('base64url') }
+    },
+    async unseal(kept) {
+      if (kept?.via === 'file') return Buffer.from(kept.data, 'base64url')
+      if (kept?.via === 'dpapi') return protect(Buffer.from(kept.data, 'base64url'), 'Unprotect')
+      throw fail('No key is kept here', 'VAULT_LOCKED')
+    },
     /** Before the key is written into `directory`: on Windows, only SYSTEM (S-1-5-18) and administrators (S-1-5-32-544). */
     async prepare(directory) {
       mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -46,7 +69,7 @@ export function localKeeper({ home, platform = process.platform, helper = join(d
           return { via: 'secure-enclave', data: stdout.trim() }
         } catch (error) { if (error.code !== 3) throw error }
       }
-      return { via: 'file', data: key.toString('base64url') }
+      return this.seal(key)
     },
     /** This computer's own key for the vault (a new vault key reaches it sealed to it): the Secure Enclave's, or none (vault.js keeps a software one). */
     async enclaveKey() {
@@ -59,7 +82,7 @@ export function localKeeper({ home, platform = process.platform, helper = join(d
       } catch (error) { if (error.code === 3) return undefined; throw error }
     },
     async take(kept) {
-      if (kept?.via === 'file') return Buffer.from(kept.data, 'base64url')
+      if (kept?.via === 'file' || kept?.via === 'dpapi') return this.unseal(kept)
       if (kept?.via === 'secure-enclave') {
         const { stdout } = await run(helper, ['open', sealer, kept.data], { timeout: 10_000, maxBuffer: 65536 })
         return Buffer.from(stdout.trim(), 'hex')
@@ -67,6 +90,24 @@ export function localKeeper({ home, platform = process.platform, helper = join(d
       throw fail('No vault key is kept here', 'VAULT_LOCKED')
     },
   }
+}
+
+/**
+ * DPAPI (Windows) through Windows PowerShell's ProtectedData, for the account this runs as (CurrentUser: SYSTEM for the
+ * service), with linxiq's own entropy; the bytes go through stdin, never the command line.
+ */
+async function protectWithDpapi(powershell, bytes, direction) {
+  const script = `Add-Type -AssemblyName System.Security; $in=[Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); `
+    + `$e=[Text.Encoding]::UTF8.GetBytes('linxiq vault v1'); [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::${direction}($in,$e,'CurrentUser'))`
+  const child = execFile(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { timeout: 30_000, windowsHide: true, maxBuffer: 1 << 20 })
+  const done = new Promise((resolve, reject) => {
+    let out = '', err = ''
+    child.stdout.on('data', chunk => { out += chunk }); child.stderr.on('data', chunk => { err += chunk })
+    child.on('error', reject)
+    child.on('close', code => code === 0 && out.trim() ? resolve(Buffer.from(out.trim(), 'base64')) : reject(fail(`DPAPI ${direction} failed${err ? `: ${err.trim().split('\n')[0]}` : ''}`, 'VAULT_LOCKED')))
+  })
+  child.stdin.end(Buffer.from(bytes).toString('base64'))
+  return done
 }
 
 /** Where this computer keeps what it has of one account's vault. */
@@ -99,6 +140,10 @@ export class AccountVault {
     const local = this.readLocal()
     if (!local?.key) throw fail('The vault is not open on this computer', 'VAULT_LOCKED')
     this.key = await this.keeper.take(local.key)
+    // Kept in the file by an older linxiq where this one seals it (DPAPI on Windows): sealed now.
+    if (local.key.via === 'file' && this.keeper.kind && this.keeper.kind !== 'file') {
+      try { this.writeLocal({ ...this.readLocal(), key: await this.keeper.keep(this.key) }) } catch (error) { this.log(`vault: key not sealed (${error.code ?? error.message})`) }
+    }
     return this.key
   }
   async keepHere(key, keyVersion) {
@@ -119,8 +164,13 @@ export class AccountVault {
     if (enclave) return enclave
     const local = this.readLocal()
     let device = local?.device
-    if (!device) { device = newDeviceKey(); this.writeLocal({ ...(local ?? { version: 1, account: this.who }), device }) }
-    return { publicKey: device.publicKey, open: async box => openWithDeviceKey(device.privateKey, box) }
+    if (!device) {
+      const made = newDeviceKey()
+      device = { publicKey: made.publicKey, sealed: await this.keeper.seal?.(Buffer.from(made.privateKey, 'base64url')) ?? { via: 'file', data: made.privateKey } }
+      this.writeLocal({ ...(this.readLocal() ?? { version: 1, account: this.who }), device })
+    }
+    const privateKey = async () => device.privateKey ?? b64u(await this.keeper.unseal(device.sealed))
+    return { publicKey: device.publicKey, open: async box => openWithDeviceKey(await privateKey(), box) }
   }
   /**
    * When the account has a newer vault key than the one here (another computer made one, rotate): it is taken from
@@ -392,6 +442,12 @@ export class AccountVault {
     if (item?.box?.keyVersion > (this.readLocal()?.keyVersion ?? 1)) { await this.follow(await this.api('GET', '/api/v1/device/vault')); key = await this.vaultKey() }
     if (!item || item.deleted) return { version: item?.version ?? 0, value: undefined }
     return { version: item.version, value: openItem(key, { id }, item.box) }
+  }
+  /** Writes one item as it is over `baseVersion` (the vault guard's caller merged it): VAULT_CONFLICT when it changed meanwhile. */
+  async put(id, baseVersion, value) {
+    const key = await this.vaultKey(), keyVersion = this.readLocal()?.keyVersion ?? 1
+    await this.api('PUT', `/api/v1/device/vault/items/${encodeURIComponent(id)}`, { baseVersion, box: sealItem(key, { id, keyVersion }, value) })
+    return { written: true }
   }
   /**
    * Writes one item as `merge(current)` makes it, over the version read: when another computer wrote it meanwhile,
