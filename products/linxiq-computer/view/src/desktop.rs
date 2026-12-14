@@ -2,7 +2,7 @@
 use crate::gfx::{self, Blank, Gfx};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
 use crate::stream::emit;
-use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, flows::Flows, manage::Manage, services::Services, signin::SignIn, ssh::Ssh};
+use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, flows::Flows, manage::Manage, services::Services, signin::SignIn, ssh::Ssh, vault::Vault};
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Button, Layout, RichText, Ui};
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 14] = [
+const SECTIONS: [(&str, &str, Icon); 15] = [
     ("account", "账户", Icon::Person),
     ("permissions", "权限", Icon::Shield),
     ("assist", "远程协助", Icon::Assist),
@@ -27,6 +27,7 @@ const SECTIONS: [(&str, &str, Icon); 14] = [
     ("agents", "Agent 接入", Icon::Agent),
     ("conventions", "账号记事本", Icon::Check),
     ("flows", "做法库", Icon::Folder),
+    ("vault", "保险箱", Icon::Shield),
     ("ssh", "部署公钥", Icon::Connect),
     ("general", "通用", Icon::Settings),
     ("about", "关于与诊断", Icon::Info),
@@ -105,6 +106,7 @@ pub struct Desktop {
     browsers: Browsers,
     conventions: Conventions,
     flows: Flows,
+    vault: Vault,
     ssh: Ssh,
     services: Services,
     agents: Agents,
@@ -148,6 +150,7 @@ impl Desktop {
             browsers: Browsers::default(),
             conventions: Conventions::default(),
             flows: Flows::default(),
+            vault: Vault::default(),
             ssh: Ssh::default(),
             services: Services::default(),
             agents: Agents::default(),
@@ -197,6 +200,9 @@ impl Desktop {
         }
         if page == "flows" {
             self.flows = Flows::default();
+        }
+        if page == "vault" {
+            self.vault = Vault::default();
         }
         // 服务 keeps its form and open cards while the window stays on the home page.
         if page == "workbench" && self.page != "devices" {
@@ -250,6 +256,7 @@ impl Desktop {
                 "browsers" => self.browsers.line(message["data"].clone()),
                 "conventions" => self.conventions.line(message["data"].clone()),
                 "flows" => self.flows.line(message["data"].clone()),
+                "vault" => self.vault.line(message["data"].clone()),
                 "ssh" => self.ssh.line(message["data"].clone()),
                 "workbench" => self.services.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
@@ -1012,7 +1019,7 @@ impl Desktop {
                     if key == "browsers" && state["browserAvailable"] != true {
                         continue;
                     }
-                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "flows" || key == "ssh") && !signed_in(status) {
+                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "flows" || key == "vault" || key == "ssh") && !signed_in(status) {
                         continue;
                     }
                     // A Server with open signup has no signup invites (organization invites are under 组织).
@@ -1068,6 +1075,7 @@ impl Desktop {
                 "browsers" => self.browsers.draw(ui),
                 "conventions" => self.conventions.draw(ui),
                 "flows" => self.flows.draw(ui),
+                "vault" => self.vault.draw(ui),
                 "ssh" => self.ssh.draw(ui),
                 "agents" => self.agents.draw(ui),
                 "access" => {
@@ -1802,6 +1810,7 @@ mod ui_preview {
                           "recentCalls": { "summary": "最近调用 · 7 天内 46 次请求", "callers": ["Agent「Claude Code」· 刚刚", "连接器「claude.ai」· 1 天前"] } }],
                     "shared": [{ "id": "x1", "name": "团队看板", "url": "https://board-p2k8sd-dev.linxiq.com/", "device": "LAB-PC", "status": "online", "owner": "se***@example.test",
                         "organizations": [{ "id": "org", "name": "示例团队" }] }] } }),
+            "vault" => json!({ "type": "state", "state": "open", "items": 2, "passwordLock": false, "rescueCode": "7KQ2M-X9PDR-4TNWB-HC3ZV-8EYGF-J" }),
             "flows" => json!({ "type": "state", "computer": "MacBook",
                 "flows": [
                     { "id": "f1", "name": "看 GitHub 项目的最新发布", "description": "打开项目的发布页，读出最近几个版本", "sites": ["github.com"], "version": 1, "by": "MacBook",
@@ -1872,6 +1881,9 @@ mod ui_preview {
         }
         if page == "flows" {
             desktop.flows.line(panel(page));
+        }
+        if page == "vault" {
+            desktop.vault.line(panel(page));
         }
         if page == "ssh" {
             desktop.ssh.line(panel(page));
@@ -1958,6 +1970,9 @@ mod ui_preview {
             render_with("workbench", "workbench", dark, egui::vec2(1000.0, 1000.0), |_| {});
             render_with("workbench-share", "workbench", dark, egui::vec2(1000.0, 1100.0), |desktop| desktop.services.preview_open("s1", true));
             render_with("workbench-narrow", "workbench", dark, egui::vec2(560.0, 1200.0), |_| {});
+            render_with("vault-off", "vault", dark, egui::vec2(820.0, 520.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "off", "canEnable": true })));
+            render_with("vault-locked", "vault", dark, egui::vec2(820.0, 520.0), |desktop| { desktop.vault.line(json!({ "type": "state", "state": "locked", "error": "打不开：密码或救援码不对" })); desktop.vault.preview_rescue() });
+            render_with("vault-open", "vault", dark, egui::vec2(820.0, 900.0), |_| {});
             render_with("conventions-edit", "conventions", dark, egui::vec2(820.0, 900.0), |desktop| desktop.conventions.preview_edit("a2", "小红书依依号 → TOWER-PC/Agent·小红书，发布前先给我看一眼"));
             render_with("permissions", "permissions", dark, egui::vec2(820.0, 1500.0), |_| {});
             render_with("permissions-narrow", "permissions", dark, egui::vec2(820.0, 1000.0), |desktop| desktop.manage.preview_narrow("muse"));

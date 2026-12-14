@@ -98,6 +98,7 @@ import { scanBrowsers, installExtension, prepareExtension, extensionSource, exte
 import { createBrowsersPage } from './browsers-window.js'
 import { createConventionsPage } from './conventions-window.js'
 import { createFlowsPage } from './flows-window.js'
+import { createVaultPage } from './vault-window.js'
 import { sshOperation } from './ssh-deploy.js'
 import { createSshPage } from './ssh-window.js'
 import { createServices } from './services.js'
@@ -117,6 +118,8 @@ import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
 import { approvalLines, FlowLibrary, flowsFile, libraryBrief, liveFlows } from './flows.js'
+import { AccountVault, localKeeper, vaultFile } from './vault.js'
+import { newPasswordProof, passwordProof } from './vault-crypto.js'
 import { describeStep } from '../linxiq-browser/src/flow.js'
 import { systemInfo } from './system-info.js'
 /** linxiq's own sites: their /app pages are the person's in every browser here (the extension refuses them to Agents). */
@@ -713,7 +716,7 @@ async function start() {
     const files = conventionsFiles(home, settings.server, settings.account)
     if (conventionsState?.file !== files.file) {
       conventionsState = new Conventions({ ...files, device: () => settings.name, log: line => console.log(line) })
-      conventionsState.onChange(() => scheduleConventionsSync())
+      conventionsState.onChange(() => { scheduleConventionsSync(); scheduleVaultSync() })
     }
     return conventionsState
   }
@@ -820,7 +823,7 @@ async function start() {
     const file = flowsFile(home, settings.server, settings.account)
     if (flowsState?.file !== file) {
       flowsState = new FlowLibrary({ file, device: () => settings.name, log: line => console.log(line) })
-      flowsState.onChange(() => scheduleFlowsSync())
+      flowsState.onChange(() => { scheduleFlowsSync(); scheduleVaultSync() })
     }
     return flowsState
   }
@@ -889,6 +892,46 @@ async function start() {
   })().catch(error => console.warn(`flows: ${error.message}`)).finally(() => { flowsSyncing = null })
   setTimeout(() => void syncFlows(), 22_000).unref?.()
   setInterval(() => void syncFlows(), 15 * 60_000).unref?.()
+  // The account vault (vault.js): opened for the account here or on another computer, its key kept here once
+  // opened (signing in with the password opens it). The notebook and the 做法库 go into it as two items, merged with
+  // the copy here both ways; the end-to-end sync between computers goes on beside it for older linxiq.
+  let vaultState, vaultTimer, vaultSyncing
+  const vaultApi = async (method, path, body) => {
+    if (!runtime || !settings.server) throw Object.assign(new Error('灵栖还没连上灵栖服务器'), { code: 'UNAVAILABLE' })
+    const response = await fetch(new URL(path, settings.server), { method, signal: AbortSignal.timeout(30_000),
+      headers: { authorization: `Bearer ${await runtime.hostAccessToken()}`, ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) throw Object.assign(new Error(data?.error?.code ?? `HTTP ${response.status}`), { code: data?.error?.code ?? (response.status === 404 ? 'METHOD_NOT_FOUND' : `HTTP_${response.status}`) })
+    return data
+  }
+  const vault = () => {
+    const file = vaultFile(home, settings.server, settings.account)
+    if (vaultState?.file !== file) vaultState = new AccountVault({ file, account: () => settings.account, api: vaultApi, keeper: localKeeper({ home }), log: line => console.log(line) })
+    return vaultState
+  }
+  /** The vault's items and the copies here they mirror: the account notebook and the 做法库, each merged both ways. */
+  const VAULT_DOCS = [['notebook', () => conventions()], ['flows', () => flows()]]
+  const scheduleVaultSync = (delayMs = 3_000) => { clearTimeout(vaultTimer); vaultTimer = setTimeout(() => void syncVault(), delayMs); vaultTimer.unref?.() }
+  const syncVault = () => vaultSyncing ??= (async () => {
+    if (!runtime || !settings.server || !settings.account || !vault().isOpen()) return
+    for (const [id, local] of VAULT_DOCS) {
+      try {
+        const copy = local()
+        // What the vault has merged into the copy here, and the copy here (merged) written back when it differs.
+        await vault().update(id, current => { if (current) copy.merge(current); return copy.doc })
+      } catch (error) { if (error.code !== 'VAULT_LOCKED') console.warn(`vault: ${id}: ${error.code ?? error.message}`) }
+    }
+  })().finally(() => { vaultSyncing = null })
+  setTimeout(() => void syncVault(), 30_000).unref?.()
+  setInterval(() => void syncVault(), 2 * 60_000).unref?.()
+  /** After signing in with the password: the vault opened here with it, when the account has one (the password is not kept). */
+  async function openVaultWith(secret) {
+    for (let waited = 0; waited < 30_000 && !runtime; waited += 500) await new Promise(resolve => setTimeout(resolve, 500))
+    try {
+      const status = await vault().status()
+      if (status.enabled && !status.open) { await vault().unlock(secret); console.log('vault: opened here with the password'); scheduleVaultSync(500) }
+    } catch (error) { if (error.code !== 'METHOD_NOT_FOUND') console.warn(`vault: not opened here (${error.code ?? error.message})`) }
+  }
   // Browser profiles of their own for Agents (agent-browsers.js): created by Agents or the person, started on demand.
   const agentBrowsers = new AgentBrowsers({ home, token: () => browsers.token(), port: () => loopbackPort,
     connected: id => browsers.list().some(item => item.id === id), waitFor: (id, ms) => browsers.waitFor(id, ms),
@@ -1175,6 +1218,8 @@ async function start() {
     },
     forget: (host, note) => flows().remember({ host, forget: note ?? '', ...(note === undefined ? { pace: null } : {}) }),
     approvals: () => openApprovals(), log: line => console.log(line) })
+  // 保险箱 (vault-window.js): the person opens the account's vault here, or opens it on this computer.
+  const vaultPage = createVaultPage({ vault: () => vault(), synced: () => scheduleVaultSync(500), log: line => console.log(line) })
   // SSH public keys (ssh-deploy.js): this computer's own key, deployed to a server with the password the person types
   // in linxiq's 部署公钥 page, here or on another of their computers (it comes over the end-to-end link, link.ssh).
   // As the person (the session host on a Windows service install): the key and ~/.ssh are theirs. linxiq is not in the
@@ -1474,7 +1519,7 @@ async function start() {
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
-    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, flows: () => flowsPage, ssh: () => sshPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
+    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites, permissions: () => accountManage.permissions,
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
@@ -1540,7 +1585,9 @@ async function start() {
       try {
         const { accessToken } = await api.authenticate(await store.loadOrCreate(settings.name))
         signal.throwIfAborted()
-        const binding = await bindDeviceContinuity({ home, server, accessToken, signal, ...options })
+        // A vault account proves the password with its verifier (vault-crypto passwordProof).
+        const proof = options.replace && options.password ? await passwordProof(server, settings.account, options.password) : {}
+        const binding = await bindDeviceContinuity({ home, server, accessToken, signal, ...options, ...proof })
         if (!signal.aborted) continuity = { state: 'bound', ...binding }
         return binding
       } finally { api.close() }
@@ -2149,6 +2196,7 @@ async function start() {
       await connectRemote()
       if (wasGuest) void retireGuestAgents(wasGuest)
       if (remote === false) remoteOffAfterLogin()
+      void openVaultWith(secret)
       return { ok: true, account: settings.account, server: settings.server, name: settings.name }
     }),
     loginBrowser: ({ server, name, remote, onCode, signal }) => changeAccount(async () => {
@@ -2172,6 +2220,8 @@ async function start() {
     }),
     logout: () => changeAccount(async () => {
       accountManage.forget()
+      // The vault's key is forgotten here (the vault stays on the account, for the person's other computers).
+      try { vault().forget() } catch (error) { console.warn(`vault: ${error.message}`) }
       beginLogout(settings)
       await disconnectRemote()
       const result = await finishLogout(settings)

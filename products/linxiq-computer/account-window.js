@@ -1,6 +1,10 @@
 /** Account form providers for the device panel. Authentication stays in the runtime. */
+import { newPasswordProof } from './vault-crypto.js'
+
 const TEXT = {
   AUTH_INVALID: '账号或密码不正确',
+  PASSWORD_LOGIN_UPGRADE: '这个账号开通了保险箱，请先把灵栖更新到最新版',
+  VAULT_TAMPERED: '保险箱打不开：密码或救援码不对',
   EMAIL_CODE_INVALID: '验证码不正确或已过期',
   REQUEST_CONFLICT: '这个邮箱已经注册过了，请直接登录',
   INVITE_INVALID: '邀请码无效或已用过',
@@ -79,7 +83,7 @@ export function createAccountPage({ settings, defaults, login, loginBrowser, log
           active?.send({ type: 'done', text: `已登录 ${result.account}` })
         } else {
           if (m.type === 'signup') await api(target, '/api/v1/auth/signup', m.invite ? { invite: m.invite, email: m.email, password: m.password } : { email: m.email, code: m.code, password: m.password })
-          if (m.type === 'reset') await api(target, '/api/v1/auth/password-reset', { email: m.email, code: m.code, newPassword: m.password })
+          if (m.type === 'reset') await api(target, '/api/v1/auth/password-reset', { email: m.email, code: m.code, ...await newPasswordProof(target, m.email, m.password) })
           const account = m.type === 'login' ? m.account : m.email
           const result = await login({ account, password: m.password, server: target, name, remote })
           log(`account page: signed in as ${result.account}`)

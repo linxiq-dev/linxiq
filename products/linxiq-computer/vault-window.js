@@ -1,0 +1,51 @@
+/**
+ * The 保险箱 page of the device panel (vault.js): open the account's vault, open it on this computer, lock it again
+ * after the password changed elsewhere, a new rescue code. The person's own window (an Agent cannot operate it):
+ * the password typed here goes to vault.js and is not kept. A rescue code is shown once, until the person says they
+ * saved it.
+ *
+ *   view → here  { type: 'refresh' } | { type: 'enable' | 'unlock' | 'relock' | 'rescueNew', password } | { type: 'rescue', code } | { type: 'saved' }
+ *   here → view  { type: 'state', state: unavailable | off | locked | open, canEnable?, passwordLock?, items?, rescueCode?, busy?, notice?, error? }
+ */
+const TEXT = {
+  PASSWORD_INVALID: '密码不正确', VAULT_TAMPERED: '打不开：密码或救援码不对', VAULT_PASSWORD_LOCK_MISSING: '密码在别处改过，这台电脑现在只能用救援码打开，或在已经打开保险箱的电脑上输一次新密码重新上锁',
+  VAULT_EXISTS: '这个账号已经开通了保险箱', ADMIN_PASSWORD_MANAGED: '管理员账号的密码由服务器配置管理，不能开通保险箱', RATE_LIMITED: '操作太频繁，请稍后再试',
+  VAULT_INVALID: '救援码是 26 个字母和数字', UNAVAILABLE: '灵栖还没连上服务器', VAULT_LOCKED: '保险箱还没在这台电脑上打开',
+}
+
+/** @param {{ vault: () => import('./vault.js').AccountVault, synced?: () => void, log?: (line: string) => void }} options */
+export function createVaultPage({ vault, synced = () => {}, log = () => {} }) {
+  let rescueCode
+  function open(send) {
+    let data = { state: 'unavailable' }, busy, notice, error
+    const publish = () => send({ type: 'state', ...data, ...(rescueCode ? { rescueCode } : {}), ...(busy ? { busy } : {}), ...(notice ? { notice } : {}), ...(error ? { error } : {}) })
+    async function refresh() {
+      try {
+        const status = await vault().status()
+        data = !status.enabled ? { state: 'off', canEnable: status.canEnable } : { state: status.open ? 'open' : 'locked', passwordLock: status.passwordLock, items: status.items }
+      } catch (problem) { data = { state: 'unavailable', reason: problem.code === 'METHOD_NOT_FOUND' ? '这个灵栖服务器还不支持保险箱' : TEXT[problem.code] ?? problem.message } }
+      publish()
+    }
+    async function run(text, work, done) {
+      busy = text; notice = error = undefined; publish()
+      try { notice = done(await work()) }
+      catch (problem) { error = TEXT[problem.code] ?? problem.message; log(`vault page: ${problem.code ?? problem.message}`) }
+      finally { busy = undefined; await refresh() }
+    }
+    async function handle(m) {
+      if (m?.type === 'refresh') return refresh()
+      if (busy) return
+      const password = typeof m?.password === 'string' ? m.password : ''
+      if (m?.type === 'saved') { rescueCode = undefined; notice = '好的。救援码只在开通和更换时显示'; return refresh() }
+      if (['enable', 'unlock', 'relock', 'rescueNew'].includes(m?.type) && !password) { error = '请输入账号密码'; return publish() }
+      if (m?.type === 'enable') return run('正在开通…', async () => { rescueCode = (await vault().enable(password)).rescueCode; synced() }, () => '保险箱开通了。先把下面的救援码存好')
+      if (m?.type === 'unlock') return run('正在打开…', async () => { await vault().unlock(password); synced() }, () => '已在这台电脑打开')
+      if (m?.type === 'rescue') return run('正在打开…', async () => { await vault().unlockWithRescue(String(m.code ?? '')); synced() }, () => '已用救援码在这台电脑打开')
+      if (m?.type === 'relock') return run('正在上锁…', () => vault().relock(password), () => '已用现在的密码重新上锁，新电脑登录后会自动打开')
+      if (m?.type === 'rescueNew') return run('正在更换…', async () => { rescueCode = (await vault().newRescueCode(password)).rescueCode }, () => '换好了，旧的救援码不能再用。先把新的存好')
+    }
+    void refresh()
+    return { handle, refresh }
+  }
+  return { open }
+}

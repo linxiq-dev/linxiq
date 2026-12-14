@@ -35,6 +35,9 @@ importers:
       '@local/remote-webrtc':
         specifier: workspace:*
         version: link:../sdk/remote-webrtc
+      hash-wasm:
+        specifier: 4.13.0
+        version: 4.13.0
       qrcode:
         specifier: 1.5.4
         version: 1.5.4
@@ -131,6 +134,9 @@ importers:
 
   products/linxiq-computer:
     dependencies:
+      hash-wasm:
+        specifier: 4.13.0
+        version: 4.13.0
       jpeg-js:
         specifier: 0.4.4
         version: 0.4.4
@@ -635,6 +641,9 @@ packages:
   get-caller-file@2.0.5:
     resolution: {integrity: sha512-DyFP3BM/3YHTQOCUL/w0OZHR0lpKeGrxotcHWcqNEdnltqFwXVfhEBQ94eIo34AfQpo0rGki4cyIiftY06h2Fg==}
     engines: {node: 6.* || 8.* || >= 10.*}
+
+  hash-wasm@4.13.0:
+    resolution: {integrity: sha512-GrWl7wsV46fKIXQZB5ebskLZLAmKL6d9RS0fspCxDeQyjoNu1AfTJTMLPOJyfzaQm0ldFiwFN21/w+sE/kgEFQ==}
 
   ieee754@1.2.1:
     resolution: {integrity: sha512-dcyqhDvX1C46lXZcVqCpK+FtMRQVdIMN6/Df5js2zouUsqG7I6sFxitIC+7KYK29KdXOLHdu9zL4sFnoVQnqaA==}
@@ -1276,6 +1285,8 @@ snapshots:
       path-exists: 4.0.0
 
   get-caller-file@2.0.5: {}
+
+  hash-wasm@4.13.0: {}
 
   ieee754@1.2.1: {}
 

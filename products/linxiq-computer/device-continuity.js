@@ -55,7 +55,7 @@ async function deviceKey(home, scope, signal) {
 }
 
 /** Authenticate with the host's existing token. The proof only binds a directory entry. */
-export async function bindDeviceContinuity({ home, server, accessToken, signal, replace, password, request = fetch, keyProvider = deviceKey }) {
+export async function bindDeviceContinuity({ home, server, accessToken, signal, replace, password, verifier, request = fetch, keyProvider = deviceKey }) {
   async function api(route, body) {
     const response = await request(new URL('/api/v1/device-continuity/' + route, server), {
       headers: { authorization: 'Bearer ' + accessToken, ...(body ? { 'content-type': 'application/json' } : {}) },
@@ -74,7 +74,8 @@ export async function bindDeviceContinuity({ home, server, accessToken, signal, 
   const { challenge } = await api('challenge', challengeBody)
   if (typeof challenge !== 'string' || !/^linxiq-device-v1\.[A-Za-z0-9_-]{43}$/.test(challenge)) throw new Error('Remote returned an invalid device challenge')
   const signature = await key.sign(challenge)
-  const { physicalDeviceId } = await api('confirm', { challenge, signature, ...(replace ? { password } : {}) })
+  // Replacing a computer: the password proves it is the person (an account with a vault sends its verifier instead).
+  const { physicalDeviceId } = await api('confirm', { challenge, signature, ...(replace ? (verifier ? { verifier } : { password }) : {}) })
   if (typeof physicalDeviceId !== 'string' || !idFormat.test(physicalDeviceId)) throw new Error('Remote returned an invalid physical device ID')
   rememberRefreshKey(home, server, digest(server + '\0' + scope))
   return { physicalDeviceId, protection: key.protection }

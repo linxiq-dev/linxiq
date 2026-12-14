@@ -5,6 +5,7 @@
  * only for as long as the Server keeps it (8 hours). What waits for the person is allowed on the web, never here.
  */
 import { activityText, actorText } from './activity-text.js'
+import { passwordProof } from './vault-crypto.js'
 
 const TEXT = {
   // Refused credentials: this computer's sign-in (a password is checked only when one is typed: unlock).
@@ -171,8 +172,10 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     if (!origin) throw Object.assign(new Error('请先登录灵栖'), { code: 'NOT_SIGNED_IN' })
     if (!email) throw new Error('请填写账号邮箱')
     if (typeof password !== 'string' || !password) throw new Error('请输入账号密码')
+    // An account with a vault takes the verifier derived from the password, not the password (vault-crypto).
+    const proof = await passwordProof(origin, email, password, request)
     const response = await request(new URL('/api/v1/auth/login', origin), { method: 'POST', signal: AbortSignal.timeout(10_000),
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password }) })
+      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, ...proof }) })
     const data = await response.json().catch(() => ({}))
     if (!response.ok || typeof data.token !== 'string') throw Object.assign(new Error(data?.error?.message ?? `HTTP ${response.status}`), { code: data?.error?.code })
     // How long the session lasts, by the Server's own clock (its Date header), counted on this computer's clock:
