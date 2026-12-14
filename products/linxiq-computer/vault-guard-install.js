@@ -103,11 +103,12 @@ export async function updateFromApp({ app, home = GUARD_HOME, log = () => {}, ex
   try { theirs = (await exec('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', join(app, 'Contents', 'Info.plist')])).stdout.trim() } catch { return false }
   try { ours = readFileSync(join(home, 'version'), 'utf8').trim() } catch { ours = '' }
   if (!theirs || theirs === ours) return false
-  try { if (readFileSync(join(home, 'skipped'), 'utf8').trim() === theirs) return false } catch { /* not skipped */ }
+  // A copy that did not check (linxiq.app being replaced just then, say) is tried again an hour later.
+  try { const [version, at] = readFileSync(join(home, 'skipped'), 'utf8').trim().split(' '); if (version === theirs && Date.now() - Number(at) < 3600_000) return false } catch { /* not skipped */ }
   try {
     await exec('/bin/sh', ['-c', `set -eu\numask 022\n${takeFromApp(app)}`], { timeout: 10 * 60_000, maxBuffer: 1 << 20 })
     log(`vault guard: updated from linxiq ${theirs}; starting again`)
     exit(0)
     return true
-  } catch (error) { log(`vault guard: linxiq ${theirs} not taken (${String(error.stderr ?? error.message).trim().split('\n').pop()})`); writeFileSync(join(home, 'skipped'), `${theirs}\n`); return false }
+  } catch (error) { log(`vault guard: linxiq ${theirs} not taken (${String(error.stderr ?? error.message).trim().split('\n').pop()})`); writeFileSync(join(home, 'skipped'), `${theirs} ${Date.now()}\n`); return false }
 }

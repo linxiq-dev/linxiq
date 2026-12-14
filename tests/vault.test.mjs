@@ -526,3 +526,26 @@ test('a Mac (its key in the Secure Enclave, nothing written here yet) asks for t
     assert.deepEqual((await mac.read('notebook')).value, { a: 1 })
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('the guard takes a new linxiq.app when its copy checks; one that did not is tried again an hour later', async () => {
+  const { updateFromApp } = await import('../products/linxiq-computer/vault-guard-install.js')
+  const { writeFileSync } = await import('node:fs')
+  const home = mkdtempSync(join(tmpdir(), 'guard-home-'))
+  try {
+    writeFileSync(join(home, 'version'), '0.10.23-rc.23\n')
+    let copies = 0, exited = 0, ok = false
+    const exec = async (file, args) => {
+      if (file === '/usr/bin/plutil') return { stdout: '0.10.23-rc.24\n' }
+      copies++; if (!ok) throw Object.assign(new Error('x'), { stderr: 'code object is not signed at all' }); return { stdout: '' }
+    }
+    assert.equal(await updateFromApp({ app: '/x/linxiq.app', home, exec, exit: () => exited++ }), false)
+    assert.equal(await updateFromApp({ app: '/x/linxiq.app', home, exec, exit: () => exited++ }), false)
+    assert.equal(copies, 1, 'not again right away')
+    writeFileSync(join(home, 'skipped'), `0.10.23-rc.24 ${Date.now() - 3_700_000}\n`)
+    ok = true
+    assert.equal(await updateFromApp({ app: '/x/linxiq.app', home, exec, exit: () => exited++ }), true)
+    assert.deepEqual([copies, exited], [2, 1])
+    writeFileSync(join(home, 'version'), '0.10.23-rc.24\n')
+    assert.equal(await updateFromApp({ app: '/x/linxiq.app', home, exec, exit: () => exited++ }), false, 'the same version: nothing')
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
