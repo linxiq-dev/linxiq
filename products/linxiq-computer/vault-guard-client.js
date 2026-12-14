@@ -19,6 +19,8 @@ export class GuardVault {
   constructor({ socket = GUARD_SOCKET, origin, account, name, version, auth, open, api, connector = connect, log = () => {} }) {
     Object.assign(this, { socket, origin, account, name, version, auth, open, api, connector, log })
     this.state = { open: false, expected: false }
+    /** Whether the guard said yet (isOpen and expected are what it said last). */
+    this.known = false
     this.link = undefined
     this.calls = 0
     this.waiting = new Map()
@@ -78,8 +80,8 @@ export class GuardVault {
     const pending = this.waiting.get(message.id)
     if (!pending) return
     this.waiting.delete(message.id)
-    if (typeof message.open === 'boolean') this.state = { open: message.open, expected: message.expected === true }
-    if (message.result && typeof message.result.open === 'boolean' && message.result.device) this.state = { open: message.result.open, expected: message.result.expected === true }
+    if (typeof message.open === 'boolean') { this.state = { open: message.open, expected: message.expected === true }; this.known = true }
+    if (message.result && typeof message.result.open === 'boolean' && message.result.device) { this.state = { open: message.result.open, expected: message.result.expected === true }; this.known = true }
     if (message.error) pending.reject(fail(message.error.message, message.error.code)); else pending.resolve(message.result)
   }
   async call(method, params = {}) {
@@ -87,6 +89,11 @@ export class GuardVault {
     return this.send(await this.connection(), method, params)
   }
 
+  /** Asks the guard once, when it has not said yet (within 5 seconds), so isOpen and expected say what it holds. */
+  async ready() {
+    if (this.known) return
+    await Promise.race([this.status().catch(() => {}), new Promise(resolve => setTimeout(resolve, 5_000).unref?.())])
+  }
   // The vault (vault.js AccountVault's methods, as main.mjs and the pages use them).
   isOpen() { return this.state.open }
   expected() { return this.state.expected }

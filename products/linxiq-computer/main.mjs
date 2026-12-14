@@ -2036,6 +2036,7 @@ async function start() {
           ownerAllows(peer)
           const agent = control.peerName(peer.deviceId), action = params?.action ?? 'list'
           try {
+            await vault().ready()
             if (!runtime || !settings.server || !vault().isOpen()) throw new RpcError('VAULT_LOCKED', `${settings.name} 上的保险箱没打开：在这台电脑的灵栖设备窗口「保险箱」页打开`)
             if (action === 'list') return { device: settings.name, commands: settings.connectors?.computer?.exec === true,
               secrets: (await vaultSecrets.list()).map(({ id, name, kind, hosts, command, note }) => ({ id, name, kind, hosts, command, ...(note ? { note } : {}) })) }
@@ -2384,7 +2385,7 @@ async function start() {
     logout: () => changeAccount(async () => {
       accountManage.forget()
       // The vault's key is forgotten here (the vault stays on the account, for the person's other computers).
-      try { vault().forget(); vaultDevices.forget() } catch (error) { console.warn(`vault: ${error.message}`) }
+      try { vault().forget(); localVault().forget(); vaultDevices.forget() } catch (error) { console.warn(`vault: ${error.message}`) }
       beginLogout(settings)
       await disconnectRemote()
       const result = await finishLogout(settings)

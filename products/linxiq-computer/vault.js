@@ -131,6 +131,8 @@ export class AccountVault {
   readLocal() { try { const saved = JSON.parse(readFileSync(this.file, 'utf8')); return saved?.version === 1 && saved.account === this.who ? saved : undefined } catch { return undefined } }
   writeLocal(value) { mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 }); writeFileAtomic(this.file, JSON.stringify(value) + '\n', 0o600) }
 
+  /** Nothing to wait for here (the guard's client asks the guard first: vault-guard-client.js). */
+  async ready() {}
   /** Whether the key is here (it does not ask the Server). */
   isOpen() { return Boolean(this.key || this.readLocal()?.key) }
 
