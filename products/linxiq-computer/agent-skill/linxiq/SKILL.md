@@ -92,6 +92,17 @@ When `link_devices` says Jev 增强 is on, `link_computer` and `link_browser` al
 - `goals` — sub-goals Jev carries out, each a result that can be checked: `{"goal": "把搜索结果切换到最近一周"}`.
 - `visual: true` with a desktop `click` + `intent` locates on the window's screenshot; `expectText` checks the result.
 
+The fastest way, cheapest first (a Jev request takes about half a second; a round trip of yours takes seconds):
+
+1. A control you can name as it reads (`提交`, `Sign in`): `target` `{ role, name }` in the browser, `{ role, name }` in
+   desktop `run_steps`. No request at all.
+2. Several controls on one screen described in your words: put them all in one `steps` call with an `intent` each.
+   They are resolved together in one request (an intent that plainly names one control, `登录` for a 登陆 button,
+   needs none), then run.
+3. A piece of work whose steps you cannot foresee (pages you have not seen, a form you know only the values for):
+   `goals`, each a checkable result, with the `values` to enter. Jev fills a form's fields in one round. Do not use
+   goals for a single click or a page you already read.
+
 Read the receipt: candidates, scores, `unconfirmed`, `expected_state`. When it is off, use tokens and refs; to turn
 it on the person sets the environment variable `JEV_API_KEY` or runs `linxiq jev key` (or fills it in 灵栖设置 →
 Agent 接入). Never ask for the key and never fill it in yourself. A check that fails with HTTP 451 means the

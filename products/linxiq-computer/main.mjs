@@ -92,7 +92,7 @@ import { COMPUTER_PORTS, serveComputerId } from './computer-id.js'
 import { BrowserHub, BrowserError, browsersFile } from './browsers.js'
 import { Coordinator, CoordinationError } from './coordinator.js'
 import { createPointers } from './pointer.js'
-import { browserHint, browserPids, checkUpload, FOREGROUND_IN_BROWSERS, withDesktop } from './browser-desktop.js'
+import { browserHint, browserPids, checkUpload, FOREGROUND_IN_BROWSERS, mixedSteps, withDesktop } from './browser-desktop.js'
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
 import { createBrowsersPage } from './browsers-window.js'
@@ -1773,6 +1773,12 @@ async function start() {
             const session = message?.params?.arguments?.session
           const browser = browsers.list().find(item => item.id === id)
           const target = { kind: 'browser', browser: id, name: browser?.name ?? id, ...(typeof session === 'string' ? { session } : {}) }
+            // Steps that also act on this browser's own window: the page's parts to the browser, the window's to the
+            // desktop tool, each through this same entry with all of its checks.
+            const asked = message?.params?.arguments
+            if (message?.method === 'tools/call' && asked?.action === 'steps' && Array.isArray(asked.steps) && asked.steps.some(step => step?.action === 'desktop')) {
+              return await mixedSteps({ connector, message, relay: (name, sent) => deviceHost.methods['link.mcp']({ connector: name, message: sent }, peer) })
+            }
             try {
               return await operated(peer, message, target, async op => {
                 const asked = message?.params?.arguments ?? {}, calling = message?.method === 'tools/call'
