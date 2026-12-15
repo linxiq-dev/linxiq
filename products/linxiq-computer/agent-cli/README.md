@@ -95,7 +95,9 @@ node products/linxiq-computer/agent-cli/build.mjs     # → .artifacts/linxiq/ag
 
 ## 工具
 
-`link_devices` 列出账号里的灵栖电脑，以及装了扩展的浏览器（`<电脑>/<浏览器>`）。`link_computer`、`link_command`、`link_files`、`link_browser` 的 `device` 参数都填设备名。命令和文件工具要设备主人在那台电脑上打开后才能用：灵栖窗口的 设置 → 本机接入（「允许终端」「允许远程读写文件」）；Linux 上没有灵栖窗口和托盘，在终端运行 `linxiq control switches '{"exec":true,"files":true}'`（用安装脚本装成服务的服务器上是 `sudo linxiq-host control switches …`）。工具用法写在 skill 里（`agent-skill/linxiq/SKILL.md`）。
+`link_devices` 列出账号里的灵栖电脑，以及装了扩展的浏览器（`<电脑>/<浏览器>`）。`link_computer`、`link_command`、`link_files`、`link_browser` 的 `device` 参数都填设备名。命令和文件工具要设备主人在那台电脑上打开后才能用：灵栖窗口的 设置 → 本机接入（「允许终端」「允许远程读写文件」）；Linux 上没有灵栖窗口和托盘，在终端运行 `linxiq control switches '{"exec":true,"files":true}'`（用安装脚本装成服务的服务器上是 `sudo linxiq-host control switches …`）。
+
+在两台电脑之间复制文件，用 `link_files` 的 `send`、`fetch`：Agent 只给两边的路径，内容不经过 Agent，复制完核对 SHA-256，默认不覆盖已有文件，失败不留半个文件。灵栖的 MCP 服务在 Agent 的沙箱外面运行，所以这两个动作只碰 Agent 应用打开的文件夹（MCP roots）里的文件，不碰其中的隐藏文件，也不把整个用户主目录当工作区。别处的文件由 Agent 在自己的终端里运行 `linxiq files send <本机文件> <电脑> <那边的路径>` 或 `linxiq files get <电脑> <那边的文件> <本机路径>`，它自己读写得到什么就能复制什么。工具用法写在 skill 里（`agent-skill/linxiq/SKILL.md`）。
 
 `link_assist` 用于远程协助别人的电脑，只连一次：
 

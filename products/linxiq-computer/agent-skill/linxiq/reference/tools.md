@@ -212,8 +212,22 @@ that waits for a long job is better than many short polls.
 
 ## link_files
 
-Read, write, list, move and delete files on that computer with the person's rights; see the tool's own description
-for the operations it offers.
+Files on that computer, with its person's rights. To copy a file, name both ends and let linxiq move the bytes:
+
+| action | arguments |
+|---|---|
+| `send` | `local` (a full path on this computer), `path` (there: the file, or a folder to put it in), `overwrite?` |
+| `fetch` | `path` (the file there), `local` (here: the file, or a folder), `overwrite?` |
+| `list`, `stat`, `mkdir` | `path` |
+| `read` | `path`, `encoding?`, `offset?`, `length?` — at most 1 MiB a call, through you |
+| `write` | `path`, `data`, `encoding?`, `overwrite?`, `append?` — at most 1 MiB a call, through you |
+
+A copy can be of any size. It is compared by SHA-256, waits while the connection is away and goes on, never replaces an
+existing file without `overwrite: true`, and leaves nothing behind when it fails; the answer says how much was copied. One
+file at a time: pack a folder first. `send` and `fetch` reach only files inside the folders your app opened, and nothing
+hidden there (`.env`, `.git`): linxiq runs outside your sandbox and must not reach for you what you cannot. For any other
+file the answer gives the same copy as a command, `linxiq files send|get …`, to run in your own shell — also the way to
+copy a big file in the background. To move or delete a file, use `link_command`.
 
 ## link_services
 

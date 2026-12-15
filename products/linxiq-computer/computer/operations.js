@@ -7,6 +7,7 @@ import { desktopAction, closeDesktopWorkers } from '../../../core/sdk/desktop/in
 import { managedDeviceDrivers } from './drivers.js'
 import { videoOperation, closeVideo } from './video-client.js'
 import { personEnvironment } from '../person-env.js'
+import { PART_ACTIONS, partOperation } from './file-parts.js'
 
 /** `env`: variables added to the person's environment for this command only (link_secrets run puts its secrets there). */
 export function executeCommand({ command, cwd, timeoutMs = 30_000, shell = 'default', env } = {}, { signal } = {}) {
@@ -35,7 +36,9 @@ export function fileOperation(request = {}) { return asPerson('files', request, 
 /** At most this much per read or write request; bigger files go in pieces (offset and length, append). */
 export const FILE_PIECE_BYTES = 1_048_576
 
-export async function localFileOperation({ action, path, data, encoding = 'utf8', overwrite = false, offset, length, append = false } = {}) {
+export async function localFileOperation(request = {}) {
+  if (PART_ACTIONS.has(request.action)) return partOperation(request)
+  const { action, path, data, encoding = 'utf8', overwrite = false, offset, length, append = false } = request
   if (typeof path !== 'string' || !path || path.includes('\0') || !['list', 'read', 'write', 'stat', 'mkdir'].includes(action)) throw new Error('Supply a file operation and path')
   const file = resolve(path)
   if (action === 'list') { const entries = await readdir(file, { withFileTypes: true }); return { path: file, entries: entries.slice(0, 1000).map(e => ({ name: e.name, directory: e.isDirectory(), symlink: e.isSymbolicLink() })), truncated: entries.length > 1000 } }

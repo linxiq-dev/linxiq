@@ -8,10 +8,15 @@
  *
  * A tool call has a request ID, and the linxiq that took it answers the same ID with the first result
  * (computer/requests.js): while that linxiq still runs, the call is asked for again and nobody notices the break.
+ *
+ * A computer that crashed or lost its network does not say so, and a call waits up to eleven minutes for its person: the
+ * link is tried meanwhile, and one that gives no sign of life counts as broken.
  */
 import { randomUUID } from 'node:crypto'
 import { readsOnly } from '../../core/sdk/desktop/index.js'
 import { onlyReadsPage } from './agent-decision.js'
+import { whileAlive } from './agent-runtime/remote.js'
+import { PART_ACTIONS } from './computer/file-parts.js'
 
 const LOST = /Control socket failed|TRANSPORT_CLOSED|CLIENT_CLOSED|CONNECTION_(?:FAILED|CLOSED|LOST)|(?:connection|transport|client|channel|socket)(?: has)?(?: been)? (?:closed|lost|failed)|transport is not connected|handshake (?:timed out|failed)|ECONNRESET/i
 const TIMEOUT = /RPC_TIMEOUT|RPC \S+ timed out|BROWSER_TIMEOUT/
@@ -21,16 +26,35 @@ const BROWSER_BACK_MS = 2_000
 const told = error => `${error?.code ?? ''} ${error?.message ?? ''}`
 /** The link went under the request, whatever was then met on the way back (that computer offline, for one). */
 const broken = (remote, error) => remote.client?.isClosed === true || LOST.test(told(error))
-/** A closed link is already forgotten by its controller; dropping by name could take the new one another call is on. */
-const drop = (link, deviceId, remote) => { if (remote.client?.isClosed !== true) link.drop(deviceId) }
+/** Closes that very link, which its controller then forgets: dropped by name, it could be a newer one that other calls are on. */
+const drop = (link, deviceId, { client }) => {
+  if (client?.isClosed === true) return
+  if (client?.close) void client.close().catch(() => {}); else link.drop(deviceId)
+}
 /** Answers of this module itself: said once, whoever passes them on. */
 const SAID = new Set(['MAY_HAVE_RUN', 'NOT_SENT'])
 const said = (message, code, cause) => Object.assign(new Error(message, { cause }), { code })
+/** The link to that computer is away: what may be asked twice can be asked again in a while. */
+export const linkAway = error => SAID.has(error?.code) || error?.code === 'HOST_OFFLINE' || LOST.test(told(error))
 const reason = error => String(error?.message || error?.code || error).replace(/[.。]$/, '')
 
 const mayHaveRun = (error, look = 'look at what is there now') => said(
   `No answer came from that computer (${reason(error)}). This may already have been carried out there: ${look} first, and do it again only if it did not happen.`, 'MAY_HAVE_RUN', error)
 const notSent = error => said(`That computer could not be reached (${reason(error)}). Nothing was sent, so nothing was done there: try again in a moment.`, 'NOT_SENT', error)
+
+/** How often the link is tried while an answer is awaited, and how long that may take: behind a big file on a slow line, long. */
+export const LIVENESS = { every: 5_000, answer: 20_000 }
+/** The answer, or a lost connection once that computer is silent twice. Any answer is a sign of life, also that it knows no such request. */
+function watched(remote, answer) {
+  const { rpc } = remote.client ?? {}
+  if (!rpc) return answer
+  const received = () => remote.client.getStats?.().bytesReceived ?? 0
+  return whileAlive(answer, async () => {
+    const before = received()
+    try { await remote.client.rpc('link.alive', {}, undefined, { timeoutMs: LIVENESS.answer }); return true }
+    catch (error) { return !(TIMEOUT.test(told(error)) || broken(remote, error)) || received() > before }
+  }, LIVENESS.every)
+}
 
 /** A link to a computer, opened again once when that fails; NOT_SENT when it stays so. */
 export async function reach(link, deviceId) {
@@ -48,14 +72,14 @@ export async function reach(link, deviceId) {
  * One request over a link to a computer.
  * @param {{ connect(deviceId: string): Promise<any>, drop(deviceId: string): void }} link
  * @param {(remote: any) => Promise<any>} run  sends it
- * @param {{ reads?: boolean, repeats?: boolean, look?: string, signal?: AbortSignal }} options
- *   reads: it changes nothing there; repeats: asked again it gives the first answer (its request ID); look: how to see
- *   what it did
+ * @param {{ reads?: boolean, repeats?: boolean, watches?: boolean, look?: string, signal?: AbortSignal }} options
+ *   reads: it changes nothing there; repeats: asked again it gives the first answer (its request ID); watches: `run`
+ *   itself sees to a link that gives no sign of life; look: how to see what it did
  */
-export async function askOver(link, deviceId, run, { reads = false, repeats = false, look, signal } = {}) {
+export async function askOver(link, deviceId, run, { reads = false, repeats = false, watches = false, look, signal } = {}) {
   for (let again = false; ; again = true) {
     const remote = await reach(link, deviceId)
-    try { return await run(remote) }
+    try { return await (watches ? run(remote) : watched(remote, run(remote))) }
     catch (error) {
       if (signal?.aborted || SAID.has(error?.code)) throw error
       // linxiq on this computer, which passes requests on, went in the middle of this one (a link of the caller's own takes over).
@@ -78,8 +102,9 @@ const LOOK = {
   files: 'stat or read the file',
   services: 'list the services',
 }
-const READS = { files: ['list', 'stat', 'read'], services: ['list', 'connections'] }
-/** Whether a tool call changes nothing on the computer or in the browser it goes to. */
+// The pieces of a copy (computer/file-parts.js) do the same when they come twice.
+const READS = { files: ['list', 'stat', 'read', ...PART_ACTIONS], services: ['list', 'connections'] }
+/** Whether a tool call changes nothing on the computer or in the browser it goes to, or nothing more when it comes twice. */
 export function onlyReads(name, args = {}) {
   if (name === 'browser') return onlyReadsPage(args)
   if (name === 'computer') return readsOnly(String(args.action ?? '')) || args.action === 'control'
@@ -111,19 +136,20 @@ function once(link, remote, signal) {
 export function callDevice(link, deviceId, connector, name, args, { requestId = newRequestId(), signal, meta } = {}) {
   const reads = onlyReads(name, args)
   const send = over => over.call(deviceId, connector, name, args, { requestId, signal, meta })
-  // linxiq here passes it on (agent-links.js), and looks after it there.
-  const run = reads || link.shared ? () => send(link) : async remote => {
+  // linxiq here passes it on (agent-links.js), and looks after the link there.
+  if (link.shared) return askOver({ connect: async () => ({}), drop: id => link.drop(id) }, deviceId, () => send(link), { reads, repeats: true, look: LOOK[name], signal })
+  if (reads) return askOver(link, deviceId, remote => send(once(link, remote, signal)), { reads, repeats: true, signal })
+  return askOver(link, deviceId, async remote => {
     const boot = bootOf(remote)
-    try { return await send(once(link, remote, signal)) }
+    try { return await watched(remote, send(once(link, remote, signal))) }
     catch (error) {
       if (signal?.aborted || !broken(remote, error)) throw error
       drop(link, deviceId, remote)
       const took = await boot, back = took && await link.connect(deviceId).catch(() => undefined)
       if (!back || await bootOf(back) !== took) throw error
-      return send(once(link, back, signal))
+      return watched(back, send(once(link, back, signal)))
     }
-  }
-  return askOver(link, deviceId, run, { reads, repeats: true, look: LOOK[name], signal })
+  }, { repeats: true, watches: true, look: LOOK[name], signal })
 }
 export const newRequestId = () => randomUUID().replaceAll('-', '')
 

@@ -32,6 +32,7 @@ const OWNER_VIEWER = 'owner:local'
 const AGENT_WINDOW_MS = 30_000
 /** How long a controller's next call is still told that the person here ended its remote control. */
 const ENDED_NOTICE_MS = 60 * 60_000
+const PIECE_LINE_MS = 60_000
 export const RESTART_EXIT = 75
 export const SIGNED_OUT_EXIT = 2
 const AUDIT_LIMIT = 5 * 1024 * 1024
@@ -67,6 +68,7 @@ export class OwnerControl {
     this.paused = settings.paused === true
     this.activity = new Map()  // peer device ID → { name, at, tool, action, calls }
     this.blocked = new Map()   // peer device ID → { name, until }
+    this.pieces = new Map()    // peer, direction and file → when a piece of its copy was last recorded
     this.ended = new Map()     // peer device ID → when the person here ended its remote control (told once)
     this.desktopEnded = false
     this.hudEndVersion = 0
@@ -137,7 +139,15 @@ export class OwnerControl {
     if (connector === 'computer' && opensDesktopHud(call)) this.setDesktopEnded(false)
     let ok = false
     try { const reply = await run(); ok = !reply?.message?.error && reply?.message?.result?.isError !== true; return reply }
-    finally { this.audit({ at: new Date(started).toISOString(), peer: peer.deviceId, peerName: name, connector, tool: call.name, action: entry.action ?? null, ok, ms: Date.now() - started }) }
+    finally {
+      // A copy is hundreds of pieces (computer/file-parts.js): one line a minute for each file is kept, and what failed.
+      const part = call.name === 'files' && ['put', 'get'].includes(call.arguments?.action) ? call.arguments : undefined
+      const piece = part && `${peer.deviceId} ${part.action} ${part.path}`
+      if (!piece || !ok || started - (this.pieces.get(piece) ?? 0) > PIECE_LINE_MS) {
+        if (piece) { this.pieces.delete(piece); this.pieces.set(piece, started); if (this.pieces.size > 200) this.pieces.delete(this.pieces.keys().next().value) }
+        this.audit({ at: new Date(started).toISOString(), peer: peer.deviceId, peerName: name, connector, tool: call.name, action: entry.action ?? null, ok, ms: Date.now() - started })
+      }
+    }
   }
 
   audit(record) {

@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { askOver, callDevice, newRequestId, onlyReads, sayingWhy } from '../products/linxiq-computer/link-lost.js'
+import { askOver, callDevice, LIVENESS, newRequestId, onlyReads, sayingWhy } from '../products/linxiq-computer/link-lost.js'
 import { createAgentLinks } from '../products/linxiq-computer/agent-links.js'
 import { ToolRequests } from '../products/linxiq-computer/computer/requests.js'
 import { executeCommand } from '../products/linxiq-computer/computer/operations.js'
@@ -84,6 +84,31 @@ test('linxiq there restarted and forgot the call: it is not sent a second time',
   // A file written, the same.
   const other = network({ breaks: 1, reach: ['restarted'] })
   await assert.rejects(other.call('write'), error => error.code === 'MAY_HAVE_RUN' && /stat or read the file/.test(error.message))
+})
+
+test('a computer that crashed under a call does not say so: the link is tried, and the Agent is told within a while', async t => {
+  Object.assign(LIVENESS, { every: 20, answer: 20 }); t.after(() => Object.assign(LIVENESS, { every: 5_000, answer: 20_000 }))
+  const silent = ({ again, answers = () => false, received = () => 0, after = Infinity } = {}) => {
+    const sent = []
+    let links = 0
+    const link = { drop() {}, connect: async () => { const first = !links++; return { first, client: { isClosed: false, getStats: () => ({ bytesReceived: received() }), rpc: (method, params, signal, { timeoutMs }) =>
+      method === 'link.events' ? Promise.resolve({ boot: first ? 'a' : again }) : !first || answers() ? Promise.reject(Object.assign(new Error('No such request'), { code: 'METHOD_NOT_FOUND' }))
+        : new Promise((resolve, reject) => setTimeout(reject, timeoutMs, Object.assign(new Error(`RPC ${method} timed out after ${timeoutMs}ms`), { code: 'RPC_TIMEOUT' }))) } } },
+      async call(deviceId, connector, name, args, { requestId }) { const { first } = await this.connect(); sent.push(requestId); return first ? new Promise(resolve => after < Infinity && setTimeout(resolve, after, 'at last')) : 'answer' } }
+    return { link, sent }
+  }
+  const command = link => callDevice(link, 'pc', 'computer', 'command', { command: 'x' })
+  // Started anew there: told, not sent again. Still the same (its network was away): the first answer, by its ID.
+  const crashed = silent({ again: 'b' })
+  await assert.rejects(command(crashed.link), { code: 'MAY_HAVE_RUN' })
+  assert.equal(crashed.sent.length, 1)
+  const away = silent({ again: 'a' })
+  assert.equal(await command(away.link), 'answer')
+  assert.deepEqual([away.sent.length, new Set(away.sent).size], [2, 1])
+  assert.equal(await callDevice(silent({ again: 'b' }).link, 'pc', 'computer', 'files', { action: 'read' }), 'answer')
+  // At work for long, or sending a long answer over a slow line: waited for.
+  let bytes = 0
+  for (const busy of [silent({ answers: () => true, after: 400 }), silent({ received: () => bytes++, after: 400 })]) assert.equal(await command(busy.link), 'at last')
 })
 
 test('what only reads is asked again on a new link', async () => {

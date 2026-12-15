@@ -20,6 +20,7 @@ import { DesktopControl } from './desktop-assistance.js'
 import { desktopAction } from '../../core/sdk/desktop/index.js'
 import { managedDeviceDrivers } from './computer/drivers.js'
 import { executeCommand, fileOperation } from './computer/operations.js'
+import { PART_ACTIONS } from './computer/file-parts.js'
 import { SHOW_CARD } from './cards.js'
 import { createApplicationLookup } from './application-activity.js'
 import { grantedTool } from './peer-grant.js'
@@ -62,7 +63,7 @@ const DESCRIPTIONS = {
     'A person may take over this screen: then writes fail without running and reads still work. control {waitMs} (max 40000) waits for the handback, which arrives with a summary; observe again before continuing. handoff {reason} asks a person to do a step only they should do, such as a login, captcha or payment. handoff is never for a failing or slow tool (timeouts, errors, a page that does not load): report the error to your user as it is and stop; do not ask the person to refresh or retry for you.',
   ].join(' '),
   command: 'Run a shell command on this computer in the signed-in user\'s session (PowerShell on Windows, sh elsewhere) and return its exit code, stdout and stderr. timeoutMs is 30000 by default and at most 3600000: to wait for a long job, run one command that polls and returns as soon as the job is done, instead of many calls that sleep. Only available when the computer\'s owner switched commands on.',
-  files: 'Read, write and list files on this computer in the signed-in user\'s session. Only available when the computer\'s owner switched files on.',
+  files: 'Read, write and list files on this computer in the signed-in user\'s session (list, stat, read, write, mkdir; contents go through you, at most 1 MiB a call). Only available when the computer\'s owner switched files on.',
 }
 
 /**
@@ -162,6 +163,8 @@ export function createConnectors({ exec = false, files = false, cards, secureDes
         }
         return { text: JSON.stringify({ device: 'local', screen: 'desktop', ...await screens.helpState(input.requestId, input.waitMs, caller, signal) }) }
       }
+      // The pieces of a copy (computer/file-parts.js): hundreds in a row, each safe to ask twice, so no answer is kept.
+      if (name === 'files' && PART_ACTIONS.has(args?.action)) { signal?.throwIfAborted(); return { text: JSON.stringify(await fileOperation(args)) } }
       for (const key of ROUTING) if (args && Object.hasOwn(args, key)) throw new Error(`${key} is not a parameter of ${name}: the connector runs on this device`)
       for (const key of DSH_ONLY.parameters) if (args && Object.hasOwn(args, key)) throw new Error(`${key} is not available on a linxiq computer`)
       if (DSH_ONLY.actions.includes(args?.action)) throw new Error(`${args.action} is not available on a linxiq computer`)

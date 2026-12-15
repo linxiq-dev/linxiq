@@ -49,7 +49,7 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
 | A site under an account apart from the person's own | `link_browser` on an Agent browser (`<computer>/Agent·<name>`) | See "Agent browsers" below. |
 | A desktop app, a dialog, the file picker | `link_computer` | `list_windows` → `get_window_state {pid, window_id, query}` → `run_steps` with `element_token`s. |
 | A command, a script, logs | `link_command` | Only when the owner switched commands on for that computer: in linxiq's window there, 设置 → 本机接入 → 允许终端; on Linux, which has no window or tray, the person runs `linxiq control switches '{"exec":true}'` in its terminal (`sudo linxiq-host control switches …` on a server). |
-| Files | `link_files` | Read, write, list, move; same switch as above. |
+| Files | `link_files` | Copy one from this computer to that one or back by path (`send`, `fetch`): never pass a file's contents through yourself. Also list, stat, read, write, mkdir. A switch of its own, beside the one for commands: 允许远程读写文件 (`files` on Linux). |
 | Publish an app you run there as an https address | `link_services` | `publish {name, url: http://127.0.0.1:<port>}` (an MCP server that speaks only stdio: `{name, command}`); only the account opens it. Device `"here"` is the computer you run on: a cloud sandbox or Linux server without linxiq is added and started for you (do not install linxiq there yourself). Sharing it, or a LAN address, is the person's. |
 | Show something, ask a choice | `show_card` | Task cards on the target's screen (`catalog: true` first). |
 | See the screen live | `link_preview` | Before a desktop session: a read-only window, or a link you open in your own browser panel or give the user. |
@@ -126,7 +126,7 @@ when the user asks for that Agent or that computer, or wants work spread over se
 
 1. `{action: "agents"}` shows what each computer has; then `{action: "start", agent, device, cwd, task}` (`device`: another
    computer; `cwd` is a folder there, `~` its person's home). The task is all it knows: say what to do, where, what
-   finished looks like, and what to leave alone. Files do not travel: name what is on that computer, or put it there first.
+   finished looks like, and what to leave alone. Files do not travel with it: name what is on that computer, or put it there first (`link_files` `send`).
 2. Do not poll. Run the `linxiq agent wait …` command that `start` gives you as a background command where you can: it ends
    when the Agent is done or has a question, which wakes you. Otherwise call `wait`.
 3. `send` puts a word into the turn it is working on; `stop` ends the turn. The session keeps its conversation: send the
@@ -167,6 +167,8 @@ linxiq devices --as <name>                                   # like link_devices
 linxiq tools <computer> computer --as <name>                 # the tools of a computer and what they take
 linxiq call <computer> computer <tool> '<json args>' --as <name>
 linxiq call <computer>/<browser> browser browser '<json args>' --as <name>
+linxiq files send <file here> <computer> <path there> --as <name> [--overwrite]   # like link_files send; from any folder your shell may read
+linxiq files get <computer> <file there> <path here> --as <name> [--overwrite]
 linxiq agent run <agent> "<task>" [--on <computer>] [--cwd <folder>] [--detach] --as <name>  # like link_agent; then linxiq agent wait|send|read|stop
 linxiq feedback send --kind problem --title '<一句话>' --details '<说明>' --as <name>   # like link_feedback
 ```

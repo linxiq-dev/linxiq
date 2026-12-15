@@ -83,6 +83,7 @@ import { playSpeech } from './speech.js'
 import { serveLocalMcp } from './local-mcp.js'
 import { askOver, callDevice, sayingWhy } from './link-lost.js'
 import { whereToTurnOn } from './where-to.js'
+import { fetchFile, sendFile } from './file-copy.js'
 import { OwnerControl, controlPath } from './control.js'
 import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './session-link.js'
 import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/sdk/desktop/spawn.js'
@@ -199,7 +200,7 @@ function linkConnectionSource(agent) {
 }
 const agentName = (() => { const i = process.argv.indexOf('--as'); return i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined })()
 if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--as takes a short lowercase name, such as claude or codex'); process.exit(2) }
-const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update', 'feedback', 'agent']
+const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'files', 'screen', 'status', 'view', 'update', 'feedback', 'agent']
 if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.filter(name => name !== 'mcp-hub').join(', ')}`); process.exit(2) }
 const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
 // Where only plain HTTPS gets out (a cloud sandbox: no WebSocket upgrade, no UDP), linxiq's sockets to its Remote go
@@ -1276,9 +1277,10 @@ async function start() {
       return text ? `运行命令 · ${text.slice(0, 60)}` : '运行命令'
     }
     if (tool === 'files') {
-      const verb = { read: '读取文件', write: '写入文件', list: '查看文件夹', stat: '查看文件', mkdir: '新建文件夹' }[args.action] ?? '访问文件'
+      const verb = { read: '读取文件', write: '写入文件', list: '查看文件夹', stat: '查看文件', mkdir: '新建文件夹', 'put-begin': '接收文件', put: '接收文件', 'put-end': '接收文件', 'put-drop': '停止接收文件', get: '发出文件', sha256: '发出文件' }[args.action] ?? '访问文件'
       const name = String(args.path ?? '').split(/[\\/]/).filter(Boolean).pop()
-      return name ? `${verb} · ${name.slice(0, 60)}` : verb
+      const share = Number.isSafeInteger(args.offset) && args.size > 0 ? `（${Math.min(100, Math.round(args.offset / args.size * 100))}%）` : ''
+      return name ? `${verb} · ${name.slice(0, 60)}${share}` : verb
     }
     if (tool === 'show_card') return '显示卡片'
     return undefined
@@ -3261,6 +3263,9 @@ const USAGE = `linxiq — 灵栖
                                          主控登录（--as：某个 Agent 自己的身份）。url：打印链接和确认码，在任意设备的
                                          浏览器里登录并允许；password：在这里输入账号和密码。不写时先借本机灵栖的登录，再用 url
   devices | tools | call | screen | view | update | reload    以主控身份操作设备
+  files send <本机文件> <电脑> <那台电脑上的路径> [--overwrite]
+  files get <电脑> <那台电脑上的文件> <本机路径> [--overwrite]
+                                         复制一个文件，核对 SHA-256；已有同名文件时不覆盖（除非 --overwrite），失败不留半个文件
   mcp [--as <名称>]                      给 Agent 用的 MCP 服务（不带 --as 时按 Agent 自报的名字区分身份）
 
   agent list [--json]                    这台电脑上的 Agent，以及灵栖在其中的接入状态
@@ -3955,6 +3960,28 @@ else if (command === 'call') await withController(async link => {
     }
   }
   if (result.isError) process.exitCode = 1
+})
+else if (command === 'files') await withController(async link => {
+  const [way, ...rest] = positional, overwrite = process.argv.includes('--overwrite')
+  const [local, device, path] = way === 'send' ? rest : way === 'get' ? [rest[2], rest[0], rest[1]] : []
+  if (!local || !device || !path) throw new Error('用法：linxiq files send <本机文件> <电脑> <那台电脑上的路径> [--overwrite]，或 linxiq files get <电脑> <那台电脑上的文件> <本机路径> [--overwrite]')
+  const target = await link.resolve(device), stop = new AbortController()
+  process.once('SIGINT', () => stop.abort(new Error('已取消')))
+  const ask = async args => {
+    const result = await callDevice(link, target.deviceId, 'computer', 'files', args), text = result?.content?.[0]?.text ?? ''
+    if (result?.isError) throw new Error(text)
+    return JSON.parse(text)
+  }
+  // On a terminal a line that counts up; in a log a line every ten percent.
+  let shown = -1
+  const onProgress = (done, size) => {
+    const share = Math.floor(done / size * 100)
+    if (!process.stderr.isTTY && share < shown + 10 && done < size || share === shown) return
+    shown = share
+    process.stderr.write(`${process.stderr.isTTY ? '\r' : ''}${(done / 1e6).toFixed(1)} / ${(size / 1e6).toFixed(1)} MB（${share}%）${process.stderr.isTTY && done < size ? '' : '\n'}`)
+  }
+  const { from, to, bytes, sha256, ms } = await (way === 'send' ? sendFile : fetchFile)({ ask, local, path, overwrite, signal: stop.signal, onProgress })
+  console.log(`已复制：${from} → ${to}（${way === 'send' ? target.name : '本机'}），${bytes} 字节，${(ms / 1000).toFixed(1)} 秒。两边的 SHA-256 一致：${sha256}`)
 })
 else if (command === 'screen') await withController(async link => {
   const [device, action = 'state'] = positional
