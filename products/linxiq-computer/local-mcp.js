@@ -232,7 +232,7 @@ function writeCatalog(file, catalog) {
   } catch {}
 }
 
-export function serveLocalMcp({ controller, version, preview, jev, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, offerTask, masterName, masterId, authorizeDevice, input = process.stdin, output = process.stdout }) {
+export function serveLocalMcp({ controller, version, preview, jev, caller, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, offerTask, masterName, masterId, authorizeDevice, input = process.stdin, output = process.stdout }) {
   const write = message => output.write(JSON.stringify(message) + '\n')
   const cacheFile = controller.home ? join(controller.home, 'mcp-catalog.json') : null
   let catalog = cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() }, sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0
@@ -749,7 +749,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       toolsChanged()
       return { content: [{ type: 'text', text: `${text}${conventionsText}${flowsText}${jev ? `\n${jevLine()}` : ''}` }] }
     }
-    if (name === AGENT_TOOL.name && controller.agents) return commandAgent(args, { request: controller.agents, by: agentId, caller: controller.agentCaller, signal })
+    if (name === AGENT_TOOL.name && controller.agents) return commandAgent(args, { request: controller.agents, by: agentId, caller, signal })
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
     if (name === SSH && controller.ssh) {
       const { action, device, host, port, user, name: alias, reason } = args
@@ -1047,5 +1047,10 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     try { message = JSON.parse(line) } catch { return write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) }
     void handle(message)
   })
-  return new Promise(done => lines.once('close', () => { if (jevWatch) clearInterval(jevWatch); void farewell().finally(done) }))
+  return new Promise(done => lines.once('close', () => {
+    if (jevWatch) clearInterval(jevWatch)
+    // What still runs for it stops: this process may go on for the Agent's other windows (mcp-hub.js).
+    for (const call of calls.values()) call.abort(new Error('The Agent has gone'))
+    void farewell().finally(done)
+  }))
 }

@@ -162,13 +162,14 @@ import { setJevRecorder } from '../../core/sdk/jev/stats.js'
 import { createJevStatsStore, jevStatsText, summarizeJevStats } from './jev-stats.js'
 import { AGENT_NAME, agentFromClient } from './agent-names.js'
 import { checkProblem, createJevControl, jevKeyHelp } from './agent-jev.js'
-import { agentContext, manualConfig, refreshSkills, removeAgent, removeShared, scanAgents, setupAgent, setupShared, skillSourceNear } from './agent-setup.js'
+import { agentContext, manualConfig, nativeMcp, refreshSkills, removeAgent, removeShared, scanAgents, setupAgent, setupShared, skillSourceNear } from './agent-setup.js'
 import { createAgentsPage } from './agents-window.js'
 import { connect as connectSocket } from 'node:net'
 import { spawn } from 'node:child_process'
 import { managedDeviceDrivers, DEVICE_DRIVER_VERSIONS } from './computer/drivers.js'
 import { installManagedDeviceDrivers } from './computer/install-drivers.mjs'
 import { installedAppVersion, localProblems } from './problems.js'
+import { runMcpHub } from './mcp-hub.js'
 import { agentLinkProxy, createAgentLinks } from './agent-links.js'
 import { createAgentRuntime } from './agent-runtime/client.js'
 import { AGENT_RUNTIME_COMMANDS, AGENT_RUNTIME_USAGE, runAgentRuntimeCli } from './agent-runtime/cli.js'
@@ -194,8 +195,8 @@ function linkConnectionSource(agent) {
 }
 const agentName = (() => { const i = process.argv.indexOf('--as'); return i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined })()
 if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--as takes a short lowercase name, such as claude or codex'); process.exit(2) }
-const AGENT_COMMANDS = ['connect', 'mcp', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update', 'feedback']
-if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.join(', ')}`); process.exit(2) }
+const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update', 'feedback']
+if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.filter(name => name !== 'mcp-hub').join(', ')}`); process.exit(2) }
 const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
 // Where only plain HTTPS gets out (a cloud sandbox: no WebSocket upgrade, no UDP), linxiq's sockets to its Remote go
 // over HTTPS (linxiq-remote web-socket.ts); which way each Remote is reached is remembered here for 12 hours.
@@ -3089,7 +3090,10 @@ function writeShim() {
   const file = shimFile()
   if (!file) return
   const quote = text => `'${String(text).replace(/'/g, `'\\''`)}'`
-  const text = `#!/bin/sh\n${SHIM_MARK}: the linxiq command, written by linxiq (rewritten when the app moves)\nexec ${quote(process.execPath)} ${quote(process.argv[1])} "$@"\n`
+  const native = nativeMcp()
+  const text = `#!/bin/sh\n${SHIM_MARK}: the linxiq command, written by linxiq (rewritten when the app moves)\n`
+    + (native ? `if [ "$1" = mcp ] && [ -x ${quote(native)} ]; then exec ${quote(native)} "$@"; fi\n` : '')
+    + `exec ${quote(process.execPath)} ${quote(process.argv[1])} "$@"\n`
   try {
     if (existsSync(file)) {
       const current = readFileSync(file, 'utf8')
@@ -3611,7 +3615,10 @@ else if (command === 'browsers') {
   } catch (error) { fail(error.message) }
 }
 else if (command === 'mcp' && !agentName) process.exit(await launchAgentMcp())
-else if (command === 'mcp') {
+else if (command === 'mcp' || command === 'mcp-hub') {
+  // One Agent session, over stdio (`mcp`) or one of those mcp-hub.js serves in one process for every window of an Agent.
+  // `caller` is the process the Agent started for it, whichever process this is.
+  const mcpSession = async ({ input, output, caller = process.pid } = {}) => {
   // This Agent's own controller identity (--as), one connection per device for this process. Devices keep
   // several connections of one identity, so the Agent's other sessions (other processes) do not knock it off.
   // Signing in is the person's step: through linxiq on this computer, else a link they allow in any browser
@@ -3735,10 +3742,11 @@ else if (command === 'mcp') {
   try {
     const local = await requestControl('status', {}, baseHome, 750).catch(() => null)
     const localSettings = readSettings(join(baseHome, 'settings.json'))
-    await serveLocalMcp({ version: VERSION, preview, jev,
+    await serveLocalMcp({ version: VERSION, preview, jev, caller,
       masterName: local?.name || localSettings?.name || hostname(),
       masterId: local?.machineId || localSettings?.machineId,
       offerTask: (device, invitation, group) => requestControl('offerTask', { deviceId:device.deviceId, invitation, group },baseHome,10000),
+      ...(input ? { input, output } : {}),
       offerHelp: (device, invitation) => requestControl('offerHelp', { deviceId: device.deviceId, endpointId: device.endpointId, physicalDeviceId: device.physicalDeviceId, invitation }, baseHome, 35000),
       controller: {
       home,
@@ -3776,7 +3784,7 @@ else if (command === 'mcp') {
       sshDeployHere: params => requestControl('sshDeployRequest', params, baseHome, 200_000),
       // Feedback to the linxiq team (feedback-tool.js), sent and read as this Agent.
       // Other Agents on this computer, run by linxiq here (agent-tool.js).
-      ...(local?.agentRuntime ? { agents: (params, signal) => pipeCall('agentRuntime', params, signal), agentCaller: process.pid } : {}),
+      ...(local?.agentRuntime ? { agents: (params, signal) => pipeCall('agentRuntime', params, signal) } : {}),
       feedback: healed((link, method, path, body) => link.shared ? link.server(method, path, body) : serverRequest(link, method, path, body)),
       // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.
       here: async () => { const found = await hereComputer(await ownLink()); keepHere(); return found },
@@ -3793,6 +3801,9 @@ else if (command === 'mcp') {
     // The shared link stays with linxiq here; this process's own one closes.
     await own?.close()
   }
+  }
+  if (command === 'mcp-hub') await runMcpHub({ home: baseHome, key: option('--key'), version: VERSION, session: mcpSession })
+  else await mcpSession()
   // A refresh in progress (rotating this Agent's tokens) finishes first: killed halfway, the new tokens would be lost
   // and the next process of this Agent would refresh with a spent one (the Server then ends all its sign-ins).
   await ServerCredentialStore.settled?.(5_000)

@@ -1,4 +1,5 @@
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -18,6 +19,7 @@ import { runAgentRuntimeCli } from '../products/linxiq-computer/agent-runtime/cl
 import { transcript, transcriptText } from '../products/linxiq-computer/agent-runtime/transcript.js'
 import { commandAgent } from '../products/linxiq-computer/agent-tool.js'
 import { serveLocalMcp } from '../products/linxiq-computer/local-mcp.js'
+import { runMcpHub } from '../products/linxiq-computer/mcp-hub.js'
 
 const FAKE = fileURLToPath(new URL('./fake-acp-agent.mjs', import.meta.url))
 const folder = t => { const dir = mkdtempSync(join(tmpdir(), 'lxa-')); t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })); return dir }
@@ -332,18 +334,41 @@ test('linxiq agent run follows to the end; wait tells the outcome', async t => {
 test('an Agent sees link_agent where linxiq here runs Agents, and commands under its own name', async t => {
   const asked = [], input = new PassThrough(), output = new PassThrough(), waiting = new Map()
   createInterface({ input: output }).on('line', line => { const message = JSON.parse(line); waiting.get(message.id)?.(message.result) })
-  const serve = controller => {
-    const served = serveLocalMcp({ controller: { devices: async () => [], tools: async () => ({ tools: [] }), resolve: async () => undefined, call: async () => ({ content: [] }), ...controller }, version: 'test', input, output })
+  const serve = ({ caller, ...controller }) => {
+    const served = serveLocalMcp({ caller, controller: { devices: async () => [], tools: async () => ({ tools: [] }), resolve: async () => undefined, call: async () => ({ content: [] }), ...controller }, version: 'test', input, output })
     t.after(() => { input.end(); return served })
   }
   let next = 1
   const request = (method, params) => new Promise(resolve => { waiting.set(next, resolve); input.write(JSON.stringify({ jsonrpc: '2.0', id: next++, method, params }) + '\n') })
-  serve({ agentCaller: 4242, agents: async params => { asked.push(params); return { agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit', session: { id: 'aaaabbbb', agentName: 'Codex', state: 'running', access: 'edit', cwd: '/work', turns: 1, signal: 0, queued: 0, asks: [] } } } })
+  serve({ caller: 4242, agents: async params => { asked.push(params); return { agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit', session: { id: 'aaaabbbb', agentName: 'Codex', state: 'running', access: 'edit', cwd: '/work', turns: 1, signal: 0, queued: 0, asks: [] } } } })
   await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '1' } })
   assert.ok((await request('tools/list', {})).tools.some(tool => tool.name === 'link_agent'))
   assert.match((await request('tools/call', { name: 'link_agent', arguments: { action: 'agents' } })).content[0].text, /codex \(Codex\)\. Access up to "edit"/)
   await request('tools/call', { name: 'link_agent', arguments: { action: 'start', agent: 'codex', cwd: '/work', task: 'look' } })
   assert.deepEqual(asked[1], { action: 'start', agent: 'codex', cwd: '/work', task: 'look', by: 'claude-code', caller: 4242 })
+})
+
+test('windows of one Agent share a process, and each asks as the Agent it belongs to', posix, async t => {
+  const { keeper: made, ask, home } = keeper(t), hubHome = folder(t)
+  const pidOf = async () => { const { id } = await start(ask, home, 'env'); return { id, pid: Number(/pid (\d+)/.exec((await done(ask, id)).last.reply)[1]) } }
+  const agents = [await pidOf(), await pidOf()]
+  const controller = { devices: async () => [], tools: async () => ({ tools: [] }), resolve: async () => undefined, call: async () => ({ content: [] }),
+    agents: ({ action, ...params }, signal) => made.handle(action, params, signal) }
+  const running = runMcpHub({ home: hubHome, key: 'codex-1', version: 'test', idleMs: 100, session: streams => serveLocalMcp({ controller, version: 'test', ...streams }) })
+  const file = join(hubHome, 'mcp-hub', 'codex-1.json')
+  while (!existsSync(file)) await delay(10)
+  const { pipe, token } = JSON.parse(readFileSync(file, 'utf8'))
+  const sockets = []
+  const parents = await Promise.all([...agents, { pid: process.pid }].map(async ({ pid }, at) => {
+    const [up, down] = ['in', 'out'].map(side => { const socket = connect(pipe); sockets.push(socket); socket.on('error', () => {}); socket.write(JSON.stringify({ token, session: `window-${at}`, side, pid }) + '\n'); return socket })
+    const lines = createInterface({ input: down })[Symbol.asyncIterator]()
+    await lines.next()
+    up.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'link_agent', arguments: { action: 'start', agent: 'fake', cwd: home, task: 'env' } } }) + '\n')
+    for (;;) { const reply = JSON.parse((await lines.next()).value); if (reply.id === 1) { const id = /Session ([0-9a-f]{8})/.exec(reply.result.content[0].text)[1]; return JSON.parse(readFileSync(join(home, 'agent-sessions', id, 'session.json'), 'utf8')).parent } }
+  }))
+  for (const socket of sockets) socket.destroy()
+  assert.deepEqual(parents, [agents[0].id, agents[1].id, undefined])
+  await running
 })
 
 // ── parts ───────────────────────────────────────────────────────────────────────────────────────────────────────────

@@ -1,0 +1,21 @@
+[package]
+name = "linxiq-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "What an Agent runs as its linxiq MCP server: passes its lines to the one linxiq process that serves all of that Agent's sessions."
+publish = false
+
+[[bin]]
+name = "linxiq-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"

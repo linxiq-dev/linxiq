@@ -44,12 +44,13 @@ BrandingText "linxiq ${VERSION}"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 ; Stop the service, then whatever else of linxiq still runs from its folders (the tray and the session host in
-; each session, the drivers), so their files can be replaced.
+; each session, the drivers), so their files can be replaced. The Agents' linxiq-mcp goes first: it starts linxiq's
+; Node again when the process it talks to is gone.
 !macro StopLinxiq
   SetShellVarContext current
   nsExec::Exec `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$s = Get-Service ${SERVICE} -ErrorAction SilentlyContinue; if ($$s -and $$s.Status -ne 'Stopped') { Stop-Service ${SERVICE} -Force -ErrorAction SilentlyContinue; try { $$s.WaitForStatus('Stopped', '00:00:20') } catch {} }"`
   Pop $0
-  nsExec::Exec `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$roots = @('$INSTDIR', '${HOME}\device-drivers'); Get-CimInstance Win32_Process | Where-Object { $$p = $$_.ExecutablePath; $$p -and ($$roots | Where-Object { $$p.StartsWith($$_, [StringComparison]::OrdinalIgnoreCase) }) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+  nsExec::Exec `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$roots = @('$INSTDIR', '${HOME}\device-drivers'); Get-CimInstance Win32_Process | Where-Object { $$p = $$_.ExecutablePath; $$p -and ($$roots | Where-Object { $$p.StartsWith($$_, [StringComparison]::OrdinalIgnoreCase) }) } | Sort-Object { $$_.Name -ne 'linxiq-mcp.exe' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
   Pop $0
   SetShellVarContext all
   Sleep 1000
@@ -77,6 +78,7 @@ Section "linxiq"
   File "${STAGE}\linxiq-tray.exe"
   File "${STAGE}\linxiq-view.exe"
   File "${STAGE}\linxiq-card.exe"
+  File "${STAGE}\linxiq-mcp.exe"
   File "${STAGE}\linxiq-pet.exe"
   File "${STAGE}\linxiq.mjs"
   File /r "${STAGE}\browser-extension"

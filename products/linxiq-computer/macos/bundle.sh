@@ -36,19 +36,21 @@ node "$root/products/linxiq-computer/build.mjs" --out "$runtime" >/dev/null
 # The browser extension linxiq installs into the browsers here (browser-install.js), next to the runtime.
 extension="$out/browser-extension"
 node "$root/products/linxiq-browser/build.mjs" --out "$extension" >/dev/null
-for crate in products/linxiq-computer/tray products/linxiq-computer/view products/linxiq-computer/card products/linxiq-computer/pet products/dsh-screen; do
+for crate in products/linxiq-computer/tray products/linxiq-computer/view products/linxiq-computer/card products/linxiq-computer/mcp products/linxiq-computer/pet products/dsh-screen; do
   cargo build --locked --release --manifest-path "$root/$crate/Cargo.toml" --target-dir "$root/$crate/target"
 done
 tray="$root/products/linxiq-computer/tray/target/release"
 view="$root/products/linxiq-computer/view/target/release/linxiq-view"
 card="$root/products/linxiq-computer/card/target/release/linxiq-card"
+# What Agents run as their linxiq MCP server (mcp-hub.js).
+mcp="$root/products/linxiq-computer/mcp/target/release/linxiq-mcp"
 # The desktop pet's window (pet.js); its character frames are not bundled, they download when switched on.
 pet="$root/products/linxiq-computer/pet/target/release/linxiq-pet"
 screen="$root/products/dsh-screen/target/release/dsh-screen"
 if [ "$mode" = --update ]; then
   dest="${LINXIQ_HOME:-$HOME/.local/share/linxiq}/app"
   mkdir -p "$dest"
-  cp "$runtime" "$tray/linxiq-tray" "$view" "$card" "$pet" "$screen" "$dest/"
+  cp "$runtime" "$tray/linxiq-tray" "$view" "$card" "$pet" "$mcp" "$screen" "$dest/"
   rm -rf "$dest/browser-extension" && cp -R "$extension" "$dest/browser-extension"
   for part in preview skills; do rm -rf "$dest/$part" && cp -R "$(dirname "$runtime")/$part" "$dest/$part"; done
   echo "$dest (restart linxiq to load the update)"
@@ -99,7 +101,7 @@ else
   cp "$view" "$viewer_binary"
   cp "$screen" "$macos/"
 fi
-cp "$tray/linxiq-app" "$tray/linxiq-tray" "$card" "$macos/"
+cp "$tray/linxiq-app" "$tray/linxiq-tray" "$card" "$mcp" "$macos/"
 swiftc -O -target "$(uname -m)-apple-macos${minimum}" "$root/products/linxiq-computer/macos/device-key.swift" -o "$macos/linxiq-device-key"
 # Give the device and remote windows their own application identity so LaunchServices can
 # launch the menu bar app even when a window is already open.
@@ -184,9 +186,31 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 identity=${LINXIQ_MACOS_SIGN_IDENTITY:-}
+keychain=()
+if [ -n "$identity" ] && [ -n "${LINXIQ_MACOS_KEYCHAIN:-}" ]; then keychain=(--keychain "$LINXIQ_MACOS_KEYCHAIN"); fi
+# Less to download and to keep: the desktop driver comes for both kinds of Mac and keeps this one's only, and Node and
+# the driver lose their local symbols (the exported ones stay: the driver's addon links to Node's). Both are outside
+# what --deep signs (Contents/Resources), so each is signed here; Node with the hardened runtime and the entitlements
+# it was published with, as the vault guard runs a copy of it as root.
+slim() { # <file> [<entitlements>]
+  local file=$1
+  if [ "$(lipo -archs "$file" | wc -w | tr -d ' ')" -gt 1 ]; then lipo "$file" -thin "$(uname -m)" -output "$file.thin" && mv -f "$file.thin" "$file"; fi
+  strip -x "$file" 2>/dev/null
+  codesign --force --sign "${identity:--}" ${keychain[@]+"${keychain[@]}"} ${2:+--options runtime --entitlements "$2"} "$file" 2>/dev/null
+}
+while IFS= read -r -d '' library; do slim "$library"; done < <(find "$drivers/node_modules" -type f \( -name '*.dylib' -o -name '*.node' \) -print0)
+if [ -f "$resources/node/bin/node" ]; then
+  codesign -d --entitlements - --xml "$resources/node/bin/node" > "$stage/node.entitlements" 2>/dev/null
+  chmod u+w "$resources/node/bin/node" && slim "$resources/node/bin/node" "$stage/node.entitlements"
+  # The two together, as the runtime uses them: the driver starts in this Node and names its tools.
+  "$resources/node/bin/node" --input-type=module -e "
+    const { CuaDriver } = await import(new URL('file://' + process.argv[1] + '/node_modules/@trycua/cua-driver/dist/index.js').href)
+    const driver = CuaDriver.create({ embedded: true })
+    if (!JSON.parse(await driver.listToolsJson()).tools.length) throw new Error('no tools')
+    await driver.shutdown(); process.exit(0)" "$drivers" \
+    || { echo 'The packaged Node does not load the desktop driver' >&2; exit 1; }
+fi
 if [ -n "$identity" ]; then
-  keychain=()
-  if [ -n "${LINXIQ_MACOS_KEYCHAIN:-}" ]; then keychain=(--keychain "$LINXIQ_MACOS_KEYCHAIN"); fi
   codesign --force --deep --sign "$identity" ${keychain[@]+"${keychain[@]}"} "$app" >/dev/null
   signature="使用 linxiq 自有证书签名（重装、升级后不用重新授予屏幕录制和辅助功能权限），尚未经过 Apple 公证。"
 else
