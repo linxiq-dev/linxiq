@@ -188,7 +188,8 @@ export function createKeeper({ home, version, environment, adapter, agents = env
     /** The steps waiting for the person, in every session: as soon as they are others than `known`, or after `waitMs`. */
     async asks({ known: have = [], waitMs: ms }, signal) {
       const now_ = () => busy().flatMap(session => [...session.asks.values()].filter(ask => ask.kind === 'permission')
-        .map(({ answer, ...ask }) => ({ ...ask, session: session.id, agent: session.record.agent, agentName: session.agent.name, cwd: session.record.cwd, sessionTitle: session.record.title })))
+        .map(({ answer, ...ask }) => ({ ...ask, session: session.id, agent: session.record.agent, agentName: session.agent.name, cwd: session.record.cwd, sessionTitle: session.record.title,
+          access: session.record.access, turn: session.record.turns })))
       const changed = () => { const ids = now_().map(ask => ask.id); return ids.length !== have.length || ids.some(id => !have.includes(id)) || !busy().length }
       if (!changed()) await new Promise(resolve => {
         const check = () => { if (changed() || signal?.aborted) finish() }

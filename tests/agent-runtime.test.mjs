@@ -15,6 +15,8 @@ import { ancestors, descendants } from '../products/linxiq-computer/agent-runtim
 import { startable } from '../products/linxiq-computer/agent-runtime/connection.js'
 import { askElsewhere, computerNamed, sessionAt, sessionName } from '../products/linxiq-computer/agent-runtime/remote.js'
 import { createAgentRuntime } from '../products/linxiq-computer/agent-runtime/client.js'
+import { createAllowedAgents } from '../products/linxiq-computer/agent-runtime/allowed.js'
+import { createAgentsPage } from '../products/linxiq-computer/agents-window.js'
 import { askKeeper } from '../products/linxiq-computer/agent-runtime/pipe.js'
 import { createAdapters } from '../products/linxiq-computer/agent-runtime/adapters.js'
 import { accessWithin, findCommand, steersByPrompt } from '../products/linxiq-computer/agent-runtime/catalog.js'
@@ -284,19 +286,125 @@ test('linxiq starts the keeper when it is wanted, and the person is asked what o
   assert.equal(limit, 'edit')
   const { session } = await call({ action: 'start', agent: 'gemini', cwd: home, task: 'permit' })
   for (let i = 0; i < 100 && !steps.length; i++) await delay(20)
-  assert.equal(steps[0].title, 'Gemini CLI 在 LAB-PC 请求：Run a command')
-  assert.equal(steps[0].details[0], 'rm -rf build')
+  assert.equal(steps[0].title, '让 Gemini CLI 在 LAB-PC 上自己运行命令和使用工具')
+  assert.match(steps[0].details.join('\n'), /只问这一次[\s\S]*收回[\s\S]*Run a command\nrm -rf build/)
   // Whoever commands cannot say it is the person.
   const { asks: [held] } = (await call({ action: 'wait', session: session.id })).session
   await assert.rejects(call({ action: 'answer', session: session.id, ask: held.id, decision: 'allow', person: true }), { code: 'PERSON_ONLY' })
   allow(true)
   let info = (await call({ action: 'wait', session: session.id, after: held && 1, waitMs: 5000 })).session
   assert.equal(info.last.reply, 'Decision: yes')
-  await call({ action: 'send', session: session.id, text: 'permit' })
-  for (let i = 0; i < 100 && steps.length < 2; i++) await delay(20)
-  allow(false)
-  info = (await call({ action: 'wait', session: session.id, after: info.signal + 1, waitMs: 5000 })).session
-  assert.equal(info.last.reply, 'Decision: no')
+  // Asked once: it goes on by itself from then on, in other sessions too.
+  const other = (await call({ action: 'start', agent: 'gemini', cwd: home, task: 'steps look build tool test' })).session
+  info = await settled(call, other.id)
+  assert.equal(info.last.reply, 'Decisions: yes yes yes yes')
+  assert.equal(steps.length, 1)
+})
+
+/** A session once its turn is over, whatever it asked meanwhile. */
+async function settled(call, session) {
+  for (let i = 0; i < 40; i++) {
+    const { session: info } = await call({ action: 'wait', session, after: 1_000_000, waitMs: 500 })
+    if (!['starting', 'running', 'waiting'].includes(info.state)) return info
+  }
+  throw new Error('it still works')
+}
+const no = () => Object.assign(new Error('no'), { refused: true })
+
+test('an Agent\'s steps: what only looks asks no one, all the rest is one question; a no holds for the session', posix, async t => {
+  const steps = [], allowed = createAllowedAgents({ home: mkdtempSync(join(tmpdir(), 'linxiq-allowed-')) })
+  let answer = async () => { throw no() }
+  const { call, home } = runtime(t, { allowed, confirm: step => { steps.push(step); return answer(step) } })
+  const start = (task, more) => call({ action: 'start', agent: 'gemini', cwd: home, task, ...more }).then(({ session }) => session.id)
+  // It only looks: nothing to ask, whatever it may do.
+  assert.equal((await settled(call, await start('steps look look'))).last.reply, 'Decisions: yes yes')
+  assert.equal((await settled(call, await start('steps look build', { access: 'read' }))).last.reply, 'Decisions: yes no')
+  assert.equal(steps.length, 0)
+  // Refused: the rest of this session is refused without another email, the next turn too.
+  const refused = await start('steps build test tool')
+  const did = async session => { await settled(call, session); await delay(50); await settled(call, session); return (await call({ action: 'read', session })).text }
+  const text = await did(refused)
+  assert.match(text, /Decisions: no no no/)
+  assert.equal(text.match(/\[任务\] The person has not let/g).length, 1, 'told why once')
+  await call({ action: 'send', session: refused, text: 'steps build' })
+  assert.match(await did(refused), /Decisions: no$/m)
+  assert.equal(steps.length, 1)
+  // The request named the tool by its id alone: the person reads what it is.
+  answer = async () => ({ allowed: true, by: 'me@example.test' })
+  assert.equal((await settled(call, await start('steps tool build'))).last.reply, 'Decisions: yes yes')
+  assert.equal(steps.length, 2)
+  assert.ok(steps[1].details.includes('它现在要做：mcp__linxiq__link_devices'), steps[1].details.join('\n'))
+  assert.deepEqual(allowed.list().map(({ agent, by }) => [agent, by]), [['gemini', 'me@example.test']])
+  // Taken back: asked again. With access "ask", every step is.
+  allowed.revoke('gemini')
+  assert.equal((await settled(call, await start('steps build'))).last.reply, 'Decisions: yes')
+  assert.equal(steps.length, 3)
+  assert.equal((await settled(call, await start('steps build look test', { access: 'ask' }))).last.reply, 'Decisions: yes yes yes')
+  assert.deepEqual(steps.slice(3).map(step => step.title), ['Gemini CLI 在 LAB-PC 请求：Run build', 'Gemini CLI 在 LAB-PC 请求：Run test'])
+  assert.throws(() => allowed.revoke('codex'), /没有/)
+})
+
+test('an Agent\'s steps: no answer in time holds for the turn; two sessions ask once; a person who wants every command confirmed is asked each', posix, async t => {
+  const steps = []
+  let answer = async () => { throw new Error('nobody answered') }, every = false
+  const { call, home } = runtime(t, { each: () => every, confirm: step => { steps.push(step); return answer(step) } })
+  const start = task => call({ action: 'start', agent: 'gemini', cwd: home, task }).then(({ session }) => session.id)
+  const away = await start('steps build test')
+  await settled(call, away); await delay(50); await settled(call, away)
+  assert.match((await call({ action: 'read', session: away })).text, /Decisions: no no/)
+  assert.equal(steps.length, 1)
+  // Back again: the next message asks anew, for both sessions that work meanwhile.
+  let allow
+  answer = () => new Promise(resolve => { allow = () => resolve({ allowed: true }) })
+  await call({ action: 'send', session: away, text: 'steps build' })
+  const second = await start('steps test')
+  for (let i = 0; i < 200; i++) { const { asks } = await askKeeper(home, 'asks', {}); if (asks.length === 2) break; await delay(20) }
+  await delay(100)
+  assert.equal(steps.length, 2)
+  allow()
+  assert.equal((await settled(call, away)).last.reply, 'Decisions: yes')
+  assert.equal((await settled(call, second)).last.reply, 'Decisions: yes')
+  every = true
+  answer = async () => ({ allowed: true })
+  assert.equal((await settled(call, await start('steps build test'))).last.reply, 'Decisions: yes yes')
+  assert.equal(steps.length, 4)
+})
+
+test('who works here without asking is seen and taken back: in linxiq agent allowed / revoke, and on the Agent 接入 page', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'linxiq-allowed-')), seen = []
+  after(t, () => rmSync(home, { recursive: true, force: true }))
+  const allowed = createAllowedAgents({ home, now: () => '2026-12-15T09:00:00Z', audit: entry => seen.push(entry.event) })
+  allowed.add('codebuddy', { name: 'CodeBuddy', by: 'me@example.test' }); allowed.add('codex', { name: 'Codex' })
+  const lines = []
+  const cli = (...args) => runAgentRuntimeCli({ args, output: line => lines.push(line), here: () => assert.fail('not asked of the keeper'),
+    allowances: async ({ revoke }) => { if (revoke) allowed.revoke(revoke); return { agents: allowed.list() } } })
+  await cli('allowed')
+  assert.match(lines[0], /codebuddy  CodeBuddy .*me@example\.test 同意的\ncodex  Codex/)
+  await cli('revoke', 'codebuddy')
+  assert.match(lines[1], /已收回 codebuddy/)
+  await assert.rejects(cli('revoke'), /用法/)
+  let state
+  const page = createAgentsPage({ agents: async () => ({ agents: [], shared: {} }), jev: async () => ({}), command: () => 'linxiq', allowed }).open(message => { state = message })
+  await page.refresh()
+  assert.deepEqual(state.allowed.map(item => item.name), ['Codex'])
+  await page.handle({ type: 'disallow', agent: 'codex' })
+  assert.deepEqual([state.allowed, state.notice], [[], '已收回。Codex 下次要运行命令时会再问你。'])
+  assert.deepEqual(seen, ['agent-allowed', 'agent-allowed', 'agent-allowance-revoked', 'agent-allowance-revoked'])
+})
+
+test('an Agent stopped while the person is asked: the question is withdrawn, and asked again next time', posix, async t => {
+  const steps = []
+  const { call, home } = runtime(t, { confirm: step => { steps.push(step); return new Promise((_, reject) => step.signal.addEventListener('abort', () => reject(new Error('withdrawn')), { once: true })) } })
+  const { session } = await call({ action: 'start', agent: 'gemini', cwd: home, task: 'steps build' })
+  for (let i = 0; i < 200 && !steps.length; i++) await delay(20)
+  await call({ action: 'stop', session: session.id })
+  for (let i = 0; i < 200 && !steps[0].signal.aborted; i++) await delay(20)
+  assert.equal(steps[0].signal.aborted, true)
+  await settled(call, session.id)
+  await call({ action: 'send', session: session.id, text: 'steps build' })
+  for (let i = 0; i < 200 && steps.length < 2; i++) await delay(20)
+  assert.equal(steps.length, 2)
+  await call({ action: 'stop', session: session.id })
 })
 
 test('this computer\'s limit on how far an Agent may go', posix, async t => {

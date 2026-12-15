@@ -3,8 +3,8 @@
  * and skill in each (agent-setup.js), the setup for an Agent not listed, the words that have an AI set itself up,
  * and Jev 增强 (agent-jev.js). Everything is done on the person's click.
  *
- *   state   { agents, shared, config, prompt, jev, busy?, notice?, error? }
- *   actions { type: 'refresh' } | { type: 'setup', id? } | { type: 'remove', id } | { type: 'shared' }
+ *   state   { agents, shared, config, prompt, jev, allowed: [{ agent, name, at }], busy?, notice?, error? }
+ *   actions { type: 'refresh' } | { type: 'setup', id? } | { type: 'remove', id } | { type: 'shared' } | { type: 'disallow', agent }
  *           | { type: 'jev', op: 'on' | 'off' | 'auto' | 'test' | 'key' | 'clearKey' | 'proxy', key?, mode?, url? }
  */
 import { checkProblem } from './agent-jev.js'
@@ -23,9 +23,10 @@ export function setupPrompt(command) {
 
 /**
  * @param {{ agents: (args: object) => Promise<object>, jev: (args: object) => Promise<object>, command: () => string,
+ *   allowed?: { list(): object[], revoke(agent: string): void },   the Agents that work here without asking (agent-runtime/allowed.js)
  *   log?: (line: string) => void }} options
  */
-export function createAgentsPage({ agents, jev, command, log = () => {} }) {
+export function createAgentsPage({ agents, jev, command, allowed, log = () => {} }) {
   let busy = null, notice, error
 
   function open(send) {
@@ -34,7 +35,7 @@ export function createAgentsPage({ agents, jev, command, log = () => {} }) {
     async function refresh() {
       try {
         const [list, config, jevState] = await Promise.all([agents({ op: 'list' }), agents({ op: 'config' }), jev({ op: 'status' })])
-        data = { agents: list.agents, shared: list.shared, skill: Boolean(list.skill), config, prompt: setupPrompt(command()), jev: jevState }
+        data = { agents: list.agents, shared: list.shared, skill: Boolean(list.skill), config, prompt: setupPrompt(command()), jev: jevState, allowed: allowed?.list() ?? [] }
         publish()
       } catch (problem) {
         log(`agents page: ${problem.message}`)
@@ -60,6 +61,10 @@ export function createAgentsPage({ agents, jev, command, log = () => {} }) {
         })
       }
       if (m?.type === 'remove' && m.id) return run(`正在移除 ${nameOf(m.id)} 里的灵栖…`, () => agents({ op: 'remove', id: m.id }), () => `已从 ${nameOf(m.id)} 移除灵栖的 MCP 服务和 skill。`)
+      if (m?.type === 'disallow' && m.agent) {
+        const name = data.allowed?.find(item => item.agent === m.agent)?.name ?? m.agent
+        return run('正在收回…', async () => allowed.revoke(m.agent), () => `已收回。${name} 下次要运行命令时会再问你。`)
+      }
       if (m?.type === 'shared') return run('正在安装通用 skill…', () => agents({ op: 'shared' }), () => '通用 skill 已装到 ~/.agents/skills/linxiq。')
       if (m?.type === 'jev') {
         const op = m.op

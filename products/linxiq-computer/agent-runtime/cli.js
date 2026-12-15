@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util'
 import { sessionAt, sessionName } from './remote.js'
 import { transcript } from './transcript.js'
 
-export const AGENT_RUNTIME_COMMANDS = ['run', 'sessions', 'read', 'send', 'wait', 'stop', 'close', 'answer']
+export const AGENT_RUNTIME_COMMANDS = ['run', 'sessions', 'read', 'send', 'wait', 'stop', 'close', 'answer', 'allowed', 'revoke']
 export const AGENT_RUNTIME_USAGE = `  agent run <agent> "<任务>" [--cwd <目录>] [--access read|ask|edit|full] [--model <名称>] [--effort <档位>] [--title <名称>]
             [--image <文件>]... [--resume <对话>] [--detach] [--on <电脑>]
                                          让本机的另一个 Agent 干活，显示过程，直到做完；--detach：开工后马上返回会话编号；
@@ -18,13 +18,15 @@ export const AGENT_RUNTIME_USAGE = `  agent run <agent> "<任务>" [--cwd <目�
   agent read <会话> [--thoughts]          看它做了什么
   agent sessions [--agent <agent>] [--history] [--on <电脑>]   灵栖启动的会话；--history：那个 Agent 自己以前的对话（run --resume 可接着聊）
   agent stop | close <会话>               打断当前这一轮；关闭会话
-  agent answer <会话> <请求> --reject [--reason <话>] | --values <json>    拒绝一步，或回答它的提问（允许只能由本人在网页上点）`
+  agent answer <会话> <请求> --reject [--reason <话>] | --values <json>    拒绝一步，或回答它的提问（允许只能由本人在网页上点）
+  agent allowed                          你允许过哪些 Agent 在这台电脑上自己运行命令（每个只在第一次问你）
+  agent revoke <agent>                   收回：它下次要运行命令时再问你`
 
 const STR = { type: 'string' }, YES = { type: 'boolean' }
 const OPTIONS = {
   run: { cwd: STR, access: STR, model: STR, effort: STR, title: STR, resume: STR, image: { ...STR, multiple: true }, detach: YES, on: STR },
   sessions: { agent: STR, history: YES, on: STR }, read: { thoughts: YES, since: STR }, send: { queue: YES, image: { ...STR, multiple: true } },
-  wait: { after: STR }, stop: {}, close: {}, answer: { reject: YES, reason: STR, values: STR },
+  wait: { after: STR }, stop: {}, close: {}, answer: { reject: YES, reason: STR, values: STR }, allowed: {}, revoke: {},
 }
 const STATE = { starting: '正在启动', running: '正在干活', waiting: '等答复', idle: '这一轮做完了', failed: '启动失败', closed: '已关闭' }
 const SHOWN = { task: '▶ ', steer: '▶ (插话) ', text: '', thought: '· ', tool: '  ', plan: '计划\n', ask: '？请求：', answer: '  答复：', end: '■ ', note: '  ' }
@@ -73,9 +75,9 @@ async function follow(call, session, output, since = 0) {
 
 /**
  * @returns the exit code. `here(params)` is one request to linxiq on this computer; `elsewhere(computer)` resolves the same
- * for another one, asked as the Agent `as`.
+ * for another one, asked as the Agent `as`. `allowances({ revoke? })`: who works here without asking (allowed.js).
  */
-export async function runAgentRuntimeCli({ args, here, elsewhere, as, output = console.log, cwd = process.cwd() }) {
+export async function runAgentRuntimeCli({ args, here, elsewhere, allowances, as, output = console.log, cwd = process.cwd() }) {
   const [command, ...rest] = args
   const { values: flags, positionals } = parseArgs({ args: rest, options: { ...OPTIONS[command], json: YES, as: STR }, allowPositionals: true })
   const [given, ...others] = positionals, words = others.join(' ')
@@ -86,6 +88,14 @@ export async function runAgentRuntimeCli({ args, here, elsewhere, as, output = c
   const usage = text => { throw new Error(`用法：linxiq agent ${text}`) }
   const show = info => output(flags.json ? JSON.stringify(info, null, 2) : outcome(info, on))
 
+  if (command === 'allowed' || command === 'revoke') {
+    if (command === 'revoke' && !given) usage('revoke <agent>')
+    const { agents } = await allowances(command === 'revoke' ? { revoke: given } : {})
+    if (flags.json) output(JSON.stringify(agents, null, 2))
+    else output([...(command === 'revoke' ? [`已收回 ${given}：它下次要运行命令时会再问你`] : []),
+      agents.map(item => `${item.agent}  ${item.name ?? ''}  ${item.at} 起${item.by ? `，${item.by} 同意的` : ''}`).join('\n') || '没有 Agent 可以自己运行命令；第一次要运行时会发邮件问你'].join('\n'))
+    return 0
+  }
   if (command === 'sessions') {
     const { sessions, history } = await call({ action: 'sessions', agent: flags.agent, history: flags.history })
     if (flags.json) output(JSON.stringify(sessions ?? history, null, 2))

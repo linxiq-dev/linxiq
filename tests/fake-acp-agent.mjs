@@ -3,6 +3,7 @@
  * An Agent speaking ACP for the tests of agent-runtime/: it does what its prompt says, without a model.
  *
  *   say <words>   answers them, a word at a time          tools     runs a tool, then answers
+ *   steps <step>…  asks for each: look (a search), tool (through another tool), or a command
  *   permit strict  the same, and ends its turn when refused (as Codex does)
  *   slow          works until stopped or told something   permit    asks to run a command, and answers what was decided
  *   ask           asks a question with a form             crash     ends its process in the middle
@@ -75,6 +76,20 @@ async function work(sessionId, session, words) {
     if (reply.stopReason) return reply
     if (rest[0] === 'strict' && reply.outcome.optionId === 'no') return { stopReason: 'cancelled' }
     await say(sessionId, `Decision: ${reply.outcome.optionId ?? reply.outcome.outcome}`)
+  } else if (verb === 'steps') {
+    // Several steps, as CodeBuddy asks: the request names the call by its id alone, what it is was told before.
+    const said = []
+    for (const [index, what] of rest.entries()) {
+      const toolCallId = `${sessionId}-${session.told.length}-${index}`
+      const call = { look: { title: 'Find `*.md`', kind: 'search', rawInput: { pattern: '*.md' } }, tool: { title: 'DeferExecuteTool', kind: 'other', rawInput: { toolName: 'mcp__linxiq__link_devices' } } }[what] ??
+        { title: `Run ${what}`, kind: 'execute', rawInput: { command: what } }
+      update(sessionId, { sessionUpdate: 'tool_call', toolCallId, title: call.title, kind: call.kind, status: 'pending' })
+      const reply = await Promise.race([cancelled, request('session/request_permission', { sessionId, toolCall: { toolCallId, rawInput: call.rawInput },
+        options: [{ optionId: 'always', kind: 'allow_always' }, { optionId: 'yes', kind: 'allow_once' }, { optionId: 'no', kind: 'reject_once' }] })])
+      if (reply.stopReason) return reply
+      said.push(reply.outcome.optionId ?? reply.outcome.outcome)
+    }
+    await say(sessionId, `Decisions: ${said.join(' ')}`)
   } else if (verb === 'ask') {
     const reply = await request('elicitation/create', { mode: 'form', sessionId, message: 'Which colour?', requestedSchema: { type: 'object', properties: { colour: { type: 'string', enum: ['red', 'blue'] } }, required: ['colour'] } })
     await say(sessionId, `Answer: ${reply.action} ${reply.content?.colour ?? ''}`.trim())

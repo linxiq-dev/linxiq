@@ -31,7 +31,8 @@ export const AGENTS = [
 
 /**
  * What an Agent run by linxiq may do on its own, least first. `request` is what becomes of a step it asks about: refused,
- * asked of the person, or allowed.
+ * asked of the person (once for each Agent on a computer; each step with `ask`), or allowed. Steps that only look are
+ * never asked about.
  */
 export const ACCESS = {
   read: { name: '只看', request: 'reject' },

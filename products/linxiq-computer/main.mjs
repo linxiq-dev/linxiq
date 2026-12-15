@@ -172,6 +172,7 @@ import { installedAppVersion, localProblems } from './problems.js'
 import { runMcpHub } from './mcp-hub.js'
 import { agentLinkProxy, createAgentLinks, isNotPassedOn } from './agent-links.js'
 import { createAgentRuntime } from './agent-runtime/client.js'
+import { createAllowedAgents } from './agent-runtime/allowed.js'
 import { askElsewhere, computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
 import { AGENT_RUNTIME_COMMANDS, AGENT_RUNTIME_USAGE, runAgentRuntimeCli } from './agent-runtime/cli.js'
 import driverPackage from './computer/driver-deps/package.json' with { type: 'json' }
@@ -222,7 +223,8 @@ function reachServer(server) {
 }
 // Every credential this process refreshes is signed with this computer's hardware key (device-continuity.js), also
 // in an Agent's runtime: a credential copied off this computer does not refresh anywhere else.
-setRefreshProver(createRefreshProver(baseHome))
+setRefreshProver(createRefreshProver(baseHome, process.platform === 'win32' && !SERVICE && agentName
+  ? { through: credential => requestControl('refreshProof', credential, baseHome, 8000) } : {}))
 // Keep the user's decision config environment before switching driver state to this runtime's home. A runtime that
 // `daemon` starts inherits the switched DSH_HOME, so the person's own is handed on in LINXIQ_PERSON_DSH_HOME.
 if (process.env.LINXIQ_PERSON_DSH_HOME === undefined) process.env.LINXIQ_PERSON_DSH_HOME = process.env.DSH_HOME ?? ''
@@ -1171,7 +1173,8 @@ async function start() {
   // The Agents linxiq runs on this computer for another Agent, a script or a workbench (agent-runtime/): kept by a process
   // of their own, as the person (a service install starts it in their session, with their sign-ins; it ends with linxiq there).
   const keeperFile = join(dirname(process.argv[1]), 'linxiq-agent-keeper.mjs')
-  const agentRuntime = !existsSync(keeperFile) ? null : createAgentRuntime({ version: VERSION, keeperFile,
+  const allowedAgents = createAllowedAgents({ home, audit: entry => control.audit(entry) })
+  const agentRuntime = !existsSync(keeperFile) ? null : createAgentRuntime({ version: VERSION, keeperFile, allowed: allowedAgents, each: () => devicePolicy.value('command.each') === 'confirm',
     home: !SERVICE ? baseHome : () => {
       const person = desktopSession()?.localAppData
       if (!person) throw Object.assign(new Error('现在没有人登录这台 Windows，不能启动 Agent'), { code: 'NO_PERSON' })
@@ -1180,7 +1183,7 @@ async function start() {
     ...(SERVICE ? { launch: personal => desktopSpawn(process.execPath, [keeperFile, personal], { stdio: 'ignore', detached: true, person: true }).on('error', error => console.warn(`agents: ${error.message}`)) } : {}),
     limit: () => settings.agentRuntime?.limit, device: settings.name || defaultName(), log: line => console.log(line), confirm: step => confirmStep(step) })
   const control = new OwnerControl({ home, version: VERSION, settings, writeSettings, runtime: () => runtime, screens: connectors.screens, views: () => screenHost.views(), inputLock,
-    problems: localProblems, installDrivers: installDriversHere, ...(agentLinks ? { agentLink: agentLinks.handle } : {}), ...(agentRuntime ? { agentRuntime: agentRuntime.handle } : {}),
+    problems: localProblems, installDrivers: installDriversHere, ...(agentLinks ? { agentLink: agentLinks.handle } : {}), ...(agentRuntime ? { agentRuntime: agentRuntime.handle, allowedAgents } : {}), refreshProof: createRefreshProver(home),
     authorizeSwitches: patch => changeToolPermissions(patch),
     onSwitches(switches) { connectors.switches(switches); if (!switches.files) screenHost.restrictOrganizationFiles() },
     secureDesktop: secureSwitch, ...(sessions ? { publicPipe: SESSION_CONTROL_PIPE } : {}), onCloseDesktopViews: reason => {
@@ -2706,7 +2709,7 @@ async function start() {
     agentSetup: params => asThePerson('agents', { ...(params ?? {}), op: params?.op ?? 'list' }, agentsOperation),
     jev: params => asThePerson('jev', { ...(params ?? {}), op: params?.op ?? 'status' }, jevOperation),
   }
-  agentsPage = createAgentsPage({ agents: args => control.agentSetup.agentSetup(args), jev: args => control.agentSetup.jev(args),
+  agentsPage = createAgentsPage({ agents: args => control.agentSetup.agentSetup(args), jev: args => control.agentSetup.jev(args), ...(agentRuntime ? { allowed: allowedAgents } : {}),
     command: linxiqCommand, log: line => console.log(line) })
   if (!SERVICE && !LAB) writeShim()
   // The skill copies linxiq installed follow this version; Jev comes on by itself with a key that works.
@@ -2972,6 +2975,13 @@ function installDriversHere() {
 
 async function status() {
   const settings = readSettings()
+  // An Agent (--as) has a sign-in of its own and no device: the computer is told by the linxiq that runs here.
+  if (agentName) {
+    const here = await requestControl('status', {}, baseHome, 3000).catch(() => null)
+    console.log(JSON.stringify({ agent: agentName, controller: settings?.controller ?? `not signed in (linxiq connect --as ${agentName})`,
+      computer: here ? { name: here.name, server: here.server ?? null, version: here.version, online: here.online } : 'linxiq is not running here (an Agent does not need it to reach other computers)', home }, null, 2))
+    return
+  }
   const store = settings?.server ? identities(settings) : null
   const identity = store && existsSync(join(store.directory, 'device.json')) ? await store.loadOrCreate(settings.name) : null
   const installed = managedDeviceDrivers()
@@ -3291,6 +3301,7 @@ async function agentCommand() {
     let link
     try {
       process.exitCode = await runAgentRuntimeCli({ args: process.argv.slice(3), as: agentName, here,
+        allowances: async params => await requestControl('allowedAgents', params, baseHome, 10_000) ?? Promise.reject(new Error('这台电脑上的灵栖没有在运行')),
         async elsewhere(name) {
           link ??= await controller()
           const device = await computerNamed(name, { resolve: wanted => link.resolve(wanted), devices: () => link.devices(),

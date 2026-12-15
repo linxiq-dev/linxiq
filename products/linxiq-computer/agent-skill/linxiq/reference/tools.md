@@ -187,7 +187,7 @@ computer has, and the most `access` allowed there. `{ action: "start", agent, de
 effort?, resume?, images? }` — a new session, on this computer unless `device` names another (it needs commands switched
 on there); `cwd` and `images` are paths on that computer, `~` its person's home. A session on another computer is named
 `<computer>/<id>`: give it as it is. The Agent works on when the connection or linxiq there is interrupted; `access`: `read` looks only, `ask` asks the person before every change, `edit` (default) changes files in `cwd`
-and asks for the rest, `full` does everything (only where the person set that). `resume` goes on with an earlier
+and may do the rest once the person allowed that Agent to work by itself on that computer (one email, the first time; they take it back in 设置 → Agent 接入), `full` does everything (only where the person set that). `resume` goes on with an earlier
 conversation of that Agent (`{ action: "sessions", agent, device?, history: true }` lists them; not every Agent does).
 `{ action: "send", session, text, queue? }` → `steered` (into the running turn), `queued` (after it) or `started`.
 `{ action: "wait", session, after?, wait_ms? }` — until its turn ends or it asks something; `after` is the `signal` already

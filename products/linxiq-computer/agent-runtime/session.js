@@ -16,6 +16,8 @@ import { agentError, connectAgent, failure } from './connection.js'
 /** A stop the Agent does not act on: its process ends. */
 const STOP_MS = 15_000
 const STEER = '_session/steering'
+/** Steps that change nothing (ACP's kinds of tools): no one is asked about them. */
+const LOOKS = new Set(['read', 'search', 'think'])
 const text = value => [{ type: 'text', text: value }]
 const firstLine = value => value.trim().split('\n')[0].slice(0, 80)
 
@@ -181,6 +183,7 @@ export class AgentSession {
       this.turn.messageId = update.messageId
     }
     if (kind === 'agent_message_chunk' || kind === 'tool_call') this.turn.said = kind
+    if ((kind === 'tool_call' || kind === 'tool_call_update') && update.toolCallId) this.turn.calls.set(update.toolCallId, told(this.turn.calls.get(update.toolCallId), update))
   }
 
   /**
@@ -211,7 +214,7 @@ export class AgentSession {
 
   #turn(prompt, words) {
     const { record } = this
-    this.turn = { n: ++record.turns, reply: '', startedAt: this.now() }
+    this.turn = { n: ++record.turns, reply: '', startedAt: this.now(), calls: new Map() }
     record.title ||= firstLine(words)
     delete record.error
     this.#note('turn', { n: this.turn.n, text: words })
@@ -276,7 +279,12 @@ export class AgentSession {
       const option = options.find(item => item.kind === `${kind}_once`) ?? options.find(item => item.kind === `${kind}_always`)
       return { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } }
     }
-    const { title, details } = stepText(toolCall)
+    // A request may name the call only by its id (CodeBuddy): what the Agent said of it before goes with it.
+    const call = told(this.turn?.calls.get(toolCall.toolCallId), toolCall), { title, details } = stepText(call)
+    if (LOOKS.has(call.kind)) {
+      this.#note('answered', { title, decision: 'allow', by: 'it only looks' })
+      return choose('allow')
+    }
     const rule = ACCESS[this.record.access].request
     if (rule !== 'person') {
       this.#note('answered', { title, decision: rule, by: `access ${this.record.access}` })
@@ -347,12 +355,17 @@ export class AgentSession {
 /** A step the Agent asks about, in words: what it is, and the command, the files or the rest of it. */
 export function stepText({ title, kind, rawInput, content = [], locations = [] }) {
   const command = rawInput?.command ?? rawInput?.cmd ?? rawInput?.CommandLine
+  // A tool called through another one (CodeBuddy's DeferExecuteTool): the tool it is about.
+  if (typeof rawInput?.toolName === 'string') title = rawInput.toolName
   const line = Array.isArray(command) ? command.join(' ') : typeof command === 'string' ? command : undefined
   const files = [...new Set([...(content ?? []).filter(item => item.type === 'diff').map(item => item.path), ...(locations ?? []).map(item => item.path)].filter(Boolean))]
   const words = (content ?? []).flatMap(item => item.type === 'content' && item.content?.type === 'text' ? [item.content.text] : [])
   const details = [...(line ? [line] : []), ...files.slice(0, 5), ...words].map(item => item.slice(0, 1000))
   return { title: firstLine(title || line || kind || 'a step'), details: details.filter(item => item !== title).slice(0, 8) }
 }
+
+/** What an Agent told of a tool call, put together: an update names only what is new. */
+const told = (before = {}, update) => ({ ...before, ...Object.fromEntries(['title', 'kind', 'rawInput', 'content', 'locations'].filter(key => update[key] !== undefined && update[key] !== null).map(key => [key, update[key]])) })
 
 function fieldText({ title, description, type, enum: values, oneOf, anyOf, items }) {
   const choices = values ?? (oneOf ?? anyOf ?? items?.anyOf ?? items?.oneOf)?.map(item => item.const) ?? items?.enum

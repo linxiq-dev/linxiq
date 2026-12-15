@@ -62,8 +62,8 @@ export function hudLook(settings) {
 
 export class OwnerControl {
   /** @param {{ home: string, version: string, settings: object, writeSettings: (s: object) => void, runtime: () => any, screens?: any }} options */
-  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink, agentRuntime }) {
-    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink, agentRuntime })
+  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink, agentRuntime, allowedAgents, refreshProof }) {
+    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink, agentRuntime, allowedAgents, refreshProof })
     this.paused = settings.paused === true
     this.activity = new Map()  // peer device ID → { name, at, tool, action, calls }
     this.blocked = new Map()   // peer device ID → { name, until }
@@ -282,6 +282,21 @@ export class OwnerControl {
       const result = await this.agentRuntime(params, signal)
       if (['start', 'stop', 'close'].includes(params.action)) this.audit({ at: new Date().toISOString(), event: `agent-${params.action}`, agent: result.session?.agent, session: result.session?.id, ...(params.by ? { by: String(params.by).slice(0, 64) } : {}) })
       return result
+    }
+    // The Agents the person lets work here without asking about each step (agent-runtime/allowed.js); giving it is the
+    // person's answer on the web alone, so from here it can only be seen and taken back.
+    if (method === 'allowedAgents') {
+      if (!this.allowedAgents) throw new Error('This linxiq does not run Agents')
+      if (params.revoke !== undefined) this.allowedAgents.revoke(String(params.revoke))
+      return { agents: this.allowedAgents.list() }
+    }
+    // An Agent's sign-in on this computer, refreshed (device-continuity.js): signed with this computer's key, which in a
+    // service install only linxiq itself can use. Only such a refresh is signed, and only for this computer's Server.
+    if (method === 'refreshProof') {
+      const { serverUrl, deviceId, refreshToken } = params ?? {}
+      if (!this.settings.server || new URL(String(serverUrl)).origin !== new URL(this.settings.server).origin || !/^[a-f\d-]{36}$/i.test(deviceId) ||
+        typeof refreshToken !== 'string' || refreshToken.length > 4096) throw new Error('Not a sign-in of this computer')
+      return await this.refreshProof?.({ serverUrl, deviceId, refreshToken }) ?? null
     }
     // The tray's 安装桌面驱动: the same installation as `linxiq drivers`, started when the person clicks it.
     if (method === 'installDrivers') {

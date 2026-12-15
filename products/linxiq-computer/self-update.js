@@ -119,6 +119,12 @@ const MAC_SCRIPT = `#!/bin/sh
 # ($2 empty) it only stops linxiq and opens it again: an app swapped on disk while the old one kept running.
 # Nothing is swapped while any of linxiq's own processes still runs (TERM, then KILL); its log goes to $4.
 app=$1 staged=$2 old=$3 log=$4
+# linxiq itself starts this, and macOS's pgrep and pkill leave out every process they descend from: run as its child it
+# would find no linxiq to stop, and swap the app under one that goes on running. So it goes on apart, as nobody's child.
+if [ -z "$LINXIQ_UPDATE_APART" ]; then
+  LINXIQ_UPDATE_APART=1 /bin/sh "$0" "$@" </dev/null >/dev/null 2>&1 &
+  exit 0
+fi
 wait=\${LINXIQ_UPDATE_WAIT:-20} started=\${LINXIQ_UPDATE_START_WAIT:-30}
 open=\${LINXIQ_UPDATE_OPEN:-/usr/bin/open}
 say() { [ -n "$log" ] && echo "$(/bin/date '+%Y-%m-%dT%H:%M:%S') $*" >> "$log"; }

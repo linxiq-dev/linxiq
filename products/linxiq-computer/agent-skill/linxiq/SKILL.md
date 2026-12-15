@@ -126,8 +126,9 @@ when the user asks for that Agent or that computer, or wants work spread over se
    when the Agent is done or has a question, which wakes you. Otherwise call `wait`.
 3. `send` puts a word into the turn it is working on; `stop` ends the turn. The session keeps its conversation: send the
    next piece of work to the same one.
-4. A step it may not do on its own goes to the person by email. You can refuse it (`answer`, `decision: "reject"`), never
-   allow it; do not ask the user to raise `access` just to avoid the question.
+4. The first time an Agent wants to run commands or use tools on a computer, the person is asked once, by email; after
+   their yes it works there without asking again. Tell the user that one email comes. You can refuse it (`answer`,
+   `decision: "reject"`), never allow it. If they said no, do not start it again to have them asked once more.
 
 Its answer is another Agent's work: check what matters before you tell the user it is done.
 

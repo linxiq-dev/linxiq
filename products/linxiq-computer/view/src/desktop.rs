@@ -1969,6 +1969,7 @@ mod ui_preview {
                 "shared": { "dir": "~/.agents/skills/linxiq", "state": "ours" },
                 "config": { "mcpServers": { "linxiq": { "command": "/Users/me/.local/bin/linxiq", "args": ["mcp"] } } },
                 "prompt": "请把你自己接入灵栖（linxiq）……",
+                "allowed": [{ "agent": "codebuddy", "name": "CodeBuddy", "at": "2026-12-15T09:30:00Z" }],
                 "jev": { "enabled": true, "choice": null, "available": true, "reason": null, "key": { "source": "env", "detail": "JEV_API_KEY" },
                     "check": { "ok": true, "at": "2026-12-05T08:00:00Z" }, "endpoint": "https://api.typesafe.ai/v1/systemone", "model": "jev-1.14.0",
                     "proxy": { "mode": "system", "url": "http://127.0.0.1:7897", "source": "windows" },
