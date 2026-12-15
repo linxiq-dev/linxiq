@@ -150,13 +150,15 @@ export function wheelSteps(amount, rng = Math.random) {
 
 /**
  * The pace for a page when the call names none: fast on this computer and the local network (a page you made, a
- * router, an internal tool: nothing there watches for bots), human anywhere else.
+ * router, an internal tool: nothing there watches for bots) and on linxiq's own addresses (the account's services are
+ * apps of its own computers), human anywhere else.
  */
 export function paceFor(url) {
   let host
   try { host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '') } catch { return 'human' }
   if (!host) return 'fast'
   if (host === 'localhost' || /\.(localhost|local|test|internal|lan|home\.arpa)$/.test(host) || host === '::1' || host === '0.0.0.0') return 'fast'
+  if (/(^|\.)linxiq\.(com|cn)$/.test(host)) return 'fast'
   const ip = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host)
   if (ip) {
     const [a, b] = [Number(ip[1]), Number(ip[2])]
