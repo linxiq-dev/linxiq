@@ -131,8 +131,12 @@ impl Plugins {
     fn needs_confirmation(&self, (action, params): &Action) -> bool {
         match *action {
             "remove" | "rollback" => true,
+            // A newer version of the same publisher keeps everything: one click.
             "installCatalog" => {
-                find(&self.state["status"]["plugins"], text(params, "id")).is_some()
+                let id = text(params, "id");
+                find(&self.state["status"]["plugins"], id).is_some()
+                    && find(&self.state["catalog"]["items"], id)
+                        .is_none_or(|item| item["update"] != true)
             }
             _ => false,
         }
@@ -417,7 +421,13 @@ impl Plugins {
         }
 
         let catalog = array(&state["catalog"]["items"]);
-        let choices: Vec<_> = catalog.iter().filter(|p| p["installed"] != true).collect();
+        if let Some(notice) = state["catalog"]["notice"].as_str() {
+            ui.weak(notice);
+        }
+        let choices: Vec<_> = catalog
+            .iter()
+            .filter(|p| p["installed"] != true && p["update"] != true)
+            .collect();
         if !choices.is_empty() {
             panel::section(ui, "可用插件");
             for item in choices {
@@ -469,7 +479,7 @@ impl Plugins {
         if array(plugins).is_empty() {
             panel::card(ui, false, |ui| {
                 ui.strong("还没有安装插件");
-                ui.weak("安装并启用插件后，账号下经 OAuth 授权的 Agent 即可直接使用，插件选项可在对应插件的「设置」中配置。");
+                ui.weak("安装并启用后，账号里允许「使用插件」的 Agent 就能用它。在插件的「设置」里选择它能用哪些内容。");
             });
         }
 
@@ -478,11 +488,13 @@ impl Plugins {
             let ready = item["state"] == "ready" && online;
             let enabled = item["enabled"] == true;
             let has_settings = item["settings"] == true;
+            let newer = find(&state["catalog"]["items"], id).filter(|offer| offer["update"] == true);
             ui.push_id(("installed", id), |ui| {
                 panel::card(ui, false, |ui| {
                     ui.horizontal(|ui| {
                         plugin_tile(ui, title(item));
-                        let right_reserve = if enabled && has_settings { 160.0 } else { 100.0 };
+                        let right_reserve = if enabled && has_settings { 160.0 } else { 100.0 }
+                            + if newer.is_some() { 64.0 } else { 0.0 };
                         let w = (ui.available_width() - right_reserve).max(110.0);
                         ui.allocate_ui_with_layout(
                             egui::vec2(w, 44.0),
@@ -499,6 +511,13 @@ impl Plugins {
                                         _ => ("已停用", Tone::Neutral),
                                     };
                                     panel::chip(ui, msg, tone);
+                                    if let Some(offer) = newer {
+                                        panel::chip(
+                                            ui,
+                                            &format!("有新版 v{}", text(offer, "version")),
+                                            Tone::Accent,
+                                        );
+                                    }
                                 });
                             },
                         );
@@ -521,6 +540,12 @@ impl Plugins {
                                 }
                             } else if panel::action(ui, "启用", true, can_act).clicked() {
                                 action = Some(("enable", json!({"id": id})));
+                            }
+                            if newer.is_some()
+                                && panel::link_action(ui, "更新", ActionTone::Primary, can_act)
+                                    .clicked()
+                            {
+                                action = Some(("installCatalog", json!({"id": id})));
                             }
                         });
                     });
@@ -551,7 +576,12 @@ impl Plugins {
                         }
                     });
                     if open {
+                        let log = state["logs"][id].as_str();
                         ui.horizontal_wrapped(|ui| {
+                            let label = if log.is_some() { "刷新日志" } else { "运行日志" };
+                            if panel::link_action(ui, label, ActionTone::Secondary, !busy).clicked() {
+                                action = Some(("logs", json!({"id": id})));
+                            }
                             if item["canRollback"] == true
                                 && panel::link_action(
                                     ui,
@@ -569,6 +599,9 @@ impl Plugins {
                                 action = Some(("remove", json!({"id": id})));
                             }
                         });
+                        if let Some(log) = log {
+                            draw_log(ui, log);
+                        }
                     }
                 });
             });
@@ -602,7 +635,7 @@ impl Plugins {
                     find(&self.state["catalog"]["items"], id).map_or("", |p| text(p, "version"));
                 (
                     "切换插件版本",
-                    format!("「{plugin}」将由 v{before} 切换到 v{after}，切换后插件会停用。"),
+                    format!("「{plugin}」将由 v{before} 切换到 v{after}。如果不是同一个发布者，插件会先停用，原来的设置和授权也会清除。"),
                 )
             }
             "remove" => (
@@ -846,6 +879,27 @@ fn draw_settings_item(
     action
 }
 
+/// The newest lines a plugin wrote, kept on this computer only.
+fn draw_log(ui: &mut Ui, log: &str) {
+    if log.is_empty() {
+        ui.weak("还没有记录。");
+        return;
+    }
+    ui.weak("只保存在这台电脑上，不会发给 Agent。");
+    egui::ScrollArea::both()
+        .id_salt("plugin-log")
+        .max_height(200.0)
+        .auto_shrink([false, true])
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(log).monospace().size(11.5))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(true),
+            );
+        });
+}
+
 fn heading(ui: &mut Ui, item: &Value) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(title(item)).strong().size(17.0));
@@ -885,9 +939,6 @@ impl Plugins {
                     "events": ["message.received"]
                 }],
                 "targets": [],
-                "rules": [],
-                "grants": [],
-                "pending": [],
                 "diagnostics": {}
             },
             "catalog": {
@@ -902,8 +953,8 @@ impl Plugins {
             },
             "peers": {
                 "items": [
-                    {"id": "agent-1", "name": "HOME-PC 上的 Antigravity"},
-                    {"id": "agent-2", "name": "HOME-PC 上的 Codex"}
+                    {"id": "agent-1", "name": "DESK-PC 上的 Antigravity"},
+                    {"id": "agent-2", "name": "DESK-PC 上的 Codex"}
                 ]
             },
             "settings": {
@@ -945,10 +996,16 @@ impl Plugins {
                                 "value": "peer:agent-1",
                                 "options": [
                                     {"value": "", "label": "不自动转发"},
-                                    {"value": "peer:agent-1", "label": "HOME-PC 上的 Antigravity"},
-                                    {"value": "peer:agent-2", "label": "HOME-PC 上的 Codex"}
+                                    {"value": "peer:agent-1", "label": "DESK-PC 上的 Antigravity"},
+                                    {"value": "peer:agent-2", "label": "DESK-PC 上的 Codex"}
                                 ]
                             }]
+                        },
+                        {
+                            "id": "writers",
+                            "title": "可以执行写操作的 Agent",
+                            "description": "同意过一次就一直有效。插件标明每次都要确认的操作不在此列，仍会每次问你。",
+                            "items": [{"kind": "button", "key": "agent-2", "action": "linxiq:revoke", "label": "DESK-PC 上的 Codex", "description": "2026-12-14 同意", "badge": "收回", "tone": "destructive"}]
                         }
                     ]
                 }
@@ -959,7 +1016,14 @@ impl Plugins {
                 self.state["status"]["plugins"] = json!([]);
                 self.state["catalog"]["items"][0]["installed"] = json!(false);
             }
-            "connect" | "grant" | "settings" | "events" => {
+            "update" => {
+                self.state["catalog"]["items"][0]["version"] = json!("1.7.0");
+                self.state["catalog"]["items"][0]["installed"] = json!(false);
+                self.state["catalog"]["items"][0]["update"] = json!(true);
+                self.state["logs"] = json!({"connector": "2026-12-14 16:00:00 [灵栖] 启动 v1.6.0\n2026-12-14 16:00:00 [灵栖] 已就绪\n2026-12-14 16:00:03 window found, reading the account"});
+                self.expanded = Some("connector".into());
+            }
+            "connect" | "settings" => {
                 self.open_settings = Some(OpenSettings {
                     plugin: "connector".into(),
                     version: "1.6.0".into(),
@@ -1041,6 +1105,45 @@ mod tests {
             .click();
         harness.run_steps(3);
         assert_eq!(harness.state().pending, Some(seq + 1));
+    }
+
+    #[test]
+    fn a_newer_version_updates_with_one_click_and_the_log_opens_in_the_card() {
+        use egui_kittest::{kittest::Queryable, Harness};
+
+        let mut plugins = Plugins::default();
+        plugins.preview("update");
+        plugins.state["logs"] = json!({});
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(560.0, 720.0))
+            .with_context_setup(|ctx| {
+                crate::gfx::install_panel_fonts(ctx);
+                panel::configure(ctx);
+            })
+            .build_ui_state(|ui, plugins: &mut Plugins| plugins.draw(ui), plugins);
+        harness.run_steps(3);
+        assert!(harness.query_by_label("可用插件").is_none());
+        assert!(harness.query_by_label("更新").is_some());
+        harness.get_by_label("运行日志").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().pending, Some(1));
+        let mut next = harness.state().state.clone();
+        next["logs"] = json!({"connector": "a line of the plugin"});
+        next["completed"] = json!({"seq": 1, "id": "connector", "action": "logs", "ok": true});
+        harness.state_mut().line(next.clone());
+        harness.run_steps(3);
+        assert!(harness.query_by_label("a line of the plugin").is_some());
+        harness.get_by_label("更新").click();
+        harness.run_steps(3);
+        assert!(harness.state().confirm.is_none());
+        assert_eq!(harness.state().pending, Some(2));
+
+        // Another publisher's, or an older one, is asked about first.
+        let mut plugins = Plugins::default();
+        plugins.state = next;
+        plugins.state["catalog"]["items"][0]["update"] = json!(false);
+        plugins.dispatch(("installCatalog", json!({"id": "connector"})));
+        assert!(plugins.confirm.is_some());
     }
 
     #[test]

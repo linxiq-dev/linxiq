@@ -4,6 +4,7 @@ import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, rmSync}
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {createHash, generateKeyPairSync} from 'node:crypto'
+import {spawnSync} from 'node:child_process'
 import {createDistribution,readOnlineCatalog,validateCatalog} from '../products/linxiq-computer/plugins/catalog.js'
 import {testReleaseKey} from './release-test-key.mjs'
 import {createPluginStore,signPlugin,packPlugin} from '../products/linxiq-computer/plugins/runner.js'
@@ -334,4 +335,25 @@ test('a list signed for something else is not a plugin list', () => {
   const release = JSON.stringify(key.signManifest({ version: '1.0.0', installer: 'a.exe', sha256: '0'.repeat(64) }))
   assert.throws(() => readOnlineCatalog(release, key.keys), /格式不对/)
   assert.deepEqual(readOnlineCatalog(published([], '2026-12-14T00:00:00Z', key).text, key.keys).plugins, [])
+})
+
+test('the publishing tool lists a package for each system, replaces the older one, and its signed list is what a client reads', t => {
+  const f = fixture(t), catalog = join(f.directory, 'catalog.json'), key = testReleaseKey('catalog-test')
+  const publicKey = join(f.directory, 'publisher.pem')
+  writeFileSync(publicKey, f.entry.publicKey)
+  const tool = (...args) => spawnSync(process.execPath, ['scripts/plugin-catalog.mjs', ...args], { encoding: 'utf8' })
+  assert.match(tool('add', catalog, join(f.directory, f.entry.file), publicKey).stderr, /--description/)
+  assert.equal(tool('add', catalog, join(f.directory, f.entry.file), publicKey, '--description', 'Single click').status, 0)
+  const { entry } = f.release('2.1.0')
+  assert.equal(tool('add', catalog, join(f.directory, entry.file), publicKey).status, 0)
+  const document = JSON.parse(readFileSync(catalog, 'utf8'))
+  assert.deepEqual(document.plugins.map(({ id, version, description, sha256 }) => ({ id, version, description, sha256 })),
+    [{ id: 'sample', version: '2.1.0', description: 'Single click', sha256: entry.sha256 }])
+  assert.equal(readOnlineCatalog(JSON.stringify(key.signManifest(document)), key.keys).plugins[0].version, '2.1.0')
+  assert.match(tool('check', catalog).stdout, /BAD .*签名/)
+  // Another publisher's key does not pass for this package's.
+  writeFileSync(publicKey, generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }))
+  assert.notEqual(tool('add', catalog, join(f.directory, entry.file), publicKey).status, 0)
+  assert.equal(tool('remove', catalog, 'sample').status, 0)
+  assert.deepEqual(JSON.parse(readFileSync(catalog, 'utf8')).plugins, [])
 })

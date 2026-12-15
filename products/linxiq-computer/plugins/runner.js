@@ -255,6 +255,14 @@ function verifyPackage(source, keys) {
   return { ...pack, digest, legacyDigest: hash(payload), publisher: hash(key.export({ type: 'spki', format: 'der' })) }
 }
 
+/** A package checked against its publisher's public key, on any system: its manifest and the key ID it was signed with. */
+export function readPluginPackage(source, publicKeyPem) {
+  const key = createPublicKey(publicKeyPem)
+  if (key.asymmetricKeyType !== 'ed25519') throw new Error('Plugin publishers use Ed25519 keys')
+  const pack = readPackage(resolve(source)), { keyId } = readSignature(pack)
+  return { manifest: verifyPackage(resolve(source), new Map([[keyId, key]])).manifest, keyId }
+}
+
 function archiveHash(pack) {
   const entries = new Map(pack.files).set(SIGNATURE_FILE, pack.signature)
   const digest = createHash('sha256')

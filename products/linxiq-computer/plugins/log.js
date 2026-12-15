@@ -32,7 +32,7 @@ export function createPluginLog({ file, now = Date.now, maxBytes = MAX_BYTES }) 
   }
   function line(text) {
     // A plugin that floods its log keeps the newest part of each batch.
-    waiting = (waiting + `${new Date(now()).toISOString()} ${text.replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, MAX_LINE)}\n`).slice(-maxBytes)
+    waiting = (waiting + `${new Date(now()).toLocaleString('sv-SE')} ${text.replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, MAX_LINE)}\n`).slice(-maxBytes)
     if (!timer) { timer = setTimeout(flush, FLUSH_MS); timer.unref() }
   }
   return {

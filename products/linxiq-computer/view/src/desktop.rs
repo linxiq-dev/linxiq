@@ -2068,7 +2068,9 @@ mod ui_preview {
         for (mode, w, h, dark) in [
             ("install", 760., 480., false),
             ("library", 760., 480., false),
-            ("settings", 860., 760., false),
+            ("settings", 860., 900., false),
+            ("update", 760., 620., false),
+            ("update", 560., 620., true),
             ("install", 560., 440., true),
             ("library", 560., 440., true),
             ("settings", 560., 760., true),
