@@ -102,6 +102,8 @@ pub struct Desktop {
     error: Option<String>,
     activity: Option<Vec<Value>>,
     confirm_disconnect: bool,
+    /// 立即更新 was asked while somebody operates this computer: asked once more before it interrupts them.
+    confirm_update: bool,
     account: SignIn,
     browsers: Browsers,
     conventions: Conventions,
@@ -146,6 +148,7 @@ impl Desktop {
             error: None,
             activity: None,
             confirm_disconnect: false,
+            confirm_update: false,
             account: SignIn::new(),
             browsers: Browsers::default(),
             conventions: Conventions::default(),
@@ -1212,6 +1215,7 @@ impl Desktop {
         setting_row(ui, "版本", |ui| {
             ui.label(RichText::new(text(status, "version")).weak());
         });
+        self.update_row(ui, status);
         setting_row(ui, "活动记录", |ui| {
             if panel::action(ui, "查看", false, self.pending.is_none()).clicked() {
                 self.action("activity", json!({}));
@@ -1235,6 +1239,58 @@ impl Desktop {
                 ));
                 ui.label(RichText::new(text(item, "at")).weak());
             }
+        }
+    }
+
+    /// 软件更新: what linxiq knows of a newer version (update.js), and the person's own check and install.
+    fn update_row(&mut self, ui: &mut Ui, status: &Value) {
+        let update = &status["update"];
+        if self.state["lab"] == true || !update.is_object() {
+            return;
+        }
+        let shown = UpdateView::of(update);
+        if update["state"] != "waiting" {
+            self.confirm_update = false;
+        }
+        let confirming = self.confirm_update;
+        let enabled = self.pending.is_none();
+        let note = if confirming { Some("现在更新会中断正在进行的远程操作和 Agent 任务。") } else { shown.note.as_deref() };
+        let mut asked = None;
+        setting_row_noted(ui, "软件更新", note, |ui| {
+            if confirming {
+                // Where 立即更新 was is the way out: a second click there interrupts nobody.
+                if panel::action(ui, "再等等", false, enabled).clicked() {
+                    asked = Some("wait");
+                }
+                if panel::action(ui, "仍然更新", true, enabled).clicked() {
+                    asked = Some("interrupt");
+                }
+                return;
+            }
+            if let Some((label, key)) = shown.button {
+                let clicked = if key == "look" {
+                    let title = RichText::new(label).color(Palette::get(ui).accent);
+                    ui.add_enabled(enabled, Button::new(title).frame(false).min_size(egui::vec2(66.0, 32.0))).clicked()
+                } else {
+                    panel::action(ui, label, true, enabled).clicked()
+                };
+                if clicked {
+                    asked = Some(key);
+                }
+            }
+            let line = ui.add(egui::Label::new(RichText::new(&shown.line).weak()).truncate());
+            if let Some(detail) = &shown.detail {
+                line.on_hover_text(detail);
+            }
+        });
+        match asked {
+            Some("confirm") => self.confirm_update = true,
+            Some("wait") => self.confirm_update = false,
+            Some(key) => {
+                self.confirm_update = false;
+                self.action("update", json!({ "key": key }));
+            }
+            None => {}
         }
     }
 
@@ -1265,6 +1321,50 @@ impl Desktop {
         }
         if !empty("blocked") && ui.button("允许提前重连").clicked() {
             self.action("unblock", json!({}));
+        }
+    }
+}
+
+/// What 软件更新 says of the updater's state (update.js), and the button that goes with it.
+#[derive(Debug, PartialEq)]
+struct UpdateView {
+    line: String,
+    /// Its label and what it asks for: look, now, or confirm (then interrupt).
+    button: Option<(&'static str, &'static str)>,
+    note: Option<String>,
+    detail: Option<String>,
+}
+
+impl UpdateView {
+    fn of(update: &Value) -> Self {
+        let version = text(update, "version");
+        let look = Some(("检查更新", "look"));
+        let view = |line: String, button, note: Option<&str>| Self { line, button, note: note.map(str::to_owned), detail: None };
+        match text(update, "state") {
+            "checking" => view("正在检查…".into(), None, None),
+            "current" => view("已是最新版本".into(), look, None),
+            "available" => view(format!("有新版本 {version}"), Some(("立即更新", "now")), None),
+            "downloading" => {
+                let share = match (update["received"].as_f64(), update["total"].as_f64()) {
+                    (Some(received), Some(total)) if total > 0.0 => format!("  {}%", (received / total * 100.0).min(100.0) as u32),
+                    _ => String::new(),
+                };
+                view(format!("正在下载 {version}{share}"), None, None)
+            }
+            "preparing" => view(format!("正在核对 {version}"), None, None),
+            "waiting" => view(format!("{version} 已下载好"), Some(("立即更新", "confirm")), Some("现在有人在远程操作，或有 Agent 在干活。等没人用时会自动安装。")),
+            "installing" | "restarting" => view(format!("正在安装 {version}"), None, Some("灵栖会关闭，装好后自动重新打开。")),
+            "managed" => view("由系统服务定时更新".into(), None, None),
+            "unsupported" => Self { detail: update["reason"].as_str().map(str::to_owned), ..view("这里不能自动更新".into(), None, Some("请到首页下载新版本安装。")) },
+            "error" => {
+                // What went wrong is told where it is in words for the person; the rest is there on hovering.
+                let error = text(update, "error");
+                let told = error.chars().any(|letter| ('\u{4e00}'..='\u{9fff}').contains(&letter));
+                let unreachable = ["fetch failed", "HTTP ", "timeout", "aborted", "terminated"].iter().any(|word| error.contains(word));
+                let note = if told { error } else if unreachable { "连不上更新服务器，请稍后再试。" } else { "新版本没有通过检查或没能装上，还是原来的版本。详细原因在日志里。" };
+                Self { detail: Some(error.to_owned()), ..view("没有成功".into(), Some(("重试", "look")), Some(note)) }
+            }
+            _ => view(String::new(), look, None),
         }
     }
 }
@@ -1370,6 +1470,11 @@ pub(crate) fn segmented(ui: &mut Ui, options: &[&str], selected: usize, enabled:
 }
 
 fn setting_row(ui: &mut Ui, label: &str, trailing: impl FnOnce(&mut Ui)) {
+    setting_row_noted(ui, label, None, trailing)
+}
+
+/// A setting with a line about it below, inside its own row.
+fn setting_row_noted(ui: &mut Ui, label: &str, note: Option<&str>, trailing: impl FnOnce(&mut Ui)) {
     let row = ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), 48.0),
         Layout::left_to_right(Align::Center),
@@ -1389,9 +1494,14 @@ fn setting_row(ui: &mut Ui, label: &str, trailing: impl FnOnce(&mut Ui)) {
         },
     );
     let bounds = row.response.rect;
+    let mut bottom = bounds.bottom();
+    if let Some(note) = note {
+        bottom = ui.add(egui::Label::new(RichText::new(note).weak().size(12.5)).wrap()).rect.bottom() + 10.0;
+        ui.add_space(10.0);
+    }
     ui.painter().hline(
         bounds.x_range(),
-        bounds.bottom(),
+        bottom,
         egui::Stroke::new(1.0, Palette::get(ui).line),
     );
 }
@@ -1939,6 +2049,24 @@ mod ui_preview {
     }
 
     #[test]
+    fn update_states_and_what_can_be_asked() {
+        let of = |update: Value| UpdateView::of(&update);
+        assert_eq!(of(json!({ "state": "idle" })).button, Some(("检查更新", "look")));
+        assert_eq!(of(json!({ "state": "current" })).line, "已是最新版本");
+        assert_eq!(of(json!({ "state": "available", "version": "2.0.0" })).button, Some(("立即更新", "now")));
+        assert_eq!(of(json!({ "state": "downloading", "version": "2.0.0", "received": 43, "total": 100 })).line, "正在下载 2.0.0  43%");
+        assert_eq!(of(json!({ "state": "downloading", "version": "2.0.0" })).line, "正在下载 2.0.0");
+        // Somebody operates this computer: not at once, the person is asked first.
+        assert_eq!(of(json!({ "state": "waiting", "version": "2.0.0" })).button, Some(("立即更新", "confirm")));
+        for state in ["checking", "downloading", "preparing", "installing", "restarting", "managed", "unsupported"] {
+            assert_eq!(of(json!({ "state": state })).button, None, "{state}");
+        }
+        assert_eq!(of(json!({ "state": "error", "error": "fetch failed" })).note.as_deref(), Some("连不上更新服务器，请稍后再试。"));
+        assert_eq!(of(json!({ "state": "error", "error": "更新包签名不对，没有安装" })).note.as_deref(), Some("更新包签名不对，没有安装"));
+        assert!(of(json!({ "state": "error", "error": "linxiq.dmg does not match the published SHA-256" })).note.unwrap().contains("没有通过检查"));
+    }
+
+    #[test]
     #[ignore = "writes images for reviewing the look; set LINXIQ_UI_PREVIEW"]
     fn ui_preview() {
         for dark in [false, true] {
@@ -1946,6 +2074,19 @@ mod ui_preview {
                 render(page, page, dark, 480.0);
             }
             render("ssh", "ssh", dark, 900.0);
+            // 软件更新: each state the updater can be in.
+            for (name, update) in [
+                ("current", json!({ "state": "current" })),
+                ("available", json!({ "state": "available", "version": "0.10.23-rc.37" })),
+                ("downloading", json!({ "state": "downloading", "version": "0.10.23-rc.37", "received": 37_000_000, "total": 86_000_000 })),
+                ("waiting", json!({ "state": "waiting", "version": "0.10.23-rc.37" })),
+                ("installing", json!({ "state": "installing", "version": "0.10.23-rc.37" })),
+                ("error", json!({ "state": "error", "error": "fetch failed" })),
+            ] {
+                render_with(&format!("about-{name}"), "about", dark, egui::vec2(760.0, 320.0), |desktop| desktop.state["status"]["update"] = update.clone());
+            }
+            render_clicking("about-confirm", "about", dark, egui::vec2(760.0, 320.0), |desktop| desktop.state["status"]["update"] = json!({ "state": "waiting", "version": "0.10.23-rc.37" }), Some("立即更新"));
+            render_with("about-narrow", "about", dark, egui::vec2(560.0, 320.0), |desktop| desktop.state["status"]["update"] = json!({ "state": "error", "error": "更新包签名不对，没有安装（release.json 没有有效的发布签名）" }));
             // Signed out: the login page, remote commands and files ticked.
             render_with("account-signin", "account", dark, egui::vec2(760.0, 640.0), |desktop| {
                 desktop.account.line(json!({ "type": "init", "signedIn": false, "server": "https://remote.example.test", "name": "TOWER-PC",

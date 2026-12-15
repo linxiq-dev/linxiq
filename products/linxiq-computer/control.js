@@ -258,6 +258,8 @@ export class OwnerControl {
     }
     // Self-update (update.js createAutoUpdate): check the Remote server's hosting now; installs when nobody operates.
     if (method === 'checkUpdate') return this.updates ? this.updates.check() : { state: 'unsupported' }
+    // … and what the person asks for in 关于与诊断: look only, or fetch and install (interrupt: also while somebody operates).
+    if (method === 'askUpdate') return this.updates ? this.updates.ask({ look: params.look === true, interrupt: params.interrupt === true }) : { state: 'unsupported' }
     if (method === 'pause') {
       this.paused = params.paused === true
       this.settings.paused = this.paused

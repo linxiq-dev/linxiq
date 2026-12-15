@@ -1773,7 +1773,8 @@ async function start() {
       if (plan.then) startDetached(...plan.then)
       setTimeout(() => void stop(plan.code), 500)
     },
-    enabled: () => !LAB && settings.autoUpdate !== false && process.env.LINXIQ_AUTO_UPDATE !== '0',
+    possible: () => !LAB,
+    enabled: () => settings.autoUpdate !== false && process.env.LINXIQ_AUTO_UPDATE !== '0',
     busy: () => {
       const now = control.status()
       return now.active || now.desktop?.agentActive || now.desktop?.agentRunning || now.screen?.holder === 'human' || screenHost.views().length > 0 || viewer.list().length > 0

@@ -94,11 +94,17 @@ function platformUpdater(platform, dir) {
  * this computer; the installer restarts the tray and this runtime. Off with settings.autoUpdate false or
  * LINXIQ_AUTO_UPDATE=0.
  *
- *   createAutoUpdate({ home, version, server, enabled, busy, log }) → { start, check, status, stop }
+ * The person can also ask for it (关于与诊断 → 软件更新): `ask({ look: true })` only looks for a newer version, `ask()`
+ * fetches and installs it, `ask({ interrupt: true })` also while somebody operates this computer. The checks are the same.
+ *
+ *   createAutoUpdate({ home, version, server, possible, enabled, busy, log }) → { start, check, ask, status, stop }
+ *   possible: whether this linxiq is one that updates at all; enabled: whether it does so on its own.
  */
 const FIRST_CHECK_MS = 60_000
 const CHECK_EVERY_MS = 10 * 60_000
 const BUSY_RETRY_MS = 2 * 60_000
+/** An install ends this process; one that has not by then did not go through. */
+const INSTALL_MS = 3 * 60_000
 const RELEASES = 'linxiq-windows'
 
 const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
@@ -138,11 +144,23 @@ function installerUrl(base, release) {
   return new URL(release.url)
 }
 
-export function createAutoUpdate({ home, version, server, enabled = () => true, busy = () => false, log = () => {}, platform = process.platform, run = defaultRun, releaseKeys = RELEASE_KEYS, fetch: request = globalThis.fetch,
+export function createAutoUpdate({ home, version, server, possible = () => true, enabled = () => true, busy = () => false, log = () => {}, platform = process.platform, run = defaultRun, releaseKeys = RELEASE_KEYS, fetch: request = globalThis.fetch,
   updater = platformUpdater(platform, join(home, 'updates')), restart = () => {} }) {
   const dir = join(home, 'updates')
-  let state = { state: 'idle' }, checking = null, ready = null, timers = []
-  const later = (ms, fn) => { const timer = setTimeout(fn, ms); timer.unref?.(); timers.push(timer) }
+  let state = { state: 'idle' }, checking = null, ready = null, timers = [], retry
+  const later = (ms, fn) => { const timer = setTimeout(fn, ms); timer.unref?.(); timers.push(timer); return timer }
+  /** The update `next` is there, but somebody operates this computer: later. */
+  function waits(next) {
+    state = { state: 'waiting', version: next, reason: 'Someone is operating this computer' }
+    clearTimeout(retry)
+    retry = later(BUSY_RETRY_MS, () => void check())
+    return state
+  }
+  function installs(next) {
+    log(`auto-update: installing ${next} (from ${version})`)
+    const installing = state = { state: 'installing', version: next }
+    later(INSTALL_MS, () => { if (state === installing) state = { state: 'error', error: '更新没有装上，还是原来的版本，可以再试一次', at: new Date().toISOString() } })
+  }
 
   /**
    * The Agent package's SHA256SUMS beside it, signed with a release key (release-keys.js), must list the package with
@@ -165,7 +183,14 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
   async function fetchInstaller(source, release) {
     const response = await request(source, { signal: AbortSignal.timeout(15 * 60_000) })
     if (!response.ok) throw new Error(`downloading ${release.installer}: HTTP ${response.status}`)
-    const bytes = Buffer.from(await response.arrayBuffer())
+    const total = Number(response.headers.get('content-length')) || undefined, parts = []
+    let received = 0
+    for await (const part of response.body ?? []) {
+      parts.push(part); received += part.length
+      if (received > MAX_SIZE) break
+      if (total && state.state === 'downloading') state = { ...state, received, total }
+    }
+    const bytes = Buffer.concat(parts)
     if (bytes.length > MAX_SIZE) throw new Error(`${release.installer} is larger than ${MAX_SIZE} bytes`)
     if (createHash('sha256').update(bytes).digest('hex') !== release.sha256) throw new Error(`${release.installer} does not match the published SHA-256`)
     return bytes
@@ -192,7 +217,7 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
   }
 
   /** A Mac or Linux release from the homepage (self-update.js): downloaded, checked, staged; installed when idle. */
-  async function onceFromSite() {
+  async function onceFromSite({ look, interrupt }) {
     const why = updater.blocked()
     if (why === 'managed') { state = { state: 'managed', reason: 'Updated by the system service timer (host.sh)' }; return state }
     if (why) { state = { state: 'unsupported', reason: why }; return state }
@@ -200,11 +225,8 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
     // app on disk instead of installing the same version again, once nobody operates this computer.
     const installed = updater.installedVersion?.()
     if (installed && newerVersion(installed, version)) {
-      if (busy()) {
-        state = { state: 'waiting', version: installed, reason: 'Someone is operating this computer' }
-        later(BUSY_RETRY_MS, check)
-        return state
-      }
+      if (look) { state = { state: 'available', version: installed }; return state }
+      if (busy() && !interrupt) return waits(installed)
       log(`auto-update: ${installed} is on disk, this is still ${version}: starting it again`)
       state = { state: 'restarting', version: installed }
       ready = null
@@ -217,6 +239,7 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
       if (!response.ok) throw new Error(`site: HTTP ${response.status}`)
       const release = siteRelease(await response.json(), base, updater.kind)
       if (!release || !newerVersion(release.version, version)) { state = { state: 'current', version, published: release?.version ?? null, at: new Date().toISOString() }; return state }
+      if (look) { state = { state: 'available', version: release.version }; return state }
       // A Mac's update is checked by its code signature (self-update.js); the Agent package by its signed SHA256SUMS.
       if (updater.kind === 'agent') await checkSignedSums(release)
       const file = join(dir, release.file)
@@ -230,25 +253,25 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
       state = { state: 'preparing', version: release.version }
       ready = { version: release.version, staged: await updater.prepare(file) }
     }
-    if (busy()) {
-      state = { state: 'waiting', version: ready.version, reason: 'Someone is operating this computer' }
+    if (look) { state = { state: 'available', version: ready.version }; return state }
+    if (busy() && !interrupt) {
       log(`auto-update: ${ready.version} waits until nobody operates this computer`)
-      later(BUSY_RETRY_MS, check)
-      return state
+      return waits(ready.version)
     }
-    log(`auto-update: installing ${ready.version} (from ${version})`)
-    state = { state: 'installing', version: ready.version }
+    installs(ready.version)
     updater.install(ready.staged)
     ready = null
     restart()
     return state
   }
 
-  async function once() {
-    if (!enabled()) { state = { state: 'off' }; return state }
+  async function once(asked) {
+    if (!possible() || (!asked && !enabled())) { state = { state: 'off' }; return state }
+    if (asked) state = { state: 'checking' }
+    const { look = false, interrupt = false } = asked ?? {}
     if (platform !== 'win32') {
       if (!updater) { state = { state: 'unsupported', reason: `No self-update on ${platform}` }; return state }
-      try { return await onceFromSite() } catch (error) {
+      try { return await onceFromSite({ look, interrupt }) } catch (error) {
         ready = null
         state = { state: 'error', error: error.message, at: new Date().toISOString() }
         log(`auto-update: ${error.message}`)
@@ -265,16 +288,15 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
         // Signed with a release key (release-keys.js): a server that serves something else gets nothing installed.
         if (!verifyReleaseManifest(release, releaseKeys)) throw new Error('更新包签名不对，没有安装（release.json 没有有效的发布签名）')
         if (!INSTALLER.test(String(release.installer)) || !/^[0-9a-f]{64}$/.test(String(release.sha256))) throw new Error('release.json names no valid installer')
+        if (look) { state = { state: 'available', version: release.version }; return state }
         ready = { version: release.version, file: await download(base, release) }
       }
-      if (busy()) {
-        state = { state: 'waiting', version: ready.version, reason: 'Someone is operating this computer' }
+      if (look) { state = { state: 'available', version: ready.version }; return state }
+      if (busy() && !interrupt) {
         log(`auto-update: ${ready.version} waits until nobody operates this computer`)
-        later(BUSY_RETRY_MS, check)
-        return state
+        return waits(ready.version)
       }
-      log(`auto-update: installing ${ready.version} (from ${version})`)
-      state = { state: 'installing', version: ready.version }
+      installs(ready.version)
       setTimeout(() => run(ready.file), START_DELAY_MS).unref?.()
       return state
     } catch (error) {
@@ -285,15 +307,23 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
   }
 
   /** Check now (one check at a time): the release, a download, the install when idle. */
-  function check() { checking ??= once().finally(() => { checking = null }); return checking }
+  function check(asked) { checking ??= once(asked).finally(() => { checking = null }); return checking }
+
+  /** What the person asks for here (see above). A check that is under way already shows its own state. */
+  async function ask({ look = false, interrupt = false } = {}) {
+    if (checking && !interrupt) return state
+    await checking
+    return ['installing', 'restarting'].includes(state.state) ? state : check({ look, interrupt })
+  }
 
   return {
     start() {
       if (platform !== 'win32' && !updater) return
-      later(FIRST_CHECK_MS, check)
-      const every = setInterval(check, CHECK_EVERY_MS); every.unref?.(); timers.push(every)
+      later(FIRST_CHECK_MS, () => void check())
+      const every = setInterval(() => void check(), CHECK_EVERY_MS); every.unref?.(); timers.push(every)
     },
-    check,
+    check: () => check(),
+    ask,
     status: () => ({ version, ...state }),
     stop() { for (const timer of timers) { clearTimeout(timer); clearInterval(timer) } timers = [] },
   }
