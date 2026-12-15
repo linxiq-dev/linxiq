@@ -4,7 +4,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { RESTART_FOR_UPDATE, createLinuxUpdater, createMacUpdater, relaunchPlan, siteRelease } from '../products/linxiq-computer/self-update.js'
 import { createAutoUpdate } from '../products/linxiq-computer/update.js'
 import { testReleaseKey } from './release-test-key.mjs'
@@ -166,6 +166,32 @@ test('Mac：不肯退出的灵栖进程先 TERM、再 KILL，停干净了才换 
   assert.equal(stubborn.exitCode ?? stubborn.signalCode, 'SIGKILL')
   assert.equal(readFileSync(join(app, 'Contents', 'v'), 'utf8'), 'rc30')
   assert.match(readFileSync(log, 'utf8'), /still running after 1s: KILL\n.*swapped/)
+})
+
+test('Mac：更新时不停 Agent 窗口的 linxiq-mcp（停了它就没有灵栖的工具，要重开窗口）；它们共用的进程在换好之后停，由 linxiq-mcp 起新版的', { skip: process.platform === 'win32' }, async t => {
+  const { app, staging, updater, run } = macScene(t)
+  const started = []
+  const start = (path, ...args) => {
+    const file = join(app, 'Contents', path)
+    mkdirSync(dirname(file), { recursive: true })
+    // Each writes down which app is in place when it is told to end.
+    writeFileSync(file, `#!/bin/sh\ntrap 'cat "${join(app, 'Contents', 'v')}" > "${join(app, '..', '..', 'ended-')}$$"; exit 0' TERM\nwhile :; do sleep 0.1; done\n`, { mode: 0o755 })
+    const child = spawn('/bin/sh', [file, ...args], { stdio: 'ignore' })
+    started.push(child)
+    return child
+  }
+  t.after(() => { for (const child of started) try { process.kill(child.pid, 'SIGKILL') } catch {} })
+  const window = start('MacOS/linxiq-mcp', '--as', 'codex'), hub = start('Resources/linxiq.mjs', 'mcp-hub', '--as', 'codex')
+  const others = ['linxiq-app', 'linxiq-tray', 'linxiq-card', 'linxiq-device-key', 'dsh-screen', 'lib/helper', 'plugins/one'].map(name => start(`MacOS/${name}`))
+  await new Promise(resolve => setTimeout(resolve, 400))
+  updater.install(join(staging, 'linxiq.app'))
+  const result = run()
+  assert.equal(result.status, 0, result.stderr)
+  await new Promise(resolve => setTimeout(resolve, 500))
+  const told = child => { try { return readFileSync(join(app, '..', '..', `ended-${child.pid}`), 'utf8') } catch { return undefined } }
+  assert.deepEqual(others.map(told), others.map(() => 'rc29'), 'linxiq itself ends before the swap')
+  assert.equal(window.exitCode ?? window.signalCode, null, 'the Agent keeps its program')
+  assert.equal(told(hub), 'rc30', 'the shared process ends once the new app is in place')
 })
 
 test('Mac：只重启（磁盘上已经是新 app、跑着的还是旧的）：停掉再打开，不换文件', { skip: process.platform === 'win32' }, t => {

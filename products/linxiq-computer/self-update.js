@@ -123,14 +123,15 @@ wait=\${LINXIQ_UPDATE_WAIT:-20} started=\${LINXIQ_UPDATE_START_WAIT:-30}
 open=\${LINXIQ_UPDATE_OPEN:-/usr/bin/open}
 say() { [ -n "$log" ] && echo "$(/bin/date '+%Y-%m-%dT%H:%M:%S') $*" >> "$log"; }
 # linxiq's processes from this app: the runtime, the app and tray, dsh-screen and the helpers. Not an Agent's
-# linxiq mcp: the Agent started it and keeps it.
+# linxiq mcp or linxiq-mcp: the Agent started it, and would be without linxiq's tools until it is opened again.
+programs="$app/Contents/MacOS/(linxiq-[^m]|lib|[^l])"
 signal() {
   /usr/bin/pkill -"$1" -f "$app/Contents/Resources/linxiq.mjs (daemon|start)"
-  /usr/bin/pkill -"$1" -f "$app/Contents/MacOS/"
+  /usr/bin/pkill -"$1" -f "$programs"
   /usr/bin/pkill -"$1" -f "$app/Contents/Helpers/"
 }
 running() {
-  /usr/bin/pgrep -f "$app/Contents/Resources/linxiq.mjs (daemon|start)" >/dev/null || /usr/bin/pgrep -f "$app/Contents/MacOS/" >/dev/null \\
+  /usr/bin/pgrep -f "$app/Contents/Resources/linxiq.mjs (daemon|start)" >/dev/null || /usr/bin/pgrep -f "$programs" >/dev/null \\
     || /usr/bin/pgrep -f "$app/Contents/Helpers/" >/dev/null
 }
 sleep 1
@@ -146,6 +147,8 @@ if [ -n "$staged" ]; then
     if mv "$staged" "$app"; then rm -rf "$old"; say "swapped"; else mv "$old" "$app"; say "the new app did not go in: the old one is back"; fi
   else say "the old app could not be moved away"; fi
 fi
+# The process that serves an Agent's windows (mcp-hub.js) ends now: each linxiq-mcp starts the new app's and goes on with it.
+/usr/bin/pkill -TERM -f "$app/Contents/Resources/linxiq.mjs mcp-hub"
 $open "$app"
 i=0
 while ! /usr/bin/pgrep -f "$app/Contents/MacOS/linxiq-app" >/dev/null && [ $i -lt $((started * 2)) ]; do sleep 0.5; i=$((i+1)); done
