@@ -5,7 +5,7 @@ import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { agentLinkProxy, createAgentLinks } from '../products/linxiq-computer/agent-links.js'
+import { agentLinkProxy, createAgentLinks, isNotPassedOn } from '../products/linxiq-computer/agent-links.js'
 import { OwnerControl } from '../products/linxiq-computer/control.js'
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -51,7 +51,7 @@ test('one link per Agent serves all its processes, with the Agent\'s own sign-in
   assert.equal((await proxies[1].call('pc', 'computer', 'computer', { action: 'list_windows' }, { meta: { m: 1 } })).content[0].text, 'done')
   assert.deepEqual(log.at(-1), ['call', 'computer', { m: 1 }])
   assert.deepEqual(await (await proxies[2].connect('pc')).client.rpc('link.conventions', { action: 'get' }), { method: 'link.conventions', params: { action: 'get' } })
-  await assert.rejects((await proxies[2].connect('pc')).client.rpc('deviceTools/screenOpen', {}), /Not a request/)
+  await assert.rejects((await proxies[2].connect('pc')).client.rpc('deviceTools/screenOpen', {}), error => /Not a request/.test(error.message) && isNotPassedOn(error))
   assert.deepEqual(await proxies[0].server('GET', '/api/v1/feedback'), { method: 'GET', path: '/api/v1/feedback' })
   assert.equal(proxies[0].status().serverUrl, 'https://remote.example')
   // Signed in again: the next call opens a link with the new sign-in.
@@ -98,4 +98,13 @@ test('through the control pipe, a call ends when its process lets go of it', { s
   await delay(100)
   assert.ok(log.some(entry => entry[0] === 'cancelled'), 'the call was cancelled on the device side')
   await assert.rejects(request({ op: 'devices' }, undefined).then(() => request({ agent: 'claude', op: 'devices' })), /Not an Agent/)
+})
+
+test('a request linxiq here is too old to pass on is told apart from one that failed', () => {
+  assert.deepEqual([
+    Object.assign(new Error('whatever it says'), { code: 'NOT_PASSED_ON' }),
+    new Error('Not a request an Agent sends through'), // 0.10.23-rc.34 and before
+    new Error('Unknown Agent link request x'),
+    Object.assign(new Error('Commands are off'), { code: 'PERMISSION_DENIED' }), new Error('RPC link.agents timed out after 30000ms'), undefined,
+  ].map(isNotPassedOn), [true, true, true, false, false, false])
 })

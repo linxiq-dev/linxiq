@@ -170,7 +170,7 @@ import { managedDeviceDrivers, DEVICE_DRIVER_VERSIONS } from './computer/drivers
 import { installManagedDeviceDrivers } from './computer/install-drivers.mjs'
 import { installedAppVersion, localProblems } from './problems.js'
 import { runMcpHub } from './mcp-hub.js'
-import { agentLinkProxy, createAgentLinks } from './agent-links.js'
+import { agentLinkProxy, createAgentLinks, isNotPassedOn } from './agent-links.js'
 import { createAgentRuntime } from './agent-runtime/client.js'
 import { askElsewhere, computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
 import { AGENT_RUNTIME_COMMANDS, AGENT_RUNTIME_USAGE, runAgentRuntimeCli } from './agent-runtime/cli.js'
@@ -3141,6 +3141,17 @@ function linxiqCommand() {
   return ownShim() ?? `${quote(process.execPath)} ${quote(process.argv[1])}`
 }
 
+/**
+ * What an Agent's shell calls this linxiq by: the installed command where it is this one, else Node and the runtime. The
+ * linxiq of this computer may be another version than the one an Agent runs for its tools, and not know its commands.
+ */
+function commandOfThis() {
+  const full = [process.execPath, process.argv[1]].map(part => /[\s"']/.test(part) ? `"${part}"` : part).join(' ')
+  if (process.platform === 'win32') return existsSync(join(dirname(process.argv[1]), 'bin', 'linxiq.cmd')) ? 'linxiq' : full
+  const shim = ownShim()
+  return shim && readFileSync(shim, 'utf8').includes(process.argv[1]) ? shim : full
+}
+
 /** Setting up the person's Agents (agent-setup.js): their home folder, this linxiq's runtime and skill. */
 const agentSetupContext = () => agentContext({ home: homedir(), shim: ownShim(), skillSource: skillSourceNear(process.argv[1]) })
 
@@ -3712,8 +3723,9 @@ else if (command === 'mcp' || command === 'mcp-hub') {
     }
     return controller()
   }
-  // linxiq here went away (quit, updated): this process keeps its own link from then on.
-  const lostHere = error => error?.code === 'LINXIQ_HERE_GONE'
+  // linxiq here went away (quit, updated), or is older than this process and does not pass a request on: this process
+  // keeps its own link from then on.
+  const lostHere = error => error?.code === 'LINXIQ_HERE_GONE' || isNotPassedOn(error)
   const sharedOr = run => async (...args) => {
     try { return await run(...args) }
     catch (error) {
@@ -3836,7 +3848,7 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       ...(local?.agentRuntime ? { agents: (params, signal) => pipeCall('agentRuntime', params, signal) } : {}),
       // … and on the account's other computers.
       agentsElsewhere: healed((link, deviceId, params, signal) => askElsewhere(agentsOver(link, deviceId), params, signal)),
-      agentName,
+      agentName, command: commandOfThis(),
       feedback: healed((link, method, path, body) => link.shared ? link.server(method, path, body) : serverRequest(link, method, path, body)),
       // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.
       here: async () => { const found = await hereComputer(await ownLink()); keepHere(); return found },

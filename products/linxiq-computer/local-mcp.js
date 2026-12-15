@@ -752,7 +752,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     if (name === AGENT_TOOL.name && (controller.agents || controller.agentsElsewhere)) {
       const isHere = item => !!masterId && item?.describe?.machineId === masterId
-      return commandAgent(args, { here: controller.agents, elsewhere: controller.agentsElsewhere, by: agentId, as: controller.agentName, caller, signal,
+      return commandAgent(args, { here: controller.agents, elsewhere: controller.agentsElsewhere, by: agentId, as: controller.agentName, command: controller.command, caller, signal,
         async resolve(wanted) {
           const computers = async () => (await discover().catch(() => catalog)).devices.filter(item => !item.browser)
           const { deviceId, name: found } = await computerNamed(wanted, { resolve: controller.resolve, devices: computers })

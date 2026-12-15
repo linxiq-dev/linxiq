@@ -16,6 +16,11 @@ const NAME = /^[A-Za-z0-9_.-]{1,64}$/
 /** The device RPCs an Agent's process may send through (link.conventions: read and propose in the account notebook; link.flows: the same for the 做法库; link.ssh: a computer's SSH public key; link.agents: the Agents linxiq runs there; link.alive: whether it still answers). */
 const RPCS = new Set(['link.conventions', 'link.flows', 'link.secrets', 'link.ssh', 'link.events', 'link.agents', 'link.alive'])
 
+/** linxiq here does not pass this on: it is older than the Agent's process that asks. */
+const notPassedOn = message => Object.assign(new Error(message), { code: 'NOT_PASSED_ON' })
+/** Whether a shared link refused a request for that reason (0.10.23-rc.34 and before say it in words only): a link of the process's own takes it. */
+export const isNotPassedOn = error => error?.code === 'NOT_PASSED_ON' || /^(?:Not a request an Agent sends through|Unknown Agent link request )/.test(error?.message ?? '')
+
 /**
  * The runtime's side: `handle({ agent, home, op, args }, signal)` for the control pipe's agentLink.
  * @param {{ baseHome: string, readSettings(file: string): any, createLink(options: { home: string, server: string, name: string, agent: string }): Promise<any>, serverRequest(link: any, method: string, path: string, body?: any): Promise<any>, idleMs?: number }} options
@@ -66,12 +71,12 @@ export function createAgentLinks({ baseHome, readSettings, createLink, serverReq
         case 'browserOpen': return link.browserOpen(args[0], args[1])
         case 'browserProfiles': return link.browserProfiles(args[0], args[1])
         case 'rpc': {
-          if (!RPCS.has(args[1])) throw new Error('Not a request an Agent sends through')
+          if (!RPCS.has(args[1])) throw notPassedOn('Not a request an Agent sends through')
           return (await link.connect(args[0])).client.rpc(args[1], args[2], signal, { timeoutMs: Math.min(Number(args[3]) || 30_000, args[1] === 'link.secrets' ? 300_000 : 120_000) })
         }
         case 'drop': link.drop(args[0]); return { dropped: true }
         case 'server': return serverRequest(link, args[0], args[1], args[2])
-        default: throw new Error(`Unknown Agent link request ${String(op).slice(0, 40)}`)
+        default: throw notPassedOn(`Unknown Agent link request ${String(op).slice(0, 40)}`)
       }
     } finally { entry.calls--; entry.used = Date.now() }
   }

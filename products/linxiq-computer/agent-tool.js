@@ -73,10 +73,11 @@ const agentList = ({ agents, limit }) => agents.length ? `${agents.map(item => `
  *   resolve(name)                        a computer by name: { deviceId, name, here }
  *   computers()                          those online that run Agents: [{ deviceId, name, here }]
  *   by, as                               who commands, and the name it signs in to linxiq by (`--as`)
+ *   command                              how its shell runs linxiq
  *   caller                               the process this Agent started for its linxiq tools: how linxiq here knows that
  *                                        the Agent is itself one it runs
  */
-export async function commandAgent(args, { here, elsewhere, resolve, computers, by, as, caller, signal }) {
+export async function commandAgent(args, { here, elsewhere, resolve, computers, by, as, command = 'linxiq', caller, signal }) {
   const { action, wait_ms: waitMs, device: named, session: given, ...rest } = args ?? {}
   const place = sessionAt(given)
   try {
@@ -92,7 +93,7 @@ export async function commandAgent(args, { here, elsewhere, resolve, computers, 
     }
     const device = named ?? place.device
     const target = device ? await resolve(device) : { here: true }
-    if (target.here && !here) return text('linxiq is not running on this computer, so it starts no Agents here; name another computer with device.', true)
+    if (target.here && !here) return text('linxiq on this computer runs no Agents (it is not running, or an older version); name another computer with device.', true)
     const at = target.here ? undefined : device
     const ask = params => target.here ? here(params, signal) : elsewhere(target.deviceId, params, signal)
     const from = action !== 'start' ? {} : target.here ? { by, caller } : { depth: (await here?.({ action: 'depth', caller }, signal).catch(() => undefined))?.depth ?? 0 }
@@ -103,7 +104,7 @@ export async function commandAgent(args, { here, elsewhere, resolve, computers, 
     const head = action === 'start' ? 'Started. ' : result.delivered ? `Message ${result.delivered}. ` : ''
     const body = action === 'read' ? `${result.text || '(nothing new)'}\n\nnext: ${result.next}\n${sessionText(result.session, { reply: false, at })}` : sessionText(result.session, { at })
     const name = sessionName(at, result.session.id)
-    const wait = action === 'start' || result.delivered ? `\n\nTo be woken when it is done or asks something, run in the background: linxiq agent wait ${/^[\w./-]+$/.test(name) ? name : `"${name}"`}${at && as ? ` --as ${as}` : ''}` : ''
+    const wait = action === 'start' || result.delivered ? `\n\nTo be woken when it is done or asks something, run in the background: ${command} agent wait ${/^[\w./-]+$/.test(name) ? name : `"${name}"`}${at && as ? ` --as ${as}` : ''}` : ''
     return text(head + body + wait)
   } catch (error) { return text(error.message, true) }
 }
