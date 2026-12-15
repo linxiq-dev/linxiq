@@ -3603,7 +3603,8 @@ else if (command === 'browsers') {
 else if (command === 'mcp' && !agentName) process.exit(await launchAgentMcp())
 else if (command === 'mcp' || command === 'mcp-hub') {
   // One Agent session, over stdio (`mcp`) or one of those mcp-hub.js serves in one process for every window of an Agent.
-  const mcpSession = async ({ input, output } = {}) => {
+  // `caller` is the process the Agent started for it, whichever process this is.
+  const mcpSession = async ({ input, output, caller = process.pid } = {}) => {
   // This Agent's own controller identity (--as), one connection per device for this process. Devices keep
   // several connections of one identity, so the Agent's other sessions (other processes) do not knock it off.
   // Signing in is the person's step: through linxiq on this computer, else a link they allow in any browser
@@ -3727,7 +3728,7 @@ else if (command === 'mcp' || command === 'mcp-hub') {
   try {
     const local = await requestControl('status', {}, baseHome, 750).catch(() => null)
     const localSettings = readSettings(join(baseHome, 'settings.json'))
-    await serveLocalMcp({ version: VERSION, preview, jev,
+    await serveLocalMcp({ version: VERSION, preview, jev, caller,
       masterName: local?.name || localSettings?.name || hostname(),
       masterId: local?.machineId || localSettings?.machineId,
       offerTask: (device, invitation, group) => requestControl('offerTask', { deviceId:device.deviceId, invitation, group },baseHome,10000),

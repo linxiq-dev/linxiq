@@ -89,14 +89,14 @@ function fakeRuntime(t) {
 import { createInterface } from 'node:readline'
 import { appendFileSync } from 'node:fs'
 const command = process.argv[2], option = name => process.argv[process.argv.indexOf(name) + 1]
-async function session({ input = process.stdin, output = process.stdout } = {}) {
+async function session({ input = process.stdin, output = process.stdout, caller = process.pid } = {}) {
   let client = 'nobody', opened = false
   for await (const line of createInterface({ input })) {
     const { id, method, params } = JSON.parse(line)
     if (method === 'initialize') { client = params.clientInfo.name; output.write(JSON.stringify({ jsonrpc: '2.0', id, result: { version: '${version}' } }) + '\\n') }
     else if (method === 'notifications/initialized') opened = true
     else if (method === 'die') process.kill(process.pid, 'SIGKILL')
-    else if (method !== 'wait') output.write(JSON.stringify({ jsonrpc: '2.0', id, result: { pid: process.pid, client, opened, command, version: '${version}', size: params?.text?.length } }) + '\\n')
+    else if (method !== 'wait') output.write(JSON.stringify({ jsonrpc: '2.0', id, result: { pid: process.pid, caller, client, opened, command, version: '${version}', size: params?.text?.length } }) + '\\n')
   }
   appendFileSync(${JSON.stringify(join(home, 'ended'))}, client + '\\n')
 }
@@ -128,6 +128,8 @@ test('the windows of one Agent share a process; another Agent has its own', buil
   assert.equal(a.pid, b.pid)
   assert.notEqual(a.pid, c.pid)
   assert.deepEqual([a.client, b.client, a.command, a.opened], ['window one', 'window two', 'mcp-hub', true])
+  // Who asks is the program each window started, not the process they share.
+  assert.deepEqual([a.caller, b.caller, c.caller], [one, two, other].map(item => item.child.pid))
   assert.equal((await one.ask('who', { text: 'x'.repeat(1_400_000) })).size, 1_400_000)
   two.child.stdin.end()
   const [code] = await once(two.child, 'exit')

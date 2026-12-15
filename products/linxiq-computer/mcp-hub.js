@@ -5,14 +5,15 @@
  *
  * A session here is what `linxiq mcp --as <name>` is in a process of its own: the same code (main.mjs), its own
  * connection state, previews and assistance. Sessions share the process only, so nothing of one may be kept in a
- * module's variable. Agents do not share one: each has its own sign-in.
+ * module's variable, and who asks is told by `caller`, the process the Agent itself started, never by process.pid.
+ * Agents do not share one: each has its own sign-in.
  *
  *   <home>/mcp-hub/<name>-<key>.json   { pipe, token, pid, version }, for the person only. The key stands for this
  *                                      linxiq and the environment (proxy): after an update new sessions get a new hub
  *                                      and the old one ends with its last session
  *   a session                          two connections with the same session ID, each used one way only (a Windows
  *                                      pipe opened as a file cannot read and write at once): the first line is
- *                                      { token, session, side: "in" | "out" }, then the Agent's lines go in on one
+ *                                      { token, session, side: "in" | "out", pid }, then the Agent's lines go in on one
  *                                      and come out on the other, which starts with { "ready": true }
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
@@ -54,8 +55,9 @@ function firstLine(socket, done) {
 }
 
 /**
- * Runs until no session is left for a while. `session({ input, output })` serves one and resolves when it is over.
- * @param {{ home: string, key: string, version: string, session(streams: { input: import('node:stream').Readable, output: import('node:stream').Writable }): Promise<void>,
+ * Runs until no session is left for a while. `session({ input, output, caller })` serves one and resolves when it is
+ * over; `caller` is the process ID of the window's linxiq-mcp.
+ * @param {{ home: string, key: string, version: string, session(streams: { input: import('node:stream').Readable, output: import('node:stream').Writable, caller?: number }): Promise<void>,
  *   idleMs?: number, pairMs?: number }} options
  */
 export async function runMcpHub({ home, key, version, session, idleMs = IDLE_MS, pairMs = PAIR_MS }) {
@@ -78,13 +80,13 @@ export async function runMcpHub({ home, key, version, session, idleMs = IDLE_MS,
     if (!sessions.size && !waiting.size) idle = setTimeout(finish, idleMs)
   }
 
-  async function start(id, input, output) {
+  async function start(id, input, output, caller) {
     sessions.add(id)
     clearTimeout(idle)
     output.write('{"ready":true}\n')
     // The Agent closed its end either way: the session is over.
     output.once('close', () => input.destroy())
-    try { await session({ input, output }) }
+    try { await session({ input, output, caller }) }
     catch (error) { log(`session: ${error?.stack ?? error}`) }
     finally {
       output.end()
@@ -117,7 +119,7 @@ export async function runMcpHub({ home, key, version, session, idleMs = IDLE_MS,
       if (!half.in || !half.out) return
       for (const timer of half.timers) clearTimeout(timer)
       waiting.delete(id)
-      void start(id, half.in, half.out)
+      void start(id, half.in, half.out, Number.isInteger(hello.pid) && hello.pid > 1 ? hello.pid : undefined)
     })
   })
   // One session's failure is that session's: the others go on.

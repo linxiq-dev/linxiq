@@ -90,7 +90,7 @@ fn open(hub: &Hub) -> io::Result<(Up, Down)> {
         std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos())
     );
-    let hello = |side: &str| format!("{}\n", serde_json::json!({ "token": hub.token, "session": session, "side": side }));
+    let hello = |side: &str| format!("{}\n", serde_json::json!({ "token": hub.token, "session": session, "side": side, "pid": std::process::id() }));
     let (_, mut up) = connect(&hub.pipe)?;
     up.write_all(hello("in").as_bytes())?;
     let (down, mut ask) = connect(&hub.pipe)?;
