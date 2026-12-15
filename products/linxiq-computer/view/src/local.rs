@@ -20,6 +20,25 @@ pub fn pick_files() -> Vec<String> {
     }
 }
 
+/// Native single-file chooser; the runtime still verifies every selected package.
+pub fn pick_plugin() -> Option<String> {
+    #[cfg(windows)]
+    { windows::pick_plugin() }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", "POSIX path of (choose file with prompt \"选择签名插件包\" of type {\"lxp\"})"])
+            .output().ok().filter(|o|o.status.success())
+            .map(|o|String::from_utf8_lossy(&o.stdout).trim_end().to_owned())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("zenity").args(["--file-selection","--title=选择签名插件包","--file-filter=*.lxp"])
+            .output().ok().filter(|o|o.status.success())
+            .map(|o|String::from_utf8_lossy(&o.stdout).trim_end().to_owned())
+    }
+}
+
 fn home() -> Option<PathBuf> { std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from) }
 
 /// Where downloaded files go (the runtime puts them in the person's 下载 folder).
@@ -61,6 +80,22 @@ pub fn save_screenshot(title: &str, width: u32, height: u32, rgb: &[u8]) -> Resu
 #[cfg(windows)]
 mod windows {
     use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OPENFILENAMEW};
+
+    pub fn pick_plugin() -> Option<String> {
+        use windows_sys::Win32::UI::Controls::Dialogs::{OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST};
+        let mut buffer = vec![0u16; 32768];
+        let title: Vec<u16> = "选择签名插件包\0".encode_utf16().collect();
+        let filter: Vec<u16> = "灵栖插件 (*.lxp)\0*.lxp\0\0".encode_utf16().collect();
+        let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+        dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        dialog.lpstrFile = buffer.as_mut_ptr();
+        dialog.nMaxFile = buffer.len() as u32;
+        dialog.lpstrTitle = title.as_ptr();
+        dialog.lpstrFilter = filter.as_ptr();
+        dialog.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
+        if unsafe { GetOpenFileNameW(&mut dialog) } == 0 { return None; }
+        String::from_utf16(&buffer[..buffer.iter().position(|b| *b==0)?]).ok()
+    }
 
     pub fn pick_files() -> Vec<String> {
         let mut buffer = vec![0u16; 64 * 1024];

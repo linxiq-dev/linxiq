@@ -1039,6 +1039,8 @@ fn main() {
     let connections_item = MenuItem::new("管理本机连接…", true, None);
     let assist_item = MenuItem::new("远程协助…", true, None);
     let agents_item = MenuItem::new("接入 Agent…", true, None);
+    #[cfg(windows)]
+    let plugins_item = MenuItem::new("插件中心…", true, None);
     let end_assist_item = MenuItem::new("结束协助", true, None);
     // What needs the person here (problems.js): one item each, their fix on click.
     let screen_fix_item = MenuItem::new("需要处理：允许灵栖录制屏幕…", true, None);
@@ -1054,7 +1056,10 @@ fn main() {
     let quit_name = if p.lab { "退出联调版" } else { "退出灵栖" };
     let quit = MenuItem::new(quit_name, true, None);
     let menu = Menu::new();
-    let _ = menu.append_items(&[&title, &devices_item, &pause_item, &settings_item, &quit]);
+    let _ = menu.append_items(&[&title, &devices_item]);
+    #[cfg(windows)]
+    let _ = menu.append(&plugins_item);
+    let _ = menu.append_items(&[&pause_item, &settings_item, &quit]);
     let mut menu_structure = None;
     let mut menu_help = Value::Null;
     // macOS: a menu-bar app without a Dock icon; the tray icon exists only once the loop runs.
@@ -1128,6 +1133,12 @@ fn main() {
         while let Ok(event) = menu_events.try_recv() {
             if shared.lock().unwrap().exiting() { continue; }
             let id = event.id;
+            #[cfg(windows)]
+            if id == *plugins_item.id() {
+                let (p, shared) = (p.clone(), shared.clone());
+                thread::spawn(move || open_device_window(&p, &shared, "plugins"));
+                continue;
+            }
             let home = p.home.clone();
             // 重启灵栖 (an update not restarted yet): quit as 退出灵栖 does, the app opened again once this one is gone.
             if id == *restart_item.id() { relaunch_after_exit() }
@@ -1298,6 +1309,8 @@ fn main() {
             let _ = menu.append(&PredefinedMenuItem::separator());
             if assist_available { let _ = menu.append(&assist_item); }
             let _ = menu.append(&agents_item);
+            #[cfg(windows)]
+            let _ = menu.append(&plugins_item);
             if manage { let _ = menu.append(&connections_item); }
             if diagnostics { let _ = menu.append(&diagnostics_item); }
             let _ = menu.append_items(&[&pause_item, &settings_item, &quit]);

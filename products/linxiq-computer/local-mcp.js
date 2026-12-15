@@ -16,6 +16,7 @@
 import { createInterface } from 'node:readline'
 import { readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { MCP_PROTOCOL_VERSION } from './mcp.js'
 import { callAgentTool, describeAgentTool } from './agent-decision.js'
 import { SHOW_CARD as cardDefinition } from './cards.js'
@@ -53,9 +54,9 @@ const TOOLS_TIMEOUT_MS = 6_000
 const LOOKUP_BUDGET_MS = 1_500
 /** Never ask the Server for the device list more often than this, even when asked to refresh (it rate-limits). */
 const LOOKUP_GAP_MS = 5_000
-/** The connector of each tool name, so a call works while the device list is unavailable. */
 /** link_services' device for the computer the Agent itself runs on. */
 const HERE = new Set(['here', '本机', 'this computer'])
+/** Built-in routes still work while the device list is unavailable. */
 const CONNECTOR_OF = { computer: 'computer', command: 'computer', files: 'computer', services: 'computer', browser: 'browser', show_card: 'computer' }
 /** show_card keeps DSH's name and target form ("screen:<device>"), so an Agent writes it the same everywhere. */
 const SHOW_CARD = 'show_card'
@@ -157,6 +158,7 @@ const TASK_CONTEXT = {
   },
   plannedApps: { type: 'array', maxItems: 8, items: { type: 'string', maxLength: 42 }, description: '这条对话计划在目标电脑使用的应用。传空数组清空。实际使用状态由目标电脑判定。' },
 }
+const ROUTING_ARGUMENTS = ['device', ...Object.keys(TASK_CONTEXT)]
 function conversationInfo(value) {
   if (typeof value?.id !== 'string' || !/^[\w.:-]{1,96}$/.test(value.id)) return undefined
   const text = key => typeof value[key] === 'string' ? value[key].trim().slice(0, 80) : undefined
@@ -165,6 +167,25 @@ function conversationInfo(value) {
 const PREVIEW = 'link_preview'
 /** Remote assistance: connect once to someone else's computer with the code they gave (assist-client.js). */
 const ASSIST = 'link_assist'
+const PLUGIN_EVENTS = `${PREFIX}plugin_events`
+const PLUGIN_EVENTS_TOOL = {
+  name: PLUGIN_EVENTS,
+  description: 'Receive and acknowledge routed real-time plugin events (such as WeChat new messages and unread alerts) from a linxiq computer over the encrypted peer channel — works both locally and remotely without accessing local files. action="poll" (default) waits up to wait_ms (0–25000 ms) for the first event and drains up to limit (1–20) queued events with auto_ack=true by default. action="ack" confirms delivery_ids polled with auto_ack=false.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      device: { type: 'string', description: 'The computer name or device ID (from link_devices)' },
+      action: { type: 'string', enum: ['poll', 'ack'], description: 'poll (default): wait for and drain queued events; ack: manually confirm delivery_ids' },
+      wait_ms: { type: 'integer', minimum: 0, maximum: 25_000, description: 'For poll: long-poll wait in milliseconds for the first event (default 20000; 0 returns immediately)' },
+      limit: { type: 'integer', minimum: 1, maximum: 20, description: 'For poll: maximum events to drain in one call (default 10)' },
+      auto_ack: { type: 'boolean', description: 'For poll: automatically acknowledge delivered events (default true)' },
+      delivery_ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20, description: 'For ack: deliveryId strings returned by a prior poll' },
+    },
+    required: ['device'],
+    additionalProperties: false,
+  },
+}
+const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'devices', 'assist', 'browser_profiles', 'conventions', 'preview', 'feedback', 'plugin_events'])
 const ASSIST_TOOL = {
   name: ASSIST,
   description: [
@@ -215,6 +236,87 @@ export function compactResult(content) {
   })
 }
 
+const isPlugin = connector => typeof connector === 'string' && connector.startsWith('plugin:')
+const isBuiltinTool = (name, connector) => typeof name === 'string' && Object.hasOwn(CONNECTOR_OF, name) && CONNECTOR_OF[name] === connector
+
+function parsePluginResourceUri(uri) {
+  if (typeof uri !== 'string' || !uri.length || uri.length > 1024 || /[\u0000-\u001f]/.test(uri)) return null
+  const match = /^([a-z][a-z0-9-]{0,63}):\/\/([^/\s]+)\/(.+)$/.exec(uri)
+  if (!match) return null
+  const [, pluginId, deviceId] = match
+  if (pluginId === 'events' || RESERVED_NAMES.has(pluginId)) return null
+  return { pluginId, connector: `plugin:${pluginId}`, deviceId }
+}
+
+function ensureGlobalPluginUri(uri, pluginId, deviceId) {
+  if (typeof uri !== 'string') return uri
+  const localPrefix = `${pluginId}:///`
+  return uri.startsWith(localPrefix) ? `${pluginId}://${deviceId}/${uri.slice(localPrefix.length)}` : uri
+}
+
+function withoutPluginConnectors(device) {
+  if (!device.describe) return device
+  return { ...device, describe: { ...device.describe, connectors: (device.describe.connectors ?? [])
+    .filter(connector => !isPlugin(connector?.type) && !isPlugin(connector?.connector)) } }
+}
+
+function connectorFor(device, connector) {
+  if (device.browser) {
+    return connector?.type === 'browser' && connector.connector === `browser:${device.browser}` ? connector.connector : undefined
+  }
+  if (connector?.type === 'computer' && (connector.connector === undefined || connector.connector === 'computer')) return 'computer'
+  if (device.online === false || device.assistGrant || typeof connector?.type !== 'string') return undefined
+  const [, id] = /^plugin:([a-z][a-z0-9-]{0,63})$/.exec(connector.type) ?? []
+  if (!id || id === 'events' || RESERVED_NAMES.has(id)) return undefined
+  if (connector.connector === undefined || connector.connector === connector.type) return connector.type
+}
+
+function pluginTools(lists) {
+  const candidates = new Map(), rejected = new Map(), tools = new Map()
+  const reject = (name, deviceId, reason) => {
+    if (!rejected.has(name)) rejected.set(name, new Map())
+    rejected.get(name).set(deviceId, reason)
+  }
+  for (const { device, connector, route, offered } of lists) {
+    if (!isPlugin(route)) continue
+    const prefix = route.slice('plugin:'.length) + '_'
+    const declared = Array.isArray(connector.tools) ? connector.tools : []
+    for (const tool of offered ?? []) {
+      const { name, inputSchema } = tool ?? {}
+      if (typeof name !== 'string' || RESERVED_NAMES.has(name) || !name.startsWith(prefix) || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name.slice(prefix.length)) || !declared.includes(name)) continue
+      const { properties, required } = inputSchema ?? {}
+      if (inputSchema?.type !== 'object' ||
+          (properties !== undefined && (!properties || typeof properties !== 'object' || Array.isArray(properties))) ||
+          (required !== undefined && (!Array.isArray(required) || required.some(field => typeof field !== 'string'))) ||
+          ROUTING_ARGUMENTS.some(field => Object.hasOwn(properties ?? {}, field) || required?.includes(field))) {
+        reject(name, device.deviceId, 'its input schema is incompatible with the linxiq MCP arguments')
+        continue
+      }
+      if (!candidates.has(name)) candidates.set(name, new Map())
+      const group = candidates.get(name)
+      if (group.has(device.deviceId)) reject(name, device.deviceId, 'it advertised more than one route for this tool')
+      group.set(device.deviceId, { device, route, tool, version: device.describe.appVersion })
+    }
+  }
+  for (const [name, group] of [...candidates].sort(([a], [b]) => a.localeCompare(b))) {
+    const options = [...group.values()].filter(({ device }) => !rejected.get(name)?.has(device.deviceId))
+      .sort((a, b) => a.device.deviceId.localeCompare(b.device.deviceId))
+    if (!options.length) continue
+    const best = options.reduce((a, b) => newer(b.version, a.version) ? b : a)
+    const devices = [], routes = new Map()
+    for (const option of options) {
+      if (option.route !== best.route || !isDeepStrictEqual(option.tool.inputSchema, best.tool.inputSchema)) {
+        reject(name, option.device.deviceId, 'its connector or input schema is incompatible with the listed tool')
+        continue
+      }
+      devices.push(option.device.name)
+      routes.set(option.device.deviceId, option.route)
+    }
+    tools.set(name, { tool: best.tool, connector: best.route, version: best.version, devices, routes })
+  }
+  return { tools, rejected }
+}
+
 /**
  * The tools as last seen, kept in the home so an Agent that starts gets its full tool list at once instead of
  * waiting for every device to answer (or getting link_devices alone when one is slow); it is refreshed behind.
@@ -222,13 +324,20 @@ export function compactResult(content) {
 function readCatalog(file) {
   try {
     const saved = JSON.parse(readFileSync(file, 'utf8'))
-    return { at: 0, devices: Array.isArray(saved.devices) ? saved.devices : [], tools: new Map(Array.isArray(saved.tools) ? saved.tools : []) }
+    return {
+      at: 0,
+      devices: Array.isArray(saved.devices) ? saved.devices.map(withoutPluginConnectors) : [],
+      tools: new Map((Array.isArray(saved.tools) ? saved.tools : []).filter(([name, entry]) =>
+        isBuiltinTool(name, entry?.connector))),
+    }
   } catch { return { at: 0, devices: [], tools: new Map() } }
 }
 function writeCatalog(file, catalog) {
   try {
     const tmp = file + '.' + process.pid + '.tmp'
-    writeFileSync(tmp, JSON.stringify({ devices: catalog.devices.map(({ deviceId, name, platform, describe, browser, computer }) => ({ deviceId, name, platform, describe, ...(browser ? { browser, computer } : {}) })), tools: [...catalog.tools] }), { mode: 0o600 })
+    const devices = catalog.devices.map(withoutPluginConnectors).map(({ deviceId, name, platform, describe, browser, computer }) =>
+      ({ deviceId, name, platform, describe, ...(browser ? { browser, computer } : {}) }))
+    writeFileSync(tmp, JSON.stringify({ devices, tools: [...catalog.tools].filter(([, entry]) => !entry.routes) }), { mode: 0o600 })
     renameSync(tmp, file)
   } catch {}
 }
@@ -250,17 +359,34 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     const computers = devices.filter(device => !device.browser && device.online !== false && device.describe?.product === 'linxiq' && !device.assistGrant && device.describe?.flows)
     return computers.find(device => masterId && device.describe?.machineId === masterId) ?? computers.sort((a, b) => (b.describe.flows.count ?? 0) - (a.describe.flows.count ?? 0))[0]
   }
-  const signatureOf = tools => `jev:${jevOn()};` + [...tools].map(([name, entry]) => `${name}:${entry.devices.join(',')}:${entry.version ?? ''}`).join(';')
+  const signatureOf = listed => [jevOn(), listed, [...catalog.tools].map(([name, entry]) => [name, entry.version, entry.routes])]
   const jevLine = () => {
     const state = jev.status()
     if (state.enabled) return 'Jev 增强：已开启（link_computer 和 link_browser 可用 intent 定位控件、用 goals 交给 Jev 完成子目标）。'
     return `Jev 增强：未开启（${state.reason === 'no-key' ? '还没有 API key：请用户设置环境变量 JEV_API_KEY 或运行 linxiq jev key，不要替用户填写'
       : state.reason === 'off' ? '用户关闭了它' : state.reason === 'check-failed' ? (({ label, hint }) => `${label}：请用户${hint}`)(checkProblem(state.check)) : '正在检查 key'}）。用 element_token 或 ref 直接操作。`
   }
-  const toolsChanged = () => { if (sent !== null && signatureOf(catalog.tools) !== sent) write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }) }
+  const toolsChanged = () => {
+    if (sent === null) return
+    const current = signatureOf(listTools())
+    if (isDeepStrictEqual(current, sent)) return
+    sent = structuredClone(current)
+    write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })
+  }
   // Tool calls in flight by the Agent's request id, for notifications/cancelled.
   const calls = new Map()
   const operators = new Map()
+  /** Active MCP resource subscriptions held by this Agent process: globalUri → { deviceId, connector }. */
+  const subscribedResources = new Map()
+  const stopResourceEvents = controller.onResourceNotification?.(event => {
+    if (!event || typeof event.method !== 'string') return
+    if (event.method === 'notifications/resources/updated' && typeof event.uri === 'string') {
+      if (!subscribedResources.has(event.uri)) return
+      write({ jsonrpc: '2.0', method: 'notifications/resources/updated', params: { uri: event.uri } })
+    } else if (event.method === 'notifications/resources/list_changed') {
+      write({ jsonrpc: '2.0', method: 'notifications/resources/list_changed' })
+    }
+  })
   let assistant, agentId, clientConversation
   // A call that names no conversation is the last one's (as its task carries on): calls with and without the id were
   // two operators on the computer, each told the other was there. One that names it first takes over the calls before.
@@ -284,12 +410,21 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     return operator
   }
-  // Each logical conversation lets go of the tabs and windows it used when this plugin exits.
-  const farewell = () => Promise.race([
-    Promise.all([...operators.values()].flatMap(operator =>
-      [...operator.targets.keys()].map(deviceId => controller.endOperator?.(deviceId, operator.session).catch(() => {})))),
-    new Promise(resolve => setTimeout(resolve, 2_500).unref?.()),
-  ])
+  // Each logical conversation lets go of the tabs, windows and resource subscriptions it held when this process exits.
+  const farewell = () => {
+    stopResourceEvents?.()
+    const subs = [...subscribedResources.entries()]
+    subscribedResources.clear()
+    return Promise.race([
+      Promise.all([
+        ...[...operators.values()].flatMap(operator =>
+          [...operator.targets.keys()].map(deviceId => controller.endOperator?.(deviceId, operator.session).catch(() => {}))),
+        ...subs.map(([uri, { deviceId, connector }]) =>
+          controller.unsubscribeResource?.(deviceId, connector, uri).catch(() => {})),
+      ]),
+      new Promise(resolve => setTimeout(resolve, 2_500).unref?.()),
+    ])
+  }
 
   /** Online linxiq runtimes, their connectors and each connector tool's schema; one lookup at a time. */
   function discover(force = false) {
@@ -297,7 +432,13 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     if (Date.now() - lastLookup < LOOKUP_GAP_MS) return inflight ?? Promise.resolve(catalog)
     lastLookup = Date.now()
     // The last failure (not signed in, the Server unreachable) is told when there is nothing else to show.
-    inflight ??= lookup().then(found => { lastError = null; return found }, error => { lastError = error; throw error }).finally(() => { inflight = null })
+    inflight ??= lookup().then(found => { lastError = null; return found }, error => {
+      lastError = error
+      catalog = { ...catalog, devices: catalog.devices.map(withoutPluginConnectors),
+        tools: new Map([...catalog.tools].filter(([, entry]) => !entry.routes)), rejected: new Map() }
+      toolsChanged()
+      throw error
+    }).finally(() => { inflight = null })
     return inflight
   }
 
@@ -333,9 +474,14 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     const ask = device => {
       if (device.closed || asked.has(device.name)) return
       asked.add(device.name)
-      const lists = Promise.all((device.describe.connectors ?? []).map(async connector => {
-        try { return { connector, offered: (await within(controller.tools(device.deviceId, connector.connector ?? connector.type))).tools } }
-        catch { return { connector, offered: null } }
+      const lists = Promise.all((device.describe.connectors ?? []).flatMap(connector => {
+        const route = connectorFor(device, connector)
+        return route ? [{ connector, route }] : []
+      }).map(async ({ connector, route }) => {
+        try {
+          const { tools: offered } = await within(controller.tools(device.deviceId, route))
+          return { device, connector, route, offered: Array.isArray(offered) ? offered : null }
+        } catch { return { device, connector, route, offered: null } }
       })).then(found => { results.set(device.name, found); if (current) behind() })
       pending.push(lists)
     }
@@ -352,7 +498,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           behind()
         }
         for (const device of fresh) ask(device)
-      } })).map(device => device.describe || !known.get(device.deviceId)?.describe ? device : { ...device, describe: known.get(device.deviceId).describe })
+      } })).map(device => device.describe || !known.get(device.deviceId)?.describe ? device : withoutPluginConnectors({ ...device, describe: known.get(device.deviceId).describe }))
     const devices = listed.filter(device => device.describe?.product === 'linxiq').flatMap(expand)
     // Those described from memory (and any a controller described without telling as it went) are asked now.
     for (const device of devices) ask(device)
@@ -365,9 +511,14 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   /** The catalog from the devices and the tool lists in so far; a device without its lists keeps the tools it had. */
   function merge(devices, results, known) {
     const tools = new Map()
+    const lists = []
     for (const device of devices.filter(device => !device.closed)) for (const connector of device.describe.connectors ?? []) {
-      const same = item => item.connector.type === connector.type && (item.connector.connector ?? null) === (connector.connector ?? null)
+      const route = connectorFor(device, connector)
+      if (!route) continue
+      const same = item => item.route === route && item.connector.type === connector.type
       const offered = results.get(device.name)?.find(same)?.offered ?? null
+      lists.push({ device, connector, route, offered })
+      if (isPlugin(route)) continue
       if (connector.type === 'computer') {
         device.hudCards = offered
           ? device.platform === 'win32' && offered.some(tool => tool.name === SHOW_CARD && tool.inputSchema?.properties?.component)
@@ -384,6 +535,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         continue
       }
       for (const tool of offered) {
+        if (!isBuiltinTool(tool?.name, connector.type)) continue
         // Devices of different versions can describe a tool differently: the newest runtime's schema wins.
         const entry = tools.get(tool.name)
         if (!entry || newer(device.describe.appVersion, entry.version)) tools.set(tool.name, { tool, connector: connector.type, version: device.describe.appVersion, devices: [...(entry?.devices ?? []), device.name] })
@@ -392,7 +544,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     // A tool whose devices are offline for a moment stays listed (its schema as last seen): Agents lose a
     // tool that disappears from the list, and the device answers for itself when called.
-    for (const [name, entry] of catalog.tools) if (!tools.has(name)) tools.set(name, { ...entry, devices: [] })
+    for (const [name, entry] of catalog.tools) if (!tools.has(name) && !entry.routes) tools.set(name, { ...entry, devices: [] })
     // Browsers not running are offered too: calling one starts it.
     const closed = devices.filter(device => device.closed).map(device => device.name)
     if (closed.length) {
@@ -400,10 +552,23 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (browser) browser.devices = [...browser.devices, ...closed.filter(name => !browser.devices.includes(name))]
       else tools.set('browser', { tool: BROWSER_FALLBACK, connector: 'browser', devices: closed })
     }
-    catalog = { at: Date.now(), devices, tools }
+    const plugins = pluginTools(lists)
+    for (const [name, entry] of plugins.tools) tools.set(name, entry)
+    const described = devices.map(device => ({ ...device, describe: { ...device.describe,
+      connectors: (device.describe.connectors ?? []).flatMap(connector => {
+        if (device.closed) return [connector]
+        const route = connectorFor(device, connector)
+        if (!route) return []
+        const names = Array.isArray(connector.tools) ? connector.tools : []
+        const offered = [...new Set(names.filter(name => isPlugin(route)
+          ? plugins.tools.get(name)?.routes.get(device.deviceId) === route
+          : isBuiltinTool(name, connector.type)))]
+        return offered.length || (isPlugin(route) && connector.resources) ? [{ ...connector, tools: offered }] : []
+      }) } }))
+    catalog = { at: Date.now(), devices: described, tools, rejected: plugins.rejected }
     if (cacheFile) writeCatalog(cacheFile, catalog)
     // Tell the Agent when the list differs from the one it was last given (also after a first list answered early).
-    if (sent !== null && signatureOf(tools) !== sent) write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })
+    toolsChanged()
     return catalog
   }
 
@@ -421,6 +586,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       ...(controller.ssh ? [SSH_TOOL] : []),
       ...(controller.agents || controller.agentsElsewhere ? [AGENT_TOOL] : []),
       ...(controller.feedback ? [FEEDBACK_TOOL] : []),
+      ...(controller.pluginEvents ? [PLUGIN_EVENTS_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
         inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' } }, required: ['device'], additionalProperties: false } }] : []),
       ...[card].map(({ tool, devices }) => ({
@@ -762,6 +928,46 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           .map(item => ({ deviceId: item.deviceId, name: item.name, here: isHere(item) })) })
     }
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
+    if (name === PLUGIN_EVENTS && controller.pluginEvents) {
+      const { device, action = 'poll', wait_ms, limit, auto_ack, delivery_ids } = args
+      if (typeof device !== 'string' || !device || device.includes('/')) {
+        return { content: [{ type: 'text', text: 'device must be a computer name or device ID (from link_devices), not a browser' }], isError: true }
+      }
+      if (action !== 'poll' && action !== 'ack') {
+        return { content: [{ type: 'text', text: 'action must be "poll" or "ack"' }], isError: true }
+      }
+      const computer = await controller.resolve(device)
+      await authorizeDevice?.(computer, signal)
+      if (action === 'ack') {
+        if (!Array.isArray(delivery_ids) || !delivery_ids.length || delivery_ids.length > 20 || delivery_ids.some(id => typeof id !== 'string' || !id)) {
+          return { content: [{ type: 'text', text: 'delivery_ids must be a non-empty array of up to 20 deliveryId strings' }], isError: true }
+        }
+        const acknowledged = [], failed = []
+        for (const deliveryId of delivery_ids) {
+          signal.throwIfAborted()
+          const reply = await controller.pluginEvents(computer.deviceId, 'events/ack', { deliveryId }, { signal })
+          if (reply?.accepted === true) acknowledged.push(deliveryId)
+          else failed.push(deliveryId)
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ device: computer.name, device_id: computer.deviceId, acknowledged, failed, total: delivery_ids.length }) }] }
+      }
+      const waitMs = Number.isInteger(wait_ms) ? Math.max(0, Math.min(25_000, wait_ms)) : 20_000
+      const maxItems = Number.isInteger(limit) ? Math.max(1, Math.min(20, limit)) : 10
+      const shouldAck = auto_ack !== false
+      const events = []
+      for (let i = 0; i < maxItems; i++) {
+        signal.throwIfAborted()
+        const delivery = await controller.pluginEvents(computer.deviceId, 'events/next', { waitMs: i === 0 ? waitMs : 0 }, { signal })
+        if (!delivery || delivery.idle === true || typeof delivery.deliveryId !== 'string' || !delivery.event) break
+        let acked = false
+        if (shouldAck) {
+          const reply = await controller.pluginEvents(computer.deviceId, 'events/ack', { deliveryId: delivery.deliveryId }, { signal })
+          acked = reply?.accepted === true
+        }
+        events.push({ deliveryId: delivery.deliveryId, acked, event: delivery.event })
+      }
+      return { content: [{ type: 'text', text: JSON.stringify({ device: computer.name, device_id: computer.deviceId, idle: events.length === 0, count: events.length, events }) }] }
+    }
     if (name === SSH && controller.ssh) {
       const { action, device, host, port, user, name: alias, reason } = args
       if (action === 'public_key') {
@@ -847,19 +1053,30 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     let entry = (await discover().catch(() => catalog)).tools.get(toolName)
     if (!entry) entry = (await discover(true).catch(() => catalog)).tools.get(toolName)
     // A known tool goes ahead without the list (it may be unavailable for a moment); the device answers for itself.
-    if (!entry && CONNECTOR_OF[toolName]) entry = { connector: CONNECTOR_OF[toolName], devices: [] }
-    if (!entry) return { content: [{ type: 'text', text: `No online device offers ${toolName}.` }], isError: true }
+    if (!entry && Object.hasOwn(CONNECTOR_OF, toolName)) entry = { connector: CONNECTOR_OF[toolName], devices: [] }
+    if (!entry && !catalog.rejected?.has(toolName)) return { content: [{ type: 'text', text: `No online device offers ${toolName}.` }], isError: true }
     const { device, task, conversation, plannedApps, ...given } = args
     let rest = given
     const operator = operatorFor(conversationInfo(conversation) ?? conversationInfo(context) ?? clientConversation)
     if (typeof task === 'string' && task.trim()) operator.task = task.trim().slice(0, 80)
-    if (typeof device !== 'string' || !device) return { content: [{ type: 'text', text: `device is required: ${entry.devices.join(', ')}` }], isError: true }
+    if (typeof device !== 'string' || !device) return { content: [{ type: 'text', text: `device is required: ${entry?.devices.join(', ') ?? ''}` }], isError: true }
     // A write over the 1 MiB a request takes is refused here, before its data goes anywhere (it went all the way to be refused).
     if (toolName === 'files' && rest.action === 'write' && typeof rest.data === 'string' && writeBytes(rest.data, rest.encoding) > FILE_PIECE_BYTES) {
       return { content: [{ type: 'text', text: `This write is ${writeBytes(rest.data, rest.encoding)} bytes, more than the 1 MiB (1048576 bytes) one request takes: write the file in pieces of at most 1 MiB, append: true after the first. Nothing was sent.` }], isError: true }
     }
     const target = toolName === 'services' && HERE.has(device.trim().toLowerCase()) && controller.here ? await hereDevice(signal) : await resolveDevice(device)
     await authorizeDevice?.(target.browser ? (catalog.devices.find(d => !d.browser && d.deviceId === target.deviceId) ?? target) : target, signal)
+    if (!entry || entry.routes) {
+      const current = catalog.tools.get(toolName)
+      const connector = !target.browser && target.online !== false && current?.routes?.get(target.deviceId)
+      const reason = catalog.rejected?.get(toolName)?.get(target.deviceId)
+      if (reason) throw new Error(`${target.name ?? device} cannot use ${toolName}: ${reason}.`)
+      if (!connector || !entry) throw new Error(`${target.name ?? device} does not offer ${toolName}.`)
+      if (!isDeepStrictEqual(entry.tool.inputSchema, current.tool.inputSchema)) throw new Error(`The input schema for ${toolName} changed. List the tools again before calling it.`)
+      signal.throwIfAborted()
+      return controller.call(target.deviceId, connector, toolName, rest, { signal })
+    }
+    if (Boolean(target.browser) !== (entry.connector === 'browser')) throw new Error(`${target.name ?? device} does not offer ${toolName}.`)
     // A tool the device does not offer (commands and files are off until its owner switches them on in the tray).
     const known = target.browser ? target : catalog.devices.find(row => row.deviceId === target.deviceId && !row.browser)
     if (toolName === SHOW_CARD && (rest.tree || rest.treePatch || rest.catalog || rest.inspect) && known?.describe && known.describe.taskUiVersion !== 1) {
@@ -884,7 +1101,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (preparing) { await preparing; await offerHelp(target, { phase: 'cancelled', deliveryId }).catch(() => {}) }
     }
     try {
-      const connector = target.browser ? target.describe.connectors[0].connector : entry.connector
+      const connector = target.browser ? `browser:${target.browser}` : entry.connector
       const apps = Array.isArray(plannedApps)
         ? plannedApps.slice(0, 8).filter(app => typeof app === 'string').map(app => app.trim().slice(0, 42)).filter(Boolean)
         : operator.targets.get(target.deviceId)
@@ -1001,6 +1218,71 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
   }
 
+  async function resourceEndpoints() {
+    const current = (await discover().catch(() => catalog))
+    const endpoints = []
+    for (const device of current.devices) {
+      if (device.browser || device.online === false || device.assistGrant) continue
+      for (const connector of device.describe?.connectors ?? []) {
+        const route = connectorFor(device, connector)
+        if (!route || !isPlugin(route) || !connector.resources) continue
+        endpoints.push({ device, route, pluginId: route.slice('plugin:'.length) })
+      }
+    }
+    return endpoints
+  }
+
+  async function handleResourceRpc(method, params, signal) {
+    if (!controller.resources) throw Object.assign(new Error(`Method not found: ${method}`), { rpcCode: -32601 })
+    if (method === 'resources/list') {
+      const endpoints = await resourceEndpoints()
+      const settled = await Promise.allSettled(endpoints.map(async ({ device, route, pluginId }) => {
+        const result = await controller.resources(device.deviceId, route, 'resources/list', {}, { signal })
+        return (result?.resources ?? []).map(item => item && typeof item === 'object'
+          ? { ...item, uri: ensureGlobalPluginUri(item.uri, pluginId, device.deviceId) } : item)
+      }))
+      const resources = settled.flatMap(entry => entry.status === 'fulfilled' ? entry.value : [])
+      return { resources }
+    }
+    if (method === 'resources/templates/list') {
+      const endpoints = await resourceEndpoints()
+      const settled = await Promise.allSettled(endpoints.map(async ({ device, route, pluginId }) => {
+        const result = await controller.resources(device.deviceId, route, 'resources/templates/list', {}, { signal })
+        return (result?.resourceTemplates ?? []).map(item => item && typeof item === 'object'
+          ? { ...item, uriTemplate: ensureGlobalPluginUri(item.uriTemplate, pluginId, device.deviceId) } : item)
+      }))
+      const resourceTemplates = settled.flatMap(entry => entry.status === 'fulfilled' ? entry.value : [])
+      return { resourceTemplates }
+    }
+    const uri = params?.uri
+    const parsed = parsePluginResourceUri(uri)
+    if (!parsed) throw Object.assign(new Error('Invalid plugin resource URI (expected <plugin>://<deviceId>/<path>)'), { rpcCode: -32602 })
+    const target = await controller.resolve(parsed.deviceId).catch(() => ({ deviceId: parsed.deviceId, name: parsed.deviceId }))
+    await authorizeDevice?.(target, signal)
+    if (method === 'resources/read') {
+      const result = await controller.resources(target.deviceId, parsed.connector, 'resources/read', { uri }, { signal })
+      const contents = (result?.contents ?? []).map(part => part && typeof part === 'object'
+        ? { ...part, uri: ensureGlobalPluginUri(part.uri ?? uri, parsed.pluginId, target.deviceId) } : part)
+      return { contents }
+    }
+    if (method === 'resources/subscribe') {
+      if (!controller.subscribeResource) throw Object.assign(new Error('Resource subscriptions are not supported'), { rpcCode: -32601 })
+      if (subscribedResources.has(uri)) return {}
+      await controller.subscribeResource(target.deviceId, parsed.connector, uri, { signal })
+      subscribedResources.set(uri, { deviceId: target.deviceId, connector: parsed.connector })
+      return {}
+    }
+    if (method === 'resources/unsubscribe') {
+      const tracked = subscribedResources.get(uri)
+      subscribedResources.delete(uri)
+      if (controller.unsubscribeResource) {
+        await controller.unsubscribeResource(tracked?.deviceId ?? target.deviceId, tracked?.connector ?? parsed.connector, uri, { signal })
+      }
+      return {}
+    }
+    throw Object.assign(new Error(`Method not found: ${method}`), { rpcCode: -32601 })
+  }
+
   async function handle(message) {
     const { id, method, params = {} } = message
     if (id === undefined) {
@@ -1017,16 +1299,21 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         const instructions = 'linxiq: operate the computers and browsers of your account. Call link_devices first: it also gives what each computer is and the account notebook (账号记事本, with the usage conventions) — which computer or browser for which task, the person\'s preferences and their servers; follow it. The linxiq skill, when installed, has the full guide.'
           + (controller.assist ? ' To help someone else, link_assist connects once with the device code and password (or the assist code) the user gives you.' : '')
           + (preview ? ` 开始桌面操作前调用 link_preview：返回本地预览地址时，${agentId === 'codex' ? '用 Codex 桌面端的内置浏览器' : '在你自己的浏览器面板里'}打开并复用同一个标签页，否则把链接给用户。` : '')
-        return write({ jsonrpc: '2.0', id, result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : MCP_PROTOCOL_VERSION, capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'linxiq', version }, instructions } })
+        return write({ jsonrpc: '2.0', id, result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : MCP_PROTOCOL_VERSION, capabilities: { tools: { listChanged: true }, ...(controller.resources ? { resources: { subscribe: true, listChanged: true } } : {}) }, serverInfo: { name: 'linxiq', version }, instructions } })
       }
       if (method === 'ping') return write({ jsonrpc: '2.0', id, result: {} })
       if (method === 'tools/list') {
         // The saved list answers at once; a fresh one follows as tools/list_changed when it differs.
         // Without one, wait for the devices at most a few seconds: a slow device must not hold every tool back.
         const looking = discover().catch(() => {})
-        if (!catalog.tools.size) await Promise.race([looking, new Promise(resolve => setTimeout(resolve, FIRST_LIST_WAIT_MS))])
-        sent = signatureOf(catalog.tools)
-        return write({ jsonrpc: '2.0', id, result: { tools: listTools() } })
+        if (!catalog.tools.size) {
+          let timer
+          const wait = new Promise(resolve => { timer = setTimeout(resolve, FIRST_LIST_WAIT_MS) })
+          try { await Promise.race([looking, wait]) } finally { clearTimeout(timer) }
+        }
+        const tools = listTools()
+        sent = structuredClone(signatureOf(tools))
+        return write({ jsonrpc: '2.0', id, result: { tools } })
       }
       if (method === 'tools/call') {
         const cancel = new AbortController()
@@ -1040,6 +1327,16 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         }
         finally { calls.delete(id) }
       }
+      if (['resources/list', 'resources/templates/list', 'resources/read', 'resources/subscribe', 'resources/unsubscribe'].includes(method)) {
+        const cancel = new AbortController()
+        calls.set(id, cancel)
+        try { return write({ jsonrpc: '2.0', id, result: await handleResourceRpc(method, params, cancel.signal) }) }
+        catch (error) {
+          const code = Number.isSafeInteger(error?.rpcCode) ? error.rpcCode : Number.isSafeInteger(error?.code) ? error.code : -32000
+          return write({ jsonrpc: '2.0', id, error: { code, message: String(error?.message ?? error) } })
+        }
+        finally { calls.delete(id) }
+      }
       write({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } })
     } catch (error) {
       write({ jsonrpc: '2.0', id, error: { code: -32603, message: String(error?.message ?? error) } })
@@ -1048,6 +1345,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
 
   const jevWatch = jev ? setInterval(() => { void jev.check().then(toolsChanged, () => {}) }, 60_000) : null
   jevWatch?.unref?.()
+  const discoveryWatch = setInterval(() => { if (sent !== null) void discover(true).catch(() => {}) }, DISCOVERY_TTL_MS)
+  discoveryWatch.unref?.()
   const lines = createInterface({ input, crlfDelay: Infinity })
   // The Agent went (its end of the pipe closed): what is still written is dropped, not an error that ends this process.
   lines.on('error', () => {})
@@ -1059,7 +1358,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     void handle(message)
   })
   return new Promise(done => lines.once('close', () => {
+    sent = null
     if (jevWatch) clearInterval(jevWatch)
+    if (discoveryWatch) clearInterval(discoveryWatch)
     // What still runs for it stops: this process may go on for the Agent's other windows (mcp-hub.js).
     for (const call of calls.values()) call.abort(new Error('The Agent has gone'))
     void farewell().finally(done)

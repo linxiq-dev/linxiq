@@ -11,8 +11,8 @@
  */
 import { argsObject } from '../../core/sdk/device/desktop.js'
 
-/** linxiq's programs: linxiq-view (device window, remote view, banners), linxiq-tray, linxiq-card, the macOS app. */
-const OWN = /^(?:linxiq|灵栖)(?:-view|-tray|-card|-app)?(?:\.exe)?$/i
+/** Device windows, tray, Lab approval prompts, cards, and the macOS app. */
+const OWN = /^(?:linxiq|灵栖)(?:-view|-tray|-lab|-card|-app)?(?:\.exe)?$/i
 export const isOwnApp = name => OWN.test(String(name ?? '').trim())
 
 export const OWN_UI_CODE = 'LINXIQ_OWN_UI'

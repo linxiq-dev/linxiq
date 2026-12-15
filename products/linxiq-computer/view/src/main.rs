@@ -51,6 +51,7 @@ mod flows;
 mod vault;
 mod ssh;
 mod services;
+mod plugins;
 mod agents;
 mod manage;
 mod assist;

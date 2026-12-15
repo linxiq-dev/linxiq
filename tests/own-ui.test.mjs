@@ -16,6 +16,17 @@ test("linxiq's own programs are known by name, on Windows and macOS", () => {
   for (const name of ['msedge.exe', 'linxiq-helper-free.exe', 'notlinxiq.exe', 'Microsoft Edge', '']) assert.equal(isOwnApp(name), false, name)
 })
 
+test('the Lab approval dialog refuses targeted and whole-screen remote input', async () => {
+  assert.equal(isOwnApp('LINXIQ-LAB.EXE'), true)
+  assert.equal(isOwnApp('linxiq-lab'), true)
+  assert.equal(isOwnApp('linxiq-lab-helper.exe'), false)
+  const d = driver([row(100, 'linxiq-lab.exe', { title: '灵栖 Lab：确认插件操作' }), row(200, 'msedge.exe')])
+  const blocked = ownUiGuard(d.listAll)
+  assert.equal((await blocked({ action: 'run_steps', args: { pid: 100, window_id: 1000, steps: [] } })).code, 'LINXIQ_OWN_UI')
+  assert.equal((await blocked({ action: 'press_key', args: { key: 'return', scope: 'desktop' } })).code, 'LINXIQ_OWN_UI')
+  assert.equal(await blocked({ action: 'click', args: { pid: 200, window_id: 2000 } }), false)
+})
+
 test('remote input to a window of linxiq is refused; other windows and reads are not', async () => {
   const d = driver([row(100, 'linxiq-view.exe'), row(200, 'msedge.exe')])
   const blocked = ownUiGuard(d.listAll)

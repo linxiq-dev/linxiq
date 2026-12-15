@@ -1,0 +1,995 @@
+/**
+ * The signed plugins of this computer: installed, started, stopped and called here, in the interactive user's session
+ * (also on a service install). It has no control-pipe endpoint of its own; bridge.js is its only caller.
+ *
+ * Who may do what:
+ *   use      an Agent of the account with the 「使用插件」 permission for this computer (bridge.js checks it)
+ *   content  a plugin with resources gives only those the person chose in its settings, unless it has a settings page
+ *            of its own, where it keeps that choice itself
+ *   write    an Agent's first write with a plugin waits for the person (plugin.write) and is then kept (policy.js
+ *            writers). A tool marked approval "each", or "draft" (a preview first), waits every time (plugin.action)
+ *
+ * Events leave through the routes the person set (event-router.js) and no other way; what becomes of one after that is
+ * the receiver's.
+ */
+import { mkdirSync, readFileSync, existsSync, appendFileSync, statSync, lstatSync, renameSync } from 'node:fs'
+import { join, isAbsolute } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { createPluginStore, createPluginRunner } from './runner.js'
+import { createDestinations } from './destinations.js'
+import { pluginOwnerError, pluginOwnerHint, pluginResourceDiagnostics } from './hints.js'
+import { createPluginLog } from './log.js'
+import { bindingFor, bindingsOf, check, checkBindings, checkPluginPolicy, digest, displayText, emptyPolicy, isId as id, isObject as obj,
+  isPluginId as pluginId, resourceKey, withoutAccess } from './policy.js'
+import { applyHostChange, isHostChange, managedPage, ownPage, plainPage, sharedSections } from './settings-page.js'
+import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
+
+const denied = '未获授权、授权已过期或插件不可用'
+const response = (id, result) => ({ jsonrpc: '2.0', id, result })
+const ASK_MS = 12 * 60_000
+const PREVIEW_MS = 30 * 60_000
+/** What the person is shown of one write, in full: longer ones are refused rather than cut. */
+const MAX_CONTENT = 16_000
+
+/** What an Agent is told when a call did not end well: never a plugin's own error text. */
+const agentMessages = {
+  PLUGIN_NOT_CHOSEN: '本人没有允许使用这项内容，或者账号、内容的标识不对。标识请用这个插件自己的工具查；需要的话，请本人在这台电脑的 设置 → 插件中心 里打开。',
+  PLUGIN_PREVIEW_REQUIRED: '请先用这个插件的预览工具生成这次操作的预览，再带上它的 operation_id 提交。',
+  PLUGIN_CONTENT_TOO_LONG: '这次操作的内容太长，没法完整显示给本人确认，没有执行。请拆成几次。',
+  PLUGIN_ASK_STALE: '这次确认已经失效，没有执行。请重新发起。',
+  PLUGIN_WRITE_UNKNOWN: '操作已经交给插件，但不知道有没有做成。请先核对结果，不要直接重做。',
+  PLUGIN_BUSY: '插件正在处理的请求太多，请稍后再试。',
+}
+const unfinished = '插件未完成操作。请检查目标和权限；写操作不确定有没有做成时，先核对再决定要不要重做。'
+
+function pluginStorage(directory, key, { publisher, usesLegacyPaths }, explicitConfig) {
+  if (typeof publisher !== 'string' || !/^[0-9a-f]{64}$/.test(publisher) || typeof usesLegacyPaths !== 'boolean') {
+    throw pluginOwnerError('PLUGIN_INTEGRITY')
+  }
+  if (usesLegacyPaths) return { home: join(directory, 'data', key), configFile: explicitConfig ?? join(directory, 'config', key + '.json') }
+
+  let profile = directory
+  for (const part of ['publishers', publisher, key]) {
+    profile = join(profile, part)
+    try { mkdirSync(profile, { mode: 0o700 }) } catch (error) { if (error.code !== 'EEXIST') throw error }
+    if (!lstatSync(profile).isDirectory()) throw pluginOwnerError('PLUGIN_INTEGRITY')
+  }
+  const home = join(profile, 'data'), configFile = explicitConfig ?? join(profile, 'config.json')
+  try {
+    if (!lstatSync(home).isDirectory()) throw pluginOwnerError('PLUGIN_INTEGRITY')
+  } catch (error) { if (error.code !== 'ENOENT') throw error }
+  if (!explicitConfig) {
+    try {
+      const config = lstatSync(configFile)
+      if (!config.isFile() || config.nlink !== 1) throw pluginOwnerError('PLUGIN_INTEGRITY')
+    } catch (error) { if (error.code !== 'ENOENT') throw error }
+  }
+  return { home, configFile }
+}
+
+const isV2 = manifest => manifest?.manifestVersion === 2
+const hasResources = manifest => isV2(manifest) && manifest.resources === true
+const hasSettings = manifest => isV2(manifest) && manifest.settings === true
+/** A plugin whose content the person chooses on linxiq's own settings page. */
+const isManaged = manifest => hasResources(manifest) && !hasSettings(manifest)
+const forPlugin = bindings => bindings.map(({ accountId, resourceId, receiveEvents }) => ({ accountId, resourceId, receiveEvents }))
+const standingScopes = manifest => [...new Set(manifest.tools.filter(tool => tool.effect === 'write' && !(isV2(manifest) && tool.approval)).map(tool => tool.scope))]
+
+function resourceAddress(accountId, primary, legacy) {
+  if (!id(accountId) || (primary !== undefined && !id(primary)) || (legacy !== undefined && !id(legacy))) return undefined
+  if (primary !== undefined && legacy !== undefined && primary !== legacy) return undefined
+  const resourceId = primary ?? legacy
+  return id(resourceId) ? { accountId, resourceId } : undefined
+}
+
+/** Whether a tool works on one resource: its schema asks for an account, a resource or a chat. */
+function isScoped(tool) {
+  const properties = tool.inputSchema?.properties ?? {}, required = Array.isArray(tool.inputSchema?.required) ? tool.inputSchema.required : []
+  return ['account_id', 'resource_id', 'chat_id'].some(field => Object.hasOwn(properties, field) || required.includes(field))
+}
+
+/** The arguments with the resource under the name this tool uses (resource_id, or chat_id of a chat plugin). */
+function resourceArgs(tool, args, address) {
+  const { resource_id, chat_id, ...rest } = args
+  const properties = tool.inputSchema?.properties ?? {}
+  const required = Array.isArray(tool.inputSchema?.required) ? tool.inputSchema.required : []
+  const usesResource = Object.hasOwn(properties, 'resource_id') || required.includes('resource_id')
+  const usesChat = Object.hasOwn(properties, 'chat_id') || required.includes('chat_id')
+  if (usesResource && usesChat) return { ...rest,
+    ...(resource_id !== undefined || required.includes('resource_id') ? { resource_id: address.resourceId } : {}),
+    ...(chat_id !== undefined || required.includes('chat_id') ? { chat_id: address.resourceId } : {}),
+  }
+  const field = usesResource || (!usesChat && resource_id !== undefined) ? 'resource_id' : 'chat_id'
+  return { ...rest, [field]: address.resourceId }
+}
+
+function discoveredResources(result) {
+  check(Array.isArray(result?.accounts) && result.accounts.length <= 64, '插件返回的资源列表无效')
+  const accountIds = new Set()
+  let count = 0
+  const accounts = result.accounts.map(account => {
+    check(id(account?.id) && !accountIds.has(account.id) && Array.isArray(account.resources), '插件返回的账号列表无效')
+    accountIds.add(account.id)
+    const readOnlyAccount = account.status === 'read_only' || account.status === 'window_read_only'
+    const resourceIds = new Set()
+    const resources = account.resources.map(resource => {
+      check(++count <= 512 && id(resource?.id) && !resourceIds.has(resource.id), '插件返回的资源列表无效')
+      resourceIds.add(resource.id)
+      return { id: resource.id, label: displayText(resource.label, 160) || resource.id, kind: displayText(resource.kind, 48),
+        ...((readOnlyAccount || resource.readOnly === true || resource.kind === 'window_read_only') && { readOnly: true }) }
+    })
+    const status = ['online', 'ready', 'offline', 'signed_out', 'busy'].includes(account.status) ? account.status : readOnlyAccount ? 'read_only' : ''
+    return { id: account.id, label: displayText(account.label, 160) || account.id, status, resources }
+  })
+  const diagnostics = pluginResourceDiagnostics(result.diagnostics)
+  const hint = code => { if (!diagnostics.includes(pluginOwnerHint(code))) diagnostics.push(pluginOwnerHint(code)) }
+  if (accounts.some(account => account.resources.some(resource => resource.readOnly))) hint('APP_WINDOW_READ_ONLY')
+  if (!diagnostics.length && !accounts.some(account => account.resources.length)) hint(accounts.length ? 'APP_NO_VERIFIABLE_RESOURCE' : 'PLUGIN_RESOURCE_UNAVAILABLE')
+  return { accounts, ...(diagnostics.length && { diagnostics }) }
+}
+
+// Only locally provisioned files may name executables, command lines or network endpoints.
+function consoleTarget(t) {
+  const has = fields => Object.keys(t).every(k => fields.includes(k))
+  const tokenName = typeof t.tokenEnv === 'string' && /^LINXIQ_[A-Z0-9_]{1,86}$/.test(t.tokenEnv)
+  if (t.type === 'codex') return has(['id','type','threadId']) &&
+    (t.threadId === undefined || id(t.threadId))
+  if (t.type === 'mcp-events') return has(['id','type','port','tokenEnv']) && tokenName &&
+    Number.isInteger(t.port) && t.port >= 1024 && t.port <= 65535
+  if (t.type === 'workspace-agent') return has(['id','type','agentId','tokenEnv']) && tokenName &&
+    typeof t.agentId === 'string' && /^agtch_[A-Za-z0-9_-]{1,200}$/.test(t.agentId)
+  return false
+}
+
+/** Text a person reads before they allow a write: nothing invisible in it passes unseen. */
+const visible = text => text.replace(/\r\n/g, '\n').replace(/[\p{Cc}\p{Cf}]/gu, char => char === '\n' || char === '\t' ? char : `\\u{${char.codePointAt(0).toString(16)}}`)
+
+const MAX_SUBS_PER_SUBSCRIBER = 256
+const MAX_TOTAL_SUBS = 2048
+
+function toGlobalUri(uri, key, hostDeviceId) {
+  if (typeof uri !== 'string') return uri
+  const localPrefix = `${key}:///`
+  if (hostDeviceId && uri.startsWith(localPrefix)) return `${key}://${hostDeviceId}/${uri.slice(localPrefix.length)}`
+  return uri
+}
+
+function toLocalUri(uri, key, hostDeviceId) {
+  if (typeof uri !== 'string' || !uri.length || uri.length > 1024 || /[\u0000-\u001f]/.test(uri)) {
+    throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+  }
+  const localPrefix = `${key}:///`
+  if (uri.startsWith(localPrefix)) return uri
+  const schemePrefix = `${key}://`
+  if (!uri.startsWith(schemePrefix)) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+  const rest = uri.slice(schemePrefix.length)
+  const slash = rest.indexOf('/')
+  if (slash <= 0) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+  const authority = rest.slice(0, slash)
+  if (hostDeviceId && authority !== hostDeviceId) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+  return `${localPrefix}${rest.slice(slash + 1)}`
+}
+
+/** Only the owner's local control surface can change this policy. Nothing a peer or a plugin says about permission is trusted. */
+export function createPluginHost({ directory, enabled = () => true, now = Date.now, deviceId = () => undefined, onResourceNotification,
+  makeDestinations = createDestinations, makeRunner = createPluginRunner, makeStore = createPluginStore, makeLog = createPluginLog, builtinKeys = {} }) {
+  const file = join(directory, 'policy.json')
+  const auditFile = join(directory, 'activity.ndjson')
+  let policy = emptyPolicy(), store, destinations, generation = 0, stopped = false
+  let instances = new Map(), unavailable = new Map(), transitioning = false, error
+  let revision = 0, failedClosed = false
+  /** Previews an Agent made for a "draft" write: operation_id → { key, peer, tool, text, until }. */
+  const previews = new Map()
+  /** Writes waiting for the person: token → { digest, until }. */
+  const asks = new Map()
+  /** Active MCP resource subscriptions: pluginId → Map<localUri, Set<subscriberKey>>. */
+  const subscriptions = new Map()
+  /** Reverse index for O(1) disconnect/revocation cleanup: subscriberKey → Set<subKey>. */
+  const subscriberIndex = new Map()
+  let totalSubscriptions = 0
+  const logs = new Map()
+  const hidden = new Set()
+  const instanceId = randomUUID()
+  const policyStamp = () => available() ? `${instanceId}/${revision}` : null
+  let policyLifetime = new AbortController()
+  let mutations = Promise.resolve()
+  const available = () => !stopped && enabled() && !transitioning && !failedClosed
+  const serial = fn => {
+    const result = mutations.then(fn)
+    mutations = result.catch(() => {})
+    return result
+  }
+  const logOf = key => {
+    if (!logs.has(key)) logs.set(key, makeLog({ file: join(directory, 'logs', `${key}.log`), now }))
+    return logs.get(key)
+  }
+  function audit(action, fields = {}) {
+    try {
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      if (existsSync(auditFile) && statSync(auditFile).size > 1024 * 1024) renameSync(auditFile, auditFile + '.1')
+      appendFileSync(auditFile, JSON.stringify({ at: new Date(now()).toISOString(), action, ...fields }) + '\n', { mode: 0o600 })
+    } catch { /* logging never authorizes a request */ }
+  }
+  function forget() { previews.clear(); asks.clear() }
+  function beginTransition() {
+    transitioning = true
+    revision++
+    policyLifetime.abort()
+    policyLifetime = new AbortController()
+    forget()
+  }
+  async function stopDestinations() {
+    const routes = destinations
+    destinations = undefined
+    await routes?.close()
+  }
+  async function stopRuntime() {
+    generation++
+    forget()
+    subscriptions.clear()
+    subscriberIndex.clear()
+    totalSubscriptions = 0
+    const old = instances
+    instances = new Map()
+    for (const item of old.values()) item.stop.abort()
+    await Promise.all([stopDestinations(), ...[...old.values()].map(item => item.runner?.close())])
+    for (const log of logs.values()) log.flush()
+  }
+
+  // ---- What an Agent may call -----------------------------------------------------------------------------------
+
+  const receives = (settings, item, { accountId, chatId }) => !isManaged(item?.manifest) ||
+    bindingFor(settings, item.manifest.id, accountId, chatId)?.receiveEvents === true
+
+  function offeredTools(item) {
+    if (item.state !== 'ready') return []
+    if (!isManaged(item.manifest)) return item.tools
+    const bindings = bindingsOf(policy, item.manifest.id)
+    return item.tools.filter(tool => !isScoped(tool) || bindings.some(binding => !binding.readOnly || tool.effect === 'read'))
+  }
+  /** A call this host takes: its tool and the arguments for the plugin. Undefined when it is not allowed, { refused } when its content was not chosen. */
+  function admit(item, peer, name, args) {
+    if (!available() || !item || instances.get(item.manifest.id) !== item || !id(peer) || !obj(args)) return undefined
+    const tool = offeredTools(item).find(entry => entry.name === name)
+    if (!tool) return undefined
+    const address = resourceAddress(args.account_id, isV2(item.manifest) ? args.resource_id : undefined, args.chat_id)
+    if (isManaged(item.manifest) && isScoped(tool)) {
+      const binding = address && bindingFor(policy, item.manifest.id, address.accountId, address.resourceId)
+      if (!binding || binding.readOnly && tool.effect !== 'read') return { refused: 'PLUGIN_NOT_CHOSEN' }
+    }
+    return { tool, args: address && isV2(item.manifest) ? resourceArgs(tool, args, address) : args }
+  }
+  const mayWrite = (key, peer, scope) => policy.writers.some(writer => writer.pluginId === key && writer.peerId === peer && writer.scopes.includes(scope))
+  function sweep() {
+    for (const list of [previews, asks]) for (const [key, entry] of list) if (entry.until <= now()) list.delete(key)
+  }
+  /** What the person is asked before a write runs, or undefined when it may run now. */
+  function toAsk(item, peer, tool, args, token) {
+    const key = item.manifest.id
+    const step = { pluginId: key, title: displayText(item.manifest.title, 160) || key, tool: tool.name, description: displayText(tool.description, 200) }
+    if (!tool.approval) return mayWrite(key, peer, tool.scope) ? undefined : { ...step, once: true, scopes: standingScopes(item.manifest) }
+    sweep()
+    const subject = digest([key, peer, tool.name, args])
+    if (token !== undefined) {
+      const asked = asks.get(token)
+      asks.delete(token)
+      if (asked?.digest !== subject) throw pluginOwnerError('PLUGIN_ASK_STALE')
+      if (tool.approval === 'draft') previews.delete(args.operation_id)
+      return undefined
+    }
+    let content
+    if (tool.approval === 'draft') {
+      const preview = previews.get(args.operation_id)
+      if (preview?.key !== key || preview.peer !== peer || preview.tool !== tool.name) throw pluginOwnerError('PLUGIN_PREVIEW_REQUIRED')
+      content = visible(preview.text)
+    } else content = visible(JSON.stringify(args, null, 2))
+    if (content.length > MAX_CONTENT) throw pluginOwnerError('PLUGIN_CONTENT_TOO_LONG')
+    check(asks.size < 128, denied)
+    const ask = randomUUID()
+    asks.set(ask, { digest: subject, until: now() + ASK_MS })
+    return { ...step, once: false, token: ask, content }
+  }
+  function rememberPreview(key, peer, tool, result) {
+    if (tool.effect !== 'read' || !tool.prepares || result.isError) return
+    let preview = result.structuredContent
+    if (!obj(preview)) { try { preview = JSON.parse(result.content?.find(part => part.type === 'text')?.text) } catch { return } }
+    if (!id(preview?.operation_id) || typeof preview.text !== 'string' || !preview.text.trim()) return
+    sweep()
+    // Another Agent's preview is never replaced by one that happens to carry its number.
+    if (previews.size >= 256 || previews.has(preview.operation_id)) return
+    previews.set(preview.operation_id, { key, peer, tool: tool.prepares, text: preview.text, until: now() + PREVIEW_MS })
+  }
+  async function invoke(item, peer, name, args, requestId, token) {
+    const admitted = admit(item, peer, name, args)
+    check(admitted, denied)
+    if (admitted.refused) throw pluginOwnerError(admitted.refused)
+    const { tool } = admitted
+    const key = item.manifest.id
+    const auditMeta = { pluginId: key, peer: digest(peer), tool: name }
+    if (tool.effect === 'write') {
+      const ask = toAsk(item, peer, tool, args, token)
+      if (ask) return { ask }
+    }
+    const began = revision
+    const signal = AbortSignal.any([item.stop.signal, policyLifetime.signal])
+    const result = await item.runner.call(name, admitted.args, { caller: peer, approved: tool.effect === 'write', requestId, signal })
+    check(began === revision && admit(item, peer, name, args)?.tool, denied)
+    check(Buffer.byteLength(JSON.stringify(result)) <= 3_500_000, '响应过大，请缩小查询范围')
+    // Never return arbitrary plugin _meta to a controller (task invitations, handoff tickets, etc.).
+    const content = result.content?.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => ({ type: 'text', text: part.text })) ?? []
+    if (!content.length && result.structuredContent) content.push({ type: 'text', text: JSON.stringify(result.structuredContent) })
+    check(content.length > 0, '插件没有返回文本结果')
+    rememberPreview(key, peer, tool, result)
+    audit(tool.effect === 'write' ? 'write.returned' : 'tool.returned', { ...auditMeta, isError: !!result.isError })
+    return { content, ...(result.isError ? { isError: true } : {}) }
+  }
+
+  // ---- MCP Resource Subscriptions (ref-counted, isolated per peer connection) ------------------------------------
+
+  const subKeyOf = (key, localUri) => JSON.stringify([key, localUri])
+  const subscriberKeyOf = (peerId, connectionId) => JSON.stringify([peerId, typeof connectionId === 'string' ? connectionId : ''])
+
+  async function subscribeResource(item, peerId, connectionId, rawUri, signal) {
+    const key = item.manifest.id
+    if (item.resourceCapabilities?.subscribe !== true) throw pluginOwnerError('PLUGIN_RESOURCE_UNAVAILABLE')
+    const localUri = toLocalUri(rawUri, key, deviceId?.())
+    const sKey = subscriberKeyOf(peerId, connectionId)
+    let byUri = subscriptions.get(key)
+    if (!byUri) { byUri = new Map(); subscriptions.set(key, byUri) }
+    let peers = byUri.get(localUri)
+    if (peers?.has(sKey)) return {}
+    const owned = subscriberIndex.get(sKey)
+    if ((owned?.size ?? 0) >= MAX_SUBS_PER_SUBSCRIBER || totalSubscriptions >= MAX_TOTAL_SUBS) {
+      throw pluginOwnerError('PLUGIN_BUSY')
+    }
+    const isFirst = !peers || peers.size === 0
+    if (!peers) { peers = new Set(); byUri.set(localUri, peers) }
+    peers.add(sKey)
+    let idx = owned
+    if (!idx) { idx = new Set(); subscriberIndex.set(sKey, idx) }
+    idx.add(subKeyOf(key, localUri))
+    totalSubscriptions++
+    if (isFirst) {
+      try {
+        await item.runner.subscribeResource(localUri, { signal })
+      } catch (cause) {
+        peers.delete(sKey)
+        if (!peers.size) byUri.delete(localUri)
+        if (!byUri.size) subscriptions.delete(key)
+        idx.delete(subKeyOf(key, localUri))
+        if (!idx.size) subscriberIndex.delete(sKey)
+        totalSubscriptions--
+        throw cause
+      }
+    }
+    return {}
+  }
+
+  async function unsubscribeResource(item, peerId, connectionId, rawUri, signal) {
+    const key = item.manifest.id
+    const localUri = toLocalUri(rawUri, key, deviceId?.())
+    const sKey = subscriberKeyOf(peerId, connectionId)
+    const byUri = subscriptions.get(key)
+    const peers = byUri?.get(localUri)
+    if (!peers?.delete(sKey)) return {}
+    totalSubscriptions = Math.max(0, totalSubscriptions - 1)
+    const idx = subscriberIndex.get(sKey)
+    idx?.delete(subKeyOf(key, localUri))
+    if (idx && !idx.size) subscriberIndex.delete(sKey)
+    if (!peers.size) {
+      byUri.delete(localUri)
+      if (!byUri.size) subscriptions.delete(key)
+      if (item.state === 'ready' && item.runner?.unsubscribeResource) {
+        await item.runner.unsubscribeResource(localUri, { signal }).catch(() => {})
+      }
+    }
+    return {}
+  }
+
+  async function dropSubscriberKey(sKey) {
+    const idx = subscriberIndex.get(sKey)
+    if (!idx) return
+    subscriberIndex.delete(sKey)
+    const toUnsubscribe = []
+    for (const pair of idx) {
+      const [key, localUri] = JSON.parse(pair)
+      const byUri = subscriptions.get(key)
+      const peers = byUri?.get(localUri)
+      if (!peers?.delete(sKey)) continue
+      totalSubscriptions = Math.max(0, totalSubscriptions - 1)
+      if (!peers.size) {
+        byUri.delete(localUri)
+        if (!byUri.size) subscriptions.delete(key)
+        toUnsubscribe.push([key, localUri])
+      }
+    }
+    await Promise.all(toUnsubscribe.map(([key, localUri]) => {
+      const item = instances.get(key)
+      if (item?.state !== 'ready' || !item.runner?.unsubscribeResource) return undefined
+      return item.runner.unsubscribeResource(localUri).catch(() => {})
+    }))
+  }
+
+  async function peerClosed(peerId, connectionId = '') {
+    if (!id(peerId)) return
+    await dropSubscriberKey(subscriberKeyOf(peerId, connectionId))
+  }
+
+  async function revokePeerSubscriptions(peerId) {
+    if (!id(peerId)) return
+    const matching = [...subscriberIndex.keys()].filter(sKey => JSON.parse(sKey)[0] === peerId)
+    await Promise.all(matching.map(sKey => dropSubscriberKey(sKey)))
+  }
+
+  // ---- Events ---------------------------------------------------------------------------------------------------
+
+  function routedEvent(item, event) {
+    if (!isV2(item.manifest)) return event
+    const address = resourceAddress(event.accountId, event.resourceId, event.chatId)
+    if (!address) return null
+    if (isManaged(item.manifest)) {
+      const binding = bindingFor(policy, item.manifest.id, address.accountId, address.resourceId)
+      const timestamp = Date.parse(event.timestamp)
+      if (binding?.receiveEvents !== true || !Number.isFinite(timestamp) || timestamp < (binding.receiveSince ?? item.startedAt)) return null
+    }
+    const { resourceId, ...fields } = event
+    return { ...fields, chatId: address.resourceId }
+  }
+  function destinationPlan(settings) {
+    const rules = settings.rules.filter(rule => {
+      const item = instances.get(rule.pluginId)
+      return settings.enabled.includes(rule.pluginId) && item?.manifest.events.includes(rule.name) && receives(settings, item, rule)
+    })
+    const used = new Set(rules.map(rule => rule.targetId))
+    return { rules, targets: settings.targets.filter(target => used.has(target.id)) }
+  }
+  async function startDestinations(plan) {
+    if (!enabled() || stopped) return
+    const epoch = generation
+    destinations = await makeDestinations({ directory: join(directory,'routes'), ...plan,
+      enabled: () => !stopped && generation === epoch && enabled() })
+  }
+
+  // ---- Starting, and changing what the person decided -----------------------------------------------------------
+
+  async function load(next, { persisted = false } = {}) {
+    beginTransition()
+    try {
+      await stopRuntime()
+      const epoch = generation
+      store = makeStore({ directory: join(directory, 'installed'), trustedKeys: { ...next.trustedKeys, ...builtinKeys } })
+      unavailable = new Map()
+      const manifests = store.list({ onUnavailable(key, { code } = {}) {
+        if (!pluginId(key)) return
+        unavailable.set(key, code === 'PLUGIN_UNTRUSTED_SIGNER' ? code : 'PLUGIN_INVALID_REVISION')
+      } })
+      policy = withoutAccess(next, unavailable)
+      if (persisted && !isDeepStrictEqual(next, policy)) persist(policy)
+      const active = new Set(enabled() ? policy.enabled : [])
+      for (const manifest of manifests) {
+        if (unavailable.has(manifest.id)) continue
+        check(pluginId(manifest.id) && manifest.tools.every(t => t.name.startsWith(manifest.id + '_')), '保留的插件名或工具前缀无效')
+        instances.set(manifest.id, { manifest, tools: [], resourceCapabilities: null, state: 'disabled', stop: new AbortController(), startedAt: now() })
+      }
+      await startDestinations(destinationPlan(policy))
+      await Promise.all([...active].map(async key => {
+        const item = instances.get(key)
+        if (!item) return
+        const { manifest } = item
+        const log = logOf(key)
+        item.state = 'starting'
+        log.note(`启动 v${manifest.version}`)
+        try {
+          const verified = store.resolve(key, { pinLegacy: true })
+          const { entry, publisher, usesLegacyPaths } = verified
+          const explicitConfig = Object.hasOwn(policy.configs, key) ? policy.configs[key] : undefined
+          const storage = pluginStorage(directory, key, verified, explicitConfig)
+          item.runner = makeRunner({ manifest, entry, ...storage,
+            ...(hasResources(manifest) && { bindings: forPlugin(bindingsOf(policy, key)) }),
+            verifyEntry: () => {
+              if (stopped || generation !== epoch) return false
+              const active = store.resolve(key)
+              if (active?.entry !== entry || active.publisher !== publisher || active.usesLegacyPaths !== usesLegacyPaths) return false
+              pluginStorage(directory, key, active, explicitConfig)
+              return true
+            },
+            onStderr: chunk => log.stderr(chunk),
+            onExit: ({ code, signal }) => log.note(generation !== epoch ? '已停止' : signal ? `进程意外结束（${signal}）` : `进程意外结束，退出码 ${code}`),
+            onStatus: ({ state, tools, resources, code, reason, retryInMs }) => {
+              if (state === 'ready') log.note('已就绪')
+              if (state === 'backoff') log.note(`${code ?? 'PLUGIN_UNAVAILABLE'}：${reason ?? '插件中断'}，${Math.max(1, Math.round((retryInMs ?? 0) / 1000))} 秒后重试`)
+              if (epoch !== generation) return
+              item.state = state
+              item.tools = state === 'ready' ? (tools ?? item.tools) : []
+              item.resourceCapabilities = state === 'ready' ? (resources ?? item.runner?.resourceCapabilities?.() ?? null) : null
+              item.problem = state === 'backoff' ? (pluginOwnerHint(code) ? code : item.problem ?? 'PLUGIN_BACKOFF') : undefined
+              if (state === 'ready' && item.resourceCapabilities?.subscribe === true) {
+                const byUri = subscriptions.get(key)
+                if (byUri?.size) {
+                  for (const localUri of byUri.keys()) {
+                    void item.runner.subscribeResource(localUri).catch(() => {})
+                  }
+                }
+              }
+            },
+            onResourceNotification: notification => {
+              if (!available() || generation !== epoch || !onResourceNotification) return
+              if (notification.method === 'notifications/resources/updated') {
+                const peers = subscriptions.get(key)?.get(notification.uri)
+                if (!peers?.size) return
+                const globalUri = toGlobalUri(notification.uri, key, deviceId?.())
+                const targets = [...peers].map(sKey => {
+                  const [peerId, connectionId] = JSON.parse(sKey)
+                  return { peerId, connectionId }
+                })
+                try { Promise.resolve(onResourceNotification({ pluginId: key, method: notification.method, uri: globalUri, targets })).catch(() => {}) } catch {}
+              } else if (notification.method === 'notifications/resources/list_changed') {
+                try { Promise.resolve(onResourceNotification({ pluginId: key, method: notification.method })).catch(() => {}) } catch {}
+              }
+            },
+            onEvent: async event => {
+              if (!available() || generation !== epoch || !manifest.events.includes(event.name)) return false
+              const routed = routedEvent(item, event)
+              if (!routed) return true
+              const result = await destinations?.publish({ ...routed, pluginId: key })
+              // This plugin owns its inbound stream. An unselected or stale delivery must not
+              // block newer messages or be delivered retroactively after a rule change.
+              if (result?.accepted || result?.reason === 'expired') {
+                audit(result.queued ? 'event.accepted' : 'event.skipped', { pluginId: key, event: digest(event.eventId), count: result.queued, reason:result.reason })
+                return true
+              }
+              return false
+            },
+          })
+          item.tools = await item.runner.start()
+          item.resourceCapabilities = item.runner.resourceCapabilities?.() ?? null
+          item.state = 'ready'
+          item.problem = undefined
+        } catch (cause) {
+          if (item.state !== 'backoff' && item.state !== 'ready') {
+            item.state = 'failed'
+            log.note(`没能启动：${cause?.code ?? ''} ${cause?.message ?? ''}`)
+          }
+          if (item.state !== 'ready') item.problem = pluginOwnerHint(cause?.code) ? cause.code : item.problem ?? 'PLUGIN_UNAVAILABLE'
+          audit('plugin.failed', { pluginId: key })
+        }
+      }))
+      failedClosed = false
+      error = undefined
+    } catch (cause) {
+      failedClosed = true
+      error = '插件签名、来源或路由配置无效，已停止。请检查配置。'
+      await stopRuntime()
+      throw cause
+    } finally { transitioning = false }
+  }
+  function preparePolicy(value) {
+    const next = checkPluginPolicy(value)
+    for (const [key, bindings] of Object.entries(next.bindings)) {
+      next.bindings[key] = bindings.map(binding => {
+        const before = bindingFor(policy, key, binding.accountId, binding.resourceId)
+        const label = binding.label ?? before?.label
+        const plain = { accountId: binding.accountId, resourceId: binding.resourceId, receiveEvents: binding.receiveEvents, ...(label && { label }) }
+        if (binding.readOnly) return { ...plain, receiveEvents: false, readOnly: true }
+        return binding.receiveEvents ? { ...plain, receiveSince: before?.receiveEvents ? before.receiveSince ?? now() : now() } : plain
+      })
+    }
+    next.rules = next.rules.filter(rule => receives(next, instances.get(rule.pluginId), rule))
+    return next
+  }
+  function persist(settings) { writeFileAtomic(file, JSON.stringify(settings, null, 2) + '\n') }
+  function restoreDisk(previous) {
+    try {
+      const saved = checkPluginPolicy(JSON.parse(readFileSync(file, 'utf8')))
+      if (isDeepStrictEqual(saved, previous)) return
+    } catch { /* Reinstall the previous policy when the persisted state cannot be verified. */ }
+    persist(previous)
+  }
+  async function save(value) {
+    const next = preparePolicy(value)
+    const previous = policy
+    try {
+      await load(next)
+      persist(policy)
+    } catch (cause) {
+      await load(previous, { persisted:true }).catch(() => {})
+      throw cause
+    }
+  }
+  async function switchPolicy(value, bindingItem) {
+    const next = preparePolicy(value)
+    const previous = policy
+    if (isDeepStrictEqual(next, previous)) return
+    const oldPlan = destinationPlan(previous), newPlan = destinationPlan(next)
+    const routingChanged = !isDeepStrictEqual(oldPlan, newPlan)
+    const runner = bindingItem?.runner, key = bindingItem?.manifest.id
+    const before = runner ? forPlugin(bindingsOf(previous, key)) : []
+    const after = runner ? forPlugin(bindingsOf(next, key)) : []
+    let bindingAttempted = false, writeAttempted = false
+    beginTransition()
+    try {
+      if (routingChanged) await stopDestinations()
+      if (runner && !isDeepStrictEqual(before, after)) {
+        bindingAttempted = true
+        await runner.bind(after)
+      }
+      check(!stopped, '插件会话已关闭')
+      writeAttempted = true
+      persist(next)
+      policy = next
+      // Storage and the native binding are committed before a new listener can deliver anything.
+      if (routingChanged) await startDestinations(newPlan)
+    } catch (cause) {
+      policy = previous
+      try {
+        if (routingChanged) await stopDestinations()
+        if (writeAttempted) restoreDisk(previous)
+        if (!stopped && bindingAttempted) await runner.bind(before)
+        if (routingChanged) await startDestinations(oldPlan)
+      } catch {
+        failedClosed = true
+        error = '无法恢复之前的插件设置，已停止插件。请检查配置。'
+        await stopRuntime().catch(() => {})
+        audit('policy.rollback-failed')
+      }
+      throw cause
+    } finally { transitioning = false }
+  }
+  const start = () => serial(async () => {
+    if (existsSync(file)) await load(checkPluginPolicy(JSON.parse(readFileSync(file,'utf8'))), { persisted:true })
+    else await load(emptyPolicy())
+  })
+  /** The person allowed an Agent's writes with a plugin (bridge.js, after they confirmed on their account). Nothing running stops for it. */
+  const admitWriter = ({ pluginId: key, peerId, scopes, by }) => serial(async () => {
+    const item = instances.get(key)
+    check(item && id(peerId) && Array.isArray(scopes), denied)
+    // Only what they were asked about, and only as far as the plugin still declares it.
+    const declared = standingScopes(item.manifest).filter(scope => scopes.includes(scope))
+    check(declared.length, denied)
+    const next = checkPluginPolicy({ ...policy, writers: [...policy.writers.filter(writer => writer.pluginId !== key || writer.peerId !== peerId),
+      { pluginId: key, peerId, scopes: declared, at: new Date(now()).toISOString(), ...(by && { by: String(by) }) }] })
+    persist(next)
+    policy = next
+    audit('write.allowed', { pluginId: key, peer: digest(peerId) })
+    return { ok: true }
+  })
+
+  // ---- Requests -------------------------------------------------------------------------------------------------
+
+  function description(peer) {
+    if (!available() || !id(peer)) return []
+    return [...instances.values()].flatMap(item => {
+      const tools = offeredTools(item).map(tool => tool.name)
+      const resources = item.state === 'ready' && item.resourceCapabilities ? item.resourceCapabilities : null
+      return tools.length || resources ? [{ type: 'plugin:' + item.manifest.id, name: item.manifest.id, tools, ...(resources ? { resources } : {}) }] : []
+    })
+  }
+  /** One MCP message of an Agent. A write that needs the person answers { ask } instead: bridge.js asks and calls again (`approval`). */
+  async function rpc(peerId, connector, message, { approval, connectionId = '' } = {}) {
+    check(available() && id(peerId) && message?.jsonrpc === '2.0' && typeof connector === 'string' && connector.startsWith('plugin:'), denied)
+    const { method, params = {}, id: rpcId } = message
+    if (rpcId === undefined) return null
+    const key = connector.slice(7)
+    if (key === 'events') {
+      const routes = destinations
+      if (method === 'events/next') {
+        const began = revision
+        const offered = await routes?.poll(peerId, {waitMs: params.waitMs})
+        return response(rpcId, (available() && began === revision && routes === destinations && offered) || {idle:true})
+      }
+      if (method === 'events/ack') return response(rpcId, { accepted: !!(await routes?.ack(peerId, params.deliveryId)) })
+      throw new Error(denied)
+    }
+    const item = instances.get(key)
+    check(item && item.state === 'ready' && (offeredTools(item).length || item.resourceCapabilities), denied)
+    if (method === 'tools/list') return response(rpcId, { tools: offeredTools(item).map(({name, description, inputSchema}) => ({name, description, inputSchema})) })
+    if (method === 'initialize') return response(rpcId, { protocolVersion: '2025-06-18', capabilities:{ tools:{}, ...(item.resourceCapabilities ? { resources: item.resourceCapabilities } : {}) }, serverInfo:{name:key,version:item.manifest.version} })
+    if (['resources/list', 'resources/templates/list', 'resources/read', 'resources/subscribe', 'resources/unsubscribe'].includes(method)) {
+      if (!item.resourceCapabilities) {
+        return { jsonrpc: '2.0', id: rpcId, error: { code: -32601, message: 'Plugin does not support MCP resources' } }
+      }
+      const began = revision
+      const signal = AbortSignal.any([item.stop.signal, policyLifetime.signal])
+      const hostDeviceId = deviceId?.()
+      try {
+        if (method === 'resources/list') {
+          const listed = await item.runner.listResources({ cursor: params.cursor, signal })
+          check(began === revision && available() && instances.get(key) === item, denied)
+          const resources = listed.resources.map(entry => obj(entry) ? { ...entry, uri: toGlobalUri(entry.uri, key, hostDeviceId) } : entry)
+          const out = { resources, ...(listed.nextCursor !== undefined ? { nextCursor: listed.nextCursor } : {}) }
+          check(Buffer.byteLength(JSON.stringify(out)) <= 3_500_000, '响应过大，请缩小查询范围')
+          return response(rpcId, out)
+        }
+        if (method === 'resources/templates/list') {
+          const listed = await item.runner.listResourceTemplates({ cursor: params.cursor, signal })
+          check(began === revision && available() && instances.get(key) === item, denied)
+          const resourceTemplates = listed.resourceTemplates.map(entry => obj(entry) ? { ...entry, uriTemplate: toGlobalUri(entry.uriTemplate, key, hostDeviceId) } : entry)
+          return response(rpcId, { resourceTemplates, ...(listed.nextCursor !== undefined ? { nextCursor: listed.nextCursor } : {}) })
+        }
+        if (method === 'resources/read') {
+          const localUri = toLocalUri(params.uri, key, hostDeviceId)
+          const read = await item.runner.readResource(localUri, { signal })
+          check(began === revision && available() && instances.get(key) === item, denied)
+          const contents = read.contents.map(part => obj(part) ? { ...part, uri: toGlobalUri(part.uri ?? localUri, key, hostDeviceId) } : part)
+          const out = { contents }
+          check(Buffer.byteLength(JSON.stringify(out)) <= 3_500_000, '响应过大，请缩小查询范围')
+          return response(rpcId, out)
+        }
+        if (method === 'resources/subscribe') {
+          const out = await subscribeResource(item, peerId, connectionId, params.uri, signal)
+          return response(rpcId, out)
+        }
+        if (method === 'resources/unsubscribe') {
+          const out = await unsubscribeResource(item, peerId, connectionId, params.uri, signal)
+          return response(rpcId, out)
+        }
+      } catch (cause) {
+        const code = cause?.code === 'PLUGIN_INVALID_ARGUMENTS' ? -32602 : -32000
+        return { jsonrpc: '2.0', id: rpcId, error: { code, message: cause?.message === denied ? denied : (agentMessages[cause?.code] ?? unfinished) } }
+      }
+    }
+    check(method === 'tools/call' && typeof params.name === 'string', denied)
+    try {
+      const requestId = params._meta?.['linxiq.com/requestId']
+      const result = await invoke(item, peerId, params.name, params.arguments ?? {}, id(requestId) ? requestId : randomUUID(), approval)
+      return result.ask ? { ask: result.ask } : response(rpcId, result)
+    } catch (cause) {
+      audit('tool.refused', { pluginId:key, peer:digest(peerId), ...(cause.code && { code: cause.code }) })
+      const wrote = item.manifest.tools.find(tool => tool.name === params.name)?.effect === 'write'
+      const told = cause.message === denied ? denied
+        : agentMessages[cause.code] ?? (wrote && ['PLUGIN_TIMEOUT', 'PLUGIN_UNAVAILABLE', 'PLUGIN_PROTOCOL'].includes(cause.code) ? agentMessages.PLUGIN_WRITE_UNKNOWN : unfinished)
+      return response(rpcId, { isError:true, content:[{ type:'text', text: told }] })
+    }
+  }
+  async function status() {
+    const plugins = [...instances.values()].map(({manifest,state,problem}) => ({
+      id:manifest.id, version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id), settings:true,
+      ...(isV2(manifest) && { manifestVersion:2, title:displayText(manifest.title, 160) || manifest.id, resources:hasResources(manifest) }),
+      ...(problem && { problem:pluginOwnerHint(problem) }),
+      tools:manifest.tools.map(({name,scope,effect,prepares,approval}) => ({name,scope,effect,...(prepares && {prepares}),...(approval && {approval})})), events:manifest.events,
+    }))
+    for (const [id, reason] of unavailable) plugins.push({ id, enabled:false, state:'unavailable', canRollback:canRollback(id), problem:pluginOwnerHint(reason) })
+    return { running:available(), plugins, writers:policy.writers, rules:policy.rules, targets:policy.targets.map(({id,type}) => ({id,type})),
+      diagnostics:{ ...(error && { error }), events:await destinations?.status() } }
+  }
+  function canRollback(key) {
+    try { return store?.canRollback?.(key) === true } catch { return false }
+  }
+  async function discover(key, wake = false) {
+    const item = instances.get(key)
+    if (unavailable.has(key)) throw pluginOwnerError(unavailable.get(key))
+    check(hasResources(item?.manifest), '此插件没有可选择的内容')
+    const bindings = forPlugin(bindingsOf(policy, key))
+    if (!available() || item.state !== 'ready') {
+      const state = !available() ? 'PLUGIN_PAUSED' : item.problem ?? (item.state === 'disabled' ? 'PLUGIN_ENABLE_FIRST' : 'PLUGIN_STARTING')
+      return { accounts: [], bindings, diagnostics: [pluginOwnerHint(state)] }
+    }
+    // A window is woken only after the plugin said its application's window is hidden.
+    if (wake) check(hidden.has(key), '请先检测目标应用的窗口状态，再唤醒。')
+    const began = revision
+    let result
+    try { result = discoveredResources(await item.runner.resources(wake ? { wake:true } : {})) }
+    catch (cause) { result = { accounts: [], diagnostics: [pluginOwnerHint(cause?.code) ?? pluginOwnerHint('PLUGIN_RESOURCE_UNAVAILABLE')] } }
+    if (!available() || began !== revision || instances.get(key) !== item) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
+    const isHidden = result.diagnostics?.includes(pluginOwnerHint('APP_HIDDEN')) === true
+    if (isHidden) hidden.add(key)
+    else hidden.delete(key)
+    return { ...result, bindings, ...(isHidden && { hidden: true }) }
+  }
+  /** Resources named by the person, checked against what the plugin finds now; those chosen before need not be there. */
+  async function verifyBindings(key, resources) {
+    const isNew = binding => {
+      const before = bindingFor(policy, key, binding.accountId, binding.resourceId)
+      return !before || binding.receiveEvents && !before.receiveEvents
+    }
+    const offered = new Map()
+    if (resources.some(isNew)) {
+      const { accounts } = await discover(key)
+      for (const account of accounts) for (const resource of account.resources) offered.set(resourceKey({ accountId: account.id, resourceId: resource.id }), resource)
+      if (!resources.filter(isNew).every(binding => offered.has(resourceKey(binding)))) throw pluginOwnerError('PLUGIN_RESOURCE_STALE')
+    }
+    return resources.map(binding => {
+      const live = offered.get(resourceKey(binding)), before = bindingFor(policy, key, binding.accountId, binding.resourceId)
+      const readOnly = live ? live.readOnly : before?.readOnly
+      if (readOnly && binding.receiveEvents) throw pluginOwnerError('APP_WINDOW_READ_ONLY')
+      return { accountId:binding.accountId, resourceId:binding.resourceId, receiveEvents:binding.receiveEvents,
+        ...(live?.label && { label:live.label }), ...(readOnly && { readOnly:true }) }
+    })
+  }
+
+  // ---- Settings pages -------------------------------------------------------------------------------------------
+
+  function settingsContext(raw) {
+    const peers = Array.isArray(raw?.peers)
+      ? raw.peers.filter(p => obj(p) && id(p.id)).slice(0, 256).map(p => ({ id: p.id, name: displayText(p.name, 128) || p.id }))
+      : []
+    return { peers, targets: policy.targets.map(({ id: tid, type }) => ({ id: tid, type })) }
+  }
+  /** What a plugin's own page decided about its resources and where its events go. */
+  async function applyPluginSync(item, result) {
+    if (!obj(result?.sync)) return
+    const key = item.manifest.id
+    const next = structuredClone(policy)
+    if (Array.isArray(result.sync.bindings)) {
+      const bindings = checkBindings(result.sync.bindings)
+      if (bindings.length) next.bindings[key] = bindings
+      else delete next.bindings[key]
+    }
+    if (Array.isArray(result.sync.routes)) {
+      const targetIds = new Set(next.targets.map(t => t.id))
+      next.rules = next.rules.filter(r => r.pluginId !== key)
+      for (const route of result.sync.routes.slice(0, 512)) {
+        if (!obj(route) || !id(route.id) || !item.manifest.events.includes(route.name)) continue
+        if (!id(route.accountId) || !id(route.chatId) || !id(route.targetId)) continue
+        if (route.targetId !== 'drop' && !route.targetId.startsWith('peer:') && !targetIds.has(route.targetId)) continue
+        next.rules.push({ id: route.id, pluginId: key, name: route.name, accountId: route.accountId, chatId: route.chatId, targetId: route.targetId,
+          includeText: route.includeText === true, ...(route.fallback === true && { fallback: true }) })
+      }
+    }
+    await switchPolicy(next)
+  }
+  async function settingsPage(action, params) {
+    const key = params.id
+    const item = instances.get(key)
+    if (unavailable.has(key)) throw pluginOwnerError(unavailable.get(key))
+    if (!item) throw pluginOwnerError('PLUGIN_SETTINGS_UNAVAILABLE')
+    if (!available() || item.state !== 'ready') {
+      throw pluginOwnerError(!available() ? 'PLUGIN_PAUSED' : item.problem ?? (item.state === 'disabled' ? 'PLUGIN_ENABLE_FIRST' : 'PLUGIN_STARTING'))
+    }
+    const context = settingsContext(params.context)
+    const own = hasSettings(item.manifest), managed = isManaged(item.manifest)
+    let change = action === 'settingsSet' ? params.change : undefined
+    if (change !== undefined) check(obj(change), '设置内容无效')
+    let found, notice
+    if (managed) found = await discover(key, change?.action === 'linxiq:wake')
+    if (change && isHostChange(change)) {
+      if (!['linxiq:refresh', 'linxiq:wake'].includes(change.action)) {
+        await switchPolicy(applyHostChange({ manifest: item.manifest, policy, found: found ?? { accounts: [] }, context, change, now }), item)
+        audit('settings.changed', { pluginId: key })
+        notice = change.action === 'linxiq:revoke' ? '已收回。这个 Agent 下次执行写操作时会再问你。' : '已保存。'
+      }
+      change = undefined
+    } else if (change && !own) throw pluginOwnerError('PLUGIN_SETTINGS_INVALID')
+    let page
+    if (own) {
+      const began = revision
+      const result = change ? await item.runner.settingsSet(change, context) : await item.runner.settingsGet(context)
+      if (!available() || began !== revision || instances.get(key) !== item) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
+      await applyPluginSync(item, result)
+      if (change && typeof item.runner?.refreshTools === 'function') {
+        try {
+          const refreshed = await item.runner.refreshTools()
+          if (Array.isArray(refreshed) && instances.get(key) === item && item.state === 'ready') item.tools = refreshed
+        } catch { /* Keep previous tool snapshot if refresh races with shutdown. */ }
+      }
+      const { sync, ...rest } = result
+      page = ownPage(rest)
+    } else page = managed ? managedPage({ manifest: item.manifest, policy, found, context }) : plainPage(item.manifest)
+    return { ...page, ...(notice && { notice }), sections: [...page.sections.slice(0, 15), ...sharedSections({ manifest: item.manifest, policy, context })] }
+  }
+
+  // ---- The person's own actions (the plugin center and `linxiq plugin`) -------------------------------------------
+
+  async function install(action, params) {
+    let key = params.id, expectedDigest, keeps = action === 'rollback' && !unavailable.has(params.id)
+    let next = structuredClone(policy)
+    if (action === 'install') {
+      check(typeof params.sourceDir === 'string' && isAbsolute(params.sourceDir))
+      const inspected = store.inspect(params.sourceDir, { receipt:true })
+      key = inspected.manifest.id
+      expectedDigest = inspected.digest
+      check(pluginId(key) && inspected.manifest.tools.every(t => t.name.startsWith(key + '_')), '插件名或工具前缀不合法')
+      // The same publisher's other version keeps what the person decided. A write scope it adds is asked when first used.
+      keeps = !unavailable.has(key) && store.samePublisher?.(key, params.sourceDir, expectedDigest) === true
+    } else check(pluginId(key))
+    if (action === 'rollback' && !canRollback(key)) throw pluginOwnerError('PLUGIN_NO_ROLLBACK')
+    if (!keeps) {
+      const known = instances.has(key) || unavailable.has(key)
+      next = withoutAccess(next, new Set([key]))
+      if (action !== 'install' || known) delete next.configs[key]
+      // Persist deny-first so a crash between the package and policy writes cannot give another
+      // publisher's binary the access of the one before it.
+      await save(next)
+    }
+    if (action === 'install') store.install(params.sourceDir,{expectedId:key,expectedDigest})
+    else if (action === 'rollback') store.rollback(key)
+    else store.remove(key)
+    await load(policy, { persisted:true })
+    audit('plugin.' + action,{pluginId:key})
+    return {ok:true,id:key,...(keeps && {kept:true})}
+  }
+  async function admin(action, params = {}) {
+    check(!stopped && obj(params))
+    if (action === 'status') return status()
+    if (action === 'resources') return discover(params.id, params.wake === true)
+    if (action === 'logs') {
+      check(pluginId(params.id) && (instances.has(params.id) || unavailable.has(params.id)), '未安装此插件')
+      const log = logOf(params.id)
+      return { id: params.id, text: log.tail(), file: log.file }
+    }
+    if (action === 'settingsGet' || action === 'settingsSet') return serial(() => settingsPage(action, params))
+    return serial(async () => {
+      check(!stopped)
+      const next = structuredClone(policy)
+      let key = params.id, bindingItem
+      switch (action) {
+        case 'configure': {
+          check(typeof params.file === 'string' && isAbsolute(params.file))
+          const configured = checkPluginPolicy(JSON.parse(readFileSync(params.file, 'utf8').replace(/^﻿/, '')))
+          for (const [key, bindings] of Object.entries(configured.bindings)) {
+            if (hasResources(instances.get(key)?.manifest)) configured.bindings[key] = await verifyBindings(key, bindings)
+          }
+          await save(configured)
+          audit('policy.changed')
+          return { ok:true }
+        }
+        case 'install':
+        case 'remove':
+        case 'rollback':
+          return install(action, params)
+        case 'trust':
+          check(/^[A-Za-z0-9_-]{1,128}$/.test(params.keyId) && /^-----BEGIN PUBLIC KEY-----\r?\n/.test(params.publicKey), '发布者的密钥 ID 或公钥无效')
+          if (next.trustedKeys[params.keyId] === params.publicKey) return { ok:true }
+          next.trustedKeys[params.keyId] = params.publicKey
+          await save(next)
+          audit('publisher.trusted', { keyId: params.keyId })
+          return { ok:true }
+        case 'enable':
+        case 'disable':
+          if (action === 'enable' && unavailable.has(key)) throw pluginOwnerError(unavailable.get(key))
+          check(instances.has(key), '未安装此插件')
+          next.enabled = next.enabled.filter(k => k !== key)
+          if (action === 'enable') next.enabled.push(key)
+          break
+        case 'bind': {
+          const item = instances.get(key)
+          check(available() && hasResources(item?.manifest), '此插件没有可选择的内容')
+          bindingItem = item
+          const resources = checkBindings(params.resources)
+          if (resources.length) next.bindings[key] = await verifyBindings(key, resources)
+          else delete next.bindings[key]
+          break
+        }
+        case 'revoke':
+          key = params.pluginId
+          check(next.writers.some(writer => writer.pluginId === key && writer.peerId === params.peerId), '没有这项写操作授权')
+          next.writers = next.writers.filter(writer => writer.pluginId !== key || writer.peerId !== params.peerId)
+          break
+        case 'target':
+          check(consoleTarget(params) && !next.targets.some(t => t.id === key), '主控端配置无效或标识重复')
+          next.targets.push(params)
+          key = undefined
+          break
+        case 'untarget':
+          check(id(key) && next.targets.some(t => t.id === key), '没有这个主控端')
+          next.targets = next.targets.filter(t => t.id !== key)
+          next.rules = next.rules.filter(r => r.targetId !== key)
+          key = undefined
+          break
+        case 'route':
+        case 'unroute':
+          check(id(params.id))
+          next.rules = next.rules.filter(r => r.id !== params.id)
+          if (action === 'route') {
+            const item = instances.get(params.pluginId)
+            check(item?.manifest.events.includes(params.name),'未声明的事件')
+            if (!receives(policy, item, params)) throw pluginOwnerError('PLUGIN_RECEIVE_FIRST')
+            next.rules.push(params)
+          }
+          key = undefined
+          break
+        default: throw new Error('未知的插件管理操作')
+      }
+      if (action === 'enable' || action === 'disable') await save(next)
+      else await switchPolicy(next, bindingItem)
+      audit('plugin.' + action, { pluginId:key })
+      return { ok:true, ...(key && {id:key}) }
+    })
+  }
+  return { start, admin, admitWriter, rpc, peerClosed, revokePeerSubscriptions, description, status, policyStamp,
+    subscriptionCount: () => totalSubscriptions,
+    matchesCatalog: (key, sha256) => store?.matchesArchive?.(key, sha256) === true,
+    publisherOf: key => { try { return store?.resolve(key)?.publisher } catch { return undefined } },
+    async close() { stopped = true; await serial(stopRuntime) } }
+}

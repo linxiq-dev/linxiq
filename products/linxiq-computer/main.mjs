@@ -66,6 +66,10 @@ import {
 import { ASSIST_CAPABILITY, ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
 import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, grantedTool, peerGrant } from './peer-grant.js'
 import { createConnectors } from './connectors.js'
+import { pluginBridge, userPluginSession } from './plugins/bridge.js'
+import { pluginPeers } from './plugins/peers.js'
+import { runPluginCli } from './plugins/cli.js'
+import { createPluginsPage } from './plugins/console.js'
 import { localCapabilities } from './computer/capabilities.js'
 import { closeOperations } from './computer/operations.js'
 import { setScreenAddresses } from './computer/screen-engine.js'
@@ -197,7 +201,7 @@ function linkConnectionSource(agent) {
 }
 const agentName = (() => { const i = process.argv.indexOf('--as'); return i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined })()
 if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--as takes a short lowercase name, such as claude or codex'); process.exit(2) }
-const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update', 'feedback', 'agent']
+const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update', 'feedback', 'agent', 'plugin']
 if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.filter(name => name !== 'mcp-hub').join(', ')}`); process.exit(2) }
 const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
 // Where only plain HTTPS gets out (a cloud sandbox: no WebSocket upgrade, no UDP), linxiq's sockets to its Remote go
@@ -338,6 +342,33 @@ function pipeCall(method, params, signal, at = baseHome) {
         const reply = JSON.parse(line)
         finish(reply.error ? Object.assign(new Error(reply.error), typeof reply.code === 'string' ? { code: reply.code } : {}) : null, reply.result)
       } catch (error) { finish(error) }
+    })
+  })
+}
+
+/** Persistent control-pipe subscription stream for shared agent-link resource push fan-out. */
+function pipeWatch(method, params, onEvent, at = baseHome) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const socket = connectSocket(announcedPipe(at))
+    const stop = () => { if (!socket.destroyed) socket.destroy() }
+    const failEarly = error => { if (settled) return; settled = true; stop(); reject(error) }
+    socket.once('error', error => failEarly(['ENOENT', 'ECONNREFUSED', 'EPIPE'].includes(error.code)
+      ? Object.assign(new Error('linxiq on this computer is not running'), { code: 'LINXIQ_HERE_GONE' }) : error))
+    socket.once('close', () => failEarly(Object.assign(new Error('linxiq on this computer closed the watch stream'), { code: 'LINXIQ_HERE_GONE' })))
+    socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
+    createInterface({ input: socket, crlfDelay: Infinity }).on('error', () => {}).on('line', line => {
+      let msg
+      try { msg = JSON.parse(line) } catch { return }
+      if (!settled) {
+        settled = true
+        if (msg.error) { stop(); reject(Object.assign(new Error(msg.error), typeof msg.code === 'string' ? { code: msg.code } : {})); return }
+        resolve(stop)
+        return
+      }
+      if (msg.event !== undefined) {
+        try { onEvent(msg.event) } catch {}
+      }
     })
   })
 }
@@ -1183,7 +1214,7 @@ async function start() {
     ...(SERVICE ? { launch: personal => desktopSpawn(process.execPath, [keeperFile, personal], { stdio: 'ignore', detached: true, person: true }).on('error', error => console.warn(`agents: ${error.message}`)) } : {}),
     limit: () => settings.agentRuntime?.limit, device: settings.name || defaultName(), log: line => console.log(line), confirm: step => confirmStep(step) })
   const control = new OwnerControl({ home, version: VERSION, settings, writeSettings, runtime: () => runtime, screens: connectors.screens, views: () => screenHost.views(), inputLock,
-    problems: localProblems, installDrivers: installDriversHere, ...(agentLinks ? { agentLink: agentLinks.handle } : {}), ...(agentRuntime ? { agentRuntime: agentRuntime.handle, allowedAgents } : {}), refreshProof: createRefreshProver(home),
+    problems: localProblems, installDrivers: installDriversHere, ...(agentLinks ? { agentLink: agentLinks.handle, agentLinkWatch: agentLinks.watch } : {}), ...(agentRuntime ? { agentRuntime: agentRuntime.handle, allowedAgents } : {}), refreshProof: createRefreshProver(home),
     authorizeSwitches: patch => changeToolPermissions(patch),
     onSwitches(switches) { connectors.switches(switches); if (!switches.files) screenHost.restrictOrganizationFiles() },
     secureDesktop: secureSwitch, ...(sessions ? { publicPipe: SESSION_CONTROL_PIPE } : {}), onCloseDesktopViews: reason => {
@@ -1632,6 +1663,74 @@ async function start() {
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   control.devicePolicy = devicePolicy
   control.confirmStep = confirmStep
+  // Authenticated peer channels on this device host, keyed by connectionId, for E2E resource push delivery.
+  const peerSenders = new Map()
+  // On Windows services even the plugin store and callbacks live on the person's side of session-link.
+  let plugins
+  const localPlugins = SERVICE ? null : userPluginSession({ home, onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}) })
+  sessions?.onPluginNotify(event => void plugins?.handleResourceNotification(event).catch(() => {}))
+  plugins = pluginBridge({
+    session: request => asPerson('plugins', request, localPlugins),
+    peers: async () => pluginPeers({server:remoteServer(),hostId,token:await runtime.hostAccessToken()}),
+    deviceId: () => hostId,
+    onResourceNotification: async event => {
+      const frame = {
+        v: 1, id: randomUUID(), type: 'event', timestamp: Date.now(),
+        payload: { event: 'plugin.resource', data: { connector: `plugin:${event.pluginId}`, method: event.method, ...(event.uri ? { uri: event.uri } : {}) } },
+      }
+      if (event.method === 'notifications/resources/updated' && Array.isArray(event.targets)) {
+        await Promise.all(event.targets.map(({ peerId, connectionId }) => {
+          const sender = peerSenders.get(connectionId)
+          if (!sender || sender.deviceId !== peerId) return undefined
+          return sender.send(frame).catch(() => {})
+        }))
+        return
+      }
+      if (event.method === 'notifications/resources/list_changed') {
+        await Promise.all([...peerSenders.values()].map(sender => {
+          try { control.check({ deviceId: sender.deviceId }); if (!agentScopes.allows(sender.deviceId, 'plugins')) return undefined } catch { return undefined }
+          return sender.send(frame).catch(() => {})
+        }))
+      }
+    },
+    identity: () => {
+      const account = settings.account ?? runtime?.hostStatus().account
+      return settings.server && account && hostId && runtime && !runtime.hostStatus().accountRequired
+        ? [settings.server, account, hostId] : null
+    },
+    isEnabled: () => !!runtime?.hostStatus().online && !control.paused && !stopping &&
+      connectors.screens.status('local','desktop').holder !== 'human',
+    allowed: id => {
+      try { control.check({deviceId:id}); return agentScopes.allows(id,'plugins') } catch { return false }
+    },
+    freshAllows: id => agentScopes.freshAllows(id,'plugins'),
+    server: () => runtime ? remoteServer() : undefined,
+    /** A plugin's write, allowed by the person on their account: an Agent's first with a plugin (kept until revoked), or one its plugin has asked every time. */
+    confirm: async ({ peer, ask, signal }) => {
+      const who = control.peerName(peer.deviceId), kind = ask.once ? 'plugin.write' : 'plugin.action'
+      const record = (event, extra = {}) => control.audit({ at: new Date().toISOString(), event: `held-${kind}-${event}`, peer: peer.deviceId, peerName: who, connector: `plugin:${ask.pluginId}`, tool: ask.tool, ...extra })
+      try {
+        const answer = await confirmStep({ kind, signal, title: `${who} 想用插件「${ask.title}」${ask.once ? '执行写操作' : '执行一次操作'}`,
+          details: [`工具：${ask.tool}${ask.description ? `（${ask.description}）` : ''}`,
+            ask.once ? '允许后，这个 Agent 再用这个插件执行写操作不再问；可在这台电脑的 设置 → 插件中心 收回。' : '插件标明这种操作每次都要本人同意，这次同意只管这一次。'],
+          ...(ask.content ? { content: ask.content } : {}) })
+        record('allowed', { action: answer.by })
+        return answer
+      } catch (error) { record('refused'); throw error }
+    },
+  })
+  control.plugins = request => plugins.owner(request)
+  const pluginsPage = createPluginsPage({
+    invoke: (action, params) => plugins.owner({ action, params }),
+    scope: () => {
+      const status = runtime?.hostStatus()
+      if (!runtime || !settings.server || status?.accountRequired || !(settings.account ?? status?.account)) {
+        throw new Error('请先登录灵栖')
+      }
+      return JSON.stringify([settings.server, settings.account ?? status.account, hostId])
+    },
+  })
+  control.pluginsChanged = () => plugins.pulse().catch(() => {})
   void agentRuntime?.resume()
   // The account's notices on this screen (notices.js): a new device signed in, a step waiting for the person.
   const notices = createNotices({ server: () => runtime && settings.server && !runtime.hostStatus().accountRequired ? remoteServer() : undefined,
@@ -1760,7 +1859,7 @@ async function start() {
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
-    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
+    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites, permissions: () => accountManage.permissions,
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
@@ -1867,6 +1966,7 @@ async function start() {
     if(!stopping){taskCards.clear('signed-out');taskBoard.clear()}
     const previous = runtime
     runtime = undefined
+    await plugins.disconnect().catch(() => {})
     resetToolPermissions()
     assistHost.stop()
     continuity = undefined
@@ -1885,10 +1985,15 @@ async function start() {
     const flowRuns = new Map()
     const deviceHost = {
       connectionSource: 'linxiq',
-      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { agents: !!agentRuntime, system: systemCache, conventions: conventionsBrief(), flows: libraryBrief(flows().doc), vault: vaultState?.isOpen() ? { open: true } : undefined, services: services?.brief(), problems: localProblems.list() }),
+      describe: async peer => {
+        const grant = peerGrant(peer)
+        const result = describe(settings, connectors, grant, browsers, agentBrowsers, grant ? {} : { agents: !!agentRuntime, system: systemCache, conventions: conventionsBrief(), flows: libraryBrief(flows().doc), vault: vaultState?.isOpen() ? { open: true } : undefined, services: services?.brief(), problems: localProblems.list() })
+        if (!grant) result.connectors.push(...await plugins.describe(peer))
+        return result
+      },
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', ...(agentRuntime ? [RUNS_AGENTS] : [])],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
-      onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
+      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
       methods: {
         'link.browserVerification': async (params, peer) => {
           ownerAllows(peer)
@@ -1917,6 +2022,17 @@ async function start() {
         'link.mcp': async (params, peer) => {
           const connector = params?.connector
           let message = params?.message
+          if (typeof connector === 'string' && connector.startsWith('plugin:')) {
+            if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接没有插件权限')
+            try {
+              return await control.guard(peer, connector, message, async () => ({
+                message: await plugins.rpc(peer, connector, message),
+              }))
+            } catch (error) {
+              if (error?.code === 'PERMISSION_DENIED') throw new RpcError('PERMISSION_DENIED', '当前身份没有有效的插件授权')
+              throw toRpcError(error)
+            }
+          }
           // A browser here (browser:<id>): the same owner switches, pause and record as the desktop.
           if (typeof connector === 'string' && connector.startsWith('browser:')) {
             if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接只开放已授权的电脑工具')
@@ -2510,7 +2626,10 @@ async function start() {
       connectionSource: deviceHost.connectionSource,
       connectionsPerPeer: DEVICE_HOST_CONNECTIONS_PER_PEER,
       capabilities: deviceHost.capabilities,
-      createPeerRouter: context => new DeviceHostRouter({ ...deviceHost, methods }, context, logger),
+      createPeerRouter: (context, send) => {
+        if (!context.assist && !context.organization) peerSenders.set(context.connectionId, { deviceId: context.peerDeviceId, send })
+        return new DeviceHostRouter({ ...deviceHost, methods }, context, logger)
+      },
       rtcFactoryProvider: options => loadNodeRtcFactory({ ...options, nativeNodeHint: process.env.DSH_REMOTE_NODE }),
     })
     runtime = current
@@ -2522,6 +2641,7 @@ async function start() {
     if (settings.server) {
       refreshToolPermissions(current)
       void agentScopes.start()
+      void plugins.pulse().catch(() => {})
       void devicePolicy.start()
       notices.start()
       checkDeviceContinuity(current)
@@ -2924,6 +3044,7 @@ async function sessionHost() {
     port, token, role, session: Number(process.env.LINXIQ_SESSION_ID) || null, user,
     folders: role === 'screen' ? {} : { profile: homedir(), desktop: await desktopFolder().catch(() => null) },
     handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, ssh: sshOperation, download: saveDownload },
+    setupHandlers: role === 'screen' ? undefined : ({ notifyPlugin }) => ({ plugins: userPluginSession({ home: personHome(), onNotify: notifyPlugin }) }),
     log: line => console.log(line),
     // The tray, once per session (it refuses a second copy of itself).
     onReady: () => { if (tray && existsSync(tray)) spawnDetached(tray).catch(error => console.warn(`tray: ${error.message}`)) },
@@ -3072,8 +3193,8 @@ async function connect() {
       } })
     } catch (error) { fail(browserSignInError(error)) }
     writeSettings({ ...settings, version: 1, controller: { server, name } })
-    const account = link.api.currentAuthorization()?.account
-    console.log(`已登录 ${server}${account ? `（${account}）` : ''}，主控名称「${name}」。`)
+    const signedIn = link.api.currentAuthorization()?.account
+    console.log(`已登录 ${server}${signedIn ? `（${signedIn}）` : ''}，主控名称「${name}」。`)
   } finally { await link.close() }
 }
 
@@ -3252,6 +3373,12 @@ const USAGE = `linxiq — 灵栖
 
   login | logout | join                 登录、退出、加入账号（本机设备）
   status | start | daemon | drivers     运行状态、启动、后台运行、桌面驱动
+  plugin ui | status                     在灵栖主窗口中管理本机插件和它们的设置
+  plugin install <文件或目录> | installCatalog <id> | enable <id> | disable <id> | rollback <id> | remove <id>
+  plugin logs <id> | revoke <id> --agent <设备ID>         看插件的运行日志；收回某个 Agent 的写操作授权
+  plugin trust <密钥ID> --key <公钥.pem>                  信任一个插件发布者，之后能安装它签名的插件
+  plugin listen <deviceId> --config <file> --as <name>    将指定设备的新事件交给本机主控
+  plugin identity --as <name>          查询主控 ID
   systemd-unit [--system]               打印让 systemd 常驻运行灵栖的 unit（不含代理凭据，代理由 Agent 在内存里交给它）
   assist [<设备码> [<临时密码>]]          连接别人的电脑做远程协助
   connect [--as <名称>] [--auth url|password]
@@ -3414,7 +3541,7 @@ async function jevCommand() {
 const command = process.argv[2]
 // `--help` or `-h` after any command prints the usage and nothing else: it never signs in, starts or changes anything
 // (an Agent finding out what the command does must not set it off).
-if (command && process.argv.slice(3).some(arg => arg === '--help' || arg === '-h')) { console.log(USAGE); process.exit(0) }
+if (command && command !== 'plugin' && process.argv.slice(3).some(arg => arg === '--help' || arg === '-h')) { console.log(USAGE); process.exit(0) }
 /**
  * The computer this Agent runs on, to publish a service from it (link_services with device "here"): linxiq running
  * here, signed in to the Agent's server; else, on a Linux computer without it (a cloud sandbox, a server), one this Agent
@@ -3512,6 +3639,13 @@ else if (command === 'replace-device') {
   console.log('已将本机绑定到设备 ' + result.physicalDeviceId)
 }
 else if (command === 'start') await start()
+else if (command === 'plugin') {
+  try {
+    await runPluginCli({ args:process.argv.slice(3), home, agentName, withController, controllerServer:readSettings()?.controller?.server,
+      openPlugins: () => requestControl('desktopWindow', {tab:'plugins'}, baseHome, 20_000),
+      invoke:(action,params) => requestControl('plugins',{action,params},baseHome,180_000) })
+  } catch (error) { console.error(error.message); process.exitCode = 1 }
+}
 else if (command === 'session-host') await sessionHost()
 else if (command === 'status') await status()
 else if (command === 'daemon') await supervise({ home, args: process.argv.slice(3) })
@@ -3699,13 +3833,28 @@ else if (command === 'mcp' || command === 'mcp-hub') {
   // PowerShell runs a quoted program only after the call operator.
   const signIn = `${process.platform === 'win32' && quoted[0].startsWith('"') ? '& ' : ''}${quoted.join(' ')} connect${agentName ? ` --as ${agentName}` : ''}`
   let link = null, opening = null, own = null, ownOpening = null, sharing = process.env.LINXIQ_SHARED_LINKS !== '0'
+  const mcpSessionId = `mcp-${randomUUID()}`
+  const resourceListeners = new Set()
+  const attachedClients = new WeakSet()
+  const dispatchResourceEvent = event => {
+    for (const listener of resourceListeners) {
+      try { listener(event) } catch {}
+    }
+  }
   // The links of linxiq running here (agent-links.js), when it keeps them and this Agent is signed in to its Server.
   const sharedLink = async () => {
     if (!sharing || !agentName || !readSettings()?.controller?.server) return null
     const local = await requestControl('status', {}, baseHome, 750).catch(() => null)
     if (local?.agentLinks !== 1 || !local.server) return null
     try { if (new URL(readSettings().controller.server).origin !== new URL(local.server).origin) return null } catch { return null }
-    return agentLinkProxy({ serverUrl: readSettings().controller.server, request: (params, signal) => pipeCall('agentLink', { agent: agentName, home, ...params }, signal) })
+    const proxy = agentLinkProxy({
+      serverUrl: readSettings().controller.server,
+      sessionId: mcpSessionId,
+      request: (params, signal) => pipeCall('agentLink', { agent: agentName, home, ...params }, signal),
+      watch: (sid, onEvent) => pipeWatch('agentLinkWatch', { agent: agentName, home, sessionId: sid }, onEvent, baseHome),
+    })
+    proxy.onResourceNotification(dispatchResourceEvent)
+    return proxy
   }
   // A link of this process: for previews, remote assistance and the computer here (they hold state on the connection),
   // and for everything when linxiq here keeps no Agent links.
@@ -3862,6 +4011,41 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       agentsElsewhere: healed((link, deviceId, params, signal) => askElsewhere(agentsOver(link, deviceId), params, signal)),
       agentName, command: commandOfThis(),
       feedback: healed((link, method, path, body) => link.shared ? link.server(method, path, body) : serverRequest(link, method, path, body)),
+      // Standard MCP Resources & Subscriptions over plugin:<id> connectors.
+      resources: healed(async (link, deviceId, connector, method, params, options) => {
+        try { return await link.mcp(deviceId, connector, method, params, options) }
+        catch (error) {
+          if (!/Control socket failed|connection (?:closed|lost)|CONNECTION_(?:FAILED|CLOSED|LOST)|ECONNRESET/i.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) throw error
+          link.drop(deviceId)
+          return link.mcp(deviceId, connector, method, params, options)
+        }
+      }),
+      subscribeResource: healed(async (link, deviceId, connector, uri, options) => {
+        if (link.shared) return link.subscribeResource(deviceId, connector, uri, options)
+        const remote = await link.connect(deviceId)
+        if (remote?.client && typeof remote.client.onEvent === 'function' && !attachedClients.has(remote.client)) {
+          attachedClients.add(remote.client)
+          remote.client.onEvent(payload => {
+            if (payload?.event === 'plugin.resource' && payload.data) dispatchResourceEvent({ deviceId, ...payload.data })
+          })
+        }
+        return link.mcp(deviceId, connector, 'resources/subscribe', { uri }, options)
+      }),
+      unsubscribeResource: healed(async (link, deviceId, connector, uri, options) =>
+        link.shared ? link.unsubscribeResource(deviceId, connector, uri, options) : link.mcp(deviceId, connector, 'resources/unsubscribe', { uri }, options)),
+      onResourceNotification: listener => {
+        resourceListeners.add(listener)
+        return () => resourceListeners.delete(listener)
+      },
+      // Routed plugin events (events/next and events/ack on plugin:events) for real-time Agent wake-up.
+      pluginEvents: healed(async (link, deviceId, method, params, options) => {
+        try { return await link.mcp(deviceId, 'plugin:events', method, params, options) }
+        catch (error) {
+          if (!/Control socket failed|connection (?:closed|lost)|CONNECTION_(?:FAILED|CLOSED|LOST)|ECONNRESET/i.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) throw error
+          link.drop(deviceId)
+          return link.mcp(deviceId, 'plugin:events', method, params, options)
+        }
+      }),
       // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.
       here: async () => { const found = await hereComputer(await ownLink()); keepHere(); return found },
       // Not healed: a code that does not work is the user's to fix, not a lost sign-in of this Agent.
@@ -3874,6 +4058,7 @@ else if (command === 'mcp' || command === 'mcp-hub') {
     } })
   } finally {
     preview?.close()
+    link?.closeWatch?.()
     // The shared link stays with linxiq here; this process's own one closes.
     await own?.close()
   }

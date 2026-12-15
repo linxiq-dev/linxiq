@@ -35,12 +35,12 @@ test('link_devices answers within its budget while a computer is still connectin
     // As the SDK does: in-time descriptions in the list, a late one through onDescribed when it comes.
     devices: async ({ describeTimeoutMs, onDescribed } = {}) => {
       assert.ok(describeTimeoutMs <= 1_500, 'the list asks for the descriptions within its budget')
-      onDescribed?.({ ...fast, describe: describe('fast_tool') })
-      void slowAnswered.then(() => onDescribed?.({ ...slow, describe: describe('slow_tool') }))
+      onDescribed?.({ ...fast, describe: describe('command') })
+      void slowAnswered.then(() => onDescribed?.({ ...slow, describe: describe('files') }))
       await delay(describeTimeoutMs)
-      return [{ ...fast, describe: describe('fast_tool') }, { ...slow, describeError: 'The device did not describe itself in time' }]
+      return [{ ...fast, describe: describe('command') }, { ...slow, describeError: 'The device did not describe itself in time' }]
     },
-    tools: async deviceId => ({ tools: [tool('computer'), tool(deviceId === 'fast' ? 'fast_tool' : 'slow_tool')] }),
+    tools: async deviceId => ({ tools: [tool('computer'), tool(deviceId === 'fast' ? 'command' : 'files')] }),
     resolve: async name => name === 'TOWER-PC' ? fast : slow, call: async () => ({}),
   }
   const served = serveLocalMcp({ controller, version: 'test', preview: { open: async () => ({}) }, input, output })
@@ -55,37 +55,37 @@ test('link_devices answers within its budget while a computer is still connectin
   assert.ok(took < 2_500, `answered in ${Math.round(took)} ms`)
   assert.match(listed.result.content[0].text, /TOWER-PC/)
   assert.doesNotMatch(listed.result.content[0].text, /gcp-tw \(linux/)
-  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_fast_tool'))
+  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_command'))
 
   // The slow computer answers later: it joins the list behind, and the Agent is told the tools changed.
   const before = notes.filter(note => note === 'notifications/tools/list_changed').length
   answerSlow()
   for (let i = 0; i < 40 && notes.filter(note => note === 'notifications/tools/list_changed').length === before; i++) await delay(25)
   assert.ok(notes.filter(note => note === 'notifications/tools/list_changed').length > before, 'told the tools changed')
-  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_slow_tool'))
+  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_files'))
   assert.match((await request('tools/call', { name: 'link_devices', arguments: {} })).result.content[0].text, /gcp-tw \(linux/)
 })
 
 test('a computer whose tool list does not come in time keeps the tools it offered last time', async t => {
   const input = new PassThrough(), output = new PassThrough()
-  const pc = { deviceId: 'pc', name: 'TOWER-PC', platform: 'win32', online: true, describe: describe('pc_tool') }
+  const pc = { deviceId: 'pc', name: 'TOWER-PC', platform: 'win32', online: true, describe: describe('command') }
   let stall = false
   const controller = {
     devices: async () => [pc],
-    tools: async () => { if (stall) await new Promise(() => {}); return { tools: [tool('computer'), tool('pc_tool')] } },
+    tools: async () => { if (stall) await new Promise(() => {}); return { tools: [tool('computer'), tool('command')] } },
     resolve: async () => pc, call: async () => ({}),
   }
   const served = serveLocalMcp({ controller, version: 'test', preview: { open: async () => ({}) }, input, output })
   t.after(() => { input.end(); return served })
   const { request } = client(input, output)
   await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } })
-  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_pc_tool'))
+  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_command'))
   stall = true
   await delay(5_100) // past the gap between Server lookups
   const started = performance.now()
   await request('tools/call', { name: 'link_devices', arguments: { refresh: true } })
   assert.ok(performance.now() - started < 2_500)
-  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_pc_tool'), 'kept from last time')
+  assert.ok((await request('tools/list', {})).result.tools.some(item => item.name === 'link_command'), 'kept from last time')
 })
 
 test('link_devices says what only the person at a computer can fix', async t => {
