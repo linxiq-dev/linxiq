@@ -4,7 +4,8 @@ import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, rmSync}
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {createHash, generateKeyPairSync} from 'node:crypto'
-import {createDistribution,validateCatalog} from '../products/linxiq-computer/plugins/catalog.js'
+import {createDistribution,readOnlineCatalog,validateCatalog} from '../products/linxiq-computer/plugins/catalog.js'
+import {testReleaseKey} from './release-test-key.mjs'
 import {createPluginStore,signPlugin,packPlugin} from '../products/linxiq-computer/plugins/runner.js'
 import {userPluginSession,pluginBridge} from '../products/linxiq-computer/plugins/bridge.js'
 
@@ -40,11 +41,20 @@ function fixture(t) {
   const entry={id:'sample',title:'Test',description:'Single click',version:'2.0.0',
     keyId:'test',publicKey:publicKey.export({type:'spki',format:'pem'}),file,platform,
     sha256:createHash('sha256').update(bytes).digest('hex')}
-  return {directory,entry,bytes,source,privatePem}
+  /** The next version of the plugin, by the same publisher. */
+  function release(version) {
+    writeFileSync(join(source,'plugin.json'),JSON.stringify({...manifest,version}))
+    signPlugin(source,'test',privatePem)
+    const name=`sample-${version}.lxp`
+    packPlugin(source,join(directory,name))
+    const data=readFileSync(join(directory,name))
+    return {bytes:data,entry:{...entry,version,file:name,sha256:createHash('sha256').update(data).digest('hex')}}
+  }
+  return {directory,entry,bytes,source,privatePem,release}
 }
-function owner(home,distribution) {
+function owner(home,distribution,options={}) {
   const bridge=pluginBridge({session:userPluginSession({home,distribution}),identity:()=>['local','user','device'],
-    isEnabled:()=>true,allowed:()=>true,freshAllows:async()=>true,confirm:()=>assert.fail()})
+    isEnabled:()=>true,allowed:()=>true,freshAllows:async()=>true,confirm:()=>assert.fail(),...options})
   return { invoke:(action,params={})=>bridge.owner({action,params}),close:()=>bridge.close() }
 }
 test('new device can install a bundled package, enable and bind without policy files or commands in the plugin',async t=>{
@@ -133,7 +143,6 @@ test('a replaced built-in signing key allows settings to open and a deliberate s
     await prior.invoke('installCatalog',{id:entry.id})
     await prior.invoke('enable',{id:entry.id})
     await prior.invoke('bind',{id:entry.id,resources:[binding]})
-    await prior.invoke('grant',{pluginId:entry.id,peerId,accountId:'acct',chatId:'r',scopes:['history.read']})
     await prior.invoke('route',{id:'fixture-route',pluginId:entry.id,name:'message.received',accountId:'acct',chatId:'r',
       targetId:`peer:${peerId}`,includeText:false})
     assert.equal((await prior.invoke('catalog')).items[0].installed,true)
@@ -166,7 +175,7 @@ test('a replaced built-in signing key allows settings to open and a deliberate s
     const status=await upgraded.invoke('status')
     assert.equal(status.running,true)
     assert.ok(status.plugins.every(plugin=>plugin.enabled===false))
-    assert.deepEqual(status.grants,[])
+    assert.deepEqual(status.writers,[])
     assert.deepEqual(status.rules,[])
     assert.equal((await upgraded.invoke('catalog')).items[0].available,true)
     assert.equal((await upgraded.invoke('catalog')).items[0].installed,false)
@@ -267,4 +276,62 @@ test('the catalog compares verified archive bytes even when both versions have t
   writeFileSync(stateFile,JSON.stringify({...latest,previous:current.digest}))
   assert.equal(store.canRollback(entry.id),false)
   assert.throws(()=>store.rollback(entry.id),/switch publishers/)
+})
+
+/** A server's signed list of plugins, as scripts/plugin-catalog.mjs and sign-release.mjs publish it. */
+function published(plugins, issuedAt, key = testReleaseKey('catalog-test')) {
+  return { key, text: JSON.stringify(key.signManifest({ kind: 'linxiq-plugins', issuedAt, plugins })) }
+}
+
+test('a newer version published on the server is installed with one click and keeps what the person decided', async t => {
+  const f = fixture(t), { directory, entry, bytes } = f
+  const server = 'https://plugins.example.test', requests = []
+  let online = published([entry], '2026-12-14T00:00:00Z'), files = { [entry.file]: bytes }, down = false, at = Date.now()
+  const { key } = online
+  const distribution = createDistribution({ folder: join(directory, 'none'), entries: [], releaseKeys: key.keys, now: () => at, request: async url => {
+    const { origin, pathname } = new URL(url)
+    requests.push(pathname)
+    assert.equal(origin, server)
+    if (down) throw new Error('offline')
+    const name = pathname.replace('/api/v1/resources/linxiq-plugins/current/', '')
+    return name === 'catalog.json' ? new Response(online.text) : files[name] ? new Response(files[name]) : new Response('', { status: 404 })
+  } })
+  const { invoke, close } = owner(directory, distribution, { server: () => server })
+  const reread = () => { at += 10 * 60_000; return invoke('catalog') }
+  try {
+    assert.deepEqual((await invoke('catalog')).items.map(({ id, available, installed, update }) => ({ id, available, installed, update })), [{ id: 'sample', available: true, installed: false, update: undefined }])
+    assert.deepEqual(requests, ['/api/v1/resources/linxiq-plugins/current/catalog.json'])
+    await invoke('installCatalog', { id: 'sample' })
+    await invoke('enable', { id: 'sample' })
+    await invoke('bind', { id: 'sample', resources: [{ accountId: 'acct', resourceId: 'r', receiveEvents: false }] })
+    assert.equal((await invoke('catalog')).items[0].installed, true)
+
+    const next = f.release('2.1.0')
+    files = { [next.entry.file]: next.bytes }
+    online = published([next.entry, { ...next.entry, platform: 'linux-arm64' === next.entry.platform ? 'linux-x64' : 'linux-arm64' }], '2026-12-15T00:00:00Z', key)
+    const [offer] = (await reread()).items
+    assert.deepEqual([offer.version, offer.update, offer.installed, offer.available], ['2.1.0', true, false, true])
+    assert.equal((await invoke('installCatalog', { id: 'sample' })).kept, true)
+    const status = await invoke('status')
+    assert.deepEqual([status.plugins[0].version, status.plugins[0].enabled, status.plugins[0].state], ['2.1.0', true, 'ready'])
+
+    // An older list, or one nobody signed, changes nothing; and the last good one serves while the server is away.
+    const last = online
+    for (const bad of [published([entry], '2026-12-14T12:00:00Z', key).text, published([entry], '2026-12-16T00:00:00Z', testReleaseKey('someone-else')).text, '{}']) {
+      online = { text: bad }
+      assert.equal((await reread()).items[0].version, '2.1.0')
+    }
+    online = last
+    down = true
+    const offline = await reread()
+    assert.equal(offline.items[0].installed, true)
+    assert.match(offline.notice, /没能读取在线插件目录/)
+  } finally { await close() }
+})
+
+test('a list signed for something else is not a plugin list', () => {
+  const key = testReleaseKey('catalog-test')
+  const release = JSON.stringify(key.signManifest({ version: '1.0.0', installer: 'a.exe', sha256: '0'.repeat(64) }))
+  assert.throws(() => readOnlineCatalog(release, key.keys), /格式不对/)
+  assert.deepEqual(readOnlineCatalog(published([], '2026-12-14T00:00:00Z', key).text, key.keys).plugins, [])
 })

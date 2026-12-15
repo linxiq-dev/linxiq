@@ -44,14 +44,15 @@ function validateManifest(manifest) {
   }
   const runtime = modern ? manifest.runtime : 'node'
   const extension = extname(manifest.entry)
-  if ((runtime === 'native' && extension !== '.exe') || (runtime === 'node' && !NODE_ENTRIES.has(extension)) ||
-      (runtime === 'mcp' && extension !== '.exe' && !NODE_ENTRIES.has(extension)) || !['node', 'mcp', 'native'].includes(runtime)) {
+  const script = NODE_ENTRIES.has(extension)
+  // A program of its own: an .exe on Windows, an executable file of any other name on a Mac or Linux.
+  if (!['node', 'mcp', 'native'].includes(runtime) || (runtime === 'node' && !script) || (runtime === 'native' && script)) {
     throw new Error('Invalid plugin runtime or entry')
   }
   if (modern) {
     const { platforms, title, resources, settings } = manifest
     if (!Array.isArray(platforms) || !platforms.length || platforms.some(platform => !PLATFORMS.has(platform)) ||
-        new Set(platforms).size !== platforms.length || (extension === '.exe' && !platforms.every(platform => platform.startsWith('win32-')))) {
+        new Set(platforms).size !== platforms.length || (!script && !platforms.every(platform => platform.startsWith('win32-') === (extension === '.exe')))) {
       throw new Error('Invalid plugin platform declarations')
     }
     if ((title !== undefined && (typeof title !== 'string' || !title.trim() || title.length > 128 || /[\u0000-\u001f]/.test(title))) ||
@@ -66,7 +67,7 @@ function validateManifest(manifest) {
   if (modern) {
     const draftTools = new Set(manifest.tools.filter(tool => tool.effect === 'write' && tool.approval === 'draft').map(tool => tool.name))
     if (manifest.tools.some(tool => (tool.prepares !== undefined && (tool.effect !== 'read' || !draftTools.has(tool.prepares))) ||
-      (tool.approval !== undefined && (tool.effect !== 'write' || tool.approval !== 'draft')))) {
+      (tool.approval !== undefined && (tool.effect !== 'write' || !['draft', 'each'].includes(tool.approval))))) {
       throw new Error('Invalid plugin preparation or approval metadata')
     }
   }
@@ -76,6 +77,9 @@ function validateManifest(manifest) {
   }
   return manifest
 }
+
+/** Whether the entry is a program the system starts itself, not a script for linxiq's Node. */
+const isNative = manifest => manifest.manifestVersion === 2 && !NODE_ENTRIES.has(extname(manifest.entry))
 
 function checkPlatform(manifest) {
   if (manifest.manifestVersion === 2 && !manifest.platforms.includes(PLATFORM)) {
@@ -345,7 +349,7 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
       for (const [name, data] of files) {
         const path = join(staging, name)
         mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-        writeFileSync(path, data, { flag: 'wx', mode: 0o600 })
+        writeFileSync(path, data, { flag: 'wx', mode: name === manifest.entry && isNative(manifest) ? 0o700 : 0o600 })
       }
       writeFileSync(join(staging, SIGNATURE_FILE), signature, { flag: 'wx', mode: 0o600 })
       renameSync(staging, target)
@@ -515,7 +519,7 @@ function awaitSignal(promise, signal) {
 
 /** Start a trusted plugin's MCP server. Each child gets its own bounded RPC session. */
 export function createPluginRunner({
-  entry, manifest, home, configFile, verifyEntry, onEvent, onStatus, bindings = [], requestTimeoutMs = 5_000, callTimeoutMs = 30_000,
+  entry, manifest, home, configFile, verifyEntry, onEvent, onStatus, onStderr = () => {}, onExit = () => {}, bindings = [], requestTimeoutMs = 5_000, callTimeoutMs = 30_000,
   resourceTimeoutMs = 15_000, eventTimeoutMs = 15_000, restartBaseMs = 250, restartMaxMs = 30_000, maxLineBytes = 1024 * 1024,
 }) {
   validateManifest(manifest)
@@ -531,8 +535,8 @@ export function createPluginRunner({
   }]))
   const allowEvents = new Set(manifest.events)
   const executable = resolve(entry)
-  const native = modern && extname(manifest.entry) === '.exe'
-  if (native && extname(executable) !== '.exe') throw fail('PLUGIN_INTEGRITY', 'Native plugins require a fixed executable entry')
+  const native = isNative(manifest)
+  if (native && extname(executable) !== extname(manifest.entry)) throw fail('PLUGIN_INTEGRITY', 'Native plugins require a fixed executable entry')
   const workingDirectory = directoryPath(resolve(home), true)
   const env = {
     ...((process.platform === 'win32' && process.env.SystemRoot) ? { SystemRoot: process.env.SystemRoot } : {}),
@@ -682,13 +686,13 @@ export function createPluginRunner({
       stop(current, fail(error.code === 'NO_SESSION' ? 'NO_SESSION' : 'PLUGIN_UNAVAILABLE',
         error.code === 'NO_SESSION' ? 'No signed-in desktop session is available' : 'Plugin process could not start'))
     })
-    child.once('exit', exited)
+    child.once('exit', (code, signal) => { try { onExit({ code, signal }) } catch { /* Only a record. */ } exited() })
     child.once('close', exited)
     child.stdin.on('error', gone)
     child.stdout.on('error', gone)
     child.stdout.once('end', gone)
     child.stderr.on('error', gone)
-    child.stderr.resume()
+    child.stderr.on('data', chunk => { try { onStderr(chunk) } catch { /* Only a record. */ } })
     child.stdout.on('data', chunk => {
       try {
         let offset = 0
@@ -843,7 +847,7 @@ export function createPluginRunner({
       const { signal } = options
       const wake = Object.hasOwn(options, 'wake') ? options.wake : false
       if (!usesResources) throw fail('PLUGIN_RESOURCE_UNAVAILABLE', 'Plugin does not declare resource management')
-      if (typeof wake !== 'boolean' || wake && pluginId !== 'wechat') throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid plugin wake request')
+      if (typeof wake !== 'boolean') throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid plugin wake request')
       if (signal?.aborted) throw cancelled()
       return resourceRequest(await awaitSignal(startSession(), signal), 'plugins/resources', wake ? { wake:true } : {}, { signal })
     },
@@ -874,7 +878,7 @@ export function createPluginRunner({
       bindingWork = operation.catch(() => {})
       return operation
     },
-    async call(name, args = {}, { caller = 'local', approved = false, signal, requestId, ownerHandoff = false } = {}) {
+    async call(name, args = {}, { caller = 'local', approved = false, signal, requestId } = {}) {
       const tool = allowed.get(name)
       if (!tool) throw fail('PLUGIN_TOOL_UNAVAILABLE', 'Unknown plugin tool')
       if (tool.effect === 'write' && approved !== true) throw fail('PLUGIN_APPROVAL_REQUIRED', 'Plugin write requires approval')
@@ -888,8 +892,7 @@ export function createPluginRunner({
         name, arguments: args,
         _meta: { 'linxiq.com/caller': caller, 'linxiq.com/approved': approved === true,
           ...(requestId === undefined ? {} : { 'linxiq.com/requestId': requestId }) },
-      }, ownerHandoff === true && tool.effect === 'write' && approved === true ? 105_000 : callTimeoutMs,
-        { signal, stopOnAbort: tool.effect === 'write' })
+      }, callTimeoutMs, { signal, stopOnAbort: tool.effect === 'write' })
       if (!object(result) || (!Array.isArray(result.content) && !object(result.structuredContent)) ||
           (result.content !== undefined && !Array.isArray(result.content)) ||
           (result.isError !== undefined && typeof result.isError !== 'boolean')) {

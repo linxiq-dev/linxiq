@@ -1634,19 +1634,19 @@ async function start() {
       try { control.check({deviceId:id}); return agentScopes.allows(id,'plugins') } catch { return false }
     },
     freshAllows: id => agentScopes.freshAllows(id,'plugins'),
-    audit: entry => control.audit({at:new Date().toISOString(), ...entry}),
-    confirm: async text => {
-      const d = JSON.parse(text)
-      await confirmStep({
-        kind: 'plugin.action',
-        title: `允许插件 ${d.pluginId ?? 'plugin'} 执行一次操作`,
-        details: [
-          d.tool ? `工具：${d.tool}` : null,
-          d.accountId ? `账号：${d.accountId}` : null,
-          d.chatId ? `对象：${d.chatId}` : null,
-          '此操作在灵栖网页「权限」页由本人登录确认。',
-        ].filter(Boolean),
-      })
+    server: () => runtime ? remoteServer() : undefined,
+    /** A plugin's write, allowed by the person on their account: an Agent's first with a plugin (kept until revoked), or one its plugin has asked every time. */
+    confirm: async ({ peer, ask, signal }) => {
+      const who = control.peerName(peer.deviceId), kind = ask.once ? 'plugin.write' : 'plugin.action'
+      const record = (event, extra = {}) => control.audit({ at: new Date().toISOString(), event: `held-${kind}-${event}`, peer: peer.deviceId, peerName: who, connector: `plugin:${ask.pluginId}`, tool: ask.tool, ...extra })
+      try {
+        const answer = await confirmStep({ kind, signal, title: `${who} 想用插件「${ask.title}」${ask.once ? '执行写操作' : '执行一次操作'}`,
+          details: [`工具：${ask.tool}${ask.description ? `（${ask.description}）` : ''}`,
+            ask.once ? '允许后，这个 Agent 再用这个插件执行写操作不再问；可在这台电脑的 设置 → 插件中心 收回。' : '插件标明这种操作每次都要本人同意，这次同意只管这一次。'],
+          ...(ask.content ? { content: ask.content } : {}) })
+        record('allowed', { action: answer.by })
+        return answer
+      } catch (error) { record('refused'); throw error }
     },
   })
   control.plugins = request => plugins.owner(request)
@@ -3257,8 +3257,9 @@ const USAGE = `linxiq — 灵栖
 
   login | logout | join                 登录、退出、加入账号（本机设备）
   status | start | daemon | drivers     运行状态、启动、后台运行、桌面驱动
-  plugin ui | status                     在灵栖主窗口中管理本机插件、授权和事件转发
-  plugin configure <file> | install <dir> | enable <id> | disable <id> | rollback <id> | remove <id>
+  plugin ui | status                     在灵栖主窗口中管理本机插件和它们的设置
+  plugin install <文件或目录> | installCatalog <id> | enable <id> | disable <id> | rollback <id> | remove <id>
+  plugin logs <id> | revoke <id> --agent <设备ID>         看插件的运行日志；收回某个 Agent 的写操作授权
   plugin listen <deviceId> --config <file> --as <name>    将指定设备的新事件交给本机主控
   plugin identity --as <name>          查询主控 ID
   systemd-unit [--system]               打印让 systemd 常驻运行灵栖的 unit（不含代理凭据，代理由 Agent 在内存里交给它）

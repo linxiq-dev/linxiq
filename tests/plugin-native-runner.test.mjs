@@ -189,6 +189,14 @@ test('incompatible platforms and unsigned V2 launch paths fail closed', t => {
   assert.throws(() => store.inspect(packed), { code: 'PLUGIN_PLATFORM_UNSUPPORTED' })
   assert.throws(() => store.install(directory), { code: 'PLUGIN_PLATFORM_UNSUPPORTED' })
   assert.throws(() => createPluginRunner({ manifest, entry: join(root, manifest.entry), home: join(root, 'data') }), { code: 'PLUGIN_INTEGRITY' })
+  // A program of its own names the systems it was built for: an .exe is Windows, anything else is not.
+  const programs = [['bin/app', ['darwin-arm64', 'linux-x64'], true], ['bin/app.exe', ['win32-x64'], true], ['bin/app', ['win32-x64'], false],
+    ['bin/app.exe', ['darwin-arm64'], false], ['bin/app.mjs', ['linux-x64'], false]]
+  for (const [index, [entry, platforms, ok]] of programs.entries()) {
+    const program = makePackage(join(root, `program-${index}`), { ...manifest, runtime: 'native', entry, platforms }, 'program')
+    if (ok) signPlugin(program, 'fake', privatePem)
+    else assert.throws(() => signPlugin(program, 'fake', privatePem), /runtime or entry|platform/)
+  }
   const invalid = makePackage(join(root, 'invalid'), { ...manifest, tools: [{ ...tools[0], approval: 'draft' }, tools[1]] })
   assert.throws(() => signPlugin(invalid, 'fake', privatePem), /approval metadata/)
 })
@@ -204,7 +212,6 @@ test('stdio resource capabilities stay local and approved bindings survive a plu
   assert.equal(advertised[0].prepares, 'fixture_send')
   assert.equal(advertised[1].approval, 'draft')
   assert.equal((await runner.resources()).accounts[0].resources[0].id, 'first')
-  await assert.rejects(runner.resources({ wake:true }), { code:'PLUGIN_INVALID_ARGUMENTS' })
   await assert.rejects(runner.call('plugins/bind', {}), { code: 'PLUGIN_TOOL_UNAVAILABLE' })
   await assert.rejects(runner.call('fixture_send', {}), { code: 'PLUGIN_APPROVAL_REQUIRED' })
   assert.deepEqual((await runner.call('fixture_prepare')).structuredContent.bindings, [firstBinding])
@@ -221,9 +228,9 @@ test('stdio resource capabilities stay local and approved bindings survive a plu
   assert.equal(received.at(-1).chatId, 'second')
 })
 
-test('the signed WeChat fixture receives the wake flag only on a valid explicit resource request', async t => {
+test('a plugin receives the wake flag only on an explicit resource request', async t => {
   const { root, store, run } = temporary(t)
-  const source = makePackage(join(root, 'package'), { ...manifest, id:'wechat', tools:[] }, `
+  const source = makePackage(join(root, 'package'), { ...manifest, id:'desk-app', tools:[] }, `
     import { createInterface } from 'node:readline'
     for await (const line of createInterface({ input:process.stdin })) {
       const { id, method, params } = JSON.parse(line)
@@ -236,7 +243,7 @@ test('the signed WeChat fixture receives the wake flag only on a valid explicit 
   `)
   signPlugin(source, 'fake', privatePem)
   store.install(source)
-  const runner = run({}, 'wechat')
+  const runner = run({}, 'desk-app')
   await assert.rejects(runner.resources({ wake:'true' }), { code:'PLUGIN_INVALID_ARGUMENTS' })
   assert.deepEqual((await runner.resources()).received, {})
   assert.deepEqual((await runner.resources({ wake:true })).received, { wake:true })

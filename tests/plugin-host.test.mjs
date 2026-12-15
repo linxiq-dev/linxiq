@@ -1,48 +1,27 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { signPlugin } from '../products/linxiq-computer/plugins/runner.js'
-import { createPluginHost, checkPluginPolicy } from '../products/linxiq-computer/plugins/host.js'
+import { createPluginHost } from '../products/linxiq-computer/plugins/host.js'
+import { checkPluginPolicy } from '../products/linxiq-computer/plugins/policy.js'
 import { pluginBridge, userPluginSession } from '../products/linxiq-computer/plugins/bridge.js'
 import { createDestinations } from '../products/linxiq-computer/plugins/destinations.js'
 import { listenForPluginEvents } from '../products/linxiq-computer/plugins/listen.js'
 
 const peer = {deviceId:'agent'}
 const addr = {account_id:'acct',chat_id:'one'}
-const grant = {pluginId:'demo',peerId:'agent',accountId:'acct',chatId:'one',scopes:['query','draft','send']}
 const rule = { id:'r', pluginId:'demo',name:'message.received',accountId:'acct',chatId:'one',targetId:'peer:agent',includeText:true }
 const tools = [
   {name:'demo_query',scope:'query',effect:'read'},
-  {name:'demo_prepare_text',scope:'draft',effect:'read'},
   {name:'demo_send_message',scope:'send',effect:'write'},
 ]
 const message = (method,params={}) => ({jsonrpc:'2.0',id:randomUUID(),method,params})
 const request = (action, args = {}) => message('tools/call',{ name:'demo_'+action,arguments:{...addr,...args},_meta:{'linxiq.com/approved':true,'linxiq.com/caller':'spoof'} })
 const decode = msg => JSON.parse(msg.result.content[0].text)
-
-test('an interrupted approved write never suggests retrying the operation', async () => {
-  let count = 0
-  const bridge = pluginBridge({
-    identity: () => ['account'], allowed: () => true, isEnabled: () => true,
-    freshAllows: async () => true, confirm: async () => {},
-    session: async req => {
-      if (req.kind === 'preview') return { id:'op', text:'fixture', peerId:'peer', binding:'cap' }
-      if (req.kind === 'commit') {
-        count++
-        throw Object.assign(new Error('sensitive provider detail'), { code:'PLUGIN_TIMEOUT' })
-      }
-    },
-  })
-  try {
-    await assert.rejects(bridge.owner({action:'approve', params:{id:'op'}}),
-      { code:'PLUGIN_WRITE_UNKNOWN', message:/查询原操作编号.*请勿重复/ })
-    assert.equal(count, 1)
-  } finally { await bridge.close() }
-})
 
 test('the final asynchronous policy check does not release old account data after a switch', async () => {
   let account = 'original', checks = 0
@@ -56,27 +35,6 @@ test('the final asynchronous policy check does not release old account data afte
   } finally { await bridge.close() }
 })
 
-test('a late local approval preview cannot open a native dialog in the next account', async () => {
-  let account = 'original', prompted = false
-  const preview = Promise.withResolvers(), requested = Promise.withResolvers()
-  const bridge = pluginBridge({
-    session: async request => {
-      if (request.kind !== 'preview') return undefined
-      requested.resolve()
-      return preview.promise
-    },
-    identity: () => [account], allowed: () => true, isEnabled: () => true, freshAllows: async () => true,
-    confirm: async () => { prompted = true },
-  })
-  try {
-    const rejected = assert.rejects(bridge.owner({ action:'approve', params:{ id:'prior' } }), { code:'PLUGIN_APPROVAL_STALE' })
-    await requested.promise
-    account = 'different'
-    preview.resolve({ id:'prior', peerId:'agent', text:'old account preview' })
-    await rejected
-    assert.equal(prompted, false)
-  } finally { await bridge.close() }
-})
 function setup(t) {
   const root = mkdtempSync(join(tmpdir(),'linxiq-signed-'))
   const sourceDir = join(root,'demo')
@@ -92,6 +50,7 @@ function setup(t) {
     "import {createInterface} from 'node:readline'",
     "import {randomUUID} from 'node:crypto'",
     "import {readFileSync} from 'node:fs'",
+    "process.stderr.write('hello from the plugin\\n')",
     "const emit = value => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value})+'\\n')",
     "const {tools}=JSON.parse(readFileSync(new URL('plugin.json',import.meta.url)))",
     "const lines=createInterface({input:process.stdin})",
@@ -107,50 +66,173 @@ function setup(t) {
   writeFileSync(join(sourceDir,'main.mjs'),app)
   signPlugin(sourceDir,'test',key)
   t.after(()=>rmSync(root,{recursive:true,force:true}))
-  return {root,file,sourceDir,pkg,key}
+  return {root,file,sourceDir,pkg,key,trust}
 }
 async function install(admin, fixture) {
   await admin('configure',{file:fixture.file})
   await admin('install',{sourceDir:fixture.sourceDir})
-  await admin('grant',grant)
   await admin('route',rule)
   await admin('enable',{id:'demo'})
 }
-test('signed tool discovery, untrusted metadata, one-time approval and revision changes', async t => {
-  const f=setup(t)
-  const host=createPluginHost({directory:join(f.root,'private')})
-  try {
-    await host.start()
-    await install(host.admin,f)
-    assert.deepEqual(host.description('other'),[])
-    assert.deepEqual(host.description('agent')[0]?.tools,tools.map(t=>t.name))
-    const rpc = msg=>host.rpc('agent','plugin:demo',msg)
-    const reply = await rpc(request('query'))
-    assert.equal(decode(reply).approved,false)
-    assert.equal(decode(reply).peer,'agent')
-    assert.equal(reply.result.content[0]._meta,undefined)
-    assert.equal((await rpc(request('query',{chat_id:'two'}))).result.isError,true)
-    const draft=decode(await rpc(request('prepare_text',{text:'safe preview'})))
-    const send = request('send_message',{operation_id:draft.operation_id})
-    assert.equal(decode(await rpc(send)).status,'pending_approval')
-    const pending=host.preview(draft.operation_id)
-    assert.equal(pending.text,'safe preview')
-    await assert.rejects(host.commit({...pending,binding:'changed'}))
-    const summary=await host.commit(pending)
-    assert.equal(JSON.parse(summary.content[0].text).approved,true)
-    await assert.rejects(host.commit(pending))
-    assert.equal((await rpc(send)).result.isError,true)
-    writeFileSync(join(f.sourceDir,'plugin.json'),JSON.stringify({...f.pkg,version:'1.1.0'}))
-    signPlugin(f.sourceDir,'test',f.key)
-    await host.admin('install',{sourceDir:f.sourceDir})
-    const state=await host.status()
-    assert.equal(state.plugins[0].version,'1.1.0')
-    assert.equal(state.plugins[0].enabled,false)
-    assert.deepEqual(state.grants,[])
-    assert.deepEqual(state.rules,[])
-    assert.ok(!readFileSync(join(f.root,'private','activity.ndjson'),'utf8').includes('safe preview'))
-  } finally { await host.close() }
+/** A bridge over the real session, whose person answers with `answer(step)`. */
+function connected(t, f, answer = () => ({ by: 'web' })) {
+  const asked = [], state = { account: 'owner', permitted: true, online: true }
+  const bridge = pluginBridge({ session: userPluginSession({ home: f.root }), identity: () => ['test', state.account, 'host'], allowed: () => true,
+    freshAllows: async () => state.permitted, isEnabled: () => state.online,
+    confirm: async step => { asked.push(step.ask); return answer(step) } })
+  t.after(() => bridge.close())
+  return { bridge, asked, state, local: (action, params) => bridge.owner({ action, params }),
+    call: (action, args, from = 'agent') => bridge.rpc({ deviceId: from }, 'plugin:demo', request(action, args)) }
+}
+const refuse = message => { throw Object.assign(new Error(message), { code: 'NOT_CONFIRMED' }) }
+
+test('reading needs no question, and an agent asks once before it writes, also for calls made together', async t => {
+  const f = setup(t), release = Promise.withResolvers()
+  const { bridge, asked, local, call } = connected(t, f, () => release.promise)
+  await install(local, f)
+  assert.deepEqual((await bridge.describe(peer))[0].tools, tools.map(tool => tool.name))
+  const read = await call('query')
+  assert.equal(decode(read).approved, false)
+  assert.equal(decode(read).peer, 'agent')
+  assert.equal(read.result.content[0]._meta, undefined)
+  assert.equal(asked.length, 0)
+
+  const together = [call('send_message', { text: 'one' }), call('send_message', { text: 'two' })]
+  while (!asked.length) await delay(5)
+  await delay(20)
+  release.resolve({ by: 'web' })
+  const [one, two] = await Promise.all(together)
+  assert.equal(asked.length, 1)
+  assert.equal(asked[0].once, true)
+  assert.equal(asked[0].tool, 'demo_send_message')
+  assert.deepEqual([decode(one).text, decode(two).text, decode(one).approved], ['one', 'two', true])
+  assert.equal(decode(await call('send_message', { text: 'three' })).text, 'three')
+  assert.equal(asked.length, 1)
+  // Another agent is asked about on its own.
+  assert.equal(decode(await call('send_message', {}, 'other')).peer, 'other')
+  assert.equal(asked.length, 2)
+  assert.deepEqual((await local('status')).writers.map(({ peerId, scopes, by }) => ({ peerId, scopes, by })),
+    [{ peerId: 'agent', scopes: ['send'], by: 'web' }, { peerId: 'other', scopes: ['send'], by: 'web' }])
+
+  // Kept over a restart, and asked again once revoked.
+  await bridge.disconnect()
+  assert.equal(decode(await call('send_message', { text: 'four' })).text, 'four')
+  assert.equal(asked.length, 2)
+  await local('revoke', { pluginId: 'demo', peerId: 'agent' })
+  await assert.rejects(local('revoke', { pluginId: 'demo', peerId: 'agent' }))
+  assert.equal(decode(await call('send_message', { text: 'five' })).text, 'five')
+  assert.equal(asked.length, 3)
 })
+
+test('a write the person did not allow never reaches the plugin, and nothing is kept of it', async t => {
+  const f = setup(t)
+  const { asked, local, call } = connected(t, f, () => refuse('本人拒绝了这一步（web）'))
+  await install(local, f)
+  for (let i = 1; i <= 2; i++) {
+    const reply = await call('send_message', { text: 'no' })
+    assert.equal(reply.result.isError, true)
+    assert.match(reply.result.content[0].text, /本人拒绝/)
+    assert.equal(asked.length, i)
+  }
+  assert.deepEqual((await local('status')).writers, [])
+})
+
+test('an answer that comes after the account, the permission or the call itself is gone runs nothing', async t => {
+  for (const leave of [state => { state.account = 'different' }, state => { state.permitted = false }]) {
+    const f = setup(t), answer = Promise.withResolvers()
+    const { asked, state, local, call } = connected(t, f, () => answer.promise)
+    await install(local, f)
+    const waiting = assert.rejects(call('send_message', { text: 'late' }), { code: 'PERMISSION_DENIED' })
+    while (!asked.length) await delay(5)
+    leave(state)
+    answer.resolve({ by: 'web' })
+    await waiting
+    // The account signed in since gets nothing of it.
+    if (state.account === 'different') assert.deepEqual((await local('status')).writers, [])
+  }
+  const f = setup(t), stopped = Promise.withResolvers(), gone = new AbortController()
+  const { bridge, asked, local } = connected(t, f, ({ signal }) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => { stopped.resolve(); reject(Object.assign(new Error('gone'), { code: 'NOT_CONFIRMED' })) })
+  }))
+  await install(local, f)
+  const call = assert.rejects(bridge.rpc({ ...peer, signal: gone.signal }, 'plugin:demo', request('send_message')), { code: 'PERMISSION_DENIED' })
+  while (!asked.length) await delay(5)
+  gone.abort()
+  await call
+  await stopped.promise
+  assert.deepEqual((await local('status')).writers, [])
+})
+
+test('a newer version of the same publisher keeps what the person decided and asks only about a write it adds', async t => {
+  const f = setup(t)
+  const { asked, local, call } = connected(t, f)
+  await install(local, f)
+  await call('send_message')
+  assert.equal(asked.length, 1)
+  const publish = (version, more = []) => {
+    writeFileSync(join(f.sourceDir, 'plugin.json'), JSON.stringify({ ...f.pkg, version, tools: [...tools, ...more] }))
+    signPlugin(f.sourceDir, 'test', f.key)
+    return local('install', { sourceDir: f.sourceDir })
+  }
+  assert.equal((await publish('1.1.0', [{ name: 'demo_erase', scope: 'erase', effect: 'write' }])).kept, true)
+  const state = await local('status')
+  assert.equal(state.plugins[0].version, '1.1.0')
+  assert.equal(state.plugins[0].enabled, true)
+  assert.equal(state.rules.length, 1)
+  assert.equal(state.writers.length, 1)
+  await call('send_message')
+  assert.equal(asked.length, 1)
+  await call('erase')
+  assert.equal(asked.length, 2)
+  assert.equal((await local('rollback', { id: 'demo' })).kept, true)
+  assert.equal((await local('status')).plugins[0].enabled, true)
+
+  // The same plugin ID from another publisher starts from nothing.
+  const other = generateKeyPairSync('ed25519')
+  signPlugin(f.sourceDir, 'other', other.privateKey.export({ type: 'pkcs8', format: 'pem' }))
+  await local('trust', { keyId: 'other', publicKey: other.publicKey.export({ type: 'spki', format: 'pem' }) })
+  assert.equal((await local('install', { sourceDir: f.sourceDir })).kept, undefined)
+  const fresh = await local('status')
+  assert.equal(fresh.plugins[0].enabled, false)
+  assert.deepEqual([fresh.rules, fresh.writers], [[], []])
+})
+
+test('what a plugin writes to stderr and how it ended is in its log on this computer', async t => {
+  const f = setup(t), host = createPluginHost({ directory: join(f.root, 'private') })
+  t.after(() => host.close())
+  await host.start()
+  await install(host.admin, f)
+  let log
+  for (let i = 0; i < 100 && !/hello from the plugin/.test(log?.text ?? ''); i++) { await delay(20); log = await host.admin('logs', { id: 'demo' }) }
+  assert.match(log.text, /\[灵栖\] 启动 v1\.0\.0[\s\S]*hello from the plugin/)
+  assert.match(log.text, /已就绪/)
+  assert.equal(readFileSync(log.file, 'utf8').trim(), log.text)
+  await host.admin('disable', { id: 'demo' })
+  for (let i = 0; i < 100 && !/进程结束/.test(log.text); i++) { await delay(20); log = await host.admin('logs', { id: 'demo' }) }
+  assert.match(log.text, /进程结束/)
+  await assert.rejects(host.admin('logs', { id: 'missing' }))
+  await assert.rejects(host.admin('logs', { id: '../demo' }))
+})
+
+test('a plugin that is a program of its own runs on this system', { skip: process.platform === 'win32' }, async t => {
+  const f = setup(t), host = createPluginHost({ directory: join(f.root, 'private') })
+  t.after(() => host.close())
+  const source = readFileSync(join(f.sourceDir, 'main.mjs'), 'utf8')
+  rmSync(join(f.sourceDir, 'main.mjs'))
+  // A script with an interpreter line stands in for a compiled program: the system starts either the same way.
+  mkdirSync(join(f.sourceDir, 'bin'))
+  writeFileSync(join(f.sourceDir, 'bin', 'demo'), `#!${process.execPath}\n` + source.replace("new URL('plugin.json',import.meta.url)", "'../plugin.json'"))
+  chmodSync(join(f.sourceDir, 'bin', 'demo'), 0o600)
+  writeFileSync(join(f.sourceDir, 'plugin.json'), JSON.stringify({ ...f.pkg, manifestVersion: 2, runtime: 'native', entry: 'bin/demo', platforms: [`${process.platform}-${process.arch}`] }))
+  signPlugin(f.sourceDir, 'test', f.key)
+  await host.start()
+  await host.admin('configure', { file: f.file })
+  await host.admin('install', { sourceDir: f.sourceDir })
+  await host.admin('enable', { id: 'demo' })
+  assert.equal((await host.status()).plugins[0].state, 'ready', (await host.admin('logs', { id: 'demo' })).text)
+  assert.equal(decode(await host.rpc('agent', 'plugin:demo', request('query'))).peer, 'agent')
+})
+
 test('host to a separate listener to a designated Workspace Agent via the real router, no external traffic', async t => {
   const f=setup(t)
   const user=userPluginSession({home:f.root})
@@ -193,52 +275,16 @@ test('host to a separate listener to a designated Workspace Agent via the real r
     assert.equal((await bridge.owner({action:'status'})).diagnostics.events.delivered,1)
   } finally {abort.abort(); await listening; await bridge.close()}
 })
-test('invalid and duplicate routes or ambiguous scopes are not an authorisation', () => {
-  for(const value of [{rules:[rule,rule]},{grants:[{...grant,accountId:''}]},{rules:[{...rule,includeText:'yes'}]},
-    {rules:[{...rule,targetId:'missing'}]},{enabled:['events']},{trustedKeys:[]},{configs:{demo:'relative'}}]) {
+test('invalid and duplicate routes are refused, and the grants of an earlier version are dropped', () => {
+  for(const value of [{rules:[rule,rule]},{writers:[{pluginId:'demo',peerId:'agent',scopes:[],at:'2026-12-14T00:00:00Z'}]},{rules:[{...rule,includeText:'yes'}]},
+    {rules:[{...rule,targetId:'missing'}]},{enabled:['events']},{trustedKeys:[]},{configs:{demo:'relative'}},{unknown:1}]) {
     assert.throws(()=>checkPluginPolicy(value))
   }
-})
-
-test('the approval decision is local, cannot be replayed after rejection, policy changes or account switch', async t => {
-  const f=setup(t)
-  const user=userPluginSession({home:f.root})
-  let account='owner', permitted=true, online=true, confirmed
-  const bridge=pluginBridge({session:user,identity:()=>['test',account,'host'],allowed:()=>true,
-    freshAllows:async()=>permitted,confirm:async value=>{confirmed=JSON.parse(value)},isEnabled:()=>online})
-  const local=(action,params)=>bridge.owner({action,params})
-  const remote=(action,args)=>bridge.rpc(peer,'plugin:demo',request(action,args))
-  async function prepare(text) {
-    const {operation_id:id}=decode(await remote('prepare_text',{text}))
-    assert.equal(decode(await remote('send_message',{operation_id:id})).status,'pending_approval')
-    return {id}
-  }
-  try {
-    await install(local,f)
-    const rejected=await prepare('refuse')
-    await local('reject',rejected)
-    await assert.rejects(local('approve',rejected))
-    assert.equal(confirmed,undefined)
-    await assert.rejects(local('commit',rejected))
-    const ok=await prepare('owner checks this body')
-    const result=await local('approve',ok)
-    assert.equal(JSON.parse(result.content[0].text).approved,true)
-    assert.equal(confirmed.text,'owner checks this body')
-    assert.equal(confirmed.chatId,'one')
-    assert.equal(confirmed.id,ok.id)
-    await assert.rejects(local('approve',ok))
-    const denied=await prepare('revoked')
-    permitted=false
-    await assert.rejects(local('approve',denied))
-    permitted=true
-    online=false; await bridge.pulse()
-    assert.deepEqual(await bridge.describe(peer),[])
-    online=true; await bridge.pulse()
-    await assert.rejects(local('approve',denied))
-    account='different'
-    assert.deepEqual(await bridge.describe(peer),[])
-    assert.equal((await local('status')).plugins.length,0)
-  } finally { await bridge.close() }
+  const old = checkPluginPolicy({ enabled: ['demo'], grants: [{ pluginId: 'demo', peerId: 'agent', accountId: 'acct', chatId: 'one', scopes: ['send'] }],
+    bindings: { demo: [{ accountId: 'acct', resourceId: 'one', receiveEvents: false }, { accountId: 'acct', resourceId: 'two', receiveEvents: false, kind: 'owner_composer' }] } })
+  assert.equal(old.grants, undefined)
+  assert.deepEqual(old.writers, [])
+  assert.deepEqual(old.bindings.demo.map(binding => binding.resourceId), ['one'])
 })
 
 test('the owner can add narrowly typed targets without allowing arbitrary commands in the browser',async t=>{

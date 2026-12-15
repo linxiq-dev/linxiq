@@ -59,22 +59,24 @@ test('管理命令接入本机控制调用，配置和安装只传绝对路径',
   } })
   const settings = join(root, 'settings.json')
   const params = { pluginId: 'sample', chatId: 'sample-chat', accountId: 'account-1' }
-  const grant = join(root, 'grant.json')
+  const route = join(root, 'route.json')
   await writeFile(settings, 'malformed-contents-should-stay-on-disk')
-  await writeFile(grant, `\uFEFF${JSON.stringify(params)}`)
+  await writeFile(route, `\uFEFF${JSON.stringify(params)}`)
   await cli('configure', relative(process.cwd(), settings))
   await cli('install', relative(process.cwd(), root))
   await cli('status')
-  const byId = ['enable', 'disable', 'remove', 'rollback', 'approve', 'reject', 'unroute']
+  const byId = ['enable', 'disable', 'remove', 'rollback', 'installCatalog', 'unroute']
   for (const action of byId) await cli(action, 'record-id')
-  for (const action of ['grant', 'revoke', 'route']) await cli(action, grant)
+  for (const action of ['route', 'bind']) await cli(action, route)
+  await cli('revoke', 'sample', '--agent', 'agent-id')
   assert.deepEqual(calls, [
     ['configure', { file: settings }], ['install', { sourceDir: root }], ['status', {}],
     ...byId.map(action => [action, { id: 'record-id' }]),
-    ...['grant', 'revoke', 'route'].map(action => [action, params]),
+    ...['route', 'bind'].map(action => [action, params]), ['revoke', { pluginId: 'sample', peerId: 'agent-id' }],
   ])
   assert.ok(output.every(message => JSON.parse(message).ok))
-  await assert.rejects(cli('grant', settings), error => !error.message.includes('malformed-contents') && /JSON/.test(error.message))
+  await assert.rejects(cli('revoke', 'sample'), /参数无效/)
+  await assert.rejects(cli('route', settings), error => !error.message.includes('malformed-contents') && /JSON/.test(error.message))
   await assert.rejects(cli('status', '--as', 'codex'), /参数无效/)
   await assert.rejects(runPluginCli({ args: ['status'], agentName: 'codex', invoke: () => assert.fail('管理命令错误打开') }), /本机所有者/)
   await assert.rejects(runPluginCli({ args: ['status'], invoke: async () => null }), /本机灵栖插件服务/)
@@ -172,4 +174,14 @@ test('plugin ui 在没有可用图形桌面时给出明确提示', async () => {
       args: ['ui'], openPlugins, output: () => assert.fail('失败时不应输出会话地址'),
     }), /无法打开灵栖插件中心.*图形桌面/)
   }
+})
+
+test('plugin logs 打印日志文件位置和最近的内容', async () => {
+  const output = []
+  const run = text => runPluginCli({ args: ['logs', 'sample'], output: message => output.push(message),
+    invoke: async (action, params) => { assert.deepEqual([action, params], ['logs', { id: 'sample' }]); return { text, file: '/home/alex/sample.log' } } })
+  await run('first line')
+  await run('')
+  assert.equal(output[0], '/home/alex/sample.log\nfirst line')
+  assert.match(output[1], /还没有记录/)
 })

@@ -9,16 +9,15 @@ import { isPluginEventSourceDeviceId, listenForPluginEvents } from './listen.js'
 import { signPlugin } from './runner.js'
 
 const LISTENER_STATE = 'plugin-listeners-v1'
-const ID_ACTIONS = new Set(['enable', 'disable', 'remove', 'rollback', 'approve', 'reject', 'unroute', 'untarget', 'installCatalog', 'resources'])
-const JSON_ACTIONS = new Set(['grant', 'revoke', 'route', 'target', 'bind'])
+const ID_ACTIONS = new Set(['enable', 'disable', 'remove', 'rollback', 'unroute', 'untarget', 'installCatalog', 'resources'])
+const JSON_ACTIONS = new Set(['route', 'target', 'bind'])
 const STR = { type: 'string' }
 const USAGE = `linxiq plugin status
 linxiq plugin catalog | peers | installCatalog <ID> | resources <ID> | bind <JSON文件>
 linxiq plugin configure <配置.json> | install <签名包目录>
-linxiq plugin enable|disable|remove|rollback <插件ID>
-linxiq plugin approve|reject <审批ID> | unroute <规则ID>
-linxiq plugin grant|revoke|route|target <参数.json>
-linxiq plugin untarget <主控端ID>
+linxiq plugin enable|disable|remove|rollback|logs <插件ID>
+linxiq plugin revoke <插件ID> --agent <Agent 的设备ID>
+linxiq plugin route|target <参数.json> | unroute <规则ID> | untarget <主控端ID>
 linxiq plugin keygen <新目录>
 linxiq plugin sign <包目录> --key-id <签名密钥ID> --key <私钥.pem>
 linxiq plugin ui
@@ -193,6 +192,16 @@ export async function runPluginCli({
   if (['status','catalog','peers'].includes(action)) { parameters(values, 0); params = {} }
   else if (action === 'configure') params = { file: resolve(parameters(values, 1).value) }
   else if (action === 'install') params = { sourceDir: resolve(parameters(values, 1).value) }
+  else if (action === 'logs') {
+    const { text, file } = await invokeLocal('logs', { id: parameters(values, 1).value })
+    output(`${file}\n${text || '（还没有记录）'}`)
+    return
+  }
+  else if (action === 'revoke') {
+    const { value, flags } = parameters(values, 1, { agent: STR })
+    if (!flags.agent) throw usageError()
+    params = { pluginId: value, peerId: flags.agent }
+  }
   else if (ID_ACTIONS.has(action)) params = { id: parameters(values, 1).value }
   else if (JSON_ACTIONS.has(action)) params = readJson(parameters(values, 1).value)
   else throw usageError()

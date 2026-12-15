@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createDesktopWindow } from '../products/linxiq-computer/desktop-window.js'
 import { createPluginsPage } from '../products/linxiq-computer/plugins/console.js'
 
-const installed = { running: true, plugins: [{ id: 'fixture', enabled: true, resources: true }],
+const installed = { running: true, plugins: [{ id: 'fixture', enabled: true, settings: true }],
   grants: [], rules: [], targets: [], pending: [], diagnostics: {} }
 
 async function eventually(read, condition, description) {
@@ -64,7 +64,7 @@ send({ type: 'ready' })
     invoke(action, params) {
       calls.push({ action, params })
       if (action === 'status') return installed
-      if (action === 'resources') {
+      if (action === 'settingsGet') {
         const pending = Promise.withResolvers()
         resources.push(pending)
         return pending.promise
@@ -103,19 +103,19 @@ send({ type: 'ready' })
   assert.deepEqual(await desktop.show('plugins'), { opened: false })
   await wait(rows => rows.some(row => row.type === 'panel' && row.tab === 'plugins' && row.data.status.running), 'the plug-in panel state')
   assert.equal(instances.length, 1)
-  assert.equal(calls.some(call => call.action === 'resources'), false)
+  assert.equal(calls.some(call => call.action === 'settingsGet'), false)
   await action('plugins', 'enable', { id: 'fixture' }, 12)
   await wait(rows => rows.some(row => row.type === 'panel' && row.tab === 'plugins' && row.data.completed?.seq === 12), 'an action result')
   const completed = (await read()).find(row => row.data?.completed?.seq === 12)
   assert.deepEqual(completed.data.completed, { action: 'enable', id: 'fixture', seq: 12, ok: true })
 
-  await action('plugins', 'resources', { id: 'fixture' }, 13)
-  await eventually(() => resources.length, count => count === 1, 'the in-flight plug-in discovery')
+  await action('plugins', 'settingsGet', { id: 'fixture' }, 13)
+  await eventually(() => resources.length, count => count === 1, 'the in-flight plug-in settings')
   assert.deepEqual(await desktop.show('settings'), { opened: false })
   await wait(rows => rows.some(row => row.type === 'panel' && row.tab === 'settings' && row.data.fixture === 'settings-open'), 'the selected settings page')
   assert.equal(instances[0].closed, true)
   instances[0].send({ fixture: 'old-page-payload' })
-  resources[0].resolve({ accounts: [{ id: 'resource-before-navigation', resources: [] }] })
+  resources[0].resolve({ title: 'resource-before-navigation' })
   await action('plugins', 'disable', { id: 'fixture' }, 14)
   await barrier('after-navigation')
   assert.equal(calls.some(call => call.action === 'disable'), false)
@@ -129,12 +129,12 @@ send({ type: 'ready' })
   assert.deepEqual(activeTrace.filter(row => row.fixture === 'boot').map(row => row.args), [['desktop']])
   assert.doesNotMatch(JSON.stringify(activeTrace), /old-page-payload|resource-before-navigation|same-tab-stale-payload|"seq":(?:13|14)/)
 
-  await action('plugins', 'resources', { id: 'fixture' }, 15)
-  await eventually(() => resources.length, count => count === 2, 'discovery in the new panel session')
+  await action('plugins', 'settingsGet', { id: 'fixture' }, 15)
+  await eventually(() => resources.length, count => count === 2, 'settings in the new panel session')
   desktop.close()
   await eventually(() => instances[1].closed, Boolean, 'the active plug-in panel to close')
   const stopped = await wait(rows => rows.some(row => row.fixture === 'exit'), 'the fake viewer to exit')
-  resources[1].resolve({ accounts: [{ id: 'resource-after-close', resources: [] }] })
+  resources[1].resolve({ title: 'resource-after-close' })
   instances[1].send({ fixture: 'closed-window-payload' })
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(await read(), stopped)

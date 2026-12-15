@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { createPluginHost, pluginOwnerError, pluginOwnerHint } from './host.js'
+import { createPluginHost } from './host.js'
+import { pluginOwnerError, pluginOwnerHint } from './hints.js'
 import { createDistribution } from './catalog.js'
 
 const forbidden = () => Object.assign(Error('当前身份没有有效的插件授权'), {code:'PERMISSION_DENIED'})
@@ -48,12 +49,12 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
       throw Error('插件未配置')
     }
     if (req.kind === 'pulse') return true
-    if (!await ready && !(req.kind === 'admin' && ['status', 'catalog', 'configure'].includes(req.action))) throw pluginOwnerError('PLUGIN_UNAVAILABLE')
+    if (!await ready && !(req.kind === 'admin' && ['status', 'catalog', 'configure', 'logs'].includes(req.action))) throw pluginOwnerError('PLUGIN_UNAVAILABLE')
     if (instance !== active) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
     if (req.kind === 'admin') {
-      if (req.action === 'catalog') return distribution.list(active)
-      if (!live() && !['status','resources','disable','revoke','unroute','reject'].includes(req.action)) throw pluginOwnerError('PLUGIN_PAUSED')
-      if (req.action === 'installCatalog') return distribution.install(active,directory,req.params?.id)
+      if (req.action === 'catalog') return distribution.list(active, { directory, server: req.server })
+      if (!live() && !['status','resources','disable','revoke','unroute','logs'].includes(req.action)) throw pluginOwnerError('PLUGIN_PAUSED')
+      if (req.action === 'installCatalog') return distribution.install(active, { directory, server: req.server, id: req.params?.id })
       const value = await active.admin(req.action, req.params)
       if (req.action === 'configure') ready = Promise.resolve(true)
       if (req.action === 'status' && !live()) return { ...value, availabilityMessage:pluginOwnerHint('PLUGIN_PAUSED') }
@@ -64,18 +65,21 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
     if (req.kind === 'rpc') {
       const stamp = active.policyStamp()
       if (!stamp) throw forbidden()
-      const message = await active.rpc(req.peer,req.connector,req.message)
-      return { pluginPolicyStamp:stamp, message }
+      const message = await active.rpc(req.peer, req.connector, req.message, { approval: req.approval })
+      return message?.ask ? { ask: message.ask } : { pluginPolicyStamp:stamp, message }
     }
     if (req.kind === 'stillAuthorized') return !!req.stamp && active.policyStamp() === req.stamp
-    if (req.kind === 'preview') return active.preview(req.id)
-    if (req.kind === 'commit') return active.commit(req.approval)
+    if (req.kind === 'admitWriter') return active.admitWriter(req)
     throw Error('未知的插件请求')
   }
 }
 
-/** The authenticated device router and the owner-only pipe are deliberately different entry points. */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, peers = async () => ({items:[]}), audit = () => {} }) {
+/**
+ * The authenticated device router and the owner-only pipe are deliberately different entry points.
+ * `confirm({ peer, ask, signal })` has the person allow one write on their account and resolves { by }, or throws
+ * NOT_CONFIRMED with what to tell the Agent.
+ */
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, server = () => undefined, peers = async () => ({items:[]}) }) {
   const scope = () => {
     const key = identity()
     return key ? createHash('sha256').update(JSON.stringify(key)).digest('hex') : null
@@ -94,6 +98,43 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
   }
   const timer = setInterval(() => void pulse().catch(() => {}), 4000)
   timer.unref()
+
+  /** First writes of one Agent with one plugin, made at the same time: the person is asked once for all of them. */
+  const asking = new Map()
+  function askOnce(peer, ask) {
+    const account = scope(), key = JSON.stringify([account, peer.deviceId, ask.pluginId])
+    let entry = asking.get(key)
+    if (!entry) {
+      const stop = new AbortController()
+      entry = { stop, waiting: 0 }
+      entry.answer = Promise.resolve(confirm({ peer, ask, signal: stop.signal }))
+        .then(answer => {
+          // Allowed for the account it was asked on, never for one signed in since.
+          if (scope() !== account) throw forbidden()
+          return send({ kind:'admitWriter', pluginId:ask.pluginId, peerId:peer.deviceId, scopes:ask.scopes, by:answer?.by })
+        })
+        .finally(() => { if (asking.get(key) === entry) asking.delete(key) })
+      entry.answer.catch(() => {})
+      asking.set(key, entry)
+    }
+    entry.waiting++
+    // Every call that waited is gone: the person is not asked any more.
+    return untilGone(entry.answer, peer.signal).finally(() => {
+      if (--entry.waiting) return
+      if (asking.get(key) === entry) asking.delete(key)
+      entry.stop.abort()
+    })
+  }
+  function untilGone(promise, signal) {
+    if (!signal) return promise
+    return new Promise((resolve, reject) => {
+      const gone = () => reject(forbidden())
+      signal.addEventListener('abort', gone, { once: true })
+      promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', gone))
+      if (signal.aborted) gone()
+    })
+  }
+
   return {
     pulse,
     async disconnect() { last = null; await session({ kind:'disconnect' }) },
@@ -112,7 +153,22 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       const permitted = () => active() && !peer.signal?.aborted && key === scope() && allowed(peer.deviceId)
       if (!peer?.deviceId || peer.assist || peer.organization || !connector.startsWith('plugin:') ||
           !permitted() || !await freshAllows(peer.deviceId) || !permitted()) throw forbidden()
-      const reply = await send({kind:'rpc', peer:peer.deviceId,connector,message})
+      const request = { kind:'rpc', peer:peer.deviceId, connector, message }
+      let reply = await send(request)
+      if (reply?.ask) {
+        const { ask } = reply
+        try {
+          if (ask.once) await askOnce(peer, ask)
+          else await confirm({ peer, ask, signal:peer.signal })
+        } catch (cause) {
+          if (cause?.code !== 'NOT_CONFIRMED') throw cause
+          return { jsonrpc:'2.0', id:message.id, result:{ isError:true, content:[{ type:'text', text:cause.message }] } }
+        }
+        // The person may take minutes: everything that let this call in is checked again before it runs.
+        if (!permitted() || !await freshAllows(peer.deviceId) || !permitted()) throw forbidden()
+        reply = await send(ask.once ? request : { ...request, approval:ask.token })
+        if (reply?.ask) throw forbidden()
+      }
       const result = reply?.pluginPolicyStamp ? reply.message : reply
       // Don't disclose data returned by a slow plugin or a long poll to a revoked/disconnected controller.
       const hasData = message?.method === 'tools/call' || (message?.method === 'events/next' && !result?.result?.idle)
@@ -130,32 +186,9 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
         const result=await peers()
         return key===scope() && active() ? result : {items:[]}
       }
-      if (action !== 'approve') {
-        const result = await send({kind:'admin',action,params})
-        if (scope() !== key) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
-        return result
-      }
-      const d = await send({kind:'preview',id:params.id})
-      if (!active() || scope() !== key || !allowed(d.peerId)) throw pluginOwnerError('PLUGIN_APPROVAL_STALE')
-      // The local key helper displays these exact values. The Remote never receives a message body.
-      const text = JSON.stringify({purpose:'linxiq.plugin.approval',version:1, ...d})
-      if (Buffer.byteLength(text) > 16384 || d.text.length > 4096 || /[\p{Cc}\p{Cf}]/u.test(d.text.replace(/\n/g,''))) {
-        throw pluginOwnerError('PLUGIN_APPROVAL_TEXT')
-      }
-      try { await confirm(text) }
-      catch (cause) { throw pluginOwnerError(cause?.code === 'NOT_CONFIRMED' ? 'NOT_CONFIRMED' : 'APPROVAL_UNAVAILABLE') }
-      if (!await freshAllows(d.peerId) || !active() || scope() !== key || !allowed(d.peerId)) throw pluginOwnerError('PLUGIN_APPROVAL_STALE')
-      audit({ event:'plugin.approved', peer:d.peerId, tool:d.pluginId })
-        // Once dispatched, a transport timeout or disconnect is not proof of failure.
-        // Never show the generic "try again" hint for an accepted write.
-        try {
-          const receipt = await send({kind:'commit', approval:{id:d.id,binding:d.binding}})
-          if (scope() !== key || !active()) throw pluginOwnerError('PLUGIN_WRITE_UNKNOWN')
-          return receipt
-        } catch (cause) {
-          if (['PLUGIN_APPROVAL_STALE','TARGET_NOT_VISIBLE','BINDING_REQUIRED','OPERATION_UNAVAILABLE'].includes(cause?.code)) throw cause
-          throw pluginOwnerError('PLUGIN_WRITE_UNKNOWN')
-        }
+      const result = await send({kind:'admin',action,params,...(['catalog','installCatalog'].includes(action) && {server:server()})})
+      if (scope() !== key) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
+      return result
     },
   }
 }

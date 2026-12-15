@@ -234,18 +234,16 @@ test('caller cancellation is forwarded and a crashed write is not replayed after
   assert.ok(states.includes('backoff'))
 })
 
-test('the owner handoff budget only extends approved writes and remains cancellable', async t => {
-  const runner = harness(t, { callTimeoutMs: 150 })
+test('a write stopped halfway has an unknown result, and a read that takes too long has timed out', async t => {
+  const runner = harness(t)
   const stop = new AbortController()
-  const write = runner.call('fake_write', { task:'hang' }, { approved:true, ownerHandoff:true, signal:stop.signal })
-  const aborted = assert.rejects(write, { code:'PLUGIN_WRITE_UNKNOWN' })
+  const aborted = assert.rejects(runner.call('fake_write', { task:'hang' }, { approved:true, signal:stop.signal }), { code:'PLUGIN_WRITE_UNKNOWN' })
   await until(() => existsSync(join(runner.home, 'waiting')))
-  await delay(300)
   stop.abort()
   await aborted
   const read = harness(t, { callTimeoutMs: 150 })
-  await assert.rejects(read.call('fake_read', { task:'hang' }, { ownerHandoff:true }), { code:'PLUGIN_TIMEOUT' })
-  await assert.rejects(read.call('fake_write', {}, { ownerHandoff:true }), { code:'PLUGIN_APPROVAL_REQUIRED' })
+  await assert.rejects(read.call('fake_read', { task:'hang' }), { code:'PLUGIN_TIMEOUT' })
+  await assert.rejects(read.call('fake_write', {}), { code:'PLUGIN_APPROVAL_REQUIRED' })
 })
 
 test('oversized stdout and timeouts close the child and recheck package integrity before restart', async t => {
