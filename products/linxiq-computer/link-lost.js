@@ -1,0 +1,144 @@
+/**
+ * A request to another computer whose link breaks before the answer is in. The computer may have carried it out: an
+ * Agent told only "Control socket failed" did the same thing again (submitted a form twice). So:
+ *
+ *   what only reads     is asked again on a new link;
+ *   what changes things is not: the Agent is told that it may have been carried out, and to look first (MAY_HAVE_RUN);
+ *   nothing was sent    (that computer could not be reached) is said as such (NOT_SENT), and is tried twice.
+ *
+ * A tool call has a request ID, and the linxiq that took it answers the same ID with the first result
+ * (computer/requests.js): while that linxiq still runs, the call is asked for again and nobody notices the break.
+ */
+import { randomUUID } from 'node:crypto'
+import { readsOnly } from '../../core/sdk/desktop/index.js'
+import { onlyReadsPage } from './agent-decision.js'
+
+const LOST = /Control socket failed|TRANSPORT_CLOSED|CLIENT_CLOSED|CONNECTION_(?:FAILED|CLOSED|LOST)|(?:connection|transport|client|channel|socket)(?: has)?(?: been)? (?:closed|lost|failed)|transport is not connected|handshake (?:timed out|failed)|ECONNRESET/i
+const TIMEOUT = /RPC_TIMEOUT|RPC \S+ timed out|BROWSER_TIMEOUT/
+/** The browser closed, or its extension restarted, in the middle of the call: it is back within seconds, or not at all. */
+const browserWent = error => error?.code === 'BROWSER_GONE' && /disconnected/.test(String(error.message))
+const BROWSER_BACK_MS = 2_000
+const told = error => `${error?.code ?? ''} ${error?.message ?? ''}`
+/** The link went under the request, whatever was then met on the way back (that computer offline, for one). */
+const broken = (remote, error) => remote.client?.isClosed === true || LOST.test(told(error))
+/** A closed link is already forgotten by its controller; dropping by name could take the new one another call is on. */
+const drop = (link, deviceId, remote) => { if (remote.client?.isClosed !== true) link.drop(deviceId) }
+/** Answers of this module itself: said once, whoever passes them on. */
+const SAID = new Set(['MAY_HAVE_RUN', 'NOT_SENT'])
+const said = (message, code, cause) => Object.assign(new Error(message, { cause }), { code })
+const reason = error => String(error?.message || error?.code || error).replace(/[.。]$/, '')
+
+const mayHaveRun = (error, look = 'look at what is there now') => said(
+  `No answer came from that computer (${reason(error)}). This may already have been carried out there: ${look} first, and do it again only if it did not happen.`, 'MAY_HAVE_RUN', error)
+const notSent = error => said(`That computer could not be reached (${reason(error)}). Nothing was sent, so nothing was done there: try again in a moment.`, 'NOT_SENT', error)
+
+/** A link to a computer, opened again once when that fails; NOT_SENT when it stays so. */
+export async function reach(link, deviceId) {
+  for (let again = false; ; again = true) {
+    try { return await link.connect(deviceId) }
+    catch (error) {
+      if (!LOST.test(told(error))) throw error
+      link.drop(deviceId)
+      if (again) throw notSent(error)
+    }
+  }
+}
+
+/**
+ * One request over a link to a computer.
+ * @param {{ connect(deviceId: string): Promise<any>, drop(deviceId: string): void }} link
+ * @param {(remote: any) => Promise<any>} run  sends it
+ * @param {{ reads?: boolean, repeats?: boolean, look?: string, signal?: AbortSignal }} options
+ *   reads: it changes nothing there; repeats: asked again it gives the first answer (its request ID); look: how to see
+ *   what it did
+ */
+export async function askOver(link, deviceId, run, { reads = false, repeats = false, look, signal } = {}) {
+  for (let again = false; ; again = true) {
+    const remote = await reach(link, deviceId)
+    try { return await run(remote) }
+    catch (error) {
+      if (signal?.aborted || SAID.has(error?.code)) throw error
+      // linxiq on this computer, which passes requests on, went in the middle of this one (a link of the caller's own takes over).
+      const passing = error?.code === 'LINXIQ_HERE_GONE'
+      if (passing && (reads || repeats || !error.sent)) throw error
+      const went = browserWent(error), late = TIMEOUT.test(told(error)), broke = !passing && broken(remote, error)
+      if (!passing && !broke && !went && !late) throw error
+      if (broke) drop(link, deviceId, remote)
+      if (!reads) throw mayHaveRun(error, look)
+      if (again || late) throw error
+      if (went) await new Promise(resolve => setTimeout(resolve, BROWSER_BACK_MS))
+    }
+  }
+}
+
+const LOOK = {
+  browser: 'look at the page (snapshot or text) for what it did',
+  computer: 'read the window again (get_window_state) for what it did',
+  command: 'check what the command was to change',
+  files: 'stat or read the file',
+  services: 'list the services',
+}
+const READS = { files: ['list', 'stat', 'read'], services: ['list', 'connections'] }
+/** Whether a tool call changes nothing on the computer or in the browser it goes to. */
+export function onlyReads(name, args = {}) {
+  if (name === 'browser') return onlyReadsPage(args)
+  if (name === 'computer') return readsOnly(String(args.action ?? '')) || args.action === 'control'
+  return READS[name]?.includes(args.action) === true
+}
+
+const boots = new WeakMap()
+/** Which run of linxiq is at the other end (link.events: another `boot` once it started anew), asked once per link. */
+function bootOf(remote) {
+  let boot = boots.get(remote.client)
+  if (!boot) boots.set(remote.client, boot = Promise.resolve(remote.client.rpc?.('link.events', { waitMs: 0 }, undefined, { timeoutMs: 10_000 })).then(reply => reply?.boot, () => undefined))
+  return boot
+}
+
+/**
+ * `link` for one sending, over `remote`. The SDK's controller sends a tool call again by itself when its link broke,
+ * also to a linxiq that started anew meanwhile and does not know it: then it ran twice.
+ */
+function once(link, remote, signal) {
+  let failed
+  const client = { rpc: (...args) => remote.client.rpc(...args).catch(error => { failed = error; throw error }) }
+  return Object.create(link, {
+    connect: { value: deviceId => !failed ? Promise.resolve({ ...remote, client }) : signal?.aborted ? link.connect(deviceId) : Promise.reject(failed) },
+    drop: { value: () => {} },
+  })
+}
+
+/** A connector tool called on a computer, which runs it at most once whatever the link does. */
+export function callDevice(link, deviceId, connector, name, args, { requestId = newRequestId(), signal, meta } = {}) {
+  const reads = onlyReads(name, args)
+  const send = over => over.call(deviceId, connector, name, args, { requestId, signal, meta })
+  // linxiq here passes it on (agent-links.js), and looks after it there.
+  const run = reads || link.shared ? () => send(link) : async remote => {
+    const boot = bootOf(remote)
+    try { return await send(once(link, remote, signal)) }
+    catch (error) {
+      if (signal?.aborted || !broken(remote, error)) throw error
+      drop(link, deviceId, remote)
+      const took = await boot, back = took && await link.connect(deviceId).catch(() => undefined)
+      if (!back || await bootOf(back) !== took) throw error
+      return send(once(link, back, signal))
+    }
+  }
+  return askOver(link, deviceId, run, { reads, repeats: true, look: LOOK[name], signal })
+}
+export const newRequestId = () => randomUUID().replaceAll('-', '')
+
+const saying = new WeakMap()
+/**
+ * A controller's signal on the computer it operates (ends with its connection), with a reason its Agent can use: the
+ * same request asked again on a new link is answered with how the first one ended.
+ */
+export function sayingWhy(signal) {
+  let own = saying.get(signal)
+  if (!own) {
+    const stop = new AbortController()
+    const broke = () => stop.abort(said('The connection to this computer broke while this ran, and it was stopped: part of it may have been done. Look at what is there now before doing it again.', 'CONNECTION_BROKE'))
+    if (signal.aborted) broke(); else signal.addEventListener('abort', broke, { once: true })
+    saying.set(signal, own = stop.signal)
+  }
+  return own
+}

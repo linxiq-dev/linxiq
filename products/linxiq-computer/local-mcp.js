@@ -35,6 +35,7 @@ import { checkLibraryFlow, flowReplayMs, flowStats, suggestFlows } from './flows
 import { importPlaywrightFlow } from './flow-import.js'
 import { exportFlow } from './flow-export.js'
 import { hostStartsFlowBrowser, withFlowStartupTime } from './browser-target.js'
+import { newRequestId } from './link-lost.js'
 
 const DISCOVERY_TTL_MS = 30_000
 /** What one link_files read or write request takes (computer/operations.js on the computer). */
@@ -908,13 +909,14 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       let restarted = false
       const invoke = async input => {
         if (hostStarts) input = withFlowStartupTime(input)
-        try { return await controller.call(target.deviceId, connector, toolName, input, { signal, meta }) }
+        // One ID through every repeat of this call, so that it runs once there whatever the link does (link-lost.js).
+        try { return await controller.call(target.deviceId, connector, toolName, input, { signal, meta, requestId: newRequestId() }) }
         catch (error) {
           const gone = error?.code === 'BROWSER_NOT_CONNECTED' || /No browser \S+ is connected to this computer/.test(String(error?.message))
           if (!gone || !startHere || restarted) throw error
           restarted = true
           await start()
-          return controller.call(target.deviceId, connector, toolName, input, { signal, meta })
+          return controller.call(target.deviceId, connector, toolName, input, { signal, meta, requestId: newRequestId() })
         }
       }
       // Notify the master before waiting: the person there may answer this very call.

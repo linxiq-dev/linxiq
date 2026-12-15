@@ -56,6 +56,11 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
 
 Prefer the cheapest surface that works: command or files, then the browser, then the desktop.
 
+When the connection breaks under a call, linxiq asks again by itself where that is safe. An error that says the call
+"may already have been carried out there" is one it could not: look first (the page, the window, the file) and repeat the
+call only if its effect is not there — a form submitted twice is worse than one more look. "Nothing was sent" means just
+that: try again.
+
 ## linxiq's own windows and pages
 
 The tray, the device window, confirmation dialogs and the linxiq site's `/app` pages are the person's: `link_computer`

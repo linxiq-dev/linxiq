@@ -23,7 +23,7 @@ export function executeCommand({ command, cwd, timeoutMs = 30_000, shell = 'defa
     signal?.throwIfAborted(); const child = desktopSpawn(exe, args, { cwd, windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'], env: { ...personEnvironment(), ...(env ?? {}) }, person: true })
     const output = { stdout: [], stderr: [] }; let bytes = 0, truncated = false, reason = null
     const cancel = value => { reason ||= value; try { if (win) child.kill(); else process.kill(-child.pid, 'SIGTERM') } catch {} }
-    const timer = setTimeout(() => cancel('timeout'), timeoutMs), abort = () => cancel('cancelled')
+    const timer = setTimeout(() => cancel('timeout'), timeoutMs), abort = () => cancel(signal.reason?.code === 'CONNECTION_BROKE' ? 'connection-broke' : 'cancelled')
     signal?.addEventListener('abort', abort, { once: true }); const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort) }
     for (const name of ['stdout', 'stderr']) child[name].on('data', data => { const n = Math.min(data.length, Math.max(0, 1_048_576 - bytes)); if (n < data.length) truncated = true; bytes += n; output[name].push(data.subarray(0, n)) })
     child.once('error', e => { cleanup(); reject(e) }); child.once('close', (exitCode, signal) => { cleanup(); done({ exitCode, signal, reason, truncated, stdout: Buffer.concat(output.stdout).toString('utf8'), stderr: Buffer.concat(output.stderr).toString('utf8') }) })

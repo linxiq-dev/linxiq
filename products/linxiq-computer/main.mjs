@@ -81,6 +81,7 @@ import { readPeerKind } from './peer-kind.js'
 import { createPet } from './pet.js'
 import { playSpeech } from './speech.js'
 import { serveLocalMcp } from './local-mcp.js'
+import { askOver, callDevice, sayingWhy } from './link-lost.js'
 import { OwnerControl, controlPath } from './control.js'
 import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './session-link.js'
 import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/sdk/desktop/spawn.js'
@@ -331,7 +332,8 @@ function pipeCall(method, params, signal, at = baseHome) {
     signal?.addEventListener('abort', abort, { once: true })
     socket.once('error', error => finish(['ENOENT', 'ECONNREFUSED', 'EPIPE'].includes(error.code)
       ? Object.assign(new Error('linxiq on this computer is not running'), { code: 'LINXIQ_HERE_GONE' }) : error))
-    socket.once('close', () => finish(Object.assign(new Error('linxiq on this computer closed the request'), { code: 'LINXIQ_HERE_GONE' })))
+    // It went after the request was written: it may have been passed on (link-lost.js).
+    socket.once('close', () => finish(Object.assign(new Error('linxiq on this computer closed the request'), { code: 'LINXIQ_HERE_GONE', sent: true })))
     socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
     createInterface({ input: socket }).on('error', () => {}).once('line', line => {
       try {
@@ -2167,7 +2169,7 @@ async function start() {
           }
           if (!server) throw Object.assign(new Error(`This device has no ${connector} connector`), { code: 'CONNECTOR_NOT_FOUND' })
           // Refused while the owner paused remote control; every tool call goes into the local record.
-          const signal = AbortSignal.any([desktopLifetime.signal, peer.signal])
+          const signal = AbortSignal.any([desktopLifetime.signal, sayingWhy(peer.signal)])
           const inner = message?.params?.arguments?.args
           const target = message?.params?.name === 'computer' && Number.isSafeInteger(inner?.window_id) ? { kind: 'window', pid: inner.pid, window_id: inner.window_id } : { kind: 'computer' }
           try {
@@ -3828,32 +3830,28 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       resolve: healed((link, name) => link.resolve(name)),
       resolveBrowser: healed((link, name) => link.resolveBrowser(name)),
       tools: healed((link, deviceId, connector) => link.tools(deviceId, connector)),
-      // A connection that broke (that computer's runtime restarted, a sandbox reaped it): opened again, tried once more.
-      call: healed(async (link, deviceId, connector, name, args, options) => {
-        try { return await link.call(deviceId, connector, name, args, options) }
-        catch (error) {
-          if (args?.action === 'flow' || !/Control socket failed|connection (?:closed|lost)|CONNECTION_(?:FAILED|CLOSED|LOST)|ECONNRESET/i.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) throw error
-          link.drop(deviceId)
-          return link.call(deviceId, connector, name, args, options)
-        }
-      }),
+      // A connection that broke under it (that computer's runtime restarted, a sandbox reaped it): link-lost.js.
+      call: healed(callDevice),
       endOperator: healed((link, deviceId, session) => link.endOperator(deviceId, session)),
       // Browsers not running (link.browserOpen) and the Agent browsers of a computer (link.browserProfiles).
-      browserOpen: healed((link, deviceId, browser) => link.browserOpen(deviceId, browser)),
-      browserProfiles: healed((link, deviceId, params) => link.browserProfiles(deviceId, params)),
+      browserOpen: healed((link, deviceId, browser) => askOver(link, deviceId, () => link.browserOpen(deviceId, browser), { reads: true })),
+      browserProfiles: healed((link, deviceId, params) => askOver(link, deviceId, () => link.browserProfiles(deviceId, params), { reads: params?.action === 'list', look: 'list the Agent browsers' })),
       browserEvents: healed(async (link, deviceId, params, signal) =>
         (await link.connect(deviceId)).client.rpc('link.events', params, signal, { timeoutMs: 30_000 })),
       // The usage conventions on a computer of the account (link.conventions), and a proposal to the person's linxiq
       // here (asked at once where this computer can approve; null when no linxiq runs here).
-      conventions: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 })),
+      conventions: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 }),
+        { reads: params?.action === 'get', look: 'read the notebook' })),
       // The 做法库 on a computer of the account (link.flows): read it, propose a flow, remember a site.
-      flows: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.flows', params, undefined, { timeoutMs: 30_000 })),
+      flows: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.flows', params, undefined, { timeoutMs: 30_000 }),
+        { reads: params?.action === 'get', look: 'list the flows' })),
       // Secrets of the vault on a computer of the account (link.secrets): the first use waits for the person (up to 10 minutes).
-      secrets: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.secrets', params, undefined, { timeoutMs: params?.action === 'list' ? 30_000 : 660_000 })),
+      secrets: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.secrets', params, undefined, { timeoutMs: params?.action === 'list' ? 30_000 : 660_000 }),
+        { reads: params?.action === 'list', look: 'check what the request or command was to change' })),
       proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
       // SSH public keys on a computer of the account (link.ssh), and asking the person here to deploy one (null when no
       // linxiq runs here: the person deploys it in linxiq's 部署公钥 elsewhere).
-      ssh: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.ssh', params, undefined, { timeoutMs: 60_000 })),
+      ssh: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.ssh', params, undefined, { timeoutMs: 60_000 }), { reads: true })),
       sshDeployHere: params => requestControl('sshDeployRequest', params, baseHome, 200_000),
       // Feedback to the linxiq team (feedback-tool.js), sent and read as this Agent.
       // Other Agents on this computer, run by linxiq here (agent-tool.js).
@@ -3942,7 +3940,7 @@ else if (command === 'call') await withController(async link => {
   timing('device resolved')
   await link.connect(routed.target.deviceId)
   timing('connected')
-  const result = await link.call(routed.target.deviceId, routed.connector, name, routed.hostStarts ? withFlowStartupTime(args) : args)
+  const result = await callDevice(link, routed.target.deviceId, routed.connector, name, routed.hostStarts ? withFlowStartupTime(args) : args)
   timing('called')
   const out = option('--out') || join(tmpdir(), 'linxiq')
   for (const item of result.content ?? []) {
