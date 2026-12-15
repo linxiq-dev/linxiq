@@ -1,0 +1,376 @@
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { PassThrough } from 'node:stream'
+import { fileURLToPath } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
+import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createKeeper } from '../products/linxiq-computer/agent-runtime/keeper.js'
+import { createAgentRuntime } from '../products/linxiq-computer/agent-runtime/client.js'
+import { askKeeper } from '../products/linxiq-computer/agent-runtime/pipe.js'
+import { createAdapters } from '../products/linxiq-computer/agent-runtime/adapters.js'
+import { accessWithin, findCommand, steersByPrompt } from '../products/linxiq-computer/agent-runtime/catalog.js'
+import { runAgentRuntimeCli } from '../products/linxiq-computer/agent-runtime/cli.js'
+import { transcript, transcriptText } from '../products/linxiq-computer/agent-runtime/transcript.js'
+import { commandAgent } from '../products/linxiq-computer/agent-tool.js'
+import { serveLocalMcp } from '../products/linxiq-computer/local-mcp.js'
+
+const FAKE = fileURLToPath(new URL('./fake-acp-agent.mjs', import.meta.url))
+const folder = t => { const dir = mkdtempSync(join(tmpdir(), 'lxa-')); t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })); return dir }
+
+function keeper(t, { steer = 'method', home = folder(t), ...options } = {}) {
+  const made = createKeeper({ home, version: 'test', environment: async () => ({ PATH: process.env.PATH, FAKE_STEER: steer, FAKE_STORE: home }), adapter: async () => assert.fail('no adapter wanted'),
+    agents: () => [{ id: 'fake', name: 'Fake', command: process.execPath, args: [FAKE], steers: steer === 'prompt' ? [1, 5, 0] : undefined, modes: { edit: 'accept-edits' } }], ...options })
+  t.after(() => made.close())
+  return { home, keeper: made, ask: (method, params) => made.handle(method, params) }
+}
+const start = (ask, home, task, more = {}) => ask('start', { agent: 'fake', cwd: home, task, ...more }).then(({ session }) => session)
+const done = async (ask, id, until = info => !['starting', 'running', 'waiting'].includes(info.state)) => {
+  for (let i = 0; i < 200; i++) { const { session } = await ask('wait', { session: id, after: i ? session_.signal : undefined, waitMs: 2000 }); var session_ = session; if (until(session)) return session }
+  assert.fail('It never got there')
+}
+
+test('a session: the Agent starts with the mode and model wanted, works, and its last words are the answer', async t => {
+  const { ask, home } = keeper(t)
+  const begun = await start(ask, home, 'tools please', { model: 'large', by: 'claude-code' })
+  assert.equal(begun.state, 'running')
+  assert.equal(begun.title, 'tools please')
+  const info = await done(ask, begun.id)
+  assert.equal(info.last.stopReason, 'end_turn')
+  assert.equal(info.last.reply, 'It says hello.')
+  assert.equal(info.by, 'claude-code')
+  const { text, next } = await ask('read', { session: info.id })
+  assert.equal(text, '[任务] tools please\nLet me look.\n[工具] ✓ Read notes.txt\nIt says hello.\n[结束] end_turn')
+  assert.equal((await ask('read', { session: info.id, since: next })).text, '')
+  await ask('send', { session: info.id, text: 'env' })
+  assert.equal((await done(ask, info.id)).last.reply, 'depth 1 mode accept-edits model large')
+  const raw = await ask('read', { session: info.id, raw: true })
+  assert.ok(raw.entries.some(entry => entry.from === 'agent' && entry.method === 'session/update'), 'the protocol as it came')
+  assert.deepEqual(raw.entries.map(entry => entry.seq), raw.entries.map((_, i) => i + 1))
+  await assert.rejects(start(ask, home, 'x', { model: 'huge' }), /has no model "huge"; it has small, large/)
+})
+
+for (const steer of ['method', 'prompt', 'none']) test(`a word while it works, Agent steering by ${steer}`, async t => {
+  const { ask, home } = keeper(t, { steer })
+  const { id } = await start(ask, home, 'slow')
+  while (!(await ask('read', { session: id })).text.includes('Working')) await delay(10)
+  if (steer === 'none') {
+    assert.equal((await ask('send', { session: id, text: 'say later' })).delivered, 'queued')
+    await delay(50)
+    assert.equal((await ask('wait', { session: id, waitMs: 0 })).session.queued, 1)
+    return
+  }
+  assert.equal((await ask('send', { session: id, text: 'turn left' })).delivered, 'steered')
+  const info = await done(ask, id)
+  assert.equal(info.turns, 1)
+  assert.match(info.last.reply, /Now: turn left$/)
+})
+
+test('queued messages are turns of their own, and stop ends the turn and what waits', async t => {
+  const { ask, home } = keeper(t)
+  const { id } = await start(ask, home, 'slow')
+  assert.equal((await ask('send', { session: id, text: 'say one', queue: true })).delivered, 'queued')
+  await ask('stop', { session: id })
+  let info = await done(ask, id)
+  assert.equal(info.last.stopReason, 'cancelled')
+  assert.equal(info.turns, 1)
+  await ask('send', { session: id, text: 'slow' })
+  await ask('send', { session: id, text: 'say two', queue: true })
+  while ((await ask('send', { session: id, text: 'go on' })).delivered !== 'steered') await delay(5)
+  info = await done(ask, id, session => session.turns >= 3 && session.state === 'idle')
+  assert.equal(info.last.reply.includes('two') || info.last.reply.includes('go on'), true)
+})
+
+test('an Agent that does not act on stop is ended, and the next message takes the conversation up again', async t => {
+  const { ask, home } = keeper(t, { stopMs: 100 })
+  const { id } = await start(ask, home, 'deaf')
+  await ask('stop', { session: id })
+  const info = await done(ask, id)
+  assert.equal(info.last.stopReason, 'cancelled')
+  assert.equal(info.live, false)
+  await ask('send', { session: id, text: 'history' })
+  assert.equal((await done(ask, id)).last.reply, 'deaf')
+})
+
+test('a step it asks about: the person allows, a commander only refuses', async t => {
+  const { ask, home } = keeper(t)
+  const { id } = await start(ask, home, 'permit')
+  const held = await done(ask, id, info => info.asks.length)
+  assert.equal(held.state, 'waiting')
+  assert.deepEqual(held.asks[0].details, ['rm -rf build'])
+  await assert.rejects(ask('answer', { session: id, ask: held.asks[0].id, decision: 'allow' }), { code: 'PERSON_ONLY' })
+  assert.equal((await ask('asks', {})).asks.length, 1)
+  await ask('answer', { session: id, ask: held.asks[0].id, decision: 'allow', person: true, by: 'person' })
+  assert.equal((await done(ask, id)).last.reply, 'Decision: yes')
+  await assert.rejects(ask('answer', { session: id, ask: held.asks[0].id, decision: 'reject' }), { code: 'ASK_GONE' })
+
+  const { id: other } = await start(ask, home, 'permit')
+  const again = await done(ask, other, info => info.asks.length)
+  await ask('answer', { session: other, ask: again.asks[0].id, decision: 'reject', by: 'codex' })
+  assert.equal((await done(ask, other)).last.reply, 'Decision: no')
+  assert.match((await ask('read', { session: other })).text, /\[答复\] reject \(codex\): Run a command/)
+})
+
+test('an Agent that ends its turn at a refusal: the turn says why, and the reason given goes on as the next one', async t => {
+  const { ask, home } = keeper(t)
+  const { id } = await start(ask, home, 'permit strict')
+  const { asks: [first] } = await done(ask, id, info => info.asks.length)
+  await ask('answer', { session: id, ask: first.id, decision: 'reject' })
+  const info = await done(ask, id)
+  assert.equal(info.last.stopReason, 'cancelled')
+  assert.equal(info.last.refused, 'Run a command')
+  await ask('send', { session: id, text: 'permit strict' })
+  const { asks: [second] } = await done(ask, id, session => session.asks.length)
+  await ask('answer', { session: id, ask: second.id, decision: 'reject', reason: 'say then leave it' })
+  assert.equal((await done(ask, id, session => session.turns === 3 && session.state === 'idle')).last.reply, 'then leave it')
+})
+
+test('read refuses and full allows by themselves; stopping takes a question back', async t => {
+  const { ask, home } = keeper(t)
+  assert.equal((await done(ask, (await start(ask, home, 'permit', { access: 'read' })).id)).last.reply, 'Decision: no')
+  assert.equal((await done(ask, (await start(ask, home, 'permit', { access: 'full' })).id)).last.reply, 'Decision: yes')
+  const { id } = await start(ask, home, 'permit')
+  await done(ask, id, info => info.asks.length)
+  await ask('stop', { session: id })
+  const info = await done(ask, id)
+  assert.equal(info.last.stopReason, 'cancelled')
+  assert.equal(info.asks.length, 0)
+})
+
+test('a question of its own is the commander\'s to answer', async t => {
+  const { ask, home } = keeper(t)
+  const { id } = await start(ask, home, 'ask')
+  const { asks: [question] } = await done(ask, id, info => info.asks.length)
+  assert.equal(question.kind, 'question')
+  assert.deepEqual(question.fields, [{ name: 'colour', type: 'string', choices: ['red', 'blue'], required: true }])
+  assert.equal((await ask('asks', {})).asks.length, 0, 'not the person\'s')
+  await assert.rejects(ask('answer', { session: id, ask: question.id, values: {} }), /colour/)
+  await ask('answer', { session: id, ask: question.id, values: { colour: 'blue' } })
+  assert.equal((await done(ask, id)).last.reply, 'Answer: accept blue')
+})
+
+test('an Agent that dies says so, and the session goes on from where it was', async t => {
+  const { ask, home } = keeper(t)
+  const { id } = await start(ask, home, 'say hello')
+  await done(ask, id)
+  await ask('send', { session: id, text: 'crash' })
+  const info = await done(ask, id)
+  assert.match(info.last.error, /Fake ended/)
+  await ask('send', { session: id, text: 'history' })
+  assert.equal((await done(ask, id)).last.reply, 'say hello | crash')
+})
+
+test('sessions outlive their keeper; one at work then is told as ended', async t => {
+  const first = keeper(t)
+  const { id } = await start(first.ask, first.home, 'say hello')
+  await done(first.ask, id)
+  const { id: cut } = await start(first.ask, first.home, 'slow')
+  await first.keeper.close()
+  // As after the computer went down in the middle of it.
+  const file = join(first.home, 'agent-sessions', cut, 'session.json')
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), state: 'running' }))
+  const { ask } = keeper(t, { home: first.home })
+  const { sessions } = await ask('sessions', {})
+  assert.equal(sessions.length, 2)
+  assert.match(sessions.find(item => item.id === cut).last.error, /while it worked/)
+  await ask('send', { session: id.slice(0, 5), text: 'history' })
+  assert.equal((await done(ask, id)).last.reply, 'say hello')
+  assert.match((await ask('read', { session: id })).text, /say hello[\s\S]*history/)
+})
+
+test('an idle session lets its process go', async t => {
+  const { ask, home } = keeper(t, { parkMs: 30 })
+  const { id } = await start(ask, home, 'say hello')
+  await done(ask, id)
+  for (let i = 0; i < 100 && (await ask('wait', { session: id, waitMs: 0 })).session.live; i++) await delay(20)
+  assert.equal((await ask('wait', { session: id, waitMs: 0 })).session.live, false)
+  await ask('send', { session: id, text: 'history' })
+  assert.equal((await done(ask, id)).last.reply, 'say hello')
+})
+
+test('the same request again does nothing new; wrong ones are told why', async t => {
+  const { ask, home } = keeper(t)
+  const [one, two] = await Promise.all([start(ask, home, 'say hi', { requestId: 'r1' }), start(ask, home, 'say hi', { requestId: 'r1' })])
+  assert.equal(one.id, two.id)
+  assert.equal((await ask('sessions', {})).sessions.length, 1)
+  await assert.rejects(start(ask, home, 'x', { cwd: join(home, 'nowhere') }), /Not a folder/)
+  await assert.rejects(ask('start', { agent: 'other', cwd: home, task: 'x' }), /other is not installed on this computer; installed: fake/)
+  await assert.rejects(ask('send', { session: 'ffffffff', text: 'x' }), { code: 'NO_SESSION' })
+  await assert.rejects(ask('start', { agent: 'fake', cwd: home }), /start needs task/)
+  await assert.rejects(start(ask, home, 'x', { images: [join(home, 'a.txt')] }), /Not an image/)
+  writeFileSync(join(home, 'a.png'), 'png')
+  assert.equal((await done(ask, (await start(ask, home, 'say look', { images: [join(home, 'a.png')] })).id)).last.reply, 'look +image')
+  assert.deepEqual((await ask('sessions', { agent: 'fake', history: true })).history[0], { resume: 'old-1', title: 'Earlier work', cwd: '/work', updatedAt: '2026-12-01T00:00:00Z' })
+})
+
+// ── linxiq's side ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The keeper as its own process, for a person whose home is `home` and whose shell finds the fake Agent as `gemini`, ahead
+ * of one really installed here.
+ */
+function runtime(t, options = {}) {
+  const home = folder(t), bin = join(home, '.local', 'bin')
+  mkdirSync(bin, { recursive: true })
+  symlinkSync(FAKE, join(bin, 'gemini'))
+  writeFileSync(join(home, '.profile'), `export PATH="${bin}:$PATH" FAKE_STORE="${home}"\n`)
+  const main = fileURLToPath(new URL('../products/linxiq-computer/agent-runtime/keeper-main.mjs', import.meta.url))
+  const pids = new Set()
+  const made = createAgentRuntime({ home, version: 'dev', device: 'LAB-PC', ...options, launch: async () => {
+    const { spawn } = await import('node:child_process')
+    const child = spawn(process.execPath, [main, home], { detached: true, stdio: 'ignore', env: { HOME: home, SHELL: '/bin/sh', PATH: process.env.PATH } })
+    child.unref(); pids.add(child.pid)
+  } })
+  t.after(async () => { made.close(); await askKeeper(home, 'quit').catch(() => {}); await delay(100); for (const pid of pids) try { process.kill(pid, 'SIGKILL') } catch { /* gone */ } })
+  return { home, runtime: made, call: params => made.handle(params) }
+}
+const posix = { skip: process.platform === 'win32' && 'the fake Agent is a script' }
+
+test('linxiq starts the keeper when it is wanted, and the person is asked what only they may allow', posix, async t => {
+  const steps = []
+  let allow
+  const { call, home } = runtime(t, { confirm: step => { steps.push(step); return new Promise((resolve, reject) => { allow = ok => ok ? resolve({ allowed: true }) : reject(Object.assign(new Error('no'), { refused: true })) }) } })
+  const { agents, limit } = await call({ action: 'agents' })
+  assert.ok(agents.some(agent => agent.id === 'gemini'))
+  assert.equal(limit, 'edit')
+  const { session } = await call({ action: 'start', agent: 'gemini', cwd: home, task: 'permit' })
+  for (let i = 0; i < 100 && !steps.length; i++) await delay(20)
+  assert.equal(steps[0].title, 'Gemini CLI 在 LAB-PC 请求：Run a command')
+  assert.equal(steps[0].details[0], 'rm -rf build')
+  // Whoever commands cannot say it is the person.
+  const { asks: [held] } = (await call({ action: 'wait', session: session.id })).session
+  await assert.rejects(call({ action: 'answer', session: session.id, ask: held.id, decision: 'allow', person: true }), { code: 'PERSON_ONLY' })
+  allow(true)
+  let info = (await call({ action: 'wait', session: session.id, after: held && 1, waitMs: 5000 })).session
+  assert.equal(info.last.reply, 'Decision: yes')
+  await call({ action: 'send', session: session.id, text: 'permit' })
+  for (let i = 0; i < 100 && steps.length < 2; i++) await delay(20)
+  allow(false)
+  info = (await call({ action: 'wait', session: session.id, after: info.signal + 1, waitMs: 5000 })).session
+  assert.equal(info.last.reply, 'Decision: no')
+})
+
+test('this computer\'s limits: how far an Agent may go, and how many stand behind one another', posix, async t => {
+  let limit
+  const { call, home } = runtime(t, { limit: () => limit })
+  const begin = more => call({ action: 'start', agent: 'gemini', cwd: home, task: 'env', ...more })
+  await assert.rejects(begin({ access: 'full' }), { code: 'ACCESS_LIMIT' })
+  limit = 'read'
+  assert.equal((await begin()).session.access, 'read')
+  await assert.rejects(begin({ access: 'edit' }), /at most "read"/)
+  limit = 'full'
+  assert.equal((await begin({ access: 'full' })).session.access, 'full')
+  const { session } = await begin({ depth: 1 })
+  assert.match((await call({ action: 'wait', session: session.id, waitMs: 5000 })).session.last.reply, /^depth 2 /)
+  await assert.rejects(begin({ depth: 2 }), { code: 'TOO_DEEP' })
+  await assert.rejects(call({ action: 'quit' }), { code: 'INVALID' })
+})
+
+test('linxiq restarts while an Agent works: the next one finds it, and a keeper of another version goes once idle', posix, async t => {
+  const { call, home } = runtime(t)
+  const { session } = await call({ action: 'start', agent: 'gemini', cwd: home, task: 'slow' })
+  const before = (await askKeeper(home, 'hello')).pid
+  const steps = []
+  const again = createAgentRuntime({ home, version: 'dev', confirm: async step => { steps.push(step) }, launch: () => assert.fail('there is one already') })
+  t.after(() => again.close())
+  await again.resume()
+  assert.equal((await again.handle({ action: 'send', session: session.id, text: 'carry on' })).delivered, 'steered')
+  assert.match((await again.handle({ action: 'wait', session: session.id, waitMs: 5000 })).session.last.reply, /carry on/)
+  assert.equal((await askKeeper(home, 'hello')).pid, before)
+})
+
+test('link_agent: what a commanding Agent reads', async t => {
+  const { keeper: made, home } = keeper(t)
+  const request = ({ action, ...params }, signal) => made.handle(action, params, signal)
+  const tool = args => commandAgent(args, { request, by: 'claude-code' }).then(reply => reply.content[0].text)
+  const started = await tool({ action: 'start', agent: 'fake', cwd: home, task: 'ask' })
+  assert.match(started, /^Started\. Session [0-9a-f]{8} — Fake: ask\nstate: at work/)
+  const id = /Session ([0-9a-f]{8})/.exec(started)[1]
+  const waiting = await tool({ action: 'wait', session: id, wait_ms: 5000 })
+  assert.match(waiting, /asks \(question [0-9a-f]{8}\): Which colour\?\nfields: \[\{"name":"colour"/)
+  await tool({ action: 'answer', session: id, ask: /question ([0-9a-f]{8})/.exec(waiting)[1], values: { colour: 'red' } })
+  assert.match(await tool({ action: 'wait', session: id, wait_ms: 5000 }), /last turn: end_turn, 0 s\n\nAnswer: accept red$/)
+  assert.match(await tool({ action: 'read', session: id }), /\[任务\] ask[\s\S]*next: \d+/)
+  const refused = await commandAgent({ action: 'send', session: 'nope1234', text: 'x' }, { request })
+  assert.equal(refused.isError, true)
+})
+
+test('linxiq agent run follows to the end; wait tells the outcome', async t => {
+  const { keeper: made, home } = keeper(t)
+  const call = ({ action, ...params }) => made.handle(action, params)
+  const run = async (...args) => { const lines = []; const code = await runAgentRuntimeCli({ args, call, cwd: home, output: line => lines.push(line) }); return { code, text: lines.join('\n') } }
+  const told = await run('run', 'fake', 'tools', 'please')
+  assert.equal(told.code, 0)
+  assert.match(told.text, /^会话 [0-9a-f]{8}[^\n]*\n▶ tools please\nLet me look\.\n {2}✓ Read notes\.txt\nIt says hello\.\n■ end_turn$/)
+  const { text } = await run('run', 'fake', 'slow', '--detach')
+  const id = /^([0-9a-f]{8})/.exec(text)[1]
+  const waiting = run('wait', id)
+  while (!(await run('read', id)).text.includes('Working')) await delay(10)
+  assert.equal((await run('send', id, 'finish')).text, '已插进正在做的这一轮')
+  const outcome = await waiting
+  assert.equal(outcome.code, 0)
+  assert.match(outcome.text, /这一轮做完了[\s\S]*Now: finish$/)
+  assert.equal((await run('run', 'fake', 'crash')).code, 1)
+  assert.match((await run('sessions')).text, /Fake {2}这一轮做完了 {2}tools please/)
+})
+
+test('an Agent sees link_agent where linxiq here runs Agents, and commands under its own name', async t => {
+  const asked = [], input = new PassThrough(), output = new PassThrough(), waiting = new Map()
+  createInterface({ input: output }).on('line', line => { const message = JSON.parse(line); waiting.get(message.id)?.(message.result) })
+  const serve = controller => {
+    const served = serveLocalMcp({ controller: { devices: async () => [], tools: async () => ({ tools: [] }), resolve: async () => undefined, call: async () => ({ content: [] }), ...controller }, version: 'test', input, output })
+    t.after(() => { input.end(); return served })
+  }
+  let next = 1
+  const request = (method, params) => new Promise(resolve => { waiting.set(next, resolve); input.write(JSON.stringify({ jsonrpc: '2.0', id: next++, method, params }) + '\n') })
+  serve({ agentDepth: 1, agents: async params => { asked.push(params); return { agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit', session: { id: 'aaaabbbb', agentName: 'Codex', state: 'running', access: 'edit', cwd: '/work', turns: 1, signal: 0, queued: 0, asks: [] } } } })
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '1' } })
+  assert.ok((await request('tools/list', {})).tools.some(tool => tool.name === 'link_agent'))
+  assert.match((await request('tools/call', { name: 'link_agent', arguments: { action: 'agents' } })).content[0].text, /codex \(Codex\)\. Access up to "edit"/)
+  await request('tools/call', { name: 'link_agent', arguments: { action: 'start', agent: 'codex', cwd: '/work', task: 'look' } })
+  assert.deepEqual(asked[1], { action: 'start', agent: 'codex', cwd: '/work', task: 'look', by: 'claude-code', depth: 1 })
+})
+
+// ── parts ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+test('what Claude Code needs comes from npm only as linxiq knows it, all or nothing', async t => {
+  const home = folder(t), source = folder(t)
+  mkdirSync(join(source, 'package', 'dist'), { recursive: true })
+  writeFileSync(join(source, 'package', 'dist', 'index.js'), 'export {}')
+  execFileSync('tar', ['-czf', join(source, 'p.tgz'), '-C', source, 'package'])
+  const bytes = readFileSync(join(source, 'p.tgz')), integrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`
+  const packages = [{ name: '@x/main', version: '1.0.0', integrity }, { name: 'other', version: '2.0.0', integrity }]
+  const asked = []
+  const fetch = async url => { asked.push(String(url)); return String(url).includes('npmjs.org') ? new Response('', { status: 503 }) : new Response(bytes) }
+  const adapters = createAdapters({ bundled: source, home, packages, fetch })
+  const [entry, same] = await Promise.all([adapters.path('claude-agent-acp'), adapters.path('claude-agent-acp')])
+  assert.equal(entry, same)
+  assert.equal(readFileSync(entry, 'utf8'), 'export {}')
+  assert.deepEqual(asked.filter(url => url.includes('npmmirror')), ['https://registry.npmmirror.com/@x/main/-/main-1.0.0.tgz', 'https://registry.npmmirror.com/other/-/other-2.0.0.tgz'])
+  const bad = createAdapters({ bundled: source, home: folder(t), packages: [packages[0], { ...packages[1], integrity: 'sha512-AAAA' }], fetch })
+  await assert.rejects(bad.path('claude-agent-acp'), { code: 'ADAPTER_INTEGRITY' })
+  await assert.rejects(bad.path('codex-acp'), { code: 'ADAPTER_MISSING' })
+})
+
+test('finding Agents, access levels, steering by version', { skip: process.platform === 'win32' }, t => {
+  const home = folder(t)
+  mkdirSync(join(home, '.local', 'bin'), { recursive: true })
+  symlinkSync(FAKE, join(home, '.local', 'bin', 'agy'))
+  writeFileSync(join(home, '.local', 'bin', 'codex'), 'not a program')
+  assert.equal(findCommand('agy', { env: { PATH: '/nowhere' }, home }), join(home, '.local', 'bin', 'agy'))
+  assert.notEqual(findCommand('codex', { env: { PATH: '/nowhere' }, home }), join(home, '.local', 'bin', 'codex'))
+  assert.ok(accessWithin('read', 'edit') && accessWithin('edit', 'edit') && !accessWithin('full', 'edit'))
+  assert.deepEqual(['1.4.9', '1.5.0', 'v1.10.2', undefined].map(version => steersByPrompt({ steers: [1, 5, 0] }, version)), [false, true, true, false])
+})
+
+test('a long transcript keeps its end', () => {
+  const entries = Array.from({ length: 50 }, (_, i) => ({ seq: i + 1, event: 'turn', text: `task ${i}` }))
+  const text = transcriptText(transcript(entries), { limit: 100 })
+  assert.match(text, /^… \(\d+ earlier left out\)\n/)
+  assert.match(text, /task 49$/)
+  assert.ok(text.length < 140)
+})

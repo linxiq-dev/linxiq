@@ -106,6 +106,18 @@ await build({
   bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof', logLevel: 'warning',
   banner: { js: "// linxiq vault guard (linxiq). Built file; source: products/linxiq-computer/vault-guard-main.mjs.\nimport{createRequire as __createRequire}from'node:module';const require=__createRequire(import.meta.url);const __dirname=import.meta.dirname,__filename=import.meta.filename;" },
 })
+// The Agents linxiq runs (agent-runtime/): their keeper, a process of its own that outlives a restart of linxiq, and
+// next to it what Codex needs to speak ACP (codex-acp, Apache-2.0; it drives the Codex installed on the computer).
+await build({
+  absWorkingDir: root, entryPoints: [join(here, 'agent-runtime/keeper-main.mjs')], outfile: join(beside, 'linxiq-agent-keeper.mjs'),
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof', logLevel: 'warning', define: { __LINXIQ_VERSION__: JSON.stringify(version) },
+  banner: { js: `// linxiq agent keeper (linxiq). Built file; source: products/linxiq-computer/agent-runtime/keeper-main.mjs.` },
+})
+const codexAcp = dirname(dirname(fileURLToPath(import.meta.resolve('@agentclientprotocol/codex-acp'))))
+rmSync(join(beside, 'adapters'), { recursive: true, force: true })
+mkdirSync(join(beside, 'adapters'), { recursive: true })
+cpSync(join(codexAcp, 'dist/index.js'), join(beside, 'adapters/codex-acp.mjs')) // published as one file
+cpSync(join(codexAcp, 'LICENSE'), join(beside, 'adapters/codex-acp.LICENSE'))
 if (process.env.LINXIQ_BUILD_METAFILE) {
   writeFileSync(resolve(process.env.LINXIQ_BUILD_METAFILE), JSON.stringify(result.metafile, null, 2) + '\n')
 }

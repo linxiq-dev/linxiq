@@ -4,6 +4,7 @@
  *
  *   link_devices         the account's devices and the connectors each offers
  *   link_<tool>          a connector tool (computer, command, files; browser) with a `device` argument
+ *   link_agent           another Agent on the person's computer does a piece of work (agent-tool.js)
  *   link_feedback        feedback to the team that makes linxiq, and its answers (feedback-tool.js)
  *
  * A computer's browsers with the linxiq extension are devices here too, named "<computer>/<browser>" (example-pc/Edge):
@@ -28,6 +29,7 @@ import { systemLine } from './system-info.js'
 import { problemsLine } from './problems.js'
 import { SERVICES_TOOL } from './services-tool.js'
 import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
+import { AGENT_TOOL, commandAgent } from './agent-tool.js'
 import { checkLibraryFlow, flowReplayMs, flowStats, suggestFlows } from './flows.js'
 import { importPlaywrightFlow } from './flow-import.js'
 import { exportFlow } from './flow-export.js'
@@ -416,6 +418,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       ...(controller.flows ? [FLOWS_TOOL] : []),
       ...(controller.secrets ? [SECRETS_TOOL] : []),
       ...(controller.ssh ? [SSH_TOOL] : []),
+      ...(controller.agents ? [AGENT_TOOL] : []),
       ...(controller.feedback ? [FEEDBACK_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
         inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' } }, required: ['device'], additionalProperties: false } }] : []),
@@ -746,6 +749,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       toolsChanged()
       return { content: [{ type: 'text', text: `${text}${conventionsText}${flowsText}${jev ? `\n${jevLine()}` : ''}` }] }
     }
+    if (name === AGENT_TOOL.name && controller.agents) return commandAgent(args, { request: controller.agents, by: agentId, depth: controller.agentDepth, signal })
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
     if (name === SSH && controller.ssh) {
       const { action, device, host, port, user, name: alias, reason } = args

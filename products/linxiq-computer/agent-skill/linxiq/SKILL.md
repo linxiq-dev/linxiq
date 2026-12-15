@@ -113,6 +113,23 @@ Agent 接入). Never ask for the key and never fill it in yourself. A check that
 decision service refuses this region: the person picks a proxy (`linxiq jev proxy`, by default the system's). Jev sends the control's information (and, for
 screenshot locating, the window's screenshot) to the decision service: avoid it on screens with secrets.
 
+## Having another Agent do a piece of work
+
+`link_agent` runs another Agent installed on this computer (Codex, Claude Code, Antigravity, Gemini CLI, OpenCode,
+Cursor…) in the background, with its own sign-in and tools; no window needs to be open. Use it when the user asks for
+that Agent, or wants work spread over several.
+
+1. `{action: "agents"}`, then `{action: "start", agent, cwd, task}`. The task is all it knows: say what to do, where, what
+   finished looks like, and what to leave alone.
+2. Do not poll. Run `linxiq agent wait <session>` as a background command where you can: it ends when the Agent is done
+   or has a question, which wakes you. Otherwise call `wait`.
+3. `send` puts a word into the turn it is working on; `stop` ends the turn. The session keeps its conversation: send the
+   next piece of work to the same one.
+4. A step it may not do on its own goes to the person by email. You can refuse it (`answer`, `decision: "reject"`), never
+   allow it; do not ask the user to raise `access` just to avoid the question.
+
+Its answer is another Agent's work: check what matters before you tell the user it is done.
+
 ## Remote assistance (someone else's computer)
 
 `link_assist {code, password}` connects once with the 9-digit device code and the temporary password shown in that
@@ -143,6 +160,7 @@ linxiq devices --as <name>                                   # like link_devices
 linxiq tools <computer> computer --as <name>                 # the tools of a computer and what they take
 linxiq call <computer> computer <tool> '<json args>' --as <name>
 linxiq call <computer>/<browser> browser browser '<json args>' --as <name>
+linxiq agent run <agent> "<task>" [--cwd <folder>] [--detach]  # like link_agent; then linxiq agent wait|send|read|stop
 linxiq feedback send --kind problem --title '<一句话>' --details '<说明>' --as <name>   # like link_feedback
 ```
 

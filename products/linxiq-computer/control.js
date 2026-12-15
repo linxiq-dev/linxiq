@@ -62,8 +62,8 @@ export function hudLook(settings) {
 
 export class OwnerControl {
   /** @param {{ home: string, version: string, settings: object, writeSettings: (s: object) => void, runtime: () => any, screens?: any }} options */
-  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink }) {
-    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink })
+  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink, agentRuntime }) {
+    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink, agentRuntime })
     this.paused = settings.paused === true
     this.activity = new Map()  // peer device ID → { name, at, tool, action, calls }
     this.blocked = new Map()   // peer device ID → { name, until }
@@ -174,7 +174,7 @@ export class OwnerControl {
       configured: !!this.settings.server, ...(this.guest?.() ? { guest: true } : {}), ...(this.assist ? { assist: this.assist.status() } : {}), paused: this.paused, switches: { exec: this.settings.connectors?.computer?.exec === true, files: this.settings.connectors?.computer?.files === true, ...(this.secureDesktop ? { secureDesktop: this.secureDesktop.allowed() } : {}), ...(process.platform === 'win32' ? { lockAfterRemote: this.settings.lockAfterRemote === true } : {}) },
       controllers, active: controllers.some(controller => controller.active), hudEndVersion: this.hudEndVersion, hud: hudLook(this.settings),
       // What the person here has to fix (problems.js): the tray marks it and offers the fix.
-      problems: this.problems?.list() ?? [], ...(this.agentLink ? { agentLinks: 1 } : {}), ...(this.problems?.installState ? { driverInstall: this.problems.installState } : {}),
+      problems: this.problems?.list() ?? [], ...(this.agentLink ? { agentLinks: 1 } : {}), ...(this.agentRuntime ? { agentRuntime: 1 } : {}), ...(this.problems?.installState ? { driverInstall: this.problems.installState } : {}),
       screen: screen ? { holder: screen.holder, ...(screen.human ? { human: screen.human.from } : {}) } : undefined,
       // What the on-screen HUD shows: an Agent operating the desktop, who, its current step, and
       // whether the person here took it over (interrupt) or is asked to do something (handoff).
@@ -272,6 +272,14 @@ export class OwnerControl {
     if (method === 'agentLink') {
       if (!this.agentLink) throw new Error('This linxiq does not keep Agent links')
       return this.agentLink(params, signal)
+    }
+    // The Agents linxiq runs here (agent-runtime/): start one, follow it, put in a word, stop it.
+    if (method === 'agentRuntime') {
+      if (!this.agentRuntime) throw new Error('This linxiq does not run Agents')
+      if (this.paused && ['start', 'send'].includes(params.action)) throw Object.assign(new Error('本机已暂停设备接入'), { code: 'PAUSED' })
+      const result = await this.agentRuntime(params, signal)
+      if (['start', 'stop', 'close'].includes(params.action)) this.audit({ at: new Date().toISOString(), event: `agent-${params.action}`, agent: result.session?.agent, session: result.session?.id, ...(params.by ? { by: String(params.by).slice(0, 64) } : {}) })
+      return result
     }
     // The tray's 安装桌面驱动: the same installation as `linxiq drivers`, started when the person clicks it.
     if (method === 'installDrivers') {

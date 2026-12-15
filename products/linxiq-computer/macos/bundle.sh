@@ -141,6 +141,9 @@ PLIST
 cp "$runtime" "$resources/linxiq.mjs"
 # The vault guard (vault-guard-main.mjs): installed by the person from the 保险箱 page, as root, from this signed copy.
 cp "$(dirname "$runtime")/linxiq-vault-guard.mjs" "$resources/linxiq-vault-guard.mjs"
+# The Agents linxiq runs here (agent-runtime/): their keeper, and what an Agent needs to speak ACP.
+cp "$(dirname "$runtime")/linxiq-agent-keeper.mjs" "$resources/linxiq-agent-keeper.mjs"
+rm -rf "$resources/adapters" && cp -R "$(dirname "$runtime")/adapters" "$resources/adapters"
 # The desktop driver exactly as the lockfile pins it, as the Windows installer carries it: the runtime uses it from
 # here (LINXIQ_BUNDLED_DRIVERS, computer/drivers.js), so a Mac never needs "linxiq drivers" (nor npm) for it.
 drivers="$resources/drivers"

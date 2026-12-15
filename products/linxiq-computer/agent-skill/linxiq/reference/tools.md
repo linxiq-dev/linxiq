@@ -180,6 +180,20 @@ asks the person to put a computer's key on a server: linxiq's 部署公钥 windo
 person types the server's password there; it waits up to 3 minutes. Never ask for the password and never pass one. With
 `name`, `ssh <name>` reaches the server from that computer afterwards. Linux and macOS servers.
 
+## link_agent
+
+Another Agent on this computer, started and kept by linxiq. `{ action: "agents" }` — which are installed, and the most
+`access` allowed here. `{ action: "start", agent, cwd, task, title?, access?, model?, effort?, resume?, images? }` — a new
+session; `access`: `read` looks only, `ask` asks the person before every change, `edit` (default) changes files in `cwd`
+and asks for the rest, `full` does everything (only where the person set that). `resume` goes on with an earlier
+conversation of that Agent (`{ action: "sessions", agent, history: true }` lists them; not every Agent does).
+`{ action: "send", session, text, queue? }` → `steered` (into the running turn), `queued` (after it) or `started`.
+`{ action: "wait", session, after?, wait_ms? }` — until its turn ends or it asks something; `after` is the `signal` already
+seen. `{ action: "read", session, since? }` — what it did, in words; `next` is the number for the next read.
+`{ action: "answer", session, ask, values }` answers a question of its own; `{ …, decision: "reject", reason? }` refuses a
+step. `stop` ends the turn and what waits after it, `close` the session. An Agent run this way can have others run, and
+those none further.
+
 ## link_feedback
 
 `{ action: "send", kind: "problem" | "suggestion" | "other", title, details?, area? }` — feedback to the team that makes

@@ -9,5 +9,9 @@ allowBuilds:
   cpu-features: false
   ssh2: false
 
+# codex-acp (bundled at build) drives the Codex already on the computer (CODEX_PATH): Codex's own binaries stay out.
+ignoredOptionalDependencies:
+  - '@openai/codex-*'
+
 patchedDependencies:
   werift@0.26.0: patches/werift@0.26.0.patch

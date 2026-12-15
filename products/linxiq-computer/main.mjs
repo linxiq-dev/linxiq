@@ -170,6 +170,8 @@ import { managedDeviceDrivers, DEVICE_DRIVER_VERSIONS } from './computer/drivers
 import { installManagedDeviceDrivers } from './computer/install-drivers.mjs'
 import { installedAppVersion, localProblems } from './problems.js'
 import { agentLinkProxy, createAgentLinks } from './agent-links.js'
+import { createAgentRuntime } from './agent-runtime/client.js'
+import { AGENT_RUNTIME_COMMANDS, AGENT_RUNTIME_USAGE, runAgentRuntimeCli } from './agent-runtime/cli.js'
 import driverPackage from './computer/driver-deps/package.json' with { type: 'json' }
 import driverLock from './computer/driver-deps/package-lock.json' with { type: 'json' }
 
@@ -1164,8 +1166,13 @@ async function start() {
       await link.start()
       return link
     } })
+  // The Agents linxiq runs on this computer for another Agent, a script or a workbench (agent-runtime/): kept by a process
+  // of their own. Not as the service yet: they need the person's own session and sign-ins.
+  const keeperFile = join(dirname(process.argv[1]), 'linxiq-agent-keeper.mjs')
+  const agentRuntime = SERVICE || !existsSync(keeperFile) ? null : createAgentRuntime({ home: baseHome, version: VERSION, keeperFile,
+    limit: () => settings.agentRuntime?.limit, device: settings.name || defaultName(), log: line => console.log(line), confirm: step => confirmStep(step) })
   const control = new OwnerControl({ home, version: VERSION, settings, writeSettings, runtime: () => runtime, screens: connectors.screens, views: () => screenHost.views(), inputLock,
-    problems: localProblems, installDrivers: installDriversHere, ...(agentLinks ? { agentLink: agentLinks.handle } : {}),
+    problems: localProblems, installDrivers: installDriversHere, ...(agentLinks ? { agentLink: agentLinks.handle } : {}), ...(agentRuntime ? { agentRuntime: agentRuntime.handle } : {}),
     authorizeSwitches: patch => changeToolPermissions(patch),
     onSwitches(switches) { connectors.switches(switches); if (!switches.files) screenHost.restrictOrganizationFiles() },
     secureDesktop: secureSwitch, ...(sessions ? { publicPipe: SESSION_CONTROL_PIPE } : {}), onCloseDesktopViews: reason => {
@@ -1614,6 +1621,7 @@ async function start() {
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   control.devicePolicy = devicePolicy
   control.confirmStep = confirmStep
+  void agentRuntime?.resume()
   // The account's notices on this screen (notices.js): a new device signed in, a step waiting for the person.
   const notices = createNotices({ server: () => runtime && settings.server && !runtime.hostStatus().accountRequired ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
@@ -3205,6 +3213,7 @@ const USAGE = `linxiq — 灵栖
                                          为 Agent 写入灵栖的 MCP 服务和 linxiq skill（默认：检测到的全部）
   agent remove <id> | --shared           移除灵栖的 MCP 服务和 skill（--shared：~/.agents/skills 里的通用 skill）
   agent config                           其他 Agent 手动添加用的 MCP 配置和 skill 位置
+${AGENT_RUNTIME_USAGE}
 
   jev [status]                           Jev 增强的状态：开或关、key 从哪来、上次检查
   jev on | off | auto                    打开、关闭、恢复默认（有可用的 key 就开）
@@ -3225,10 +3234,18 @@ const USAGE = `linxiq — 灵栖
                                          Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
   control <method> [<json>]              托盘的控制管道`
 
+/** How many Agents run by linxiq stand between the person and this process (agent-runtime/keeper.js sets it). */
+const agentDepth = () => Number(process.env.LINXIQ_AGENT_DEPTH) || 0
+
 const AGENT_STATES = { missing: '未接入', ours: '已接入', stale: '需要更新', foreign: '有同名的其他条目，没动', manual: '需手动添加', invalid: '配置文件读不出' }
 
 async function agentCommand() {
   const [sub = 'list', target] = positional
+  if (AGENT_RUNTIME_COMMANDS.includes(sub)) {
+    try { process.exitCode = await runAgentRuntimeCli({ args: process.argv.slice(3), call: params => pipeCall('agentRuntime', { ...params, depth: agentDepth() }) }) }
+    catch (error) { fail(error.code === 'LINXIQ_HERE_GONE' ? '灵栖没有在这台电脑上运行，先启动它（linxiq start）' : error.message) }
+    return
+  }
   const json = process.argv.includes('--json')
   const ids = process.argv.flatMap((value, i, all) => value === '--agent' && all[i + 1] ? [all[i + 1]] : [])
   const mcp = !process.argv.includes('--skills-only'), skills = !process.argv.includes('--mcp-only')
@@ -3761,6 +3778,8 @@ else if (command === 'mcp') {
       ssh: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.ssh', params, undefined, { timeoutMs: 60_000 })),
       sshDeployHere: params => requestControl('sshDeployRequest', params, baseHome, 200_000),
       // Feedback to the linxiq team (feedback-tool.js), sent and read as this Agent.
+      // Other Agents on this computer, run by linxiq here (agent-tool.js).
+      ...(local?.agentRuntime ? { agents: (params, signal) => pipeCall('agentRuntime', params, signal), agentDepth: agentDepth() } : {}),
       feedback: healed((link, method, path, body) => link.shared ? link.server(method, path, body) : serverRequest(link, method, path, body)),
       // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.
       here: async () => { const found = await hereComputer(await ownLink()); keepHere(); return found },
