@@ -37,6 +37,8 @@ async function prompt(sessionId, words) {
   save(sessionId, session)
   if (session.running && steer === 'prompt') { session.steered?.(words); return new Promise(resolve => session.ends.push(resolve)) }
   session.running = true
+  // A word into this turn waits until the turn takes one: what the turn before left to call hears nothing any more.
+  session.steered = undefined
   session.ends = []
   const result = await work(sessionId, session, words)
   session.running = false

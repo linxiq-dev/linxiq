@@ -24,14 +24,23 @@ import { serveLocalMcp } from '../products/linxiq-computer/local-mcp.js'
 import { runMcpHub } from '../products/linxiq-computer/mcp-hub.js'
 
 const FAKE = fileURLToPath(new URL('./fake-acp-agent.mjs', import.meta.url))
-const folder = t => { const dir = mkdtempSync(join(tmpdir(), 'lxa-')); t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })); return dir }
+/** What a test leaves is undone last thing first: on Windows a folder goes only after the Agent that works in it. */
+const undone = new WeakMap()
+function after(t, step) {
+  if (!undone.has(t)) {
+    undone.set(t, [])
+    t.after(async () => { for (const last of undone.get(t).reverse()) await last() })
+  }
+  undone.get(t).push(step)
+}
+const folder = t => { const dir = mkdtempSync(join(tmpdir(), 'lxa-')); after(t, () => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })); return dir }
 
 const posix = { skip: process.platform === 'win32' && 'the fake Agent is a script' }
 
 function keeper(t, { steer = 'method', home = folder(t), ...options } = {}) {
   const made = createKeeper({ home, version: 'test', environment: async () => ({ PATH: process.env.PATH, FAKE_STEER: steer, FAKE_STORE: home }), adapter: async () => assert.fail('no adapter wanted'),
     agents: () => [{ id: 'fake', name: 'Fake', command: process.execPath, args: [FAKE], steers: steer === 'prompt' ? [1, 5, 0] : undefined, modes: { edit: 'accept-edits' } }], ...options })
-  t.after(() => made.close())
+  after(t, () => made.close())
   return { home, keeper: made, ask: (method, params) => made.handle(method, params) }
 }
 const start = (ask, home, task, more = {}) => ask('start', { agent: 'fake', cwd: home, task, ...more }).then(({ session }) => session)
@@ -244,7 +253,7 @@ function runtime(t, options = {}) {
     const child = spawn(process.execPath, [main, home], { detached: true, stdio: 'ignore', env: { HOME: home, SHELL: '/bin/sh', PATH: process.env.PATH } })
     child.unref(); pids.add(child.pid)
   } })
-  t.after(async () => { made.close(); await askKeeper(home, 'quit').catch(() => {}); await delay(100); for (const pid of pids) try { process.kill(pid, 'SIGKILL') } catch { /* gone */ } })
+  after(t, async () => { made.close(); await askKeeper(home, 'quit').catch(() => {}); await delay(100); for (const pid of pids) try { process.kill(pid, 'SIGKILL') } catch { /* gone */ } })
   return { home, runtime: made, call: params => made.handle(params) }
 }
 
@@ -291,7 +300,7 @@ test('linxiq restarts while an Agent works: the next one finds it, and a keeper 
   const before = (await askKeeper(home, 'hello')).pid
   const steps = []
   const again = createAgentRuntime({ home, version: 'dev', confirm: async step => { steps.push(step) }, launch: () => assert.fail('there is one already') })
-  t.after(() => again.close())
+  after(t, () => again.close())
   await again.resume()
   assert.equal((await again.handle({ action: 'send', session: session.id, text: 'carry on' })).delivered, 'steered')
   assert.match((await again.handle({ action: 'wait', session: session.id, waitMs: 5000 })).session.last.reply, /carry on/)
@@ -359,7 +368,7 @@ test('an Agent sees link_agent where linxiq here runs Agents, and commands under
   createInterface({ input: output }).on('line', line => { const message = JSON.parse(line); waiting.get(message.id)?.(message.result) })
   const serve = ({ caller, ...controller }) => {
     const served = serveLocalMcp({ caller, controller: { devices: async () => [], tools: async () => ({ tools: [] }), resolve: async () => undefined, call: async () => ({ content: [] }), ...controller }, version: 'test', input, output })
-    t.after(() => { input.end(); return served })
+    after(t, () => { input.end(); return served })
   }
   let next = 1
   const request = (method, params) => new Promise(resolve => { waiting.set(next, resolve); input.write(JSON.stringify({ jsonrpc: '2.0', id: next++, method, params }) + '\n') })
