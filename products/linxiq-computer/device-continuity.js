@@ -96,12 +96,15 @@ function rememberRefreshKey(home, server, name) {
  * The runtime's refresh prover (linxiq-remote setRefreshProver): signs a credential's refresh with the key the Server
  * bound for this computer, so a credential copied off it does not refresh elsewhere (the Server keeps that key for it
  * after its first signed refresh). Undefined where this computer has no key bound for that Server, or the key is gone.
- * `home` is the computer's own (an Agent's runtime under agents/<name> signs with it too).
+ * `home` is the computer's own (an Agent's runtime under agents/<name> signs with it too). In a Windows service install the
+ * key is the service's and out of an Agent's reach: `through` has the linxiq that runs here sign.
  */
-export function createRefreshProver(home, { keyProvider = deviceKey, platform = process.platform } = {}) {
+export function createRefreshProver(home, { keyProvider = deviceKey, platform = process.platform, through } = {}) {
   return async ({ serverUrl, deviceId, refreshToken }) => {
     let origin, names
-    try { origin = new URL(serverUrl).origin; names = JSON.parse(readFileSync(join(home, 'device-keys', REFRESH_KEYS), 'utf8')) } catch { return undefined }
+    try { origin = new URL(serverUrl).origin; names = JSON.parse(readFileSync(join(home, 'device-keys', REFRESH_KEYS), 'utf8')) } catch { /* none bound here */ }
+    const signed = origin && await through?.({ serverUrl: origin, deviceId, refreshToken }).catch(() => undefined)
+    if (signed) return signed
     const name = typeof names?.[origin] === 'string' && /^[a-f\d]{64}$/.test(names[origin]) ? names[origin] : undefined
     // A Mac's key is a file (its Secure Enclave key, wrapped: .se) or a software one (.pk8); a Windows computer's lives
     // in its TPM (linxiq-service.exe --device-key), with no file here unless it fell back to a software key.

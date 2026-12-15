@@ -4,7 +4,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { RESTART_FOR_UPDATE, createLinuxUpdater, createMacUpdater, relaunchPlan, siteRelease } from '../products/linxiq-computer/self-update.js'
 import { createAutoUpdate } from '../products/linxiq-computer/update.js'
 import { testReleaseKey } from './release-test-key.mjs'
@@ -133,7 +133,7 @@ function macScene(t) {
   writeFileSync(opener, `#!/bin/sh\necho "$*" >> '${opened}'\n`, { mode: 0o755 })
   let ran
   const updater = createMacUpdater({ app, dir: join(dir, 'updates'), arch: 'arm64', detached: (file, args) => { ran = [file, args] } })
-  const run = (env = {}) => spawnSync(ran[0], ran[1], { env: { ...process.env, LINXIQ_UPDATE_OPEN: opener, LINXIQ_UPDATE_START_WAIT: '0', ...env }, encoding: 'utf8' })
+  const run = (env = {}) => spawnSync(ran[0], ran[1], { env: { ...process.env, LINXIQ_UPDATE_APART: '1', LINXIQ_UPDATE_OPEN: opener, LINXIQ_UPDATE_START_WAIT: '0', ...env }, encoding: 'utf8' })
   return { dir, app, staging, opened, log, updater, run, args: () => ran[1] }
 }
 
@@ -166,6 +166,56 @@ test('Mac：不肯退出的灵栖进程先 TERM、再 KILL，停干净了才换 
   assert.equal(stubborn.exitCode ?? stubborn.signalCode, 'SIGKILL')
   assert.equal(readFileSync(join(app, 'Contents', 'v'), 'utf8'), 'rc30')
   assert.match(readFileSync(log, 'utf8'), /still running after 1s: KILL\n.*swapped/)
+})
+
+test('Mac：更新时不停 Agent 窗口的 linxiq-mcp（停了它就没有灵栖的工具，要重开窗口）；它们共用的进程在换好之后停，由 linxiq-mcp 起新版的', { skip: process.platform === 'win32' }, async t => {
+  const { app, staging, updater, run } = macScene(t)
+  const started = []
+  const start = (path, ...args) => {
+    const file = join(app, 'Contents', path)
+    mkdirSync(dirname(file), { recursive: true })
+    // Each writes down which app is in place when it is told to end.
+    writeFileSync(file, `#!/bin/sh\ntrap 'cat "${join(app, 'Contents', 'v')}" > "${join(app, '..', '..', 'ended-')}$$"; exit 0' TERM\nwhile :; do sleep 0.1; done\n`, { mode: 0o755 })
+    const child = spawn('/bin/sh', [file, ...args], { stdio: 'ignore' })
+    started.push(child)
+    return child
+  }
+  t.after(() => { for (const child of started) try { process.kill(child.pid, 'SIGKILL') } catch {} })
+  const window = start('MacOS/linxiq-mcp', '--as', 'codex'), hub = start('Resources/linxiq.mjs', 'mcp-hub', '--as', 'codex')
+  const others = ['linxiq-app', 'linxiq-tray', 'linxiq-card', 'linxiq-device-key', 'dsh-screen', 'lib/helper', 'plugins/one'].map(name => start(`MacOS/${name}`))
+  await new Promise(resolve => setTimeout(resolve, 400))
+  updater.install(join(staging, 'linxiq.app'))
+  const result = run()
+  assert.equal(result.status, 0, result.stderr)
+  await new Promise(resolve => setTimeout(resolve, 500))
+  const told = child => { try { return readFileSync(join(app, '..', '..', `ended-${child.pid}`), 'utf8') } catch { return undefined } }
+  assert.deepEqual(others.map(told), others.map(() => 'rc29'), 'linxiq itself ends before the swap')
+  assert.equal(window.exitCode ?? window.signalCode, null, 'the Agent keeps its program')
+  assert.equal(told(hub), 'rc30', 'the shared process ends once the new app is in place')
+})
+
+test('Mac：更新脚本由正在运行的灵栖自己启动：照样能停掉它和它上面的托盘、app（pgrep、pkill 默认看不见自己的上级进程，以前只换了磁盘上的 app）', { skip: process.platform === 'win32' }, async t => {
+  const { dir, app, staging, opened, log, updater, args } = macScene(t)
+  updater.install(join(staging, 'linxiq.app'))
+  // linxiq-app → linxiq-tray → linxiq.mjs daemon → linxiq.mjs start → the script, as in a running linxiq. Each ends by itself
+  // after a while, should nothing end it.
+  const pids = join(dir, 'pids'), place = path => join(app, 'Contents', path)
+  const stay = 'i=0; while [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done'
+  const program = (path, ...lines) => { mkdirSync(dirname(place(path)), { recursive: true }); writeFileSync(place(path), ['#!/bin/sh', `echo $$ >> '${pids}'`, ...lines, stay, ''].join('\n'), { mode: 0o755 }) }
+  program('MacOS/linxiq-app', `/bin/sh '${place('MacOS/linxiq-tray')}' &`)
+  program('MacOS/linxiq-tray', `/bin/sh '${place('Resources/linxiq.mjs')}' daemon &`)
+  program('Resources/linxiq.mjs', `if [ "$1" = daemon ]; then /bin/sh '${place('Resources/linxiq.mjs')}' start &`, `else /bin/sh ${args().map(value => `'${value}'`).join(' ')} &`, 'fi')
+  const env = { ...process.env, LINXIQ_UPDATE_OPEN: join(dir, 'fake-open'), LINXIQ_UPDATE_START_WAIT: '0', LINXIQ_UPDATE_WAIT: '5' }
+  delete env.LINXIQ_UPDATE_APART
+  spawn('/bin/sh', [place('MacOS/linxiq-app')], { stdio: 'ignore', env })
+  const running = () => (existsSync(pids) ? readFileSync(pids, 'utf8') : '').trim().split('\n').filter(Boolean).map(Number).filter(pid => { try { process.kill(pid, 0); return true } catch { return false } })
+  t.after(() => { for (const pid of running()) try { process.kill(pid, 'SIGKILL') } catch {} })
+  for (let i = 0; i < 200 && !existsSync(opened); i++) await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(readFileSync(pids, 'utf8').trim().split('\n').length, 4, 'the whole linxiq ran')
+  assert.match(readFileSync(log, 'utf8'), /start: .*\n.*swapped/)
+  assert.equal(readFileSync(join(app, 'Contents', 'v'), 'utf8'), 'rc30')
+  await new Promise(resolve => setTimeout(resolve, 200))
+  assert.deepEqual(running(), [], 'nothing of the old linxiq goes on running')
 })
 
 test('Mac：只重启（磁盘上已经是新 app、跑着的还是旧的）：停掉再打开，不换文件', { skip: process.platform === 'win32' }, t => {

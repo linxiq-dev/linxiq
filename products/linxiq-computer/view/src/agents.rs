@@ -132,6 +132,28 @@ impl Agents {
                 }
             });
 
+            let allowed = state["allowed"].as_array().cloned().unwrap_or_default();
+            if !allowed.is_empty() {
+                ui.add_space(14.0);
+                panel::section(ui, "不用逐步问你的 Agent");
+                panel::card(ui, false, |ui| {
+                    for (index, item) in allowed.iter().enumerate() {
+                        if index > 0 {
+                            divider(ui);
+                        }
+                        line(ui, 36.0, |ui| {
+                            ui.label(RichText::new(item["name"].as_str().or(item["agent"].as_str()).unwrap_or("")).color(colors.ink));
+                            ui.label(RichText::new("别的 Agent 派它干活时，可以自己运行命令").weak().size(12.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if panel::link_action(ui, "收回", ActionTone::Destructive, !busy).clicked() {
+                                    send = Some(json!({ "type": "disallow", "agent": item["agent"] }));
+                                }
+                            });
+                        });
+                    }
+                });
+            }
+
             ui.add_space(14.0);
             panel::section(ui, "其他 Agent");
             panel::card(ui, false, |ui| {

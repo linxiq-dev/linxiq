@@ -16,6 +16,7 @@ linxiq connects this computer and explicitly shared local services to its Remote
 | Mac app | `macos/bundle.sh` | `linxiq.app`: tray, windows, dsh-screen and the runtime (no Docker) |
 | Installer | `windows/build.ps1` (NSIS, built natively on Windows, no Docker) | Windows, per user, no administrator rights |
 | Agent 接入 | `agent-setup.js`, `agent-registry.js`, `agent-skill/`, `agent-jev.js`, `local-mcp.js`, `agent-cli/` | any MCP or skills Agent: `linxiq agent setup` writes its MCP server (`linxiq mcp --as <agent>`) and the linxiq skill; each Agent its own controller identity |
+| Agent sessions | `mcp-hub.js`, `mcp/` (Rust: `linxiq-mcp`) | what an Agent runs for each of its windows: a program of a few MB that passes lines on to one `linxiq mcp-hub` process for all windows of that Agent; started by the first, ended a few minutes after the last |
 
 DSH controls linxiq computers through the device-tools plugin (`device_desktop`, `device_exec`, `device_files` forward to `link.mcp`). Intents, `find` and goals are decided in DSH, which observes and acts through the same computer connector.
 
@@ -94,6 +95,7 @@ Windows（MSVC，在 Windows 上原生编译，不用 Docker）：`windows/build
 - **接入方式**：在灵栖 设置 → Agent 接入 里点“全部接入”，或者运行 `linxiq agent setup`（没装客户端的电脑用官网的安装命令）。它会在各 Agent 的用户级配置里写一个 `linxiq` MCP 服务（`linxiq mcp --as <名称>`），并装上 linxiq skill。
 - **改配置的原则**：只在用户点按钮或运行命令时才改；只动灵栖自己的条目；动之前先备份；可以移除。
 - **身份**：每个 Agent 一个自己的主控身份。
+- **每个窗口占多少**：Mac 和 Windows 上，Agent 的每个窗口只运行 `linxiq-mcp`（约 2 MB），同一个 Agent 的所有窗口共用一个后台进程。后台进程没了会自动接上新的，正在执行的调用会报错并提示先核对结果。`LINXIQ_MCP_HUB=0` 让每个窗口各用一个完整进程。Linux 没有这个程序，仍是每个窗口一个进程。
 - **Jev 增强**：由本机决定开关（`linxiq jev`）。决策请求从这台电脑（Agent 的 `linxiq mcp` 进程）直接发往决策服务，不经过灵栖服务端。
 - **Jev 的代理**：默认跟随系统代理（先看 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`，再看 Windows 的 Internet 设置或 macOS 的网络代理，不解析 PAC），也可以选不使用或指定 `http://主机:端口`：`linxiq jev proxy system | none | <地址>`，或在 设置 → Agent 接入 → Jev 增强 里选。决策服务在部分地区会拒绝请求（HTTP 451），这时需要走代理。
 
@@ -269,7 +271,7 @@ The first install moves the per-user install's sign-in into the new home (same d
 
 **Agents on the sign-in screen, the lock screen and UAC prompts** (`computer/secure-desktop.js`, owner 2026-11-21): off unless the computer's owner turns on 允许 AI 操作登录界面和 UAC 提示 in the tray. Turning it on runs `linxiq-service.exe allow-agents-on-secure-desktop` through UAC, which writes `service\secure-desktop-agents.json` (administrators only): an Agent with commands or the desktop cannot switch it on for itself and then answer UAC prompts as an administrator. Turning it off needs no confirmation (`switches { secureDesktop: false }`). While the screen shows the secure desktop (or nobody is signed in), link_computer's desktop actions go to `dsh-screen --desktop` on the screen host instead of the Cua driver: get_desktop_state gives a screenshot, and click / double_click / right_click {x, y} (pixels of the latest screenshot), type_text, press_key, hotkey, scroll and run_steps of these act on it; there is no window tree. With the switch off they fail with SECURE_DESKTOP_NOT_ALLOWED, screenshots included. A person's remote desktop window is not affected by the switch.
 
-**Self-update** (`update.js`, `createAutoUpdate`): a Windows runtime checks `current/release.json` on its Remote server a minute after it starts and every 10 minutes. A newer release is downloaded into `<home>/updates`, checked against its SHA-256, and installed silently once nobody operates the computer (no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop window open on it); the installer restarts the tray and the runtime. `linxiq control checkUpdate` checks at once; `linxiq control status` shows the state under `update`. Off with `"autoUpdate": false` in `settings.json` or `LINXIQ_AUTO_UPDATE=0`. A controller can still push an installer itself with `linxiq update <device> <setup.exe>`.
+**Self-update** (`update.js`, `createAutoUpdate`): a Windows runtime checks `current/release.json` on its Remote server a minute after it starts and every 10 minutes. A newer release is downloaded into `<home>/updates`, checked against its SHA-256, and installed silently once nobody operates the computer (no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop window open on it); the installer restarts the tray and the runtime. The person can also do it in 设置 → 关于与诊断 → 软件更新: 检查更新 only looks for a newer version, 立即更新 fetches and installs it with the same checks (also where the automatic update is off), and while somebody operates the computer it waits unless they say to go on. `linxiq control checkUpdate` checks at once; `linxiq control status` shows the state under `update`. Off with `"autoUpdate": false` in `settings.json` or `LINXIQ_AUTO_UPDATE=0`. A controller can still push an installer itself with `linxiq update <device> <setup.exe>`.
 
 ## Checks
 

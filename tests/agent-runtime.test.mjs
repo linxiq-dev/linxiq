@@ -1,0 +1,655 @@
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { connect } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { PassThrough } from 'node:stream'
+import { fileURLToPath } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
+import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createKeeper } from '../products/linxiq-computer/agent-runtime/keeper.js'
+import { ancestors, descendants } from '../products/linxiq-computer/agent-runtime/processes.js'
+import { startable } from '../products/linxiq-computer/agent-runtime/connection.js'
+import { askElsewhere, computerNamed, sessionAt, sessionName } from '../products/linxiq-computer/agent-runtime/remote.js'
+import { createAgentRuntime } from '../products/linxiq-computer/agent-runtime/client.js'
+import { createAllowedAgents } from '../products/linxiq-computer/agent-runtime/allowed.js'
+import { createAgentsPage } from '../products/linxiq-computer/agents-window.js'
+import { askKeeper } from '../products/linxiq-computer/agent-runtime/pipe.js'
+import { createAdapters } from '../products/linxiq-computer/agent-runtime/adapters.js'
+import { accessWithin, findCommand, steersByPrompt } from '../products/linxiq-computer/agent-runtime/catalog.js'
+import { runAgentRuntimeCli } from '../products/linxiq-computer/agent-runtime/cli.js'
+import { transcript, transcriptText } from '../products/linxiq-computer/agent-runtime/transcript.js'
+import { commandAgent } from '../products/linxiq-computer/agent-tool.js'
+import { serveLocalMcp } from '../products/linxiq-computer/local-mcp.js'
+import { runMcpHub } from '../products/linxiq-computer/mcp-hub.js'
+
+const FAKE = fileURLToPath(new URL('./fake-acp-agent.mjs', import.meta.url))
+/** What a test leaves is undone last thing first: on Windows a folder goes only after the Agent that works in it. */
+const undone = new WeakMap()
+function after(t, step) {
+  if (!undone.has(t)) {
+    undone.set(t, [])
+    t.after(async () => { for (const last of undone.get(t).reverse()) await last() })
+  }
+  undone.get(t).push(step)
+}
+const folder = t => { const dir = mkdtempSync(join(tmpdir(), 'lxa-')); after(t, () => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })); return dir }
+
+const posix = { skip: process.platform === 'win32' && 'the fake Agent is a script' }
+
+function keeper(t, { steer = 'method', home = folder(t), ...options } = {}) {
+  const made = createKeeper({ home, version: 'test', environment: async () => ({ PATH: process.env.PATH, FAKE_STEER: steer, FAKE_STORE: home }), adapter: async () => assert.fail('no adapter wanted'),
+    agents: () => [{ id: 'fake', name: 'Fake', command: process.execPath, args: [FAKE], steers: steer === 'prompt' ? [1, 5, 0] : undefined, modes: { edit: 'accept-edits' } }], ...options })
+  after(t, () => made.close())
+  return { home, keeper: made, ask: (method, params) => made.handle(method, params) }
+}
+const start = (ask, home, task, more = {}) => ask('start', { agent: 'fake', cwd: home, task, ...more }).then(({ session }) => session)
+const done = async (ask, id, until = info => !['starting', 'running', 'waiting'].includes(info.state)) => {
+  for (let i = 0; i < 200; i++) { const { session } = await ask('wait', { session: id, after: i ? session_.signal : undefined, waitMs: 2000 }); var session_ = session; if (until(session)) return session }
+  assert.fail('It never got there')
+}
+
+test('a session: the Agent starts with the mode and model wanted, works, and its last words are the answer', async t => {
+  const { ask, home } = keeper(t)
+  const begun = await start(ask, home, 'tools please', { model: 'large', by: 'claude-code' })
+  assert.equal(begun.state, 'running')
+  assert.equal(begun.title, 'tools please')
+  const info = await done(ask, begun.id)
+  assert.equal(info.last.stopReason, 'end_turn')
+  assert.equal(info.last.reply, 'It says hello.')
+  assert.equal(info.by, 'claude-code')
+  const { text, next } = await ask('read', { session: info.id })
+  assert.equal(text, '[任务] tools please\nLet me look.\n[工具] ✓ Read notes.txt\nIt says hello.\n[结束] end_turn')
+  assert.equal((await ask('read', { session: info.id, since: next })).text, '')
+  await ask('send', { session: info.id, text: 'env' })
+  assert.match((await done(ask, info.id)).last.reply, /mode accept-edits model large$/)
+  const raw = await ask('read', { session: info.id, raw: true })
+  assert.ok(raw.entries.some(entry => entry.from === 'agent' && entry.method === 'session/update'), 'the protocol as it came')
+  assert.deepEqual(raw.entries.map(entry => entry.seq), raw.entries.map((_, i) => i + 1))
+  await assert.rejects(start(ask, home, 'x', { model: 'huge' }), /has no model "huge"; it has small, large/)
+})
+
+for (const steer of ['method', 'prompt', 'none']) test(`a word while it works, Agent steering by ${steer}`, async t => {
+  const { ask, home } = keeper(t, { steer })
+  const { id } = await start(ask, home, 'slow')
+  while (!(await ask('read', { session: id })).text.includes('Working')) await delay(10)
+  if (steer === 'none') {
+    assert.equal((await ask('send', { session: id, text: 'say later' })).delivered, 'queued')
+    await delay(50)
+    assert.equal((await ask('wait', { session: id, waitMs: 0 })).session.queued, 1)
+    return
+  }
+  assert.equal((await ask('send', { session: id, text: 'turn left' })).delivered, 'steered')
+  const info = await done(ask, id)
+  assert.equal(info.turns, 1)
+  assert.match(info.last.reply, /Now: turn left$/)
+})
+
+test('queued messages are turns of their own, and stop ends the turn and what waits', async t => {
+  const { ask, home } = keeper(t)
+  const { id } = await start(ask, home, 'slow')
+  assert.equal((await ask('send', { session: id, text: 'say one', queue: true })).delivered, 'queued')
+  await ask('stop', { session: id })
+  let info = await done(ask, id)
+  assert.equal(info.last.stopReason, 'cancelled')
+  assert.equal(info.turns, 1)
+  const { next } = await ask('read', { session: id })
+  await ask('send', { session: id, text: 'slow' })
+  while (!(await ask('read', { session: id, since: next })).text.includes('Working')) await delay(10)
+  await ask('send', { session: id, text: 'say two', queue: true })
+  assert.equal((await ask('send', { session: id, text: 'go on' })).delivered, 'steered')
+  info = await done(ask, id, session => session.turns >= 3 && session.state === 'idle')
+  assert.equal(info.last.reply, 'two')
+  assert.match((await ask('read', { session: id, since: next })).text, /Now: go on/)
+})
+
+test('an Agent that does not act on stop is ended, and the next message takes the conversation up again', async t => {
+  const { ask, home } = keeper(t, { stopMs: 100 })
+  const { id } = await start(ask, home, 'deaf')
+  await ask('stop', { session: id })
+  const info = await done(ask, id)
+  assert.equal(info.last.stopReason, 'cancelled')
+  assert.equal(info.live, false)
+  await ask('send', { session: id, text: 'history' })
+  assert.equal((await done(ask, id)).last.reply, 'deaf')
+})
+
+test('stop ends what the Agent still runs as well; what is said meanwhile is the next turn', async t => {
+  const { ask, home } = keeper(t)
+  const { id } = await start(ask, home, 'hold')
+  let pid
+  while (!(pid = Number(/pid (\d+)/.exec((await ask('read', { session: id })).text)?.[1]))) await delay(10)
+  const there = () => { try { process.kill(pid, 0); return true } catch { return false } }
+  assert.ok(there())
+  await ask('stop', { session: id })
+  await ask('send', { session: id, text: 'history' })
+  const info = await done(ask, id, session => session.turns === 2 && session.state === 'idle')
+  assert.equal(info.last.reply, 'hold')
+  assert.equal(there(), false, 'the program it had started')
+})
+
+test('a step it asks about: the person allows, a commander only refuses', async t => {
+  const { ask, home } = keeper(t)
+  const { id } = await start(ask, home, 'permit')
+  const held = await done(ask, id, info => info.asks.length)
+  assert.equal(held.state, 'waiting')
+  assert.deepEqual(held.asks[0].details, ['rm -rf build'])
+  await assert.rejects(ask('answer', { session: id, ask: held.asks[0].id, decision: 'allow' }), { code: 'PERSON_ONLY' })
+  assert.equal((await ask('asks', {})).asks.length, 1)
+  await ask('answer', { session: id, ask: held.asks[0].id, decision: 'allow', person: true, by: 'person' })
+  assert.equal((await done(ask, id)).last.reply, 'Decision: yes')
+  await assert.rejects(ask('answer', { session: id, ask: held.asks[0].id, decision: 'reject' }), { code: 'ASK_GONE' })
+
+  const { id: other } = await start(ask, home, 'permit')
+  const again = await done(ask, other, info => info.asks.length)
+  await ask('answer', { session: other, ask: again.asks[0].id, decision: 'reject', by: 'codex' })
+  assert.equal((await done(ask, other)).last.reply, 'Decision: no')
+  assert.match((await ask('read', { session: other })).text, /\[答复\] reject \(codex\): Run a command/)
+})
+
+test('an Agent that ends its turn at a refusal: the turn says why, and the reason given goes on as the next one', async t => {
+  const { ask, home } = keeper(t)
+  const { id } = await start(ask, home, 'permit strict')
+  const { asks: [first] } = await done(ask, id, info => info.asks.length)
+  await ask('answer', { session: id, ask: first.id, decision: 'reject' })
+  const info = await done(ask, id)
+  assert.equal(info.last.stopReason, 'cancelled')
+  assert.equal(info.last.refused, 'Run a command')
+  await ask('send', { session: id, text: 'permit strict' })
+  const { asks: [second] } = await done(ask, id, session => session.asks.length)
+  await ask('answer', { session: id, ask: second.id, decision: 'reject', reason: 'say then leave it' })
+  assert.equal((await done(ask, id, session => session.turns === 3 && session.state === 'idle')).last.reply, 'then leave it')
+})
+
+test('read refuses and full allows by themselves; stopping takes a question back', async t => {
+  const { ask, home } = keeper(t)
+  assert.equal((await done(ask, (await start(ask, home, 'permit', { access: 'read' })).id)).last.reply, 'Decision: no')
+  assert.equal((await done(ask, (await start(ask, home, 'permit', { access: 'full' })).id)).last.reply, 'Decision: yes')
+  const { id } = await start(ask, home, 'permit')
+  await done(ask, id, info => info.asks.length)
+  await ask('stop', { session: id })
+  const info = await done(ask, id)
+  assert.equal(info.last.stopReason, 'cancelled')
+  assert.equal(info.asks.length, 0)
+})
+
+test('a question of its own is the commander\'s to answer', async t => {
+  const { ask, home } = keeper(t)
+  const { id } = await start(ask, home, 'ask')
+  const { asks: [question] } = await done(ask, id, info => info.asks.length)
+  assert.equal(question.kind, 'question')
+  assert.deepEqual(question.fields, [{ name: 'colour', type: 'string', choices: ['red', 'blue'], required: true }])
+  assert.equal((await ask('asks', {})).asks.length, 0, 'not the person\'s')
+  await assert.rejects(ask('answer', { session: id, ask: question.id, values: {} }), /colour/)
+  await ask('answer', { session: id, ask: question.id, values: { colour: 'blue' } })
+  assert.equal((await done(ask, id)).last.reply, 'Answer: accept blue')
+})
+
+test('an Agent that dies says so, and the session goes on from where it was', async t => {
+  const { ask, home } = keeper(t)
+  const { id } = await start(ask, home, 'say hello')
+  await done(ask, id)
+  await ask('send', { session: id, text: 'crash' })
+  const info = await done(ask, id)
+  assert.match(info.last.error, /Fake ended/)
+  await ask('send', { session: id, text: 'history' })
+  assert.equal((await done(ask, id)).last.reply, 'say hello | crash')
+})
+
+test('sessions outlive their keeper; one at work then is told as ended', async t => {
+  const first = keeper(t)
+  const { id } = await start(first.ask, first.home, 'say hello')
+  await done(first.ask, id)
+  const { id: cut } = await start(first.ask, first.home, 'slow')
+  await first.keeper.close()
+  // As after the computer went down in the middle of it.
+  const file = join(first.home, 'agent-sessions', cut, 'session.json')
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), state: 'running' }))
+  const { ask } = keeper(t, { home: first.home })
+  const { sessions } = await ask('sessions', {})
+  assert.equal(sessions.length, 2)
+  assert.match(sessions.find(item => item.id === cut).last.error, /while it worked/)
+  await ask('send', { session: id.slice(0, 5), text: 'history' })
+  assert.equal((await done(ask, id)).last.reply, 'say hello')
+  assert.match((await ask('read', { session: id })).text, /say hello[\s\S]*history/)
+})
+
+test('an idle session lets its process go', async t => {
+  const { ask, home } = keeper(t, { parkMs: 30 })
+  const { id } = await start(ask, home, 'say hello')
+  await done(ask, id)
+  for (let i = 0; i < 100 && (await ask('wait', { session: id, waitMs: 0 })).session.live; i++) await delay(20)
+  assert.equal((await ask('wait', { session: id, waitMs: 0 })).session.live, false)
+  await ask('send', { session: id, text: 'history' })
+  assert.equal((await done(ask, id)).last.reply, 'say hello')
+})
+
+test('an Agent at work here may have others run, and those none further: known by the process that asks', posix, async t => {
+  const { ask, home } = keeper(t)
+  const pidOf = async id => Number(/pid (\d+)/.exec((await done(ask, id)).last.reply)[1])
+  const first = await start(ask, home, 'env', { caller: process.pid })
+  const second = await start(ask, home, 'env', { caller: await pidOf(first.id) })
+  const depth = id => JSON.parse(readFileSync(join(home, 'agent-sessions', id, 'session.json'), 'utf8'))
+  assert.deepEqual([depth(first.id).depth, depth(second.id).depth, depth(second.id).parent], [1, 2, first.id])
+  await assert.rejects(start(ask, home, 'env', { caller: await pidOf(second.id) }), { code: 'TOO_DEEP' })
+  // What an Agent starts (its linxiq tools, a command) asks as that Agent.
+  const third = await start(ask, home, 'tool')
+  assert.equal(depth((await start(ask, home, 'env', { caller: await pidOf(third.id) })).id).parent, third.id)
+})
+
+test('the same request again does nothing new; wrong ones are told why', async t => {
+  const { ask, home } = keeper(t)
+  const [one, two] = await Promise.all([start(ask, home, 'say hi', { requestId: 'r1' }), start(ask, home, 'say hi', { requestId: 'r1' })])
+  assert.equal(one.id, two.id)
+  assert.equal((await ask('sessions', {})).sessions.length, 1)
+  await assert.rejects(start(ask, home, 'x', { cwd: join(home, 'nowhere') }), /Not a folder/)
+  await assert.rejects(ask('start', { agent: 'other', cwd: home, task: 'x' }), /other is not installed on this computer; installed: fake/)
+  await assert.rejects(ask('send', { session: 'ffffffff', text: 'x' }), { code: 'NO_SESSION' })
+  await assert.rejects(ask('start', { agent: 'fake', cwd: home }), /start needs task/)
+  await assert.rejects(start(ask, home, 'x', { images: [join(home, 'a.txt')] }), /Not an image/)
+  writeFileSync(join(home, 'a.png'), 'png')
+  assert.equal((await done(ask, (await start(ask, home, 'say look', { images: [join(home, 'a.png')] })).id)).last.reply, 'look +image')
+  assert.deepEqual((await ask('sessions', { agent: 'fake', history: true })).history[0], { resume: 'old-1', title: 'Earlier work', cwd: '/work', updatedAt: '2026-12-01T00:00:00Z' })
+})
+
+// ── linxiq's side ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The keeper as its own process, for a person whose home is `home` and whose shell finds the fake Agent as `gemini`, ahead
+ * of one really installed here.
+ */
+function runtime(t, options = {}) {
+  const home = folder(t), bin = join(home, '.local', 'bin')
+  mkdirSync(bin, { recursive: true })
+  symlinkSync(FAKE, join(bin, 'gemini'))
+  writeFileSync(join(home, '.profile'), `export PATH="${bin}:$PATH" FAKE_STORE="${home}"\n`)
+  const main = fileURLToPath(new URL('../products/linxiq-computer/agent-runtime/keeper-main.mjs', import.meta.url))
+  const pids = new Set()
+  const made = createAgentRuntime({ home, version: 'dev', device: 'LAB-PC', ...options, launch: async () => {
+    const { spawn } = await import('node:child_process')
+    const child = spawn(process.execPath, [main, home], { detached: true, stdio: 'ignore', env: { HOME: home, SHELL: '/bin/sh', PATH: process.env.PATH } })
+    child.unref(); pids.add(child.pid)
+  } })
+  after(t, async () => { made.close(); await askKeeper(home, 'quit').catch(() => {}); await delay(100); for (const pid of pids) try { process.kill(pid, 'SIGKILL') } catch { /* gone */ } })
+  return { home, runtime: made, call: params => made.handle(params) }
+}
+
+test('linxiq starts the keeper when it is wanted, and the person is asked what only they may allow', posix, async t => {
+  const steps = []
+  let allow
+  const { call, home } = runtime(t, { confirm: step => { steps.push(step); return new Promise((resolve, reject) => { allow = ok => ok ? resolve({ allowed: true }) : reject(Object.assign(new Error('no'), { refused: true })) }) } })
+  const { agents, limit } = await call({ action: 'agents' })
+  assert.ok(agents.some(agent => agent.id === 'gemini'))
+  assert.equal(limit, 'edit')
+  const { session } = await call({ action: 'start', agent: 'gemini', cwd: home, task: 'permit' })
+  for (let i = 0; i < 100 && !steps.length; i++) await delay(20)
+  assert.equal(steps[0].title, '让 Gemini CLI 在 LAB-PC 上自己运行命令和使用工具')
+  assert.match(steps[0].details.join('\n'), /只问这一次[\s\S]*收回[\s\S]*Run a command\nrm -rf build/)
+  // Whoever commands cannot say it is the person.
+  const { asks: [held] } = (await call({ action: 'wait', session: session.id })).session
+  await assert.rejects(call({ action: 'answer', session: session.id, ask: held.id, decision: 'allow', person: true }), { code: 'PERSON_ONLY' })
+  allow(true)
+  let info = (await call({ action: 'wait', session: session.id, after: held && 1, waitMs: 5000 })).session
+  assert.equal(info.last.reply, 'Decision: yes')
+  // Asked once: it goes on by itself from then on, in other sessions too.
+  const other = (await call({ action: 'start', agent: 'gemini', cwd: home, task: 'steps look build tool test' })).session
+  info = await settled(call, other.id)
+  assert.equal(info.last.reply, 'Decisions: yes yes yes yes')
+  assert.equal(steps.length, 1)
+})
+
+/** A session once its turn is over, whatever it asked meanwhile. */
+async function settled(call, session) {
+  for (let i = 0; i < 40; i++) {
+    const { session: info } = await call({ action: 'wait', session, after: 1_000_000, waitMs: 500 })
+    if (!['starting', 'running', 'waiting'].includes(info.state)) return info
+  }
+  throw new Error('it still works')
+}
+const no = () => Object.assign(new Error('no'), { refused: true })
+
+test('an Agent\'s steps: what only looks asks no one, all the rest is one question; a no holds for the session', posix, async t => {
+  const steps = [], allowed = createAllowedAgents({ home: mkdtempSync(join(tmpdir(), 'linxiq-allowed-')) })
+  let answer = async () => { throw no() }
+  const { call, home } = runtime(t, { allowed, confirm: step => { steps.push(step); return answer(step) } })
+  const start = (task, more) => call({ action: 'start', agent: 'gemini', cwd: home, task, ...more }).then(({ session }) => session.id)
+  // It only looks: nothing to ask, whatever it may do.
+  assert.equal((await settled(call, await start('steps look look'))).last.reply, 'Decisions: yes yes')
+  assert.equal((await settled(call, await start('steps look build', { access: 'read' }))).last.reply, 'Decisions: yes no')
+  assert.equal(steps.length, 0)
+  // Refused: the rest of this session is refused without another email, the next turn too.
+  const refused = await start('steps build test tool')
+  const did = async session => { await settled(call, session); await delay(50); await settled(call, session); return (await call({ action: 'read', session })).text }
+  const text = await did(refused)
+  assert.match(text, /Decisions: no no no/)
+  assert.equal(text.match(/\[任务\] The person has not let/g).length, 1, 'told why once')
+  await call({ action: 'send', session: refused, text: 'steps build' })
+  assert.match(await did(refused), /Decisions: no$/m)
+  assert.equal(steps.length, 1)
+  // The request named the tool by its id alone: the person reads what it is.
+  answer = async () => ({ allowed: true, by: 'me@example.test' })
+  assert.equal((await settled(call, await start('steps tool build'))).last.reply, 'Decisions: yes yes')
+  assert.equal(steps.length, 2)
+  assert.ok(steps[1].details.includes('它现在要做：mcp__linxiq__link_devices'), steps[1].details.join('\n'))
+  assert.deepEqual(allowed.list().map(({ agent, by }) => [agent, by]), [['gemini', 'me@example.test']])
+  // Taken back: asked again. With access "ask", every step is.
+  allowed.revoke('gemini')
+  assert.equal((await settled(call, await start('steps build'))).last.reply, 'Decisions: yes')
+  assert.equal(steps.length, 3)
+  assert.equal((await settled(call, await start('steps build look test', { access: 'ask' }))).last.reply, 'Decisions: yes yes yes')
+  assert.deepEqual(steps.slice(3).map(step => step.title), ['Gemini CLI 在 LAB-PC 请求：Run build', 'Gemini CLI 在 LAB-PC 请求：Run test'])
+  assert.throws(() => allowed.revoke('codex'), /没有/)
+})
+
+test('an Agent\'s steps: no answer in time holds for the turn; two sessions ask once; a person who wants every command confirmed is asked each', posix, async t => {
+  const steps = []
+  let answer = async () => { throw new Error('nobody answered') }, every = false
+  const { call, home } = runtime(t, { each: () => every, confirm: step => { steps.push(step); return answer(step) } })
+  const start = task => call({ action: 'start', agent: 'gemini', cwd: home, task }).then(({ session }) => session.id)
+  const away = await start('steps build test')
+  await settled(call, away); await delay(50); await settled(call, away)
+  assert.match((await call({ action: 'read', session: away })).text, /Decisions: no no/)
+  assert.equal(steps.length, 1)
+  // Back again: the next message asks anew, for both sessions that work meanwhile.
+  let allow
+  answer = () => new Promise(resolve => { allow = () => resolve({ allowed: true }) })
+  await call({ action: 'send', session: away, text: 'steps build' })
+  const second = await start('steps test')
+  for (let i = 0; i < 200; i++) { const { asks } = await askKeeper(home, 'asks', {}); if (asks.length === 2) break; await delay(20) }
+  await delay(100)
+  assert.equal(steps.length, 2)
+  allow()
+  assert.equal((await settled(call, away)).last.reply, 'Decisions: yes')
+  assert.equal((await settled(call, second)).last.reply, 'Decisions: yes')
+  every = true
+  answer = async () => ({ allowed: true })
+  assert.equal((await settled(call, await start('steps build test'))).last.reply, 'Decisions: yes yes')
+  assert.equal(steps.length, 4)
+})
+
+test('who works here without asking is seen and taken back: in linxiq agent allowed / revoke, and on the Agent 接入 page', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'linxiq-allowed-')), seen = []
+  after(t, () => rmSync(home, { recursive: true, force: true }))
+  const allowed = createAllowedAgents({ home, now: () => '2026-12-15T09:00:00Z', audit: entry => seen.push(entry.event) })
+  allowed.add('codebuddy', { name: 'CodeBuddy', by: 'me@example.test' }); allowed.add('codex', { name: 'Codex' })
+  const lines = []
+  const cli = (...args) => runAgentRuntimeCli({ args, output: line => lines.push(line), here: () => assert.fail('not asked of the keeper'),
+    allowances: async ({ revoke }) => { if (revoke) allowed.revoke(revoke); return { agents: allowed.list() } } })
+  await cli('allowed')
+  assert.match(lines[0], /codebuddy  CodeBuddy .*me@example\.test 同意的\ncodex  Codex/)
+  await cli('revoke', 'codebuddy')
+  assert.match(lines[1], /已收回 codebuddy/)
+  await assert.rejects(cli('revoke'), /用法/)
+  let state
+  const page = createAgentsPage({ agents: async () => ({ agents: [], shared: {} }), jev: async () => ({}), command: () => 'linxiq', allowed }).open(message => { state = message })
+  await page.refresh()
+  assert.deepEqual(state.allowed.map(item => item.name), ['Codex'])
+  await page.handle({ type: 'disallow', agent: 'codex' })
+  assert.deepEqual([state.allowed, state.notice], [[], '已收回。Codex 下次要运行命令时会再问你。'])
+  assert.deepEqual(seen, ['agent-allowed', 'agent-allowed', 'agent-allowance-revoked', 'agent-allowance-revoked'])
+})
+
+test('an Agent stopped while the person is asked: the question is withdrawn, and asked again next time', posix, async t => {
+  const steps = []
+  const { call, home } = runtime(t, { confirm: step => { steps.push(step); return new Promise((_, reject) => step.signal.addEventListener('abort', () => reject(new Error('withdrawn')), { once: true })) } })
+  const { session } = await call({ action: 'start', agent: 'gemini', cwd: home, task: 'steps build' })
+  for (let i = 0; i < 200 && !steps.length; i++) await delay(20)
+  await call({ action: 'stop', session: session.id })
+  for (let i = 0; i < 200 && !steps[0].signal.aborted; i++) await delay(20)
+  assert.equal(steps[0].signal.aborted, true)
+  await settled(call, session.id)
+  await call({ action: 'send', session: session.id, text: 'steps build' })
+  for (let i = 0; i < 200 && steps.length < 2; i++) await delay(20)
+  assert.equal(steps.length, 2)
+  await call({ action: 'stop', session: session.id })
+})
+
+test('this computer\'s limit on how far an Agent may go', posix, async t => {
+  let limit
+  const { call, home } = runtime(t, { limit: () => limit })
+  const begin = more => call({ action: 'start', agent: 'gemini', cwd: home, task: 'env', ...more })
+  await assert.rejects(begin({ access: 'full' }), { code: 'ACCESS_LIMIT' })
+  limit = 'read'
+  assert.equal((await begin()).session.access, 'read')
+  await assert.rejects(begin({ access: 'edit' }), /at most "read"/)
+  limit = 'full'
+  assert.equal((await begin({ access: 'full' })).session.access, 'full')
+  await assert.rejects(call({ action: 'quit' }), { code: 'INVALID' })
+})
+
+test('linxiq restarts while an Agent works: the next one finds it, and a keeper of another version goes once idle', posix, async t => {
+  const { call, home } = runtime(t)
+  const { session } = await call({ action: 'start', agent: 'gemini', cwd: home, task: 'slow' })
+  const before = (await askKeeper(home, 'hello')).pid
+  const steps = []
+  const again = createAgentRuntime({ home, version: 'dev', confirm: async step => { steps.push(step) }, launch: () => assert.fail('there is one already') })
+  after(t, () => again.close())
+  await again.resume()
+  assert.equal((await again.handle({ action: 'send', session: session.id, text: 'carry on' })).delivered, 'steered')
+  assert.match((await again.handle({ action: 'wait', session: session.id, waitMs: 5000 })).session.last.reply, /carry on/)
+  assert.equal((await askKeeper(home, 'hello')).pid, before)
+})
+
+test('a keeper that takes its time to end leaves the next one alone', posix, async t => {
+  const { call, home } = runtime(t)
+  await call({ action: 'start', agent: 'gemini', cwd: home, task: 'deaf' })
+  const { pid } = await askKeeper(home, 'hello')
+  process.kill(pid, 'SIGTERM')
+  await delay(200)
+  await call({ action: 'agents' })
+  const next = (await askKeeper(home, 'hello')).pid
+  assert.notEqual(next, pid)
+  for (let i = 0; i < 300; i++) { try { process.kill(pid, 0) } catch { break } await delay(50) }
+  assert.throws(() => process.kill(pid, 0), 'the earlier one ended')
+  assert.equal((await askKeeper(home, 'hello')).pid, next)
+})
+
+test('link_agent: what a commanding Agent reads', async t => {
+  const { keeper: made, home } = keeper(t)
+  const request = ({ action, ...params }, signal) => made.handle(action, params, signal)
+  const tool = args => commandAgent(args, { here: request, by: 'claude-code' }).then(reply => reply.content[0].text)
+  const started = await tool({ action: 'start', agent: 'fake', cwd: home, task: 'ask' })
+  assert.match(started, /^Started\. Session [0-9a-f]{8} — Fake: ask\nstate: at work/)
+  const id = /Session ([0-9a-f]{8})/.exec(started)[1]
+  const waiting = await tool({ action: 'wait', session: id, wait_ms: 5000 })
+  assert.match(waiting, /asks \(question [0-9a-f]{8}\): Which colour\?\nfields: \[\{"name":"colour"/)
+  await tool({ action: 'answer', session: id, ask: /question ([0-9a-f]{8})/.exec(waiting)[1], values: { colour: 'red' } })
+  assert.match(await tool({ action: 'wait', session: id, wait_ms: 5000 }), /last turn: end_turn, 0 s\n\nAnswer: accept red$/)
+  assert.match(await tool({ action: 'read', session: id }), /\[任务\] ask[\s\S]*next: \d+/)
+  const refused = await commandAgent({ action: 'send', session: 'nope1234', text: 'x' }, { here: request })
+  assert.equal(refused.isError, true)
+})
+
+test('link_agent on another computer: asked there, named after it, and told how many stand behind', async () => {
+  const asked = []
+  const info = { id: 'aaaabbbb', agentName: 'Codex', state: 'running', access: 'edit', cwd: '/work', turns: 1, signal: 0, queued: 0, asks: [] }
+  const tool = args => commandAgent(args, { by: 'claude-code', as: 'claude', caller: 4242,
+    here: async params => { asked.push(['here', params]); return params.action === 'depth' ? { depth: 1 } : { agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit', session: info } },
+    elsewhere: async (deviceId, params) => { asked.push([deviceId, params]); if (deviceId === 'd3') throw new Error('offline now'); return { agents: [], limit: 'read', session: info, sessions: undefined } },
+    resolve: async name => name === 'DESK-PC' ? { deviceId: 'd1', name, here: true } : name === 'LAB-PC' ? { deviceId: 'd2', name, here: false } : Promise.reject(new Error(`No device named "${name}"`)),
+    computers: async () => [{ deviceId: 'd1', name: 'DESK-PC', here: true }, { deviceId: 'd2', name: 'LAB-PC', here: false }, { deviceId: 'd3', name: 'TOWER-PC', here: false }] }).then(reply => reply.content[0].text)
+  assert.equal(await tool({ action: 'agents' }), 'Agents linxiq can run:\n- DESK-PC (this computer): codex (Codex); access up to "edit"\n- LAB-PC: none linxiq can run\n- TOWER-PC: not now: offline now')
+  asked.length = 0
+  const started = await tool({ action: 'start', agent: 'codex', device: 'LAB-PC', cwd: '~', task: 'x' })
+  assert.match(started, /^Started\. Session LAB-PC\/aaaabbbb/)
+  assert.match(started, /run in the background: linxiq agent wait LAB-PC\/aaaabbbb --as claude$/)
+  assert.deepEqual(asked, [['here', { action: 'depth', caller: 4242 }], ['d2', { action: 'start', agent: 'codex', cwd: '~', task: 'x', depth: 1 }]])
+  await tool({ action: 'send', session: 'LAB-PC/aaaabbbb', text: 'hi' })
+  assert.deepEqual(asked.at(-1), ['d2', { action: 'send', text: 'hi', session: 'aaaabbbb' }])
+  await tool({ action: 'stop', session: 'DESK-PC/aaaabbbb' })
+  assert.deepEqual(asked.at(-1), ['here', { action: 'stop', session: 'aaaabbbb' }])
+  assert.match(await tool({ action: 'wait', session: 'NO-PC/aaaabbbb' }), /No device named/)
+})
+
+test('linxiq agent run follows to the end; wait tells the outcome', async t => {
+  const { keeper: made, home } = keeper(t)
+  const call = ({ action, ...params }) => made.handle(action, params)
+  const run = async (...args) => { const lines = []; const code = await runAgentRuntimeCli({ args, here: call, cwd: home, output: line => lines.push(line) }); return { code, text: lines.join('\n') } }
+  const told = await run('run', 'fake', 'tools', 'please')
+  assert.equal(told.code, 0)
+  assert.match(told.text, /^会话 [0-9a-f]{8}[^\n]*\n▶ tools please\nLet me look\.\n {2}✓ Read notes\.txt\nIt says hello\.\n■ end_turn$/)
+  const { text } = await run('run', 'fake', 'slow', '--detach')
+  const id = /^([0-9a-f]{8})/.exec(text)[1]
+  const waiting = run('wait', id)
+  while (!(await run('read', id)).text.includes('Working')) await delay(10)
+  assert.equal((await run('send', id, 'finish')).text, '已插进正在做的这一轮')
+  const outcome = await waiting
+  assert.equal(outcome.code, 0)
+  assert.match(outcome.text, /这一轮做完了[\s\S]*Now: finish$/)
+  assert.equal((await run('run', 'fake', 'crash')).code, 1)
+  const stopped = /^([0-9a-f]{8})/.exec((await run('run', 'fake', 'slow', '--detach')).text)[1]
+  await run('stop', stopped)
+  assert.match((await run('wait', stopped)).text, /这一轮停下了/)
+  assert.match((await run('sessions')).text, /Fake {2}这一轮做完了 {2}tools please/)
+})
+
+test('an Agent sees link_agent where linxiq here runs Agents, and commands under its own name', async t => {
+  const asked = [], input = new PassThrough(), output = new PassThrough(), waiting = new Map()
+  createInterface({ input: output }).on('line', line => { const message = JSON.parse(line); waiting.get(message.id)?.(message.result) })
+  const serve = ({ caller, ...controller }) => {
+    const served = serveLocalMcp({ caller, controller: { devices: async () => [], tools: async () => ({ tools: [] }), resolve: async () => undefined, call: async () => ({ content: [] }), ...controller }, version: 'test', input, output })
+    after(t, () => { input.end(); return served })
+  }
+  let next = 1
+  const request = (method, params) => new Promise(resolve => { waiting.set(next, resolve); input.write(JSON.stringify({ jsonrpc: '2.0', id: next++, method, params }) + '\n') })
+  serve({ caller: 4242, agents: async params => { asked.push(params); return { agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit', session: { id: 'aaaabbbb', agentName: 'Codex', state: 'running', access: 'edit', cwd: '/work', turns: 1, signal: 0, queued: 0, asks: [] } } } })
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '1' } })
+  assert.ok((await request('tools/list', {})).tools.some(tool => tool.name === 'link_agent'))
+  assert.match((await request('tools/call', { name: 'link_agent', arguments: { action: 'agents' } })).content[0].text, /- this computer \(this computer\): codex \(Codex\); access up to "edit"/)
+  await request('tools/call', { name: 'link_agent', arguments: { action: 'start', agent: 'codex', cwd: '/work', task: 'look' } })
+  assert.deepEqual(asked[1], { action: 'start', agent: 'codex', cwd: '/work', task: 'look', by: 'claude-code', caller: 4242 })
+})
+
+test('windows of one Agent share a process, and each asks as the Agent it belongs to', posix, async t => {
+  const { keeper: made, ask, home } = keeper(t), hubHome = folder(t)
+  const pidOf = async () => { const { id } = await start(ask, home, 'env'); return { id, pid: Number(/pid (\d+)/.exec((await done(ask, id)).last.reply)[1]) } }
+  const agents = [await pidOf(), await pidOf()]
+  const controller = { devices: async () => [], tools: async () => ({ tools: [] }), resolve: async () => undefined, call: async () => ({ content: [] }),
+    agents: ({ action, ...params }, signal) => made.handle(action, params, signal) }
+  const running = runMcpHub({ home: hubHome, key: 'codex-1', version: 'test', idleMs: 100, session: streams => serveLocalMcp({ controller, version: 'test', ...streams }) })
+  const file = join(hubHome, 'mcp-hub', 'codex-1.json')
+  while (!existsSync(file)) await delay(10)
+  const { pipe, token } = JSON.parse(readFileSync(file, 'utf8'))
+  const sockets = []
+  const parents = await Promise.all([...agents, { pid: process.pid }].map(async ({ pid }, at) => {
+    const [up, down] = ['in', 'out'].map(side => { const socket = connect(pipe); sockets.push(socket); socket.on('error', () => {}); socket.write(JSON.stringify({ token, session: `window-${at}`, side, pid }) + '\n'); return socket })
+    const lines = createInterface({ input: down })[Symbol.asyncIterator]()
+    await lines.next()
+    up.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'link_agent', arguments: { action: 'start', agent: 'fake', cwd: home, task: 'env' } } }) + '\n')
+    for (;;) { const reply = JSON.parse((await lines.next()).value); if (reply.id === 1) { const id = /Session ([0-9a-f]{8})/.exec(reply.result.content[0].text)[1]; return JSON.parse(readFileSync(join(home, 'agent-sessions', id, 'session.json'), 'utf8')).parent } }
+  }))
+  for (const socket of sockets) socket.destroy()
+  assert.deepEqual(parents, [agents[0].id, agents[1].id, undefined])
+  await running
+})
+
+// ── parts ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+test('what Claude Code needs comes from npm only as linxiq knows it, all or nothing', async t => {
+  const home = folder(t), source = folder(t)
+  mkdirSync(join(source, 'package', 'dist'), { recursive: true })
+  writeFileSync(join(source, 'package', 'dist', 'index.js'), 'export {}')
+  execFileSync('tar', ['-czf', join(source, 'p.tgz'), '-C', source, 'package'])
+  const bytes = readFileSync(join(source, 'p.tgz')), integrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`
+  const packages = [{ name: '@x/main', version: '1.0.0', integrity }, { name: 'other', version: '2.0.0', integrity }]
+  const asked = []
+  const fetch = async url => { asked.push(String(url)); return String(url).includes('npmjs.org') ? new Response('', { status: 503 }) : new Response(bytes) }
+  const adapters = createAdapters({ bundled: source, home, packages, fetch })
+  const [entry, same] = await Promise.all([adapters.path('claude-agent-acp'), adapters.path('claude-agent-acp')])
+  assert.equal(entry, same)
+  assert.equal(readFileSync(entry, 'utf8'), 'export {}')
+  assert.deepEqual(asked.filter(url => url.includes('npmmirror')), ['https://registry.npmmirror.com/@x/main/-/main-1.0.0.tgz', 'https://registry.npmmirror.com/other/-/other-2.0.0.tgz'])
+  const bad = createAdapters({ bundled: source, home: folder(t), packages: [packages[0], { ...packages[1], integrity: 'sha512-AAAA' }], fetch })
+  await assert.rejects(bad.path('claude-agent-acp'), { code: 'ADAPTER_INTEGRITY' })
+  await assert.rejects(bad.path('codex-acp'), { code: 'ADAPTER_MISSING' })
+})
+
+test('finding Agents, access levels, steering by version', { skip: process.platform === 'win32' }, t => {
+  const home = folder(t)
+  mkdirSync(join(home, '.local', 'bin'), { recursive: true })
+  symlinkSync(FAKE, join(home, '.local', 'bin', 'agy'))
+  writeFileSync(join(home, '.local', 'bin', 'codex'), 'not a program')
+  assert.equal(findCommand('agy', { env: { PATH: '/nowhere' }, home }), join(home, '.local', 'bin', 'agy'))
+  assert.notEqual(findCommand('codex', { env: { PATH: '/nowhere' }, home }), join(home, '.local', 'bin', 'codex'))
+  assert.ok(accessWithin('read', 'edit') && accessWithin('edit', 'edit') && !accessWithin('full', 'edit'))
+  assert.deepEqual(['1.4.9', '1.5.0', 'v1.10.2', undefined].map(version => steersByPrompt({ steers: [1, 5, 0] }, version)), [false, true, true, false])
+})
+
+test('another computer is asked again on a new link, without doing a thing twice', async () => {
+  const lost = () => Object.assign(new Error('the connection closed'), { code: 'CONNECTION_CLOSED' })
+  const link = answers => { const seen = { asked: [], dropped: 0 }; return { seen, drop: () => { seen.dropped++ }, alive: async () => true, rpc: async params => { seen.asked.push(params); const next = answers.shift(); if (next instanceof Error) throw next; return typeof next === 'function' ? next() : next } } }
+  const broken = link([lost(), { ok: 1 }])
+  assert.deepEqual(await askElsewhere(broken, { action: 'start', task: 'x' }), { ok: 1 })
+  assert.equal(broken.seen.dropped, 1)
+  assert.ok(broken.seen.asked[0].requestId && broken.seen.asked[0].requestId === broken.seen.asked[1].requestId, 'the same request')
+  // Down for good: a tool says so at once; a command that waits goes on asking for a while.
+  await assert.rejects(askElsewhere(link([lost(), lost()]), { action: 'wait' }), /closed/)
+  assert.deepEqual(await askElsewhere(link([lost(), new Error('Host is offline.'), new Error('Host is offline.'), { ok: 2 }]), { action: 'wait' }, undefined, { patienceMs: 5000, pauseMs: 1 }), { ok: 2 })
+  let time = 0
+  await assert.rejects(askElsewhere(link(Array.from({ length: 9 }, lost)), { action: 'wait' }, undefined, { patienceMs: 3, pauseMs: 1, now: () => time++ }), /closed/)
+  // Refusals are answers.
+  const refused = link([Object.assign(new Error('not allowed'), { code: 'PERMISSION_DENIED' })])
+  await assert.rejects(askElsewhere(refused, { action: 'start' }, undefined, { patienceMs: 5000 }), /not allowed/)
+  assert.equal(refused.seen.asked.length, 1)
+  await assert.rejects(askElsewhere(link([Object.assign(new Error('no such method'), { code: 'METHOD_NOT_FOUND' })]), { action: 'agents' }), /too old/)
+  // One that went down without a word is found out while its answer is awaited.
+  const silent = link([() => new Promise(() => {}), { ok: 3 }])
+  silent.alive = async () => silent.seen.dropped > 0
+  assert.deepEqual(await askElsewhere(silent, { action: 'send' }, undefined, { aliveMs: 5 }), { ok: 3 })
+})
+
+test('a name several computers have means the one that is online and runs Agents', async () => {
+  const runs = { capabilities: ['link.agents.v1'] }, several = async name => { throw new Error(`"${name}" names 3 devices`) }
+  const list = [{ deviceId: 'old', name: 'LAB-PC', online: false, describe: runs }, { deviceId: 'lab', name: 'LAB-PC', online: true, describe: { capabilities: [] } }, { deviceId: 'now', name: 'LAB-PC', online: true, describe: runs }]
+  assert.equal((await computerNamed('LAB-PC', { resolve: several, devices: async () => list })).deviceId, 'now')
+  await assert.rejects(computerNamed('LAB-PC', { resolve: several, devices: async () => [...list, { deviceId: 'two', name: 'LAB-PC', online: true, describe: runs }] }), /names 3 devices/)
+  // Listed without it: only those of the name are asked, and one that does not answer is not waited for.
+  const asked = [], bare = [...list, { deviceId: 'else', name: 'DESK-PC', online: true }].map(({ describe, ...device }) => device)
+  const describe = async deviceId => { asked.push(deviceId); return deviceId === 'now' ? runs : new Promise(() => {}) }
+  assert.equal((await computerNamed('LAB-PC', { resolve: several, devices: async () => bare, describe, describeMs: 20 })).deviceId, 'now')
+  assert.deepEqual(asked, ['lab', 'now'])
+  await assert.rejects(computerNamed('LAB-PC', { resolve: several, devices: async () => { throw new Error('offline') } }), /names 3 devices/)
+  assert.equal((await computerNamed('x', { resolve: async () => ({ deviceId: 'd', name: 'x' }), devices: () => assert.fail('not needed') })).deviceId, 'd')
+})
+
+test('sessions on another computer are named after it', () => {
+  assert.deepEqual([sessionAt('ab12cd34'), sessionAt('LAB-PC/ab12cd34'), sessionAt(undefined)], [{ session: 'ab12cd34' }, { device: 'LAB-PC', session: 'ab12cd34' }, { session: undefined }])
+  assert.deepEqual([sessionName(undefined, 'a'), sessionName('LAB-PC', 'a')], ['a', 'LAB-PC/a'])
+})
+
+test('on Windows: npm\'s commands go through cmd.exe, and a parent whose number was given away is not one', async () => {
+  assert.deepEqual(startable('C:\\npm dir\\gemini.cmd', ['--acp'], 'win32', { ComSpec: 'C:\\cmd.exe' }),
+    { command: 'C:\\cmd.exe', args: ['/d', '/s', '/c', '""C:\\npm dir\\gemini.cmd" "--acp""'], windowsVerbatimArguments: true })
+  assert.deepEqual(startable('C:\\codex.exe', ['x'], 'win32'), { command: 'C:\\codex.exe', args: ['x'] })
+  assert.deepEqual(startable('/bin/agy.cmd', ['acp'], 'linux'), { command: '/bin/agy.cmd', args: ['acp'] })
+  const list = async () => [[10, 4, 100], [20, 10, 200], [30, 20, 300], [40, 50, 100], [50, 10, 900]]
+  assert.deepEqual(await ancestors(30, list), [30, 20, 10, 4])
+  assert.deepEqual(await ancestors(40, list), [40], 'the one it names began later')
+  assert.deepEqual(await ancestors(undefined, list), [])
+  assert.deepEqual((await descendants(10, list)).sort(), [20, 30, 50], 'and 40 began before 50 did')
+})
+
+test('an Agent that is there only as a desktop app: the newest program the app keeps', { skip: process.platform === 'win32' }, t => {
+  const home = folder(t), apps = { [process.platform]: '%KEPT%/bin/*/codex' }
+  for (const [version, at] of [['aaa', 1000], ['bbb', 3000], ['ccc', 2000]]) {
+    mkdirSync(join(home, 'bin', version), { recursive: true })
+    writeFileSync(join(home, 'bin', version, 'codex'), '#!/bin/sh\n', { mode: 0o755 })
+    utimesSync(join(home, 'bin', version, 'codex'), at, at)
+  }
+  mkdirSync(join(home, 'bin', 'empty'))
+  const found = (env, kept = apps) => findCommand('no-such-agent', { env, home, apps: kept })
+  assert.equal(found({ PATH: '/nowhere', KEPT: home }), join(home, 'bin', 'bbb', 'codex'))
+  assert.equal(found({ PATH: '/nowhere' }), undefined)
+  assert.equal(found({ PATH: '/nowhere' }, undefined), undefined)
+})
+
+test('a long transcript keeps its end', () => {
+  const entries = Array.from({ length: 50 }, (_, i) => ({ seq: i + 1, event: 'turn', text: `task ${i}` }))
+  const text = transcriptText(transcript(entries), { limit: 100 })
+  assert.match(text, /^… \(\d+ earlier left out\)\n/)
+  assert.match(text, /task 49$/)
+  assert.ok(text.length < 140)
+})

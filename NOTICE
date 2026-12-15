@@ -3,3 +3,4 @@ Linxiq
 The DivKit upstream license is preserved in core/shared/vendor/divkit.
 The Remote SDK is distributed separately and carries its own notices.
 The Windows HUD embeds Jarvis UI, Ant Design Icons, React, React DOM and Scheduler. Bundled license texts are included in the packaged HUD page.
+The Agent keeper embeds the Agent Client Protocol TypeScript SDK, and codex-acp is included as published (both Apache-2.0, https://github.com/agentclientprotocol). Their license is included next to them.

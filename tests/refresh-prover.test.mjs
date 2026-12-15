@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { bindDeviceContinuity, createRefreshProver } from '../products/linxiq-computer/device-continuity.js'
+import { OwnerControl } from '../products/linxiq-computer/control.js'
 
 /** A hardware key as deviceKey gives it, with a file where the real one keeps its wrapped key. */
 function fakeKey() {
@@ -62,4 +63,22 @@ test('Windows：钥匙在 TPM 里、这里没有文件，也用它签刷新；TP
   assert.equal(await prove({ serverUrl: 'https://linxiq.cn:20443', deviceId: 'd1', refreshToken: 'r'.repeat(43) }), undefined)
   // The same files on a Mac: no wrapped key file, no signature (as before).
   assert.equal(await createRefreshProver(home, { keyProvider, platform: 'darwin' })({ serverUrl: 'https://linxiq.cn:20443', deviceId: 'd1', refreshToken: 'r'.repeat(43) }), undefined)
+})
+
+test('Windows service install: the key is the service\'s, so an Agent has the running linxiq sign, which signs only a refresh for its own Server', async t => {
+  const service = await mkdtemp(join(tmpdir(), 'linxiq-prover-service-')), person = await mkdtemp(join(tmpdir(), 'linxiq-prover-person-'))
+  t.after(() => Promise.all([service, person].map(home => rm(home, { recursive: true, force: true }))))
+  const name = 'c'.repeat(64), server = 'https://remote.example.test', key = fakeKey(), credential = { serverUrl: server, deviceId: '01a1a1a1-0000-7000-8000-000000000001', refreshToken: 'r'.repeat(43) }
+  await mkdir(join(service, 'device-keys'), { recursive: true })
+  await writeFile(join(service, 'device-keys', 'refresh-keys.json'), JSON.stringify({ [server]: name }))
+  const keyProvider = async home => { assert.equal(home, service, 'only the service reaches the key'); return { protection: 'tpm', publicKey: key.raw, sign: key.sign } }
+  const control = new OwnerControl({ home: service, settings: { server }, runtime: () => null, refreshProof: createRefreshProver(service, { keyProvider, platform: 'win32' }) })
+  // Without the running linxiq (or an older one) it goes unsigned, as before.
+  assert.equal(await createRefreshProver(person, { keyProvider, platform: 'win32' })(credential), undefined)
+  assert.equal(await createRefreshProver(person, { keyProvider, platform: 'win32', through: async () => { throw new Error('Unknown method refreshProof') } })(credential), undefined)
+  const proof = await createRefreshProver(person, { keyProvider, platform: 'win32', through: params => control.handle('refreshProof', params) })(credential)
+  const message = 'linxiq-device-v1.' + createHash('sha256').update(`linxiq-refresh-v1\0${credential.deviceId}\0${credential.refreshToken}\0${proof.at}`).digest('base64url')
+  assert.ok(verify('sha256', Buffer.from(message), { key: key.publicKey, dsaEncoding: 'ieee-p1363' }, Buffer.from(proof.signature, 'base64url')))
+  for (const wrong of [{ serverUrl: 'https://elsewhere.example.test' }, { deviceId: 'x' }, { refreshToken: undefined }, { refreshToken: 'r'.repeat(5000) }])
+    await assert.rejects(control.handle('refreshProof', { ...credential, ...wrong }), /Not a sign-in/)
 })

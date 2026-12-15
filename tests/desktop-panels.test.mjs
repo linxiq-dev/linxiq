@@ -110,3 +110,56 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
       await rm(home, { recursive: true, force: true })
     }
   })
+
+test('软件更新：窗口的按钮让后台去检查、去更新，下载时窗口跟着看到进度；实验版没有这个操作',
+  { skip: process.platform === 'win32' && 'the desktop fixture uses a POSIX shebang' }, async () => {
+    const home = await mkdtemp(join(tmpdir(), 'linxiq-update-window-'))
+    const binary = join(home, 'viewer'), journal = join(home, 'seen')
+    const prior = process.env.LINXIQ_VIEW_BIN
+    // A window that asks to look, then to update, then something that is no update action; it writes down what it is told.
+    await writeFile(binary, `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs')
+const send = value => console.log(JSON.stringify(value))
+const ask = ['look', 'now', 'other']
+let asked = 0
+send({type:'ready'})
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const m = JSON.parse(line)
+  if (m.type === 'state') appendFileSync(${JSON.stringify(journal)}, JSON.stringify(m.status.update ?? null) + '\\n')
+  if (m.type === 'result') appendFileSync(${JSON.stringify(journal)}, JSON.stringify({ result: m.action, error: m.error }) + '\\n')
+  if ((m.type === 'focus' || m.type === 'result') && asked < ask.length) send({type:'action', id: ++asked, action:'update', key: ask[asked - 1]})
+})
+`, { mode: 0o700 })
+    process.env.LINXIQ_VIEW_BIN = binary
+    const run = async lab => {
+      await writeFile(journal, '')
+      let update = { state: 'current' }
+      const calls = []
+      const desktop = createDesktopWindow({
+        home, service: false, lab, viewer: { peers: async () => [] },
+        control: { status: () => ({ configured: false, update }), handle: async (method, params) => {
+          calls.push([method, params])
+          if (params.look) { update = { state: 'available', version: '2.0.0' }; return update }
+          for (const received of [30, 60]) { update = { state: 'downloading', version: '2.0.0', received, total: 90 }; await delay(600) }
+          update = { state: 'installing', version: '2.0.0' }
+        } },
+      })
+      await desktop.show('about')
+      for (let i = 0; i < 60 && !(await readFile(journal, 'utf8')).includes(lab ? 'error' : 'installing'); i++) await delay(50)
+      desktop.close()
+      return { calls, seen: (await readFile(journal, 'utf8')).trim().split('\n').map(line => JSON.parse(line)) }
+    }
+    try {
+      const { calls, seen } = await run(false)
+      assert.deepEqual(calls, [['askUpdate', { look: true, interrupt: false }], ['askUpdate', { look: false, interrupt: false }]])
+      assert.deepEqual(seen.filter(item => item?.state).map(item => [item.state, item.received]).filter((item, i, all) => i === 0 || String(item) !== String(all[i - 1])),
+        [['current', undefined], ['available', undefined], ['downloading', 30], ['downloading', 60], ['installing', undefined]])
+      assert.ok(seen.some(item => item?.result === 'update' && /未知的更新操作/.test(item.error)))
+      const lab = await run(true)
+      assert.deepEqual(lab.calls, [])
+    } finally {
+      if (prior === undefined) delete process.env.LINXIQ_VIEW_BIN
+      else process.env.LINXIQ_VIEW_BIN = prior
+      await rm(home, { recursive: true, force: true })
+    }
+  })

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
-import { agentContext, manualConfig, refreshSkills, removeAgent, scanAgents, setupAgent, setupShared } from '../products/linxiq-computer/agent-setup.js'
+import { agentContext, manualConfig, nativeMcp, refreshSkills, removeAgent, scanAgents, setupAgent, setupShared } from '../products/linxiq-computer/agent-setup.js'
 import { agentFromClient, agentLabel, agentSlug } from '../products/linxiq-computer/agent-names.js'
 
 const skillSource = resolve('products/linxiq-computer/agent-skill/linxiq')
@@ -118,4 +118,25 @@ test('an Agent is named after its MCP clientInfo; known Agents keep the sign-ins
   assert.equal(agentSlug('x'.repeat(40)), 'x'.repeat(32))
   assert.equal(agentLabel('antigravity'), 'Antigravity')
   assert.equal(agentLabel('test-agent'), 'test-agent')
+})
+
+test('where linxiq is installed with linxiq-mcp, Agents run that, and an entry from before is shown as one to update', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'linxiq-native-mcp-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const windows = join(dir, 'linxiq'), mac = join(dir, 'linxiq.app', 'Contents')
+  for (const folder of [windows, join(mac, 'Resources'), join(mac, 'MacOS'), join(dir, '.codex')]) mkdirSync(folder, { recursive: true })
+  const script = join(windows, 'linxiq.mjs'), program = join(windows, 'linxiq-mcp.exe')
+  assert.equal(nativeMcp(script, 'win32'), undefined)
+  assert.equal(nativeMcp(script, 'linux'), undefined)
+  const context = () => agentContext({ home: dir, platform: 'win32', env: { APPDATA: dir }, execPath: join(windows, 'node', 'node.exe'), script, skillSource })
+  setupAgent(context(), 'codex', { skills: false })
+  const config = () => readFileSync(join(dir, '.codex', 'config.toml'), 'utf8')
+  assert.match(config(), /"mcp","--as","codex"/)
+  writeFileSync(program, '')
+  assert.equal(scanAgents(context()).agents.find(agent => agent.id === 'codex').mcp.state, 'stale')
+  setupAgent(context(), 'codex', { skills: false })
+  assert.ok(config().includes(`command = ${JSON.stringify(program)}`))
+  assert.match(config(), /args = \["--as","codex"\]/)
+  writeFileSync(join(mac, 'MacOS', 'linxiq-mcp'), '')
+  assert.equal(nativeMcp(join(mac, 'Resources', 'linxiq.mjs'), 'darwin'), join(mac, 'MacOS', 'linxiq-mcp'))
 })

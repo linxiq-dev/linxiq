@@ -1,0 +1,149 @@
+/**
+ * linxiq's side of the Agents it runs here (keeper.js): it starts the keeper's process, passes on what a commander asks,
+ * and keeps the rules of this computer:
+ *
+ *   limit      how far an Agent run here may go on its own at most (settings.agentRuntime.limit, the access levels of
+ *              catalog.js; 'edit' until the person sets another)
+ *   approvals  a step an Agent asks about is the person's to allow, asked on the account, by email (confirm.js): once for
+ *              each Agent on this computer, at its first step beyond what it may do; from then on it is not asked again
+ *              (allowed.js). Each step is asked about only where the person wants every command confirmed (`each`) or the
+ *              session was started with access "ask". A no holds for the session, no answer for its turn: one task does
+ *              not send one email after another. A commander can refuse a step, never allow it: `person` never comes
+ *              from a request
+ */
+import { spawn } from 'node:child_process'
+import { hostname } from 'node:os'
+import { ACCESS, accessWithin } from './catalog.js'
+import { failure } from './connection.js'
+import { askKeeper } from './pipe.js'
+
+const ACTIONS = new Set(['agents', 'sessions', 'start', 'send', 'read', 'wait', 'stop', 'close', 'answer'])
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+/** Allowances that last as long as this process (allowed.js keeps them). */
+const memory = () => { const agents = new Set(); return { has: agent => agents.has(agent), add: agent => { agents.add(agent) } } }
+
+/**
+ * @param {{ home: string | (() => string), keeperFile?: string, version: string, limit?: () => string | undefined, confirm?(step: object): Promise<any>,
+ *   allowed?: { has(agent: string): boolean, add(agent: string, how: object): void }, each?: () => boolean, device?: string,
+ *   log?(line: string): void, ask?: typeof askKeeper, launch?(home: string): void }} options
+ *   home: whose Agents they are: in a Windows service install the person's signed in now, and it throws while nobody is
+ */
+export function createAgentRuntime({ home: where, keeperFile, version, limit = () => undefined, confirm, allowed = memory(), each = () => false, device = hostname(), log = () => {}, ask = askKeeper,
+  launch = home => spawn(process.execPath, [keeperFile, home], { detached: true, stdio: 'ignore', windowsHide: true }).unref() }) {
+  const homeNow = typeof where === 'function' ? where : () => where
+  let starting, watching, closed = false
+
+  async function start(home) {
+    // One left by an earlier version of linxiq goes as soon as none of its Agents is at work.
+    const there = await ask(home, 'hello').catch(() => undefined)
+    if (there && (there.version === version || there.busy)) return
+    if (there) { await ask(home, 'quit').catch(() => {}); await pause(500) }
+    launch(home)
+    for (let i = 0; i < 50; i++) {
+      await pause(100)
+      if (await ask(home, 'hello').catch(() => undefined)) return
+    }
+    throw failure('The Agent keeper did not start', 'KEEPER_START')
+  }
+
+  async function call(method, params, signal) {
+    const home = homeNow()
+    try { return await ask(home, method, params, signal) } catch (error) {
+      if (error.code !== 'KEEPER_GONE') throw error
+      await (starting ??= start(home).finally(() => { starting = undefined }))
+      return ask(home, method, params, signal)
+    }
+  }
+
+  /** While an Agent is at work: what it asks goes to the person, each step once. */
+  function watch() {
+    if (watching || closed || !confirm) return
+    const home = homeNow(), held = new Map() // ask id → AbortController of its confirmation
+    watching = (async () => {
+      try {
+        for (;;) {
+          const { asks, busy } = await ask(home, 'asks', { known: [...held.keys()], waitMs: 25_000 })
+          if (closed) return
+          const there = new Set(asks.map(item => item.id))
+          for (const [id, lifetime] of held) if (!there.has(id)) { lifetime.abort(); held.delete(id) }
+          for (const item of asks) if (!held.has(item.id)) {
+            const lifetime = new AbortController()
+            held.set(item.id, lifetime)
+            void decide(home, item, lifetime.signal)
+          }
+          if (!busy) return
+        }
+      } catch (error) { log(`agents: ${error.message}`) } finally {
+        for (const lifetime of held.values()) lifetime.abort()
+        watching = undefined
+      }
+    })()
+  }
+  const asking = new Map()   // agent → { answer, stop, waiting }: the one question about it that is open
+  const declined = new Map() // session → the turn the person gave no answer in, or Infinity once they said no
+  /** May this Agent go on by itself on this computer? One question for all of its steps that wait. */
+  function askOnce({ agent, agentName, title, details, cwd, sessionTitle }, signal) {
+    let open = asking.get(agent)
+    if (!open) {
+      const stop = new AbortController()
+      open = { stop, waiting: 0 }
+      open.answer = confirm({ kind: 'command.each', title: `让 ${agentName} 在 ${device} 上自己运行命令和使用工具`.slice(0, 120), signal: stop.signal,
+        details: ['只问这一次：同意后，它在这台电脑上干活不再逐步问你', '想收回：灵栖的 设置 → Agent 接入', `它现在要做：${title}`, ...details.filter(item => item !== title).slice(0, 2),
+          `目录：${cwd}`, ...(sessionTitle ? [`任务：${sessionTitle}`] : [])] })
+        .then(answer => allowed.add(agent, { name: agentName, by: answer?.by })).finally(() => { if (asking.get(agent) === open) asking.delete(agent) })
+      asking.set(agent, open)
+    }
+    open.waiting++
+    // Every step that waits for it is gone (its turn was stopped): nothing is asked any more.
+    signal.addEventListener('abort', () => { if (!--open.waiting) { open.stop.abort(); if (asking.get(agent) === open) asking.delete(agent) } }, { once: true })
+    return open.answer
+  }
+  async function decide(home, item, signal) {
+    const { id, session, agent, agentName, title, details, cwd, sessionTitle, access, turn = 0 } = item, every = access === 'ask' || each()
+    let refusal, reason
+    if (!every && !allowed.has(agent) && turn <= (declined.get(session) ?? -1)) refusal = 'asked already'
+    else if (every || !allowed.has(agent)) {
+      try {
+        await (every ? confirm({ kind: 'command.each', title: `${agentName} 在 ${device} 请求：${title}`.slice(0, 120), signal,
+          details: [...details, `目录：${cwd}`, ...(sessionTitle ? [`任务：${sessionTitle}`] : [])] }) : askOnce(item, signal))
+      } catch (error) {
+        if (signal.aborted) return
+        refusal = error.message
+        if (!every) declined.set(session, error.refused ? Infinity : turn)
+        else if (!error.refused) reason = `The person did not allow "${title}" (${error.message}). Carry on without it, or say what you need.`
+      }
+    }
+    if (refusal) {
+      log(`agents: ${agentName} may not: ${refusal}`)
+      // Told once, with the question they said no to.
+      if (!every && refusal !== 'asked already') reason = `The person has not let ${agentName} run commands or use tools by itself on this computer. Do what you can without them, then say what is left.`
+    }
+    await ask(home, 'answer', { session, ask: id, decision: refusal ? 'reject' : 'allow', ...(reason ? { reason } : {}), by: allowed.has(agent) && !every ? 'allowed before' : 'person', person: true }).catch(error => log(`agents: ${error.message}`))
+  }
+
+  return {
+    /**
+     * One request: { action, … }. `elsewhere`: from another computer of the account, whose processes are not this one's;
+     * it says itself how many Agents stand behind it (`depth`).
+     */
+    async handle({ action, person, caller, ...params } = {}, signal, { elsewhere = false } = {}) {
+      if (!elsewhere) params.caller = caller
+      if (action === 'depth') return ask(homeNow(), 'depth', params).catch(() => ({ depth: 0 }))
+      if (!ACTIONS.has(action)) throw failure(`Unknown action ${String(action).slice(0, 40)}`, 'INVALID')
+      if (action === 'start') {
+        const most = ACCESS[limit()] ? limit() : 'edit'
+        params.access ??= accessWithin('edit', most) ? 'edit' : most
+        if (!ACCESS[params.access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
+        if (!accessWithin(params.access, most)) throw failure(`On this computer an Agent run by linxiq may have at most "${most}" (${ACCESS[most].name}); the person can change it`, 'ACCESS_LIMIT')
+      }
+      const result = await call(action, params, signal)
+      if (action === 'start' || action === 'send') watch()
+      return action === 'agents' ? { ...result, limit: ACCESS[limit()] ? limit() : 'edit' } : result
+    },
+    /** linxiq started again: the Agents went on meanwhile, and what they asked is taken up. */
+    async resume() { if (await Promise.resolve().then(() => ask(homeNow(), 'hello')).then(({ busy }) => busy > 0, () => false)) watch() },
+    /** Whether an Agent is at work (linxiq then does not update where that would end it). */
+    get working() { return !!watching },
+    close() { closed = true },
+  }
+}

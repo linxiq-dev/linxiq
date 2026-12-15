@@ -195,6 +195,23 @@ asks the person to put a computer's key on a server: linxiq's 部署公钥 windo
 person types the server's password there; it waits up to 3 minutes. Never ask for the password and never pass one. With
 `name`, `ssh <name>` reaches the server from that computer afterwards. Linux and macOS servers.
 
+## link_agent
+
+Another Agent on a computer of the account, started and kept by linxiq there. `{ action: "agents", device? }` — which each
+computer has, and the most `access` allowed there. `{ action: "start", agent, device?, cwd, task, title?, access?, model?,
+effort?, resume?, images? }` — a new session, on this computer unless `device` names another (it needs commands switched
+on there); `cwd` and `images` are paths on that computer, `~` its person's home. A session on another computer is named
+`<computer>/<id>`: give it as it is. The Agent works on when the connection or linxiq there is interrupted; `access`: `read` looks only, `ask` asks the person before every change, `edit` (default) changes files in `cwd`
+and may do the rest once the person allowed that Agent to work by itself on that computer (one email, the first time; they take it back in 设置 → Agent 接入), `full` does everything (only where the person set that). `resume` goes on with an earlier
+conversation of that Agent (`{ action: "sessions", agent, device?, history: true }` lists them; not every Agent does).
+`{ action: "send", session, text, queue? }` → `steered` (into the running turn), `queued` (after it) or `started`.
+`{ action: "wait", session, after?, wait_ms? }` — until its turn ends or it asks something; `after` is the `signal` already
+seen. `{ action: "read", session, since? }` — what it did, in words; `next` is the number for the next read.
+`{ action: "answer", session, ask, values }` answers a question of its own; `{ …, decision: "reject", reason? }` refuses a
+step. `stop` ends the turn, the commands the Agent still runs and what waits after it (the conversation stays), `close` the
+session. An Agent run this way can have others run, and
+those none further.
+
 ## link_feedback
 
 `{ action: "send", kind: "problem" | "suggestion" | "other", title, details?, area? }` — feedback to the team that makes

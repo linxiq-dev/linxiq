@@ -5,7 +5,7 @@
  *   node products/linxiq-computer/agent-cli/build.mjs [--out <dir>]     default .artifacts/linxiq/agent-cli
  *
  * Writes into <dir>:
- *   linxiq-agent/                       linxiq.mjs, preview/, skills/linxiq/, README.md
+ *   linxiq-agent/                       linxiq.mjs, linxiq-agent-keeper.mjs, adapters/, preview/, skills/linxiq/, README.md
  *   linxiq-agent-<version>.tar.gz/.zip  that folder, for the Remote's resource linxiq-agent
  *   install.sh, install.ps1, host.sh    published with them; the Remote serves them at /install/agent.sh|ps1 and
  *                                       /install/host.sh (a Linux server: this runtime as a systemd service) with

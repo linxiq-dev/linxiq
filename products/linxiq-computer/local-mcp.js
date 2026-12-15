@@ -4,6 +4,7 @@
  *
  *   link_devices         the account's devices and the connectors each offers
  *   link_<tool>          a connector tool (computer, command, files; browser) with a `device` argument
+ *   link_agent           another Agent on the person's computer does a piece of work (agent-tool.js)
  *   link_feedback        feedback to the team that makes linxiq, and its answers (feedback-tool.js)
  *
  * A computer's browsers with the linxiq extension are devices here too, named "<computer>/<browser>" (example-pc/Edge):
@@ -29,6 +30,8 @@ import { systemLine } from './system-info.js'
 import { problemsLine } from './problems.js'
 import { SERVICES_TOOL } from './services-tool.js'
 import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
+import { AGENT_TOOL, commandAgent } from './agent-tool.js'
+import { computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
 import { checkLibraryFlow, flowReplayMs, flowStats, suggestFlows } from './flows.js'
 import { importPlaywrightFlow } from './flow-import.js'
 import { exportFlow } from './flow-export.js'
@@ -339,7 +342,7 @@ function writeCatalog(file, catalog) {
   } catch {}
 }
 
-export function serveLocalMcp({ controller, version, preview, jev, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, offerTask, masterName, masterId, authorizeDevice, input = process.stdin, output = process.stdout }) {
+export function serveLocalMcp({ controller, version, preview, jev, caller, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, offerTask, masterName, masterId, authorizeDevice, input = process.stdin, output = process.stdout }) {
   const write = message => output.write(JSON.stringify(message) + '\n')
   const cacheFile = controller.home ? join(controller.home, 'mcp-catalog.json') : null
   let catalog = cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() }, sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0
@@ -581,6 +584,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       ...(controller.flows ? [FLOWS_TOOL] : []),
       ...(controller.secrets ? [SECRETS_TOOL] : []),
       ...(controller.ssh ? [SSH_TOOL] : []),
+      ...(controller.agents || controller.agentsElsewhere ? [AGENT_TOOL] : []),
       ...(controller.feedback ? [FEEDBACK_TOOL] : []),
       ...(controller.pluginEvents ? [PLUGIN_EVENTS_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
@@ -911,6 +915,17 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       // Jev may have been turned on or off here since the tools were listed.
       toolsChanged()
       return { content: [{ type: 'text', text: `${text}${conventionsText}${flowsText}${jev ? `\n${jevLine()}` : ''}` }] }
+    }
+    if (name === AGENT_TOOL.name && (controller.agents || controller.agentsElsewhere)) {
+      const isHere = item => !!masterId && item?.describe?.machineId === masterId
+      return commandAgent(args, { here: controller.agents, elsewhere: controller.agentsElsewhere, by: agentId, as: controller.agentName, command: controller.command, caller, signal,
+        async resolve(wanted) {
+          const computers = async () => (await discover().catch(() => catalog)).devices.filter(item => !item.browser)
+          const { deviceId, name: found } = await computerNamed(wanted, { resolve: controller.resolve, devices: computers })
+          return { deviceId, name: found, here: isHere(catalog.devices.find(item => item.deviceId === deviceId) ?? (await computers()).find(item => item.deviceId === deviceId)) }
+        },
+        computers: async () => (await discover().catch(() => catalog)).devices.filter(item => !item.browser && item.online !== false && item.describe?.capabilities?.includes(RUNS_AGENTS))
+          .map(item => ({ deviceId: item.deviceId, name: item.name, here: isHere(item) })) })
     }
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
     if (name === PLUGIN_EVENTS && controller.pluginEvents) {
@@ -1344,8 +1359,10 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   })
   return new Promise(done => lines.once('close', () => {
     sent = null
-    clearInterval(jevWatch)
-    clearInterval(discoveryWatch)
+    if (jevWatch) clearInterval(jevWatch)
+    if (discoveryWatch) clearInterval(discoveryWatch)
+    // What still runs for it stops: this process may go on for the Agent's other windows (mcp-hub.js).
+    for (const call of calls.values()) call.abort(new Error('The Agent has gone'))
     void farewell().finally(done)
   }))
 }

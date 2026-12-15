@@ -1,4 +1,4 @@
-# Build the linxiq Windows installer natively on Windows (no Docker):
+﻿# Build the linxiq Windows installer natively on Windows (no Docker):
 #
 #   powershell -ExecutionPolicy Bypass -File products\linxiq-computer\windows\build.ps1 [-Runtime <linxiq.mjs>] [-Extension <browser-extension dir>] [-ScreenArchive <dsh-screen-win32-x64.tar.gz>] [-PluginBundle <plugin.lxp>] [-AppLocalCrt]
 #   → .artifacts\linxiq\linxiq-setup-<version>.exe
@@ -80,9 +80,13 @@ if ($pluginFile) {
   New-Item -ItemType Directory -Force $bundledPlugins | Out-Null
   Copy-Item -LiteralPath $pluginFile.FullName -Destination $bundledPlugins
 }
+# The Agents linxiq runs here (agent-runtime/): their keeper, and what an Agent needs to speak ACP.
+$keeper = Join-Path (Split-Path -Parent $Runtime) 'linxiq-agent-keeper.mjs'
+if (-not (Test-Path $keeper)) { throw "No linxiq-agent-keeper.mjs next to $Runtime (products/linxiq-computer/build.mjs writes it)" }
+Copy-Item $keeper $stage
 # Beside the runtime (build.mjs writes them there): the live preview page of an Agent's `linxiq mcp` and the linxiq
 # skill `linxiq agent setup` installs into Agents.
-foreach ($name in 'preview', 'skills') {
+foreach ($name in 'preview', 'skills', 'adapters') {
   $from = Join-Path (Split-Path -Parent $Runtime) $name
   if (-not (Test-Path $from)) { throw "No $name next to $Runtime (products/linxiq-computer/build.mjs writes it)" }
   Copy-Item $from (Join-Path $stage $name) -Recurse -Force
@@ -201,15 +205,15 @@ foreach ($key in $deps.Keys) {
   Set-Item "env:SYSTEM_DEPS_${key}_SEARCH_NATIVE" $libs
 }
 
-# The tray, the remote desktop window, the cards (show_card, WebView2), the desktop pet's window (WebView2; its frames
-# download on demand), the service and dsh-screen (MSVC).
+# The tray, the remote desktop window, the cards (show_card, WebView2), what Agents run as their linxiq MCP server, the
+# desktop pet's window (WebView2; its frames download on demand), the service and dsh-screen (MSVC).
 $env:CARGO_TARGET_DIR = Join-Path $out 'cargo-target-msvc'
-foreach ($crate in (Join-Path $link 'tray'), (Join-Path $link 'view'), (Join-Path $link 'card'), (Join-Path $link 'pet'), (Join-Path $link 'service'), (Join-Path $root 'products\dsh-screen')) {
+foreach ($crate in (Join-Path $link 'tray'), (Join-Path $link 'view'), (Join-Path $link 'card'), (Join-Path $link 'mcp'), (Join-Path $link 'pet'), (Join-Path $link 'service'), (Join-Path $root 'products\dsh-screen')) {
   Step "cargo build ($(Split-Path -Leaf $crate))"
   Push-Location $crate
   try { cmd /c 'cargo build --release --locked 2>&1'; if ($LASTEXITCODE -ne 0) { throw "cargo build failed in $crate" } } finally { Pop-Location }
 }
-Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-tray.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-view.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-card.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-pet.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-service.exe') $stage
+Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-tray.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-view.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-card.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-mcp.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-pet.exe'), (Join-Path $env:CARGO_TARGET_DIR 'release\linxiq-service.exe') $stage
 Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\dsh-screen.exe') (Join-Path $screen 'dsh-screen.exe') -Force
 
 # The installer.
