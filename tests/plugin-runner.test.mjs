@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -196,7 +196,8 @@ test('MCP tools respect the signed manifest, approval, metadata and private chil
   const { structuredContent } = await runner.call('fake_write', {}, { approved: true, caller: 'controller-1', requestId: 'req-1' })
   assert.deepEqual(structuredContent, {
     meta: { 'linxiq.com/caller': 'controller-1', 'linxiq.com/approved': true, 'linxiq.com/requestId': 'req-1' },
-    config: { fake: true }, hostSecret: null, cwd: runner.home,
+    // The child's working folder as the system names it (a Mac's /var is /private/var).
+    config: { fake: true }, hostSecret: null, cwd: realpathSync(runner.home),
   })
 })
 

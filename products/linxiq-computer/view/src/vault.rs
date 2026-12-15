@@ -21,6 +21,7 @@ pub struct Vault {
     secret_name: String,
     secret_kind: usize,
     secret_value: String,
+    secret_fields: std::collections::BTreeMap<String, String>,
     secret_hosts: String,
     secret_command: bool,
     secret_note: String,
@@ -38,7 +39,19 @@ pub struct Vault {
     close_ready: bool,
 }
 
-const KINDS: [(&str, &str); 6] = [("api-key", "API key"), ("token", "令牌"), ("password", "密码"), ("database", "数据库密码"), ("private-key", "私钥"), ("other", "其它")];
+const KINDS: [(&str, &str); 11] = [("api-key", "API key"), ("token", "令牌"), ("password", "密码"), ("database", "数据库密码"),
+    ("private-key", "私钥"), ("other", "其它"), ("website-login", "网站登录"), ("payment-card", "支付卡"),
+    ("payment-password", "支付密码"), ("personal-info", "个人信息"), ("proxy", "代理")];
+
+fn browser_secret_fields(kind: &str) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        "website-login" | "proxy" => &[("username", "用户名"), ("password", "密码")],
+        "payment-card" => &[("number", "卡号"), ("expiry", "有效期"), ("holder", "持卡人"), ("securityCode", "安全码")],
+        "payment-password" => &[("password", "支付密码")],
+        "personal-info" => &[("address", "地址"), ("phone", "手机号"), ("nationalId", "证件号")],
+        _ => &[],
+    }
+}
 
 impl Vault {
     pub fn line(&mut self, message: Value) {
@@ -48,7 +61,9 @@ impl Vault {
                 self.password.clear(); self.code.clear(); self.export_password.clear(); self.export_again.clear(); self.export_account.clear();
                 self.passkey_password.clear(); self.approve_password.clear(); self.close_password.clear(); self.close_ready = false;
                 if self.secret_value.is_empty() || message["notice"].as_str().is_some_and(|text| text.starts_with("已保存")) {
-                    self.secret_name.clear(); self.secret_value.clear(); self.secret_hosts.clear(); self.secret_note.clear(); self.secret_command = false;
+                    if self.secret_fields.values().all(String::is_empty) || message["notice"].as_str().is_some_and(|text| text.starts_with("已保存")) {
+                        self.secret_name.clear(); self.secret_value.clear(); self.secret_fields.clear(); self.secret_hosts.clear(); self.secret_note.clear(); self.secret_command = false;
+                    }
                 }
             }
             if !message["rescueCode"].is_string() { self.copied = false; }
@@ -257,22 +272,35 @@ impl Vault {
                             });
                         }
                         divider(ui);
+                        let previous_kind = self.secret_kind;
                         line(ui, 40.0, |ui| {
                             panel::field(ui, &mut self.secret_name, "名称，比如 openai", 170.0, false, !busy);
                             egui::ComboBox::new("secret_kind", "类别").selected_text(KINDS[self.secret_kind].1).show_ui(ui, |ui| {
                                 for (index, (_, label)) in KINDS.iter().enumerate() { ui.selectable_value(&mut self.secret_kind, index, *label); }
                             });
-                            panel::field(ui, &mut self.secret_value, "值（粘贴进来）", 260.0, true, !busy);
+                            if browser_secret_fields(KINDS[self.secret_kind].0).is_empty() {
+                                panel::field(ui, &mut self.secret_value, "值（粘贴进来）", 260.0, true, !busy);
+                            }
                         });
+                        if previous_kind != self.secret_kind { self.secret_fields.clear(); self.secret_value.clear(); self.secret_command = false; }
+                        let fields = browser_secret_fields(KINDS[self.secret_kind].0);
+                        for (key, label) in fields {
+                            line(ui, 36.0, |ui| {
+                                ui.label(*label);
+                                panel::field(ui, self.secret_fields.entry((*key).into()).or_default(), label, 260.0, true, !busy);
+                            });
+                        }
                         line(ui, 40.0, |ui| {
-                            panel::field(ui, &mut self.secret_hosts, "可以发给的网站，比如 api.openai.com", 300.0, false, !busy);
-                            ui.checkbox(&mut self.secret_command, "也允许在命令里用（命令能看到它）");
+                            panel::field(ui, &mut self.secret_hosts, "允许的网站，比如 shop.example.test", 300.0, false, !busy);
+                            if fields.is_empty() { ui.checkbox(&mut self.secret_command, "也允许在命令里用（命令能看到它）"); }
                         });
                         line(ui, 40.0, |ui| {
                             panel::field(ui, &mut self.secret_note, "备注（可不填）", 300.0, false, !busy);
-                            let ready = !self.secret_name.trim().is_empty() && !self.secret_value.is_empty() && (!self.secret_hosts.trim().is_empty() || self.secret_command);
+                            let entered = self.secret_fields.iter().filter(|(_, value)| !value.is_empty()).collect::<std::collections::BTreeMap<_, _>>();
+                            let has_value = if fields.is_empty() { !self.secret_value.is_empty() } else { !entered.is_empty() };
+                            let ready = !self.secret_name.trim().is_empty() && has_value && (!self.secret_hosts.trim().is_empty() || self.secret_command);
                             if panel::device_action(ui, Icon::Check, "保存秘密", ActionTone::Primary, !busy && ready).clicked() {
-                                send = Some(json!({ "type": "secretSave", "name": self.secret_name.trim(), "kind": KINDS[self.secret_kind].0, "value": self.secret_value,
+                                send = Some(json!({ "type": "secretSave", "name": self.secret_name.trim(), "kind": KINDS[self.secret_kind].0, "value": self.secret_value, "fields": entered,
                                     "hosts": self.secret_hosts, "command": self.secret_command, "note": self.secret_note.trim() }));
                             }
                         });
@@ -344,7 +372,13 @@ impl Vault {
                                 if index > 0 { divider(ui); }
                                 line(ui, 28.0, |ui| {
                                     let when = use_["at"].as_u64().map(crate::manage::ago).unwrap_or_default();
-                                    let what = if use_["mode"] == "run" { format!("命令：{}", use_["command"].as_str().unwrap_or("")) } else { format!("请求 {}", use_["host"].as_str().unwrap_or("")) };
+                                    let host = use_["host"].as_str().unwrap_or("");
+                                    let what = match use_["mode"].as_str() {
+                                        Some("run") => format!("命令：{}", use_["command"].as_str().unwrap_or("")),
+                                        Some("payment") => format!("付款代填 {} · {host}", use_["amount"].as_str().unwrap_or("")),
+                                        Some("fill") => format!("代填 {host}"),
+                                        _ => format!("请求 {host}"),
+                                    };
                                     ui.label(RichText::new(format!("{} · {}", use_["agent"].as_str().unwrap_or(""), use_["name"].as_str().unwrap_or(""))).color(colors.ink));
                                     ui.label(RichText::new(format!("{} · 在 {} · {}", what, use_["device"].as_str().unwrap_or(""), when)).weak().size(12.0));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

@@ -24,6 +24,8 @@ function render(status) {
 
 /** The tabs an assistant operates, each with the person's buttons (接管, 交还给 AI, 结束远控). */
 function renderOps(ops) {
+  const editing = document.activeElement?.dataset.handoffCode
+  if (editing && ops.some(op => op.request?.id === editing)) return
   $('ops').replaceChildren(...ops.map(op => {
     const item = document.createElement('div')
     item.className = `op${op.attention ? ' attention' : ''}`
@@ -33,6 +35,30 @@ function renderOps(ops) {
       const line = document.createElement('div'); line.className = name; line.textContent = text; item.append(line)
     }
     const buttons = document.createElement('div'); buttons.className = 'buttons'
+    if (op.request) {
+      let field
+      if (op.request.needsCode) {
+        field = document.createElement('input')
+        field.type = 'password'; field.autocomplete = 'off'; field.maxLength = 32
+        field.placeholder = '验证码'; field.setAttribute('aria-label', '验证码'); field.dataset.handoffCode = op.request.id
+        item.append(field)
+      }
+      const answer = (label, action, fill = false) => {
+        const button = document.createElement('button')
+        button.textContent = label
+        button.addEventListener('click', async () => {
+          button.disabled = true
+          const value = fill ? field.value : undefined
+          if (field) field.value = ''
+          try { await ask({ type: 'answer-person', session: op.session, id: op.request.id, action, value }); await refresh() }
+          catch (error) { $('error').textContent = error.message; button.disabled = false }
+        })
+        buttons.append(button)
+      }
+      if (field) answer('填写并继续', 'done', true)
+      answer('做完了', 'done')
+      answer('不做了', 'cancel')
+    }
     for (const action of op.buttons ?? []) {
       const button = document.createElement('button')
       button.textContent = action.label; button.disabled = !action.enabled; button.style.background = action.color
@@ -53,9 +79,22 @@ async function refresh() {
     const status = await ask({ type: 'status' })
     render(status)
     renderOps(status.connected ? await ask({ type: 'operated' }) : [])
+    renderRecording(await ask({ type: 'recording' }))
     $('error').textContent = ''
   } catch (error) { $('error').textContent = error.message }
 }
+let recordingActive = false
+function renderRecording(state) {
+  recordingActive = state.active
+  $('record').textContent = state.active ? '结束录制' : '录制此标签页'
+  $('record-state').textContent = state.active ? `已录 ${state.steps} 步` : state.latest ? `草稿已就绪 · ${state.latest.steps} 步` : ''
+}
+$('record').addEventListener('click', async () => {
+  $('record').disabled = true
+  try { renderRecording(await ask({ type: 'recording', action: recordingActive ? 'stop' : 'start' })) }
+  catch (error) { $('error').textContent = error.message }
+  finally { $('record').disabled = false }
+})
 $('reconnect').addEventListener('click', async () => { try { render(await ask({ type: 'reconnect' })) } catch (error) { $('error').textContent = error.message } })
 
 // Where the group's tabs open (tabs.js reads it when a session opens a tab).

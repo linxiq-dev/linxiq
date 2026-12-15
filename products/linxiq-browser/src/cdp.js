@@ -83,6 +83,12 @@ chrome.tabs.onRemoved.addListener(tabId => { dialogs.delete(tabId); problems.del
 /** The page's own dialog open in the tab now, if the debugger saw it open. */
 export const pendingDialog = tabId => dialogs.get(tabId)
 
+export function watchDebuggerEvent(tabId, method, fn) {
+  const listener = (id, event, params) => { if (id === tabId && event === method) fn(params) }
+  listeners.add(listener)
+  return () => listeners.delete(listener)
+}
+
 /** The next debugger event `method` of the tab within `ms` (its params), or undefined. Start waiting before acting. */
 export function nextEvent(tabId, method, ms) {
   let listener, timer

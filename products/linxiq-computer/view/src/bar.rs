@@ -227,6 +227,10 @@ impl Screen {
         }
         self.notes(ctx, below, shown > 0.5);
         if self.assistance.is_object() { self.assistance_card(ctx) }
+        if self.verification.visible() {
+            egui::Window::new("本人确认").collapsible(false).resizable(false).default_width(340.0)
+                .show(ctx, |ui| self.verification.draw(ui));
+        }
         self.panels(ctx);
         self.confirmation(ctx);
     }

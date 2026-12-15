@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { RESTART_FOR_UPDATE, createLinuxUpdater, createMacUpdater, relaunchPlan, siteRelease } from '../products/linxiq-computer/self-update.js'
 import { createAutoUpdate } from '../products/linxiq-computer/update.js'
+import { testReleaseKey } from './release-test-key.mjs'
 
 const BASE = 'https://linxiq.cn:20443'
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -209,11 +210,20 @@ test('自动更新（Mac、Linux）：首页有新版本就下载、按 SHA-256 
   const bytes = Buffer.from('the new package')
   const site = { downloads: { agent: [{ version: '0.10.22-rc.30', file: 'linxiq-agent-0.10.22-rc.30.tar.gz', sha256: sha(bytes), url: '/api/v1/resources/linxiq-agent/0.10.22-rc.30/linxiq-agent-0.10.22-rc.30.tar.gz' }] } }
   const fetched = []
-  const fetch = async url => { fetched.push(new URL(String(url)).pathname); return String(url).endsWith('/api/v1/site') ? Response.json(site) : new Response(bytes) }
+  // The package's SHA256SUMS beside it, signed with a release key (here one made for the test).
+  const key = testReleaseKey()
+  const sums = () => `${site.downloads.agent[0].sha256}  ${site.downloads.agent[0].file}\n`
+  const fetch = async url => {
+    fetched.push(new URL(String(url)).pathname)
+    if (String(url).endsWith('/api/v1/site')) return Response.json(site)
+    if (String(url).endsWith('/SHA256SUMS')) return new Response(sums())
+    if (String(url).endsWith('/SHA256SUMS.sig')) return new Response(key.signDetached(sums()))
+    return new Response(bytes)
+  }
   const done = { prepared: [], installed: [], restarted: 0 }
   const updater = { kind: 'agent', blocked: () => undefined, prepare: async file => { done.prepared.push(readFileSync(file, 'utf8')); return 'staged' }, install: staged => done.installed.push(staged) }
   let busy = true
-  const auto = createAutoUpdate({ home: dir, version: '0.10.22-rc.29', server: () => BASE, platform: 'linux', fetch, updater, busy: () => busy, restart: () => { done.restarted++ } })
+  const auto = createAutoUpdate({ home: dir, version: '0.10.22-rc.29', server: () => BASE, platform: 'linux', fetch, updater, busy: () => busy, restart: () => { done.restarted++ }, releaseKeys: key.keys })
   t.after(() => auto.stop())
   assert.equal((await auto.check()).state, 'waiting')
   assert.deepEqual(done.prepared, ['the new package']); assert.deepEqual(done.installed, [])
@@ -228,4 +238,32 @@ test('自动更新（Mac、Linux）：首页有新版本就下载、按 SHA-256 
   // Up to date, and a root install left to its timer.
   assert.equal((await createAutoUpdate({ home: dir, version: '0.10.22-rc.40', server: () => BASE, platform: 'linux', fetch, updater }).check()).state, 'current')
   assert.equal((await createAutoUpdate({ home: dir, version: '0.10.22-rc.29', server: () => BASE, platform: 'linux', fetch, updater: { ...updater, blocked: () => 'managed' } }).check()).state, 'managed')
+})
+
+test('自动更新（Linux）：Agent 包旁边的 SHA256SUMS 要有发布签名、并列着首页给的 SHA-256，否则不下载、不装', async t => {
+  const dir = scratch(t)
+  const bytes = Buffer.from('the new package'), file = 'linxiq-agent-0.10.23.tar.gz'
+  const site = { downloads: { agent: [{ version: '0.10.23', file, sha256: sha(bytes), url: `/api/v1/resources/linxiq-agent/0.10.23/${file}` }] } }
+  const ours = testReleaseKey(), theirs = testReleaseKey()
+  const listing = `${sha(bytes)}  ${file}\n`
+  for (const [id, sums, sig, error] of [
+    ['no signature', listing, null, /签名不对/],
+    ['signed by another key', listing, theirs.signDetached(listing), /签名不对/],
+    ['altered after signing', `${'e'.repeat(64)}  ${file}\n`, ours.signDetached(listing), /签名不对/],
+    ['signed, but not this package', `${'e'.repeat(64)}  ${file}\n`, ours.signDetached(`${'e'.repeat(64)}  ${file}\n`), /对不上/],
+  ]) {
+    const fetched = []
+    const fetch = async url => {
+      const path = new URL(String(url)).pathname
+      fetched.push(path)
+      if (path === '/api/v1/site') return Response.json(site)
+      if (path.endsWith('/SHA256SUMS')) return new Response(sums)
+      if (path.endsWith('/SHA256SUMS.sig')) return sig === null ? new Response('', { status: 404 }) : new Response(sig)
+      return new Response(bytes)
+    }
+    const updater = { kind: 'agent', blocked: () => undefined, prepare: async () => assert.fail('nothing prepared'), install: () => assert.fail('nothing installed') }
+    const status = await createAutoUpdate({ home: dir, version: '0.10.22', server: () => BASE, platform: 'linux', fetch, updater, releaseKeys: ours.keys }).check()
+    assert.equal(status.state, 'error', id); assert.match(status.error, error, id)
+    assert.ok(!fetched.some(path => path.endsWith('.tar.gz')), `${id}: the package is not downloaded`)
+  }
 })

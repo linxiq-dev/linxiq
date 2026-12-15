@@ -13,12 +13,19 @@ import { allTabs, bindSession, closeSession, listTabs, loaded, navigatedSince, o
 import * as page from './page.js'
 import { paceFor } from './human.js'
 import { isAgentBrowser } from './link.js'
-import { bindParams, checkFlow, checkTarget, describeStep, onSites, pickTarget, rankTargets } from './flow.js'
+import { bindParams, checkFlow, checkTarget, describeExpect, describeStep, EXPECT_MS, onSites, pickTarget, rankTargets } from './flow.js'
+import { protectedPage, ruleOf } from './protected.js'
 import { withDebugger, pendingDialog, DialogUnseen, problemsSince } from './cdp.js'
 import * as downloads from './downloads.js'
 import { screens, screenOf, TARGET } from './screen.js'
+import { askPerson, handoffFor } from './handoff.js'
+import { fillFromVault, MASKED, protectTab, sensitiveTab } from './vault-fill.js'
+import { isRecordingTab, recordedDraft } from './recording.js'
+import { flowPageScript } from './flow-page-script.js'
+import { FLOW_CONTROLS, collectRows, runControl } from './flow-controls.js'
+import { paymentOrSensitiveDocument } from './flow-script.js'
 
-export const ACTIONS = ['open', 'snapshot', 'find', 'click', 'drag', 'fill', 'form', 'evaluate', 'text', 'value', 'press', 'scroll', 'wait', 'steps', 'flow', 'upload', 'dialog', 'downloads', 'window', 'back', 'forward', 'reload', 'tabs', 'switch', 'screenshot', 'close', 'control', 'handoff', 'tools']
+export const ACTIONS = ['open', 'snapshot', 'find', 'click', 'drag', 'fill', 'form', 'evaluate', 'text', 'value', 'press', 'scroll', 'wait', 'steps', 'flow', 'upload', 'dialog', 'downloads', 'window', 'back', 'forward', 'reload', 'tabs', 'switch', 'screenshot', 'close', 'control', 'handoff', 'signin', 'recording', 'tools']
 export const STEP_ACTIONS = ['open', 'click', 'drag', 'fill', 'form', 'desktop', 'type', 'press', 'focus', 'selectText', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'back', 'forward', 'reload', 'snapshot', 'text', 'value', 'find']
 const OBSERVES = new Set(['open', 'click', 'press', 'back', 'forward', 'reload'])
 const MAX_STEPS = 20
@@ -33,6 +40,8 @@ const INPUT_PROPERTIES = {
   values: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 100, description: '原生多选列表的完整选项集合。' },
   amount: { type: 'number', exclusiveMinimum: 0, maximum: 100000, description: '滚动的 CSS 像素数。带 ref 时只滚动对应控件。' },
 }
+const TARGET_INPUT = { type: 'object', additionalProperties: false,
+  properties: { role: { type: 'string' }, name: { type: 'string' }, text: { type: 'string' }, nth: { type: 'integer', minimum: 1, maximum: 20 }, exact: { type: 'boolean' } } }
 
 export const DESCRIPTION = [
   'Operate this browser (the user\'s own, with their sign-ins) through the linxiq extension. Every call names a session (a short label such as work); a session is one tab in your own linxiq tab group (titled with your name; other Agents on this computer have theirs, and a session name another Agent uses is refused: pick a name of your task). open starts it with a URL. Only your group\'s tabs are operated; the person\'s other tabs can be read, never acted on: tabs with all true lists every tab of the browser, and text with a tabId reads that tab\'s page without switching to it (an asleep tab has no page loaded: report its title and address).',
@@ -59,10 +68,15 @@ export const SCHEMA = {
       properties: { role: { type: 'string' }, name: { type: 'string' }, text: { type: 'string' }, nth: { type: 'integer', minimum: 1, maximum: 20 }, exact: { type: 'boolean' } } },
     desktop: { type: 'array', minItems: 1, maxItems: 20, description: 'For a desktop step of steps: input to this browser\'s own window through the desktop tool of its computer, for what the page cannot reach (a dialog the page opened while unwatched, the browser\'s own prompt or download panel, a system file dialog): [{ tool, args }], tool one of click, double_click, right_click, set_value, type_text, press_key, hotkey, scroll, drag; args name a control by { role, name } (or element_token from link_computer); the window is filled in. Needs the desktop of that computer; the page\'s steps before and after it run as usual.',
       items: { type: 'object', required: ['tool'], properties: { tool: { type: 'string' }, args: { type: 'object' } } } },
-    code: { type: 'string', maxLength: 20000, description: 'For evaluate: JavaScript, the body of an async function run in the page; return gives the result (anything JSON can hold).' },
+    code: { description: 'For evaluate: JavaScript. For handoff: give only { target }, the field the person can fill.',
+      anyOf: [{ type: 'string', maxLength: 20000 }, { type: 'object', required: ['target'], additionalProperties: false, properties: { target: TARGET_INPUT } }] },
     world: { type: 'string', enum: ['isolated', 'page'], description: 'For evaluate: isolated (default) runs it in a world of its own: it reads and changes the page\'s document but not the page\'s own scripts and variables; page runs it in the page\'s own world, in an Agent browser only.' },
     fields: { type: 'object', description: 'For form: each field by its label, and its value: text for a text field, an option for a list, true or false for a checkbox or switch, true for a radio button. At most 30.' },
-    text: { type: 'string', description: 'Text for fill and type; for select, the option; for selectText, the text to highlight; for dialog, the answer to a prompt.' },
+    text: { description: 'Text, or for fill a vault reference { secret, field }.',
+      anyOf: [{ type: 'string' }, { type: 'object', additionalProperties: false, required: ['secret', 'field'],
+        properties: { secret: { type: 'string' }, field: { type: 'string' } } }] },
+    checkout: { type: 'object', description: 'For payment vault fill: targets for the order summary and amount including the currency.',
+      additionalProperties: false, required: ['amount', 'summary'], properties: { amount: TARGET_INPUT, summary: TARGET_INPUT } },
     pace: { type: 'string', enum: page.PACES, description: 'How input is made: human moves, presses, types and scrolls as a person does, so sites watching for bots take it for one; fast is instant. Unset: fast on this computer and the local network, human on any other site. Set fast for a site you know does not watch (an internal tool, a page you made), human to be careful anywhere. A step may set its own; it takes the call\'s otherwise.' },
     perKey: { type: 'boolean', description: 'For fill and type: one key at a time with a key event for each character (at most 1000), for fields that check every character, such as a code split into one box per digit; slower.' },
     clickCount: { type: 'integer', minimum: 1, maximum: 3, description: 'For click: 2 double-clicks, 3 triple-clicks (selects a paragraph). Default 1.' },
@@ -86,7 +100,9 @@ export const SCHEMA = {
     observe: { type: 'boolean', description: 'false: do not look at the page after the action.' },
     fullSnapshot: { type: 'boolean', description: 'true: after the action, list the whole page even when only part of it changed.' },
     reason: { type: 'string', description: 'For handoff: what the person should do.' },
-    flow: { type: 'object', description: 'For flow: the flow (link_flows gives it): { name, sites, params?, steps }.' },
+    site: { type: 'string', description: 'For signin: website origin of an Agent browser sign-in to borrow.' },
+    from: { type: 'string', description: 'For signin: optional personal browser on this computer.' },
+    flow: { type: 'object', description: 'For flow: { name, sites, guide?, params?, steps? }. Run an approved flow with link_flows for steps requiring confirmation.' },
     params: { type: 'object', additionalProperties: { type: 'string' }, description: 'For flow: a value for each of its params.' },
     steps: { type: 'array', maxItems: MAX_STEPS, description: `For steps: up to ${MAX_STEPS} actions, each { action, ... } with action ${STEP_ACTIONS.join(', ')} and the fields that action takes; type appends text, select chooses list options (text, or values for a multi-select list), selectText highlights text in a field (omit text to select all), hover moves the mouse over ref, focus focuses it, and check and uncheck set a checkbox.` },
   },
@@ -213,7 +229,7 @@ async function act(session, step, reads) {
   }
   if (action === 'desktop') throw new Error('A desktop step is run by linxiq on this browser\'s computer, which does not do it yet: update linxiq there, or use link_computer with the window of this session (window)')
   if (action === 'form') {
-    reads.push({ action, fields: await fillForm(session, id, step.fields, pace, targetWait(step)) })
+    reads.push({ action, fields: await fillForm(session, id, step.fields, pace, targetWait(step), step.flowCheck) })
     return { tabId: id }
   }
   // The element: by its ref, or by its role and label (target), looked for until the page shows it.
@@ -227,6 +243,11 @@ async function act(session, step, reads) {
     toRef = (await locate(session, checkTarget(step.toTarget, 'toTarget'), action, targetWait(step))).ref
   }
   const run = async (ref, toRef) => {
+    if (step.flowCheck) {
+      await step.flowCheck(id, ref, ['fill', 'type', 'value'].includes(action))
+      if (action === 'press') await step.flowCheck(id, undefined, true)
+      if (toRef) await step.flowCheck(id, toRef, false)
+    }
     switch (action) {
       case 'click': { const done = await page.click(id, ref, { clickCount: step.clickCount, button: step.button, pace }); if (done.note) reads.push({ action, ref, note: done.note }); break }
       case 'drag': await page.drag(id, ref, toRef, { pace }); break
@@ -239,7 +260,9 @@ async function act(session, step, reads) {
         reads.push({ action, ref, selected: await page.select(id, ref, step.values ?? step.text) })
         break
       }
-      case 'press': await page.key(id, step.key, { pace }); break
+      case 'press':
+        if (!step.flowCheck) await page.flowInput(id, undefined, () => {}, true)
+        await page.key(id, step.key, { pace }); break
       case 'focus': await page.focus(id, ref); break
       case 'selectText': await page.selectText(id, ref, step.text === undefined ? undefined : String(step.text)); break
       case 'scroll': reads.push({ action, ref, position: await page.scroll(id, step.direction, { ref, amount: step.amount, pace }) }); break
@@ -258,7 +281,7 @@ async function act(session, step, reads) {
   try { await run(ref, toRef) }
   catch (error) {
     // A ref the page redrew (a list re-rendered, a dialog built again): the same control again, by its role and label.
-    const again = ref && /^Unknown reference/.test(String(error?.message)) ? await refound(session, id, ref) : undefined
+    const again = !step.flowIrreversible && ref && /^Unknown reference/.test(String(error?.message)) ? await refound(session, id, ref) : undefined
     if (!again) throw error
     reads.push({ action, note: `${ref} had ended (the page drew that control again): used ${again.ref}, the ${again.role} "${again.name}"` })
     await run(again.ref, toRef)
@@ -293,6 +316,7 @@ const MAX_CHANGES = 60, MAX_TEXT = 20
  * lines of text that came or went (a message such as 提交成功 is text, not a control), or a note that nothing changed.
  */
 async function look(session, tabId, args = {}) {
+  if (await sensitiveTab(tabId)) return { snapshot: MASKED }
   if (pendingDialog(tabId)) return { snapshot: '(the page shows a dialog of its own and waits for an answer: dialog)' }
   try {
     const before = shown.get(session)
@@ -333,6 +357,11 @@ const unseenBody = page => ({ success: false, dialog: { type: 'unknown', unseen:
 async function aftermath(result, session, start) {
   const tab = await sessionTab(session).catch(() => undefined)
   if (!tab) return result
+  if (await sensitiveTab(tab.id)) {
+    const body = JSON.parse(result.text)
+    if (body.flow) return result
+    return json({ success: body.success, redacted: true, ...(body.note?.startsWith('已填（来自保险箱') ? { note: body.note } : {}), snapshot: MASKED })
+  }
   const dialog = pendingDialog(tab.id)
   const started = await downloads.startedBy(session, start, tab.url)
   // While a dialog holds the page its scripts do not answer: its errors wait.
@@ -365,11 +394,32 @@ const withNotes = (result, session) => {
  * shared arbitration (screen.js): writes run one at a time and are refused while a person holds the
  * session's tab from a view; reads always run. control and handoff are the arbitration's own.
  */
-export async function runTool(args = {}, label = args.action) {
+export async function runTool(args = {}, label = args.action, context = {}) {
   const session = String(args.session ?? '')
   if (!/^[A-Za-z0-9_.-]{1,64}$/.test(session)) throw new Error('session must be 1–64 letters, digits, _ . or -')
+  if (args.action === 'flow' && args.flow?.guide && !args.flow.steps?.length) return runFlow(session, args, context)
   const screen = screenOf(session)
-  if (args.action === 'control' || args.action === 'handoff') return json({ success: true, screen, ...await screens.tool(TARGET, screen, args) })
+  if (args.action === 'control') return json({ success: true, screen, ...await screens.tool(TARGET, screen, args), handoff: handoffFor(session) })
+  if (args.action === 'recording') {
+    const draft = await recordedDraft()
+    return json(draft ? { success: true, draft } : { success: false, error: '这个浏览器还没有录制草稿' })
+  }
+  if (await isRecordingTab(args.tabId ?? (await sessionTab(session).catch(() => undefined))?.id)) {
+    return json({ success: false, error: '本人正在录制这个标签页' })
+  }
+  if (handoffFor(session, args.tabId)) return json({ success: false, error: '等本人做完', handoff: handoffFor(session, args.tabId) })
+  if (['snapshot', 'text', 'value', 'find', 'screenshot', 'evaluate', 'window', 'downloads', 'switch', 'steps', 'dialog'].includes(args.action)) {
+    const tabId = args.tabId ?? (await sessionTab(session).catch(() => undefined))?.id
+    if (await sensitiveTab(tabId)) return json({ success: false, redacted: true, snapshot: MASKED, error: '已遮挡保险箱代填页面' })
+  }
+  if (args.action === 'handoff') {
+    try {
+      const rules = ruleOf(context.protectedPages)
+      const checkUrl = url => { if (!/^https?:/.test(url ?? '') || protectedPage(url, rules)) throw new Error('这个页面只能由本人操作') }
+      const code = args.code === undefined ? undefined : await handoffCode(session, args.code, checkUrl)
+      return json({ success: true, screen, ...await askPerson(session, { reason: args.reason, signal: context.signal, code, checkUrl, waitMs: context.handoffMs }) })
+    } catch (error) { return json({ success: false, screen, error: error.message }) }
+  }
   try {
     if (reads(args)) return withNotes(await runAction(args), session)
     // Answering the page's dialog does not wait behind the session's other steps (one of them may be what it holds).
@@ -377,9 +427,14 @@ export async function runTool(args = {}, label = args.action) {
     const start = Date.now()
     const result = await serial(`agent:${session}`, () => screens.agent(TARGET, screen, async () => {
       // The page's own script errors from now on (page.errorsSince reads them for aftermath).
-      if (!OFF_PAGE.has(args.action)) { const tab = await sessionTab(session).catch(() => undefined); if (tab && /^https?:/.test(tab.url ?? '') && !pendingDialog(tab.id)) await page.watchErrors(tab.id) }
-      return runAction(args)
+      if (!OFF_PAGE.has(args.action)) {
+        const tab = await sessionTab(session).catch(() => undefined)
+        if (tab && /^https?:/.test(tab.url ?? '') && !pendingDialog(tab.id) &&
+          (args.action !== 'flow' || !protectedPage(tab.url, ruleOf(context.protectedPages)))) await page.watchErrors(tab.id)
+      }
+      return runAction(args, context)
     }, label))
+    if (args.action === 'flow' && protectedPage((await sessionTab(session).catch(() => undefined))?.url, ruleOf(context.protectedPages))) return withNotes(result, session)
     return withNotes(OFF_PAGE.has(args.action) ? result : await aftermath(result, session, start), session)
   } catch (error) {
     // The page did not answer: a dialog that opened while the extension was not watching may hold it.
@@ -391,7 +446,7 @@ export async function runTool(args = {}, label = args.action) {
   }
 }
 
-async function runAction(args) {
+async function runAction(args, context = {}) {
   const session = String(args.session ?? '')
   if (!/^[A-Za-z0-9_.-]{1,64}$/.test(session)) throw new Error('session must be 1–64 letters, digits, _ . or -')
   const action = args.action
@@ -449,7 +504,11 @@ async function runAction(args) {
     return json({ success: true, uploaded: done.files, via: done.via, page: await pageInfo(tab.id),
       ...(args.observe !== false ? await look(session, tab.id, args) : {}) })
   }
-  if (action === 'tabs') return json({ success: true, tabs: args.all === true ? await allTabs(session) : await listTabs(session) })
+  if (action === 'tabs') {
+    const tabs = args.all === true ? await allTabs(session) : await listTabs(session)
+    return json({ success: true, tabs: await Promise.all(tabs.map(async tab =>
+      await sensitiveTab(tab.tabId) ? { ...tab, url: undefined, title: MASKED } : tab)) })
+  }
   // Reading another tab (the person's own, in any window): its text only, without switching to it.
   if (action === 'text' && args.tabId !== undefined) {
     const tab = await chrome.tabs.get(Number(args.tabId)).catch(() => undefined)
@@ -465,6 +524,12 @@ async function runAction(args) {
     return json({ success: true, page: await pageInfo(tab.id), ...await look(session, tab.id, { fullSnapshot: true }) })
   }
   return serial(session, async () => {
+    if (action === 'fill' && typeof args.text === 'object') {
+      const rules = ruleOf(context.protectedPages)
+      const checkUrl = url => { if (!/^https?:/.test(url ?? '') || protectedPage(url, rules)) throw new Error('这个页面不能代填') }
+      const done = await fillFromVault(session, args, { ...context, locate: locateRef, checkUrl })
+      return json({ success: true, note: done.notice })
+    }
     if (action === 'close') return closeAction(session)
     if (action === 'screenshot') {
       const tab = await requireTab(session)
@@ -486,7 +551,7 @@ async function runAction(args) {
       const data = await page.screenshot(await chrome.tabs.get(tab.id), { fullPage: args.fullPage === true })
       return { text: JSON.stringify({ success: true, page: await pageInfo(tab.id) }), images: [{ data, mimeType: 'image/jpeg' }] }
     }
-    if (action === 'flow') return runFlow(session, args)
+    if (action === 'flow') return runFlow(session, args, context)
     if (action === 'evaluate') {
       const code = typeof args.code === 'string' ? args.code : ''
       if (!code.trim() || code.length > 20_000) throw new Error('evaluate takes code: JavaScript, at most 20000 characters')
@@ -495,6 +560,7 @@ async function runAction(args) {
       // The page's own world, where its scripts and their data are: in a browser kept for Agents only.
       if (world === 'page' && !isAgentBrowser()) throw new Error('world page is for an Agent browser: in the person\'s own browser a script runs in a world of its own (world isolated)')
       const tab = await requireTab(session)
+      if (await page.containsSensitiveInput(tab.id)) throw new Error('页面上有本人输入的敏感信息，脚本已停')
       const done = await page.evaluate(tab.id, code, { world, timeoutMs: args.timeoutMs })
       return json({ success: !done.error, page: await pageInfo(tab.id), world, ...done })
     }
@@ -590,7 +656,7 @@ async function refound(session, tabId, ref) {
 
 const FORM_MAX = 30
 /** form: each field found by its label and given its value (text, an option, or true/false for a box) → what each now holds. */
-async function fillForm(session, tabId, fields, pace, ms) {
+async function fillForm(session, tabId, fields, pace, ms, flowCheck) {
   if (!fields || typeof fields !== 'object' || Array.isArray(fields)) throw new Error('form takes fields: { "label": value, … } (text, an option, or true or false for a checkbox)')
   const entries = Object.entries(fields)
   if (!entries.length || entries.length > FORM_MAX) throw new Error(`form takes 1–${FORM_MAX} fields`)
@@ -601,16 +667,18 @@ async function fillForm(session, tabId, fields, pace, ms) {
       if (!name) throw new Error('a field needs its label')
       if (typeof value === 'boolean') {
         const found = await locate(session, { name }, 'check', ms)
+        if (flowCheck) await flowCheck(tabId, found.ref, false)
         done[name] = await page.setChecked(tabId, found.ref, value, { pace })
       } else if (typeof value === 'string' || typeof value === 'number') {
         const text = String(value), found = await locate(session, { name }, 'select', ms)
+        if (flowCheck) await flowCheck(tabId, found.ref, true)
         if (['combobox', 'listbox'].includes(found.role)) {
           try { done[name] = await page.select(tabId, found.ref, text); continue }
           catch (error) { if (!/Not a list with options/.test(String(error?.message))) throw error }
         }
         done[name] = await page.fill(tabId, found.ref, text, { pace })
       } else throw new Error('its value is text, or true or false for a checkbox')
-    } catch (error) { throw new Error(`form, field "${name}": ${error.message}`) }
+    } catch (error) { throw Object.assign(new Error(`form, field "${name}": ${error.message}`), { code: error.code }) }
   }
   return done
 }
@@ -620,47 +688,198 @@ async function fillForm(session, tabId, fields, pace, ms) {
  * flow's sites only (an address it opens, and the page it acts on), the params put in. It stops at the first step that
  * fails (an optional one is skipped) and answers with what that step was to do and the page, for the Agent to fix.
  */
-async function runFlow(session, args) {
+async function runFlow(session, args, context) {
+  const { confirmFlowStep, protectedPages, signal } = context
   const flow = checkFlow(args.flow)
+  const version = Number.isSafeInteger(args.flowRef?.version) ? args.flowRef.version : undefined
+  const identity = { flow: flow.name, ...(version !== undefined ? { version } : {}) }
+  if (!flow.steps.length) return json({ success: true, ...identity, completed: 0, total: 0, steps: [], guide: flow.guide })
   const steps = bindParams(flow, args.params ?? {})
+  const rules = ruleOf(protectedPages)
+  const boundary = message => Object.assign(new Error(message), { code: 'FLOW_BOUNDARY' })
+  const checkUrl = url => {
+    if (protectedPage(url, rules)) throw boundary('这是灵栖自己的页面，只能由本人操作')
+    if (!onSites(url, flow.sites)) throw boundary(`The page is at ${String(url ?? '').split(/[?#]/)[0]}, not on the flow's sites (${flow.sites.join(', ')})`)
+  }
+  const flowCheck = async (id, ref, mayType) => {
+    if (signal?.aborted) throw boundary('回放已取消')
+    checkUrl((await chrome.tabs.get(id)).url)
+    if (!ref && !mayType) return
+    try { await page.flowInput(id, ref, checkUrl, mayType) }
+    catch (error) { throw boundary(error.message) }
+  }
   const reads = [], results = [], notes = []
-  let tabId, failed
+  let tabId, failed, fix
   for (const [index, step] of steps.entries()) {
-    const does = describeStep(step)
+    const number = index + 1, does = describeStep(step)
+    let maySkip = step.optional && !step.irreversible
+    const stop = (error, details = {}) => {
+      failed = { step: number, does, error, ...details }
+      results.push({ ...failed, ok: false })
+    }
     try {
-      if (step.action === 'open') { if (!onSites(step.url, flow.sites)) throw new Error(`${step.url} is not on the flow's sites (${flow.sites.join(', ')})`) }
-      else {
-        const tab = await sessionTab(session)
-        if (!tab) throw new Error('No page is open in this session')
-        const at = tab.url || tab.pendingUrl || ''
-        if (!onSites(at, flow.sites)) throw new Error(`The page is at ${at.split(/[?#]/)[0]}, not on the flow's sites (${flow.sites.join(', ')})`)
+      if (signal?.aborted) throw boundary('回放已取消')
+      const tab = await sessionTab(session)
+      if (step.action === 'open') checkUrl(step.url)
+      else checkUrl(tab?.url)
+      if (step.action === 'person') {
+        try { await askPerson(session, { reason: step.note, expect: step.expect, checkUrl, signal }) }
+        catch (error) { stop(error.message, { needsPerson: step.note }); break }
+        results.push({ step: number, does, ok: true })
+        continue
       }
-      const { target, toTarget, note: _note, optional: _optional, ...rest } = step
-      // An optional step's element is looked for briefly (it is there or not); another's, until the page shows it.
+      const { target, toTarget, note: _note, optional: _optional, expect, irreversible, ...rest } = step
       const looking = step.timeoutMs ?? (step.optional ? 2000 : 10_000)
-      const concrete = { ...rest, pace: step.pace ?? args.pace ?? flow.pace,
-        ...(target ? { ref: await locateFirst(session, target, step.action, looking) } : {}),
+      const concrete = { ...rest, pace: step.pace ?? args.pace ?? flow.pace, flowCheck, flowIrreversible: irreversible,
+        ...(target && !FLOW_CONTROLS.has(step.action) ? { ref: await locateFirst(session, target, step.action, looking) } : {}),
         ...(toTarget ? { toRef: await locateFirst(session, toTarget, step.action, looking) } : {}) }
-      if (concrete.pace === undefined) delete concrete.pace
-      ;({ tabId } = await act(session, concrete, reads))
+      if (irreversible && step.action !== 'script') {
+        try {
+          const frame = tab && await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
+          if (tab && (!frame?.documentId || frame.url !== tab.url)) throw new Error('页面正在切换，这一步没有执行')
+          const answer = await confirmFlowStep?.({ step: number, url: step.action === 'open' ? step.url : tab.url })
+          if (answer?.allowed !== true) throw new Error('没有收到本人同意，这一步没有执行')
+          const now = await sessionTab(session)
+          const after = now && await chrome.webNavigation.getFrame({ tabId: now.id, frameId: 0 })
+          if (now?.id !== tab?.id || now?.url !== tab?.url || after?.documentId !== frame?.documentId || after?.url !== frame?.url) {
+            throw new Error('等待确认时页面变了，这一步没有执行')
+          }
+        } catch (error) {
+          stop(error.message, { confirmationRequired: true })
+          fix = '请把确认结果告诉本人，停在这一步。'
+          break
+        }
+      }
+      if (signal?.aborted) throw boundary('回放已取消')
+      const alreadyChallenged = irreversible === 'payment' && tab?.id !== undefined && await page.paymentChallenge(tab.id).catch(() => false)
+      if (FLOW_CONTROLS.has(step.action)) {
+        const control = await extensionControl(session, step, checkUrl, flowCheck, signal)
+        tabId = (await sessionTab(session))?.id
+        reads.push({ action: step.action, ...control })
+      } else if (step.action === 'script') {
+        if (step.engine !== 'page') throw boundary('Playwright 脚本只能在隔离执行器中运行')
+        const before = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
+        const answer = await confirmFlowStep?.({ step: number, url: tab.url })
+        const after = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
+        if (signal?.aborted || !answer?.allowed || !before?.documentId || after?.documentId !== before.documentId || after.url !== before.url) {
+          throw boundary('页面脚本未获允许或页面已切换')
+        }
+        checkUrl(after.url)
+        const value = await flowPageScript(session, { code: step.code, url: tab.url, sites: flow.sites, rules })
+        reads.push({ action: 'script', value })
+        tabId = tab.id
+      } else if (step.action === 'fill' && typeof step.text === 'object') {
+        const filled = await fillFromVault(session, concrete, { ...context, locate: locateRef, checkUrl })
+        tabId = filled.tabId
+        notes.push(filled.notice)
+      } else if (!['text', 'value'].includes(step.action) || !await sensitiveTab(tab?.id)) {
+        ;({ tabId } = await act(session, concrete, reads))
+      } else reads.push({ action: step.action, text: MASKED })
+      if (expect) maySkip = false
       const followed = await takeFollowNote(tabId)
       if (followed) { notes.push(followed); tabId = (await sessionTab(session))?.id ?? tabId; await ready(tabId, 0, 10_000) }
-      results.push({ step: index + 1, does, ok: true })
-      if (tabId !== undefined && pendingDialog(tabId) && index < steps.length - 1) { failed = { step: index + 1, does, error: 'it opened a dialog of the page' }; break }
+      if (protectedPage((await sessionTab(session))?.url, rules)) throw boundary('这是灵栖自己的页面，只能由本人操作')
+      if (irreversible === 'payment' && !alreadyChallenged && await page.paymentChallenge(tabId).catch(() => false)) {
+        await askPerson(session, { reason: '请本人完成支付平台验证', checkUrl, signal })
+      }
+      if (pendingDialog(tabId) && (expect || number < steps.length)) { stop('it opened a dialog of the page'); break }
+      if (expect) {
+        const mismatch = await verifyFlowExpect(tabId, expect, step.timeoutMs ?? EXPECT_MS, checkUrl)
+        if (mismatch) { stop(mismatch.error, mismatch.details); break }
+      }
+      results.push({ step: number, does, ok: true })
     } catch (error) {
-      if (step.optional) { results.push({ step: index + 1, does, ok: false, skipped: true, error: error.message }); continue }
-      failed = { step: index + 1, does, error: error.message }
-      results.push({ ...failed, ok: false })
+      if (maySkip && error.code !== 'FLOW_BOUNDARY') { results.push({ step: number, does, ok: false, skipped: true, error: error.message }); continue }
+      stop(error.message)
       break
     }
   }
-  tabId = (await sessionTab(session))?.id ?? tabId
-  const seen = tabId !== undefined && (failed || args.observe === true) ? await look(session, tabId, { fullSnapshot: true }) : undefined
+  const tab = await sessionTab(session)
+  tabId = tab?.id ?? tabId
+  const accessible = tabId !== undefined && onSites(tab?.url, flow.sites) && !protectedPage(tab?.url, rules) && !await sensitiveTab(tabId)
+  const seen = accessible && (failed || args.observe === true) ? await look(session, tabId, { fullSnapshot: true }).catch(() => undefined) : undefined
   const note = notes.join(' ') || undefined
-  return json({ success: !failed, flow: flow.name, completed: results.filter(item => item.ok).length, total: steps.length, steps: results,
+  return json({ success: !failed, ...identity, completed: results.filter(item => item.ok).length, total: steps.length, steps: results,
     ...(reads.length ? { reads } : {}), ...(note ? { note } : {}),
-    ...(failed ? { error: `Step ${failed.step} (${failed.does}) failed: ${failed.error}`, fix: 'The page has changed or differs from when the flow was made: the snapshot shows it now. Do the rest yourself, and propose an updated flow (link_flows propose with its id) once it works.' } : {}),
-    ...(tabId !== undefined ? { page: await pageInfo(tabId).catch(() => undefined) } : {}), ...(seen ?? {}) })
+    ...(failed ? { stoppedAt: failed.step, ...(failed.needsPerson ? { needsPerson: failed.needsPerson } : {}),
+      error: `Step ${failed.step} (${failed.does}) failed: ${failed.error}`, fix: fix ?? 'Inspect the stopped step and the page. Use the guide, if present, to determine how to continue.' } : {}),
+    ...(failed && flow.guide ? { guide: flow.guide } : {}),
+    ...(accessible ? { page: await pageInfo(tabId).catch(() => undefined) } : {}), ...(seen ?? {}) })
+}
+
+async function verifyFlowExpect(tabId, expect, timeoutMs, checkUrl) {
+  const until = Date.now() + timeoutMs
+  let url, matched
+  do {
+    url = (await chrome.tabs.get(tabId).catch(() => undefined))?.url
+    checkUrl(url)
+    matched = await page.testFlowExpect(tabId, expect, Math.max(1, until - Date.now()), checkUrl).catch(error => {
+      if (error.code === 'FLOW_BOUNDARY') throw error
+      return undefined
+    })
+    if (matched && Object.keys(expect).every(key => matched[key])) return
+    if (Date.now() < until) await sleep(Math.min(200, Math.max(0, until - Date.now())))
+  } while (Date.now() < until)
+  const actual = { url, ...(matched ? { matched } : {}) }
+  const summary = matched ? [
+    expect.text !== undefined ? (matched.text ? '找到了预期文字' : '没找到预期文字') : '',
+    expect.gone !== undefined ? (matched.gone ? '指定文字已消失' : '指定文字仍在') : '',
+  ].filter(Boolean).join('，') : '页面没有响应'
+  return { error: `预期${describeExpect(expect)}。实际网址：${url}${summary ? `，${summary}` : ''}`, details: { expect, actual } }
+}
+
+async function handoffCode(session, instruction, checkUrl) {
+  if (!instruction || typeof instruction !== 'object' || Object.keys(instruction).length !== 1) throw new Error('只需指定验证码输入框')
+  const target = checkTarget(instruction?.target, 'code.target')
+  const tab = await requireTab(session)
+  checkUrl(tab.url)
+  const control = await locateFirst(session, target, 'fill')
+  const frame = await page.flowTargetDocument(tab.id, control, checkUrl)
+  return async (current, value, active) => {
+    checkUrl(current.url)
+    const at = await page.flowTargetDocument(current.id, control, checkUrl)
+    if (!active() || at.documentId !== frame.documentId) throw new Error('页面已经切换')
+    await protectTab(current.id)
+    await page.fill(current.id, control, value, { perKey: true, pace: 'human', allowPrivate: true })
+  }
+}
+
+const locateRef = (session, target, action) => locateFirst(session, checkTarget(target, 'target'), action)
+
+async function extensionControl(session, step, checkUrl, flowCheck, signal) {
+  const active = async () => {
+    signal?.throwIfAborted()
+    const tab = await requireTab(session)
+    checkUrl(tab.url)
+    if (await sensitiveTab(tab.id)) throw new Error('这个页面有敏感信息，不能运行控制步骤')
+    const frame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 })
+    if (!frame?.documentId) throw new Error('标签页正在切换')
+    checkUrl(frame.url)
+    return { tab, target: { tabId: tab.id, documentIds: [frame.documentId] } }
+  }
+  return runControl(step, {
+    ready: async () => {
+      const { tab, target } = await active()
+      const wanted = step.target.name ?? step.target.text
+      const ref = pickTarget(await page.find(tab.id, wanted), step.target, 'click')
+      if (!ref) return undefined
+      await flowCheck(tab.id, ref, false)
+      const [guard] = await chrome.scripting.executeScript({ target, func: paymentOrSensitiveDocument })
+      if (guard?.result !== false) throw new Error('付款或敏感页面不能运行点击控制步骤')
+      return await page.controlEnabled(tab.id, ref) ? { id: tab.id, ref } : undefined
+    },
+    click: async ({ id, ref }) => {
+      await act(session, { action: 'click', ref, flowCheck, flowIrreversible: step.irreversible === true, timeoutMs: step.timeoutMs }, [])
+      if (pendingDialog(id)) throw new Error('页面打开了浏览器对话框')
+      await active()
+    },
+    extract: async ({ selector, fields, maxItems }) => {
+      const { target } = await active()
+      const [answer] = await chrome.scripting.executeScript({ target, func: collectRows, args: [selector, fields, maxItems] })
+      if (!Array.isArray(answer?.result)) throw new Error('未能提取列表')
+      return answer.result
+    },
+  })
 }
 
 /** Sessions whose close the page held ("Leave site?"): a "leave" answer (dialog) goes on with the close. */

@@ -14,6 +14,10 @@ pub struct Browsers {
     name: String,
     /// The Agent browser whose removal waits for a second click.
     confirm: Option<String>,
+    network_id: Option<String>,
+    network_mode: String,
+    network_url: String,
+    network_item: String,
 }
 
 impl Browsers {
@@ -83,6 +87,7 @@ impl Browsers {
                 }
             });
             self.agent_browsers(ui, state, busy, &mut send);
+            script_grants(ui, state, busy, &mut send);
         });
         if let Some(message) = send {
             emit(json!({ "type": "panel-action", "tab": "browsers", "data": message }));
@@ -120,9 +125,53 @@ impl Browsers {
                             if panel::link_action(ui, "打开", ActionTone::Primary, !busy).clicked() {
                                 *send = Some(json!({ "type": "agent-open", "name": id }));
                             }
+                            if panel::link_action(ui, "网络", ActionTone::Secondary, !busy).clicked() {
+                                self.network_id = Some(id.clone());
+                                self.network_mode = agent["network"]["mode"].as_str().unwrap_or("system").into();
+                                self.network_url = agent["network"]["url"].as_str().unwrap_or("").into();
+                                self.network_item = agent["network"]["secret"].as_str().unwrap_or("").into();
+                            }
                         }
                     });
                 });
+                if let Some(ip) = agent["exit"]["ip"].as_str() {
+                    ui.label(RichText::new(format!("出口 {ip} · {}", agent["exit"]["region"].as_str().unwrap_or("地区未知"))).weak().size(12.0));
+                }
+                if self.network_id.as_deref() == Some(id.as_str()) {
+                    ui.push_id(("network", &id), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (value, label) in [("system", "跟随系统"), ("direct", "直连"), ("proxy", "代理")] {
+                                ui.selectable_value(&mut self.network_mode, value.to_string(), label);
+                            }
+                        });
+                        if self.network_mode == "proxy" {
+                            ui.horizontal_wrapped(|ui| {
+                                panel::field(ui, &mut self.network_url, "代理地址（http:// 或 socks5://）", 240.0, false, !busy);
+                                panel::field(ui, &mut self.network_item, "保险箱代理条目（可选）", 180.0, false, !busy);
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            if panel::link_action(ui, "取消", ActionTone::Secondary, !busy).clicked() { self.network_id = None; }
+                            if panel::link_action(ui, "保存网络设置", ActionTone::Primary, !busy).clicked() {
+                                *send = Some(json!({ "type": "agent-network", "name": id,
+                                    "network": { "mode": self.network_mode, "url": self.network_url.trim(), "secret": self.network_item.trim() } }));
+                                self.network_id = None;
+                            }
+                        });
+                    });
+                }
+                if let Some(signins) = agent["signins"].as_array() {
+                    for signin in signins {
+                        let Some(site) = signin["site"].as_str() else { continue; };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(site).weak().size(12.0));
+                            let label = if signin["revoking"] == true { "重试清除" } else { "收回登录" };
+                            if panel::link_action(ui, label, ActionTone::Destructive, !busy).clicked() {
+                                *send = Some(json!({ "type": "agent-revoke-signin", "name": id, "site": site }));
+                            }
+                        });
+                    }
+                }
                 divider(ui);
             }
             line(ui, 40.0, |ui| {
@@ -136,3 +185,67 @@ impl Browsers {
         });
     }
 }
+
+/// Script grants: an Agent the person allowed to run page scripts on a site of their own browsers. 收回 has it asked
+/// again before its next script there. Hidden when there are none.
+fn script_grants(ui: &mut egui::Ui, state: &Value, busy: bool, send: &mut Option<Value>) {
+    let grants = state["scriptGrants"].as_array().cloned().unwrap_or_default();
+    if grants.is_empty() { return; }
+    let colors = Palette::get(ui);
+    panel::section(ui, "脚本授权");
+    panel::card(ui, false, |ui| {
+        let mut first = true;
+        for grant in &grants {
+            let (Some(agent), Some(host)) = (grant["agent"].as_str(), grant["host"].as_str()) else { continue; };
+            if !first { divider(ui); }
+            first = false;
+            line(ui, 36.0, |ui| {
+                ui.label(RichText::new(agent).color(colors.ink).strong());
+                ui.label(RichText::new(host).weak());
+                let day = grant["at"].as_str().and_then(|at| at.get(5..10)).unwrap_or("");
+                if !day.is_empty() { ui.label(RichText::new(format!("{day} 允许")).weak().size(12.0)); }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if panel::link_action(ui, "收回", ActionTone::Destructive, !busy).clicked() {
+                        *send = Some(json!({ "type": "script-revoke", "agent": agent, "host": host }));
+                    }
+                });
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(state: Value) -> Vec<String> {
+        let mut page = Browsers::default();
+        page.line(state);
+        let context = egui::Context::default();
+        let output = context.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 1200.0))),
+            ..Default::default()
+        }, |ui| page.draw(ui));
+        output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn script_grants_list_each_with_a_revoke_and_hide_when_none() {
+        let base = json!({ "type": "state", "shipped": "0.10.23", "browsers": [], "agentBrowsers": [] });
+        let shown = texts(base.clone());
+        assert!(!shown.iter().any(|text| text == "脚本授权"), "{shown:?}");
+        let mut state = base;
+        state["scriptGrants"] = json!([
+            { "agent": "MacBook · Claude Code", "host": "example.com", "at": "2026-12-14T21:30:00.000Z", "by": "网页" },
+            { "agent": "DESK-PC · Codex", "host": "github.com", "at": "2026-12-13T08:00:00.000Z" }]);
+        let shown = texts(state);
+        for expected in ["脚本授权", "MacBook · Claude Code", "example.com", "12-14 允许", "DESK-PC · Codex", "github.com"] {
+            assert!(shown.iter().any(|text| text == expected), "missing {expected}: {shown:?}");
+        }
+        assert_eq!(shown.iter().filter(|text| *text == "收回").count(), 2, "{shown:?}");
+    }
+}
+

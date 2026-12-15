@@ -2,9 +2,9 @@
  * A flow of the account's 做法库 (link_flows): steps a person allowed into the library, replayed by the extension on
  * the computer whose browser runs them (tool.js, action flow) and only handed back to the Agent when a step fails.
  *
- *   flow   { name, description?, sites: [host], params?: [{ name, description?, example? }], steps: [step], pace? }
+ *   flow   { name, description?, guide?, sites: [host], params?: [{ name, description?, example? }], steps?: [step], pace? }
  *   step   { action, target?, toTarget?, fields? (form: { label: text | true | false }), url?, text?, values?, key?, waitFor?, waitMs?, timeoutMs?, direction?, amount?,
- *            clickCount?, button?, perKey?, maxChars?, offset?, pace?, note?, optional? }
+ *            clickCount?, button?, perKey?, maxChars?, offset?, pace?, note?, optional?, expect?, irreversible? }
  *   target { role?, name?, text?, nth?, exact? }: found on the page by its label or text, as find finds it, never by a
  *            reference (references end with the page)
  *
@@ -14,15 +14,23 @@
  * flows with the same checkFlow before the person is asked.
  */
 
-export const FLOW_ACTIONS = ['open', 'click', 'fill', 'form', 'type', 'press', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'text', 'value', 'back', 'forward', 'reload', 'focus', 'drag']
-export const FLOW_LIMITS = { name: 80, description: 500, sites: 10, params: 20, steps: 40, note: 200, text: 2000, label: 200, bytes: 16384 }
+import { approvedScriptShape } from './flow-script.js'
+import { FLOW_CONTROLS } from './flow-controls.js'
+
+export const FLOW_ACTIONS = ['open', 'click', 'fill', 'form', 'type', 'press', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'text', 'value', 'back', 'forward', 'reload', 'focus', 'drag', 'person', 'script', ...FLOW_CONTROLS]
+export const FLOW_LIMITS = { name: 80, description: 500, guide: 4000, sites: 10, params: 20, steps: 40, note: 200, text: 2000, label: 200, bytes: 24576 }
+export const EXPECT_MS = 5_000
+export const FLOW_CONFIRM_MS = 600_000
 const TARGETED = new Set(['click', 'fill', 'type', 'hover', 'check', 'uncheck', 'select', 'focus', 'drag', 'value'])
 const PARAM = /^[A-Za-z][A-Za-z0-9_]{0,31}$/
 const PLACEHOLDER = /\{\{\s*([A-Za-z][A-Za-z0-9_]{0,31})\s*\}\}/g
 const HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$|^localhost$|^(?:\d{1,3}\.){3}\d{1,3}$/
-const STEP_KEYS = new Set(['action', 'target', 'toTarget', 'fields', 'url', 'text', 'values', 'key', 'waitFor', 'waitMs', 'timeoutMs', 'direction', 'amount', 'clickCount', 'button', 'perKey', 'maxChars', 'offset', 'pace', 'note', 'optional'])
+const STEP_KEYS = new Set(['action', 'target', 'toTarget', 'fields', 'url', 'text', 'values', 'key', 'waitFor', 'waitMs', 'timeoutMs', 'direction', 'amount', 'clickCount', 'button', 'perKey', 'maxChars', 'offset', 'pace', 'note', 'optional', 'expect', 'irreversible', 'checkout', 'engine', 'code', 'maxIterations', 'selector', 'maxItems'])
+const PERSON_KEYS = new Set(['action', 'note', 'expect'])
+const SCRIPT_KEYS = new Set(['action', 'engine', 'code', 'note', 'expect', 'irreversible'])
+const EXPECT_KEYS = new Set(['text', 'url', 'gone'])
 const TARGET_KEYS = new Set(['role', 'name', 'text', 'nth', 'exact'])
-const FLOW_KEYS = new Set(['name', 'description', 'sites', 'params', 'steps', 'pace'])
+const FLOW_KEYS = new Set(['name', 'description', 'guide', 'sites', 'params', 'steps', 'pace'])
 
 const invalid = message => Object.assign(new Error(message), { code: 'INVALID_ARGUMENT' })
 const string = (value, max, what) => {
@@ -34,6 +42,18 @@ const only = (value, keys, what) => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid(`${what} must be an object`)
   const unknown = Object.keys(value).filter(key => !keys.has(key))
   if (unknown.length) throw invalid(`${what} has no ${unknown.join(', ')}`)
+}
+
+function checkExpect(expect, what) {
+  only(expect, EXPECT_KEYS, what)
+  const checked = {}
+  for (const [key, value] of Object.entries(expect)) {
+    const condition = string(value, key === 'url' ? 2000 : FLOW_LIMITS.label, `${what}.${key}`)
+    if (!condition.trim()) throw invalid(`${what}.${key} cannot be blank`)
+    checked[key] = condition
+  }
+  if (!Object.keys(checked).length) throw invalid(`${what} needs text, url or gone`)
+  return checked
 }
 
 /** A site of a flow: a host name (example.com, which takes its subdomains too; *.example.com is the same). */
@@ -62,10 +82,71 @@ export function checkTarget(target, what) {
   return checked
 }
 
+export function checkVaultReference(value) {
+  only(value, new Set(['secret', 'field']), 'Vault reference')
+  const secret = string(value.secret, 64, 'secret').trim()
+  const field = string(value.field, 32, 'field')
+  if (!secret || !/^[A-Za-z][A-Za-z0-9]*$/.test(field)) throw invalid('代填需要保险箱条目及字段')
+  return { secret, field }
+}
+
+export function checkCheckout(value) {
+  only(value, new Set(['amount', 'summary']), 'checkout')
+  return { amount: checkTarget(value.amount, 'checkout.amount'), summary: checkTarget(value.summary, 'checkout.summary') }
+}
+
+function checkControl(step, what) {
+  const common = ['action', 'note', 'expect', 'timeoutMs']
+  const max = (value, fallback, limit) => {
+    if (value === undefined) return fallback
+    if (!Number.isInteger(value) || value < 1 || value > limit) throw invalid(`${what} 上限为 ${limit}`)
+    return value
+  }
+  const result = { action: step.action,
+    ...(step.note !== undefined ? { note: string(step.note, FLOW_LIMITS.note, `${what}.note`).trim() } : {}),
+    ...(step.expect !== undefined ? { expect: checkExpect(step.expect, `${what}.expect`) } : {}) }
+  if (step.timeoutMs !== undefined) {
+    if (!Number.isInteger(step.timeoutMs) || step.timeoutMs < 100 || step.timeoutMs > 30_000) throw invalid(`${what}.timeoutMs is 100–30000`)
+    result.timeoutMs = step.timeoutMs
+  }
+  if (step.action === 'extract') {
+    only(step, new Set([...common, 'selector', 'fields', 'maxItems']), what)
+    const selector = string(step.selector, 240, `${what}.selector`).trim()
+    const fields = Object.entries(step.fields ?? {})
+    if (!selector || !step.fields || Array.isArray(step.fields) || typeof step.fields !== 'object' || !fields.length || fields.length > 8 ||
+      fields.some(([key]) => !/^[A-Za-z][a-zA-Z0-9_]{0,31}$/.test(key) || key === 'constructor')) throw invalid('提取需要行选择器和 1–8 个有名称的字段')
+    return { ...result, selector, fields: Object.fromEntries(fields.map(([key, value]) => [key, string(value, 240, key).trim()])), maxItems: max(step.maxItems, 20, 100) }
+  }
+  only(step, new Set([...common, 'target', 'irreversible', ...(step.action === 'repeatUntil' ? ['maxIterations'] : [])]), what)
+  const target = checkTarget(step.target, `${what}.target`)
+  if (step.irreversible !== undefined && step.irreversible !== true ||
+    /付款|支付|转账|\b(?:pay|transfer)\b/i.test(target.name ?? target.text)) throw invalid('控制步骤不能用于付款或转账')
+  return { ...result, target, ...(step.irreversible ? { irreversible: true } : {}),
+    ...(step.action === 'repeatUntil' ? { maxIterations: max(step.maxIterations, 10, 20) } : {}) }
+}
+
 function checkStep(step, index) {
   const what = `Step ${index + 1}`
   only(step, STEP_KEYS, what)
   if (!FLOW_ACTIONS.includes(step.action)) throw invalid(`${what}: action is one of ${FLOW_ACTIONS.join(', ')}`)
+  if (FLOW_CONTROLS.has(step.action)) return checkControl(step, what)
+  if (step.maxIterations !== undefined || step.selector !== undefined || step.maxItems !== undefined) throw invalid('这些字段用于控制步骤')
+  if (step.action === 'person') {
+    only(step, PERSON_KEYS, what)
+    const note = string(step.note, FLOW_LIMITS.note, `${what}.note`).trim()
+    if (!note) throw invalid(`${what} (person) needs note`)
+    return { action: step.action, note, ...(step.expect !== undefined ? { expect: checkExpect(step.expect, `${what}.expect`) } : {}) }
+  }
+  if (step.action === 'script') {
+    only(step, SCRIPT_KEYS, what)
+    const { readonly } = approvedScriptShape(step.engine, step.code)
+    if (step.irreversible !== undefined && step.irreversible !== true) throw invalid('脚本不能用于付款或转账')
+    return { action: step.action, engine: step.engine, code: step.code,
+      ...(!readonly || step.irreversible === true ? { irreversible: true } : {}),
+      ...(step.note !== undefined ? { note: string(step.note, FLOW_LIMITS.note, `${what}.note`).trim() } : {}),
+      ...(step.expect !== undefined ? { expect: checkExpect(step.expect, `${what}.expect`) } : {}) }
+  }
+  if (step.engine !== undefined || step.code !== undefined) throw invalid('engine and code are for script steps')
   const checked = { action: step.action }
   if (step.target !== undefined) checked.target = checkTarget(step.target, `${what}.target`)
   if (step.toTarget !== undefined) checked.toTarget = checkTarget(step.toTarget, `${what}.toTarget`)
@@ -75,7 +156,12 @@ function checkStep(step, index) {
     checked.url = string(step.url ?? '', 2000, `${what}.url`).trim()
     if (!/^https?:\/\//i.test(checked.url)) throw invalid(`${what} (open) needs an http(s) url`)
   }
-  for (const key of ['text', 'key']) if (step[key] !== undefined) checked[key] = string(step[key], FLOW_LIMITS.text, `${what}.${key}`)
+  if (step.text !== undefined) checked.text = step.action === 'fill' && typeof step.text === 'object' ? checkVaultReference(step.text) : string(step.text, FLOW_LIMITS.text, `${what}.text`)
+  if (step.key !== undefined) checked.key = string(step.key, FLOW_LIMITS.text, `${what}.key`)
+  if (step.checkout !== undefined) {
+    if (step.action !== 'fill' || typeof checked.text !== 'object') throw invalid('checkout is for a vault fill')
+    checked.checkout = checkCheckout(step.checkout)
+  }
   if ((step.action === 'fill' || step.action === 'type') && checked.text === undefined) throw invalid(`${what} (${step.action}) needs text`)
   if (step.action === 'form') {
     const fields = step.fields
@@ -108,22 +194,28 @@ function checkStep(step, index) {
   if (step.perKey !== undefined) checked.perKey = step.perKey === true
   if (step.optional !== undefined) checked.optional = step.optional === true
   if (step.note !== undefined) checked.note = string(step.note, FLOW_LIMITS.note, `${what}.note`).trim()
+  if (step.expect !== undefined) checked.expect = checkExpect(step.expect, `${what}.expect`)
+  if (step.irreversible !== undefined) {
+    if (step.irreversible !== true && step.irreversible !== 'payment') throw invalid(`${what}.irreversible is true or 'payment'`)
+    checked.irreversible = step.irreversible
+  }
   return checked
 }
 
 /** The placeholders a value uses. */
 const placeholders = value => [...String(value).matchAll(PLACEHOLDER)].map(match => match[1])
 /** Every string of a step that takes {{params}}. */
-const templated = step => [step.url, step.text, step.key, ...(step.values ?? []), ...Object.values(step.fields ?? {}), step.target?.name, step.target?.text, step.toTarget?.name, step.toTarget?.text, step.waitFor?.text, step.waitFor?.url].filter(value => typeof value === 'string')
+const templated = step => [step.url, step.text, step.key, ...(step.values ?? []), ...Object.values(step.fields ?? {}), step.target?.name, step.target?.text, step.toTarget?.name, step.toTarget?.text, step.waitFor?.text, step.waitFor?.url, ...Object.values(step.expect ?? {})].filter(value => typeof value === 'string')
 
 /** A flow as the library keeps it and the extension runs it, or INVALID_ARGUMENT saying what is wrong. */
 export function checkFlow(flow) {
   only(flow, FLOW_KEYS, 'A flow')
-  if (JSON.stringify(flow).length > FLOW_LIMITS.bytes) throw invalid(`A flow is at most ${FLOW_LIMITS.bytes / 1024} KB`)
+  if (new TextEncoder().encode(JSON.stringify(flow)).length > FLOW_LIMITS.bytes) throw invalid(`A flow is at most ${FLOW_LIMITS.bytes / 1024} KB`)
   const name = string(flow.name ?? '', FLOW_LIMITS.name, 'name').trim()
   if (!name) throw invalid('A flow needs a name')
   const checked = { name }
   if (flow.description !== undefined) checked.description = string(flow.description, FLOW_LIMITS.description, 'description').trim()
+  if (flow.guide !== undefined) checked.guide = string(flow.guide, FLOW_LIMITS.guide, 'guide').trim()
   if (!Array.isArray(flow.sites) || !flow.sites.length || flow.sites.length > FLOW_LIMITS.sites) throw invalid(`sites lists the 1–${FLOW_LIMITS.sites} hosts the flow works on`)
   checked.sites = [...new Set(flow.sites.map(siteOf))]
   const params = flow.params ?? []
@@ -136,9 +228,10 @@ export function checkFlow(flow) {
   })
   const names = checked.params.map(param => param.name)
   if (new Set(names).size !== names.length) throw invalid('Two params have the same name')
-  if (!Array.isArray(flow.steps) || !flow.steps.length || flow.steps.length > FLOW_LIMITS.steps) throw invalid(`steps is 1–${FLOW_LIMITS.steps} steps`)
-  checked.steps = flow.steps.map(checkStep)
-  if (checked.steps[0].action !== 'open') throw invalid('A flow starts with open (its first page)')
+  const steps = flow.steps === undefined && checked.guide ? [] : flow.steps
+  if (!Array.isArray(steps) || (!steps.length && !checked.guide) || steps.length > FLOW_LIMITS.steps) throw invalid(`steps is 1–${FLOW_LIMITS.steps} steps unless the flow has a guide`)
+  checked.steps = steps.map(checkStep)
+  if (checked.steps.length && checked.steps[0].action !== 'open') throw invalid('A flow starts with open (its first page)')
   const used = new Set(checked.steps.flatMap(templated).flatMap(placeholders))
   const undeclared = [...used].filter(name => !names.includes(name))
   if (undeclared.length) throw invalid(`The steps use {{${undeclared.join('}}, {{')}}}, which params does not declare`)
@@ -174,10 +267,11 @@ export function bindParams(flow, params = {}) {
   }
   const target = target => target && { ...target, ...(target.name !== undefined ? { name: put(target.name) } : {}), ...(target.text !== undefined ? { text: put(target.text) } : {}) }
   return flow.steps.map(step => ({ ...step,
-    ...(step.url !== undefined ? { url: address(step.url) } : {}), ...(step.text !== undefined ? { text: put(step.text) } : {}),
+    ...(step.url !== undefined ? { url: address(step.url) } : {}), ...(typeof step.text === 'string' ? { text: put(step.text) } : {}),
     ...(step.key !== undefined ? { key: put(step.key) } : {}), ...(step.values ? { values: step.values.map(value => put(value)) } : {}),
     ...(step.target ? { target: target(step.target) } : {}), ...(step.toTarget ? { toTarget: target(step.toTarget) } : {}),
     ...(step.fields ? { fields: Object.fromEntries(Object.entries(step.fields).map(([label, value]) => [label, typeof value === 'string' ? put(value) : value])) } : {}),
+    ...(step.expect ? { expect: Object.fromEntries(Object.entries(step.expect).map(([key, value]) => [key, put(value)])) } : {}),
     ...(step.waitFor?.text !== undefined ? { waitFor: { text: put(step.waitFor.text) } } : step.waitFor?.url !== undefined ? { waitFor: { url: put(step.waitFor.url) } } : {}) }))
 }
 
@@ -214,12 +308,22 @@ export function rankTargets(found, target, action) {
 }
 
 const label = target => `「${target.name ?? target.text}」${target.role ? `（${target.role}）` : ''}${target.nth > 1 ? `第 ${target.nth} 个` : ''}`
+const EXPECT_LABELS = { text: '出现', url: '网址包含', gone: '消失' }
+export const describeExpect = expect => Object.entries(expect).map(([key, value]) => `${EXPECT_LABELS[key]}「${value}」`).join('、')
 /** What a step does, in the person's words: what they are shown when asked to allow the flow, and in a failure. */
 export function describeStep(step) {
+  if (step.action === 'person') return `${step.note}（由你来做）${step.expect ? `。做完应看到：${describeExpect(step.expect)}` : ''}`
+  if (step.action === 'script') return `运行${step.engine === 'page' ? '页面' : ' Playwright '}脚本${step.irreversible ? '（回放前先问你）' : '（只读）'}${step.note ? ` · ${step.note}` : ''}`
+  if (FLOW_CONTROLS.has(step.action)) {
+    const text = step.action === 'extract' ? `提取列表，最多 ${step.maxItems} 条` :
+      step.action === 'ifExists' ? `如果出现${label(step.target)}，点一下` : `重复点${label(step.target)}，最多 ${step.maxIterations} 次`
+    return text + (step.irreversible ? '（回放前先问你）' : '') + (step.note ? `（${step.note}）` : '') +
+      (step.expect ? `。做完应看到：${describeExpect(step.expect)}` : '')
+  }
   const t = step.target ? label(step.target) : ''
   const said = {
     open: () => `打开 ${step.url}`, click: () => `${step.clickCount === 2 ? '双击' : step.button === 'right' ? '右键点' : '点'}${t}`,
-    fill: () => `在${t}里填 ${step.text}`,
+    fill: () => `在${t}里填 ${typeof step.text === 'object' ? `保险箱「${step.text.secret}」的 ${step.text.field}` : step.text}`,
     form: () => `填表：${Object.entries(step.fields ?? {}).map(([label, value]) => value === true ? `勾选「${label}」` : value === false ? `不勾「${label}」` : `「${label}」填 ${value}`).join('，')}`, type: () => `在${t}里接着输入 ${step.text}`, press: () => `按 ${step.key}`, hover: () => `把鼠标移到${t}上`,
     check: () => `勾选${t}`, uncheck: () => `取消勾选${t}`, select: () => `在${t}里选 ${step.values?.join('、') ?? step.text}`,
     scroll: () => `${t ? `在${t}里` : ''}往${{ up: '上', down: '下', left: '左', right: '右' }[step.direction ?? 'down']}滚${step.amount ? ` ${step.amount} 像素` : ''}`,
@@ -227,5 +331,6 @@ export function describeStep(step) {
     text: () => `读${t ? `${t}的` : '页面的'}文字`, value: () => `读${t}的值`, back: () => '后退', forward: () => '前进', reload: () => '刷新页面', focus: () => `把光标放到${t}`,
     drag: () => `把${t}拖到${label(step.toTarget)}`,
   }[step.action]
-  return `${said ? said() : step.action}${step.optional ? '（找不到就跳过）' : ''}${step.note ? `（${step.note}）` : ''}`
+  const warning = step.irreversible === 'payment' ? '（付款，每次都问）' : step.irreversible ? '（不可逆，回放前先问你）' : ''
+  return `${said ? said() : step.action}${warning}${step.optional ? '（找不到就跳过）' : ''}${step.note ? `（${step.note}）` : ''}${step.expect ? `。做完应看到：${describeExpect(step.expect)}` : ''}`
 }

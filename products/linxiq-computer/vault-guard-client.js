@@ -149,4 +149,5 @@ export class GuardSecrets {
   request(secret, request) { return this.vault().call('secrets.request', { name: secret.id, request }) }
   /** The values of secrets allowed in commands, for a command's environment and to mask its output. */
   values(secrets) { return this.vault().call('secrets.values', { names: secrets.map(secret => secret.id) }) }
+  browserField(id, field) { return this.vault().call('secrets.browserField', { id, field }) }
 }

@@ -72,7 +72,7 @@ if [ "$mode" = --dmg ]; then
     x86_64) arch=x64; chip='Intel 芯片' ;;
     *) echo 'Unsupported macOS architecture' >&2; exit 2 ;;
   esac
-  node_version=v22.23.5
+  node_version=v26.15.0
   node_dist=node-$node_version-darwin-$arch
   mkdir -p "$resources/node/bin"
   # LINXIQ_NODE_DIR: a folder with bin/node and LICENSE of this version (an installed linxiq.app's Contents/Resources/node)

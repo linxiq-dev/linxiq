@@ -96,7 +96,7 @@
     const style = getComputedStyle(el)
     return style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) > 0.05
   }
-  const secret = el => el.matches?.(SECRET)
+  const secret = el => el.matches?.(SECRET) || el.dataset?.linxiqVaultFilled === 'true'
   function valueOf(el, kind) {
     if (secret(el)) return el.value ? '(hidden)' : ''
     if (el.localName === 'select') return [...el.selectedOptions].map(option => option.text).join(', ')
@@ -420,6 +420,21 @@
     else if (el.isContentEditable) { const range = document.createRange(); range.selectNodeContents(el); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range) }
     return true
   }
+  function checkFlowInput(ref) {
+    if (!ref && !document.hasFocus()) return false
+    const el = ref ? element(ref) : document.activeElement
+    if (!el) return false
+    if (!el.matches('input, textarea, [contenteditable], [role="textbox"]')) return true
+    const wording = [nameOf(el), el.getAttribute('placeholder'), el.getAttribute('name'), el.id].join(' ')
+    if (secret(el) || /密码|验证码|动态码|安全码|卡号|password|passcode|one[ -]?time[ -]?(?:code|password)|verification[ -]?code|\botp\b/i.test(wording)) {
+      throw new Error('需要本人填写密码、验证码或支付信息')
+    }
+    return true
+  }
+  function verificationField(el) {
+    return el.matches('input, textarea') && (el.matches('[autocomplete~=one-time-code]') ||
+      /验证码|动态码|verification[ -]?code|one[ -]?time[ -]?code|\botp\b/i.test([nameOf(el, 'textbox'), el.id, el.name].join(' ')))
+  }
   function fillTyped(ref, text, append) {
     const el = element(ref)
     if (!(el instanceof HTMLInputElement) || !TYPED_INPUTS.has(el.type)) return { handled: false }
@@ -529,7 +544,27 @@
   const pageErrorsSince = since => pageErrors.filter(entry => entry.at >= since).slice(-5).map(({ at: _at, ...entry }) => entry)
 
   const uploads = new Map() // token → the file field of an upload in progress
+  let recording = false
+  function recordInteraction(event) {
+    if (!recording || !event.isTrusted || !(event.target instanceof Element)) return
+    const el = event.target.closest('input,textarea,select,[contenteditable],button,a[href],[role],summary')
+    if (!el || secret(el) || verificationField(el) || el.matches('input[type=file]')) return
+    const kind = role(el), name = short(nameOf(el, kind), 180)
+    if (!name) return
+    let action
+    if (event.type === 'click' && ['button', 'link', 'menuitem', 'tab'].includes(kind)) action = 'click'
+    else if (event.type === 'change') {
+      if (kind === 'checkbox' || kind === 'radio') action = el.checked ? 'check' : 'uncheck'
+      else if (el.localName === 'select') action = 'select'
+      else if (['textbox', 'searchbox', 'spinbutton'].includes(kind)) action = 'fill'
+    }
+    if (action) void chrome.runtime.sendMessage({ type: 'recorded-input', action, target: { role: kind, name, exact: true } }).catch(() => {})
+  }
+  addEventListener('click', recordInteraction, true)
+  addEventListener('change', recordInteraction, true)
+
   const handlers = {
+    recordFlow: message => { recording = message.enabled === true; return true },
     snapshot: message => snapshot({ offset: message.offset, ref: message.ref }),
     marks: () => marks(),
     armContextMenu: () => armContextMenu(),
@@ -543,6 +578,20 @@
     focus: message => { focus(message.ref); return true },
     selectText: message => selectText(message.ref, message.text),
     prepareFill: message => prepareFill(message.ref, message.append, message.select !== false),
+    checkFlowInput: message => checkFlowInput(message.ref),
+    verificationField: message => verificationField(element(message.ref)),
+    vaultField: message => {
+      const el = element(message.ref)
+      if (verificationField(el) || !el.matches('input:not([type=file], [type=hidden], [type=checkbox], [type=radio]), textarea')) return false
+      if (message.mark) { el.dataset.linxiqVaultFilled = 'true'; el.style.setProperty('-webkit-text-security', 'disc', 'important') }
+      return true
+    },
+    sensitiveInputPresent: () => [...document.querySelectorAll(SECRET)].some(el => el.value),
+    paymentChallenge: () => {
+      const text = document.body?.innerText ?? ''
+      return [...document.querySelectorAll('input')].some(el => verificationField(el) && visible(el)) ||
+        /3-D Secure|3D Secure|请在.{0,12}银行.{0,12}确认|请.{0,12}扫码支付|请在手机上确认支付/i.test(text)
+    },
     fillTyped: message => fillTyped(message.ref, message.text, message.append),
     value: message => readValue(message.ref),
     // A part of the text (maxChars from offset) and how long the whole is, so a long page is read on, never cut silently.
@@ -555,7 +604,12 @@
     },
     select: message => select(message.ref, message.option),
     checked: message => checked(message.ref),
+    controlEnabled: message => {
+      const el = element(message.ref)
+      return visible(el) && !el.matches(':disabled, [aria-disabled="true"]')
+    },
     test: message => test(message.condition),
+    flowExpect: message => Object.fromEntries(Object.entries(message.expect).map(([key, value]) => [key, test({ [key]: value })])),
     quiet: message => quiet(message),
     scroll: message => scroll(message.direction, message.amount, message.ref),
     scrollPosition: message => scrollPosition(message.ref),

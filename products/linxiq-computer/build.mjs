@@ -12,6 +12,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildHudPage } from './hud/build.mjs'
 import { validateCatalog } from './plugins/catalog.js'
+import { playwrightMetadata } from './build-playwright.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url)), root = resolve(here, '../..')
 const args = process.argv.slice(2)
@@ -62,7 +63,7 @@ const result = await build({
   // CommonJS dependencies bundled here see require, __dirname and __filename as in Node's CommonJS (ssh2 reads
   // __dirname when it loads).
   banner: { js: "// linxiq runtime (linxiq). Built file; source: products/linxiq-computer/main.mjs.\nimport{createRequire as __createRequire}from'node:module';const require=__createRequire(import.meta.url);const __dirname=import.meta.dirname,__filename=import.meta.filename;" },
-  plugins: [{ name: 'linxiq-sources', setup(builder) {
+  plugins: [playwrightMetadata, { name: 'linxiq-sources', setup(builder) {
     builder.onResolve({ filter: /^linxiq-remote$/ }, () => ({ path: 'linxiq-remote', namespace: 'linxiq' }))
     builder.onLoad({ filter: /.*/, namespace: 'linxiq' }, () => ({ contents: remote, loader: 'ts', resolveDir: join(root, 'core/runtime') }))
     builder.onResolve({ filter: /^@local\/(?:remote-(?:crypto|protocol|webrtc|client-core)|linxiq-runtime)$/ }, args => ({ path: join(root, workspace[args.path]) }))

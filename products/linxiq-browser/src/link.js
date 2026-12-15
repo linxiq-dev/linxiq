@@ -12,6 +12,8 @@
  * The worker stays up while the socket has traffic (Chrome 116+): both ends ping every 20 s, and an alarm every
  * minute connects again after the browser stopped the worker.
  */
+import { FLOW_CONFIRM_MS } from './flow.js'
+
 const PORTS = [47821, 47822, 47823]
 const PATH = '/linxiq/browser'
 const PING_MS = 20_000
@@ -23,6 +25,11 @@ export class RpcError extends Error {
 
 const state = { connected: false, id: null, computer: null, error: null, since: null }
 const peerNames = new Map() // controller device ID → its name, as linxiq says with each call
+const flowChecks = new Map()
+const flowRuns = new Map()
+const vaultChecks = new Map()
+const proxyChecks = new Map()
+const foregroundChecks = new Map()
 let socket = null, connecting = null, device = null, retry = 1_000, config, pinger
 
 /** What the popup shows: connected or not, to which computer, as which browser. */
@@ -46,6 +53,29 @@ export function send(message) {
   try { socket.send(JSON.stringify(message)); return true } catch { return false }
 }
 
+export async function proxyCredentials(challenge) {
+  await connect()
+  if (!isAgentBrowser() || !socket) return undefined
+  const id = crypto.randomUUID()
+  return new Promise(resolve => {
+    const finish = credentials => { clearTimeout(timer); proxyChecks.delete(id); resolve(credentials) }
+    const timer = setTimeout(finish, 5000)
+    proxyChecks.set(id, finish)
+    if (!send({ type: 'proxy.auth', id, challenge })) finish()
+  })
+}
+
+export function foregroundAgentWindow(bounds) {
+  if (!isAgentBrowser() || state.computer?.platform !== 'darwin') return Promise.resolve(undefined)
+  const id = crypto.randomUUID()
+  return new Promise(resolve => {
+    const finish = moved => { clearTimeout(timer); foregroundChecks.delete(id); resolve(moved === true) }
+    const timer = setTimeout(finish, 2600)
+    foregroundChecks.set(id, finish)
+    if (!send({ type: 'handoff.foreground', id, bounds })) finish(false)
+  })
+}
+
 /** One port: open, say hello, wait for the welcome. */
 function open(port) {
   return new Promise(resolve => {
@@ -67,16 +97,64 @@ function open(port) {
   })
 }
 
-async function dispatch(message) {
+function confirmFlowStep(ws, id, { step, url }) {
+  return new Promise((resolve, reject) => {
+    const finish = result => {
+      clearTimeout(timer)
+      flowChecks.delete(id)
+      if (result?.allowed === true) resolve(result)
+      else reject(new Error(result?.error ?? '没有收到同意，这一步没有执行'))
+    }
+    const timer = setTimeout(finish, FLOW_CONFIRM_MS + 60_000)
+    if (socket !== ws || flowChecks.has(id) || flowRuns.get(id)?.signal.aborted) {
+      clearTimeout(timer)
+      reject(new Error('回放已结束，这一步没有执行'))
+      return
+    }
+    flowChecks.set(id, { ws, step, finish })
+    if (!send({ type: 'flow.step', id, step, url })) finish()
+  })
+}
+
+async function dispatch(message, ws) {
   const { id, method, params, peer } = message
   if (peer?.deviceId && peer.name) peerNames.set(peer.deviceId, String(peer.name).slice(0, 80))
+  const action = params?.message?.params?.arguments?.action
+  const flow = method === 'link.mcp' &&
+    (['flow', 'handoff'].includes(action) || action === 'fill' && typeof params.message.params.arguments.text === 'object') ? new AbortController() : undefined
+  if (flow) flowRuns.set(id, flow)
   try {
     const handler = device.methods[method]
     if (!handler) throw new RpcError('METHOD_NOT_FOUND', `Method not found: ${method}`)
-    send({ id, result: (await handler(params ?? {}, peer ?? {})) ?? null })
+    const result = await handler(params ?? {}, peer ?? {}, flow ? {
+      confirmFlowStep: step => confirmFlowStep(ws, id, step), resolveVault: request => resolveVault(ws, id, request),
+      vaultResult: result => { if (socket === ws) send({ ...result, type: 'vault.result', id }) }, signal: flow.signal,
+    } : undefined)
+    if (socket === ws) send({ id, result: result ?? null })
   } catch (error) {
-    send({ id, error: { code: error?.code ?? 'BROWSER_FAILED', message: String(error?.message ?? error) } })
+    if (socket === ws) send({ id, error: { code: error?.code ?? 'BROWSER_FAILED', message: String(error?.message ?? error) } })
+  } finally {
+    if (flowRuns.get(id) === flow) flowRuns.delete(id)
   }
+}
+
+function resolveVault(ws, id, request) {
+  return new Promise((resolve, reject) => {
+    const finish = value => {
+      clearTimeout(timer)
+      vaultChecks.delete(id)
+      if (value?.answer) resolve(value.answer)
+      else reject(new Error(value?.error ?? '保险箱代填已取消'))
+    }
+    const timer = setTimeout(finish, 630_000)
+    if (socket !== ws || flowRuns.get(id)?.signal.aborted || vaultChecks.has(id)) {
+      clearTimeout(timer)
+      reject(new Error('保险箱代填已取消'))
+      return
+    }
+    vaultChecks.set(id, { ws, finish })
+    if (!send({ ...request, type: 'vault.fill', id })) finish()
+  })
 }
 
 /** Connect when not connected (at start, from the minute alarm, after a drop). */
@@ -91,7 +169,8 @@ export function connect() {
       const opened = await open(port)
       if (opened?.refused) refused = true
       if (!opened?.ws) continue
-      socket = opened.ws
+      const ws = opened.ws
+      socket = ws
       Object.assign(state, { connected: true, id: opened.welcome.id ?? null, computer: opened.welcome.computer ?? null, error: null, since: Date.now() })
       retry = 1_000
       socket.onmessage = event => {
@@ -99,10 +178,40 @@ export function connect() {
         try { message = JSON.parse(event.data) } catch { return }
         if (message?.type === 'ping') { send({ type: 'pong' }); return }
         if (message?.type === 'pong') return
+        if (message?.type === 'proxy.answer') {
+          proxyChecks.get(message.id)?.(message.credentials)
+          return
+        }
+        if (message?.type === 'handoff.foreground-result') {
+          foregroundChecks.get(message.id)?.(message.moved)
+          return
+        }
+        if (message?.type === 'flow.step.result') {
+          const waiting = flowChecks.get(message.id)
+          if (waiting?.ws === ws && waiting.step === message.step) waiting.finish(message)
+          return
+        }
+        if (message?.type === 'flow.cancel') {
+          flowRuns.get(message.id)?.abort()
+          flowChecks.get(message.id)?.finish()
+          vaultChecks.get(message.id)?.finish()
+          return
+        }
+        if (message?.type === 'vault.answer') {
+          const waiting = vaultChecks.get(message.id)
+          if (waiting?.ws === ws) waiting.finish(message)
+          return
+        }
         if (message?.type === 'peerClosed') { device.onPeerClosed?.({ connectionId: message.connectionId }); return }
-        if (message?.id !== undefined && typeof message.method === 'string') void dispatch(message)
+        if (message?.id !== undefined && typeof message.method === 'string') void dispatch(message, ws)
       }
       socket.onclose = () => {
+        for (const flow of flowRuns.values()) flow.abort()
+        flowRuns.clear()
+        for (const waiting of flowChecks.values()) if (waiting.ws === ws) waiting.finish()
+        for (const waiting of vaultChecks.values()) if (waiting.ws === ws) waiting.finish()
+        for (const finish of proxyChecks.values()) finish()
+        for (const finish of foregroundChecks.values()) finish(false)
         socket = null
         clearInterval(pinger)
         Object.assign(state, { connected: false, error: 'disconnected' })

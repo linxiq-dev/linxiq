@@ -12,6 +12,7 @@
  */
 import { screens, TARGET, screenOf } from './screen.js'
 import { sessionTab, sessionOfTab } from './tabs.js'
+import { handoffFor } from './handoff.js'
 
 const SHOW_MS = 30_000 // after the last step, as on a computer (core/device-tools/control.js AGENT_ACTIVE_MS)
 const ENDED_SHOW_MS = 8_000
@@ -45,6 +46,9 @@ export function model(session, status, entry, now = Date.now()) {
     button('结束远控', 'terminate', true, '#782222'),
   ]
   const shown = (fields, until = now + 24 * 3600_000) => ({ session, ...fields, ...(entry?.color ? { color: entry.color } : {}), until })
+  const request = handoffFor(session)
+  if (request) return shown({ attention: true, title: request.needsCode ? '需要验证码' : `${who} 请你帮忙`,
+    detail: request.reason, request, buttons: [] }, request.expiresAt)
   // After 终止, until a new call of the Agent (its first is told; the one after works again).
   if (ended && now - ended.at < ENDED_SHOW_MS && entry && !entry.running && (entry.at ?? 0) < ended.at) return shown({ attention: true, title: '已终止远程控制', detail: '主控已断开；Agent 下次调用会被告知远控已终止', buttons: [] }, ended.at + ENDED_SHOW_MS)
   const human = status.holder === 'human' ? status.human : undefined
@@ -95,7 +99,8 @@ export async function list() {
     const view = model(session, screens.status(TARGET, screenOf(session)), entry)
     if (!view || view.until <= Date.now()) continue
     const tab = await chrome.tabs.get(entry.tabId).catch(() => undefined)
-    if (tab) shown.push({ tabId: tab.id, page: tab.title || tab.url || '', title: view.title, detail: view.detail, attention: view.attention === true, color: view.color, buttons: view.buttons })
+    if (tab) shown.push({ tabId: tab.id, session, request: view.request, page: view.request?.url ?? (tab.title || tab.url || ''),
+      title: view.title, detail: view.detail, attention: view.attention === true, color: view.color, buttons: view.buttons })
   }
   return shown
 }

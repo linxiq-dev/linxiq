@@ -13,7 +13,9 @@
     "scripting",
     "webNavigation",
     "cookies",
-    "downloads"
+    "downloads",
+    "webRequest",
+    "webRequestAuthProvider"
   ],
   "host_permissions": [
     "<all_urls>"

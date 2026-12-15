@@ -101,6 +101,7 @@ import { browserHint, browserPids, checkUpload, FOREGROUND_IN_BROWSERS, mixedSte
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
 import { createBrowsersPage } from './browsers-window.js'
+import { createScriptGrants } from './script-grants.js'
 import { createConventionsPage } from './conventions-window.js'
 import { createFlowsPage } from './flows-window.js'
 import { createVaultPage } from './vault-window.js'
@@ -118,18 +119,26 @@ import { createServicesPage } from './services-window.js'
 import { createServicesTool, SERVICES_TOOL } from './services-tool.js'
 import { callFeedback, feedbackLine, FEEDBACK_STATUS } from './feedback-tool.js'
 import { createServiceSharing } from './service-sharing.js'
-import { AgentBrowsers } from './agent-browsers.js'
+import { AgentBrowsers, agentDataFolder } from './agent-browsers.js'
+import { bringAgentWindowHere } from './browser-foreground.js'
+import { createBrowserVerification } from './browser-verification.js'
+import { BrowserSignins } from './browser-signins.js'
+import { authorizeVaultFill } from './browser-vault.js'
+import { matchProxyChallenge, probeBrowserProxy } from './browser-network.js'
+import { openSocksRelay } from './socks-relay.js'
+import { prepareFlowRunner, runPlaywrightFlow, withFlowNavigation } from './playwright-flow.js'
+import { resolveToolTarget, withFlowStartupTime } from './browser-target.js'
 import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
-import { approvalLines, FlowLibrary, flowsFile, libraryBrief, liveFlows } from './flows.js'
+import { allowFlowStep, flowChangeLines, FlowLibrary, flowReplayMs, flowsFile, flowStats, guidePreview, libraryBrief, liveFlows, replayFlow } from './flows.js'
 import { AccountVault, localKeeper, vaultFile } from './vault.js'
 import { mask, SecretUses, VaultSecrets } from './vault-secrets.js'
 import { useVaultHooks, VaultDevices } from './vault-devices.js'
 import { GUARD_SOCKET, GuardSecrets, GuardVault } from './vault-guard-client.js'
 import { asAdministrator, guardInstalled, installScript, removeScript } from './vault-guard-install.js'
 import { exportKeePass, readKeePass } from './vault-export.js'
-import { onSites } from '../linxiq-browser/src/flow.js'
+import { checkVaultReference, onSites } from '../linxiq-browser/src/flow.js'
 import { deviceCode, newPasswordProof, passwordProof } from './vault-crypto.js'
 import { describeStep } from '../linxiq-browser/src/flow.js'
 import { systemInfo } from './system-info.js'
@@ -141,7 +150,7 @@ const BROWSER_OFF_TAB = new Set(['tabs', 'close', 'downloads', 'handoff', 'contr
 const knowsAllow = version => { const [a = 0, b = 0, c = 0] = String(version ?? '').split('.').map(part => Number.parseInt(part, 10) || 0); return a > 0 || b > 8 || (b === 8 && c >= 8) }
 import { desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
 import { createScreenHost } from './screen-host.js'
-import { createDesktopViewer } from './viewer.js'
+import { createDesktopViewer, viewBinary } from './viewer.js'
 import { createDesktopRecents, createDesktopWindow } from './desktop-window.js'
 import { createAgentPreview } from './agent-preview.js'
 import { createAccountPage } from './account-window.js'
@@ -153,6 +162,8 @@ import { bindDeviceContinuity, createRefreshProver } from './device-continuity.j
 import { InputLock } from './input-lock.js'
 import { setForegroundGuard } from '../../core/sdk/desktop/index.js'
 import { jevConfigFile } from '../../core/sdk/device/jev-settings.js'
+import { setJevRecorder } from '../../core/sdk/jev/stats.js'
+import { createJevStatsStore, jevStatsText, summarizeJevStats } from './jev-stats.js'
 import { AGENT_NAME, agentFromClient } from './agent-names.js'
 import { checkProblem, createJevControl, jevKeyHelp } from './agent-jev.js'
 import { agentContext, manualConfig, refreshSkills, removeAgent, removeShared, scanAgents, setupAgent, setupShared, skillSourceNear } from './agent-setup.js'
@@ -588,8 +599,18 @@ const BROWSER_SCREEN = /^browser:([a-z0-9-]{1,48})\/([A-Za-z0-9_.-]{1,64})$/
 /** How long to wait for a browser's tool call: two minutes, or its own wait plus a margin. */
 function browserCallMs(message) {
   const args = message?.params?.arguments ?? {}
+  // Waits for the person (a payment or the first use of a vault item: up to ten minutes) and fills.
+  if (args.action === 'fill' && typeof args.text === 'object') return 660_000
+  if (args.action === 'handoff') return 630_000
+  if (args.action === 'signin') return 660_000
   const own = Math.max(Number(args.timeoutMs) || 0, Number(args.waitMs) || 0)
   return Math.min(10 * 60_000, Math.max(120_000, own + 30_000))
+}
+
+function ownBrowserPages(settings) {
+  return { hosts: [...new Set([settings.server, settings.lastServer].flatMap(origin => {
+    try { return [new URL(origin).hostname.toLowerCase()] } catch { return [] }
+  }).concat(LINXIQ_HOSTS))], paths: ['/app'] }
 }
 
 function describe(settings, connectors, grant, browsers, agentBrowsers, extras = {}) {
@@ -714,8 +735,33 @@ async function start() {
     console.log(`browsers: ${entry.id} runs ${running ?? entry.version ?? '?'}, its folder has ${onDisk}: reloading it`)
     setTimeout(() => { void browsers.call(entry.id, 'link.reload', {}, null).catch(() => {}) }, 1_000).unref?.()
   }
-  const browsers = new BrowserHub({ file: browsersFile(home), log: line => console.log(line), computer: () => ({ name: settings.name }), onConnect: reloadOutdated,
-    onEvent: (id, event) => connectors.screens.emit(browserEvent(id, event, () => browsers.list().find(item => item.id === id)?.name ?? id)) })
+  let verificationHud
+  const verification = createBrowserVerification({
+    call: (browser, request) => browsers.call(browser, 'link.handoff-code', request, undefined, { timeoutMs: 25_000 }),
+    show: request => verificationHud?.verify(request),
+    connected: browser => browsers.list().some(item => item.id === browser),
+  })
+  const browsers = new BrowserHub({ file: browsersFile(home), log: line => console.log(line),
+    onChange: () => { verification.refresh(); agentBrowsers.refreshRelays() },
+    computer: () => ({ name: settings.name, platform: process.platform, protected: ownBrowserPages(settings) }), onConnect: reloadOutdated,
+    onForeground: (id, bounds) => {
+      if (process.platform !== 'darwin') return false
+      const profile = agentBrowsers.find(id)
+      return profile && bringAgentWindowHere({ profile, folder: agentDataFolder(home, profile.id), bounds, binary: viewBinary() })
+    },
+    onProxyAuth: (id, challenge) => {
+      const network = agentBrowsers.find(id)?.network
+      return matchProxyChallenge(network, challenge) ? proxyCredentials(network) : undefined
+    },
+    onEvent: (id, event) => {
+      verification.event(id, event)
+      connectors.screens.emit(browserEvent(id, event, () => browsers.list().find(item => item.id === id)?.name ?? id))
+      if (event.kind === 'handoff') {
+        const browser = browsers.list().find(item => item.id === id)
+        const elsewhere = event.data?.windowElsewhere && browser?.agent ? `请在调度中心找到「${browser.name}」的窗口` : undefined
+        showNotification(event.title, [event.body, event.data?.url, elsewhere].filter(Boolean).join('\n'))
+      }
+    } })
   // The loopback port the extensions reach this linxiq on, when none of the usual ones (computer-id.js; set below).
   let loopbackPort
   /** Load the extension into a browser profile through its extensions page, with this computer's desktop driver. */
@@ -860,9 +906,10 @@ async function start() {
     const stop = new AbortController()
     flowAsks.set(proposal.id, stop)
     const { kind, flow } = proposal.change
-    const title = kind === 'add' ? `${proposal.by} 想把「${flow.name}」放进做法库` : kind === 'edit' ? `${proposal.by} 想修改做法库里的「${flow.name}」` : `${proposal.by} 想从做法库删掉「${flow.name}」`
+    const action = { add: '添加', edit: '修改', repair: '修补定位', restore: '恢复旧版', remove: '删除' }[kind]
+    const title = `${proposal.by} 申请${action}做法「${flow.name}」`
     const step = { kind: 'flows.change', title: title.slice(0, 120), signal: stop.signal, waitMs: 24 * 3600_000,
-      details: kind === 'remove' ? [`网站：${flow.sites.join('、')}`, ...(proposal.reason ? [`理由（Agent 说的）：${proposal.reason}`] : [])] : approvalLines(flow, proposal.reason),
+      details: kind === 'remove' ? [`网站：${flow.sites.join('、')}`, ...(proposal.reason ? [`理由（Agent 说的）：${proposal.reason}`] : [])] : flowChangeLines(proposal.change, proposal.reason),
       onAsked: id => rememberFlowAsk(proposal.id, id) }
     const ask = current => confirmStep(current).catch(error => {
       if (current.kind === 'flows.change' && /INVALID_MESSAGE/.test(String(error?.message))) return confirmStep({ ...current, kind: 'conventions.change' })
@@ -871,6 +918,15 @@ async function start() {
     const earlier = readFlowAsks()[proposal.id]
     void ask({ ...step, ...(earlier ? { asked: earlier } : {}) })
       .catch(error => { if (error.code !== 'GONE') throw error; rememberFlowAsk(proposal.id); return ask(step) })
+      .then(async () => {
+        if (kind === 'remove') return
+        for (const [index, block] of flow.steps.entries()) {
+          if (block.action !== 'script') continue
+          const type = block.engine === 'playwright' ? 'Playwright 脚本' : '页面脚本'
+          await confirmStep({ kind: 'flow.script', title: `审阅「${flow.name.slice(0, 65)}」第 ${index + 1} 步的${type}`, signal: stop.signal,
+            waitMs: 24 * 3600_000, details: [`网站：${flow.sites.join('、')}`, block.engine === 'playwright' ? '仅在 Agent 浏览器运行。' : '在页面旁边的隔离环境运行。'], script: block.code })
+        }
+      })
       .then(() => flows().decide(proposal.id, true), error => {
         if (error.refused) return flows().decide(proposal.id, false)
         if (error.expired) rememberFlowAsk(proposal.id)
@@ -1035,9 +1091,32 @@ async function start() {
     } catch (error) { if (error.code !== 'METHOD_NOT_FOUND') console.warn(`vault: not opened here (${error.code ?? error.message})`) }
   }
   // Browser profiles of their own for Agents (agent-browsers.js): created by Agents or the person, started on demand.
+  const privateVaultFile = join(home, 'browser-vault-profiles.json')
+  const privateVaultProfiles = () => {
+    try { return JSON.parse(readFileSync(privateVaultFile, 'utf8')).filter(id => /^agent-[\da-f]{6}$/.test(id)) } catch { return [] }
+  }
+  const proxyCredentials = async network => {
+    const item = await vaultSecrets.find(network.secret)
+    if (item.kind !== 'proxy' || !item.hosts.includes(new URL(network.url).hostname)) throw new Error('保险箱条目未绑定这个代理')
+    const [username, password] = await Promise.all(['username', 'password'].map(field => vaultSecrets.browserField(item.id, field)))
+    if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) throw new Error('代理条目缺少登录字段')
+    return { username, password }
+  }
   const agentBrowsers = new AgentBrowsers({ home, token: () => browsers.token(), port: () => loopbackPort,
     connected: id => browsers.list().some(item => item.id === id), waitFor: (id, ms) => browsers.waitFor(id, ms),
+    privateProfile: id => signins.has(id) || privateVaultProfiles().includes(id) || Boolean(agentBrowsers.find(id)?.network?.secret),
+    probeProxy: network => probeBrowserProxy(network, remoteServer(), { credentials: proxyCredentials }),
+    createRelay: async network => openSocksRelay(network.url, await proxyCredentials(network)),
     install: desktopInstall, log: line => console.log(line) })
+  const signinCall = (id, request) => browsers.call(id, 'link.cookies', request, null, { timeoutMs: 30_000 })
+  const signins = new BrowserSignins({ file: () => join(home, 'browser-signins.json'),
+    owner: () => settings.account && createHash('sha256').update(JSON.stringify([settings.server, settings.account])).digest('hex'),
+    profiles: agentBrowsers, connected: () => browsers.list(), debugActive: id => agentBrowsers.debugActive(id),
+    confirm: request => confirmStep(request),
+    call: async (id, request) => {
+      try { return await signinCall(id, request) } catch { throw new Error('浏览器未能复制或清除网站登录状态') }
+    },
+    audit: event => control.audit({ at: new Date().toISOString(), ...event }) })
   const servers = new Map([...connectors.connectors.values()].map(entry => [entry.type, mcpServer({
     name: `linxiq-${entry.type}`, version: VERSION, connector: entry.type,
     tools: () => entry.tools.values(),
@@ -1308,8 +1387,11 @@ async function start() {
     view: () => {
       const doc = flows().doc
       return { computer: settings.name,
-        flows: liveFlows(doc).map(({ id, flow, version, by }) => ({ id, name: flow.name, ...(flow.description ? { description: flow.description } : {}), sites: flow.sites,
-          params: flow.params, steps: flow.steps.map(describeStep), version, by })),
+        flows: liveFlows(doc).map(({ id, flow, version, updatedAt, by, stepApprovals, history }) => ({ id, name: flow.name, ...(flow.description ? { description: flow.description } : {}), sites: flow.sites,
+          guide: guidePreview(flow.guide), params: flow.params, steps: flow.steps.map(describeStep), version, updatedAt, by,
+          history: history?.map(item => item.version),
+          stats: flowStats(doc, id, version),
+          allowedSteps: Object.entries(stepApprovals ?? {}).filter(([, grant]) => grant.allowed).map(([step]) => Number(step)) })),
         sites: Object.values(doc.sites).filter(site => site.notes.length || site.pace).sort((a, b) => a.host.localeCompare(b.host)),
         proposals: Object.values(doc.proposals).sort((a, b) => b.at - a.at).map(item => ({ id: item.id, by: item.by, kind: item.change.kind, name: item.change.flow?.name ?? '', reason: item.reason })) }
     },
@@ -1317,6 +1399,17 @@ async function start() {
       const entry = flows().apply({ id, remove: true })
       control.audit({ at: new Date().toISOString(), event: 'flow-removed', id: entry.id })
       return entry
+    },
+    revoke: (id, version, updatedAt, step) => {
+      const library = flows(), entry = library.find(id)
+      if (!entry || entry.version !== version || entry.updatedAt !== updatedAt) throw new Error('做法版本已更新')
+      library.setStepApproval(entry, step, false)
+      control.audit({ at: new Date().toISOString(), event: 'flow-step-revoked', id, version, step,
+        target: `${entry.flow.name.slice(0, 80)} · 第 ${version} 版 · 第 ${step} 步` })
+    },
+    restore: (id, version) => {
+      const proposal = flows().propose({ change: { kind: 'restore', id, version }, by: '本人', from: settings.name })
+      askFlowProposal(proposal)
     },
     forget: (host, note) => flows().remember({ host, forget: note ?? '', ...(note === undefined ? { pace: null } : {}) }),
     approvals: () => openApprovals(), log: line => console.log(line) })
@@ -1517,19 +1610,12 @@ async function start() {
   const devicePolicy = createDevicePolicy({ home, server: () => runtime && settings.server ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   /** The web's 权限 page, where the person answers, in their browser (once a minute at most: several asked at once). */
-  let approvalsShownAt = 0
   const approvalsUrl = id => { const base = remoteServer(); return base ? `${new URL(base).origin}/app/access${id ? `?confirm=${encodeURIComponent(id)}` : ''}` : undefined }
   const openApprovals = id => { const url = approvalsUrl(id); if (url && !LAB) openInBrowser(url); return url }
-  // The person allows it in a browser, signed in to linxiq (the only way since 2026-12-14): the email brings them
-  // there, and this computer opens that page too.
-  const askHere = ({ title, id, emailed }) => {
-    if (Date.now() - approvalsShownAt < 60_000) return
-    approvalsShownAt = Date.now()
-    showNotification('灵栖：有一项等你确认', `${title} · ${emailed ? '确认链接也发到了你的邮箱。' : ''}在浏览器里登录灵栖，在「权限」页同意或拒绝`)
-    openApprovals(id)
-  }
+  // The person allows it in a browser, signed in to linxiq (the only way since 2026-12-14), and hears of it by email
+  // only: no notification here (this computer is often not where they are), no browser opened on it.
   const confirmStep = createConfirm({ server: () => runtime && settings.server ? remoteServer() : undefined,
-    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), here: askHere, log: line => console.log(line) })
+    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   control.devicePolicy = devicePolicy
   control.confirmStep = confirmStep
   // On Windows services even the plugin store and callbacks live on the person's side of session-link.
@@ -1588,16 +1674,15 @@ async function start() {
    * Scripts of Agents in the person's own browsers (the evaluate action), by Agent and site: the first waits for the
    * person (browser.script: by email and on the web); allowed, that Agent runs scripts on that site without asking again.
    */
-  const scriptGrantsFile = join(home, 'script-grants.json')
-  const scriptGrants = () => { try { const saved = JSON.parse(readFileSync(scriptGrantsFile, 'utf8')); return Array.isArray(saved?.grants) ? saved.grants : [] } catch { return [] } }
-  async function allowScript(agent, host, browserName, code) {
-    if (scriptGrants().some(grant => grant.agent === agent && grant.host === host)) return
-    const answer = await confirmStep({ kind: 'browser.script', title: `${agent} 想在 ${host} 上运行脚本`.slice(0, 120),
+  // Script grants (script-grants.js): shown and revoked on the tray's 浏览器管理 page.
+  const scripts = createScriptGrants({ home, audit: entry => control.audit(entry) })
+  async function allowScript(agent, host, browserName, code, signal) {
+    if (scripts.has(agent, host)) return
+    const answer = await confirmStep({ kind: 'browser.script', signal, title: `${agent} 想在 ${host} 上运行脚本`.slice(0, 120),
       details: [`浏览器：${browserName}（你自己的浏览器）`, `脚本开头：${code.replace(/\s+/g, ' ').slice(0, 300)}`,
         '脚本在独立的环境里运行：能读、能改这个网站的页面内容，也能以这个网站的身份发请求；碰不到网页自己的脚本。',
-        '允许后，这个 Agent 在这个网站上再运行脚本不再问。'] })
-    writeFileAtomic(scriptGrantsFile, JSON.stringify({ version: 1, grants: [...scriptGrants(), { agent, host, at: new Date().toISOString() }].slice(-500) }, null, 2) + '\n', 0o600)
-    control.audit({ at: new Date().toISOString(), event: 'script-granted', agent, host, ...(answer?.by ? { by: answer.by } : {}) })
+        '允许后，这个 Agent 在这个网站上再运行脚本不再问；可在「浏览器管理」收回。'] })
+    scripts.add(agent, host, answer?.by)
   }
   /** One step the person holds (the policy's device items): refused unless they confirm; recorded either way. */
   async function held(kind, title, details, peer) {
@@ -1691,7 +1776,9 @@ async function start() {
   // Above the other windows while someone asks to connect or assists here (assist-banner.js).
   const assistBanner = createAssistBanner({ log: line => console.warn(line),
     decide: (requestId, allow) => assistHost.actions.decide({ requestId, allow }),
-    end: grantId => assistHost.actions.end(grantId ? { grantId } : {}) })
+    end: grantId => assistHost.actions.end(grantId ? { grantId } : {}),
+    answerVerification: (id, value) => verification.answer(id, value) })
+  verificationHud = assistBanner
   const assistChanged = state => assistBanner?.show(state)
   const assistHost = createAssistHost({ home, server: () => runtime ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')),
@@ -1733,6 +1820,14 @@ async function start() {
   }
   const pet = createPet({ home, settings, writeSettings, server: () => defaultServer(settings), authorization: petAuthorization, log: line => console.log(line) })
   control.pet = pet
+  // The goal loop's calibration records (jev-stats.js): numbers and hosts only, on this computer; `linxiq jev stats`.
+  const jevStats = createJevStatsStore({ dir: join(home, 'jev-stats'), enabled: () => settings.jevStats !== false })
+  setJevRecorder(entry => jevStats.record(entry))
+  control.jevStats = ({ days, enabled } = {}) => {
+    if (typeof enabled === 'boolean') { settings.jevStats = enabled; writeSettings(settings) }
+    const span = Math.min(Math.max(Math.trunc(Number(days)) || 30, 1), 30)
+    return { enabled: settings.jevStats !== false, ...summarizeJevStats(jevStats.read(span), { days: span }) }
+  }
   pet.start()
   // In a service install the person's session host connects a few seconds after the runtime starts (and again after
   // they sign in): only then can she be started there.
@@ -1811,6 +1906,7 @@ async function start() {
   const assistGrants = new Set()
   async function connectRemote() {
     const groupServers = new Map()
+    const flowRuns = new Map()
     const deviceHost = {
       connectionSource: 'linxiq',
       describe: async peer => {
@@ -1823,6 +1919,17 @@ async function start() {
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
       methods: {
+        'link.browserVerification': async (params, peer) => {
+          ownerAllows(peer)
+          const kind = !peerGrant(peer) && await peerKind(peer.deviceId, peer.signal).catch(() => undefined)
+          if (kind?.agent !== false) throw new RpcError('PERMISSION_DENIED', '仅本人查看器可以处理验证码')
+          if (params?.action === 'status') return { request: verification.status(params.id) }
+          if (params?.action === 'answer') {
+            try { return await verification.answer(params.id, params.value) }
+            catch { throw new RpcError('VERIFICATION_REFUSED', '验证码未填入，请检查目标页面') }
+          }
+          throw new RpcError('INVALID_ARGUMENT', '无效的验证码操作')
+        },
         ...screenMethods,
         // The browsers' sessions (tabs of their linxiq group) and a person's own session in one of them.
         ...Object.fromEntries(['screenSessions', 'screenStart'].map(name => [`deviceTools/${name}`, async (params, peer) => {
@@ -1854,15 +1961,29 @@ async function start() {
           if (typeof connector === 'string' && connector.startsWith('browser:')) {
             if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接只开放已授权的电脑工具')
             const id = connector.slice('browser:'.length)
+            if (message?.method === 'tools/call' && message.params?.name === 'browser' &&
+              message.params.arguments?.action === 'flow' && message.params.arguments.session === undefined) {
+              const caller = createHash('sha256').update(peer.deviceId).digest('hex').slice(0, 16)
+              message = { ...message, params: { ...message.params, arguments: { ...message.params.arguments, session: `flow-${caller}` } } }
+            }
             const session = message?.params?.arguments?.session
-          const browser = browsers.list().find(item => item.id === id)
-          const target = { kind: 'browser', browser: id, name: browser?.name ?? id, ...(typeof session === 'string' ? { session } : {}) }
+            const browser = browsers.list().find(item => item.id === id)
+            const target = { kind: 'browser', browser: id, name: browser?.name ?? id, ...(typeof session === 'string' ? { session } : {}) }
             // Steps that also act on this browser's own window: the page's parts to the browser, the window's to the
             // desktop tool, each through this same entry with all of its checks.
             const asked = message?.params?.arguments
+            if (message?.method === 'notifications/cancelled') {
+              flowRuns.get(`${peer.connectionId}:${message.params?.requestId}`)?.abort()
+              return { message: null }
+            }
             if (message?.method === 'tools/call' && asked?.action === 'steps' && Array.isArray(asked.steps) && asked.steps.some(step => step?.action === 'desktop')) {
               return await mixedSteps({ connector, message, relay: (name, sent) => deviceHost.methods['link.mcp']({ connector: name, message: sent }, peer) })
             }
+            const directVault = asked?.action === 'fill' && typeof asked.text === 'object'
+            const flowKey = message?.method === 'tools/call' && (['flow', 'handoff', 'signin'].includes(asked?.action) || directVault) ?
+              `${peer.connectionId}:${message.id}` : undefined
+            const flowCancel = flowKey && new AbortController()
+            if (flowCancel) flowRuns.set(flowKey, flowCancel)
             try {
               return await operated(peer, message, target, async op => {
                 const asked = message?.params?.arguments ?? {}, calling = message?.method === 'tools/call'
@@ -1890,7 +2011,7 @@ async function start() {
                 // The browser is told who the operator is (its tab group and toolbar badge: name and colour).
                 // linxiq's own pages on this computer's Server (account, devices, sign-in allow) are the person's (the extension refuses them).
                 // The one-use link of a service (serviceLink) is the one address of them this call may open.
-                const ownPages = { hosts: [...new Set([settings.server, settings.lastServer].flatMap(origin => { try { return [new URL(origin).hostname.toLowerCase()] } catch { return [] } }).concat(LINXIQ_HOSTS))], paths: ['/app'] }
+                const ownPages = ownBrowserPages(settings)
                 const protectedPages = !serviceLink ? ownPages : knowsAllow(browser?.version) ? { ...ownPages, allow: serviceLink } : { hosts: [], paths: [] }
                 // Refused here too, not only by the extension (one that lost the rule on the way, or runs older code):
                 // opening one of these pages, and acting on a session's tab while it shows one.
@@ -1910,7 +2031,155 @@ async function start() {
                 const sent = op ? { ...withRules, params: { ...withRules.params, _meta: { ...withRules.params._meta, 'linxiq.com/operator': coordinator.browserMeta(op, message.params?._meta?.['linxiq.com/operator']) } } } : withRules
                 const closing = args.action === 'close'
                 const app = { edge: 'Edge 浏览器', chrome: 'Chrome 浏览器', brave: 'Brave 浏览器', firefox: 'Firefox 浏览器' }[browser?.brand] ?? '浏览器'
-                const invoke = () => browsers.call(id, 'link.mcp', { connector: 'browser', message: sent }, peerOf(peer), { timeoutMs: browserCallMs(message) })
+                const invoke = async () => {
+                  const call = (options, body = sent) => browsers.call(id, 'link.mcp', { connector: 'browser', message: body }, peerOf(peer), options)
+                  const signal = flowCancel ? AbortSignal.any([flowCancel.signal, peer.signal]) : peer.signal
+                  const agent = op?.assistant ?? control.peerName(peer.deviceId)
+                  const pendingVault = new Map()
+                  const record = meta => {
+                    secretUses.record(meta)
+                    control.audit({ at: new Date().toISOString(), event: 'browser-vault-fill', peer: peer.deviceId, peerName: agent,
+                      target: [meta.host, meta.name, meta.amount].filter(Boolean).join(' · ').slice(0, 200), ok: meta.ok })
+                  }
+                  const vaultOptions = (steps, sites) => ({
+                    resolveVault: async ({ reference, document, signal }) => {
+                      ownerAllows(peer)
+                      const checked = checkVaultReference(reference)
+                      if (!steps.some(step => step?.action === 'fill' && step.text?.secret === checked.secret && step.text?.field === checked.field) ||
+                        sites && (!onSites(document?.top, sites) || !onSites(document?.frame, sites))) throw new Error('无效的代填请求')
+                      const answer = await authorizeVaultFill({ reference: checked, document, secrets: vaultSecrets, confirm: confirmStep,
+                        agent, agentId: peer.deviceId, device: settings.name, rules: ownPages, signal, record,
+                        protectProfile: async () => {
+                          const profile = agentBrowsers.find(id)
+                          if (!profile) return
+                          if (await agentBrowsers.debugActive(profile.id)) throw new Error('关闭调试会话后才能代填')
+                          const privateProfiles = privateVaultProfiles()
+                          if (!privateProfiles.includes(profile.id)) writeFileAtomic(privateVaultFile, JSON.stringify([...privateProfiles, profile.id]) + '\n', 0o600)
+                          if (await agentBrowsers.debugActive(profile.id)) throw new Error('关闭调试会话后才能代填')
+                        } })
+                      const ticket = randomUUID()
+                      pendingVault.set(ticket, answer.use)
+                      return { value: answer.value, name: answer.name, ticket }
+                    },
+                    vaultResult: (ticket, ok) => {
+                      const use = pendingVault.get(ticket)
+                      if (use) record({ ...use, ok })
+                      pendingVault.delete(ticket)
+                    },
+                  })
+                  const finishVault = () => {
+                    for (const use of pendingVault.values()) record({ ...use, ok: false })
+                    pendingVault.clear()
+                  }
+                  const borrow = (site, existingOnly = false) => signins.borrow({ target: id, site, from: args.from, rule: ownPages,
+                    actor: agent, actorId: peer.deviceId, computer: settings.name, signal, existingOnly })
+                  if (calling && args.action === 'signin') {
+                    try {
+                      const value = await borrow(args.site)
+                      return { message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: value.borrowed, ...value }) }] } } }
+                    } catch (error) { return refused(message, error.message) }
+                  }
+                  if (!calling || args.action !== 'flow') {
+                    const options = { timeoutMs: browserCallMs(message), ...(flowCancel ? { signal } : {}),
+                      ...(directVault ? vaultOptions([args]) : {}) }
+                    const reply = await call(options).finally(finishVault)
+                    if (calling && ['open', 'reload', 'back', 'forward'].includes(args.action) && browser?.agent &&
+                      signins.has(agentBrowsers.find(id)?.id)) {
+                      try {
+                        const state = await signinCall(id, { action: 'borrow-login', session })
+                        if (state.needed && (await borrow(state.origin, true)).borrowed) {
+                          const reload = { ...sent, id: `${sent.id}-signin`, params: { ...sent.params, arguments: { action: 'reload', session },
+                            _meta: { ...sent.params._meta, 'linxiq.com/requestId': `${sent.params._meta?.['linxiq.com/requestId'] ?? sent.id}-signin` } } }
+                          const updated = await call(options, reload)
+                          return { ...updated, message: { ...updated.message, id: message.id } }
+                        }
+                      } catch { /* A failed refresh leaves the sign-in page for the person. */ }
+                    }
+                    return reply
+                  }
+                  let result, entryForStats, libraryForStats
+                  const version = Number.isSafeInteger(args.flowRef?.version) ? args.flowRef.version : undefined
+                  try {
+                    signal.throwIfAborted()
+                    if (typeof session !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(session)) throw new Error('做法回放需要有效的浏览器会话')
+                    const library = flows()
+                    let replay
+                    try { replay = replayFlow(library, args) } catch (error) {
+                      if (error.code !== 'FLOW_CHANGED' || !args.flowRef) throw error
+                      await syncFlows()
+                      replay = replayFlow(library, args)
+                    }
+                    const { entry, flow, steps, heldSteps } = replay
+                    entryForStats = entry
+                    libraryForStats = library
+                    if (steps.some(step => step.action === 'open' && protectedPage(step.url, ownPages))) return ownPage(message)
+                    const confirmFlowStep = entry && (async ({ step, url, signal }) => {
+                      ownerAllows(peer)
+                      const definition = steps[step - 1]
+                      if (!onSites(url, entry.flow.sites) || protectedPage(url, ownPages) || (definition?.action === 'open' && definition.url !== url)) {
+                        throw new Error('确认请求的地址不在做法的适用范围内')
+                      }
+                      if (definition?.action === 'script' && definition.engine === 'page') {
+                        library.currentRevision(entry)
+                        if (definition.irreversible) await allowFlowStep({ library, entry, steps, step, url, agent, computer: settings.name, confirm: confirmStep, signal })
+                        await allowScript(agent, new URL(url).hostname, browser?.name ?? id, definition.code, signal)
+                        signal?.throwIfAborted()
+                        library.currentRevision(entry)
+                        return { allowed: true }
+                      }
+                      return allowFlowStep({ library, entry, steps, step, url, agent, computer: settings.name, confirm: confirmStep, signal })
+                    })
+                    const profile = agentBrowsers.list().find(item => item.browser === id)
+                    const needsPlaywright = steps.some(step => step.action === 'script' && step.engine === 'playwright')
+                    const flowTab = (options = {}) => browsers.call(id, 'link.flow-tab', { session, rules: ownPages, ...options }, peerOf(peer), { timeoutMs: 8000, signal })
+                    const { runner, prepared, connection } = await prepareFlowRunner({
+                      requested: args.runner, profile, steps, agentBrowsers, signal,
+                      borrowing: () => signins.busy(profile.id),
+                      restartStatus: () => browsers.call(id, 'link.flow-restart', {}, null, { timeoutMs: 3000, signal }),
+                      flowTab: () => flowTab({ operator: sent.params._meta?.['linxiq.com/operator'] }),
+                    })
+                    if (connection) {
+                      try {
+                        const { page, document } = connection
+                        result = await withFlowNavigation(page, flow.sites, ownPages, () => runPlaywrightFlow({
+                          page, document, flow, steps, version, rules: ownPages, confirmFlowStep, signal, params: args.params ?? {},
+                          pageScript: async (step, url) => (await browsers.call(id, 'link.flow-page-script',
+                            { session, url, code: step.code, sites: flow.sites, rules: ownPages }, peerOf(peer), { timeoutMs: 10_000, signal })).value,
+                          ensureTab: async () => {
+                            if (entry) library.currentRevision(entry)
+                            const active = await flowTab({ check: true })
+                            if (active.tabId !== prepared.tabId) throw new Error('会话标签页已更换')
+                          },
+                        }))
+                        if (result.page) result.page.tabId = prepared.tabId
+                        return { message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify(result) }] } } }
+                      } finally { await connection.close().catch(() => {}) }
+                    }
+                    if (needsPlaywright) throw new Error('这个做法的脚本只能在兼容的 Agent 浏览器中执行')
+                    if (profile && !agentBrowsers.find(id)?.running) await agentBrowsers.open(id)
+                    const vaultSteps = steps.filter(step => step.action === 'fill' && typeof step.text === 'object')
+                    const response = await call({ timeoutMs: flowReplayMs(steps.length, heldSteps, steps.filter(step => step.action === 'person').length, vaultSteps.length),
+                      confirmFlowStep, signal, ...(vaultSteps.length ? vaultOptions(vaultSteps, flow.sites) : {}) }).finally(finishVault)
+                    try { result = JSON.parse(response?.message?.result?.content?.[0]?.text) } catch { /* An extension may return a transport error. */ }
+                    if (result) response.message.result.content[0].text = JSON.stringify({ ...result, runner, version: result.version ?? version })
+                    return response
+                  } catch (error) {
+                    const reply = refused(message, error.message)
+                    if (version !== undefined) reply.message.result.content[0].text = JSON.stringify({ success: false, flow: args.flow?.name, version, error: error.message })
+                    return reply
+                  } finally {
+                    const stoppedAt = result?.stoppedAt ?? result?.steps?.find(step => !step.ok && !step.skipped)?.step
+                    const reached = stoppedAt ?? result?.total
+                    if (entryForStats && result?.total > 0) {
+                      const requestId = sent.params?._meta?.['linxiq.com/requestId'] ?? message.id
+                      const runId = createHash('sha256').update(JSON.stringify([peer.deviceId, requestId])).digest('hex').slice(0, 32)
+                      try { libraryForStats.recordRun(runId, entryForStats, result.success) } catch { /* Keep the replay result even if statistics cannot be saved. */ }
+                    }
+                    const suffix = `${version === undefined ? '' : ` · 第 ${version} 版`}${reached ? ` · 第 ${reached} 步` : ''}`
+                    control.audit({ at: new Date().toISOString(), event: 'flow-run', peer: peer.deviceId, peerName: agent,
+                      target: `${String(args.flow?.name ?? '做法').slice(0, 80)}${suffix}`, version, step: reached, ok: result?.success === true })
+                  }
+                }
                 const reply = await control.guard(peer, connector, sent, () => coordinator.browserSession(id, session,
                   () => calling ? coordinator.usingApp(app, 'browser', invoke) : invoke(), { closing }))
                 // What only the desktop reaches goes with the browser window for link_computer.
@@ -1918,6 +2187,7 @@ async function start() {
                 return calling ? withDesktop(reply, { brand: browsers.list().find(item => item.id === id)?.brand, computer: settings.name, listWindows }) : reply
               })
             } catch (error) { throw toRpcError(fromBrowser(error)) }
+            finally { if (flowCancel && flowRuns.get(flowKey) === flowCancel) flowRuns.delete(flowKey) }
           }
           let server = servers.get(connector)
           const grant = peerGrant(peer)
@@ -2108,7 +2378,20 @@ async function start() {
           ownerAllows(peer)
           const current = flows(), action = params?.action ?? 'get'
           if (action === 'get') return { doc: current.doc, device: settings.name }
-          if (action === 'sync') { current.merge(params?.doc); return { doc: current.doc } }
+          if (action === 'guide') {
+            const entry = current.find(params?.id)
+            if (!entry?.flow.guide || entry.flow.steps?.length) throw new RpcError('FLOW_CHANGED', '做法已更新，请重新读取')
+            const { id, version, flow } = entry
+            control.audit({ at: new Date().toISOString(), event: 'flow-run', peer: peer.deviceId, peerName: control.peerName(peer.deviceId),
+              id, version, target: `${flow.name.slice(0, 80)} · 第 ${version} 版`, ok: true })
+            return { success: true, flow: flow.name, version, total: 0, completed: 0, guide: flow.guide }
+          }
+          if (action === 'sync') {
+            const identity = !peerGrant(peer) && await peerKind(peer.deviceId, peer.signal).catch(() => undefined)
+            if (identity?.agent !== false) throw new RpcError('PERMISSION_DENIED', '只有账号本人的电脑可以同步做法库')
+            current.merge(params?.doc)
+            return { doc: current.doc }
+          }
           const by = typeof params?.by === 'string' && params.by ? params.by : control.peerName(peer.deviceId)
           try {
             if (action === 'propose') {
@@ -2123,7 +2406,7 @@ async function start() {
               return { site }
             }
           } catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
-          throw new RpcError('INVALID_ARGUMENT', 'link.flows takes action get, sync, propose or remember')
+          throw new RpcError('INVALID_ARGUMENT', 'link.flows takes action get, guide, sync, propose or remember')
         },
         /**
          * Secrets of the vault open here (vault-secrets.js): `{ action: 'list' }` (without values), `{ action: 'request',
@@ -2202,7 +2485,9 @@ async function start() {
         'link.browserProfiles': async (params, peer) => {
           ownerAllows(peer)
           const action = params?.action ?? 'list'
-          if (action === 'list') return { browsers: agentBrowsers.list().map(({ id, name, brand, browser, title, running, createdAt }) => ({ id, name, brand, browser, title, running, createdAt })) }
+          if (action === 'list') return { browsers: agentBrowsers.list().map(({ id, name, brand, browser, title, running, createdAt, exit }) => ({
+            id, name, brand, browser, title, running, createdAt, ...(exit ? { region: exit.region ?? '未知' } : {}),
+          })) }
           if (action === 'devtools') {
             // Playwright on this computer (the Agent's own): the Agent browser's DevTools endpoint on loopback.
             let found
@@ -2345,6 +2630,7 @@ async function start() {
     taskBoard.close()
     desktopWindow.close()
     assistBanner?.close()
+    agentBrowsers.closeRelays()
     browsers.close()
     pet.close()
     services?.close()
@@ -2405,8 +2691,13 @@ async function start() {
       },
     }
     // Browser management in the device panel: the extension in each browser.
-    browsersPage = createBrowsersPage({ list: () => ({ ...control.browsers.browsers(), agentBrowsers: agentBrowsers.list() }), install: request => control.browsers.browserInstall(request),
-      agents: { create: request => control.browsers.agentBrowserCreate(request), open: request => control.browsers.agentBrowserOpen(request), remove: request => control.browsers.agentBrowserRemove(request) },
+    browsersPage = createBrowsersPage({ list: () => ({ ...control.browsers.browsers(), agentBrowsers: agentBrowsers.list().map(profile => ({
+      ...profile, signins: signins.list(profile.id).map(({ site, revoking }) => ({ site, revoking })),
+    })), scriptGrants: scripts.list() }), install: request => control.browsers.browserInstall(request),
+      scripts: { revoke: (agent, host) => scripts.revoke(agent, host) },
+      agents: { create: request => control.browsers.agentBrowserCreate(request), open: request => control.browsers.agentBrowserOpen(request),
+        remove: request => control.browsers.agentBrowserRemove(request), revoke: (id, site) => signins.revoke(id, site),
+        network: (id, network) => agentBrowsers.setNetwork(id, network) },
       log: line => console.log(line) })
     control.browsers.browsersWindow = () => desktopWindow.show('browsers')
     // A new linxiq version brings a new extension: the folders it installed get the new files and reload.
@@ -2574,6 +2865,14 @@ async function start() {
     taskUiPaint: ({instance,token}) => ({accepted:taskCards.painted(instance,token)}),
     offerHelp: async ({ deviceId, endpointId, physicalDeviceId, invitation }) => {
       const uuid = v => typeof v === 'string' && /^[a-f\d-]{36}$/i.test(v)
+      if (typeof deviceId === 'string' && invitation?.phase === 'browser' && uuid(invitation.id) &&
+        typeof invitation.reason === 'string' && invitation.reason.length <= 500 && typeof invitation.url === 'string' && invitation.url.length <= 2000) {
+        if (deviceId === hostId || endpointId === hostId || (physicalDeviceId && physicalDeviceId === continuity?.physicalDeviceId)) return { surface: 'local' }
+        const opened = await viewer.open(deviceId, { control: false })
+        if (invitation.needsCode) viewer.session(opened.deviceId)?.offerVerification(invitation.id)
+        showNotification(invitation.needsCode ? '需要验证码' : 'Agent 请求协助', `${invitation.reason}\n${invitation.url}`)
+        return { surface: 'viewer' }
+      }
       if (typeof deviceId !== 'string' || !deviceId || !invitation || !(invitation.phase
         ? ['preparing','cancelled'].includes(invitation.phase) && uuid(invitation.deliveryId)
         : uuid(invitation.id) && uuid(invitation.ticket))) throw new Error('无效的人工求助')
@@ -2828,17 +3127,6 @@ async function withController(fn) {
 
 const positional = process.argv.slice(3).filter((value, i, all) => !value.startsWith('--') && !(i > 0 && all[i - 1].startsWith('--')))
 
-/** A device, or a browser on a computer (<computer>/<browser>): the device to call and the connector there. */
-async function target(link, device, connector) {
-  if (!String(device).includes('/')) return { target: await link.resolve(device), connector }
-  const { computer, browser, closed } = await link.resolveBrowser(device)
-  // Not running (a profile with the extension, or an Agent browser): start it first.
-  if (closed) {
-    const opened = await link.browserOpen(computer.deviceId, browser.id)
-    if (opened?.connected === false) throw new Error(`${computer.name}/${browser.name} was started, but its linxiq extension did not connect in time; try again in a moment`)
-  }
-  return { target: computer, connector: browser.connector }
-}
 /**
  * The person's own linxiq folder: their Agents' sign-ins and Jev (agent-jev.js). A Windows service install keeps its
  * runtime in %ProgramData%; the person's is in their %LOCALAPPDATA%, where `linxiq mcp` of their Agents runs too.
@@ -3087,7 +3375,17 @@ async function jevCommand() {
       const mode = ['system', 'none'].includes(extra) ? extra : 'custom'
       return show(await jevOperation({ op: 'proxy', mode, url: mode === 'custom' ? extra : undefined }))
     }
-    if (!['status', 'on', 'off', 'auto', 'test'].includes(sub)) fail('Usage: linxiq jev [status | on | off | auto | test | key [--clear] | proxy [system | none | <地址>]]')
+    if (sub === 'stats') {
+      // The calibration records' summary, from the running linxiq (it keeps them; the service's are not the person's to read).
+      const at = process.argv.indexOf('--days'), days = at > 0 ? Number(process.argv[at + 1]) : undefined
+      const enabled = process.argv.includes('--off') ? false : process.argv.includes('--on') ? true : undefined
+      const reply = await requestControl('jevStats', { ...(days ? { days } : {}), ...(enabled !== undefined ? { enabled } : {}) }, home, 30_000)
+      if (reply === null) fail('linxiq is not running on this computer')
+      if (json) return console.log(JSON.stringify(reply, null, 2))
+      if (enabled !== undefined) console.log(enabled ? '已开启 Jev 记录（只在这台电脑上，只记数字和网站主机名）' : '已关闭 Jev 记录')
+      return console.log(`${jevStatsText(reply)}${reply.enabled ? '' : '\n（记录已关闭：linxiq jev stats --on 打开）'}`)
+    }
+    if (!['status', 'on', 'off', 'auto', 'test'].includes(sub)) fail('Usage: linxiq jev [status | on | off | auto | test | stats [--days N] [--on | --off] | key [--clear] | proxy [system | none | <地址>]]')
     show(await jevOperation({ op: sub }))
   } catch (error) { fail(error.message) }
 }
@@ -3515,7 +3813,7 @@ else if (command === 'mcp') {
       call: healed(async (link, deviceId, connector, name, args, options) => {
         try { return await link.call(deviceId, connector, name, args, options) }
         catch (error) {
-          if (!/Control socket failed|connection (?:closed|lost)|CONNECTION_(?:FAILED|CLOSED|LOST)|ECONNRESET/i.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) throw error
+          if (args?.action === 'flow' || !/Control socket failed|connection (?:closed|lost)|CONNECTION_(?:FAILED|CLOSED|LOST)|ECONNRESET/i.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) throw error
           link.drop(deviceId)
           return link.call(deviceId, connector, name, args, options)
         }
@@ -3524,13 +3822,15 @@ else if (command === 'mcp') {
       // Browsers not running (link.browserOpen) and the Agent browsers of a computer (link.browserProfiles).
       browserOpen: healed((link, deviceId, browser) => link.browserOpen(deviceId, browser)),
       browserProfiles: healed((link, deviceId, params) => link.browserProfiles(deviceId, params)),
+      browserEvents: healed(async (link, deviceId, params, signal) =>
+        (await link.connect(deviceId)).client.rpc('link.events', params, signal, { timeoutMs: 30_000 })),
       // The usage conventions on a computer of the account (link.conventions), and a proposal to the person's linxiq
       // here (asked at once where this computer can approve; null when no linxiq runs here).
       conventions: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 })),
       // The 做法库 on a computer of the account (link.flows): read it, propose a flow, remember a site.
       flows: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.flows', params, undefined, { timeoutMs: 30_000 })),
-      // Secrets of the vault on a computer of the account (link.secrets): the first use waits for the person (up to 3 minutes).
-      secrets: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.secrets', params, undefined, { timeoutMs: params?.action === 'list' ? 30_000 : 300_000 })),
+      // Secrets of the vault on a computer of the account (link.secrets): the first use waits for the person (up to 10 minutes).
+      secrets: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.secrets', params, undefined, { timeoutMs: params?.action === 'list' ? 30_000 : 660_000 })),
       proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
       // SSH public keys on a computer of the account (link.ssh), and asking the person here to deploy one (null when no
       // linxiq runs here: the person deploys it in linxiq's 部署公钥 elsewhere).
@@ -3614,16 +3914,17 @@ else if (command === 'devices') await withController(async link => {
 })
 else if (command === 'tools') await withController(async link => {
   const [device, connector] = positional
-  const routed = await target(link, device, connector)
+  const routed = await resolveToolTarget(link, device, connector)
   for (const tool of (await link.tools(routed.target.deviceId, routed.connector)).tools) console.log(`${tool.name}: ${tool.description.slice(0, 160)}…`)
 })
 else if (command === 'call') await withController(async link => {
   const [device, connector, name, json] = positional
-  const routed = await target(link, device, connector)
+  const args = json ? JSON.parse(json) : {}
+  const routed = await resolveToolTarget(link, device, connector, name, args)
   timing('device resolved')
   await link.connect(routed.target.deviceId)
   timing('connected')
-  const result = await link.call(routed.target.deviceId, routed.connector, name, json ? JSON.parse(json) : {})
+  const result = await link.call(routed.target.deviceId, routed.connector, name, routed.hostStarts ? withFlowStartupTime(args) : args)
   timing('called')
   const out = option('--out') || join(tmpdir(), 'linxiq')
   for (const item of result.content ?? []) {

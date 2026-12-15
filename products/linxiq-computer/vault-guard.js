@@ -117,6 +117,7 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
     'secrets.grants': ({ secrets }) => secrets.grants(),
     'secrets.granted': ({ secrets }, { secret, agent }) => secrets.granted(secret, agent),
     'secrets.grant': ({ secrets }, { secret, agent, by }) => secrets.grant(secret, agent, by),
+    'secrets.browserField': ({ secrets }, { id, field }) => secrets.browserField(id, field),
     'secrets.revoke': ({ secrets }, { secret, agent }) => secrets.revoke(secret, agent),
     /** The request made here, with the secret where {{secret}} is; only to its hosts; the answer masked. */
     'secrets.request': async ({ secrets }, { name, request: asked }) => requestWithSecret(await secrets.find(name), asked ?? {}),

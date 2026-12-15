@@ -49,7 +49,7 @@ export function createVaultPage({ vault, secrets, uses, devices, exportVault, gu
         if (guard && (data.state === 'open' || data.state === 'locked')) data.guard = { installed: guard.installed() }
         if (data.state === 'open') {
           const [list, grants, recent, review] = await Promise.all([secrets.list(), secrets.grants(), uses?.list(20).catch(() => []) ?? [], devices?.review().catch(() => null)])
-          data.uses = (recent ?? []).map(use => ({ at: use.at, agent: use.agent, name: use.name, mode: use.mode, ...(use.host ? { host: use.host } : {}), ...(use.command ? { command: use.command } : {}),
+          data.uses = (recent ?? []).map(use => ({ at: use.at, agent: use.agent, name: use.name, mode: use.mode, amount: use.amount, ...(use.host ? { host: use.host } : {}), ...(use.command ? { command: use.command } : {}),
             device: use.device, ok: use.ok, ...(use.refused ? { refused: use.refused } : {}) }))
           if (review) data.devices = { confirmed: review.confirmed.length, pending: review.pending }
           const names = Object.fromEntries(list.map(item => [item.id, item.name]))
@@ -94,7 +94,7 @@ export function createVaultPage({ vault, secrets, uses, devices, exportVault, gu
       if (m?.type === 'deviceConfirm' && typeof m.id === 'string') return run('正在确认…', () => devices.confirm(m.id), item => `已确认 ${item.name}：它可以连你开着保险箱的电脑了`)
       if (m?.type === 'passkeyUnlock') return run('在浏览器里用通行密钥确认…', async () => { await vault().unlockWithPasskey(openUrl); synced() }, () => '已用通行密钥在这台电脑打开')
       if (m?.type === 'passkeyRemove' && typeof m.id === 'string') return run('正在移除…', () => vault().removePasskey(m.id), () => '已移除，这个通行密钥不能再开保险箱')
-      if (m?.type === 'secretSave') return run('正在保存…', () => secrets.save({ name: m.name, kind: m.kind, value: m.value, note: m.note, command: m.command === true,
+      if (m?.type === 'secretSave') return run('正在保存…', () => secrets.save({ name: m.name, kind: m.kind, value: m.value, fields: m.fields, note: m.note, command: m.command === true,
         hosts: String(m.hosts ?? '').split(/[\s,，、]+/).filter(Boolean) }), saved => `已保存「${saved.name}」：Agent 第一次用它时会在网页上问你`)
       if (m?.type === 'secretRemove' && typeof m.id === 'string') return run('正在删除…', () => secrets.remove(m.id), () => '已删除，谁都不能再用它')
       if (m?.type === 'grantRevoke' && typeof m.secret === 'string' && typeof m.agent === 'string') return run('正在收回…', () => secrets.revoke(m.secret, m.agent), () => `已收回：${m.agent} 下次用它要重新问你`)

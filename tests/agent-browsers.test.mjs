@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AgentBrowsers, agentLaunchArgs, agentName } from '../products/linxiq-computer/agent-browsers.js'
 import { BrowserHub, browsersFile } from '../products/linxiq-computer/browsers.js'
+import { browserNetworkArgs, checkBrowserNetwork, matchProxyChallenge, probeBrowserProxy } from '../products/linxiq-computer/browser-network.js'
 
 /** A linxiq home, the shipped extension (version `version`), and an AgentBrowsers with fakes for the browser side. */
 function setup(t, { installed = ['edge', 'chrome'], version = '0.8.6' } = {}) {
@@ -143,6 +144,61 @@ test("the browser hub names an Agent browser by its own name and does not count 
   assert.deepEqual(hub.list().map(item => [item.id, item.name, item.agent ?? false]), [['edge-default', 'Edge', false], ['edge-agent-3f9a2c', 'Agent·小红书', true]])
 })
 
+test('per-profile proxy settings validate before launch and an unreachable proxy prevents launch', async t => {
+  const { agents, launched } = setup(t)
+  const chosen = agents.create({ name: '工作' })
+  const other = agents.create({ name: '测试' })
+  const network = { mode: 'proxy', url: 'socks5://proxy.example.test:1080' }
+  agents.probeProxy = async () => ({ ip: '192.0.2.12' })
+  await agents.setNetwork(chosen.id, network)
+  assert.equal(agents.find(other.id).network, undefined)
+  agents.probeProxy = async () => { throw new Error('模拟代理连接失败') }
+  await assert.rejects(agents.open(chosen.id), /模拟代理连接失败/)
+  assert.equal(launched.length, 0)
+  await agents.open(other.id)
+  assert.equal(launched.some(({ args }) => args.some(value => value.startsWith('--proxy-server='))), false)
+})
+
+test('proxy launch flags, hostname-based SOCKS probing, and authentication scope are explicit', async () => {
+  const http = checkBrowserNetwork({ mode: 'proxy', url: 'http://proxy.example.test:8080', secret: '演示代理' })
+  assert.ok(matchProxyChallenge(http, { host: 'proxy.example.test', port: 8080 }))
+  assert.equal(matchProxyChallenge(http, { host: 'else.example.test', port: 8080 }), false)
+  assert.equal(matchProxyChallenge(http, { host: 'proxy.example.test', port: 9090 }), false)
+  assert.throws(() => checkBrowserNetwork({ mode: 'proxy', url: 'https://proxy.example.test' }), /代理地址/)
+  assert.equal(checkBrowserNetwork({ mode: 'proxy', url: 'socks5://proxy.example.test', secret: '演示代理' }).secret, '演示代理')
+  const socks = checkBrowserNetwork({ mode: 'proxy', url: 'socks5://proxy.example.test:1080' })
+  assert.ok(browserNetworkArgs(socks).includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'))
+  assert.ok(browserNetworkArgs(socks).some(arg => arg.includes('~NOTFOUND')))
+  assert.deepEqual(browserNetworkArgs({ mode: 'direct' })[0], '--no-proxy-server')
+  const result = await probeBrowserProxy(socks, 'https://remote.example.test', { request: async config => {
+    assert.match(config, /socks5h:\/\/proxy\.example\.test/)
+    return '{"ip":"192.0.2.12","country":"JP"}'
+  } })
+  assert.equal(result.ip, '192.0.2.12')
+  assert.equal(result.region, '日本')
+})
+
+test('only the selected Agent browser gets its authenticated SOCKS5 relay', async t => {
+  const { agents, launched, running } = setup(t)
+  const chosen = agents.create({ name: '测试' }), other = agents.create({ name: '工作' })
+  let closed = 0
+  agents.probeProxy = async () => ({ ip: '192.0.2.12' })
+  agents.createRelay = async network => {
+    assert.equal(network.secret, '演示代理')
+    return { url: 'socks5://localhost:1081', close: () => { closed++ } }
+  }
+  await agents.setNetwork(chosen.id, { mode: 'proxy', url: 'socks5://proxy.example.test', secret: '演示代理' })
+  await agents.open(chosen.id)
+  await agents.open(other.id)
+  assert.deepEqual(launched[0].args.filter(flag => flag.startsWith('--proxy-server')), ['--proxy-server=socks5://localhost:1081'])
+  assert.ok(!launched[1].args.some(flag => flag.startsWith('--proxy-server')))
+  running.delete(chosen.browser)
+  agents.refreshRelays()
+  await new Promise(resolve => setTimeout(resolve, 3120))
+  assert.equal(closed, 1)
+  assert.equal(agents.find(other.id).running, true)
+})
+
 test('devtools: an Agent browser for Playwright on this computer starts with a debugging port; one running without it starts again only when asked', async t => {
   const { createServer } = await import('node:http')
   const { once } = await import('node:events')
@@ -165,7 +221,7 @@ test('devtools: an Agent browser for Playwright on this computer starts with a d
     kill: async data => { killed.push(data); running.clear() } })
   const made = agents.create({ name: '测试' })
   // Started now with the port: the address comes back.
-  const first = await agents.devtools('测试')
+  const first = await agents.devtools('测试', { beforeRestart: () => assert.fail('a stopped browser needs no restart reservation') })
   assert.equal(first.url, `ws://127.0.0.1:${devtools.address().port}/devtools/browser/abc`)
   assert.ok(launched.at(-1).includes('--remote-debugging-port=0') && launched.at(-1).includes('--remote-debugging-address=127.0.0.1'))
   // Running with it: the same address, nothing started.
@@ -177,9 +233,16 @@ test('devtools: an Agent browser for Playwright on this computer starts with a d
   const data = launched.at(-1).find(arg => arg.startsWith('--user-data-dir=')).slice('--user-data-dir='.length)
   rmSync(join(data, 'DevToolsActivePort'), { force: true })
   await assert.rejects(agents.devtools('测试'), { code: 'BROWSER_RESTART_NEEDED' })
+  await assert.rejects(agents.devtools('测试', { restart: true, beforeRestart: () => { throw new Error('等待本人协助') } }), /等待本人协助/)
+  assert.deepEqual(killed, [])
   const again = await agents.devtools('测试', { restart: true })
   assert.equal(again.restarted, true); assert.deepEqual(killed, [data])
   await assert.rejects(agents.devtools('没有'), { code: 'BROWSER_NOT_FOUND' })
+  const chrome = agents.create({ name: '新浏览器', brand: 'chrome' })
+  agents.install = async options => { options.launch(); running.add(chrome.browser) }
+  await agents.devtools(chrome.id, { autoSetup: true })
+  assert.equal(launched.at(-1).at(-1), 'about:blank')
+  assert.ok(launched.at(-1).includes('--remote-debugging-address=127.0.0.1'))
 })
 
 test('the processes of one Agent browser end: those of its data folder only', async () => {
@@ -194,5 +257,7 @@ test('the processes of one Agent browser end: those of its data folder only', as
   const commands = []
   await killDataFolder('C:\\Users\\Alex\\AppData\\Local\\linxiq\\agent-browsers\\agent-1', { platform: 'win32', exec: async (file, args) => { commands.push([file, args.at(-1)]); return '' } })
   assert.equal(commands[0][0], 'powershell.exe')
-  assert.match(commands[0][1], /CommandLine -like '\*--user-data-dir=C:\\Users\\Alex\\AppData\\Local\\linxiq\\agent-browsers\\agent-1\*'/)
+  assert.match(commands[0][1], /Name = 'msedge\.exe' OR Name = 'chrome\.exe'/)
+  assert.match(commands[0][1], /\[regex\]::Escape\('C:\\Users\\Alex\\AppData\\Local\\linxiq\\agent-browsers\\agent-1'\)/)
+  assert.ok(commands[0][1].includes('(?:\\s|$)'))
 })

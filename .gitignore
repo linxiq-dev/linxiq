@@ -66,6 +66,7 @@ coverage/
 /core/sdk/jev/goal/page-model.js
 /core/sdk/jev/goal/run.js
 /core/sdk/jev/proxy.js
+/core/sdk/jev/stats.js
 /core/sdk/jev/vision.js
 /core/sdk/jev/workflow.js
 /core/sdk/legacy-plugin-path.js
@@ -74,6 +75,7 @@ coverage/
 /core/sdk/remote-client-core/src/index.ts
 /core/sdk/remote-client-core/tsconfig.json
 /core/sdk/remote-controller/index.js
+/core/sdk/remote-controller/timeouts.js
 /core/sdk/remote-crypto/LICENSE.upstream
 /core/sdk/remote-crypto/package.json
 /core/sdk/remote-crypto/src/index.ts

@@ -391,6 +391,37 @@ class Session {
     if (this.lastHolderStatus) this.state(this.lastHolderStatus)
   }
 
+  offerVerification(id) {
+    this.verificationId = id
+    this.verificationDeadline = Date.now() + 605_000
+    clearTimeout(this.verificationTimer)
+    void this.refreshVerification(id)
+  }
+
+  async refreshVerification(id) {
+    if (this.closed || id !== this.verificationId) return
+    if (Date.now() >= this.verificationDeadline) {
+      this.verificationId = undefined
+      this.send({ type: 'verification', request: null })
+      return
+    }
+    try {
+      const { request } = await this.remote.client.rpc('link.browserVerification', { action: 'status', id }, undefined, { timeoutMs: 4000 })
+      if (this.closed || id !== this.verificationId) return
+      this.send({ type: 'verification', request })
+      if (!request) { this.verificationId = undefined; return }
+    } catch (error) {
+      if (error.code === 'PERMISSION_DENIED' && this.verificationId === id) {
+        this.verificationId = undefined
+        this.send({ type: 'verification', request: null })
+        return
+      }
+    }
+    if (this.closed || id !== this.verificationId) return
+    this.verificationTimer = setTimeout(() => void this.refreshVerification(id), 1000)
+    this.verificationTimer.unref?.()
+  }
+
   rpc(method, request, timeoutMs = RPC_MS) {
     return this.remote.client.rpc(`deviceTools/${method}`, { request }, undefined, { timeoutMs })
   }
@@ -768,6 +799,18 @@ class Session {
       const pieces = clipPieces(message)
       if (this.channel?.readyState === 'open') for (const piece of pieces) this.channel.send(piece)
       else this.pendingClipboard = pieces
+    } else if (message.type === 'verification-answer') {
+      const id = this.verificationId
+      if (id !== message.id || typeof message.value !== 'string') return
+      try {
+        await this.remote.client.rpc('link.browserVerification', { action: 'answer', id, value: message.value }, undefined, { timeoutMs: 30_000 })
+        if (this.verificationId === id) {
+          this.verificationId = undefined
+          this.send({ type: 'verification', request: null })
+        }
+      } catch {
+        if (this.verificationId === id) this.send({ type: 'verification-error', id })
+      }
     } else if (message.type === 'control') {
       const active = this.lastHolderStatus?.handoff
       // Legacy toolbar and keyboard messages omit the field. Resolve those from the
@@ -993,6 +1036,7 @@ class Session {
   }
 
   close(reason) {
+    clearTimeout(this.verificationTimer)
     if (this.closed) return
     this.closed = true
     this.unsubscribeClose?.()

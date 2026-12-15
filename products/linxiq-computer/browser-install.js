@@ -202,11 +202,11 @@ function rows(read) {
  *
  * @param {{ desktop: (tool: string, args: object) => Promise<object>, connected: (id: string, ms: number) => Promise<boolean>,
  *           home: string, token: string, brand: string, profile: string, profileName?: string, port?: number, link?: object,
- *           launch?: () => void, log?: (line: string) => void }} options
+ *           launch?: () => void, launchPids?: () => Promise<number[]>, log?: (line: string) => void }} options
  *   link: more of link.json (an Agent browser's { agent: true }); launch: starts the browser with a blank page (default:
- *   that profile of the person's browser).
+ *   that profile of the person's browser). launchPids limits desktop actions to the new Agent browser's data folder.
  */
-export async function installExtension({ desktop, connected, home, token, brand, profile, profileName, port, link, launch, log = () => {} }) {
+export async function installExtension({ desktop, connected, home, token, brand, profile, profileName, port, link, launch, launchPids, log = () => {} }) {
   const prepared = prepareExtension({ home, token, brand, profile, profileName, port, link })
   log(`browsers: installing into ${brandName(brand)} ${profile} from ${prepared.folder}`)
   // A browser does not open its own pages (chrome://extensions) from the command line: open a blank page in that
@@ -218,7 +218,9 @@ export async function installExtension({ desktop, connected, home, token, brand,
   let blank
   for (let i = 0; i < 30 && !blank; i++) {
     await sleep(500)
-    const rows = await windowsOf()
+    const windows = await windowsOf()
+    const pids = await launchPids?.()
+    const rows = pids ? windows.filter(row => pids.includes(row.pid) && !before.has(row.window_id)) : windows
     blank = rows.find(row => /about:blank|空白|新标签页|New Tab/i.test(String(row.title ?? ''))) ?? rows.find(row => !before.has(row.window_id))
   }
   if (!blank) throw new Error(`${brandName(brand)} did not open a window`)
@@ -232,7 +234,7 @@ export async function installExtension({ desktop, connected, home, token, brand,
   let page
   for (let i = 0; i < 30 && !page; i++) {
     await sleep(500)
-    page = (await windowsOf()).find(row => LABEL.page.test(String(row.title ?? '')))
+    page = (await windowsOf()).find(row => (!launchPids || row.pid === blank.pid && row.window_id === blank.window_id) && LABEL.page.test(String(row.title ?? '')))
   }
   if (!page) throw new Error(`${brandName(brand)}'s extensions page did not open`)
   const target = { pid: page.pid, window_id: page.window_id }
@@ -255,7 +257,7 @@ export async function installExtension({ desktop, connected, home, token, brand,
   for (let i = 0; i < 20 && !dialog; i++) {
     await sleep(400)
     const listed = await desktop('list_windows', {})
-    dialog = (listed?.data?.windows ?? []).find(row => PROCESS[brand]?.test(String(row.app_name ?? '')) && LABEL.dialog.test(String(row.title ?? '')))
+    dialog = (listed?.data?.windows ?? []).find(row => (!launchPids || row.pid === blank.pid) && PROCESS[brand]?.test(String(row.app_name ?? '')) && LABEL.dialog.test(String(row.title ?? '')))
   }
   if (process.platform === 'win32') {
     if (!dialog) throw new Error('The folder dialog did not open')

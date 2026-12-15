@@ -18,18 +18,23 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
-import { checkFlow, describeStep, siteOf } from '../linxiq-browser/src/flow.js'
+import { bindParams, checkFlow, describeStep, FLOW_CONFIRM_MS, siteOf } from '../linxiq-browser/src/flow.js'
 import { looksSecret } from './conventions.js'
 
-export const LIMITS = { flows: 100, proposals: 50, decided: 500, sites: 300, notes: 10, note: 300 }
+export const LIMITS = { flows: 100, proposals: 50, decided: 500, sites: 300, notes: 10, note: 300, runs: 500 }
+const HISTORY = 5
 const ID = /^[A-Za-z0-9_-]{6,64}$/
+const RECEIPT = /^[0-9a-f]{64}$/
 const invalid = (message, code = 'INVALID_ARGUMENT') => Object.assign(new Error(message), { code })
 
 /** A flow the person could allow: well formed (checkFlow), and no secret written into it (those are params). */
 export function checkLibraryFlow(flow) {
   const checked = checkFlow(flow)
-  const written = [checked.description, ...checked.steps.flatMap(step => [step.text, step.key, ...(step.values ?? [])])].filter(value => typeof value === 'string')
-  if (written.some(looksSecret)) throw invalid('A flow holds no passwords, codes, keys or tokens: make it a param, given when it runs', 'SECRET_LIKE')
+  const written = [checked.name, checked.description, checked.guide, ...checked.params.flatMap(param => [param.description, param.example]),
+    ...checked.steps.flatMap(step => [step.url, step.note, step.code, step.text, step.text?.secret, step.key, step.target?.name, step.target?.text,
+      step.toTarget?.name, step.toTarget?.text, step.waitFor?.text, step.waitFor?.url, ...Object.values(step.expect ?? {}),
+      ...Object.keys(step.fields ?? {}), ...Object.values(step.fields ?? {}), ...(step.values ?? [])])]
+  if (written.some(value => typeof value === 'string' && looksSecret(value))) throw invalid('A flow holds no passwords, codes, keys or tokens. Use a person step when a website needs them.', 'SECRET_LIKE')
   return checked
 }
 
@@ -38,18 +43,34 @@ export const emptyDoc = () => ({ version: 1, flows: {}, sites: {}, proposals: {}
 function entryShape(entry) {
   if (!entry || typeof entry.id !== 'string' || !ID.test(entry.id) || !Number.isSafeInteger(entry.updatedAt) || !Number.isSafeInteger(entry.version)) return false
   if (entry.deleted) return true
-  try { checkLibraryFlow(entry.flow); return true } catch { return false }
+  try {
+    const flow = checkLibraryFlow(entry.flow)
+    if (entry.history !== undefined && (!Array.isArray(entry.history) || entry.history.length > HISTORY ||
+      entry.history.some(old => !Number.isSafeInteger(old.version) || old.version >= entry.version || !checkLibraryFlow(old.flow)))) return false
+    const grants = entry.stepApprovals
+    return grants === undefined || (grants && typeof grants === 'object' && !Array.isArray(grants) &&
+      Object.entries(grants).every(([number, grant]) => /^[1-9]\d?$/.test(number) &&
+        flow.steps[Number(number) - 1]?.irreversible === true && typeof grant?.allowed === 'boolean' && Number.isSafeInteger(grant.at) &&
+        (grant.allowed ? RECEIPT.test(grant.receipt) : grant.receipt === undefined)))
+  } catch { return false }
 }
 function siteShape(site) {
   try { return site && siteOf(site.host) === site.host && Array.isArray(site.notes) && site.notes.length <= LIMITS.notes && site.notes.every(note => typeof note === 'string' && note.length <= LIMITS.note)
     && Number.isSafeInteger(site.updatedAt) && (site.pace === undefined || ['human', 'fast'].includes(site.pace)) } catch { return false }
 }
 function proposalShape(proposal) {
-  return proposal && typeof proposal.id === 'string' && ID.test(proposal.id) && Number.isSafeInteger(proposal.at) && ['add', 'edit', 'remove'].includes(proposal.change?.kind)
+  return proposal && typeof proposal.id === 'string' && ID.test(proposal.id) && Number.isSafeInteger(proposal.at) && ['add', 'edit', 'remove', 'repair', 'restore'].includes(proposal.change?.kind)
 }
 /** Which of two versions with the same updatedAt wins, the same on every computer. */
 const tieKey = value => JSON.stringify(value)
 const later = (mine, theirs) => !mine || theirs.updatedAt > mine.updatedAt || (theirs.updatedAt === mine.updatedAt && tieKey(theirs) > tieKey(mine))
+
+const withoutApprovals = ({ stepApprovals, ...entry }) => entry
+const revision = entry => entry && !entry.deleted ? tieKey(withoutApprovals(entry)) : undefined
+const newerApproval = (mine, theirs) => !mine || theirs.at > mine.at || (theirs.at === mine.at && !theirs.allowed && mine.allowed)
+const runShape = (key, run) => /^[a-f\d]{32}$/.test(key) && run && ID.test(run.flowId) &&
+  Number.isSafeInteger(run.version) && run.version > 0 && Number.isSafeInteger(run.at) && typeof run.success === 'boolean'
+const recentRuns = runs => Object.fromEntries(Object.entries(runs).sort(([id, a], [other, b]) => b.at - a.at || id.localeCompare(other)).slice(0, LIMITS.runs))
 
 /** Merge another computer's copy: for each flow and site the later change; proposals by ID unless decided. */
 export function mergeDocs(local, incoming) {
@@ -57,7 +78,17 @@ export function mergeDocs(local, incoming) {
   let changed = false, rejected = 0
   for (const entry of Object.values(incoming?.flows ?? {})) {
     if (!entryShape(entry)) { rejected++; continue }
-    if (later(doc.flows[entry.id], entry)) { doc.flows[entry.id] = entry; changed = true }
+    const prior = doc.flows[entry.id]
+    if (prior && !prior.deleted && revision(prior) === revision(entry)) {
+      const grants = { ...prior.stepApprovals }
+      let updated = false
+      for (const [step, grant] of Object.entries(entry.stepApprovals ?? {})) {
+        if (newerApproval(grants[step], grant)) { grants[step] = grant; updated = true }
+      }
+      if (updated) { doc.flows[entry.id] = { ...prior, stepApprovals: grants }; changed = true }
+    } else if (later(prior && withoutApprovals(prior), withoutApprovals(entry))) {
+      doc.flows[entry.id] = entry; changed = true
+    }
   }
   for (const site of Object.values(incoming?.sites ?? {})) {
     if (!siteShape(site)) { rejected++; continue }
@@ -71,12 +102,36 @@ export function mergeDocs(local, incoming) {
     doc.proposals[proposal.id] = proposal; changed = true
   }
   for (const id of Object.keys(doc.proposals)) if (doc.decided[id]) { delete doc.proposals[id]; changed = true }
+  const runs = { ...local.runs }
+  for (const [key, run] of Object.entries(incoming?.runs ?? {})) {
+    if (runShape(key, run) && (!runs[key] || tieKey(run) > tieKey(runs[key]))) runs[key] = run
+  }
+  const kept = recentRuns(runs)
+  if (Object.keys(kept).length) doc.runs = kept
+  if (tieKey(kept) !== tieKey(local.runs ?? {})) changed = true
   const newest = (map, field, limit) => Object.fromEntries(Object.entries(map).sort(([, a], [, b]) => b[field] - a[field]).slice(0, limit))
   return { doc: { ...doc, proposals: newest(doc.proposals, 'at', LIMITS.proposals), decided: newest(doc.decided, 'at', LIMITS.decided), sites: newest(doc.sites, 'updatedAt', LIMITS.sites) }, changed, rejected }
 }
 
 /** The flows in effect, by name. */
 export const liveFlows = doc => Object.values(doc.flows).filter(entry => !entry.deleted).sort((a, b) => a.flow.name.localeCompare(b.flow.name))
+
+export function flowStats(doc, id, version) {
+  const results = Object.values(doc?.runs ?? {}).filter(run => run.flowId === id && run.version === version)
+  const passed = results.filter(run => run.success).length
+  return { runs: results.length, passed, ...(results.length ? { percent: Math.round(passed * 100 / results.length) } : {}) }
+}
+
+export function suggestFlows(doc, host, task) {
+  const normalize = value => String(value ?? '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+  const match = normalize(task)
+  if (!doc || !host || match.length < 2) return []
+  return liveFlows(doc).filter(({ flow }) => {
+    const name = normalize(flow.name)
+    return name.length >= 2 && (match.includes(name) || name.includes(match)) &&
+      flow.sites.some(site => host === site || host.endsWith('.' + site))
+  }).slice(0, 3).map(({ id, flow }) => ({ id, name: flow.name }))
+}
 
 /** What Agents see of the library first (link_devices): how many flows, their names and sites. */
 export function libraryBrief(doc) {
@@ -89,15 +144,105 @@ export function libraryBrief(doc) {
 export function approvalLines(flow, reason) {
   const params = flow.params.map(param => param.description ? `${param.name}（${param.description}）` : param.name)
   const head = `网站：${flow.sites.join('、')}${params.length ? `；每次填的：${params.join('、')}` : ''}${flow.description ? `；${flow.description}` : ''}`
+  const guide = guidePreview(flow.guide)
+  const intro = [head.slice(0, 400), ...(guide ? [`说明：${guide}`] : [])]
+  const ending = reason ? [`理由（Agent 说的）：${String(reason).slice(0, 380)}`] : []
+  const slots = 8 - intro.length - ending.length
   const steps = flow.steps.map((step, index) => `${index + 1}. ${describeStep(step)}`)
-  // The steps in at most six lines of at most 400 characters, several to a line.
+  // Several short steps fit on one line. Keep the total within the confirmation API's limit.
   const lines = []
   for (const step of steps) {
     const last = lines.at(-1)
     if (last && `${last.text}；${step}`.length <= 380) { last.text += `；${step}`; last.count++ } else lines.push({ text: step.slice(0, 380), count: 1 })
   }
-  const shown = lines.length > 6 ? [...lines.slice(0, 5).map(line => line.text), `……还有 ${lines.slice(5).reduce((sum, line) => sum + line.count, 0)} 步`] : lines.map(line => line.text)
-  return [head.slice(0, 400), ...shown, ...(reason ? [`理由（Agent 说的）：${String(reason).slice(0, 380)}`] : [])].slice(0, 8)
+  const shown = lines.length > slots ? [...lines.slice(0, slots - 1).map(line => line.text), `……还有 ${lines.slice(slots - 1).reduce((sum, line) => sum + line.count, 0)} 步`] : lines.map(line => line.text)
+  return [...intro, ...shown, ...ending]
+}
+
+export function guidePreview(guide) {
+  if (!guide) return undefined
+  const lines = guide.split(/\r?\n/)
+  const first = lines.slice(0, 3).join('\n')
+  return lines.length > 3 || first.length > 390 ? `${first.slice(0, 389)}…` : first
+}
+
+function changedTargets(previous, next) {
+  const strip = ({ steps, ...rest }) => ({ ...rest, steps: steps.map(({ target, toTarget, ...step }) =>
+    ({ ...step, hasTarget: Boolean(target), hasDestination: Boolean(toTarget) })) })
+  if (tieKey(strip(previous)) !== tieKey(strip(next))) throw invalid('修补只能调整已有的定位，核对条件和其他内容需要重新提议')
+  const changes = []
+  const name = target => target && `${target.role ?? '控件'}「${target.name ?? target.text}」${target.nth ? ` #${target.nth}` : ''}${target.exact ? '（精确）' : ''}`
+  for (const [index, step] of next.steps.entries()) {
+    for (const key of ['target', 'toTarget']) {
+      const prior = previous.steps[index][key]
+      if (tieKey(prior) !== tieKey(step[key])) changes.push({ step: index + 1, key, before: name(prior), after: name(step[key]) })
+    }
+  }
+  if (!changes.length) throw invalid('没有修改定位')
+  return changes
+}
+
+export function flowChangeLines(change, reason) {
+  if (change.kind === 'repair') {
+    const numbers = [...new Set(change.targets.map(item => item.step))]
+    return [`变更：第 ${numbers.join('、')} 步的定位`,
+      ...change.targets.slice(0, 6).map(({ step, key, before, after }) => `第 ${step} 步${key === 'toTarget' ? '的拖放终点' : ''}：${before} → ${after}`.slice(0, 400)),
+      ...(reason ? [String(reason).slice(0, 400)] : [])]
+  }
+  if (change.kind === 'restore') return [`恢复第 ${change.restoreVersion} 版的内容，批准后生成新版本`, ...approvalLines(change.flow, reason).slice(0, 7)]
+  return approvalLines(change.flow, reason)
+}
+
+export function replayFlow(library, args) {
+  const flow = checkLibraryFlow(args.flow)
+  const steps = bindParams(flow, args.params ?? {})
+  const ref = args.flowRef
+  const entry = ref && library.doc.flows[ref.id]
+  const heldSteps = steps.reduce((count, step) => count + Number(Boolean(step.irreversible)) + Number(step.action === 'script' && step.engine === 'page'), 0)
+  const needsApproved = heldSteps || steps.some(step => step.action === 'script')
+  const matched = entry && !entry.deleted && entry.version === ref.version &&
+    entry.updatedAt === ref.updatedAt && tieKey(checkLibraryFlow(entry.flow)) === tieKey(flow)
+  if (needsApproved && !matched) {
+    throw invalid('当前电脑还没有这条已批准的做法版本，请同步后重试', 'FLOW_CHANGED')
+  }
+  return { flow, steps, heldSteps, entry: matched ? entry : undefined }
+}
+
+export function flowReplayMs(steps, heldSteps, handoffs = 0, vaultFills = 0) {
+  return Math.min(3_600_000, Math.max(120_000, steps * 60_000 + heldSteps * (FLOW_CONFIRM_MS + 60_000) + handoffs * 630_000 + vaultFills * 630_000))
+}
+
+/** Hold one marked step while the account's person decides in the web UI. */
+export async function allowFlowStep({ library, entry, steps, step, url, agent, computer, confirm, signal }) {
+  const definition = steps[step - 1]
+  if (!definition?.irreversible) throw invalid('这一步不在回放确认请求中', 'NOT_CONFIRMED')
+  const current = () => {
+    if (signal?.aborted) throw invalid('回放已结束，这一步没有执行', 'NOT_CONFIRMED')
+    return library.currentRevision(entry)
+  }
+  const previous = current().stepApprovals?.[step]
+  const payment = definition.irreversible === 'payment'
+  // A server receipt is issued only after the person approves on the web. A synced flag alone cannot approve a step.
+  const scope = payment ? undefined : createHash('sha256').update(JSON.stringify([revision(entry), step])).digest('hex')
+  if (!payment && previous?.allowed && await confirm.verifyFlowReceipt({ scope, receipt: previous.receipt, approvedAt: previous.at })) {
+    if (tieKey(current().stepApprovals?.[step]) !== tieKey(previous)) throw invalid('这一步的授权已变更', 'NOT_CONFIRMED')
+    return { allowed: true }
+  }
+  const address = new URL(url)
+  address.username = address.password = ''
+  address.search = address.hash = ''
+  const answer = await confirm({ kind: 'flow.step', ...(payment ? { payment: true } : { scope }),
+    title: `${payment ? '确认付款' : '确认做法步骤'} · 第 ${entry.version} 版第 ${step} 步 · ${entry.flow.name}`,
+    details: [`做法：${entry.flow.name} · 第 ${entry.version} 版 · 第 ${step} 步`,
+      describeStep(definition), `页面：${address.href}`, `Agent：${agent}`, `电脑：${computer}`,
+      payment ? '仅同意本次付款' : '同意后，本版本的这一步可以重复执行，可在「做法库」收回'],
+    waitMs: FLOW_CONFIRM_MS, signal })
+  if (answer?.allowed !== true) throw invalid('本人没有同意，这一步没有执行', 'NOT_CONFIRMED')
+  const after = current().stepApprovals?.[step]
+  if (payment) return { allowed: true }
+  if (tieKey(after) !== tieKey(previous) && !after?.allowed) throw invalid('这一步的授权已收回', 'NOT_CONFIRMED')
+  if (tieKey(after) === tieKey(previous) || !after?.allowed) library.setStepApproval(entry, step, true, answer)
+  return { allowed: true }
 }
 
 /**
@@ -131,6 +276,13 @@ export class FlowLibrary {
     return { changed, rejected }
   }
 
+  recordRun(id, entry, success) {
+    const run = { flowId: entry.id, version: entry.version, success: success === true, at: this.now() }
+    if (this.doc.runs?.[id] || !runShape(id, run)) return
+    this.doc = { ...this.doc, runs: recentRuns({ ...this.doc.runs, [id]: run }) }
+    this.save()
+  }
+
   /** A flow in effect: by its ID, or by its name (case and spaces aside). */
   find(idOrName) {
     const key = String(idOrName ?? '').trim()
@@ -138,17 +290,43 @@ export class FlowLibrary {
     return live.find(entry => entry.id === key) ?? live.find(entry => entry.flow.name.toLowerCase() === key.toLowerCase())
   }
 
+  currentRevision(entry) {
+    const current = this.doc.flows[entry.id]
+    if (!revision(current) || revision(current) !== revision(entry)) throw invalid('做法版本已更新，请读取当前版本后再运行', 'FLOW_CHANGED')
+    return current
+  }
+
+  setStepApproval(entry, step, allowed, { receipt, approvedAt } = {}) {
+    const current = this.currentRevision(entry)
+    if (current.flow.steps[step - 1]?.irreversible !== true) throw invalid('这一步不能保存授权')
+    const prior = current.stepApprovals?.[step]
+    if (allowed && (!RECEIPT.test(receipt) || !Number.isSafeInteger(approvedAt) || approvedAt <= 0 || (!prior?.allowed && approvedAt <= (prior?.at ?? 0)))) {
+      throw invalid('未收到有效的网页授权凭据，这一步没有执行', 'NOT_CONFIRMED')
+    }
+    const grant = allowed ? { allowed, at: approvedAt, receipt } : { allowed, at: Math.max(this.now(), (prior?.at ?? 0) + 1) }
+    const updated = { ...current, stepApprovals: { ...current.stepApprovals, [step]: grant } }
+    const priorDoc = this.doc
+    this.doc = { ...priorDoc, flows: { ...priorDoc.flows, [entry.id]: updated } }
+    try { this.save() } catch (error) { this.doc = priorDoc; throw error }
+    return updated
+  }
+
   /** An Agent's proposal (the person decides): { kind: add, flow } | { kind: edit, id, flow } | { kind: remove, id }. */
   propose({ change, reason, by, from }) {
     const kind = change?.kind
-    if (!['add', 'edit', 'remove'].includes(kind)) throw invalid('change.kind is add, edit or remove')
+    if (!['add', 'edit', 'remove', 'repair', 'restore'].includes(kind)) throw invalid('change.kind is add, edit, remove, repair or restore')
     const target = kind === 'add' ? undefined : this.find(change.id)
     if (kind !== 'add' && !target) throw invalid(`No flow ${change.id} in the library`)
     if (kind === 'add' && liveFlows(this.doc).length >= LIMITS.flows) throw invalid(`The library holds at most ${LIMITS.flows} flows`, 'LIMIT_REACHED')
-    const flow = kind === 'remove' ? target.flow : checkLibraryFlow(change.flow)
+    const previous = kind === 'restore' ? target.history?.find(item => item.version === change.version) : undefined
+    if (kind === 'restore' && !previous) throw invalid('该做法的这个旧版本已经不可用')
+    const flow = kind === 'remove' ? target.flow : checkLibraryFlow(previous?.flow ?? change.flow)
+    const base = kind === 'repair' || kind === 'restore' ? { version: target.version, updatedAt: target.updatedAt } : undefined
+    const targets = kind === 'repair' ? changedTargets(checkLibraryFlow(target.flow), flow) : undefined
     if (Object.keys(this.doc.proposals).length >= LIMITS.proposals) throw invalid('Too many proposals wait for the person; ask them to look at the 权限 page on the web first', 'LIMIT_REACHED')
     const proposal = { id: randomUUID().replaceAll('-', ''), by: String(by ?? 'Agent').slice(0, 80), from: String(from ?? '').slice(0, 80), at: this.now(),
-      reason: String(reason ?? '').slice(0, 300), change: { kind, ...(target ? { id: target.id } : {}), flow } }
+      reason: String(reason ?? '').slice(0, 300), change: { kind, ...(target ? { id: target.id } : {}), flow,
+        ...(base ? { base } : {}), ...(targets ? { targets } : {}), ...(previous ? { restoreVersion: previous.version } : {}) } }
     this.doc = { ...this.doc, proposals: { ...this.doc.proposals, [proposal.id]: proposal } }
     this.save()
     return proposal
@@ -159,8 +337,10 @@ export class FlowLibrary {
     const current = id ? this.doc.flows[id] : undefined
     if (id && !current) throw invalid(`No flow ${id}`)
     const checked = remove ? current.flow : checkLibraryFlow(flow)
+    const history = current && !current.deleted ? [{ version: current.version, flow: current.flow }, ...(current.history ?? [])].slice(0, HISTORY) : undefined
     const entry = { id: id ?? randomUUID().replaceAll('-', '').slice(0, 24), flow: checked, version: (current?.version ?? 0) + 1,
-      updatedAt: Math.max(this.now(), (current?.updatedAt ?? 0) + 1), ...(remove ? { deleted: true } : {}), ...(proposal ? { proposal } : {}), by: String(this.device() ?? '').slice(0, 64) }
+      updatedAt: Math.max(this.now(), (current?.updatedAt ?? 0) + 1), ...(history ? { history } : {}),
+      ...(remove ? { deleted: true } : {}), ...(proposal ? { proposal } : {}), by: String(this.device() ?? '').slice(0, 64) }
     this.doc = { ...this.doc, flows: { ...this.doc.flows, [entry.id]: entry } }
     this.save()
     return entry
@@ -172,7 +352,11 @@ export class FlowLibrary {
     if (!proposal) throw invalid('That proposal was decided already or does not exist', 'NOT_FOUND')
     let entry
     if (approve) {
-      const { kind, id, flow } = proposal.change
+      const { kind, id, flow, base } = proposal.change
+      const current = id ? this.doc.flows[id] : undefined
+      if (base && (current?.deleted || current?.version !== base.version || current?.updatedAt !== base.updatedAt)) {
+        return { ...this.decide(proposalId, false), stale: true }
+      }
       entry = this.apply({ ...(kind === 'add' ? {} : { id }), flow, remove: kind === 'remove', proposal: proposalId })
     }
     const { [proposalId]: _gone, ...proposals } = this.doc.proposals

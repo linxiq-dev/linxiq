@@ -87,6 +87,70 @@ async function frames(tabId) {
   return { list: ordered, byId: new Map(all.map(frame => [frame.frameId, frame])) }
 }
 
+export async function flowInput(tabId, ref, checkUrl, mayType) {
+  const { list, byId } = await frames(tabId)
+  if (ref) {
+    const { frameId, local } = parse(tabId, ref)
+    checkUrl(byId.get(frameId)?.url)
+    if (mayType) await ask(tabId, frameId, { linxiq: 'checkFlowInput', ref: local })
+    return
+  }
+  if (!mayType) return
+  for (const frame of list) {
+    if (await ask(tabId, frame.frameId, { linxiq: 'checkFlowInput' })) checkUrl(frame.url)
+  }
+}
+
+export async function refFrame(tabId, ref) {
+  const { frameId } = parse(tabId, ref)
+  const frame = await chrome.webNavigation.getFrame({ tabId, frameId })
+  if (!frame) throw new Error('输入框所在页面已切换')
+  return { ...frame, frameId }
+}
+
+export async function flowTargetDocument(tabId, ref, checkUrl, mode = 'verification') {
+  const { frameId, local } = parse(tabId, ref)
+  const frame = await chrome.webNavigation.getFrame({ tabId, frameId })
+  if (!frame?.documentId) throw new Error('输入框已经离开页面')
+  checkUrl(frame.url)
+  const valid = await ask(tabId, frameId, { linxiq: mode === 'vault' ? 'vaultField' : 'verificationField', ref: local })
+  if (!valid) throw new Error(mode === 'vault' ? '这里不能进行保险箱代填' : '请选择验证码输入框')
+  return frame
+}
+
+export async function markVaultField(tabId, ref) {
+  const { frameId, local } = parse(tabId, ref)
+  if (!await ask(tabId, frameId, { linxiq: 'vaultField', ref: local, mark: true })) throw new Error('这个输入框不能代填')
+}
+
+export async function paymentChallenge(tabId) {
+  const { list } = await frames(tabId)
+  for (const frame of list) if (await ask(tabId, frame.frameId, { linxiq: 'paymentChallenge' }).catch(() => false)) return true
+  return false
+}
+
+export async function containsSensitiveInput(tabId) {
+  const { list } = await frames(tabId)
+  for (const frame of list) if (await ask(tabId, frame.frameId, { linxiq: 'sensitiveInputPresent' })) return true
+  return false
+}
+
+export function testFlowExpect(tabId, expect, remaining, checkUrl) {
+  return within(remaining, (async () => {
+    const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 })
+    if (!frame?.documentId) return undefined
+    checkUrl(frame.url)
+    const send = () => chrome.tabs.sendMessage(tabId, { linxiq: 'flowExpect', expect }, { documentId: frame.documentId })
+    let reply
+    try { reply = await send() } catch (error) {
+      if (!/Receiving end does not exist|Could not establish connection/i.test(String(error?.message))) throw error
+      await chrome.scripting.executeScript({ target: { tabId, documentIds: [frame.documentId] }, files: ['content.js'], injectImmediately: true })
+      reply = await send()
+    }
+    return reply?.ok ? reply.value : undefined
+  })(), 'The flow check')
+}
+
 /** What to say after a listing that stops before the end. */
 const moreNote = (shot, region) => `- (more controls than listed: snapshot with offset ${shot.next ?? 600}${region ? ` and ref ${region}` : ''} lists the next ones; snapshot with the ref of a region lists only that region; find looks for one by its words)`
 
@@ -631,8 +695,9 @@ async function typeCharacter(send, character) {
  * perKey types one key at a time, with a key event for each character, for fields that check every one (code boxes
  * split into one field per digit, masked inputs): slower, and focus may move on to the next field as the page wants.
  */
-export async function fill(tabId, ref, text, { append = false, perKey = false, pace } = {}) {
+export async function fill(tabId, ref, text, { append = false, perKey = false, pace, allowPrivate = false } = {}) {
   const { frameId, local } = parse(tabId, ref)
+  if (!allowPrivate) await ask(tabId, frameId, { linxiq: 'checkFlowInput', ref: local })
   if (perKey && [...text].length > PER_KEY_MAX) throw new Error(`perKey types at most ${PER_KEY_MAX} characters`)
   const slow = humanPace(pace)
   const at = await point(tabId, ref, { spread: slow })
@@ -698,6 +763,7 @@ export async function setChecked(tabId, ref, wanted, { pace } = {}) {
 }
 export function select(tabId, ref, option) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'select', ref: local, option: Array.isArray(option) ? option : String(option ?? '') }) }
 export function focus(tabId, ref) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'focus', ref: local }) }
+export function controlEnabled(tabId, ref) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'controlEnabled', ref: local }) }
 export function selectText(tabId, ref, text) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'selectText', ref: local, text }) }
 export function readValue(tabId, ref) { const { frameId, local } = parse(tabId, ref); return ask(tabId, frameId, { linxiq: 'value', ref: local }) }
 /**

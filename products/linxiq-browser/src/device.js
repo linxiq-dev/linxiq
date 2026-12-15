@@ -5,12 +5,17 @@
  * first result.
  */
 import { DESCRIPTION, SCHEMA, runTool } from './tool.js'
-import { RpcError } from './link.js'
+import { isAgentBrowser, RpcError } from './link.js'
 import { cookies } from './cookies.js'
 import { screens, screenMethods, peerClosed, TARGET } from './screen.js'
 import * as hud from './hud.js'
-import { claim, operatorOf, sessionTab } from './tabs.js'
+import { claim, openTab, operatorOf, sessionTab } from './tabs.js'
 import { protectedPage, ruleOf } from './protected.js'
+import { answerPerson, handoffFor, hasPendingHandoff } from './handoff.js'
+import { sensitiveTab } from './vault-fill.js'
+import { isRecordingTab, recordingForRestart } from './recording.js'
+import { reserveFlowRestart } from './flow-restart.js'
+import { flowPageScript } from './flow-page-script.js'
 
 const PROTECTED_TEXT = '这是灵栖自己的页面（账号、设备、授权），只能由本人操作；没有执行。This is a page of linxiq itself: only the person operates it; nothing was done.'
 /** Actions that do not act on the session's page. */
@@ -61,7 +66,7 @@ function once(id, run) {
   return recent.get(id)
 }
 
-async function callTool(params, by) {
+async function callTool(params, by, context) {
   if (params?.name !== 'browser') return { content: [{ type: 'text', text: `Unknown tool ${params?.name}` }], isError: true }
   // The HUD on the session's tab: who (the controller and the assistant the call names) and the step.
   const args = params.arguments ?? {}, step = params._meta?.['linxiq.com/step'] ?? {}
@@ -74,7 +79,7 @@ async function callTool(params, by) {
   let ok = false
   try {
     if (await protectedTarget(args, params._meta?.['linxiq.com/protected'])) return { content: [{ type: 'text', text: JSON.stringify({ success: false, errorCode: 'LINXIQ_OWN_UI', error: PROTECTED_TEXT }) }], isError: true }
-    const { text, images = [] } = await runTool(args, label)
+    const { text, images = [] } = await runTool(args, label, { ...context, protectedPages: params._meta?.['linxiq.com/protected'] })
     try { ok = JSON.parse(text)?.success !== false } catch { ok = true }
     if (!images.length) return { content: [{ type: 'text', text }] }
     // Images go with an ID the text names; a controller stores each and puts its own attachment ID there
@@ -91,7 +96,7 @@ async function callTool(params, by) {
   }
 }
 
-async function mcp(message, peer, peerName) {
+async function mcp(message, peer, peerName, context) {
   const { id, method, params } = message ?? {}
   const reply = result => ({ jsonrpc: '2.0', id, result })
   if (method === 'initialize') return reply({ protocolVersion: params?.protocolVersion ?? MCP_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'linxiq-browser', version: VERSION } })
@@ -101,7 +106,7 @@ async function mcp(message, peer, peerName) {
       ended.told.add(peer.deviceId)
       return reply({ content: [{ type: 'text', text: JSON.stringify({ success: false, code: 'ENDED_BY_OWNER', error: `${ended.by ?? 'The user'} ended the remote control of this browser; nothing was run. Stop and tell your user.` }) }], isError: true })
     }
-    return reply(await once(params?._meta?.['linxiq.com/requestId'], () => callTool(params, peerName(peer?.deviceId))))
+    return reply(await once(params?._meta?.['linxiq.com/requestId'], () => callTool(params, peerName(peer?.deviceId), context)))
   }
   if (id === undefined) return null
   return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } }
@@ -125,13 +130,47 @@ export function device(identity, peerName = deviceId => String(deviceId ?? '').s
       'link.events': params => screens.events({ after: params?.after, boot: params?.boot, waitMs: params?.waitMs }),
       'deviceTools/capabilities': () => ({ platform: 'browser', appVersion: VERSION, product: 'linxiq-browser', browser: true, computer: false, shell: false, files: false }),
       'link.status': () => ({ version: VERSION, name: identity().name, browser: family() }),
+      'link.handoff-code': async ({ session, id, value }) => {
+        await answerPerson(session, id, 'done', value)
+        return { accepted: true }
+      },
+      'link.flow-page-script': async ({ session, ...request }) => ({ value: await flowPageScript(session, request) }),
+      'link.flow-restart': () => {
+        if (!isAgentBrowser()) throw new RpcError('INVALID_ARGUMENT', '只有 Agent 浏览器可以自动重启')
+        return recordingForRestart(recording => {
+          if (hasPendingHandoff()) return { busy: 'handoff' }
+          if (recording) return { busy: 'recording' }
+          if ([...screens.screens.values()].some(screen => screen.holder === 'human')) return { busy: 'takeover' }
+          return reserveFlowRestart()
+        })
+      },
+      'link.flow-tab': async ({ session, operator, rules, check = false }) => {
+        if (!isAgentBrowser() || !/^[A-Za-z0-9_.-]{1,64}$/.test(session ?? '')) throw new RpcError('INVALID_ARGUMENT', 'Playwright 需要 Agent 浏览器会话')
+        if (!check) await claim(session, operatorOf(operator))
+        let tab = await sessionTab(session)
+        if (handoffFor(session, tab?.id) || await sensitiveTab(tab?.id) || await isRecordingTab(tab?.id) ||
+          screens.status(TARGET, `browser:${session}`).holder === 'human' || protectedPage(tab?.url, ruleOf(rules))) {
+          throw new RpcError('FLOW_STOPPED', '这个标签页需要本人操作')
+        }
+        if (check) {
+          if (!tab) throw new RpcError('FLOW_STOPPED', '会话标签页已关闭')
+          return { tabId: tab.id }
+        }
+        tab ??= await openTab(session, 'about:blank')
+        for (let attempt = 0; attempt < 20; attempt++) {
+          const target = (await chrome.debugger.getTargets()).find(item => item.tabId === tab.id && item.type === 'page')
+          if (target?.id) return { targetId: target.id, tabId: tab.id }
+          await new Promise(resolve => setTimeout(resolve, 100))
+        }
+        throw new RpcError('FLOW_STOPPED', '没有找到这个标签页的调试目标')
+      },
       /** Sign-ins of sites here, for linxiq's 登录同步 (cookies.js); only linxiq on this computer calls it. */
       'link.cookies': params => cookies(params),
       /** Reload the extension from its files (an unpacked development install takes a new version this way). */
       'link.reload': () => { setTimeout(() => chrome.runtime.reload(), 300); return { reloading: true, version: VERSION } },
-      'link.mcp': async (params, peer) => {
+      'link.mcp': async (params, peer, context) => {
         if (params?.connector !== 'browser') throw new RpcError('CONNECTOR_NOT_FOUND', `This device has no ${params?.connector} connector`)
-        return { message: await mcp(params.message, peer, peerName) }
+        return { message: await mcp(params.message, peer, peerName, context) }
       },
       /**
        * A controller's take, release or state of one session's screen (browser:<session>) without a view: the

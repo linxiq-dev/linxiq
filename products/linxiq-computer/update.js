@@ -14,6 +14,7 @@
  * Installing is the same power as launch_app of a program already on this computer; uploading is the
  * same as the files connector, so it follows the files switch.
  */
+import { RELEASE_KEYS, verifyDetached, verifyReleaseManifest } from './release-keys.js'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -137,11 +138,29 @@ function installerUrl(base, release) {
   return new URL(release.url)
 }
 
-export function createAutoUpdate({ home, version, server, enabled = () => true, busy = () => false, log = () => {}, platform = process.platform, run = defaultRun, fetch: request = globalThis.fetch,
+export function createAutoUpdate({ home, version, server, enabled = () => true, busy = () => false, log = () => {}, platform = process.platform, run = defaultRun, releaseKeys = RELEASE_KEYS, fetch: request = globalThis.fetch,
   updater = platformUpdater(platform, join(home, 'updates')), restart = () => {} }) {
   const dir = join(home, 'updates')
   let state = { state: 'idle' }, checking = null, ready = null, timers = []
   const later = (ms, fn) => { const timer = setTimeout(fn, ms); timer.unref?.(); timers.push(timer) }
+
+  /**
+   * The Agent package's SHA256SUMS beside it, signed with a release key (release-keys.js), must list the package with
+   * the SHA-256 the homepage gives: what a server alone cannot make up.
+   */
+  async function checkSignedSums(release) {
+    const folder = new URL('.', release.url)
+    const [sums, sig] = await Promise.all(['SHA256SUMS', 'SHA256SUMS.sig'].map(async name => {
+      const response = await request(new URL(name, folder), { signal: AbortSignal.timeout(30_000) })
+      if (!response.ok) throw new Error(`更新包签名不对，没有安装（${name}: HTTP ${response.status}）`)
+      return Buffer.from(await response.arrayBuffer())
+    }))
+    let signature
+    try { signature = JSON.parse(sig.toString('utf8')) } catch { /* not a signature */ }
+    if (!verifyDetached(sums, signature, releaseKeys)) throw new Error('更新包签名不对，没有安装（SHA256SUMS 没有有效的发布签名）')
+    const listed = new Map(sums.toString('utf8').split('\n').map(line => line.trim().split(/\s+\*?/)).filter(parts => parts.length === 2).map(([sha, name]) => [name, sha]))
+    if (listed.get(release.file) !== release.sha256) throw new Error('更新包和签过名的清单对不上，没有安装')
+  }
 
   async function fetchInstaller(source, release) {
     const response = await request(source, { signal: AbortSignal.timeout(15 * 60_000) })
@@ -198,6 +217,8 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
       if (!response.ok) throw new Error(`site: HTTP ${response.status}`)
       const release = siteRelease(await response.json(), base, updater.kind)
       if (!release || !newerVersion(release.version, version)) { state = { state: 'current', version, published: release?.version ?? null, at: new Date().toISOString() }; return state }
+      // A Mac's update is checked by its code signature (self-update.js); the Agent package by its signed SHA256SUMS.
+      if (updater.kind === 'agent') await checkSignedSums(release)
       const file = join(dir, release.file)
       if (!(existsSync(file) && createHash('sha256').update(readFileSync(file)).digest('hex') === release.sha256)) {
         log(`auto-update: downloading ${release.version}`)
@@ -241,6 +262,8 @@ export function createAutoUpdate({ home, version, server, enabled = () => true, 
         if (!response.ok) throw new Error(`release.json: HTTP ${response.status}`)
         const release = await response.json()
         if (typeof release?.version !== 'string' || !newerVersion(release.version, version)) { state = { state: 'current', version, published: release?.version ?? null, at: new Date().toISOString() }; return state }
+        // Signed with a release key (release-keys.js): a server that serves something else gets nothing installed.
+        if (!verifyReleaseManifest(release, releaseKeys)) throw new Error('更新包签名不对，没有安装（release.json 没有有效的发布签名）')
         if (!INSTALLER.test(String(release.installer)) || !/^[0-9a-f]{64}$/.test(String(release.sha256))) throw new Error('release.json names no valid installer')
         ready = { version: release.version, file: await download(base, release) }
       }

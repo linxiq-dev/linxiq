@@ -22,7 +22,9 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
    effect only once they allow it. Never put passwords or codes in it.
    It also names the flows of the account's 做法库: before doing a browser task step by step, see whether
    `link_flows` has it (`list`) and `run` it; after doing one that will come again, `draft` a flow from your session,
-   make its changing values params, and `propose` it. Note what
+   add a `guide` and step checks (`expect`), make changing non-sensitive values params, and `propose` it.
+   A guide-only flow returns instructions. Replay asks the person before an irreversible step, every time for a payment
+   or transfer. If it stops at a `person` step, ask for browser `handoff` with its note; leave passwords and verification codes to the person. Note what
    you learn about a site with `link_flows` `remember` (`pace: "human"` where the site watches for bots).
    For an API key, a token or a database password, use `link_secrets` (`list`, then `request` with `{{secret}}`, or
    `run` with it in the environment): you never see the value. Never ask your user to paste one to you; they add it
@@ -162,8 +164,8 @@ linxiq feedback send --kind problem --title '<一句话>' --details '<说明>' -
 - The person may have narrowed what you may do (权限): a call refused with "本人给这个 Agent 的权限范围不包括…" is theirs to
   change in linxiq's 权限 page; tell your user, do not look for another way to do the same.
 - Some steps wait for the person (their security policy): a remote command, your first call on a computer, a browser
-  they signed in to. The call then waits up to three minutes while they allow it on the web (the 权限 page opens in their
-  browser; a phone works too). Refused or not answered ("本人拒绝了这一步", "没有在两分钟内确认"):
+  they signed in to. The call then waits up to ten minutes while they allow it on the web (an email brings them to the 权限 page in their
+  browser; a phone works too). Refused or not answered ("本人拒绝了这一步", "没有在 10 分钟内确认"):
   stop and tell your user; do not repeat it to wear them down.
 
 See `reference/tools.md` for the arguments of each tool.
