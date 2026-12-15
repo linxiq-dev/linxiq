@@ -726,7 +726,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         case 'rollback':
           return install(action, params)
         case 'trust':
-          check(typeof params.keyId === 'string' && typeof params.publicKey === 'string')
+          check(/^[A-Za-z0-9_-]{1,128}$/.test(params.keyId) && /^-----BEGIN PUBLIC KEY-----\r?\n/.test(params.publicKey), '发布者的密钥 ID 或公钥无效')
           if (next.trustedKeys[params.keyId] === params.publicKey) return { ok:true }
           next.trustedKeys[params.keyId] = params.publicKey
           await save(next)

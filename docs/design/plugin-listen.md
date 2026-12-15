@@ -20,18 +20,7 @@ linxiq plugin listen <源设备ID> --config <目标配置.json> --as <名称>
 
 目标配置包含 `targets` 和 `rules` 两个数组，支持带 UTF-8 BOM 的文件。队列位于当前 Agent 数据目录下，由 Remote 服务器、Agent 设备 ID 和源设备 ID 共同确定。同一 Agent 主控在同一个 Remote 只运行一个监听进程。独占锁在连接 Remote 之前取得，并在监听进程退出时释放。按 Ctrl+C 结束本次监听。
 
-在运行灵栖的源设备上使用本机所有者方式配置和管理插件。
-
-```text
-linxiq plugin configure <配置.json>
-linxiq plugin install <已签名包目录>
-linxiq plugin status
-linxiq plugin enable <插件ID>
-linxiq plugin route <规则.json>
-linxiq plugin ui
-```
-
-`plugin ui` 打开客户端「设置 → 插件中心」。窗口已打开时直接切页，旧命令 `plugin ui --open` 行为相同。升级前可按同一插件 ID 查看状态，`disable`、`remove`、`rollback`、`grant`、`revoke`、`unroute`、`approve` 和 `reject` 也可通过 `linxiq plugin` 执行。
+源设备上的插件用[插件中心](plugin-console.md)或[命令行](plugins.md#命令行)管理。
 
 签名方可运行 `linxiq plugin keygen <新目录>` 生成 `public.pem` 与 `private.pem`。私钥保存在插件包目录之外。本机信任配置使用公钥和预先选择的签名密钥 ID。
 

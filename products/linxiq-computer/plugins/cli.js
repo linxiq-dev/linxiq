@@ -15,6 +15,7 @@ const STR = { type: 'string' }
 const USAGE = `linxiq plugin status
 linxiq plugin catalog | peers | installCatalog <ID> | resources <ID> | bind <JSON文件>
 linxiq plugin configure <配置.json> | install <签名包目录>
+linxiq plugin trust <签名密钥ID> --key <发布者公钥.pem>
 linxiq plugin enable|disable|remove|rollback|logs <插件ID>
 linxiq plugin revoke <插件ID> --agent <Agent 的设备ID>
 linxiq plugin route|target <参数.json> | unroute <规则ID> | untarget <主控端ID>
@@ -196,6 +197,11 @@ export async function runPluginCli({
     const { text, file } = await invokeLocal('logs', { id: parameters(values, 1).value })
     output(`${file}\n${text || '（还没有记录）'}`)
     return
+  }
+  else if (action === 'trust') {
+    const { value, flags } = parameters(values, 1, { key: STR })
+    if (!flags.key) throw usageError()
+    params = { keyId: value, publicKey: readFileSync(resolve(flags.key), 'utf8') }
   }
   else if (action === 'revoke') {
     const { value, flags } = parameters(values, 1, { agent: STR })

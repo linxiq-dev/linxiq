@@ -69,13 +69,17 @@ test('管理命令接入本机控制调用，配置和安装只传绝对路径',
   for (const action of byId) await cli(action, 'record-id')
   for (const action of ['route', 'bind']) await cli(action, route)
   await cli('revoke', 'sample', '--agent', 'agent-id')
+  await writeFile(join(root, 'publisher.pem'), 'PUBLIC KEY')
+  await cli('trust', 'team', '--key', join(root, 'publisher.pem'))
   assert.deepEqual(calls, [
     ['configure', { file: settings }], ['install', { sourceDir: root }], ['status', {}],
     ...byId.map(action => [action, { id: 'record-id' }]),
     ...['route', 'bind'].map(action => [action, params]), ['revoke', { pluginId: 'sample', peerId: 'agent-id' }],
+    ['trust', { keyId: 'team', publicKey: 'PUBLIC KEY' }],
   ])
   assert.ok(output.every(message => JSON.parse(message).ok))
   await assert.rejects(cli('revoke', 'sample'), /参数无效/)
+  await assert.rejects(cli('trust', 'team'), /参数无效/)
   await assert.rejects(cli('route', settings), error => !error.message.includes('malformed-contents') && /JSON/.test(error.message))
   await assert.rejects(cli('status', '--as', 'codex'), /参数无效/)
   await assert.rejects(runPluginCli({ args: ['status'], agentName: 'codex', invoke: () => assert.fail('管理命令错误打开') }), /本机所有者/)

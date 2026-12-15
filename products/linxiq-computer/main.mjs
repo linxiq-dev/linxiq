@@ -3260,6 +3260,7 @@ const USAGE = `linxiq — 灵栖
   plugin ui | status                     在灵栖主窗口中管理本机插件和它们的设置
   plugin install <文件或目录> | installCatalog <id> | enable <id> | disable <id> | rollback <id> | remove <id>
   plugin logs <id> | revoke <id> --agent <设备ID>         看插件的运行日志；收回某个 Agent 的写操作授权
+  plugin trust <密钥ID> --key <公钥.pem>                  信任一个插件发布者，之后能安装它签名的插件
   plugin listen <deviceId> --config <file> --as <name>    将指定设备的新事件交给本机主控
   plugin identity --as <name>          查询主控 ID
   systemd-unit [--system]               打印让 systemd 常驻运行灵栖的 unit（不含代理凭据，代理由 Agent 在内存里交给它）
