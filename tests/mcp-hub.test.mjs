@@ -67,6 +67,18 @@ test('sessions share the process and nothing else, and the hub ends after the la
   assert.equal(existsSync(file), false)
 })
 
+test('a session ends with its window, whichever of its two connections is gone first', async t => {
+  const { running, ended, session } = await hub(t)
+  const one = await session('a'), two = await session('b')
+  one.say('hello'); two.say('hi')
+  await one.next(); await two.next()
+  one.down.destroy()
+  await until(() => ended.includes(1), 'the session whose output went')
+  two.up.destroy()
+  await until(() => ended.includes(2), 'the session whose input went')
+  await running
+})
+
 test('a connection without the token, or a second one for the same side, gets no session', async t => {
   const { running, token, dial } = await hub(t, { pairMs: 200 })
   for (const hello of [{ token: 'wrong', session: 'x', side: 'in' }, { session: 'x', side: 'out' }, { token, session: '../x', side: 'in' }, { token, session: 'x', side: 'both' }]) {

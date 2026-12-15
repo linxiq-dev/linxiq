@@ -80,12 +80,13 @@ export async function runMcpHub({ home, key, version, session, idleMs = IDLE_MS,
     if (!sessions.size && !waiting.size) idle = setTimeout(finish, idleMs)
   }
 
-  async function start(id, input, output, caller) {
+  async function start(id, { in: input, out: output, leave }, caller) {
     sessions.add(id)
     clearTimeout(idle)
     output.write('{"ready":true}\n')
-    // The Agent closed its end either way: the session is over.
-    output.once('close', () => input.destroy())
+    // The Agent closed its end either way: the session is over. Its input is ended, not destroyed: one that reads it line
+    // by line would never hear of that.
+    output.once('close', leave)
     try { await session({ input, output, caller }) }
     catch (error) { log(`session: ${error?.stack ?? error}`) }
     finally {
@@ -109,7 +110,8 @@ export async function runMcpHub({ home, key, version, session, idleMs = IDLE_MS,
         stream = new PassThrough()
         if (more.length) stream.write(more)
         socket.pipe(stream)
-        socket.once('close', () => stream.end())
+        half.leave = () => { socket.unpipe(stream); stream.end() }
+        socket.once('close', half.leave)
         stream.once('close', () => socket.destroy())
       } else socket.once('end', () => socket.destroy()).resume()
       half[hello.side] = stream
@@ -119,7 +121,7 @@ export async function runMcpHub({ home, key, version, session, idleMs = IDLE_MS,
       if (!half.in || !half.out) return
       for (const timer of half.timers) clearTimeout(timer)
       waiting.delete(id)
-      void start(id, half.in, half.out, Number.isInteger(hello.pid) && hello.pid > 1 ? hello.pid : undefined)
+      void start(id, half, Number.isInteger(hello.pid) && hello.pid > 1 ? hello.pid : undefined)
     })
   })
   // One session's failure is that session's: the others go on.
