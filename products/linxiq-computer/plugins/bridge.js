@@ -9,8 +9,8 @@ const forbidden = () => Object.assign(Error('当前身份没有有效的插件�
 
 // The service never opens the interactive user's policy, credentials, store or plugin executables.
 // Only this module, on the signed-in user's side of session-link, owns the instances.
-export function userPluginSession({ home, create = createPluginHost, now = Date.now, distribution = createDistribution() }) {
-  let instance, scope, ready, expires = 0, permits = false
+export function userPluginSession({ home, create = createPluginHost, now = Date.now, distribution = createDistribution(), onNotify }) {
+  let instance, scope, ready, expires = 0, permits = false, hostDeviceId
   let switchTask = Promise.resolve()
   const live = () => permits && expires > now()
   const stop = async () => {
@@ -28,6 +28,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
   return async function session(req) {
     if (req.kind === 'disconnect') { permits = false; return serial(stop) }
     if (!/^[0-9a-f]{64}$/.test(req.scope)) throw Error('无效的插件身份')
+    if (typeof req.deviceId === 'string' && req.deviceId) hostDeviceId = req.deviceId
     const directory = join(home, 'plugins', req.scope)
     const active = await serial(async () => {
       if (scope && scope !== req.scope) await stop()
@@ -38,7 +39,8 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
         if (!existsSync(join(directory, 'policy.json')) && req.kind !== 'admin') return null
         if (!permits && req.kind !== 'admin') return null
         scope = req.scope
-        instance = create({directory, enabled: live, builtinKeys:distribution.builtinKeys})
+        instance = create({ directory, enabled: live, builtinKeys: distribution.builtinKeys, deviceId: () => hostDeviceId,
+          onResourceNotification: event => onNotify?.(event) })
         ready = instance.start().then(() => true, () => false)
       }
       return instance
@@ -46,9 +48,12 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
     if (!active) {
       if (req.kind === 'describe') return []
       if (req.kind === 'pulse') return false
+      if (req.kind === 'peerClosed' || req.kind === 'revokePeer') return { ok: true }
       throw Error('插件未配置')
     }
     if (req.kind === 'pulse') return true
+    if (req.kind === 'peerClosed') { await active.peerClosed?.(req.peer, req.connectionId ?? ''); return { ok: true } }
+    if (req.kind === 'revokePeer') { await active.revokePeerSubscriptions?.(req.peer); return { ok: true } }
     if (!await ready && !(req.kind === 'admin' && ['status', 'catalog', 'configure', 'logs'].includes(req.action))) throw pluginOwnerError('PLUGIN_UNAVAILABLE')
     if (instance !== active) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
     if (req.kind === 'admin') {
@@ -65,7 +70,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
     if (req.kind === 'rpc') {
       const stamp = active.policyStamp()
       if (!stamp) throw forbidden()
-      const message = await active.rpc(req.peer, req.connector, req.message, { approval: req.approval })
+      const message = await active.rpc(req.peer, req.connector, req.message, { approval: req.approval, connectionId: req.connectionId ?? '' })
       return message?.ask ? { ask: message.ask } : { pluginPolicyStamp:stamp, message }
     }
     if (req.kind === 'stillAuthorized') return !!req.stamp && active.policyStamp() === req.stamp
@@ -79,7 +84,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
  * `confirm({ peer, ask, signal })` has the person allow one write on their account and resolves { by }, or throws
  * NOT_CONFIRMED with what to tell the Agent.
  */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, server = () => undefined, peers = async () => ({items:[]}) }) {
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification }) {
   const scope = () => {
     const key = identity()
     return key ? createHash('sha256').update(JSON.stringify(key)).digest('hex') : null
@@ -87,7 +92,8 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
   const send = req => {
     const key = scope()
     if (!key) throw pluginOwnerError('PLUGIN_SIGN_IN')
-    return session({ ...req, scope:key, enabled:isEnabled() })
+    const currentDeviceId = deviceId()
+    return session({ ...req, scope: key, enabled: isEnabled(), ...(currentDeviceId ? { deviceId: currentDeviceId } : {}) })
   }
   const active = () => !!scope() && isEnabled()
   let last
@@ -153,7 +159,7 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       const permitted = () => active() && !peer.signal?.aborted && key === scope() && allowed(peer.deviceId)
       if (!peer?.deviceId || peer.assist || peer.organization || !connector.startsWith('plugin:') ||
           !permitted() || !await freshAllows(peer.deviceId) || !permitted()) throw forbidden()
-      const request = { kind:'rpc', peer:peer.deviceId, connector, message }
+      const request = { kind:'rpc', peer:peer.deviceId, connectionId: peer.connectionId ?? '', connector, message }
       let reply = await send(request)
       if (reply?.ask) {
         const { ask } = reply
@@ -171,13 +177,40 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       }
       const result = reply?.pluginPolicyStamp ? reply.message : reply
       // Don't disclose data returned by a slow plugin or a long poll to a revoked/disconnected controller.
-      const hasData = message?.method === 'tools/call' || (message?.method === 'events/next' && !result?.result?.idle)
+      const hasData = ['tools/call', 'resources/read', 'resources/list', 'resources/templates/list'].includes(message?.method)
+        || (message?.method === 'events/next' && !result?.result?.idle)
       if (!permitted() || (hasData && !await freshAllows(peer.deviceId)) || !permitted()) {
         throw forbidden()
       }
       if (reply?.pluginPolicyStamp && !await send({kind:'stillAuthorized', stamp:reply.pluginPolicyStamp})) throw forbidden()
       if (!permitted()) throw forbidden()
       return result
+    },
+    async peerClosed(peer) {
+      if (!scope() || !peer?.deviceId) return
+      await send({ kind: 'peerClosed', peer: peer.deviceId, connectionId: peer.connectionId ?? '' }).catch(() => {})
+    },
+    async handleResourceNotification(event) {
+      if (!active() || !event || typeof event.method !== 'string') return
+      if (event.method === 'notifications/resources/updated' && Array.isArray(event.targets)) {
+        const verdicts = new Map()
+        const authorized = []
+        for (const target of event.targets) {
+          if (!target?.peerId) continue
+          let ok = verdicts.get(target.peerId)
+          if (ok === undefined) {
+            ok = allowed(target.peerId) && await freshAllows(target.peerId).catch(() => false) && active() && allowed(target.peerId)
+            verdicts.set(target.peerId, ok)
+            if (!ok) void send({ kind: 'revokePeer', peer: target.peerId }).catch(() => {})
+          }
+          if (ok) authorized.push(target)
+        }
+        if (authorized.length) await onResourceNotification?.({ ...event, targets: authorized })
+        return
+      }
+      if (event.method === 'notifications/resources/list_changed') {
+        await onResourceNotification?.(event)
+      }
     },
     async owner({action,params = {}} = {}) {
       const key = scope()

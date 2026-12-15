@@ -62,8 +62,8 @@ export function hudLook(settings) {
 
 export class OwnerControl {
   /** @param {{ home: string, version: string, settings: object, writeSettings: (s: object) => void, runtime: () => any, screens?: any }} options */
-  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink }) {
-    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink })
+  constructor({ home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink, agentLinkWatch }) {
+    Object.assign(this, { home, version, settings, writeSettings, runtime, screens, views, inputLock, onCloseDesktopViews, onSwitches, authorizeSwitches, publicPipe, secureDesktop, problems, installDrivers, agentLink, agentLinkWatch })
     this.paused = settings.paused === true
     this.activity = new Map()  // peer device ID → { name, at, tool, action, calls }
     this.blocked = new Map()   // peer device ID → { name, until }
@@ -483,6 +483,17 @@ export class OwnerControl {
       createInterface({ input: socket, crlfDelay: Infinity }).on('error', () => {}).on('line', async line => {
         let request
         try { request = JSON.parse(line) } catch { return }
+        if (request.method === 'agentLinkWatch') {
+          try {
+            if (!this.agentLinkWatch) throw new Error('This linxiq does not keep Agent links')
+            const emit = event => { if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, event }) + '\n') }
+            const ack = await this.agentLinkWatch(request.params, closed.signal, emit)
+            if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, result: ack ?? { watching: true } }) + '\n')
+          } catch (error) {
+            if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error), ...(typeof error?.code === 'string' ? { code: error.code } : {}) }) + '\n')
+          }
+          return
+        }
         try { socket.write(JSON.stringify({ id: request.id, result: await this.handle(request.method, request.params, closed.signal) }) + '\n') }
         catch (error) { if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error), ...(typeof error?.code === 'string' ? { code: error.code } : {}) }) + '\n') }
       })

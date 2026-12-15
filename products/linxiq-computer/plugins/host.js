@@ -145,8 +145,34 @@ function consoleTarget(t) {
 /** Text a person reads before they allow a write: nothing invisible in it passes unseen. */
 const visible = text => text.replace(/\r\n/g, '\n').replace(/[\p{Cc}\p{Cf}]/gu, char => char === '\n' || char === '\t' ? char : `\\u{${char.codePointAt(0).toString(16)}}`)
 
+const MAX_SUBS_PER_SUBSCRIBER = 256
+const MAX_TOTAL_SUBS = 2048
+
+function toGlobalUri(uri, key, hostDeviceId) {
+  if (typeof uri !== 'string') return uri
+  const localPrefix = `${key}:///`
+  if (hostDeviceId && uri.startsWith(localPrefix)) return `${key}://${hostDeviceId}/${uri.slice(localPrefix.length)}`
+  return uri
+}
+
+function toLocalUri(uri, key, hostDeviceId) {
+  if (typeof uri !== 'string' || !uri.length || uri.length > 1024 || /[\u0000-\u001f]/.test(uri)) {
+    throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+  }
+  const localPrefix = `${key}:///`
+  if (uri.startsWith(localPrefix)) return uri
+  const schemePrefix = `${key}://`
+  if (!uri.startsWith(schemePrefix)) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+  const rest = uri.slice(schemePrefix.length)
+  const slash = rest.indexOf('/')
+  if (slash <= 0) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+  const authority = rest.slice(0, slash)
+  if (hostDeviceId && authority !== hostDeviceId) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+  return `${localPrefix}${rest.slice(slash + 1)}`
+}
+
 /** Only the owner's local control surface can change this policy. Nothing a peer or a plugin says about permission is trusted. */
-export function createPluginHost({ directory, enabled = () => true, now = Date.now,
+export function createPluginHost({ directory, enabled = () => true, now = Date.now, deviceId = () => undefined, onResourceNotification,
   makeDestinations = createDestinations, makeRunner = createPluginRunner, makeStore = createPluginStore, makeLog = createPluginLog, builtinKeys = {} }) {
   const file = join(directory, 'policy.json')
   const auditFile = join(directory, 'activity.ndjson')
@@ -157,6 +183,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   const previews = new Map()
   /** Writes waiting for the person: token → { digest, until }. */
   const asks = new Map()
+  /** Active MCP resource subscriptions: pluginId → Map<localUri, Set<subscriberKey>>. */
+  const subscriptions = new Map()
+  /** Reverse index for O(1) disconnect/revocation cleanup: subscriberKey → Set<subKey>. */
+  const subscriberIndex = new Map()
+  let totalSubscriptions = 0
   const logs = new Map()
   const hidden = new Set()
   const instanceId = randomUUID()
@@ -196,6 +227,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   async function stopRuntime() {
     generation++
     forget()
+    subscriptions.clear()
+    subscriberIndex.clear()
+    totalSubscriptions = 0
     const old = instances
     instances = new Map()
     for (const item of old.values()) item.stop.abort()
@@ -291,6 +325,103 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     return { content, ...(result.isError ? { isError: true } : {}) }
   }
 
+  // ---- MCP Resource Subscriptions (ref-counted, isolated per peer connection) ------------------------------------
+
+  const subKeyOf = (key, localUri) => JSON.stringify([key, localUri])
+  const subscriberKeyOf = (peerId, connectionId) => JSON.stringify([peerId, typeof connectionId === 'string' ? connectionId : ''])
+
+  async function subscribeResource(item, peerId, connectionId, rawUri, signal) {
+    const key = item.manifest.id
+    if (item.resourceCapabilities?.subscribe !== true) throw pluginOwnerError('PLUGIN_RESOURCE_UNAVAILABLE')
+    const localUri = toLocalUri(rawUri, key, deviceId?.())
+    const sKey = subscriberKeyOf(peerId, connectionId)
+    let byUri = subscriptions.get(key)
+    if (!byUri) { byUri = new Map(); subscriptions.set(key, byUri) }
+    let peers = byUri.get(localUri)
+    if (peers?.has(sKey)) return {}
+    const owned = subscriberIndex.get(sKey)
+    if ((owned?.size ?? 0) >= MAX_SUBS_PER_SUBSCRIBER || totalSubscriptions >= MAX_TOTAL_SUBS) {
+      throw pluginOwnerError('PLUGIN_BUSY')
+    }
+    const isFirst = !peers || peers.size === 0
+    if (!peers) { peers = new Set(); byUri.set(localUri, peers) }
+    peers.add(sKey)
+    let idx = owned
+    if (!idx) { idx = new Set(); subscriberIndex.set(sKey, idx) }
+    idx.add(subKeyOf(key, localUri))
+    totalSubscriptions++
+    if (isFirst) {
+      try {
+        await item.runner.subscribeResource(localUri, { signal })
+      } catch (cause) {
+        peers.delete(sKey)
+        if (!peers.size) byUri.delete(localUri)
+        if (!byUri.size) subscriptions.delete(key)
+        idx.delete(subKeyOf(key, localUri))
+        if (!idx.size) subscriberIndex.delete(sKey)
+        totalSubscriptions--
+        throw cause
+      }
+    }
+    return {}
+  }
+
+  async function unsubscribeResource(item, peerId, connectionId, rawUri, signal) {
+    const key = item.manifest.id
+    const localUri = toLocalUri(rawUri, key, deviceId?.())
+    const sKey = subscriberKeyOf(peerId, connectionId)
+    const byUri = subscriptions.get(key)
+    const peers = byUri?.get(localUri)
+    if (!peers?.delete(sKey)) return {}
+    totalSubscriptions = Math.max(0, totalSubscriptions - 1)
+    const idx = subscriberIndex.get(sKey)
+    idx?.delete(subKeyOf(key, localUri))
+    if (idx && !idx.size) subscriberIndex.delete(sKey)
+    if (!peers.size) {
+      byUri.delete(localUri)
+      if (!byUri.size) subscriptions.delete(key)
+      if (item.state === 'ready' && item.runner?.unsubscribeResource) {
+        await item.runner.unsubscribeResource(localUri, { signal }).catch(() => {})
+      }
+    }
+    return {}
+  }
+
+  async function dropSubscriberKey(sKey) {
+    const idx = subscriberIndex.get(sKey)
+    if (!idx) return
+    subscriberIndex.delete(sKey)
+    const toUnsubscribe = []
+    for (const pair of idx) {
+      const [key, localUri] = JSON.parse(pair)
+      const byUri = subscriptions.get(key)
+      const peers = byUri?.get(localUri)
+      if (!peers?.delete(sKey)) continue
+      totalSubscriptions = Math.max(0, totalSubscriptions - 1)
+      if (!peers.size) {
+        byUri.delete(localUri)
+        if (!byUri.size) subscriptions.delete(key)
+        toUnsubscribe.push([key, localUri])
+      }
+    }
+    await Promise.all(toUnsubscribe.map(([key, localUri]) => {
+      const item = instances.get(key)
+      if (item?.state !== 'ready' || !item.runner?.unsubscribeResource) return undefined
+      return item.runner.unsubscribeResource(localUri).catch(() => {})
+    }))
+  }
+
+  async function peerClosed(peerId, connectionId = '') {
+    if (!id(peerId)) return
+    await dropSubscriberKey(subscriberKeyOf(peerId, connectionId))
+  }
+
+  async function revokePeerSubscriptions(peerId) {
+    if (!id(peerId)) return
+    const matching = [...subscriberIndex.keys()].filter(sKey => JSON.parse(sKey)[0] === peerId)
+    await Promise.all(matching.map(sKey => dropSubscriberKey(sKey)))
+  }
+
   // ---- Events ---------------------------------------------------------------------------------------------------
 
   function routedEvent(item, event) {
@@ -339,7 +470,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       for (const manifest of manifests) {
         if (unavailable.has(manifest.id)) continue
         check(pluginId(manifest.id) && manifest.tools.every(t => t.name.startsWith(manifest.id + '_')), '保留的插件名或工具前缀无效')
-        instances.set(manifest.id, { manifest, tools: [], state: 'disabled', stop: new AbortController(), startedAt: now() })
+        instances.set(manifest.id, { manifest, tools: [], resourceCapabilities: null, state: 'disabled', stop: new AbortController(), startedAt: now() })
       }
       await startDestinations(destinationPlan(policy))
       await Promise.all([...active].map(async key => {
@@ -365,13 +496,37 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
             },
             onStderr: chunk => log.stderr(chunk),
             onExit: ({ code, signal }) => log.note(generation !== epoch ? '已停止' : signal ? `进程意外结束（${signal}）` : `进程意外结束，退出码 ${code}`),
-            onStatus: ({ state, tools, code, reason, retryInMs }) => {
+            onStatus: ({ state, tools, resources, code, reason, retryInMs }) => {
               if (state === 'ready') log.note('已就绪')
               if (state === 'backoff') log.note(`${code ?? 'PLUGIN_UNAVAILABLE'}：${reason ?? '插件中断'}，${Math.max(1, Math.round((retryInMs ?? 0) / 1000))} 秒后重试`)
               if (epoch !== generation) return
               item.state = state
               item.tools = state === 'ready' ? (tools ?? item.tools) : []
+              item.resourceCapabilities = state === 'ready' ? (resources ?? item.runner?.resourceCapabilities?.() ?? null) : null
               item.problem = state === 'backoff' ? (pluginOwnerHint(code) ? code : item.problem ?? 'PLUGIN_BACKOFF') : undefined
+              if (state === 'ready' && item.resourceCapabilities?.subscribe === true) {
+                const byUri = subscriptions.get(key)
+                if (byUri?.size) {
+                  for (const localUri of byUri.keys()) {
+                    void item.runner.subscribeResource(localUri).catch(() => {})
+                  }
+                }
+              }
+            },
+            onResourceNotification: notification => {
+              if (!available() || generation !== epoch || !onResourceNotification) return
+              if (notification.method === 'notifications/resources/updated') {
+                const peers = subscriptions.get(key)?.get(notification.uri)
+                if (!peers?.size) return
+                const globalUri = toGlobalUri(notification.uri, key, deviceId?.())
+                const targets = [...peers].map(sKey => {
+                  const [peerId, connectionId] = JSON.parse(sKey)
+                  return { peerId, connectionId }
+                })
+                try { Promise.resolve(onResourceNotification({ pluginId: key, method: notification.method, uri: globalUri, targets })).catch(() => {}) } catch {}
+              } else if (notification.method === 'notifications/resources/list_changed') {
+                try { Promise.resolve(onResourceNotification({ pluginId: key, method: notification.method })).catch(() => {}) } catch {}
+              }
             },
             onEvent: async event => {
               if (!available() || generation !== epoch || !manifest.events.includes(event.name)) return false
@@ -388,6 +543,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
             },
           })
           item.tools = await item.runner.start()
+          item.resourceCapabilities = item.runner.resourceCapabilities?.() ?? null
           item.state = 'ready'
           item.problem = undefined
         } catch (cause) {
@@ -505,11 +661,12 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (!available() || !id(peer)) return []
     return [...instances.values()].flatMap(item => {
       const tools = offeredTools(item).map(tool => tool.name)
-      return tools.length ? [{ type: 'plugin:' + item.manifest.id, name: item.manifest.id, tools }] : []
+      const resources = item.state === 'ready' && item.resourceCapabilities ? item.resourceCapabilities : null
+      return tools.length || resources ? [{ type: 'plugin:' + item.manifest.id, name: item.manifest.id, tools, ...(resources ? { resources } : {}) }] : []
     })
   }
   /** One MCP message of an Agent. A write that needs the person answers { ask } instead: bridge.js asks and calls again (`approval`). */
-  async function rpc(peerId, connector, message, { approval } = {}) {
+  async function rpc(peerId, connector, message, { approval, connectionId = '' } = {}) {
     check(available() && id(peerId) && message?.jsonrpc === '2.0' && typeof connector === 'string' && connector.startsWith('plugin:'), denied)
     const { method, params = {}, id: rpcId } = message
     if (rpcId === undefined) return null
@@ -525,9 +682,53 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       throw new Error(denied)
     }
     const item = instances.get(key)
-    check(item && offeredTools(item).length, denied)
+    check(item && item.state === 'ready' && (offeredTools(item).length || item.resourceCapabilities), denied)
     if (method === 'tools/list') return response(rpcId, { tools: offeredTools(item).map(({name, description, inputSchema}) => ({name, description, inputSchema})) })
-    if (method === 'initialize') return response(rpcId, { protocolVersion: '2025-06-18', capabilities:{tools:{}}, serverInfo:{name:key,version:item.manifest.version} })
+    if (method === 'initialize') return response(rpcId, { protocolVersion: '2025-06-18', capabilities:{ tools:{}, ...(item.resourceCapabilities ? { resources: item.resourceCapabilities } : {}) }, serverInfo:{name:key,version:item.manifest.version} })
+    if (['resources/list', 'resources/templates/list', 'resources/read', 'resources/subscribe', 'resources/unsubscribe'].includes(method)) {
+      if (!item.resourceCapabilities) {
+        return { jsonrpc: '2.0', id: rpcId, error: { code: -32601, message: 'Plugin does not support MCP resources' } }
+      }
+      const began = revision
+      const signal = AbortSignal.any([item.stop.signal, policyLifetime.signal])
+      const hostDeviceId = deviceId?.()
+      try {
+        if (method === 'resources/list') {
+          const listed = await item.runner.listResources({ cursor: params.cursor, signal })
+          check(began === revision && available() && instances.get(key) === item, denied)
+          const resources = listed.resources.map(entry => obj(entry) ? { ...entry, uri: toGlobalUri(entry.uri, key, hostDeviceId) } : entry)
+          const out = { resources, ...(listed.nextCursor !== undefined ? { nextCursor: listed.nextCursor } : {}) }
+          check(Buffer.byteLength(JSON.stringify(out)) <= 3_500_000, '响应过大，请缩小查询范围')
+          return response(rpcId, out)
+        }
+        if (method === 'resources/templates/list') {
+          const listed = await item.runner.listResourceTemplates({ cursor: params.cursor, signal })
+          check(began === revision && available() && instances.get(key) === item, denied)
+          const resourceTemplates = listed.resourceTemplates.map(entry => obj(entry) ? { ...entry, uriTemplate: toGlobalUri(entry.uriTemplate, key, hostDeviceId) } : entry)
+          return response(rpcId, { resourceTemplates, ...(listed.nextCursor !== undefined ? { nextCursor: listed.nextCursor } : {}) })
+        }
+        if (method === 'resources/read') {
+          const localUri = toLocalUri(params.uri, key, hostDeviceId)
+          const read = await item.runner.readResource(localUri, { signal })
+          check(began === revision && available() && instances.get(key) === item, denied)
+          const contents = read.contents.map(part => obj(part) ? { ...part, uri: toGlobalUri(part.uri ?? localUri, key, hostDeviceId) } : part)
+          const out = { contents }
+          check(Buffer.byteLength(JSON.stringify(out)) <= 3_500_000, '响应过大，请缩小查询范围')
+          return response(rpcId, out)
+        }
+        if (method === 'resources/subscribe') {
+          const out = await subscribeResource(item, peerId, connectionId, params.uri, signal)
+          return response(rpcId, out)
+        }
+        if (method === 'resources/unsubscribe') {
+          const out = await unsubscribeResource(item, peerId, connectionId, params.uri, signal)
+          return response(rpcId, out)
+        }
+      } catch (cause) {
+        const code = cause?.code === 'PLUGIN_INVALID_ARGUMENTS' ? -32602 : -32000
+        return { jsonrpc: '2.0', id: rpcId, error: { code, message: cause?.message === denied ? denied : (agentMessages[cause?.code] ?? unfinished) } }
+      }
+    }
     check(method === 'tools/call' && typeof params.name === 'string', denied)
     try {
       const requestId = params._meta?.['linxiq.com/requestId']
@@ -786,7 +987,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       return { ok:true, ...(key && {id:key}) }
     })
   }
-  return { start, admin, admitWriter, rpc, description, status, policyStamp,
+  return { start, admin, admitWriter, rpc, peerClosed, revokePeerSubscriptions, description, status, policyStamp,
+    subscriptionCount: () => totalSubscriptions,
     matchesCatalog: (key, sha256) => store?.matchesArchive?.(key, sha256) === true,
     publisherOf: key => { try { return store?.resolve(key)?.publisher } catch { return undefined } },
     async close() { stopped = true; await serial(stopRuntime) } }

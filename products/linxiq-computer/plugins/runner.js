@@ -527,7 +527,7 @@ function awaitSignal(promise, signal) {
 
 /** Start a trusted plugin's MCP server. Each child gets its own bounded RPC session. */
 export function createPluginRunner({
-  entry, manifest, home, configFile, verifyEntry, onEvent, onStatus, onStderr = () => {}, onExit = () => {}, bindings = [], requestTimeoutMs = 5_000, callTimeoutMs = 30_000,
+  entry, manifest, home, configFile, verifyEntry, onEvent, onResourceNotification, onStatus, onStderr = () => {}, onExit = () => {}, bindings = [], requestTimeoutMs = 5_000, callTimeoutMs = 30_000,
   resourceTimeoutMs = 15_000, eventTimeoutMs = 15_000, restartBaseMs = 250, restartMaxMs = 30_000, maxLineBytes = 1024 * 1024,
 }) {
   validateManifest(manifest)
@@ -638,7 +638,15 @@ export function createPluginRunner({
   }
 
   function handlePluginRequest(current, { id, method, params }) {
-    if (id === undefined) return
+    if (id === undefined) {
+      if (!current.initialized || !onResourceNotification) return
+      if (method === 'notifications/resources/updated' && object(params) && field(params.uri, 1024)) {
+        try { Promise.resolve(onResourceNotification({ method, uri: params.uri })).catch(() => {}) } catch { /* Notification errors do not stop the runner. */ }
+      } else if (method === 'notifications/resources/list_changed') {
+        try { Promise.resolve(onResourceNotification({ method })).catch(() => {}) } catch { /* Notification errors do not stop the runner. */ }
+      }
+      return
+    }
     const reject = (code, message) => reply(current, id, { error: { code, message } })
     if (method === 'ping') { reply(current, id, { result: {} }); return }
     if (method !== 'plugins/emit') { reject(-32601, 'Method not found'); return }
@@ -760,6 +768,11 @@ export function createPluginRunner({
       throw fail('PLUGIN_PROTOCOL', 'Invalid plugin initialization response')
     }
     current.initialized = true
+    const resCap = object(initialized.capabilities.resources) ? initialized.capabilities.resources : null
+    current.resourceCapabilities = resCap ? {
+      ...(resCap.subscribe === true ? { subscribe: true } : {}),
+      ...(resCap.listChanged === true ? { listChanged: true } : {}),
+    } : null
     send(current, { method: 'notifications/initialized' })
     return listTools(current)
   }
@@ -814,7 +827,7 @@ export function createPluginRunner({
       if (session !== current) throw fail('PLUGIN_UNAVAILABLE', 'Plugin session is unavailable')
       current.tools = tools
       current.readyAt = Date.now()
-      status('ready', { tools: structuredClone([...current.tools.values()]) })
+      status('ready', { tools: structuredClone([...current.tools.values()]), resources: current.resourceCapabilities ? structuredClone(current.resourceCapabilities) : null })
       return current
     } catch (error) {
       if (lifetime.signal.aborted) throw lifetime.signal.reason
@@ -905,6 +918,74 @@ export function createPluginRunner({
           (result.content !== undefined && !Array.isArray(result.content)) ||
           (result.isError !== undefined && typeof result.isError !== 'boolean')) {
         const error = fail('PLUGIN_PROTOCOL', 'Invalid plugin tool result')
+        stop(current, error)
+        throw error
+      }
+      return result
+    },
+    resourceCapabilities() {
+      return session?.resourceCapabilities ? structuredClone(session.resourceCapabilities) : null
+    },
+    async listResources({ cursor, signal } = {}) {
+      if (cursor !== undefined && !field(cursor, 1024)) throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid resource cursor')
+      if (signal?.aborted) throw cancelled()
+      const current = await awaitSignal(startSession(), signal)
+      if (!current.resourceCapabilities) throw fail('PLUGIN_RESOURCE_UNAVAILABLE', 'Plugin does not support MCP resources')
+      const result = await request(current, 'resources/list', cursor ? { cursor } : {}, requestTimeoutMs, { signal })
+      if (!object(result) || !Array.isArray(result.resources)) {
+        const error = fail('PLUGIN_PROTOCOL', 'Invalid plugin resources/list result')
+        stop(current, error)
+        throw error
+      }
+      return result
+    },
+    async listResourceTemplates({ cursor, signal } = {}) {
+      if (cursor !== undefined && !field(cursor, 1024)) throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid resource cursor')
+      if (signal?.aborted) throw cancelled()
+      const current = await awaitSignal(startSession(), signal)
+      if (!current.resourceCapabilities) throw fail('PLUGIN_RESOURCE_UNAVAILABLE', 'Plugin does not support MCP resources')
+      const result = await request(current, 'resources/templates/list', cursor ? { cursor } : {}, requestTimeoutMs, { signal })
+      if (!object(result) || !Array.isArray(result.resourceTemplates)) {
+        const error = fail('PLUGIN_PROTOCOL', 'Invalid plugin resources/templates/list result')
+        stop(current, error)
+        throw error
+      }
+      return result
+    },
+    async readResource(uri, { signal } = {}) {
+      if (!field(uri, 1024)) throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid resource URI')
+      if (signal?.aborted) throw cancelled()
+      const current = await awaitSignal(startSession(), signal)
+      if (!current.resourceCapabilities) throw fail('PLUGIN_RESOURCE_UNAVAILABLE', 'Plugin does not support MCP resources')
+      const result = await request(current, 'resources/read', { uri }, callTimeoutMs, { signal })
+      if (!object(result) || !Array.isArray(result.contents)) {
+        const error = fail('PLUGIN_PROTOCOL', 'Invalid plugin resources/read result')
+        stop(current, error)
+        throw error
+      }
+      return result
+    },
+    async subscribeResource(uri, { signal } = {}) {
+      if (!field(uri, 1024)) throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid resource URI')
+      if (signal?.aborted) throw cancelled()
+      const current = await awaitSignal(startSession(), signal)
+      if (!current.resourceCapabilities?.subscribe) throw fail('PLUGIN_RESOURCE_UNAVAILABLE', 'Plugin does not support MCP resource subscriptions')
+      const result = await request(current, 'resources/subscribe', { uri }, requestTimeoutMs, { signal })
+      if (!object(result)) {
+        const error = fail('PLUGIN_PROTOCOL', 'Invalid plugin resources/subscribe result')
+        stop(current, error)
+        throw error
+      }
+      return result
+    },
+    async unsubscribeResource(uri, { signal } = {}) {
+      if (!field(uri, 1024)) throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid resource URI')
+      if (signal?.aborted) throw cancelled()
+      const current = await awaitSignal(startSession(), signal)
+      if (!current.resourceCapabilities?.subscribe) throw fail('PLUGIN_RESOURCE_UNAVAILABLE', 'Plugin does not support MCP resource subscriptions')
+      const result = await request(current, 'resources/unsubscribe', { uri }, requestTimeoutMs, { signal })
+      if (!object(result)) {
+        const error = fail('PLUGIN_PROTOCOL', 'Invalid plugin resources/unsubscribe result')
         stop(current, error)
         throw error
       }

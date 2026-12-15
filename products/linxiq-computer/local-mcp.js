@@ -236,6 +236,21 @@ export function compactResult(content) {
 const isPlugin = connector => typeof connector === 'string' && connector.startsWith('plugin:')
 const isBuiltinTool = (name, connector) => typeof name === 'string' && Object.hasOwn(CONNECTOR_OF, name) && CONNECTOR_OF[name] === connector
 
+function parsePluginResourceUri(uri) {
+  if (typeof uri !== 'string' || !uri.length || uri.length > 1024 || /[\u0000-\u001f]/.test(uri)) return null
+  const match = /^([a-z][a-z0-9-]{0,63}):\/\/([^/\s]+)\/(.+)$/.exec(uri)
+  if (!match) return null
+  const [, pluginId, deviceId] = match
+  if (pluginId === 'events' || RESERVED_NAMES.has(pluginId)) return null
+  return { pluginId, connector: `plugin:${pluginId}`, deviceId }
+}
+
+function ensureGlobalPluginUri(uri, pluginId, deviceId) {
+  if (typeof uri !== 'string') return uri
+  const localPrefix = `${pluginId}:///`
+  return uri.startsWith(localPrefix) ? `${pluginId}://${deviceId}/${uri.slice(localPrefix.length)}` : uri
+}
+
 function withoutPluginConnectors(device) {
   if (!device.describe) return device
   return { ...device, describe: { ...device.describe, connectors: (device.describe.connectors ?? [])
@@ -358,6 +373,17 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
   // Tool calls in flight by the Agent's request id, for notifications/cancelled.
   const calls = new Map()
   const operators = new Map()
+  /** Active MCP resource subscriptions held by this Agent process: globalUri → { deviceId, connector }. */
+  const subscribedResources = new Map()
+  const stopResourceEvents = controller.onResourceNotification?.(event => {
+    if (!event || typeof event.method !== 'string') return
+    if (event.method === 'notifications/resources/updated' && typeof event.uri === 'string') {
+      if (!subscribedResources.has(event.uri)) return
+      write({ jsonrpc: '2.0', method: 'notifications/resources/updated', params: { uri: event.uri } })
+    } else if (event.method === 'notifications/resources/list_changed') {
+      write({ jsonrpc: '2.0', method: 'notifications/resources/list_changed' })
+    }
+  })
   let assistant, agentId, clientConversation
   // A call that names no conversation is the last one's (as its task carries on): calls with and without the id were
   // two operators on the computer, each told the other was there. One that names it first takes over the calls before.
@@ -381,12 +407,21 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     }
     return operator
   }
-  // Each logical conversation lets go of the tabs and windows it used when this plugin exits.
-  const farewell = () => Promise.race([
-    Promise.all([...operators.values()].flatMap(operator =>
-      [...operator.targets.keys()].map(deviceId => controller.endOperator?.(deviceId, operator.session).catch(() => {})))),
-    new Promise(resolve => setTimeout(resolve, 2_500).unref?.()),
-  ])
+  // Each logical conversation lets go of the tabs, windows and resource subscriptions it held when this process exits.
+  const farewell = () => {
+    stopResourceEvents?.()
+    const subs = [...subscribedResources.entries()]
+    subscribedResources.clear()
+    return Promise.race([
+      Promise.all([
+        ...[...operators.values()].flatMap(operator =>
+          [...operator.targets.keys()].map(deviceId => controller.endOperator?.(deviceId, operator.session).catch(() => {}))),
+        ...subs.map(([uri, { deviceId, connector }]) =>
+          controller.unsubscribeResource?.(deviceId, connector, uri).catch(() => {})),
+      ]),
+      new Promise(resolve => setTimeout(resolve, 2_500).unref?.()),
+    ])
+  }
 
   /** Online linxiq runtimes, their connectors and each connector tool's schema; one lookup at a time. */
   function discover(force = false) {
@@ -525,7 +560,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         const offered = [...new Set(names.filter(name => isPlugin(route)
           ? plugins.tools.get(name)?.routes.get(device.deviceId) === route
           : isBuiltinTool(name, connector.type)))]
-        return offered.length ? [{ ...connector, tools: offered }] : []
+        return offered.length || (isPlugin(route) && connector.resources) ? [{ ...connector, tools: offered }] : []
       }) } }))
     catalog = { at: Date.now(), devices: described, tools, rejected: plugins.rejected }
     if (cacheFile) writeCatalog(cacheFile, catalog)
@@ -1168,6 +1203,71 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     }
   }
 
+  async function resourceEndpoints() {
+    const current = (await discover().catch(() => catalog))
+    const endpoints = []
+    for (const device of current.devices) {
+      if (device.browser || device.online === false || device.assistGrant) continue
+      for (const connector of device.describe?.connectors ?? []) {
+        const route = connectorFor(device, connector)
+        if (!route || !isPlugin(route) || !connector.resources) continue
+        endpoints.push({ device, route, pluginId: route.slice('plugin:'.length) })
+      }
+    }
+    return endpoints
+  }
+
+  async function handleResourceRpc(method, params, signal) {
+    if (!controller.resources) throw Object.assign(new Error(`Method not found: ${method}`), { rpcCode: -32601 })
+    if (method === 'resources/list') {
+      const endpoints = await resourceEndpoints()
+      const settled = await Promise.allSettled(endpoints.map(async ({ device, route, pluginId }) => {
+        const result = await controller.resources(device.deviceId, route, 'resources/list', {}, { signal })
+        return (result?.resources ?? []).map(item => item && typeof item === 'object'
+          ? { ...item, uri: ensureGlobalPluginUri(item.uri, pluginId, device.deviceId) } : item)
+      }))
+      const resources = settled.flatMap(entry => entry.status === 'fulfilled' ? entry.value : [])
+      return { resources }
+    }
+    if (method === 'resources/templates/list') {
+      const endpoints = await resourceEndpoints()
+      const settled = await Promise.allSettled(endpoints.map(async ({ device, route, pluginId }) => {
+        const result = await controller.resources(device.deviceId, route, 'resources/templates/list', {}, { signal })
+        return (result?.resourceTemplates ?? []).map(item => item && typeof item === 'object'
+          ? { ...item, uriTemplate: ensureGlobalPluginUri(item.uriTemplate, pluginId, device.deviceId) } : item)
+      }))
+      const resourceTemplates = settled.flatMap(entry => entry.status === 'fulfilled' ? entry.value : [])
+      return { resourceTemplates }
+    }
+    const uri = params?.uri
+    const parsed = parsePluginResourceUri(uri)
+    if (!parsed) throw Object.assign(new Error('Invalid plugin resource URI (expected <plugin>://<deviceId>/<path>)'), { rpcCode: -32602 })
+    const target = await controller.resolve(parsed.deviceId).catch(() => ({ deviceId: parsed.deviceId, name: parsed.deviceId }))
+    await authorizeDevice?.(target, signal)
+    if (method === 'resources/read') {
+      const result = await controller.resources(target.deviceId, parsed.connector, 'resources/read', { uri }, { signal })
+      const contents = (result?.contents ?? []).map(part => part && typeof part === 'object'
+        ? { ...part, uri: ensureGlobalPluginUri(part.uri ?? uri, parsed.pluginId, target.deviceId) } : part)
+      return { contents }
+    }
+    if (method === 'resources/subscribe') {
+      if (!controller.subscribeResource) throw Object.assign(new Error('Resource subscriptions are not supported'), { rpcCode: -32601 })
+      if (subscribedResources.has(uri)) return {}
+      await controller.subscribeResource(target.deviceId, parsed.connector, uri, { signal })
+      subscribedResources.set(uri, { deviceId: target.deviceId, connector: parsed.connector })
+      return {}
+    }
+    if (method === 'resources/unsubscribe') {
+      const tracked = subscribedResources.get(uri)
+      subscribedResources.delete(uri)
+      if (controller.unsubscribeResource) {
+        await controller.unsubscribeResource(tracked?.deviceId ?? target.deviceId, tracked?.connector ?? parsed.connector, uri, { signal })
+      }
+      return {}
+    }
+    throw Object.assign(new Error(`Method not found: ${method}`), { rpcCode: -32601 })
+  }
+
   async function handle(message) {
     const { id, method, params = {} } = message
     if (id === undefined) {
@@ -1184,7 +1284,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
         const instructions = 'linxiq: operate the computers and browsers of your account. Call link_devices first: it also gives what each computer is and the account notebook (账号记事本, with the usage conventions) — which computer or browser for which task, the person\'s preferences and their servers; follow it. The linxiq skill, when installed, has the full guide.'
           + (controller.assist ? ' To help someone else, link_assist connects once with the device code and password (or the assist code) the user gives you.' : '')
           + (preview ? ` 开始桌面操作前调用 link_preview：返回本地预览地址时，${agentId === 'codex' ? '用 Codex 桌面端的内置浏览器' : '在你自己的浏览器面板里'}打开并复用同一个标签页，否则把链接给用户。` : '')
-        return write({ jsonrpc: '2.0', id, result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : MCP_PROTOCOL_VERSION, capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'linxiq', version }, instructions } })
+        return write({ jsonrpc: '2.0', id, result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : MCP_PROTOCOL_VERSION, capabilities: { tools: { listChanged: true }, ...(controller.resources ? { resources: { subscribe: true, listChanged: true } } : {}) }, serverInfo: { name: 'linxiq', version }, instructions } })
       }
       if (method === 'ping') return write({ jsonrpc: '2.0', id, result: {} })
       if (method === 'tools/list') {
@@ -1209,6 +1309,16 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
             : error?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp ? await controller.signInHelp().catch(() => String(error.message))
             : String(error?.message ?? error)
           return write({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }], isError: true } })
+        }
+        finally { calls.delete(id) }
+      }
+      if (['resources/list', 'resources/templates/list', 'resources/read', 'resources/subscribe', 'resources/unsubscribe'].includes(method)) {
+        const cancel = new AbortController()
+        calls.set(id, cancel)
+        try { return write({ jsonrpc: '2.0', id, result: await handleResourceRpc(method, params, cancel.signal) }) }
+        catch (error) {
+          const code = Number.isSafeInteger(error?.rpcCode) ? error.rpcCode : Number.isSafeInteger(error?.code) ? error.code : -32000
+          return write({ jsonrpc: '2.0', id, error: { code, message: String(error?.message ?? error) } })
         }
         finally { calls.delete(id) }
       }
