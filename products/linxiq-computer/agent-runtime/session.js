@@ -81,6 +81,7 @@ export class AgentSession {
     this.#state('starting')
     let link
     try {
+      await this.ending // one process at a time writes the Agent's records of a conversation
       const launch = await this.launch(this.agent)
       link = await this.connect({ ...launch, cwd: record.cwd, version: this.version,
         onMessage: (from, message) => this.#heard(from, message), onRequest: (method, params, signal) => this.#asked(method, params, signal) })
@@ -233,13 +234,25 @@ export class AgentSession {
     this.stopping = this.turn = undefined
     record.last = { turn: turn.n, ...(error ? { error } : { stopReason }), ...(stopReason === 'cancelled' && turn.refused && !stopped ? { refused: turn.refused } : {}), reply: turn.reply.trim(), ms: this.now() - turn.startedAt }
     this.#note('turn-end', { n: turn.n, ...(error ? { error } : { stopReason }), ...(usage ? { usage } : {}) })
-    const next = this.link && this.queue.shift()
+    if (stopped) {
+      // What it still runs is ended as well; its conversation is taken up again with the next message.
+      const { link } = this
+      this.link = undefined
+      this.ending = link?.stop()
+    }
+    const next = this.queue.shift()
     record.state = 'idle'
     this.#signal()
-    if (next) void this.#turn(next.prompt, next.words)
+    if (next) void (this.link ? this.#turn(next.prompt, next.words) : this.#resumeWith(next))
   }
 
-  /** Ends the running turn (and what waits after it). The session stays, and takes the next message. */
+  async #resumeWith({ prompt, words }) {
+    try { await this.open() } catch { return } // told by the session's own state
+    if (this.busy) this.queue.unshift({ prompt, words })
+    else void this.#turn(prompt, words)
+  }
+
+  /** Ends the running turn, the commands it still runs, and what waits after it. The session stays, and takes the next message. */
   async stop() {
     this.queue = []
     if (!this.turn || !this.link) return

@@ -51,6 +51,30 @@ export async function askElsewhere({ rpc, alive, drop }, params, signal, { patie
   }
 }
 
+/** What a computer says of itself when linxiq there runs Agents. */
+export const RUNS_AGENTS = 'link.agents.v1'
+
+/**
+ * A computer by its name or ID. A name several have (an earlier registration, another linxiq on the same computer) means
+ * the one of them that is online and runs Agents, where that is only one.
+ * @param {{ resolve(name: string): Promise<{ deviceId: string, name: string }>, devices(): Promise<{ deviceId: string, name: string, online?: boolean, describe?: any }[]>,
+ *   describe?(deviceId: string): Promise<any> }} account  describe: for devices listed without what they say of themselves
+ */
+export async function computerNamed(name, { resolve, devices, describe, describeMs = 8000 }) {
+  try { return await resolve(name) } catch (error) {
+    const same = (await devices().catch(() => [])).filter(device => device.name === name && device.online !== false)
+    const told = await Promise.all(same.map(async device => {
+      if (device.describe || !describe) return device
+      let timer
+      const late = new Promise(done => { timer = setTimeout(done, describeMs) })
+      return { ...device, describe: await Promise.race([describe(device.deviceId).catch(() => undefined), late]).finally(() => clearTimeout(timer)) }
+    }))
+    const able = told.filter(device => device.describe?.capabilities?.includes(RUNS_AGENTS))
+    if (able.length === 1) return able[0]
+    throw error
+  }
+}
+
 /** `HOME/ab12cd34` is the session ab12cd34 on the computer HOME; `ab12cd34` one on this computer. */
 export function sessionAt(name) {
   const at = String(name ?? '').lastIndexOf('/')

@@ -58,9 +58,9 @@ const mask = process.umask(0o077)
 server.listen(path, () => { process.umask(mask); if (process.platform !== 'win32') chmodSync(path, 0o600) })
 
 async function quit() {
+  // This takes its pipe away at once: the next keeper may have its own there before the Agents here have ended.
   server.close()
   await keeper.close()
-  if (process.platform !== 'win32') rmSync(path, { force: true })
   process.exit(0)
 }
 setInterval(() => { if (!open && !keeper.live && Date.now() - last > IDLE_MS) void quit() }, 30_000).unref()

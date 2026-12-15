@@ -30,6 +30,7 @@ import { problemsLine } from './problems.js'
 import { SERVICES_TOOL } from './services-tool.js'
 import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
 import { AGENT_TOOL, commandAgent } from './agent-tool.js'
+import { computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
 import { checkLibraryFlow, flowReplayMs, flowStats, suggestFlows } from './flows.js'
 import { importPlaywrightFlow } from './flow-import.js'
 import { exportFlow } from './flow-export.js'
@@ -753,11 +754,11 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const isHere = item => !!masterId && item?.describe?.machineId === masterId
       return commandAgent(args, { here: controller.agents, elsewhere: controller.agentsElsewhere, by: agentId, as: controller.agentName, caller, signal,
         async resolve(wanted) {
-          const { deviceId, name: found } = await controller.resolve(wanted)
-          const seen = list => list.find(item => item.deviceId === deviceId && !item.browser)
-          return { deviceId, name: found, here: isHere(seen(catalog.devices) ?? seen((await discover().catch(() => catalog)).devices)) }
+          const computers = async () => (await discover().catch(() => catalog)).devices.filter(item => !item.browser)
+          const { deviceId, name: found } = await computerNamed(wanted, { resolve: controller.resolve, devices: computers })
+          return { deviceId, name: found, here: isHere(catalog.devices.find(item => item.deviceId === deviceId) ?? (await computers()).find(item => item.deviceId === deviceId)) }
         },
-        computers: async () => (await discover().catch(() => catalog)).devices.filter(item => !item.browser && item.online !== false && item.describe?.capabilities?.includes('link.agents.v1'))
+        computers: async () => (await discover().catch(() => catalog)).devices.filter(item => !item.browser && item.online !== false && item.describe?.capabilities?.includes(RUNS_AGENTS))
           .map(item => ({ deviceId: item.deviceId, name: item.name, here: isHere(item) })) })
     }
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })

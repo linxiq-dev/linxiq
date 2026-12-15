@@ -29,7 +29,8 @@ const OPTIONS = {
 const STATE = { starting: '正在启动', running: '正在干活', waiting: '等答复', idle: '这一轮做完了', failed: '启动失败', closed: '已关闭' }
 const SHOWN = { task: '▶ ', steer: '▶ (插话) ', text: '', thought: '· ', tool: '  ', plan: '计划\n', ask: '？请求：', answer: '  答复：', end: '■ ', note: '  ' }
 
-const line = (info, on) => `${sessionName(on, info.id)}  ${info.agentName}  ${STATE[info.state] ?? info.state}  ${info.title ?? ''}\n    ${info.cwd}  第 ${info.turns} 轮${info.last?.error ? `  ${info.last.error}` : info.last?.refused ? `  停下了，这一步被拒绝：${info.last.refused}` : ''}`
+const stateOf = info => info.state === 'idle' && info.last?.error ? '这一轮出错了' : info.state === 'idle' && info.last?.stopReason === 'cancelled' ? '这一轮停下了' : STATE[info.state] ?? info.state
+const line = (info, on) => `${sessionName(on, info.id)}  ${info.agentName}  ${stateOf(info)}  ${info.title ?? ''}\n    ${info.cwd}  第 ${info.turns} 轮${info.last?.error ? `  ${info.last.error}` : info.last?.refused ? `  被拒绝的一步：${info.last.refused}` : ''}`
 function outcome(info, on) {
   const asks = info.asks.map(ask => `${ask.kind === 'question' ? `提问 ${ask.id}` : `等本人允许 ${ask.id}`}：${[ask.title, ...ask.details.filter(item => item !== ask.title)].join('\n')}${ask.fields ? `\n要填：${JSON.stringify(ask.fields)}` : ''}`)
   return [line(info, on), ...asks, ...(info.state !== 'waiting' && info.last?.reply ? ['', info.last.reply] : [])].join('\n')

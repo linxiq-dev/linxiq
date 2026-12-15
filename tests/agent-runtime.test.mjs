@@ -10,9 +10,10 @@ import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { ancestors, createKeeper } from '../products/linxiq-computer/agent-runtime/keeper.js'
+import { createKeeper } from '../products/linxiq-computer/agent-runtime/keeper.js'
+import { ancestors, descendants } from '../products/linxiq-computer/agent-runtime/processes.js'
 import { startable } from '../products/linxiq-computer/agent-runtime/connection.js'
-import { askElsewhere, sessionAt, sessionName } from '../products/linxiq-computer/agent-runtime/remote.js'
+import { askElsewhere, computerNamed, sessionAt, sessionName } from '../products/linxiq-computer/agent-runtime/remote.js'
 import { createAgentRuntime } from '../products/linxiq-computer/agent-runtime/client.js'
 import { askKeeper } from '../products/linxiq-computer/agent-runtime/pipe.js'
 import { createAdapters } from '../products/linxiq-computer/agent-runtime/adapters.js'
@@ -112,6 +113,20 @@ test('an Agent that does not act on stop is ended, and the next message takes th
   assert.equal(info.live, false)
   await ask('send', { session: id, text: 'history' })
   assert.equal((await done(ask, id)).last.reply, 'deaf')
+})
+
+test('stop ends what the Agent still runs as well; what is said meanwhile is the next turn', async t => {
+  const { ask, home } = keeper(t)
+  const { id } = await start(ask, home, 'hold')
+  let pid
+  while (!(pid = Number(/pid (\d+)/.exec((await ask('read', { session: id })).text)?.[1]))) await delay(10)
+  const there = () => { try { process.kill(pid, 0); return true } catch { return false } }
+  assert.ok(there())
+  await ask('stop', { session: id })
+  await ask('send', { session: id, text: 'history' })
+  const info = await done(ask, id, session => session.turns === 2 && session.state === 'idle')
+  assert.equal(info.last.reply, 'hold')
+  assert.equal(there(), false, 'the program it had started')
 })
 
 test('a step it asks about: the person allows, a commander only refuses', async t => {
@@ -310,6 +325,20 @@ test('linxiq restarts while an Agent works: the next one finds it, and a keeper 
   assert.equal((await askKeeper(home, 'hello')).pid, before)
 })
 
+test('a keeper that takes its time to end leaves the next one alone', posix, async t => {
+  const { call, home } = runtime(t)
+  await call({ action: 'start', agent: 'gemini', cwd: home, task: 'deaf' })
+  const { pid } = await askKeeper(home, 'hello')
+  process.kill(pid, 'SIGTERM')
+  await delay(200)
+  await call({ action: 'agents' })
+  const next = (await askKeeper(home, 'hello')).pid
+  assert.notEqual(next, pid)
+  for (let i = 0; i < 300; i++) { try { process.kill(pid, 0) } catch { break } await delay(50) }
+  assert.throws(() => process.kill(pid, 0), 'the earlier one ended')
+  assert.equal((await askKeeper(home, 'hello')).pid, next)
+})
+
 test('link_agent: what a commanding Agent reads', async t => {
   const { keeper: made, home } = keeper(t)
   const request = ({ action, ...params }, signal) => made.handle(action, params, signal)
@@ -363,6 +392,9 @@ test('linxiq agent run follows to the end; wait tells the outcome', async t => {
   assert.equal(outcome.code, 0)
   assert.match(outcome.text, /这一轮做完了[\s\S]*Now: finish$/)
   assert.equal((await run('run', 'fake', 'crash')).code, 1)
+  const stopped = /^([0-9a-f]{8})/.exec((await run('run', 'fake', 'slow', '--detach')).text)[1]
+  await run('stop', stopped)
+  assert.match((await run('wait', stopped)).text, /这一轮停下了/)
   assert.match((await run('sessions')).text, /Fake {2}这一轮做完了 {2}tools please/)
 })
 
@@ -461,6 +493,20 @@ test('another computer is asked again on a new link, without doing a thing twice
   assert.deepEqual(await askElsewhere(silent, { action: 'send' }, undefined, { aliveMs: 5 }), { ok: 3 })
 })
 
+test('a name several computers have means the one that is online and runs Agents', async () => {
+  const runs = { capabilities: ['link.agents.v1'] }, several = async name => { throw new Error(`"${name}" names 3 devices`) }
+  const list = [{ deviceId: 'old', name: 'LAB-PC', online: false, describe: runs }, { deviceId: 'lab', name: 'LAB-PC', online: true, describe: { capabilities: [] } }, { deviceId: 'now', name: 'LAB-PC', online: true, describe: runs }]
+  assert.equal((await computerNamed('LAB-PC', { resolve: several, devices: async () => list })).deviceId, 'now')
+  await assert.rejects(computerNamed('LAB-PC', { resolve: several, devices: async () => [...list, { deviceId: 'two', name: 'LAB-PC', online: true, describe: runs }] }), /names 3 devices/)
+  // Listed without it: only those of the name are asked, and one that does not answer is not waited for.
+  const asked = [], bare = [...list, { deviceId: 'else', name: 'DESK-PC', online: true }].map(({ describe, ...device }) => device)
+  const describe = async deviceId => { asked.push(deviceId); return deviceId === 'now' ? runs : new Promise(() => {}) }
+  assert.equal((await computerNamed('LAB-PC', { resolve: several, devices: async () => bare, describe, describeMs: 20 })).deviceId, 'now')
+  assert.deepEqual(asked, ['lab', 'now'])
+  await assert.rejects(computerNamed('LAB-PC', { resolve: several, devices: async () => { throw new Error('offline') } }), /names 3 devices/)
+  assert.equal((await computerNamed('x', { resolve: async () => ({ deviceId: 'd', name: 'x' }), devices: () => assert.fail('not needed') })).deviceId, 'd')
+})
+
 test('sessions on another computer are named after it', () => {
   assert.deepEqual([sessionAt('ab12cd34'), sessionAt('LAB-PC/ab12cd34'), sessionAt(undefined)], [{ session: 'ab12cd34' }, { device: 'LAB-PC', session: 'ab12cd34' }, { session: undefined }])
   assert.deepEqual([sessionName(undefined, 'a'), sessionName('LAB-PC', 'a')], ['a', 'LAB-PC/a'])
@@ -475,6 +521,7 @@ test('on Windows: npm\'s commands go through cmd.exe, and a parent whose number 
   assert.deepEqual(await ancestors(30, list), [30, 20, 10, 4])
   assert.deepEqual(await ancestors(40, list), [40], 'the one it names began later')
   assert.deepEqual(await ancestors(undefined, list), [])
+  assert.deepEqual((await descendants(10, list)).sort(), [20, 30, 50], 'and 40 began before 50 did')
 })
 
 test('an Agent that is there only as a desktop app: the newest program the app keeps', { skip: process.platform === 'win32' }, t => {

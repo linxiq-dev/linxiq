@@ -7,7 +7,6 @@
  *
  * A session not used for a while lets its process go and takes the conversation up again with the next message.
  */
-import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -16,6 +15,7 @@ import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 import { ACCESS, installedAgents } from './catalog.js'
 import { connectAgent, failure } from './connection.js'
 import { createJournal } from './journal.js'
+import { ancestors } from './processes.js'
 import { AgentSession } from './session.js'
 import { transcript, transcriptText } from './transcript.js'
 
@@ -31,27 +31,6 @@ const IMAGES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg
 const REQUIRED = { start: ['agent', 'task'], send: ['session', 'text'], read: ['session'], wait: ['session'], stop: ['session'], close: ['session'], answer: ['session', 'ask'] }
 
 const waitMs = value => Math.max(0, Math.min(MAX_WAIT, Number(value) || 0))
-
-/** Every process here as [its ID, its parent's, when it began (Windows: a parent's ID may since be another program's)]. */
-function processes() {
-  const [file, args] = process.platform === 'win32'
-    ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, $(if ($_.CreationDate) { $_.CreationDate.Ticks } else { 0 }) }"]]
-    : ['/bin/ps', ['-axo', 'pid=,ppid=']]
-  return new Promise(resolve => execFile(file, args, { maxBuffer: 4 * 1024 * 1024, windowsHide: true, timeout: 20_000 }, (error, stdout) =>
-    resolve(error ? [] : stdout.trim().split(/\r?\n/).map(line => line.trim().split(/\s+/).map(Number)))))
-}
-
-/** A process and those it was started by, nearest first. An Agent does not hand its variables on to its tools (Codex). */
-export async function ancestors(pid, list = processes) {
-  if (!Number.isInteger(pid) || pid <= 1) return []
-  const known = new Map((await list()).map(([id, parent, began = 0]) => [id, { parent, began }]))
-  const line = [pid]
-  for (let at = known.get(pid); at && at.parent > 1 && !line.includes(at.parent); at = known.get(at.parent)) {
-    if (at.began && known.get(at.parent)?.began > at.began) break
-    line.push(at.parent)
-  }
-  return line
-}
 
 function imageBlocks(paths = []) {
   if (!Array.isArray(paths) || paths.length > 8) throw failure('images: up to 8 file paths', 'INVALID')

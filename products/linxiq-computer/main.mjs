@@ -172,7 +172,7 @@ import { installedAppVersion, localProblems } from './problems.js'
 import { runMcpHub } from './mcp-hub.js'
 import { agentLinkProxy, createAgentLinks } from './agent-links.js'
 import { createAgentRuntime } from './agent-runtime/client.js'
-import { askElsewhere } from './agent-runtime/remote.js'
+import { askElsewhere, computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
 import { AGENT_RUNTIME_COMMANDS, AGENT_RUNTIME_USAGE, runAgentRuntimeCli } from './agent-runtime/cli.js'
 import driverPackage from './computer/driver-deps/package.json' with { type: 'json' }
 import driverLock from './computer/driver-deps/package-lock.json' with { type: 'json' }
@@ -627,7 +627,7 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
     product: 'linxiq',
     appVersion: VERSION,
     desktopAssistance: 1, taskUiVersion: 1,
-    capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', ...(extras.agents ? ['link.agents.v1'] : [])],
+    capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', ...(extras.agents ? [RUNS_AGENTS] : [])],
     machineId: settings.machineId,
     platform: platform(),
     mcp: { protocolVersion: MCP_PROTOCOL_VERSION },
@@ -1882,7 +1882,7 @@ async function start() {
     const deviceHost = {
       connectionSource: 'linxiq',
       describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { agents: !!agentRuntime, system: systemCache, conventions: conventionsBrief(), flows: libraryBrief(flows().doc), vault: vaultState?.isOpen() ? { open: true } : undefined, services: services?.brief(), problems: localProblems.list() }),
-      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', ...(agentRuntime ? ['link.agents.v1'] : [])],
+      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', ...(agentRuntime ? [RUNS_AGENTS] : [])],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
       methods: {
@@ -3281,7 +3281,8 @@ async function agentCommand() {
       process.exitCode = await runAgentRuntimeCli({ args: process.argv.slice(3), as: agentName, here,
         async elsewhere(name) {
           link ??= await controller()
-          const device = await link.resolve(name)
+          const device = await computerNamed(name, { resolve: wanted => link.resolve(wanted), devices: () => link.devices(),
+            describe: deviceId => link.describe(deviceId) })
           return (params, signal) => askElsewhere(agentsOver(link, device.deviceId), params, signal, { patienceMs: ['wait', 'read'].includes(params.action) ? 10 * 60_000 : 0 })
         } })
     } catch (error) {

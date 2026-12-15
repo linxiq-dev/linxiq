@@ -8,6 +8,7 @@
  *   ask           asks a question with a form             crash     ends its process in the middle
  *   history       answers what it was told before         env       answers its process id, mode and model
  *   sh <command>  runs it and answers what it printed
+ *   hold          starts a program, answers its process id and works until stopped, which leaves the program running
  *   tool          starts a program and answers its process id
  *
  * FAKE_STEER: method (_session/steering) | prompt | none. FAKE_STORE: a folder that keeps its conversations.
@@ -20,7 +21,7 @@ import { createInterface } from 'node:readline'
 const steer = process.env.FAKE_STEER ?? 'method', store = process.env.FAKE_STORE
 const sessions = new Map()
 const asked = new Map()
-let next = 100
+let next = 100, stubborn
 const write = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
 const request = (method, params) => new Promise(resolve => { const id = next++; asked.set(id, resolve); write({ id, method, params }) })
 const update = (sessionId, body) => write({ method: 'session/update', params: { sessionId, update: body } })
@@ -60,7 +61,12 @@ async function work(sessionId, session, words) {
     const word = await Promise.race([cancelled, told])
     if (word.stopReason) return word
     await say(sessionId, `Now: ${word}`)
+  } else if (verb === 'hold') {
+    // Like a command that goes on when its turn is stopped.
+    await say(sessionId, `pid ${spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', detached: process.platform !== 'win32' }).pid}`)
+    return cancelled
   } else if (verb === 'deaf') {
+    stubborn = setInterval(() => {}, 1000)
     await new Promise(() => {})
   } else if (verb === 'permit') {
     const reply = await Promise.race([cancelled, request('session/request_permission', { sessionId,
@@ -110,4 +116,4 @@ createInterface({ input: process.stdin }).on('line', async line => {
     if (!methods[message.method]) throw { code: -32601, message: `Method not found: ${message.method}` }
     write({ id: message.id, result: await methods[message.method](message.params) })
   } catch (error) { write({ id: message.id, error: { code: error.code ?? -32603, message: error.message } }) }
-}).on('close', () => process.exit(0))
+}).on('close', () => { if (!stubborn) process.exit(0) })

@@ -3,9 +3,10 @@
  * to `onMessage(from, message)` as it came, both ways; what the Agent asks for goes to `onRequest(method, params,
  * signal)`. linxiq adds nothing to the protocol and drops nothing from it.
  */
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { Readable, Writable } from 'node:stream'
 import { client, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
+import { descendants, end as endProcesses, processes } from './processes.js'
 
 /** How long the Agent may take to start. The first start of the day loads its MCP servers. */
 const START_MS = 90_000
@@ -26,13 +27,6 @@ export function startable(command, args, platform = process.platform, env = proc
   return { command: env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', `"${[command, ...args].map(part => `"${part}"`).join(' ')}"`], windowsVerbatimArguments: true }
 }
 
-/** Ends a program and all it started. */
-function endTree(child, signal) {
-  // On Windows there is no telling it to end: it and what it started are ended.
-  if (process.platform === 'win32') { if (child.exitCode === null && child.pid) execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {}) }
-  else try { process.kill(-child.pid, signal) } catch { /* gone */ }
-}
-
 function tapped(stream, onMessage) {
   const heard = from => new TransformStream({ transform(message, controller) {
     const { jsonrpc, ...rest } = message
@@ -50,7 +44,7 @@ function tapped(stream, onMessage) {
  */
 export async function connectAgent({ command, args = [], cwd, env, version = 'dev', onMessage = () => {}, onRequest, startMs = START_MS }) {
   const { command: file, args: argv, ...how } = startable(command, args)
-  const child = spawn(file, argv, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32', ...how })
+  const child = spawn(file, argv, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...how })
   let errors = ''
   child.stderr.on('data', chunk => { errors = (errors + chunk).slice(-ERROR_TEXT) })
   child.stdin.on('error', () => {})
@@ -58,12 +52,17 @@ export async function connectAgent({ command, args = [], cwd, env, version = 'de
     child.once('error', error => resolve({ error: error.code === 'ENOENT' ? 'not found' : error.message }))
     child.once('exit', (code, signal) => resolve({ code, signal, error: errors.trim().split('\n').slice(-3).join(' ').slice(0, 400) }))
   })
-  // Its own programs (a Codex app-server, shells) go with it.
+  // What it started goes with it: a Codex app-server, and the commands an Agent still runs (Codex leaves them running).
   const stop = async () => {
+    const started = await descendants(child.pid).catch(() => [])
     child.stdin.end()
-    const gone = await Promise.race([closed.then(() => true), new Promise(resolve => setTimeout(resolve, 2000, false))])
-    endTree(child, 'SIGTERM')
-    if (!gone) { await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 3000))]); endTree(child, 'SIGKILL') }
+    const gone = () => Promise.race([closed, new Promise(resolve => setTimeout(resolve, 2000))])
+    await gone()
+    const all = [...started, ...(child.exitCode === null && child.signalCode === null ? [child.pid] : [])]
+    endProcesses(all)
+    // Those that did not listen; a number given away meanwhile is nobody's here.
+    if (process.platform !== 'win32') setTimeout(() => void processes().then(rows => endProcesses(rows.filter(([id, parent]) => all.includes(id) && [1, process.pid, ...all].includes(parent)).map(([id]) => id), { force: true })), 3000).unref()
+    await gone()
   }
   const connection = client({ name: 'linxiq' })
     .onRequest('*', ({ method, params, signal }) => onRequest(method, params, signal))

@@ -193,7 +193,8 @@ conversation of that Agent (`{ action: "sessions", agent, device?, history: true
 `{ action: "wait", session, after?, wait_ms? }` — until its turn ends or it asks something; `after` is the `signal` already
 seen. `{ action: "read", session, since? }` — what it did, in words; `next` is the number for the next read.
 `{ action: "answer", session, ask, values }` answers a question of its own; `{ …, decision: "reject", reason? }` refuses a
-step. `stop` ends the turn and what waits after it, `close` the session. An Agent run this way can have others run, and
+step. `stop` ends the turn, the commands the Agent still runs and what waits after it (the conversation stays), `close` the
+session. An Agent run this way can have others run, and
 those none further.
 
 ## link_feedback
