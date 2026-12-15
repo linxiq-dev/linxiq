@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, rmSync} from 'node:fs'
+import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, rmSync, existsSync} from 'node:fs'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {createHash, generateKeyPairSync} from 'node:crypto'
@@ -120,7 +120,9 @@ function resign({directory,entry,source}, keyId) {
 
 function accountDirectory(directory) {
   const scope=createHash('sha256').update(JSON.stringify(['local','user','device'])).digest('hex')
-  return join(directory,'plugins',scope)
+  const shortDir=join(directory,'plugins',scope.slice(0,20))
+  const legacyDir=join(directory,'plugins',scope)
+  return existsSync(legacyDir) && !existsSync(shortDir) ? legacyDir : shortDir
 }
 
 function createLegacyPaths(directory,id) {
@@ -162,7 +164,8 @@ test('a replaced built-in signing key allows settings to open and a deliberate s
   const signature=JSON.parse(readFileSync(join(source,'plugin.signature.json'),'utf8'))
   const legacyDigest=createHash('sha256').update(JSON.stringify({formatVersion:1,keyId:signature.keyId,files:signature.files})).digest('hex')
   const packages=join(storeDir,'packages',entry.id)
-  renameSync(join(packages,state.current),join(packages,legacyDigest))
+  const currentDir=existsSync(join(packages,state.current.slice(0,20))) ? join(packages,state.current.slice(0,20)) : join(packages,state.current)
+  renameSync(currentDir,join(packages,legacyDigest))
   writeFileSync(statePath,JSON.stringify({...state,current:legacyDigest}))
   const legacyStore=createPluginStore({directory:storeDir,trustedKeys:{[entry.keyId]:entry.publicKey}})
   assert.equal(legacyStore.matchesArchive(entry.id,entry.sha256),true)
@@ -197,7 +200,7 @@ test('a replaced built-in signing key allows settings to open and a deliberate s
     assert.equal(readFileSync(legacyPaths.config,'utf8'),'{"fixtureMarker":"legacy default"}')
     const {publisher,usesLegacyPaths}=createPluginStore({directory:storeDir,trustedKeys:{[replacement.keyId]:replacement.publicKey}}).resolve(entry.id)
     assert.equal(usesLegacyPaths,false)
-    const profile=join(data,'publishers',publisher,entry.id)
+    const profile=join(data,'publishers',publisher.slice(0,20),entry.id)
     writeFileSync(join(profile,'data','fixture-data.json'),'{"fixtureMarker":"isolated history"}')
     writeFileSync(join(profile,'config.json'),'{"fixtureMarker":"isolated default"}')
     assert.equal((await upgraded.invoke('resources',{id:entry.id})).accounts[0].label,'data isolated history / config isolated default')

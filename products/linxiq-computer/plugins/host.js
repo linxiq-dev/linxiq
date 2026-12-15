@@ -13,8 +13,9 @@
  * the receiver's.
  */
 import { mkdirSync, readFileSync, existsSync, appendFileSync, statSync, lstatSync, renameSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, isAbsolute } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { createPluginStore, createPluginRunner } from './runner.js'
 import { createDestinations } from './destinations.js'
@@ -49,11 +50,27 @@ function pluginStorage(directory, key, { publisher, usesLegacyPaths }, explicitC
   }
   if (usesLegacyPaths) return { home: join(directory, 'data', key), configFile: explicitConfig ?? join(directory, 'config', key + '.json') }
 
+  const shortPub = publisher.slice(0, 20)
+  const legacyProfile = join(directory, 'publishers', publisher, key)
+  const shortProfile = join(directory, 'publishers', shortPub, key)
+  const useLegacyPub = existsSync(legacyProfile) && !existsSync(shortProfile)
+  const pubSegment = useLegacyPub ? publisher : shortPub
+
   let profile = directory
-  for (const part of ['publishers', publisher, key]) {
-    profile = join(profile, part)
-    try { mkdirSync(profile, { mode: 0o700 }) } catch (error) { if (error.code !== 'EEXIST') throw error }
-    if (!lstatSync(profile).isDirectory()) throw pluginOwnerError('PLUGIN_INTEGRITY')
+  if (process.platform === 'win32' && !useLegacyPub && join(directory, 'publishers', pubSegment, key, 'data').length > 220) {
+    const shortBase = join(tmpdir(), 'lxq-dat', createHash('sha256').update(`${directory}\0${publisher}\0${key}`).digest('hex').slice(0, 16))
+    if (shortBase.length + 20 < join(directory, 'publishers', pubSegment, key).length) {
+      mkdirSync(shortBase, { recursive: true, mode: 0o700 })
+      if (!lstatSync(shortBase).isDirectory()) throw pluginOwnerError('PLUGIN_INTEGRITY')
+      profile = shortBase
+    }
+  }
+  if (profile === directory) {
+    for (const part of ['publishers', pubSegment, key]) {
+      profile = join(profile, part)
+      try { mkdirSync(profile, { mode: 0o700 }) } catch (error) { if (error.code !== 'EEXIST') throw error }
+      if (!lstatSync(profile).isDirectory()) throw pluginOwnerError('PLUGIN_INTEGRITY')
+    }
   }
   const home = join(profile, 'data'), configFile = explicitConfig ?? join(profile, 'config.json')
   try {

@@ -1,8 +1,9 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto'
 import {
-  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
+  closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   opendirSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
@@ -23,7 +24,46 @@ const PLATFORM = `${process.platform}-${process.arch}`
 const NODE_ENTRIES = new Set(['.js', '.cjs', '.mjs'])
 const PROTOCOL = '2025-06-18'
 const PROTOCOL_VERSIONS = new Set(['2025-03-26', PROTOCOL, '2025-11-25'])
+const SHORT_HASH_LEN = 20
+const WIN_MAX_PATH = 259
+const WIN_MAX_DIR = 247
+const WIN_INLINE_PACKAGES_LIMIT = 170
 const decoder = new TextDecoder('utf-8', { fatal: true })
+
+function checkWindowsExecutablePaths(executable, workingDir, platform = process.platform) {
+  if (platform !== 'win32') return
+  if (executable.length >= WIN_MAX_PATH || dirname(executable).length >= WIN_MAX_DIR || workingDir.length >= WIN_MAX_DIR) {
+    throw fail(
+      'PLUGIN_PATH_TOO_LONG',
+      `Plugin path exceeds Windows MAX_PATH (${WIN_MAX_PATH} chars): entry=${executable.length}, cwd=${workingDir.length}`,
+    )
+  }
+}
+
+function checkWindowsPackagePaths(target, files, entry, platform = process.platform) {
+  if (platform !== 'win32') return
+  let longest = join(target, SIGNATURE_FILE).length
+  for (const name of files.keys()) {
+    const len = join(target, name).length
+    if (len > longest) longest = len
+  }
+  const entryPath = join(target, entry)
+  if (longest >= WIN_MAX_PATH || entryPath.length >= WIN_MAX_PATH || dirname(entryPath).length >= WIN_MAX_DIR) {
+    throw fail(
+      'PLUGIN_PATH_TOO_LONG',
+      `Installed plugin path exceeds Windows MAX_PATH (${WIN_MAX_PATH} chars): max=${longest}, entry=${entryPath.length}`,
+    )
+  }
+}
+
+function resolvePackagesRoot(root, platform = process.platform) {
+  const inline = join(root, 'packages')
+  if (platform === 'win32' && inline.length > WIN_INLINE_PACKAGES_LIMIT && !existsSync(inline)) {
+    const fallback = join(tmpdir(), 'lxq-pkg', hash(root).slice(0, 16))
+    if (fallback.length + 20 < inline.length) return directoryPath(fallback, true)
+  }
+  return directoryPath(inline, true)
+}
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const matches = (value, pattern) => typeof value === 'string' && pattern.test(value)
@@ -281,7 +321,7 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
     return [keyId, key]
   }))
   const root = directoryPath(resolve(directory), true)
-  const packages = directoryPath(join(root, 'packages'), true)
+  const packages = resolvePackagesRoot(root)
   const states = directoryPath(join(root, 'state'), true)
   const stateFile = id => join(states, `${checkId(id)}.json`)
 
@@ -304,7 +344,12 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
 
   function revision(id, digest) {
     directoryPath(packages)
-    return join(directoryPath(join(packages, checkId(id))), digest)
+    const folder = directoryPath(join(packages, checkId(id)))
+    const shortPath = join(folder, digest.slice(0, SHORT_HASH_LEN))
+    const fullPath = join(folder, digest)
+    if (existsSync(shortPath)) return shortPath
+    if (existsSync(fullPath)) return fullPath
+    return shortPath
   }
 
   function verifyRevision(id, digest) {
@@ -344,18 +389,33 @@ export function createPluginStore({ directory, trustedKeys = {} }) {
   function installRevision({ files, signature, manifest, digest }) {
     directoryPath(packages)
     const folder = directoryPath(join(packages, manifest.id), true)
-    const target = join(folder, digest)
-    try {
-      lstatSync(target)
-      verifyRevision(manifest.id, digest)
-      return
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error
+    const shortTarget = join(folder, digest.slice(0, SHORT_HASH_LEN))
+    const fullTarget = join(folder, digest)
+    let target = shortTarget
+    for (const candidate of [shortTarget, fullTarget]) {
+      try {
+        lstatSync(candidate)
+        const existing = verifyPackage(candidate, keys)
+        if (existing.manifest.id === manifest.id && (existing.digest === digest || existing.legacyDigest === digest)) {
+          return
+        }
+        if (candidate === shortTarget) {
+          target = fullTarget
+          continue
+        }
+        throw new Error('Plugin revision does not match activation state')
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+      }
     }
+    checkWindowsPackagePaths(target, files, manifest.entry)
     const staging = mkdtempSync(join(folder, '.stage-'))
     try {
       for (const [name, data] of files) {
         const path = join(staging, name)
+        if (process.platform === 'win32' && path.length >= WIN_MAX_PATH) {
+          throw fail('PLUGIN_PATH_TOO_LONG', `Staging plugin path exceeds Windows MAX_PATH (${WIN_MAX_PATH} chars)`)
+        }
         mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
         writeFileSync(path, data, { flag: 'wx', mode: name === manifest.entry && isNative(manifest) ? 0o700 : 0o600 })
       }
@@ -812,8 +872,10 @@ export function createPluginRunner({
         }
       }
       if (lifetime.signal.aborted) throw lifetime.signal.reason
+      const spawnCwd = native ? dirname(executable) : workingDirectory
+      checkWindowsExecutablePaths(executable, spawnCwd)
       const child = desktopSpawn(native ? executable : process.execPath, native ? [] : [executable], {
-        cwd: native ? dirname(executable) : workingDirectory, env, exactEnv: true, shell: false,
+        cwd: spawnCwd, env, exactEnv: true, shell: false,
         stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, person: true,
       })
       current = { child, requests: new Map(), events: new Map(), nextId: 0 }
