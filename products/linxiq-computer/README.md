@@ -16,6 +16,7 @@ linxiq connects this computer and explicitly shared local services to its Remote
 | Mac app | `macos/bundle.sh` | `linxiq.app`: tray, windows, dsh-screen and the runtime (no Docker) |
 | Installer | `windows/build.ps1` (NSIS, built natively on Windows, no Docker) | Windows, per user, no administrator rights |
 | Agent 接入 | `agent-setup.js`, `agent-registry.js`, `agent-skill/`, `agent-jev.js`, `local-mcp.js`, `agent-cli/` | any MCP or skills Agent: `linxiq agent setup` writes its MCP server (`linxiq mcp --as <agent>`) and the linxiq skill; each Agent its own controller identity |
+| Agent sessions | `mcp-hub.js`, `mcp/` (Rust: `linxiq-mcp`) | what an Agent runs for each of its windows: a program of a few MB that passes lines on to one `linxiq mcp-hub` process for all windows of that Agent; started by the first, ended a few minutes after the last |
 
 DSH controls linxiq computers through the device-tools plugin (`device_desktop`, `device_exec`, `device_files` forward to `link.mcp`). Intents, `find` and goals are decided in DSH, which observes and acts through the same computer connector.
 
@@ -94,6 +95,7 @@ Windows（MSVC，在 Windows 上原生编译，不用 Docker）：`windows/build
 - **接入方式**：在灵栖 设置 → Agent 接入 里点“全部接入”，或者运行 `linxiq agent setup`（没装客户端的电脑用官网的安装命令）。它会在各 Agent 的用户级配置里写一个 `linxiq` MCP 服务（`linxiq mcp --as <名称>`），并装上 linxiq skill。
 - **改配置的原则**：只在用户点按钮或运行命令时才改；只动灵栖自己的条目；动之前先备份；可以移除。
 - **身份**：每个 Agent 一个自己的主控身份。
+- **每个窗口占多少**：Mac 和 Windows 上，Agent 的每个窗口只运行 `linxiq-mcp`（约 2 MB），同一个 Agent 的所有窗口共用一个后台进程。后台进程没了会自动接上新的，正在执行的调用会报错并提示先核对结果。`LINXIQ_MCP_HUB=0` 让每个窗口各用一个完整进程。Linux 没有这个程序，仍是每个窗口一个进程。
 - **Jev 增强**：由本机决定开关（`linxiq jev`）。决策请求从这台电脑（Agent 的 `linxiq mcp` 进程）直接发往决策服务，不经过灵栖服务端。
 - **Jev 的代理**：默认跟随系统代理（先看 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`，再看 Windows 的 Internet 设置或 macOS 的网络代理，不解析 PAC），也可以选不使用或指定 `http://主机:端口`：`linxiq jev proxy system | none | <地址>`，或在 设置 → Agent 接入 → Jev 增强 里选。决策服务在部分地区会拒绝请求（HTTP 451），这时需要走代理。
 

@@ -1043,5 +1043,10 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
     try { message = JSON.parse(line) } catch { return write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) }
     void handle(message)
   })
-  return new Promise(done => lines.once('close', () => { if (jevWatch) clearInterval(jevWatch); void farewell().finally(done) }))
+  return new Promise(done => lines.once('close', () => {
+    if (jevWatch) clearInterval(jevWatch)
+    // What still runs for it stops: this process may go on for the Agent's other windows (mcp-hub.js).
+    for (const call of calls.values()) call.abort(new Error('The Agent has gone'))
+    void farewell().finally(done)
+  }))
 }

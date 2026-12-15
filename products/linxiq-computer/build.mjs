@@ -47,6 +47,8 @@ const result = await build({
   entryPoints: [join(here, 'main.mjs')],
   outfile, bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof',
   write: false, metafile: true,
+  // Smaller to download and to start; names stay, so an error's stack and a function sent to a page read as written.
+  minifyWhitespace: true, minifySyntax: true,
   define: { __LINXIQ_VERSION__: JSON.stringify(version), __LINXIQ_DEFAULT_SERVER__: JSON.stringify(server.origin),
     __LINXIQ_HUD_PAGE__: JSON.stringify(await buildHudPage()), __LINXIQ_TASK_PAGE__: JSON.stringify(await buildHudPage(true)) },
   // Native WebRTC is optional (werift is bundled). ssh2 (ssh-deploy.js) runs in JavaScript: its optional native
