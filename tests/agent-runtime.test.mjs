@@ -93,11 +93,14 @@ test('queued messages are turns of their own, and stop ends the turn and what wa
   let info = await done(ask, id)
   assert.equal(info.last.stopReason, 'cancelled')
   assert.equal(info.turns, 1)
+  const { next } = await ask('read', { session: id })
   await ask('send', { session: id, text: 'slow' })
+  while (!(await ask('read', { session: id, since: next })).text.includes('Working')) await delay(10)
   await ask('send', { session: id, text: 'say two', queue: true })
-  while ((await ask('send', { session: id, text: 'go on' })).delivered !== 'steered') await delay(5)
+  assert.equal((await ask('send', { session: id, text: 'go on' })).delivered, 'steered')
   info = await done(ask, id, session => session.turns >= 3 && session.state === 'idle')
-  assert.equal(info.last.reply.includes('two') || info.last.reply.includes('go on'), true)
+  assert.equal(info.last.reply, 'two')
+  assert.match((await ask('read', { session: id, since: next })).text, /Now: go on/)
 })
 
 test('an Agent that does not act on stop is ended, and the next message takes the conversation up again', async t => {

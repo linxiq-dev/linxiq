@@ -55,8 +55,9 @@ async function work(sessionId, session, words) {
     update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' })
     await say(sessionId, 'It says hello.')
   } else if (verb === 'slow') {
+    const told = new Promise(resolve => { session.steered = resolve })
     await say(sessionId, 'Working…')
-    const word = await Promise.race([cancelled, new Promise(resolve => { session.steered = resolve })])
+    const word = await Promise.race([cancelled, told])
     if (word.stopReason) return word
     await say(sessionId, `Now: ${word}`)
   } else if (verb === 'deaf') {
