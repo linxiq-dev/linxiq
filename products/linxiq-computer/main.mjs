@@ -3091,8 +3091,8 @@ async function connect() {
       } })
     } catch (error) { fail(browserSignInError(error)) }
     writeSettings({ ...settings, version: 1, controller: { server, name } })
-    const account = link.api.currentAuthorization()?.account
-    console.log(`已登录 ${server}${account ? `（${account}）` : ''}，主控名称「${name}」。`)
+    const signedIn = link.api.currentAuthorization()?.account
+    console.log(`已登录 ${server}${signedIn ? `（${signedIn}）` : ''}，主控名称「${name}」。`)
   } finally { await link.close() }
 }
 

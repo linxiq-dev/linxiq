@@ -132,7 +132,7 @@ test('discovery shows the person a fixed vocabulary, and only what they chose ca
   assert.equal(describes('agent')[0].tools.length, manifest.tools.length)
   assert.equal(decode(await read(addr)).ok, true)
   assert.deepEqual(state.calls.at(-1), { name: 'sample_lookup', args: { account_id: 'account-a', chat_id: 'shared-id' }, approved: false })
-  for (const args of [{ ...addr, account_id: 'account-b' }, { ...addr, chat_id: 'different' }, { account_id: 'account-a' }, {}]) refusal(await read(args))
+  for (const args of [{ ...addr, account_id: 'account-b' }, { ...addr, chat_id: 'different' }, { account_id: 'account-a' }, {}]) assert.match(refusal(await read(args)), /本人没有允许使用这项内容/)
   assert.equal(state.calls.length, 1)
 })
 

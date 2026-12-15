@@ -84,7 +84,7 @@ linxiq plugin configure <配置.json>
 ```json
 {
   "trustedKeys": { "team": "<发布者公钥 PEM>" },
-  "configs": { "notes": "/Users/alex/private/notes.json" },
+  "configs": { "notes": "/Users/me/private/notes.json" },
   "enabled": [], "bindings": {}, "writers": [], "rules": [], "targets": []
 }
 ```

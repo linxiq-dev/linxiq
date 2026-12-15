@@ -183,9 +183,9 @@ test('plugin ui 在没有可用图形桌面时给出明确提示', async () => {
 test('plugin logs 打印日志文件位置和最近的内容', async () => {
   const output = []
   const run = text => runPluginCli({ args: ['logs', 'sample'], output: message => output.push(message),
-    invoke: async (action, params) => { assert.deepEqual([action, params], ['logs', { id: 'sample' }]); return { text, file: '/home/alex/sample.log' } } })
+    invoke: async (action, params) => { assert.deepEqual([action, params], ['logs', { id: 'sample' }]); return { text, file: '/home/me/sample.log' } } })
   await run('first line')
   await run('')
-  assert.equal(output[0], '/home/alex/sample.log\nfirst line')
+  assert.equal(output[0], '/home/me/sample.log\nfirst line')
   assert.match(output[1], /还没有记录/)
 })

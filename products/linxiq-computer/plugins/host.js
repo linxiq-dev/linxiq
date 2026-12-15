@@ -34,6 +34,7 @@ const MAX_CONTENT = 16_000
 
 /** What an Agent is told when a call did not end well: never a plugin's own error text. */
 const agentMessages = {
+  PLUGIN_NOT_CHOSEN: '本人没有允许使用这项内容，或者账号、内容的标识不对。标识请用这个插件自己的工具查；需要的话，请本人在这台电脑的 设置 → 插件中心 里打开。',
   PLUGIN_PREVIEW_REQUIRED: '请先用这个插件的预览工具生成这次操作的预览，再带上它的 operation_id 提交。',
   PLUGIN_CONTENT_TOO_LONG: '这次操作的内容太长，没法完整显示给本人确认，没有执行。请拆成几次。',
   PLUGIN_ASK_STALE: '这次确认已经失效，没有执行。请重新发起。',
@@ -213,7 +214,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const bindings = bindingsOf(policy, item.manifest.id)
     return item.tools.filter(tool => !isScoped(tool) || bindings.some(binding => !binding.readOnly || tool.effect === 'read'))
   }
-  /** A call this host takes: its tool and the arguments for the plugin. Undefined when it is not allowed. */
+  /** A call this host takes: its tool and the arguments for the plugin. Undefined when it is not allowed, { refused } when its content was not chosen. */
   function admit(item, peer, name, args) {
     if (!available() || !item || instances.get(item.manifest.id) !== item || !id(peer) || !obj(args)) return undefined
     const tool = offeredTools(item).find(entry => entry.name === name)
@@ -221,7 +222,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const address = resourceAddress(args.account_id, isV2(item.manifest) ? args.resource_id : undefined, args.chat_id)
     if (isManaged(item.manifest) && isScoped(tool)) {
       const binding = address && bindingFor(policy, item.manifest.id, address.accountId, address.resourceId)
-      if (!binding || binding.readOnly && tool.effect !== 'read') return undefined
+      if (!binding || binding.readOnly && tool.effect !== 'read') return { refused: 'PLUGIN_NOT_CHOSEN' }
     }
     return { tool, args: address && isV2(item.manifest) ? resourceArgs(tool, args, address) : args }
   }
@@ -268,6 +269,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   async function invoke(item, peer, name, args, requestId, token) {
     const admitted = admit(item, peer, name, args)
     check(admitted, denied)
+    if (admitted.refused) throw pluginOwnerError(admitted.refused)
     const { tool } = admitted
     const key = item.manifest.id
     const auditMeta = { pluginId: key, peer: digest(peer), tool: name }
@@ -278,7 +280,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const began = revision
     const signal = AbortSignal.any([item.stop.signal, policyLifetime.signal])
     const result = await item.runner.call(name, admitted.args, { caller: peer, approved: tool.effect === 'write', requestId, signal })
-    check(began === revision && admit(item, peer, name, args), denied)
+    check(began === revision && admit(item, peer, name, args)?.tool, denied)
     check(Buffer.byteLength(JSON.stringify(result)) <= 3_500_000, '响应过大，请缩小查询范围')
     // Never return arbitrary plugin _meta to a controller (task invitations, handoff tickets, etc.).
     const content = result.content?.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => ({ type: 'text', text: part.text })) ?? []
@@ -362,7 +364,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
               return true
             },
             onStderr: chunk => log.stderr(chunk),
-            onExit: ({ code, signal }) => log.note(signal ? `进程结束（${signal}）` : `进程结束，退出码 ${code}`),
+            onExit: ({ code, signal }) => log.note(generation !== epoch ? '已停止' : signal ? `进程意外结束（${signal}）` : `进程意外结束，退出码 ${code}`),
             onStatus: ({ state, tools, code, reason, retryInMs }) => {
               if (state === 'ready') log.note('已就绪')
               if (state === 'backoff') log.note(`${code ?? 'PLUGIN_UNAVAILABLE'}：${reason ?? '插件中断'}，${Math.max(1, Math.round((retryInMs ?? 0) / 1000))} 秒后重试`)

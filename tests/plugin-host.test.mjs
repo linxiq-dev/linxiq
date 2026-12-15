@@ -208,8 +208,8 @@ test('what a plugin writes to stderr and how it ended is in its log on this comp
   assert.match(log.text, /已就绪/)
   assert.equal(readFileSync(log.file, 'utf8').trim(), log.text)
   await host.admin('disable', { id: 'demo' })
-  for (let i = 0; i < 100 && !/进程结束/.test(log.text); i++) { await delay(20); log = await host.admin('logs', { id: 'demo' }) }
-  assert.match(log.text, /进程结束/)
+  for (let i = 0; i < 100 && !/已停止/.test(log.text); i++) { await delay(20); log = await host.admin('logs', { id: 'demo' }) }
+  assert.match(log.text, /已停止/)
   await assert.rejects(host.admin('logs', { id: 'missing' }))
   await assert.rejects(host.admin('logs', { id: '../demo' }))
 })
