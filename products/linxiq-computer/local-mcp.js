@@ -418,7 +418,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       ...(controller.flows ? [FLOWS_TOOL] : []),
       ...(controller.secrets ? [SECRETS_TOOL] : []),
       ...(controller.ssh ? [SSH_TOOL] : []),
-      ...(controller.agents ? [AGENT_TOOL] : []),
+      ...(controller.agents || controller.agentsElsewhere ? [AGENT_TOOL] : []),
       ...(controller.feedback ? [FEEDBACK_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
         inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' } }, required: ['device'], additionalProperties: false } }] : []),
@@ -749,7 +749,17 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       toolsChanged()
       return { content: [{ type: 'text', text: `${text}${conventionsText}${flowsText}${jev ? `\n${jevLine()}` : ''}` }] }
     }
-    if (name === AGENT_TOOL.name && controller.agents) return commandAgent(args, { request: controller.agents, by: agentId, caller, signal })
+    if (name === AGENT_TOOL.name && (controller.agents || controller.agentsElsewhere)) {
+      const isHere = item => !!masterId && item?.describe?.machineId === masterId
+      return commandAgent(args, { here: controller.agents, elsewhere: controller.agentsElsewhere, by: agentId, as: controller.agentName, caller, signal,
+        async resolve(wanted) {
+          const { deviceId, name: found } = await controller.resolve(wanted)
+          const seen = list => list.find(item => item.deviceId === deviceId && !item.browser)
+          return { deviceId, name: found, here: isHere(seen(catalog.devices) ?? seen((await discover().catch(() => catalog)).devices)) }
+        },
+        computers: async () => (await discover().catch(() => catalog)).devices.filter(item => !item.browser && item.online !== false && item.describe?.capabilities?.includes('link.agents.v1'))
+          .map(item => ({ deviceId: item.deviceId, name: item.name, here: isHere(item) })) })
+    }
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
     if (name === SSH && controller.ssh) {
       const { action, device, host, port, user, name: alias, reason } = args

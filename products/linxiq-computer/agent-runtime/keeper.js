@@ -10,6 +10,7 @@
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { extname, isAbsolute, join } from 'node:path'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 import { ACCESS, installedAgents } from './catalog.js'
@@ -31,16 +32,25 @@ const REQUIRED = { start: ['agent', 'task'], send: ['session', 'text'], read: ['
 
 const waitMs = value => Math.max(0, Math.min(MAX_WAIT, Number(value) || 0))
 
+/** Every process here as [its ID, its parent's, when it began (Windows: a parent's ID may since be another program's)]. */
+function processes() {
+  const [file, args] = process.platform === 'win32'
+    ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, $(if ($_.CreationDate) { $_.CreationDate.Ticks } else { 0 }) }"]]
+    : ['/bin/ps', ['-axo', 'pid=,ppid=']]
+  return new Promise(resolve => execFile(file, args, { maxBuffer: 4 * 1024 * 1024, windowsHide: true, timeout: 20_000 }, (error, stdout) =>
+    resolve(error ? [] : stdout.trim().split(/\r?\n/).map(line => line.trim().split(/\s+/).map(Number)))))
+}
+
 /** A process and those it was started by, nearest first. An Agent does not hand its variables on to its tools (Codex). */
-function ancestors(pid) {
-  if (!Number.isInteger(pid) || pid <= 1 || process.platform === 'win32') return Promise.resolve([])
-  return new Promise(resolve => execFile('/bin/ps', ['-axo', 'pid=,ppid='], { maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
-    if (error) return resolve([])
-    const parent = new Map(stdout.trim().split('\n').map(line => line.trim().split(/\s+/).map(Number)))
-    const line = []
-    for (let at = pid; at > 1 && !line.includes(at); at = parent.get(at) ?? 0) line.push(at)
-    resolve(line)
-  }))
+export async function ancestors(pid, list = processes) {
+  if (!Number.isInteger(pid) || pid <= 1) return []
+  const known = new Map((await list()).map(([id, parent, began = 0]) => [id, { parent, began }]))
+  const line = [pid]
+  for (let at = known.get(pid); at && at.parent > 1 && !line.includes(at.parent); at = known.get(at.parent)) {
+    if (at.began && known.get(at.parent)?.began > at.began) break
+    line.push(at.parent)
+  }
+  return line
 }
 
 function imageBlocks(paths = []) {
@@ -117,7 +127,17 @@ export function createKeeper({ home, version, environment, adapter, agents = env
   const busy = () => [...sessions.values()].filter(session => session.busy)
   const room = () => { if (busy().length >= MAX_BUSY) throw failure(`${MAX_BUSY} Agents are at work on this computer already; wait for one or stop one`, 'TOO_MANY') }
 
+  /** The Agent at work here that a request came from: the process that asks descends from its. */
+  async function commanderOf(caller) {
+    if (![...sessions.values()].some(item => item.link)) return undefined
+    const line = await ancestors(caller)
+    return [...sessions.values()].find(item => item.link && line.includes(item.link.pid))
+  }
+
   const actions = {
+    /** How many Agents run by linxiq stand between the person and whoever asks, for a request to another computer. */
+    async depth({ caller }) { return { depth: (await commanderOf(caller))?.record.depth ?? 0 } },
+
     async agents() {
       return { agents: (await known()).map(({ id, name }) => ({ id, name })), access: Object.entries(ACCESS).map(([id, { name }]) => ({ id, name })) }
     },
@@ -136,15 +156,15 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       } finally { void link.stop() }
     },
 
-    async start({ agent: id, cwd, task, title, access = 'edit', model, effort, resume, images, by, caller }) {
+    async start({ agent: id, cwd, task, title, access = 'edit', model, effort, resume, images, by, caller, depth: behind }) {
       const agent = await agentOf(id)
       if (!ACCESS[access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
+      if (typeof cwd === 'string' && /^~(?:$|[\\/])/.test(cwd)) cwd = join(homedir(), cwd.slice(1))
       if (typeof cwd !== 'string' || !isAbsolute(cwd) || !existsSync(cwd) || !statSync(cwd).isDirectory()) throw failure(`Not a folder on this computer: ${cwd}`, 'INVALID')
       if (resume && [...sessions.values()].some(item => item.record.nativeId === resume && item.record.state !== 'closed')) throw failure('This conversation is already one of the sessions here: send to it', 'INVALID')
-      // Who asks may be at work here itself: the process it calls from descends from its Agent's.
-      const line = await ancestors(caller)
-      const commander = [...sessions.values()].find(item => item.link && line.includes(item.link.pid))
-      const depth = (commander?.record.depth ?? 0) + 1
+      // Who asks may be an Agent at work here itself, or (asked from another computer) one at work there: `behind`.
+      const commander = await commanderOf(caller)
+      const depth = (commander?.record.depth ?? (Number.isInteger(behind) && behind > 0 ? behind : 0)) + 1
       if (depth > MAX_DEPTH) throw failure('An Agent run by linxiq can have others run, and those none further: do this part yourself', 'TOO_DEEP')
       room()
       const blocks = imageBlocks(images)

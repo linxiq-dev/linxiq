@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,7 +10,9 @@ import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createKeeper } from '../products/linxiq-computer/agent-runtime/keeper.js'
+import { ancestors, createKeeper } from '../products/linxiq-computer/agent-runtime/keeper.js'
+import { startable } from '../products/linxiq-computer/agent-runtime/connection.js'
+import { askElsewhere, sessionAt, sessionName } from '../products/linxiq-computer/agent-runtime/remote.js'
 import { createAgentRuntime } from '../products/linxiq-computer/agent-runtime/client.js'
 import { askKeeper } from '../products/linxiq-computer/agent-runtime/pipe.js'
 import { createAdapters } from '../products/linxiq-computer/agent-runtime/adapters.js'
@@ -299,7 +301,7 @@ test('linxiq restarts while an Agent works: the next one finds it, and a keeper 
 test('link_agent: what a commanding Agent reads', async t => {
   const { keeper: made, home } = keeper(t)
   const request = ({ action, ...params }, signal) => made.handle(action, params, signal)
-  const tool = args => commandAgent(args, { request, by: 'claude-code' }).then(reply => reply.content[0].text)
+  const tool = args => commandAgent(args, { here: request, by: 'claude-code' }).then(reply => reply.content[0].text)
   const started = await tool({ action: 'start', agent: 'fake', cwd: home, task: 'ask' })
   assert.match(started, /^Started\. Session [0-9a-f]{8} — Fake: ask\nstate: at work/)
   const id = /Session ([0-9a-f]{8})/.exec(started)[1]
@@ -308,14 +310,35 @@ test('link_agent: what a commanding Agent reads', async t => {
   await tool({ action: 'answer', session: id, ask: /question ([0-9a-f]{8})/.exec(waiting)[1], values: { colour: 'red' } })
   assert.match(await tool({ action: 'wait', session: id, wait_ms: 5000 }), /last turn: end_turn, 0 s\n\nAnswer: accept red$/)
   assert.match(await tool({ action: 'read', session: id }), /\[任务\] ask[\s\S]*next: \d+/)
-  const refused = await commandAgent({ action: 'send', session: 'nope1234', text: 'x' }, { request })
+  const refused = await commandAgent({ action: 'send', session: 'nope1234', text: 'x' }, { here: request })
   assert.equal(refused.isError, true)
+})
+
+test('link_agent on another computer: asked there, named after it, and told how many stand behind', async () => {
+  const asked = []
+  const info = { id: 'aaaabbbb', agentName: 'Codex', state: 'running', access: 'edit', cwd: '/work', turns: 1, signal: 0, queued: 0, asks: [] }
+  const tool = args => commandAgent(args, { by: 'claude-code', as: 'claude', caller: 4242,
+    here: async params => { asked.push(['here', params]); return params.action === 'depth' ? { depth: 1 } : { agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit', session: info } },
+    elsewhere: async (deviceId, params) => { asked.push([deviceId, params]); if (deviceId === 'd3') throw new Error('offline now'); return { agents: [], limit: 'read', session: info, sessions: undefined } },
+    resolve: async name => name === 'DESK-PC' ? { deviceId: 'd1', name, here: true } : name === 'LAB-PC' ? { deviceId: 'd2', name, here: false } : Promise.reject(new Error(`No device named "${name}"`)),
+    computers: async () => [{ deviceId: 'd1', name: 'DESK-PC', here: true }, { deviceId: 'd2', name: 'LAB-PC', here: false }, { deviceId: 'd3', name: 'TOWER-PC', here: false }] }).then(reply => reply.content[0].text)
+  assert.equal(await tool({ action: 'agents' }), 'Agents linxiq can run:\n- DESK-PC (this computer): codex (Codex); access up to "edit"\n- LAB-PC: none linxiq can run\n- TOWER-PC: not now: offline now')
+  asked.length = 0
+  const started = await tool({ action: 'start', agent: 'codex', device: 'LAB-PC', cwd: '~', task: 'x' })
+  assert.match(started, /^Started\. Session LAB-PC\/aaaabbbb/)
+  assert.match(started, /run in the background: linxiq agent wait LAB-PC\/aaaabbbb --as claude$/)
+  assert.deepEqual(asked, [['here', { action: 'depth', caller: 4242 }], ['d2', { action: 'start', agent: 'codex', cwd: '~', task: 'x', depth: 1 }]])
+  await tool({ action: 'send', session: 'LAB-PC/aaaabbbb', text: 'hi' })
+  assert.deepEqual(asked.at(-1), ['d2', { action: 'send', text: 'hi', session: 'aaaabbbb' }])
+  await tool({ action: 'stop', session: 'DESK-PC/aaaabbbb' })
+  assert.deepEqual(asked.at(-1), ['here', { action: 'stop', session: 'aaaabbbb' }])
+  assert.match(await tool({ action: 'wait', session: 'NO-PC/aaaabbbb' }), /No device named/)
 })
 
 test('linxiq agent run follows to the end; wait tells the outcome', async t => {
   const { keeper: made, home } = keeper(t)
   const call = ({ action, ...params }) => made.handle(action, params)
-  const run = async (...args) => { const lines = []; const code = await runAgentRuntimeCli({ args, call, cwd: home, output: line => lines.push(line) }); return { code, text: lines.join('\n') } }
+  const run = async (...args) => { const lines = []; const code = await runAgentRuntimeCli({ args, here: call, cwd: home, output: line => lines.push(line) }); return { code, text: lines.join('\n') } }
   const told = await run('run', 'fake', 'tools', 'please')
   assert.equal(told.code, 0)
   assert.match(told.text, /^会话 [0-9a-f]{8}[^\n]*\n▶ tools please\nLet me look\.\n {2}✓ Read notes\.txt\nIt says hello\.\n■ end_turn$/)
@@ -343,7 +366,7 @@ test('an Agent sees link_agent where linxiq here runs Agents, and commands under
   serve({ caller: 4242, agents: async params => { asked.push(params); return { agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit', session: { id: 'aaaabbbb', agentName: 'Codex', state: 'running', access: 'edit', cwd: '/work', turns: 1, signal: 0, queued: 0, asks: [] } } } })
   await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '1' } })
   assert.ok((await request('tools/list', {})).tools.some(tool => tool.name === 'link_agent'))
-  assert.match((await request('tools/call', { name: 'link_agent', arguments: { action: 'agents' } })).content[0].text, /codex \(Codex\)\. Access up to "edit"/)
+  assert.match((await request('tools/call', { name: 'link_agent', arguments: { action: 'agents' } })).content[0].text, /- this computer \(this computer\): codex \(Codex\); access up to "edit"/)
   await request('tools/call', { name: 'link_agent', arguments: { action: 'start', agent: 'codex', cwd: '/work', task: 'look' } })
   assert.deepEqual(asked[1], { action: 'start', agent: 'codex', cwd: '/work', task: 'look', by: 'claude-code', caller: 4242 })
 })
@@ -401,6 +424,59 @@ test('finding Agents, access levels, steering by version', { skip: process.platf
   assert.notEqual(findCommand('codex', { env: { PATH: '/nowhere' }, home }), join(home, '.local', 'bin', 'codex'))
   assert.ok(accessWithin('read', 'edit') && accessWithin('edit', 'edit') && !accessWithin('full', 'edit'))
   assert.deepEqual(['1.4.9', '1.5.0', 'v1.10.2', undefined].map(version => steersByPrompt({ steers: [1, 5, 0] }, version)), [false, true, true, false])
+})
+
+test('another computer is asked again on a new link, without doing a thing twice', async () => {
+  const lost = () => Object.assign(new Error('the connection closed'), { code: 'CONNECTION_CLOSED' })
+  const link = answers => { const seen = { asked: [], dropped: 0 }; return { seen, drop: () => { seen.dropped++ }, alive: async () => true, rpc: async params => { seen.asked.push(params); const next = answers.shift(); if (next instanceof Error) throw next; return typeof next === 'function' ? next() : next } } }
+  const broken = link([lost(), { ok: 1 }])
+  assert.deepEqual(await askElsewhere(broken, { action: 'start', task: 'x' }), { ok: 1 })
+  assert.equal(broken.seen.dropped, 1)
+  assert.ok(broken.seen.asked[0].requestId && broken.seen.asked[0].requestId === broken.seen.asked[1].requestId, 'the same request')
+  // Down for good: a tool says so at once; a command that waits goes on asking for a while.
+  await assert.rejects(askElsewhere(link([lost(), lost()]), { action: 'wait' }), /closed/)
+  assert.deepEqual(await askElsewhere(link([lost(), new Error('Host is offline.'), new Error('Host is offline.'), { ok: 2 }]), { action: 'wait' }, undefined, { patienceMs: 5000, pauseMs: 1 }), { ok: 2 })
+  let time = 0
+  await assert.rejects(askElsewhere(link(Array.from({ length: 9 }, lost)), { action: 'wait' }, undefined, { patienceMs: 3, pauseMs: 1, now: () => time++ }), /closed/)
+  // Refusals are answers.
+  const refused = link([Object.assign(new Error('not allowed'), { code: 'PERMISSION_DENIED' })])
+  await assert.rejects(askElsewhere(refused, { action: 'start' }, undefined, { patienceMs: 5000 }), /not allowed/)
+  assert.equal(refused.seen.asked.length, 1)
+  await assert.rejects(askElsewhere(link([Object.assign(new Error('no such method'), { code: 'METHOD_NOT_FOUND' })]), { action: 'agents' }), /too old/)
+  // One that went down without a word is found out while its answer is awaited.
+  const silent = link([() => new Promise(() => {}), { ok: 3 }])
+  silent.alive = async () => silent.seen.dropped > 0
+  assert.deepEqual(await askElsewhere(silent, { action: 'send' }, undefined, { aliveMs: 5 }), { ok: 3 })
+})
+
+test('sessions on another computer are named after it', () => {
+  assert.deepEqual([sessionAt('ab12cd34'), sessionAt('LAB-PC/ab12cd34'), sessionAt(undefined)], [{ session: 'ab12cd34' }, { device: 'LAB-PC', session: 'ab12cd34' }, { session: undefined }])
+  assert.deepEqual([sessionName(undefined, 'a'), sessionName('LAB-PC', 'a')], ['a', 'LAB-PC/a'])
+})
+
+test('on Windows: npm\'s commands go through cmd.exe, and a parent whose number was given away is not one', async () => {
+  assert.deepEqual(startable('C:\\npm dir\\gemini.cmd', ['--acp'], 'win32', { ComSpec: 'C:\\cmd.exe' }),
+    { command: 'C:\\cmd.exe', args: ['/d', '/s', '/c', '""C:\\npm dir\\gemini.cmd" "--acp""'], windowsVerbatimArguments: true })
+  assert.deepEqual(startable('C:\\codex.exe', ['x'], 'win32'), { command: 'C:\\codex.exe', args: ['x'] })
+  assert.deepEqual(startable('/bin/agy.cmd', ['acp'], 'linux'), { command: '/bin/agy.cmd', args: ['acp'] })
+  const list = async () => [[10, 4, 100], [20, 10, 200], [30, 20, 300], [40, 50, 100], [50, 10, 900]]
+  assert.deepEqual(await ancestors(30, list), [30, 20, 10, 4])
+  assert.deepEqual(await ancestors(40, list), [40], 'the one it names began later')
+  assert.deepEqual(await ancestors(undefined, list), [])
+})
+
+test('an Agent that is there only as a desktop app: the newest program the app keeps', { skip: process.platform === 'win32' }, t => {
+  const home = folder(t), apps = { [process.platform]: '%KEPT%/bin/*/codex' }
+  for (const [version, at] of [['aaa', 1000], ['bbb', 3000], ['ccc', 2000]]) {
+    mkdirSync(join(home, 'bin', version), { recursive: true })
+    writeFileSync(join(home, 'bin', version, 'codex'), '#!/bin/sh\n', { mode: 0o755 })
+    utimesSync(join(home, 'bin', version, 'codex'), at, at)
+  }
+  mkdirSync(join(home, 'bin', 'empty'))
+  const found = (env, kept = apps) => findCommand('no-such-agent', { env, home, apps: kept })
+  assert.equal(found({ PATH: '/nowhere', KEPT: home }), join(home, 'bin', 'bbb', 'codex'))
+  assert.equal(found({ PATH: '/nowhere' }), undefined)
+  assert.equal(found({ PATH: '/nowhere' }, undefined), undefined)
 })
 
 test('a long transcript keeps its end', () => {

@@ -5,32 +5,34 @@
  */
 import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
+import { sessionAt, sessionName } from './remote.js'
 import { transcript } from './transcript.js'
 
 export const AGENT_RUNTIME_COMMANDS = ['run', 'sessions', 'read', 'send', 'wait', 'stop', 'close', 'answer']
 export const AGENT_RUNTIME_USAGE = `  agent run <agent> "<任务>" [--cwd <目录>] [--access read|ask|edit|full] [--model <名称>] [--effort <档位>] [--title <名称>]
-            [--image <文件>]... [--resume <对话>] [--detach]
-                                         让本机的另一个 Agent 干活，显示过程，直到做完；--detach：开工后马上返回会话编号
+            [--image <文件>]... [--resume <对话>] [--detach] [--on <电脑>]
+                                         让本机的另一个 Agent 干活，显示过程，直到做完；--detach：开工后马上返回会话编号；
+                                         --on：在账号里的另一台电脑上（--cwd 是那台电脑上的目录），会话写成 <电脑>/<编号>
   agent wait <会话> [--after <信号>]      等到它做完、提问或失败，再显示结果（适合放在后台，结束时叫醒指挥者）
   agent send <会话> "<话>" [--queue]      插一句话；--queue：等这一轮做完再说
   agent read <会话> [--thoughts]          看它做了什么
-  agent sessions [--agent <agent>] [--history]   灵栖启动的会话；--history：那个 Agent 自己以前的对话（run --resume 可接着聊）
+  agent sessions [--agent <agent>] [--history] [--on <电脑>]   灵栖启动的会话；--history：那个 Agent 自己以前的对话（run --resume 可接着聊）
   agent stop | close <会话>               打断当前这一轮；关闭会话
   agent answer <会话> <请求> --reject [--reason <话>] | --values <json>    拒绝一步，或回答它的提问（允许只能由本人在网页上点）`
 
 const STR = { type: 'string' }, YES = { type: 'boolean' }
 const OPTIONS = {
-  run: { cwd: STR, access: STR, model: STR, effort: STR, title: STR, resume: STR, image: { ...STR, multiple: true }, detach: YES },
-  sessions: { agent: STR, history: YES }, read: { thoughts: YES, since: STR }, send: { queue: YES, image: { ...STR, multiple: true } },
+  run: { cwd: STR, access: STR, model: STR, effort: STR, title: STR, resume: STR, image: { ...STR, multiple: true }, detach: YES, on: STR },
+  sessions: { agent: STR, history: YES, on: STR }, read: { thoughts: YES, since: STR }, send: { queue: YES, image: { ...STR, multiple: true } },
   wait: { after: STR }, stop: {}, close: {}, answer: { reject: YES, reason: STR, values: STR },
 }
 const STATE = { starting: '正在启动', running: '正在干活', waiting: '等答复', idle: '这一轮做完了', failed: '启动失败', closed: '已关闭' }
 const SHOWN = { task: '▶ ', steer: '▶ (插话) ', text: '', thought: '· ', tool: '  ', plan: '计划\n', ask: '？请求：', answer: '  答复：', end: '■ ', note: '  ' }
 
-const line = info => `${info.id}  ${info.agentName}  ${STATE[info.state] ?? info.state}  ${info.title ?? ''}\n    ${info.cwd}  第 ${info.turns} 轮${info.last?.error ? `  ${info.last.error}` : info.last?.refused ? `  停下了，这一步被拒绝：${info.last.refused}` : ''}`
-function outcome(info) {
+const line = (info, on) => `${sessionName(on, info.id)}  ${info.agentName}  ${STATE[info.state] ?? info.state}  ${info.title ?? ''}\n    ${info.cwd}  第 ${info.turns} 轮${info.last?.error ? `  ${info.last.error}` : info.last?.refused ? `  停下了，这一步被拒绝：${info.last.refused}` : ''}`
+function outcome(info, on) {
   const asks = info.asks.map(ask => `${ask.kind === 'question' ? `提问 ${ask.id}` : `等本人允许 ${ask.id}`}：${[ask.title, ...ask.details.filter(item => item !== ask.title)].join('\n')}${ask.fields ? `\n要填：${JSON.stringify(ask.fields)}` : ''}`)
-  return [line(info), ...asks, ...(info.state !== 'waiting' && info.last?.reply ? ['', info.last.reply] : [])].join('\n')
+  return [line(info, on), ...asks, ...(info.state !== 'waiting' && info.last?.reply ? ['', info.last.reply] : [])].join('\n')
 }
 const failed = info => info.state === 'failed' || !!info.last?.error
 
@@ -68,30 +70,40 @@ async function follow(call, session, output, since = 0) {
   }
 }
 
-/** @returns the exit code. `call(params)` is one request to linxiq here. */
-export async function runAgentRuntimeCli({ args, call, output = console.log, cwd = process.cwd() }) {
+/**
+ * @returns the exit code. `here(params)` is one request to linxiq on this computer; `elsewhere(computer)` resolves the same
+ * for another one, asked as the Agent `as`.
+ */
+export async function runAgentRuntimeCli({ args, here, elsewhere, as, output = console.log, cwd = process.cwd() }) {
   const [command, ...rest] = args
-  const { values: flags, positionals } = parseArgs({ args: rest, options: { ...OPTIONS[command], json: YES }, allowPositionals: true })
-  const [first, ...others] = positionals, words = others.join(' ')
+  const { values: flags, positionals } = parseArgs({ args: rest, options: { ...OPTIONS[command], json: YES, as: STR }, allowPositionals: true })
+  const [given, ...others] = positionals, words = others.join(' ')
+  const named = !['run', 'sessions'].includes(command), place = named ? sessionAt(given) : { session: given }
+  const first = place.session, on = flags.on ?? place.device
+  const call = on ? await elsewhere(on) : here
+  const path = file => on ? file : resolve(cwd, file) // a path there is taken as it is
   const usage = text => { throw new Error(`用法：linxiq agent ${text}`) }
-  const show = info => output(flags.json ? JSON.stringify(info, null, 2) : outcome(info))
+  const show = info => output(flags.json ? JSON.stringify(info, null, 2) : outcome(info, on))
 
   if (command === 'sessions') {
     const { sessions, history } = await call({ action: 'sessions', agent: flags.agent, history: flags.history })
     if (flags.json) output(JSON.stringify(sessions ?? history, null, 2))
     else if (history) output(history.map(item => `${item.resume}  ${item.title ?? ''}\n    ${item.cwd ?? ''}  ${item.updatedAt ?? ''}`).join('\n') || '没有以前的对话')
-    else output(sessions.map(line).join('\n') || '还没有会话')
+    else output(sessions.map(info => line(info, on)).join('\n') || '还没有会话')
     return 0
   }
   if (command === 'run') {
     if (!first || !words) usage('run <agent> "<任务>"')
-    const { session } = await call({ action: 'start', agent: first, task: words, cwd: resolve(cwd, flags.cwd ?? '.'), access: flags.access, model: flags.model, effort: flags.effort,
-      title: flags.title, resume: flags.resume, images: flags.image?.map(file => resolve(cwd, file)), by: 'linxiq agent run' })
+    if (on && !flags.cwd) usage(`run <agent> "<任务>" --on ${on} --cwd <那台电脑上的目录>（~ 是那边的主目录）`)
+    const behind = on ? (await here({ action: 'depth' }).catch(() => undefined))?.depth : undefined
+    const { session } = await call({ action: 'start', agent: first, task: words, depth: behind, cwd: path(flags.cwd ?? '.'), access: flags.access, model: flags.model, effort: flags.effort,
+      title: flags.title, resume: flags.resume, images: flags.image?.map(path), by: 'linxiq agent run' })
     if (flags.detach) { show(session); return 0 }
-    if (!flags.json) output(`会话 ${session.id}（linxiq agent stop ${session.id} 可以打断）`)
+    const name = sessionName(on, session.id)
+    if (!flags.json) output(`会话 ${name}（linxiq agent stop ${name}${on && as ? ` --as ${as}` : ''} 可以打断）`)
     const info = flags.json ? await settle(call, session.id) : await follow(call, session.id, output)
     if (flags.json) show(info)
-    else if (info.asks.length || info.last?.refused) output(outcome(info))
+    else if (info.asks.length || info.last?.refused) output(outcome(info, on))
     return failed(info) ? 1 : 0
   }
   if (!first) usage(`${command} <会话>`)
@@ -107,7 +119,7 @@ export async function runAgentRuntimeCli({ args, call, output = console.log, cwd
   }
   if (command === 'send') {
     if (!words) usage('send <会话> "<话>"')
-    const { delivered, session } = await call({ action: 'send', session: first, text: words, queue: flags.queue, images: flags.image?.map(file => resolve(cwd, file)) })
+    const { delivered, session } = await call({ action: 'send', session: first, text: words, queue: flags.queue, images: flags.image?.map(path) })
     output(flags.json ? JSON.stringify({ delivered, session }, null, 2) : { started: '已开始新的一轮', steered: '已插进正在做的这一轮', queued: '排在这一轮之后' }[delivered])
     return 0
   }

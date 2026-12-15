@@ -115,14 +115,15 @@ screenshot locating, the window's screenshot) to the decision service: avoid it 
 
 ## Having another Agent do a piece of work
 
-`link_agent` runs another Agent installed on this computer (Codex, Claude Code, Antigravity, Gemini CLI, OpenCode,
-Cursor…) in the background, with its own sign-in and tools; no window needs to be open. Use it when the user asks for
-that Agent, or wants work spread over several.
+`link_agent` runs another Agent (Codex, Claude Code, Antigravity, Gemini CLI, OpenCode, Cursor…) on this computer or
+another one of the account, in the background, with its own sign-in and tools there; no window needs to be open. Use it
+when the user asks for that Agent or that computer, or wants work spread over several.
 
-1. `{action: "agents"}`, then `{action: "start", agent, cwd, task}`. The task is all it knows: say what to do, where, what
-   finished looks like, and what to leave alone.
-2. Do not poll. Run `linxiq agent wait <session>` as a background command where you can: it ends when the Agent is done
-   or has a question, which wakes you. Otherwise call `wait`.
+1. `{action: "agents"}` shows what each computer has; then `{action: "start", agent, device, cwd, task}` (`device`: another
+   computer; `cwd` is a folder there, `~` its person's home). The task is all it knows: say what to do, where, what
+   finished looks like, and what to leave alone. Files do not travel: name what is on that computer, or put it there first.
+2. Do not poll. Run the `linxiq agent wait …` command that `start` gives you as a background command where you can: it ends
+   when the Agent is done or has a question, which wakes you. Otherwise call `wait`.
 3. `send` puts a word into the turn it is working on; `stop` ends the turn. The session keeps its conversation: send the
    next piece of work to the same one.
 4. A step it may not do on its own goes to the person by email. You can refuse it (`answer`, `decision: "reject"`), never
@@ -160,7 +161,7 @@ linxiq devices --as <name>                                   # like link_devices
 linxiq tools <computer> computer --as <name>                 # the tools of a computer and what they take
 linxiq call <computer> computer <tool> '<json args>' --as <name>
 linxiq call <computer>/<browser> browser browser '<json args>' --as <name>
-linxiq agent run <agent> "<task>" [--cwd <folder>] [--detach]  # like link_agent; then linxiq agent wait|send|read|stop
+linxiq agent run <agent> "<task>" [--on <computer>] [--cwd <folder>] [--detach] --as <name>  # like link_agent; then linxiq agent wait|send|read|stop
 linxiq feedback send --kind problem --title '<一句话>' --details '<说明>' --as <name>   # like link_feedback
 ```
 

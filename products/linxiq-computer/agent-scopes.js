@@ -5,7 +5,8 @@
  * checks what it does on the ones it may.
  *
  *   control    the desktop: screenshots, input, windows, cards, taking the screen, speaking aloud
- *   command    remote commands, and updating linxiq (it runs an installer)
+ *   command    remote commands, updating linxiq (it runs an installer), and the Agents linxiq runs here (what they may do
+ *              on their own is bounded as well: agent-runtime/client.js)
  *   files      files
  *   browser    the browsers here (the linxiq extension), their profiles
  *   services   this computer's services (publish, call)
@@ -26,7 +27,7 @@ export function abilityOf(method, params) {
   if (method === 'link.end' || method === 'link.conventions' || method === 'link.flows') return null
   // A secret in a command needs the command ability; a request with one is the person's to allow on first use.
   if (method === 'link.secrets') return params?.action === 'run' ? 'command' : null
-  if (method === 'link.update') return 'command'
+  if (method === 'link.update' || method === 'link.agents') return 'command'
   if (method === 'link.browserOpen' || method === 'link.browserProfiles' || method === 'link.reload') return 'browser'
   if (method === 'link.mcp') {
     const connector = typeof params?.connector === 'string' ? params.connector : ''

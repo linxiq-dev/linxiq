@@ -172,6 +172,7 @@ import { installedAppVersion, localProblems } from './problems.js'
 import { runMcpHub } from './mcp-hub.js'
 import { agentLinkProxy, createAgentLinks } from './agent-links.js'
 import { createAgentRuntime } from './agent-runtime/client.js'
+import { askElsewhere } from './agent-runtime/remote.js'
 import { AGENT_RUNTIME_COMMANDS, AGENT_RUNTIME_USAGE, runAgentRuntimeCli } from './agent-runtime/cli.js'
 import driverPackage from './computer/driver-deps/package.json' with { type: 'json' }
 import driverLock from './computer/driver-deps/package-lock.json' with { type: 'json' }
@@ -195,7 +196,7 @@ function linkConnectionSource(agent) {
 }
 const agentName = (() => { const i = process.argv.indexOf('--as'); return i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined })()
 if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--as takes a short lowercase name, such as claude or codex'); process.exit(2) }
-const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update', 'feedback']
+const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update', 'feedback', 'agent']
 if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.filter(name => name !== 'mcp-hub').join(', ')}`); process.exit(2) }
 const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
 // Where only plain HTTPS gets out (a cloud sandbox: no WebSocket upgrade, no UDP), linxiq's sockets to its Remote go
@@ -626,7 +627,7 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
     product: 'linxiq',
     appVersion: VERSION,
     desktopAssistance: 1, taskUiVersion: 1,
-    capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1'],
+    capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', ...(extras.agents ? ['link.agents.v1'] : [])],
     machineId: settings.machineId,
     platform: platform(),
     mcp: { protocolVersion: MCP_PROTOCOL_VERSION },
@@ -1168,9 +1169,15 @@ async function start() {
       return link
     } })
   // The Agents linxiq runs on this computer for another Agent, a script or a workbench (agent-runtime/): kept by a process
-  // of their own. Not as the service yet: they need the person's own session and sign-ins.
+  // of their own, as the person (a service install starts it in their session, with their sign-ins; it ends with linxiq there).
   const keeperFile = join(dirname(process.argv[1]), 'linxiq-agent-keeper.mjs')
-  const agentRuntime = SERVICE || !existsSync(keeperFile) ? null : createAgentRuntime({ home: baseHome, version: VERSION, keeperFile,
+  const agentRuntime = !existsSync(keeperFile) ? null : createAgentRuntime({ version: VERSION, keeperFile,
+    home: !SERVICE ? baseHome : () => {
+      const person = desktopSession()?.localAppData
+      if (!person) throw Object.assign(new Error('现在没有人登录这台 Windows，不能启动 Agent'), { code: 'NO_PERSON' })
+      return join(person, 'linxiq')
+    },
+    ...(SERVICE ? { launch: personal => desktopSpawn(process.execPath, [keeperFile, personal], { stdio: 'ignore', detached: true, person: true }).on('error', error => console.warn(`agents: ${error.message}`)) } : {}),
     limit: () => settings.agentRuntime?.limit, device: settings.name || defaultName(), log: line => console.log(line), confirm: step => confirmStep(step) })
   const control = new OwnerControl({ home, version: VERSION, settings, writeSettings, runtime: () => runtime, screens: connectors.screens, views: () => screenHost.views(), inputLock,
     problems: localProblems, installDrivers: installDriversHere, ...(agentLinks ? { agentLink: agentLinks.handle } : {}), ...(agentRuntime ? { agentRuntime: agentRuntime.handle } : {}),
@@ -1658,6 +1665,8 @@ async function start() {
   }
   /** The policy's device items for one call of a controller (assist.invite is the control pipe's: control.js). */
   async function holdFor(name, params, peer, grant, ability) {
+    // Looking on at an Agent's work is not another command.
+    const looking = name === 'link.agents' && !['start', 'send'].includes(params?.action)
     const who = control.peerName(peer.deviceId)
     // Whether the caller is an Agent, asked of the Server once per controller.
     const isAgent = async () => {
@@ -1678,9 +1687,9 @@ async function start() {
         browserAllowed.set(key, Date.now() + 12 * 3_600_000)
       }
     }
-    if (ability === 'command' && devicePolicy.value('command.each') === 'confirm') {
+    if (ability === 'command' && !looking && devicePolicy.value('command.each') === 'confirm') {
       const args = params?.message?.params?.arguments ?? {}
-      const command = name === 'link.update' ? '更新这台电脑上的灵栖' : typeof args.command === 'string' ? args.command : JSON.stringify(args).slice(0, 300)
+      const command = name === 'link.update' ? '更新这台电脑上的灵栖' : name === 'link.agents' ? `让 ${params.agent ?? `会话 ${params.session}`} 做：${params.task ?? params.text}` : typeof args.command === 'string' ? args.command : JSON.stringify(args).slice(0, 300)
       await held('command.each', '执行远程命令', [who, command.slice(0, 300)], peer)
     }
   }
@@ -1768,6 +1777,8 @@ async function start() {
     busy: () => {
       const now = control.status()
       return now.active || now.desktop?.agentActive || now.desktop?.agentRunning || now.screen?.holder === 'human' || screenHost.views().length > 0 || viewer.list().length > 0
+        // A Windows installer ends what runs from linxiq's folder, the Agents' keeper too.
+        || (process.platform === 'win32' && agentRuntime?.working)
     },
   })
   control.updates = autoUpdate
@@ -1870,8 +1881,8 @@ async function start() {
     const flowRuns = new Map()
     const deviceHost = {
       connectionSource: 'linxiq',
-      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { system: systemCache, conventions: conventionsBrief(), flows: libraryBrief(flows().doc), vault: vaultState?.isOpen() ? { open: true } : undefined, services: services?.brief(), problems: localProblems.list() }),
-      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1'],
+      describe: peer => describe(settings, connectors, peerGrant(peer), browsers, agentBrowsers, peerGrant(peer) ? {} : { agents: !!agentRuntime, system: systemCache, conventions: conventionsBrief(), flows: libraryBrief(flows().doc), vault: vaultState?.isOpen() ? { open: true } : undefined, services: services?.brief(), problems: localProblems.list() }),
+      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', ...(agentRuntime ? ['link.agents.v1'] : [])],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
       onPeerClosed: peer => { if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
       methods: {
@@ -2445,6 +2456,21 @@ async function start() {
           try { created = agentBrowsers.create({ name: params?.name, brand: params?.brand }) } catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
           control.audit({ at: new Date().toISOString(), event: 'agent-browser-created', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), browser: created.browser, name: created.name })
           return { created: { id: created.id, name: created.name, brand: created.brand, browser: created.browser, title: created.title, running: false } }
+        },
+        /**
+         * The Agents linxiq runs here (agent-runtime/) for a controller on another computer: one request as on the control
+         * pipe. It needs commands switched on: what an Agent does here is as good as a command.
+         */
+        'link.agents': async (params, peer) => {
+          ownerAllows(peer)
+          if (!agentRuntime) throw new RpcError('AGENTS_UNSUPPORTED', `${settings.name} 上的灵栖不能启动 Agent`)
+          if (settings.connectors?.computer?.exec !== true) throw new RpcError('PERMISSION_DENIED', `${settings.name} 没有打开「执行命令」，不能在那里启动 Agent；本人可以在那台电脑的灵栖托盘里打开`)
+          const by = control.peerName(peer.deviceId)
+          try {
+            const result = await agentRuntime.handle({ ...params, by }, peer.signal, { elsewhere: true })
+            if (['start', 'stop', 'close'].includes(params?.action)) control.audit({ at: new Date().toISOString(), event: `agent-${params.action}`, peer: peer.deviceId, peerName: by, agent: result.session?.agent, session: result.session?.id })
+            return result
+          } catch (error) { throw new RpcError(error.code ?? 'AGENT_FAILED', error.message) }
         },
         /** Reload a browser's extension from its files (after linxiq put a new version there): `{ browser }`. */
         'link.reload': async (params, peer) => {
@@ -3240,11 +3266,33 @@ ${AGENT_RUNTIME_USAGE}
 
 const AGENT_STATES = { missing: '未接入', ours: '已接入', stale: '需要更新', foreign: '有同名的其他条目，没动', manual: '需手动添加', invalid: '配置文件读不出' }
 
+/** The Agents on another computer, over a controller's link to it (agent-runtime/remote.js). */
+const agentsOver = (link, deviceId) => ({ drop: () => link.drop(deviceId),
+  rpc: async (params, signal, timeoutMs) => (await link.connect(deviceId)).client.rpc('link.agents', params, signal, { timeoutMs }),
+  // Any computer answers at once that it knows no such request.
+  alive: async () => { const { client } = await link.connect(deviceId); return client.rpc('link.alive', {}, undefined, { timeoutMs: 4000 }).then(() => true, error => error.code === 'METHOD_NOT_FOUND') } })
+
 async function agentCommand() {
   const [sub = 'list', target] = positional
   if (AGENT_RUNTIME_COMMANDS.includes(sub)) {
-    try { process.exitCode = await runAgentRuntimeCli({ args: process.argv.slice(3), call: params => pipeCall('agentRuntime', { ...params, caller: process.pid }) }) }
-    catch (error) { fail(error.code === 'LINXIQ_HERE_GONE' ? '灵栖没有在这台电脑上运行，先启动它（linxiq start）' : error.message) }
+    const here = (params, signal) => pipeCall('agentRuntime', { ...params, caller: process.pid }, signal)
+    let link
+    try {
+      process.exitCode = await runAgentRuntimeCli({ args: process.argv.slice(3), as: agentName, here,
+        async elsewhere(name) {
+          link ??= await controller()
+          const device = await link.resolve(name)
+          return (params, signal) => askElsewhere(agentsOver(link, device.deviceId), params, signal, { patienceMs: ['wait', 'read'].includes(params.action) ? 10 * 60_000 : 0 })
+        } })
+    } catch (error) {
+      console.error(error.code === 'LINXIQ_HERE_GONE' ? '灵栖没有在这台电脑上运行，先启动它（linxiq start）' : error.message)
+      process.exitCode = 1
+    }
+    if (link) {
+      await link.close()
+      await ServerCredentialStore.settled?.(5_000)
+      process.exit(process.exitCode)
+    }
     return
   }
   const json = process.argv.includes('--json')
@@ -3785,6 +3833,9 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       // Feedback to the linxiq team (feedback-tool.js), sent and read as this Agent.
       // Other Agents on this computer, run by linxiq here (agent-tool.js).
       ...(local?.agentRuntime ? { agents: (params, signal) => pipeCall('agentRuntime', params, signal) } : {}),
+      // … and on the account's other computers.
+      agentsElsewhere: healed((link, deviceId, params, signal) => askElsewhere(agentsOver(link, deviceId), params, signal)),
+      agentName,
       feedback: healed((link, method, path, body) => link.shared ? link.server(method, path, body) : serverRequest(link, method, path, body)),
       // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.
       here: async () => { const found = await hereComputer(await ownLink()); keepHere(); return found },

@@ -16,16 +16,22 @@ import { askKeeper } from './pipe.js'
 const ACTIONS = new Set(['agents', 'sessions', 'start', 'send', 'read', 'wait', 'stop', 'close', 'answer'])
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-export function createAgentRuntime({ home, keeperFile, version, limit = () => undefined, confirm, device = hostname(), log = () => {}, ask = askKeeper,
-  launch = () => spawn(process.execPath, [keeperFile, home], { detached: true, stdio: 'ignore', windowsHide: true }).unref() }) {
+/**
+ * @param {{ home: string | (() => string), keeperFile?: string, version: string, limit?: () => string | undefined, confirm?(step: object): Promise<any>, device?: string,
+ *   log?(line: string): void, ask?: typeof askKeeper, launch?(home: string): void }} options
+ *   home: whose Agents they are: in a Windows service install the person's signed in now, and it throws while nobody is
+ */
+export function createAgentRuntime({ home: where, keeperFile, version, limit = () => undefined, confirm, device = hostname(), log = () => {}, ask = askKeeper,
+  launch = home => spawn(process.execPath, [keeperFile, home], { detached: true, stdio: 'ignore', windowsHide: true }).unref() }) {
+  const homeNow = typeof where === 'function' ? where : () => where
   let starting, watching, closed = false
 
-  async function start() {
+  async function start(home) {
     // One left by an earlier version of linxiq goes as soon as none of its Agents is at work.
     const there = await ask(home, 'hello').catch(() => undefined)
     if (there && (there.version === version || there.busy)) return
     if (there) { await ask(home, 'quit').catch(() => {}); await pause(500) }
-    launch()
+    launch(home)
     for (let i = 0; i < 50; i++) {
       await pause(100)
       if (await ask(home, 'hello').catch(() => undefined)) return
@@ -34,9 +40,10 @@ export function createAgentRuntime({ home, keeperFile, version, limit = () => un
   }
 
   async function call(method, params, signal) {
+    const home = homeNow()
     try { return await ask(home, method, params, signal) } catch (error) {
       if (error.code !== 'KEEPER_GONE') throw error
-      await (starting ??= start().finally(() => { starting = undefined }))
+      await (starting ??= start(home).finally(() => { starting = undefined }))
       return ask(home, method, params, signal)
     }
   }
@@ -44,7 +51,7 @@ export function createAgentRuntime({ home, keeperFile, version, limit = () => un
   /** While an Agent is at work: what it asks goes to the person, each step once. */
   function watch() {
     if (watching || closed || !confirm) return
-    const held = new Map() // ask id → AbortController of its confirmation
+    const home = homeNow(), held = new Map() // ask id → AbortController of its confirmation
     watching = (async () => {
       try {
         for (;;) {
@@ -55,7 +62,7 @@ export function createAgentRuntime({ home, keeperFile, version, limit = () => un
           for (const item of asks) if (!held.has(item.id)) {
             const lifetime = new AbortController()
             held.set(item.id, lifetime)
-            void decide(item, lifetime.signal)
+            void decide(home, item, lifetime.signal)
           }
           if (!busy) return
         }
@@ -65,7 +72,7 @@ export function createAgentRuntime({ home, keeperFile, version, limit = () => un
       }
     })()
   }
-  async function decide({ id, session, agentName, title, details, cwd, sessionTitle }, signal) {
+  async function decide(home, { id, session, agentName, title, details, cwd, sessionTitle }, signal) {
     let decision = 'allow', reason
     try {
       await confirm({ kind: 'command.each', title: `${agentName} 在 ${device} 请求：${title}`.slice(0, 120), signal,
@@ -80,7 +87,13 @@ export function createAgentRuntime({ home, keeperFile, version, limit = () => un
   }
 
   return {
-    async handle({ action, person, ...params } = {}, signal) {
+    /**
+     * One request: { action, … }. `elsewhere`: from another computer of the account, whose processes are not this one's;
+     * it says itself how many Agents stand behind it (`depth`).
+     */
+    async handle({ action, person, caller, ...params } = {}, signal, { elsewhere = false } = {}) {
+      if (!elsewhere) params.caller = caller
+      if (action === 'depth') return ask(homeNow(), 'depth', params).catch(() => ({ depth: 0 }))
       if (!ACTIONS.has(action)) throw failure(`Unknown action ${String(action).slice(0, 40)}`, 'INVALID')
       if (action === 'start') {
         const most = ACCESS[limit()] ? limit() : 'edit'
@@ -93,7 +106,9 @@ export function createAgentRuntime({ home, keeperFile, version, limit = () => un
       return action === 'agents' ? { ...result, limit: ACCESS[limit()] ? limit() : 'edit' } : result
     },
     /** linxiq started again: the Agents went on meanwhile, and what they asked is taken up. */
-    async resume() { if (await ask(home, 'hello').then(({ busy }) => busy > 0, () => false)) watch() },
+    async resume() { if (await Promise.resolve().then(() => ask(homeNow(), 'hello')).then(({ busy }) => busy > 0, () => false)) watch() },
+    /** Whether an Agent is at work (linxiq then does not update where that would end it). */
+    get working() { return !!watching },
     close() { closed = true },
   }
 }

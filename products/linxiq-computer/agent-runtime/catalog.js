@@ -3,13 +3,14 @@
  * its standard input and output, with the person's own sign-in, settings, skills and MCP servers.
  *
  *   command   the Agent's own program, as installed here; without it the Agent is not offered
+ *   apps      where its desktop app keeps one, for a computer that has only the app
  *   args      what makes it speak ACP
  *   adapter   for one that does not speak it: the program between (adapters.js), given the command in `commandEnv`
  *   modes     its own mode for each access level; a level it has no mode for is kept by the keeper alone (ACCESS)
  *   steers    it takes another session/prompt while one runs as a word into the running turn (from this version on);
  *             the others say so themselves (`_meta.steering`), or a message waits for the turn to end
  */
-import { accessSync, constants, statSync } from 'node:fs'
+import { accessSync, constants, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 
@@ -17,6 +18,7 @@ export const AGENTS = [
   { id: 'claude-code', name: 'Claude Code', command: 'claude', adapter: 'claude-agent-acp', commandEnv: 'CLAUDE_CODE_EXECUTABLE',
     modes: { read: 'default', ask: 'default', edit: 'acceptEdits', full: 'bypassPermissions' } },
   { id: 'codex', name: 'Codex', command: 'codex', adapter: 'codex-acp', commandEnv: 'CODEX_PATH',
+    apps: { win32: '%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\*\\codex.exe', darwin: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex' },
     modes: { read: 'read-only', ask: 'read-only', edit: 'workspace-write', full: 'agent-full-access' } },
   { id: 'antigravity', name: 'Antigravity', command: 'agy', args: ['acp'], steers: [1, 5, 0],
     modes: { read: 'default', ask: 'default', edit: 'accept-edits' } },
@@ -51,19 +53,31 @@ function runnable(file, platform) {
   } catch { return false }
 }
 
-/** A program's full path, from the environment its Agent will have. */
-export function findCommand(command, { env = process.env, platform = process.platform, home = homedir() } = {}) {
+/** The newest program a desktop app keeps for itself: `*` is a folder named after its version. */
+function inApp(pattern, { env, platform }) {
+  const path = pattern.replace(/%(\w+)%/g, (_, name) => env[name] ?? '')
+  const [before, after] = path.split('*')
+  if (!isAbsolute(before)) return undefined
+  if (after === undefined) return runnable(path, platform) ? path : undefined
+  let versions
+  try { versions = readdirSync(before) } catch { return undefined }
+  return versions.map(name => before + name + after).filter(file => runnable(file, platform))
+    .map(file => ({ file, at: statSync(file).mtimeMs })).sort((a, b) => b.at - a.at)[0]?.file
+}
+
+/** A program's full path, from the environment its Agent will have; else the one its desktop app keeps. */
+export function findCommand(command, { env = process.env, platform = process.platform, home = homedir(), apps } = {}) {
   const path = env.PATH ?? env.Path ?? ''
   const folders = [...path.split(platform === 'win32' ? ';' : delimiter).filter(isAbsolute), ...(platform === 'win32' ? [] : usual(home))]
   const names = platform === 'win32' ? ['.exe', '.cmd'].map(extension => command + extension) : [command]
   for (const folder of new Set(folders)) for (const name of names) if (runnable(join(folder, name), platform)) return join(folder, name)
-  return undefined
+  return apps?.[platform] ? inApp(apps[platform], { env, platform }) : undefined
 }
 
 /** The Agents installed here: [{ id, name, command }]. */
 export function installedAgents(options = {}) {
   return (options.agents ?? AGENTS).flatMap(agent => {
-    const command = findCommand(agent.command, options)
+    const command = findCommand(agent.command, { ...options, apps: agent.apps })
     return command ? [{ ...agent, command }] : []
   })
 }

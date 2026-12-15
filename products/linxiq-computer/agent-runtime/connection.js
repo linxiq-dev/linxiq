@@ -3,7 +3,7 @@
  * to `onMessage(from, message)` as it came, both ways; what the Agent asks for goes to `onRequest(method, params,
  * signal)`. linxiq adds nothing to the protocol and drops nothing from it.
  */
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { Readable, Writable } from 'node:stream'
 import { client, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
 
@@ -18,6 +18,19 @@ export const failure = (message, code) => Object.assign(new Error(message), { co
 export function agentError(error) {
   const detail = typeof error?.data === 'string' ? error.data : error?.data?.details ?? error?.data?.message
   return [error?.message, typeof detail === 'string' && detail !== error?.message ? detail : ''].filter(Boolean).join(': ').slice(0, 600) || 'unknown error'
+}
+
+/** Windows runs a .cmd (what npm installs) through cmd.exe only, with a command line it reads as it is. */
+export function startable(command, args, platform = process.platform, env = process.env) {
+  if (platform !== 'win32' || !/\.(?:cmd|bat)$/i.test(command)) return { command, args }
+  return { command: env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', `"${[command, ...args].map(part => `"${part}"`).join(' ')}"`], windowsVerbatimArguments: true }
+}
+
+/** Ends a program and all it started. */
+function endTree(child, signal) {
+  // On Windows there is no telling it to end: it and what it started are ended.
+  if (process.platform === 'win32') { if (child.exitCode === null && child.pid) execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {}) }
+  else try { process.kill(-child.pid, signal) } catch { /* gone */ }
 }
 
 function tapped(stream, onMessage) {
@@ -36,7 +49,8 @@ function tapped(stream, onMessage) {
  * `closed` resolves with what ended it.
  */
 export async function connectAgent({ command, args = [], cwd, env, version = 'dev', onMessage = () => {}, onRequest, startMs = START_MS }) {
-  const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' })
+  const { command: file, args: argv, ...how } = startable(command, args)
+  const child = spawn(file, argv, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32', ...how })
   let errors = ''
   child.stderr.on('data', chunk => { errors = (errors + chunk).slice(-ERROR_TEXT) })
   child.stdin.on('error', () => {})
@@ -44,13 +58,12 @@ export async function connectAgent({ command, args = [], cwd, env, version = 'de
     child.once('error', error => resolve({ error: error.code === 'ENOENT' ? 'not found' : error.message }))
     child.once('exit', (code, signal) => resolve({ code, signal, error: errors.trim().split('\n').slice(-3).join(' ').slice(0, 400) }))
   })
-  const kill = signal => { try { process.platform === 'win32' ? child.kill(signal) : process.kill(-child.pid, signal) } catch { /* gone */ } }
-  // Its own programs (a Codex app-server, shells) are in its process group: they go with it.
+  // Its own programs (a Codex app-server, shells) go with it.
   const stop = async () => {
     child.stdin.end()
     const gone = await Promise.race([closed.then(() => true), new Promise(resolve => setTimeout(resolve, 2000, false))])
-    kill('SIGTERM')
-    if (!gone) { await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 3000))]); kill('SIGKILL') }
+    endTree(child, 'SIGTERM')
+    if (!gone) { await Promise.race([closed, new Promise(resolve => setTimeout(resolve, 3000))]); endTree(child, 'SIGKILL') }
   }
   const connection = client({ name: 'linxiq' })
     .onRequest('*', ({ method, params, signal }) => onRequest(method, params, signal))
