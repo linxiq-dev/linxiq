@@ -267,6 +267,20 @@ async function point(tabId, ref, { scroll = true, spread = false } = {}) {
   return { x, y, covered: at.covered, box: at.box && { ...at.box, x: at.box.x + x - at.x, y: at.box.y + y - at.y } }
 }
 
+/** How long what covers a target may take to go (a dialog just answered, fading out) before it counts as in the way. */
+const COVERED_MS = 2_500
+/**
+ * The element's point once nothing covers it: what does is given COVERED_MS to go by itself; `covered` still says what
+ * is in the way after that, and nothing is sent through it. `until`: one limit for several targets.
+ */
+async function clearPoint(tabId, ref, options, until = Date.now() + COVERED_MS) {
+  for (;;) {
+    const at = await point(tabId, ref, options)
+    if (!at.covered || Date.now() >= until) return at
+    await sleep(100)
+  }
+}
+
 /**
  * The file field at `path` (element positions from <html>, { shadow } steps into a shadow root) in the debugger's
  * DOM: in the top document, or in the one frame document at `url` (frames of the same process are in the tree).
@@ -317,7 +331,7 @@ export async function upload(tabId, ref, files) {
     return { files: await done(), via: 'field' }
   }
   // A control that opens the picker: intercept the picker, click the control, put the files into the picker's field.
-  const at = await point(tabId, ref)
+  const at = await clearPoint(tabId, ref)
   if (at.covered) throw new Error(`Another element covers the target (${at.covered}); nothing was clicked. Close it first, then upload again`)
   return withDebugger(tabId, async send => {
     await send('Page.setInterceptFileChooserDialog', { enabled: true })
@@ -495,10 +509,10 @@ async function withContextMenu(tabId, frameId, options, work) {
   return undefined
 }
 
-/** A click on a covered target is not sent: it would land on what covers it (another day of a date picker, a modal). */
+/** A click on a target that stays covered is not sent: it would land on what covers it (another day of a date picker, a modal). */
 export async function click(tabId, ref, options = {}) {
   const how = clickOptions(options)
-  const at = await point(tabId, ref, { spread: humanPace(options.pace) })
+  const at = await clearPoint(tabId, ref, { spread: humanPace(options.pace) })
   if (at.covered) throw new Error(`Another element covers the target (${at.covered}); nothing was clicked. Close it first (press Escape or click its close button), then click again`)
   const note = await withContextMenu(tabId, parse(tabId, ref).frameId, how, () => mouseClick(tabId, at, how, options.pace))
   return note ? { note } : {}
@@ -511,8 +525,9 @@ export async function hover(tabId, ref, { pace } = {}) {
 /** A drag is one gesture in a single viewport, with no scrolling between its endpoints. */
 export async function drag(tabId, ref, toRef, { pace } = {}) {
   if (!ref || !toRef || ref === toRef) throw new Error('drag needs distinct source and destination refs')
-  const from = await point(tabId, ref, { scroll: false })
-  const to = await point(tabId, toRef, { scroll: false })
+  const until = Date.now() + COVERED_MS
+  const from = await clearPoint(tabId, ref, { scroll: false }, until)
+  const to = await clearPoint(tabId, toRef, { scroll: false }, until)
   if (from.covered || to.covered) throw new Error('A drag target is covered; no drag was sent')
   await dragPoints(tabId, from, to, pace)
 }
@@ -570,21 +585,30 @@ async function humanDrag(tabId, from, to) {
 }
 
 const PER_KEY_MAX = 1000
-/** Longer than this, a person pastes rather than types (pace human without perKey). */
-const PASTE_FROM = 400
+/**
+ * Pace human without perKey: a text is typed when that takes about TYPE_MS, hurried to FASTEST of a person's usual
+ * waits at most (a quick typist's) and Chinese by its initials where needed; a longer one is pasted, as a person does
+ * with a text they have. Key by key, 60 Chinese characters took 54 s and 260 two minutes.
+ */
+const TYPE_MS = 3_000
+const FASTEST = 0.6
+/** Typing stops here whatever the page makes of it, and the rest goes in at once. */
+const TYPE_LIMIT_MS = 5_000
+/** No text of more characters than this is typed within TYPE_MS: pasted without working its typing out. */
+const TYPED_MAX = 60
 const MAC = /mac/i.test(globalThis.navigator?.userAgentData?.platform || globalThis.navigator?.platform || '')
 const ENTER = { key: 'Enter', code: 'Enter', keyCode: 13, shift: false }, TAB = { key: 'Tab', code: 'Tab', keyCode: 9, shift: false }
 const SHIFT_KEY = { key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16 }
 
 /** One key down and up as a hand presses it: held `dwell` ms, Shift held around it when the character needs one. */
-async function humanKey(send, { key, code, keyCode, shift }, text, dwell) {
-  if (shift) { await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...SHIFT_KEY, modifiers: 8 }); await sleep(human.duration(Math.random, 45, 0.4, 15, 160)) }
+async function humanKey(send, { key, code, keyCode, shift }, text, dwell, wait = sleep) {
+  if (shift) { await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...SHIFT_KEY, modifiers: 8 }); await wait(human.duration(Math.random, 45, 0.4, 15, 160)) }
   const modifiers = shift ? 8 : 0
   await send('Input.dispatchKeyEvent', { type: text === undefined ? 'rawKeyDown' : 'keyDown', key, code, windowsVirtualKeyCode: keyCode, modifiers,
     ...(text === undefined ? {} : { text, unmodifiedText: human.unshifted(text) }) })
-  await sleep(dwell)
+  await wait(dwell)
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: keyCode, modifiers })
-  if (shift) { await sleep(human.duration(Math.random, 30, 0.4, 10, 120)); await send('Input.dispatchKeyEvent', { type: 'keyUp', ...SHIFT_KEY, modifiers: 0 }) }
+  if (shift) { await wait(human.duration(Math.random, 30, 0.4, 10, 120)); await send('Input.dispatchKeyEvent', { type: 'keyUp', ...SHIFT_KEY, modifiers: 0 }) }
 }
 
 // The US key a Chinese input method's full-width punctuation is typed on (the key event the page sees with it).
@@ -594,81 +618,108 @@ const IME_KEYS = { '，': ',', '。': '.', '；': ';', '：': ':', '！': '!', '
 /**
  * Characters an input method composes, typed through it: the letters of each word go into a composition (key 229,
  * Process) and Space commits the word; full-width punctuation goes straight in. The page sees composition events as
- * from a person's input method.
+ * from a person's input method. → how many characters went in: all, or those before `until`.
  */
-async function compose(send, run, length) {
+async function compose(send, run, length, { wait, until, initials }) {
+  const late = () => Date.now() > until
   for (let at = 0; at < run.length;) {
+    if (late()) return at
     const character = run[at]
     if (human.imePunctuation(character)) {
       const on = human.keyOf(IME_KEYS[character] ?? ',') ?? human.keyOf(',')
-      await sleep(human.keyRhythm(character, run[at - 1], length).gap)
+      await wait(human.keyRhythm(character, run[at - 1], length).gap)
       await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code: on.code, windowsVirtualKeyCode: 229 })
       await send('Input.insertText', { text: character })
-      await sleep(human.keyRhythm(character, run[at - 1], length).dwell)
+      await wait(human.keyRhythm(character, run[at - 1], length).dwell)
       await send('Input.dispatchKeyEvent', { type: 'keyUp', key: on.key, code: on.code, windowsVirtualKeyCode: on.keyCode })
       at++
       continue
     }
     let end = at
     while (end < run.length && human.composed(run[end])) end++
-    for (const word of human.compositionPlan(run.slice(at, end).join(''))) {
+    for (const word of human.compositionPlan(run.slice(at, end).join(''), Math.random, { initials })) {
+      if (late()) return at
       let typed = ''
       for (const letter of word.letters) {
+        // Over time in the middle of a word: the word is committed now.
+        if (typed && late()) break
         const { dwell, gap } = human.keyRhythm(letter, typed.at(-1), length)
-        await sleep(gap)
+        await wait(gap)
         const code = `Key${letter.toUpperCase()}`
         await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code, windowsVirtualKeyCode: 229 })
         typed += letter
         await send('Input.imeSetComposition', { text: typed, selectionStart: typed.length, selectionEnd: typed.length })
-        await sleep(dwell)
+        await wait(dwell)
         await send('Input.dispatchKeyEvent', { type: 'keyUp', key: letter, code, windowsVirtualKeyCode: letter.toUpperCase().charCodeAt(0) })
       }
       // Space takes the first candidate: the word replaces its letters.
       const { dwell, gap } = human.keyRhythm(' ', 'x', length)
-      await sleep(gap)
+      await wait(gap)
       await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code: 'Space', windowsVirtualKeyCode: 229 })
       await send('Input.insertText', { text: word.text })
-      await sleep(dwell)
+      await wait(dwell)
       await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 })
+      at += [...word.text].length
     }
-    at = end
   }
+  return run.length
 }
 
-/** A text typed as a person types it: each key with its rhythm (human.keyRhythm), Chinese through an input method. */
-async function typeHuman(untimed, text) {
+/**
+ * A text typed as a person types it: each key with its rhythm (human.keyRhythm), Chinese through an input method.
+ * `wait` makes its waits, `until` is when the rest goes in at once, `initials` how Chinese is typed (typingOf).
+ */
+async function typeHuman(untimed, text, { wait = sleep, until = Infinity, initials = false } = {}) {
   const characters = [...text]
   const send = timedSend(untimed)
   let previous
   for (let at = 0; at < characters.length;) {
-    // The page takes keys slower than a person types them: the rest at once.
-    if (send.slow) { await untimed('Input.insertText', { text: characters.slice(at).join('') }); return }
+    // The page takes keys slower than a person types them, or the time is up: the rest at once.
+    if (send.slow || Date.now() > until) { await untimed('Input.insertText', { text: characters.slice(at).join('') }); return }
     const character = characters[at]
     if (human.composed(character) || human.imePunctuation(character)) {
       let end = at
       while (end < characters.length && (human.composed(characters[end]) || human.imePunctuation(characters[end]))) end++
-      await compose(send, characters.slice(at, end), characters.length)
-      previous = characters[end - 1]; at = end
+      at += await compose(send, characters.slice(at, end), characters.length, { wait, until, initials })
+      previous = characters[at - 1]
       continue
     }
     const { dwell, gap } = human.keyRhythm(character, previous, characters.length)
-    await sleep(gap)
-    if (character === '\n' || character === '\r') await humanKey(send, ENTER, '\r', dwell)
-    else if (character === '\t') await humanKey(send, TAB, undefined, dwell)
+    await wait(gap)
+    if (character === '\n' || character === '\r') await humanKey(send, ENTER, '\r', dwell, wait)
+    else if (character === '\t') await humanKey(send, TAB, undefined, dwell, wait)
     else if (character >= ' ') {
       const key = human.keyOf(character)
-      if (key) await humanKey(send, key, character, dwell)
+      if (key) await humanKey(send, key, character, dwell, wait)
       // No key types it (an emoji, an accented letter): it comes through the input method, as Chinese does (a key
       // event 229 first, so fields that only take typed text take it too).
       else {
         await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Process', code: '', windowsVirtualKeyCode: 229 })
         await send('Input.insertText', { text: character })
-        await sleep(dwell)
+        await wait(dwell)
         await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Process', code: '', windowsVirtualKeyCode: 229 })
       }
     }
     previous = character; at++
   }
+}
+
+/** How a text is typed within TYPE_MS ({ speed, initials }), or undefined for one to paste: the typing itself, with its waits added up instead of waited. */
+export async function typingOf(text) {
+  if ([...text].length > TYPED_MAX) return undefined
+  for (const initials of [false, true]) {
+    let natural = 0
+    await typeHuman(async () => {}, text, { initials, wait: async ms => { natural += ms } })
+    if (natural * FASTEST <= TYPE_MS) return { speed: Math.min(1, TYPE_MS / natural), initials }
+  }
+  return undefined
+}
+
+/** A text put in as a person does it within a few seconds: typed, or pasted when typing it would take longer. */
+async function enterHuman(send, text) {
+  const typing = await typingOf(text)
+  if (!typing) return pasteLike(send, text)
+  return typeHuman(send, text, { initials: typing.initials, wait: ms => sleep(ms * typing.speed), until: Date.now() + TYPE_LIMIT_MS })
 }
 
 /** A long text pasted: the paste shortcut, the text in at once. */
@@ -700,7 +751,7 @@ export async function fill(tabId, ref, text, { append = false, perKey = false, p
   if (!allowPrivate) await ask(tabId, frameId, { linxiq: 'checkFlowInput', ref: local })
   if (perKey && [...text].length > PER_KEY_MAX) throw new Error(`perKey types at most ${PER_KEY_MAX} characters`)
   const slow = humanPace(pace)
-  const at = await point(tabId, ref, { spread: slow })
+  const at = await clearPoint(tabId, ref, { spread: slow })
   if (at.covered) throw new Error(`Another element covers the field (${at.covered}); nothing was filled`)
   if (!perKey) {
     const typed = await ask(tabId, frameId, { linxiq: 'fillTyped', ref: local, text, append })
@@ -718,8 +769,8 @@ export async function fill(tabId, ref, text, { append = false, perKey = false, p
         if (!text) await humanCombo(send, 'Backspace')
       }
       if (!text) return
-      if (!perKey && [...text].length > PASTE_FROM) await pasteLike(send, text)
-      else await typeHuman(send, text)
+      if (perKey) await typeHuman(send, text)
+      else await enterHuman(send, text)
     })
     const value = await ask(tabId, frameId, { linxiq: 'value', ref: local })
     // Nothing reached the field (the keys went elsewhere, the page dropped them): filled at once instead, as pace
@@ -849,11 +900,99 @@ export async function captureTab(tab, quality = 70) {
   return `data:image/jpeg;base64,${data}`
 }
 
-/** The visible part of the tab (it must be the shown tab of its window), or with fullPage the whole page through the debugger. */
+/** The highest full-page screenshot (pixels of the image): past a graphics card's largest texture the browser draws the page's top again instead of the rest. */
+const FULL_PAGE_MAX = 16_000
+
+/**
+ * The visible part of the tab (it must be the shown tab of its window), or with fullPage the whole page, also where it
+ * scrolls in a box of its own → { data, note? }: a JPEG (base64), and what the picture leaves out.
+ */
 export async function screenshot(tab, { fullPage = false } = {}) {
-  if (fullPage) return withDebugger(tab.id, async send => (await send('Page.captureScreenshot', { format: 'jpeg', quality: 70, captureBeyondViewport: true, fromSurface: true })).data)
-  const url = await captureTab(tab, 70)
-  return url.slice(url.indexOf(',') + 1)
+  if (!fullPage) {
+    const url = await captureTab(tab, 70)
+    return { data: url.slice(url.indexOf(',') + 1) }
+  }
+  return withDebugger(tab.id, async send => {
+    const size = await steadyViewport(tab.id)
+    let laidOut = false
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const area = await ask(tab.id, 0, { linxiq: 'areaStart' }).catch(() => null)
+        if (!area) return wholePage(send, size?.dpr ?? 1)
+        // Drawn at another size than the page has (a viewport someone else emulates): laid out at that size meanwhile.
+        if (attempt === 2) {
+          laidOut = true
+          await send('Emulation.setDeviceMetricsOverride', { width: area.width, height: area.height, deviceScaleFactor: 0, mobile: false })
+        }
+        try {
+          const shot = await wholeArea(tab.id, send, area)
+          if (shot) return shot
+        } finally { await ask(tab.id, 0, { linxiq: 'areaEnd' }).catch(() => {}) }
+      }
+    } finally { if (laidOut) await send('Emulation.clearDeviceMetricsOverride').catch(() => {}) }
+    throw new Error('The page kept changing its size during the capture; wait for it to settle, then take the screenshot again')
+  })
+}
+
+/** The viewport once it keeps its size: the browser's bar that comes with the debugger pushes the page down for a moment. */
+async function steadyViewport(tabId) {
+  let last = await viewport(tabId).catch(() => undefined)
+  for (let check = 0; last && check < 10; check++) {
+    await sleep(120)
+    const now = await viewport(tabId).catch(() => undefined)
+    if (now?.height === last.height && now.width === last.width) return now
+    last = now
+  }
+  return last
+}
+
+const cutNote = (total, shown) => `The page is ${Math.round(total)} pixels high: this shows its first ${Math.round(shown)}. For the rest, scroll there and take a screenshot, or read it with text.`
+
+/** The whole page: at the screen's own pixels, or at CSS pixels where that would be too high. */
+async function wholePage(send, dpr) {
+  const { cssContentSize: size, cssLayoutViewport: view } = await send('Page.getLayoutMetrics')
+  const tall = size && size.height * dpr > FULL_PAGE_MAX, height = tall ? Math.min(size.height, FULL_PAGE_MAX) : undefined
+  // Nothing beyond the viewport: asked for more than is drawn, the browser repeats the page's top below it.
+  const beyond = !size || !view || size.height > view.clientHeight || size.width > view.clientWidth
+  const { data } = await send('Page.captureScreenshot', { format: 'jpeg', quality: 70, captureBeyondViewport: beyond, fromSurface: true,
+    ...(tall ? { clip: { x: 0, y: 0, width: size.width, height, scale: Math.min(1, 1 / dpr) } } : {}) })
+  return { data, ...(tall && size.height > height ? { note: cutNote(size.height, height) } : {}) }
+}
+
+/**
+ * The page with the box it scrolls in (content.js areaStart) opened out: what is above and beside the box once, the
+ * box's content from top to bottom a screenful at a time, then what is below the box. At most CSS pixels. Undefined
+ * when the first capture is not the size the page said it has.
+ */
+async function wholeArea(tabId, send, { box, width, height, hidden, background }) {
+  const down = Math.min(hidden, FULL_PAGE_MAX - height), below = box.y + box.height
+  let canvas, context, unit, scale, now
+  // Part of a capture (CSS pixels of the viewport), drawn `to` rows from the top of the picture.
+  const draw = (image, x, y, w, h, to) => {
+    if (w < 1 || h < 1) return
+    const top = Math.round(to * unit), bottom = Math.round((to + h) * unit)
+    context.drawImage(image, x * scale, y * scale, w * scale, h * scale, Math.round(x * unit), top, Math.round(w * unit), bottom - top)
+  }
+  for (let top = 0; ; top = Math.min(top + box.height, down)) {
+    const first = top === 0, last = top >= down
+    now = await ask(tabId, 0, { linxiq: 'areaAt', top, first, last })
+    const { data } = await within(CAPTURE_MS, send('Page.captureScreenshot', { format: 'jpeg', quality: 90, fromSurface: true }), 'The capture')
+    const image = await createImageBitmap(await (await fetch(`data:image/jpeg;base64,${data}`)).blob())
+    if (first) {
+      scale = image.width / width; unit = Math.min(scale, 1)
+      if (Math.abs(image.height / scale - height) > 2) { image.close(); return undefined }
+      canvas = new OffscreenCanvas(Math.round(width * unit), Math.round((height + down) * unit)); context = canvas.getContext('2d')
+      context.imageSmoothingQuality = 'high'
+      context.fillStyle = background; context.fillRect(0, 0, canvas.width, canvas.height)
+      draw(image, 0, 0, width, below, 0)
+      draw(image, 0, below, width, height - below, below + down)
+    } else draw(image, box.x, box.y, box.width, box.height, box.y + now.top)
+    image.close()
+    if (last) break
+  }
+  const note = hidden > down ? cutNote(height + hidden, height + down)
+    : now.hidden > hidden + box.height / 2 ? 'The page loaded more as it was scrolled: this shows what it had at first.' : undefined
+  return { data: await base64(await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.7 })), ...(note ? { note } : {}) }
 }
 
 /** Base64 of a blob. */

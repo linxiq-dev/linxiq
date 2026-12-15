@@ -77,7 +77,7 @@ export const SCHEMA = {
         properties: { secret: { type: 'string' }, field: { type: 'string' } } }] },
     checkout: { type: 'object', description: 'For payment vault fill: targets for the order summary and amount including the currency.',
       additionalProperties: false, required: ['amount', 'summary'], properties: { amount: TARGET_INPUT, summary: TARGET_INPUT } },
-    pace: { type: 'string', enum: page.PACES, description: 'How input is made: human moves, presses, types and scrolls as a person does, so sites watching for bots take it for one; fast is instant. Unset: fast on this computer and the local network, human on any other site. Set fast for a site you know does not watch (an internal tool, a page you made), human to be careful anywhere. A step may set its own; it takes the call\'s otherwise.' },
+    pace: { type: 'string', enum: page.PACES, description: 'How input is made: human moves, presses, types and scrolls as a person does, so sites watching for bots take it for one (a longer text is pasted: no fill takes more than a few seconds); fast is instant. Unset: fast on this computer and the local network, human on any other site. Set fast for a site you know does not watch (an internal tool, a page you made), human to be careful anywhere. A step may set its own; it takes the call\'s otherwise.' },
     perKey: { type: 'boolean', description: 'For fill and type: one key at a time with a key event for each character (at most 1000), for fields that check every character, such as a code split into one box per digit; slower.' },
     clickCount: { type: 'integer', minimum: 1, maximum: 3, description: 'For click: 2 double-clicks, 3 triple-clicks (selects a paragraph). Default 1.' },
     button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'For click: right opens the page\'s own context menu (the browser\'s own menu is not opened). Default left.' },
@@ -89,7 +89,7 @@ export const SCHEMA = {
     waitMs: { type: 'integer', description: 'For wait: milliseconds (0–30000). For downloads: how long to wait for those in progress (at most 120000).' },
     waitFor: { type: 'object', description: 'For wait: one of { text } (on the page), { gone } (a text no longer on the page, such as 加载中), { url } (part of the address), { selector }, { load: true }.', additionalProperties: false, properties: { text: { type: 'string' }, gone: { type: 'string' }, url: { type: 'string' }, selector: { type: 'string' }, load: { type: 'boolean' } } },
     timeoutMs: { type: 'integer', description: 'For wait with waitFor: how long to wait (default 10000, at most 30000).' },
-    fullPage: { type: 'boolean', description: 'For screenshot: the whole page.' },
+    fullPage: { type: 'boolean', description: 'For screenshot: the whole page, also where it scrolls in a box of its own under a fixed bar; at most 16000 pixels high (a note says when the page is higher).' },
     marks: { type: 'boolean', description: 'For screenshot: each visible control of the page boxed and labeled with its ref (e12 is @e12); the result lists them too.' },
     forInput: { type: 'boolean', description: '为可见视口截图附上坐标输入凭据。' },
     ...INPUT_PROPERTIES,
@@ -548,8 +548,8 @@ async function runAction(args, context = {}) {
         const { data, ...frame } = await page.captureInputFrame(tab.id)
         return { text: JSON.stringify({ success: true, page: await pageInfo(tab.id), frame }), images: [{ data, mimeType: 'image/jpeg' }] }
       }
-      const data = await page.screenshot(await chrome.tabs.get(tab.id), { fullPage: args.fullPage === true })
-      return { text: JSON.stringify({ success: true, page: await pageInfo(tab.id) }), images: [{ data, mimeType: 'image/jpeg' }] }
+      const { data, note } = await page.screenshot(await chrome.tabs.get(tab.id), { fullPage: args.fullPage === true })
+      return { text: JSON.stringify({ success: true, page: await pageInfo(tab.id), ...(note ? { note } : {}) }), images: [{ data, mimeType: 'image/jpeg' }] }
     }
     if (action === 'flow') return runFlow(session, args, context)
     if (action === 'evaluate') {

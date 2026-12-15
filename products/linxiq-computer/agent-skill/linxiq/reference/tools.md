@@ -36,7 +36,7 @@ from the MCP server are authoritative; this page is a reminder.
 | `open` | `url` → snapshot with refs (`@e1`), once the page can be used (pictures may still be loading) |
 | `snapshot` | — ; a long page stops after 600 lines and says which `offset` lists the next part; `ref` lists one region |
 | `text` | — ; at most `maxChars` (20000): a longer page answers `truncated` with `nextOffset`, read on with `offset`. `tabId` reads another tab without switching |
-| `screenshot` | — ; `ref`: one element; `marks: true`: every visible control boxed with its ref; `fullPage`; `forInput` (then `click` with `captureId` and `point`) |
+| `screenshot` | — ; `ref`: one element; `marks: true`: every visible control boxed with its ref; `fullPage`: the whole page, also one that scrolls in a box of its own (at most 16000 pixels high; a `note` says what is left out); `forInput` (then `click` with `captureId` and `point`) |
 | `click` | `ref` or `target`; `clickCount: 2` double-clicks, `button: "right"` opens the page's own menu |
 | `fill` / `type` | `ref` or `target`, `text` (type appends); `perKey: true` types key by key, for fields that check every character |
 | `evaluate` | `code` (the body of an async function; `return` gives the result), `world: "isolated"` (default) or `"page"` (Agent browsers only), `timeoutMs` (≤ 30000). In the person's own browser it runs in a world of its own (reads and changes the page's document, not the page's scripts); your first script on each site waits for the person (an email brings them to the web, where they allow it signed in); they can revoke it on that computer's 浏览器管理 page, and the next script there waits for them again. For what the actions cannot do: a table read as data, a computation on the page |
@@ -74,8 +74,8 @@ what went wrong in the page meanwhile: look there first when a click seems to do
 `pace` (on any input action, or on a whole `steps` call): `human` moves, clicks, types and scrolls as a person does
 (a pointer path, a held press, a typing rhythm, Chinese through an input method, the wheel), so sites watching for
 bots take it for the person; `fast` is instant. Unset, it is `fast` on this computer and the local network and `human`
-everywhere else. A human click takes about a second and typing about five characters a second: set `fast` for a site
-you know does not watch (an internal tool, a page you made) when speed matters; leave it on sites with accounts the
+everywhere else. A human click takes about a second and a fill a few seconds at most, whatever its length (short texts
+are typed, longer ones pasted; only `perKey` types on, about five characters a second): set `fast` for a site you know does not watch (an internal tool, a page you made) when speed matters; leave it on sites with accounts the
 person cares about (social, shopping, banking).
 
 ## link_browser_profiles
