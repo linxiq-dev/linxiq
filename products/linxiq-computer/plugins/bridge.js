@@ -29,7 +29,9 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
     if (req.kind === 'disconnect') { permits = false; return serial(stop) }
     if (!/^[0-9a-f]{64}$/.test(req.scope)) throw Error('无效的插件身份')
     if (typeof req.deviceId === 'string' && req.deviceId) hostDeviceId = req.deviceId
-    const directory = join(home, 'plugins', req.scope)
+    const shortDir = join(home, 'plugins', req.scope.slice(0, 20))
+    const legacyDir = join(home, 'plugins', req.scope)
+    const directory = existsSync(legacyDir) && !existsSync(shortDir) ? legacyDir : shortDir
     const active = await serial(async () => {
       if (scope && scope !== req.scope) await stop()
       expires = now() + 16_000
