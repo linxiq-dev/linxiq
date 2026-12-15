@@ -595,9 +595,10 @@ const BROWSER_SCREEN = /^browser:([a-z0-9-]{1,48})\/([A-Za-z0-9_.-]{1,64})$/
 /** How long to wait for a browser's tool call: two minutes, or its own wait plus a margin. */
 function browserCallMs(message) {
   const args = message?.params?.arguments ?? {}
-  if (args.action === 'fill' && typeof args.text === 'object') return 360_000
+  // Waits for the person (a payment or the first use of a vault item: up to ten minutes) and fills.
+  if (args.action === 'fill' && typeof args.text === 'object') return 660_000
   if (args.action === 'handoff') return 630_000
-  if (args.action === 'signin') return 250_000
+  if (args.action === 'signin') return 660_000
   const own = Math.max(Number(args.timeoutMs) || 0, Number(args.waitMs) || 0)
   return Math.min(10 * 60_000, Math.max(120_000, own + 30_000))
 }
@@ -1605,19 +1606,12 @@ async function start() {
   const devicePolicy = createDevicePolicy({ home, server: () => runtime && settings.server ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   /** The web's 权限 page, where the person answers, in their browser (once a minute at most: several asked at once). */
-  let approvalsShownAt = 0
   const approvalsUrl = id => { const base = remoteServer(); return base ? `${new URL(base).origin}/app/access${id ? `?confirm=${encodeURIComponent(id)}` : ''}` : undefined }
   const openApprovals = id => { const url = approvalsUrl(id); if (url && !LAB) openInBrowser(url); return url }
-  // The person allows it in a browser, signed in to linxiq (the only way since 2026-12-14): the email brings them
-  // there, and this computer opens that page too.
-  const askHere = ({ title, id, emailed }) => {
-    if (Date.now() - approvalsShownAt < 60_000) return
-    approvalsShownAt = Date.now()
-    showNotification('灵栖：有一项等你确认', `${title} · ${emailed ? '确认链接也发到了你的邮箱。' : ''}在浏览器里登录灵栖，在「权限」页同意或拒绝`)
-    openApprovals(id)
-  }
+  // The person allows it in a browser, signed in to linxiq (the only way since 2026-12-14), and hears of it by email
+  // only: no notification here (this computer is often not where they are), no browser opened on it.
   const confirmStep = createConfirm({ server: () => runtime && settings.server ? remoteServer() : undefined,
-    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), here: askHere, log: line => console.log(line) })
+    token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   control.devicePolicy = devicePolicy
   control.confirmStep = confirmStep
   // The account's notices on this screen (notices.js): a new device signed in, a step waiting for the person.
@@ -3759,8 +3753,8 @@ else if (command === 'mcp') {
       conventions: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 })),
       // The 做法库 on a computer of the account (link.flows): read it, propose a flow, remember a site.
       flows: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.flows', params, undefined, { timeoutMs: 30_000 })),
-      // Secrets of the vault on a computer of the account (link.secrets): the first use waits for the person (up to 3 minutes).
-      secrets: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.secrets', params, undefined, { timeoutMs: params?.action === 'list' ? 30_000 : 300_000 })),
+      // Secrets of the vault on a computer of the account (link.secrets): the first use waits for the person (up to 10 minutes).
+      secrets: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.secrets', params, undefined, { timeoutMs: params?.action === 'list' ? 30_000 : 660_000 })),
       proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
       // SSH public keys on a computer of the account (link.ssh), and asking the person here to deploy one (null when no
       // linxiq runs here: the person deploys it in linxiq's 部署公钥 elsewhere).

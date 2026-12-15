@@ -65,7 +65,7 @@ const BROWSER_FALLBACK = { name: 'browser', description: 'Operate this browser t
   inputSchema: { type: 'object', properties: { session: { type: 'string' }, action: { type: 'string' }, url: { type: 'string' } }, required: ['session', 'action'] } }
 const CONVENTIONS = `${PREFIX}conventions`
 const CONVENTIONS_TOOL = { name: CONVENTIONS,
-  description: 'The account notebook of this linxiq account (账号记事本, which the usage conventions 使用约定 are part of): what the person wants all their AIs to know — general preferences, which computer or browser to use for which task, what each computer is for, and their servers (address, port, user name, what each is for: use them with your own ssh; the notebook never holds a password or key). link_devices shows the main entries; read gives all, with IDs and the proposals waiting. Follow them; what your user says now goes first, and then propose updating the entry. propose suggests a change (add: scope and text; edit: id and the new text; remove: id) when your user states a habit or preference (以后…都…) or asks you to note something (a server, for example), with reason; the person is asked at once on their account and allows it on the web (the 权限 page opens in their browser) — it takes effect only then. Never put passwords, codes, keys or card numbers in it. scope: general (preferences), task (which task goes where), server (one server per entry), computer:<computer>, browser:<computer>/<browser>.',
+  description: 'The account notebook of this linxiq account (账号记事本, which the usage conventions 使用约定 are part of): what the person wants all their AIs to know — general preferences, which computer or browser to use for which task, what each computer is for, and their servers (address, port, user name, what each is for: use them with your own ssh; the notebook never holds a password or key). link_devices shows the main entries; read gives all, with IDs and the proposals waiting. Follow them; what your user says now goes first, and then propose updating the entry. propose suggests a change (add: scope and text; edit: id and the new text; remove: id) when your user states a habit or preference (以后…都…) or asks you to note something (a server, for example), with reason; the person is asked at once on their account and allows it on the web (an email brings them to the 权限 page) — it takes effect only then. Never put passwords, codes, keys or card numbers in it. scope: general (preferences), task (which task goes where), server (one server per entry), computer:<computer>, browser:<computer>/<browser>.',
   inputSchema: { type: 'object', properties: {
     action: { type: 'string', enum: ['read', 'propose'] },
     scope: { type: 'string', description: 'general | task | server | computer:<computer> | browser:<computer>/<browser>' },
@@ -101,7 +101,7 @@ const FLOWS_TOOL = { name: FLOWS,
     required: ['action'], additionalProperties: false } }
 const SECRETS = `${PREFIX}secrets`
 const SECRETS_TOOL = { name: SECRETS,
-  description: 'The secrets in the account\'s vault (API keys, tokens, database passwords the person put in linxiq\'s 保险箱 page): use one without getting it — you never see its value, and never ask your user for one (tell them to add it on the 保险箱 page). list gives them (name, kind, the hosts each may be sent to, whether it may go into commands) from a computer where the vault is open. request makes an HTTP request from that computer with the secret put in where you write {{secret}} (in a header value or the body, not the address), only to its hosts and over https; you get the status, a few headers and the body, with the secret masked. run runs a command there with secrets in its environment ({ "OPENAI_API_KEY": "openai" }), only for secrets the person allowed in commands, where commands are switched on; the output has them masked. The first use of each secret by you waits for the person to allow it on the web (the 权限 page opens in their browser, up to 3 minutes); after that it goes at once until they take it back.',
+  description: 'The secrets in the account\'s vault (API keys, tokens, database passwords the person put in linxiq\'s 保险箱 page): use one without getting it — you never see its value, and never ask your user for one (tell them to add it on the 保险箱 page). list gives them (name, kind, the hosts each may be sent to, whether it may go into commands) from a computer where the vault is open. request makes an HTTP request from that computer with the secret put in where you write {{secret}} (in a header value or the body, not the address), only to its hosts and over https; you get the status, a few headers and the body, with the secret masked. run runs a command there with secrets in its environment ({ "OPENAI_API_KEY": "openai" }), only for secrets the person allowed in commands, where commands are switched on; the output has them masked. The first use of each secret by you waits for the person to allow it on the web (an email brings them to the 权限 page; up to 10 minutes); after that it goes at once until they take it back.',
   inputSchema: { type: 'object', properties: {
     action: { type: 'string', enum: ['list', 'request', 'run'] },
     device: { type: 'string', description: 'The computer to use it on (one where the vault is open; link_devices says which); default: yours, or one that has it open' },
@@ -631,7 +631,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       }
       await controller.flows(source.deviceId, { action: 'propose', change, reason, by: assistant ?? 'Agent' })
       catalog.at = 0
-      return { content: [{ type: 'text', text: 'Proposed: the person is asked on their account (the web\'s 权限 page opens in their browser), shown each step; it is in the library once they allow it there. Tell your user.' }] }
+      return { content: [{ type: 'text', text: 'Proposed: the person is asked on their account (an email brings them to the web\'s 权限 page), shown each step; it is in the library once they allow it there. Tell your user.' }] }
     }
     const { doc, device: from } = await controller.flows(source.deviceId, { action: 'get' })
     const live = Object.values(doc?.flows ?? {}).filter(entry => !entry.deleted)
@@ -790,7 +790,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       }
       catalog.at = 0
       const textOut = reply?.outcome === 'approved' ? `The person approved it; the entry is in effect: ${reply.entry?.scope}: ${reply.entry?.text}`
-        : `Proposed; the person is asked on their account (the web's 权限 page opens in their browser) and it takes effect once they allow it there. Tell your user.`
+        : `Proposed; the person is asked on their account (an email brings them to the web's 权限 page) and it takes effect once they allow it there. Tell your user.`
       return { content: [{ type: 'text', text: textOut }] }
     }
     if (name === BROWSER_PROFILES && controller.browserProfiles) {
@@ -907,8 +907,8 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       // A browser: the pace the site memory wants (when the call names none); what it did, for link_flows draft.
       let stateBefore
       if (toolName === 'browser' && target.browser) {
-        if (rest.action === 'signin' || rest.action === 'handoff') rest = { ...rest, session: rest.session ?? 'signin', timeoutMs: rest.action === 'handoff' ? 630_000 : 250_000 }
-        if (rest.action === 'fill' && typeof rest.text === 'object') rest = { ...rest, timeoutMs: 360_000 }
+        if (rest.action === 'signin' || rest.action === 'handoff') rest = { ...rest, session: rest.session ?? 'signin', timeoutMs: rest.action === 'handoff' ? 630_000 : 660_000 }
+        if (rest.action === 'fill' && typeof rest.text === 'object') rest = { ...rest, timeoutMs: 660_000 }
         rest = await paceForCall(target, rest)
         const known = typeof rest.session === 'string' ? sessions.get(`${target.deviceId}/${target.browser}/${rest.session}`) : undefined
         stateBefore = { refs: new Map(known?.refs ?? []) }

@@ -20,7 +20,7 @@ import { FLOW_CONTROLS } from './flow-controls.js'
 export const FLOW_ACTIONS = ['open', 'click', 'fill', 'form', 'type', 'press', 'hover', 'check', 'uncheck', 'select', 'scroll', 'wait', 'text', 'value', 'back', 'forward', 'reload', 'focus', 'drag', 'person', 'script', ...FLOW_CONTROLS]
 export const FLOW_LIMITS = { name: 80, description: 500, guide: 4000, sites: 10, params: 20, steps: 40, note: 200, text: 2000, label: 200, bytes: 24576 }
 export const EXPECT_MS = 5_000
-export const FLOW_CONFIRM_MS = 180_000
+export const FLOW_CONFIRM_MS = 600_000
 const TARGETED = new Set(['click', 'fill', 'type', 'hover', 'check', 'uncheck', 'select', 'focus', 'drag', 'value'])
 const PARAM = /^[A-Za-z][A-Za-z0-9_]{0,31}$/
 const PLACEHOLDER = /\{\{\s*([A-Za-z][A-Za-z0-9_]{0,31})\s*\}\}/g

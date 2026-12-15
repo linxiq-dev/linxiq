@@ -25,7 +25,7 @@ export async function authorizeVaultFill({ reference, document, secrets, confirm
       const { total, summary } = document.checkout ?? {}
       if (!/^[A-Z]{3} [0-9]{1,12}(?:\.[0-9]{1,3})?$/.test(total ?? '') ||
         typeof summary !== 'string' || !summary.trim() || summary.length > 200) throw denied('请指定页面上的订单摘要、金额及币种')
-      const approved = await confirm({ kind: 'payment', title: '确认付款或敏感信息代填', signal, waitMs: 300_000,
+      const approved = await confirm({ kind: 'payment', title: '确认付款或敏感信息代填', signal, waitMs: 600_000,
         details: [`网站：${top.origin}`, `订单：${summary}`, `金额：${total}`, `保险箱：${item.name}`, `Agent：${agent}`, `电脑：${device}`, '仅限这一次'] })
       if (!approved?.allowed) throw denied('本人没有同意')
     } else if (!await secrets.granted(item.id, scope)) {

@@ -5,14 +5,14 @@
  *
  *   account  POST /api/v1/device/confirmations: the web's 权限 page shows it with 同意 / 拒绝 (linxiq-remote
  *            confirmations.ts); this computer waits for the answer
- *   here     `here({ kind, title, details })` once it is asked: this computer tells its person (a notification, and the
- *            web's 权限 page opened in their browser)
+ *   here     `here({ kind, title, details })` once it is asked (optional; linxiq tells its person by email only, since
+ *            2026-12-14: the Server sends the link)
  *
- * Three minutes by default (`waitMs` for a step that can wait longer, as the Server keeps it); no answer refuses the
+ * Ten minutes by default (an email may take a while) (`waitMs` for a step that can wait longer, as the Server keeps it); no answer refuses the
  * step. `asked`: one asked before (`onAsked(id)` gave it), waited for again (after a restart); gone from the Server
  * (it restarted, or the wait ran out), it throws GONE. Without the Server it cannot be asked: refused at once.
  */
-const WAIT_MS = 180_000
+const WAIT_MS = 600_000
 const failure = (message, code, extra = {}) => Object.assign(new Error(message), { code, ...extra })
 
 /**

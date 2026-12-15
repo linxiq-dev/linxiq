@@ -70,7 +70,7 @@ test('link_conventions reads them all and proposes a change: to the linxiq here 
   assert.match(read, /^账号记事本 from TOWER-PC \(1\):\n- \[a1\] general: 付款、发布、删除前先问我\nWaiting for the person:\n- \(add\) task: 渲染 → 26 主机 — Codex$/)
   // No linxiq here: the proposal goes to the computer the conventions come from, and waits for the person.
   let reply = (await request('tools/call', { name: 'link_conventions', arguments: { action: 'propose', scope: 'task', text: 'X 的查询 → TOWER-PC/Edge', reason: '用户说的' } })).result
-  assert.match(reply.content[0].text, /^Proposed; the person is asked on their account \(the web's 权限 page opens in their browser\)/)
+  assert.match(reply.content[0].text, /^Proposed; the person is asked on their account \(an email brings them to the web's 权限 page\)/)
   assert.deepEqual(calls.conventions.at(-1), { deviceId: 'home-id', params: { action: 'propose', change: { kind: 'add', scope: 'task', text: 'X 的查询 → TOWER-PC/Edge' }, reason: '用户说的', by: 'Codex' } })
   // The linxiq here takes it (and asks the person on the account at once); one already allowed is in effect.
   controller.proposeHere = async asked => { calls.here.push(asked); return { outcome: 'approved', entry: { scope: 'general', text: '发消息前也先问我' } } }

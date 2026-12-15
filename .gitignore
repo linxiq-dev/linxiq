@@ -75,6 +75,7 @@ coverage/
 /core/sdk/remote-client-core/src/index.ts
 /core/sdk/remote-client-core/tsconfig.json
 /core/sdk/remote-controller/index.js
+/core/sdk/remote-controller/timeouts.js
 /core/sdk/remote-crypto/LICENSE.upstream
 /core/sdk/remote-crypto/package.json
 /core/sdk/remote-crypto/src/index.ts

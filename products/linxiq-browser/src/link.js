@@ -146,7 +146,7 @@ function resolveVault(ws, id, request) {
       if (value?.answer) resolve(value.answer)
       else reject(new Error(value?.error ?? '保险箱代填已取消'))
     }
-    const timer = setTimeout(finish, 330_000)
+    const timer = setTimeout(finish, 630_000)
     if (socket !== ws || flowRuns.get(id)?.signal.aborted || vaultChecks.has(id)) {
       clearTimeout(timer)
       reject(new Error('保险箱代填已取消'))
