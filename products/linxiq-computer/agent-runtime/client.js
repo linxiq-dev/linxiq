@@ -4,7 +4,6 @@
  *
  *   limit      how far an Agent run here may go on its own at most (settings.agentRuntime.limit, the access levels of
  *              catalog.js; 'edit' until the person sets another)
- *   depth      an Agent run by linxiq may have others run, and those none further (MAX_DEPTH)
  *   approvals  a step an Agent asks about is the person's to allow: asked on the account, by email, like every step held
  *              for them (confirm.js). A commander can refuse it, never allow it: `person` never comes from a request
  */
@@ -14,7 +13,6 @@ import { ACCESS, accessWithin } from './catalog.js'
 import { failure } from './connection.js'
 import { askKeeper } from './pipe.js'
 
-export const MAX_DEPTH = 2
 const ACTIONS = new Set(['agents', 'sessions', 'start', 'send', 'read', 'wait', 'stop', 'close', 'answer'])
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -82,15 +80,13 @@ export function createAgentRuntime({ home, keeperFile, version, limit = () => un
   }
 
   return {
-    async handle({ action, person, depth, ...params } = {}, signal) {
+    async handle({ action, person, ...params } = {}, signal) {
       if (!ACTIONS.has(action)) throw failure(`Unknown action ${String(action).slice(0, 40)}`, 'INVALID')
       if (action === 'start') {
         const most = ACCESS[limit()] ? limit() : 'edit'
         params.access ??= accessWithin('edit', most) ? 'edit' : most
         if (!ACCESS[params.access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
         if (!accessWithin(params.access, most)) throw failure(`On this computer an Agent run by linxiq may have at most "${most}" (${ACCESS[most].name}); the person can change it`, 'ACCESS_LIMIT')
-        params.depth = (Number.isInteger(depth) && depth > 0 ? depth : 0) + 1
-        if (params.depth > MAX_DEPTH) throw failure('An Agent run by linxiq can have others run, and those none further: do this part yourself', 'TOO_DEEP')
       }
       const result = await call(action, params, signal)
       if (action === 'start' || action === 'send') watch()

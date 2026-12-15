@@ -7,6 +7,7 @@
  *
  * A session not used for a while lets its process go and takes the conversation up again with the next message.
  */
+import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { extname, isAbsolute, join } from 'node:path'
@@ -18,6 +19,8 @@ import { AgentSession } from './session.js'
 import { transcript, transcriptText } from './transcript.js'
 
 const MAX_BUSY = 8
+/** An Agent run by linxiq may have others run, and those none further. */
+export const MAX_DEPTH = 2
 const PARK_MS = 15 * 60_000
 const KEEP_MS = 30 * 24 * 60 * 60_000
 const MAX_TEXT = 200_000
@@ -27,6 +30,18 @@ const IMAGES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg
 const REQUIRED = { start: ['agent', 'task'], send: ['session', 'text'], read: ['session'], wait: ['session'], stop: ['session'], close: ['session'], answer: ['session', 'ask'] }
 
 const waitMs = value => Math.max(0, Math.min(MAX_WAIT, Number(value) || 0))
+
+/** A process and those it was started by, nearest first. An Agent does not hand its variables on to its tools (Codex). */
+function ancestors(pid) {
+  if (!Number.isInteger(pid) || pid <= 1 || process.platform === 'win32') return Promise.resolve([])
+  return new Promise(resolve => execFile('/bin/ps', ['-axo', 'pid=,ppid='], { maxBuffer: 4 * 1024 * 1024 }, (error, stdout) => {
+    if (error) return resolve([])
+    const parent = new Map(stdout.trim().split('\n').map(line => line.trim().split(/\s+/).map(Number)))
+    const line = []
+    for (let at = pid; at > 1 && !line.includes(at); at = parent.get(at) ?? 0) line.push(at)
+    resolve(line)
+  }))
+}
 
 function imageBlocks(paths = []) {
   if (!Array.isArray(paths) || paths.length > 8) throw failure('images: up to 8 file paths', 'INVALID')
@@ -65,7 +80,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       async launch() {
         // Where it is now: it may have been updated or moved since the session began.
         const current = await agentOf(record.agent)
-        const env = { ...await environment(), LINXIQ_AGENT_DEPTH: String(record.depth ?? 1) }
+        const env = await environment()
         if (!current.adapter) return { command: current.command, args: current.args, env }
         return { command: process.execPath, args: [await adapter(current.adapter)], env: { ...env, [current.commandEnv]: current.command } }
       } })
@@ -121,15 +136,20 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       } finally { void link.stop() }
     },
 
-    async start({ agent: id, cwd, task, title, access = 'edit', model, effort, resume, images, by, depth }) {
+    async start({ agent: id, cwd, task, title, access = 'edit', model, effort, resume, images, by, caller }) {
       const agent = await agentOf(id)
       if (!ACCESS[access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
       if (typeof cwd !== 'string' || !isAbsolute(cwd) || !existsSync(cwd) || !statSync(cwd).isDirectory()) throw failure(`Not a folder on this computer: ${cwd}`, 'INVALID')
       if (resume && [...sessions.values()].some(item => item.record.nativeId === resume && item.record.state !== 'closed')) throw failure('This conversation is already one of the sessions here: send to it', 'INVALID')
+      // Who asks may be at work here itself: the process it calls from descends from its Agent's.
+      const line = await ancestors(caller)
+      const commander = [...sessions.values()].find(item => item.link && line.includes(item.link.pid))
+      const depth = (commander?.record.depth ?? 0) + 1
+      if (depth > MAX_DEPTH) throw failure('An Agent run by linxiq can have others run, and those none further: do this part yourself', 'TOO_DEEP')
       room()
       const blocks = imageBlocks(images)
       const at = now()
-      const session = keep({ id: randomBytes(4).toString('hex'), agent: id, cwd: realpathSync(cwd), access, by, depth, createdAt: at, updatedAt: at, state: 'idle',
+      const session = keep({ id: randomBytes(4).toString('hex'), agent: id, cwd: realpathSync(cwd), access, by, depth, ...(commander ? { parent: commander.id } : {}), createdAt: at, updatedAt: at, state: 'idle',
         ...(title ? { title: String(title).slice(0, 80) } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(resume ? { nativeId: resume } : {}) }, agent)
       await session.send(task, { images: blocks })
       return { session: session.info() }

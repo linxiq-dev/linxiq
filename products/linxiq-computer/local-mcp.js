@@ -749,7 +749,7 @@ export function serveLocalMcp({ controller, version, preview, jev, openJevSettin
       toolsChanged()
       return { content: [{ type: 'text', text: `${text}${conventionsText}${flowsText}${jev ? `\n${jevLine()}` : ''}` }] }
     }
-    if (name === AGENT_TOOL.name && controller.agents) return commandAgent(args, { request: controller.agents, by: agentId, depth: controller.agentDepth, signal })
+    if (name === AGENT_TOOL.name && controller.agents) return commandAgent(args, { request: controller.agents, by: agentId, caller: controller.agentCaller, signal })
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
     if (name === SSH && controller.ssh) {
       const { action, device, host, port, user, name: alias, reason } = args

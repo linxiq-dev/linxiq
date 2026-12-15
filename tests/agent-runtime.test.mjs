@@ -22,6 +22,8 @@ import { serveLocalMcp } from '../products/linxiq-computer/local-mcp.js'
 const FAKE = fileURLToPath(new URL('./fake-acp-agent.mjs', import.meta.url))
 const folder = t => { const dir = mkdtempSync(join(tmpdir(), 'lxa-')); t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })); return dir }
 
+const posix = { skip: process.platform === 'win32' && 'the fake Agent is a script' }
+
 function keeper(t, { steer = 'method', home = folder(t), ...options } = {}) {
   const made = createKeeper({ home, version: 'test', environment: async () => ({ PATH: process.env.PATH, FAKE_STEER: steer, FAKE_STORE: home }), adapter: async () => assert.fail('no adapter wanted'),
     agents: () => [{ id: 'fake', name: 'Fake', command: process.execPath, args: [FAKE], steers: steer === 'prompt' ? [1, 5, 0] : undefined, modes: { edit: 'accept-edits' } }], ...options })
@@ -47,7 +49,7 @@ test('a session: the Agent starts with the mode and model wanted, works, and its
   assert.equal(text, '[任务] tools please\nLet me look.\n[工具] ✓ Read notes.txt\nIt says hello.\n[结束] end_turn')
   assert.equal((await ask('read', { session: info.id, since: next })).text, '')
   await ask('send', { session: info.id, text: 'env' })
-  assert.equal((await done(ask, info.id)).last.reply, 'depth 1 mode accept-edits model large')
+  assert.match((await done(ask, info.id)).last.reply, /mode accept-edits model large$/)
   const raw = await ask('read', { session: info.id, raw: true })
   assert.ok(raw.entries.some(entry => entry.from === 'agent' && entry.method === 'session/update'), 'the protocol as it came')
   assert.deepEqual(raw.entries.map(entry => entry.seq), raw.entries.map((_, i) => i + 1))
@@ -192,6 +194,19 @@ test('an idle session lets its process go', async t => {
   assert.equal((await done(ask, id)).last.reply, 'say hello')
 })
 
+test('an Agent at work here may have others run, and those none further: known by the process that asks', posix, async t => {
+  const { ask, home } = keeper(t)
+  const pidOf = async id => Number(/pid (\d+)/.exec((await done(ask, id)).last.reply)[1])
+  const first = await start(ask, home, 'env', { caller: process.pid })
+  const second = await start(ask, home, 'env', { caller: await pidOf(first.id) })
+  const depth = id => JSON.parse(readFileSync(join(home, 'agent-sessions', id, 'session.json'), 'utf8'))
+  assert.deepEqual([depth(first.id).depth, depth(second.id).depth, depth(second.id).parent], [1, 2, first.id])
+  await assert.rejects(start(ask, home, 'env', { caller: await pidOf(second.id) }), { code: 'TOO_DEEP' })
+  // What an Agent starts (its linxiq tools, a command) asks as that Agent.
+  const third = await start(ask, home, 'tool')
+  assert.equal(depth((await start(ask, home, 'env', { caller: await pidOf(third.id) })).id).parent, third.id)
+})
+
 test('the same request again does nothing new; wrong ones are told why', async t => {
   const { ask, home } = keeper(t)
   const [one, two] = await Promise.all([start(ask, home, 'say hi', { requestId: 'r1' }), start(ask, home, 'say hi', { requestId: 'r1' })])
@@ -228,7 +243,6 @@ function runtime(t, options = {}) {
   t.after(async () => { made.close(); await askKeeper(home, 'quit').catch(() => {}); await delay(100); for (const pid of pids) try { process.kill(pid, 'SIGKILL') } catch { /* gone */ } })
   return { home, runtime: made, call: params => made.handle(params) }
 }
-const posix = { skip: process.platform === 'win32' && 'the fake Agent is a script' }
 
 test('linxiq starts the keeper when it is wanted, and the person is asked what only they may allow', posix, async t => {
   const steps = []
@@ -254,7 +268,7 @@ test('linxiq starts the keeper when it is wanted, and the person is asked what o
   assert.equal(info.last.reply, 'Decision: no')
 })
 
-test('this computer\'s limits: how far an Agent may go, and how many stand behind one another', posix, async t => {
+test('this computer\'s limit on how far an Agent may go', posix, async t => {
   let limit
   const { call, home } = runtime(t, { limit: () => limit })
   const begin = more => call({ action: 'start', agent: 'gemini', cwd: home, task: 'env', ...more })
@@ -264,9 +278,6 @@ test('this computer\'s limits: how far an Agent may go, and how many stand behin
   await assert.rejects(begin({ access: 'edit' }), /at most "read"/)
   limit = 'full'
   assert.equal((await begin({ access: 'full' })).session.access, 'full')
-  const { session } = await begin({ depth: 1 })
-  assert.match((await call({ action: 'wait', session: session.id, waitMs: 5000 })).session.last.reply, /^depth 2 /)
-  await assert.rejects(begin({ depth: 2 }), { code: 'TOO_DEEP' })
   await assert.rejects(call({ action: 'quit' }), { code: 'INVALID' })
 })
 
@@ -327,12 +338,12 @@ test('an Agent sees link_agent where linxiq here runs Agents, and commands under
   }
   let next = 1
   const request = (method, params) => new Promise(resolve => { waiting.set(next, resolve); input.write(JSON.stringify({ jsonrpc: '2.0', id: next++, method, params }) + '\n') })
-  serve({ agentDepth: 1, agents: async params => { asked.push(params); return { agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit', session: { id: 'aaaabbbb', agentName: 'Codex', state: 'running', access: 'edit', cwd: '/work', turns: 1, signal: 0, queued: 0, asks: [] } } } })
+  serve({ agentCaller: 4242, agents: async params => { asked.push(params); return { agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit', session: { id: 'aaaabbbb', agentName: 'Codex', state: 'running', access: 'edit', cwd: '/work', turns: 1, signal: 0, queued: 0, asks: [] } } } })
   await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '1' } })
   assert.ok((await request('tools/list', {})).tools.some(tool => tool.name === 'link_agent'))
   assert.match((await request('tools/call', { name: 'link_agent', arguments: { action: 'agents' } })).content[0].text, /codex \(Codex\)\. Access up to "edit"/)
   await request('tools/call', { name: 'link_agent', arguments: { action: 'start', agent: 'codex', cwd: '/work', task: 'look' } })
-  assert.deepEqual(asked[1], { action: 'start', agent: 'codex', cwd: '/work', task: 'look', by: 'claude-code', depth: 1 })
+  assert.deepEqual(asked[1], { action: 'start', agent: 'codex', cwd: '/work', task: 'look', by: 'claude-code', caller: 4242 })
 })
 
 // ── parts ───────────────────────────────────────────────────────────────────────────────────────────────────────────

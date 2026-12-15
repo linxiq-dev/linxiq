@@ -6,10 +6,12 @@
  *   permit strict  the same, and ends its turn when refused (as Codex does)
  *   slow          works until stopped or told something   permit    asks to run a command, and answers what was decided
  *   ask           asks a question with a form             crash     ends its process in the middle
- *   history       answers what it was told before
+ *   history       answers what it was told before         env       answers its process id, mode and model
+ *   tool          starts a program and answers its process id
  *
  * FAKE_STEER: method (_session/steering) | prompt | none. FAKE_STORE: a folder that keeps its conversations.
  */
+import { spawn } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -67,7 +69,8 @@ async function work(sessionId, session, words) {
     const reply = await request('elicitation/create', { mode: 'form', sessionId, message: 'Which colour?', requestedSchema: { type: 'object', properties: { colour: { type: 'string', enum: ['red', 'blue'] } }, required: ['colour'] } })
     await say(sessionId, `Answer: ${reply.action} ${reply.content?.colour ?? ''}`.trim())
   } else if (verb === 'history') await say(sessionId, session.told.slice(0, -1).join(' | '))
-  else if (verb === 'env') await say(sessionId, `depth ${process.env.LINXIQ_AGENT_DEPTH} mode ${session.mode} model ${session.model}`)
+  else if (verb === 'tool') await say(sessionId, `pid ${spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' }).pid}`)
+  else if (verb === 'env') await say(sessionId, `pid ${process.pid} mode ${session.mode} model ${session.model}`)
   else await say(sessionId, rest.join(' ') || words)
   return { stopReason: 'end_turn' }
 }

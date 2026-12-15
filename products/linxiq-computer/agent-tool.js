@@ -61,11 +61,14 @@ export function sessionText(info, { reply = true } = {}) {
   return lines.join('\n')
 }
 
-/** The tool's call. `request(params, signal)` goes to linxiq on this computer; `by` is who commands. */
-export async function commandAgent(args, { request, by, depth, signal }) {
+/**
+ * The tool's call. `request(params, signal)` goes to linxiq on this computer; `by` is who commands, `caller` the process
+ * the commanding Agent started for its linxiq tools (how linxiq knows that it is itself one it runs).
+ */
+export async function commandAgent(args, { request, by, caller, signal }) {
   const { action, wait_ms: waitMs, ...rest } = args ?? {}
   try {
-    const result = await request({ action, ...rest, ...(waitMs !== undefined ? { waitMs } : {}), ...(action === 'start' ? { by, depth } : action === 'answer' ? { by } : {}) }, signal)
+    const result = await request({ action, ...rest, ...(waitMs !== undefined ? { waitMs } : {}), ...(action === 'start' ? { by, caller } : action === 'answer' ? { by } : {}) }, signal)
     if (action === 'agents') return text(result.agents.length ? `Agents on this computer: ${result.agents.map(item => `${item.id} (${item.name})`).join(', ')}. Access up to "${result.limit}".` : 'No Agent linxiq can run is installed on this computer.')
     if (result.history) return text(result.history.length ? result.history.slice(0, 40).map(item => `- ${item.resume} ${item.title ?? ''} (${item.cwd ?? ''}${item.updatedAt ? `, ${item.updatedAt}` : ''})`).join('\n') : 'No earlier conversations.')
     if (result.sessions) return text(result.sessions.length ? result.sessions.slice(0, 40).map(info => sessionText(info, { reply: false })).join('\n\n') : 'No Agent sessions yet.')

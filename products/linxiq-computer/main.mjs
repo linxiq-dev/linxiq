@@ -3234,15 +3234,12 @@ ${AGENT_RUNTIME_USAGE}
                                          Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
   control <method> [<json>]              托盘的控制管道`
 
-/** How many Agents run by linxiq stand between the person and this process (agent-runtime/keeper.js sets it). */
-const agentDepth = () => Number(process.env.LINXIQ_AGENT_DEPTH) || 0
-
 const AGENT_STATES = { missing: '未接入', ours: '已接入', stale: '需要更新', foreign: '有同名的其他条目，没动', manual: '需手动添加', invalid: '配置文件读不出' }
 
 async function agentCommand() {
   const [sub = 'list', target] = positional
   if (AGENT_RUNTIME_COMMANDS.includes(sub)) {
-    try { process.exitCode = await runAgentRuntimeCli({ args: process.argv.slice(3), call: params => pipeCall('agentRuntime', { ...params, depth: agentDepth() }) }) }
+    try { process.exitCode = await runAgentRuntimeCli({ args: process.argv.slice(3), call: params => pipeCall('agentRuntime', { ...params, caller: process.pid }) }) }
     catch (error) { fail(error.code === 'LINXIQ_HERE_GONE' ? '灵栖没有在这台电脑上运行，先启动它（linxiq start）' : error.message) }
     return
   }
@@ -3779,7 +3776,7 @@ else if (command === 'mcp') {
       sshDeployHere: params => requestControl('sshDeployRequest', params, baseHome, 200_000),
       // Feedback to the linxiq team (feedback-tool.js), sent and read as this Agent.
       // Other Agents on this computer, run by linxiq here (agent-tool.js).
-      ...(local?.agentRuntime ? { agents: (params, signal) => pipeCall('agentRuntime', params, signal), agentDepth: agentDepth() } : {}),
+      ...(local?.agentRuntime ? { agents: (params, signal) => pipeCall('agentRuntime', params, signal), agentCaller: process.pid } : {}),
       feedback: healed((link, method, path, body) => link.shared ? link.server(method, path, body) : serverRequest(link, method, path, body)),
       // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.
       here: async () => { const found = await hereComputer(await ownLink()); keepHere(); return found },
