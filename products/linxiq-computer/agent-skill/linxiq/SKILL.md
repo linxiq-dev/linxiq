@@ -38,7 +38,7 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
    `link_devices` with `email`: the link to allow the sign-in is mailed there ("灵栖：确认登录"); they open it, sign in
    to linxiq in the browser, check the code and click 允许, then you call `link_devices` again. Without an email the answer carries a sign-in link
    and a code: give both exactly as they are; they open the link in any browser (a phone works too), sign in, check
-   the code and click 允许. Signing linxiq in on this computer (the tray icon → 登录灵栖) works too. Never ask for
+   the code and click 允许. Signing linxiq in on this computer (the tray icon → 登录灵栖; on Linux `linxiq login --auth url` in a terminal) works too. Never ask for
    their password, and never type one.
 
 ## Which tool
@@ -48,7 +48,7 @@ through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you 
 | A web page, a site with their sign-in | `link_browser` (device `<computer>/<browser>`) | Faster and quieter than the desktop. Keep one `session` name per task; `open`, then act by `target` (role and label) or `ref`; several actions in one `steps` call. Answers on the same page list only what changed. |
 | A site under an account apart from the person's own | `link_browser` on an Agent browser (`<computer>/Agent·<name>`) | See "Agent browsers" below. |
 | A desktop app, a dialog, the file picker | `link_computer` | `list_windows` → `get_window_state {pid, window_id, query}` → `run_steps` with `element_token`s. |
-| A command, a script, logs | `link_command` | Only when the owner switched commands on for that computer. |
+| A command, a script, logs | `link_command` | Only when the owner switched commands on for that computer: in linxiq's window there, 设置 → 本机接入 → 允许终端; on Linux, which has no window or tray, the person runs `linxiq control switches '{"exec":true}'` in its terminal (`sudo linxiq-host control switches …` on a server). |
 | Files | `link_files` | Read, write, list, move; same switch as above. |
 | Publish an app you run there as an https address | `link_services` | `publish {name, url: http://127.0.0.1:<port>}` (an MCP server that speaks only stdio: `{name, command}`); only the account opens it. Device `"here"` is the computer you run on: a cloud sandbox or Linux server without linxiq is added and started for you (do not install linxiq there yourself). Sharing it, or a LAN address, is the person's. |
 | Show something, ask a choice | `show_card` | Task cards on the target's screen (`catalog: true` first). |
@@ -76,7 +76,7 @@ Several run at once, and each Agent works in a window of its own there.
 - `link_browser_profiles {device: <computer>, action: "list"}` shows them. Create one (`action: "create", name`) only
   when your user wants a browser or account apart from theirs; name it for its purpose.
 - Its first sign-in is the person's: `link_browser` `handoff` with what to sign in to. Never ask for a password or code.
-- Only the person removes an Agent browser (linxiq tray, 浏览器管理): its sign-ins go with it.
+- Only the person removes an Agent browser (linxiq on that computer, 设置 → 浏览器管理): its sign-ins go with it.
 
 On every call, `task` says in one short sentence what you are doing; it is shown on the controlled screen. Put the
 same `conversation: { id, title, goal }` on the calls of one conversation, and `plannedApps` once.

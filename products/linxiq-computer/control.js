@@ -464,7 +464,7 @@ export class OwnerControl {
     }
     if (method === 'switches') {
       // Agents on the sign-in screen and UAC prompts: on only through the tray's UAC-confirmed step, off from here.
-      if (params.secureDesktop === true) throw new Error('Allowing Agents on the sign-in screen and UAC prompts needs an administrator: turn it on from the tray, which asks Windows to confirm')
+      if (params.secureDesktop === true) throw new Error('Allowing Agents on the sign-in screen and UAC prompts needs an administrator: turn it on in linxiq (设置 → 本机接入 → 允许 AI 操作登录界面和 UAC 提示), which asks Windows to confirm')
       const computer = this.settings.connectors?.computer
       const patch = Object.fromEntries(['exec', 'files'].filter(key => typeof params[key] === 'boolean' && params[key] !== computer?.[key])
         .map(key => [key, params[key]]))

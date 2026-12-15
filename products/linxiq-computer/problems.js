@@ -15,6 +15,7 @@
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { managedDeviceDrivers } from './computer/drivers.js'
+import { linxiqCommand } from './where-to.js'
 
 export const PROBLEMS = Object.freeze({
   'screen-recording': { text: '没有允许灵栖录制屏幕，远程画面打不开', fix: '在这台 Mac 上打开“系统设置 → 隐私与安全性 → 屏幕录制”，允许“灵栖”' },
@@ -39,7 +40,8 @@ export const CAPTURE_REFUSED = /declined TCC|TCCs?\b|not authorized to capture|s
 const REPORT_MS = 60_000
 const DRIVER_CHECK_MS = 5_000
 
-export function createProblems({ platform = process.platform, driverInstalled = () => !!(process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop), now = Date.now, running, installed = () => undefined } = {}) {
+/** `desktop`: there is one to operate (a Linux server has none, and needs no driver for it). */
+export function createProblems({ platform = process.platform, desktop = platform !== 'linux' || !!(process.env.DISPLAY || process.env.WAYLAND_DISPLAY), driverInstalled = () => !!(process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop), now = Date.now, running, installed = () => undefined } = {}) {
   let reported = null // { screen, input, at } from the tray (macOS)
   let refused = false // a capture the system refused, until one works
   let driver = { at: -Infinity, installed: true }
@@ -83,8 +85,8 @@ export function createProblems({ platform = process.platform, driverInstalled = 
           if (input) ids.push('accessibility')
         }
       }
-      if (!driverNow()) ids.push('desktop-driver')
-      return ids.map(id => ({ id, ...PROBLEMS[id] }))
+      if (desktop && !driverNow()) ids.push('desktop-driver')
+      return ids.map(id => ({ id, ...PROBLEMS[id], ...(id === 'desktop-driver' && platform === 'linux' ? { fix: `在这台电脑的终端里运行 ${linxiqCommand()} drivers` } : {}) }))
     },
   }
 }

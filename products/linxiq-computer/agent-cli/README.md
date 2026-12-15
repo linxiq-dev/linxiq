@@ -95,7 +95,7 @@ node products/linxiq-computer/agent-cli/build.mjs     # → .artifacts/linxiq/ag
 
 ## 工具
 
-`link_devices` 列出账号里的灵栖电脑，以及装了扩展的浏览器（`<电脑>/<浏览器>`）。`link_computer`、`link_command`、`link_files`、`link_browser` 的 `device` 参数都填设备名。命令和文件工具要设备主人在那台电脑的灵栖里打开后才能用。工具用法写在 skill 里（`agent-skill/linxiq/SKILL.md`）。
+`link_devices` 列出账号里的灵栖电脑，以及装了扩展的浏览器（`<电脑>/<浏览器>`）。`link_computer`、`link_command`、`link_files`、`link_browser` 的 `device` 参数都填设备名。命令和文件工具要设备主人在那台电脑上打开后才能用：灵栖窗口的 设置 → 本机接入（「允许终端」「允许远程读写文件」）；Linux 上没有灵栖窗口和托盘，在终端运行 `linxiq control switches '{"exec":true,"files":true}'`（用安装脚本装成服务的服务器上是 `sudo linxiq-host control switches …`）。工具用法写在 skill 里（`agent-skill/linxiq/SKILL.md`）。
 
 `link_assist` 用于远程协助别人的电脑，只连一次：
 

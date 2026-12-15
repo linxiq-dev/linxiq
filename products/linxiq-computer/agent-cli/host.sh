@@ -219,4 +219,5 @@ say ''
 say "完成：灵栖 $version 正在运行，开机自启。"
 say '发布本机的网页服务：sudo linxiq-host service publish <名称> --url http://127.0.0.1:<端口>'
 say '查看服务：sudo linxiq-host service list    日志：journalctl -u linxiq'
+say "允许远程执行命令、读写文件（false 是关）：sudo linxiq-host control switches '{\"exec\":true,\"files\":true}'"
 say "升级：会自动进行（定时器 linxiq-update.timer）；想马上升级就再运行一次 curl -fsSL $SERVER/install/host.sh | sudo sh"

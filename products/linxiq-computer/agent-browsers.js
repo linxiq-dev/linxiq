@@ -28,6 +28,7 @@ import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { browserInstalled, extensionFolder, extensionIn, extensionSource, launchBrowser, linkPort, prepareExtension } from './browser-install.js'
 import { agentBrowserName, brandName, browserId } from './browsers.js'
 import { browserNetworkArgs, checkBrowserNetwork } from './browser-network.js'
+import { whereTo } from './where-to.js'
 
 /** Browsers an Agent browser can be (Edge first: it loads the extension by itself). */
 export const AGENT_BRANDS = ['edge', 'chrome']
@@ -219,7 +220,7 @@ export class AgentBrowsers {
   create({ name, brand } = {}) {
     const clean = agentName(name)
     const profiles = this.read()
-    if (profiles.length >= MAX) throw Object.assign(new Error(`This computer already has ${MAX} Agent browsers; the person can remove some in the tray`), { code: 'LIMIT_REACHED' })
+    if (profiles.length >= MAX) throw Object.assign(new Error(`This computer already has ${MAX} Agent browsers; the person can remove some there: ${whereTo('浏览器管理', 'browsers agent remove <名称>')}`), { code: 'LIMIT_REACHED' })
     if (profiles.some(item => item.name.toLowerCase() === clean.toLowerCase())) throw Object.assign(new Error(`This computer already has an Agent browser named ${clean}`), { code: 'ALREADY_EXISTS' })
     if (brand !== undefined && !AGENT_BRANDS.includes(brand)) throw Object.assign(new Error(`An Agent browser is ${AGENT_BRANDS.map(brandName).join(' or ')}`), { code: 'INVALID_ARGUMENT' })
     const chosen = brand ?? AGENT_BRANDS.find(item => this.installed(item))

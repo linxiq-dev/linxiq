@@ -36,6 +36,7 @@ import { importPlaywrightFlow } from './flow-import.js'
 import { exportFlow } from './flow-export.js'
 import { hostStartsFlowBrowser, withFlowStartupTime } from './browser-target.js'
 import { newRequestId } from './link-lost.js'
+import { whereToTurnOnAt } from './where-to.js'
 
 const DISCOVERY_TTL_MS = 30_000
 /** What one link_files read or write request takes (computer/operations.js on the computer). */
@@ -133,7 +134,7 @@ const SSH_TOOL = { name: SSH,
     required: ['action'], additionalProperties: false } }
 const BROWSER_PROFILES = `${PREFIX}browser_profiles`
 const BROWSER_PROFILES_TOOL = { name: BROWSER_PROFILES,
-  description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Each has its own sign-ins (for example a second account of a site) and each Agent works in a window of its own there. list shows them; create makes a new one, named for what it is for (it is not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it. The first sign-in is the person\'s: use link_browser handoff, never ask for a password. Only the person removes an Agent browser (linxiq tray, 浏览器管理), as its sign-ins go with it. Create one only when your user wants a browser or account apart from theirs. devtools (name) gives the Agent browser\'s DevTools address on the computer you run on, for your own Playwright: chromium.connectOverCDP(url); it starts the browser with a debugging port on loopback (restart true when it runs without one: its windows close and open again). Playwright is fast and leaves automation traces that sites watching for bots see: use it on sites that do not watch, link_browser on the rest.',
+  description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Each has its own sign-ins (for example a second account of a site) and each Agent works in a window of its own there. list shows them; create makes a new one, named for what it is for (it is not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it. The first sign-in is the person\'s: use link_browser handoff, never ask for a password. Only the person removes an Agent browser (linxiq on that computer, 设置 → 浏览器管理), as its sign-ins go with it. Create one only when your user wants a browser or account apart from theirs. devtools (name) gives the Agent browser\'s DevTools address on the computer you run on, for your own Playwright: chromium.connectOverCDP(url); it starts the browser with a debugging port on loopback (restart true when it runs without one: its windows close and open again). Playwright is fast and leaves automation traces that sites watching for bots see: use it on sites that do not watch, link_browser on the rest.',
   inputSchema: { type: 'object', properties: {
     device: { type: 'string', description: 'The computer (a name from link_devices)' },
     action: { type: 'string', enum: ['list', 'create', 'devtools'] },
@@ -861,7 +862,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     const target = toolName === 'services' && HERE.has(device.trim().toLowerCase()) && controller.here ? await hereDevice(signal) : await resolveDevice(device)
     await authorizeDevice?.(target.browser ? (catalog.devices.find(d => !d.browser && d.deviceId === target.deviceId) ?? target) : target, signal)
-    // A tool the device does not offer (commands and files are off until its owner switches them on in the tray).
+    // A tool the device does not offer (commands and files are off until its owner switches them on there).
     const known = target.browser ? target : catalog.devices.find(row => row.deviceId === target.deviceId && !row.browser)
     if (toolName === SHOW_CARD && (rest.tree || rest.treePatch || rest.catalog || rest.inspect) && known?.describe && known.describe.taskUiVersion !== 1) {
       throw Error('目标设备尚未开放任务组件树，请更新客户端或使用已注册的旧卡片')
@@ -871,7 +872,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     const offered = known?.describe?.connectors?.flatMap(connector => connector.tools ?? [])
     if (offered?.length && !offered.includes(toolName)) {
-      const off = toolName === 'command' || toolName === 'files' ? ` (its owner has not switched ${toolName === 'command' ? 'commands' : 'files'} on in linxiq on that computer)` : ''
+      const key = { command: 'exec', files: 'files' }[toolName]
+      const off = key ? ` (its owner has not switched ${toolName === 'command' ? 'commands' : 'files'} on there${known.assistGrant || target.browser ? '' : `; your user can, on that computer: ${whereToTurnOnAt(key, known.platform)}`})` : ''
       return { content: [{ type: 'text', text: `${target.name ?? device} does not offer ${toolName}${off}. It offers: ${offered.join(', ')}.` }], isError: true }
     }
     const helping = toolName === 'computer' && rest.action === 'handoff'

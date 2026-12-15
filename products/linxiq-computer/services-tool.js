@@ -14,6 +14,8 @@
  * with linxiq; the Agent never sees it.
  */
 
+import { linxiqCommand, whereToTurnOn } from './where-to.js'
+
 export const SERVICES_TOOL = {
   description: [
     "The web services this computer publishes through linxiq's service workbench: each makes an app running on this computer (127.0.0.1:<port>) an https address that only the account opens (and whoever the person shares it with).",
@@ -79,7 +81,7 @@ export function createServicesTool({ services, access = () => undefined, command
     } else if (action === 'publish') {
       const command = typeof args.command === 'string' && args.command.trim() ? args.command : undefined
       if (command && !commands()) {
-        throw new Error('这台电脑没有打开远程命令，不能经 link_services 发布命令。请本人在灵栖里打开远程命令；或在这台电脑的终端里运行 linxiq service publish <名称> --command "<命令>"。')
+        throw new Error(`这台电脑没有打开远程命令，不能经 link_services 发布命令。请本人在这台电脑上打开：${whereToTurnOn('exec')}；或在它的终端里运行 ${linxiqCommand()} service publish <名称> --command "<命令>"。`)
       }
       result = await workbench.publish({ name: args.name, ...(command ? { command, ...(typeof args.cwd === 'string' ? { cwd: args.cwd } : {}) } : { url: args.url }),
         ...(typeof args.authorization === 'string' ? { authorization: args.authorization } : {}),

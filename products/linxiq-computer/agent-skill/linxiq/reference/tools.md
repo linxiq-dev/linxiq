@@ -83,7 +83,7 @@ person cares about (social, shopping, banking).
 `{ device: <computer>, action: "list" | "create" | "devtools", name?, brand?: "edge" | "chrome", restart? }` — the Agent
 browsers of a computer (sign-ins of their own, a window per Agent). `create` makes one, not started; `link_browser` on
 `<computer>/Agent·<name>` starts it. The person signs in there the first time (`handoff`) and is the only one who removes
-one (tray, 浏览器管理).
+one (linxiq there, 设置 → 浏览器管理).
 
 `devtools` (`name`) gives the Agent browser's DevTools address for your own Playwright, on the computer you run on only
 (a loopback address): `const browser = await chromium.connectOverCDP(url)`, then `browser.contexts()[0]`. It starts the

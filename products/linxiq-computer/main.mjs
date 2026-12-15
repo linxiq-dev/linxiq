@@ -82,6 +82,7 @@ import { createPet } from './pet.js'
 import { playSpeech } from './speech.js'
 import { serveLocalMcp } from './local-mcp.js'
 import { askOver, callDevice, sayingWhy } from './link-lost.js'
+import { whereToTurnOn } from './where-to.js'
 import { OwnerControl, controlPath } from './control.js'
 import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './session-link.js'
 import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/sdk/desktop/spawn.js'
@@ -2400,7 +2401,7 @@ async function start() {
               } catch (error) { secretUses.record({ ...use, ok: false, refused: error.code ?? error.message }); throw error }
             }
             if (action === 'run') {
-              if (settings.connectors?.computer?.exec !== true) throw new RpcError('COMMANDS_OFF', `${settings.name} 没有打开“执行命令”开关`)
+              if (settings.connectors?.computer?.exec !== true) throw new RpcError('COMMANDS_OFF', `${settings.name} 没有打开「执行命令」；本人可以在那台电脑上打开：${whereToTurnOn('exec')}`)
               const pairs = Object.entries(params?.env ?? {})
               if (!pairs.length || pairs.length > 8 || pairs.some(([name]) => !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name))) throw new RpcError('INVALID_ARGUMENT', 'env maps 1–8 variable names to secrets: { "OPENAI_API_KEY": "openai" }')
               const found = await Promise.all(pairs.map(([, name]) => vaultSecrets.find(name)))
@@ -2470,7 +2471,7 @@ async function start() {
         'link.agents': async (params, peer) => {
           ownerAllows(peer)
           if (!agentRuntime) throw new RpcError('AGENTS_UNSUPPORTED', `${settings.name} 上的灵栖不能启动 Agent`)
-          if (settings.connectors?.computer?.exec !== true) throw new RpcError('PERMISSION_DENIED', `${settings.name} 没有打开「执行命令」，不能在那里启动 Agent；本人可以在那台电脑的灵栖托盘里打开`)
+          if (settings.connectors?.computer?.exec !== true) throw new RpcError('PERMISSION_DENIED', `${settings.name} 没有打开「执行命令」，不能在那里启动 Agent；本人可以在那台电脑上打开：${whereToTurnOn('exec')}`)
           const by = control.peerName(peer.deviceId)
           try {
             const result = await agentRuntime.handle({ ...params, by }, peer.signal, { elsewhere: true })
@@ -3286,7 +3287,8 @@ ${AGENT_RUNTIME_USAGE}
           | pause|resume|remove <名称> | protocol <http2|quic|auto>]   --command：只支持 stdio 的 MCP 服务，每个会话在这台电脑上运行一份命令
                                          账号记事本：scope 是 general、task、server、computer:<电脑>、browser:<电脑>/<浏览器>；不记密码和钥匙
                                          Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
-  control <method> [<json>]              托盘的控制管道`
+  control <method> [<json>]              灵栖窗口和托盘用的控制管道；没有窗口的电脑（Linux）用它开关远程命令和文件：
+                                         control switches '{"exec":true,"files":true}'（false 是关）`
 
 const AGENT_STATES = { missing: '未接入', ours: '已接入', stale: '需要更新', foreign: '有同名的其他条目，没动', manual: '需手动添加', invalid: '配置文件读不出' }
 
