@@ -60,7 +60,8 @@ explains the event boundary.
 | A command, a script, logs | `link_command` | Only when the owner switched commands on for that computer: in linxiq's window there, 设置 → 本机接入 → 允许终端; on Linux, which has no window or tray, the person runs `linxiq control switches '{"exec":true}'` in its terminal (`sudo linxiq-host control switches …` on a server). |
 | Files | `link_files` | Copy one from this computer to that one or back by path (`send`, `fetch`): never pass a file's contents through yourself. Also list, stat, read, write, mkdir. A switch of its own, beside the one for commands: 允许远程读写文件 (`files` on Linux). |
 | Publish an app you run there as an https address | `link_services` | `publish {name, url: http://127.0.0.1:<port>}` (an MCP server that speaks only stdio: `{name, command}`); only the account opens it. Device `"here"` is the computer you run on: a cloud sandbox or Linux server without linxiq is added and started for you (do not install linxiq there yourself). Sharing it, or a LAN address, is the person's. |
-| Show something, ask a choice | `show_card` | Task cards on the target's screen (`catalog: true` first). |
+| Tell the person something, ask a choice | `link_note` | A short note beside the window they look at; one sentence is enough. See "Notes" below. |
+| Show a whole form or a task panel | `show_card` | Task cards on the target's screen (`catalog: true` first). |
 | See the screen live | `link_preview` | Before a desktop session: a read-only window, or a link you open in your own browser panel or give the user. |
 
 Prefer the cheapest surface that works: command or files, then the browser, then the desktop.
@@ -70,9 +71,26 @@ When the connection breaks under a call, linxiq asks again by itself where that 
 call only if its effect is not there — a form submitted twice is worse than one more look. "Nothing was sent" means just
 that: try again.
 
+## Notes: telling the person at the computer
+
+`link_note {device, text}` puts a short note (便签) beside the window the person is looking at. Use it for three things:
+
+- **Work is finished**: what is done and where it is. `{"text": "第 3 期成片好了，在“成片”文件夹里。"}`
+- **You need a choice** to go on: `{"id": "publish", "text": "测试都过了，可以发布了吗？", "buttons": ["发布", "先等等"], "wait": 300}`
+- **Something went wrong** that they should know now: what, and what you need from them.
+
+Not for progress, greetings or what you are about to do: a note that did not need them makes them stop reading notes.
+Plain words, one to three short sentences; the likeliest answer is the first button. The same matter keeps its `id`, so
+the note changes instead of a second one appearing. `close: true` takes back one that no longer matters. `point` shows
+where you mean: `{"text": "点这个就能导出。", "point": "导出"}`.
+
+A note stays until the person answers or closes it, also after you are gone; the answer waits for you (`{"id": "publish",
+"wait": 0}`, and your next call there mentions it). No answer is not a yes: never go on with what you asked about.
+Asking for money, publishing, deleting or a password still goes the way linxiq has for it, not through a note.
+
 ## linxiq's own windows and pages
 
-The tray, the device window, confirmation dialogs and the linxiq site's `/app` pages are the person's: `link_computer`
+The tray, the device window, notes, confirmation dialogs and the linxiq site's `/app` pages are the person's: `link_computer`
 and `link_browser` refuse them (`LINXIQ_OWN_UI`). Ask your user to do what needs them.
 
 ## Agent browsers

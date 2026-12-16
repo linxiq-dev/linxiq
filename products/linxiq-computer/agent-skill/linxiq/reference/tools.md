@@ -273,6 +273,30 @@ An app that wants its own `Authorization` (an API key) behind a cloud connector:
 Open one with `link_browser` `open` and its https address: it goes in without a linxiq sign-in. Sharing a service
 with other people, and publishing an address of another machine on the LAN, are the person's: ask your user.
 
+## link_note
+
+A short note (便签) on that computer's screen, beside a window, and an arrow or a circle at what you mean (指点).
+
+| argument | |
+|---|---|
+| `text` | One to three short sentences, at most 400 characters, no Markdown. |
+| `buttons` | Up to three answers, the likeliest first. |
+| `ask` | One line of input instead of buttons (or beside them); its value is the hint. Never a password or a code. |
+| `wait` | Seconds to wait for the answer (at most 600). Without it the call returns at once. |
+| `id` | Your name for the matter: the same `id` changes the note there. |
+| `near` | The app's name or part of the window's title, or `{pid, window_id}`. Default: the window in front. |
+| `point` | What to point at: a button's or field's name as it reads, or `{name, role}`, `{element_token}`, `{pid, window_id, x, y}` (pixels of that window's screenshot) as in `link_computer`; with `shape` (`arrow`, `circle`), `label` (a few words), `seconds` (1–30, default 8). Without `text`, only the mark. |
+| `close` | With `id`: take the note back. |
+
+Answers: `{button}`, `{reply}`, `{closed: true}` (the person closed it without answering), `{timeout: true}` (still there),
+`{shown: false, waitingForPlace: true}` (five notes are on the screen; yours comes up when one goes). `{id, wait}` without
+`text` gives the answer to an earlier note, also one given while you were away (kept for a week); nothing but `device`
+lists your notes and answers. `pointing` says whether the mark was shown: a name not found in the window points at nothing;
+read the window and use its `element_token`.
+
+The mouse goes through a mark, and it goes by itself, also when its window moves or is covered; it is not in your
+screenshots, a note is. Only the person can press a note's buttons: `link_computer` cannot.
+
 ## show_card
 
 `{ target: "screen:<computer>", … }` — `catalog: true` first; then publish a card with `id` and `tree`, update with

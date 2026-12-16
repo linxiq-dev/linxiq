@@ -10,6 +10,7 @@ linxiq connects this computer and explicitly shared local services to its Remote
 | Connectors | `connectors.js`, `mcp.js` | inside the runtime: one MCP server per connector, reached over `link.mcp` |
 | Owner control and record | `control.js` | inside the runtime: control pipe for the tray, `audit.jsonl` |
 | Cards | `cards.js`, `card/` (Rust + WebView2/WKWebView: `linxiq-card`, DivKit Web 33.11.0 in `core/shared/vendor/divkit`, shared with DSH's web conversation) | `show_card`: DivKit cards an Agent puts anywhere on this screen; the person's button goes back to it |
+| Company window, notes, marks | `company/pages.js`, `notes.js`, `pages/` (Rust, tao + wry: `linxiq-pages`, the system's own web control, no port) | `link_note`: a short note (便签) beside the window the person looks at, with buttons or one line of input, and an arrow or circle at what it is about; the company's window. One process, started when there is something to show, gone a minute after the last window |
 | Desktop pet | `pet.js`, `pet/` (Rust: `linxiq-pet`; Windows a native layered window, `pet/src/native.rs` + `behavior.rs`; macOS a WKWebView with the page in `pet/page`) | 小糯米 on this screen, off until switched on in the tray; her character frames download on request (`pet/publish.sh`), not in the installers |
 | Remote desktop | `viewer.js`, `view/` (Rust: `linxiq-view`) | a remote computer's screen in a native window (hardware decoding, keyboard and mouse); the computers are listed in the tray |
 | Tray | `tray/` (Rust, Windows and macOS) | open the device window, reconnect to a recent device, pause incoming access, show activity; the desktop HUD on Windows |
@@ -123,6 +124,20 @@ Agent 专用浏览器（`agent-browsers.js`）：灵栖在每台电脑上为 Age
 Agent 使用 `link_computer {device, action:"handoff", args:{reason}}` 发出一个请求。主控查看器和被控端 HUD 展示同一条求助，同机只提示一次。两端都用 **接管** 和 **交还给 AI**。有求助时，接管即领取当前步骤，明确交还后才返回完成。没有求助时，接管用于临时操作目标电脑。两端同时领取只生效一次。本机用户看到主控已接管后，仍可接续同一步，旧版请求和旧持有者的交还都会失效。主控端领取步骤需要可用的输入通道。发起任务用 `link_computer {device, action:"control", args:{requestId,waitMs}}` 取得交还摘要，重新观察后续做。业务确认单独回传给发卡任务，键鼠通过「交还给 AI」释放。
 
 Windows 的透明 HUD 将设备与操作者放在顶部、任务进度放在左下、求助或业务卡放在右下，本机控制位于底部。中央显示实际桌面。macOS 主控在查看器内应答；作为目标时由本机设备窗口和托盘菜单提供接手、暂用和交还。
+
+## 便签和指点（`link_note`）
+
+Agent 用一句话在屏幕上放一张便签，贴在人正在看的窗口旁边：活干完了、要人选一个、出了问题。最多三个按钮，或一行输入。便签归人：放它的 Agent 走了、灵栖重启了都还在，直到人回答或关掉；回答交给正在等的 Agent，没人等就留一周，等它回来。屏幕上最多五张，第六张等有空位再出来；同一个 `id` 只改原来那张。`point` 在屏幕上画箭头或圈，指给人看，鼠标能穿过去，几秒后消失，指着的窗口动了或被挡住了就马上消失。参数见 `agent-skill/linxiq/reference/tools.md`。
+
+- **窗口**：由 `linxiq-pages` 画（`pages/`），一个进程，三种窗口：公司、便签、指点。和灵栖之间走标准输入输出，一行一个 JSON，写在 `pages/src/main.rs` 开头；页面不开端口、不联网。`company/pages.js` 负责启动它，崩了带着原来的便签重新起来（十分钟里超过三次就不再起），最后一个窗口关掉一分钟后它自己退出。
+- **放哪**：`pages/src/place.rs`。先放窗口旁边，没地方就压在窗口里挡得最少的一角，不盖住它指着的地方，也不盖住别的便签；多块屏幕、不同缩放都按那块屏幕算。
+- **不打扰**：出现时不抢焦点；点按钮不动键盘焦点，只有带输入行的便签才接键盘。Mac 上每个桌面、全屏的软件上面都看得到。
+- **只有人能按**：桌面工具碰不到它（`own-ui.js`）；Agent 真的动鼠标键盘时，便签不收鼠标和按键，按了也不算（`pages.deaf`）。所以便签挂着不妨碍 Agent 干活。
+- **截图**：灵栖自己截图时，箭头和圈先藏起来（Windows 上人看不出来，Mac 上会闪一下）；便签和卡片一样留在截图里。
+- **全部关掉**：托盘菜单的「关掉全部便签」。
+- **灵栖自己用**：`notes.put({ id, text, buttons, urgent, heard })`，比如有活等人验收；`urgent` 的先占空位。
+
+开发版的 `linxiq-pages` 多两条调试用的话：`{ picture: <文件>, id }` 把自己的一个窗口存成图，`{ press: [x, y], id }` 往便签里点一下（只在 Mac，发布版没有）。
 
 ## 卡片（`show_card`）
 
