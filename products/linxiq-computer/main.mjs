@@ -64,7 +64,7 @@ import {
   enableDpop, withDpop,
 } from 'linxiq-remote'
 import { ASSIST_CAPABILITY, ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
-import { checkMailKey, companyMailKey, openLetter, proveMailKey, sealLetter } from '@local/remote-crypto'
+import * as remoteCrypto from '@local/remote-crypto'
 import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, grantedTool, peerGrant } from './peer-grant.js'
 import { createConnectors } from './connectors.js'
 import { pluginBridge, userPluginSession } from './plugins/bridge.js'
@@ -199,6 +199,8 @@ const DEFAULT_SERVER = typeof __LINXIQ_DEFAULT_SERVER__ === 'string' ? __LINXIQ_
 /** A Windows service install: this runtime is SYSTEM in session 0; the person's desktop is reached through the session host. */
 const SERVICE = process.platform === 'win32' && process.env.LINXIQ_MODE === 'service'
 const LAB = process.env.LINXIQ_MODE === 'lab'
+/** A Server on this very computer needs no HTTPS. By its name too: a browser takes passkeys at http://localhost, never at a bare address. */
+const LOOPBACK = ['localhost', '127.0.0.1', '[::1]']
 const labServer = LAB ? new URL(process.env.LINXIQ_SERVER).origin : undefined
 const baseHome = process.env.LINXIQ_HOME || join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME || join(homedir(), '.local/share'), 'linxiq')
 // An Agent's own identity: its own controller sign-in in <home>/agents/<name>, apart from the person's linxiq on
@@ -425,7 +427,7 @@ async function loginHostInBrowser(previous, server, name, announce = ({ code, ve
   if (previous.server) throw new Error('本机已经登录，请先退出当前账号')
   const endpoint = new URL(server)
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/'
-    || (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(endpoint.hostname)))
+    || (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && LOOPBACK.includes(endpoint.hostname)))
     || (LAB && endpoint.origin !== labServer)) throw new Error('请输入有效的 Remote HTTPS 地址')
   const settings = { ...previous, version: 1, server: endpoint.origin, name: name.trim(),
     machineId: previous.machineId ?? randomUUID(), connectors: { computer: { exec: false, files: false } } }
@@ -611,7 +613,7 @@ async function authorize({ account, password: secret, server, name, previous }) 
   let endpoint
   try { endpoint = new URL(server.trim()) } catch { throw new RpcError('INVALID_SERVER', '请输入有效的 Remote HTTPS 地址') }
   if (LAB && endpoint.origin !== labServer) throw new RpcError('INVALID_SERVER', '联调版只连接安装包指定的 Remote 地址')
-  const localHttp = endpoint.protocol === 'http:' && (endpoint.origin === labServer || ['127.0.0.1', '[::1]'].includes(endpoint.hostname))
+  const localHttp = endpoint.protocol === 'http:' && (endpoint.origin === labServer || LOOPBACK.includes(endpoint.hostname))
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/' ||
       (endpoint.protocol !== 'https:' && !localHttp)) throw new RpcError('INVALID_SERVER', '请输入有效的 Remote HTTPS 地址')
   if (previous.server && endpoint.origin !== new URL(previous.server).origin) throw new RpcError('ALREADY_SIGNED_IN', '切换 Remote 服务前请先退出登录')
@@ -1922,7 +1924,7 @@ async function start() {
   // The account's AI companies (company/): those that live on this computer, their window, notes and the person's signature.
   // What speaks for the person comes from that window and those notes alone: the control pipe only opens it.
   const companies = createCompanies({
-    home, name: () => settings.name || defaultName(), log: line => console.log(`company: ${line}`), letters: { checkMailKey, companyMailKey, openLetter, proveMailKey, sealLetter },
+    home, name: () => settings.name || defaultName(), log: line => console.log(`company: ${line}`), letters: remoteCrypto,
     account: () => settings.server && settings.account && !settings.pendingLogout ? { server: settings.server, account: settings.account } : undefined,
     request: async (method, path, body, { signal, timeoutMs = 30_000 } = {}) => {
       if (!runtime || !settings.server) throw Object.assign(new Error('灵栖还没连上灵栖服务器'), { code: 'UNAVAILABLE' })
@@ -2741,7 +2743,7 @@ async function start() {
       clientVersion: LEGACY_CLIENT_VERSION,
       connectionSource: deviceHost.connectionSource,
       connectionsPerPeer: DEVICE_HOST_CONNECTIONS_PER_PEER,
-      capabilities: deviceHost.capabilities,
+      capabilities: deviceHost.capabilities, companyPages: channel => companies.page(channel),
       createPeerRouter: (context, send) => {
         if (!context.assist && !context.organization) peerSenders.set(context.connectionId, { deviceId: context.peerDeviceId, send })
         return new DeviceHostRouter({ ...deviceHost, methods }, context, logger)
