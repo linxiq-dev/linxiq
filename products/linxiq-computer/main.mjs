@@ -673,6 +673,9 @@ function browserCallMs(message) {
   return Math.min(10 * 60_000, Math.max(120_000, own + 30_000))
 }
 
+/** What a browser without any window says of a page it is to open, or of the one it had. */
+const NO_WINDOW = /"error":"(?:Browser windows not allowed|No current window)/
+
 function ownBrowserPages(settings) {
   return { hosts: [...new Set([settings.server, settings.lastServer].flatMap(origin => {
     try { return [new URL(origin).hostname.toLowerCase()] } catch { return [] }
@@ -2275,7 +2278,13 @@ async function start() {
                   if (!calling || args.action !== 'flow') {
                     const options = { timeoutMs: browserCallMs(message), ...(flowCancel ? { signal } : {}),
                       ...(directVault ? vaultOptions([args]) : {}) }
-                    const reply = await call(options).finally(finishVault)
+                    let reply = await call(options).finally(finishVault)
+                    // An Agent browser whose last window was closed opens none any more: started again, then the page once more.
+                    if (calling && browser?.agent && NO_WINDOW.test(reply?.message?.result?.content?.[0]?.text ?? '') && await agentBrowsers.revive(id).catch(error => { console.warn(`browsers: ${error.message}`); return false })) {
+                      reply = args.action === 'open' ? await call(options, { ...sent, id: `${sent.id}-again`, params: { ...sent.params, _meta: { ...sent.params._meta, 'linxiq.com/requestId': `${sent.params._meta?.['linxiq.com/requestId'] ?? sent.id}-again` } } })
+                        .then(again => ({ ...again, message: { ...again.message, id: message.id } }))
+                        : refused(message, '这个浏览器的窗口都关掉了，已经重新启动。先 open 一个网址再接着做。')
+                    }
                     if (calling && ['open', 'reload', 'back', 'forward'].includes(args.action) && browser?.agent &&
                       signins.has(agentBrowsers.find(id)?.id)) {
                       try {
