@@ -73,6 +73,12 @@ test('a computer with an older linxiq gets what it can show', async t => {
   assert.deepEqual(calls.map(([, name]) => name), ['note', 'note'])
   assert.deepEqual(calls[1][2].point, { name: '标题', shape: 'circle', label: '大一号' })
   assert.match((await draw({ device: 'Old', free: '<p>x</p>' })).error, /older linxiq.*free/)
+  // Updated meanwhile: looked at again before it is told that it is old.
+  const updated = { name: 'New', idle: 1, tools: ['computer', 'note'] }, later = account(updated, { name: 'Server', idle: 1e12, tools: ['computer', 'services'] }), other = agent(t, later.controller)
+  await other.draw({ device: 'New', text: '好了。' }); updated.tools = ['computer', 'canvas', 'note']
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 60_000 })
+  assert.equal((await other.draw({ device: 'New', free: '<p>x</p>' })).error, undefined); assert.equal(later.calls.at(-1)[1], 'canvas')
+  assert.match((await other.draw({ device: 'Server', text: '一' })).error, /cannot show this/)
 })
 
 test('where the person is', () => {

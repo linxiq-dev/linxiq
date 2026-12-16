@@ -13,7 +13,7 @@
  *
  *   { …, id?, wait? }     show it; the same id again: the same thing, new content ({ id, data }: only new data for a drawing)
  *   { id, wait }          the answer, also one given while nobody waited
- *   { id, close: true }   take it back
+ *   { id, close: true }   take it back; { gadget, close: true }: a tool of its own is pinned no longer
  *   {}                    this Agent's: on the screen, waiting, answered
  *   { id: "person", wait } what the person says next on the canvas they unfolded (canvas/boards.js), with what they drew
  *
@@ -83,7 +83,7 @@ const PROPERTIES = {
   data: { description: 'Data for a drawing (linxiq.onData gets it). With the id alone: only the data changes, nothing is drawn anew.' },
   steps: { type: 'array', minItems: 1, maxItems: 30, description: 'A lesson: [{ on: "导出", say: "点这里" }, …].', items: { type: 'object', additionalProperties: false, properties: { on: { type: 'string', maxLength: 200 }, role: { type: 'string', maxLength: 60 }, say: { type: 'string', maxLength: 120 }, near: place }, required: ['on', 'say'] } },
   live: { type: 'string', maxLength: 120, description: 'Another computer of the account: its picture, kept current.' },
-  gadget: { type: 'string', maxLength: 40, description: 'A small tool the person pinned, by its name.' },
+  gadget: { type: 'string', maxLength: 40, description: 'A small tool that is pinned, by its name; with close: true one of yours is pinned no longer.' },
   keep: { description: '"pin": it is a small tool worth keeping, under its id; "board": on the canvas only, not on the screen; a number: gone after so many seconds.', anyOf: [{ type: 'string', enum: ['pin', 'board'] }, { type: 'number', minimum: 1, maximum: 86_400 }] },
   moves: { type: 'number', minimum: 0, maximum: 600, description: 'Seconds a drawing may move by itself (default 30; then it stands still until it is pressed). 0: for as long as it is there; only for something the person watches.' },
   wait: { type: 'number', minimum: 0, maximum: WAIT_MAX_S, description: 'Seconds to wait for the person\'s answer.' },
@@ -236,6 +236,8 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
 
   // --- Answers -----------------------------------------------------------------------------------------------------------
 
+  /** What goes on behind it ends: another computer's pictures, a lesson's next step. */
+  function still(item) { const stop = item.stop; item.stop = undefined; stop?.() }
   function settle(item, outcome) { for (const done of [...item.waiters]) done(outcome) }
   const saidOf = answer => answer.button ?? answer.reply ?? (answer.value !== undefined ? JSON.stringify(answer.value) : '')
   /** To its Agent itself, where linxiq can reach it now; else it hears it with its next call. */
@@ -247,7 +249,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   async function finish(item, answer) {
     const waited = item.waiters.size > 0
     pages.close(markOf(item))
-    item.stop?.()
+    still(item)
     remember(item)
     // Only told something, read and closed: nothing to keep.
     if (answer.closed && !waited && !item.heard && !asks(item) && !item.values?.some(one => !one.told)) { items.delete(item.key); save(); return false }
@@ -300,6 +302,8 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   function closed(item, by) {
     if (item.state === 'answered' && settled(item.key)) return advance()
     if (items.get(item.key) !== item || item.state !== 'open') return
+    // Nothing goes on for a card that is not there: no pictures of another computer, no next step.
+    still(item)
     if (by === 'crash') { item.state = 'waiting'; return }
     if (by === 'person') void finish(item, { closed: true })
     else if (by !== 'host') {
@@ -313,7 +317,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   /** Taken back by its Agent or linxiq. */
   function withdraw(item) {
     items.delete(item.key)
-    item.stop?.()
+    still(item)
     const up = settled(item.key) || item.state === 'open'
     if (up) { remember(item); pages.close(item.key) }
     pages.close(markOf(item))
@@ -531,7 +535,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
         if (args.close || args.wait !== undefined || args.data !== undefined) throw new Error('close, wait and data need the id')
         const told = mine().filter(item => item.state === 'answered'), chosen = mine().filter(item => item.state !== 'answered' && item.values?.some(one => !one.told))
         const value = { onScreen: mine().filter(item => item.state === 'open').map(summary), waitingForPlace: mine().filter(item => item.state === 'waiting').map(summary),
-          answers: [...told.map(item => ({ ...summary(item), answer: item.answer })), ...chosen.flatMap(item => item.values.filter(one => !one.told).map(one => ({ ...summary(item), answer: { value: one.value } })))],
+          answers: [...told.map(item => ({ ...summary(item), answer: item.answer.picture ? { ...item.answer, picture: `link_canvas { "id": "${item.id}" } shows it` } : item.answer })), ...chosen.flatMap(item => item.values.filter(one => !one.told).map(one => ({ ...summary(item), answer: { value: one.value } })))],
           ...(boards ? { boards: boards.names() } : {}), gadgets: tools.names() }
         for (const item of told) item.told = true
         for (const item of chosen) for (const one of item.values) one.told = true
@@ -561,6 +565,13 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
       }
       if (args.look) await seen(item, images)
       return reply({ id: given, ...(item.state === 'open' ? { shown: true } : {}), ...(args.wait > 0 || !args.look || item.state === 'answered' || item.values?.some(one => !one.told) ? { answer: pictured(await waitFor(item, Number(args.wait) || 0, signal), images) } : {}), ...(item.saved !== undefined ? { state: JSON.parse(item.saved) } : {}) })
+    }
+    if (args.close === true && args.gadget !== undefined) {
+      const name = plain(args.gadget, 40), tool = tools.get(name)
+      if (tool && tool.owner !== owner) throw new Error('that tool is another Agent\'s: the person unpins it themselves')
+      tools.drop(name, clock())
+      for (const item of mine()) if (item.pinned === name) { item.pinned = undefined; withdraw(item) }
+      return reply({ gadget: name, unpinned: Boolean(tool) })
     }
     if (args.close === true) throw new Error('close: true goes with the id only')
     const main = kinds.filter(name => name !== 'text')
@@ -598,7 +609,9 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
 
     const id = given || `${part === 'free' ? 'drawing' : part ?? 'marks'}-${Math.random().toString(36).slice(2, 8)}`
     result.id = id
-    const called = plain(caller?.name, 40) || 'Agent', from = /^\s*(?:灵栖|linxiq)/i.test(called) ? `Agent“${called}”` : called
+    // An Agent's device is called after its computer and its kind (“studio-claude-code”) until the person gives it a name.
+    const kind = plain(caller?.assistant ?? op?.assistant, 40), slug = text => String(text ?? '').toLowerCase().replace(/[^a-z\d]+/g, '-')
+    const called = slug(kind).length > 2 && slug(caller?.name).endsWith(slug(kind)) ? kind : plain(caller?.name, 40) || 'Agent', from = /^\s*(?:灵栖|linxiq)/i.test(called) ? `Agent“${called}”` : called
     const about = { owner, id, operator: op?.key, from, assistant: caller?.assistant ?? op?.assistant, conversation: op?.conversationId }
     // On a canvas only: kept there, nothing on the screen.
     const board = args.keep === 'board' ? { board: typeof args.at?.board === 'string' ? args.at.board : undefined, ...(typeof args.at === 'object' ? args.at : {}) } : typeof args.at?.board === 'string' ? args.at : undefined
@@ -747,7 +760,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     /** The tray's 全部收起: as if the person closed each. */
     closeAll() {
       const all = [...items.values()].filter(item => item.state !== 'answered')
-      for (const item of all) { const shown = item.state === 'open'; if (item.part === 'steps') item.stop?.(); if (!item.part) { pages.close(markOf(item)); items.delete(item.key); continue } void finish(item, { closed: true }); if (shown) pages.close(item.key) }
+      for (const item of all) { const shown = item.state === 'open'; if (item.part === 'steps') still(item); if (!item.part) { pages.close(markOf(item)); items.delete(item.key); continue } void finish(item, { closed: true }); if (shown) pages.close(item.key) }
       return { closed: all.length }
     },
     artists, said,
@@ -763,6 +776,6 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
       return true
     },
     gadgets: tools,
-    close() { closing = true; if (saving) save(); for (const item of items.values()) { item.stop?.(); settle(item, { cancelled: true }) } },
+    close() { closing = true; if (saving) save(); for (const item of items.values()) { still(item); settle(item, { cancelled: true }) } },
   }
 }

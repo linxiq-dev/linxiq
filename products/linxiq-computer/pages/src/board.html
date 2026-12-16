@@ -249,7 +249,9 @@
     say({ text: [text, written && `画布上写着：${written}`].filter(Boolean).join('\n'), to: part('to').value, ink, region, ...(region ? { picture: [left * k, top * k, Math.min(innerWidth - left, region[2] * view.k + 2 * pad) * k, Math.min(innerHeight - top, region[3] * view.k + 2 * pad) * k] } : {}) })
     sentTo = part('to').selectedOptions[0]?.textContent; part('words').value = ''
   })
-  part('words').addEventListener('keydown', event => event.stopPropagation())
+  /** Keys of a line of input are its own, but for Esc, which closes what is open. */
+  const written = event => { if (event.key !== 'Escape' || event.isComposing) event.stopPropagation() }
+  part('words').addEventListener('keydown', written)
   let quiet
   function tell(text, ...buttons) { const note = part('note'); clearTimeout(quiet); note.replaceChildren(make('span', { textContent: text }), ...buttons.map(([name, run]) => { const one = make('button', { textContent: name }); one.onclick = () => { note.hidden = true; run?.() }; return one })); note.hidden = false; if (!buttons.length) quiet = setTimeout(() => { note.hidden = true }, 4000) }
 
@@ -260,8 +262,8 @@
   part('boards').onclick = () => {
     if (!part('sheet').hidden) return part('sheet').hidden = true
     const name = make('input', { placeholder: '新画布的名字，回车' }), other = make('input', { value: board.name, title: '改名，回车' })
-    name.onkeydown = event => { event.stopPropagation(); if (event.key === 'Enter' && !event.isComposing) { post({ do: 'new', name: name.value }); part('sheet').hidden = true } }
-    other.onkeydown = event => { event.stopPropagation(); if (event.key === 'Enter' && !event.isComposing) { post({ do: 'rename', name: other.value }); part('sheet').hidden = true } }
+    name.onkeydown = event => { written(event); if (event.key === 'Enter' && !event.isComposing) { post({ do: 'new', name: name.value }); part('sheet').hidden = true } }
+    other.onkeydown = event => { written(event); if (event.key === 'Enter' && !event.isComposing) { post({ do: 'rename', name: other.value }); part('sheet').hidden = true } }
     sheet(make('h4', { textContent: '画布' }), ...boards.map(one => row(one.name, () => post({ do: 'board', id: one.id }), one.id === board.id)), make('h4', { textContent: '新开一块' }), name, make('h4', { textContent: '这一块的名字' }), other, ...(boards.length > 1 ? [row('删掉这一块…', () => tell(`“${board.name}”上的东西会一起删掉，找不回来`, ['删掉', () => post({ do: 'drop' })], ['算了']))] : []))
   }
   part('lately').onclick = () => {

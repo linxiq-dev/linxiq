@@ -778,7 +778,11 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     const target = await resolveDevice(name)
     if (target.browser) return { reply: oneText('device is a computer, not a browser: what is drawn goes on its screen', true) }
-    const tools = catalog.devices.find(row => row.deviceId === target.deviceId && !row.browser)?.describe?.connectors?.flatMap(connector => connector.tools ?? []) ?? []
+    const toolsOf = ({ devices }) => devices.find(row => row.deviceId === target.deviceId && !row.browser)?.describe?.connectors?.flatMap(connector => connector.tools ?? []) ?? []
+    let tools = toolsOf(catalog)
+    // It may have been updated since the list was read.
+    if (!tools.includes('canvas')) tools = toolsOf(await discover(true).catch(() => catalog))
+    if (tools.length && !tools.includes('canvas') && !tools.includes('note')) return { reply: oneText(`${target.name ?? name} has an older linxiq (or no screen) that cannot show this: update linxiq there, or leave device out.`, true) }
     const old = tools.includes('note') && !tools.includes('canvas')
     if (old) {
       const { text, buttons, ask, near, id, wait, close, draw, ...more } = rest, beyond = Object.keys(more).filter(key => more[key] !== undefined && !Object.hasOwn(TASK_CONTEXT, key))
