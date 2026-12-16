@@ -70,6 +70,8 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     const known = runs.get(item.run)
     if (known?.state === 'taken') void tell(known, { state: 'alive' }).catch(() => {})
     if (known) return {}
+    // A run of before this computer was there, of which the company has only the number left: it comes again, whole.
+    if (!item.prompt && !item.fresh) { void lines.get(place.id)?.work.report({ company: item.company ?? place.company, run: item.run, key: item.key }, { state: 'ended', stop: 'gone', why: '它换了一台机器，原来那一次的内容没有了' }).catch(() => {}); return {} }
     runs.set(item.run, { run: item.run, key: item.key, place: place.id, company: item.company ?? place.company, name: item.name ?? place.name, task: { id: item.task.id, title: item.task.title }, kind: item.kind, text: item.fresh ?? item.prompt, at: now(), state: 'waiting' })
     save()
     void handOut()
@@ -96,14 +98,14 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
           const cut = line.cut = new AbortController(), from = now()
           try {
             const answer = await place.ask({ ...body, holds: [...runs.values()].filter(one => one.state !== 'over').map(one => one.run), listening: Boolean(waiter) || ageOf(join(folder, 'hook')) < times.stale }, AbortSignal.any([signal, cut.signal]))
-            line.ok = true; line.refused = line.refusedAt = undefined
+            line.ok = true; line.member = answer.member !== false; line.why = line.refused = line.refusedAt = undefined
             // A company that does not let it wait (it is just closing) is not asked all the time.
             if (!answer.items?.length && !answer.replaced && now() - from < 50 && !signal.aborted && !cut.signal.aborted) await pause(Math.min(1000, times.retry), signal)
             return answer
           } catch (error) {
             if (cut.signal.aborted && !signal.aborted) continue
             if (!signal.aborted) {
-              line.ok = false
+              line.ok = false; line.why = error.message
               if (error.code === 'BUSY_ELSEWHERE') {
                 // Hosted, it takes a quarter of a minute until a program that was started again gets its own place back.
                 line.refusedAt ??= now()
@@ -199,7 +201,7 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
   const LOOKS = new Set(['hello', 'work', 'news'])
   const actions = {
     wait,
-    hello: () => ({ version, pid: process.pid, stay, proxy, reached: placesAt > 0, online: [...lines.values()].some(line => line.ok), waiting: Boolean(waiter), places: [...lines.values()].map(({ place, ok, replaced }) => ({ id: place.id, name: place.name, ok: ok === true, ...(replaced ? { replaced } : {}) })) }),
+    hello: () => ({ version, pid: process.pid, stay, proxy, reached: placesAt > 0, online: [...lines.values()].some(line => line.ok), waiting: Boolean(waiter), places: [...lines.values()].map(({ place, ok, replaced, member, why }) => ({ id: place.id, name: place.name, ok: ok === true, ...(member === false ? { member } : {}), ...(why ? { why } : {}), ...(replaced ? { replaced } : {}) })), ...(trouble ? { why: trouble.message } : {}) }),
     store: ({ company, request }) => keep(company, request),
     /** It was handed in here: the company need not be asked. */
     over({ run }) { const one = runs.get(run); if (one?.state === 'taken') over(one); return {} },

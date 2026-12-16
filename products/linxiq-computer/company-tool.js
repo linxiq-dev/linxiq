@@ -63,6 +63,9 @@ export function waitedText(answer, { again, name = '你' } = {}) {
   return '没有等到。'
 }
 
+/** Where its waiting is not worth much yet, for the one who waits to know: [] when all is well. */
+export const standing = there => !there ? [] : [...(there.why ? [`还没连上灵栖：${there.why}。一直在试。`] : []), ...there.places.flatMap(one => one.replaced ? [`${one.name}：由另一台电脑上的你接活。`] : !one.ok ? [`${one.name}：现在够不着${one.why ? `（${one.why}）` : ''}，一直在试，连上就能收到活。`] : one.member === false ? [`${one.name}：还没有把你招进去。请本人在公司的“团队”里招你，招了马上能收到活。`] : [])]
+
 /**
  * link_company.
  * @param {object} args
@@ -169,7 +172,8 @@ export async function callOnline({ after, hours, until, takeOver } = {}, { desk,
     timer = progress && setInterval(() => progress({ progress: ++count, message: '在等活' }), 20_000)
     const answer = await desk.wait({ conversation, ...(after ? { after: String(after).split('.')[0] } : {}), waitMs, ...(takeOver === true ? { takeOver: true } : {}) }, signal)
     if (answer.again && wanted !== undefined && wanted <= waitMs) return text('到时间了，没有新的活。')
-    return text(waitedText(answer, { again: run => run ? `再调用 link_online {"after":"${run}"} 接着等下一件。` : '马上再调用一次 link_online 接着等，不用说什么。' }), Boolean(answer.busy))
+    const trouble = answer.again ? standing(await desk.peek('hello')) : []
+    return text([...trouble, waitedText(answer, { again: run => run ? `再调用 link_online {"after":"${run}"} 接着等下一件。` : '马上再调用一次 link_online 接着等，不用说什么。' })].join('\n'), Boolean(answer.busy))
   } catch (error) { return text(error.message, true) } finally { clearInterval(timer) }
 }
 
@@ -230,7 +234,7 @@ export async function runOnlineCli({ args, name, home, command, desk, print, tel
   if (has('--uninstall')) { await uninstall(); print('已经不常驻了。要接活就再运行 linxiq online。'); return 0 }
   if (has('--status')) {
     const there = await desk.peek('hello'), work = await desk.peek('work')
-    print(!there ? '没有在等活。' : [`${there.waiting ? '在等活' : '程序在，没有对话在等活'}（进程 ${there.pid}${there.stay ? '，常驻' : ''}）`, ...there.places.map(one => `${one.name}：${one.replaced ? '由另一台电脑上的你接活' : one.ok ? '连着' : '还没连上'}`), ...(work?.taken ?? []).map(one => `在做：${one.task.id} ${one.task.title}`), ...(work?.waiting ?? []).map(one => `等着接：${one.task.id} ${one.task.title}`)].join('\n'))
+    print(!there ? '没有在等活。' : [`${there.waiting ? '在等活' : '程序在，没有对话在等活'}（进程 ${there.pid}${there.stay ? '，常驻' : ''}）`, ...there.places.filter(one => one.ok && one.member !== false).map(one => `${one.name}：连着`), ...standing(there), ...(work?.taken ?? []).map(one => `在做：${one.task.id} ${one.task.title}`), ...(work?.waiting ?? []).map(one => `等着接：${one.task.id} ${one.task.title}`)].join('\n'))
     return there ? 0 : 1
   }
   const platform = value('--hook')
@@ -241,7 +245,9 @@ export async function runOnlineCli({ args, name, home, command, desk, print, tel
   }
   const waitMs = howLong({ hours: value('--hours'), until: value('--until') }), after = value('--after')
   tell('已上线，在等活。没活就一直等着，来了会打印出来。')
+  const look = setTimeout(async () => { for (const line of standing(await desk.peek('hello'))) tell(line) }, 10_000)
   const answer = await desk.wait({ ...(after ? { after: after.split('.')[0] } : {}), ...(value('--session') ? { conversation: value('--session') } : {}), ...(waitMs === undefined ? {} : { waitMs }), ...(has('--take-over') ? { takeOver: true } : {}) }, signal)
+  clearTimeout(look)
   if (answer.again) { print('到时间了，没有新的活。'); return 0 }
   print(waitedText(answer, { again: run => `在后台再运行这条命令，接着等下一件：${command} online --after ${run} --as ${name}\n（没有 link_company 工具的话，用命令交：${command} company '<上面那段 JSON>' --as ${name}）` }))
   return answer.busy ? 4 : 0
