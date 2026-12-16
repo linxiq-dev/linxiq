@@ -24,8 +24,10 @@ const WORKING = ['starting', 'running', 'waiting']
 /** A computer that is not there now, or a link that broke: later it may be there again. */
 const GONE = /CONNECTION_|HOST_OFFLINE|NOT_SENT|MAY_HAVE_RUN|TRANSPORT_CLOSED|CLIENT_CLOSED|KEEPER_GONE|CLOSING|LINXIQ_HERE_GONE|PAUSED|DISCONNECTED_BY_OWNER|RATE_LIMITED|TIMEOUT|timed out|offline|Control socket failed|(?:connection|transport|channel|socket|client) (?:closed|lost|failed)|fetch failed|ECONN|EPIPE|ENOTFOUND|AUTH_REQUIRED|Server request failed|连不上/i
 const told = error => `${error?.code ?? ''} ${error?.message ?? ''}`
+/** What linxiq there has answered: no network is to blame, whatever words (a folder's name) stand in it. */
+const ANSWERED = /^(?:INVALID|AGENT_\w+|AGENTS_UNSUPPORTED|ACCESS_\w+|NO_SESSION|SESSION_CLOSED|STOPPED|TOO_MANY|TOO_DEEP|ASK_\w+|PERMISSION_DENIED)$/
 /** What an Agent's own program says of a network it misses is not that. */
-const gone = error => error?.code !== 'AGENT_GONE' && !/ did not start: /.test(error?.message ?? '') && GONE.test(told(error))
+const gone = error => !ANSWERED.test(error?.code ?? '') && !/ did not start: /.test(error?.message ?? '') && GONE.test(told(error))
 const pause = (ms, signal) => new Promise(resolve => {
   const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve() }, timer = setTimeout(done, ms)
   if (signal?.aborted) done(); else signal?.addEventListener('abort', done, { once: true })
@@ -43,6 +45,7 @@ export function whyNot(error, { name = '那台电脑', reach = {} } = {}) {
     case 'ACCESS_UNAVAILABLE': return `${name}上的 ${agent} 还不能“只在文件夹里”干活：把权限改成“只看”，或者换一台电脑`
     case 'PAUSED': case 'DISCONNECTED_BY_OWNER': return `${name}的灵栖暂停了接入，本人可以在那台电脑上恢复`
     case 'TOO_MANY': return `${name}上同时在跑的 Agent 太多了`
+    case 'PERMISSION_DENIED': return `${name}不让启动 Agent：${error.message}`
     case 'AGENT_TIMEOUT': return `${agent} 在${name}上启动得太慢，没有等到`
   }
   if (/^Not a folder on this computer/.test(error?.message ?? '')) return `${name}上没有这个文件夹：${cwd}`
@@ -84,8 +87,10 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
     // Of several "still at it" only the last is news. The first in line may be on its way already.
     if (update.state === 'alive' && job.out.length > 1 && waiting.state === 'alive') Object.assign(waiting, update)
     else job.out.push({ n: job.n = Math.max((job.n ?? 0) + 1, now()), ...update })
-    job.telling ??= send(job).finally(() => { job.telling = undefined })
+    deliver(job)
   }
+  // Something may have been added just when the last round had found nothing more.
+  const deliver = job => job.telling ??= send(job).finally(() => { job.telling = undefined; if (job.out.length && !job.over && !closing.signal.aborted) deliver(job) })
   async function send(job) {
     for (let wait = times.retry; job.out.length && !closing.signal.aborted;) {
       const update = job.out[0]
@@ -93,6 +98,8 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
       try { answer = await report({ run: job.run, key: job.key, company: job.company, update }) } catch (error) {
         // Too many questions are open: this one is asked when the next look still finds it waiting.
         if (error.code === 'LIMIT' && update.state === 'asking') { job.asks?.delete(update.ask.id.replace(/~\d+$/, '')); answer = {} } else if (error.code === 'INVALID') { log(`employees: the company does not take ${update.state} of ${job.run}: ${error.message}`); answer = {} } else {
+          // That company is not there for this computer any more: deleted, or moved, and where it is now it asks for the run itself.
+          if ([403, 404].includes(error.status)) { log(`employees: ${job.run} is not followed any more: ${error.message}`); job.out = []; end(job); return }
           await pause(wait, closing.signal); wait = Math.min(wait * 2, times.retryMost); continue
         }
       }
@@ -100,7 +107,7 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
       if (job.over) return
       // It knows a higher number than any from here: this clock was ahead before linxiq started again. Said once more.
       if (answer?.ignored && answer.n > update.n) { job.n = Math.max(job.n, answer.n); for (const one of job.out) one.n = ++job.n; continue }
-      if (answer?.stale) { job.out = []; end(job); void halt(job).catch(error => log(`employees: ${job.run} could not be stopped yet: ${error.message}`)); return }
+      if (answer?.stale) { job.out = []; end(job); void haltAtLast(job); return }
       job.out.shift()
       if (['ended', 'limit', 'away'].includes(update.state) && !job.out.length && job.ending) end(job)
     }
@@ -124,7 +131,10 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
   /** The run as a turn of a session: of the one before, of its conversation taken up anew, or of a new one told everything. */
   async function begin(job) {
     const { order } = job, { reach, task, limits } = order, device = reach.device, call = params => ask(device, params, job.stopping.signal)
-    const { agents } = await call({ action: 'agents' })      // there, and somebody is signed in: from here on the program is on its way
+    const [{ agents }, already] = await Promise.all([call({ action: 'agents' }), adopt(job)])      // there, and somebody is signed in: from here on the program is on its way
+    // It has begun there already: the answer got lost, or what this linxiq had noted.
+    if (already && already.session.state !== 'failed') return already
+    if (!order.prompt && !order.fresh) return undefined
     if (!agents.some(one => one.id === reach.agent)) throw failure(`${reach.agent} is not installed`, 'AGENT_NOT_INSTALLED')
     const ref = [order.name ?? company(), task.id].filter(Boolean).join(' ').slice(-120), bounds = { ref, maxMs: limits.ms, maxSteps: limits.steps, ...(order.company ?? id ? { work: { company: order.company ?? id, run: `${job.run}.${order.key}` } } : {}) }
     const start = (text, how, more) => { job.request = `${job.run}.${job.try}.${how}`; return call({ action: 'start', agent: reach.agent, cwd: reach.cwd, access: reach.access, ...(reach.model ? { model: reach.model } : {}), ...(reach.effort ? { effort: reach.effort } : {}),
@@ -134,7 +144,7 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
     if (last?.same) {
       try {
         // What an earlier run left going there (it was taken back) ends first: two at once would be in each other's way.
-        for (let tries = 0, { session: info } = await call({ action: 'wait', session: last.id, waitMs: 0 }); WORKING.includes(info.state) && !info.requests?.some(one => one.id === `${job.run}.${job.try}.send`) && tries < 5; tries++) {
+        for (let tries = 0, { session: info } = await call({ action: 'wait', session: last.id, waitMs: 0 }); WORKING.includes(info.state) && tries < 5; tries++) {
           await call({ action: 'stop', session: last.id });
           ({ session: info } = await call({ action: 'wait', session: last.id, after: info.signal, waitMs: 5000 }))
         }
@@ -150,9 +160,9 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
     return start(order.fresh ?? order.prompt, 'start')
   }
 
-  /** linxiq here was restarted while a start was on its way, and the words of it are gone: whether it is there. */
+  /** Whether the run is there: a start whose answer got lost, or linxiq here was restarted and the words of it are gone. */
   async function adopt(job) {
-    const { sessions } = await ask(job.device, { action: 'sessions' }, job.stopping.signal), mine = one => one.id.startsWith(`${job.run}.`)
+    const { sessions } = await ask(job.device, { action: 'sessions', request: `${job.run}.` }, job.stopping.signal), mine = one => one.id.startsWith(`${job.run}.`)
     const found = sessions.filter(info => info.requests?.some(mine)), session = found.find(info => info.state !== 'failed') ?? found[0]
     return session && { session, turn: session.requests.find(mine).turn }
   }
@@ -171,7 +181,8 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
           const slow = setTimeout(() => { if (job.stage === 'sent' && !job.over) { job.begun = true; tell(job, { state: 'accepted', note: '正在启动' }) } }, times.starting)
           let began
           try { began = await (job.order ? begin(job) : adopt(job)) } finally { clearTimeout(slow) }
-          if (!began) { finish(job, { state: 'away', why: '灵栖重启了，这件还没有开始' }); return }
+          // Asked after by its number alone, and not known here: it is over, and comes again whole. Else it never began.
+          if (!began) { finish(job, job.order ? { state: 'ended', stop: 'gone', why: '那台电脑上没有这一次的记录了' } : { state: 'away', why: '灵栖重启了，这件还没有开始' }); return }
           Object.assign(job, { session: began.session.id, turn: began.turn ?? began.session.turns + (began.delivered === 'queued' ? began.session.queued : 0), signal: began.session.signal - 1, stage: 'on' })
           save()
           if (job.over) return
@@ -181,11 +192,11 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
         return
       } catch (error) {
         if (job.over || closing.signal.aborted) return
-        const login = error.code === 'NO_PERSON'
+        // At work there, or perhaps: whatever is in the way of seeing it (the person switched commands off there), it goes on.
+        const login = error.code === 'NO_PERSON', unseen = login || gone(error) || (job.session ? error.code !== 'NO_SESSION' : away && error.code === 'PERMISSION_DENIED')
         const why = whyNot(error, { name: await nameOf(job.device), reach: job.order?.reach })
-        if (!login && !gone(error)) {
+        if (!unseen) {
           // It cannot be started there as things are. Once the company took it for begun, that is an end like any other.
-          if (job.session && error.code !== 'NO_SESSION') log(`employees: ${job.run}: ${told(error)}`)
           finish(job, job.session || job.begun ? { state: 'ended', stop: 'failed', why: error.code === 'NO_SESSION' ? '那台电脑上找不到这段对话了' : why } : { state: 'away', why })
           return
         }
@@ -257,20 +268,31 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
   // ── Stopping ───────────────────────────────────────────────────────────────────────────────────────────────────
 
   const halt = job => job.halting ??= stopIt(job).finally(() => { job.halting = undefined })
+  /** For what the company does not ask again for: until it has stopped, or a day has passed. */
+  async function haltAtLast(job) {
+    for (let wait = times.retry; !closing.signal.aborted && job.at > now() - DAY; wait = Math.min(wait * 2, times.look)) {
+      try { return await halt(job) } catch (error) { if (wait === times.retry) log(`employees: ${job.run} could not be stopped yet: ${error.message}`) }
+      await pause(wait, closing.signal)
+    }
+  }
   async function stopIt(job) {
     job.halt = true; save()
     // It is still being started: the session is there before its program is, and then says nothing to it.
     if (!job.session && job.stage === 'sent') {
       const there = () => adopt(job).catch(error => { if (error.code === 'NO_PERSON') return undefined; throw error })
       const starting = await there()
-      if (starting) await ask(job.device, { action: 'stop', session: starting.session.id }).catch(quiet)
+      if (starting) await ask(job.device, { action: 'stop', session: starting.session.id, turn: starting.turn }).catch(quiet)
       if (job.working) await within(job.working, 20_000, '它还在启动')
-      job.session ??= (starting ?? await there())?.session.id
+      const found = starting ?? await there()
+      if (!job.session && found) Object.assign(job, { session: found.session.id, turn: found.turn })
     }
     if (job.session) {
-      let { session: info } = await ask(job.device, { action: 'stop', session: job.session }).catch(quiet)
-      for (let tries = 0; info && WORKING.includes(info.state) && tries < 4; tries++) ({ session: info } = await ask(job.device, { action: 'wait', session: job.session, after: info.signal, waitMs: 5000 }).catch(quiet))
-      if (info && WORKING.includes(info.state)) throw failure('它还没有停下来', 'BUSY')
+      // Only this run's turn: the task may be with the same Agent again by now, in the same conversation.
+      const going = info => info && WORKING.includes(info.state) && !(info.turns > job.turn), look = params => ask(job.device, { action: 'wait', session: job.session, ...params }).catch(quiet)
+      let { session: info } = await look({ waitMs: 0 })
+      if (going(info)) ({ session: info } = await ask(job.device, { action: 'stop', session: job.session, turn: job.turn }).catch(quiet))
+      for (let tries = 0; going(info) && tries < 4; tries++) ({ session: info } = await look({ after: info.signal, waitMs: 5000 }))
+      if (going(info)) throw failure('它还没有停下来', 'BUSY')
     }
     job.halt = false; job.stage = 'stopped'; save()
   }
@@ -317,7 +339,7 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
     /** The runs of before the restart are taken up; what was to be stopped is. */
     start() {
       for (const job of jobs.values()) {
-        if (job.halt) void halt(job).catch(error => log(`employees: ${job.run}: ${error.message}`))
+        if (job.halt) void haltAtLast(job)
         else if (!job.over) run(job)
       }
       plan(devices.size ? 0 : times.look)
