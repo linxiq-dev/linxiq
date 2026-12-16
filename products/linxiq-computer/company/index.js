@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createEmployees } from './employees.js'
 import { createCompaniesHere } from './here.js'
 import { createHost } from './host.js'
 import { accountFolder, createCompanyKeys, newCompanyKey, openLabel, sealLabel } from './keys.js'
@@ -40,17 +41,17 @@ export function pagesFile() {
  * @param {{ home: string, account: () => { server: string, account: string } | undefined, name: () => string,
  *   request: (method: string, path: string, body?: object, options?: { signal?: AbortSignal, timeoutMs?: number }) => Promise<any>,
  *   host: () => { device?: string, endpoint: string, publicKey: string, privateKey: string } | undefined, hostKnows: (endpoint: string) => string | undefined, refusal?: (device: object) => Promise<object | undefined>,
- *   link: () => Promise<{ devices(): Promise<object[]>, connect(device: string): Promise<{ rpc: Function }>, self(): Promise<{ endpoint: string, privateKey: string }>,
+ *   link: () => Promise<{ devices(): Promise<object[]>, connect(device: string): Promise<{ rpc: Function }>, drop?(device: string): unknown, self(): Promise<{ endpoint: string, privateKey: string }>,
  *     knows(endpoint: string): string | undefined, post(path: string, body: object): Promise<any> }>,
  *   keeper: object, vault: () => object, prepare?: (folder: string) => Promise<void>, letters: object,
- *   pages?: object, notes?: object, agents?: (device: string, params: object, signal?: AbortSignal) => Promise<any>,
- *   makeEmployees?: Function, makeOnline?: Function, keeping?: object, openVault: () => unknown, openUrl: (url: string) => void, reveal?: (path: string) => Promise<any>,
+ *   pages?: object, notes?: object, agents: (device: string, params: object, signal?: AbortSignal) => Promise<any>,
+ *   makeOnline?: Function, keeping?: object, openVault: () => unknown, openUrl: (url: string) => void, reveal?: (path: string) => Promise<any>,
  *   log?: (line: string) => void, program?: string }} options
  *   account: signed in now; request: to the Server with this computer's own sign-in; host: this computer as the Server knows it;
  *   hostKnows, knows: the pinned key of a device that came here, of a computer reached from here; link: the controller side;
  *   agents: one request to the Agents on a computer of the account; keeping: copies and moving (backup.js)
  */
-export function createCompanies({ home, account, name, request, host, hostKnows, refusal, link, keeper, vault, prepare, letters, pages, notes, agents, makeEmployees, makeOnline, keeping = {}, openVault, openUrl, reveal, log = () => {}, program }) {
+export function createCompanies({ home, account, name, request, host, hostKnows, refusal, link, keeper, vault, prepare, letters, pages, notes, agents, makeOnline, keeping = {}, openVault, openUrl, reveal, log = () => {}, program }) {
   const root = join(home, 'companies')
   let prepared
   /** The folder of the companies, nobody's but linxiq's; made before the first thing is written into it. */
@@ -88,12 +89,12 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   function hostOf(company) {
     const report = ({ run, update }) => company.tell('run.update', { run, ...update }), presence = given => { void company.tell('presence', given).catch(error => log(`在不在线没有记上：${error.message}`)) }
     const of = { file: join(company.folder, 'members.json'), company: () => company.name, report, presence, computers, log }
-    const employees = makeEmployees?.({ ...of, ask: agents }), online = makeOnline?.({ ...of, file: join(company.folder, 'online.json') })
+    const employees = createEmployees({ ...of, ask: agents }), online = makeOnline?.({ ...of, file: join(company.folder, 'online.json') })
     const reminders = createReminders({ company, notice: body => request('POST', '/api/v1/company-notice', body), log,
       computers: async () => (await computers()).filter(one => one.online).map(one => ({ id: one.id, ask: params => one.here ? me().then(caller => device(params, caller)) : rpc(one.id, params, undefined, { timeoutMs: ASK_MS }) })) })
     return { host: createHost({ employees, online, notify: reminders.notify, unnotify: reminders.unnotify, verify: async given => verifyApproval(given, account()?.server) }),
       ...(online?.online ? { online: online.online } : {}), ...(online?.run ? { run: online.run } : {}),
-      begin() { employees?.start?.(); online?.start?.() }, close: () => Promise.all([employees?.close(), online?.close()]) }
+      begin() { employees.start(); online?.start?.() }, close: () => Promise.all([employees.close(), online?.close()]) }
   }
 
   // --- All of them ------------------------------------------------------------------------------------------------------------------
@@ -117,7 +118,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     return box
   }
   const nameByKey = async (id, label) => { const kept = await keys.load(id); return kept && [kept.key, ...kept.before].map(key => openLabel(key, id, label)).find(Boolean) }
-  const where = createWhere({ file: () => { const at = folder(); return at && join(at, 'known.json') }, here, server: request, me, isHere, outbox, log, nameOf: nameByKey, connect: async device => (await link()).connect(device),
+  const where = createWhere({ file: () => { const at = folder(); return at && join(at, 'known.json') }, here, server: request, me, isHere, outbox, log, nameOf: nameByKey, connect: async device => (await link()).connect(device), drop: device => void link().then(one => one.drop?.(device), () => {}),
     online: async device => (await computers()).find(one => one.id === device)?.online })
 
   // --- The person: their signature, the window, notes -------------------------------------------------------------------------
@@ -130,7 +131,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     return signer
   }
   const sign = async (company, look) => signing().sign(look, (await where.request(company, { action: 'company.get' })).signers ?? [])
-  const companyNotes = notes && createCompanyNotes({ notes, request: where.request, sign, open: (company, to) => void show(`/c/${company}${to}`).catch(error => log(`窗口没打开：${error.message}`)), log })
+  const companyNotes = notes && createCompanyNotes({ notes, request: where.request, sign, busy: () => window?.isOpen() === true, open: (company, to) => void show(`/c/${company}${to}`).catch(error => log(`窗口没打开：${error.message}`)), log })
 
   async function places() {
     const all = await where.list({ fresh: true })
@@ -174,7 +175,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
       return { ready }
     },
     open: ({ plan }) => begin(plan),
-    backup: ({ company }) => (keeping.backup ?? elsewhere('备份公司'))(company), move: args => (keeping.move ?? elsewhere('搬公司'))(args), moving: args => (keeping.moving ?? elsewhere('搬公司'))(args), dropOld: ({ company }) => (keeping.dropOld ?? elsewhere('搬公司'))(company),
+    backup: async ({ company }, signal) => (await where.get(company)).place.hosted ? where.send(company, 'home.backup', {}, signal) : (keeping.backup ?? elsewhere('备份公司'))(company), move: args => (keeping.move ?? elsewhere('搬公司'))(args), moving: args => (keeping.moving ?? elsewhere('搬公司'))(args), dropOld: ({ company }) => (keeping.dropOld ?? elsewhere('搬公司'))(company),
     async close({ company }) {
       const one = await where.get(company)
       if (!one.mine) throw companyError('NOT_ALLOWED', '只有老板本人能删')
@@ -196,7 +197,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   }
   /** Who can be hired: the Agents the account's computers can start, and those that connect by themselves. */
   async function candidates() {
-    const roster = makeEmployees ? await roll() : [], own = await me()
+    const roster = await roll(), own = await me()
     const started = roster.flatMap(one => one.agents.map(agent => ({ id: `${one.device}/${agent.id}`, name: agent.name, kind: one.device === own.identity ? 'here' : 'remote', agent: agent.id, device: one.device, deviceName: one.name, online: one.state !== 'offline', tested: TESTED.has(agent.id), sandbox: agent.folder === true,
       abilities: { waits: false, wakes: true, computer: true, cost: COST_SEEN.has(agent.id) ? 'seen' : 'unseen', good: [] } })))
     const { items = [] } = await request('GET', '/api/v1/account/devices?identity=application').catch(() => ({})), group = item => item.deviceGroup?.id ?? item.identityId ?? item.deviceId
@@ -207,7 +208,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
         abilities: { waits: true, wakes: false, computer: false, cost: 'unseen', good: [] } }))
     return [...started, ...cloud]
   }
-  const roll = async () => { const one = makeEmployees({ file: join(root, 'none.json'), company: () => '', report: async () => ({}), presence() {}, computers, log, ask: agents }); try { return await one.roster() } finally { await one.close() } }
+  const roll = async () => { const one = createEmployees({ file: join(root, 'none.json'), company: () => '', report: async () => ({}), presence() {}, computers, log, ask: agents }); try { return await one.roster() } finally { await one.close() } }
 
   const window = pages && createCompanyWindow({ pages, file: pagesFile, where, sign, home: homeCalls, log })
   async function show(to) {
