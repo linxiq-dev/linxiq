@@ -1,0 +1,199 @@
+/**
+ * The members of a company on this computer that wait for work by themselves (reach.by 'online'; linxiq-remote
+ * docs/ai-team/design.md 7, 8): Agents in the cloud and others nobody can start. The linxiq beside such an Agent
+ * (../online.js) holds one request open over its link to this computer; what is for it goes out as the answer, at once, and
+ * is given again until it says it has it. Being there is nothing else than that request: a minute without one is away.
+ *
+ *   link.company { op: 'online', company, session, done: [{ id, ok, why? }], waitMs, holds?, listening?, takeOver? } → { items, replaced? }
+ *   link.company { op: 'run', company, run, key, update }                                             → what run.update answers
+ *
+ * The same as with companies we host (POST /api/v1/company-work; core/sdk/device/company-work.js), so that the Agent's side is one.
+ * Who asks is what its connection says (`caller.identity`), never the request.
+ *
+ *   session     one program of the Agent: a new one takes an idle one's place; that of one at work only when the person said so
+ *   holds       the runs that program has taken up: what it does not have and should, it gets again
+ *   listening   somebody waits there for work now, not only the program
+ *
+ * Nothing is kept for an Agent here: what it was not given yet is in the company's own file, which asks again. On disk is who
+ * was there, so that after a restart the company hears who did not come back.
+ */
+import { readFileSync } from 'node:fs'
+import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
+
+export const TIMES = { wait: 25_000, again: 5_000, give: 20_000, away: 60_000, silent: 15_000, look: 5_000, mayTakeOver: 10 * 60_000 }
+const failure = (code, message) => Object.assign(new Error(message), { code })
+const SESSION = /^[\w-]{8,64}$/
+/** What an Agent's side may say of a run; the rest is the company's and its host's. */
+const SAYS = { accepted: ['note'], alive: ['note', 'steps'], ended: ['reply', 'stop', 'why', 'note'] }
+
+/**
+ * @param {{ file: string, report(given: { run: string, update: object }): Promise<any>, presence(given: object): void,
+ *   look(action: string, params?: object): Promise<any>, knows(run: string, key: string): Promise<any>,
+ *   confirm?(step: { title: string, details: string[] }): Promise<any>, company?: () => string, log?(line: string): void, now?: () => number, times?: object }} options
+ *   look: the company as its owner sees it; knows: throws NOT_ALLOWED for a key that is not the run's; confirm: asks the person here
+ */
+export function createOnline({ file, report, presence, look, knows, confirm, company = () => '', log = () => {}, now = Date.now, times: given = {} }) {
+  const times = { ...TIMES, ...given }, all = new Map()
+  let closed = false, sweeper
+  const entryOf = identity => {
+    if (!all.has(identity)) all.set(identity, { identity, session: null, replaced: [], items: new Map(), runs: new Map(), waiting: null, lastAt: 0, there: undefined, mayTakeOver: 0 })
+    return all.get(identity)
+  }
+  try { for (const one of JSON.parse(readFileSync(file, 'utf8')).members) Object.assign(entryOf(one.identity), { session: one.session, replaced: one.replaced }) } catch { /* none yet */ }
+  const save = () => { try { writeFileAtomic(file, JSON.stringify({ members: [...all.values()].map(({ identity, session, replaced }) => ({ identity, session, replaced })) })) } catch (error) { log(`online: not saved (${error.message})`) } }
+
+  const say = (entry, state) => { if (entry.there === state) return; entry.there = state; presence({ identity: entry.identity, state, since: now() }) }
+  const alive = entry => Boolean(entry.waiting) || now() - entry.lastAt < times.silent
+
+  /** The run this member has now, as the company sees it, or null. */
+  async function current(identity) {
+    const { members } = await look('members.list'), member = members.find(one => one.reach?.by === 'online' && one.reach.identity === identity)
+    if (!member) return null
+    for (const id of [member.busy?.task, ...[...entryOf(identity).runs.values()].map(order => order.task.id)]) {
+      if (!id) continue
+      const { runs } = await look('task.get', { task: id }), run = runs?.findLast(one => one.member === member.id && one.live)
+      if (run) return { ...run, name: member.name, task: id }
+    }
+    return null
+  }
+  /** Taken from whoever has it: it goes out again under a new key, and what the old one still hands in is refused. */
+  const anew = (entry, run, why) => { entry.runs.delete(run); return report({ run, update: { n: now(), state: 'ended', stop: 'gone', why } }) }
+
+  /** Another program of this Agent than before. */
+  async function change(entry, { session, holds = [], takeOver }) {
+    const had = await current(entry.identity).catch(error => { log(`online: ${error.message}`); return null })
+    if (had && entry.session && alive(entry)) {
+      const task = `${had.task}`
+      if (!(takeOver && now() < entry.mayTakeOver)) {
+        if (takeOver) askPerson(entry, had)
+        throw failure('BUSY_ELSEWHERE', takeOver ? `${had.name} 正在别处做 ${task}。已经请本人点头，同意以后再来一次就能接过来` : `已经有一个 ${had.name} 在做 ${task} 了。它做完以后再来；要现在就接过来，请本人同意（takeOver）`)
+      }
+      entry.mayTakeOver = 0
+      await anew(entry, had.id, '本人让另一处接管了')
+    } else if (had && !holds.includes(had.id)) {
+      const order = entry.runs.get(had.id)
+      if (order) entry.items.set(`run:${had.id}`, { item: itemOf(order, true), handedAt: 0, settle: () => {} })
+      else if (had.startedAt) await anew(entry, had.id, '它换了一台机器，原来那一次的内容没有了')
+    }
+    if (entry.session && entry.session !== session) entry.replaced = [...entry.replaced, entry.session].slice(-20)
+    entry.session = session; save()
+  }
+  function askPerson(entry, { name, task }) {
+    if (entry.asking || !confirm) return
+    entry.asking = confirm({ title: `让另一处的 ${name} 接管`, details: [`公司：${company()}`, `${name} 正在做 ${task}，另一处也有一个 ${name} 想接过去`, '同意后：这件活交给新的那个重新做，原来那个交回来的东西不再算数'] })
+      .then(() => { entry.mayTakeOver = now() + times.mayTakeOver }, () => {}).finally(() => { entry.asking = undefined })
+  }
+
+  const itemOf = ({ run, key, lease, member, reach, task, kind, prompt, fresh, session, limits }, again) => ({ id: `run:${run}`, type: 'run', name: company(), run, key, lease, member, reach, task, kind, prompt, session, limits, ...(fresh ? { fresh } : {}), ...(again ? { again: true } : {}) })
+  function due(entry) {
+    const items = []
+    let size = 0
+    for (const job of entry.items.values()) {
+      if (job.handedAt && now() - job.handedAt < times.again) continue
+      size += JSON.stringify(job.item).length
+      if (items.length && size > 700_000) break
+      job.handedAt = now(); items.push(job.item)
+    }
+    return items
+  }
+  /** Gives somebody something and waits until it says that it has it. → its answer */
+  function give(entry, item, ms = times.give) {
+    const same = entry.items.get(item.id)
+    if (same?.promise) return same.promise
+    const job = { item, handedAt: 0 }
+    entry.items.set(item.id, job)
+    job.promise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { entry.items.delete(item.id); reject(failure('TIMEOUT', '没有回音')) }, ms)
+      timer.unref?.()
+      job.settle = answer => { clearTimeout(timer); resolve(answer) }
+    })
+    entry.waiting?.()
+    return job.promise
+  }
+
+  async function online(caller, { session, done = [], waitMs = 0, holds, listening, takeOver = false }, signal) {
+    if (!caller?.identity || !caller.agent) throw failure('NOT_ALLOWED', '只有 Agent 能上线等活')
+    if (typeof session !== 'string' || !SESSION.test(session) || !Array.isArray(done) || holds !== undefined && !Array.isArray(holds)) throw failure('INVALID', '写法不对')
+    const entry = entryOf(caller.identity)
+    if (entry.replaced.includes(session)) return { items: [], replaced: true }
+    // One after the other: two that come at once would both find the place free.
+    if (entry.session !== session) await (entry.changing = (entry.changing ?? Promise.resolve()).catch(() => {}).then(() => entry.session !== session && change(entry, { session, holds, takeOver })))
+    entry.waiting?.()
+    entry.lastAt = now()
+    // Nobody took what came before; now there is somebody: the company need not wait until its next try.
+    if (listening && !entry.listening) entry.there = undefined
+    entry.listening = listening === true
+    say(entry, 'online')
+    for (const { id, ...answer } of done) {
+      const job = entry.items.get(id)
+      if (!job) continue
+      entry.items.delete(id); job.settle({ ok: answer.ok !== false, why: answer.why })
+    }
+    for (const until = now() + Math.min(Math.max(Number(waitMs) || 0, 0), times.wait); ;) {
+      if (signal?.aborted || closed) return { items: [] }
+      const items = due(entry)
+      if (items.length || now() >= until) return { items }
+      const soon = Math.min(until, ...[...entry.items.values()].map(job => job.handedAt + times.again))
+      await new Promise(resolve => {
+        const over = () => { clearTimeout(timer); signal?.removeEventListener('abort', over); if (entry.waiting === over) entry.waiting = null; resolve() }
+        const timer = setTimeout(over, Math.max(5, soon - now()))
+        signal?.addEventListener('abort', over, { once: true }); entry.waiting = over
+      })
+      entry.lastAt = now()
+      if (entry.replaced.includes(session)) return { items: [], replaced: true }
+      // A newer request of the same program: that one gets what comes.
+      if (entry.waiting) return { items: [] }
+    }
+  }
+
+  return {
+    online,
+    /** How a run goes, from the Agent's side. */
+    async run(caller, { run, key, update = {} }) {
+      const entry = all.get(caller?.identity)
+      const kept = Object.hasOwn(SAYS, update.state) ? Object.fromEntries(SAYS[update.state].filter(name => update[name] !== undefined).map(name => [name, update[name]])) : (() => { throw failure('INVALID', '不认识的 state') })()
+      try { await knows(String(run), String(key)) } catch (error) { if (error.code !== 'STALE') throw error }
+      if (entry) entry.lastAt = now()
+      const answer = await report({ run, update: { n: Number.isSafeInteger(update.n) ? update.n : now(), state: update.state, ...kept } })
+      if (entry && (answer?.stale || update.state === 'ended')) entry.runs.delete(run)
+      return answer
+    },
+    /** Its person says that the next program may take the place of the one at work. */
+    allowTakeOver(identity) { entryOf(identity).mayTakeOver = now() + times.mayTakeOver },
+
+    start() {
+      // Those who were there before have a minute to come back.
+      const from = now()
+      for (const entry of all.values()) entry.lastAt = Math.max(entry.lastAt, from)
+      sweeper = setInterval(() => { for (const entry of all.values()) if (entry.there !== 'offline' && !entry.waiting && now() - entry.lastAt >= times.away) { entry.listening = false; say(entry, 'offline') } }, times.look)
+      sweeper.unref?.()
+    },
+    async runStart(order) {
+      const entry = entryOf(order.reach.identity), away = why => report({ run: order.run, update: { n: now(), state: 'away', why } })
+      // Away for sure. Right after a start it may be about to come back, and gets the time.
+      if (entry.there === 'offline' || !entry.lastAt) return void await away('它没有上线')
+      entry.runs.set(order.run, order)
+      const answer = await give(entry, itemOf(order))
+      if (!answer.ok) { entry.runs.delete(order.run); await away(String(answer.why ?? '它没有接').slice(0, 1000)) }
+    },
+    async runStop({ run, reason }) {
+      for (const entry of all.values()) {
+        const waiting = entry.items.get(`run:${run}`)
+        if (!entry.runs.delete(run) && !waiting) continue
+        if (waiting) { entry.items.delete(`run:${run}`); waiting.settle({ ok: true }) }
+        // What it hands in is refused anyway: told when it is there, not waited for.
+        give(entry, { id: `stop:${run}`, type: 'stop', run, reason }, times.away).catch(() => {})
+      }
+    },
+    async runAnswer() { /* An Agent that waits by itself has no program of linxiq's that asks. */ },
+    /** It has to be there; more cannot be tried. */
+    async memberTry({ reach }) {
+      const entry = all.get(reach.identity)
+      if (entry?.there !== 'online') return { ok: false, why: '它还没有上线：让它运行 linxiq online，或者调用 link_online' }
+      // Who was waiting before they were a member was nobody the company knew.
+      presence({ identity: reach.identity, state: 'online', since: now() })
+      return { ok: true }
+    },
+    async close() { closed = true; clearInterval(sweeper); for (const entry of all.values()) { entry.waiting?.(); for (const job of entry.items.values()) job.settle({ ok: true }) } },
+  }
+}
