@@ -23,6 +23,7 @@ import { createOutbox } from './outbox.js'
 import { createCompanyNotes, createReminders, HERE_MS } from './reminders.js'
 import { companyError, inTime } from './service.js'
 import { createSigner, verifyApproval } from './sign.js'
+import { createWebPeers } from './web-peers.js'
 import { createWhere } from './where.js'
 import { createCompanyWindow } from './window.js'
 
@@ -94,7 +95,14 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
 
   // --- The companies here ----------------------------------------------------------------------------------------------------
 
-  const here = createCompaniesHere({ folder, keys, server: request, self: async () => host() ?? (() => { throw companyError('OFFLINE', '灵栖还在连接') })(), letters, knownKey: hostKnows, refusal, hostOf, log, program, pause })
+  const here = createCompaniesHere({ folder, keys, server: request, self: async () => host() ?? (() => { throw companyError('OFFLINE', '灵栖还在连接') })(), letters, knownKey: hostKnows, refusal, hostOf, log, program, pause,
+    webLetter: (company, item, body) => web.letter(company, item, body), onChange: (company, kinds) => { if (!kinds.length || kinds.some(kind => kind === 'signers' || kind === 'members')) void web.changed(company).catch(error => log(`网页：${error.message}`)) } })
+  // Pages in browsers, over the Server: their person is known by their passkey alone, and gets no further than a window here.
+  const web = createWebPeers({ crypto: letters, identity: host, origin: () => { const at = account()?.server; return at && new URL(at).origin }, log,
+    mailKey: async company => { const one = here.running(company); return one && one.state !== 'gone' ? letters.companyMailKey(await one.key()) : undefined },
+    call: (params, caller, signal) => here.call(params, caller, signal),
+    // Computers and Agents of this account are nobody else's business in a company of several people.
+    home: async (op, args, caller) => { if (caller.user !== (await me()).user) throw companyError('ELSEWHERE', '这一步要公司老板在灵栖里做'); return homeCalls[op.slice(5)](args) } })
   function hostOf(company) {
     const report = ({ run, update }) => company.tell('run.update', { run, ...update }), presence = given => { void company.tell('presence', given).catch(error => log(`在不在线没有记上：${error.message}`)) }
     // Under the names this computer had before, too: what a member's `reach` says was signed, and stays as it is.
@@ -148,8 +156,8 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
 
   async function places() {
     const all = await where.list({ fresh: true })
-    return { hosting: where.hosting() ? { region: '香港' } : null, items: await Promise.all(all.map(async one => ({ id: one.id, name: await where.name(one), mine: one.mine === true, ...(one.waiting ? { waiting: one.waiting } : {}),
-      place: one.place.hosted ? { hosted: true, region: '香港' } : { device: one.place.device, name: one.place.name ?? '一台电脑', online: one.place.online === true || isHere(one.place) } }))) }
+    return { hosting: where.hosting() ?? null, items: await Promise.all(all.map(async one => ({ id: one.id, name: await where.name(one), mine: one.mine === true, ...(one.waiting ? { waiting: one.waiting } : {}),
+      place: one.place.hosted ? { hosted: true, ...where.hosting() } : { device: one.place.device, name: one.place.name ?? '一台电脑', online: one.place.online === true || isHere(one.place) } }))) }
   }
   /** The person's vault takes the company's key; where it cannot, they are led to it. */
   async function needVault() {
@@ -200,6 +208,9 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
       await where.list({ fresh: true })
     },
     async invite({ company, email }) { const { link: url, emailed } = await request('POST', `/api/v1/companies/${company}/invites`, { email }); return { link: url, emailed } },
+    /** Those nobody has used yet, for its owner. */
+    async invites({ company }) { return { items: (await request('GET', `/api/v1/companies/${company}`)).invites ?? [] } },
+    async withdraw({ company, invite }) { await request('DELETE', `/api/v1/companies/${company}/invites/${encodeURIComponent(invite)}`) },
     signer: async () => signing().signer(),
     async openItem({ item = {} }) {
       if (item.url) { if (!/^https?:\/\//i.test(item.url)) throw companyError('INVALID', '这不是一个网址'); openUrl(item.url); return }
@@ -276,6 +287,8 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
 
   return {
     device, show, where, here, keys, hosted,
+    /** A page that has come for a company here (the SDK's companyPages). */
+    page: channel => web.open(channel),
     async sync() {
       if (whose !== undefined && whose !== JSON.stringify(account() ?? null)) { who = whose = undefined; others = []; where.forget(); window?.close() }
       if (account()) await ready()
@@ -284,6 +297,6 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     },
     /** For the tray: how many there are (undefined until known). */
     count: () => where.count(),
-    async close() { box?.close(); window?.close(); await Promise.all([here.close(), work?.close()]) },
+    async close() { box?.close(); window?.close(); web.close(); await Promise.all([here.close(), work?.close()]) },
   }
 }

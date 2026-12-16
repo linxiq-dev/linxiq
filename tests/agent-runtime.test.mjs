@@ -53,6 +53,24 @@ const done = async (ask, id, until = info => !['starting', 'running', 'waiting']
   assert.fail('It never got there')
 }
 
+test('at "folder" the conversation is given back once nothing is left to do, and tried again when that did not work', posix, async t => {
+  const home = folder(t), work = realpathSync(folder(t)), given = []
+  let fails = 1
+  const agent = { id: 'fake', name: 'Fake', command: process.execPath, args: [FAKE], folder: { mode: 'accept-edits', platforms: [process.platform], ready: async () => ({}),
+    giveBack: async ({ thread, cwd }) => { given.push([thread, cwd]); if (fails-- > 0) throw new Error('busy') } } }
+  const { ask } = keeper(t, { home, agents: () => [agent], parkMs: 200 })
+  const { session: { id } } = await ask('start', { agent: 'fake', cwd: work, task: 'tools please', access: 'folder' })
+  const { nativeId } = await done(ask, id), held = () => JSON.parse(readFileSync(join(home, 'agent-sessions', id, 'session.json'), 'utf8')).held
+  for (let i = 0; given.length < 2 || held(); i++) { assert.ok(i < 200); await delay(20) }
+  assert.deepEqual(given, [[nativeId, work], [nativeId, work]])
+  // Taken up again, it is linxiq's until that is done as well; one that is gone is not asked after for ever.
+  fails = 99
+  await ask('send', { session: id, text: 'tools please' }); await done(ask, id)
+  for (let i = 0; given.length < 5 || held(); i++) { assert.ok(i < 200); await delay(20) }
+  await delay(600)
+  assert.equal(given.length, 5)
+})
+
 test('a session: the Agent starts with the mode and model wanted, works, and its last words are the answer', async t => {
   const { ask, home } = keeper(t)
   const begun = await start(ask, home, 'tools please', { model: 'large', by: 'claude-code' })

@@ -471,6 +471,15 @@ test('the Mac\'s vault guard keeps the key and the secrets: what reaches linxiq 
     await assert.rejects(secrets.request(await secrets.find('openai'), { url: 'https://example.com/', headers: { authorization: '{{secret}}' } }), { code: 'SECRET_HOST_REFUSED' })
     await assert.rejects(secrets.values([await secrets.find('openai')]), { code: 'SECRET_COMMAND_REFUSED' })
     assert.deepEqual(await secrets.values([await secrets.find('db')]), ['db-password-123'], 'only one the person allowed in commands')
+    // The keys of the person's AI companies: linxiq puts them in and learns a company's name; out they come for the person alone.
+    const { sealLabel } = await import('../core/sdk/company-backup/label.js'), companyId = '5f16a03b-04bf-479a-8a76-ff9835a562f0', item = `company.${companyId}`, companyKey = Buffer.alloc(32, 7)
+    await mac.changeCompanyKeys(item, { keep: companyKey.toString('base64url') })
+    await assert.rejects(mac.read(item), { code: 'SECRET_WITHHELD' })
+    await assert.rejects(mac.call('write', { id: item, baseVersion: 0, value: {} }), { code: 'SECRET_WITHHELD' })
+    for (const wrong of [undefined, { password: 'not the password' }]) await assert.rejects(mac.companyKeys(item, wrong), error => ['PASSWORD_REQUIRED', 'PASSWORD_INVALID'].includes(error.code))
+    assert.equal((await mac.companyKeys(item, { password: 'a long enough password' })).key, companyKey.toString('base64url'))
+    await assert.rejects(mac.companyKeys('secrets', { password: 'a long enough password' }), { code: 'INVALID_ARGUMENT' })
+    assert.equal(await mac.companyLabel(item, sealLabel(companyKey, companyId, '示例公司')), '示例公司')
     // The KeePass file: only with the account password, made in the guard.
     await assert.rejects(mac.exportKeePass('a file password 123', 'not the password', [], []), { code: 'PASSWORD_INVALID' })
     const made = await mac.exportKeePass('a file password 123', 'a long enough password', [], [])

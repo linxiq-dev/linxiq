@@ -39,6 +39,7 @@ const remote = `
     RpcError, SafeLogger, ServerCredentialStore, serverStorageDirectory, setRefreshProver, decideTransport, installWebSocketFallback,
     TunnelWebSocket, enableDpop, withDpop,
   } from '@local/linxiq-runtime'
+  export { companyMailKey, proveMailKey } from '@local/remote-crypto'
 `
 // Workspace packages from source, so a fresh checkout needs no build of their dist first.
 const workspace = {
@@ -67,6 +68,10 @@ const result = await build({
   banner: { js: "// linxiq runtime (linxiq). Built file; source: products/linxiq-computer/main.mjs.\nimport{createRequire as __createRequire}from'node:module';const require=__createRequire(import.meta.url);const __dirname=import.meta.dirname,__filename=import.meta.filename;" },
   plugins: [playwrightMetadata, { name: 'linxiq-sources', setup(builder) {
     builder.onResolve({ filter: /^linxiq-remote$/ }, () => ({ path: 'linxiq-remote', namespace: 'linxiq' }))
+    // Only a computer with an AI company opens a database: every other command, and an older Node, does without.
+    builder.onResolve({ filter: /^node:sqlite$/ }, () => ({ path: 'sqlite', namespace: 'linxiq-lazy' }))
+    builder.onLoad({ filter: /.*/, namespace: 'linxiq-lazy' }, () => ({ loader: 'js',
+      contents: `export const DatabaseSync = new Proxy(class {}, { construct: (_, args) => new (process.getBuiltinModule('node:sqlite').DatabaseSync)(...args) })` }))
     builder.onLoad({ filter: /.*/, namespace: 'linxiq' }, () => ({ contents: remote, loader: 'ts', resolveDir: join(root, 'core/runtime') }))
     builder.onResolve({ filter: /^@local\/(?:remote-(?:crypto|protocol|webrtc|client-core)|linxiq-runtime)$/ }, args => ({ path: join(root, workspace[args.path]) }))
     // Text files a module reads next to itself at load time (the Cua worker source) are inlined.
@@ -98,6 +103,7 @@ const dshPackages = /(?:^|[/:])(?:@deepseek-ai[/+]|@local[/+]dsh-)/
 const legacyClients = /(?:^|\/)remote-client-core\/(?:src|dist)\/(?:remote-gateway|harness-alpha-client|harness-questions)\.[cm]?[jt]s$/
 const forbidden = [...modules].map(path => path.replaceAll('\\', '/')).filter(path =>
   dshSources.test(path) || dshPackages.test(path) || legacyClients.test(path))
+if (Object.values(result.metafile.outputs).some(output => output.imports.some(({ path }) => path === 'node:sqlite'))) throw new Error('node:sqlite would be loaded by every command; see linxiq-lazy above')
 if (forbidden.length) throw new Error(`DSH dependencies in the linxiq computer build:\n${forbidden.join('\n')}`)
 
 for (const file of result.outputFiles) writeFileSync(file.path, file.contents)

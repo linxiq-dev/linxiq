@@ -38,13 +38,14 @@ const sleep = (ms, signal) => new Promise(resolve => { const done = () => { clea
  *   self: () => Promise<{ device: string, endpoint: string, privateKey: string }>,
  *   letters: { companyMailKey, proveMailKey, openLetter }, knownKey?: (endpoint: string) => string | undefined, refusal?: (device: { deviceId: string, identityKey: string }) => Promise<{ code: string, message: string } | undefined>,
  *   hostOf: (company: object) => { host: object, begin?: () => unknown, close?: () => unknown, online?: Function, run?: Function, seen?: (caller: object) => void, allowTakeOver?: (identity: string) => void, names?: () => Promise<Record<string, string>> },
- *   log?: (line: string) => void, onChange?: (company: string) => void, program?: string, pause?: number }} options
+ *   webLetter?: (company: string, item: object, body: object) => Promise<{ action: string, params: object }>,
+ *   log?: (line: string) => void, onChange?: (company: string, kinds: string[]) => void, program?: string, pause?: number }} options
  *   folder: of the account signed in now; server: a request with this computer's sign-in, errors carry the Server's code;
  *   knownKey, refusal: the key a device had when it came before, and why one may not come at all (vault-devices.js);
  *   hostOf: what the company does things through (host.js), for one company; online, run, seen: for Agents that wait by
  *   themselves (online.js); names: the account's computers, id → name
  */
-export function createCompaniesHere({ folder, keys, server, self, letters, knownKey = () => undefined, refusal = async () => undefined, hostOf, log = () => {}, onChange = () => {}, program, pause = 5_000 }) {
+export function createCompaniesHere({ folder, keys, server, self, letters, webLetter, knownKey = () => undefined, refusal = async () => undefined, hostOf, log = () => {}, onChange = () => {}, program, pause = 5_000 }) {
   /** id → the company as it stands here */
   const all = new Map()
   let at, stopped = false, work = Promise.resolve()
@@ -160,7 +161,7 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
       one.seq = seq
       // Its program is a new one: in which tables the last changes were, nobody knows.
       if (kinds.length) { one.changes.push({ seq, kinds }); if (one.changes.length > KEPT) one.changes.shift() } else one.changes = []
-      wake(one); onChange(one.id)
+      wake(one); onChange(one.id, kinds)
       if (kinds.includes('company')) void rename(one, key).catch(error => log(`公司 ${one.id}：名字没有更新（${error.message}）`))
     })
     await service.ready(60_000)
@@ -222,9 +223,14 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
     if (refused) throw companyError(refused.code, refused.message)
     const { body } = letters.openLetter({ company: one.id, id, expires }, sealed, one.mail, { from: sender, key })
     if (from.endpoint && !known) { one.record.senders = { ...one.record.senders, [from.endpoint]: from.key }; save(one) }
+    // A page is known by nothing but what its person's passkey says of it, in the letter (web-peers.js).
+    if (from.kind === 'web') {
+      if (!webLetter) throw companyError('NOT_ALLOWED', '网页的信这里还不能收')
+      return request(one, { ...await webLetter(one.id, { id, from }, body), id }, { user: from.user, name: from.name, agent: false, person: true })
+    }
     // `window`: a Mac or a PC of the person's. On their other computers (a rented one, where Agents have the run of it) is no
     // window that could speak for them.
-    const person = from.kind === 'web' || from.kind === 'device' && from.window === true && body.as === 'window'
+    const person = from.kind === 'device' && from.window === true && body.as === 'window'
     const caller = { user: from.user, name: from.name, identity: from.device ?? from.endpoint, agent: from.kind === 'agent', person }
     return request(one, { ...body, id, approval: undefined }, caller)
   }

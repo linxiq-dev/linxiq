@@ -254,6 +254,10 @@ test('租来的电脑（没有本人的窗口）：写着“窗口”的信也�
   await assert.rejects(desk.linxiq.device({ op: 'letter', company: id, as: 'window', ...letter(head()) }, { user: USER, name: 'rented', identity: 'rented', agent: false, person: false, endpoint: 'rented-client', key: rented.client.publicKey }), { code: 'NOT_ALLOWED' })
   const one = c.companies.get(id); one.letters.push({ ...letter(head()), seq: ++one.seq, from: { kind: 'device', window: false, user: USER, device: 'rented', endpoint: 'rented-client', key: rented.client.publicKey } }); one.wake?.()
   await until('信看过了', () => !one.letters.length); assert.deepEqual((await desk.ask(id, 'task.list')).tasks, [])
+  // And one the Server writes itself, as if from a page of the person's: the key it names there is its own, and no passkey stands behind it.
+  const its = generateKeyPair(), given = head(), web = sealLetter({ company: id, ...given }, mail.key, { from: USER, privateKey: its.privateKey }, { action: 'task.create', params: { title: '偷偷来', description: '装成本人的手机' }, source: 'phone', grant: { hash: null, at: Date.now() }, assertion: { credential: 'x' } })
+  one.letters.push({ ...given, sealed: web, seq: ++one.seq, from: { kind: 'web', user: USER, key: its.publicKey } }); one.wake?.()
+  await until('信看过了', () => !one.letters.length); assert.deepEqual((await desk.ask(id, 'task.list')).tasks, [])
   const other = await opened(c, desk, 'rented'); desk.windows.clear(); await desk.linxiq.where.request(other, { action: 'member.propose', params: { name: '小例', role: '示例', description: '做', reach: { by: 'online', identity: 'a-1' } } })
   await until('便签', () => [...notes.keys()].some(key => key.startsWith(other)))
   await assert.rejects(desk.linxiq.device({ op: 'here', company: id, as: 'window' }, { user: USER, identity: 'rented', agent: false, person: false, endpoint: 'rented-client' }), { code: 'NOT_ALLOWED' }, 'it speaks for its own company only')

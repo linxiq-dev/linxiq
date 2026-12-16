@@ -32,7 +32,7 @@ const ANSWERS = new Set(['NOT_ALLOWED', 'NOT_FOUND', 'STALE', 'INVALID', 'TAKEN'
  *   (undefined: not known); nameOf: a company's name by its key, where this computer has that (the vault)
  */
 export function createWhere({ file = () => undefined, here, server, me, isHere, connect, drop = () => {}, online = async () => undefined, nameOf = async () => undefined, outbox, log = () => {} }) {
-  let known, hosting = false, at = 0, asking, turn = 0
+  let known, hosting, at = 0, asking, turn = 0
   const names = new Map()
   /** Also when the clock was set back meanwhile. */
   const old = () => Math.abs(Date.now() - at) > LIST_MS
@@ -44,7 +44,7 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
     if (fresh || old()) await (asking ??= server('GET', '/api/v1/companies').then(answer => {
       if (mine !== turn) return      // another account's by now
       const before = JSON.stringify(known)
-      known = answer.items; hosting = answer.hosting === true; at = Date.now()
+      known = answer.items; hosting = answer.hosting === true ? { ...(answer.region ? { region: answer.region } : {}) } : undefined; at = Date.now()
       if (file() && JSON.stringify(known) !== before) writeFileAtomic(file(), JSON.stringify({ version: 1, items: known }) + '\n', 0o600)
     }).finally(() => { if (mine === turn) asking = undefined })).catch(() => { if (!known?.length) throw companyError('OFFLINE', '连不上灵栖服务器，看不到有哪些公司') })
     return known ?? []
@@ -95,7 +95,8 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
   }
 
   return {
-    list, get, send, hosting: () => hosting, count: () => known?.length,
+    list, get, send, /** Whether companies are hosted there, and where that is: { region? } or undefined. */
+    hosting: () => hosting, count: () => known?.length,
     forget() { known = asking = undefined; at = 0; turn++; names.clear() },
     /** One action. Under a number of its own where none is given: however often it is sent, it is done once. */
     async request(id, { id: number = randomUUID(), action, params = {}, approval, run }, signal) {

@@ -96,6 +96,7 @@
     "core/sdk/remote-crypto/LICENSE.upstream",
     "core/sdk/remote-crypto/package.json",
     "core/sdk/remote-crypto/src/company-mail.ts",
+    "core/sdk/remote-crypto/src/company-page.ts",
     "core/sdk/remote-crypto/src/index.ts",
     "core/sdk/remote-crypto/src/noise.ts",
     "core/sdk/remote-crypto/tsconfig.json",
