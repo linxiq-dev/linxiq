@@ -7,7 +7,7 @@
  *   open(spec)     { id, kind: company | note | point, …, heard?(message), closed?(by) } → { rect, window? } once it is on
  *                  the screen; the same id again shows the new content in the same window
  *   send(id, message), move(id, near), close(id)
- *   find(near)     the window that is: { window, pid, app, rect }, or undefined without one on the screen
+ *   find(near)     the window that is: { window, pid, app, rect }, or undefined when it is not on the screen
  *   unseen(run)    runs a screenshot with the marks out of the picture
  *   deaf(run)      runs an Agent's real mouse and keyboard input with the notes taking none of it
  *   owns(pid), note(windowId)   which programs and windows are these (own-ui.js)
@@ -21,7 +21,9 @@ const EXE = process.platform === 'win32' ? 'linxiq-pages.exe' : 'linxiq-pages'
 const START_MS = 10_000
 const SHOW_MS = 8_000
 /** How long a screenshot or an input step waits for the windows to step aside: they answer within a few ms. */
-const ASIDE_MS = 400
+const ASIDE_MS = { hide: 400, deaf: 3_000 }
+/** Input still on its way to the screen when the driver answers: the notes stay deaf a little longer. */
+const AFTER_MS = { hide: 0, deaf: 150 }
 /** After the answer, until the display has really changed. */
 const FRAME_MS = 34
 const RESTARTS = 3
@@ -121,22 +123,33 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
     else if (line.closed) gone(line.id, line.by)
   }
 
-  /** Runs `run` with the windows told to step aside (`name`), several at once counted as one. */
+  /**
+   * Runs `run` with the windows told to step aside (`name`), several at once counted as one. Told also when there is none
+   * of them yet: a note that comes up in the middle of an Agent's input takes none of it either (start() tells a program
+   * that comes up meanwhile).
+   */
   async function stepAside(name, concerned, run) {
-    if (!child || ![...windows.values()].some(concerned)) return run()
     const kind = aside[name], to = child
-    const tell = async yes => {
-      const answered = new Promise(resolve => {
-        const done = () => { clearTimeout(timer); kind.waits.delete(done); resolve() }
-        const timer = setTimeout(done, ASIDE_MS)
-        kind.waits.add(done)
-      })
-      write(to, { [name]: yes })
-      await answered
-    }
     kind.runs++
-    try { await tell(true); await sleep(FRAME_MS); return await run() }
-    finally { if (--kind.runs === 0) write(child, { [name]: false }) }
+    try {
+      if (to) {
+        const wait = [...windows.values()].some(concerned) && new Promise(resolve => {
+          const done = () => { clearTimeout(timer); kind.waits.delete(done); resolve(true) }
+          const timer = setTimeout(() => { kind.waits.delete(done); resolve(false) }, ASIDE_MS[name])
+          kind.waits.add(done)
+        })
+        write(to, { [name]: true })
+        if (wait) {
+          // A program that does not answer would take the clicks later: it starts again, with its notes.
+          if (!await wait && name === 'deaf') { log('pages: linxiq-pages does not answer'); to.kill?.('SIGKILL') }
+          await sleep(FRAME_MS)
+        }
+      }
+      return await run()
+    } finally {
+      const back = () => { if (--kind.runs === 0) write(child, { [name]: false }) }
+      if (AFTER_MS[name] && child) setTimeout(back, AFTER_MS[name]).unref?.(); else back()
+    }
   }
 
   return {

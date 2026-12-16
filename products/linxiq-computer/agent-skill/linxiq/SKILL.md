@@ -76,7 +76,7 @@ that: try again.
 `link_note {device, text}` puts a short note (便签) beside the window the person is looking at. Use it for three things:
 
 - **Work is finished**: what is done and where it is. `{"text": "第 3 期成片好了，在“成片”文件夹里。"}`
-- **You need a choice** to go on: `{"id": "publish", "text": "测试都过了，可以发布了吗？", "buttons": ["发布", "先等等"], "wait": 300}`
+- **You need a choice** to go on: `{"id": "cover", "text": "两张封面都画好了，用哪张？", "buttons": ["第一张", "第二张"], "wait": 300}`
 - **Something went wrong** that they should know now: what, and what you need from them.
 
 Not for progress, greetings or what you are about to do: a note that did not need them makes them stop reading notes.
@@ -84,9 +84,9 @@ Plain words, one to three short sentences; the likeliest answer is the first but
 the note changes instead of a second one appearing. `close: true` takes back one that no longer matters. `point` shows
 where you mean: `{"text": "点这个就能导出。", "point": "导出"}`.
 
-A note stays until the person answers or closes it, also after you are gone; the answer waits for you (`{"id": "publish",
+A note stays until the person answers or closes it, also after you are gone; the answer waits for you (`{"id": "cover",
 "wait": 0}`, and your next call there mentions it). No answer is not a yes: never go on with what you asked about.
-Asking for money, publishing, deleting or a password still goes the way linxiq has for it, not through a note.
+Leave to pay, publish or delete, and anything with a password, still goes the way linxiq has for it, not through a note.
 
 ## linxiq's own windows and pages
 

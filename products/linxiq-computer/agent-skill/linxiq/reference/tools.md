@@ -289,10 +289,11 @@ A short note (便签) on that computer's screen, beside a window, and an arrow o
 | `close` | With `id`: take the note back. |
 
 Answers: `{button}`, `{reply}`, `{closed: true}` (the person closed it without answering), `{timeout: true}` (still there),
-`{shown: false, waitingForPlace: true}` (five notes are on the screen; yours comes up when one goes). `{id, wait}` without
+`{shown: false, waitingForPlace: true}` (five notes are on the screen; yours comes up when one goes; nothing is pointed at
+until then). `near` in an answer: the window you named is not on the screen, the note went beside the one in front. `{id, wait}` without
 `text` gives the answer to an earlier note, also one given while you were away (kept for a week); nothing but `device`
-lists your notes and answers. `pointing` says whether the mark was shown: a name not found in the window points at nothing;
-read the window and use its `element_token`.
+lists your notes and answers. `pointing` says whether the mark was shown, or why not: a name not found in the window (read
+the window and use its `element_token`), or another window lies over that place. At most four marks are up at once.
 
 The mouse goes through a mark, and it goes by itself, also when its window moves or is covered; it is not in your
 screenshots, a note is. Only the person can press a note's buttons: `link_computer` cannot.
