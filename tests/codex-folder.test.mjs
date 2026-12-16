@@ -5,12 +5,13 @@
  *
  * To add a system to `platforms` in catalog.js, this has to pass there (LINXIQ_TEST_FOLDER=1 runs it where it is not yet).
  */
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createServer as createSocketServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -52,6 +53,24 @@ async function model(t, steps, others = []) {
   return { url: `http://127.0.0.1:${server.address().port}/v1`, last: () => asked.filter(main).at(-1), outputs }
 }
 
+/** The person in Codex's own app: these requests, one after the other, to a Codex without anything of linxiq's. */
+async function asThePerson(codex, codexHome, requests) {
+  const server = spawn(codex, ['app-server'], { env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: tmpdir(), CODEX_HOME: codexHome }, stdio: ['pipe', 'pipe', 'ignore'] })
+  const answers = [], say = message => server.stdin.write(JSON.stringify(message) + '\n')
+  const next = () => requests.length ? say({ id: answers.length + 1, ...requests.shift() }) : server.stdin.end()
+  say({ id: 0, method: 'initialize', params: { clientInfo: { name: 'test', version: '1' }, capabilities: { experimentalApi: true } } })
+  let turn
+  for await (const line of createInterface({ input: server.stdout })) {
+    const { id, method, result, error } = JSON.parse(line)
+    if (id === 0) { say({ method: 'initialized' }); next() }
+    else if (id !== undefined && !method) { answers.push(error ?? result); turn = result?.turn; if (!turn) next() }
+    else if (method === 'turn/completed' && turn) { turn = undefined; next() }
+  }
+  return answers
+}
+/** The Codex in the ChatGPT app is another one, and refuses more. */
+const inApp = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
+
 /** A folder to work in, one beside it, and Codex with settings that allow all a person may have allowed; `features` too. */
 async function place(t, steps, { others, features = [] } = {}) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'lxf-')))
@@ -87,7 +106,13 @@ async function place(t, steps, { others, features = [] } = {}) {
   }
   return { ...at, steps: list, mock, ask: (method, params) => keeper.handle(method, { session: id, ...params }), settled,
     async begin(more) { ({ session: { id } } = await keeper.handle('start', { agent: 'codex', cwd, task: TASK, access: 'folder', ...more })); return settled() },
-    async restart() { await keeper.close(); keeper = start() } }
+    async givenBack() { for (let i = 0; JSON.parse(readFileSync(join(home, 'agent-sessions', id, 'session.json'), 'utf8')).held; i++) { assert.ok(i < 100, 'It was never given back'); await new Promise(resolve => setTimeout(resolve, 100)) } },
+    async restart(change) {
+      await keeper.close()
+      const file = join(home, 'agent-sessions', id, 'session.json'), record = JSON.parse(readFileSync(file, 'utf8'))
+      if (change) { change(record); writeFileSync(file, JSON.stringify(record)) }
+      keeper = start()
+    } }
 }
 
 test('Codex at "folder" changes its folder and nothing else, whatever the person had allowed it', { skip }, async t => {
@@ -143,7 +168,21 @@ test('Codex at "folder" changes its folder and nothing else, whatever the person
   assert.equal(text.match(/\[工具\]/g).length, steps.length, text)
   assert.match(text, /\[工具\] ✓ sleep 1; echo late/)
 
-  // The conversation taken up again in another process of Codex is held the same, and told of the same.
+  // Done, the conversation is the person's: Codex's own app opens it, without linxiq's profile, and works on in it as they like.
+  const { session: { nativeId: threadId } } = await lab.ask('wait', { waitMs: 0 })
+  await lab.givenBack()
+  assert.deepEqual(readdirSync(outside), ['old'], 'giving it back started nothing of the person’s')
+  for (const codex of [command, ...(existsSync(inApp) ? [inApp] : [])]) {
+    const [opened] = await asThePerson(codex, lab.codexHome, [{ method: 'thread/resume', params: { threadId } }])
+    assert.equal(opened.activePermissionProfile?.id, ':workspace', JSON.stringify(opened).slice(0, 400))
+  }
+  steps.push({ cmd: `echo theirs > ${to('theirs')}` })
+  await asThePerson(command, lab.codexHome, [{ method: 'thread/resume', params: { threadId, config: { default_permissions: ':danger-full-access' }, approvalPolicy: 'never' } },
+    { method: 'turn/start', params: { threadId, input: [{ type: 'text', text: 'now without a sandbox' }], sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never' } }])
+  assert.ok(existsSync(to('theirs')), 'the person does in it what they allow')
+  for (const name of readdirSync(outside)) if (name !== 'old') rmSync(to(name)) // theirs, and what their own settings start
+
+  // Taken up again by linxiq, in another process of Codex, it is held the same, and told of the same.
   await lab.restart()
   steps.push({ cmd: `echo again > again.txt; touch ${to('by-rule')}; echo x > ${to('plain')}` }, { cmd: `touch ${to('at-last')}` })
   const { session: { seq } } = await lab.ask('send', { text: 'and again' })
@@ -151,6 +190,12 @@ test('Codex at "folder" changes its folder and nothing else, whatever the person
   assert.ok(existsSync(join(cwd, 'again.txt')))
   assert.deepEqual(readdirSync(outside), ['old'])
   assert.match((await lab.ask('read', { since: seq })).text, /\[工具\] ✗ touch .*at-last/)
+
+  // Ended before it could give it back (a computer switched off): the next start does.
+  await lab.givenBack()
+  await lab.restart(record => { record.held = true })
+  await lab.ask('hello', {})
+  await lab.givenBack()
 })
 
 test('Codex at "folder" whose model calls its tools from scripts: held, counted and recorded the same', { skip }, async t => {

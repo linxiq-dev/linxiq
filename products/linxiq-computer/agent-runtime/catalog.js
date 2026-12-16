@@ -15,7 +15,7 @@
 import { accessSync, constants, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
-import { codexFolder, FOLDER_MODE } from './codex-folder.js'
+import { codexFolder, codexGiveBack, FOLDER_MODE } from './codex-folder.js'
 
 export const AGENTS = [
   { id: 'claude-code', name: 'Claude Code', command: 'claude', adapter: 'claude-agent-acp', commandEnv: 'CLAUDE_CODE_EXECUTABLE',
@@ -24,7 +24,7 @@ export const AGENTS = [
     apps: { win32: '%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\*\\codex.exe', darwin: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex' },
     modes: { read: 'read-only', ask: 'read-only', edit: 'workspace-write', full: 'agent-full-access' },
     // Windows and Linux have sandboxes of their own in Codex: add them once tests/codex-folder.test.mjs passed there.
-    folder: { mode: FOLDER_MODE, platforms: ['darwin'], ready: codexFolder } },
+    folder: { mode: FOLDER_MODE, platforms: ['darwin'], ready: codexFolder, giveBack: codexGiveBack } },
   { id: 'antigravity', name: 'Antigravity', command: 'agy', args: ['acp'], steers: [1, 5, 0],
     modes: { read: 'default', ask: 'default', edit: 'accept-edits' } },
   { id: 'gemini', name: 'Gemini CLI', command: 'gemini', args: ['--acp'], modes: {} },

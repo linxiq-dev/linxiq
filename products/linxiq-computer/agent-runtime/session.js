@@ -11,7 +11,8 @@
  * the next message is a turn with the same limits anew.
  *
  * The conversation itself lives in the Agent's own records; this keeps its id there (nativeId). An idle session's process
- * is let go after a while (park) and the next message picks the conversation up again.
+ * is let go after a while (park) and the next message picks the conversation up again. At "folder" it is let go as soon
+ * as nothing is left to do, and the conversation given back (catalog.js): the person can go on with it in the Agent's app.
  */
 import { randomBytes } from 'node:crypto'
 import { ACCESS, steersByPrompt } from './catalog.js'
@@ -28,10 +29,10 @@ const firstLine = value => value.trim().split('\n')[0].slice(0, 80)
 export class AgentSession {
   /**
    * @param {{ record: object, agent: object, journal: any, launch(agent): Promise<{ command, args, env }>, save(record): void,
-   *   version?: string, connect?: typeof connectAgent, stopMs?: number, now?: () => number }} options
+   *   giveBack?(thread: string): Promise<void>, version?: string, connect?: typeof connectAgent, stopMs?: number, now?: () => number }} options
    */
-  constructor({ record, agent, journal, launch, save, version, connect = connectAgent, stopMs = STOP_MS, now = Date.now }) {
-    Object.assign(this, { record, agent, journal, launch, version, connect, stopMs, now })
+  constructor({ record, agent, journal, launch, save, giveBack, version, connect = connectAgent, stopMs = STOP_MS, now = Date.now }) {
+    Object.assign(this, { record, agent, journal, launch, giveBack, version, connect, stopMs, now })
     this.asks = new Map()      // id → { id, kind, title, details, options | fields, answer(reply) }
     this.queue = []            // messages for the turns after this one: { prompt, words }
     this.outstanding = 0       // session/prompt requests the Agent has not answered
@@ -105,6 +106,7 @@ export class AgentSession {
         try { opened = await link.request('session/load', { ...where, sessionId: record.nativeId }) } finally { this.replaying = false }
       } else throw failure(`${this.agent.name} cannot take up an earlier conversation`, 'AGENT_CANNOT_RESUME')
       this.link = link
+      if (this.giveBack) record.held = true
       this.images = capabilities.promptCapabilities?.image === true
       this.steering = link.initialized._meta?.steering?.supported === true ? STEER
         : steersByPrompt(this.agent, link.initialized.agentInfo?.version) ? 'session/prompt' : undefined
@@ -112,9 +114,8 @@ export class AgentSession {
       await this.#configure(opened ?? {})
       if (record.state === 'starting') this.#state('idle')
     } catch (error) {
-      this.link = undefined
       this.queue = []
-      await link?.stop()
+      await this.letGo(link)
       record.error = agentError(error)
       this.#note('failed', { error: record.error })
       record.state = 'failed'
@@ -156,23 +157,35 @@ export class AgentSession {
 
   /** Lets the process of an idle session go; the next message starts it again. */
   async park() {
-    if (this.busy || !this.link) return
-    const link = this.link
+    if (!this.busy && this.link) await this.letGo()
+  }
+
+  /** Ends its process, and gives the conversation back. The next start waits for it (ending). */
+  letGo(link = this.link) {
+    const before = this.ending
     this.link = undefined
-    await link.stop()
+    return this.ending = (async () => { await before; await link?.stop(); await this.returned() })()
+  }
+
+  /** Also for one a keeper that was killed still held. What cannot be given back (no turn began, or it was deleted) is left at that. */
+  async returned() {
+    if (!this.record.held || !this.giveBack) return
+    this.record.held = undefined
+    await this.giveBack(this.record.nativeId).catch(() => {})
+    this.keepRecord()
   }
 
   async close() {
     if (this.record.state === 'closed') return
     this.queue = []
-    const link = this.link
+    const { link } = this
     this.link = undefined
     for (const ask of [...this.asks.values()]) ask.answer(undefined)
     if (this.turn) { this.outstanding = 0; this.#endTurn({ stopReason: 'cancelled' }) }
     this.#note('closed')
     this.record.state = 'closed'
     this.#signal()
-    await link?.stop()
+    await this.letGo(link)
     this.journal.close()
   }
 
@@ -273,13 +286,9 @@ export class AgentSession {
     this.stopping = this.turn = undefined
     record.last = { turn: turn.n, ...(error ? { error } : { stopReason }), ...(stopReason === 'cancelled' && turn.refused && !stopped ? { refused: turn.refused } : {}), ...(turn.limit ? { limit: turn.limit } : {}), steps: turn.calls.size, reply: turn.reply.trim(), ms: this.now() - turn.startedAt }
     this.#note('turn-end', { n: turn.n, ...(error ? { error } : { stopReason }), ...(turn.limit ? { limit: turn.limit } : {}), ...(usage ? { usage } : {}) })
-    if (stopped) {
-      // What it still runs is ended as well; its conversation is taken up again with the next message.
-      const { link } = this
-      this.link = undefined
-      this.ending = link?.stop()
-    }
     const next = this.queue.shift()
+    // Stopped, what it still runs is ended as well; its conversation is taken up again with the next message.
+    if (stopped || (record.held && !next)) void this.letGo()
     record.state = turn.limit ? 'limit' : 'idle'
     this.#signal()
     if (next) void (this.link ? this.#turn(next.prompt, next.words) : this.#resumeWith(next))

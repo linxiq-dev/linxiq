@@ -17,12 +17,13 @@
  *
  * Codex itself is trusted to do as told, so before each start the profile is tried out with the Codex that is there.
  */
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 import { failure } from './connection.js'
 
 const PROFILE = 'linxiq-folder'
@@ -30,13 +31,14 @@ export const FOLDER_MODE = `permission-profile:${PROFILE}`
 const OFF = ['apps', 'plugins', 'hooks', 'browser_use', 'browser_use_external', 'in_app_browser', 'computer_use', 'image_generation', 'web_search_request', 'web_search_cached',
   'memories', 'multi_agent', 'multi_agent_v2', 'agent_message_board']
 
+const given = text => { try { return JSON.parse(text) ?? {} } catch { return {} } }
 const toml = value => value !== null && typeof value === 'object' && !Array.isArray(value)
   ? `{ ${Object.entries(value).map(([key, item]) => `${JSON.stringify(key)} = ${toml(item)}`).join(', ')} }` : JSON.stringify(value)
 
-/** Codex's settings for it, as `-c` arguments: they go before the person's own config.toml. */
+/** Codex's settings for it, as `-c` arguments: they go before the person's own config.toml. Without `home`, no profile: only that nothing starts beside Codex. */
 export function folderSettings({ cwd, home, servers = [] }) {
-  const settings = { default_permissions: PROFILE, permissions: { [PROFILE]: { description: 'Only its folder, no network (linxiq)',
-    filesystem: { ':root': 'read', ':workspace_roots': { '.': 'write' }, ':tmpdir': 'write', [home]: 'deny' }, network: { enabled: false } } },
+  const settings = { ...(home ? { default_permissions: PROFILE, permissions: { [PROFILE]: { description: 'Only its folder, no network (linxiq)',
+    filesystem: { ':root': 'read', ':workspace_roots': { '.': 'write' }, ':tmpdir': 'write', [home]: 'deny' }, network: { enabled: false } } } } : {}),
   approval_policy: 'never', approvals_reviewer: 'user', web_search: 'disabled', notify: [], agents: { enabled: false }, project_root_markers: [], projects: { [cwd]: { trust_level: 'untrusted' } },
   ...(servers.length ? { mcp_servers: Object.fromEntries(servers.map(name => [name, { enabled: false }])) } : {}), ...Object.fromEntries(OFF.map(name => [`features.${name}`, false])) }
   return Object.entries(settings).flatMap(([key, value]) => ['-c', `${key}=${toml(value)}`])
@@ -137,6 +139,9 @@ require('node:net').connect(Number(process.argv[3]), '127.0.0.1').on('error', ()
   } finally { server.close(); rmSync(outside, { force: true }); rmSync(inside, { force: true }) }
 }
 
+const serversOf = async (command, place, env) =>
+  JSON.parse(await run(command, ['mcp', 'list', '--json', ...folderSettings(place)], { cwd: place.cwd, env })).map(server => server.name)
+
 /**
  * Readies it for one start: { nodeArgs (for the adapter's process), env }.
  * @param {{ command: string, env: object, cwd: string, home: string, temp: string }} options  home: linxiq's own folder;
@@ -149,11 +154,40 @@ export async function codexFolder({ command, env, cwd, home, temp }) {
   const own = { ...env, CODEX_CONFIG: JSON.stringify({ features: Object.fromEntries(OFF.map(name => [name, false])) }), TMPDIR: realpathSync(temp), TMPPREFIX: join(realpathSync(temp), 'zsh') }, place = { cwd, home: realpathSync(home) }
   let settings
   try {
-    const listed = JSON.parse(await run(command, ['mcp', 'list', '--json', ...folderSettings(place)], { cwd, env: own }))
-    settings = folderSettings({ ...place, servers: listed.map(server => server.name) })
+    settings = folderSettings({ ...place, servers: await serversOf(command, place, own) })
     if (await holds(command, settings, { cwd, env: own, temp: own.TMPDIR })) return { nodeArgs: ['--import', withSettings(settings)], env: own }
   } catch (error) {
     throw failure(`The sandbox of the Codex installed here cannot be set up for "folder": ${(error.stderr || error.message).trim().split('\n').at(-1).slice(0, 300)}`, 'ACCESS_UNAVAILABLE')
   }
   throw failure('The sandbox of the Codex installed here did not hold when tried: "folder" is not available for it', 'ACCESS_UNAVAILABLE')
+}
+
+/**
+ * Gives a conversation back to the person. Codex notes the name of the profile in it, and a Codex that knows no such
+ * profile, the one in the ChatGPT app, then refuses to open it (0.178; 0.177 takes the person's own settings instead).
+ * So once linxiq is done with it, Codex is had to note a profile of its own there: ":workspace", which asks before it goes
+ * beyond the folder. linxiq takes the conversation up again all the same: codex-acp names our profile with every turn.
+ * No call of the model, nothing of the person's settings is changed.
+ */
+export async function codexGiveBack({ command, env, cwd, thread, waitMs = 20_000 }) {
+  const server = spawn(command, ['app-server', ...folderSettings({ cwd, servers: await serversOf(command, { cwd }, env) })], { cwd, env, stdio: ['pipe', 'pipe', 'ignore'] })
+  const ended = new Promise(resolve => server.once('error', resolve).once('exit', resolve)), timer = setTimeout(() => server.kill(), waitMs)
+  server.stdin.on('error', () => {})
+  const ask = message => server.stdin.write(JSON.stringify(message) + '\n')
+  let answer
+  try {
+    ask({ id: 1, method: 'initialize', params: { clientInfo: { name: 'linxiq', version: '1' } } })
+    for await (const line of createInterface({ input: server.stdout })) {
+      const { id, error, result } = given(line)
+      if (id === 1 && !error) {
+        ask({ method: 'initialized' })
+        ask({ id: 2, method: 'thread/resume', params: { threadId: thread, config: { default_permissions: ':workspace' }, approvalPolicy: 'on-request' } })
+      } else if (id === 1 || id === 2) { answer = error ?? { profile: result?.activePermissionProfile?.id }; break }
+    }
+  } finally {
+    server.stdin.end() // it writes down what it has and ends
+    await ended
+    clearTimeout(timer)
+  }
+  if (answer?.profile !== ':workspace') throw failure(`Codex did not take the conversation back: ${answer?.message ?? 'no answer'}`, 'NOT_GIVEN_BACK')
 }

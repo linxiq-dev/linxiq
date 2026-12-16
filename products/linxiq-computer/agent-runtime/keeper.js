@@ -26,6 +26,8 @@ const MAX_BUSY = 8
 /** An Agent run by linxiq may have others run, and those none further. */
 export const MAX_DEPTH = 2
 const PARK_MS = 15 * 60_000
+/** To give conversations back when all ends; what is not done by then is done at the next start. */
+const CLOSE_MS = 5000
 const KEEP_MS = 30 * 24 * 60 * 60_000
 const MAX_TEXT = 200_000
 const MAX_IMAGE = 10 * 1024 * 1024
@@ -97,6 +99,10 @@ export function createKeeper({ home, version, environment, adapter, agents = env
     const folder = join(root, record.id)
     const session = new AgentSession({ record, agent, version, connect, stopMs, now,
       journal: createJournal({ file: join(folder, 'journal.jsonl'), now }),
+      ...(record.access === 'folder' && agent.folder?.giveBack ? { giveBack: async thread => {
+        const { command } = await agentOf(record.agent)
+        await agent.folder.giveBack({ command, env: await environment(), cwd: record.cwd, thread })
+      } } : {}),
       save: value => { writeFileAtomic(join(folder, 'session.json'), JSON.stringify(value, null, 2) + '\n'); for (const wake of [...followers]) wake() },
       async launch() {
         // Where it is now: it may have been updated or moved since the session began.
@@ -125,6 +131,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
         session.journal.add('linxiq', { event: 'turn-end', n: record.turns, error: record.last.error })
         session.save()
       }
+      if (record.held) session.ending = session.returned()
     }
   }
   const ready = known().then(load).catch(error => log(`agent sessions: ${error.message}`))
@@ -285,7 +292,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
     async close() {
       closing = true
       clearInterval(sweep)
-      await Promise.all([...sessions.values()].map(async session => { if (session.busy) await session.stop(); await session.link?.stop() }))
+      await Promise.all([...sessions.values()].map(async session => { if (session.busy) await session.stop(); await session.link?.stop(); await Promise.race([session.ending, new Promise(resolve => setTimeout(resolve, CLOSE_MS))]) }))
       for (const session of sessions.values()) session.journal.close()
     },
   }
