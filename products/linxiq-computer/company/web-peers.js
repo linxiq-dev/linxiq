@@ -27,8 +27,11 @@ export const PAGE_LIMITS = {
   loginMs: 5 * MINUTE, askedMs: 30 * MINUTE,
   /** Back without another touch: so long after the line broke, and so long after the touch at all. */
   resumeMs: 10 * MINUTE, ticketMs: 12 * 60 * MINUTE, tickets: 200,
-  /** New passkeys one person may have waiting, and pages may ask for in an hour (each is one guess at the digits). */
-  asked: 3, registers: 10,
+  /**
+   * New passkeys one person may have waiting. Lines of a company that may hear this computer's number in an hour: each has
+   * other digits, and whoever stands between a phone and this computer could draw until they are those on the phone.
+   */
+  asked: 3, draws: 10,
   /** Requests under way on one line, and how fast they may come. */
   pending: 40, burst: 120, perSecond: 20,
   message: 3 * 1024 * 1024, answer: 4 * 1024 * 1024,
@@ -51,7 +54,7 @@ const isObject = value => value !== null && typeof value === 'object' && !Array.
  */
 export function createWebPeers({ identity, origin, crypto, mailKey, call, home, log = () => {}, now = Date.now, limits: given }) {
   const limits = { ...PAGE_LIMITS, ...given }
-  const lines = new Set(), tickets = new Map(), registered = new Map()
+  const lines = new Set(), tickets = new Map(), drawn = new Map()
   const signersOf = async (company, user) => (await call({ op: 'request', company, action: 'company.get', params: {} }, { user, person: true })).signers
   const until = (ms, then) => { const timer = setTimeout(then, ms); timer.unref?.(); return timer }
 
@@ -71,7 +74,7 @@ export function createWebPeers({ identity, origin, crypto, mailKey, call, home, 
   function open(channel) {
     const ends = { company: channel.company, user: channel.user }
     const one = { ends, state: 'new', signer: undefined, asked: undefined, ticket: undefined, calls: new Map(), close }
-    let line, over = false, work = Promise.resolve(), budget = limits.burst, at = now(), number, heard, timer = until(limits.loginMs, () => close('TIME'))
+    let line, over = false, work = Promise.resolve(), budget = limits.burst, at = performance.now(), number, heard, saying = Promise.resolve(), timer = until(limits.loginMs, () => close('TIME'))
     lines.add(one)
 
     function closed() {
@@ -81,7 +84,12 @@ export function createWebPeers({ identity, origin, crypto, mailKey, call, home, 
       if (one.ticket) one.ticket.away = now()
     }
     function close(code) { if (!over) { closed(); channel.close(code) } }
-    async function say(message) { if (!over) for (const frame of line.write(message)) await channel.send(frame) }
+    /** Whole messages, one after the other: frames of another among those of a long one would break the line. */
+    function say(message) {
+      const said = saying.then(async () => { if (!over) for (const frame of line.write(message)) await channel.send(frame) })
+      saying = said.catch(() => {})
+      return said
+    }
     /** What does not fit the line ends it, whoever it came from; the page opens another. */
     const wrong = error => { if (!over) { log(`网页：${error.code ?? error.message}`); close('INVALID') } }
 
@@ -134,9 +142,6 @@ export function createWebPeers({ identity, origin, crypto, mailKey, call, home, 
       if (!text(publicKey, 2000) || !text(credential, 1000) || one.asked) throw new Error('not a passkey')
       const before = await signersOf(ends.company, ends.user)
       if (before.filter(signer => signer.state === 'asked' && signer.user === ends.user).length >= limits.asked) return out('LIMIT', '已经有几个登记在等同意了。先到电脑上的灵栖处理掉')
-      const tries = (registered.get(ends.company) ?? []).filter(when => now() - when < 60 * MINUTE)
-      if (tries.length >= limits.registers) return out('LIMIT', '登记得太频繁，过一小时再试')
-      registered.set(ends.company, [...tries, now()])
       const { signer } = await call({ op: 'request', company: ends.company, action: 'signer.add', params: { kind: 'passkey', publicKey, credential, label: `${ON[on] ?? ON.other}，校验码 ${heard}` } }, { user: ends.user, person: true })
       wait(signer.id)
       return say({ asked: true })
@@ -146,7 +151,7 @@ export function createWebPeers({ identity, origin, crypto, mailKey, call, home, 
 
     async function serve({ n, op, args }) {
       if (!Number.isSafeInteger(n) || n < 1 || !text(op, 40) || !isObject(args) || one.calls.has(n)) throw new Error('not a request')
-      budget = Math.min(limits.burst, budget + (now() - at) / 1000 * limits.perSecond) - 1; at = now()
+      budget = Math.min(limits.burst, budget + (performance.now() - at) / 1000 * limits.perSecond) - 1; at = performance.now()
       const failed = (code, message, details) => say({ n, error: { code, message, ...(details ? { details } : {}) } })
       if (budget < 0 || one.calls.size >= limits.pending) { budget = Math.max(budget, -limits.burst); return failed('LIMIT', '操作得太快了，等一下再试') }
       const stop = new AbortController(), caller = { user: ends.user, person: true }
@@ -155,7 +160,7 @@ export function createWebPeers({ identity, origin, crypto, mailKey, call, home, 
         const result = await answer(op, args, caller, stop.signal)
         if (stop.signal.aborted) return
         const message = { n, result: result ?? null }
-        if (JSON.stringify(message).length > limits.answer) await failed('LIMIT', '内容太多，这里放不下'); else await say(message)
+        if (Buffer.byteLength(JSON.stringify(message)) > limits.answer) await failed('LIMIT', '内容太多，这里放不下'); else await say(message)
       } catch (error) { if (!stop.signal.aborted && !over) await failed(typeof error.code === 'string' ? error.code : 'BROKEN', typeof error.code === 'string' ? error.message : '公司那台电脑上出了点问题', error.details) } finally { one.calls.delete(n) }
     }
     function answer(op, args, caller, signal) {
@@ -181,6 +186,9 @@ export function createWebPeers({ identity, origin, crypto, mailKey, call, home, 
       if (message.number !== undefined) {
         // Once on a line: whoever has heard this computer's number could choose theirs to fit.
         if (heard || !text(message.number, 64)) throw new Error('a second number')
+        const draws = (drawn.get(ends.company) ?? []).filter(when => performance.now() - when < 60 * MINUTE)
+        if (draws.length >= limits.draws) return out('LIMIT', '登记得太频繁，过一小时再试')
+        drawn.set(ends.company, [...draws, performance.now()])
         heard = crypto.pageDigits(line.hash, message.number, number)
         return say({ number })
       }

@@ -55,7 +55,10 @@ async function bench(t, { limits, now = Date.now } = {}) {
   async function page({ user = OWNER, company = id, keys = crypto.generateKeyPair(), to = computer.publicKey, through = frame => [frame] } = {}) {
     const opening = crypto.openPageLine({ company, user }, to, keys), heard = [], waiting = []
     let line, code
-    const peer = web.open({ company, user, async send(frame) { wire.push(Buffer.from(frame)); const first = !line; if (first) line = opening.finish(frame); else { const whole = line.read(frame); if (whole) { heard.push(whole.message); for (const look of waiting.splice(0)) look() } } }, close(why) { code = why ?? 'CLOSED'; for (const look of waiting.splice(0)) look() } })
+    let sends = Promise.resolve()
+    const arrive = frame => { wire.push(Buffer.from(frame)); if (!line) line = opening.finish(frame); else { const whole = line.read(frame); if (whole) { heard.push(whole.message); for (const look of waiting.splice(0)) look() } } }
+    // In the order they were given, and not at once: as the Host sends them (SerialSend).
+    const peer = web.open({ company, user, send: frame => sends = sends.then(async () => { await new Promise(setImmediate); arrive(frame) }), close(why) { code = why ?? 'CLOSED'; for (const look of waiting.splice(0)) look() } })
     const put = frame => { for (const one of through(Buffer.from(frame))) { wire.push(one); peer.data(new Uint8Array(one)) } }
     put(opening.first)
     const next = async good => { for (const end = Date.now() + 5000; Date.now() < end;) { const at = heard.findIndex(good); if (at >= 0) return heard.splice(at, 1)[0]; if (code) throw Object.assign(new Error(`closed: ${code}`), { code }); await Promise.race([new Promise(done => waiting.push(done)), pause(200)]) } throw new Error(`heard nothing like it: ${JSON.stringify(heard)}`) }
@@ -64,7 +67,7 @@ async function bench(t, { limits, now = Date.now } = {}) {
     const me = { peer, heard, next, hello, keys, put, get line() { return line }, get code() { return code },
       send: message => { for (const frame of line.write(message)) put(frame) },
       async login(key = phone, { at = now(), hash = line.hash, key: pageKey = keys.publicKey, over, source = 'phone' } = {}) { me.send({ login: { at, source, assertion: key.over(crypto.pageChallenge({ company, user, key: pageKey, hash, at }), over) } }); return next(message => message.in || message.out) },
-      async digits() { const mine = crypto.pageNumber(); me.send({ number: mine }); const { number } = await next(message => message.number); assert.equal(crypto.pageCommitment(line.hash, number), hello.commit); return crypto.pageDigits(line.hash, mine, number) },
+      async digits() { const mine = crypto.pageNumber(); me.send({ number: mine }); const { number, out } = await next(message => message.number || message.out); if (out) throw Object.assign(new Error(out.message), out); assert.equal(crypto.pageCommitment(line.hash, number), hello.commit); return crypto.pageDigits(line.hash, mine, number) },
       async register(key = phone, on = 'iphone') { me.send({ register: { publicKey: key.publicKey, credential: key.credential, on } }); return next(message => message.asked || message.out) },
       async resume({ ticket, secret }, hash = line.hash) { me.send({ resume: { ticket, proof: crypto.proveTicket(secret, hash), source: 'phone' } }); return next(message => message.in || message.out) },
       async call(op, args = {}) { const n = ++count; me.send({ n, op, args }); const { result, error } = await next(message => message.n === n); if (error) throw Object.assign(new Error(error.message), error); return result },
@@ -169,6 +172,34 @@ test('a hostile Server stands between with keys of its own: the passkey, the tic
   assert.notEqual(onPhone, onCard)
   // It cannot try other numbers until they fit: a second one ends the line.
   right.send({ number: crypto.pageNumber() }); await until('over', () => right.code); assert.equal(right.code, 'INVALID')
+})
+
+test('a hostile Server draws digits until they are those on the phone: after ten lines in an hour the computer names no more numbers', async t => {
+  const { page } = await bench(t)
+  // It never asks for a passkey: what it is after comes before that.
+  for (let i = 0; i < 10; i++) { const one = await page(); assert.match(await one.digits(), /^\d{3} \d{3}$/); one.peer.closed() }
+  const more = await page(); await assert.rejects(more.digits(), { code: 'LIMIT' })
+  await assert.rejects((await page({ user: 'u-nobody' })).digits(), { code: 'LIMIT' }, 'nor under another name')
+})
+
+test('long answers and short ones at once: each arrives whole', async t => {
+  const { registered, phone } = await bench(t), one = await registered(); await one.login(phone)
+  await one.request('task.create', { title: '长的', description: '很长的说明 '.repeat(3000) })
+  const asked = Array.from({ length: 12 }, (_, i) => 500 + i)
+  for (const n of asked) one.send({ n, op: 'request', args: n % 2 ? { action: 'company.get', params: {} } : { action: 'task.get', params: { task: 'LX-1' } } })
+  for (const n of asked) assert.ok((await one.next(message => message.n === n)).result)
+})
+
+test('an answer is measured in what it takes on the line, not in letters: what the page would refuse is said, and the line stays', async t => {
+  const { registered, phone } = await bench(t, { limits: { answer: 60_000 } }), one = await registered(); await one.login(phone)
+  await one.request('task.create', { title: '长的', description: '汉字三个字节'.repeat(3300) })      // 20 000 letters, 60 000 bytes
+  await assert.rejects(one.request('task.get', { task: 'LX-1' }), { code: 'LIMIT' }); assert.equal((await one.request('company.get')).name, '示例公司')
+})
+
+test('the clock of the computer is set back an hour: nobody is too fast because of it', async t => {
+  let shift = 0
+  const { registered, phone } = await bench(t, { now: () => Date.now() + shift }), one = await registered(); await one.login(phone); await one.request('company.get')
+  shift = -3600_000; for (let i = 0; i < 5; i++) await one.request('company.get')
 })
 
 test('back within ten minutes without another touch, on a new line; later, or with the passkey taken away, not', async t => {
