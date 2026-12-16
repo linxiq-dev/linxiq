@@ -13,8 +13,9 @@ import { companyError } from './service.js'
 const LIST_MS = 10_000
 /** The pages take silence for half a minute as being out of reach: they hear it from here before that. */
 const REQUEST_MS = 25_000
-/** While an answer is awaited the link is tried this often: a computer that lost its power does not say so. */
-const ALIVE_MS = 2_000
+/** While an answer is awaited the link is tried this often: a computer that lost its power does not say so. Where the answer
+ *  may take half a minute by itself, less often. */
+const ALIVE_MS = 2_000, WAITING_MS = 10_000
 const READS = /\.(?:get|list)$/
 /** The company's own answers, as they come over a link or from the Server; any other error is about the way there. */
 const ANSWERS = new Set(['NOT_ALLOWED', 'NOT_FOUND', 'STALE', 'INVALID', 'TAKEN', 'LIMIT', 'APPROVAL_NEEDED', 'APPROVAL_BAD', 'CLOSED', 'OFFLINE', 'BROKEN', 'BUSY_ELSEWHERE', 'BAD_KEY', 'NEWER', 'DAMAGED', 'BUSY'])
@@ -52,7 +53,7 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
     const late = new Promise((_, reject) => { timer = setTimeout(() => reject(companyError('TIMEOUT', 'no answer')), timeoutMs) })
     const ask = async () => {
       const client = await connect(device), alive = () => client.rpc('link.alive', {}, undefined, { timeoutMs: 2_500 }).then(() => true, error => error.code === 'METHOD_NOT_FOUND')
-      return whileAlive(client.rpc('link.company', params, signal, { timeoutMs }), alive, ALIVE_MS)
+      return whileAlive(client.rpc('link.company', params, signal, { timeoutMs }), alive, ['watch', 'online'].includes(params.op) ? WAITING_MS : ALIVE_MS)
     }
     late.catch(() => {})
     try { return await Promise.race([ask().catch(error => { if (error.code !== 'CONNECTION_LOST' || signal?.aborted) throw error; drop(device); return ask() }), late]) }

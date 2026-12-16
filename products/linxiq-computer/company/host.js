@@ -3,7 +3,7 @@
  * computers (employees.js), Agents that wait online (online.js), the person told (reminders.js), signatures checked
  * (sign.js). A member is reached one way or the other, by its `reach`.
  *
- * @param {{ employees?: object, online?: object, notify: Function, unnotify: Function, verify: Function }} parts
+ * @param {{ employees: object, online?: object, notify: Function, unnotify: Function, verify: Function }} parts
  */
 import { companyError } from './service.js'
 
@@ -15,7 +15,7 @@ export function createHost({ employees, online, notify, unnotify, verify }) {
     // It is not said which way the run went out; whoever does not know it has nothing to stop.
     async runStop(order) { await Promise.all([employees, online].map(part => part?.runStop(order))) },
     // Only a program linxiq started asks by itself.
-    runAnswer: answer => (employees ?? missing).runAnswer(answer),
+    runAnswer: answer => employees.runAnswer(answer),
     memberTry: ({ member, reach }) => by(reach).memberTry({ member, reach }),
     notify, unnotify, verify,
   }

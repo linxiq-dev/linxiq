@@ -5,7 +5,8 @@
 
 
 const EVENTS = {
-  'device.signed_in': '登录了灵栖', 'device.signed_in_again': '重新登录了灵栖', 'device.suspended': '停用了设备', 'device.restored': '恢复了设备',
+  'device.signed_in': '登录了灵栖', 'device.signed_in_again': '重新登录了灵栖', 'device.sign_in_reused': '结束了这台设备的登录：同一份登录被用了两次（多半是它恢复到了旧快照，也可能是登录被拷走了），需要重新登录',
+  'device.suspended': '停用了设备', 'device.restored': '恢复了设备',
   'device.revoked': '删除了设备', 'device.added_by_agent': '把所在的电脑加进了账号', 'device.tool_permissions_changed': '改了远程命令、文件开关',
   'registration.consumed': '用短码登录了新设备', 'pairing.approved': '批准了新设备', 'pairing.rejected': '拒绝了新设备',
   'invite.created': '生成了注册邀请', 'invite.deleted': '删除了注册邀请', 'user.password_changed': '改了密码', 'user.password_reset': '重置了密码',

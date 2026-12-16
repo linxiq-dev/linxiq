@@ -42,7 +42,9 @@ const RESOURCE_CALLS = new Set(['resources/read', 'resources/subscribe'])
 const AUDIT_LIMIT = 5 * 1024 * 1024
 const ACTIVE_MS = 15_000
 /** An error's code for the caller: a name, or the number of a JSON-RPC error. */
-const errorCode = error => typeof error?.code === 'string' || Number.isSafeInteger(error?.code) ? { code: error.code } : {}
+const errorCode = error => ({ ...(typeof error?.code === 'string' || Number.isSafeInteger(error?.code) ? { code: error.code } : {}),
+  // Why a sign-in is gone (agent-auth.js).
+  ...(typeof error?.signIn === 'string' ? { signIn: error.signIn } : {}) })
 
 function opensDesktopHud(call) {
   const args = call.arguments ?? {}
