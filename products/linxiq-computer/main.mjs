@@ -98,7 +98,7 @@ import { OwnerControl, controlPath } from './control.js'
 import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './session-link.js'
 import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/sdk/desktop/spawn.js'
 import { createAsThePerson } from './as-the-person.js'
-import { AGENT_AUTH_LOST, healing } from './agent-auth.js'
+import { authLost, healing, onHold } from './agent-auth.js'
 import { executeCommand, localFileOperation } from './computer/operations.js'
 import { desktop as desktopFolder, readableFiles } from './computer/file-transfer.js'
 import { createSecureDesktop } from './computer/secure-desktop.js'
@@ -326,13 +326,13 @@ function requestControl(method, params, at = home, timeoutMs) {
       socket.destroy()
       try {
         const reply = JSON.parse(line)
-        if (reply.error) reject(new Error(reply.error)); else resolve(reply.result)
+        if (reply.error) reject(controlError(reply)); else resolve(reply.result)
       } catch (error) { reject(error) }
     })
   })
 }
 
-const controlError = reply => Object.assign(new Error(reply.error), ['string', 'number'].includes(typeof reply.code) ? { code: reply.code } : {})
+const controlError = reply => Object.assign(new Error(reply.error), ['string', 'number'].includes(typeof reply.code) ? { code: reply.code } : {}, typeof reply.signIn === 'string' ? { signIn: reply.signIn } : {})
 
 /**
  * One request on linxiq's control pipe here that may take long (an Agent's call through agentLink): its socket closes
@@ -3034,26 +3034,35 @@ async function start() {
       try { agentSettings = JSON.parse(readFileSync(agentSettingsFile, 'utf8')) } catch {}
       const displayName = agentSettings.controller?.server === server && agentSettings.controller?.name || `${hostname()}-${name}`
       const directory = serverStorageDirectory(join(agentHome, 'remote'), server, 'client')
-      const clientApi = new ClientServerApi(server, new ServerCredentialStore(directory))
+      const credentials = new ServerCredentialStore(directory), clientApi = new ClientServerApi(server, credentials)
       clientApi.connectionSource = linkConnectionSource(name)
       try {
         const identities = new IdentityStore({ directory })
         let identity = await identities.loadOrCreate(displayName)
         clientApi.bindIdentity(identity)
         // renew: the Agent's calls are refused although it has a sign-in. Ask the Server with it; when the Server
-        // no longer takes it (removed, revoked, past its 30 days), drop it and sign the Agent in again below.
+        // no longer takes it (removed, past its 30 days), drop it and sign the Agent in again below. One the person has put on
+        // hold keeps it: it works again when they restore it, and the Agent gets no other meanwhile.
         if (renew === true && await clientApi.hasStoredAuthorization()) {
           try { await clientApi.readIdentity() }
-          catch (error) { if (!AGENT_AUTH_LOST.has(error?.code)) throw error; await clientApi.clearAuthorization() }
+          catch (error) { if (!authLost(error) || onHold(error)) throw error; await clientApi.clearAuthorization(error.signIn) }
         }
         if (!await clientApi.hasStoredAuthorization()) {
+          // The person ended the one it had (they removed it, or signed it out): only they let it in again.
+          const again = async () => settings.server && confirmStep({ kind: 'agent.new', title: `${name} 想重新接入这台电脑上的灵栖`.slice(0, 120), waitMs: 120_000,
+            details: [`账号里原来的「${displayName}」被停用、删除或退出过登录。`, '是你让它回来的就同意；不认识就拒绝，它进不来。'] })
+            .catch(error => { throw new RpcError('AGENT_NOT_ALLOWED', `${error.message} The person removed or suspended this Agent in the linxiq account; ask them before signing in again.`) })
+          const ended = await credentials.ended(identity.deviceId) === 'SIGN_IN_ENDED'
+          if (ended) await again()
           const access = await runtime.hostAccessToken()
           try {
             await clientApi.authorizeOwnedRole(identity, access, settings.account)
           } catch (error) {
             // An Agent removed on the Server (device management), or signed in before as this computer's guest, cannot
             // come back under its old identity: start a new one, as a password sign-in does.
-            if (!['DEVICE_REVOKED', 'PEER_IDENTITY_MISMATCH'].includes(error?.code)) throw error
+            if (!['DEVICE_REVOKED', 'PEER_IDENTITY_MISMATCH'].includes(error?.code) || onHold(error)) throw error
+            // Suspended or removed, the Server does not say which to one that has no sign-in left.
+            if (error.code === 'DEVICE_REVOKED' && !ended) await again()
             identity = await identities.reset(displayName)
             clientApi.bindIdentity(identity)
             await clientApi.authorizeOwnedRole(identity, access, settings.account)
