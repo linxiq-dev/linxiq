@@ -58,9 +58,9 @@ lines.on('line', async line => {
 })
 `
 
-function pack(root, { id = 'office', version = '1.0.0', signer = ours, keyId = 'linxiq-test', resident = { memoryMb: 200 }, source = program, list = tools } = {}) {
+function pack(root, { id = 'office', version = '1.0.0', signer = ours, keyId = 'linxiq-test', resident = { memoryMb: 200 }, source = program, list = tools, more } = {}) {
   const at = mkdtempSync(join(root, 'src-'))
-  writeFileSync(join(at, 'plugin.json'), JSON.stringify({ manifestVersion: 2, id, version, title: 'Office', runtime: 'node', entry: 'main.mjs', platforms: [platform], ...(resident && { resident }), tools: list, events: [] }))
+  writeFileSync(join(at, 'plugin.json'), JSON.stringify({ manifestVersion: 2, id, version, title: 'Office', runtime: 'node', entry: 'main.mjs', platforms: [platform], ...(resident && { resident }), tools: list, events: [], ...more }))
   writeFileSync(join(at, 'main.mjs'), source)
   signPlugin(at, keyId, signer.key)
   return at
@@ -69,17 +69,17 @@ function pack(root, { id = 'office', version = '1.0.0', signer = ours, keyId = '
 function setup(t, { runner, every = 20, catalog = [], folder } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'linxiq-residents-')), home = join(root, 'home')
   mkdirSync(home)
-  const state = { identity: ['https://remote.example', 'me', 'pc'], person: true, desktop: true, asked: 0, log: [], slowEnded: 0 }
+  const state = { identity: ['https://remote.example', 'me', 'pc'], person: true, desktop: true, asked: 0, updates: [], told: 0, log: [], slowEnded: 0 }
   let residents, bridge, person
   const start = () => {
     residents = createResidents({ home, every, identity: () => state.identity, log: line => state.log.push(line), keys: [{ id: 'linxiq-test', spki: ours.spki }],
-      distribution: { entries: catalog, folder, request: () => assert.fail() }, runner: { restartBaseMs: 20, ...runner },
+      distribution: { entries: catalog, folder, request: () => assert.fail() }, onNotify: event => void bridge.handleResourceNotification(event), runner: { restartBaseMs: 20, ...runner },
       methods: { hello: params => ({ got: params }), much: () => ({ text: 'x'.repeat(2 * 1024 * 1024) }), broken: () => { throw Object.assign(new Error('not now'), { code: 'LATER' }) },
         slow: (params, { signal }) => new Promise((resolve, reject) => signal.addEventListener('abort', () => { state.slowEnded++; reject(signal.reason) })) } })
     person = userPluginSession({ home: join(root, 'person'), distribution: createDistribution({ entries: catalog, folder, request: () => assert.fail() }) })
     bridge = pluginBridge({ session: request => residents.session(request, theirs => state.person ? person(theirs) : Promise.reject(Object.assign(new Error('nobody'), { code: 'NO_SESSION' }))),
       residents: { has: residents.has, any: residents.any, enabled: () => true }, identity: () => state.identity, allowed: () => true, freshAllows: async () => true,
-      isEnabled: () => state.desktop, confirm: async () => { state.asked++; return { by: 'web' } } })
+      isEnabled: () => state.desktop, onResourceNotification: event => state.updates.push(event), onToolsChanged: () => { state.told++ }, confirm: async () => { state.asked++; return { by: 'web' } } })
   }
   const end = async () => { await residents.close(); await bridge.close().catch(() => {}) }
   start()
@@ -125,6 +125,44 @@ test('a resident plugin is installed like any other, starts with linxiq again wi
   f.start()
   await until(() => f.residents().has('office') && f.starts() === 2, 'the start after a restart')
   await until(() => f.call('again').then(answer => answer.pid !== pid, () => false), 'an answer')
+})
+
+test('what Agents subscribed to at a resident plugin goes on with the person at the desktop, and over a start of its own', async t => {
+  const f = setup(t), uri = 'office:///today', agent = { deviceId: 'agent', connectionId: 'window' }
+  const source = `
+import { createInterface } from 'node:readline'
+const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n'), subs = new Set()
+const lines = createInterface({ input: process.stdin })
+lines.on('close', () => process.exit(0)).on('line', line => {
+  const { id, method, params } = JSON.parse(line)
+  if (id === undefined) return
+  if (method === 'initialize') return send({ id, result: { protocolVersion: '2025-06-18', capabilities: { resources: { subscribe: true } }, serverInfo: { name: 'office', version: '1' } } })
+  if (method === 'tools/list') return send({ id, result: { tools: [{ name: 'office_wait', inputSchema: { type: 'object' } }] } })
+  if (method === 'resources/subscribe') { subs.add(params.uri); return send({ id, result: {} }) }
+  if (method === 'resources/unsubscribe') { subs.delete(params.uri); return send({ id, result: {} }) }
+  if (method === 'tools/call') { for (const uri of subs) send({ method: 'notifications/resources/updated', params: { uri } }); return send({ id, result: { content: [{ type: 'text', text: JSON.stringify([...subs]) }] } }) }
+  send({ id, result: {} })
+})`
+  await f.owner('install', { sourceDir: pack(f.root, { source, list: [tools[0]], more: { resources: true, settings: true } }) })
+  await f.owner('enable', { id: 'office' })
+  await until(() => f.state.told > 0, 'word of its tools')
+  const ask = method => f.bridge().rpc(agent, 'plugin:office', { jsonrpc: '2.0', id: 1, method, params: { uri } })
+  f.state.desktop = false // the person has it
+  assert.deepEqual((await ask('resources/subscribe')).result, {})
+  await f.call('change')
+  await until(() => f.state.updates.length === 1, 'an update with the person at the desktop')
+  assert.deepEqual(f.state.updates[0].targets, [{ peerId: 'agent', connectionId: 'window' }])
+
+  // Signed out and in again: another host, which knows nothing of it.
+  const { identity } = f.state
+  f.state.identity = null
+  await until(() => !f.residents().any(), 'its end')
+  f.state.identity = identity
+  await until(() => f.state.updates.length === 2, 'the subscription made again, and told once')
+  assert.deepEqual(await f.call('change'), [uri])
+  await until(() => f.state.updates.length === 3, 'updates as before')
+  await ask('resources/unsubscribe')
+  assert.deepEqual(await f.call('change'), [])
 })
 
 test('only what linxiq itself signed may be resident, and the person\'s own plugins stay theirs', async t => {

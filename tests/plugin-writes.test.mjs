@@ -41,11 +41,12 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'plugins/resources') return send({ id, result: { accounts: [{ id: 'acct', label: 'A', status: 'online', resources: ['one', 'two'].map(id => ({ id, label: id, kind: 'book' })) }] } })
   if (method === 'resources/list') { if (process.env.LINXIQ_PLUGIN_HOME.includes('slow')) return; return send({ id, result: { resources: resources.map(uri => ({ uri, name: uri })) } }) }
   if (method === 'resources/read') return send({ id, result: { contents: [{ uri: params.uri, text: 'text of ' + params.uri }, { uri: 'notes:///acct/two', text: 'secret' }] } })
-  if (method === 'resources/subscribe') return send({ id, result: {} })
+  if (method === 'resources/subscribe') { appendFileSync(join(process.env.LINXIQ_PLUGIN_HOME, 'subscribed.txt'), params.uri + '\\n'); return send({ id, result: {} }) }
   if (method !== 'tools/call') return send({ id, error: { code: -32601, message: 'no' } })
   const { task, ms = 0 } = params.arguments
   if (params.name !== 'notes_look') appendFileSync(join(process.env.LINXIQ_PLUGIN_HOME, 'writes.txt'), task + '\\n')
   if (task === 'crash') process.exit(3)
+  if (task === 'change') send({ method: 'notifications/resources/updated', params: { uri: params.arguments.uri } })
   if (task === 'refused') return send({ id, error: { code: -32000, message: 'private detail' } })
   setTimeout(() => send({ id, result: { content: [{ type: 'text', text: task === 'empty' ? '' : 'done ' + task + ' ' + Math.random() }] } }), ms)
 })
@@ -59,21 +60,23 @@ function fixture(t, { resources = false } = {}) {
     platforms: [`${process.platform}-${process.arch}`], ...(resources && { resources: true }), tools, events: [] }))
   writeFileSync(join(source, 'main.mjs'), program)
   signPlugin(source, 'test', privateKey)
+  const updates = []
   let host
-  const start = async () => { host = createPluginHost({ directory, builtinKeys: { test: publicKey } }); await host.start() }
+  const start = async () => { host = createPluginHost({ directory, builtinKeys: { test: publicKey }, onResourceNotification: event => updates.push(event.uri) }); await host.start() }
   t.after(async () => { await host?.close(); rmSync(root, { recursive: true, force: true }) })
-  const wrote = () => {
+  const lines = name => {
     try {
       const at = join(directory, 'publishers'), [publisher] = readdirSync(at)
-      return readFileSync(join(at, publisher, 'notes', 'data', 'writes.txt'), 'utf8').trim().split('\n')
+      return readFileSync(join(at, publisher, 'notes', 'data', name), 'utf8').trim().split('\n')
     } catch { return [] }
   }
+  const wrote = () => lines('writes.txt')
   const call = async (requestId, args, { peer = 'agent', tool = 'send', approval } = {}) => {
     const reply = await host.rpc(peer, 'plugin:notes', { jsonrpc: '2.0', id: 1, method: 'tools/call',
       params: { name: `notes_${tool}`, arguments: args, _meta: { 'linxiq.com/requestId': requestId } } }, { approval })
     return reply.ask ? reply : { text: reply.result.content[0].text, isError: reply.result.isError === true }
   }
-  return { root, source, directory, start, call, wrote, host: () => host,
+  return { root, source, directory, start, call, wrote, updates, placed: () => lines('subscribed.txt'), host: () => host,
     async restart() { await host.close(); await start() },
     async ready() {
       await start()
@@ -264,6 +267,34 @@ test('MCP resources are those of the content the person chose, and what a write 
   await bind(['two'])
   assert.match((await f.call(id, args)).text, /答复现在不能给出/)
   assert.deepEqual(f.wrote(), ['noted'])
+})
+
+test('a subscription tells of what the person has chosen only, also after plugins started again, and goes on once it is chosen again', async t => {
+  const f = fixture(t, { resources: true }), uri = 'notes:///acct/one', two = { account_id: 'acct', resource_id: 'two' }
+  await f.ready()
+  const bind = ids => f.host().admin('bind', { id: 'notes', resources: ids.map(resourceId => ({ accountId: 'acct', resourceId, receiveEvents: false })) })
+  const change = () => f.call(randomUUID(), { ...two, task: 'change', uri }, { tool: 'look' })
+  await bind(['one', 'two'])
+  assert.deepEqual((await f.rpc('resources/subscribe', { uri })).result, {})
+  await change()
+  assert.deepEqual(f.updates, [uri])
+
+  await bind(['two'])
+  await change(); await change()
+  f.host().tellNotices()
+  assert.deepEqual(f.updates, [uri], 'not chosen: nothing is told')
+  await bind(['one', 'two'])
+  assert.deepEqual(f.updates, [uri, uri], 'chosen again: what was missed is told, once')
+
+  await bind(['two'])
+  await f.restart()
+  const placed = f.placed().length
+  await f.host().adoptSubscriptions([{ peer: 'agent', connectionId: '', connector: 'plugin:notes', uri }])
+  await f.call(randomUUID(), { ...two, task: 'look' }, { tool: 'look' })
+  assert.deepEqual([f.placed().length, f.updates.length], [placed, 2], 'the plugin is not asked for it either')
+  await bind(['one', 'two'])
+  await until(() => f.updates.length === 3)
+  assert.equal(f.placed().length, placed + 1)
 })
 
 test('a configuration file cannot say who may write', async t => {

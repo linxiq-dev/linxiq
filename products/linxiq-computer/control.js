@@ -41,6 +41,8 @@ export const SIGNED_OUT_EXIT = 2
 const RESOURCE_CALLS = new Set(['resources/read', 'resources/subscribe'])
 const AUDIT_LIMIT = 5 * 1024 * 1024
 const ACTIVE_MS = 15_000
+/** An error's code for the caller: a name, or the number of a JSON-RPC error. */
+const errorCode = error => typeof error?.code === 'string' || Number.isSafeInteger(error?.code) ? { code: error.code } : {}
 
 function opensDesktopHud(call) {
   const args = call.arguments ?? {}
@@ -280,8 +282,8 @@ export class OwnerControl {
     if (method === 'pause') {
       this.paused = params.paused === true
       this.settings.paused = this.paused
-      await this.pluginsChanged?.()
-      this.writeSettings(this.settings)
+      // Kept first: plugins take seconds to stop, and a linxiq that ends meanwhile comes back paused all the same.
+      try { this.writeSettings(this.settings) } finally { await this.pluginsChanged?.() }
       this.audit({ at: new Date().toISOString(), event: this.paused ? 'paused-by-owner' : 'resumed-by-owner' })
       if (this.paused) { this.screens?.endHelp?.('access-disabled'); await this.onCloseDesktopViews?.('本机已暂停设备接入') }
       else this.blocked.clear()
@@ -531,12 +533,12 @@ export class OwnerControl {
             const ack = await this.agentLinkWatch(request.params, closed.signal, emit)
             if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, result: ack ?? { watching: true } }) + '\n')
           } catch (error) {
-            if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error), ...(typeof error?.code === 'string' ? { code: error.code } : {}) }) + '\n')
+            if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error), ...errorCode(error) }) + '\n')
           }
           return
         }
         try { socket.write(JSON.stringify({ id: request.id, result: await this.handle(request.method, request.params, closed.signal) }) + '\n') }
-        catch (error) { if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error), ...(typeof error?.code === 'string' ? { code: error.code } : {}) }) + '\n') }
+        catch (error) { if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error), ...errorCode(error) }) + '\n') }
       })
     })
     await new Promise((resolve, reject) => { this.server.once('error', reject); this.server.listen(path, resolve) })

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { createPluginHost, UNKNOWN_END } from './host.js'
@@ -6,6 +7,12 @@ import { createDistribution } from './catalog.js'
 import { digest } from './policy.js'
 
 const forbidden = () => Object.assign(Error('当前身份没有有效的插件授权'), {code:'PERMISSION_DENIED'})
+/** Not now, rather than no: the Agent's linxiq asks again by itself (resource-watch.js), and does not give the subscription up. */
+const away = () => Object.assign(Error('这台电脑的插件现在不能用（接入已暂停，或暂时查不到授权），请稍后再试'), {code:'PLUGIN_AWAY'})
+const UPDATED = 'notifications/resources/updated'
+/** Requests that only end subscriptions. */
+const LETS_GO = new Set(['peerClosed', 'revokePeer', 'unsubscribe'])
+export const TOOLS_CHANGED = 'notifications/tools/list_changed'
 
 /**
  * The folder of one account's plugins. Earlier versions named it by the whole hash, so long that on some Windows
@@ -27,7 +34,7 @@ function accountFolder(home, scope) {
 // The service never opens the interactive user's policy, credentials, store or plugin executables.
 // Only this module, on the signed-in user's side of session-link, owns the instances.
 export function userPluginSession({ home, create = createPluginHost, now = Date.now, distribution = createDistribution(), onNotify }) {
-  let instance, scope, ready, directory, expires = 0, permits = false, hostDeviceId
+  let instance, instanceId, scope, ready, directory, expires = 0, permits = false, hostDeviceId
   let switchTask = Promise.resolve()
   const live = () => permits && expires > now()
   const stop = async () => {
@@ -56,8 +63,9 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
         if (!existsSync(join(directory, 'policy.json')) && req.kind !== 'admin') return null
         if (!permits && req.kind !== 'admin') return null
         scope = req.scope
+        instanceId = randomUUID()
         instance = create({ directory, enabled: live, builtinKeys: distribution.builtinKeys, deviceId: () => hostDeviceId,
-          onResourceNotification: event => onNotify?.(event) })
+          onResourceNotification: event => onNotify?.(event), onToolsChanged: () => onNotify?.({ method: TOOLS_CHANGED }) })
         ready = instance.start().then(() => true, () => false)
       }
       return instance
@@ -65,11 +73,15 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
     if (!active) {
       if (req.kind === 'describe') return []
       if (req.kind === 'pulse') return false
-      if (req.kind === 'peerClosed' || req.kind === 'revokePeer') return { ok: true }
+      if (LETS_GO.has(req.kind)) return { ok: true }
       throw Error('插件未配置')
     }
-    if (req.kind === 'pulse') return true
+    // Which one answers: a new one knows nothing of the subscriptions the last one had (pluginBridge restore).
+    if (req.kind === 'pulse') { active.tellNotices?.(); return { instance: instanceId } }
+    // After what was sent before it (adoptSubscriptions, a subscribe), which waits for the plugins: those would come back for nobody.
+    if (LETS_GO.has(req.kind)) await ready
     if (req.kind === 'peerClosed') { await active.peerClosed?.(req.peer, req.connectionId ?? ''); return { ok: true } }
+    if (req.kind === 'unsubscribe') { await active.unsubscribe?.(req.peer, req.connectionId ?? '', req.connector, req.uri); return { ok: true } }
     if (req.kind === 'revokePeer') { await active.revokePeerSubscriptions?.(req.peer); return { ok: true } }
     if (!await ready && !(req.kind === 'admin' && ['status', 'catalog', 'configure', 'logs'].includes(req.action))) throw pluginOwnerError('PLUGIN_UNAVAILABLE')
     if (instance !== active) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
@@ -83,6 +95,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
       return value
     }
     if (!live()) throw Error('插件已暂停')
+    if (req.kind === 'adoptSubscriptions') return active.adoptSubscriptions(req.items)
     if (req.kind === 'describe') return active.description(req.peer)
     if (req.kind === 'rpc') {
       const stamp = active.policyStamp()
@@ -99,11 +112,13 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
 
 /**
  * The authenticated device router and the owner-only pipe are deliberately different entry points.
+ * `freshAllows(id)` asks the Server: true, false, or undefined when it did not answer. Only false takes subscriptions
+ * away, which `onSubscriptionsEnded([{ peer, connectionId, connector, uri }])` is for telling.
  * `confirm({ peer, ask, signal })` has the person allow one write on their account and resolves { by }, or throws
  * NOT_CONFIRMED with what to tell the Agent. `residents` (residents.js) are linxiq's own programs among the plugins: they
  * stay usable while the person has taken over the desktop (`enabled` says when).
  */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification }) {
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded }) {
   const scope = () => {
     const key = identity()
     return key ? digest(key) : null
@@ -116,14 +131,65 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
   }
   /** Whether plugins may be used now: `key` one of them, or without it any. */
   const active = key => !!scope() && (isEnabled() || (key === undefined ? residents.any() : residents.has(key)) && residents.enabled())
+  /**
+   * What the Agents connected here subscribed to, by connection: kept here, where the connections are. The plugin host
+   * comes and goes (paused, the person took the desktop, their session on a service install), and each new one adopts these.
+   * linxiq's own programs have a host of their own: what happens to one host is nothing to the other.
+   */
+  const subscribed = new Map() // key → { account, peer, connectionId, connector, uri }
+  const subscriptionKey = (peer, connector, uri) => JSON.stringify([peer.deviceId, peer.connectionId ?? '', connector, uri])
+  const forget = gone => {
+    const items = [...subscribed].filter(([, item]) => gone(item))
+    for (const [key] of items) subscribed.delete(key)
+    return items.map(([, item]) => item)
+  }
+  const letGo = (peer, connector, uri) => void Promise.resolve(send({ kind: 'unsubscribe', peer: peer.deviceId, connectionId: peer.connectionId ?? '', connector, uri })).catch(() => {})
+  const hostOf = key => residents.has(key) ? 'resident' : 'instance'
+  const adopter = {}, adopting = new Set() // per host (pulse): the one that has them, and whether one is just given them
+  /** Updates held back while nothing may leave, or the Server did not say whether the Agent may still have them: peer and resource → event. */
+  const owed = new Map()
+  const owe = (event, target) => owed.set(JSON.stringify([target, event.uri]), { ...event, targets: [target] })
+  async function restore(host, id) {
+    if (id === adopter[host] || adopting.has(host)) return
+    adopting.add(host)
+    try {
+      const account = scope(), items = [...subscribed.values()].filter(item => item.account === account && hostOf(item.connector.slice(7)) === host)
+      // The new host reports every resource it adopts: what was held back is in that.
+      for (const [key, event] of owed) if (hostOf(event.pluginId) === host) owed.delete(key)
+      if (items.length) await send({ kind:'adoptSubscriptions', host, items })
+      adopter[host] = id
+    } finally { adopting.delete(host) }
+  }
   let last
   const pulse = async () => {
     const key = scope()
-    if (key) { last = key; await send({ kind:'pulse' }) }
-    else if (last) { last = null; await session({ kind:'disconnect' }) }
+    if (key) {
+      last = key
+      const state = await send({ kind:'pulse' })
+      for (const host of ['instance', 'resident']) if (state?.[host]) {
+        await restore(host, state[host]).catch(() => {}) // tried again with the next pulse
+        for (const [key, event] of [...owed]) if (hostOf(event.pluginId) === host) { owed.delete(key); void push(event).catch(() => {}) }
+      }
+    } else if (last) { last = null; await session({ kind:'disconnect' }) }
   }
   const timer = setInterval(() => void pulse().catch(() => {}), 4000)
   timer.unref()
+
+  async function push(event) {
+    const verdicts = new Map(), targets = []
+    for (const target of event.targets) {
+      if (!target?.peerId) continue
+      if (!verdicts.has(target.peerId)) verdicts.set(target.peerId, await freshAllows(target.peerId).catch(() => undefined))
+      const verdict = active(event.pluginId) ? verdicts.get(target.peerId) : undefined
+      if (verdict === true && allowed(target.peerId)) targets.push(target)
+      else if (verdict === false) {
+        const ended = forget(item => item.peer === target.peerId)
+        void send({ kind: 'revokePeer', peer: target.peerId }).catch(() => {})
+        if (ended.length) onSubscriptionsEnded?.(ended)
+      } else if (verdict === undefined) owe(event, target)
+    }
+    if (targets.length) await onResourceNotification?.({ ...event, targets })
+  }
 
   /** First writes of one Agent with one plugin, made at the same time: the person is asked once for all of them. */
   const asking = new Map()
@@ -174,18 +240,40 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
         return active() && key === scope() && !peer.signal?.aborted && allowed(peer.deviceId) ? list : []
       } catch { return [] }
     },
+    /**
+     * A subscription given up, also while the computer takes no calls (paused, plugins starting, a Server that does not
+     * answer): the host must not keep it, nor the one that comes next get it back.
+     */
+    unsubscribed(peer, connector, message) {
+      if (message?.method !== 'resources/unsubscribe' || !subscribed.delete(subscriptionKey(peer, connector, message.params?.uri)) || !scope()) return
+      letGo(peer, connector, message.params.uri)
+    },
     async rpc(peer, connector, message) {
+      try { return await this.answer(peer, connector, message) }
+      catch (error) {
+        // The host may have taken it although the Agent hears that it did not.
+        if (message?.method === 'resources/subscribe' && peer?.deviceId && scope() && !subscribed.has(subscriptionKey(peer, connector, message.params?.uri))) letGo(peer, connector, message.params?.uri)
+        throw error
+      }
+    },
+    async answer(peer, connector, message) {
+      this.unsubscribed(peer, connector, message)
       const key = scope()
+      if (!peer?.deviceId || peer.assist || peer.organization || !connector.startsWith('plugin:')) throw forbidden()
       const pluginKey = connector.slice('plugin:'.length)
       const permitted = () => active(pluginKey) && !peer.signal?.aborted && key === scope() && allowed(peer.deviceId)
-      if (!peer?.deviceId || peer.assist || peer.organization || !connector.startsWith('plugin:') ||
-          !permitted() || !await freshAllows(peer.deviceId) || !permitted()) throw forbidden()
+      const subscribing = message?.method === 'resources/subscribe', subscription = subscriptionKey(peer, connector, message?.params?.uri)
+      const refused = verdict => subscribing && !peer.signal?.aborted && (!active(pluginKey) || key !== scope() || verdict === undefined) ? away() : forbidden()
+      if (!permitted()) throw refused(false)
+      const verdict = await freshAllows(peer.deviceId)
+      if (!verdict || !permitted()) throw refused(verdict)
       const request = { kind:'rpc', peer:peer.deviceId, connectionId: peer.connectionId ?? '', connector, message }
       // The person's session ended under the call (Windows signed out): the plugin may have carried it out.
       const unknown = () => ({ jsonrpc:'2.0', id:message.id, result:{ isError:true, content:[{ type:'text', text:UNKNOWN_END }] } })
       const ask = sent => send(sent).catch(cause => {
-        if (cause?.sent !== true || message?.method !== 'tools/call') throw cause
-        return unknown()
+        if (cause?.sent === true && message?.method === 'tools/call') return unknown()
+        // The host refuses like this while plugins start again.
+        throw subscribing && cause?.code === 'PERMISSION_DENIED' ? refused(undefined) : cause
       })
       let reply = await ask(request)
       if (reply?.ask) {
@@ -208,36 +296,30 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
         || (message?.method === 'events/next' && !result?.result?.idle)
       const given = async () => {
         if (!permitted() || (hasData && !await freshAllows(peer.deviceId)) || !permitted()) return false
-        if (reply?.pluginPolicyStamp && !await send({kind:'stillAuthorized', stamp:reply.pluginPolicyStamp})) return false
+        // A setting changed under it, which is no answer yet: a subscription is asked for again.
+        if (reply?.pluginPolicyStamp && !await send({kind:'stillAuthorized', stamp:reply.pluginPolicyStamp})) return undefined
         return permitted()
       }
       // A write the plugin got already is not refused: its Agent would ask for it again, and it would be done twice.
       if (reply?.wrote) return await given().catch(() => false) ? result : unknown()
-      if (!await given()) throw forbidden()
+      const may = await given()
+      if (!may) throw refused(may)
+      if (subscribing && result?.result) subscribed.set(subscription, { account: key, peer: peer.deviceId, connectionId: peer.connectionId ?? '', connector, uri: message.params.uri })
       return result
     },
     async peerClosed(peer) {
-      if (!scope() || !peer?.deviceId) return
+      if (!peer?.deviceId) return
+      const ofPeer = item => item.connectionId === (peer.connectionId ?? '')
+      forget(item => item.peer === peer.deviceId && ofPeer(item))
+      for (const [key, { targets: [target] }] of owed) if (target.peerId === peer.deviceId && ofPeer(target)) owed.delete(key)
+      if (!scope()) return
       await send({ kind: 'peerClosed', peer: peer.deviceId, connectionId: peer.connectionId ?? '' }).catch(() => {})
     },
     async handleResourceNotification(event) {
-      if (!event || !active(event.pluginId) || typeof event.method !== 'string') return
-      if (event.method === 'notifications/resources/updated' && Array.isArray(event.targets)) {
-        const verdicts = new Map()
-        const authorized = []
-        for (const target of event.targets) {
-          if (!target?.peerId) continue
-          let ok = verdicts.get(target.peerId)
-          if (ok === undefined) {
-            ok = allowed(target.peerId) && await freshAllows(target.peerId).catch(() => false) && active(event.pluginId) && allowed(target.peerId)
-            verdicts.set(target.peerId, ok)
-            if (!ok) void send({ kind: 'revokePeer', peer: target.peerId }).catch(() => {})
-          }
-          if (ok) authorized.push(target)
-        }
-        if (authorized.length) await onResourceNotification?.({ ...event, targets: authorized })
-        return
-      }
+      if (!event || typeof event.method !== 'string') return
+      if (!active(event.pluginId)) { if (event.method === UPDATED) for (const target of event.targets ?? []) owe(event, target); return }
+      if (event.method === UPDATED && Array.isArray(event.targets)) { await push(event); return }
+      if (event.method === TOOLS_CHANGED) { await onToolsChanged?.(); return }
       if (event.method === 'notifications/resources/list_changed') {
         await onResourceNotification?.(event)
       }

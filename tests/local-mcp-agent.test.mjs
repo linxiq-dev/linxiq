@@ -150,9 +150,12 @@ test('link_plugin_events drains queued events over plugin:events and supports au
   assert.equal(payload.idle, false)
   assert.equal(payload.count, 2)
   assert.deepEqual(payload.events.map(item => item.event.text), ['first', 'second'])
-  assert.deepEqual(payload.events.map(item => item.acked), [true, true])
-  assert.deepEqual(acked, ['00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002'])
   assert.deepEqual(waits, [5000, 0, 0])
+  // Written is not read: the computer hears of it with the Agent's next call.
+  assert.deepEqual(acked, [])
+  assert.deepEqual(payload.events.map(item => item.acked), [false, false])
+  await request('tools/call', { name: 'link_devices', arguments: {} })
+  assert.deepEqual(acked, ['00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002'])
 
   queue.push({ deliveryId: '00000000-0000-4000-8000-000000000003', event: { pluginId: 'wechat', name: 'message.received', text: 'manual' } })
   const manual = JSON.parse((await request('tools/call', { name: 'link_plugin_events', arguments: { device: 'DESK-PC', wait_ms: 0, auto_ack: false } })).result.content[0].text)
@@ -161,4 +164,115 @@ test('link_plugin_events drains queued events over plugin:events and supports au
   const confirm = JSON.parse((await request('tools/call', { name: 'link_plugin_events', arguments: { device: 'DESK-PC', action: 'ack', delivery_ids: ['00000000-0000-4000-8000-000000000003'] } })).result.content[0].text)
   assert.deepEqual(confirm.acknowledged, ['00000000-0000-4000-8000-000000000003'])
   assert.deepEqual(confirm.failed, [])
+  assert.equal(acked.length, 3, 'each confirmed once')
 })
+
+test('events of an answer the Agent never got come again, and the computer hears only of those it got', async t => {
+  const input = new PassThrough(), output = new PassThrough()
+  const computer = { deviceId: 'pc-1', name: 'DESK-PC', platform: 'win32', online: true, describe: { product: 'linxiq', appVersion: '1.0.0', connectors: [{ type: 'computer', tools: ['computer'] }] } }
+  const id = n => `00000000-0000-4000-8000-00000000000${n}`
+  const queue = [], acked = [], leases = []
+  let wake, broken = false
+  const controller = { devices: async () => [computer], tools: async () => ({ tools: [] }), resolve: async () => computer, call: async () => ({}),
+    pluginEvents: async (deviceId, method, params) => {
+      if (broken) throw new Error('the link broke')
+      if (method === 'events/ack') { acked.push(params.deliveryId); return { accepted: true } }
+      leases.push(params.leaseMs)
+      if (!queue.length && params.waitMs) await new Promise(resolve => { wake = resolve; setTimeout(resolve, params.waitMs).unref() })
+      return queue.shift() ?? { idle: true }
+    } }
+  const served = serveLocalMcp({ controller, version: 'test', input, output })
+  t.after(() => { input.end(); return served })
+  const { request } = client(input, output)
+  let calls = 0
+  const say = (method, params) => { calls++; return request(method, params) }
+  const cancel = requestId => input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId, reason: 'timed out' } }) + '\n')
+  const comes = n => queue.push({ deliveryId: id(n), event: { text: `message ${n}` } })
+  const poll = (more = {}) => say('tools/call', { name: 'link_plugin_events', arguments: { device: 'DESK-PC', wait_ms: 0, ...more } })
+  const got = reply => JSON.parse(reply.result.content[0].text).events.map(item => item.event.text)
+  await say('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codex', version: '1' } })
+
+  // The Agent's app gave up on the call just as its answer was written.
+  comes(1)
+  assert.deepEqual(got(await poll()), ['message 1'])
+  cancel(calls)
+  comes(2)
+  assert.deepEqual(got(await poll()), ['message 1', 'message 2'])
+  assert.deepEqual(acked, [])
+  assert.ok(leases.every(lease => lease >= 60_000), 'the computer waits for the next call')
+
+  // It gave up while waiting: what the computer gives out after that is for the next call, not lost until its lease ends.
+  const waiting = poll({ wait_ms: 5_000 })
+  await until(() => wake)
+  assert.deepEqual(acked, [id(1), id(2)])
+  cancel(calls)
+  assert.equal((await waiting).result.isError, true)
+  comes(3); wake()
+  assert.deepEqual(got(await poll({ wait_ms: 1_000 })), ['message 3'])
+
+  // The confirmation did not get through: it is said again, and the event is not given to the Agent a second time.
+  broken = true
+  await say('tools/call', { name: 'link_devices', arguments: {} })
+  broken = false
+  comes(3); comes(4)
+  assert.deepEqual(got(await poll()), ['message 4'])
+  assert.ok(acked.includes(id(3)))
+
+  // A link that breaks in the middle holds back nothing that came before.
+  comes(5)
+  const next = controller.pluginEvents
+  let asks = 0
+  controller.pluginEvents = async (...args) => { if (args[1] === 'events/next' && ++asks === 2) throw new Error('the link broke'); return next(...args) }
+  assert.deepEqual(got(await poll()), ['message 5'])
+})
+
+/** Two computers with events for an Agent; `next` and `ack` answer for them. */
+async function eventful(t, answers) {
+  const input = new PassThrough(), output = new PassThrough()
+  const computers = ['pc-1', 'pc-2'].map(deviceId => ({ deviceId, name: deviceId, platform: 'win32', online: true, describe: { product: 'linxiq', appVersion: '1.0.0', connectors: [{ type: 'computer', tools: ['computer'] }] } }))
+  const controller = { devices: async () => computers, tools: async () => ({ tools: [] }), resolve: async name => computers.find(computer => computer.name === name), call: async () => ({}),
+    pluginEvents: async (deviceId, method, params) => { await new Promise(resolve => setImmediate(resolve)); return method === 'events/ack' ? answers.ack(deviceId, params) : answers.next(deviceId, params) } }
+  const served = serveLocalMcp({ controller, version: 'test', input, output })
+  t.after(() => { input.end(); return served })
+  const { request } = client(input, output)
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codex', version: '1' } })
+  let calls = 1
+  return { poll: async (device = 'pc-1', more = {}) => { calls++; const { result } = await request('tools/call', { name: 'link_plugin_events', arguments: { device, wait_ms: 0, ...more } }); return result.isError ? result : JSON.parse(result.content[0].text).events.map(item => item.event.text) },
+    cancel: () => input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: calls } }) + '\n') }
+}
+const within = (promise, ms = 2_000) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('no answer')), ms))])
+
+test('a computer that gives out the same event for ever is not asked for ever', async t => {
+  let over = false
+  t.after(() => { over = true })
+  const { poll } = await eventful(t, { next: () => over ? { idle: true } : { deliveryId: 'same', event: { text: 'same' } }, ack: () => ({ accepted: false }) })
+  assert.deepEqual(await within(poll()), ['same'])
+  assert.deepEqual(await within(poll()), [])
+})
+
+test('events of one computer do not wait for another that does not take its confirmation', async t => {
+  const queue = { 'pc-1': ['a'], 'pc-2': ['b'] }
+  let answer
+  t.after(() => answer?.({ accepted: true }))
+  const { poll } = await eventful(t, { next: deviceId => { const text = queue[deviceId].shift(); return text ? { deliveryId: text, event: { text } } : { idle: true } }, ack: () => new Promise(resolve => { answer = resolve }) })
+  assert.deepEqual(await poll('pc-1'), ['a'])
+  assert.deepEqual(await within(poll('pc-2')), ['b'])
+})
+
+test('an event kept here for longer than the computer waits is left to the computer: another window may have had it since', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const queue = ['old']
+  const { poll, cancel } = await eventful(t, { next: () => { const text = queue.shift(); return text ? { deliveryId: text, event: { text } } : { idle: true } }, ack: () => ({ accepted: true }) })
+  assert.deepEqual(await poll(), ['old'])
+  cancel()
+  t.mock.timers.setTime(Date.now() + 10 * 60_000)
+  assert.deepEqual(await poll(), [])
+  // Given out again by the computer, it is taken as any other.
+  queue.push('old')
+  assert.deepEqual(await poll(), ['old'])
+})
+
+async function until(check) {
+  for (let i = 0; i < 500; i++) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 10)) }
+  throw new Error('timed out')
+}

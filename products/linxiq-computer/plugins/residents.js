@@ -12,11 +12,12 @@
  * and an Agent see one list.
  */
 import { execFile, spawn } from 'node:child_process'
-import { createPublicKey } from 'node:crypto'
+import { createPublicKey, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { RELEASE_KEYS } from '../release-keys.js'
+import { TOOLS_CHANGED } from './bridge.js'
 import { createDistribution } from './catalog.js'
 import { pluginOwnerError } from './hints.js'
 import { createPluginHost } from './host.js'
@@ -56,7 +57,7 @@ export function createResidents({ home, service = false, identity, methods = {},
   const trusted = Object.fromEntries(keys.map(({ id, spki }) => [id, createPublicKey({ key: Buffer.from(spki, 'base64'), format: 'der', type: 'spki' }).export({ type: 'spki', format: 'pem' })]))
   const distribution = createDistribution({ ...from, trusted })
   /** The host that runs, and for which account (the hash bridge.js sends too). */
-  let instance, scope, deviceId, closed = false, retryAt = 0
+  let instance, instanceId, scope, deviceId, closed = false, retryAt = 0
   let work = Promise.resolve()
   const serial = fn => { const result = work.then(fn); work = result.catch(() => {}); return result }
   const folderOf = key => join(root, key.slice(0, 20))
@@ -68,10 +69,12 @@ export function createResidents({ home, service = false, identity, methods = {},
   }
   async function open(key) {
     await prepare(root)
-    const host = create({ directory: folderOf(key), builtinKeys: trusted, deviceId: () => deviceId, onResourceNotification: onNotify,
+    const host = create({ directory: folderOf(key), builtinKeys: trusted, deviceId: () => deviceId,
+      onResourceNotification: onNotify, onToolsChanged: () => onNotify?.({ method: TOOLS_CHANGED }),
       resident: { runner: { ...runner, spawn, methods } } })
     try { await host.start() } catch (error) { await host.close().catch(() => {}); throw error }
     instance = host
+    instanceId = randomUUID()
     scope = key
   }
   /** Runs what is installed for the account signed in now, and nothing for another. */
@@ -165,6 +168,17 @@ export function createResidents({ home, service = false, identity, methods = {},
         case 'revokePeer':
           await (req.kind === 'peerClosed' ? here?.peerClosed(req.peer, req.connectionId ?? '') : here?.revokePeerSubscriptions(req.peer))
           return person(req)
+        case 'unsubscribe':
+          if (!here?.has(req.connector.slice('plugin:'.length))) return person(req)
+          await here.unsubscribe(req.peer, req.connectionId ?? '', req.connector, req.uri)
+          return { ok: true }
+        case 'adoptSubscriptions': return req.host === 'resident' ? here?.adoptSubscriptions(req.items) : person(req)
+        case 'pulse': {
+          const theirs = await person(req).catch(error => { if (here) return false; throw error })
+          if (!here) return theirs
+          here.tellNotices()
+          return { ...theirs, resident: instanceId }
+        }
         case 'admin': return admin(req, here, person)
         default: return person(req)
       }

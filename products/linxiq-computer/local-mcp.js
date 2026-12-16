@@ -37,6 +37,7 @@ import { importPlaywrightFlow } from './flow-import.js'
 import { exportFlow } from './flow-export.js'
 import { hostStartsFlowBrowser, withFlowStartupTime } from './browser-target.js'
 import { newRequestId } from './link-lost.js'
+import { ENDED, refusedForGood, RESOURCES_CHANGED, TOOLS_CHANGED, UPDATED } from './resource-watch.js'
 import { whereToTurnOnAt } from './where-to.js'
 import { COPY_ACTIONS, copiedText, copyCommand, fetchFile, onlyIn, sendFile, withCopies } from './file-copy.js'
 import { fileURLToPath } from 'node:url'
@@ -59,8 +60,22 @@ const FIRST_LIST_WAIT_MS = 5_000
 const TOOLS_TIMEOUT_MS = 6_000
 /** How long link_devices waits for the devices in all: those slower keep what they said last time until they answer. */
 const LOOKUP_BUDGET_MS = 1_500
+/** What a computer says changed is looked at this much later: several changes come together (a plugin starts, then its tools). */
+const CHANGED_MS = 250
 /** Never ask the Server for the device list more often than this, even when asked to refresh (it rate-limits). */
 const LOOKUP_GAP_MS = 5_000
+/** Resources (or templates) listed of one plugin, at most. */
+const MAX_LISTED = 5_000
+/** And in so many pages: one that always names another page would have no end. */
+const MAX_PAGES = 500
+/** How long a computer waits for plugin events to be confirmed before it gives them out again: the Agent's next call may take a while. */
+const EVENT_LEASE_MS = 120_000
+/** How long one the Agent did not get is kept for it here: a little less, as another window may then have it from the computer. */
+const EVENT_HELD_MS = EVENT_LEASE_MS - 10_000
+/** Events in a row that are here already: a computer that gives out the same ones for ever is not asked for ever. */
+const MAX_AGAIN = 20
+/** A computer keeps an event this long (event-router.js): after that there is nothing left to confirm. */
+const EVENT_KEPT_MS = 60 * 60_000
 /** link_services' device for the computer the Agent itself runs on. */
 const HERE = new Set(['here', '本机', 'this computer'])
 /** Built-in routes still work while the device list is unavailable. */
@@ -177,7 +192,7 @@ const ASSIST = 'link_assist'
 const PLUGIN_EVENTS = `${PREFIX}plugin_events`
 const PLUGIN_EVENTS_TOOL = {
   name: PLUGIN_EVENTS,
-  description: 'Receive and acknowledge routed real-time plugin events (such as WeChat new messages and unread alerts) from a linxiq computer over the encrypted peer channel — works both locally and remotely without accessing local files. action="poll" (default) waits up to wait_ms (0–25000 ms) for the first event and drains up to limit (1–20) queued events with auto_ack=true by default. action="ack" confirms delivery_ids polled with auto_ack=false.',
+  description: 'Receive and acknowledge routed real-time plugin events (such as WeChat new messages and unread alerts) from a linxiq computer over the encrypted peer channel — works both locally and remotely without accessing local files. action="poll" (default) waits up to wait_ms (0–25000 ms) for the first event and drains up to limit (1–20) queued events. They are confirmed to the computer by your next linxiq call after the answer (auto_ack=true, the default); events of an answer you never got come again, with the same deliveryId. action="ack" confirms delivery_ids at once, and is the only way with auto_ack=false.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -185,7 +200,7 @@ const PLUGIN_EVENTS_TOOL = {
       action: { type: 'string', enum: ['poll', 'ack'], description: 'poll (default): wait for and drain queued events; ack: manually confirm delivery_ids' },
       wait_ms: { type: 'integer', minimum: 0, maximum: 25_000, description: 'For poll: long-poll wait in milliseconds for the first event (default 20000; 0 returns immediately)' },
       limit: { type: 'integer', minimum: 1, maximum: 20, description: 'For poll: maximum events to drain in one call (default 10)' },
-      auto_ack: { type: 'boolean', description: 'For poll: automatically acknowledge delivered events (default true)' },
+      auto_ack: { type: 'boolean', description: 'For poll: your next linxiq call confirms the events of this answer (default true); false: only action="ack" does' },
       delivery_ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20, description: 'For ack: deliveryId strings returned by a prior poll' },
     },
     required: ['device'],
@@ -244,7 +259,11 @@ export function compactResult(content) {
 }
 
 const isPlugin = connector => typeof connector === 'string' && connector.startsWith('plugin:')
-const isBuiltinTool = (name, connector) => typeof name === 'string' && Object.hasOwn(CONNECTOR_OF, name) && CONNECTOR_OF[name] === connector
+/** Tools of linxiq itself here (link_devices …): a computer's tool never goes by the same name. */
+const OWN_TOOLS = new Set(['devices', ...[PREVIEW, ASSIST, PLUGIN_EVENTS, BROWSER_PROFILES, CONVENTIONS, FLOWS, SECRETS, SSH, AGENT_TOOL.name, FEEDBACK_TOOL.name].map(name => name.slice(PREFIX.length))])
+/** A tool of linxiq on a computer or in a browser, also one a newer linxiq there has and this one does not know. */
+const isBuiltinTool = (name, connector) => typeof name === 'string' && (Object.hasOwn(CONNECTOR_OF, name) ? CONNECTOR_OF[name] === connector
+  : (connector === 'computer' || connector === 'browser') && /^[a-z][a-z0-9_]{0,63}$/.test(name) && !OWN_TOOLS.has(name))
 
 function parsePluginResourceUri(uri) {
   if (typeof uri !== 'string' || !uri.length || uri.length > 1024 || /[\u0000-\u001f]/.test(uri)) return null
@@ -352,7 +371,7 @@ function writeCatalog(file, catalog) {
 export function serveLocalMcp({ controller, version, preview, jev, caller, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, offerTask, masterName, masterId, authorizeDevice, input = process.stdin, output = process.stdout }) {
   const write = message => output.write(JSON.stringify(message) + '\n')
   const cacheFile = controller.home ? join(controller.home, 'mcp-catalog.json') : null
-  let catalog = cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() }, sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0
+  let catalog = cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() }, sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0, listing = null
   // Jev on this computer (agent-jev.js) decides whether the tools offer intent and goals; without a control, they do.
   const jevOn = () => { try { return jev ? jev.status().enabled : true } catch { return false } }
   /** The computer to read the conventions from: the Agent's own (masterId) when it is one, else the online one that has the most. */
@@ -378,7 +397,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     const current = signatureOf(listTools())
     if (isDeepStrictEqual(current, sent)) return
     sent = structuredClone(current)
-    write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })
+    write({ jsonrpc: '2.0', method: TOOLS_CHANGED })
   }
   // What this server asks of the Agent's app (only where its workspace is), by request id.
   const answers = new Map()
@@ -403,11 +422,13 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   const subscribedResources = new Map()
   const stopResourceEvents = controller.onResourceNotification?.(event => {
     if (!event || typeof event.method !== 'string') return
-    if (event.method === 'notifications/resources/updated' && typeof event.uri === 'string') {
+    if (event.method === ENDED) { subscribedResources.delete(event.uri); return }
+    if (event.method === TOOLS_CHANGED) { computerChanged(event.deviceId); return }
+    if (event.method === UPDATED && typeof event.uri === 'string') {
       if (!subscribedResources.has(event.uri)) return
-      write({ jsonrpc: '2.0', method: 'notifications/resources/updated', params: { uri: event.uri } })
-    } else if (event.method === 'notifications/resources/list_changed') {
-      write({ jsonrpc: '2.0', method: 'notifications/resources/list_changed' })
+      write({ jsonrpc: '2.0', method: UPDATED, params: { uri: event.uri } })
+    } else if (event.method === RESOURCES_CHANGED) {
+      write({ jsonrpc: '2.0', method: RESOURCES_CHANGED })
     }
   })
   let assistant, agentId, clientConversation
@@ -491,33 +512,25 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     const known = new Map(catalog.devices.filter(device => !device.browser).map(device => [device.deviceId, device]))
     const results = new Map() // device name → [{ connector, offered }] once its lists are in
     const asked = new Set()
-    let current = null // the devices of the list given, for answers merged in behind
-    const within = promise => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), TOOLS_TIMEOUT_MS).unref?.())])
+    let current = null // the list given ({ devices, results, known, looked }), for answers merged in behind
+    /** The computer was asked again since (lookAgain): this answer is the older one. */
+    const outdated = deviceId => current?.looked.has(deviceId) === true
     const pending = []
     const ask = device => {
       if (device.closed || asked.has(device.name)) return
       asked.add(device.name)
-      const lists = Promise.all((device.describe.connectors ?? []).flatMap(connector => {
-        const route = connectorFor(device, connector)
-        return route ? [{ connector, route }] : []
-      }).map(async ({ connector, route }) => {
-        try {
-          const { tools: offered } = await within(controller.tools(device.deviceId, route))
-          return { device, connector, route, offered: Array.isArray(offered) ? offered : null }
-        } catch { return { device, connector, route, offered: null } }
-      })).then(found => { results.set(device.name, found); if (current) behind() })
-      pending.push(lists)
+      pending.push(offeredBy(device).then(found => { if (outdated(device.deviceId)) return; results.set(device.name, found); if (current) behind() }))
     }
     let behindTimer = null
     // Only into the latest list: a newer lookup has the newer answers.
-    const behind = () => { behindTimer ??= setTimeout(() => { behindTimer = null; if (current && mine === lookups) merge(current, results, known) }, 50); behindTimer.unref?.() }
+    const behind = () => { behindTimer ??= setTimeout(() => { behindTimer = null; if (current && mine === lookups) merge(current) }, 50); behindTimer.unref?.() }
     const listed = (await controller.devices({ describe: true, describeTimeoutMs: Math.max(250, deadline - Date.now()),
       onDescribed: described => {
-        if (described.describe?.product !== 'linxiq') return
+        if (described.describe?.product !== 'linxiq' || outdated(described.deviceId)) return
         const fresh = expand(described)
         if (current) {
           // Late: it takes the place of what it said last time (or joins the list), and its tools follow.
-          current = [...current.filter(device => device.deviceId !== described.deviceId), ...fresh]
+          current.devices = [...current.devices.filter(device => device.deviceId !== described.deviceId), ...fresh]
           behind()
         }
         for (const device of fresh) ask(device)
@@ -527,12 +540,56 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     for (const device of devices) ask(device)
     const left = deadline - Date.now()
     if (left > 0) await Promise.race([Promise.all(pending), new Promise(resolve => setTimeout(resolve, left).unref?.())])
-    current = devices
-    return merge(devices, results, known)
+    listing = current = { devices, results, known, looked: new Set() }
+    return merge(current)
   }
 
+  /**
+   * One computer said that what it offers changed (a plugin installed, a switch turned on): it alone is asked again, over
+   * the link it said so on. The other computers are not, and a process whose Agent never listed the tools waits for that.
+   */
+  const changed = new Map() // deviceId → timer
+  const looks = new Map() // deviceId → how often it was asked again: only the last answer counts
+  function computerChanged(deviceId) {
+    if (typeof deviceId !== 'string' || changed.has(deviceId)) return
+    const timer = setTimeout(() => { changed.delete(deviceId); void lookAgain(deviceId).catch(() => { catalog.at = 0 }) }, CHANGED_MS)
+    timer.unref?.()
+    changed.set(deviceId, timer)
+  }
+  async function lookAgain(deviceId) {
+    await inflight?.catch(() => {})
+    const list = listing, before = list?.devices.find(device => !device.browser && device.deviceId === deviceId)
+    if (sent === null || !controller.describe || !before) { catalog.at = 0; return }
+    const look = (looks.get(deviceId) ?? 0) + 1
+    looks.set(deviceId, look)
+    const describe = await controller.describe(deviceId)
+    if (describe?.product !== 'linxiq') return
+    const fresh = expand({ ...before, online: true, describe })
+    const results = await Promise.all(fresh.filter(device => !device.closed).map(async device => [device.name, await offeredBy(device, { quiet: true })]))
+    // A whole new list came in meanwhile: it has this. So has a later look, after another change.
+    if (listing !== list || looks.get(deviceId) !== look) return
+    list.looked.add(deviceId)
+    list.devices = [...list.devices.filter(device => device.deviceId !== deviceId), ...fresh]
+    for (const [name, found] of results) list.results.set(name, found)
+    const { at } = catalog
+    merge(list)
+    // One that did not say its tools is looked at again with the Agent's next call.
+    catalog.at = results.some(([, found]) => found.some(({ offered }) => !offered)) ? 0 : at
+  }
+  /** The tools each connector of a device offers now; null for one that did not say in time. */
+  const offeredBy = (device, options) => Promise.all((device.describe.connectors ?? []).flatMap(connector => {
+    const route = connectorFor(device, connector)
+    return route ? [{ connector, route }] : []
+  }).map(async ({ connector, route }) => {
+    try {
+      const asked = controller.tools(device.deviceId, route, options)
+      const { tools: offered } = await Promise.race([asked, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), TOOLS_TIMEOUT_MS).unref?.())])
+      return { device, connector, route, offered: Array.isArray(offered) ? offered : null }
+    } catch { return { device, connector, route, offered: null } }
+  }))
+
   /** The catalog from the devices and the tool lists in so far; a device without its lists keeps the tools it had. */
-  function merge(devices, results, known) {
+  function merge({ devices, results, known }) {
     const tools = new Map()
     const lists = []
     for (const device of devices.filter(device => !device.closed)) for (const connector of device.describe.connectors ?? []) {
@@ -576,6 +633,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       else tools.set('browser', { tool: BROWSER_FALLBACK, connector: 'browser', devices: closed })
     }
     const plugins = pluginTools(lists)
+    // A name a plugin has is the plugin's, whatever another computer calls by it.
     for (const [name, entry] of plugins.tools) tools.set(name, entry)
     const described = devices.map(device => ({ ...device, describe: { ...device.describe,
       connectors: (device.describe.connectors ?? []).flatMap(connector => {
@@ -585,7 +643,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         const names = Array.isArray(connector.tools) ? connector.tools : []
         const offered = [...new Set(names.filter(name => isPlugin(route)
           ? plugins.tools.get(name)?.routes.get(device.deviceId) === route
-          : isBuiltinTool(name, connector.type)))]
+          : isBuiltinTool(name, connector.type) && !plugins.tools.has(name)))]
         return offered.length || (isPlugin(route) && connector.resources) ? [{ ...connector, tools: offered }] : []
       }) } }))
     catalog = { at: Date.now(), devices: described, tools, rejected: plugins.rejected }
@@ -893,7 +951,84 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
   }
 
-  async function callTool(name, args = {}, signal, context, progress) {
+  // ---- Plugin events: confirmed to the computer once the Agent has them ------------------------------------------
+  // An answer written is not an answer read: the Agent may have given up on the call, or its app is gone. Its next tool
+  // call says that it goes on from there. Events of a call it gave up on are in its next answer; when this process goes
+  // with them, the computer gives them out again (EVENT_LEASE_MS).
+  const handed = new Map() // request id → { deviceId, items, answered }
+  const unread = new Map() // deviceId → [{ deliveryId, event }]: taken from the computer, with the Agent not yet
+  const fetching = new Map() // deviceId → the request for the next event under way: it goes on when its call is given up
+  const here = new Map() // deliveryId → until: taken from the computer and not read yet, wherever it is here
+  const read = new Map() // deliveryId → { deviceId, until, told, telling }: the Agent has it; told: the computer knows
+  const giveBack = ({ deviceId, items }) => unread.set(deviceId, [...items, ...(unread.get(deviceId) ?? [])])
+  /** What it tells each computer: deviceId → promise. */
+  function confirmEvents() {
+    const telling = new Map(), now = Date.now()
+    for (const [id, { deviceId, items, answered }] of handed) {
+      if (!answered) continue
+      handed.delete(id)
+      for (const { deliveryId } of items) { here.delete(deliveryId); read.set(deliveryId, { deviceId, until: now + EVENT_KEPT_MS, told: false }) }
+    }
+    for (const [deliveryId, until] of here) if (until <= now) here.delete(deliveryId)
+    for (const [deliveryId, event] of read) {
+      if (event.until < now) read.delete(deliveryId)
+      else if (!event.told) {
+        event.telling ??= controller.pluginEvents(event.deviceId, 'events/ack', { deliveryId }, {}).then(() => { event.told = true }, () => {}).finally(() => { event.telling = undefined })
+        telling.set(event.deviceId, Promise.all([telling.get(event.deviceId), event.telling]))
+      }
+    }
+    return telling
+  }
+  /** Whether another event came from the computer within `waitMs`; 'again' for one that is here, or that the Agent has. */
+  async function nextEvent(deviceId, waitMs, signal) {
+    let asked = fetching.get(deviceId)
+    const mine = !asked
+    if (mine) {
+      asked = controller.pluginEvents(deviceId, 'events/next', { waitMs, leaseMs: EVENT_LEASE_MS }, {}).then(delivery => {
+        if (!delivery || delivery.idle === true || typeof delivery.deliveryId !== 'string' || !delivery.event) return false
+        const { deliveryId, event } = delivery
+        const known = read.get(deliveryId)
+        if (known) known.told = false
+        if (known || here.get(deliveryId) > Date.now()) return 'again'
+        const until = Date.now() + EVENT_HELD_MS
+        here.set(deliveryId, until)
+        unread.set(deviceId, [...(unread.get(deviceId) ?? []), { deliveryId, event, until }])
+        return true
+      }).finally(() => fetching.delete(deviceId))
+      asked.catch(() => {})
+      fetching.set(deviceId, asked)
+    }
+    let timer, gone
+    try {
+      return await Promise.race([asked, new Promise((resolve, reject) => {
+        gone = () => reject(signal.reason)
+        if (signal.aborted) gone(); else signal.addEventListener('abort', gone, { once: true })
+        if (!mine) timer = setTimeout(resolve, waitMs, false)
+      })])
+    } finally { clearTimeout(timer); signal.removeEventListener('abort', gone) }
+  }
+  async function takeEvents(deviceId, maxItems, waitMs, signal) {
+    const items = [], until = Date.now() + waitMs
+    let again = 0
+    try {
+      for (let wait = waitMs; ; wait = items.length ? 0 : Math.max(0, until - Date.now())) {
+        const waiting = (unread.get(deviceId) ?? []).filter(item => item.until > Date.now())
+        items.push(...waiting.splice(0, maxItems - items.length))
+        unread.set(deviceId, waiting)
+        if (items.length >= maxItems) return items
+        signal.throwIfAborted()
+        try {
+          const came = await nextEvent(deviceId, items.length ? 0 : wait, signal)
+          if (!came || (came === 'again' && ++again >= MAX_AGAIN)) return items
+        }
+        // What came before it is not held back by a link that broke.
+        catch (error) { if (signal.aborted || !items.length) throw error; return items }
+      }
+    } catch (error) { giveBack({ deviceId, items }); throw error }
+  }
+
+  async function callTool(name, args = {}, signal, context, progress, callId) {
+    const confirming = handed.size || read.size ? confirmEvents() : undefined
     if (name === PREVIEW && preview) {
       if (typeof args.device !== 'string' || !args.device) throw new Error('请指定要预览的电脑')
       const device = await controller.resolve(args.device)
@@ -999,24 +1134,17 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           const reply = await controller.pluginEvents(computer.deviceId, 'events/ack', { deliveryId }, { signal })
           if (reply?.accepted === true) acknowledged.push(deliveryId)
           else failed.push(deliveryId)
+          here.delete(deliveryId)
+          unread.set(computer.deviceId, (unread.get(computer.deviceId) ?? []).filter(item => item.deliveryId !== deliveryId))
         }
         return { content: [{ type: 'text', text: JSON.stringify({ device: computer.name, device_id: computer.deviceId, acknowledged, failed, total: delivery_ids.length }) }] }
       }
       const waitMs = Number.isInteger(wait_ms) ? Math.max(0, Math.min(25_000, wait_ms)) : 20_000
       const maxItems = Number.isInteger(limit) ? Math.max(1, Math.min(20, limit)) : 10
-      const shouldAck = auto_ack !== false
-      const events = []
-      for (let i = 0; i < maxItems; i++) {
-        signal.throwIfAborted()
-        const delivery = await controller.pluginEvents(computer.deviceId, 'events/next', { waitMs: i === 0 ? waitMs : 0 }, { signal })
-        if (!delivery || delivery.idle === true || typeof delivery.deliveryId !== 'string' || !delivery.event) break
-        let acked = false
-        if (shouldAck) {
-          const reply = await controller.pluginEvents(computer.deviceId, 'events/ack', { deliveryId: delivery.deliveryId }, { signal })
-          acked = reply?.accepted === true
-        }
-        events.push({ deliveryId: delivery.deliveryId, acked, event: delivery.event })
-      }
+      await confirming?.get(computer.deviceId)
+      const items = await takeEvents(computer.deviceId, maxItems, waitMs, signal)
+      if (items.length && callId !== undefined) handed.set(callId, { deviceId: computer.deviceId, items, confirms: auto_ack !== false })
+      const events = items.map(({ deliveryId, event }) => ({ deliveryId, acked: false, event }))
       return { content: [{ type: 'text', text: JSON.stringify({ device: computer.name, device_id: computer.deviceId, idle: events.length === 0, count: events.length, events }) }] }
     }
     if (name === SSH && controller.ssh) {
@@ -1290,13 +1418,34 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     return endpoints
   }
 
+  /** A plugin's whole list: it gives it a page at a time, and the Agent gets one list of all plugins. */
+  async function everyPage(device, route, method, field, signal) {
+    const items = [], seen = new Set()
+    for (let cursor, pages = 1; ; pages++) {
+      let result
+      try { result = await controller.resources(device.deviceId, route, method, cursor === undefined ? {} : { cursor }, { signal }) }
+      catch (error) { if (cursor === undefined || signal?.aborted) throw error; return items.slice(0, MAX_LISTED) }
+      items.push(...(Array.isArray(result?.[field]) ? result[field] : []))
+      cursor = result?.nextCursor
+      if (typeof cursor !== 'string' || !cursor || seen.has(cursor) || items.length >= MAX_LISTED || pages >= MAX_PAGES) return items.slice(0, MAX_LISTED)
+      seen.add(cursor)
+    }
+  }
+
+  /** Subscribing to a resource and giving it up, one after the other as the Agent asked: on the way to linxiq here one could overtake the other. */
+  const turns = new Map() // uri → the last one asked
+  async function inTurn(uri, run) {
+    const before = turns.get(uri), mine = (async () => { await before?.catch(() => {}); return run() })()
+    turns.set(uri, mine)
+    try { return await mine } finally { if (turns.get(uri) === mine) turns.delete(uri) }
+  }
+
   async function handleResourceRpc(method, params, signal) {
     if (!controller.resources) throw Object.assign(new Error(`Method not found: ${method}`), { rpcCode: -32601 })
     if (method === 'resources/list') {
       const endpoints = await resourceEndpoints()
       const settled = await Promise.allSettled(endpoints.map(async ({ device, route, pluginId }) => {
-        const result = await controller.resources(device.deviceId, route, 'resources/list', {}, { signal })
-        return (result?.resources ?? []).map(item => item && typeof item === 'object'
+        return (await everyPage(device, route, 'resources/list', 'resources', signal)).map(item => item && typeof item === 'object'
           ? { ...item, uri: ensureGlobalPluginUri(item.uri, pluginId, device.deviceId) } : item)
       }))
       const resources = settled.flatMap(entry => entry.status === 'fulfilled' ? entry.value : [])
@@ -1305,8 +1454,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     if (method === 'resources/templates/list') {
       const endpoints = await resourceEndpoints()
       const settled = await Promise.allSettled(endpoints.map(async ({ device, route, pluginId }) => {
-        const result = await controller.resources(device.deviceId, route, 'resources/templates/list', {}, { signal })
-        return (result?.resourceTemplates ?? []).map(item => item && typeof item === 'object'
+        return (await everyPage(device, route, 'resources/templates/list', 'resourceTemplates', signal)).map(item => item && typeof item === 'object'
           ? { ...item, uriTemplate: ensureGlobalPluginUri(item.uriTemplate, pluginId, device.deviceId) } : item)
       }))
       const resourceTemplates = settled.flatMap(entry => entry.status === 'fulfilled' ? entry.value : [])
@@ -1325,9 +1473,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     if (method === 'resources/subscribe') {
       if (!controller.subscribeResource) throw Object.assign(new Error('Resource subscriptions are not supported'), { rpcCode: -32601 })
-      if (subscribedResources.has(uri)) return {}
-      await controller.subscribeResource(target.deviceId, parsed.connector, uri, { signal })
+      // Also asked when it is subscribed already: the Agent wants to be sure that it still is.
+      const had = subscribedResources.has(uri)
+      // Known before the answer: an update may come right behind it.
       subscribedResources.set(uri, { deviceId: target.deviceId, connector: parsed.connector })
+      try { await controller.subscribeResource(target.deviceId, parsed.connector, uri, { signal }) }
+      catch (error) { if (!had || refusedForGood(error)) subscribedResources.delete(uri); throw error }
       return {}
     }
     if (method === 'resources/unsubscribe') {
@@ -1346,7 +1497,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     if (method === undefined) { answers.get(id)?.(message); return }
     if (id === undefined) {
       if (method === 'notifications/roots/list_changed') roots = null
-      if (method === 'notifications/cancelled') calls.get(params?.requestId)?.abort(new Error(String(params?.reason ?? 'Cancelled by the Agent')))
+      if (method === 'notifications/cancelled') {
+        calls.get(params?.requestId)?.abort(new Error(String(params?.reason ?? 'Cancelled by the Agent')))
+        // Also when the answer was already on its way: the Agent does not take it any more.
+        const events = handed.get(params?.requestId)
+        if (events) { handed.delete(params.requestId); giveBack(events) }
+      }
       return
     }
     try {
@@ -1381,7 +1537,15 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         calls.set(id, cancel)
         const token = params._meta?.progressToken
         const progress = token === undefined ? undefined : state => write({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, ...state } })
-        try { return write({ jsonrpc: '2.0', id, result: await callTool(params.name, params.arguments ?? {}, cancel.signal, params._meta?.['linxiq.com/conversation'], progress) }) }
+        try {
+          const result = await callTool(params.name, params.arguments ?? {}, cancel.signal, params._meta?.['linxiq.com/conversation'], progress, id)
+          write({ jsonrpc: '2.0', id, result })
+          const events = handed.get(id)
+          // With auto_ack off the Agent confirms them by itself, or the computer gives them out again.
+          if (events?.confirms) events.answered = true
+          else if (events) { handed.delete(id); for (const { deliveryId } of events.items) here.delete(deliveryId) }
+          return
+        }
         catch (error) {
           const text = cancel.signal.aborted ? `Cancelled: ${cancel.signal.reason?.message ?? ''}`
             : error?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp ? await controller.signInHelp().catch(() => String(error.message))
@@ -1393,7 +1557,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (['resources/list', 'resources/templates/list', 'resources/read', 'resources/subscribe', 'resources/unsubscribe'].includes(method)) {
         const cancel = new AbortController()
         calls.set(id, cancel)
-        try { return write({ jsonrpc: '2.0', id, result: await handleResourceRpc(method, params, cancel.signal) }) }
+        const run = () => { cancel.signal.throwIfAborted(); return handleResourceRpc(method, params, cancel.signal) }
+        try { return write({ jsonrpc: '2.0', id, result: await (/subscribe$/.test(method) ? inTurn(params.uri, run) : run()) }) }
         catch (error) {
           const code = Number.isSafeInteger(error?.rpcCode) ? error.rpcCode : Number.isSafeInteger(error?.code) ? error.code : -32000
           return write({ jsonrpc: '2.0', id, error: { code, message: String(error?.message ?? error) } })
@@ -1408,8 +1573,6 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
 
   const jevWatch = jev ? setInterval(() => { void jev.check().then(toolsChanged, () => {}) }, 60_000) : null
   jevWatch?.unref?.()
-  const discoveryWatch = setInterval(() => { if (sent !== null) void discover(true).catch(() => {}) }, DISCOVERY_TTL_MS)
-  discoveryWatch.unref?.()
   const lines = createInterface({ input, crlfDelay: Infinity })
   // The Agent went (its end of the pipe closed): what is still written is dropped, not an error that ends this process.
   lines.on('error', () => {})
@@ -1423,7 +1586,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   return new Promise(done => lines.once('close', () => {
     sent = null
     if (jevWatch) clearInterval(jevWatch)
-    if (discoveryWatch) clearInterval(discoveryWatch)
+    for (const timer of changed.values()) clearTimeout(timer)
     // What still runs for it stops: this process may go on for the Agent's other windows (mcp-hub.js).
     for (const call of calls.values()) call.abort(new Error('The Agent has gone'))
     void farewell().finally(done)

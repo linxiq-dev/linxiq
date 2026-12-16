@@ -349,7 +349,9 @@ test('M2 shared agent-links + local-mcp: 4-hop fan-out isolation, crash cleanup,
   await s2.client.rpc('resources/subscribe', { uri: uriY })
   await s1.client.rpc('resources/subscribe', { uri: uriZ })
   await s2.client.rpc('resources/subscribe', { uri: uriZ })
-  assert.equal(remoteSubCalls, 3, 'shared Z must be subscribed only once on remote')
+  // Session 2 is not told "subscribed" on the word of session 1: the computer is asked, and holds it once.
+  assert.equal(remoteSubCalls, 4)
+  assert.deepEqual([...remoteSubs.keys()].sort(), [uriX, uriY, uriZ].sort())
 
   pushRemoteEvent('plugin:wechat', 'notifications/resources/updated', uriX)
   pushRemoteEvent('plugin:wechat', 'notifications/resources/updated', uriY)

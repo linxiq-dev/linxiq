@@ -86,7 +86,7 @@ import { readPeerKind } from './peer-kind.js'
 import { createPet } from './pet.js'
 import { playSpeech } from './speech.js'
 import { serveLocalMcp } from './local-mcp.js'
-import { askOver, callDevice, sayingWhy } from './link-lost.js'
+import { askOver, askPlugin, callDevice, sayingWhy } from './link-lost.js'
 import { whereToTurnOn } from './where-to.js'
 import { fetchFile, sendFile } from './file-copy.js'
 import { OwnerControl, controlPath } from './control.js'
@@ -178,7 +178,8 @@ import { managedDeviceDrivers, DEVICE_DRIVER_VERSIONS } from './computer/drivers
 import { installManagedDeviceDrivers } from './computer/install-drivers.mjs'
 import { installedAppVersion, localProblems } from './problems.js'
 import { runMcpHub } from './mcp-hub.js'
-import { agentLinkProxy, createAgentLinks, isNotPassedOn } from './agent-links.js'
+import { agentLinkProxy, createAgentLinks, isNotPassedOn, SIGNED_OUT } from './agent-links.js'
+import { ENDED, holdSubscriptions, keepSubscriptions } from './resource-watch.js'
 import { createAgentRuntime } from './agent-runtime/client.js'
 import { createAllowedAgents } from './agent-runtime/allowed.js'
 import { askElsewhere, computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
@@ -325,6 +326,8 @@ function requestControl(method, params, at = home, timeoutMs) {
   })
 }
 
+const controlError = reply => Object.assign(new Error(reply.error), ['string', 'number'].includes(typeof reply.code) ? { code: reply.code } : {})
+
 /**
  * One request on linxiq's control pipe here that may take long (an Agent's call through agentLink): its socket closes
  * when `signal` aborts (linxiq then cancels the call); errors keep their code; linxiq not there is LINXIQ_HERE_GONE.
@@ -345,29 +348,32 @@ function pipeCall(method, params, signal, at = baseHome) {
     createInterface({ input: socket }).on('error', () => {}).once('line', line => {
       try {
         const reply = JSON.parse(line)
-        finish(reply.error ? Object.assign(new Error(reply.error), typeof reply.code === 'string' ? { code: reply.code } : {}) : null, reply.result)
+        finish(reply.error ? controlError(reply) : null, reply.result)
       } catch (error) { finish(error) }
     })
   })
 }
 
-/** Persistent control-pipe subscription stream for shared agent-link resource push fan-out. */
-function pipeWatch(method, params, onEvent, at = baseHome) {
+/**
+ * A stream of linxiq's control pipe here (agentLinkWatch): what it says goes to `onEvent`, and its end, unless this side
+ * stopped it, to `onGone` (linxiq here stopped, or starts again).
+ */
+function pipeWatch(method, params, onEvent, onGone = () => {}, at = baseHome) {
   return new Promise((resolve, reject) => {
-    let settled = false
+    let settled = false, stopped = false
     const socket = connectSocket(announcedPipe(at))
-    const stop = () => { if (!socket.destroyed) socket.destroy() }
+    const stop = () => { stopped = true; if (!socket.destroyed) socket.destroy() }
     const failEarly = error => { if (settled) return; settled = true; stop(); reject(error) }
     socket.once('error', error => failEarly(['ENOENT', 'ECONNREFUSED', 'EPIPE'].includes(error.code)
       ? Object.assign(new Error('linxiq on this computer is not running'), { code: 'LINXIQ_HERE_GONE' }) : error))
-    socket.once('close', () => failEarly(Object.assign(new Error('linxiq on this computer closed the watch stream'), { code: 'LINXIQ_HERE_GONE' })))
+    socket.once('close', () => settled ? stopped || onGone() : failEarly(Object.assign(new Error('linxiq on this computer closed the watch stream'), { code: 'LINXIQ_HERE_GONE' })))
     socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
     createInterface({ input: socket, crlfDelay: Infinity }).on('error', () => {}).on('line', line => {
       let msg
       try { msg = JSON.parse(line) } catch { return }
       if (!settled) {
         settled = true
-        if (msg.error) { stop(); reject(Object.assign(new Error(msg.error), typeof msg.code === 'string' ? { code: msg.code } : {})); return }
+        if (msg.error) { stop(); reject(controlError(msg)); return }
         resolve(stop)
         return
       }
@@ -1218,10 +1224,23 @@ async function start() {
     },
     ...(SERVICE ? { launch: personal => desktopSpawn(process.execPath, [keeperFile, personal], { stdio: 'ignore', detached: true, person: true }).on('error', error => console.warn(`agents: ${error.message}`)) } : {}),
     limit: () => settings.agentRuntime?.limit, device: settings.name || defaultName(), log: line => console.log(line), confirm: step => confirmStep(step), record: line => control.audit(line) })
+  // Authenticated peer channels on this device host, keyed by connectionId, for E2E resource push delivery.
+  const peerSenders = new Map()
+  const eventFrame = (event, data) => ({ v: 1, id: randomUUID(), type: 'event', timestamp: Date.now(), payload: { event, data } })
+  /**
+   * What this computer offers changed: said to the Agents connected now (local-mcp.js computerChanged), so that none has
+   * to look again and again. `ability`: what an Agent needs for it to concern it.
+   */
+  function announceTools(ability) {
+    for (const { deviceId, send } of peerSenders.values()) {
+      try { control.check({ deviceId }); if (ability && !agentScopes.allows(deviceId, ability)) continue } catch { continue }
+      void Promise.resolve(send(eventFrame('link.tools', {}))).catch(() => {})
+    }
+  }
   const control = new OwnerControl({ home, version: VERSION, settings, writeSettings, runtime: () => runtime, screens: connectors.screens, views: () => screenHost.views(), inputLock,
     problems: localProblems, installDrivers: installDriversHere, ...(agentLinks ? { agentLink: agentLinks.handle, agentLinkWatch: agentLinks.watch } : {}), ...(agentRuntime ? { agentRuntime: agentRuntime.handle, allowedAgents } : {}), refreshProof: createRefreshProver(home),
     authorizeSwitches: patch => changeToolPermissions(patch),
-    onSwitches(switches) { connectors.switches(switches); if (!switches.files) screenHost.restrictOrganizationFiles() },
+    onSwitches(switches) { connectors.switches(switches); announceTools(); if (!switches.files) screenHost.restrictOrganizationFiles() },
     secureDesktop: secureSwitch, ...(sessions ? { publicPipe: SESSION_CONTROL_PIPE } : {}), onCloseDesktopViews: reason => {
     desktopLifetime.abort(); desktopLifetime = new AbortController()
     screenHost.closeDesktopViews(reason)
@@ -1669,8 +1688,6 @@ async function start() {
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   control.devicePolicy = devicePolicy
   control.confirmStep = confirmStep
-  // Authenticated peer channels on this device host, keyed by connectionId, for E2E resource push delivery.
-  const peerSenders = new Map()
   // On Windows services even the plugin store and callbacks live on the person's side of session-link.
   let plugins
   const localPlugins = SERVICE ? null : userPluginSession({ home, onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}) })
@@ -1695,10 +1712,7 @@ async function start() {
     peers: async () => pluginPeers({server:remoteServer(),hostId,token:await runtime.hostAccessToken()}),
     deviceId: () => hostId,
     onResourceNotification: async event => {
-      const frame = {
-        v: 1, id: randomUUID(), type: 'event', timestamp: Date.now(),
-        payload: { event: 'plugin.resource', data: { connector: `plugin:${event.pluginId}`, method: event.method, ...(event.uri ? { uri: event.uri } : {}) } },
-      }
+      const frame = eventFrame('plugin.resource', { connector: `plugin:${event.pluginId}`, method: event.method, ...(event.uri ? { uri: event.uri } : {}) })
       if (event.method === 'notifications/resources/updated' && Array.isArray(event.targets)) {
         await Promise.all(event.targets.map(({ peerId, connectionId }) => {
           const sender = peerSenders.get(connectionId)
@@ -1724,7 +1738,14 @@ async function start() {
     allowed: id => {
       try { control.check({deviceId:id}); return agentScopes.allows(id,'plugins') } catch { return false }
     },
-    freshAllows: id => agentScopes.freshAllows(id,'plugins'),
+    freshAllows: id => agentScopes.freshVerdict(id,'plugins'),
+    onToolsChanged: () => announceTools('plugins'),
+    onSubscriptionsEnded: items => {
+      for (const { peer, connectionId, connector, uri } of items) {
+        const sender = peerSenders.get(connectionId)
+        if (sender?.deviceId === peer) void Promise.resolve(sender.send(eventFrame('plugin.resource', { connector, method: ENDED, uri }))).catch(() => {})
+      }
+    },
     server: () => runtime ? remoteServer() : undefined,
     /** A plugin's write, allowed by the person on their account: an Agent's first with a plugin (kept until revoked), or one its plugin has asked every time. */
     confirm: async ({ peer, ask, signal }) => {
@@ -2046,12 +2067,14 @@ async function start() {
           let message = params?.message
           if (typeof connector === 'string' && connector.startsWith('plugin:')) {
             if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接没有插件权限')
+            plugins.unsubscribed(peer, connector, message)
             try {
               return await control.guard(peer, connector, message, async () => ({
                 message: await plugins.rpc(peer, connector, message),
               }))
             } catch (error) {
               if (error?.code === 'PERMISSION_DENIED') throw new RpcError('PERMISSION_DENIED', '当前身份没有有效的插件授权')
+              if (error?.code === 'PLUGIN_AWAY') throw new RpcError('PLUGIN_AWAY', error.message)
               throw toRpcError(error)
             }
           }
@@ -3863,32 +3886,45 @@ else if (command === 'mcp' || command === 'mcp-hub') {
   let link = null, opening = null, own = null, ownOpening = null, sharing = process.env.LINXIQ_SHARED_LINKS !== '0'
   const mcpSessionId = `mcp-${randomUUID()}`
   const resourceListeners = new Set()
-  const attachedClients = new WeakSet()
-  const dispatchResourceEvent = event => {
+  // What computers say by themselves, for local-mcp.js; and this Agent's subscriptions, over linxiq here or a link of its own.
+  const tellListeners = event => {
     for (const listener of resourceListeners) {
       try { listener(event) } catch {}
     }
   }
+  // Any request signs the Agent in again when that is what it needs.
+  const signInAnew = () => { void healed(current => current.devices())().catch(() => {}) }
+  const ownSubscriptions = keepSubscriptions({ open: () => ownLink(), onEvent: event => heldSubscriptions.event(event), onSignedOut: signInAnew })
+  const heldSubscriptions = holdSubscriptions({ onEvent: tellListeners,
+    subscribe: (...args) => healed((current, deviceId, connector, uri, options) => current.shared ? current.subscribeResource(deviceId, connector, uri, options)
+      : ownSubscriptions.subscribe('agent', deviceId, connector, uri, options))(...args),
+    unsubscribe: (...args) => healed((current, deviceId, connector, uri, options) => current.shared ? current.unsubscribeResource(deviceId, connector, uri, options)
+      : ownSubscriptions.unsubscribe('agent', deviceId, connector, uri))(...args),
+    // linxiq here starting again (an update) is waited for; gone for longer, this process subscribes over a link of its own.
+    ready: async since => !sharing || !link?.shared || Date.now() - since > 45_000 || await keepsLinks() })
   // The links of linxiq running here (agent-links.js), when it keeps them and this Agent is signed in to its Server.
-  const sharedLink = async () => {
-    if (!sharing || !agentName || !readSettings()?.controller?.server) return null
+  const keepsLinks = async () => {
     const local = await requestControl('status', {}, baseHome, 750).catch(() => null)
-    if (local?.agentLinks !== 1 || !local.server) return null
-    try { if (new URL(readSettings().controller.server).origin !== new URL(local.server).origin) return null } catch { return null }
+    if (local?.agentLinks !== 1 || !local.server) return false
+    try { return new URL(readSettings().controller.server).origin === new URL(local.server).origin } catch { return false }
+  }
+  const sharedLink = async () => {
+    if (!sharing || !agentName || !readSettings()?.controller?.server || !await keepsLinks()) return null
     const proxy = agentLinkProxy({
       serverUrl: readSettings().controller.server,
       sessionId: mcpSessionId,
       request: (params, signal) => pipeCall('agentLink', { agent: agentName, home, ...params }, signal),
-      watch: (sid, onEvent) => pipeWatch('agentLinkWatch', { agent: agentName, home, sessionId: sid }, onEvent, baseHome),
+      watch: (sid, onEvent, onGone) => pipeWatch('agentLinkWatch', { agent: agentName, home, sessionId: sid }, onEvent, onGone, baseHome),
+      onGone: () => heldSubscriptions.lost(),
     })
-    proxy.onResourceNotification(dispatchResourceEvent)
+    proxy.onResourceNotification(event => event.method === SIGNED_OUT ? signInAnew() : heldSubscriptions.event(event))
     return proxy
   }
   // A link of this process: for previews, remote assistance and the computer here (they hold state on the connection),
   // and for everything when linxiq here keeps no Agent links.
   const ownLink = () => {
     if (own) return Promise.resolve(own)
-    ownOpening ??= signedInOwn().then(found => (own = found)).catch(error => { ownOpening = null; throw error })
+    ownOpening ??= signedInOwn().then(found => { ownSubscriptions.follow(found); return (own = found) }).catch(error => { ownOpening = null; throw error })
     return ownOpening
   }
   const signedIn = () => {
@@ -3919,7 +3955,9 @@ else if (command === 'mcp' || command === 'mcp-hub') {
     try { return await run(...args) }
     catch (error) {
       if (!lostHere(error)) throw error
+      link?.closeWatch?.()
       sharing = false; link = null; opening = null
+      heldSubscriptions.lost()
       return run(...args)
     }
   }
@@ -3927,7 +3965,7 @@ else if (command === 'mcp' || command === 'mcp-hub') {
   // Link on this computer and is tried once more on a new connection.
   const healing_ = healing({
     open: signedIn,
-    drop: async stale => { if (link === stale) { link = null; opening = null } if (own === stale) { own = null; ownOpening = null } await stale?.close().catch(() => {}) },
+    drop: async stale => { if (link === stale) { link = null; opening = null; if (stale?.shared) heldSubscriptions.lost() } if (own === stale) { own = null; ownOpening = null } await stale?.close().catch(() => {}) },
     signInAgain: () => agentName ? signInThroughLinxiq({ renew: true }) : Promise.resolve(null),
     help: `Ask the person to sign in linxiq on this computer, or to run this in a terminal (it prints a link to allow in any browser), then try again:\n${signIn} --auth url`,
   })
@@ -4004,7 +4042,9 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       devices: healed((link, options) => link.devices(options)),
       resolve: healed((link, name) => link.resolve(name)),
       resolveBrowser: healed((link, name) => link.resolveBrowser(name)),
-      tools: healed((link, deviceId, connector) => link.tools(deviceId, connector)),
+      tools: healed((link, deviceId, connector, options) => link.tools(deviceId, connector, options)),
+      // One computer again, because it said that its tools changed: over the link that is there, never a reason to open one.
+      describe: async deviceId => { if (!link) throw new Error('No link is open'); return link.describe(deviceId, { quiet: true }) },
       // A connection that broke under it (that computer's runtime restarted, a sandbox reaped it): link-lost.js.
       call: healed(callDevice),
       endOperator: healed((link, deviceId, session) => link.endOperator(deviceId, session)),
@@ -4036,40 +4076,15 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       agentName, command: commandOfThis(),
       feedback: healed((link, method, path, body) => link.shared ? link.server(method, path, body) : serverRequest(link, method, path, body)),
       // Standard MCP Resources & Subscriptions over plugin:<id> connectors.
-      resources: healed(async (link, deviceId, connector, method, params, options) => {
-        try { return await link.mcp(deviceId, connector, method, params, options) }
-        catch (error) {
-          if (!/Control socket failed|connection (?:closed|lost)|CONNECTION_(?:FAILED|CLOSED|LOST)|ECONNRESET/i.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) throw error
-          link.drop(deviceId)
-          return link.mcp(deviceId, connector, method, params, options)
-        }
-      }),
-      subscribeResource: healed(async (link, deviceId, connector, uri, options) => {
-        if (link.shared) return link.subscribeResource(deviceId, connector, uri, options)
-        const remote = await link.connect(deviceId)
-        if (remote?.client && typeof remote.client.onEvent === 'function' && !attachedClients.has(remote.client)) {
-          attachedClients.add(remote.client)
-          remote.client.onEvent(payload => {
-            if (payload?.event === 'plugin.resource' && payload.data) dispatchResourceEvent({ deviceId, ...payload.data })
-          })
-        }
-        return link.mcp(deviceId, connector, 'resources/subscribe', { uri }, options)
-      }),
-      unsubscribeResource: healed(async (link, deviceId, connector, uri, options) =>
-        link.shared ? link.unsubscribeResource(deviceId, connector, uri, options) : link.mcp(deviceId, connector, 'resources/unsubscribe', { uri }, options)),
+      resources: healed(askPlugin),
+      subscribeResource: heldSubscriptions.subscribe,
+      unsubscribeResource: heldSubscriptions.unsubscribe,
       onResourceNotification: listener => {
         resourceListeners.add(listener)
         return () => resourceListeners.delete(listener)
       },
       // Routed plugin events (events/next and events/ack on plugin:events) for real-time Agent wake-up.
-      pluginEvents: healed(async (link, deviceId, method, params, options) => {
-        try { return await link.mcp(deviceId, 'plugin:events', method, params, options) }
-        catch (error) {
-          if (!/Control socket failed|connection (?:closed|lost)|CONNECTION_(?:FAILED|CLOSED|LOST)|ECONNRESET/i.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) throw error
-          link.drop(deviceId)
-          return link.mcp(deviceId, 'plugin:events', method, params, options)
-        }
-      }),
+      pluginEvents: healed((link, deviceId, method, params, options) => askPlugin(link, deviceId, 'plugin:events', method, params, options)),
       // This computer, for a service published from it (device "here"): added and started here when it has no linxiq.
       here: async () => { const found = await hereComputer(await ownLink()); keepHere(); return found },
       // Not healed: a code that does not work is the user's to fix, not a lost sign-in of this Agent.
@@ -4082,6 +4097,8 @@ else if (command === 'mcp' || command === 'mcp-hub') {
     } })
   } finally {
     preview?.close()
+    heldSubscriptions.close()
+    ownSubscriptions.close()
     link?.closeWatch?.()
     // The shared link stays with linxiq here; this process's own one closes.
     await own?.close()

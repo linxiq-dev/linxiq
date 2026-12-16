@@ -11,7 +11,8 @@
  * Previews, remote assistance and the computer "here" keep a link in the process: they hold state on the connection.
  */
 import { join, resolve } from 'node:path'
-import { callDevice, reach } from './link-lost.js'
+import { askPlugin, callDevice, reach } from './link-lost.js'
+import { keepSubscriptions, TOOLS_CHANGED } from './resource-watch.js'
 
 const NAME = /^[A-Za-z0-9_.-]{1,64}$/
 /** The device RPCs an Agent's process may send through (link.conventions: read and propose in the account notebook; link.flows: the same for the 做法库; link.ssh: a computer's SSH public key; link.agents: the Agents linxiq runs there; link.alive: whether it still answers). */
@@ -24,28 +25,50 @@ export const isNotPassedOn = error => error?.code === 'NOT_PASSED_ON' || /^(?:No
 
 const SESSION_ID = /^[A-Za-z0-9_.:-]{1,128}$/
 const MAX_SUBS_PER_SESSION = 256
+/** Told to a process on its watch: the Agent's sign-in stopped working while only its subscriptions needed it. */
+export const SIGNED_OUT = 'linxiq/signed-out'
 
 /**
- * The runtime's side: `handle({ agent, home, op, args }, signal)` for the control pipe's agentLink,
- * and `watch({ agent, home, sessionId }, signal, emit)` for isolated MCP resource push fan-out.
- * @param {{ baseHome: string, readSettings(file: string): any, createLink(options: { home: string, server: string, name: string, agent: string }): Promise<any>, serverRequest(link: any, method: string, path: string, body?: any): Promise<any>, idleMs?: number }} options
+ * The runtime's side: `handle({ agent, home, op, args, quiet }, signal)` for the control pipe's agentLink, and
+ * `watch({ agent, home, sessionId }, signal, emit)` for what computers say by themselves (agentLinkWatch): the resources
+ * this session subscribed to, and lists that changed. `quiet`: asked because of such an announcement, not by the Agent;
+ * it neither opens a link nor keeps one open.
+ * @param {{ baseHome: string, readSettings(file: string): any, createLink(options: { home: string, server: string, name: string, agent: string }): Promise<any>, serverRequest(link: any, method: string, path: string, body?: any): Promise<any>, idleMs?: number, retryMs?: number[] }} options
  */
-export function createAgentLinks({ baseHome, readSettings, createLink, serverRequest, idleMs = 10 * 60_000 }) {
-  const links = new Map() // agent → { link: Promise<LinkController>, used, calls, subs: Map<subKey, Set<sessionId>>, attached: WeakSet<object> }
-  const sessions = new Map() // sessionId → { agent, emit, subs: Set<subKey> }
-  const subKeyOf = (deviceId, connector, uri) => JSON.stringify([deviceId, connector, uri])
+export function createAgentLinks({ baseHome, readSettings, createLink, serverRequest, idleMs = 10 * 60_000, retryMs }) {
+  const links = new Map() // agent → { link: Promise<LinkController>, used, calls }
+  const watched = new Map() // agent → its subscriptions (resource-watch.js), also while its link is replaced
+  const sessions = new Map() // sessionId → { agent, emit, stream }
+  const asking = new Map() // quiet requests under way ({ agent, deviceId, answer }), shared by the sessions that heard the same announcement
   const close = agent => {
     const entry = links.get(agent)
     links.delete(agent)
-    for (const [sid, session] of [...sessions]) {
-      if (session.agent === agent) sessions.delete(sid)
-    }
     void entry?.link.then(link => link.close(), () => {})
+  }
+  const subscriptionsOf = (agent, home) => {
+    let kept = watched.get(agent)
+    if (!kept) {
+      const tell = (event, ids) => {
+        for (const id of ids) {
+          const session = sessions.get(id)
+          if (session?.agent === agent) { try { session.emit(event) } catch { /* its process is going */ } }
+        }
+      }
+      watched.set(agent, kept = keepSubscriptions({ open: () => open(agent, home, true).link, retryMs,
+        onEvent: (event, holders) => {
+          // What is being answered now may be from before this change.
+          if (event.method === TOOLS_CHANGED) for (const [key, asked] of asking) if (asked.agent === agent && asked.deviceId === event.deviceId) asking.delete(key)
+          tell(event, holders ?? sessions.keys())
+        },
+        // The next try uses whatever sign-in there is then. When no process is renewing it already, one is asked to.
+        onSignedOut: (holders, tries) => { close(agent); if (tries > 1) tell({ method: SIGNED_OUT }, [...holders].slice(0, 1)) } }))
+    }
+    return kept
   }
   // An Agent no session called for a while (and holding no active resource subscriptions): its link closes.
   const sweep = setInterval(() => {
     for (const [agent, entry] of links) {
-      if (entry.calls === 0 && entry.subs.size === 0 && Date.now() - entry.used > idleMs) close(agent)
+      if (entry.calls === 0 && !watched.get(agent)?.size && Date.now() - entry.used > idleMs) close(agent)
     }
   }, Math.min(60_000, idleMs))
   sweep.unref?.()
@@ -54,69 +77,24 @@ export function createAgentLinks({ baseHome, readSettings, createLink, serverReq
       throw new Error('Not an Agent of this computer')
     }
   }
-  const open = (agent, home) => {
+  const open = (agent, home, quiet) => {
     let entry = links.get(agent)
     if (!entry) {
       const role = readSettings(join(home, 'settings.json'))?.controller
       if (!role?.server) throw Object.assign(new Error('This Agent is not signed in to linxiq yet'), { code: 'AGENT_NOT_SIGNED_IN' })
-      entry = { link: createLink({ home, server: role.server, name: role.name, agent }), used: Date.now(), calls: 0, subs: new Map(), attached: new WeakSet() }
+      const link = createLink({ home, server: role.server, name: role.name, agent }).then(link => { subscriptionsOf(agent, home).follow(link); return link })
+      entry = { link, used: Date.now(), calls: 0 }
       links.set(agent, entry)
       entry.link.catch(() => { if (links.get(agent) === entry) links.delete(agent) })
     }
-    entry.used = Date.now()
+    if (!quiet) entry.used = Date.now()
     return entry
-  }
-  const fanOut = (agent, entry, deviceId, payload) => {
-    if (payload?.event !== 'plugin.resource' || !payload.data || typeof payload.data.method !== 'string') return
-    const { connector, method, uri } = payload.data
-    if (typeof connector !== 'string' || !connector.startsWith('plugin:')) return
-    if (method === 'notifications/resources/updated' && typeof uri === 'string') {
-      const targets = entry.subs.get(subKeyOf(deviceId, connector, uri))
-      if (!targets?.size) return
-      for (const sid of targets) {
-        const session = sessions.get(sid)
-        if (session?.agent === agent) {
-          try { session.emit({ deviceId, connector, method, uri }) } catch {}
-        }
-      }
-      return
-    }
-    if (method === 'notifications/resources/list_changed') {
-      for (const session of sessions.values()) {
-        if (session.agent === agent) {
-          try { session.emit({ deviceId, connector, method }) } catch {}
-        }
-      }
-    }
-  }
-  const ensureEventsAttached = async (agent, entry, link, deviceId) => {
-    if (typeof link.connect !== 'function') return
-    const remote = await link.connect(deviceId).catch(() => null)
-    const client = remote?.client
-    if (!client || typeof client.onEvent !== 'function' || entry.attached.has(client)) return
-    entry.attached.add(client)
-    client.onEvent(payload => fanOut(agent, entry, deviceId, payload))
   }
   const dropSession = async sessionId => {
     const session = sessions.get(sessionId)
     if (!session) return
     sessions.delete(sessionId)
-    const entry = links.get(session.agent)
-    if (!entry) return
-    const released = []
-    for (const sKey of session.subs) {
-      const set = entry.subs.get(sKey)
-      if (!set?.delete(sessionId)) continue
-      if (!set.size) {
-        entry.subs.delete(sKey)
-        released.push(JSON.parse(sKey))
-      }
-    }
-    if (!released.length) return
-    const link = await entry.link.catch(() => null)
-    if (!link) return
-    await Promise.all(released.map(([deviceId, connector, uri]) =>
-      link.mcp(deviceId, connector, 'resources/unsubscribe', { uri }).catch(() => {})))
+    await watched.get(session.agent)?.release(sessionId)
   }
   async function watch({ agent, home, sessionId } = {}, signal, emit) {
     validateAgent(agent, home)
@@ -124,129 +102,141 @@ export function createAgentLinks({ baseHome, readSettings, createLink, serverReq
       throw new Error('Invalid Agent watch session')
     }
     if (signal?.aborted) return { watching: false }
-    const existing = sessions.get(sessionId)
-    if (existing) {
-      if (existing.agent !== agent) throw new Error('Session belongs to another Agent')
-      existing.emit = emit
-    } else {
-      sessions.set(sessionId, { agent, emit, subs: new Set() })
-    }
-    signal?.addEventListener('abort', () => { void dropSession(sessionId).catch(() => {}) }, { once: true })
+    if (sessions.has(sessionId) && sessions.get(sessionId).agent !== agent) throw new Error('Session belongs to another Agent')
+    // The process may be back on a new stream before the old one is seen to end.
+    const session = { agent, emit }
+    sessions.set(sessionId, session)
+    signal?.addEventListener('abort', () => { if (sessions.get(sessionId) === session) void dropSession(sessionId).catch(() => {}) }, { once: true })
     return { watching: true }
   }
-  async function handle({ agent, home, op, args = [] } = {}, signal) {
+  function resourceOf(args, agent) {
+    const [deviceId, connector, uri, sessionId] = args
+    if (typeof deviceId !== 'string' || typeof connector !== 'string' || !connector.startsWith('plugin:') ||
+        typeof uri !== 'string' || typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) {
+      throw new Error('Invalid plugin resource subscription request')
+    }
+    const session = sessions.get(sessionId)
+    if (session && session.agent !== agent) throw new Error('Session belongs to another Agent')
+    return { deviceId, connector, uri, sessionId, session }
+  }
+  async function handle({ agent, home, op, args = [], quiet = false } = {}, signal) {
     validateAgent(agent, home)
     if (!Array.isArray(args) || args.length > 6) throw new Error('Invalid Agent link request')
-    // The Agent signed in again (its old sign-in stopped working): the next call opens a link with the new one.
+    // The Agent signed in again (its old sign-in stopped working): the next call opens a link with the new one. Its
+    // sessions and what they subscribed to stay.
     if (op === 'reset') { close(agent); return { reset: true } }
     if (op === 'unwatch') {
       if (typeof args[0] === 'string' && sessions.get(args[0])?.agent === agent) await dropSession(args[0])
       return { ok: true }
     }
-    const entry = open(agent, home)
+    if (quiet) {
+      if (!links.has(agent)) throw new Error('No link is open')
+      const key = JSON.stringify([agent, op, args])
+      let asked = asking.get(key)
+      if (!asked) {
+        asking.set(key, asked = { agent, deviceId: args[0] })
+        asked.answer = answerTo(agent, home, op, args, undefined, true).finally(() => { if (asking.get(key) === asked) asking.delete(key) })
+        asked.answer.catch(() => {})
+      }
+      return asked.answer
+    }
+    return answerTo(agent, home, op, args, signal, false)
+  }
+  async function answerTo(agent, home, op, args, signal, quiet) {
+    const entry = open(agent, home, quiet)
     entry.calls++
     try {
       const link = await entry.link
       switch (op) {
         case 'status': return { serverUrl: link.status()?.serverUrl }
-        case 'devices': return link.devices({ describe: args[0]?.describe === true, ...(Number.isFinite(args[0]?.describeTimeoutMs) ? { describeTimeoutMs: args[0].describeTimeoutMs } : {}) })
-        case 'resolve': return link.resolve(args[0])
-        case 'resolveBrowser': return link.resolveBrowser(args[0])
-        case 'tools': return link.tools(args[0], args[1])
+        case 'devices': return await link.devices({ describe: args[0]?.describe === true, ...(Number.isFinite(args[0]?.describeTimeoutMs) ? { describeTimeoutMs: args[0].describeTimeoutMs } : {}) })
+        case 'describe': return await link.describe(args[0])
+        case 'resolve': return await link.resolve(args[0])
+        case 'resolveBrowser': return await link.resolveBrowser(args[0])
+        case 'tools': return await link.tools(args[0], args[1])
         case 'call': return await callDevice(link, args[0], args[1], args[2], args[3], { ...(args[4] ?? {}), signal })
         case 'mcp': {
           if (typeof args[1] !== 'string' || !args[1].startsWith('plugin:')) throw new Error('Not a plugin request an Agent sends through')
-          return link.mcp(args[0], args[1], args[2], args[3], { signal })
+          return await askPlugin(link, args[0], args[1], args[2], args[3], { signal })
         }
         case 'subscribe': {
-          const [deviceId, connector, uri, sessionId] = args
-          if (typeof deviceId !== 'string' || typeof connector !== 'string' || !connector.startsWith('plugin:') ||
-              typeof uri !== 'string' || typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) {
-            throw new Error('Invalid plugin resource subscription request')
-          }
-          let session = sessions.get(sessionId)
-          if (!session) {
-            session = { agent, emit: () => {}, subs: new Set() }
-            sessions.set(sessionId, session)
-          } else if (session.agent !== agent) throw new Error('Session belongs to another Agent')
-          const sKey = subKeyOf(deviceId, connector, uri)
-          if (session.subs.has(sKey)) return {}
-          if (session.subs.size >= MAX_SUBS_PER_SESSION) throw new Error('Too many resource subscriptions in this session')
-          let set = entry.subs.get(sKey)
-          const isFirst = !set || set.size === 0
-          if (!set) { set = new Set(); entry.subs.set(sKey, set) }
-          set.add(sessionId)
-          session.subs.add(sKey)
-          try {
-            await ensureEventsAttached(agent, entry, link, deviceId)
-            if (isFirst) await link.mcp(deviceId, connector, 'resources/subscribe', { uri }, { signal })
-          } catch (error) {
-            set.delete(sessionId)
-            if (!set.size) entry.subs.delete(sKey)
-            session.subs.delete(sKey)
-            throw error
-          }
+          const { deviceId, connector, uri, sessionId, session } = resourceOf(args, agent)
+          if (!session) throw new Error('This session does not watch')
+          const kept = subscriptionsOf(agent, home)
+          if (!kept.has(sessionId, deviceId, connector, uri) && kept.held(sessionId) >= MAX_SUBS_PER_SESSION) throw new Error('Too many resource subscriptions in this session')
+          await kept.subscribe(sessionId, deviceId, connector, uri, { signal })
+          // Its process went meanwhile: nobody else would give this up.
+          if (!sessions.has(sessionId)) await kept.release(sessionId)
           return {}
         }
         case 'unsubscribe': {
-          const [deviceId, connector, uri, sessionId] = args
-          if (typeof deviceId !== 'string' || typeof connector !== 'string' || !connector.startsWith('plugin:') ||
-              typeof uri !== 'string' || typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) {
-            throw new Error('Invalid plugin resource unsubscribe request')
-          }
-          const session = sessions.get(sessionId)
-          if (!session || session.agent !== agent) return {}
-          const sKey = subKeyOf(deviceId, connector, uri)
-          if (!session.subs.delete(sKey)) return {}
-          const set = entry.subs.get(sKey)
-          set?.delete(sessionId)
-          if (set && !set.size) {
-            entry.subs.delete(sKey)
-            await link.mcp(deviceId, connector, 'resources/unsubscribe', { uri }, { signal }).catch(() => {})
-          }
+          const { deviceId, connector, uri, sessionId } = resourceOf(args, agent)
+          await subscriptionsOf(agent, home).unsubscribe(sessionId, deviceId, connector, uri)
           return {}
         }
-        case 'endOperator': return link.endOperator(args[0], args[1])
-        case 'browserOpen': return link.browserOpen(args[0], args[1])
-        case 'browserProfiles': return link.browserProfiles(args[0], args[1])
+        case 'endOperator': return await link.endOperator(args[0], args[1])
+        case 'browserOpen': return await link.browserOpen(args[0], args[1])
+        case 'browserProfiles': return await link.browserProfiles(args[0], args[1])
         case 'rpc': {
           if (!RPCS.has(args[1])) throw notPassedOn('Not a request an Agent sends through')
-          return (await reach(link, args[0])).client.rpc(args[1], args[2], signal, { timeoutMs: Math.min(Number(args[3]) || 30_000, args[1] === 'link.secrets' ? 300_000 : 120_000) })
+          return await (await reach(link, args[0])).client.rpc(args[1], args[2], signal, { timeoutMs: Math.min(Number(args[3]) || 30_000, args[1] === 'link.secrets' ? 300_000 : 120_000) })
         }
         case 'drop': link.drop(args[0]); return { dropped: true }
-        case 'server': return serverRequest(link, args[0], args[1], args[2])
+        case 'server': return await serverRequest(link, args[0], args[1], args[2])
         default: throw notPassedOn(`Unknown Agent link request ${String(op).slice(0, 40)}`)
       }
-    } finally { entry.calls--; entry.used = Date.now() }
+    } finally { entry.calls--; if (!quiet) entry.used = Date.now() }
   }
-  return { handle, watch, close: () => { clearInterval(sweep); sessions.clear(); for (const agent of [...links.keys()]) close(agent) },
-    get size() { return links.size }, subscriptionCount: agent => agent ? (links.get(agent)?.subs.size ?? 0) : [...links.values()].reduce((n, e) => n + e.subs.size, 0) }
+  return { handle, watch, close: () => { clearInterval(sweep); sessions.clear(); for (const kept of watched.values()) kept.close(); for (const agent of [...links.keys()]) close(agent) },
+    get size() { return links.size }, subscriptionCount: agent => agent ? (watched.get(agent)?.size ?? 0) : [...watched.values()].reduce((n, kept) => n + kept.size, 0) }
 }
 
 /**
  * The process's side: a link to hand local-mcp.js in place of a LinkController, every call going to linxiq here.
- * @param {{ request(params: { op: string, args?: any[] }, signal?: AbortSignal): Promise<any>, watch?: (sessionId: string, onEvent: (event: any) => void) => Promise<() => void>, sessionId?: string, serverUrl?: string }} options
+ * @param {{ request(params: { op: string, args?: any[], quiet?: boolean }, signal?: AbortSignal): Promise<any>,
+ *   watch?: (sessionId: string, onEvent: (event: any) => void, onGone: () => void) => Promise<() => void>, onGone?: () => void, sessionId?: string, serverUrl?: string }} options
+ *   onGone: the watch ended by itself (linxiq here stopped or started again), and with it what this session subscribed to
  */
-export function agentLinkProxy({ request, watch, sessionId, serverUrl }) {
-  const op = (name, args = [], signal) => request({ op: name, args }, signal)
-  let watching, stopWatch
+export function agentLinkProxy({ request, watch, onGone = () => {}, sessionId, serverUrl }) {
+  let watching, stopWatch, watches = !!watch && !!sessionId
   const listeners = new Set()
   const ensureWatch = async () => {
-    if (!watch || !sessionId || stopWatch) return
-    watching ??= watch(sessionId, event => {
-      for (const listener of listeners) {
-        try { listener(event) } catch {}
-      }
-    }).then(stop => { stopWatch = stop }).catch(error => { watching = undefined; throw error })
+    if (!watches || stopWatch) return
+    if (!watching) {
+      let over = false
+      const started = watching = watch(sessionId, event => {
+        for (const listener of listeners) {
+          try { listener(event) } catch {}
+        }
+      }, () => {
+        over = true
+        if (watching !== started) return
+        stopWatch = watching = undefined
+        onGone()
+      }).then(stop => { if (watching === started && !over) stopWatch = stop; else stop() },
+        error => { if (watching === started) watching = undefined; throw error })
+    }
     await watching
+  }
+  const op = (name, args = [], signal, quiet) => {
+    // Listening from the first use on. linxiq here may be older than the watch: then it only does without.
+    if (watches && !stopWatch && !watching) void ensureWatch().catch(error => { if (error?.code !== 'LINXIQ_HERE_GONE') watches = false })
+    return request({ op: name, args, ...(quiet ? { quiet: true } : {}) }, signal)
+  }
+  const closeWatch = () => {
+    const stop = stopWatch, pending = watching
+    watches = false
+    stopWatch = watching = undefined
+    if (stop) stop(); else void pending?.catch(() => {})
   }
   return {
     shared: true,
     status: () => ({ serverUrl }),
     devices: (options = {}) => op('devices', [{ describe: options.describe === true, ...(Number.isFinite(options.describeTimeoutMs) ? { describeTimeoutMs: options.describeTimeoutMs } : {}) }]),
+    describe: (deviceId, { quiet } = {}) => op('describe', [deviceId], undefined, quiet),
     resolve: name => op('resolve', [name]),
     resolveBrowser: name => op('resolveBrowser', [name]),
-    tools: (deviceId, connector) => op('tools', [deviceId, connector]),
+    tools: (deviceId, connector, { quiet } = {}) => op('tools', [deviceId, connector], undefined, quiet),
     call: (deviceId, connector, name, args, { signal, meta, requestId } = {}) => op('call', [deviceId, connector, name, args, { ...(meta ? { meta } : {}), ...(requestId ? { requestId } : {}) }], signal),
     mcp: (deviceId, connector, method, params, { signal } = {}) => op('mcp', [deviceId, connector, method, params], signal),
     subscribeResource: async (deviceId, connector, uri, { signal } = {}) => {
@@ -264,15 +254,9 @@ export function agentLinkProxy({ request, watch, sessionId, serverUrl }) {
     connect: async deviceId => ({ client: { rpc: (method, params, signal, { timeoutMs } = {}) => op('rpc', [deviceId, method, params, timeoutMs], signal) } }),
     drop: deviceId => { void op('drop', [deviceId]).catch(() => {}) },
     server: (method, path, body) => op('server', [method, path, body]),
-    closeWatch: () => {
-      stopWatch?.()
-      stopWatch = undefined
-      watching = undefined
-    },
+    closeWatch,
     close: async () => {
-      stopWatch?.()
-      stopWatch = undefined
-      watching = undefined
+      closeWatch()
       if (sessionId) await op('unwatch', [sessionId]).catch(() => {})
       await op('reset').catch(() => {})
     },

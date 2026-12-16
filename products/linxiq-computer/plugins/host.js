@@ -186,6 +186,11 @@ const visible = text => text.replace(/\r\n/g, '\n').replace(/[\p{Cc}\p{Cf}]/gu, 
 
 const MAX_SUBS_PER_SUBSCRIBER = 256
 const MAX_TOTAL_SUBS = 2048
+const UPDATED = 'notifications/resources/updated'
+/** A plugin that does not take a subscription again is asked again: the first wait, and the longest. */
+const RESTORE_MS = [1_000, 60_000]
+/** A plugin that did not answer about a resource was ended for it (runner.js): it is not asked about that one again for so long. */
+const STUCK_MS = [60_000, 10 * 60_000]
 
 function toGlobalUri(uri, key, hostDeviceId) {
   if (typeof uri !== 'string') return uri
@@ -215,7 +220,7 @@ function toLocalUri(uri, key, hostDeviceId) {
  * `resident` ({ runner }): this host keeps the programs of linxiq itself (residents.js), and only those; it trusts
  * `builtinKeys` alone, whatever its policy says. `runner` goes to each runner: how to spawn, and what they may ask.
  */
-export function createPluginHost({ directory, enabled = () => true, now = Date.now, deviceId = () => undefined, onResourceNotification,
+export function createPluginHost({ directory, enabled = () => true, now = Date.now, deviceId = () => undefined, onResourceNotification, onToolsChanged,
   makeDestinations = createDestinations, makeRunner = createPluginRunner, makeStore = createPluginStore, makeLog = createPluginLog, builtinKeys = {}, resident }) {
   const file = join(directory, 'policy.json')
   const auditFile = join(directory, 'activity.ndjson')
@@ -229,11 +234,20 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   const writes = createWrites({ directory })
   /** Writes at work now: name (writes.js) → { subject, reply }. */
   const writing = new Map()
-  /** Active MCP resource subscriptions: pluginId → Map<localUri, Set<subscriberKey>>. */
+  /**
+   * MCP resource subscriptions of the Agents connected here: pluginId → Map<localUri, { peers: Set<subscriberKey>, on, placing }>.
+   * They outlast the plugin's process (`on`: the one that took it), which starts again whenever a plugin or a setting changes.
+   */
   const subscriptions = new Map()
   /** Reverse index for O(1) disconnect/revocation cleanup: subscriberKey → Set<subKey>. */
   const subscriberIndex = new Map()
   let totalSubscriptions = 0
+  /** Resources a plugin did not answer about: subKey → { until, wait }. */
+  const stuck = new Map()
+  const blamed = new WeakSet()
+  /** What plugins reported while nothing could leave, told afterwards. */
+  const notices = new Map()
+  let toldTools
   const logs = new Map()
   const hidden = new Set()
   const instanceId = randomUUID()
@@ -273,12 +287,13 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   async function stopRuntime() {
     generation++
     forget()
-    subscriptions.clear()
-    subscriberIndex.clear()
-    totalSubscriptions = 0
     const old = instances
     instances = new Map()
-    for (const item of old.values()) item.stop.abort()
+    for (const item of old.values()) {
+      item.stop.abort()
+      item.run = undefined
+      clearTimeout(item.retry)
+    }
     await Promise.all([stopDestinations(), ...[...old.values()].map(item => item.runner?.close())])
     for (const log of logs.values()) log.flush()
   }
@@ -430,86 +445,175 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
 
   const subKeyOf = (key, localUri) => JSON.stringify([key, localUri])
   const subscriberKeyOf = (peerId, connectionId) => JSON.stringify([peerId, typeof connectionId === 'string' ? connectionId : ''])
+  const subscriptionTo = (key, localUri) => subscriptions.get(key)?.get(localUri)
+
+  function addSubscriber(key, localUri, sKey) {
+    if ((subscriberIndex.get(sKey)?.size ?? 0) >= MAX_SUBS_PER_SUBSCRIBER || totalSubscriptions >= MAX_TOTAL_SUBS) throw pluginOwnerError('PLUGIN_BUSY')
+    if (!subscriptions.has(key)) subscriptions.set(key, new Map())
+    const byUri = subscriptions.get(key)
+    if (!byUri.has(localUri)) byUri.set(localUri, { peers: new Set() })
+    byUri.get(localUri).peers.add(sKey)
+    if (!subscriberIndex.has(sKey)) subscriberIndex.set(sKey, new Set())
+    subscriberIndex.get(sKey).add(subKeyOf(key, localUri))
+    totalSubscriptions++
+  }
+  /** Whether it was the last one: the plugin is then to be told. */
+  function removeSubscriber(key, localUri, sKey) {
+    const byUri = subscriptions.get(key), entry = byUri?.get(localUri)
+    if (!entry?.peers.delete(sKey)) return false
+    totalSubscriptions--
+    const index = subscriberIndex.get(sKey)
+    index?.delete(subKeyOf(key, localUri))
+    if (index && !index.size) subscriberIndex.delete(sKey)
+    if (entry.peers.size) return false
+    byUri.delete(localUri)
+    if (!byUri.size) subscriptions.delete(key)
+    // One the plugin is just being asked for is given up once it answered (placeSubscription).
+    return !entry.placing
+  }
+  async function unsubscribePlugin(key, localUri) {
+    const item = instances.get(key)
+    if (item?.state === 'ready') await item.runner?.unsubscribeResource?.(localUri).catch(() => {})
+  }
+  /** The plugin process of now (item.run) is subscribed to `localUri`; those who ask at the same time share its answer. */
+  function placeSubscription(item, localUri, entry) {
+    const { run } = item, key = item.manifest.id, subKey = subKeyOf(key, localUri)
+    if (run && entry.on === run) return Promise.resolve()
+    if (entry.placing?.run === run) return entry.placing.done
+    if (stuck.get(subKey)?.until > now()) return Promise.reject(pluginOwnerError('PLUGIN_BUSY'))
+    const placing = entry.placing = { run }
+    placing.done = item.runner.subscribeResource(localUri, { signal: item.stop.signal }).then(() => {
+      entry.on = run
+      stuck.delete(subKey)
+      if (!subscriptionTo(key, localUri) && item.run === run) return unsubscribePlugin(key, localUri)
+    }, cause => {
+      // Everything the plugin was asked at that time fails with this same error: the one it did not answer comes first.
+      if (cause?.code === 'PLUGIN_TIMEOUT' && cause.message.includes(' resources/subscribe ') && !blamed.has(cause)) {
+        blamed.add(cause)
+        for (const [other, { until }] of stuck) if (until + STUCK_MS[1] < now()) stuck.delete(other)
+        const wait = Math.min(STUCK_MS[1], (stuck.get(subKey)?.wait ?? STUCK_MS[0] / 2) * 2)
+        stuck.set(subKey, { wait, until: now() + wait })
+      }
+      throw cause
+    }).finally(() => { if (entry.placing === placing) entry.placing = undefined })
+    placing.done.catch(() => {})
+    return placing.done
+  }
+  /** The plugin runs (again): what was subscribed to before is subscribed again, and reported once, for what nobody heard of meanwhile. */
+  async function restoreSubscriptions(item, wait = RESTORE_MS[0]) {
+    const { run } = item, key = item.manifest.id
+    if (!run || item.restoring === run || item.resourceCapabilities?.subscribe !== true) return
+    item.restoring = run
+    clearTimeout(item.retry)
+    const failed = new Set()
+    // More may be added meanwhile (adoptSubscriptions). One the person does not have chosen any more waits until they do (endTransition).
+    for (let next; item.run === run && (next = [...(subscriptions.get(key) ?? [])].find(([localUri, entry]) => entry.on !== run && !failed.has(entry) && readable(item, localUri)));) {
+      const [localUri, entry] = next
+      try { await placeSubscription(item, localUri, entry) } catch { failed.add(entry); continue }
+      if (item.run === run && subscriptionTo(key, localUri) === entry) notifyResource(key, UPDATED, localUri)
+    }
+    if (item.restoring === run) item.restoring = undefined
+    if (!failed.size || item.run !== run) return
+    item.retry = setTimeout(() => void restoreSubscriptions(item, Math.min(RESTORE_MS[1], wait * 2)), wait)
+    item.retry.unref()
+  }
+  function notifyResource(key, method, localUri) {
+    if (!onResourceNotification || stopped) return
+    const item = instances.get(key), entry = localUri === undefined ? undefined : subscriptionTo(key, localUri)
+    // Nothing leaves while plugins stop and start, a setting changes, access is off, or of what the person does not have
+    // chosen any more; nor is it lost.
+    if (!available() || (entry && !(item && readable(item, localUri)))) { notices.set(JSON.stringify([key, method, localUri]), [key, method, localUri]); return }
+    let event = { pluginId: key, method }
+    if (localUri !== undefined) {
+      if (!entry) return
+      event = { ...event, uri: toGlobalUri(localUri, key, deviceId?.()), targets: [...entry.peers].map(sKey => {
+        const [peerId, connectionId] = JSON.parse(sKey)
+        return { peerId, connectionId }
+      }) }
+    }
+    try { Promise.resolve(onResourceNotification(event)).catch(() => {}) } catch { /* Nobody to tell. */ }
+  }
+  /** Whether the tools an Agent is offered are others than it was last told. */
+  function noticeTools() {
+    if (!onToolsChanged || !available()) return
+    const offered = [...instances.values()].flatMap(item => {
+      const tools = offeredTools(item).map(({ name, description, inputSchema }) => [name, description, inputSchema])
+      return tools.length || item.resourceCapabilities ? [[item.manifest.id, tools, item.resourceCapabilities]] : []
+    })
+    const now = digest(offered)
+    if (now === toldTools) return
+    const first = toldTools === undefined
+    toldTools = now
+    if (!first || offered.length) { try { onToolsChanged() } catch { /* Nobody to tell. */ } }
+  }
+  function tellNotices() {
+    if (!available() || !notices.size) return
+    const waiting = [...notices.values()]
+    notices.clear()
+    for (const [key, method, localUri] of waiting) notifyResource(key, method, localUri)
+  }
+  function endTransition() {
+    transitioning = false
+    for (const item of instances.values()) void restoreSubscriptions(item)
+    tellNotices()
+    noticeTools()
+  }
 
   async function subscribeResource(item, peerId, connectionId, rawUri, signal) {
     const key = item.manifest.id
     if (item.resourceCapabilities?.subscribe !== true) throw pluginOwnerError('PLUGIN_RESOURCE_UNAVAILABLE')
     const localUri = toLocalUri(rawUri, key, deviceId?.())
     const sKey = subscriberKeyOf(peerId, connectionId)
-    let byUri = subscriptions.get(key)
-    if (!byUri) { byUri = new Map(); subscriptions.set(key, byUri) }
-    let peers = byUri.get(localUri)
-    if (peers?.has(sKey)) return {}
-    const owned = subscriberIndex.get(sKey)
-    if ((owned?.size ?? 0) >= MAX_SUBS_PER_SUBSCRIBER || totalSubscriptions >= MAX_TOTAL_SUBS) {
-      throw pluginOwnerError('PLUGIN_BUSY')
-    }
-    const isFirst = !peers || peers.size === 0
-    if (!peers) { peers = new Set(); byUri.set(localUri, peers) }
-    peers.add(sKey)
-    let idx = owned
-    if (!idx) { idx = new Set(); subscriberIndex.set(sKey, idx) }
-    idx.add(subKeyOf(key, localUri))
-    totalSubscriptions++
-    if (isFirst) {
-      try {
-        await item.runner.subscribeResource(localUri, { signal })
-      } catch (cause) {
-        peers.delete(sKey)
-        if (!peers.size) byUri.delete(localUri)
-        if (!byUri.size) subscriptions.delete(key)
-        idx.delete(subKeyOf(key, localUri))
-        if (!idx.size) subscriberIndex.delete(sKey)
-        totalSubscriptions--
-        throw cause
-      }
-    }
+    const had = subscriptionTo(key, localUri)?.peers.has(sKey)
+    if (!had) addSubscriber(key, localUri, sKey)
+    const entry = subscriptionTo(key, localUri)
+    let gone
+    try {
+      await Promise.race([placeSubscription(item, localUri, entry), new Promise((_, reject) => {
+        gone = () => reject(signal.reason)
+        if (signal.aborted) gone(); else signal.addEventListener('abort', gone, { once: true })
+      })])
+    } catch (cause) {
+      // One it had stays, to be made again (restoreSubscriptions).
+      if (!had && removeSubscriber(key, localUri, sKey)) void unsubscribePlugin(key, localUri)
+      throw cause
+    } finally { signal.removeEventListener('abort', gone) }
     return {}
   }
 
-  async function unsubscribeResource(item, peerId, connectionId, rawUri, signal) {
-    const key = item.manifest.id
+  /** Also while the plugin does not run: it is not subscribed again then. */
+  async function unsubscribeResource(key, peerId, connectionId, rawUri) {
     const localUri = toLocalUri(rawUri, key, deviceId?.())
-    const sKey = subscriberKeyOf(peerId, connectionId)
-    const byUri = subscriptions.get(key)
-    const peers = byUri?.get(localUri)
-    if (!peers?.delete(sKey)) return {}
-    totalSubscriptions = Math.max(0, totalSubscriptions - 1)
-    const idx = subscriberIndex.get(sKey)
-    idx?.delete(subKeyOf(key, localUri))
-    if (idx && !idx.size) subscriberIndex.delete(sKey)
-    if (!peers.size) {
-      byUri.delete(localUri)
-      if (!byUri.size) subscriptions.delete(key)
-      if (item.state === 'ready' && item.runner?.unsubscribeResource) {
-        await item.runner.unsubscribeResource(localUri, { signal }).catch(() => {})
-      }
-    }
+    if (removeSubscriber(key, localUri, subscriberKeyOf(peerId, connectionId))) await unsubscribePlugin(key, localUri)
     return {}
+  }
+
+  /** Given up by an Agent, or never confirmed to it: needs no permission, and is taken also while plugins start again. */
+  async function unsubscribe(peerId, connectionId, connector, uri) {
+    await unsubscribeResource(connector.slice(7), peerId, connectionId, uri)
+  }
+
+  /** Subscriptions this computer's linxiq took before this host was there (bridge.js), as if they had never been gone. */
+  async function adoptSubscriptions(items) {
+    const behind = []
+    for (const { peer, connectionId, connector, uri } of items) {
+      const key = connector.slice(7)
+      try {
+        const localUri = toLocalUri(uri, key, deviceId?.()), sKey = subscriberKeyOf(peer, connectionId)
+        if (!id(peer) || !pluginId(key) || subscriptionTo(key, localUri)?.peers.has(sKey)) continue
+        addSubscriber(key, localUri, sKey)
+        // Subscribed for another already: nothing to restore, but this one heard nothing either.
+        if (subscriptionTo(key, localUri).on) behind.push([key, localUri])
+      } catch { /* One that is not valid any more, or over the limit. */ }
+    }
+    for (const [key, localUri] of behind) notifyResource(key, UPDATED, localUri)
+    for (const item of instances.values()) void restoreSubscriptions(item)
+    return { ok: true }
   }
 
   async function dropSubscriberKey(sKey) {
-    const idx = subscriberIndex.get(sKey)
-    if (!idx) return
-    subscriberIndex.delete(sKey)
-    const toUnsubscribe = []
-    for (const pair of idx) {
-      const [key, localUri] = JSON.parse(pair)
-      const byUri = subscriptions.get(key)
-      const peers = byUri?.get(localUri)
-      if (!peers?.delete(sKey)) continue
-      totalSubscriptions = Math.max(0, totalSubscriptions - 1)
-      if (!peers.size) {
-        byUri.delete(localUri)
-        if (!byUri.size) subscriptions.delete(key)
-        toUnsubscribe.push([key, localUri])
-      }
-    }
-    await Promise.all(toUnsubscribe.map(([key, localUri]) => {
-      const item = instances.get(key)
-      if (item?.state !== 'ready' || !item.runner?.unsubscribeResource) return undefined
-      return item.runner.unsubscribeResource(localUri).catch(() => {})
-    }))
+    const owned = [...(subscriberIndex.get(sKey) ?? [])].map(pair => JSON.parse(pair))
+    await Promise.all(owned.filter(([key, localUri]) => removeSubscriber(key, localUri, sKey)).map(([key, localUri]) => unsubscribePlugin(key, localUri)))
   }
 
   async function peerClosed(peerId, connectionId = '') {
@@ -606,30 +710,17 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
               item.tools = state === 'ready' ? (tools ?? item.tools) : []
               item.resourceCapabilities = state === 'ready' ? (resources ?? item.runner?.resourceCapabilities?.() ?? null) : null
               item.problem = state === 'backoff' ? (pluginOwnerHint(code) ? code : item.problem ?? 'PLUGIN_BACKOFF') : undefined
-              if (state === 'ready' && item.resourceCapabilities?.subscribe === true) {
-                const byUri = subscriptions.get(key)
-                if (byUri?.size) {
-                  for (const localUri of byUri.keys()) {
-                    void item.runner.subscribeResource(localUri).catch(() => {})
-                  }
-                }
-              }
+              // Ready is also said again by the same process (refreshTools): it still has its subscriptions.
+              item.run = state === 'ready' ? item.run ?? {} : undefined
+              if (state !== 'ready') return
+              void restoreSubscriptions(item)
+              if (!transitioning) noticeTools()
             },
             onResourceNotification: notification => {
-              if (!available() || generation !== epoch || !onResourceNotification) return
-              if (notification.method === 'notifications/resources/updated') {
-                const peers = subscriptions.get(key)?.get(notification.uri)
-                // Subscribed while it was chosen, and not any more.
-                if (!peers?.size || !readable(item, notification.uri)) return
-                const globalUri = toGlobalUri(notification.uri, key, deviceId?.())
-                const targets = [...peers].map(sKey => {
-                  const [peerId, connectionId] = JSON.parse(sKey)
-                  return { peerId, connectionId }
-                })
-                try { Promise.resolve(onResourceNotification({ pluginId: key, method: notification.method, uri: globalUri, targets })).catch(() => {}) } catch {}
-              } else if (notification.method === 'notifications/resources/list_changed') {
-                try { Promise.resolve(onResourceNotification({ pluginId: key, method: notification.method })).catch(() => {}) } catch {}
-              }
+              if (generation !== epoch) return
+              if (notification.method === UPDATED) {
+                if (subscriptionTo(key, notification.uri)) notifyResource(key, UPDATED, notification.uri)
+              } else if (notification.method === 'notifications/resources/list_changed') notifyResource(key, notification.method)
             },
             onEvent: async event => {
               if (!available() || generation !== epoch || !manifest.events.includes(event.name)) return false
@@ -649,6 +740,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           item.resourceCapabilities = item.runner.resourceCapabilities?.() ?? null
           item.state = 'ready'
           item.problem = undefined
+          if (!item.run) { item.run = {}; void restoreSubscriptions(item) }
         } catch (cause) {
           if (item.state !== 'backoff' && item.state !== 'ready') {
             item.state = 'failed'
@@ -665,7 +757,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       error = '插件签名、来源或路由配置无效，已停止。请检查配置。'
       await stopRuntime()
       throw cause
-    } finally { transitioning = false }
+    } finally { endTransition() }
   }
   function preparePolicy(value) {
     const next = checkPluginPolicy(value)
@@ -737,7 +829,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         audit('policy.rollback-failed')
       }
       throw cause
-    } finally { transitioning = false }
+    } finally { endTransition() }
   }
   const start = () => serial(async () => {
     if (existsSync(file)) await load(checkPluginPolicy(JSON.parse(readFileSync(file,'utf8'))), { persisted:true })
@@ -782,7 +874,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       const routes = destinations
       if (method === 'events/next') {
         const began = revision
-        const offered = await routes?.poll(peerId, {waitMs: params.waitMs})
+        const offered = await routes?.poll(peerId, {waitMs: params.waitMs, leaseMs: params.leaseMs})
         return response(rpcId, (available() && began === revision && routes === destinations && offered) || {idle:true})
       }
       if (method === 'events/ack') return response(rpcId, { accepted: !!(await routes?.ack(peerId, params.deliveryId)) })
@@ -795,10 +887,14 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (earlier) onWrite?.()
     if (earlier) return response(rpcId, await Promise.resolve(earlier).catch(told))
     const item = instances.get(key)
+    if (method === 'resources/unsubscribe' && pluginId(key)) {
+      try { return response(rpcId, await unsubscribeResource(key, peerId, connectionId, params.uri)) }
+      catch { return { jsonrpc: '2.0', id: rpcId, error: { code: -32602, message: unfinished } } }
+    }
     check(item && item.state === 'ready' && (offeredTools(item).length || item.resourceCapabilities), denied)
     if (method === 'tools/list') return response(rpcId, { tools: offeredTools(item).map(({name, description, inputSchema}) => ({name, description, inputSchema})) })
     if (method === 'initialize') return response(rpcId, { protocolVersion: '2025-06-18', capabilities:{ tools:{}, ...(item.resourceCapabilities ? { resources: item.resourceCapabilities } : {}) }, serverInfo:{name:key,version:item.manifest.version} })
-    if (['resources/list', 'resources/templates/list', 'resources/read', 'resources/subscribe', 'resources/unsubscribe'].includes(method)) {
+    if (['resources/list', 'resources/templates/list', 'resources/read', 'resources/subscribe'].includes(method)) {
       if (!item.resourceCapabilities) {
         return { jsonrpc: '2.0', id: rpcId, error: { code: -32601, message: 'Plugin does not support MCP resources' } }
       }
@@ -834,10 +930,6 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           chosenUri(item, params.uri)
           const out = await subscribeResource(item, peerId, connectionId, params.uri, signal)
           audit('resource.subscribed', { pluginId: key, peer: digest(peerId) })
-          return response(rpcId, out)
-        }
-        if (method === 'resources/unsubscribe') {
-          const out = await unsubscribeResource(item, peerId, connectionId, params.uri, signal)
           return response(rpcId, out)
         }
       } catch (cause) {
@@ -973,7 +1065,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       if (change && typeof item.runner?.refreshTools === 'function') {
         try {
           const refreshed = await item.runner.refreshTools()
-          if (Array.isArray(refreshed) && instances.get(key) === item && item.state === 'ready') item.tools = refreshed
+          if (Array.isArray(refreshed) && instances.get(key) === item && item.state === 'ready') { item.tools = refreshed; noticeTools() }
         } catch { /* Keep previous tool snapshot if refresh races with shutdown. */ }
       }
       const { sync, ...rest } = result
@@ -1114,9 +1206,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       return runner.ask(name, params, options)
     },
     tell: (key, name, params) => running(key)?.tell(name, params) === true,
-    rpc, peerClosed, revokePeerSubscriptions, description, status, policyStamp,
+    rpc, peerClosed, revokePeerSubscriptions, unsubscribe, adoptSubscriptions, tellNotices, description, status, policyStamp,
     subscriptionCount: () => totalSubscriptions,
     matchesCatalog: (key, sha256) => store?.matchesArchive?.(key, sha256) === true,
     publisherOf: key => { try { return store?.resolve(key)?.publisher } catch { return undefined } },
-    async close() { stopped = true; await serial(stopRuntime) } }
+    async close() { stopped = true; notices.clear(); await serial(stopRuntime) } }
 }

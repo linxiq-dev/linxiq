@@ -100,12 +100,14 @@ export function createAgentScopes({ home, server, token, fetch: request = global
       return allows(items, deviceId, ability)
     },
     /** Check a current policy for a privileged transition. An unavailable policy cannot authorize it. */
-    async freshAllows(deviceId, ability) {
+    async freshAllows(deviceId, ability) { return await this.freshVerdict(deviceId, ability) === true },
+    /** The same, telling "no" (false) from "the Server did not say" (undefined). */
+    async freshVerdict(deviceId, ability) {
       // A background poll may have started before this transition was requested.
       await asking
       const policy = await ask({ fresh: true })
       const base = server()
-      return !!policy && !!base && policy.server === new URL(base).origin && allows(policy.items, deviceId, ability)
+      return policy && base && policy.server === new URL(base).origin ? allows(policy.items, deviceId, ability) : undefined
     },
     /** Why a call was refused, in the person's words for the Agent to pass on. */
     refusal(ability) {
