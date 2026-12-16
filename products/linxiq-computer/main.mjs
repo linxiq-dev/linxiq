@@ -3751,7 +3751,7 @@ function ownCompanies(options = {}) {
   }
   const healed = healing({ open: opened, drop: async stale => { if (link && await link.catch(() => null) === stale) link = undefined; await stale.close().catch(() => {}) },
     signInAgain: () => signInThroughLinxiq({ renew: true }), help: `请本人重新登录：${commandOfThis()} connect --as ${agentName}` })
-  const made = createAgentCompanies({ home, letters: LETTERS, server: healed(serverRequest), connect: healed(async (current, device) => (await current.connect(device)).client),
+  const made = createAgentCompanies({ home, letters: LETTERS, server: healed(serverRequest), connect: healed(async (current, device) => (await current.connect(device)).client), drop: device => void link?.then(current => current.drop(device), () => {}),
     self: async () => { const { identities } = (await opened()).runtime, { deviceId: endpoint, privateKey } = identities.current(); return { endpoint, privateKey, knows: id => identities.trustedPeer(id)?.publicKey } }, ...options })
   return { ...made, async close() { made.close(); await (await link?.catch(() => null))?.close() } }
 }
@@ -4285,7 +4285,7 @@ else if (command === 'mcp' || command === 'mcp-hub') {
     const local = await requestControl('status', {}, baseHome, 750).catch(() => null)
     const localSettings = readSettings(join(baseHome, 'settings.json'))
     membership = agentName && { desk: myDesk(), known: () => knownCompanies() > 0, signedIn: () => Boolean(readSettings()?.controller?.server),
-      companies: createAgentCompanies({ home, server: healed((link, ...args) => link.shared ? link.server(...args) : serverRequest(link, ...args)), connect: healed(async (link, device) => (await link.connect(device)).client) }),
+      companies: createAgentCompanies({ home, server: healed((link, ...args) => link.shared ? link.server(...args) : serverRequest(link, ...args)), connect: healed(async (link, device) => (await link.connect(device)).client), drop: device => link?.drop(device) }),
       mine: async () => local?.agentRuntime ? (await pipeCall('agentRuntime', { action: 'depth', caller })).work : undefined }
     await serveLocalMcp({ version: VERSION, preview, jev, caller,
       masterName: local?.name || localSettings?.name || hostname(),

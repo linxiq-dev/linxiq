@@ -26,12 +26,12 @@ const ANSWERS = new Set(['NOT_ALLOWED', 'NOT_FOUND', 'STALE', 'INVALID', 'TAKEN'
 
 /**
  * @param {{ file?: () => string | undefined, here: ReturnType<typeof import('./here.js').createCompaniesHere>, server: (method: string, path: string, body?: object, options?: object) => Promise<any>,
- *   me: () => Promise<object>, isHere: (place: object) => boolean, connect: (device: string) => Promise<{ rpc: Function }>, drop?: (device: string) => unknown, online?: (device: string) => Promise<boolean | undefined>,
+ *   me: () => Promise<object>, isHere: (place: object) => boolean, connect: (device: string) => Promise<{ rpc: Function }>, drop: (device: string) => unknown, online?: (device: string) => Promise<boolean | undefined>,
  *   nameOf?: (company: string, label: object) => Promise<string | undefined>, outbox: () => ReturnType<typeof import('./outbox.js').createOutbox>, log?: (line: string) => void }} options
  *   file: where the last list is kept, for a start without the Server; me: who asks here, as here.call takes it; connect, drop: the link to a computer; online: what the account's list says of it
  *   (undefined: not known); nameOf: a company's name by its key, where this computer has that (the vault)
  */
-export function createWhere({ file = () => undefined, here, server, me, isHere, connect, drop = () => {}, online = async () => undefined, nameOf = async () => undefined, outbox, log = () => {} }) {
+export function createWhere({ file = () => undefined, here, server, me, isHere, connect, drop, online = async () => undefined, nameOf = async () => undefined, outbox, log = () => {} }) {
   let known, hosting, at = 0, asking, turn = 0
   const names = new Map()
   /** Also when the clock was set back meanwhile. */

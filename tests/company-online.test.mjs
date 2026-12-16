@@ -4,6 +4,7 @@ import test from 'node:test'
 import { join } from 'node:path'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { createAgentCompanies } from '../products/linxiq-computer/company/agent.js'
 import { createOnline } from '../products/linxiq-computer/company/online.js'
 import { DONE, openCompany, pause, until } from './company-bench.mjs'
 
@@ -138,4 +139,13 @@ test('放公司的电脑把钟拨回去一天：走了的照样算离线', async
   let shift = 0
   const b = await bench(t, { now: () => Date.now() + shift }), { c, agent, hire } = b, one = agent('session-a'); await hire(); await one.stop(); shift = -86_400_000
   await until('离线', async () => (await c.member('云上')).presence === 'offline', 3000)
+})
+
+test('放公司的电脑断电，连接不会说自己断了：云端这边丢掉它，在新的连接上接着问', { timeout: 15_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'lxa-')), links = []; let link
+  const open = () => { const mine = { dead: links.length === 0, rpc: async method => mine.dead ? method === 'link.alive' ? Promise.reject(new Error('timed out')) : new Promise(() => {}) : { ok: true } }; links.push(mine); return mine }
+  const companies = createAgentCompanies({ home, connect: async () => link ??= open(), drop: () => { link = undefined },
+    server: async () => ({ items: [{ id: 'c1', place: { device: 'demo-pc', endpoint: 'demo-pc', name: 'DESK-PC', online: true } }] }) })
+  t.after(() => { companies.close(); rmSync(home, { recursive: true, force: true }) })
+  assert.deepEqual(await companies.request('c1', { action: 'task.get', params: { task: 'LX-1' } }), { ok: true }); assert.equal(links.length, 2)
 })
