@@ -9,6 +9,7 @@ import { pluginOwnerHint } from '../products/linxiq-computer/plugins/hints.js'
 import { createDestinations } from '../products/linxiq-computer/plugins/destinations.js'
 import { signPlugin } from '../products/linxiq-computer/plugins/runner.js'
 
+const COMPANY = '0a1b2c3d-0000-4000-8000-000000000001'
 const pluginId = 'sample'
 const manifest = { manifestVersion: 2, id: pluginId, title: '示例插件', version: '1.0.0', resources: true,
   tools: [
@@ -106,11 +107,11 @@ async function fake(t, definition = manifest) {
   const call = (tool, args = {}, peer = 'agent', approval) => host.rpc(peer, `plugin:${definition.id}`, msg('tools/call', { name: `${definition.id}_${tool}`, arguments: args }), { approval })
   const poll = () => host.rpc('agent', 'plugin:events', msg('events/next', {}))
   const page = change => host.admin(change ? 'settingsSet' : 'settingsGet', { id: definition.id, ...(change && { change }),
-    context: { peers: [{ id: 'agent', name: 'DESK-PC · Codex' }, { id: 'other', name: 'MacBook · Claude Code' }] } })
+    context: { peers: [{ id: 'agent', name: 'DESK-PC · Codex' }, { id: 'other', name: 'MacBook · Claude Code' }], companies: [{ id: COMPANY, name: '示例公司' }, { id: 'nonsense', name: 'x' }] } })
   return { state, directory, admin, read, call, poll, page, admitWriter: value => host.admitWriter(value),
     remote: (...args) => host.rpc('agent', `plugin:${definition.id}`, msg(...args)),
     events: (...args) => host.rpc('agent', 'plugin:events', msg(...args)),
-    policyStamp: () => host.policyStamp(),
+    policyStamp: () => host.policyStamp(), company: (...args) => host.companyEvents(...args),
     describes: peer => host.description(peer),
     emit(name, fields = {}) {
       return eventHandler({ name: 'entry.created', eventId: name, accountId: a.accountId, resourceId: a.resourceId,
@@ -150,7 +151,7 @@ test('what a plugin offers only to be read takes no write and no events', async 
 })
 
 test('a plugin without a settings page gets one from linxiq: choose content, send its events to an agent, stop again', async t => {
-  const { state, admin, page, read, emit, poll, restart } = await fake(t)
+  const { state, admin, page, read, emit, poll, restart, company } = await fake(t)
   const first = await page()
   assert.equal(first.title, '示例插件设置')
   const item = (shown, match) => shown.sections.flatMap(section => section.items).find(entry => match.test(entry.key ?? ''))
@@ -163,7 +164,7 @@ test('a plugin without a settings page gets one from linxiq: choose content, sen
   assert.equal(chosen.notice, '已保存。')
   assert.equal(decode(await read(addr)).ok, true)
   const events = item(chosen, /^linxiq:events:/)
-  assert.deepEqual(events.options.map(option => option.value), ['', 'peer:agent', 'peer:other'])
+  assert.deepEqual(events.options.map(option => option.value), ['', 'peer:agent', 'peer:other', `company:${COMPANY}`]); assert.equal(events.options.at(-1).label, 'AI 公司「示例公司」')
   assert.equal(item(chosen, /^linxiq:text:/), undefined)
 
   await assert.rejects(page({ key: events.key, value: 'peer:stranger' }), { code: 'PLUGIN_SETTINGS_INVALID' })
@@ -174,6 +175,12 @@ test('a plugin without a settings page gets one from linxiq: choose content, sen
   await page({ key: item(routed, /^linxiq:text:/).key, value: true })
   await emit('second')
   assert.equal((await poll()).result.event.text, 'second')
+
+  // To a company instead: offered to it under the name the content has here, and no Agent's any more.
+  await page({ key: events.key, value: `company:${COMPANY}` }); await emit('third')
+  assert.equal((await poll()).result.idle, true)
+  const { event, label, title, of } = await company('next'); assert.deepEqual([event.text, label, title], ['third', '示例 会话', '示例插件'])
+  const { events: [offer] } = await company('offers', { company: COMPANY }); assert.deepEqual([offer.of, offer.label, offer.text], [of, '示例 会话', true])
 
   // Still listed, by the name it had, while its application is closed; and off again from there.
   await restart()

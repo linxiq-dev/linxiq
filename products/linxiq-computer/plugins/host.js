@@ -19,6 +19,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { createPluginStore, createPluginRunner, shortFolder } from './runner.js'
 import { createDestinations } from './destinations.js'
+import { isCompany } from './event-router.js'
 import { pluginOwnerError, pluginOwnerHint, pluginResourceDiagnostics } from './hints.js'
 import { createPluginLog } from './log.js'
 import { createWrites, writeName } from './writes.js'
@@ -220,7 +221,7 @@ function toLocalUri(uri, key, hostDeviceId) {
  * `resident` ({ runner }): this host keeps the programs of linxiq itself (residents.js), and only those; it trusts
  * `builtinKeys` alone, whatever its policy says. `runner` goes to each runner: how to spawn, and what they may ask.
  */
-export function createPluginHost({ directory, enabled = () => true, now = Date.now, deviceId = () => undefined, onResourceNotification, onToolsChanged,
+export function createPluginHost({ directory, enabled = () => true, now = Date.now, deviceId = () => undefined, onResourceNotification, onToolsChanged, onCompanyEvent,
   makeDestinations = createDestinations, makeRunner = createPluginRunner, makeStore = createPluginStore, makeLog = createPluginLog, builtinKeys = {}, resident }) {
   const file = join(directory, 'policy.json')
   const auditFile = join(directory, 'activity.ndjson')
@@ -641,6 +642,30 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const { resourceId, ...fields } = event
     return { ...fields, chatId: address.resourceId }
   }
+  /**
+   * What plugins here have for the AI companies of the account (company/events.js): linxiq itself fetches it, as an Agent
+   * does (events/next), and settles it once the company has it. A name for what the IDs stand for goes with it, for people.
+   */
+  async function companyEvents(act, params = {}) {
+    check(available(), denied)
+    const named = (key, accountId, chatId) => ({ title: displayText(instances.get(key)?.manifest.title, 60) || key, of: chatId === '*' ? undefined : digest([accountId, chatId]).slice(0, 24),
+      label: displayText(bindingFor(policy, key, accountId, chatId)?.label, 80) || undefined })
+    switch (act) {
+      case 'next': {
+        const given = await destinations?.companyNext()
+        return given ? { ...given, ...named(given.event.pluginId, given.event.accountId, given.event.chatId) } : null
+      }
+      case 'settled': return { settled: await destinations?.companySettled(params.deliveryId, params.taken === true) === true }
+      // What could begin something in this company, and the plugins that have events but give it none yet.
+      case 'offers': {
+        const able = [...instances.values()].filter(({ manifest }) => policy.enabled.includes(manifest.id) && manifest.events.length), target = `company:${params.company}`
+        const given = destinationPlan(policy).rules.filter(rule => rule.targetId === target)
+        return { events: given.map(rule => ({ plugin: rule.pluginId, name: rule.name, text: rule.includeText, ...named(rule.pluginId, rule.accountId, rule.chatId) })),
+          others: able.filter(({ manifest }) => !given.some(rule => rule.pluginId === manifest.id)).map(({ manifest }) => named(manifest.id).title) }
+      }
+      default: throw new Error(denied)
+    }
+  }
   function destinationPlan(settings) {
     const rules = settings.rules.filter(rule => {
       const item = instances.get(rule.pluginId)
@@ -730,6 +755,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
               // This plugin owns its inbound stream. An unselected or stale delivery must not
               // block newer messages or be delivered retroactively after a rule change.
               if (result?.accepted || result?.reason === 'expired') {
+                if (result.queued && policy.rules.some(rule => rule.pluginId === key && isCompany(rule.targetId))) onCompanyEvent?.()
                 audit(result.queued ? 'event.accepted' : 'event.skipped', { pluginId: key, event: digest(event.eventId), count: result.queued, reason:result.reason })
                 return true
               }
@@ -1009,7 +1035,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const peers = Array.isArray(raw?.peers)
       ? raw.peers.filter(p => obj(p) && id(p.id)).slice(0, 256).map(p => ({ id: p.id, name: displayText(p.name, 128) || p.id }))
       : []
-    return { peers, targets: policy.targets.map(({ id: tid, type }) => ({ id: tid, type })) }
+    const companies = Array.isArray(raw?.companies) ? raw.companies.filter(one => obj(one) && isCompany(`company:${one.id}`)).slice(0, 64) : []
+    return { peers, targets: [...policy.targets.map(({ id: tid, type }) => ({ id: tid, type })),
+      ...companies.map(one => ({ id: `company:${one.id}`, type: 'company', name: displayText(one.name, 60) || 'AI 公司' }))] }
   }
   /** What a plugin's own page decided about its resources and where its events go. */
   async function applyPluginSync(item, result) {
@@ -1027,7 +1055,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       for (const route of result.sync.routes.slice(0, 512)) {
         if (!obj(route) || !id(route.id) || !item.manifest.events.includes(route.name)) continue
         if (!id(route.accountId) || !id(route.chatId) || !id(route.targetId)) continue
-        if (route.targetId !== 'drop' && !route.targetId.startsWith('peer:') && !targetIds.has(route.targetId)) continue
+        if (route.targetId !== 'drop' && !route.targetId.startsWith('peer:') && !isCompany(route.targetId) && !targetIds.has(route.targetId)) continue
         next.rules.push({ id: route.id, pluginId: key, name: route.name, accountId: route.accountId, chatId: route.chatId, targetId: route.targetId,
           includeText: route.includeText === true, ...(route.fallback === true && { fallback: true }) })
       }
@@ -1206,6 +1234,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       return runner.ask(name, params, options)
     },
     tell: (key, name, params) => running(key)?.tell(name, params) === true,
+    /** Something waits for a company now (bridge.js looks with every pulse, in case it was not told). */
+    companyDue: () => available() && destinations?.companyDue?.() === true, companyEvents,
     rpc, peerClosed, revokePeerSubscriptions, unsubscribe, adoptSubscriptions, tellNotices, description, status, policyStamp,
     subscriptionCount: () => totalSubscriptions,
     matchesCatalog: (key, sha256) => store?.matchesArchive?.(key, sha256) === true,

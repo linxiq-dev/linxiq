@@ -93,6 +93,9 @@ export function createServices({ home, server, account, token, log = () => {}, f
   transport = () => process.env.LINXIQ_SERVICE_TRANSPORT || 'auto', timing = {}, stdio = createStdioService,
   /** Each visitor's request let in: the service's name and who called (the Worker's assertion), for the activity. */
   onCall = () => {},
+  /** A service went down (two looks in a row) or is back: { id, name, target?, state, since, at, error? }; `since`: when it
+   *  went down. Until this resolves once it is said again with every look. */
+  onTurn = async () => {},
   /** Why there is no Server to ask now (not signed in, signed out there, still connecting), in the person's words. */
   notReady = () => '这台电脑还没有登录灵栖账号' }) {
   let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting, publishing = false
@@ -100,9 +103,11 @@ export function createServices({ home, server, account, token, log = () => {}, f
   /** The account's service hostnames (agentOpenLink): { at, hosts }. */
   let accountHosts
   const health = new Map()
+  /** Services that did not answer just now, by key: how often in a row, since when. And those whose turn is being told. */
+  const silent = new Map(), telling = new Set()
   /** The stdio MCP servers of command services, by key: { target, service } (no command runs before a session asks). */
   const bridges = new Map()
-  const times = { channelAfter: CHANNEL_AFTER_MS, tunnelBack: TUNNEL_BACK_MS, grace: CHANNEL_GRACE_MS, watch: WATCH_MS, ...timing }
+  const times = { channelAfter: CHANNEL_AFTER_MS, tunnelBack: TUNNEL_BACK_MS, grace: CHANNEL_GRACE_MS, watch: WATCH_MS, beat: BEAT_MS, ...timing }
   /** The way the Worker reaches this computer, as the Server has it; the channel and its ticket; the watch over both. */
   let via = 'tunnel', channel, channelTicket, watch, waysSince = 0, tunnelUpSince = 0, switching = false, channelStop, starts = 0
   const tunnel = createTunnel({ binary: () => binaryPath, protocol: () => process.env.LINXIQ_TUNNEL_PROTOCOL || protocol(), log })
@@ -313,11 +318,30 @@ export function createServices({ home, server, account, token, log = () => {}, f
     if (!items.length) return
     const results = await Promise.all(items.map(async item => [item.key, await check(item)]))
     for (const [key, result] of results) health.set(key, result)
+    for (const item of items) void turn(item, results.find(([key]) => key === item.key)?.[1]).catch(error => log(`services: ${item.name}: ${error.message}`))
     await call('POST', '/api/v1/services/heartbeat', { items: results.map(([key, result]) => ({ key, ...result })) }).catch(error => log(`services: heartbeat: ${error.message}`))
+  }
+  /**
+   * One look may come while an app starts again; after the second it is down. What was told is kept with the service
+   * (`down`), so that a restart of linxiq tells it neither twice nor not at all.
+   */
+  async function turn(item, result) {
+    if (!result || !item.id || remote.get(item.key)?.paused) return
+    const before = silent.get(item.key), down = result.ok ? undefined : { times: (before?.times ?? 0) + 1, at: before?.at ?? Date.now() }
+    if (down) silent.set(item.key, down); else silent.delete(item.key)
+    if (telling.has(item.key) || !(down ? !item.down && down.times > 1 : item.down)) return
+    const { list } = files(), since = down?.at ?? item.down
+    telling.add(item.key)
+    try {
+      await onTurn({ id: item.id, name: item.name, state: down ? 'down' : 'up', since, at: down?.at ?? Date.now(), ...(item.command ? {} : { target: item.target }), ...(down ? { error: result.error } : {}) })
+      if (!items.includes(item) || files().list !== list) return
+      if (down) item.down = since; else delete item.down
+      save()
+    } finally { telling.delete(item.key) }
   }
   function startLoops() {
     void poll()
-    if (!beat) { beat = setInterval(() => void heartbeat(), BEAT_MS); beat.unref?.(); void heartbeat() }
+    if (!beat) { beat = setInterval(() => void heartbeat(), times.beat); beat.unref?.(); void heartbeat() }
   }
   function stopAll() {
     starts++
@@ -482,6 +506,8 @@ export function createServices({ home, server, account, token, log = () => {}, f
       tunnel.restart()
       return { protocol: value }
     },
+    /** By the IDs the Server has for them. */
+    published() { load(); return items.filter(item => item.id).map(({ id, name }) => ({ id, name })) },
     /** For the account's other devices and Agents (describe): what is published here. */
     brief() {
       load()

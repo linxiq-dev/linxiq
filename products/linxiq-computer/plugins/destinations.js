@@ -3,11 +3,13 @@ import { lstat, mkdir, readdir, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { createControllerTarget } from './controllers.js'
-import { createEventRouter, normalizeRule } from './event-router.js'
+import { createEventRouter, isCompany, normalizeRule } from './event-router.js'
 import { createMcpEvents } from './mcp-events.js'
 
 const TYPES = new Set(['codex', 'workspace-agent', 'webhook', 'dsh', 'mcp-events'])
 const HASH_DIRECTORY = /^[a-f0-9]{64}$/
+/** Those that fetch what is for them, and events nobody is to have: nothing is set up for them here. */
+const bare = targetId => targetId.startsWith('peer:') || isCompany(targetId) || targetId === 'drop'
 const TARGET_ID = /^[^\s\p{C}]+$/u
 const BEARER = /^[A-Za-z0-9._~+/-]+=*$/
 
@@ -36,7 +38,7 @@ function configuredDestinations(targets, rules, env) {
   const byId = new Map()
   for (const target of targets) {
     if (typeof target?.id !== 'string' || target.id.length > 256 || !TARGET_ID.test(target.id) ||
-        target.id.startsWith('peer:') || !TYPES.has(target.type) || byId.has(target.id)) {
+        /^(?:peer|company):/.test(target.id) || !TYPES.has(target.type) || byId.has(target.id)) {
       throw new TypeError('Invalid or duplicate plugin destination')
     }
     byId.set(target.id, structuredClone(target))
@@ -46,12 +48,12 @@ function configuredDestinations(targets, rules, env) {
   for (const rule of rules) {
     const value = normalizeRule(rule)
     if (!value || ids.has(value.id)) throw new TypeError('Invalid or duplicate plugin routing rule')
-    if (!value.targetId.startsWith('peer:') && value.targetId !== 'drop' && !byId.has(value.targetId)) throw new TypeError('Plugin routing rule references an unknown destination')
+    if (!bare(value.targetId) && !byId.has(value.targetId)) throw new TypeError('Plugin routing rule references an unknown destination')
     ids.add(value.id)
     normalized.push(value)
   }
 
-  const referenced = Map.groupBy(normalized.filter(rule => !rule.targetId.startsWith('peer:') && rule.targetId !== 'drop'), rule => rule.targetId)
+  const referenced = Map.groupBy(normalized.filter(rule => !bare(rule.targetId)), rule => rule.targetId)
   const specifications = new Map()
   const ports = new Set()
   const mcpTokens = new Set()
@@ -195,7 +197,7 @@ export async function createDestinations({
     }
     router = createEventRouter({
       maxAttempts: 12, ...routerOptions, directory: base, rules: routerRules, enabled: permitted,
-      isTargetAuthorized: id => id.startsWith('peer:') || controllers.has(id),
+      isTargetAuthorized: id => id.startsWith('peer:') || isCompany(id) || controllers.has(id),
       async deliver(id, event, deliveryId, { signal }) {
         signal.throwIfAborted()
         const controller = controllers.get(id)

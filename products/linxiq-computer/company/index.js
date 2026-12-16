@@ -14,6 +14,7 @@ import { existsSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createEmployees } from './employees.js'
+import { createCompanyEvents } from './events.js'
 import { createCompaniesHere } from './here.js'
 import { createHost } from './host.js'
 import { createHostedWork } from './hosted.js'
@@ -36,7 +37,7 @@ const ASK_MS = 8_000
 /** How long the account's list of computers is waited for: it comes from the Server, which may not answer. */
 const LIST_MS = 4_000
 /** What a company's computer asks for it where its person may be; with the rest, what linxiq answers without the company. */
-const HOLDER = new Set(['here', 'note', 'unnote']), LOCAL = new Set([...HOLDER, 'open', 'drop', 'list'])
+const HOLDER = new Set(['here', 'note', 'unnote']), LOCAL = new Set([...HOLDER, 'open', 'drop', 'list', 'events'])
 
 /** The pages, beside the runtime as it is shipped; in a checkout, where the SDK keeps them. */
 export function pagesFile() {
@@ -56,9 +57,10 @@ export function pagesFile() {
  *   log?: (line: string) => void, program?: string }} options
  *   account: signed in now; request: to the Server with this computer's own sign-in; host: this computer as the Server knows it;
  *   hostKnows, knows: the pinned key of a device that came here, of a computer reached from here; link: the controller side;
+ *   plugins, services: what happens on this computer (events.js);
  *   agents: one request to the Agents on a computer of the account; keeping: copies and moving (backup.js)
  */
-export function createCompanies({ home, account, name, request, host, hostKnows, refusal, link, keeper, vault, prepare, letters, pages, notes, agents, confirm, keeping = {}, openVault, openUrl, reveal, log = () => {}, program, pause }) {
+export function createCompanies({ home, account, name, request, host, hostKnows, refusal, link, keeper, vault, prepare, letters, pages, notes, agents, confirm, keeping = {}, openVault, openUrl, reveal, plugins, services, log = () => {}, program, pause }) {
   const root = join(home, 'companies')
   let prepared
   /** The folder of the companies, nobody's but linxiq's; made before the first thing is written into it. */
@@ -144,6 +146,9 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
 
   // --- The person: their signature, the window, notes -------------------------------------------------------------------------
 
+  /** What happens on this computer and may begin work in one of them. */
+  const events = createCompanyEvents({ computer: name, plugins, services, log, send: where.event, companies: async () => account() ? Promise.all((await where.list()).map(async one => ({ id: one.id, mine: one.mine === true, name: await where.name(one) }))) : [] })
+
   let signer, signerOf
   const signing = () => {
     const at = folder()
@@ -196,6 +201,13 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
       if (!ready && !led) { led = true; void Promise.resolve().then(openVault).catch(error => log(`保险箱页没打开：${error.message}`)) }
       return { ready }
     },
+    /** What could begin a task by itself, on all of the person's computers that are on: { items, notes } (events.js). */
+    async events({ company }, signal) {
+      if ((await where.get(company)).place.hosted) return where.send(company, 'home.events', {}, signal)
+      const all = await computers(), off = all.filter(one => !one.online), found = await Promise.all(all.filter(one => one.online).map(one => one.here ? events.offers(company)
+        : rpc(one.id, { op: 'events', company }, ASK_MS).catch(error => ({ items: [], notes: [error.code === 'INVALID' ? `${one.name} 上的灵栖太旧，先更新它` : `${one.name} 没有回音，上面的这次看不到`] }))))
+      return { items: found.flatMap(one => one.items), notes: [...found.flatMap(one => one.notes), ...(off.length ? [`${off.map(one => one.name).join('、')} 现在不在线，上面的要等它开机才看得到`] : [])] }
+    },
     open: ({ plan }) => begin(plan),
     backup: async ({ company }, signal) => (await where.get(company)).place.hosted ? where.send(company, 'home.backup', {}, signal) : (keeping.backup ?? elsewhere('备份公司'))(company), move: args => (keeping.move ?? elsewhere('搬公司'))(args), moving: args => (keeping.moving ?? elsewhere('搬公司'))(args), dropOld: ({ company }) => (keeping.dropOld ?? elsewhere('搬公司'))(company),
     async close({ company }) {
@@ -246,7 +258,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     const at = account() && folder()
     if (workOf !== at) { void work?.close(); work = undefined; workOf = at }
     if (!at || !count && !work) return
-    work ??= createHostedWork({ folder: at, ask: (body, signal) => request('POST', '/api/v1/company-work', body, { signal, timeoutMs: 40_000 }), agents, confirm, log, tested: agent => TESTED.has(agent),
+    work ??= createHostedWork({ folder: at, ask: (body, signal) => request('POST', '/api/v1/company-work', body, { signal, timeoutMs: 40_000 }), agents, confirm, log, tested: agent => TESTED.has(agent), events: events.offers,
       self: async () => ({ id: (await me()).identity, name: name() }), nameOf: async id => where.name(await where.get(id)), notes: companyNotes, present: async () => { const idle = pages?.available() && await pages.idle(); return Boolean(idle) && !idle.locked && idle.idle < HERE_MS } })
     work.sync(count)
   }
@@ -266,6 +278,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     if (op === 'list') return { companies: here.list(caller) }
     const own = await me()
     if (caller.agent || caller.user !== own.user) throw companyError('NOT_ALLOWED', '这件事要本人来做')
+    if (op === 'events') return events.offers(company)
     if (HOLDER.has(op)) {
       // Only the computer the company lives on speaks for it, also one that has no window of its own (a rented one).
       const { place } = await where.get(company)
@@ -286,7 +299,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   }
 
   return {
-    device, show, where, here, keys, hosted,
+    device, show, where, here, keys, hosted, events,
     /** A page that has come for a company here (the SDK's companyPages). */
     page: channel => web.open(channel),
     async sync() {

@@ -13,6 +13,8 @@ const UPDATED = 'notifications/resources/updated'
 /** Requests that only end subscriptions. */
 const LETS_GO = new Set(['peerClosed', 'revokePeer', 'unsubscribe'])
 export const TOOLS_CHANGED = 'notifications/tools/list_changed'
+/** A plugin here has something for an AI company (company/events.js). */
+const COMPANY_EVENT = 'linxiq/company-event'
 
 /**
  * The folder of one account's plugins. Earlier versions named it by the whole hash, so long that on some Windows
@@ -65,7 +67,8 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
         scope = req.scope
         instanceId = randomUUID()
         instance = create({ directory, enabled: live, builtinKeys: distribution.builtinKeys, deviceId: () => hostDeviceId,
-          onResourceNotification: event => onNotify?.(event), onToolsChanged: () => onNotify?.({ method: TOOLS_CHANGED }) })
+          onResourceNotification: event => onNotify?.(event), onToolsChanged: () => onNotify?.({ method: TOOLS_CHANGED }),
+          onCompanyEvent: () => onNotify?.({ method: COMPANY_EVENT }) })
         ready = instance.start().then(() => true, () => false)
       }
       return instance
@@ -77,7 +80,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
       throw Error('插件未配置')
     }
     // Which one answers: a new one knows nothing of the subscriptions the last one had (pluginBridge restore).
-    if (req.kind === 'pulse') { active.tellNotices?.(); return { instance: instanceId } }
+    if (req.kind === 'pulse') { active.tellNotices?.(); return { instance: instanceId, ...(active.companyDue?.() && { companyDue: true }) } }
     // After what was sent before it (adoptSubscriptions, a subscribe), which waits for the plugins: those would come back for nobody.
     if (LETS_GO.has(req.kind)) await ready
     if (req.kind === 'peerClosed') { await active.peerClosed?.(req.peer, req.connectionId ?? ''); return { ok: true } }
@@ -97,6 +100,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
     if (!live()) throw Error('插件已暂停')
     if (req.kind === 'adoptSubscriptions') return active.adoptSubscriptions(req.items)
     if (req.kind === 'describe') return active.description(req.peer)
+    if (req.kind === 'companyEvents') return active.companyEvents(req.act, req.params)
     if (req.kind === 'rpc') {
       const stamp = active.policyStamp()
       if (!stamp) throw forbidden()
@@ -116,9 +120,11 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
  * away, which `onSubscriptionsEnded([{ peer, connectionId, connector, uri }])` is for telling.
  * `confirm({ peer, ask, signal })` has the person allow one write on their account and resolves { by }, or throws
  * NOT_CONFIRMED with what to tell the Agent. `residents` (residents.js) are linxiq's own programs among the plugins: they
- * stay usable while the person has taken over the desktop (`enabled` says when).
+ * stay usable while the person has taken over the desktop (`enabled` says when). `companies` ({ list, take }): the account's
+ * AI companies, to choose one for a plugin's events, and where such an event goes; take() resolves once it is safely on its
+ * way, or throws, with `never` where asking again is of no use.
  */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded }) {
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, companies }) {
   const scope = () => {
     const key = identity()
     return key ? digest(key) : null
@@ -170,7 +176,22 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
         await restore(host, state[host]).catch(() => {}) // tried again with the next pulse
         for (const [key, event] of [...owed]) if (hostOf(event.pluginId) === host) { owed.delete(key); void push(event).catch(() => {}) }
       }
+      if (state?.companyDue) void fetchEvents()
     } else if (last) { last = null; await session({ kind:'disconnect' }) }
+  }
+  /** Brings the companies what waits for them, one after the other. What is not settled comes again (event-router.js). */
+  let fetching, again = false
+  function fetchEvents() {
+    again = true
+    return fetching ??= (async () => {
+      while (again && companies) {
+        again = false
+        for (let given; (given = await send({ kind:'companyEvents', act:'next' }));) {
+          const taken = await companies.take(given).then(() => true, error => error?.never === true ? false : undefined)
+          if (taken !== undefined) await send({ kind:'companyEvents', act:'settled', params:{ deliveryId:given.deliveryId, taken } })
+        }
+      }
+    })().catch(() => {}).finally(() => { fetching = undefined })
   }
   const timer = setInterval(() => void pulse().catch(() => {}), 4000)
   timer.unref()
@@ -320,12 +341,17 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       if (!active(event.pluginId)) { if (event.method === UPDATED) for (const target of event.targets ?? []) owe(event, target); return }
       if (event.method === UPDATED && Array.isArray(event.targets)) { await push(event); return }
       if (event.method === TOOLS_CHANGED) { await onToolsChanged?.(); return }
+      if (event.method === COMPANY_EVENT) { await fetchEvents(); return }
       if (event.method === 'notifications/resources/list_changed') {
         await onResourceNotification?.(event)
       }
     },
+    /** What plugins here can begin in this company; nothing while they are away. */
+    companyOffers: company => send({ kind:'companyEvents', act:'offers', params:{ company } }).catch(() => null),
     async owner({action,params = {}} = {}) {
       const key = scope()
+      // Which companies there are is linxiq's to say, not the window's.
+      if (['settingsGet', 'settingsSet'].includes(action) && companies) params = { ...params, context:{ ...params.context, companies:await companies.list().catch(() => []) } }
       if (action === 'peers') {
         if (!key || !active()) return {items:[]}
         const result=await peers()

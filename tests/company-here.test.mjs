@@ -135,6 +135,32 @@ test('谁是谁：没说是窗口的不算本人；Agent 和陌生账号进不�
   const { tasks } = await until('信收完了', async () => { const got = await desk.ask(id, 'task.list'); return got.tasks.length && got }); assert.deepEqual(tasks.map(one => one.title), ['本人的另一台']); assert.equal(c.companies.get(id).letters.length, 0)
 })
 
+test('外面的事开活：从有的里面挑；插件和服务的事送到公司，不在线就封好存下，同一件只算一次；Agent 报不了', async t => {
+  const c = cloud(t), chat = { plugin: 'chat', name: 'message.received', of: 'room-1', title: '聊天', label: '客户群', text: true }, company = () => [...c.companies.keys()][0]
+  const desk = c.computer('desk'), lap = c.computer('lap', { plugins: { offers: async id => id === company() ? { events: [chat], others: ['记事'] } : null }, services: () => [{ id: 'svc-1', name: '试玩版' }] }), off = c.computer('off')
+  await desk.start(); await lap.start(); await off.start(); const id = await opened(c, desk); off.on = false
+  const found = await desk.call('home.events', { company: id }); assert.deepEqual(await lap.call('home.events', { company: id }), found)
+  assert.deepEqual(found.items, [{ source: 'plugin:chat', name: 'message.received', of: 'room-1', said: '「客户群」聊天来了新消息（lap）' }, { source: 'service', name: 'down', of: 'svc-1', said: '服务「试玩版」掉线了（lap）' }, { source: 'service', name: 'up', of: 'svc-1', said: '服务「试玩版」恢复了（lap）' }])
+  assert.equal(found.notes.length, 2); assert.match(found.notes[0], /「记事」.*lap .*插件中心/); assert.match(found.notes[1], /off 现在不在线/)
+  const [said, down] = found.items, titles = async () => (await desk.ask(id, 'task.list')).tasks.map(one => one.title).sort(), save = (title, event) => desk.ask(id, 'routine.save', { title, when: { event }, task: { title, description: '看看' } })
+  await save('回客户', { ...said, match: '报价' }); await save('修服务', down)
+
+  const given = (eventId, text) => ({ company: id, title: '聊天', label: '客户群', of: 'room-1', event: { eventId, pluginId: 'chat', name: 'message.received', accountId: 'a', chatId: 'c', timestamp: new Date().toISOString(), senderId: 'guest', text } })
+  await lap.linxiq.events.take(given('1', '今天天气好')); await lap.linxiq.events.take(given('2', '请报价')); await lap.linxiq.events.take(given('2', '请报价'))
+  assert.deepEqual(await titles(), ['回客户'])
+  const { comments } = await desk.ask(id, 'task.get', { task: 'LX-1' }); assert.equal(comments[0].text, '聊天来了新消息，来自「客户群」（lap）\n发的人：guest\n请报价')
+
+  // The company is away: sealed and kept, and left with the Server, like a change.
+  await desk.stop(); const turn = { id: 'svc-1', name: '试玩版', state: 'down', since: 5, at: Date.now(), error: '连接被拒绝', target: 'http://127.0.0.1:3000' }
+  await lap.linxiq.events.turned(turn); await until('信箱里有了', () => c.companies.get(id).letters.length === 1); assert.ok(!lap.file('outbox.json').includes('试玩版'))
+  await desk.start(); await until('到了', async () => (await titles().catch(() => [])).length === 2); await lap.linxiq.events.turned(turn); assert.deepEqual(await titles(), ['修服务', '回客户'])
+
+  const event = { op: 'event', company: id, source: 'service', name: 'down', of: 'svc-1', id: 'made-up' }
+  for (const caller of [{ user: USER, identity: 'a-1', agent: true, person: true }, { user: 'u-other', identity: 'x', agent: false, person: true }]) await assert.rejects(desk.linxiq.device(event, caller), { code: caller.agent ? 'NOT_ALLOWED' : 'NOT_FOUND' })
+  await assert.rejects(desk.linxiq.device({ op: 'events', company: id }, { user: USER, identity: 'a-1', agent: true }), { code: 'NOT_ALLOWED' })
+  await assert.rejects(lap.linxiq.events.take({ ...given('3', '报价'), company: randomUUID() }), error => error.never === true)
+})
+
 test('公司搬走了：旧的这份不开张，开着的也停下；服务器没回音时先不开', async t => {
   const c = cloud(t), desk = c.computer('desk'); await desk.start()
   const id = await opened(c, desk); await desk.stop()

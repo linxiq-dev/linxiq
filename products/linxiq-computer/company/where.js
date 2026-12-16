@@ -114,6 +114,11 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
         return box.put(id, number, { action, params, as: 'window', ...(run ? { run } : {}) })
       }
     },
+    /** Something happened outside (events.js). A company that is away gets it as a letter, like a change. */
+    event: (id, event) => send(id, 'event', event).catch(async error => {
+      if (!UNREACHED.includes(error.code) || (await get(id)).place.hosted) throw error
+      return outbox().put(id, randomUUID(), { event })
+    }),
     watch: (id, { after, waitMs = 25_000 }, signal) => send(id, 'watch', { after, waitMs }, signal, waitMs + 15_000),
     preview: (id, action, params, signal) => send(id, 'preview', { action, params }, signal),
     /** A company's name: from itself, else by its key, else as it was last known. */

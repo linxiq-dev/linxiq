@@ -18,8 +18,12 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const id = value => typeof value === 'string' && value.length <= 256 && IDENTIFIER.test(value)
 const isPeer = targetId => targetId.startsWith('peer:')
+/** An AI company of the person's account: linxiq itself fetches what is for it (index.js of company/), like a peer. */
+export const isCompany = targetId => typeof targetId === 'string' && /^company:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(targetId)
+/** What comes to fetch its events, rather than being handed them. */
+const isFetched = targetId => isPeer(targetId) || isCompany(targetId)
 const isDrop = targetId => targetId === 'drop'
-const validTarget = value => isDrop(value) || (id(value) && (!isPeer(value) || id(value.slice(5))))
+const validTarget = value => isDrop(value) || (id(value) && (!isPeer(value) || id(value.slice(5))) && (!value.startsWith('company:') || isCompany(value)))
 const validTime = value => Number.isSafeInteger(value) && value >= 0
 const boundedInt = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max
 
@@ -171,7 +175,7 @@ export function createEventRouter({
       }
       for (const value of configured) {
         const rule = normalizeRule(value)
-        if (!rule || counts.get(rule.id) !== 1 || (!isPeer(rule.targetId) && !isDrop(rule.targetId) && typeof deliver !== 'function')) continue
+        if (!rule || counts.get(rule.id) !== 1 || (!isFetched(rule.targetId) && !isDrop(rule.targetId) && typeof deliver !== 'function')) continue
         try {
           if (isTargetAuthorized(rule.targetId, rule) === true) allowed.set(hash(rule), rule)
         } catch { /* Skip any target whose authorization cannot be checked. */ }
@@ -298,7 +302,7 @@ export function createEventRouter({
       const activeRules = new Set(Array.from(active.values(), current => current.ruleKey))
       for (const item of candidate.pending) {
         if (active.size + claims.length >= maxConcurrentDeliveries) break
-        if (isPeer(item.targetId) || item.phase !== 'queued' || item.availableAt > now || activeRules.has(item.ruleKey)) continue
+        if (isFetched(item.targetId) || item.phase !== 'queued' || item.availableAt > now || activeRules.has(item.ruleKey)) continue
         item.phase = 'sending'
         item.attempts += 1
         claims.push(item)
@@ -323,6 +327,20 @@ export function createEventRouter({
       waiters.add(done)
       signal?.addEventListener('abort', done, { once: true })
     })
+  }
+
+  /** The next event that may go out for one of these targets now: lent for a while, and given again until it is settled. */
+  function lend(candidate, access, now, wanted, lease) {
+    let next = Infinity
+    for (const item of candidate.pending) {
+      if (!wanted(item.targetId)) continue
+      if (item.availableAt > now) { next = Math.min(next, item.availableAt); continue }
+      item.attempts += 1
+      item.availableAt = now + lease
+      const rule = access.allowed.get(item.ruleKey)
+      return { item, event: project(item.event, rule.includeText) }
+    }
+    return { next }
   }
 
   schedule(0)
@@ -364,21 +382,11 @@ export function createEventRouter({
       while (!closed && !signal?.aborted) {
         const result = transaction((candidate, access, now, changed) => {
           if (!Array.from(access.allowed.values()).some(rule => rule.targetId === targetId)) return null
-          let next = until
-          for (const item of candidate.pending) {
-            if (item.targetId !== targetId) continue
-            if (item.availableAt > now) {
-              next = Math.min(next, item.availableAt)
-              continue
-            }
-            item.attempts += 1
-            // The receiver may need longer than usual to say that it has it (local-mcp.js: an Agent between two calls).
-            item.availableAt = now + (Number.isSafeInteger(leaseMs) ? Math.max(peerLeaseMs, Math.min(10 * 60_000, leaseMs)) : peerLeaseMs)
-            changed()
-            const rule = access.allowed.get(item.ruleKey)
-            return { delivery: { deliveryId: item.deliveryId, event: project(item.event, rule.includeText) } }
-          }
-          return { next }
+          // The receiver may need longer than usual to say that it has it (local-mcp.js: an Agent between two calls).
+          const { item, event, next } = lend(candidate, access, now, target => target === targetId, Number.isSafeInteger(leaseMs) ? Math.max(peerLeaseMs, Math.min(10 * 60_000, leaseMs)) : peerLeaseMs)
+          if (!item) return { next: Math.min(next, until) }
+          changed()
+          return { delivery: { deliveryId: item.deliveryId, event } }
         })
         if (!result) return null
         if (result.delivery) return result.delivery
@@ -401,6 +409,28 @@ export function createEventRouter({
         }
         const [item] = candidate.pending.splice(index, 1)
         recordOutcome(candidate, item, 'delivered', now)
+        changed()
+        return true
+      }) ?? false
+    },
+
+    /** The next event for an AI company: { deliveryId, company, event } or null. Until settled it comes again, like a peer's. */
+    async companyNext() {
+      return transaction((candidate, access, now, changed) => {
+        const { item, event } = lend(candidate, access, now, isCompany, peerLeaseMs)
+        if (!item) return null
+        changed()
+        return { deliveryId: item.deliveryId, company: item.targetId.slice('company:'.length), event }
+      }) ?? null
+    },
+    companyDue: () => !closed && state?.pending.some(item => isCompany(item.targetId) && item.availableAt <= Date.now()) === true,
+    /** The company has it (or it is kept on its way there), or will never take it. */
+    async companySettled(deliveryId, taken) {
+      return transaction((candidate, _access, now, changed) => {
+        const index = candidate.pending.findIndex(item => item.deliveryId === deliveryId && isCompany(item.targetId) && item.attempts > 0)
+        if (index === -1) return false
+        const [item] = candidate.pending.splice(index, 1)
+        recordOutcome(candidate, item, taken ? 'delivered' : 'failed', now)
         changed()
         return true
       }) ?? false

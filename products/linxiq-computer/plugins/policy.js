@@ -8,14 +8,15 @@
  *                receiveSince?, readOnly?, label? }); a plugin with a settings page of its own keeps its own choice
  *   writers      Agents the person let write with a plugin: { pluginId, peerId, scopes, at, by? }. Asked once
  *                (plugin.write) and kept until revoked; a write scope a later version adds is asked again
- *   targets, rules   where a plugin's events go (event-router.js)
+ *   targets, rules   where a plugin's events go (event-router.js): one of `targets`, an Agent (peer:<ID>), an AI company of
+ *                the account (company:<ID>) or nobody (drop)
  *
  * Who may use a plugin at all is the account's 「使用插件」 permission of each Agent (agent-scopes.js), not kept here.
  * Until 0.10.23-rc.35 the file had `grants` (one Agent, one chat, a list of scopes): read and dropped.
  */
 import { createHash } from 'node:crypto'
 import { isAbsolute } from 'node:path'
-import { normalizeRule } from './event-router.js'
+import { isCompany, normalizeRule } from './event-router.js'
 
 const RESERVED = ['events', 'computer', 'browser', 'command', 'files', 'services', 'devices', 'assist', 'conventions', 'preview', 'feedback', 'show']
 const TARGET_TYPES = ['codex', 'workspace-agent', 'webhook', 'dsh', 'mcp-events']
@@ -77,7 +78,7 @@ export function checkPluginPolicy(input) {
   policy.rules = policy.rules.map(value => {
     check(isObject(value) && Object.keys(value).every(field => RULE_FIELDS.includes(field)), '事件规则含不支持的过滤条件')
     const rule = normalizeRule(value)
-    check(rule && isPluginId(rule.pluginId) && (rule.targetId === 'drop' || targets.has(rule.targetId) || rule.targetId.startsWith('peer:')), '事件范围无效或目标未配置')
+    check(rule && isPluginId(rule.pluginId) && (rule.targetId === 'drop' || targets.has(rule.targetId) || rule.targetId.startsWith('peer:') || isCompany(rule.targetId)), '事件范围无效或目标未配置')
     return rule
   })
   check(new Set(policy.rules.map(rule => rule.id)).size === policy.rules.length &&

@@ -232,7 +232,14 @@ export function createCompaniesHere({ folder, keys, server, self, letters, webLe
     // window that could speak for them.
     const person = from.kind === 'device' && from.window === true && body.as === 'window'
     const caller = { user: from.user, name: from.name, identity: from.device ?? from.endpoint, agent: from.kind === 'agent', person }
-    return request(one, { ...body, id, approval: undefined }, caller)
+    return body.event ? event(one, body.event, caller) : request(one, { ...body, id, approval: undefined }, caller)
+  }
+  /** Something happened outside, as a computer of somebody in the company tells it (events.js): in nobody's name, so it needs none. */
+  async function event(one, { source, name, of, id, at, text }, caller) {
+    here(one)
+    const { members } = caller.agent ? {} : await one.service.handle({ actor: { kind: 'person', user: one.record.owner }, action: 'members.list', params: {} })
+    if (!members?.some(({ kind, reach, state, access }) => kind === 'person' && reach.user === caller.user && state === 'active' && access !== 'viewer')) throw companyError('NOT_ALLOWED', '只有公司里的人的电脑能报外面的事')
+    return one.service.handle({ actor: { kind: 'host' }, action: 'event', params: { source, name, id, ...(of ? { of } : {}), ...(at ? { at } : {}), ...(text ? { text } : {}) } })
   }
   async function read(one) {
     const { signal } = one.stop, known = async () => claim(one, await keys.unseal(one.record.key))
@@ -311,6 +318,7 @@ export function createCompaniesHere({ folder, keys, server, self, letters, webLe
         case 'request': return request(one, params, caller)
         case 'preview': return request(one, { ...params, params: { ...params.params, preview: true } }, caller)
         case 'watch': return watch(one, params, caller, signal)
+        case 'event': return event(one, params, caller)
         // Stored while the company was away (outbox.js), now brought by its sender: the same letter as in the mailbox.
         case 'letter': here(one); return handIn(one, { ...params, from: { kind: caller.agent ? 'agent' : 'device', window: caller.person === true, user: caller.user, device: caller.identity, endpoint: caller.endpoint, name: caller.name, key: caller.key } })
         case 'online': case 'run':

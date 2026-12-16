@@ -1781,6 +1781,8 @@ async function start() {
     session: request => residents.session(request, theirs => asPerson('plugins', theirs, localPlugins)),
     residents: { has: residents.has, any: residents.any, enabled: () => !!runtime?.hostStatus().online && !control.paused && !stopping },
     peers: async () => pluginPeers({server:remoteServer(),hostId,token:await runtime.hostAccessToken()}),
+    // Where a plugin's events may begin work (company/events.js).
+    companies: { list: () => companies.events.list(), take: given => companies.events.take(given) },
     deviceId: () => hostId,
     onResourceNotification: async event => {
       const frame = eventFrame('plugin.resource', { connector: `plugin:${event.pluginId}`, method: event.method, ...(event.uri ? { uri: event.uri } : {}) })
@@ -1909,7 +1911,7 @@ async function start() {
     }
   }
   // The service workbench (services.js): web services of this computer, opened from anywhere signed in to linxiq.
-  services = createServices({ onCall: (name, claims) => serviceCalls.count(name, claims), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
+  services = createServices({ onCall: (name, claims) => serviceCalls.count(name, claims), onTurn: turned => companies.events.turned(turned), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line),
     // The tunnel's protocol, this computer's choice (HTTP/2 unless the person picks QUIC or auto).
     protocol: () => settings.services?.protocol ?? 'http2',
@@ -2008,6 +2010,7 @@ async function start() {
     },
     confirm: step => confirmStep({ kind: 'agent.new', waitMs: 10 * 60_000, ...step }),
     openVault: () => desktopWindow.show('vault'), openUrl: url => openInBrowser(url), reveal: path => reveal(path),
+    plugins: { offers: company => plugins.companyOffers(company) }, services: () => services.published(),
   })
   if (pages.available()) control.companies = { show: () => companies.show(), count: () => companies.count() }
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —

@@ -459,3 +459,30 @@ test('服务自己的 Authorization：存在这台电脑上，列表只说“有
   await visit({})
   assert.equal(seen.at(-1), undefined)
 })
+
+test('服务掉线和恢复各说一次：连着两次没回答才算；没说成就接着说；重启灵栖不重说，也不漏说', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'linxiq-service-turn-')), connector = join(home, 'fake-cloudflared'), turns = []
+  await writeFile(connector, '#!/bin/sh\nsleep 30\n'); await chmod(connector, 0o755); process.env.LINXIQ_CLOUDFLARED = connector
+  const fetch = async (url, init = {}) => {
+    const { pathname } = new URL(url), item = { key: 'web', id: 'svc-web', name: 'web', host: 'web-x.linxiq.test', url: 'https://web-x.linxiq.test/', version: 1 }
+    if (pathname.endsWith('/publisher')) return Response.json({ deviceHost: 'd-1.linxiq.test', tunnelToken: 'run-token', edgeKey: RAW, domain: 'linxiq.test' })
+    if (pathname.endsWith('/items/web')) return Response.json(item)
+    if (pathname.endsWith('/device')) { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: [item] }) }
+    return Response.json({ status: 'ok' })
+  }
+  let app, fails = 1
+  const up = async port => { app = createServer((_req, res) => res.end('ok')).listen(port, '127.0.0.1'); await once(app, 'listening'); return app.address().port }, down = () => new Promise(resolve => { app.close(resolve); app.closeAllConnections() })
+  const begin = () => createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch, timing: { beat: 40 },
+    onTurn: async turn => { turns.push(turn); if (fails-- > 0) throw new Error('not now') } })
+  const until = async (what, find) => { for (let i = 0; i < 300; i++) { if (find()) return; await new Promise(resolve => setTimeout(resolve, 20)) } assert.fail(what) }
+  let services = begin()
+  t.after(async () => { services.close(); app?.close(); delete process.env.LINXIQ_CLOUDFLARED; await rm(home, { recursive: true, force: true }) })
+  const port = await up(0); await services.publish({ name: 'web', url: `http://127.0.0.1:${port}` }); assert.deepEqual(services.published(), [{ id: 'svc-web', name: 'web' }])
+  await new Promise(resolve => setTimeout(resolve, 150)); assert.deepEqual(turns, [], 'all the time there')
+  await down(); await until('掉线说了', () => turns.length === 2)
+  assert.deepEqual(turns.map(({ id, name, state, since }) => [id, name, state, since]), Array(2).fill(['svc-web', 'web', 'down', turns[0].since]), 'the same turn, once more'); assert.match(turns[0].error, /连接被拒绝/)
+  await new Promise(resolve => setTimeout(resolve, 200)); assert.equal(turns.length, 2)
+  services.close(); services = begin(); services.start(); await new Promise(resolve => setTimeout(resolve, 300)); assert.equal(turns.length, 2, 'told before the restart')
+  await up(port); await until('恢复说了', () => turns.length === 3); assert.deepEqual([turns[2].state, turns[2].since], ['up', turns[0].since])
+  await new Promise(resolve => setTimeout(resolve, 200)); assert.equal(turns.length, 3)
+})

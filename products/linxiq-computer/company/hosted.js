@@ -19,11 +19,11 @@ const ACCESS = { folder: '只在文件夹里改', read: '只看', edit: '可以�
 /**
  * @param {{ folder: string, ask: (body: object, signal?: AbortSignal) => Promise<any>, agents: (device: string, params: object, signal?: AbortSignal) => Promise<any>,
  *   self: () => Promise<{ id: string, name: string }>, nameOf?: (company: string) => Promise<string>, notes?: { show: Function, take: Function }, present?: () => Promise<boolean>,
- *   confirm?: (step: { title: string, details: string[] }) => Promise<any>, tested?: (agent: string) => boolean, log?: (line: string) => void }} options
+ *   confirm?: (step: { title: string, details: string[] }) => Promise<any>, tested?: (agent: string) => boolean, events?: (company: string) => Promise<{ items: object[], notes: string[] }>, log?: (line: string) => void }} options
  *   folder: where this account's companies are kept here; ask: POST /api/v1/company-work; agents: as in employees.js;
- *   present: whether the person is at this computer now
+ *   present: whether the person is at this computer now; events: what happens here that could begin work there (events.js)
  */
-export function createHostedWork({ folder, ask, agents, self, nameOf = async () => 'AI 公司', notes, present = async () => false, confirm, tested = () => false, log = () => {}, pause }) {
+export function createHostedWork({ folder, ask, agents, self, nameOf = async () => 'AI 公司', notes, present = async () => false, confirm, tested = () => false, events = async () => ({ items: [], notes: [] }), log = () => {}, pause }) {
   const file = `${folder}/hosted.json`, asking = new Set(), refused = new Map()
   let allowed = [], offer, offeredAt = 0, running = false
   try { allowed = JSON.parse(readFileSync(file, 'utf8')).allowed } catch { /* nobody yet */ }
@@ -52,6 +52,7 @@ export function createHostedWork({ folder, ask, agents, self, nameOf = async () 
       case 'run': await admit(item); await employees.runStart(item); return { ok: true }
       case 'stop': await employees.runStop(item); return { ok: true }
       case 'answer': await employees.runAnswer(item); return { ok: true }
+      case 'events': return { ok: true, events: await events(item.company) }
       case 'try': await admit(item); return employees.memberTry(item)
       case 'note': {
         // Seen, only with the person there: else the Server sends word its own way.
