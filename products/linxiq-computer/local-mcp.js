@@ -1125,7 +1125,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (!connector || !entry) throw new Error(`${target.name ?? device} does not offer ${toolName}.`)
       if (!isDeepStrictEqual(entry.tool.inputSchema, current.tool.inputSchema)) throw new Error(`The input schema for ${toolName} changed. List the tools again before calling it.`)
       signal.throwIfAborted()
-      return controller.call(target.deviceId, connector, toolName, rest, { signal })
+      // One ID through every repeat of this call: a write of a plugin runs once there (plugins/writes.js).
+      return controller.call(target.deviceId, connector, toolName, rest, { signal, requestId: newRequestId() })
     }
     if (Boolean(target.browser) !== (entry.connector === 'browser')) throw new Error(`${target.name ?? device} does not offer ${toolName}.`)
     // A tool the device does not offer (commands and files are off until its owner switches them on there).

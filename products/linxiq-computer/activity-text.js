@@ -28,7 +28,7 @@ const DEVICE_EVENTS = {
   'held-browser.agentUse-allowed': '让 Agent 用登录过的浏览器', 'held-browser.agentUse-refused': '没让 Agent 用登录过的浏览器',
   'held-assist.invite-allowed': '让程序读协助密码或生成邀请', 'held-assist.invite-refused': '没让程序读协助密码或生成邀请', 'agent-browser-created': '建了 Agent 专用浏览器', 'agent-browser-removed-by-owner': '删除了 Agent 专用浏览器', 'secure-desktop-agents-off': '关掉了 Agent 操作登录界面',
 }
-const TOOLS = { computer: '操作桌面', command: '执行命令', files: '读写文件', services: '管理服务', show_card: '在屏幕上显示卡片' }
+const TOOLS = { computer: '操作桌面', command: '执行命令', files: '读写文件', services: '管理服务', show_card: '在屏幕上显示卡片', resources: '使用插件的内容' }
 
 /** The step, in words: 执行命令, 操作桌面（run_steps）, 发布了服务「知识库」… */
 export function activityText(entry) {

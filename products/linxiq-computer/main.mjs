@@ -2344,7 +2344,8 @@ async function start() {
          * `{ boot, cursor, events }`, waiting up to 25 s for one. Read-only; a controller wakes the conversation
          * that waits for a handback here (docs/device-connectors.md 7.2, issue #41).
          */
-        'link.events': params => connectors.screens.events({ after: params?.after, boot: params?.boot, waitMs: params?.waitMs }),
+        // `keeps`: whose requests this linxiq knows again by their ID also after a restart (link-lost.js; plugins/writes.js).
+        'link.events': async params => ({ ...await connectors.screens.events({ after: params?.after, boot: params?.boot, waitMs: params?.waitMs }), keeps: ['plugins'] }),
         /**
          * Say something aloud on this computer (the Agent's `say` naming it): `{ text, audioBase64 }`, a WAV recording the
          * home synthesized. Refused while the owner paused remote control; it goes into the local record like a tool call.

@@ -35,6 +35,8 @@ const ENDED_NOTICE_MS = 60 * 60_000
 const PIECE_LINE_MS = 60_000
 export const RESTART_EXIT = 75
 export const SIGNED_OUT_EXIT = 2
+/** MCP requests that get an Agent content like a tool call does (a plugin's, main.mjs link.mcp). */
+const RESOURCE_CALLS = new Set(['resources/read', 'resources/subscribe'])
 const AUDIT_LIMIT = 5 * 1024 * 1024
 const ACTIVE_MS = 15_000
 
@@ -111,9 +113,9 @@ export class OwnerControl {
     if (block && block.until > Date.now()) throw Object.assign(new Error('The owner of this computer disconnected you'), { code: 'DISCONNECTED_BY_OWNER', until: block.until })
   }
 
-  /** Refuse while paused; otherwise run the call and record it. */
+  /** Refuse while paused; otherwise run the call and record it. Reading a plugin's resource, or having its changes told, is one too. */
   async guard(peer, connector, message, run, signal = peer.signal) {
-    const call = message?.method === 'tools/call' ? message.params ?? {} : null
+    const call = message?.method === 'tools/call' ? message.params ?? {} : RESOURCE_CALLS.has(message?.method) ? { name: message.method.replace('/', '.') } : null
     this.check(peer)
     if (!call) return run()
     signal?.throwIfAborted()

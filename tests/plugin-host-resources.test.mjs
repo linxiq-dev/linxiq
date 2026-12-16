@@ -74,6 +74,7 @@ async function fake(t, definition = manifest) {
             diagnostics: ['发现可用资源'], opaque: 'hidden' }
         },
         call: async (name, args, options) => {
+          options.onSend?.()
           state.calls.push({ name, args, approved: options.approved })
           await state.checkTool?.(name, options)
           const reply = await state.reply?.(name, args, options)

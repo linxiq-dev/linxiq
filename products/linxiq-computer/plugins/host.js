@@ -7,20 +7,21 @@
  *   content  a plugin with resources gives only those the person chose in its settings, unless it has a settings page
  *            of its own, where it keeps that choice itself
  *   write    an Agent's first write with a plugin waits for the person (plugin.write) and is then kept (policy.js
- *            writers). A tool marked approval "each", or "draft" (a preview first), waits every time (plugin.action)
+ *            writers). A tool marked approval "each", or "draft" (a preview first), waits every time (plugin.action).
+ *            Each request of a write runs at most once, whatever the connection or linxiq does meanwhile (writes.js)
  *
  * Events leave through the routes the person set (event-router.js) and no other way; what becomes of one after that is
  * the receiver's.
  */
 import { mkdirSync, readFileSync, existsSync, appendFileSync, statSync, lstatSync, renameSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join, isAbsolute } from 'node:path'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { createPluginStore, createPluginRunner } from './runner.js'
+import { createPluginStore, createPluginRunner, shortFolder } from './runner.js'
 import { createDestinations } from './destinations.js'
 import { pluginOwnerError, pluginOwnerHint, pluginResourceDiagnostics } from './hints.js'
 import { createPluginLog } from './log.js'
+import { createWrites, writeName } from './writes.js'
 import { bindingFor, bindingsOf, check, checkBindings, checkPluginPolicy, digest, displayText, emptyPolicy, isId as id, isObject as obj,
   isPluginId as pluginId, resourceKey, withoutAccess } from './policy.js'
 import { applyHostChange, isHostChange, managedPage, ownPage, plainPage, sharedSections } from './settings-page.js'
@@ -40,8 +41,15 @@ const agentMessages = {
   PLUGIN_CONTENT_TOO_LONG: '这次操作的内容太长，没法完整显示给本人确认，没有执行。请拆成几次。',
   PLUGIN_ASK_STALE: '这次确认已经失效，没有执行。请重新发起。',
   PLUGIN_WRITE_UNKNOWN: '操作已经交给插件，但不知道有没有做成。请先核对结果，不要直接重做。',
+  PLUGIN_WRITE_ANSWERED: '这次写操作已经交给插件并有了答复，但答复现在不能给出。请先核对结果，不要直接重做。',
+  PLUGIN_WRITE_UNKEPT: '灵栖没能在这台电脑上记下这次写操作（例如磁盘满了），所以没有执行。',
+  PLUGIN_REQUEST_REUSED: '这个请求号已经用在另一次写操作上，没有执行。请重新发起。',
   PLUGIN_BUSY: '插件正在处理的请求太多，请稍后再试。',
 }
+/** What an Agent hears of a call whose plugin, or the session it ran in, went away under it. */
+export const UNKNOWN_END = agentMessages.PLUGIN_WRITE_UNKNOWN
+const fault = code => Object.assign(new Error(agentMessages[code]), { code })
+const refusal = code => ({ isError: true, content: [{ type: 'text', text: agentMessages[code] }] })
 const unfinished = '插件未完成操作。请检查目标和权限；写操作不确定有没有做成时，先核对再决定要不要重做。'
 
 function pluginStorage(directory, key, { publisher, usesLegacyPaths }, explicitConfig) {
@@ -58,7 +66,7 @@ function pluginStorage(directory, key, { publisher, usesLegacyPaths }, explicitC
 
   let profile = directory
   if (process.platform === 'win32' && !useLegacyPub && join(directory, 'publishers', pubSegment, key, 'data').length > 220) {
-    const shortBase = join(tmpdir(), 'lxq-dat', createHash('sha256').update(`${directory}\0${publisher}\0${key}`).digest('hex').slice(0, 16))
+    const shortBase = shortFolder('dat', directory, publisher, key)
     if (shortBase.length + 20 < join(directory, 'publishers', pubSegment, key).length) {
       mkdirSync(shortBase, { recursive: true, mode: 0o700 })
       if (!lstatSync(shortBase).isDirectory()) throw pluginOwnerError('PLUGIN_INTEGRITY')
@@ -159,6 +167,20 @@ function consoleTarget(t) {
   return false
 }
 
+/**
+ * The account and resource an MCP resource belongs to, for a plugin whose content the person chooses in linxiq: such a
+ * plugin names its resources <plugin>:///<account ID>/<resource ID>[/…], each ID percent-encoded. Undefined for any other
+ * address, and for one that could mean another place than it says (a "." or ".." segment).
+ */
+function uriAddress(localUri, key) {
+  if (typeof localUri !== 'string' || !localUri.startsWith(`${key}:///`)) return undefined
+  let segments
+  try { segments = localUri.slice(key.length + 4).split(/[?#]/)[0].split('/').map(decodeURIComponent) } catch { return undefined }
+  if (segments.some(segment => segment === '.' || segment === '..' || segment.includes('\\'))) return undefined
+  const [accountId, resourceId] = segments
+  return id(accountId) && id(resourceId) ? { accountId, resourceId } : undefined
+}
+
 /** Text a person reads before they allow a write: nothing invisible in it passes unseen. */
 const visible = text => text.replace(/\r\n/g, '\n').replace(/[\p{Cc}\p{Cf}]/gu, char => char === '\n' || char === '\t' ? char : `\\u{${char.codePointAt(0).toString(16)}}`)
 
@@ -188,9 +210,13 @@ function toLocalUri(uri, key, hostDeviceId) {
   return `${localPrefix}${rest.slice(slash + 1)}`
 }
 
-/** Only the owner's local control surface can change this policy. Nothing a peer or a plugin says about permission is trusted. */
+/**
+ * Only the owner's local control surface can change this policy. Nothing a peer or a plugin says about permission is trusted.
+ * `resident` ({ runner }): this host keeps the programs of linxiq itself (residents.js), and only those; it trusts
+ * `builtinKeys` alone, whatever its policy says. `runner` goes to each runner: how to spawn, and what they may ask.
+ */
 export function createPluginHost({ directory, enabled = () => true, now = Date.now, deviceId = () => undefined, onResourceNotification,
-  makeDestinations = createDestinations, makeRunner = createPluginRunner, makeStore = createPluginStore, makeLog = createPluginLog, builtinKeys = {} }) {
+  makeDestinations = createDestinations, makeRunner = createPluginRunner, makeStore = createPluginStore, makeLog = createPluginLog, builtinKeys = {}, resident }) {
   const file = join(directory, 'policy.json')
   const auditFile = join(directory, 'activity.ndjson')
   let policy = emptyPolicy(), store, destinations, generation = 0, stopped = false
@@ -200,6 +226,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   const previews = new Map()
   /** Writes waiting for the person: token → { digest, until }. */
   const asks = new Map()
+  const writes = createWrites({ directory })
+  /** Writes at work now: name (writes.js) → { subject, reply }. */
+  const writing = new Map()
   /** Active MCP resource subscriptions: pluginId → Map<localUri, Set<subscriberKey>>. */
   const subscriptions = new Map()
   /** Reverse index for O(1) disconnect/revocation cleanup: subscriberKey → Set<subKey>. */
@@ -322,24 +351,78 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     check(admitted, denied)
     if (admitted.refused) throw pluginOwnerError(admitted.refused)
     const { tool } = admitted
-    const key = item.manifest.id
-    const auditMeta = { pluginId: key, peer: digest(peer), tool: name }
-    if (tool.effect === 'write') {
-      const ask = toAsk(item, peer, tool, args, token)
-      if (ask) return { ask }
-    }
+    if (tool.effect !== 'write') return run(item, peer, admitted, args, requestId)
+    const ask = toAsk(item, peer, tool, args, token)
+    return ask ? { ask } : write(item, peer, admitted, args, requestId)
+  }
+  /** One call in the plugin, and what an Agent gets of its answer. `answered` has it before anything else is checked. */
+  async function run(item, peer, admitted, args, requestId, { onSend, answered } = {}) {
+    const { tool } = admitted, key = item.manifest.id, name = tool.name
     const began = revision
     const signal = AbortSignal.any([item.stop.signal, policyLifetime.signal])
-    const result = await item.runner.call(name, admitted.args, { caller: peer, approved: tool.effect === 'write', requestId, signal })
-    check(began === revision && admit(item, peer, name, args)?.tool, denied)
-    check(Buffer.byteLength(JSON.stringify(result)) <= 3_500_000, '响应过大，请缩小查询范围')
+    const result = await item.runner.call(name, admitted.args, { caller: peer, approved: tool.effect === 'write', requestId, signal, onSend })
     // Never return arbitrary plugin _meta to a controller (task invitations, handoff tickets, etc.).
     const content = result.content?.filter(part => part.type === 'text' && typeof part.text === 'string').map(part => ({ type: 'text', text: part.text })) ?? []
     if (!content.length && result.structuredContent) content.push({ type: 'text', text: JSON.stringify(result.structuredContent) })
-    check(content.length > 0, '插件没有返回文本结果')
+    const out = { content, ...(result.isError ? { isError: true } : {}) }
+    const refused = !content.length ? '插件没有返回文本结果' : Buffer.byteLength(JSON.stringify(result)) > 3_500_000 ? '响应过大，请缩小查询范围' : undefined
+    answered?.(refused ? refusal('PLUGIN_WRITE_ANSWERED') : out)
+    check(began === revision && admit(item, peer, name, args)?.tool, denied)
+    check(!refused, refused)
     rememberPreview(key, peer, tool, result)
-    audit(tool.effect === 'write' ? 'write.returned' : 'tool.returned', { ...auditMeta, isError: !!result.isError })
-    return { content, ...(result.isError ? { isError: true } : {}) }
+    audit(tool.effect === 'write' ? 'write.returned' : 'tool.returned', { pluginId: key, peer: digest(peer), tool: name, isError: !!result.isError })
+    return out
+  }
+  const subjectOf = (key, name, args) => digest([key, name, args])
+  /** A write the person allowed. From here on this request never runs again: a repeat gets this reply (`repeated`). */
+  function write(item, peer, admitted, args, requestId) {
+    const key = item.manifest.id, tool = admitted.tool.name
+    const name = writeName(peer, requestId), subject = subjectOf(key, tool, args)
+    let sent = false
+    const keep = result => { try { writes.done(name, subject, result) } catch { /* Without it a repeat hears that the end is not known. */ } }
+    const reply = run(item, peer, admitted, args, requestId, { answered: keep, onSend() {
+      try { writes.sent(name, subject) } catch (error) {
+        throw error.code?.startsWith('PLUGIN_') ? error : fault('PLUGIN_WRITE_UNKEPT')
+      }
+      sent = true
+    } }).catch(cause => {
+      if (!sent) throw cause
+      audit('write.unfinished', { pluginId: key, peer: digest(peer), tool, ...(cause.code && { code: cause.code }) })
+      // The plugin itself said that it failed: an answer like any other.
+      if (cause.code === 'PLUGIN_RPC_ERROR') {
+        const failed = { isError: true, content: [{ type: 'text', text: unfinished }] }
+        keep(failed)
+        return failed
+      }
+      return refusal(writes.find(name)?.result !== undefined ? 'PLUGIN_WRITE_ANSWERED' : 'PLUGIN_WRITE_UNKNOWN')
+    }).finally(() => writing.delete(name))
+    writing.set(name, { subject, reply })
+    return reply
+  }
+  /** The reply to a write this Agent asked for before with the same request ID; undefined when there was none. */
+  function repeated(peer, key, { name: tool, arguments: args = {} }, requestId) {
+    const name = writeName(peer, requestId), subject = subjectOf(key, tool, args)
+    const running = writing.get(name), kept = running ?? writes.find(name)
+    if (!kept) return undefined
+    if (kept.subject !== undefined && kept.subject !== subject) return refusal('PLUGIN_REQUEST_REUSED')
+    if (running) return running.reply
+    if (kept.result === undefined) return refusal('PLUGIN_WRITE_UNKNOWN')
+    // What it answered then is given only while this Agent may still have it.
+    const item = instances.get(key)
+    const allowed = item && kept.result && (!isManaged(item.manifest) || item.state === 'ready' && !!admit(item, peer, tool, args)?.tool)
+    return allowed ? kept.result : refusal('PLUGIN_WRITE_ANSWERED')
+  }
+
+  /** Whether Agents may have an MCP resource: any of a plugin that keeps its own choice, else those of what the person chose. */
+  function readable(item, localUri) {
+    if (!isManaged(item.manifest)) return true
+    const address = uriAddress(localUri, item.manifest.id)
+    return !!address && !!bindingFor(policy, item.manifest.id, address.accountId, address.resourceId)
+  }
+  function chosenUri(item, rawUri) {
+    const localUri = toLocalUri(rawUri, item.manifest.id, deviceId?.())
+    if (!readable(item, localUri)) throw pluginOwnerError('PLUGIN_NOT_CHOSEN')
+    return localUri
   }
 
   // ---- MCP Resource Subscriptions (ref-counted, isolated per peer connection) ------------------------------------
@@ -475,12 +558,13 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     try {
       await stopRuntime()
       const epoch = generation
-      store = makeStore({ directory: join(directory, 'installed'), trustedKeys: { ...next.trustedKeys, ...builtinKeys } })
+      store = makeStore({ directory: join(directory, 'installed'), trustedKeys: { ...(resident ? {} : next.trustedKeys), ...builtinKeys } })
       unavailable = new Map()
       const manifests = store.list({ onUnavailable(key, { code } = {}) {
         if (!pluginId(key)) return
         unavailable.set(key, code === 'PLUGIN_UNTRUSTED_SIGNER' ? code : 'PLUGIN_INVALID_REVISION')
       } })
+      for (const manifest of manifests) if (!unavailable.has(manifest.id) && !!manifest.resident !== !!resident) unavailable.set(manifest.id, 'PLUGIN_RESIDENT')
       policy = withoutAccess(next, unavailable)
       if (persisted && !isDeepStrictEqual(next, policy)) persist(policy)
       const active = new Set(enabled() ? policy.enabled : [])
@@ -502,7 +586,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           const { entry, publisher, usesLegacyPaths } = verified
           const explicitConfig = Object.hasOwn(policy.configs, key) ? policy.configs[key] : undefined
           const storage = pluginStorage(directory, key, verified, explicitConfig)
-          item.runner = makeRunner({ manifest, entry, ...storage,
+          item.runner = makeRunner({ manifest, entry, ...storage, ...resident?.runner,
             ...(hasResources(manifest) && { bindings: forPlugin(bindingsOf(policy, key)) }),
             verifyEntry: () => {
               if (stopped || generation !== epoch) return false
@@ -534,7 +618,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
               if (!available() || generation !== epoch || !onResourceNotification) return
               if (notification.method === 'notifications/resources/updated') {
                 const peers = subscriptions.get(key)?.get(notification.uri)
-                if (!peers?.size) return
+                // Subscribed while it was chosen, and not any more.
+                if (!peers?.size || !readable(item, notification.uri)) return
                 const globalUri = toGlobalUri(notification.uri, key, deviceId?.())
                 const targets = [...peers].map(sKey => {
                   const [peerId, connectionId] = JSON.parse(sKey)
@@ -682,6 +767,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       return tools.length || resources ? [{ type: 'plugin:' + item.manifest.id, name: item.manifest.id, tools, ...(resources ? { resources } : {}) }] : []
     })
   }
+  const told = cause => ({ isError:true, content:[{ type:'text', text:cause.message === denied ? denied : agentMessages[cause.code] ?? unfinished }] })
   /** One MCP message of an Agent. A write that needs the person answers { ask } instead: bridge.js asks and calls again (`approval`). */
   async function rpc(peerId, connector, message, { approval, connectionId = '' } = {}) {
     check(available() && id(peerId) && message?.jsonrpc === '2.0' && typeof connector === 'string' && connector.startsWith('plugin:'), denied)
@@ -698,6 +784,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       if (method === 'events/ack') return response(rpcId, { accepted: !!(await routes?.ack(peerId, params.deliveryId)) })
       throw new Error(denied)
     }
+    const requestId = method === 'tools/call' && id(params._meta?.['linxiq.com/requestId']) ? params._meta['linxiq.com/requestId'] : undefined
+    // Before anything is awaited, so that two of the same request at once are told apart, and before the plugin has to
+    // be there: after a restart it may not be yet.
+    const earlier = requestId && repeated(peerId, key, params, requestId)
+    if (earlier) return response(rpcId, await Promise.resolve(earlier).catch(told))
     const item = instances.get(key)
     check(item && item.state === 'ready' && (offeredTools(item).length || item.resourceCapabilities), denied)
     if (method === 'tools/list') return response(rpcId, { tools: offeredTools(item).map(({name, description, inputSchema}) => ({name, description, inputSchema})) })
@@ -713,7 +804,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         if (method === 'resources/list') {
           const listed = await item.runner.listResources({ cursor: params.cursor, signal })
           check(began === revision && available() && instances.get(key) === item, denied)
-          const resources = listed.resources.map(entry => obj(entry) ? { ...entry, uri: toGlobalUri(entry.uri, key, hostDeviceId) } : entry)
+          const resources = listed.resources.filter(entry => readable(item, entry?.uri)).map(entry => obj(entry) ? { ...entry, uri: toGlobalUri(entry.uri, key, hostDeviceId) } : entry)
           const out = { resources, ...(listed.nextCursor !== undefined ? { nextCursor: listed.nextCursor } : {}) }
           check(Buffer.byteLength(JSON.stringify(out)) <= 3_500_000, '响应过大，请缩小查询范围')
           return response(rpcId, out)
@@ -725,16 +816,19 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           return response(rpcId, { resourceTemplates, ...(listed.nextCursor !== undefined ? { nextCursor: listed.nextCursor } : {}) })
         }
         if (method === 'resources/read') {
-          const localUri = toLocalUri(params.uri, key, hostDeviceId)
+          const localUri = chosenUri(item, params.uri)
           const read = await item.runner.readResource(localUri, { signal })
           check(began === revision && available() && instances.get(key) === item, denied)
-          const contents = read.contents.map(part => obj(part) ? { ...part, uri: toGlobalUri(part.uri ?? localUri, key, hostDeviceId) } : part)
+          audit('resource.read', { pluginId: key, peer: digest(peerId) })
+          const contents = read.contents.filter(part => readable(item, part?.uri ?? localUri)).map(part => obj(part) ? { ...part, uri: toGlobalUri(part.uri ?? localUri, key, hostDeviceId) } : part)
           const out = { contents }
           check(Buffer.byteLength(JSON.stringify(out)) <= 3_500_000, '响应过大，请缩小查询范围')
           return response(rpcId, out)
         }
         if (method === 'resources/subscribe') {
+          chosenUri(item, params.uri)
           const out = await subscribeResource(item, peerId, connectionId, params.uri, signal)
+          audit('resource.subscribed', { pluginId: key, peer: digest(peerId) })
           return response(rpcId, out)
         }
         if (method === 'resources/unsubscribe') {
@@ -742,28 +836,25 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           return response(rpcId, out)
         }
       } catch (cause) {
+        audit('resource.refused', { pluginId: key, peer: digest(peerId), ...(cause?.code && { code: cause.code }) })
         const code = cause?.code === 'PLUGIN_INVALID_ARGUMENTS' ? -32602 : -32000
         return { jsonrpc: '2.0', id: rpcId, error: { code, message: cause?.message === denied ? denied : (agentMessages[cause?.code] ?? unfinished) } }
       }
     }
     check(method === 'tools/call' && typeof params.name === 'string', denied)
     try {
-      const requestId = params._meta?.['linxiq.com/requestId']
-      const result = await invoke(item, peerId, params.name, params.arguments ?? {}, id(requestId) ? requestId : randomUUID(), approval)
+      const result = await invoke(item, peerId, params.name, params.arguments ?? {}, requestId ?? randomUUID(), approval)
       return result.ask ? { ask: result.ask } : response(rpcId, result)
     } catch (cause) {
       audit('tool.refused', { pluginId:key, peer:digest(peerId), ...(cause.code && { code: cause.code }) })
-      const wrote = item.manifest.tools.find(tool => tool.name === params.name)?.effect === 'write'
-      const told = cause.message === denied ? denied
-        : agentMessages[cause.code] ?? (wrote && ['PLUGIN_TIMEOUT', 'PLUGIN_UNAVAILABLE', 'PLUGIN_PROTOCOL'].includes(cause.code) ? agentMessages.PLUGIN_WRITE_UNKNOWN : unfinished)
-      return response(rpcId, { isError:true, content:[{ type:'text', text: told }] })
+      return response(rpcId, told(cause))
     }
   }
   async function status() {
     const plugins = [...instances.values()].map(({manifest,state,problem}) => ({
       id:manifest.id, version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id), settings:true,
       ...(isV2(manifest) && { manifestVersion:2, title:displayText(manifest.title, 160) || manifest.id, resources:hasResources(manifest) }),
-      ...(problem && { problem:pluginOwnerHint(problem) }),
+      ...(problem && { problem:pluginOwnerHint(problem) }), ...(manifest.resident && { resident:true }),
       tools:manifest.tools.map(({name,scope,effect,prepares,approval}) => ({name,scope,effect,...(prepares && {prepares}),...(approval && {approval})})), events:manifest.events,
     }))
     for (const [id, reason] of unavailable) plugins.push({ id, enabled:false, state:'unavailable', canRollback:canRollback(id), problem:pluginOwnerHint(reason) })
@@ -896,6 +987,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       const inspected = store.inspect(params.sourceDir, { receipt:true })
       key = inspected.manifest.id
       expectedDigest = inspected.digest
+      if (!!inspected.manifest.resident !== !!resident) throw pluginOwnerError(resident ? 'PLUGIN_NOT_RESIDENT' : 'PLUGIN_RESIDENT')
       check(pluginId(key) && inspected.manifest.tools.every(t => t.name.startsWith(key + '_')), '插件名或工具前缀不合法')
       // The same publisher's other version keeps what the person decided. A write scope it adds is asked when first used.
       keeps = !unavailable.has(key) && store.samePublisher?.(key, params.sourceDir, expectedDigest) === true
@@ -937,6 +1029,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           for (const [key, bindings] of Object.entries(configured.bindings)) {
             if (hasResources(instances.get(key)?.manifest)) configured.bindings[key] = await verifyBindings(key, bindings)
           }
+          // Who may write is the person's answer on their account alone (admitWriter): what a file says of it counts for
+          // nothing, since an Agent that may run commands here can write one.
+          configured.writers = policy.writers
           await save(configured)
           audit('policy.changed')
           return { ok:true }
@@ -1004,7 +1099,17 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       return { ok:true, ...(key && {id:key}) }
     })
   }
-  return { start, admin, admitWriter, rpc, peerClosed, revokePeerSubscriptions, description, status, policyStamp,
+  const running = key => { const item = instances.get(key); return available() && item?.state === 'ready' ? item.runner : undefined }
+  return { start, admin, admitWriter,
+    has: key => instances.has(key) || unavailable.has(key),
+    /** linxiq's own requests and notifications to a resident program (linxiq/<name>). */
+    ask: async (key, name, params, options) => {
+      const runner = running(key)
+      if (!runner) throw pluginOwnerError('PLUGIN_STARTING')
+      return runner.ask(name, params, options)
+    },
+    tell: (key, name, params) => running(key)?.tell(name, params) === true,
+    rpc, peerClosed, revokePeerSubscriptions, description, status, policyStamp,
     subscriptionCount: () => totalSubscriptions,
     matchesCatalog: (key, sha256) => store?.matchesArchive?.(key, sha256) === true,
     publisherOf: key => { try { return store?.resolve(key)?.publisher } catch { return undefined } },

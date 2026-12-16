@@ -9,6 +9,9 @@
  * A tool call has a request ID, and the linxiq that took it answers the same ID with the first result
  * (computer/requests.js): while that linxiq still runs, the call is asked for again and nobody notices the break.
  *
+ * A plugin's call goes the same way where linxiq says that it keeps those (link.events `keeps`): it knows them again also
+ * after a restart (plugins/writes.js). An earlier linxiq does not know them at all, and is not asked again.
+ *
  * A computer that crashed or lost its network does not say so, and a call waits up to eleven minutes for its person: the
  * link is tried meanwhile, and one that gives no sign of life counts as broken.
  */
@@ -112,12 +115,14 @@ export function onlyReads(name, args = {}) {
 }
 
 const boots = new WeakMap()
-/** Which run of linxiq is at the other end (link.events: another `boot` once it started anew), asked once per link. */
-function bootOf(remote) {
-  let boot = boots.get(remote.client)
-  if (!boot) boots.set(remote.client, boot = Promise.resolve(remote.client.rpc?.('link.events', { waitMs: 0 }, undefined, { timeoutMs: 10_000 })).then(reply => reply?.boot, () => undefined))
-  return boot
+/** Which run of linxiq is at the other end (link.events: another `boot` once it started anew) and what it `keeps`, asked once per link. */
+function runOf(remote) {
+  let run = boots.get(remote.client)
+  if (!run) boots.set(remote.client, run = Promise.resolve(remote.client.rpc?.('link.events', { waitMs: 0 }, undefined, { timeoutMs: 10_000 }))
+    .then(reply => ({ boot: reply?.boot, plugins: Array.isArray(reply?.keeps) && reply.keeps.includes('plugins') }), () => ({})))
+  return run
 }
+const isPlugin = connector => String(connector).startsWith('plugin:')
 
 /**
  * `link` for one sending, over `remote`. The SDK's controller sends a tool call again by itself when its link broke,
@@ -134,22 +139,27 @@ function once(link, remote, signal) {
 
 /** A connector tool called on a computer, which runs it at most once whatever the link does. */
 export function callDevice(link, deviceId, connector, name, args, { requestId = newRequestId(), signal, meta } = {}) {
-  const reads = onlyReads(name, args)
+  const plugin = isPlugin(connector), reads = !plugin && onlyReads(name, args)
+  const look = plugin ? 'read it back with this plugin' : LOOK[name]
   const send = over => over.call(deviceId, connector, name, args, { requestId, signal, meta })
   // linxiq here passes it on (agent-links.js), and looks after the link there.
-  if (link.shared) return askOver({ connect: async () => ({}), drop: id => link.drop(id) }, deviceId, () => send(link), { reads, repeats: true, look: LOOK[name], signal })
+  // When that goes away under a plugin's call, nobody here knows whether the computer would know the call again.
+  if (link.shared) return askOver({ connect: async () => ({}), drop: id => link.drop(id) }, deviceId, () => send(link), { reads, repeats: !plugin, look, signal })
   if (reads) return askOver(link, deviceId, remote => send(once(link, remote, signal)), { reads, repeats: true, signal })
   return askOver(link, deviceId, async remote => {
-    const boot = bootOf(remote)
+    const run = runOf(remote)
     try { return await watched(remote, send(once(link, remote, signal))) }
     catch (error) {
       if (signal?.aborted || !broken(remote, error)) throw error
       drop(link, deviceId, remote)
-      const took = await boot, back = took && await link.connect(deviceId).catch(() => undefined)
-      if (!back || await bootOf(back) !== took) throw error
-      return watched(back, send(once(link, back, signal)))
+      const took = await run, back = took.boot && await link.connect(deviceId).catch(() => undefined)
+      const now = back && await runOf(back)
+      if (!now || !(plugin ? now.plugins : now.boot === took.boot)) throw error
+      const again = watched(back, send(once(link, back, signal)))
+      // Nobody signed in there yet, the plugin not started: no answer about the first one either.
+      return plugin ? again.catch(() => { throw error }) : again
     }
-  }, { repeats: true, watches: true, look: LOOK[name], signal })
+  }, { repeats: true, watches: true, look, signal })
 }
 export const newRequestId = () => randomUUID().replaceAll('-', '')
 

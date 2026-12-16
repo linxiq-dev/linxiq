@@ -172,7 +172,7 @@ export async function createSessionLink({ linkFile, log = () => {}, token = rand
       log(`${hello.role === 'screen' ? 'screen' : 'session'} host disconnected`)
       // Its children and calls went with it.
       for (const [id, child] of children) if (child.host === hello) { children.delete(id); child.exited(null, 'SIGKILL') }
-      for (const [id, call] of calls) if (call.host === hello) { calls.delete(id); call.reject(Object.assign(new Error('The session host went away'), { code: 'NO_SESSION' })) }
+      for (const [id, call] of calls) if (call.host === hello) { calls.delete(id); call.reject(Object.assign(new Error('The session host went away'), { code: 'NO_SESSION', sent: true })) }
       events.emit('change', null)
     })
   })
