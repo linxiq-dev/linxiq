@@ -322,7 +322,7 @@
   addEventListener('keydown', event => {
     if (off) return
     const key = event.key.toLowerCase(), command = event.metaKey || event.ctrlKey
-    if (event.key === 'Escape') { if (!part('sheet').hidden) part('sheet').hidden = true; else if (!part('note').hidden) part('note').hidden = true; else if (past) post({ do: 'back', n: Number(part('slide').max) }); else post({ close: true }); return }
+    if (event.key === 'Escape') { if (!part('sheet').hidden) part('sheet').hidden = true; else if (!part('note').hidden && part('note').querySelector('button')) part('note').hidden = true; else if (past) post({ do: 'back', n: Number(part('slide').max) }); else post({ close: true }); return }
     if (command && key === 'z') { event.preventDefault(); return undo.pop()?.() }
     if (command && (key === '=' || key === '+')) { event.preventDefault(); return zoom(view.k * 1.25) }
     if (command && key === '-') { event.preventDefault(); return zoom(view.k / 1.25) }
