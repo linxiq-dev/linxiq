@@ -21,7 +21,7 @@
 import { readFileSync } from 'node:fs'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 
-export const TIMES = { wait: 25_000, again: 5_000, give: 20_000, away: 60_000, silent: 15_000, look: 5_000, mayTakeOver: 10 * 60_000 }
+export const TIMES = { wait: 25_000, again: 5_000, give: 20_000, away: 60_000, silent: 15_000, back: 30_000, look: 5_000, mayTakeOver: 10 * 60_000 }
 const failure = (code, message) => Object.assign(new Error(message), { code })
 const SESSION = /^[\w-]{8,64}$/
 /** What an Agent's side may say of a run; the rest is the company's and its host's. */
@@ -35,16 +35,18 @@ const SAYS = { accepted: ['note'], alive: ['note', 'steps'], ended: ['reply', 's
  */
 export function createOnline({ file, report, presence, look, knows, confirm, company = () => '', log = () => {}, now = Date.now, times: given = {} }) {
   const times = { ...TIMES, ...given }, all = new Map()
+  const began = now()
   let closed = false, sweeper
   const entryOf = identity => {
-    if (!all.has(identity)) all.set(identity, { identity, session: null, replaced: [], items: new Map(), runs: new Map(), waiting: null, lastAt: 0, there: undefined, mayTakeOver: 0 })
+    if (!all.has(identity)) all.set(identity, { identity, session: null, replaced: [], items: new Map(), runs: new Map(), waiting: null, lastAt: 0, heardAt: 0, there: undefined, mayTakeOver: 0 })
     return all.get(identity)
   }
   try { for (const one of JSON.parse(readFileSync(file, 'utf8')).members) Object.assign(entryOf(one.identity), { session: one.session, replaced: one.replaced, lastAt: now() }) } catch { /* none yet */ }
   const save = () => { try { writeFileAtomic(file, JSON.stringify({ members: [...all.values()].map(({ identity, session, replaced }) => ({ identity, session, replaced })) })) } catch (error) { log(`online: not saved (${error.message})`) } }
 
   const say = (entry, state) => { if (entry.there === state) return; entry.there = state; presence({ identity: entry.identity, state, since: now() }) }
-  const alive = entry => Boolean(entry.waiting) || now() - entry.lastAt < times.silent
+  /** The program that has the place: here a moment ago, or, right after this linxiq started, perhaps about to come back. */
+  const alive = entry => Boolean(entry.waiting) || now() - entry.heardAt < times.silent || !entry.heardAt && now() - began < times.back
 
   /** The run this member has now, as the company sees it, or null. */
   async function current(identity) {
@@ -64,7 +66,7 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
   async function change(entry, { session, holds = [], takeOver }) {
     const had = await current(entry.identity).catch(error => { log(`online: ${error.message}`); return null })
     // Who has the task's text and key is the one at work, in a program that was started again.
-    if (had && entry.session && alive(entry) && !holds.includes(had.id)) {
+    if (had?.startedAt && entry.session && alive(entry) && !holds.includes(had.id)) {
       const task = `${had.task}`
       if (!(takeOver && now() < entry.mayTakeOver)) {
         if (takeOver) askPerson(entry, had)
@@ -76,6 +78,7 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
       const order = entry.runs.get(had.id)
       if (order) entry.items.set(`run:${had.id}`, { item: itemOf(order, true), handedAt: 0, settle: () => {} })
       else if (had.startedAt) await anew(entry, had.id, '它换了一台机器，原来那一次的内容没有了')
+      else { await report({ run: had.id, update: { n: now(), state: 'away', why: '没送到就断了' } }); entry.there = undefined }
     }
     if (entry.session && entry.session !== session) entry.replaced = [...entry.replaced, entry.session].slice(-20)
     entry.session = session; save()
@@ -129,7 +132,7 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
       return { items: [], seized: true }
     }
     entry.waiting?.()
-    entry.lastAt = now()
+    entry.lastAt = entry.heardAt = now()
     // Nobody took what came before; now there is somebody: the company need not wait until its next try.
     if (listening && !entry.listening) entry.there = undefined
     entry.listening = listening === true
@@ -150,7 +153,7 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
         const timer = setTimeout(over, Math.max(5, soon - now()))
         signal?.addEventListener('abort', over, { once: true }); entry.waiting = over
       })
-      entry.lastAt = now()
+      entry.lastAt = entry.heardAt = now()
       if (entry.replaced.includes(session)) return { items: [], replaced: true }
       // A newer request of the same program: that one gets what comes.
       if (entry.waiting) return { items: [] }

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { createOnline } from '../products/linxiq-computer/company/online.js'
 import { DONE, openCompany, pause, until } from './company-bench.mjs'
 
-const TIMES = { wait: 400, again: 150, give: 600, away: 500, silent: 200, look: 40 }
+const TIMES = { wait: 400, again: 150, give: 600, away: 500, silent: 200, back: 400, look: 40 }
 const CALLER = { identity: 'cloud-1', agent: true, name: 'cloud' }
 
 async function bench(t, options = {}) {
@@ -93,6 +93,13 @@ test('公司那边的灵栖重启：没回来的标成离线；回来的接着�
   await b.again(); await pause(700); assert.equal((await c.member('云上')).presence, 'online'); assert.equal(one.runs().length, 1)
   await one.result(item); assert.equal(await c.state('LX-1'), 'accepting')
   await one.stop(); await b.again(); await until('离线', async () => (await c.member('云上')).presence === 'offline')
+})
+
+test('公司那边重启，正好又来了另一处：在做的那个还没连回来，也不顶掉它；没接的活直接给新来的', async t => {
+  const b = await bench(t), { c, agent, hire } = b, one = agent('session-a'); await hire(); await c.give('云上'); await until('送到', () => one.runs().length); await one.say(one.runs()[0], { state: 'accepted' })
+  await one.stop(); await b.again(); const two = agent('session-b'); await until('先等等', () => two.refused); assert.equal(two.refused.code, 'BUSY_ELSEWHERE'); assert.equal(await c.state('LX-1'), 'working')
+  const back = agent('session-a', { holds: () => [one.runs()[0].run] }); await pause(600); assert.equal(back.replaced, undefined); assert.equal(two.runs().length, 0); await back.result(one.runs()[0]); await two.stop(); await back.stop()
+  await b.again(); await c.give('云上'); const three = agent('session-c'); await until('给新来的', () => three.runs().length, 3000)
 })
 
 test('收回了会告诉它；钥匙不对的回报不收；人不能来等活', async t => {

@@ -94,7 +94,7 @@ test('钩子只看本机文件：没活说 silent，有活说一次 wake；重�
 test('没人等、也没活，自己退出；手上有活就一直连着，公司看它在线；装成常驻的不退', async t => {
   const b = await bench(t), { c, client } = b, first = client.wait({}); await b.hire(); await c.give('云上'); const { work } = await first
   await pause(1500); assert.equal((await c.member('云上')).presence, 'online'); await b.result(work); await client.ask('over', { run: work.run })
-  await Promise.race([b.desk.done, pause(3000).then(() => assert.fail('still there'))]); await until('离线', async () => (await c.member('云上')).presence === 'offline')
+  const looking = setInterval(() => void client.peek('hello'), 50); await Promise.race([b.desk.done, pause(3000).then(() => assert.fail('still there'))]).finally(() => clearInterval(looking)); await until('离线', async () => (await c.member('云上')).presence === 'offline')
   const stays = await b.open({ stay: true }); t.after(() => stays.close()); await pause(1000); assert.ok((await client.ask('hello')).stay)
   assert.equal(isMissing(b.home), false); writeFileSync(join(b.home, 'online', 'installed.json'), '{"how":"process"}'); assert.equal(isMissing(b.home), false)
   await stays.close(); const old = new Date(Date.now() - 600_000), beat = join(b.home, 'online', 'beat'); if (existsSync(beat)) utimesSync(beat, old, old); assert.equal(isMissing(b.home), true)

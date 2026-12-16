@@ -195,6 +195,8 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     if (!seized) throw failure('BUSY_ELSEWHERE', `要接过来，请本人在公司页面把 ${one.task.id} 重派一次`)
   }
 
+  /** Only looking does not keep it here. */
+  const LOOKS = new Set(['hello', 'work', 'news'])
   const actions = {
     wait,
     hello: () => ({ version, pid: process.pid, stay, proxy, reached: placesAt > 0, online: [...lines.values()].some(line => line.ok), waiting: Boolean(waiter), places: [...lines.values()].map(({ place, ok, replaced }) => ({ id: place.id, name: place.name, ok: ok === true, ...(replaced ? { replaced } : {}) })) }),
@@ -212,7 +214,7 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     quit() { setImmediate(() => void close()); return { quitting: true } },
   }
   const path = pipePath(folder, 'desk')
-  const server = await servePipe(path, (method, params, signal) => { last = now(); return Object.hasOwn(actions, method) ? actions[method](params, signal) : Promise.reject(failure('INVALID', `Unknown request ${String(method).slice(0, 40)}`)) })
+  const server = await servePipe(path, (method, params, signal) => { if (!LOOKS.has(method)) last = now(); return Object.hasOwn(actions, method) ? actions[method](params, signal) : Promise.reject(failure('INVALID', `Unknown request ${String(method).slice(0, 40)}`)) })
 
   let ended
   const done = new Promise(resolve => { ended = resolve })
