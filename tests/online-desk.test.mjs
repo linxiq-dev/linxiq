@@ -76,6 +76,13 @@ test('等活的程序被杀、重启：手上的、没人接的都还在，等�
   assert.equal((await client.wait({})).work.task.title, '没人接'); assert.equal((await c.task('LX-3')).runs.length, 1)
 })
 
+test('“接了”那一句没说到公司，程序就停了：起来以后补说，不会再派一遍', async t => {
+  const b = await bench(t), { c, client } = b, { run } = b.online; await b.hire()
+  b.online.run = async () => { throw Object.assign(new Error('没送到'), { code: 'OFFLINE' }) }
+  const first = client.wait({}); await c.give('云上'); const { work } = await first; assert.equal(await c.state('LX-1'), 'sent')
+  b.online.run = run; await b.again(); await until('补说', async () => await c.state('LX-1') === 'working'); await b.result(work); assert.equal((await c.task('LX-1')).runs.length, 1)
+})
+
 test('同一台电脑上又来一个等的：旧的空着，让给新的', async t => {
   const b = await bench(t), { client } = b, one = client.wait({ conversation: 'chat-a' }); await until('等着', async () => (await client.ask('hello')).waiting)
   const two = client.wait({ conversation: 'chat-b' }); assert.deepEqual(await one, { replaced: true, here: true }); await b.hire(); await b.c.give('云上'); assert.ok((await two).work)

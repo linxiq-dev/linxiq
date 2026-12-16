@@ -117,6 +117,8 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
         }
       } })
     lines.set(place.id, Object.assign(line, { work: work.start() }))
+    // That somebody is at it may not have been heard before this program ended.
+    for (const one of taken()) if (one.place === place.id) void tell(one, { state: 'alive' }).then(answer => { if (answer?.stale && one.state === 'taken') over(one, '这件活收回了') }, () => {})
   }
 
   // ── The conversations ──────────────────────────────────────────────────────────────────────────────────────────
@@ -225,7 +227,7 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     closing.abort(); clearInterval(beat); server.close()
     waiter?.settle({ restart: true })
     await Promise.race([Promise.all([...lines.values()].map(line => line.work.stop())), pause(2000)])
-    if (process.platform !== 'win32') rmSync(join(folder, 'beat'), { force: true })
+    rmSync(join(folder, 'beat'), { force: true })
     ended(); onEnd()
     return done
   }

@@ -1120,6 +1120,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         computers: async () => (await discover().catch(() => catalog)).devices.filter(item => !item.browser && item.online !== false && item.describe?.capabilities?.includes(RUNS_AGENTS))
           .map(item => ({ deviceId: item.deviceId, name: item.name, here: isHere(item) })) })
     }
+    if ([COMPANY_TOOL.name, ONLINE_TOOL.name].includes(name) && membership && !membership.signedIn()) throw Object.assign(new Error('This Agent is not signed in to linxiq yet'), { code: 'AGENT_NOT_SIGNED_IN' })
     if (name === COMPANY_TOOL.name && membership) return callCompany(args, { ...membership, keep: membership.desk.store, signal, next: run => `接着等下一件：调用 link_online {"after":"${run}"}，或者在后台运行 linxiq online --after ${run}。` })
     if (name === ONLINE_TOOL.name && membership) return callOnline(args, { desk: membership.desk, conversation: conversationOf(args), signal, progress })
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
