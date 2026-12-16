@@ -27,6 +27,7 @@ import { createOutbox, UNREACHED } from './outbox.js'
 import { createCompanyNotes, createReminders, HERE_MS } from './reminders.js'
 import { companyError, inTime } from './service.js'
 import { createSigner, verifyApproval } from './sign.js'
+import { createWebOrigin } from './web-origin.js'
 import { createWebPeers } from './web-peers.js'
 import { createWhere } from './where.js'
 import { createCompanyWindow } from './window.js'
@@ -118,7 +119,8 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     return now !== before
   }
   // Pages in browsers, over the Server: their person is known by their passkey alone, and gets no further than a window here.
-  const web = createWebPeers({ crypto: letters, identity: host, origin: () => { const at = account()?.server; return at && new URL(at).origin }, log,
+  const origin = createWebOrigin({ account, request })
+  const web = createWebPeers({ crypto: letters, identity: host, origin, log,
     mailKey: async company => here.runs(company) ? letters.companyMailKey((await keys.list(company))[0]) : undefined,
     call: (params, caller, signal) => here.call(params, caller, signal),
     // Computers and Agents of this account are nobody else's business in a company of several people.
@@ -136,7 +138,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
       computers: async () => (await computers()).filter(one => one.online).map(one => ({ id: one.id, ask: params => one.here ? me().then(caller => device(params, caller)) : rpc(one.id, params, ASK_MS) })) })
     // Whoever has just been hired may be on a computer that was there all the time: said again, it is theirs too.
     const memberTry = async given => { const answer = await employees.memberTry(given); if (answer.ok) presence({ device: given.reach.device, state: 'online', since: Date.now() }); return answer }
-    return { host: createHost({ employees: { ...employees, memberTry }, online, notify: reminders.notify, unnotify: reminders.unnotify, verify: async given => verifyApproval(given, account()?.server) }),
+    return { host: createHost({ employees: { ...employees, memberTry }, online, notify: reminders.notify, unnotify: reminders.unnotify, verify: async given => verifyApproval(given, given.signers.some(one => one.id === given.approval?.signer && one.kind === 'passkey') ? await origin() : undefined) }),
       online: online.online, run: online.run, seen: online.seen, allowTakeOver: online.allowTakeOver, names: async () => Object.fromEntries((await all()).map(one => [one.id, one.name])), begin() { employees.start(); online.start() }, close: () => Promise.all([employees.close(), online.close()]) }
   }
 

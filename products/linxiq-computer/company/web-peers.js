@@ -45,7 +45,7 @@ const text = (value, max) => typeof value === 'string' && value.length > 0 && va
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 
 /**
- * @param {{ identity: () => { publicKey: string, privateKey: string }, origin: () => string | undefined, crypto: object,
+ * @param {{ identity: () => { publicKey: string, privateKey: string }, origin: () => Promise<string | undefined>, crypto: object,
  *   mailKey: (company: string) => Promise<{ publicKey: string, privateKey: string } | undefined>,
  *   call: (request: object, caller: object, signal?: AbortSignal) => Promise<any>,
  *   home?: (op: string, args: object, caller: object) => Promise<any>, log?: (line: string) => void, now?: () => number, limits?: object }} options
@@ -59,10 +59,17 @@ export function createWebPeers({ identity, origin, crypto, mailKey, call, home, 
   const until = (ms, then) => { const timer = setTimeout(then, ms); timer.unref?.(); return timer }
 
   /** The signer behind a passkey's signature over this, among this person's. An asked one is nobody's word yet. */
-  function signerOf(signers, user, grant, assertion) {
+  async function signerOf(signers, user, grant, assertion) {
     if (!isObject(assertion)) return undefined
     const signer = signers.find(one => one.kind === 'passkey' && one.user === user && one.credential === assertion.credential && ['active', 'asked'].includes(one.state))
-    return signer && verifyApproval({ approval: { signer: signer.id, payload: crypto.pageGrant(grant), sig: assertion }, signers: [signer] }, origin()).ok ? signer : undefined
+    if (!signer) return undefined
+    const at = await origin()
+    if (verifyApproval({ approval: { signer: signer.id, payload: crypto.pageGrant(grant), sig: assertion }, signers: [signer] }, at).ok) return signer
+    let from
+    try { from = JSON.parse(Buffer.from(assertion.clientDataJSON, 'base64url').toString('utf8')).origin } catch { /* said as it is */ }
+    // Not what it signed: where. A page at another address than the console's looks like a stranger's otherwise.
+    log(`网页：有登记，但签名不算数${typeof from === 'string' && from !== at ? `（网页开在 ${from.slice(0, 200)}，这里认的是 ${at}）` : ''}`)
+    return undefined
   }
 
   function forget() {
@@ -120,7 +127,7 @@ export function createWebPeers({ identity, origin, crypto, mailKey, call, home, 
     const out = (code, message) => say({ out: { code, message } })
 
     async function login({ at: when, assertion, source }) {
-      const signer = signerOf(await signersOf(ends.company, ends.user), ends.user, { ...ends, key: line.pageKey, hash: line.hash, at: when }, assertion)
+      const signer = await signerOf(await signersOf(ends.company, ends.user), ends.user, { ...ends, key: line.pageKey, hash: line.hash, at: when }, assertion)
       if (!signer) return out('UNKNOWN', '这家公司不认识这把通行密钥，请登记这台设备')
       if (signer.state === 'asked') { wait(signer.id); return out('WAITING', '电脑上还没有点同意') }
       return enter(signer.id, source)
@@ -245,7 +252,7 @@ export function createWebPeers({ identity, origin, crypto, mailKey, call, home, 
     async letter(company, { from }, body) {
       const { grant, assertion, source, ...request } = isObject(body) ? body : {}
       const good = isObject(grant) && Number.isSafeInteger(grant.at) && grant.at > now() - limits.letterMs && grant.at < now() + 24 * 60 * MINUTE
-        && signerOf(await signersOf(company, from.user), from.user, { company, user: from.user, key: from.key, hash: typeof grant.hash === 'string' ? grant.hash : null, at: grant.at }, assertion)?.state === 'active'
+        && (await signerOf(await signersOf(company, from.user), from.user, { company, user: from.user, key: from.key, hash: typeof grant.hash === 'string' ? grant.hash : null, at: grant.at }, assertion))?.state === 'active'
       if (!good) throw companyError('NOT_ALLOWED', '这封信后面没有本人的通行密钥')
       const { action, params } = request
       return { action, params: action === 'task.create' && isObject(params) ? { ...params, source: SOURCES.includes(source) ? source : 'web' } : params }

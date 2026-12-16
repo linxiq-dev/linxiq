@@ -43,7 +43,7 @@ async function bench(t, { limits, now = Date.now } = {}) {
     if (op === 'watch') { await new Promise(done => { const timer = setTimeout(done, waitMs); signal.addEventListener('abort', () => { clearTimeout(timer); calls.push({ op: 'stopped' }); done() }) }); return { seq: after } }
     return core.handle({ actor: { kind: 'person', user }, action, params: op === 'preview' ? { ...params, preview: true } : params, ...(approval ? { approval } : {}), ...(number ? { id: number } : {}) })
   }
-  const web = createWebPeers({ identity: () => computer, origin: () => ORIGIN, crypto, mailKey: async company => company === id ? mail : undefined, call, log: line => logs.push(line), now, limits })
+  const web = createWebPeers({ identity: () => computer, origin: async () => ORIGIN, crypto, mailKey: async company => company === id ? mail : undefined, call, log: line => logs.push(line), now, limits })
   core.on('change', ({ kinds }) => { if (kinds.includes('signers') || kinds.includes('members')) void web.changed(id) })
   const ask = (action, params = {}, approval) => core.handle({ actor: { kind: 'person', user: OWNER }, action, params, ...(approval ? { approval } : {}) })
   /** The owner at the computer, with its own key. */
@@ -127,7 +127,7 @@ test('a hostile Server reads: not one word of it, neither what is asked nor what
 })
 
 test('a hostile Server joins: as the owner, with everything it has seen pass, with a passkey of its own, with one made elsewhere', async t => {
-  const { page, registered, phone, calls } = await bench(t), seen = [], one = await registered()
+  const { page, registered, phone, calls, logs } = await bench(t), seen = [], one = await registered()
   await one.login(); calls.length = 0
   // It knows the account, the company, the keys, the credential's ID; it has no finger.
   const join = await page()
@@ -136,6 +136,7 @@ test('a hostile Server joins: as the owner, with everything it has seen pass, wi
   // What the person signed for other purposes or elsewhere.
   for (const [what, given] of Object.entries({ 'for another line': { hash: one.line.hash }, 'for letters only': { hash: null }, 'for another page': { key: one.keys.publicKey }, 'on a page of another site': { over: { origin: 'https://linxiq.example.evil' } }, 'with nobody there': { over: { flags: 1 } } }))
     assert.equal((await join.login(phone, given)).out.code, 'UNKNOWN', what)
+  assert.ok(logs.some(line => line.includes('https://linxiq.example.evil') && line.includes(ORIGIN)), 'the log says where it was signed, and where it would count')
   assert.equal((await join.resume({ ticket: 'x'.repeat(22), secret: randomBytes(32).toString('base64url') })).out.code, 'RESUME')
   assert.ok(calls.every(call => call.action === 'company.get'), 'nothing was asked of the company but who may sign'); assert.deepEqual(seen, [])
   // Not let in, everything else ends the line.
