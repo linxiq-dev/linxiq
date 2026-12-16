@@ -1,0 +1,32 @@
+[package]
+name = "linxiq-pages"
+version = "0.1.0"
+edition = "2021"
+description = "linxiq's web windows on this computer: the company's pages, the notes Agents put beside a window (便签) and the marks they point with (指点). The system's own web control (WKWebView, WebView2), no port."
+publish = false
+
+[dependencies]
+tao = "0.34"
+# transparent: on macOS a page is see-through only with it (the notes, the marks).
+wry = { version = "0.53", features = ["transparent"] }
+serde_json = "1"
+
+# The notes are panels that take a click without bringing linxiq to the front, which tao's windows cannot (the same
+# crates tao and wry are built on).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSDictionary", "NSValue", "NSGeometry", "NSObject", "NSThread", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSResponder", "NSView", "NSWindow", "NSPanel", "NSScreen", "NSGraphics", "NSColor", "NSEvent", "NSGraphicsContext", "NSMenu", "NSMenuItem"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.build-dependencies]
+# The program's icon (build.rs).
+embed-resource = "3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

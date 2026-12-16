@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<style>
+  html, body { margin: 0; background: transparent; overflow: hidden; }
+  svg { position: fixed; inset: 0; width: 100%; height: 100%; }
+  path { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+  /* Teal, on a dark edge: seen on white pages and on dark ones. */
+  .edge { stroke: rgba(12, 22, 28, .72); stroke-width: 7; }
+  .line { stroke: #2fc3d9; stroke-width: 3.5; }
+  #place { position: fixed; display: flex; justify-content: center; }
+  #label { max-width: 100%; max-height: 52px; overflow: hidden; padding: 4px 12px; border-radius: 9px; background: rgba(20, 26, 32, .9); color: #e7edf1; font: 14px/1.5 -apple-system, "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif; overflow-wrap: anywhere; box-sizing: border-box; text-align: center; }
+</style>
+</head>
+<body>
+<svg><path class="edge"/><path class="line"/></svg>
+<div id="place" hidden><span id="label"></span></div>
+<script>
+  // linxiq-pages (main.rs) calls show({ target, arrow, label }) once (place.rs made them); the page says { up }, { drawn }.
+  const post = message => window.ipc.postMessage(JSON.stringify(message))
+  function show({ target: [x, y, w, h], arrow, label }) {
+    let d
+    if (arrow) {
+      // A slightly bent line from the tail to the control's edge, and its head.
+      const [ax, ay, bx, by] = arrow, dx = bx - ax, dy = by - ay, long = Math.hypot(dx, dy) || 1
+      const mx = (ax + bx) / 2 - dy / long * 12, my = (ay + by) / 2 + dx / long * 12
+      const to = Math.atan2(by - my, bx - mx), wing = turn => `${bx - 15 * Math.cos(to + turn)} ${by - 15 * Math.sin(to + turn)}`
+      d = `M${ax} ${ay}Q${mx} ${my} ${bx} ${by}M${wing(.5)}L${bx} ${by}L${wing(-.5)}`
+    } else {
+      // Around it: a ring for something small or round, a rounded frame for something long.
+      const left = x - 8, top = y - 8, wide = w + 16, high = h + 16, r = Math.min(wide, high) / 2
+      d = `M${left + r} ${top}H${left + wide - r}A${r} ${r} 0 0 1 ${left + wide} ${top + r}V${top + high - r}A${r} ${r} 0 0 1 ${left + wide - r} ${top + high}H${left + r}A${r} ${r} 0 0 1 ${left} ${top + high - r}V${top + r}A${r} ${r} 0 0 1 ${left + r} ${top}Z`
+    }
+    for (const path of document.querySelectorAll('path')) path.setAttribute('d', d)
+    const place = document.getElementById('place')
+    place.hidden = !label
+    if (label) {
+      const [lx, ly, lw, lh] = label.box, tail = arrow ? [arrow[0], arrow[1]] : [x + w / 2, y + h / 2]
+      Object.assign(place.style, { left: `${lx}px`, top: `${ly}px`, width: `${lw}px`, height: `${lh}px` })
+      // Against the arrow's tail, whichever side of the box that is on.
+      place.style.alignItems = ly >= tail[1] - 1 ? 'flex-start' : ly + lh <= tail[1] + 1 ? 'flex-end' : 'center'
+      place.style.justifyContent = lx >= tail[0] - 1 ? 'flex-start' : lx + lw <= tail[0] + 1 ? 'flex-end' : 'center'
+      document.getElementById('label').textContent = label.text
+    }
+    post({ drawn: true })
+  }
+  post({ up: true })
+</script>
+</body>
+</html>
