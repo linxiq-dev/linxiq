@@ -25,7 +25,7 @@ export function createReminders({ company, notice, computers, log = () => {} }) 
   /** note id → the computers it was put up on. After a restart nobody knows: all are told. */
   const shown = new Map()
   async function put(given) {
-    const all = await computers(), seen = await Promise.all(all.map(computer => computer.ask({ op: 'here' }).then(({ idle, locked, notes }) => ({ computer, idle, locked, notes }), () => undefined)))
+    const all = await computers(), seen = await Promise.all(all.map(computer => computer.ask({ op: 'here', company: company.id }).then(({ idle, locked, notes }) => ({ computer, idle, locked, notes }), () => undefined)))
     const able = seen.filter(one => one?.notes).sort((a, b) => Number(a.locked) - Number(b.locked) || a.idle - b.idle)
     const there = able[0] && !able[0].locked && able[0].idle < HERE_MS
     // Where they were last, also when they are not there now: it is on the screen when they come back.

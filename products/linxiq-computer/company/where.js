@@ -13,6 +13,8 @@ import { companyError, inTime } from './service.js'
 const LIST_MS = 10_000
 /** A Server that does not answer holds up nobody who knows already where the company is. */
 const LOOK_MS = 1_000
+/** How long the person waits for what was stored before. */
+const FLUSH_MS = 5_000
 /** The pages take silence for half a minute as being out of reach: they hear it from here before that. */
 const REQUEST_MS = 25_000
 /** While an answer is awaited the link is tried this often: a computer that lost its power does not say so. Where the answer
@@ -32,12 +34,14 @@ const ANSWERS = new Set(['NOT_ALLOWED', 'NOT_FOUND', 'STALE', 'INVALID', 'TAKEN'
 export function createWhere({ file = () => undefined, here, server, me, isHere, connect, drop = () => {}, online = async () => undefined, nameOf = async () => undefined, outbox, log = () => {} }) {
   let known, hosting = false, at = 0, asking, turn = 0
   const names = new Map()
+  /** Also when the clock was set back meanwhile. */
+  const old = () => Math.abs(Date.now() - at) > LIST_MS
 
   /** Where they are now; the last known while the Server does not answer. */
   async function list({ fresh = false } = {}) {
     if (!known) try { known = JSON.parse(readFileSync(file() ?? '', 'utf8')).items } catch { known = [] }
     const mine = turn
-    if (fresh || Date.now() - at > LIST_MS) await (asking ??= server('GET', '/api/v1/companies').then(answer => {
+    if (fresh || old()) await (asking ??= server('GET', '/api/v1/companies').then(answer => {
       if (mine !== turn) return      // another account's by now
       const before = JSON.stringify(known)
       known = answer.items; hosting = answer.hosting === true; at = Date.now()
@@ -48,7 +52,7 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
   async function get(id) {
     const find = () => known?.find(one => one.id === id)
     if (!find()) await list({ fresh: true })
-    else if (Date.now() - at > LIST_MS && !asking) await inTime(list(), LOOK_MS).catch(() => {})
+    else if (old() && !asking) await inTime(list(), LOOK_MS).catch(() => {})
     return find() ?? (() => { throw companyError('NOT_FOUND', '没有这家公司，或者你不在里面') })()
   }
 
@@ -97,9 +101,10 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
     async request(id, { id: number = randomUUID(), action, params = {}, approval, run }, signal) {
       const change = !READS.test(action) && params.preview !== true, box = outbox()
       // What was stored before goes first, so that a later change does not overtake an earlier one.
-      const behind = change && box.count(id) && (await box.flush(), box.count(id))
+      // Where that takes long, this one waits behind it in the box.
+      if (change && !approval && box.count(id)) await inTime(box.flush(), FLUSH_MS).catch(() => {})
       try {
-        if (behind && !approval) throw companyError('OFFLINE', '前面还有没送到的')
+        if (change && !approval && box.count(id)) throw companyError('OFFLINE', '前面还有没送到的')
         return await send(id, 'request', { id: number, action, params, ...(approval ? { approval } : {}), ...(run ? { run } : {}) }, signal)
       } catch (error) {
         // A program that broke: the person sees it and tries again; what an Agent hands in must not be lost for it.

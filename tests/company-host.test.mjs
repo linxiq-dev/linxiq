@@ -13,6 +13,7 @@ import { canonical } from '../core/sdk/company/canonical.js'
 import { hostContract } from '../core/sdk/company/tests/host-contract.mjs'
 import { createCompany } from '../core/sdk/company/company.js'
 import { createEmployees } from '../products/linxiq-computer/company/employees.js'
+import { createHostedWork } from '../products/linxiq-computer/company/hosted.js'
 import { createHost } from '../products/linxiq-computer/company/host.js'
 import { createCompanyNotes, createReminders } from '../products/linxiq-computer/company/reminders.js'
 import { createSigner, verifyApproval } from '../products/linxiq-computer/company/sign.js'
@@ -154,4 +155,16 @@ test('签名：只签看到的那一份，只认登记过的；钥匙封着存�
   const kept = JSON.parse(readFileSync(file, 'utf8')); assert.equal(kept.key.via, 'test'); assert.equal(statSync(file).mode & 0o77, 0)
   const again = createSigner({ file, seal: async () => { throw new Error('made anew') }, unseal: async one => Buffer.from(one.data, 'base64'), label: () => '' })
   assert.equal((await again.signer()).publicKey, signer.publicKey); assert.equal((await again.sign(look, [signer])).signer, signer.id)
+})
+
+test('别人的公司要用这台电脑：主人拒绝了就记住，不一遍遍地问；没回答的再问；同意了不再问', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lx-hosted-')), asked = [], said = new Map(); let answer = { refused: true }, next = []
+  const work = createHostedWork({ folder: dir, pause: 1, agents: async () => ({ agents: [{ id: 'demo', name: 'Demo', folder: true }], sessions: [] }), self: async () => ({ id: 'desk', name: '书房' }),
+    confirm: async step => { asked.push(step.title); if (answer) throw Object.assign(new Error('没有同意'), answer) },
+    async ask(body, signal) { for (const one of body.done ?? []) said.set(one.id, one); if (!next.length) await new Promise((done, fail) => { const timer = setTimeout(done, 20); signal.addEventListener('abort', () => { clearTimeout(timer); fail(signal.reason) }) }); const items = next; next = []; return { items } } })
+  t.after(async () => { await work.close(); rmSync(dir, { recursive: true, force: true }) }); work.sync(1)
+  let n = 0; const tried = async cwd => { const id = `try-${++n}`; next.push({ id, type: 'try', company: 'co-demo', name: '河边书店', mine: false, member: 'm', reach: { by: 'computer', device: 'desk', agent: 'demo', cwd, access: 'folder' } }); return until(id, () => said.get(id)) }
+  assert.match((await tried('/a')).why, /等这台电脑的主人点头/); for (let at = 0; at < 3; at++) assert.match((await tried('/a')).why, /没有同意/)
+  assert.equal(asked.length, 1); answer = { expired: true }; await tried('/b'); await tried('/b'); assert.equal(asked.length, 3)
+  answer = undefined; await tried('/c'); assert.equal((await tried('/c')).ok, true); assert.equal((await tried('/c')).ok, true); assert.equal(asked.length, 4)
 })

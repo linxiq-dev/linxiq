@@ -105,7 +105,9 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
     const { was = [], device: before } = one.record
     Object.assign(one.record, { epoch: Math.max(epoch, view.epoch), owner: view.owner, users: view.users ?? one.record.users, people: view.people, device,
       ...(before && before !== device ? { was: [...was.filter(id => id !== device), before].slice(-20) } : {}) })
-    save(one); one.mail = mail
+    one.mail = mail
+    // No room on the disk: the Server is asked again after the next start; meanwhile the company can be read.
+    try { save(one) } catch (error) { log(`公司 ${one.id}：没能写下（${error.message}）`) }
   }
   /**
    * Whether it is this computer's all the same: signing out ends a device for good, and signed in again the computer is
@@ -194,7 +196,8 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
       if (got.people !== one.record.people) { const view = await server('GET', `/api/v1/companies/${one.id}`); Object.assign(one.record, { users: view.users, people: got.people }); save(one) }
       for (const item of got.items) {
         try { await handIn(one, item) } catch (error) {
-          if (LATER.includes(error.code) && !(error.code === 'BROKEN' && (one.broke = one.broke?.seq === item.seq ? { seq: item.seq, tries: one.broke.tries + 1 } : { seq: item.seq, tries: 1 }).tries >= BROKEN_TRIES)) throw error
+          if (error.code === 'BROKEN') one.broke = { seq: item.seq, tries: one.broke?.seq === item.seq ? one.broke.tries + 1 : 1 }
+          if (LATER.includes(error.code) && !(error.code === 'BROKEN' && one.broke.tries >= BROKEN_TRIES)) throw error
           // The sender asks again over its own connection and hears it there; here it is only gone.
           log(`公司 ${one.id}：一封信没有收（${error.code ?? error.message}）`)
         }
@@ -214,7 +217,9 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
     if (refused) throw companyError(refused.code, refused.message)
     const { body } = letters.openLetter({ company: one.id, id, expires }, sealed, one.mail, { from: sender, key })
     if (from.endpoint && !known) { one.record.senders = { ...one.record.senders, [from.endpoint]: from.key }; save(one) }
-    const person = from.kind === 'web' || from.kind === 'device' && body.as === 'window'
+    // `window`: a Mac or a PC of the person's. On their other computers (a rented one, where Agents have the run of it) is no
+    // window that could speak for them.
+    const person = from.kind === 'web' || from.kind === 'device' && from.window === true && body.as === 'window'
     const caller = { user: from.user, name: from.name, identity: from.device ?? from.endpoint, agent: from.kind === 'agent', person }
     return request(one, { ...body, id, approval: undefined }, caller)
   }
@@ -256,7 +261,7 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
   /** The computers by their names, for what a person is about to read and sign. */
   async function name(one) {
     const { service, service: { pid } } = one
-    if (!one.parts.names || one.named?.pid === pid && Date.now() - one.named.at < NAMES_MS) return
+    if (!one.parts.names || one.named?.pid === pid && Math.abs(Date.now() - one.named.at) < NAMES_MS) return
     const names = await one.parts.names().catch(error => { log(`公司 ${one.id}：电脑的名字没拿到（${error.message}）`) })
     if (!names) return
     await service.handle({ actor: { kind: 'host' }, action: 'names', params: { names } })
@@ -295,7 +300,7 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
         case 'preview': return request(one, { ...params, params: { ...params.params, preview: true } }, caller)
         case 'watch': return watch(one, params, caller, signal)
         // Stored while the company was away (outbox.js), now brought by its sender: the same letter as in the mailbox.
-        case 'letter': here(one); return handIn(one, { ...params, from: { kind: caller.agent ? 'agent' : 'device', user: caller.user, device: caller.identity, endpoint: caller.endpoint, name: caller.name, key: caller.key } })
+        case 'letter': here(one); return handIn(one, { ...params, from: { kind: caller.agent ? 'agent' : 'device', window: caller.person === true, user: caller.user, device: caller.identity, endpoint: caller.endpoint, name: caller.name, key: caller.key } })
         case 'online': case 'run':
           here(one)
           if (!one.parts[op]) throw companyError('INVALID', '这台电脑上的灵栖还不能让 Agent 上线等活，请更新灵栖')

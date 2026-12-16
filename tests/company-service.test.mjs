@@ -49,6 +49,12 @@ test('what the company asks of its host, and what the host answers; changes are 
   await assert.rejects(ask(company, 'task.update', { task: 'LX-9', version: 1 }), error => typeof error.code === 'string' && /[一-鿿]/.test(error.message))
 })
 
+test('text from a web page, with the line ends only JavaScript knows: it arrives whole, and the program lives', async t => {
+  const { start, logs } = setUp(t), company = start({ create }), title = '第一行\u2028第二行', description = '一\u2029二\r三'
+  await company.ready(); const { pid } = company, { task } = await ask(company, 'task.create', { title, description: `${description}${'长'.repeat(15_000)}` })
+  assert.ok((await ask(company, 'task.get', { task: task.id })).task.description.startsWith(description)); assert.equal(company.pid, pid); assert.deepEqual(logs, [])
+})
+
 test('killed after it wrote and before it said so: whoever watches hears that something changed', async t => {
   const { start, file, key } = setUp(t), company = start({ create }), changes = []
   await company.ready(); await company.begin()
@@ -71,7 +77,10 @@ test('a program that grows over its limit, or no longer answers, is started agai
   await hung.ready(); await hung.begin(); const pid = hung.pid
   process.kill(pid, 'SIGSTOP')
   await until(() => hung.pid && hung.pid !== pid, 'ended and started again')
-  assert.equal((await ask(hung, 'company.get')).name, '示例公司')
+  assert.equal((await ask(hung, 'company.get')).name, '示例公司'); await hung.close()
+  // Also one that hangs before it has opened.
+  const stuck = start({ silentMs: 2_000 }), before = stuck.pid; process.kill(before, 'SIGSTOP')
+  await stuck.ready(); assert.notEqual(stuck.pid, before)
 })
 
 test('a wrong key, a damaged file, a second program: said as they are, not tried for ever', async t => {

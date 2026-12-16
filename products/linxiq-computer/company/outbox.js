@@ -41,27 +41,28 @@ export function createOutbox({ file, self, letters, place, post, deliver, settle
 
   const later = (item, { code }) => UNREACHED.includes(code) || code === 'BROKEN' && (item.broke = (item.broke ?? 0) + 1) < BROKEN_TRIES
 
-  async function send() {
-    const stuck = new Set()
-    for (const item of [...items]) {
+  /** What one company is to get, one after the other, in their order: its own answer settles each. */
+  async function send(company) {
+    let stuck = false
+    for (const item of items.filter(one => one.company === company)) {
       if (closed) return
       if (item.expires <= now()) { away(item, companyError('EXPIRED', '七天都没送到，已经过期')); continue }
-      // First with the company itself: its answer settles it. One after the other, in their order.
-      if (!stuck.has(item.company)) {
-        const error = await deliver(item.company, { id: item.id, expires: item.expires, sealed: item.sealed }).then(() => undefined, problem => problem)
+      if (!stuck) {
+        const error = await deliver(company, { id: item.id, expires: item.expires, sealed: item.sealed }).then(() => undefined, problem => problem)
         // Another account signed in meanwhile: what is said now is not about this one.
         if (closed) return
         if (!error || !later(item, error)) { away(item, error); continue }
-        stuck.add(item.company)
+        stuck = true
       }
-      if (!item.posted) try { await post(item.company, { id: item.id, expires: item.expires, sealed: item.sealed }); item.posted = true; save() } catch (error) {
+      if (!item.posted) try { await post(company, { id: item.id, expires: item.expires, sealed: item.sealed }); item.posted = true; save() } catch (error) {
         if (NEVER.includes(error.code)) { item.posted = true; save() } else log(`没能放进服务器的信箱：${error.code ?? error.message}`)
       }
     }
   }
   function flush() {
     clearTimeout(timer)
-    return sending ??= send().catch(error => log(`待发箱：${error.message}`)).finally(() => {
+    // One that does not answer holds up no other.
+    return sending ??= Promise.all([...new Set(items.map(item => item.company))].map(company => send(company).catch(error => log(`待发箱：${error.message}`)))).finally(() => {
       sending = undefined
       if (closed || !items.length) { tries = 0; return }
       timer = setTimeout(flush, pauses[Math.min(tries++, pauses.length - 1)]); timer.unref?.()

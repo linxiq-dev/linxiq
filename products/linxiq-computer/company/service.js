@@ -11,8 +11,8 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { eachLine } from '../lines.js'
 
 const MB = 1024 * 1024
 /** The company aims at 100 MB; over this it is started again. Its heap is kept below, so that it rather cleans up than grows. */
@@ -21,7 +21,7 @@ const HEAP_MB = 160
 /** Node's young generation, which would otherwise take most of the limit while the company is busy (design.md 11). */
 const YOUNG_MB = 4
 /** It says so with every round of checks (20 s): silent for this long, it hangs. */
-const SILENT_MS = 100_000
+const SILENT_MS = 100_000, LOOKS = 5
 const AGAIN_MS = [300, 2_000, 10_000, 60_000]
 const WELL_MS = 5 * 60_000
 /** How long a request waits for a program that is being started again. */
@@ -44,7 +44,7 @@ export function companyProgram() {
 
 export function startCompany({ file, key, host = {}, create, log = () => {}, program = companyProgram(), limitMb = LIMIT_MB, run = spawn, pauses = AGAIN_MS, waitMs = WAIT_MS, silentMs = SILENT_MS }) {
   const listeners = new Set(), waiting = new Set(), calls = new Map()
-  let child = null, state = 'starting', problem, closed = false, ticking = false, empty = false, tries = 0, failures = 0, count = 0, heard = 0, timer, opening = create
+  let child = null, state = 'starting', problem, closed = false, ticking = false, empty = false, tries = 0, failures = 0, count = 0, quiet = 0, timer, opening = create
   const secret = { key: Buffer.from(key).toString('base64url') }
 
   function settle(next, why) { state = next; problem = why; for (const done of [...waiting]) done() }
@@ -57,13 +57,13 @@ export function startCompany({ file, key, host = {}, create, log = () => {}, pro
     if (closed) return
     const made = child = run(process.execPath, [`--max-old-space-size=${HEAP_MB}`, `--max-semi-space-size=${YOUNG_MB}`, '--disable-warning=ExperimentalWarning', program], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, NODE_OPTIONS: '' } })
     const began = Date.now()
-    heard = began; tries++
+    quiet = 0; tries++
     made.stdin.on('error', () => {})
     made.once('error', error => { log(`没有启动起来：${error.message}`); ended(error.code) })
     made.once('exit', (code, signal) => ended(signal ?? code))
     let last = ''
     made.stderr.on('data', bytes => { last = `${last}${bytes}`.slice(-1000) })
-    createInterface({ input: made.stdout, crlfDelay: Infinity }).on('error', () => {}).on('line', text => {
+    eachLine(made.stdout, text => {
       let line; try { line = JSON.parse(text) } catch { return }
       if (made === child) hear(made, line)
     })
@@ -104,13 +104,15 @@ export function startCompany({ file, key, host = {}, create, log = () => {}, pro
       if (line.error) call?.reject(companyError(line.error.code, line.error.message, line.error.details)); else call?.resolve(line.result)
     } else if (line.change) { for (const listener of listeners) listener(line.change) } else if (line.log) log(line.log)
     else if (line.alive) {
-      heard = Date.now()
+      quiet = 0
       if (line.alive > limitMb * MB) { log(`公司程序用了 ${Math.round(line.alive / MB)} MB，超过 ${limitMb} MB，重新启动`); made.stdin.end(); kill(made) }
     }
   }
   // Told to end, it writes what it has and goes; one that does not is ended.
   const kill = made => setTimeout(() => { if (made.exitCode === null && made.signalCode === null) made.kill('SIGKILL') }, 5_000).unref()
-  const watch = setInterval(() => { if (ticking && child && state === 'open' && Date.now() - heard > silentMs) { log('公司程序没有动静了，重新启动'); child.kill('SIGKILL') } }, Math.min(silentMs / 4, 20_000))
+  // Counted in looks, not by the clock: a computer that slept, or whose clock was set, has no silent program. It may also hang
+  // while it opens.
+  const watch = setInterval(() => { if (child && (ticking || state === 'starting') && ++quiet > LOOKS) { quiet = 0; log('公司程序没有动静了，重新启动'); child.kill('SIGKILL') } }, silentMs / LOOKS)
   watch.unref()
 
   function ready(ms = waitMs) {
@@ -138,7 +140,7 @@ export function startCompany({ file, key, host = {}, create, log = () => {}, pro
     /** Under a number of its own where it has none: asked again after a restart, it is not done twice. */
     handle: ({ id = randomUUID(), ...request }) => call('handle', { id, ...request }),
     /** From now on it looks after the company, also after a restart. Whatever was left for it has been handed over before. */
-    async begin() { ticking = true; heard = Date.now(); await call('tick') },
+    async begin() { ticking = true; quiet = 0; await call('tick') },
     changes: request => call('changes', request), snapshot: path => call('snapshot', { path }),
     restore: (path, changes, { signer } = {}) => call('restore', { path, changes, signer }),
     async rekey(next) { await call('rekey', { key: Buffer.from(next).toString('base64url') }); secret.key = Buffer.from(next).toString('base64url') },

@@ -34,7 +34,8 @@ const AGENT_SOURCES = ['linxiq-agent', 'codex', 'claude-code']
 const ASK_MS = 8_000
 /** How long the account's list of computers is waited for: it comes from the Server, which may not answer. */
 const LIST_MS = 4_000
-const LOCAL = new Set(['here', 'note', 'unnote', 'open', 'drop', 'list'])
+/** What a company's computer asks for it where its person may be; with the rest, what linxiq answers without the company. */
+const HOLDER = new Set(['here', 'note', 'unnote']), LOCAL = new Set([...HOLDER, 'open', 'drop', 'list'])
 
 /** The pages, beside the runtime as it is shipped; in a checkout, where the SDK keeps them. */
 export function pagesFile() {
@@ -251,18 +252,17 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     const { op, company } = params ?? {}
     if (!LOCAL.has(op)) return here.call(params, caller, signal)
     if (op === 'list') return { companies: here.list(caller) }
-    if (caller.agent || !caller.person) throw companyError('NOT_ALLOWED', '这件事要在灵栖自己的窗口里操作')
     const own = await me()
-    if (caller.user !== own.user) throw companyError('NOT_ALLOWED', '这台电脑不是你的')
+    if (caller.agent || caller.user !== own.user) throw companyError('NOT_ALLOWED', '这件事要本人来做')
+    if (HOLDER.has(op)) {
+      // Only the computer the company lives on speaks for it, also one that has no window of its own (a rented one).
+      const { place } = await where.get(company)
+      if (caller.identity !== place.device && !(isHere(place) && caller.endpoint === own.endpoint)) throw companyError('NOT_ALLOWED', '公司不在那台电脑上')
+    } else if (!caller.person) throw companyError('NOT_ALLOWED', '这件事要在灵栖自己的窗口里操作')
     switch (op) {
       case 'here': { const idle = pages?.available() && notes ? await pages.idle().catch(() => undefined) : undefined; return { idle: idle?.idle ?? 1e12, locked: idle?.locked ?? true, notes: Boolean(idle) } }
-      case 'note': case 'unnote': {
-        // Only the computer the company lives on speaks for it.
-        const { place } = await where.get(company)
-        if (caller.identity !== place.device && !(isHere(place) && caller.endpoint === own.endpoint)) throw companyError('NOT_ALLOWED', '公司不在那台电脑上')
-        if (op === 'note') await companyNotes?.show(company, String(params.name ?? 'AI 公司').slice(0, 40), params.note); else companyNotes?.take(company, params.id)
-        return {}
-      }
+      case 'note': await companyNotes?.show(company, String(params.name ?? 'AI 公司').slice(0, 40), params.note); return {}
+      case 'unnote': companyNotes?.take(company, params.id); return {}
       case 'open': {
         const key = Buffer.from(String(params.key), 'base64url')
         if (key.length !== 32) throw companyError('INVALID', '公司的钥匙不对')
