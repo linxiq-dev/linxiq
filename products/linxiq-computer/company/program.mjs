@@ -3,7 +3,7 @@
  * memory has a limit and an error in it takes nothing else down. service.js starts it and speaks with it over standard
  * input and output, one JSON a line; its key comes in the first line, never as an argument or in the environment.
  *
- *   in    { id, call: open (host: what its host can do) | handle | tick | changes | snapshot | restore | rekey, params }, { answer: n, result | error }
+ *   in    { id, call: open (host: what its host can do) | handle | tick | changes | snapshot | rekey, params }, { answer: n, result | error }
  *   out   { id, result | error }, { ask: n, name, params } (what the company asks of its host), { change: { seq, kinds } },
  *         { log }, { alive: bytes of memory } with every round of checks
  *
@@ -39,7 +39,6 @@ const calls = {
   tick: round,
   changes: request => company.changes(request),
   snapshot: ({ path }) => company.snapshot(path),
-  restore: ({ path, changes, signer }) => company.restore(path, changes, { signer }),
   rekey: ({ key }) => company.rekey(Buffer.from(key, 'base64url')),
 }
 

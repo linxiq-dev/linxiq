@@ -3,9 +3,10 @@
  * grows too big or no longer answers. What was asked of it meanwhile waits and is asked again under the same number, so a
  * restart loses nothing and does nothing twice.
  *
- *   const company = startCompany({ file, key, host, create? })     the same calls as the core's (design.md 3), plus
+ *   const company = startCompany({ file, key, host, create?, lost? })   the calls home.js makes of a company, plus
  *   company.state    starting | open | broken     company.problem: { code, message } when it cannot be opened
  *   await company.ready()                         open, or throws why it is not
+ *   lost(error)                                   it was open, and after a restart it cannot be opened any more
  */
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -42,9 +43,9 @@ export function companyProgram() {
   return existsSync(shipped) ? shipped : fileURLToPath(new URL('./program.mjs', import.meta.url))
 }
 
-export function startCompany({ file, key, host = {}, create, log = () => {}, program = companyProgram(), limitMb = LIMIT_MB, run = spawn, pauses = AGAIN_MS, waitMs = WAIT_MS, silentMs = SILENT_MS }) {
+export function startCompany({ file, key, host = {}, create, log = () => {}, lost = () => {}, program = companyProgram(), limitMb = LIMIT_MB, run = spawn, pauses = AGAIN_MS, waitMs = WAIT_MS, silentMs = SILENT_MS }) {
   const listeners = new Set(), waiting = new Set(), calls = new Map()
-  let child = null, state = 'starting', problem, closed = false, ticking = false, empty = false, tries = 0, failures = 0, count = 0, quiet = 0, timer, opening = create
+  let child = null, state = 'starting', problem, closed = false, ticking = false, empty = false, tries = 0, failures = 0, count = 0, quiet = 0, timer, opening = create, next, been = false
   const secret = { key: Buffer.from(key).toString('base64url') }
 
   function settle(next, why) { state = next; problem = why; for (const done of [...waiting]) done() }
@@ -82,14 +83,16 @@ export function startCompany({ file, key, host = {}, create, log = () => {}, pro
       opening = undefined; empty = nothing
       // What was written just before the one before this ended may not have been said: which tables, nobody knows.
       for (const listener of listeners) listener({ seq, kinds: [] })
-      settle('open')
+      been = true; settle('open')
       if (ticking) await send('tick')
     }).catch(error => {
       if (error.code === 'AWAY') return
       // The file was made by the try before this one, whose answer got lost.
       if (opening && error.code === 'INVALID' && tries > 1) { opening = undefined; made.kill('SIGKILL'); return }
+      // It ended while the key was being changed, after the file had the new one.
+      if (next && next !== secret.key && error.code === 'BAD_KEY') { secret.key = next; made.stdin.end(); return }
       log(`公司没有打开：${error.message}`)
-      if (FOR_GOOD.includes(error.code)) settle('broken', { code: error.code, message: error.message })
+      if (FOR_GOOD.includes(error.code)) { settle('broken', { code: error.code, message: error.message }); if (been) lost(error) }
       made.stdin.end()
     })
   }
@@ -142,8 +145,17 @@ export function startCompany({ file, key, host = {}, create, log = () => {}, pro
     /** From now on it looks after the company, also after a restart. Whatever was left for it has been handed over before. */
     async begin() { ticking = true; quiet = 0; await call('tick') },
     changes: request => call('changes', request), snapshot: path => call('snapshot', { path }),
-    restore: (path, changes, { signer } = {}) => call('restore', { path, changes, signer }),
-    async rekey(next) { await call('rekey', { key: Buffer.from(next).toString('base64url') }); secret.key = Buffer.from(next).toString('base64url') },
+    /** Once, also when the program ends in the middle of it: then the file says whether it was done. */
+    async rekey(key) {
+      next = Buffer.from(key).toString('base64url')
+      try {
+        while (secret.key !== next) {
+          await ready()
+          if (secret.key !== next) try { await send('rekey', { key: next }); secret.key = next } catch (error) { if (error.code !== 'AWAY' || closed) throw error }
+        }
+        await ready()
+      } finally { next = undefined }
+    },
     on(event, listener) { listeners.add(listener); return () => listeners.delete(listener) },
     async close() {
       if (closed) return

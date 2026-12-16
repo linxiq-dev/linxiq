@@ -5,7 +5,7 @@
  * DPoP proof), and opening an address in the browser (a passkey's page).
  */
 import { connect } from 'node:net'
-import { changeKeys } from './company/backup-keys.js'
+import { changeKeys } from './company/keys.js'
 import { canonical } from './vault.js'
 
 export const GUARD_SOCKET = '/var/run/linxiq-vault-guard.sock'
@@ -114,7 +114,7 @@ export class GuardVault {
     }
     throw fail('Other computers kept writing this vault item; try again', 'VAULT_CONFLICT')
   }
-  /** The keys of an AI company (company/backup-keys.js): the guard gives them to the person, and takes a new one from linxiq. One
+  /** The keys of an AI company (company/keys.js): the guard gives them to the person, and takes a new one from linxiq. One
    *  installed before it knew of companies keeps them like any other item. */
   #older(asked, instead) { return asked.catch(error => { if (error.code !== 'METHOD_NOT_FOUND') throw error; return instead() }) }
   companyKeys(id, confirm) { return this.#older(this.call('company.keys', { id, ...(confirm?.openUrl ? { passkey: true } : { password: confirm?.password }) }), async () => (await this.read(id)).value) }

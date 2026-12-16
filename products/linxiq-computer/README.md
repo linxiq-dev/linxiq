@@ -11,7 +11,7 @@ linxiq connects this computer and explicitly shared local services to its Remote
 | Owner control and record | `control.js` | inside the runtime: control pipe for the tray, `audit.jsonl` |
 | Cards | `cards.js`, `card/` (Rust + WebView2/WKWebView: `linxiq-card`, DivKit Web 33.11.0 in `core/shared/vendor/divkit`, shared with DSH's web conversation) | `show_card`: DivKit cards an Agent puts anywhere on this screen; the person's button goes back to it |
 | Company window, notes, marks | `company/pages.js`, `notes.js`, `pages/` (Rust, tao + wry: `linxiq-pages`, the system's own web control, no port) | `link_note`: a short note (便签) beside the window the person looks at, with buttons or one line of input, and an arrow or circle at what it is about; the company's window. One process, started when there is something to show, gone a minute after the last window |
-| AI companies | `company/` (`index.js` puts it together), `lines.js` | those that live on this computer, each in a program of its own (`service.js`, `program.mjs`); the way to all of the account's (`where.js`), changes kept while one is away (`outbox.js`), the person's signature (`sign.js`) and keys (`keys.js`), notes where the person is (`reminders.js`), Agents here for hosted ones (`hosted.js`), what happens on this computer and may begin work (`events.js`). For people: [docs/ai-team.md](../../docs/ai-team.md). The contract: docs/ai-team/design.md in linxiq-remote |
+| AI companies | `company/` (`index.js` puts it together), `lines.js` | those that live on this computer, each in a program of its own (`service.js`, `program.mjs`); the way to all of the account's (`where.js`), changes kept while one is away (`outbox.js`), backup, recovery and moving (`backup.js`), the person's signature (`sign.js`) and keys (`keys.js`), notes where the person is (`reminders.js`), Agents here for hosted ones (`hosted.js`), what happens on this computer and may begin work (`events.js`). For people: [docs/ai-team.md](../../docs/ai-team.md). The contract: docs/ai-team/design.md in linxiq-remote |
 | Desktop pet | `pet.js`, `pet/` (Rust: `linxiq-pet`; Windows a native layered window, `pet/src/native.rs` + `behavior.rs`; macOS a WKWebView with the page in `pet/page`) | 小糯米 on this screen, off until switched on in the tray; her character frames download on request (`pet/publish.sh`), not in the installers |
 | Remote desktop | `viewer.js`, `view/` (Rust: `linxiq-view`) | a remote computer's screen in a native window (hardware decoding, keyboard and mouse); the computers are listed in the tray |
 | Tray | `tray/` (Rust, Windows and macOS) | open the device window, reconnect to a recent device, pause incoming access, show activity; the desktop HUD on Windows |
@@ -125,8 +125,9 @@ Agent 专用浏览器（`agent-browsers.js`）：灵栖在每台电脑上为 Age
 
 公司的内容、备份怎么做、怎么恢复和搬家都在共享代码里（linxiq-remote `core/sdk/company`、`core/sdk/company-backup`，约定见那边 docs/ai-team/design.md 第 8 节）。这里给它灵栖的手段：
 
-- `backup.js`：这台电脑上有哪几家、各在什么状态；改动传到灵栖服务器和本人选的另一台电脑；替别的电脑存密文备份（设备方法 `link.company`，只给本人的电脑，Agent 一律拒绝）。页面和命令行用同一套函数。
-- `backup-keys.js`：公司钥匙，本机封存一份，保险箱里一份（条目 `company.<编号>`）。Agent 看不到：`link_secrets` 不列也不给。装了保险箱小帮手的 Mac 上，要取出来得本人输账号密码。
+- `here.js`：这台电脑上的几家。每家一个 `home.js`，在不在这里、开不开、用哪把钥匙都听它的，公司的文件也只有它开；开着时由 `service.js` 的一个程序干活。这里管进出的：请求、信、谁是谁。
+- `backup.js`：备份、恢复、搬家给人用的那一面，页面、命令行、本人的别的电脑用同一套函数；替别的电脑存密文备份（设备方法 `link.company`，只给本人的电脑，Agent 一律拒绝）。
+- `keys.js`：公司钥匙，本机封存一份，保险箱里一份（条目 `company.<编号>`）。Agent 看不到：`link_secrets` 不列也不给。装了保险箱小帮手的 Mac 上，要取出来得本人输账号密码。
 - `sign.js`：本人在这台电脑上的签名钥匙，恢复时登记它。
 - `events.js`：外面的事开活。插件的事件走它自己的队列（`plugins/event-router.js` 的接收方 `company:<公司>`），公司收下了才算送到；服务掉线、恢复由 `services.js` 连着看两次后报，只报给本人自己的公司，够不着就随下一次检查再报；听说过掉线的那几家，才会听到恢复。插件的事件在公司不在时封成信存进 `outbox.js`。
 

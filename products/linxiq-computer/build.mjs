@@ -39,7 +39,6 @@ const remote = `
     RpcError, SafeLogger, ServerCredentialStore, serverStorageDirectory, setRefreshProver, decideTransport, installWebSocketFallback,
     TunnelWebSocket, enableDpop, withDpop,
   } from '@local/linxiq-runtime'
-  export { companyMailKey, proveMailKey } from '@local/remote-crypto'
 `
 // Workspace packages from source, so a fresh checkout needs no build of their dist first.
 const workspace = {

@@ -98,6 +98,33 @@ test('a wrong key, a damaged file, a second program: said as they are, not tried
   assert.ok(file)
 })
 
+test('killed while the key is changed, at any moment: changed once, and it opens with the new one alone', async t => {
+  const { start, file, key } = setUp(t, { pauses: [20] }), company = start({ create }); await company.ready(); await company.begin()
+  for (let n = 0; n < 30; n++) await ask(company, 'task.create', { title: `第 ${n} 件`, description: '做'.repeat(200) })
+  let last = key, between = 0
+  for (let at = 0; at < 24; at++) {
+    const next = randomBytes(32), changed = company.rekey(next), { pid } = company; changed.catch(() => {}); await pause(at); process.kill(pid, 'SIGKILL'); await changed
+    // The journal begins with the change of key: once for each.
+    const { changes } = await company.changes({ after: 0, limit: 200 }), { seq } = await company.changes({ limit: 1 }); assert.ok(changes.length <= 3, `${changes.length} lines`); between += company.pid !== pid; assert.ok(seq > 30 + at)
+    last = next
+  }
+  assert.equal(between, 24); assert.equal((await ask(company, 'task.list', { limit: 200 })).tasks.length, 30); await company.close()
+  await assert.rejects(start({ key }).ready(), { code: 'BAD_KEY' }); const again = start({ file, key: last }); await again.ready(); assert.equal((await ask(again, 'company.get')).name, '示例公司')
+})
+
+test('killed after the file has the new key and before that was said: it goes on with the new one', async t => {
+  const { start, file, key } = setUp(t, { pauses: [400] }), company = start({ create }), next = randomBytes(32), { createCompany } = await import('../core/sdk/company/company.js'); await company.ready(); await company.begin()
+  const { pid } = company; process.kill(pid, 'SIGSTOP'); const changed = company.rekey(next); changed.catch(() => {}); process.kill(pid, 'SIGKILL')
+  for (;;) try { const core = await createCompany({ file, key }); await core.rekey(next); await core.close(); break } catch (error) { if (error.code !== 'BUSY') throw error; await pause(5) }
+  await changed; assert.equal((await ask(company, 'company.get')).name, '示例公司'); assert.equal((await company.changes({ after: 0 })).changes.filter(one => one.seq > 1).length, 1, 'changed once')
+})
+
+test('its file breaks while it is open: whoever has it open hears that it cannot be opened any more', async t => {
+  const lost = [], { start, file } = setUp(t), company = start({ create, lost: error => lost.push(error.code) }); await company.ready(); await company.begin(); const { pid } = company
+  process.kill(pid, 'SIGKILL'); for (const end of ['-wal', '-shm']) rmSync(file + end, { force: true }); writeFileSync(file, 'this is no database at all, and long enough to be looked at as one'.repeat(40))
+  await until(() => lost.length, 'told'); assert.deepEqual(lost, ['DAMAGED'])
+})
+
 test('closed: the program ends, and so does one whose linxiq went away', async t => {
   const { start, file, key } = setUp(t), company = start({ create })
   await company.ready(); const { pid } = company
