@@ -64,11 +64,12 @@ import {
   enableDpop, withDpop,
 } from 'linxiq-remote'
 import { ASSIST_CAPABILITY, ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
+import { checkMailKey, companyMailKey, openLetter, proveMailKey, sealLetter } from '@local/remote-crypto'
 import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, grantedTool, peerGrant } from './peer-grant.js'
 import { createConnectors } from './connectors.js'
 import { pluginBridge, userPluginSession } from './plugins/bridge.js'
 import { pluginPeers } from './plugins/peers.js'
-import { createResidents } from './plugins/residents.js'
+import { createResidents, privateFolder } from './plugins/residents.js'
 import { runPluginCli } from './plugins/cli.js'
 import { createPluginsPage } from './plugins/console.js'
 import { localCapabilities } from './computer/capabilities.js'
@@ -84,6 +85,8 @@ import { relaunchPlan, startDetached } from './self-update.js'
 import { createCards } from './cards.js'
 import { createNotes } from './notes.js'
 import { createPages } from './company/pages.js'
+import { createCompanies } from './company/index.js'
+import { reveal } from './view-files.js'
 import { readPeerKind } from './peer-kind.js'
 import { createPet } from './pet.js'
 import { playSpeech } from './speech.js'
@@ -673,7 +676,7 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
     product: 'linxiq',
     appVersion: VERSION,
     desktopAssistance: 1, taskUiVersion: 1,
-    capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', ...(extras.agents ? [RUNS_AGENTS] : [])],
+    capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.company.v1', ...(extras.agents ? [RUNS_AGENTS] : [])],
     machineId: settings.machineId,
     platform: platform(),
     mcp: { protocolVersion: MCP_PROTOCOL_VERSION },
@@ -1916,6 +1919,40 @@ async function start() {
     pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites, permissions: () => accountManage.permissions,
       assist: () => assistHost.page }, log: line => console.warn(line) })
+  // The account's AI companies (company/): those that live on this computer, their window, notes and the person's signature.
+  // What speaks for the person comes from that window and those notes alone: the control pipe only opens it.
+  const companies = createCompanies({
+    home, name: () => settings.name || defaultName(), log: line => console.log(`company: ${line}`), letters: { checkMailKey, companyMailKey, openLetter, proveMailKey, sealLetter },
+    account: () => settings.server && settings.account && !settings.pendingLogout ? { server: settings.server, account: settings.account } : undefined,
+    request: async (method, path, body, { signal, timeoutMs = 30_000 } = {}) => {
+      if (!runtime || !settings.server) throw Object.assign(new Error('灵栖还没连上灵栖服务器'), { code: 'UNAVAILABLE' })
+      const late = AbortSignal.timeout(timeoutMs), response = await fetch(new URL(path, settings.server), { method, signal: signal ? AbortSignal.any([signal, late]) : late,
+        headers: { authorization: `Bearer ${await runtime.hostAccessToken()}`, ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) throw Object.assign(new Error(data.error?.message ?? `HTTP ${response.status}`), { code: data.error?.code ?? `HTTP_${response.status}`, status: response.status, ...(data.error?.details ? { details: data.error.details } : {}) })
+      return data
+    },
+    host: () => {
+      const status = runtime?.hostStatus()
+      if (!status?.endpointId) return undefined
+      const { publicKey, privateKey } = runtime.currentIdentity()
+      return { device: status.deviceId, endpoint: status.endpointId, publicKey, privateKey }
+    },
+    hostKnows: endpoint => runtime?.identities.trustedPeer(endpoint)?.publicKey, refusal: device => vaultDevices.refusal(device),
+    link: async () => {
+      const link = await desktopController(), { identities } = link.runtime
+      return { devices: () => link.listed(), connect: async device => (await link.connect(device)).client, knows: endpoint => identities.trustedPeer(endpoint)?.publicKey,
+        self: async () => { const { deviceId: endpoint, privateKey } = identities.current(); return { endpoint, privateKey } }, post: (path, body) => serverRequest(link, 'POST', path, body) }
+    },
+    keeper: localKeeper({ home }), vault: () => vault(), prepare: folder => privateFolder(folder, { service: SERVICE }), pages, notes,
+    agents: async (device, params, signal) => {
+      const status = runtime?.hostStatus()
+      if (device === hostId || device === status?.deviceId) return control.handle('agentRuntime', params, signal)
+      return askElsewhere(agentsOver(await desktopController(), device), params, signal)
+    },
+    openVault: () => desktopWindow.show('vault'), openUrl: url => openInBrowser(url), reveal: path => reveal(path),
+  })
+  control.companies = { show: to => companies.show(to), count: () => companies.count() }
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
   // window of another computer open here.
@@ -2025,6 +2062,7 @@ async function start() {
     runtime = undefined
     await plugins.disconnect().catch(() => {})
     void residents.sync()
+    if (!stopping) await companies.sync().catch(error => console.warn(`companies: ${error.message}`))
     resetToolPermissions()
     assistHost.stop()
     continuity = undefined
@@ -2038,6 +2076,8 @@ async function start() {
     await previous?.close()
   }
   const assistGrants = new Set()
+  /** Who is behind each connection, for the companies here (link.company). */
+  const companyPeers = new Map()
   async function connectRemote() {
     const groupServers = new Map()
     const flowRuns = new Map()
@@ -2049,9 +2089,9 @@ async function start() {
         if (!grant) result.connectors.push(...await plugins.describe(peer))
         return result
       },
-      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', ...(agentRuntime ? [RUNS_AGENTS] : [])],
+      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', 'link.company.v1', ...(agentRuntime ? [RUNS_AGENTS] : [])],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
-      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
+      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); companyPeers.delete(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
       methods: {
         'link.browserVerification': async (params, peer) => {
           ownerAllows(peer)
@@ -2653,6 +2693,21 @@ async function start() {
             return result
           } catch (error) { throw new RpcError(error.code ?? 'AGENT_FAILED', error.message) }
         },
+        /**
+         * The AI companies here (company/; docs/ai-team/design.md 5 in linxiq-remote): `{ op, company, … }`. Who asks is what the
+         * Server says of the connecting device, once for each connection; only a computer of a person's, and only for its
+         * own window (`as`), may speak for that person.
+         */
+        'link.company': async (params, peer) => {
+          if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接没有 AI 公司的权限')
+          if (!companyPeers.has(peer.connectionId)) companyPeers.set(peer.connectionId, peerKind(peer.deviceId, peer.signal).catch(error => { companyPeers.delete(peer.connectionId); throw error }))
+          const kind = await companyPeers.get(peer.connectionId).catch(() => { throw new RpcError('OFFLINE', '没问到是谁在连，过一会儿再试') })
+          if (!kind.user) throw new RpcError('ELSEWHERE', '灵栖服务器还不支持 AI 公司')
+          try {
+            return await companies.device(params, { user: kind.user, name: kind.name, identity: kind.identity, agent: kind.agent !== false, person: kind.agent === false && kind.person === true && params?.as === 'window',
+              endpoint: peer.deviceId, key: runtime?.identities.trustedPeer(peer.deviceId)?.publicKey }, peer.signal)
+          } catch (error) { throw error instanceof RpcError ? error : new RpcError(error.code ?? 'BROKEN', error.message, error.details) }
+        },
         /** Reload a browser's extension from its files (after linxiq put a new version there): `{ browser }`. */
         'link.reload': async (params, peer) => {
           ownerAllows(peer)
@@ -2707,6 +2762,7 @@ async function start() {
       notices.start()
       checkDeviceContinuity(current)
       void reportSystem(current)
+      void companies.sync().catch(error => console.warn(`companies: ${error.message}`))
     }
     void assistHost.start()
   }
@@ -2791,7 +2847,7 @@ async function start() {
     browsers.close()
     pet.close()
     services?.close()
-    try { await Promise.all([disconnectRemote(), residents.close()]) } finally { clearTimeout(deadline); process.exit(exitCode) }
+    try { await companies.close().catch(() => {}); await Promise.all([disconnectRemote(), residents.close()]) } finally { clearTimeout(deadline); process.exit(exitCode) }
   }
   try { await control.start() } catch (e) {
     if (e.code === 'EADDRINUSE') { console.error('This linxiq home is already running.'); process.exit(73) }

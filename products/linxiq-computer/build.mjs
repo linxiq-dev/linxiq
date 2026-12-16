@@ -123,6 +123,13 @@ await build({
   bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof', logLevel: 'warning', define: { __LINXIQ_VERSION__: JSON.stringify(version) },
   banner: { js: `// linxiq agent keeper (linxiq). Built file; source: products/linxiq-computer/agent-runtime/keeper-main.mjs.` },
 })
+// AI companies on this computer (company/): the program one company runs in, and the pages of their window.
+await build({
+  absWorkingDir: root, entryPoints: [join(here, 'company/program.mjs')], outfile: join(beside, 'company/program.mjs'),
+  bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof', logLevel: 'warning',
+  banner: { js: `// linxiq company (linxiq). Built file; source: products/linxiq-computer/company/program.mjs.` },
+})
+cpSync(join(root, 'core/sdk/company/ui/index.html'), join(beside, 'company/index.html'))
 const codexAcp = dirname(dirname(fileURLToPath(import.meta.resolve('@agentclientprotocol/codex-acp'))))
 rmSync(join(beside, 'adapters'), { recursive: true, force: true })
 mkdirSync(join(beside, 'adapters'), { recursive: true })

@@ -23,7 +23,7 @@ const PIECE = 64 * 1024
 const ACK_EVERY = 1024 * 1024
 
 /** Show `path` in Finder, Explorer or the file manager. */
-function reveal(path) {
+export function reveal(path) {
   const [command, args] = process.platform === 'darwin' ? ['open', ['-R', path]] : process.platform === 'win32' ? ['explorer.exe', [`/select,${path}`]] : ['xdg-open', [dirname(path)]]
   try { desktopSpawn(command, args, { detached: true, stdio: 'ignore', windowsHide: false }).unref() } catch { /* nothing to show it with */ }
 }

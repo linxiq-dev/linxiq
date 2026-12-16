@@ -177,8 +177,9 @@ cp "$root/products/linxiq-computer/computer/driver-deps/package.json" "$root/pro
 (cd "$drivers" && npm ci --ignore-scripts --no-audit --no-fund >/dev/null)
 [ -f "$drivers/node_modules/@trycua/cua-driver/dist/index.js" ] && [ -d "$drivers/node_modules/@trycua/cua-driver-darwin-$arch" ] || { echo 'The Mac desktop driver package is missing' >&2; exit 1; }
 cp -R "$extension" "$resources/browser-extension"
-# Beside the runtime (build.mjs writes them there): an Agent's live preview page and the linxiq skill.
-for part in preview skills; do rm -rf "$resources/$part" && cp -R "$(dirname "$runtime")/$part" "$resources/$part"; done
+# Beside the runtime (build.mjs writes them there): an Agent's live preview page, the linxiq skill, and an AI company's
+# program and pages.
+for part in preview skills company; do rm -rf "$resources/$part" && cp -R "$(dirname "$runtime")/$part" "$resources/$part"; done
 if [ "$mode" = --dmg ]; then
   minimum=$(
     {

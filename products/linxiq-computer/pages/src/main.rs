@@ -19,17 +19,20 @@
 //!           { open: true, id, kind: "point", at: rect, window?, shape: "arrow" | "circle", label?, ms }
 //!                                 window: the one `at` is in; an error when it is covered there or gone
 //!                                 the same id again: the same window with the new content
-//!           { send: true, id, message }       to the page: company's window.linxiq.on(…); a note: { done: text }
+//!           { send: true, id, message }       to the page: company's window.linxiq.receive(message); a note: { done: text }
 //!           { move: true, id, near }          a note beside another window
 //!           { close: true, id }
 //!           { hide: true | false }            marks out of the picture, for a screenshot of linxiq → { hidden }
 //!           { deaf: true | false }            notes take no mouse and no keys, while an Agent's real input is under way → { deaf }
 //!           { find: true, id, near }          which window that is → { found, id, window, pid, app, rect }
+//!           { idle: true, id }                how long nobody has touched mouse or keys, and whether the screen is locked
+//!                                             → { idle: <ms>, locked, id }
 //!   near    { window: <id> } | { name: <part of the app's name or the title> } | { rect } | absent: the window in front
 //!           (a note whose window is not there goes beside the one in front; find says that it is not there)
 //!   stdout  { ready: true }                   the program is up
 //!           { ready: true, id, window?, rect }   the window is up and shows its content
-//!           { from: true, id, message }       company: what the page sent; a note: { button, index, turn? } | { text, turn? }
+//!           { from: true, id, message }       company: what the page sent (window.ipc.postMessage with JSON), but its { ready: true },
+//!                                             from when on it takes messages; a note: { button, index, turn? } | { text, turn? }
 //!           { closed: true, id, by: "person" | "host" | "time" | "moved" }
 //!           { link: true, id, url }           a link of the company's page: for the person's browser
 //!           { error: true, id?, text }
@@ -196,9 +199,6 @@ mod app {
     const IDLE: Duration = Duration::from_secs(60);
     /// What a company's page may do: its own files and inline code, pictures of its own; nothing from the network.
     const RULES: &str = "default-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
-    /// window.linxiq in the company's page: send(message) and on(handler). What comes before the handler is kept for it.
-    const BRIDGE: &str = "(()=>{const kept=[];let heard=null;Object.defineProperty(window,'linxiq',{value:Object.freeze({send:m=>window.ipc.postMessage(JSON.stringify({m})),on:f=>{heard=f;kept.splice(0).forEach(m=>f(m))}})});Object.defineProperty(window,'__linxiqHear',{value:m=>{heard?heard(m):kept.push(m)}});addEventListener('DOMContentLoaded',()=>window.ipc.postMessage('{\"up\":true}'))})()";
-
     pub enum Happened { Line(Value), Bad(String), Page(String, Value), Lost(String), End }
 
     enum Shown { Company(WebView, Window), Layer(system::Layer) }
@@ -229,6 +229,8 @@ mod app {
         let _ = out.flush();
     }
     fn problem(id: &str, text: impl std::fmt::Display) { emit(json!({ "error": true, "id": id, "text": text.to_string() })) }
+    /// The page's own function for what is sent to it.
+    fn heard_by(kind: Kind) -> &'static str { if kind == Kind::Company { "window.linxiq.receive" } else { "hear" } }
     fn call(view: &WebView, function: &str, value: &Value) { let _ = view.evaluate_script(&format!("{function}({value})")); }
 
     struct App { pages: HashMap<String, Page>, context: WebContext, data: Option<PathBuf>, proxy: EventLoopProxy<Happened>, hidden: bool, deaf: bool, changed: Option<Instant>, empty: Instant }
@@ -319,13 +321,17 @@ mod app {
                 let found = wire::named(&line["near"], &windows);
                 return emit(json!({ "found": found.is_some(), "id": id, "window": found.map(|w| w.id), "pid": found.map(|w| w.pid), "app": found.map(|w| &w.app), "rect": found.map(|w| wire::written(&w.rect)) }));
             }
+            if line["idle"] == true {
+                let (idle, locked) = system::idle();
+                return emit(json!({ "idle": idle, "locked": locked, "id": id }));
+            }
             if line["open"] == true {
                 let Some(kind) = wire::kind(&line["kind"]) else { return problem(&id, "unknown kind") };
                 if let Err(text) = self.open(target, &id, kind, line) { self.pages.remove(&id); problem(&id, text) }
             } else if line["send"] == true {
                 let Some(page) = self.pages.get_mut(&id) else { return problem(&id, "not open") };
                 if !page.up { page.waiting.push(line["message"].clone()) }
-                else { call(page.shown.view(), if page.kind == Kind::Company { "__linxiqHear" } else { "hear" }, &line["message"]) }
+                else { call(page.shown.view(), heard_by(page.kind), &line["message"]) }
             } else if line["move"] == true {
                 if let Some(page) = self.pages.get_mut(&id).filter(|p| p.kind == Kind::Note) { page.near = line["near"].clone(); page.placed = false }
                 self.place(&id);
@@ -406,7 +412,6 @@ mod app {
                         None => Response::builder().status(404).body(Cow::from(Vec::new())),
                     }.unwrap_or_default()
                 })
-                .with_initialization_script(BRIDGE)
                 .with_navigation_handler({ let id = id.to_string(); move |url: String| own(&url) || { outside(&id, &url); false } })
                 .with_new_window_req_handler({ let id = id.to_string(); move |url: String, _| { outside(&id, &url); wry::NewWindowResponse::Deny } })
                 .heard(id, &proxy)
@@ -418,21 +423,21 @@ mod app {
             Ok(())
         }
 
-        /// What a page says. Company: { up } | { m: message }; note: { up } | { h } (its height) | { button, index } | { text } | { close } | { drag }.
+        /// What a page says. Company: { ready } once, then whatever it sends; note: { up } | { h } (its height) | { button, index } | { text } | { close } | { drag }.
         fn heard(&mut self, target: &Target, id: &str, message: &Value) {
             let deaf = self.deaf;
             let Some(page) = self.pages.get_mut(id) else { return };
-            if message["up"] == true {
+            if message[if page.kind == Kind::Company { "ready" } else { "up" }] == true {
                 page.up = true;
                 let view = page.shown.view();
                 if page.kind != Kind::Company { call(view, "show", &page.data) }
-                for said in page.waiting.drain(..) { call(view, if page.kind == Kind::Company { "__linxiqHear" } else { "hear" }, &said) }
+                for said in page.waiting.drain(..) { call(view, heard_by(page.kind), &said) }
                 if page.kind == Kind::Note && deaf { call(view, "deaf", &json!(true)) }
                 if page.kind == Kind::Company { emit(self.up(id)) }
                 return;
             }
             match page.kind {
-                Kind::Company => if let Some(said) = message.get("m") { emit(json!({ "from": true, "id": id, "message": said })) },
+                Kind::Company => emit(json!({ "from": true, "id": id, "message": message })),
                 Kind::Point => if message["drawn"] == true {
                     if let Shown::Layer(layer) = &page.shown { if self.hidden { layer.hide(true) } layer.show() }
                     emit(self.up(id));
