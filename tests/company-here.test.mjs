@@ -105,6 +105,10 @@ test('退出登录再登录，这台电脑换了编号：公司还是它的，�
   const { pid } = programOf(desk, id); desk.id = 'desk-4'; c.companies.get(id).wake?.()
   await until('又认了', () => c.companies.get(id).place.device === 'desk-4'); assert.equal((await desk.ask(id, 'company.get')).name, '示例公司'); assert.equal(programOf(desk, id).pid, pid)
   assert.equal((await desk.call('home.computers'))[0].id, 'desk-4')
+  // Moved to another computer, that one knows its names as well: the member there is still called at the same computer.
+  const lab = c.computer('lab'); await lab.start(); for (let after, job = (await lab.call('home.move', { company: id, to: { device: 'lab' } })).job; after !== 'done';) { const now = await lab.call('home.moving', { job, after }); assert.equal(now.error, undefined); after = now.step }
+  lab.asked = []; const { task } = await lab.ask(id, 'task.create', { title: '一', description: '做', to: member.id }); await until('叫的是现在的编号', () => lab.asked.length); assert.ok(lab.asked.every(([device]) => device === 'desk-4'), JSON.stringify(lab.asked.map(([device]) => device))); assert.ok(task)
+  for (let after, job = (await desk.call('home.move', { company: id, to: { device: 'desk-4' } })).job; after !== 'done';) { const now = await desk.call('home.moving', { job, after }); assert.equal(now.error, undefined, JSON.stringify(now)); after = now.step }
   // The same files on a computer while the one that holds the company is still the account's: a copy, not the company.
   c.computer('other'); c.companies.get(id).place.device = 'other'
   await desk.stop(); await desk.start(); await until('不抢', () => stateOf(desk, id).state === 'gone'); assert.equal(c.companies.get(id).place.device, 'other')

@@ -91,7 +91,7 @@ export function createCompaniesHere({ folder, keys, request: ask, server, self, 
     const asked = async (actor, action, params = {}) => { if (!one.service) throw companyError('OFFLINE', '公司程序停了'); return one.service.handle({ actor, action, params }) }
     const parts = one.parts = await hostOf({ id: one.id, get name() { return one.home.name }, folder: one.folder, get epoch() { return one.home.status().epoch }, get owner() { return one.record.owner },
       /** What this computer was called before it was signed out and in again: members here may still be known by it. */
-      get was() { return one.home.was },
+      get was() { return one.home.was }, /** The same of the computers it was moved here from. */ get others() { return one.home.others },
       /** What the host has for the company: how runs go, who is there. */
       tell: (action, params) => asked({ kind: 'host' }, action, params),
       ask: (action, params) => asked({ kind: 'person', user: one.record.owner }, action, params),

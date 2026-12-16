@@ -122,8 +122,9 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   function hostOf(company) {
     const report = ({ run, update }) => company.tell('run.update', { run, ...update }), presence = given => { void company.tell('presence', given).catch(error => log(`在不在线没有记上：${error.message}`)) }
     // Under the names this computer had before, too: what a member's `reach` says was signed, and stays as it is.
-    const all = async () => { const [own, ...rest] = await computers(); return [own, ...company.was.map(id => ({ ...own, id })), ...rest] }
-    const ask = async (device, ...given) => agents(company.was.includes(device) ? (await me()).identity : device, ...given)
+    const before = one => one.here ? company.was : company.others[one.id] ?? []
+    const all = async () => (await computers()).flatMap(one => [one, ...before(one).map(id => ({ ...one, id }))])
+    const ask = async (device, ...given) => agents(company.was.includes(device) ? (await me()).identity : Object.entries(company.others).find(([, ids]) => ids.includes(device))?.[0] ?? device, ...given)
     const of = { file: join(company.folder, 'members.json'), company: () => company.name, report, presence, computers: all, log }
     const employees = createEmployees({ ...of, id: company.id, ask }), online = createOnline({ ...of, file: join(company.folder, 'online.json'), look: company.ask, knows: company.knows, confirm })
     const reminders = createReminders({ company, notice: body => request('POST', '/api/v1/company-notice', body), log,
