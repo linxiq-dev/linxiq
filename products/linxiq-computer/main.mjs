@@ -1965,7 +1965,6 @@ async function start() {
     },
     confirm: step => confirmStep({ kind: 'agent.new', waitMs: 10 * 60_000, ...step }),
     openVault: () => desktopWindow.show('vault'), openUrl: url => openInBrowser(url), reveal: path => reveal(path),
-    confirm: ({ title, details }) => confirmStep({ kind: 'agent.new', title, details }),
   })
   control.companies = { show: to => companies.show(to), count: () => companies.count() }
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
