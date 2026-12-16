@@ -60,6 +60,13 @@ function checkedLimits(given) {
   return Object.keys(limits).length ? { limits } : {}
 }
 
+/** A folder here by its real path; `~` is the person's home. */
+function folderHere(cwd) {
+  if (typeof cwd === 'string' && /^~(?:$|[\\/])/.test(cwd)) cwd = join(homedir(), cwd.slice(1))
+  if (typeof cwd !== 'string' || !isAbsolute(cwd) || !existsSync(cwd) || !statSync(cwd).isDirectory()) throw failure(`Not a folder on this computer: ${cwd}`, 'INVALID')
+  return realpathSync(cwd)
+}
+
 function imageBlocks(paths = []) {
   if (!Array.isArray(paths) || paths.length > 8) throw failure('images: up to 8 file paths', 'INVALID')
   return paths.map(path => {
@@ -153,6 +160,16 @@ export function createKeeper({ home, version, environment, adapter, agents = env
     return [...sessions.values()].find(item => item.link && line.includes(item.link.pid))
   }
 
+  /** A start or a message that an earlier keeper took (the computer was restarted): what became of it. */
+  function done(method, requestId) {
+    if (method !== 'start' && method !== 'send') return undefined
+    for (const session of sessions.values()) {
+      const known = session.record.requests?.find(one => one.id === requestId)
+      if (known) return Promise.resolve({ ...(method === 'send' ? { delivered: 'started' } : {}), session: session.info(), turn: known.turn })
+    }
+    return undefined
+  }
+
   const actions = {
     /** How many Agents run by linxiq stand between the person and whoever asks, and the task it works for: for a request to another computer. */
     async depth({ caller }) { const { depth = 0, ref } = (await commanderOf(caller))?.record ?? {}; return { depth, ...(ref ? { ref } : {}) } },
@@ -165,6 +182,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
     async sessions({ agent, history, cwd }) {
       if (!history) return { sessions: [...sessions.values()].map(session => session.info()).filter(info => !agent || info.agent === agent).sort((a, b) => b.updatedAt - a.updatedAt) }
       const entry = await agentOf(agent)
+      if (cwd !== undefined) cwd = folderHere(cwd)
       const env = await environment()
       const link = await connect({ cwd: cwd ?? home, version, onRequest: () => { throw failure('Not now') },
         ...(entry.adapter ? { command: process.execPath, args: [await adapter(entry.adapter)], env: { ...env, [entry.commandEnv]: entry.command } } : { command: entry.command, args: entry.args, env }) })
@@ -175,13 +193,12 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       } finally { void link.stop() }
     },
 
-    async start({ agent: id, cwd, task, title, access = 'edit', model, effort, resume, images, by, caller, depth: behind, ref, maxMs, maxSteps }) {
+    async start({ agent: id, cwd, task, title, access = 'edit', model, effort, resume, images, by, caller, depth: behind, ref, maxMs, maxSteps, requestId }) {
       const agent = await agentOf(id)
       if (!ACCESS[access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
       if (access === 'folder') sandboxed(agent)
       const limits = checkedLimits({ maxMs, maxSteps })
-      if (typeof cwd === 'string' && /^~(?:$|[\\/])/.test(cwd)) cwd = join(homedir(), cwd.slice(1))
-      if (typeof cwd !== 'string' || !isAbsolute(cwd) || !existsSync(cwd) || !statSync(cwd).isDirectory()) throw failure(`Not a folder on this computer: ${cwd}`, 'INVALID')
+      cwd = folderHere(cwd)
       if (resume && [...sessions.values()].some(item => item.record.nativeId === resume && item.record.state !== 'closed')) throw failure('This conversation is already one of the sessions here: send to it', 'INVALID')
       // Who asks may be an Agent at work here itself, or (asked from another computer) one at work there: `behind`.
       const commander = await commanderOf(caller)
@@ -192,17 +209,23 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       room()
       const blocks = imageBlocks(images)
       const at = now()
-      const session = keep({ id: randomBytes(4).toString('hex'), agent: id, cwd: realpathSync(cwd), access, by, depth, ...(commander ? { parent: commander.id } : {}), createdAt: at, updatedAt: at, state: 'idle',
-        ...(title ? { title: String(title).slice(0, 80) } : {}), ...(reference ? { ref: reference } : {}), ...limits, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(resume ? { nativeId: resume } : {}) }, agent)
-      await session.send(task, { images: blocks })
-      return { session: session.info() }
+      const session = keep({ id: randomBytes(4).toString('hex'), agent: id, cwd, access, by, depth, ...(commander ? { parent: commander.id } : {}), createdAt: at, updatedAt: at, state: 'idle',
+        ...(title ? { title: String(title).slice(0, 80) } : {}), ...(reference ? { ref: reference } : {}), ...limits, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(resume ? { nativeId: resume } : {}),
+        // Known before anything is started: whatever happens now, asked again it is this session.
+        ...(requestId ? { requests: [{ id: requestId, turn: 1 }] } : {}) }, agent)
+      await session.send(task, { images: blocks, request: requestId })
+      return { session: session.info(), turn: 1 }
     },
 
-    async send({ session: id, text, images, queue }) {
-      const session = find(id)
+    /** `ref`, `maxMs`, `maxSteps`: for this turn and those after it, where they differ from those it was started with. */
+    async send({ session: id, text, images, queue, ref, maxMs, maxSteps, requestId }) {
+      const session = find(id), { limits } = checkedLimits({ maxMs, maxSteps })
       if (!session.busy) room()
-      const delivered = await session.send(text, { images: imageBlocks(images), queue: queue === true })
-      return { delivered, session: session.info() }
+      const blocks = imageBlocks(images)
+      if (ref !== undefined) session.record.ref = checkedRef(ref)
+      if (limits) session.record.limits = { ...session.record.limits, ...limits }
+      const delivered = await session.send(text, { images: blocks, queue: queue === true, request: requestId })
+      return { delivered, session: session.info(), ...(delivered === 'started' ? { turn: session.record.turns } : {}) }
     },
 
     /** What happened after `since`, in words; `raw`: the protocol's own messages instead. */
@@ -283,7 +306,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       const { requestId, ...rest } = params
       if (typeof requestId !== 'string') return actions[method](rest, signal)
       if (!requests.has(requestId)) {
-        requests.set(requestId, actions[method](rest, signal))
+        requests.set(requestId, done(method, requestId) ?? actions[method]({ ...rest, requestId }, signal))
         if (requests.size > 500) requests.delete(requests.keys().next().value)
       }
       return requests.get(requestId)
