@@ -496,12 +496,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   /** A computer and the browsers on it (the linxiq extension, through the computer), each a device of its own. */
   function expand(computer) {
     return [computer, ...(computer.online === false ? [] : (computer.describe.browsers ?? []).map(browser => ({
-      deviceId: computer.deviceId, name: `${computer.name}/${browser.name}`, platform: 'browser', online: true, browser: browser.id, computer: computer.name,
+      deviceId: computer.deviceId, name: `${computer.name}/${browser.name}`, ...(computer.ownName ? { ownName: `${computer.ownName}/${browser.name}` } : {}), platform: 'browser', online: true, browser: browser.id, computer: computer.name,
       ...(browser.agent ? { agent: true, profileName: browser.profileName } : {}),
       describe: { product: 'linxiq-browser', appVersion: browser.version, connectors: [{ type: 'browser', connector: browser.connector, tools: browser.tools ?? ['browser'] }] },
     }))), ...(computer.online === false ? [] : (computer.describe.browsersClosed ?? []).map(browser => ({
       // Not running (a profile with the extension, or an Agent browser): the first call starts it (link.browserOpen).
-      deviceId: computer.deviceId, name: `${computer.name}/${browser.name}`, platform: 'browser', online: true, closed: true, browser: browser.id, computer: computer.name,
+      deviceId: computer.deviceId, name: `${computer.name}/${browser.name}`, ...(computer.ownName ? { ownName: `${computer.ownName}/${browser.name}` } : {}), platform: 'browser', online: true, closed: true, browser: browser.id, computer: computer.name,
       ...(browser.agent ? { agent: true, profileName: browser.profileName } : {}),
       describe: { product: 'linxiq-browser', connectors: [{ type: 'browser', connector: `browser:${browser.id}`, tools: ['browser'] }] },
     })))]
@@ -1156,9 +1156,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const brief = source?.describe?.conventions, purpose = brief?.purposes ?? {}
       const text = devices.length
         ? devices.map(device => {
-          const line = `${device.name} (${device.platform}${device.agent ? ', Agent browser: sign-ins of its own' : ''}, ${device.closed ? 'not running: the first call starts it' : device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`
+          const line = `${device.name} (${!device.browser && device.ownName ? `原名 ${device.ownName}, ` : ''}${device.platform}${device.agent ? ', Agent browser: sign-ins of its own' : ''}, ${device.closed ? 'not running: the first call starts it' : device.online ? 'online' : 'offline'}${device.describe.taskUiVersion ? ', task-ui v' + device.describe.taskUiVersion : ''}${device.assistGrant ? `, remote assistance until ${new Date(device.assistGrant.endsAt).toISOString()} (grantId ${device.assistGrant.grantId}; pass device "${device.deviceId}")` : ''}): ${(device.describe.connectors ?? []).map(c => `${c.type}[${c.tools.join(', ')}]`).join(' ')}`
           const system = !device.browser && systemLine(device.describe.system)
-          const uses = purpose[`${device.browser ? 'browser' : 'computer'}:${device.name}`] ?? []
+          const kind = device.browser ? 'browser' : 'computer', uses = purpose[`${kind}:${device.name}`] ?? purpose[`${kind}:${device.ownName}`] ?? []
           // Web services published from this computer (the service workbench): open only signed in to linxiq.
           const published = !device.browser && Array.isArray(device.describe.services) ? device.describe.services : []
           // What its owner has to fix first (problems.js): tell the user, an Agent cannot do it.

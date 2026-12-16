@@ -25,6 +25,7 @@ import { clipJoiner, clipPieces } from './clip-chunks.js'
 import { eachLine } from './lines.js'
 import { createFileTransfer } from './view-files.js'
 import { desktopSession, desktopSpawn } from '../../core/sdk/desktop/spawn.js'
+import { meant } from '../../core/sdk/remote-controller/names.js'
 import { existsSync, appendFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -311,7 +312,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     const cache = link.cache
     const age = cache ? Date.now() - cache.at : Infinity
     if (!Array.isArray(cache?.devices) || age > LISTED_ONLINE_MS) return
-    const found = cache.devices.filter(device => (device.deviceId === nameOrId || device.endpointId === nameOrId || device.name === nameOrId) && eligible(device))
+    const found = meant(cache.devices.filter(eligible), nameOrId)
     if (found.length !== 1 || found[0].online !== true) return
     if (age > 15_000) void link.listed().catch(() => {})
     return found[0]

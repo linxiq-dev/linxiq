@@ -21,6 +21,8 @@ const REQUEST_MS = 25_000
  *  may take half a minute by itself, less often; a piece of a backup may fill a slow line for as long. */
 const ALIVE_MS = 2_000, WAITING_MS = 10_000, HEAVY_MS = 20_000
 const READS = /\.(?:get|list)$/
+/** The link closed under the question: that computer, or linxiq on it, has just started again. */
+const GONE = new Set(['CLIENT_CLOSED', 'TRANSPORT_CLOSED', 'CONNECTION_CLOSED', 'CONNECTION_FAILED'])
 /** The company's own answers, as they come over a link or from the Server; any other error is about the way there. */
 const ANSWERS = new Set(['NOT_ALLOWED', 'NOT_FOUND', 'STALE', 'INVALID', 'TAKEN', 'LIMIT', 'APPROVAL_NEEDED', 'APPROVAL_BAD', 'CLOSED', 'OFFLINE', 'EMPTY', 'BROKEN', 'BUSY_ELSEWHERE', 'BAD_KEY', 'NEWER', 'DAMAGED', 'BUSY', 'LETTER_INVALID', 'LETTER_SENDER_UNKNOWN'])
 
@@ -62,7 +64,8 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
       const client = await connect(device), alive = () => client.rpc('link.alive', {}, undefined, { timeoutMs: 2_500 }).then(() => true, error => error.code === 'METHOD_NOT_FOUND')
       return whileAlive(client.rpc('link.company', params, signal, { timeoutMs }), alive, ['watch', 'online'].includes(params.op) ? WAITING_MS : params.op === 'copy' && params.act !== 'list' ? HEAVY_MS : ALIVE_MS)
     }
-    const twice = ask().catch(error => { if (error.code !== 'CONNECTION_LOST' || signal?.aborted) throw error; drop(device); return ask() })
+    const once = () => ask().catch(error => { throw GONE.has(error.code) ? Object.assign(error, { code: 'CONNECTION_LOST' }) : error })
+    const twice = once().catch(error => { if (error.code !== 'CONNECTION_LOST' || signal?.aborted) throw error; drop(device); return once() })
     try { return await inTime(twice, timeoutMs, companyError('TIMEOUT', 'no answer')) }
     catch (error) { if (error.code === 'TIMEOUT' || error.code === 'CONNECTION_LOST') drop(device); throw error }
   }

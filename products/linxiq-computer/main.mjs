@@ -89,6 +89,7 @@ import { compactPicture } from './images.js'
 import { createPages } from './company/pages.js'
 import { webRequest } from '../../core/sdk/company-backup/files.js'
 import { createCompanies } from './company/index.js'
+import { folderOperation } from './company/folders.js'
 import { reveal } from './view-files.js'
 import { readPeerKind } from './peer-kind.js'
 import { createPet } from './pet.js'
@@ -674,6 +675,9 @@ function browserCallMs(message) {
   const own = Math.max(Number(args.timeoutMs) || 0, Number(args.waitMs) || 0)
   return Math.min(10 * 60_000, Math.max(120_000, own + 30_000))
 }
+
+/** What a browser without any window says of a page it is to open, or of the one it had. */
+const NO_WINDOW = /"error":"(?:Browser windows not allowed|No current window)/
 
 function ownBrowserPages(settings) {
   return { hosts: [...new Set([settings.server, settings.lastServer].flatMap(origin => {
@@ -2005,6 +2009,8 @@ async function start() {
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // The account's AI companies (company/): those that live on this computer, their window, notes and the person's signature.
   // What speaks for the person comes from that window and those notes alone: the control pipe only opens it.
+  // Folders are the person's: on a service install seen through their own session, never as SYSTEM.
+  const asTheirs = createAsThePerson({ service: SERVICE, desktopSession, asPerson, nobody: () => Object.assign(new Error('那台电脑上还没有人登录 Windows，看不到它的文件夹。登录后再选，或者直接写路径'), { code: 'OFFLINE' }) })
   const companies = createCompanies({
     home, name: () => settings.name || defaultName(), log: line => console.log(`company: ${line}`), letters: remoteCrypto,
     account: () => settings.server && settings.account && !settings.pendingLogout ? { server: settings.server, account: settings.account } : undefined,
@@ -2032,7 +2038,8 @@ async function start() {
     },
     confirm: step => confirmStep({ kind: 'agent.new', waitMs: 10 * 60_000, ...step }),
     notify: showNotification, openVault: () => desktopWindow.show('vault'), openUrl: url => openInBrowser(url), reveal: path => reveal(path),
-    plugins: { offers: company => plugins.companyOffers(company) }, services: () => services.published(),
+    plugins: { offers: company => plugins.companyOffers(company) }, services: () => services.published(), 
+    folders: request => asTheirs('folders', request, folderOperation),
   })
   // `linxiq company`: what moves a company or deletes a copy of it, the person allows on the account's page first.
   control.company = params => companies.command(params, { confirmStep, audit: entry => control.audit(entry) })
@@ -2357,7 +2364,13 @@ async function start() {
                   if (!calling || args.action !== 'flow') {
                     const options = { timeoutMs: browserCallMs(message), ...(flowCancel ? { signal } : {}),
                       ...(directVault ? vaultOptions([args]) : {}) }
-                    const reply = await call(options).finally(finishVault)
+                    let reply = await call(options).finally(finishVault)
+                    // An Agent browser whose last window was closed opens none any more: started again, then the page once more.
+                    if (calling && browser?.agent && NO_WINDOW.test(reply?.message?.result?.content?.[0]?.text ?? '') && await agentBrowsers.revive(id).catch(error => { console.warn(`browsers: ${error.message}`); return false })) {
+                      reply = args.action === 'open' ? await call(options, { ...sent, id: `${sent.id}-again`, params: { ...sent.params, _meta: { ...sent.params._meta, 'linxiq.com/requestId': `${sent.params._meta?.['linxiq.com/requestId'] ?? sent.id}-again` } } })
+                        .then(again => ({ ...again, message: { ...again.message, id: message.id } }))
+                        : refused(message, '这个浏览器的窗口都关掉了，已经重新启动。先 open 一个网址再接着做。')
+                    }
                     if (calling && ['open', 'reload', 'back', 'forward'].includes(args.action) && browser?.agent &&
                       signins.has(agentBrowsers.find(id)?.id)) {
                       try {
@@ -3279,7 +3292,7 @@ async function sessionHost() {
   await runSessionHost({
     port, token, role, session: Number(process.env.LINXIQ_SESSION_ID) || null, user,
     folders: role === 'screen' ? {} : { profile: homedir(), desktop: await desktopFolder().catch(() => null) },
-    handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, ssh: sshOperation, download: saveDownload },
+    handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, ssh: sshOperation, download: saveDownload, folders: folderOperation },
     setupHandlers: role === 'screen' ? undefined : ({ notifyPlugin }) => ({ plugins: userPluginSession({ home: personHome(), onNotify: notifyPlugin }) }),
     log: line => console.log(line),
     // The tray, once per session (it refuses a second copy of itself).

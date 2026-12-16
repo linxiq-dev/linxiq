@@ -7,6 +7,8 @@
  *   linxiq → page   { n, result } | { n, error: { code, message, details? } } | { go: '#/c/<company>/…' }
  */
 const ID = 'company'
+/** What the person reads. Words of a program, in English, go into the log instead. */
+const HAN = /\p{Script=Han}/u, said = error => HAN.test(error.message ?? '') ? error.message : '没有做成，再试一次。还是不行的话，把灵栖退出再打开。'
 
 /**
  * @param {{ pages: ReturnType<typeof import('./pages.js').createPages>, file: () => string, where: ReturnType<typeof import('./where.js').createWhere>,
@@ -33,8 +35,8 @@ export function createCompanyWindow({ pages, file, where, sign, home, log = () =
       if (!run) throw Object.assign(new Error('这台电脑上的灵栖还做不了这一步，请更新灵栖'), { code: 'ELSEWHERE' })
       answer({ result: await run(args, stop.signal) ?? null })
     } catch (error) {
-      if (!error.code) log(`公司窗口 ${op}：${error.stack ?? error}`)
-      answer({ error: { code: typeof error.code === 'string' ? error.code : 'INVALID', message: String(error.message ?? error), ...(error.details ? { details: error.details } : {}) } })
+      if (!error.code || !HAN.test(error.message)) log(`公司窗口 ${op}：${error.stack ?? error}`)
+      answer({ error: { code: typeof error.code === 'string' ? error.code : 'INVALID', message: said(error), ...(error.details ? { details: error.details } : {}) } })
     } finally { running.delete(n) }
   }
   const leave = () => { for (const stop of running.values()) stop.abort(); running.clear() }

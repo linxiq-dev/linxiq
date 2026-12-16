@@ -352,6 +352,17 @@ pub fn idle() -> (u64, bool) {
     ((idle.max(0.0) * 1000.0) as u64, locked)
 }
 
+/// What somebody types here stays as typed: macOS would make "--test" a dash and quotes curly, and a command written into
+/// a task no longer runs. These are this program's own settings (WebKit reads them when its first page is made).
+pub fn plain_typing() {
+    let class = AnyClass::get(c"NSUserDefaults").expect("NSUserDefaults");
+    let defaults: *mut AnyObject = unsafe { msg_send![class, standardUserDefaults] };
+    for name in ["WebAutomaticDashSubstitutionEnabled", "WebAutomaticQuoteSubstitutionEnabled", "WebAutomaticSpellingCorrectionEnabled",
+        "NSAutomaticDashSubstitutionEnabled", "NSAutomaticQuoteSubstitutionEnabled", "NSAutomaticSpellingCorrectionEnabled"] {
+        unsafe { let _: () = msg_send![defaults, setBool: false, forKey: &*NSString::from_str(name)]; }
+    }
+}
+
 /// Copy, paste and the like reach a page only through a menu that has them.
 pub fn menu() {
     let main = main_thread();

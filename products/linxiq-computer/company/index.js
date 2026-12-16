@@ -18,6 +18,7 @@ import { serverPort } from '../../../core/sdk/company-backup/files.js'
 import { createKeeping } from './backup.js'
 import { createEmployees } from './employees.js'
 import { createCompanyEvents } from './events.js'
+import { folderOperation } from './folders.js'
 import { createCompaniesHere } from './here.js'
 import { createHost } from './host.js'
 import { createHostedWork } from './hosted.js'
@@ -46,7 +47,7 @@ const HOLDER = new Set(['here', 'note', 'unnote'])
 const WINDOW = new Set(['open', 'drop', 'home.backup', 'home.keepOn', 'home.confirm']), OWN = new Set(['copy', 'look', 'how', 'take'])
 /** Of those on copies kept here, what changes them. */
 const WRITES = new Set(['append', 'drop', 'forget'])
-const LOCAL = new Set([...HOLDER, ...WINDOW, ...OWN, 'list', 'events'])
+const LOCAL = new Set([...HOLDER, ...WINDOW, ...OWN, 'list', 'events', 'folders'])
 
 /** The pages, beside the runtime as it is shipped; in a checkout, where the SDK keeps them. */
 export function pagesFile() {
@@ -66,10 +67,10 @@ export function pagesFile() {
  *   log?: (line: string) => void, program?: string, pause?: number, times?: object }} options
  *   account: signed in now; request: to the Server with this computer's own sign-in (webRequest of files.js); host: this computer as the Server knows it;
  *   hostKnows, knows: the pinned key of a device that came here, of a computer reached from here; link: the controller side;
- *   plugins, services: what happens on this computer (events.js);
+ *   plugins, services: what happens on this computer (events.js); folders: its folders, seen as its person (folders.js);
  *   agents: one request to the Agents on a computer of the account; notify: the system's notification, for what the person has to know
  */
-export function createCompanies({ home, account, name, request, host, hostKnows, refusal, link, keeper, vault, prepare, letters, pages, notes, agents, confirm, notify, openVault, openUrl, reveal, plugins, services, log = () => {}, program, pause, times }) {
+export function createCompanies({ home, account, name, request, host, hostKnows, refusal, link, keeper, vault, prepare, letters, pages, notes, agents, confirm, notify, openVault, openUrl, reveal, plugins, services, folders = folderOperation, log = () => {}, program, pause, times }) {
   const root = join(home, 'companies')
   let prepared
   /** The folder of the companies, nobody's but linxiq's; made before the first thing is written into it. */
@@ -99,11 +100,12 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   async function computers() {
     const own = await me(), asked = link().then(one => one.devices()).then(all => { if (whose === JSON.stringify(account() ?? null)) others = all })
     await inTime(asked, LIST_MS, new Error('no list')).catch(() => {})
-    return [{ id: own.identity, name: name(), online: true, here: true, platform: process.platform },
-      ...others.filter(eligible).map(device => ({ id: device.deviceId, name: device.name, online: device.online === true, platform: device.platform, ...(device.lastSeenAt ? { seenAt: device.lastSeenAt } : {}) }))]
+    const isOwn = device => device.deviceId === own.identity
+    return [{ id: own.identity, name: others.find(isOwn)?.name ?? name(), online: true, here: true, platform: process.platform },
+      ...others.filter(device => eligible(device) && !isOwn(device)).map(device => ({ id: device.deviceId, name: device.name, online: device.online === true, platform: device.platform, ...(device.lastSeenAt ? { seenAt: device.lastSeenAt } : {}) }))]
   }
   /** A line to one that has just started again may be dead and not say so: where.js finds out, and asks once more on a new one. */
-  const rpc = (device, params, ms) => where.over(device, { as: 'window', ...params }, undefined, ms).catch(error => { throw error.code === 'TIMEOUT' ? companyError('OFFLINE', '那台电脑没有回音') : error })
+  const rpc = (device, params, ms) => where.over(device, { as: 'window', ...params }, undefined, ms).catch(error => { throw ['TIMEOUT', 'CONNECTION_LOST'].includes(error.code) ? companyError('OFFLINE', '那台电脑没有回音') : error })
 
   // --- The companies here ----------------------------------------------------------------------------------------------------
 
@@ -234,6 +236,16 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
         : rpc(one.id, { op: 'events', company }, ASK_MS).catch(error => ({ items: [], notes: [['INVALID', 'NOT_FOUND'].includes(error.code) ? `${one.name} 上的灵栖太旧，先更新它` : `${one.name} 没有回音，上面的这次看不到`] }))))
       return { items: found.flatMap(one => one.items), notes: [...found.flatMap(one => one.notes), ...(off.length ? [`${off.map(one => one.name).join('、')} 现在不在线，上面的要等它开机才看得到`] : [])] }
     },
+    /** The folders of one of the person's computers, a level at a time; make: one that shall be there. */
+    async folders({ device: id, path, make }) {
+      const own = await me(), request = { ...(path ? { path: String(path) } : {}), ...(make !== undefined ? { make: String(make) } : {}) }
+      if (!id || id === own.identity) return folders(request)
+      return rpc(String(id), { op: 'folders', ...request }, ASK_MS).catch(error => {
+        if (UNREACHED.includes(error.code) || /OFFLINE|^CONNECTION_/.test(error.code)) throw companyError('OFFLINE', '那台电脑不在线，看不到它的文件夹。等它开机再选，或者直接写路径')
+        // What its own linxiq says of a folder (folders.js) stands; what an older one says of the question does not.
+        throw error.code === 'METHOD_NOT_FOUND' || error.code === 'INVALID' && !/^(?:这不是|这里已经|没建成)/.test(error.message) ? companyError('ELSEWHERE', '那台电脑上的灵栖太旧，看不到它的文件夹。先更新它，或者直接写路径') : error
+      })
+    },
     open: ({ plan }) => begin(plan),
     /**
      * How its backup stands, from where the company is; away: that cannot be asked now; rescue: it can be brought back here from
@@ -335,6 +347,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
       if (!holds(await where.get(company)) && !holds(await where.list({ fresh: true }).then(() => where.get(company)))) throw companyError('NOT_ALLOWED', '公司不在那台电脑上')
     } else if (!caller.person && !['copy', 'look', 'how'].includes(op)) throw companyError('NOT_ALLOWED', '这件事要在灵栖自己的窗口里操作')
     if (OWN.has(op)) return keeping.fromComputer(params)
+    if (op === 'folders') return folders({ path: params.path, make: params.make })
     switch (op) {
       case 'here': { const idle = pages?.available() && notes ? await pages.idle().catch(() => undefined) : undefined; return { idle: idle?.idle ?? 1e12, locked: idle?.locked ?? true, notes: Boolean(idle) } }
       case 'note': await companyNotes?.show(company, String(params.name ?? 'AI 公司').slice(0, 40), params.note); return {}

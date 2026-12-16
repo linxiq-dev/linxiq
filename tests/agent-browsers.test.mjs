@@ -261,3 +261,27 @@ test('the processes of one Agent browser end: those of its data folder only', as
   assert.match(commands[0][1], /\[regex\]::Escape\('C:\\Users\\Alex\\AppData\\Local\\linxiq\\agent-browsers\\agent-1'\)/)
   assert.ok(commands[0][1].includes('(?:\\s|$)'))
 })
+
+test('an Agent browser left running without a window is started again, once for all who wait, with what it had', async t => {
+  const { agents, running, launched } = setup(t), made = agents.create({ name: '工作' }), killed = []
+  agents.kill = async data => { killed.push(data); running.delete(made.browser) }
+  assert.equal(await agents.revive(made.id), false, 'one that does not run is simply opened')
+  await agents.open(made.id)
+  const before = launched.length
+  assert.deepEqual(await Promise.all([agents.revive(made.id), agents.revive(made.id)]), [true, true])
+  assert.equal(killed.length, 1); assert.equal(launched.length, before + 1)
+  assert.equal(launched.at(-1).args.find(arg => arg.startsWith('--user-data-dir=')), launched[before - 1].args.find(arg => arg.startsWith('--user-data-dir=')))
+  assert.equal(agents.find(made.id).running, true)
+  assert.ok(!launched.at(-1).args.includes('--no-startup-window'), 'with a window, which keeps it going')
+  // One that does not go away is left alone.
+  agents.kill = async () => {}
+  assert.equal(await agents.revive(made.id), false)
+})
+
+test('an Agent browser that does not stay without a window is started with one', async t => {
+  const { agents, running, launched } = setup(t), made = agents.create({ name: '工作' }), waits = []
+  agents.waitFor = async (id, ms) => { waits.push(ms); const there = !launched.at(-1).args.includes('--no-startup-window'); if (there) running.add(id); return there }
+  assert.deepEqual(await agents.open(made.id), { opened: true, connected: true, browser: made.browser })
+  assert.deepEqual(launched.slice(-2).map(({ args }) => args.includes('--no-startup-window')), [true, false])
+  assert.equal(waits.length, 2)
+})
