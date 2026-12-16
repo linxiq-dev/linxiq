@@ -35,11 +35,12 @@ export function createSigner({ file, seal, unseal, label }) {
     async signer() { return { kind: 'device', publicKey: (await pair()).publicKey, label: String(label()).slice(0, 60) || '灵栖' } },
     /**
      * Signs what the person has just read. `signers`: the company's (company.get). Refuses where the text shown is not the
-     * one the payload is about, and where this computer is not registered.
+     * one the payload is about, where it is for another company than the one the person is looking at, and where this
+     * computer is not registered.
      */
-    async sign({ payload, shown }, signers) {
+    async sign({ company, payload, shown }, signers) {
       const { publicKey, privateKey } = await pair()
-      if (!payload || payload.shown !== sha256(String(shown ?? '')).toString('hex')) throw companyError('APPROVAL_BAD', '看到的内容和要签的不一样，没有签')
+      if (!payload || company !== undefined && payload.company !== company || payload.shown !== sha256(String(shown ?? '')).toString('hex')) throw companyError('APPROVAL_BAD', '看到的内容和要签的不一样，没有签')
       const mine = signers.find(one => one.kind === 'device' && one.publicKey === publicKey && one.state === 'active')
       if (!mine) throw companyError('NO_SIGNER', '这台电脑还没登记，不能替你签名。先在公司设置里登记它')
       return { payload, signer: mine.id, sig: sign(null, Buffer.from(canonical(payload)), privateKey).toString('base64url') }

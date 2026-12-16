@@ -92,6 +92,7 @@ import { createPet } from './pet.js'
 import { playSpeech } from './speech.js'
 import { serveLocalMcp } from './local-mcp.js'
 import { askOver, askPlugin, callDevice, sayingWhy } from './link-lost.js'
+import { eachLine } from './lines.js'
 import { whereToTurnOn } from './where-to.js'
 import { fetchFile, sendFile } from './file-copy.js'
 import { OwnerControl, controlPath } from './control.js'
@@ -334,8 +335,7 @@ function requestControl(method, params, at = home, timeoutMs) {
     socket.once('error', error => ['ENOENT', 'ECONNREFUSED'].includes(error.code) ? resolve(null) : reject(error))
     socket.once('close', () => resolve(null))
     socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
-    // The socket's error settles the promise above; readline re-emits it and must not throw.
-    createInterface({ input: socket }).on('error', () => {}).once('line', line => {
+    eachLine(socket, line => {
       socket.destroy()
       try {
         const reply = JSON.parse(line)
@@ -364,7 +364,7 @@ function pipeCall(method, params, signal, at = baseHome) {
     // It went after the request was written: it may have been passed on (link-lost.js).
     socket.once('close', () => finish(Object.assign(new Error('linxiq on this computer closed the request'), { code: 'LINXIQ_HERE_GONE', sent: true })))
     socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
-    createInterface({ input: socket }).on('error', () => {}).once('line', line => {
+    eachLine(socket, line => {
       try {
         const reply = JSON.parse(line)
         finish(reply.error ? controlError(reply) : null, reply.result)
@@ -387,7 +387,7 @@ function pipeWatch(method, params, onEvent, onGone = () => {}, at = baseHome) {
       ? Object.assign(new Error('linxiq on this computer is not running'), { code: 'LINXIQ_HERE_GONE' }) : error))
     socket.once('close', () => settled ? stopped || onGone() : failEarly(Object.assign(new Error('linxiq on this computer closed the watch stream'), { code: 'LINXIQ_HERE_GONE' })))
     socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
-    createInterface({ input: socket, crlfDelay: Infinity }).on('error', () => {}).on('line', line => {
+    eachLine(socket, line => {
       let msg
       try { msg = JSON.parse(line) } catch { return }
       if (!settled) {
@@ -3924,7 +3924,7 @@ else if (command === 'control') {
   const socket = connectSocket(announcedPipe(home))
   socket.on('error', error => fail(`The runtime is not running (${error.code ?? error.message})`))
   socket.write(JSON.stringify({ id: 1, method: request[0], params: request[1] }) + '\n')
-  createInterface({ input: socket }).once('line', line => { const reply = JSON.parse(line); console.log(JSON.stringify(reply.result ?? { error: reply.error }, null, 2)); process.exit(reply.error ? 1 : 0) })
+  eachLine(socket, line => { const reply = JSON.parse(line); console.log(JSON.stringify(reply.result ?? { error: reply.error }, null, 2)); process.exit(reply.error ? 1 : 0) })
 }
 else if (command === 'connect') await connect()
 // Remote assistance through the running linxiq: `assist` shows this computer's device code; `assist <code> [password]`

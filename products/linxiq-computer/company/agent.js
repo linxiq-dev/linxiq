@@ -10,7 +10,7 @@ import { createOutbox, UNREACHED } from './outbox.js'
 import { companyError } from './service.js'
 import { createWhere } from './where.js'
 
-const NOWHERE = { has: () => false, list: () => [], call: async () => { throw companyError('OFFLINE', '公司不在这台电脑上') } }
+const NOWHERE = { has: () => false, runs: () => false, list: () => [], call: async () => { throw companyError('OFFLINE', '公司不在这台电脑上') } }
 const WAIT_MS = 40_000, AWAY_MS = 10_000
 const pause = (ms, signal) => new Promise(resolve => { const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve() }, timer = setTimeout(done, ms); if (signal?.aborted) done(); else signal?.addEventListener('abort', done, { once: true }) })
 /** company-work.js does not say a report again that can never be taken. */
@@ -26,7 +26,7 @@ export function createAgentCompanies({ home, server, connect, self, letters, box
   const where = createWhere({ file: () => join(home, 'companies.json'), here: NOWHERE, server, me: async () => ({}), isHere: () => false, connect, outbox: () => outbox, log })
   const outbox = !box ? { count: () => 0, flush: async () => {}, put: async () => { throw companyError('OFFLINE', '公司现在够不着') } }
     : createOutbox({ file: join(home, 'company-outbox.json'), letters, self, log,
-      async place(id) { const { place, epoch, mail } = await where.get(id); return { epoch, mail, identityKey: (await self()).knows(place.endpoint) ?? place.identityKey } },
+      async place(id) { const { place, epoch, mail } = await where.get(id); return { epoch, mail, identityKey: (await self()).knows(place.endpoint) } },
       post: (id, letter) => server('POST', `/api/v1/company-mail/${id}`, letter), deliver: (id, letter) => where.send(id, 'letter', letter),
       settled({ company }, error) { if (error) log(`先前存下的一件事，公司 ${company} 没有收：${error.message}`) } })
   const send = async (id, op, body, signal) => {

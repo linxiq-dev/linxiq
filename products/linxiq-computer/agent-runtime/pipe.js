@@ -7,7 +7,7 @@ import { chmodSync, rmSync } from 'node:fs'
 import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createInterface } from 'node:readline'
+import { eachLine } from '../lines.js'
 
 const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 16)
 /** Where it is: a named pipe on Windows, else a socket in its folder (in the temporary one where that name would be too long). */
@@ -31,7 +31,7 @@ export function askPipe(path, method, params = {}, signal) {
     socket.once('error', gone)
     socket.once('close', gone)
     socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
-    createInterface({ input: socket }).on('error', () => {}).once('line', line => {
+    eachLine(socket, line => {
       let reply
       try { reply = JSON.parse(line) } catch { return gone() }
       if (reply.error) finish(reject, Object.assign(new Error(reply.error), { code: reply.code }))
@@ -55,7 +55,7 @@ export async function servePipe(path, handle) {
     const closed = new AbortController()
     socket.on('error', () => {})
     socket.once('close', () => closed.abort())
-    createInterface({ input: socket, crlfDelay: Infinity }).on('error', () => {}).on('line', async line => {
+    eachLine(socket, async line => {
       let request
       try { request = JSON.parse(line) } catch { return }
       const answer = value => { if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, ...value }) + '\n') }

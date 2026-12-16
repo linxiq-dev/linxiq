@@ -10,8 +10,8 @@
  * Every 20 seconds it looks after the company by itself (tick), from the first tick it is told on. It ends when its input
  * does: without linxiq there is nobody to do things through.
  */
-import { createInterface } from 'node:readline'
 import { createCompany } from '../../../core/sdk/company/company.js'
+import { eachLine } from '../lines.js'
 
 const TICK_MS = 20_000
 const write = line => process.stdout.write(`${JSON.stringify(line)}\n`)
@@ -33,7 +33,7 @@ const calls = {
     company = await createCompany({ file, key: Buffer.from(key, 'base64url'), ...(create ? { create } : {}), log: line => write({ log: line }),
       host: Object.fromEntries(host.map(name => [name, params => ask(name, params)])) })
     company.on('change', change => write({ change }))
-    return { id: company.id, empty: company.empty }
+    return { id: company.id, empty: company.empty, seq: (await company.changes({ limit: 1 })).seq }
   },
   handle: request => company.handle(request),
   tick: round,
@@ -43,7 +43,7 @@ const calls = {
   rekey: ({ key }) => company.rekey(Buffer.from(key, 'base64url')),
 }
 
-createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', async text => {
+eachLine(process.stdin, async text => {
   const line = JSON.parse(text)
   if (line.answer !== undefined) {
     const one = asked.get(line.answer)
@@ -52,4 +52,4 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', async 
     return
   }
   try { write({ id: line.id, result: await calls[line.call](line.params) ?? null }) } catch (error) { write({ id: line.id, error: said(error) }) }
-}).on('close', async () => { clearTimeout(timer); try { await company?.close() } finally { process.exit(0) } })
+}, async () => { clearTimeout(timer); try { await company?.close() } finally { process.exit(0) } })

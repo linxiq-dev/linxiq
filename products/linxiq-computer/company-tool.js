@@ -44,7 +44,7 @@ export const ONLINE_TOOL = {
 const WITH_RUN = new Set(['task.result', 'task.progress', 'task.submit', 'task.split', 'task.block', 'task.ask', 'task.fail', 'external.begin', 'external.end'])
 const ENDS = new Set(['task.result', 'task.submit', 'task.split', 'task.block', 'task.ask', 'task.fail'])
 const READS = /\.(?:get|list)$/
-const UNREACHED = new Set(['OFFLINE', 'CLOSED', 'AWAY', 'BROKEN'])
+const UNREACHED = new Set(['OFFLINE', 'AWAY', 'BROKEN'])
 const text = (value, isError = false) => ({ content: [{ type: 'text', text: value }], ...(isError ? { isError: true } : {}) })
 const failure = (code, message) => Object.assign(new Error(message), { code })
 
