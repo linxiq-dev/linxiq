@@ -54,6 +54,11 @@ const checkedRef = value => {
   if (typeof value !== 'string' || !value.trim() || value.trim().length > MAX_REF || /[\u0000-\u001f\u007f]/.test(value)) throw failure(`ref: 1–${MAX_REF} characters on one line`, 'INVALID')
   return value.trim()
 }
+/** The run of a company a session works for. */
+const checkedWork = ({ company, run } = {}) => {
+  if (typeof company !== 'string' || typeof run !== 'string' || company.length > 100 || !/^[\w-]{1,60}\.[\w-]{1,100}$/.test(run)) throw failure('work: { company, run }', 'INVALID')
+  return { company, run }
+}
 function checkedLimits(given) {
   const limits = Object.fromEntries(Object.keys(LIMITS).filter(name => given[name] !== undefined).map(name => [name, given[name]]))
   for (const [name, value] of Object.entries(limits)) if (!Number.isInteger(value) || value < 1 || value > LIMITS[name]) throw failure(`${name}: a whole number from 1 to ${LIMITS[name]}`, 'INVALID')
@@ -171,8 +176,11 @@ export function createKeeper({ home, version, environment, adapter, agents = env
   }
 
   const actions = {
-    /** How many Agents run by linxiq stand between the person and whoever asks, and the task it works for: for a request to another computer. */
-    async depth({ caller }) { const { depth = 0, ref } = (await commanderOf(caller))?.record ?? {}; return { depth, ...(ref ? { ref } : {}) } },
+    /**
+     * How many Agents run by linxiq stand between the person and whoever asks, and the task it works for: for a request to
+     * another computer. `work`: the run of an AI company it was started for, so that its tools act for that (company-tool.js).
+     */
+    async depth({ caller }) { const { depth = 0, ref, work } = (await commanderOf(caller))?.record ?? {}; return { depth, ...(ref ? { ref } : {}), ...(work ? { work } : {}) } },
 
     async agents() {
       return { agents: (await known()).map(agent => ({ id: agent.id, name: agent.name, ...(keepsToFolder(agent, platform) ? { folder: true } : {}) })), access: Object.entries(ACCESS).map(([id, { name }]) => ({ id, name })) }
@@ -193,7 +201,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       } finally { void link.stop() }
     },
 
-    async start({ agent: id, cwd, task, title, access = 'edit', model, effort, resume, images, by, caller, depth: behind, ref, maxMs, maxSteps, requestId }) {
+    async start({ agent: id, cwd, task, title, access = 'edit', model, effort, resume, images, by, caller, depth: behind, ref, maxMs, maxSteps, work, requestId }) {
       const agent = await agentOf(id)
       if (!ACCESS[access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
       if (access === 'folder') sandboxed(agent)
@@ -210,19 +218,20 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       const blocks = imageBlocks(images)
       const at = now()
       const session = keep({ id: randomBytes(4).toString('hex'), agent: id, cwd, access, by, depth, ...(commander ? { parent: commander.id } : {}), createdAt: at, updatedAt: at, state: 'idle',
-        ...(title ? { title: String(title).slice(0, 80) } : {}), ...(reference ? { ref: reference } : {}), ...limits, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(resume ? { nativeId: resume } : {}),
+        ...(title ? { title: String(title).slice(0, 80) } : {}), ...(reference ? { ref: reference } : {}), ...limits, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(resume ? { nativeId: resume } : {}), ...(work ? { work: checkedWork(work) } : {}),
         // Known before anything is started: whatever happens now, asked again it is this session.
         ...(requestId ? { requests: [{ id: requestId, turn: 1 }] } : {}) }, agent)
       await session.send(task, { images: blocks, request: requestId })
       return { session: session.info(), turn: 1 }
     },
 
-    /** `ref`, `maxMs`, `maxSteps`: for this turn and those after it, where they differ from those it was started with. */
-    async send({ session: id, text, images, queue, ref, maxMs, maxSteps, requestId }) {
+    /** `ref`, `maxMs`, `maxSteps`, `work`: for this turn and those after it, where they differ from those it was started with. */
+    async send({ session: id, text, images, queue, ref, maxMs, maxSteps, work, requestId }) {
       const session = find(id), { limits } = checkedLimits({ maxMs, maxSteps })
       if (!session.busy) room()
       const blocks = imageBlocks(images)
       if (ref !== undefined) session.record.ref = checkedRef(ref)
+      if (work) session.record.work = checkedWork(work)
       if (limits) session.record.limits = { ...session.record.limits, ...limits }
       const delivered = await session.send(text, { images: blocks, queue: queue === true, request: requestId })
       return { delivered, session: session.info(), ...(delivered === 'started' ? { turn: session.record.turns } : {}) }

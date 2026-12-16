@@ -101,7 +101,9 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
     const parts = one.parts = await hostOf({ id: one.id, get name() { return one.name }, folder: one.folder, get epoch() { return one.record.epoch }, get owner() { return one.record.owner },
       /** What the host has for the company: how runs go, who is there. */
       tell: (action, params) => one.service.handle({ actor: { kind: 'host' }, action, params }),
-      ask: (user, action, params) => one.service.handle({ actor: { kind: 'person', user }, action, params }) })
+      ask: (user, action, params) => one.service.handle({ actor: { kind: 'person', user }, action, params }),
+      /** Throws where the key is not that run's. */
+      knows: (run, key) => one.service.handle({ actor: { kind: 'run', run, key }, action: 'company.get', params: {} }) })
     if (signal.aborted) return
     const service = one.service = startCompany({ file: join(one.folder, 'company.db'), key, host: parts.host, ...(create ? { create } : {}), ...(program ? { program } : {}), log: line => log(`公司“${one.name ?? one.id}”：${line}`) })
     service.on('change', ({ seq, kinds }) => {
@@ -208,6 +210,7 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
   async function request(one, { id, action, params = {}, approval, run, as }, caller) {
     here(one)
     const actor = actorOf(one, { run, as }, caller)
+    if (caller.agent) one.parts.seen?.(caller)
     try { return await one.service.handle({ actor, action, params, ...(id ? { id } : {}), ...(approval ? { approval } : {}) }) }
     catch (error) { if (error.code === 'CLOSED' && one.state !== 'open') throw companyError('OFFLINE', '公司程序停了'); throw error }
   }
@@ -241,6 +244,15 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
           here(one)
           if (!one.parts[op]) throw companyError('INVALID', '这台电脑上的灵栖还不能让 Agent 上线等活，请更新灵栖')
           return one.parts[op](caller, params, signal)
+        // Somebody's Agent is to go on in another program of it, although the first one is at work (online.js).
+        case 'takeOver': {
+          here(one)
+          const [{ me }, { members }] = await Promise.all(['company.get', 'members.list'].map(action => request(one, { action }, caller))), member = members.find(other => other.id === params.member)
+          if (member?.reach?.by !== 'online') throw companyError('NOT_FOUND', '没有这个自己上线的 Agent')
+          if (!caller.person || !['owner', 'admin'].includes(me.access) && member.keeper !== me.member) throw companyError('NOT_ALLOWED', '只有负责它的人和管理员能点接管')
+          one.parts.allowTakeOver(member.reach.identity)
+          return {}
+        }
         default: throw companyError('INVALID', `不认识 ${String(op).slice(0, 40)}`)
       }
     },
