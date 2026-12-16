@@ -103,8 +103,15 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
 
   const here = createCompaniesHere({ folder, keys, request, server, letters, knownKey: hostKnows, refusal, hostOf, log, program, pause, times,
     self: async () => { const { endpoint, privateKey } = host() ?? (() => { throw companyError('OFFLINE', '灵栖还在连接') })(); return { device: (await me()).identity, endpoint, privateKey } },
-    peers: one => keeping.peers(one), signer: async () => ({ user: (await me()).user, ...await signing().signer() }), dropped: one => keeping.dropped(one), onState: id => { where.stale(); keeping.heard(id) },
+    peers: one => keeping.peers(one), signer: async () => ({ user: (await me()).user, ...await signing().signer() }), dropped: one => keeping.dropped(one), onState: id => { if (changed(id)) where.stale(); keeping.heard(id) },
     webLetter: (company, item, body) => web.letter(company, item, body), onChange: (company, kinds) => { if (!kinds.length || kinds.some(kind => kind === 'signers' || kind === 'members')) void web.changed(company).catch(error => log(`网页：${error.message}`)) } })
+  /** Whether a company came or went, not only how far its backup is. */
+  const stood = new Map()
+  function changed(id) {
+    const { state, epoch, open } = here.homes().find(one => one.id === id)?.home.status() ?? {}, now = JSON.stringify([state, epoch, open]), before = stood.get(id)
+    stood.set(id, now)
+    return now !== before
+  }
   // Pages in browsers, over the Server: their person is known by their passkey alone, and gets no further than a window here.
   const web = createWebPeers({ crypto: letters, identity: host, origin: () => { const at = account()?.server; return at && new URL(at).origin }, log,
     mailKey: async company => here.runs(company) ? letters.companyMailKey((await keys.list(company))[0]) : undefined,
@@ -218,7 +225,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     /** Copies also on another computer, or (null) only at the Server. */
     keepOn: async ({ company, device: to = null }) => atHome(await about(company), 'home.keepOn', { device: to }),
     restore: ({ company, password }) => keeping.beginRestore(company, password),
-    move: ({ company, to, password }) => keeping.beginMove(company, to, password),
+    move: async ({ company, to, password }) => keeping.beginMove(company, (await about(company)).place, to, password),
     moving: (args, signal) => keeping.moving(args, signal),
     /** The person has looked: what it left behind may go, also what this computer has and no other place. */
     async dropOld({ company }) {

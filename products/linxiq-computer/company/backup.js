@@ -10,7 +10,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { basename, join } from 'node:path'
-import { createCopies, problem } from '../../../core/sdk/company-backup/files.js'
+import { createCopies, plain, problem } from '../../../core/sdk/company-backup/files.js'
 import { UUID } from './here.js'
 import { inTime } from './service.js'
 
@@ -30,7 +30,9 @@ const pause = ms => new Promise(done => setTimeout(done, ms).unref?.())
  *   folder: of the account's companies; computers: the person's own ones with linxiq; ask: link.company on one of them; open: a
  *   new company (index.js)
  */
-export function createKeeping({ home, folder, here, keys, server, isHere, computers, ask, name, open, notify = () => {}, log = () => {} }) {
+export function createKeeping({ home, folder, here, keys, server, isHere, computers, ask: rpc, name, open, notify = () => {}, log = () => {} }) {
+  /** What a link says of itself is not for a person to read. */
+  const ask = (device, params) => rpc(device, params).catch(error => { throw Object.assign(new Error(plain(error)), { code: error.code }) })
   const told = new Map()
   /** What takes minutes and the page watches: job → { company, step?, checked?, error?, done? }; and whoever waits for news of it. */
   const jobs = new Map(), waiting = new Set()
@@ -110,7 +112,8 @@ export function createKeeping({ home, folder, here, keys, server, isHere, comput
   /** Another computer of the person, where it is, hands it over: this one takes it, in its own time. */
   async function take(company) {
     if (!(await keys.state()).ready) throw problem('VAULT_LOCKED', `${name()} 上的保险箱没打开，公司的钥匙在里面。先在那台电脑上打开`)
-    if (keys.guarded()) throw problem('VAULT_CONFIRM', `${name()} 上的保险箱由小帮手保管，要本人在那台电脑上选“搬到这里”`)
+    // From our hosting it comes with its key.
+    if (keys.guarded() && !(await server.get(company)).place.hosted) throw problem('VAULT_CONFIRM', `${name()} 上的保险箱由小帮手保管，要本人在那台电脑上选“搬到这里”`)
     const it = await here.home(company)
     if (!['none', 'gone', 'left'].includes(it.status().state)) throw problem('ALREADY_HERE', '那台电脑上正在办这家公司的事')
     void it.take().catch(error => { log(`没有搬过来：${error.message}`); notify('灵栖：公司没有搬过来', error.message) })
@@ -212,7 +215,7 @@ export function createKeeping({ home, folder, here, keys, server, isHere, comput
     void run(step => { if (step && step !== one.step) { one.step = step; news() } }).then(result => { one.checked = result?.text }, error => { one.error = { code: error.code ?? 'FAILED', message: error.message } }).finally(() => { one.done = true; news() })
     return { job }
   }
-  const typedBy = password => { if (!password && keys.guarded()) throw problem('PASSWORD_NEEDED', '公司的钥匙在保险箱里，由小帮手保管。输入灵栖密码，取出来才能接着开'); return password ? { password: String(password) } : undefined }
+  const typedBy = password => { if (!password) throw problem('PASSWORD_NEEDED', '公司的钥匙在保险箱里，由小帮手保管。输入灵栖密码，取出来才能接着开'); return password ? { password: String(password) } : undefined }
 
   return {
     peers, heard, fromComputer, status, find, backup, keepOn, confirm, restore, move,
@@ -222,8 +225,9 @@ export function createKeeping({ home, folder, here, keys, server, isHere, comput
       for (const { id: device, name: where } of to) await ask(device, { op: 'copy', act: 'forget', company: id }).catch(error => log(`${where} 上的备份没删掉：${error.message}`))
       copies().remove(id)
     },
-    beginMove: (company, to, password) => { const typed = to.device && isHere(to) ? typedBy(password) : undefined; return begin(company, onStep => move(company, to, { confirm: typed, onStep })) },
-    beginRestore: (company, password) => { const typed = typedBy(password); return begin(company, async () => { const { report, trouble } = await restore(company, { confirm: typed }); return report ?? { text: trouble?.message } }) },
+    /** from: where it is. Its key comes out of the vault only for this computer, and with our hosting it comes along. */
+    beginMove: (company, from, to, password) => { const typed = isHere(to) && !from.hosted && keys.guarded() ? typedBy(password) : undefined; return begin(company, onStep => move(company, to, { confirm: typed, onStep })) },
+    beginRestore: (company, password) => { const typed = keys.guarded() ? typedBy(password) : undefined; return begin(company, async () => { const { report, trouble } = await restore(company, { confirm: typed }); return report ?? { text: trouble?.message } }) },
     /** → { step: stop | pack | send | check | done, checked?, error? }; waits while it is still `after`, at most 25 seconds. */
     async moving({ job, after }, signal) {
       const one = jobs.get(job)
@@ -238,7 +242,7 @@ export function createKeeping({ home, folder, here, keys, server, isHere, comput
      * another place, or deletes a copy, is the person's, asked on the account (confirmStep).
      */
     async command({ op, which, whole, on, to, name: wanted, password }, { confirmStep, audit, account }) {
-      if ((op === 'restore' || (op === 'move' && to === 'here')) && keys.guarded() && !password) return { needs: 'password' }
+      if ((op === 'restore' || (op === 'move' && to === 'here')) && keys.guarded() && !password && !(await find(which)).place?.hosted) return { needs: 'password' }
       const typed = password ? { password: String(password) } : undefined
       if (op === 'status') return status()
       const asked = (title, details) => confirmStep({ kind: 'company.move', title: title.slice(0, 120), details }).then(() => audit({ at: new Date().toISOString(), event: `company-${op}`, ...(to ? { to } : {}) }))
