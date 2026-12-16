@@ -7,6 +7,7 @@
  *                                    key }, as the Server and the connection say, never as the request does
  *   show(to?)                        the window, from the tray; with no company yet it begins with opening one
  *   sync()                           after linxiq signed in, connected or signed out
+ *   hosted(count)                    the Server's word in how many hosted companies the person is (notices.js)
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -15,10 +16,11 @@ import { fileURLToPath } from 'node:url'
 import { createEmployees } from './employees.js'
 import { createCompaniesHere } from './here.js'
 import { createHost } from './host.js'
+import { createHostedWork } from './hosted.js'
 import { accountFolder, createCompanyKeys, newCompanyKey, openLabel, sealLabel } from './keys.js'
 import { createOnline } from './online.js'
 import { createOutbox } from './outbox.js'
-import { createCompanyNotes, createReminders } from './reminders.js'
+import { createCompanyNotes, createReminders, HERE_MS } from './reminders.js'
 import { companyError } from './service.js'
 import { createSigner, verifyApproval } from './sign.js'
 import { createWhere } from './where.js'
@@ -210,6 +212,19 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   }
   const roll = async () => { const one = createEmployees({ file: join(root, 'none.json'), company: () => '', report: async () => ({}), presence() {}, computers, log, ask: agents }); try { return await one.roster() } finally { await one.close() } }
 
+  // --- Work for hosted companies --------------------------------------------------------------------------------------------------------
+
+  let work, workOf
+  /** In how many hosted companies the person is, as the Server says with its notices: for those this computer waits. */
+  function hosted(count) {
+    const at = account() && folder()
+    if (workOf !== at) { void work?.close(); work = undefined; workOf = at }
+    if (!at || !count && !work) return
+    work ??= createHostedWork({ folder: at, ask: (body, signal) => request('POST', '/api/v1/company-work', body, { signal, timeoutMs: 40_000 }), agents, confirm, log, tested: agent => TESTED.has(agent),
+      self: async () => ({ id: (await me()).identity, name: name() }), nameOf: async id => where.name(await where.get(id)), notes: companyNotes, present: async () => { const idle = pages?.available() && await pages.idle(); return Boolean(idle) && !idle.locked && idle.idle < HERE_MS } })
+    work.sync(count)
+  }
+
   const window = pages && createCompanyWindow({ pages, file: pagesFile, where, sign, home: homeCalls, log })
   async function show(to) {
     if (!window || !pages.available()) throw new Error('这台电脑上的灵栖没有带窗口程序（linxiq-pages）')
@@ -246,15 +261,15 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   }
 
   return {
-    device, show, where, here, keys,
+    device, show, where, here, keys, hosted,
     async sync() {
       if (whose !== undefined && whose !== JSON.stringify(account() ?? null)) { who = whose = undefined; where.forget(); window?.close() }
       if (account()) await ready()
       await here.sync()
-      if (account()) { outbox(); await where.list().catch(() => {}) } else { box?.close(); boxOf = undefined }
+      if (account()) { outbox(); await where.list().catch(() => {}); hosted((await where.list().catch(() => [])).filter(one => one.place.hosted).length) } else { box?.close(); boxOf = undefined; hosted(0) }
     },
     /** For the tray: how many there are (undefined until known). */
     count: () => where.count(),
-    async close() { box?.close(); window?.close(); await here.close() },
+    async close() { box?.close(); window?.close(); await Promise.all([here.close(), work?.close()]) },
   }
 }

@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { noteOf } from '../notes.js'
 
 /** Somebody touched the computer within this time and it is not locked: they are there. */
-const HERE_MS = 3 * 60_000
+export const HERE_MS = 3 * 60_000
 const KINDS = { question: 'ask', accept: 'accept', approval: 'approve' }
 
 /**
