@@ -72,7 +72,7 @@ export function createCompanyNotes({ notes, request, sign, open, busy = () => fa
     const look = { text: cut([title, text].filter(Boolean).join('\n'), MOST), buttons: [OPEN], heard: ({ button }) => button === OPEN && open(company, '/inbox') }
     if (!card) return look
     if (kind === 'question') {
-      const { cards } = await request(company, { action: 'card.list', params: { state: 'open', mine: true } }), { question = '', options = [] } = cards.find(one => one.id === card)?.body ?? {}
+      const { cards } = await request(company, { action: 'card.list', params: { state: 'open', mine: true } }), body = cards.find(one => one.id === card)?.body, question = body?.question ?? '', options = body?.options ?? []
       const about = cut([title, !title.includes(question) && question].filter(Boolean).join('\n'), MOST), pressed = options.length > 0 && options.length <= 3 && options.every(option => [...option].length <= BUTTON && option !== OPEN)
       const answer = words => request(company, { id: `note:${id}:${turn}`, action: 'card.answer', params: { card, values: { answer: words } } })
       if (pressed) return { text: about, buttons: options.length < 3 ? [...options, OPEN] : options, heard: ({ button }) => button === OPEN ? open(company, '/inbox') : button && answer(button) }

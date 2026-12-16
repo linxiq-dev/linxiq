@@ -110,6 +110,16 @@ test('提问在便签上答，答案进了公司；一件事只一张，处理�
   await until('撤掉', () => !d.pages.texts().some(text => text.includes('蓝的还是')))
 })
 
+test('没给选项的提问：便签上写着问的是什么，能直接写回答', async t => {
+  const d = await desk(t)
+  await d.decide('member.approve', { member: (await d.hire('小例', 'a-1')).id, yes: true })
+  const { task: { id: task } } = await d.ask('task.create', { title: '起名', description: '起一个', to: '小例' }), { run } = await d.core.handle({ actor: { kind: 'agent', identity: 'a-1' }, action: 'task.take', params: { task } }), [id, key] = run.split('.')
+  await d.core.handle({ actor: { kind: 'run', run: id, key }, action: 'task.ask', params: { question: '叫什么名字？' } })
+  await until('便签', () => d.pages.texts().some(text => text.includes('叫什么名字？'))); assert.equal(d.pages.note('叫什么名字？').ask, '写下你的回答')
+  d.pages.press('叫什么名字？', { text: '花溪' })
+  await until('回答', async () => (await d.ask('task.get', { task })).comments.some(one => /花溪/.test(one.text)))
+})
+
 test('人在哪台电脑前就弹在哪台；都不在，便签留在最后用过的那台，再请服务器提醒，不带内容', async t => {
   const d = await desk(t), away = screen(), other = computer('laptop', away, createCompanyNotes({ notes: createNotes({ pages: away, doneMs: 1 }), request: async () => ({ cards: [] }), sign: async () => ({}), open() {} }))
   d.others.push(other, { id: 'broken', ask: async () => { throw new Error('gone') } })
