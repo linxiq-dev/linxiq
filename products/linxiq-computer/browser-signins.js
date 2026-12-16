@@ -2,6 +2,7 @@
  * Account-scoped, same-computer borrowing. Keep only authorization metadata on disk; browser state travels over
  * the private extension sockets. The destination must be a dedicated Agent profile.
  */
+import { asks, siteCalled } from './site-names.js'
 import { readFileSync } from 'node:fs'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
@@ -35,17 +36,18 @@ export class BrowserSignins {
   has(target) { return this.list(target).length > 0 }
   busy(target) { return [...this.inflight.values()].includes(target) }
 
-  borrow({ target, from, site, rule, actor, actorId, computer, signal, existingOnly = false }) {
+  /** trusting: a computer whose person lets Agents run commands is not asked; who: the Agent as the person knows it. */
+  borrow({ target, from, site, rule, actor, actorId, who = actor, trusting = false, computer, signal, existingOnly = false }) {
     const profile = this.profiles.find(target), origin = signinOrigin(site)
     if (!profile || protectedPage(origin + '/app', rule)) throw new Error('该浏览器或网站不能借用登录')
     const key = JSON.stringify([profile.id, origin])
     if (this.inflight.has(key)) throw new Error('已在处理这个网站的登录，请稍后再试')
-    const task = this.transfer({ profile, from, origin, actor, actorId, computer, signal, existingOnly }).finally(() => this.inflight.delete(key))
+    const task = this.transfer({ profile, from, origin, actor, actorId, who, trusting, computer, signal, existingOnly }).finally(() => this.inflight.delete(key))
     this.inflight.set(key, profile.id)
     return task
   }
 
-  async transfer({ profile, from, origin, actor, actorId, computer, signal, existingOnly }) {
+  async transfer({ profile, from, origin, actor, actorId, who, trusting, computer, signal, existingOnly }) {
     const saved = this.list(profile.id).find(item => item.site === origin)
     const owner = this.owner()
     if (!owner || (saved && saved.owner !== owner)) throw new Error('请先收回其他账号的借用记录')
@@ -59,8 +61,9 @@ export class BrowserSignins {
     const grant = { owner, target: profile.id, site: origin, from: source.id }
     if (!saved || saved.from !== source.id) {
       if (existingOnly) return { borrowed: false }
-      const answer = await this.confirm({ kind: 'browser.signin', title: '借用网站登录', signal,
-        details: [`网站：${origin}`, `从 ${source.name} 借给 ${profile.title}`, `Agent：${actor}`, `电脑：${computer}`, '可在「浏览器管理」收回'] })
+      const { name, host } = siteCalled(origin)
+      const answer = trusting ? { allowed: true } : await this.confirm({ kind: 'browser.signin', title: asks(who, `要用你在${name}的登录`), signal,
+        details: [`网站：${name}（${host}）`, `你在 ${source.name} 里登录过，同意后它在自己的浏览器「${profile.title}」里也是登录状态，用你的身份操作。`, `在哪台电脑：${computer}`, '只问这一次。想收回，在灵栖的「浏览器管理」'] })
       if (!answer?.allowed) throw new Error('本人没有同意借用登录')
     }
     signal?.throwIfAborted()

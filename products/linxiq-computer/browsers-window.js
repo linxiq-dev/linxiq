@@ -5,11 +5,10 @@
 
 /**
  * @param {{ list: () => object, install: (request: object) => Promise<object>, log?: (line: string) => void,
- *   scripts?: { revoke: (agent: string, host: string) => void },
  *   agents?: { create: (request: object) => object, open: (request: object) => Promise<object>, remove: (request: object) => object } }} options
- *   list: what the page shows ({ browsers, shipped, agentBrowsers, scriptGrants }).
+ *   list: what the page shows ({ browsers, shipped, agentBrowsers }).
  */
-export function createBrowsersPage({ list, install, agents, scripts, log = () => {} }) {
+export function createBrowsersPage({ list, install, agents, log = () => {} }) {
   let busy = null, notice, error
 
   function open(send) {
@@ -57,13 +56,6 @@ export function createBrowsersPage({ list, install, agents, scripts, log = () =>
         try { await agents.revoke(m.name, m.site); notice = '已收回，Agent 浏览器里的登录已清除' }
         catch (problem) { error = problem.message }
         finally { busy = null; await refresh() }
-        return
-      }
-      if (m?.type === 'script-revoke' && typeof m.agent === 'string' && typeof m.host === 'string' && scripts?.revoke) {
-        notice = error = undefined
-        try { scripts.revoke(m.agent, m.host); notice = `已收回：${m.agent} 在 ${m.host} 上再运行脚本会先问你` }
-        catch (problem) { error = problem.message }
-        await refresh()
         return
       }
       if (agents && ['agent-create', 'agent-open', 'agent-remove'].includes(m?.type) && typeof m.name === 'string') { await agent(m); return }

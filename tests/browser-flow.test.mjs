@@ -115,10 +115,11 @@ test('replay holds before the step, refuses denial and expiry, and asks again fo
   await ask(2, allow)
   assert.equal(prompts.length, 1)
   assert.equal(prompts[0].kind, 'flow.step')
-  assert.deepEqual(prompts[0].details.slice(2, 5), ['页面：https://example.com/confirm', 'Agent：Alex', '电脑：DESK-PC'])
+  assert.match(prompts[0].title, /^Alex 要在example\.com做一步撤不回来的事/)
+  assert.deepEqual(prompts[0].details.slice(2, 4), ['页面：https://example.com/confirm', '在哪台电脑：DESK-PC'])
   edit()
   await ask(2, allow)
-  assert.match(prompts[1].details[0], /第 2 版 · 第 2 步/)
+  assert.match(prompts[1].details[1], /第 2 步（第 2 版/)
 })
 
 test('synced approval flags cannot replace a web receipt', async t => {

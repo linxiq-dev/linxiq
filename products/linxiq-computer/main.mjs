@@ -112,7 +112,8 @@ import { browserHint, browserPids, checkUpload, FOREGROUND_IN_BROWSERS, mixedSte
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
 import { createBrowsersPage } from './browsers-window.js'
-import { createScriptGrants } from './script-grants.js'
+import { createPayments } from './payments.js'
+import { asks } from './site-names.js'
 import { createConventionsPage } from './conventions-window.js'
 import { createFlowsPage } from './flows-window.js'
 import { createVaultPage } from './vault-window.js'
@@ -878,8 +879,8 @@ async function start() {
     const { kind, scope = '', text = '' } = proposal.change
     const what = kind === 'add' ? '新增' : kind === 'edit' ? '修改' : '删除'
     const where = SCOPE_NAMES[scope.split(':')[0]] ?? scope
-    const step = { kind: 'conventions.change', title: `${proposal.by} 想在账号记事本里${what}一条`, signal: stop.signal, waitMs: 24 * 3600_000,
-      details: [`${where}${scope.includes(':') ? ` ${scope.slice(scope.indexOf(':') + 1)}` : ''}：${text}`, ...(proposal.reason ? [`理由（Agent 说的）：${proposal.reason}`] : [])],
+    const step = { kind: 'conventions.change', title: asks(proposal.by, `想在账号记事本里${what}一条`), signal: stop.signal, waitMs: 24 * 3600_000,
+      details: [`${where}${scope.includes(':') ? ` ${scope.slice(scope.indexOf(':') + 1)}` : ''}：${text}`, ...(proposal.reason ? [`为什么：${proposal.reason}（它自己说的）`] : []), '记事本你所有的 AI 都会看、都会照着做。'],
       onAsked: id => rememberAsk(proposal.id, id) }
     const earlier = readAsks()[proposal.id]
     void confirmStep({ ...step, ...(earlier ? { asked: earlier } : {}) })
@@ -976,10 +977,13 @@ async function start() {
     const stop = new AbortController()
     flowAsks.set(proposal.id, stop)
     const { kind, flow } = proposal.change
-    const action = { add: '添加', edit: '修改', repair: '修补定位', restore: '恢复旧版', remove: '删除' }[kind]
-    const title = `${proposal.by} 申请${action}做法「${flow.name}」`
+    const action = { add: '存一套做法', edit: '改做法', repair: '修做法', restore: '换回旧的做法', remove: '删掉做法' }[kind]
+    const title = asks(proposal.by, `想${action}「${flow.name}」`)
+    // Its scripts are part of the one question: their notes are among the steps, the code for who wants to read it.
+    const code = kind === 'remove' ? '' : flow.steps.flatMap((block, index) => block.action === 'script' ? [`第 ${index + 1} 步\n${block.code}`] : []).join('\n\n')
     const step = { kind: 'flows.change', title: title.slice(0, 120), signal: stop.signal, waitMs: 24 * 3600_000,
-      details: kind === 'remove' ? [`网站：${flow.sites.join('、')}`, ...(proposal.reason ? [`理由（Agent 说的）：${proposal.reason}`] : [])] : flowChangeLines(proposal.change, proposal.reason),
+      ...(code ? { technical: code } : {}),
+      details: kind === 'remove' ? [`网站：${flow.sites.join('、')}`, ...(proposal.reason ? [`为什么：${proposal.reason}（它自己说的）`] : [])] : flowChangeLines(proposal.change, proposal.reason),
       onAsked: id => rememberFlowAsk(proposal.id, id) }
     const ask = current => confirmStep(current).catch(error => {
       if (current.kind === 'flows.change' && /INVALID_MESSAGE/.test(String(error?.message))) return confirmStep({ ...current, kind: 'conventions.change' })
@@ -988,15 +992,6 @@ async function start() {
     const earlier = readFlowAsks()[proposal.id]
     void ask({ ...step, ...(earlier ? { asked: earlier } : {}) })
       .catch(error => { if (error.code !== 'GONE') throw error; rememberFlowAsk(proposal.id); return ask(step) })
-      .then(async () => {
-        if (kind === 'remove') return
-        for (const [index, block] of flow.steps.entries()) {
-          if (block.action !== 'script') continue
-          const type = block.engine === 'playwright' ? 'Playwright 脚本' : '页面脚本'
-          await confirmStep({ kind: 'flow.script', title: `审阅「${flow.name.slice(0, 65)}」第 ${index + 1} 步的${type}`, signal: stop.signal,
-            waitMs: 24 * 3600_000, details: [`网站：${flow.sites.join('、')}`, block.engine === 'playwright' ? '仅在 Agent 浏览器运行。' : '在页面旁边的隔离环境运行。'], script: block.code })
-        }
-      })
       .then(() => flows().decide(proposal.id, true), error => {
         if (error.refused) return flows().decide(proposal.id, false)
         if (error.expired) rememberFlowAsk(proposal.id)
@@ -1244,7 +1239,7 @@ async function start() {
   // of their own, as the person (a service install starts it in their session, with their sign-ins; it ends with linxiq there).
   const keeperFile = join(dirname(process.argv[1]), 'linxiq-agent-keeper.mjs')
   const allowedAgents = createAllowedAgents({ home, audit: entry => control.audit(entry) })
-  const agentRuntime = !existsSync(keeperFile) ? null : createAgentRuntime({ version: VERSION, keeperFile, allowed: allowedAgents, each: () => devicePolicy.value('command.each') === 'confirm',
+  const agentRuntime = !existsSync(keeperFile) ? null : createAgentRuntime({ version: VERSION, keeperFile, allowed: allowedAgents, each: () => devicePolicy.value('command.each') === 'confirm', trusting: () => settings.connectors?.computer?.exec === true,
     home: !SERVICE ? baseHome : () => {
       const person = desktopSession()?.localAppData
       if (!person) throw Object.assign(new Error('现在没有人登录这台 Windows，不能启动 Agent'), { code: 'NO_PERSON' })
@@ -1306,7 +1301,7 @@ async function start() {
     },
     /** An Agent on this computer (or `linxiq conventions add`) proposes: recorded, and the person is asked on the account now. */
     conventionsPropose: async ({ change, reason, by } = {}) => {
-      const proposal = conventions().propose({ change, reason, by, from: settings.name })
+      const proposal = conventions().propose({ change, reason, by: `${settings.name} 上的 ${by || 'Agent'}`, from: settings.name })
       control.audit({ at: new Date().toISOString(), event: 'convention-proposed', proposal: proposal.id, by: proposal.by })
       askProposal(proposal)
       return { outcome: 'pending', proposal, note: '已推给本人确认：本人在浏览器打开的网页「权限」里同意后生效' }
@@ -1720,6 +1715,27 @@ async function start() {
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   control.devicePolicy = devicePolicy
   control.confirmStep = confirmStep
+  /**
+   * A controller as the person knows it, for what they are asked to allow: what they call it and where it is
+   * (小木（Mac 上的 Claude Code）), as the Server says it, never what it says of itself.
+   */
+  const whoAsks = async peerId => {
+    const kind = await peerKind(peerId).catch(() => undefined)
+    return String(kind?.label ?? kind?.name ?? control.peerName(peerId)).slice(0, 80)
+  }
+  /** Who proposes something: an Agent by its own sign-in, or (`by`) one that speaks through a computer of the account. */
+  const proposer = async (peerId, by) => {
+    const kind = await peerKind(peerId).catch(() => undefined), name = kind?.label ?? kind?.name ?? control.peerName(peerId)
+    return String(kind?.agent !== false || !by ? name : `${name} 上的 ${by}`).slice(0, 80)
+  }
+  /**
+   * Where the person lets their Agents run commands, an Agent can do anything the person can: there only what costs
+   * money, deletes, uses a secret or lets somebody in is asked, and the rest is only recorded.
+   */
+  const trusting = () => settings.connectors?.computer?.exec === true
+  // Every payment in a browser of this computer waits for the person (payments.js).
+  const payments = createPayments({ confirm: confirmStep, device: () => settings.name || defaultName(),
+    record: ({ event, by, peer, who, host, label, amount }) => control.audit({ at: new Date().toISOString(), event: `held-payment-${event}`, peer, peerName: who, target: [host, label, amount].filter(Boolean).join(' · ').slice(0, 200), action: by }) })
   // On Windows services even the plugin store and callbacks live on the person's side of session-link.
   let plugins
   const localPlugins = SERVICE ? null : userPluginSession({ home, onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}) })
@@ -1783,12 +1799,12 @@ async function start() {
     server: () => runtime ? remoteServer() : undefined,
     /** A plugin's write, allowed by the person on their account: an Agent's first with a plugin (kept until revoked), or one its plugin has asked every time. */
     confirm: async ({ peer, ask, signal }) => {
-      const who = control.peerName(peer.deviceId), kind = ask.once ? 'plugin.write' : 'plugin.action'
+      const who = await whoAsks(peer.deviceId), kind = ask.once ? 'plugin.write' : 'plugin.action'
       const record = (event, extra = {}) => control.audit({ at: new Date().toISOString(), event: `held-${kind}-${event}`, peer: peer.deviceId, peerName: who, connector: `plugin:${ask.pluginId}`, tool: ask.tool, ...extra })
       try {
-        const answer = await confirmStep({ kind, signal, title: `${who} 想用插件「${ask.title}」${ask.once ? '执行写操作' : '执行一次操作'}`,
-          details: [`工具：${ask.tool}${ask.description ? `（${ask.description}）` : ''}`,
-            ask.once ? '允许后，这个 Agent 再用这个插件执行写操作不再问；可在这台电脑的 设置 → 插件中心 收回。' : '插件标明这种操作每次都要本人同意，这次同意只管这一次。'],
+        const answer = await confirmStep({ kind, signal, title: asks(who, `想用「${ask.title}」${ask.once ? '替你发送和修改东西' : '做一件要你点头的事'}`),
+          technical: `工具：${ask.tool}`, details: [`这次要做的：${ask.description || ask.tool}`, `在哪台电脑：${settings.name || defaultName()}`,
+            ask.once ? '只问这一次：同意以后，它再用这个插件发送或修改不会再问你。想收回，在这台电脑的 设置 → 插件中心。' : '这种事每次都会问你，同意只管这一次。'],
           ...(ask.content ? { content: ask.content } : {}) })
         record('allowed', { action: answer.by })
         return answer
@@ -1817,24 +1833,10 @@ async function start() {
   try { admitted = new Set(JSON.parse(readFileSync(admittedFile, 'utf8'))) } catch { /* none yet */ }
   const browserAllowed = new Map()
   const peerKinds = new Map()
-  /**
-   * Scripts of Agents in the person's own browsers (the evaluate action), by Agent and site: the first waits for the
-   * person (browser.script: by email and on the web); allowed, that Agent runs scripts on that site without asking again.
-   */
-  // Script grants (script-grants.js): shown and revoked on the tray's 浏览器管理 page.
-  const scripts = createScriptGrants({ home, audit: entry => control.audit(entry) })
-  async function allowScript(agent, host, browserName, code, signal) {
-    if (scripts.has(agent, host)) return
-    const answer = await confirmStep({ kind: 'browser.script', signal, title: `${agent} 想在 ${host} 上运行脚本`.slice(0, 120),
-      details: [`浏览器：${browserName}（你自己的浏览器）`, `脚本开头：${code.replace(/\s+/g, ' ').slice(0, 300)}`,
-        '脚本在独立的环境里运行：能读、能改这个网站的页面内容，也能以这个网站的身份发请求；碰不到网页自己的脚本。',
-        '允许后，这个 Agent 在这个网站上再运行脚本不再问；可在「浏览器管理」收回。'] })
-    scripts.add(agent, host, answer?.by)
-  }
   /** One step the person holds (the policy's device items): refused unless they confirm; recorded either way. */
-  async function held(kind, title, details, peer) {
+  async function held(kind, title, details, peer, technical) {
     try {
-      const answer = await confirmStep({ kind, title, details })
+      const answer = await confirmStep({ kind, title: title.slice(0, 120), details, ...(technical ? { technical } : {}) })
       control.audit({ at: new Date().toISOString(), event: `held-${kind}-allowed`, peer: peer?.deviceId, peerName: peer ? control.peerName(peer.deviceId) : undefined, action: answer.by })
     } catch (error) {
       control.audit({ at: new Date().toISOString(), event: `held-${kind}-refused`, peer: peer?.deviceId, peerName: peer ? control.peerName(peer.deviceId) : undefined })
@@ -1845,7 +1847,7 @@ async function start() {
   async function holdFor(name, params, peer, grant, ability) {
     // Looking on at an Agent's work is not another command.
     const looking = name === 'link.agents' && !['start', 'send'].includes(params?.action)
-    const who = control.peerName(peer.deviceId)
+    const who = () => whoAsks(peer.deviceId)
     // Whether the caller is an Agent, asked of the Server once per controller.
     const isAgent = async () => {
       if (grant) return false
@@ -1853,7 +1855,7 @@ async function start() {
       return peerKinds.get(peer.deviceId)
     }
     if (ability && devicePolicy.value('agent.new') === 'confirm' && !admitted.has(peer.deviceId) && await isAgent()) {
-      await held('agent.new', '新 Agent 要使用这台电脑', [who], peer)
+      await held('agent.new', asks(await who(), `第一次来用 ${settings.name || defaultName()}`), ['同意以后它就能用这台电脑，不再问你。', '你在这台电脑的设置里打开了“新 Agent 先问我”，所以来问你。'], peer)
       admitted.add(peer.deviceId)
       try { writeFileSync(admittedFile, JSON.stringify([...admitted]) + '\n', { mode: 0o600 }) } catch { /* kept in memory */ }
     }
@@ -1861,14 +1863,14 @@ async function start() {
       const id = String(params?.connector ?? '').slice('browser:'.length), key = `${peer.deviceId}:${id}`
       if (id && !agentBrowsers.find(id) && !(browserAllowed.get(key) > Date.now())) {
         const browser = browsers.list().find(item => item.id === id)
-        await held('browser.agentUse', 'Agent 要使用你登录过的浏览器', [who, browser?.name ?? id], peer)
+        await held('browser.agentUse', asks(await who(), `要用你在 ${settings.name || defaultName()} 上的 ${browser?.name ?? id}`), ['这个浏览器里有你登录过的网站，同意以后 12 小时内它都能用。', '你在这台电脑的设置里打开了“用我的浏览器先问我”，所以来问你。'], peer)
         browserAllowed.set(key, Date.now() + 12 * 3_600_000)
       }
     }
     if (ability === 'command' && !looking && devicePolicy.value('command.each') === 'confirm') {
       const args = params?.message?.params?.arguments ?? {}
       const command = name === 'link.update' ? '更新这台电脑上的灵栖' : name === 'link.agents' ? `让 ${params.agent ?? `会话 ${params.session}`} 做：${params.task ?? params.text}` : typeof args.command === 'string' ? args.command : JSON.stringify(args).slice(0, 300)
-      await held('command.each', '执行远程命令', [who, command.slice(0, 300)], peer)
+      await held('command.each', asks(await who(), `要在 ${settings.name || defaultName()} 上运行一条命令`), [...(typeof args.description === 'string' ? [`用来做什么：${args.description.slice(0, 300)}（它自己说的）`] : []), '你在这台电脑的设置里打开了“每条命令都问我”，所以来问你。同意只管这一条。'], peer, command)
     }
   }
   // The service workbench (services.js): web services of this computer, opened from anywhere signed in to linxiq.
@@ -2189,15 +2191,6 @@ async function start() {
                   ? await services.agentOpenLink(asked.url).catch(error => { console.warn(`services: agent open link: ${error.message}`); return undefined }) : undefined
                 const args = serviceLink ? { ...asked, url: serviceLink } : asked
                 if (serviceLink) message = { ...message, params: { ...message.params, arguments: args } }
-                // An Agent's script in the person's own browser (a world of its own there): its first on each site waits for the person.
-                if (calling && args.action === 'evaluate' && !browser?.agent) {
-                  let host
-                  try { host = new URL(sessionPages.get(`${id}:${args.session}`) ?? '').hostname } catch { host = undefined }
-                  if (!host) return refused(message, 'Open the page first (open), then run the script on it.')
-                  const agent = String(op?.assistant ?? control.peerName(peer.deviceId) ?? 'Agent').slice(0, 60)
-                  try { await allowScript(agent, host, browser?.name ?? id, String(args.code ?? '')) }
-                  catch (error) { return refused(message, `The script did not run: ${error.message}`) }
-                }
                 // Files of this computer into a page: only when its owner allows files, and only files the person here can read.
                 if (calling && args.action === 'upload') {
                   const checked = await checkUpload(args.files, { filesAllowed: settings.connectors?.computer?.files === true, readable: paths => asPerson('readable', paths, readableFiles) })
@@ -2227,9 +2220,13 @@ async function start() {
                 const closing = args.action === 'close'
                 const app = { edge: 'Edge 浏览器', chrome: 'Chrome 浏览器', brave: 'Brave 浏览器', firefox: 'Firefox 浏览器' }[browser?.brand] ?? '浏览器'
                 const invoke = async () => {
-                  const call = (options, body = sent) => browsers.call(id, 'link.mcp', { connector: 'browser', message: body }, peerOf(peer), options)
+                  const call = (options, body = sent) => browsers.call(id, 'link.mcp', { connector: 'browser', message: body }, peerOf(peer), { pays, ...options })
                   const signal = flowCancel ? AbortSignal.any([flowCancel.signal, peer.signal]) : peer.signal
                   const agent = op?.assistant ?? control.peerName(peer.deviceId)
+                  // Buttons that pay, pressed by an Agent or in a flow: the person's, each time.
+                  const paying = `${peer.deviceId} ${id} ${args.session}`
+                  const pays = async request => { ownerAllows(peer); return payments.ask({ ...request, order: request.order === true, peer: peer.deviceId, who: await whoAsks(peer.deviceId), session: paying, browser: browser?.name ?? id,
+                    shot: typeof request.shot === 'string' ? request.shot : undefined, task: op?.conversationGoal || op?.conversationTitle || op?.task }) }
                   const pendingVault = new Map()
                   const record = meta => {
                     secretUses.record(meta)
@@ -2242,7 +2239,8 @@ async function start() {
                       const checked = checkVaultReference(reference)
                       if (!steps.some(step => step?.action === 'fill' && step.text?.secret === checked.secret && step.text?.field === checked.field) ||
                         sites && (!onSites(document?.top, sites) || !onSites(document?.frame, sites))) throw new Error('无效的代填请求')
-                      const answer = await authorizeVaultFill({ reference: checked, document, secrets: vaultSecrets, confirm: confirmStep,
+                      const answer = await authorizeVaultFill({ reference: checked, document, secrets: vaultSecrets, confirm: confirmStep, who: await whoAsks(peer.deviceId), why: args.reason ?? args.flow?.name,
+                        covered: amount => payments.covered(paying, amount), agreed: amount => payments.agreed(paying, amount),
                         agent, agentId: peer.deviceId, device: settings.name, rules: ownPages, signal, record,
                         protectProfile: async () => {
                           const profile = agentBrowsers.find(id)
@@ -2266,7 +2264,7 @@ async function start() {
                     for (const use of pendingVault.values()) record({ ...use, ok: false })
                     pendingVault.clear()
                   }
-                  const borrow = (site, existingOnly = false) => signins.borrow({ target: id, site, from: args.from, rule: ownPages,
+                  const borrow = async (site, existingOnly = false) => signins.borrow({ trusting: trusting(), who: await whoAsks(peer.deviceId), target: id, site, from: args.from, rule: ownPages,
                     actor: agent, actorId: peer.deviceId, computer: settings.name, signal, existingOnly })
                   if (calling && args.action === 'signin') {
                     try {
@@ -2308,7 +2306,7 @@ async function start() {
                     entryForStats = entry
                     libraryForStats = library
                     if (steps.some(step => step.action === 'open' && protectedPage(step.url, ownPages))) return ownPage(message)
-                    const confirmFlowStep = entry && (async ({ step, url, signal }) => {
+                    const confirmFlowStep = entry && (async ({ step, url, shot, amount, signal }) => {
                       ownerAllows(peer)
                       const definition = steps[step - 1]
                       if (!onSites(url, entry.flow.sites) || protectedPage(url, ownPages) || (definition?.action === 'open' && definition.url !== url)) {
@@ -2316,13 +2314,12 @@ async function start() {
                       }
                       if (definition?.action === 'script' && definition.engine === 'page') {
                         library.currentRevision(entry)
-                        if (definition.irreversible) await allowFlowStep({ library, entry, steps, step, url, agent, computer: settings.name, confirm: confirmStep, signal })
-                        await allowScript(agent, new URL(url).hostname, browser?.name ?? id, definition.code, signal)
+                        if (definition.irreversible) await allowFlowStep({ library, entry, steps, step, url, agent: await whoAsks(peer.deviceId), computer: settings.name, confirm: confirmStep, signal, shot, amount, trusting: trusting() })
                         signal?.throwIfAborted()
                         library.currentRevision(entry)
                         return { allowed: true }
                       }
-                      return allowFlowStep({ library, entry, steps, step, url, agent, computer: settings.name, confirm: confirmStep, signal })
+                      return allowFlowStep({ library, entry, steps, step, url, agent: await whoAsks(peer.deviceId), computer: settings.name, confirm: confirmStep, signal, shot, amount, trusting: trusting() })
                     })
                     const profile = agentBrowsers.list().find(item => item.browser === id)
                     const needsPlaywright = steps.some(step => step.action === 'script' && step.engine === 'playwright')
@@ -2556,7 +2553,8 @@ async function start() {
           }
           if (action === 'propose') {
             let proposal
-            try { proposal = current.propose({ change: params?.change, reason: params?.reason, by: typeof params?.by === 'string' && params.by ? params.by : control.peerName(peer.deviceId), from: control.peerName(peer.deviceId) }) }
+            const by = await proposer(peer.deviceId, typeof params?.by === 'string' ? params.by : undefined)
+            try { proposal = current.propose({ change: params?.change, reason: params?.reason, by, from: control.peerName(peer.deviceId) }) }
             catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
             control.audit({ at: new Date().toISOString(), event: 'convention-proposed', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), proposal: proposal.id })
             askProposal(proposal)
@@ -2591,7 +2589,7 @@ async function start() {
           const by = typeof params?.by === 'string' && params.by ? params.by : control.peerName(peer.deviceId)
           try {
             if (action === 'propose') {
-              const proposal = current.propose({ change: params?.change, reason: params?.reason, by, from: settings.name })
+              const proposal = current.propose({ change: params?.change, reason: params?.reason, by: await proposer(peer.deviceId, by === control.peerName(peer.deviceId) ? undefined : by), from: settings.name })
               control.audit({ at: new Date().toISOString(), event: 'flow-proposed', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), proposal: proposal.id })
               askFlowProposal(proposal)
               return { outcome: 'pending', proposal: { id: proposal.id, kind: proposal.change.kind, name: proposal.change.flow.name } }
@@ -2926,8 +2924,7 @@ async function start() {
     // Browser management in the device panel: the extension in each browser.
     browsersPage = createBrowsersPage({ list: () => ({ ...control.browsers.browsers(), agentBrowsers: agentBrowsers.list().map(profile => ({
       ...profile, signins: signins.list(profile.id).map(({ site, revoking }) => ({ site, revoking })),
-    })), scriptGrants: scripts.list() }), install: request => control.browsers.browserInstall(request),
-      scripts: { revoke: (agent, host) => scripts.revoke(agent, host) },
+    })) }), install: request => control.browsers.browserInstall(request),
       agents: { create: request => control.browsers.agentBrowserCreate(request), open: request => control.browsers.agentBrowserOpen(request),
         remove: request => control.browsers.agentBrowserRemove(request), revoke: (id, site) => signins.revoke(id, site),
         network: (id, network) => agentBrowsers.setNetwork(id, network) },

@@ -97,7 +97,7 @@ function open(port) {
   })
 }
 
-function confirmFlowStep(ws, id, { step, url }) {
+function confirmFlowStep(ws, id, { step, url, shot, amount }) {
   return new Promise((resolve, reject) => {
     const finish = result => {
       clearTimeout(timer)
@@ -112,7 +112,20 @@ function confirmFlowStep(ws, id, { step, url }) {
       return
     }
     flowChecks.set(id, { ws, step, finish })
-    if (!send({ type: 'flow.step', id, step, url })) finish()
+    if (!send({ type: 'flow.step', id, step, url, ...(shot ? { shot } : {}), ...(amount ? { amount } : {}) })) finish()
+  })
+}
+
+/** An input that would pay: the computer asks its person (pay.js). Resolves once they said yes; throws with what to tell the Agent. */
+const payChecks = new Map()
+let payAsk = 0
+function askToPay(ws, id, request) {
+  const ask = ++payAsk
+  return new Promise((resolve, reject) => {
+    const finish = answer => { clearTimeout(timer); payChecks.delete(ask); if (answer?.allowed === true) resolve(); else reject(new Error(answer?.error ?? '没能请本人同意付款，按钮没有点。把灵栖更新到最新版再试。')) }
+    const timer = setTimeout(finish, 100_000)
+    payChecks.set(ask, { ws, finish })
+    if (socket !== ws || !send({ type: 'pay.ask', id, ask, request })) finish()
   })
 }
 
@@ -126,10 +139,11 @@ async function dispatch(message, ws) {
   try {
     const handler = device.methods[method]
     if (!handler) throw new RpcError('METHOD_NOT_FOUND', `Method not found: ${method}`)
-    const result = await handler(params ?? {}, peer ?? {}, flow ? {
+    const pays = request => askToPay(ws, id, request)
+    const result = await handler(params ?? {}, peer ?? {}, flow ? { pays,
       confirmFlowStep: step => confirmFlowStep(ws, id, step), resolveVault: request => resolveVault(ws, id, request),
       vaultResult: result => { if (socket === ws) send({ ...result, type: 'vault.result', id }) }, signal: flow.signal,
-    } : undefined)
+    } : { pays })
     if (socket === ws) send({ id, result: result ?? null })
   } catch (error) {
     if (socket === ws) send({ id, error: { code: error?.code ?? 'BROWSER_FAILED', message: String(error?.message ?? error) } })
@@ -191,6 +205,11 @@ export function connect() {
           if (waiting?.ws === ws && waiting.step === message.step) waiting.finish(message)
           return
         }
+        if (message?.type === 'pay.answer') {
+          const waiting = payChecks.get(message.ask)
+          if (waiting?.ws === ws) waiting.finish(message)
+          return
+        }
         if (message?.type === 'flow.cancel') {
           flowRuns.get(message.id)?.abort()
           flowChecks.get(message.id)?.finish()
@@ -210,6 +229,7 @@ export function connect() {
         flowRuns.clear()
         for (const waiting of flowChecks.values()) if (waiting.ws === ws) waiting.finish()
         for (const waiting of vaultChecks.values()) if (waiting.ws === ws) waiting.finish()
+        for (const waiting of payChecks.values()) if (waiting.ws === ws) waiting.finish()
         for (const finish of proxyChecks.values()) finish()
         for (const finish of foregroundChecks.values()) finish(false)
         socket = null

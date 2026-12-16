@@ -77,7 +77,7 @@ test('the person is shown what the flow does, in at most eight lines', () => {
   assert.ok(lines.every(line => line.length <= 400))
   assert.match(lines[0], /网站：example\.com；每次填的：from（出发地）/)
   assert.match(lines.at(-2), /还有 \d+ 步/)
-  assert.match(lines.at(-1), /理由/)
+  assert.match(lines.at(-1), /为什么/)
   assert.match(approvalLines(checkLibraryFlow(flow))[1], /1\. 打开 https:\/\/example\.com\/；2\. 在「出发地」里填 \{\{from\}\}；3\. 点「查询」/)
 })
 

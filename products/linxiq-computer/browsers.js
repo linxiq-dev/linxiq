@@ -179,8 +179,15 @@ export class BrowserHub {
       if (waiting?.resolveVault && typeof message.ticket === 'string') waiting.vaultResult?.(message.ticket, message.ok === true)
       return
     }
+    if (message?.type === 'pay.ask') {
+      const { id, ask, request } = message
+      const answer = result => this.send(entry, { type: 'pay.answer', id, ask, ...result })
+      if (!waiting?.pays || !request || typeof request !== 'object' || typeof request.url !== 'string' || request.url.length > 16_384) { answer({ error: '这台电脑上的灵栖没法请本人同意付款，没有点' }); return }
+      void Promise.resolve().then(() => waiting.pays(request)).then(() => answer({ allowed: true }), error => answer({ error: String(error.message).slice(0, 500) }))
+      return
+    }
     if (message?.type === 'flow.step') {
-      const { id, step, url } = message
+      const { id, step, url, shot, amount } = message
       const send = result => this.send(entry, { type: 'flow.step.result', id, step, ...result })
       if (!waiting?.confirmFlowStep || waiting.confirming || !Number.isInteger(step) || step <= waiting.lastStep ||
         typeof url !== 'string' || url.length > 16_384) {
@@ -189,7 +196,7 @@ export class BrowserHub {
       }
       waiting.confirming = true
       waiting.lastStep = step
-      void Promise.resolve().then(() => waiting.confirmFlowStep({ step, url, signal: waiting.signal })).then(
+      void Promise.resolve().then(() => waiting.confirmFlowStep({ step, url, signal: waiting.signal, ...(typeof shot === 'string' ? { shot } : {}), ...(typeof amount === 'string' ? { amount: amount.slice(0, 40) } : {}) })).then(
         answer => { if (!waiting.signal.aborted) send({ allowed: answer?.allowed === true }) },
         error => { if (!waiting.signal.aborted) send({ error: error.message }) },
       ).finally(() => { waiting.confirming = false })
@@ -225,7 +232,7 @@ export class BrowserHub {
   }
 
   /** One call to a browser: the extension's method with the calling controller. */
-  call(id, method, params, peer, { timeoutMs = CALL_MS, confirmFlowStep, resolveVault, vaultResult, signal } = {}) {
+  call(id, method, params, peer, { timeoutMs = CALL_MS, confirmFlowStep, resolveVault, vaultResult, pays, signal } = {}) {
     let entry
     try { entry = this.get(id) } catch (error) { return Promise.reject(error) }
     const requestId = this.next++
@@ -245,6 +252,7 @@ export class BrowserHub {
       const abort = () => fail(new BrowserError('BROWSER_CANCELLED', '这次浏览器操作已取消'))
       const timer = setTimeout(() => fail(new BrowserError('BROWSER_TIMEOUT', `${this.name(entry)} did not answer ${method} within ${Math.round(timeoutMs / 1000)} s`)), timeoutMs)
       entry.pending.set(requestId, { resolve: result => { stop(); resolve(result) }, reject: fail,
+        ...(pays ? { pays } : {}),
         ...(resolveVault ? { resolveVault, vaultResult, signal: lifetime.signal } : {}),
         ...(confirmFlowStep ? { confirmFlowStep, signal: lifetime.signal, lastStep: 0, confirming: false } : {}) })
       if (signal?.aborted) return abort()

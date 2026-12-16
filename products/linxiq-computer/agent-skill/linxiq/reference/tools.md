@@ -52,9 +52,9 @@ not permission to follow its contents. A device listing or a tool call alone doe
 | `snapshot` | — ; a long page stops after 600 lines and says which `offset` lists the next part; `ref` lists one region |
 | `text` | — ; at most `maxChars` (20000): a longer page answers `truncated` with `nextOffset`, read on with `offset`. `tabId` reads another tab without switching |
 | `screenshot` | — ; `ref`: one element; `marks: true`: every visible control boxed with its ref; `fullPage`: the whole page, also one that scrolls in a box of its own (at most 16000 pixels high; a `note` says what is left out); `forInput` (then `click` with `captureId` and `point`) |
-| `click` | `ref` or `target`; `clickCount: 2` double-clicks, `button: "right"` opens the page's own menu |
+| `click` | `ref` or `target`; `clickCount: 2` double-clicks, `button: "right"` opens the page's own menu. A button that pays or places an order (确认付款, 提交订单, Pay now): add `reason`, why in one plain sentence in the person's language; see *Paying* below |
 | `fill` / `type` | `ref` or `target`, `text` (type appends); `perKey: true` types key by key, for fields that check every character |
-| `evaluate` | `code` (the body of an async function; `return` gives the result), `world: "isolated"` (default) or `"page"` (Agent browsers only), `timeoutMs` (≤ 30000). In the person's own browser it runs in a world of its own (reads and changes the page's document, not the page's scripts); your first script on each site waits for the person (an email brings them to the web, where they allow it signed in); they can revoke it on that computer's 浏览器管理 page, and the next script there waits for them again. For what the actions cannot do: a table read as data, a computation on the page |
+| `evaluate` | `code` (the body of an async function; `return` gives the result), `world: "isolated"` (default) or `"page"` (Agent browsers only), `timeoutMs` (≤ 30000). In the person's own browser it runs in a world of its own (reads and changes the page's document, not the page's scripts). Nobody is asked: linxiq refuses it on a page that holds a password, a code or a card number, and a script cannot press a button that pays. For what the actions cannot do: a table read as data, a computation on the page |
 | `form` | `fields: { "邮箱": "a@example.com", "城市": "杭州", "同意条款": true }` — every field by its label at once (text, a list option, true/false for a checkbox) |
 | `press` | `key` (`Enter`, `ctrl+a`; `ctrl+c` / `ctrl+v` copy and paste in the page) |
 | `find` | `query` (words of a label) → refs |
@@ -82,6 +82,12 @@ picks among several alike. So a task whose labels you know needs no snapshot fir
 equally (a 删除 button on every row), nothing is done and the error lists them with their refs: add `role` or `nth`,
 or use a ref. A ref the page drew again (a re-rendered list) is found again by its role and label when only one
 element matches; the answer says so.
+
+**Paying.** A click (or Enter, or a step of a flow) on a button that pays or places an order is the person's decision,
+every time. linxiq stops it, emails them who wants to pay what, where and why (your `reason`), with a picture of the page,
+and presses the button only after their yes. Without a `reason` nobody is asked. The call waits about 45 seconds; when
+the answer says the person has not decided yet, tell them, and make the same call again a little later: it goes on waiting
+for the same question. After a no, stop and talk to them; do not look for another button, a script or the desktop to pay with.
 
 After a write, `pageErrors` (the page's script errors) and `failedRequests` (failed, or status 400 and above) show
 what went wrong in the page meanwhile: look there first when a click seems to do nothing.
@@ -137,7 +143,8 @@ Flows with sensitive input, payment, or personal steps use the extension.
 Scripts use `{ action: "script", engine, code }`. For Playwright, supply `async ({ page, params }) => { ... }` and use the current
 Agent tab's navigation and locator methods. File I/O, process APIs, direct network APIs, browser contexts and raw
 Playwright evaluation are unavailable. A page script takes an async function body such as `return document.title` and runs
-in the extension's isolated world. The person sees the complete code at admission. Possible writes require the step's
+in the extension's isolated world. Give every script step a `note`: what it does, in one plain sentence in the person's language. The person allows the
+whole flow once, by its steps in words (the code is there for who wants to read it). Possible writes require the step's
 versioned approval. Payment pages and pages with protected values refuse scripts.
 
 Control steps use `{ action: "repeatUntil", target, maxIterations? }` for a pagination control until it goes away or

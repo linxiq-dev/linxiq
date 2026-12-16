@@ -401,8 +401,9 @@ test('linxiq starts the keeper when it is wanted, and the person is asked what o
   assert.equal(limit, 'edit')
   const { session } = await call({ action: 'start', agent: 'gemini', cwd: home, task: 'permit' })
   for (let i = 0; i < 100 && !steps.length; i++) await delay(20)
-  assert.equal(steps[0].title, '让 Gemini CLI 在 LAB-PC 上自己运行命令和使用工具')
-  assert.match(steps[0].details.join('\n'), /只问这一次[\s\S]*收回[\s\S]*Run a command\nrm -rf build/)
+  assert.equal(steps[0].title, '让 LAB-PC 上的 Gemini CLI 自己动手干活')
+  assert.match(steps[0].details.join('\n'), /只问这一次.*收回/)
+  assert.match(steps[0].technical, /Run a command\nrm -rf build/)
   // Whoever commands cannot say it is the person.
   const { asks: [held] } = (await call({ action: 'wait', session: session.id })).session
   await assert.rejects(call({ action: 'answer', session: session.id, ask: held.id, decision: 'allow', person: true }), { code: 'PERSON_ONLY' })
@@ -448,15 +449,26 @@ test('an Agent\'s steps: what only looks asks no one, all the rest is one questi
   answer = async () => ({ allowed: true, by: 'me@example.test' })
   assert.equal((await settled(call, await start('steps tool build'))).last.reply, 'Decisions: yes yes')
   assert.equal(steps.length, 2)
-  assert.ok(steps[1].details.includes('它现在要做：mcp__linxiq__link_devices'), steps[1].details.join('\n'))
+  assert.match(steps[1].technical, /mcp__linxiq__link_devices/)
+  assert.doesNotMatch(steps[1].details.join('\n'), /mcp__/, 'what only a programmer reads is folded away')
   assert.deepEqual(allowed.list().map(({ agent, by }) => [agent, by]), [['gemini', 'me@example.test']])
   // Taken back: asked again. With access "ask", every step is.
   allowed.revoke('gemini')
   assert.equal((await settled(call, await start('steps build'))).last.reply, 'Decisions: yes')
   assert.equal(steps.length, 3)
   assert.equal((await settled(call, await start('steps build look test', { access: 'ask' }))).last.reply, 'Decisions: yes yes yes')
-  assert.deepEqual(steps.slice(3).map(step => step.title), ['Gemini CLI 在 LAB-PC 请求：Run build', 'Gemini CLI 在 LAB-PC 请求：Run test'])
+  assert.deepEqual(steps.slice(3).map(step => step.title), ['LAB-PC 上的 Gemini CLI 要做下一步', 'LAB-PC 上的 Gemini CLI 要做下一步'])
   assert.throws(() => allowed.revoke('codex'), /没有/)
+})
+
+test('where the person lets Agents run commands, one working there is not asked about', posix, async t => {
+  const steps = []
+  const { call, home } = runtime(t, { trusting: () => true, confirm: async step => { steps.push(step); return { allowed: true } } })
+  const run = async (task, more) => (await settled(call, (await call({ action: 'start', agent: 'gemini', cwd: home, task, ...more })).session.id)).last.reply
+  assert.equal(await run('steps build test tool'), 'Decisions: yes yes yes')
+  assert.equal(steps.length, 0)
+  assert.equal(await run('steps build', { access: 'ask' }), 'Decisions: yes')
+  assert.equal(steps.length, 1, 'a session that is to ask still does')
 })
 
 test('an Agent\'s steps: no answer in time holds for the turn; two sessions ask once; a person who wants every command confirmed is asked each', posix, async t => {

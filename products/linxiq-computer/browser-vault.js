@@ -1,5 +1,6 @@
 import { BROWSER_SECRET_FIELDS } from './vault-secrets.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
+import { asks, siteCalled } from './site-names.js'
 
 const denied = message => Object.assign(new Error(message), { code: 'VAULT_FILL_REFUSED' })
 const shownUrl = origin => {
@@ -7,7 +8,7 @@ const shownUrl = origin => {
 }
 
 /** All values stay in this computer and the local extension link. A request identifies metadata only. */
-export async function authorizeVaultFill({ reference, document, secrets, confirm, agent, agentId, device, rules,
+export async function authorizeVaultFill({ reference, document, secrets, confirm, agent, who = agent, why, covered = () => false, agreed = () => {}, agentId, device, rules,
   signal, protectProfile, record = () => {} }) {
   const top = shownUrl(document?.top), frame = shownUrl(document?.frame)
   if (!top || !frame || [top, frame].some(url => protectedPage(url.href + 'app', rules))) throw denied('这个页面不能代填')
@@ -25,12 +26,18 @@ export async function authorizeVaultFill({ reference, document, secrets, confirm
       const { total, summary } = document.checkout ?? {}
       if (!/^[A-Z]{3} [0-9]{1,12}(?:\.[0-9]{1,3})?$/.test(total ?? '') ||
         typeof summary !== 'string' || !summary.trim() || summary.length > 200) throw denied('请指定页面上的订单摘要、金额及币种')
-      const approved = await confirm({ kind: 'payment', title: '确认付款或敏感信息代填', signal, waitMs: 600_000,
-        details: [`网站：${top.origin}`, `订单：${summary}`, `金额：${total}`, `保险箱：${item.name}`, `Agent：${agent}`, `电脑：${device}`, '仅限这一次'] })
-      if (!approved?.allowed) throw denied('本人没有同意')
+      // The other fields of the same card for the same purchase, and the payment after them, are one question.
+      if (!covered(total)) {
+        const id = reference.field === 'nationalId', site = siteCalled(top.origin).name
+        const approved = await confirm({ kind: 'payment', title: asks(who, `要在${site}${id ? `填你的证件号（订单 ${total}）` : `付款 ${total}，用你存的「${item.name}」`}`), signal, waitMs: 600_000,
+          details: [`买什么：${summary}（它自己说的）`, ...(why ? [`为什么：${String(why).slice(0, 300)}（它自己说的）`] : []), `网站：${site}（${top.hostname}）`, `保险箱里的：${item.name}`, `在哪台电脑：${device}`, '它看不到号码本身。同意只管这一笔，下一笔还会再问你'] })
+        if (!approved?.allowed) throw denied('本人没有同意')
+        agreed(total)
+      }
     } else if (!await secrets.granted(item.id, scope)) {
-      const answer = await confirm({ kind: 'secret.use', title: '确认保险箱代填', signal,
-        details: [`网站：${top.origin}`, `保险箱：${item.name}`, `Agent：${agent}`, `电脑：${device}`] })
+      const site = siteCalled(top.origin).name
+      const answer = await confirm({ kind: 'secret.use', title: asks(who, `要用你存的「${item.name}」登录${site}`), signal,
+        details: [...(why ? [`为什么：${String(why).slice(0, 300)}（它自己说的）`] : []), `网站：${site}（${top.hostname}）`, `在哪台电脑：${device}`, '它看不到密码本身，由灵栖直接填进网页。', '只问这一次：同意以后，它在这个网站再用这一条不再问。想收回，在灵栖的「保险箱」'] })
       if (!answer?.allowed) throw denied('本人没有同意')
       signal?.throwIfAborted()
       await secrets.grant(item.id, scope, answer.by)

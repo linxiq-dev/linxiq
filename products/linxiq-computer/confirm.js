@@ -31,20 +31,27 @@ export function createConfirm({ server, token, here = () => {}, fetch: request =
   }
 
   /**
-   * Asks for one step: { kind, title, details } for the account's list (`content`: the whole of what a plugin is about
-   * to write, shown as it is). `signal`: the step went away (answered
+   * Asks for one step: { kind, title, details } for the account's list, in words anybody understands (`content`: the whole
+   * of what a plugin is about to write, shown as it is; `technical`: commands and code, folded away there; `shot`: what the
+   * screen shows, a JPEG in base64, seen on the web only; a Server that does not know these two is asked without them). `signal`: the step went away (answered
    * another way): stop asking. Resolves { allowed: true, by } or throws NOT_CONFIRMED (`refused` when the person said
    * no, else no answer in time). `before`: the kind this was asked under before it had one of its own, for a Server that
    * does not know that one yet.
    */
-  async function confirm({ kind, before, title, details = [], payment, scope, script, content, signal, waitMs: wait = waitMs, asked: earlier, onAsked = () => {} }) {
+  async function confirm({ kind, before, title, details = [], payment, scope, script, content, technical, shot, signal, waitMs: wait = waitMs, asked: earlier, onAsked = () => {} }) {
     if (!server()) throw failure('这一步要本人确认，但这台电脑没有连上灵栖服务器，没法把请求推给你', 'NOT_CONFIRMED')
     const items = details.map(item => String(item).slice(0, 400)).slice(0, 8)
     let asked = earlier ? { id: earlier } : undefined
     if (!asked) {
+      let more = { ...(technical ? { technical: String(technical).slice(0, 16_000) } : {}), ...(shot ? { shot } : {}) }
       const ask = as => api('/api/v1/device/confirmations', { method: 'POST', body: { kind: as, title: title.slice(0, 120), details: items,
-        ...(payment === true ? { payment } : {}), ...(scope ? { scope } : {}), ...(script !== undefined ? { script } : {}), ...(content !== undefined ? { content } : {}) } })
-      try { asked = await ask(kind).catch(error => { if (before && error.code === 'INVALID_MESSAGE') return ask(before); throw error }) }
+        ...(payment === true ? { payment } : {}), ...(scope ? { scope } : {}), ...(script !== undefined ? { script } : {}), ...(content !== undefined ? { content } : {}), ...more } })
+      const older = async (as, error) => {
+        if (error.code !== 'INVALID_MESSAGE' || !Object.keys(more).length) throw error
+        more = {}
+        return ask(as)
+      }
+      try { asked = await ask(kind).catch(error => older(kind, error)).catch(error => { if (before && error.code === 'INVALID_MESSAGE') return ask(before); throw error }) }
       catch (error) {
         log(`confirm: not asked on the account (${error.code ?? error.message})`)
         throw failure(`这一步要本人确认，但没能把请求推给你（${error.code ?? error.message}）`, 'NOT_CONFIRMED')

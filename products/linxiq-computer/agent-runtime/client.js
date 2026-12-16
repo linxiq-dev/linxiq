@@ -7,7 +7,8 @@
  *   approvals  a step an Agent asks about is the person's to allow, asked on the account, by email (confirm.js): once for
  *              each Agent on this computer, at its first step beyond what it may do; from then on it is not asked again
  *              (allowed.js). Each step is asked about only where the person wants every command confirmed (`each`) or the
- *              session was started with access "ask". A no holds for the session, no answer for its turn: one task does
+ *              session was started with access "ask"; none at all where the person lets Agents run commands
+ *              (`trusting`). A no holds for the session, no answer for its turn: one task does
  *              not send one email after another. A commander can refuse a step, never allow it: `person` never comes
  *              from a request
  *   record     what the sessions started for a task (`ref`) did goes into this computer's operation record, also what
@@ -30,7 +31,7 @@ const memory = () => { const agents = new Set(); return { has: agent => agents.h
  *   log?(line: string): void, record?(line: object): void, ask?: typeof askKeeper, launch?(home: string): void }} options
  *   home: whose Agents they are: in a Windows service install the person's signed in now, and it throws while nobody is
  */
-export function createAgentRuntime({ home: where, keeperFile, version, limit = () => undefined, confirm, allowed = memory(), each = () => false, device = hostname(), log = () => {}, record, ask = askKeeper,
+export function createAgentRuntime({ home: where, keeperFile, version, limit = () => undefined, confirm, allowed = memory(), each = () => false, trusting = () => false, device = hostname(), log = () => {}, record, ask = askKeeper,
   launch = home => spawn(process.execPath, [keeperFile, home], { detached: true, stdio: 'ignore', windowsHide: true }).unref() }) {
   const homeNow = typeof where === 'function' ? where : () => where
   let starting, watching, closed = false
@@ -108,9 +109,9 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     if (!open) {
       const stop = new AbortController()
       open = { stop, waiting: 0 }
-      open.answer = confirm({ kind: 'command.each', title: `让 ${agentName} 在 ${device} 上自己运行命令和使用工具`.slice(0, 120), signal: stop.signal,
-        details: ['只问这一次：同意后，它在这台电脑上干活不再逐步问你', '想收回：灵栖的 设置 → Agent 接入', `它现在要做：${title}`, ...details.filter(item => item !== title).slice(0, 2),
-          `目录：${cwd}`, ...(sessionTitle ? [`任务：${sessionTitle}`] : [])] })
+      open.answer = confirm({ kind: 'command.each', title: `让 ${device} 上的 ${agentName} 自己动手干活`.slice(0, 120), signal: stop.signal,
+        details: [...(sessionTitle ? [`正在做的事：${sessionTitle}`] : []), '它要运行命令、改文件才能往下做。同意以后，它在这台电脑上干活不再一步步问你。', `在哪个文件夹：${cwd}`, '只问这一次。想收回，在灵栖的 设置 → Agent 接入'],
+        technical: [title, ...details.filter(item => item !== title)].join('\n') })
         .then(answer => allowed.add(agent, { name: agentName, by: answer?.by })).finally(() => { if (asking.get(agent) === open) asking.delete(agent) })
       asking.set(agent, open)
     }
@@ -122,11 +123,13 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
   async function decide(home, item, signal) {
     const { id, session, agent, agentName, title, details, cwd, sessionTitle, access, turn = 0 } = item, every = access === 'ask' || each()
     let refusal, reason
-    if (!every && !allowed.has(agent) && turn <= (declined.get(session) ?? -1)) refusal = 'asked already'
-    else if (every || !allowed.has(agent)) {
+    // Where the person lets their Agents run commands, one working here may too: recorded, not asked.
+    const free = !every && trusting()
+    if (!free && !every && !allowed.has(agent) && turn <= (declined.get(session) ?? -1)) refusal = 'asked already'
+    else if (!free && (every || !allowed.has(agent))) {
       try {
-        await (every ? confirm({ kind: 'command.each', title: `${agentName} 在 ${device} 请求：${title}`.slice(0, 120), signal,
-          details: [...details, `目录：${cwd}`, ...(sessionTitle ? [`任务：${sessionTitle}`] : [])] }) : askOnce(item, signal))
+        await (every ? confirm({ kind: 'command.each', title: `${device} 上的 ${agentName} 要做下一步`.slice(0, 120), signal,
+          details: [...(sessionTitle ? [`正在做的事：${sessionTitle}`] : []), `这一步：${title}`.slice(0, 400), `在哪个文件夹：${cwd}`, '你设了每一步都问你，所以来问你。同意只管这一步。'], technical: details.join('\n') || title }) : askOnce(item, signal))
       } catch (error) {
         if (signal.aborted) return
         refusal = error.message
@@ -139,7 +142,7 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
       // Told once, with the question they said no to.
       if (!every && refusal !== 'asked already') reason = `The person has not let ${agentName} run commands or use tools by itself on this computer. Do what you can without them, then say what is left.`
     }
-    await ask(home, 'answer', { session, ask: id, decision: refusal ? 'reject' : 'allow', ...(reason ? { reason } : {}), by: allowed.has(agent) && !every ? 'allowed before' : 'person', person: true }).catch(error => log(`agents: ${error.message}`))
+    await ask(home, 'answer', { session, ask: id, decision: refusal ? 'reject' : 'allow', ...(reason ? { reason } : {}), by: free ? 'commands are on here' : allowed.has(agent) && !every ? 'allowed before' : 'person', person: true }).catch(error => log(`agents: ${error.message}`))
   }
 
   return {

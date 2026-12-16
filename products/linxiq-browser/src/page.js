@@ -203,7 +203,12 @@ export async function evaluate(tabId, code, { world = 'isolated', timeoutMs = 10
       const { frameTree } = await send('Page.getFrameTree')
       ;({ executionContextId: contextId } = await send('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: 'linxiq-script', grantUniveralAccess: false }))
     }
-    const expression = `(async () => {\n${code}\n})()`
+    // In a world of its own a form is also sent by a method no listener hears of: what pays is not sent that way either.
+    const guard = world === 'isolated' ? `for (const name of ['submit', 'requestSubmit']) { const sent = HTMLFormElement.prototype[name]; if (!sent.linxiq) { HTMLFormElement.prototype[name] = function (...args) {
+      const button = this.querySelector('button:not([type=button], [type=reset]), input[type=submit]');
+      if (button && /付款|支付|扣款|转账|提交订单|下单|\\bpay\\b|place (your )?order|payment/i.test(button.innerText || button.value || '')) throw new Error('A script may not pay: click the button itself (click with reason), so that the person is asked');
+      return sent.apply(this, args) }; HTMLFormElement.prototype[name].linxiq = true } };`.replace(/\n\s*/g, ' ') : ''
+    const expression = `(async () => {\n${guard}${code}\n})()`
     const started = Date.now()
     let reply
     try { reply = await send('Runtime.evaluate', { expression, ...(contextId ? { contextId } : {}), awaitPromise: true, returnByValue: true, timeout: ms, userGesture: false, silent: true }) }
@@ -517,6 +522,61 @@ export async function click(tabId, ref, options = {}) {
   const note = await withContextMenu(tabId, parse(tabId, ref).frameId, how, () => mouseClick(tabId, at, how, options.pace))
   return note ? { note } : {}
 }
+/**
+ * What an input about to be sent would pay (content.js paying): { label, amount?, order?, box? } with the box in the
+ * tab's viewport, or null. at: { ref }, { x, y } in the tab's viewport, or { pressed: true, space } for a key.
+ */
+export async function payTarget(tabId, at) {
+  let frameId = 0, offset = { x: 0, y: 0 }, found
+  if (at.ref !== undefined) {
+    const { frameId: own, local } = parse(tabId, at.ref)
+    found = await ask(tabId, frameId = own, { linxiq: 'paying', ref: local })
+    if (found && own !== 0) { const spot = await point(tabId, at.ref, { scroll: false }).catch(() => undefined); if (spot?.box) found.box = spot.box }
+  } else {
+    // Down to the frame the point, or the focus, is in.
+    for (let depth = 0; depth < 8; depth++) {
+      const here = at.pressed ? { active: true } : { x: at.x - offset.x, y: at.y - offset.y }
+      const inside = await ask(tabId, frameId, { linxiq: 'frameUnder', ...here })
+      const child = inside && await childAt(tabId, frameId, inside)
+      if (!child) { found = await ask(tabId, frameId, { linxiq: 'paying', ...(at.pressed ? { pressed: true, space: at.space === true } : here) }); break }
+      frameId = child; offset = { x: offset.x + inside.x, y: offset.y + inside.y }
+    }
+    if (found?.box) found.box = { ...found.box, x: found.box.x + offset.x, y: found.box.y + offset.y }
+  }
+  // A payment service in a frame of the shop's page: what it costs may be said outside.
+  if (found && !found.amount && frameId !== 0) found.amount = await ask(tabId, 0, { linxiq: 'amountHere' }).catch(() => undefined) ?? undefined
+  return found ?? null
+}
+async function childAt(tabId, parent, inside) {
+  for (const frame of (await frames(tabId)).list.filter(item => item.frameId !== 0 && item.parentFrameId === parent)) {
+    try {
+      const token = crypto.randomUUID()
+      await ask(tabId, frame.frameId, { linxiq: 'announce', token })
+      const at = await ask(tabId, parent, { linxiq: 'frameOffset', token })
+      if (Math.abs(at.x - inside.x) < 1 && Math.abs(at.y - inside.y) < 1) return frame.frameId
+    } catch { /* a frame that does not answer is not the one */ }
+  }
+  return undefined
+}
+/** The page as the person is shown it before they decide: the visible part with the button marked, small enough to send along; undefined when nothing can be captured. */
+export async function payShot(tab, box) {
+  const [url, state] = [await captureTab(tab, 85), await viewport(tab.id)]
+  for (const [widest, quality] of [[1400, 0.75], [1200, 0.6], [900, 0.5]]) {
+    const { data } = await edited(url, state.width, { marks: box ? [{ ...box, ref: '要点的按钮' }] : [], widest, quality })
+    if (data.length <= PAY_SHOT_CHARS) return data
+  }
+  return undefined
+}
+/** As much as the Server takes (base64). */
+const PAY_SHOT_CHARS = 540_000
+/** From a script of the Agent's on: a program's clicks on buttons that pay do nothing on this page (content.js). */
+export async function guardScripts(tabId) {
+  const { list } = await frames(tabId)
+  await inject(tabId, list.map(frame => frame.frameId))
+  await Promise.all(list.map(frame => ask(tabId, frame.frameId, { linxiq: 'guardScripts' }).catch(error => { if (frame.frameId === 0) throw error })))
+}
+export async function scriptsHeld(tabId) { return await ask(tabId, 0, { linxiq: 'scriptsHeld' }).catch(() => 0) }
+
 export async function hover(tabId, ref, { pace } = {}) {
   const at = await point(tabId, ref, { spread: humanPace(pace) })
   await withDebugger(tabId, send => moveTo(tabId, send, at, { pace }))
@@ -1012,7 +1072,7 @@ const MARKED_WIDTH = 1600
  * pixels (at most MARKED_WIDTH wide), not the screen's own: the boxes and labels say what is there, the extra
  * pixels of a high-density screen only make it larger (3584 pixels and 1.5 MB on a Retina MacBook).
  */
-async function edited(url, width, { box, marks } = {}) {
+async function edited(url, width, { box, marks, widest = MARKED_WIDTH, quality = 0.8 } = {}) {
   const bitmap = await createImageBitmap(await (await fetch(url)).blob())
   const scale = bitmap.width / width
   let left = 0, top = 0, right = bitmap.width, bottom = bitmap.height
@@ -1022,7 +1082,7 @@ async function edited(url, width, { box, marks } = {}) {
     if (right - left < 1 || bottom - top < 1) throw new Error('The element is not in view; take a snapshot again')
   }
   // Pixels of the image for one pixel of the capture, and for one CSS pixel of the page.
-  const shrink = marks?.length ? Math.min(1, 1 / scale, MARKED_WIDTH / (right - left)) : 1
+  const shrink = marks ? Math.min(1, 1 / scale, widest / (right - left)) : 1
   const unit = scale * shrink
   const canvas = new OffscreenCanvas(Math.max(1, Math.round((right - left) * shrink)), Math.max(1, Math.round((bottom - top) * shrink)))
   const context = canvas.getContext('2d')
@@ -1045,7 +1105,7 @@ async function edited(url, width, { box, marks } = {}) {
       context.fillText(label, x + size * 0.25, labelY + size - 1)
     }
   }
-  return { data: await base64(await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.8 })) }
+  return { data: await base64(await canvas.convertToBlob({ type: 'image/jpeg', quality })) }
 }
 
 /** One element of the page, scrolled into view, as a JPEG (base64); clipped: it is larger than the visible part. */
@@ -1126,7 +1186,8 @@ export async function captureInputFrame(tabId) {
 }
 
 /** A frame can ground one gesture on its own tab, document and viewport. */
-export async function actOnFrame(tabId, captureId, from, to, options = {}) {
+/** check({ x, y }): asked with a click's place before it is sent; it throws where the click may not go. */
+export async function actOnFrame(tabId, captureId, from, to, { check, ...options } = {}) {
   const how = clickOptions(options)
   const frame = inputFrames.get(tabId)
   if (!frame || frame.captureId !== captureId || Date.now() - frame.time > INPUT_FRAME_MS) {
@@ -1143,6 +1204,7 @@ export async function actOnFrame(tabId, captureId, from, to, options = {}) {
     throw new Error('The tab, page position or viewport changed. Take another viewport screenshot.')
   }
   inputFrames.delete(tabId)
+  if (!end) await check?.(start)
   if (end) await dragPoints(tabId, start, end, options.pace)
   else return withContextMenu(tabId, 0, how, () => mouseClick(tabId, start, how, options.pace))
   return undefined

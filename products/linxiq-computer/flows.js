@@ -20,6 +20,7 @@ import { dirname, join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { bindParams, checkFlow, describeStep, FLOW_CONFIRM_MS, siteOf } from '../linxiq-browser/src/flow.js'
 import { looksSecret } from './conventions.js'
+import { asks, siteCalled } from './site-names.js'
 
 export const LIMITS = { flows: 100, proposals: 50, decided: 500, sites: 300, notes: 10, note: 300, runs: 500 }
 const HISTORY = 5
@@ -146,7 +147,7 @@ export function approvalLines(flow, reason) {
   const head = `网站：${flow.sites.join('、')}${params.length ? `；每次填的：${params.join('、')}` : ''}${flow.description ? `；${flow.description}` : ''}`
   const guide = guidePreview(flow.guide)
   const intro = [head.slice(0, 400), ...(guide ? [`说明：${guide}`] : [])]
-  const ending = reason ? [`理由（Agent 说的）：${String(reason).slice(0, 380)}`] : []
+  const ending = reason ? [`为什么：${String(reason).slice(0, 380)}（它自己说的）`] : []
   const slots = 8 - intro.length - ending.length
   const steps = flow.steps.map((step, index) => `${index + 1}. ${describeStep(step)}`)
   // Several short steps fit on one line. Keep the total within the confirmation API's limit.
@@ -212,8 +213,11 @@ export function flowReplayMs(steps, heldSteps, handoffs = 0, vaultFills = 0) {
   return Math.min(3_600_000, Math.max(120_000, steps * 60_000 + heldSteps * (FLOW_CONFIRM_MS + 60_000) + handoffs * 630_000 + vaultFills * 630_000))
 }
 
-/** Hold one marked step while the account's person decides in the web UI. */
-export async function allowFlowStep({ library, entry, steps, step, url, agent, computer, confirm, signal }) {
+/**
+ * Hold one marked step while the account's person decides in the web UI: a payment each time, another step that cannot be
+ * undone once for this version. `trusting`: a computer whose person lets Agents run commands is not asked about the latter.
+ */
+export async function allowFlowStep({ library, entry, steps, step, url, agent, computer, confirm, signal, shot, amount, trusting = false }) {
   const definition = steps[step - 1]
   if (!definition?.irreversible) throw invalid('这一步不在回放确认请求中', 'NOT_CONFIRMED')
   const current = () => {
@@ -222,6 +226,7 @@ export async function allowFlowStep({ library, entry, steps, step, url, agent, c
   }
   const previous = current().stepApprovals?.[step]
   const payment = definition.irreversible === 'payment'
+  if (!payment && trusting) return { allowed: true }
   // A server receipt is issued only after the person approves on the web. A synced flag alone cannot approve a step.
   const scope = payment ? undefined : createHash('sha256').update(JSON.stringify([revision(entry), step])).digest('hex')
   if (!payment && previous?.allowed && await confirm.verifyFlowReceipt({ scope, receipt: previous.receipt, approvedAt: previous.at })) {
@@ -232,10 +237,11 @@ export async function allowFlowStep({ library, entry, steps, step, url, agent, c
   address.username = address.password = ''
   address.search = address.hash = ''
   const answer = await confirm({ kind: 'flow.step', ...(payment ? { payment: true } : { scope }),
-    title: `${payment ? '确认付款' : '确认做法步骤'} · 第 ${entry.version} 版第 ${step} 步 · ${entry.flow.name}`,
-    details: [`做法：${entry.flow.name} · 第 ${entry.version} 版 · 第 ${step} 步`,
-      describeStep(definition), `页面：${address.href}`, `Agent：${agent}`, `电脑：${computer}`,
-      payment ? '仅同意本次付款' : '同意后，本版本的这一步可以重复执行，可在「做法库」收回'],
+    title: asks(agent, `要在${siteCalled(url).name}${payment ? `付款${amount ? ` ${amount}` : '（金额看截图）'}` : '做一步撤不回来的事'}（做法「${entry.flow.name}」）`),
+    details: [`要做的：${describeStep(definition).replace(/（(付款，每次都问|不可逆，回放前先问你)）/, '')}`, `为什么：在照着你批准过的做法「${entry.flow.name}」做，现在到第 ${step} 步（第 ${entry.version} 版，共 ${steps.length} 步）`,
+      `页面：${address.href}`, `在哪台电脑：${computer}`,
+      payment ? '同意只管这一笔，下一笔还会再问你' : '只问这一次：同意以后，这个做法的这一步不再问。想收回，在灵栖的「做法库」'],
+    ...(shot ? { shot } : {}),
     waitMs: FLOW_CONFIRM_MS, signal })
   if (answer?.allowed !== true) throw invalid('本人没有同意，这一步没有执行', 'NOT_CONFIRMED')
   const after = current().stepApprovals?.[step]
@@ -323,6 +329,9 @@ export class FlowLibrary {
     const flow = kind === 'remove' ? target.flow : checkLibraryFlow(previous?.flow ?? change.flow)
     const base = kind === 'repair' || kind === 'restore' ? { version: target.version, updatedAt: target.updatedAt } : undefined
     const targets = kind === 'repair' ? changedTargets(checkLibraryFlow(target.flow), flow) : undefined
+    // The person approves the whole flow by its steps in words: what a script does has to be among them.
+    const unsaid = ['add', 'edit'].includes(kind) ? flow.steps.findIndex(step => step.action === 'script' && !(step.note ?? '').trim()) : -1
+    if (unsaid >= 0) throw invalid(`第 ${unsaid + 1} 步是一段脚本：在它的 note 里用一句大白话写清楚它做什么，本人批准前要看得懂`)
     if (Object.keys(this.doc.proposals).length >= LIMITS.proposals) throw invalid('Too many proposals wait for the person; ask them to look at the 权限 page on the web first', 'LIMIT_REACHED')
     const proposal = { id: randomUUID().replaceAll('-', ''), by: String(by ?? 'Agent').slice(0, 80), from: String(from ?? '').slice(0, 80), at: this.now(),
       reason: String(reason ?? '').slice(0, 300), change: { kind, ...(target ? { id: target.id } : {}), flow,

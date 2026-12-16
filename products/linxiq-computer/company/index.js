@@ -218,6 +218,9 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   const homeCalls = {
     companies: places, computers: async () => (await computers()).map(({ platform, ...one }) => ({ here: false, ...one, system: { darwin: 'macOS', win32: 'Windows', linux: 'Linux' }[platform] ?? platform })),
     candidates,
+    // What the person calls each of their Agents is the account's (the 设备 page): read and changed with this computer's own sign-in.
+    clients: async () => (await request('GET', '/api/v1/account/devices?identity=application')).items.map(({ deviceId, identityId, role, name, alias, connectionSource, deviceGroup }) => ({ deviceId, identityId, role, name, alias, connectionSource, deviceGroup })),
+    async callIt({ client, alias }) { await request('PATCH', `/api/v1/account/devices/${encodeURIComponent(client)}?identity=application&scope=application`, { displayName: alias ?? null }) },
     async vault() {
       const { ready, enabled } = await keys.state()
       // Led there once; after that they say themselves that they have been.

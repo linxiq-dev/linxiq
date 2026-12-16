@@ -313,7 +313,7 @@ export const describeExpect = expect => Object.entries(expect).map(([key, value]
 /** What a step does, in the person's words: what they are shown when asked to allow the flow, and in a failure. */
 export function describeStep(step) {
   if (step.action === 'person') return `${step.note}（由你来做）${step.expect ? `。做完应看到：${describeExpect(step.expect)}` : ''}`
-  if (step.action === 'script') return `运行${step.engine === 'page' ? '页面' : ' Playwright '}脚本${step.irreversible ? '（回放前先问你）' : '（只读）'}${step.note ? ` · ${step.note}` : ''}`
+  if (step.action === 'script') return `自动处理一下页面${step.irreversible ? '（撤不回来，做之前先问你）' : '（只看不改）'}${step.note ? ` · ${step.note}` : ''}`
   if (FLOW_CONTROLS.has(step.action)) {
     const text = step.action === 'extract' ? `提取列表，最多 ${step.maxItems} 条` :
       step.action === 'ifExists' ? `如果出现${label(step.target)}，点一下` : `重复点${label(step.target)}，最多 ${step.maxIterations} 次`

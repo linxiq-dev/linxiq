@@ -78,3 +78,15 @@ test('a desktop refusal in words (not JSON) comes back as it is', async () => {
   const answer = JSON.parse((await mixedSteps({ connector: 'browser:edge', message: call([{ action: 'desktop', desktop: [{ tool: 'press_key', args: { key: 'escape' } }] }]), relay })).message.result.content[0].text)
   assert.match(answer.error, /The owner paused remote control/)
 })
+
+test('a button that pays is not pressed through the desktop: that is a click of the page, where the person is asked', async () => {
+  const sent = []
+  const steps = name => call([{ action: 'desktop', desktop: [{ tool: 'click', args: { role: 'button', name } }] }])
+  const relay = async (connector, message) => { sent.push(connector); return message.params.arguments.action === 'window' ? reply({ success: true, desktop: { device: 'DESK-PC', pid: 41, window_id: 7 } }) : reply({ ok: true, text: 'ok' }) }
+  for (const name of ['确认付款', '立即支付', '提交订单', 'Pay now', 'Place your order']) {
+    const refused = JSON.parse((await mixedSteps({ connector: 'browser:edge', message: steps(name), relay })).message.result.content[0].text)
+    assert.match(refused.error, /click with reason/, name)
+  }
+  assert.deepEqual(sent, [])
+  assert.equal(JSON.parse((await mixedSteps({ connector: 'browser:edge', message: steps('取消支付'), relay })).message.result.content[0].text).success, true)
+})

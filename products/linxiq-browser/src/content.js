@@ -11,7 +11,7 @@
 (() => {
   // Once per frame and version: a copy left by an earlier version of the extension (its tabs outlive an update) does
   // not keep this one from answering with what the service worker now asks for.
-  const VERSION = 4
+  const VERSION = 5
   if (globalThis.__linxiqContent >= VERSION) return
   globalThis.__linxiqContent = VERSION
 
@@ -97,6 +97,100 @@
     return style.visibility !== 'hidden' && style.display !== 'none' && Number(style.opacity) > 0.05
   }
   const secret = el => el.matches?.(SECRET) || el.dataset?.linxiqVaultFilled === 'true'
+
+  // --- Buttons that pay ---------------------------------------------------------------------------------------------------
+  // Pressing one is the person's decision, each time (pay.js): what it says decides. `pays`: the money goes. `orders`: an
+  // order is placed or something is bought, which a site may charge at once; only where the page shows an amount.
+  // 去支付, 立即购买, 去结算, Buy now lead to a page that asks once more, and are no payment yet.
+  const NOT_PAYING = /方式|记录|宝$|密码|设置|教程|帮助|失败|成功|问题|取消|完成|已|未|说明|限额|管理|凭证|稍后|暂不|放弃|返回|查看|history|method|setting|cancel|help|later|failed|success|receipt|back to/i
+  const PAYS_ZH = /^(?:同意(?:协议)?(?:并|，)?)?(?:确认无误[，,]?)?(?:确认|确定|立即|马上|现在|继续|免密|安全|一键|极速|直接|开通|续费|购买|订阅|下单|提交(?:订单)?|使用\S{1,10})*(?:并)?(?:付款|支付|扣款|转账|汇款|打款|付钱)(?:[¥￥$]?[\d,.]+元?)?$|^[¥￥]?[\d,.]+元?(?:确认|立即)?(?:付款|支付)$/
+  const PAYS_EN = /^(?:pay|pay now|pay with .{1,24}|pay (?:us|hk|nt)?[$€£¥]?\s?[\d,.]+.{0,8}|(?:confirm|review|agree|subscribe|continue|submit|buy|order)(?: and| &) pay.{0,16}|confirm (?:payment|purchase|transfer)|(?:make|submit|send|authorize|complete) (?:a |the |your )?(?:payment|purchase)|send money|place (?:your |my )?order and pay|buy now with 1-click|start subscription)$/i
+  const ORDERS_ZH = /^(?:确认|立即|马上|现在|同意(?:协议)?并|继续)*(?:提交订单|下单|确认订单|充值|开通(?:会员)?|续费|订阅|确认购买|转账|提现|兑换|升级套餐|确认转出|发红包|塞钱进红包)(?:[¥￥$]?[\d,.]+元?)?$/
+  const ORDERS_EN = /^(?:place (?:your |my )?order|complete (?:your |my )?(?:order|checkout)|confirm order|submit order|subscribe(?: now)?|upgrade(?: now)?|purchase(?: now)?|donate(?: now)?|top up|renew(?: now)?)$/i
+  const YES = /^(?:确认|确定|好的|是|是的|同意|继续|提交|ok|okay|yes|confirm|continue|submit)$/i
+  const MONEY = /付款|支付|扣款|转账|汇款|打款|提现|\bpay(?:ment)?\b|\bcharged?\b|\btransfer\b/i
+  const AMOUNT = /(?:(?:US|HK|NT|A|C|S)?\$|[¥￥€£]|\b(?:RMB|CNY|USD|EUR|GBP|HKD|JPY)\b)\s*\d[\d,]*(?:\s*\.\s*\d{1,2})?|\d[\d,]*(?:\.\d{1,2})?\s*(?:元|\b(?:RMB|CNY|USD|EUR|GBP|HKD)\b)/g
+  const DUE = /(?:实付|应付|需付|待付|待支付|还需支付|支付金额|付款金额|转账金额|合计|总计|总价|总额|订单金额|amount due|total due|order total|grand total|total|you(?:'ll)? pay|to pay)[^¥￥$€£\d\n]{0,16}$/i
+  const tidy = amount => amount.replace(/\s+/g, '').replace('￥', '¥').replace(/^([A-Z]{3})(?=\d)/, '$1 ').replace(/元$/, ' 元')
+  const textOf = el => { const text = el?.innerText ?? el?.textContent ?? ''; return text.length > 40_000 ? text.slice(0, 40_000) : text }
+  /** The amount this much of the page speaks of: the one called the total, or the only one there is. */
+  function amountIn(text) {
+    const all = [...text.matchAll(AMOUNT)].map(match => ({ amount: tidy(match[0]), due: DUE.test(text.slice(Math.max(0, match.index - 32), match.index)) }))
+    const due = all.filter(one => one.due)
+    if (due.length) return due.at(-1).amount
+    return new Set(all.map(one => one.amount)).size === 1 ? all[0].amount : undefined
+  }
+  /** The amount around a button: the closest part of the page that says one; `limit`: no part longer than this. */
+  function amountAround(el, limit) {
+    for (let at = el, levels = 0; at && levels < 40; at = at.parentElement ?? at.getRootNode().host, levels++) {
+      const text = textOf(at)
+      if (text.length > limit) return undefined
+      const amount = amountIn(text)
+      if (amount) return amount
+    }
+    return undefined
+  }
+  /** What pressing this does with the person's money: { label, amount?, order? }, or null. */
+  function paying(target) {
+    for (let el = target, levels = 0; el instanceof Element && levels < 6 && el !== document.body && el !== document.documentElement; el = el.parentElement ?? el.getRootNode().host, levels++) {
+      if (el.matches('input:not([type=button], [type=submit], [type=image], [type=radio], [type=checkbox]), textarea, select')) return null
+      const label = clean(nameOf(el, role(el))), tight = label.replace(/\s+/g, '')
+      if (!label || label.length > 60 || NOT_PAYING.test(tight)) { if (label.length > 60) return null; continue }
+      if (PAYS_ZH.test(tight) || PAYS_EN.test(label)) {
+        // The name of a way to pay (a radio button, an entry of a list) is no button.
+        if (['radio', 'option', 'tab', 'heading'].includes(role(el))) return null
+        return { label: short(label, 40), amount: amountIn(label) ?? amountAround(el, 40_000), box: boxOf(el) }
+      }
+      if (ORDERS_ZH.test(tight) || ORDERS_EN.test(label)) {
+        const amount = amountIn(label) ?? amountAround(el, /订单|下单|order|checkout/i.test(tight) ? 40_000 : 600)
+        if (amount) return { label: short(label, 40), amount, order: true, box: boxOf(el) }
+      }
+      if (YES.test(tight)) {
+        // 确定 in a box that speaks of paying an amount.
+        const asked = el.closest('dialog, [role=dialog], [role=alertdialog]') ?? smallBox(el)
+        const text = asked ? textOf(asked) : ''
+        if (text.length < 1200 && MONEY.test(text) && amountIn(text)) return { label: short(label, 40), amount: amountIn(text), box: boxOf(el) }
+      }
+    }
+    return null
+  }
+  const boxOf = el => { const { x, y, width, height } = el.getBoundingClientRect(); return { x, y, width, height } }
+  /** The largest part around a button that is still a box of its own (a few lines). */
+  function smallBox(el) {
+    let found
+    for (let at = el.parentElement; at && at !== document.body; at = at.parentElement) { if (textOf(at).length > 300) break; found = at }
+    return found
+  }
+  const deepAt = (x, y) => { let el = document.elementFromPoint(x, y); while (el?.shadowRoot) { const inner = el.shadowRoot.elementFromPoint(x, y); if (!inner || inner === el) break; el = inner } return el }
+  const deepActive = () => { let el = document.activeElement; while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement; return el }
+  /** What Enter or Space presses now: the button in focus, or (Enter in a field) the one its form sends with. */
+  function pressed(space) {
+    const el = deepActive()
+    if (!el || el === document.body) return null
+    if (el.matches('input:not([type=button], [type=submit], [type=image]), select')) {
+      const sends = !space && (el.form?.querySelector('button:not([type=button], [type=reset]), input[type=submit], input[type=image]') ?? null)
+      return sends ? paying(sends) : null
+    }
+    return el.matches('textarea') || el.isContentEditable ? null : paying(el)
+  }
+  // A script of an Agent's may not press them: from its first one on, a click or a form sent by a program on a button that
+  // pays does nothing here, unless somebody pressed something just now (the page's own code may pass a real click on).
+  let scripted = false, real = 0
+  function guardScripts() {
+    if (scripted) return
+    scripted = true
+    const held = event => {
+      if (event.isTrusted) { real = Date.now(); return }
+      if (Date.now() - real < 1500) return
+      const at = event.type === 'submit' ? event.submitter ?? event.target?.querySelector?.('button:not([type=button], [type=reset]), input[type=submit]') : event.composedPath?.()[0] ?? event.target
+      if (!(at instanceof Element) || !paying(at)) return
+      event.preventDefault(); event.stopImmediatePropagation()
+      held.count = (held.count ?? 0) + 1
+    }
+    for (const type of ['click', 'dblclick', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart', 'touchend', 'keydown', 'keyup', 'submit']) addEventListener(type, held, true)
+    guardScripts.held = () => held.count ?? 0
+  }
+
   function valueOf(el, kind) {
     if (secret(el)) return el.value ? '(hidden)' : ''
     if (el.localName === 'select') return [...el.selectedOptions].map(option => option.text).join(', ')
@@ -363,6 +457,10 @@
     for (let i = 0; i < 20 && !probes.has(token); i++) await new Promise(resolve => setTimeout(resolve, 25))
     const frame = probes.get(token); probes.delete(token)
     if (!frame) throw new Error('The frame was not found in its parent page')
+    return insideOf(frame)
+  }
+  /** Where the inside of an iframe element begins in this document's viewport. */
+  function insideOf(frame) {
     const r = frame.getBoundingClientRect(), style = getComputedStyle(frame)
     return { x: r.left + frame.clientLeft + parseFloat(style.paddingLeft), y: r.top + frame.clientTop + parseFloat(style.paddingTop) }
   }
@@ -690,6 +788,20 @@
       return [...document.querySelectorAll('input')].some(el => verificationField(el) && visible(el)) ||
         /3-D Secure|3D Secure|请在.{0,12}银行.{0,12}确认|请.{0,12}扫码支付|请在手机上确认支付/i.test(text)
     },
+    // pay.js: what the target of an input would pay, with its place in this frame; null: nothing.
+    paying: message => {
+      if (message.pressed) return pressed(message.space)
+      if (message.ref) {
+        const el = element(message.ref), { x, y, width, height } = el.getBoundingClientRect()
+        return paying(el) ?? paying(deepAt(x + width / 2, y + height / 2))
+      }
+      return paying(deepAt(message.x, message.y))
+    },
+    // The frame at a point, or the one in focus: where its inside begins here (as frameOffset says of each frame).
+    frameUnder: message => { const el = message.active ? deepActive() : deepAt(message.x, message.y); return el?.matches?.('iframe, frame') ? insideOf(el) : null },
+    amountHere: () => amountIn(textOf(document.body)) ?? null,
+    guardScripts: () => { guardScripts(); return true },
+    scriptsHeld: () => guardScripts.held?.() ?? 0,
     fillTyped: message => fillTyped(message.ref, message.text, message.append),
     value: message => readValue(message.ref),
     // A part of the text (maxChars from offset) and how long the whole is, so a long page is read on, never cut silently.

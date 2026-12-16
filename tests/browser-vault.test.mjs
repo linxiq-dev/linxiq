@@ -42,6 +42,11 @@ test('vault authorization checks both sites, remembers login by site, and approv
   await authorizeVaultFill(payment)
   await assert.rejects(authorizeVaultFill({ ...payment, confirm: async () => ({ allowed: false }) }), /没有同意/)
   assert.deepEqual(requested.map(p => p.kind), ['secret.use', 'payment', 'payment'])
-  assert.match(requested.at(-1).details.join(' '), /模拟订单.*CNY 19.90/)
+  assert.equal(requested.at(-1).title, 'Alex 要在shop.example.test付款 CNY 19.90，用你存的「示例账号」')
+  assert.match(requested.at(-1).details.join(' '), /模拟订单/)
   assert.equal(reads, 4)
+  // The other fields of the card for the same purchase are the same question.
+  const agreed = new Set(), once = { ...payment, covered: amount => agreed.has(amount), agreed: amount => agreed.add(amount) }
+  await authorizeVaultFill(once); await authorizeVaultFill(once)
+  assert.equal(requested.filter(p => p.kind === 'payment').length, 3)
 })

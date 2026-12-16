@@ -340,8 +340,8 @@ export class OwnerControl {
       // A program (the control pipe: a terminal, an Agent; the tray works in-process) reading the password or making an
       // invitation code: the person confirms it where the policy says so (assist.invite, device-policy.js).
       if (((method === 'assist' && params.password === true) || method === 'assistInvite') && this.devicePolicy?.value('assist.invite') === 'confirm' && this.confirmStep) {
-        const title = method === 'assistInvite' ? '程序要生成远程协助邀请' : '程序要读取远程协助的临时密码'
-        try { await this.confirmStep({ kind: 'assist.invite', title, details: ['让账号外的人远程协助这台电脑'] }) }
+        const title = method === 'assistInvite' ? '这台电脑上的一个程序要发远程协助邀请' : '这台电脑上的一个程序要看远程协助的密码'
+        try { await this.confirmStep({ kind: 'assist.invite', title, details: ['拿到它的人不用登录你的账号，就能看和操作这台电脑。', '要是你没让哪个 Agent 或程序找人来帮忙，就点拒绝。'] }) }
         catch (error) { this.audit({ at: new Date().toISOString(), event: 'held-assist.invite-refused' }); throw error }
         this.audit({ at: new Date().toISOString(), event: 'held-assist.invite-allowed' })
       }

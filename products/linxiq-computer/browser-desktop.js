@@ -117,6 +117,7 @@ export function browserHint(reply, { browsers, computer, operator, seen }) {
   return reply
 }
 
+const PAYS = /^(?:确认|确定|立即|马上|继续|免密)*(?:付款|支付|转账|提交订单|下单)|^(?:pay\b|pay now|place (?:your )?order|confirm (?:and |& )?pay)/i
 /**
  * A browser steps call that also acts on the browser's own window (docs/device-connectors.md 5.3.6): steps
  * { action: 'desktop', desktop: [{ tool, args }] } go to the desktop tool of this computer as one run_steps on the window
@@ -168,6 +169,8 @@ export async function mixedSteps({ connector, message, relay }) {
     const step = part.steps[0]
     const actions = Array.isArray(step.desktop) ? step.desktop : []
     if (!actions.length || actions.length > 20 || actions.some(item => !item || typeof item.tool !== 'string')) { error = `Step ${part.start + 1} (desktop) takes desktop: 1–20 { tool, args } for the browser's window`; steps.push({ step: part.start + 1, action: 'desktop', ok: false }); break }
+    // What pays on the page is a click of the page, where the person is asked first (payments.js).
+    if (actions.some(item => PAYS.test(String(item.args?.name ?? item.args?.label ?? item.args?.text ?? '').replace(/\s+/g, ' ').trim()))) { error = `Step ${part.start + 1} (desktop): a button that pays is clicked on the page itself (click with reason), where the person is asked first`; break }
     const where = await ask(connector, `${message.id}-${n}w`, { ...common, action: 'window' })
     const win = where.value?.desktop
     if (!Number.isSafeInteger(win?.pid) || !Number.isSafeInteger(win?.window_id)) { error = `Step ${part.start + 1} (desktop): the browser window of this session was not found (${String(where.value?.error ?? win?.note ?? where.text ?? '').slice(0, 200)})`; steps.push({ step: part.start + 1, action: 'desktop', ok: false }); break }
