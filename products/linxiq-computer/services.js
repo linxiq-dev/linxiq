@@ -103,8 +103,8 @@ export function createServices({ home, server, account, token, log = () => {}, f
   /** The account's service hostnames (agentOpenLink): { at, hosts }. */
   let accountHosts
   const health = new Map()
-  /** Services that did not answer just now, by key: how often in a row, since when. And those whose turn is being told. */
-  const silent = new Map(), telling = new Set()
+  /** Services that did not answer just now, by key: how often in a row, since when. And those whose turn is being told, or could not be. */
+  const silent = new Map(), telling = new Set(), untold = new Set()
   /** The stdio MCP servers of command services, by key: { target, service } (no command runs before a session asks). */
   const bridges = new Map()
   const times = { channelAfter: CHANNEL_AFTER_MS, tunnelBack: TUNNEL_BACK_MS, grace: CHANNEL_GRACE_MS, watch: WATCH_MS, beat: BEAT_MS, ...timing }
@@ -318,7 +318,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     if (!items.length) return
     const results = await Promise.all(items.map(async item => [item.key, await check(item)]))
     for (const [key, result] of results) health.set(key, result)
-    for (const item of items) void turn(item, results.find(([key]) => key === item.key)?.[1]).catch(error => log(`services: ${item.name}: ${error.message}`))
+    for (const item of items) void turn(item, results.find(([key]) => key === item.key)?.[1])
     await call('POST', '/api/v1/services/heartbeat', { items: results.map(([key, result]) => ({ key, ...result })) }).catch(error => log(`services: heartbeat: ${error.message}`))
   }
   /**
@@ -336,7 +336,11 @@ export function createServices({ home, server, account, token, log = () => {}, f
       await onTurn({ id: item.id, name: item.name, state: down ? 'down' : 'up', since, at: down?.at ?? Date.now(), ...(item.command ? {} : { target: item.target }), ...(down ? { error: result.error } : {}) })
       if (!items.includes(item) || files().list !== list) return
       if (down) item.down = since; else delete item.down
-      save()
+      untold.delete(item.key); save()
+    } catch (error) {
+      // Said once: it is tried with every look, and a company may be away for days.
+      if (!untold.has(item.key)) log(`services: ${item.name}: ${error.message}`)
+      untold.add(item.key)
     } finally { telling.delete(item.key) }
   }
   function startLoops() {

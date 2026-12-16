@@ -147,7 +147,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   // --- The person: their signature, the window, notes -------------------------------------------------------------------------
 
   /** What happens on this computer and may begin work in one of them. */
-  const events = createCompanyEvents({ computer: name, plugins, services, log, send: where.event, companies: async () => account() ? Promise.all((await where.list()).map(async one => ({ id: one.id, mine: one.mine === true, name: await where.name(one) }))) : [] })
+  const events = createCompanyEvents({ computer: name, plugins, services, log, send: where.event, tell: (id, event) => where.send(id, 'event', event), companies: async () => account() ? Promise.all((await where.list()).map(async one => ({ id: one.id, mine: one.mine === true, name: await where.name(one) }))) : [] })
 
   let signer, signerOf
   const signing = () => {

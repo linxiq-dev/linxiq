@@ -19,11 +19,13 @@ const digest = value => createHash('sha256').update(JSON.stringify(value)).diges
 const cut = (text, most) => [...String(text)].slice(0, most).join('')
 
 /**
- * @param {{ computer: () => string, companies: () => Promise<{ id: string, name: string, mine: boolean }[]>, send: (company: string, event: object) => Promise<any>,
+ * @param {{ computer: () => string, companies: () => Promise<{ id: string, name: string, mine: boolean }[]>, send: (company: string, event: object) => Promise<any>, tell: (company: string, event: object) => Promise<any>,
  *   plugins?: { offers: (company: string) => Promise<{ events: object[], others: string[] } | null> }, services?: () => { id?: string, name: string }[], log?: (line: string) => void }} options
- *   send: brings one event to a company, or stores it on its way there; throws { code }
+ *   send: brings one event to a company, or stores it on its way there; tell: only brings it; both throw { code }
  */
-export function createCompanyEvents({ computer, companies, send, plugins, services = () => [], log = () => {} }) {
+export function createCompanyEvents({ computer, companies, send, tell, plugins, services = () => [], log = () => {} }) {
+  /** Who has heard of a turn of a service already, while others could not be reached. */
+  const heard = new Map()
   const happened = (title, name) => `${title}${HAPPENED[name] ?? `有新的事（${name}）`}`
 
   return {
@@ -39,12 +41,19 @@ export function createCompanyEvents({ computer, companies, send, plugins, servic
         throw Object.assign(new Error(error.message), { never: NEVER.includes(error.code) })
       }
     },
-    /** A service of this computer turned (services.js onTurn). For the person's own companies: it is their computer. Throws while one could not be told. */
+    /**
+     * A service of this computer turned (services.js onTurn). For the person's own companies: it is their computer. Throws
+     * while one could not be told, and is asked again: nothing is left at the Server for it, which would tell the person that
+     * mail waits for a company that may not care.
+     */
     async turned({ id, name, state, since, at, error, target }) {
       const text = `${computer()} 上的服务「${name}」${SERVICE[state]}${error ? `：${error}` : ''}${target ? `。地址 ${target}` : ''}`
-      const told = await Promise.allSettled((await companies()).filter(one => one.mine).map(one => send(one.id, { source: 'service', name: state, of: id, id: digest(['service', id, state, since]), at, text })))
-      const missed = told.find(({ reason }) => reason && !NEVER.includes(reason.code))
+      const turn = digest(['service', id, state, since]), told = heard.get(turn) ?? new Set(), mine = (await companies()).filter(one => one.mine && !told.has(one.id))
+      heard.set(turn, told)
+      const all = await Promise.allSettled(mine.map(one => tell(one.id, { source: 'service', name: state, of: id, id: turn, at, text }).catch(error => { if (!NEVER.includes(error.code)) throw error }).then(() => told.add(one.id))))
+      const missed = all.find(one => one.status === 'rejected')
       if (missed) throw missed.reason
+      heard.delete(turn)
     },
     /** What there is on this computer to begin something with, for this company, and how to get more. */
     async offers(company) {
