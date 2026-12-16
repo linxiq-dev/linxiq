@@ -1070,6 +1070,7 @@ dependencies = [
 name = "linxiq-pages"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "embed-resource",
  "objc2",
  "objc2-app-kit",
@@ -1077,6 +1078,8 @@ dependencies = [
  "objc2-foundation",
  "serde_json",
  "tao",
+ "webview2-com",
+ "windows",
  "windows-sys 0.59.0",
  "wry",
 ]

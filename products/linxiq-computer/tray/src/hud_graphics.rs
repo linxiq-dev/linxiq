@@ -2,9 +2,6 @@
 //! the reusable DIB. Transparent gaps let the actual desktop show through without capturing it.
 //! The pixels reach the screen through DirectComposition (see [composed]).
 use super::wide;
-#[cfg(test)]
-#[path = "hud_svg.rs"]
-mod svg;
 use crate::hud_layout::Plate;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::HWND;
@@ -92,12 +89,10 @@ impl Dib {
         composed::present(hwnd, x, y, self.width, self.height, self.bits, alpha)
     }
 
-    /// Only the opacity of what `hwnd` already shows (the edges' breathing): no pixels go to the GPU again. False
-    /// when it shows nothing yet ([present] first).
-    pub unsafe fn fade(&self, hwnd: HWND, alpha: u8) -> bool {
-        composed::fade(hwnd, alpha)
-    }
 }
+
+/// Only the opacity of what `hwnd` already shows: no pixels go to the GPU again. False when it shows nothing yet.
+pub unsafe fn fade(hwnd: HWND, alpha: u8) -> bool { composed::fade(hwnd, alpha) }
 
 /// The HUD's windows show their pixels through DirectComposition, not UpdateLayeredWindow: Windows 10 cannot keep a
 /// window drawn with UpdateLayeredWindow out of screen captures (SetWindowDisplayAffinity fails with error 8, and remote
@@ -232,14 +227,7 @@ impl Drop for Dib {
     }
 }
 
-pub const ICE: u32 = 0xff9aeeff;
-pub const CYAN: u32 = 0xff53d7f1;
-pub const AMBER: u32 = 0xffffb44f;
-pub const CORAL: u32 = 0xffff916f;
-pub const WHITE: u32 = 0xfff0f8fc;
-pub const SOFT: u32 = 0xffb6cad5;
-pub const MUTED: u32 = 0xff89a1ad;
-const INK: u32 = 0xff112639;
+const WHITE: u32 = 0xffffffff;
 
 pub fn opacity(rgb: u32, a: u8) -> u32 {
     (rgb & 0x00ff_ffff) | (u32::from(a) << 24)
@@ -250,10 +238,8 @@ pub fn operator_color(c: [u8; 3]) -> u32 {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Type {
-    Brand,
     Button,
     Body,
-    Caption,
 }
 
 pub struct Surface {
@@ -265,9 +251,6 @@ pub struct Surface {
     brush: *mut gp::GpSolidFill,
     format: *mut gp::GpStringFormat,
     fonts: Vec<(Type, *mut gp::GpFont)>,
-    base: Vec<u8>,
-    #[cfg(test)]
-    drawing: svg::Drawing,
 }
 
 impl Surface {
@@ -282,9 +265,6 @@ impl Surface {
             brush: null_mut(),
             format: null_mut(),
             fonts: Vec::new(),
-            base: Vec::new(),
-            #[cfg(test)]
-            drawing: svg::Drawing::default(),
         };
         // PixelFormat32bppPARGB, as specified by gdipluspixelformats.h.
         let pargb =
@@ -314,8 +294,6 @@ impl Surface {
         self.dib.height as f32 / self.scale
     }
     pub fn clear(&mut self) {
-        #[cfg(test)]
-        self.drawing.clear();
         unsafe {
             gp::GdipGraphicsClear(self.graphics, 0);
         }
@@ -330,27 +308,7 @@ impl Surface {
         self.flush();
         self.dib.pixels()
     }
-    #[cfg(test)]
-    pub fn svg(&self) -> String {
-        self.drawing.document(self.width(), self.height(), self.scale)
-    }
-
     /// Cache the text and stationary lines; active frames only add a short sweep or a pulse.
-    pub fn remember(&mut self) {
-        #[cfg(test)]
-        self.drawing.remember();
-        self.flush();
-        self.base.clear();
-        self.base.extend_from_slice(self.dib.pixels());
-    }
-    pub fn restore(&mut self) {
-        #[cfg(test)]
-        self.drawing.restore();
-        self.flush();
-        if !self.base.is_empty() {
-            self.dib.pixels().copy_from_slice(&self.base);
-        }
-    }
     pub unsafe fn present(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) -> bool {
         self.flush();
         self.dib.present(hwnd, x, y, alpha)
@@ -369,8 +327,6 @@ impl Surface {
         self.brush.cast()
     }
     pub fn line(&self, points: &[(f32, f32)], color: u32, width: f32) {
-        #[cfg(test)]
-        self.drawing.line(points, color, width);
         self.stroke(color, width);
         for pair in points.windows(2) {
             unsafe {
@@ -379,8 +335,6 @@ impl Surface {
         }
     }
     pub fn arc(&self, center: (f32, f32), radius: f32, start: f32, degrees: f32, color: u32, width: f32) {
-        #[cfg(test)]
-        self.drawing.arc(center, radius, start, degrees, color, width);
         self.stroke(color, width);
         unsafe {
             gp::GdipDrawArc(
@@ -396,8 +350,6 @@ impl Surface {
         }
     }
     pub fn dot(&self, x: f32, y: f32, radius: f32, color: u32) {
-        #[cfg(test)]
-        self.drawing.dot(x, y, radius, color);
         unsafe {
             gp::GdipFillEllipse(
                 self.graphics,
@@ -409,13 +361,7 @@ impl Surface {
             );
         }
     }
-    pub fn polygon<const N: usize>(&self, points: [(f32, f32); N], fill: u32, edge: u32, weight: f32) {
-        self.shape(&points, fill, edge, weight);
-    }
-
     fn shape(&self, points: &[(f32, f32)], fill: u32, edge: u32, weight: f32) {
-        #[cfg(test)]
-        self.drawing.polygon(points, fill, edge, weight);
         let points: Vec<gp::PointF> = points.iter().map(|&(x, y)| gp::PointF { X: x, Y: y }).collect();
         unsafe {
             gp::GdipFillPolygon2(self.graphics, self.fill(fill), points.as_ptr(), points.len() as i32);
@@ -438,38 +384,13 @@ impl Surface {
         self.shape(&points, fill, edge, weight);
     }
     /// Nearly transparent backing for a WebView2 visual in a per-pixel-alpha window.
-    pub fn web_backdrop(&self, p: Plate) {
-        self.polygon([(p.x, p.y), (p.x + p.w, p.y), (p.x + p.w, p.y + p.h), (p.x, p.y + p.h)],
-            0x01000000, 0x01000000, 1.0);
-    }
-
-    pub fn plate(&self, r: Plate, tint: u32, strength: u8, fill_alpha: u8) {
-        let b = r.bevel();
-        let (l, t, right, bottom) = (r.x, r.y, r.x + r.w, r.y + r.h);
-        let corners = [(l + b, t), (right, t), (right - b, bottom), (l, bottom)];
-        // The dark keyline keeps the hairline readable on light windows.
-        self.polygon(corners, opacity(INK, fill_alpha), opacity(INK, 172), 2.8);
-        self.line(
-            &[corners[0], corners[1], corners[2], corners[3], corners[0]],
-            opacity(tint, strength),
-            1.0,
-        );
-        self.line(
-            &[(l + b, t + 1.0), (l + b + (r.w * 0.22).min(27.0), t + 1.0)],
-            opacity(WHITE, strength / 2),
-            1.0,
-        );
-    }
-
     fn font(&mut self, style: Type) -> *mut gp::GpFont {
         if let Some((_, font)) = self.fonts.iter().find(|(kind, _)| *kind == style) {
             return *font;
         }
         let (family, height, flags) = match style {
-            Type::Brand => ("Segoe UI", 18.0, gp::FontStyleBoldItalic),
             Type::Body => ("Microsoft YaHei UI", 13.0, gp::FontStyleRegular),
-            Type::Button => ("Microsoft YaHei UI", 14.0, gp::FontStyleBold),
-            Type::Caption => ("Microsoft YaHei UI", 11.0, gp::FontStyleRegular),
+            Type::Button => ("Microsoft YaHei UI", 13.0, gp::FontStyleBold),
         };
         unsafe {
             let mut native = null_mut();
@@ -495,8 +416,6 @@ impl Surface {
             return;
         }
         let units: Vec<u16> = value.encode_utf16().collect();
-        #[cfg(test)]
-        self.drawing.label(value, r, style, color, centered);
         let mut rect = gp::RectF { X: r.x, Y: r.y + 1.0, Width: r.w, Height: r.h };
         unsafe {
             gp::GdipSetStringFormatAlign(

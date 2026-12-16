@@ -78,12 +78,14 @@ import { setScreenAddresses } from './computer/screen-engine.js'
 import { createIceAddresses } from './ice-addresses.js'
 import { mcpServer, MCP_PROTOCOL_VERSION } from './mcp.js'
 import { LinkController } from '../../core/sdk/remote-controller/index.js'
-import { TaskCards } from './task-cards.js'
-import { TaskBoard } from './task-board.js'
 import { createUpdater, createAutoUpdate } from './update.js'
 import { relaunchPlan, startDetached } from './self-update.js'
-import { createCards } from './cards.js'
-import { createNotes } from './notes.js'
+import { createCanvas, LIBRARIES } from './canvas.js'
+import { createAssets } from './canvas/assets.js'
+import { createBoards } from './canvas/boards.js'
+import { onePage } from './canvas/pdf.js'
+import { alike, colorsAt, libraryFile, pixels } from './canvas/around.js'
+import { compactPicture } from './images.js'
 import { createPages } from './company/pages.js'
 import { webRequest } from '../../core/sdk/company-backup/files.js'
 import { createCompanies } from './company/index.js'
@@ -140,7 +142,7 @@ import { matchProxyChallenge, probeBrowserProxy } from './browser-network.js'
 import { openSocksRelay } from './socks-relay.js'
 import { prepareFlowRunner, runPlaywrightFlow, withFlowNavigation } from './playwright-flow.js'
 import { resolveToolTarget, withFlowStartupTime } from './browser-target.js'
-import { ownUiGuard } from './own-ui.js'
+import { ownUiGuard, isOwnApp } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
 import { allowFlowStep, flowChangeLines, FlowLibrary, flowReplayMs, flowsFile, flowStats, guidePreview, libraryBrief, liveFlows, replayFlow } from './flows.js'
@@ -692,7 +694,7 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
     kind: 'device',
     product: 'linxiq',
     appVersion: VERSION,
-    desktopAssistance: 1, taskUiVersion: 1,
+    desktopAssistance: 1,
     capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.company.v1', ...(extras.agents ? [RUNS_AGENTS] : [])],
     machineId: settings.machineId,
     platform: platform(),
@@ -707,7 +709,7 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
     ...(extras.system ? { system: extras.system } : {}),
     ...(extras.conventions ? { conventions: extras.conventions } : {}),
     // The account's 做法库 as Agents see it first (flows.js): how many flows, their names and sites.
-    ...(extras.flows ? { flows: extras.flows } : {}),
+    ...(extras.flows ? { flows: extras.flows } : {}), ...(extras.canvas ? { canvas: true } : {}),
     // The account's vault is open here: its secrets can be used here (link_secrets).
     ...(extras.vault ? { vault: extras.vault } : {}),
     // Web services published from here (services.js): their names and public addresses.
@@ -747,24 +749,113 @@ async function start() {
   mkdirSync(home, { recursive: true, mode: 0o700 })
   if (!managedDeviceDrivers().desktop) console.warn('The desktop driver is not installed; run linxiq drivers. Until then the computer connector reports that it is unavailable.')
   const logger = new SafeLogger({ debug: () => {}, info: line => console.log(line), warn: line => console.warn(line), error: line => console.error(line) }, process.env.LINXIQ_LOG_LEVEL || 'info', 'dsh-remote')
-  // Cards Agents show on this screen (show_card, cards.js); in screen captures only with the HUD's setting.
-  const taskScope = JSON.stringify([settings.server,settings.account,settings.machineId])
-  const taskCards = new TaskCards({
-    file:join(home,'remote','task-cards.json'),scope:taskScope,device:()=>settings.name,windows:process.platform==='win32',
-    checkGrant:async()=>{ if(control.paused)throw Error('设备已关闭接入') },
-    openLocal:instance=>taskBoard.open(instance),
-  })
-  const cards = createCards({ home, taskCards, log: line => console.log(line), hudSession: caller => {
-    if (process.platform !== 'win32' || control.paused) return null
-    const { holder, human } = connectors.screens.status('local', 'desktop')
-    if (holder === 'human') return human?.viewer && human.viewer !== 'owner:local' ? JSON.stringify([human.viewer, human.since]) : null
-    return caller?.connectionId ? `agent:${caller.connectionId}` : null
-  } })
-  // The company's window, notes beside a window and marks on the screen (company/pages.js, notes.js): link_note. The web
+  // The company's window and the canvas Agents draw on (company/pages.js, canvas.js): link_canvas. The web
   // control's data and the window's place are the person's own files (a service install's home is SYSTEM's).
   const pages = createPages({ log: line => console.log(line), openUrl: url => openInBrowser(url),
     data: () => { const local = desktopSession()?.localAppData; return local ? join(local, 'linxiq', 'pages') : join(home, 'pages') } })
-  const notes = pages.available() ? createNotes({ pages, file: join(home, 'notes.json'), log: line => console.log(line), locate: (op, place) => pointers.locate(op, place) }) : undefined
+  const canvasFolder = join(home, 'canvas')
+  // A file of this computer that is to be drawn is read as link_files reads it: as the person, never as the service.
+  const filesAsThePerson = createAsThePerson({ service: SERVICE, desktopSession, asPerson, nobody: () => new Error('那台电脑上还没有人登录 Windows，读不了它的文件') })
+  const canvasAssets = createAssets({ folder: join(canvasFolder, 'assets'), filesAllowed: () => settings.connectors?.computer?.files === true, file: request => filesAsThePerson('files', request, localFileOperation), log: line => console.log(line) })
+  /** What is drawn, said and kept here is the person's: on a service install theirs to write (Agents started from the canvas work there) and nobody else's to read. */
+  const canvasForThePerson = async () => { const person = SERVICE && desktopSession()?.user; if (person) await privateFolder(canvasFolder, { service: true, person }).catch(error => console.warn(`canvas: ${error.message}`)) }
+  /** The rows of a window that can be named, as the HUD's own driver session reads them. */
+  const windowRows = async (window, query, most) => {
+    const answer = await desktopAction({ tool: 'get_window_state', args: { ...window, tree_format: 'elements', include_screenshot: false, max_elements: most, ...(query ? { query } : {}) },
+      sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' }).catch(() => undefined)
+    return Array.isArray(answer?.data?.elements) ? answer.data.elements : []
+  }
+  const canvas = pages.available() ? createCanvas({ pages, folder: canvasFolder, before: join(home, 'notes.json'), assets: canvasAssets, log: line => console.log(line),
+    locate: (op, place) => pointers.locate(op, place),
+    names: async (window, name) => alike(name, (await windowRows(window, undefined, 400)).map(row => row.label || row.value)),
+    colors: async (window, [x, y, w, h]) => {
+      const answer = await desktopAction({ tool: 'get_window_state', args: { ...window, include_accessibility_tree: false, display_only: true }, sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' })
+      const image = answer?.images?.[0], bounds = answer?.data?.window_bounds
+      if (!image || !bounds) return undefined
+      const shot = pixels(image), k = shot.width / bounds.width
+      return colorsAt(shot, [(x - bounds.x) * k, (y - bounds.y) * k, w * k, h * k])
+    },
+    picture: (file, part) => compactPicture(readFileSync(file), part), deliver: tellAgent,
+    boards: Object.fromEntries(['put', 'names', 'take', 'feed', 'files', 'has'].map(name => [name, (...given) => boards[name](...given)])),
+    libraries: name => LIBRARIES.includes(name) ? libraryFile(name) : undefined,
+    refused: owner => settings.canvas?.refused?.includes(owner) === true,
+    pinned: how => scheduleGadgetSync(how === 'tool' ? 4_000 : 3 * 60_000),
+    watch: (device, owner, frame) => watchScreen(device, owner, frame),
+  }) : undefined
+  /** The canvas unfolded (canvas/boards.js): the screen as it is in its middle, what lies under what the person drew. */
+  const boards = createBoards({ folder: join(canvasFolder, 'boards'), pages, log: line => console.log(line), openUrl: url => openInBrowser(url), canvas: () => canvas, people: () => canvas?.artists() ?? [],
+    libraries: name => LIBRARIES.includes(name) ? libraryFile(name) : undefined, keep: async (name, data) => (await canvasAssets.take({ [name]: `data:;base64,${data}` }))[name],
+    async snapshot() {
+      const answer = await desktopAction({ tool: 'get_desktop_state', args: {}, sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' }), image = answer?.images?.[0], data = answer?.data
+      if (!image) return undefined
+      const path = (await canvasAssets.take({ 'screen.png': `data:${image.mimeType};base64,${image.dataBase64}` }))['screen.png'], k = process.platform === 'darwin' && data?.scale_factor > 0 ? data.scale_factor : 1
+      // The main display, in the system's units: points on a Mac, pixels on Windows.
+      const { width, height } = pixels(image)
+      return { path, rect: [0, 0, Math.round((data?.screenshot_original_width ?? width) / k), Math.round((data?.screenshot_original_height ?? height) / k)] }
+    },
+    async under([x, y, w, h]) {
+      const listed = await desktopAction({ tool: 'list_windows', sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' })
+      const at = [x + w / 2, y + h / 2], window = (listed?.data?.windows ?? []).filter(one => one.is_on_screen !== false && one.minimized !== true && !isOwnApp(one.app_name) && one.bounds).sort((a, b) => (b.z_index ?? 0) - (a.z_index ?? 0))
+        .find(({ bounds: b }) => at[0] >= b.x && at[1] >= b.y && at[0] < b.x + (b.width ?? b.w) && at[1] < b.y + (b.height ?? b.h))
+      if (!window) return undefined
+      const shared = ({ frame: f }) => { const fw = f.w ?? f.width, fh = f.h ?? f.height, iw = Math.min(x + w, f.x + fw) - Math.max(x, f.x), ih = Math.min(y + h, f.y + fh) - Math.max(y, f.y); return iw > 0 && ih > 0 ? iw * ih / Math.max(w * h, fw * fh) : 0 }
+      const rows = (await windowRows({ pid: window.pid, window_id: window.window_id }, undefined, 400)).filter(row => row.frame && String(row.label || row.value || '').trim()).map(row => [shared(row), String(row.label || row.value).trim().slice(0, 60)]).filter(([part]) => part > .02).sort((a, b) => b[0] - a[0])
+      return { app: window.app_name, title: String(window.title ?? '').slice(0, 80), window: window.window_id, pid: window.pid, elements: [...new Set(rows.map(([, label]) => label))].slice(0, 5) }
+    },
+    say: (to, message) => String(to).startsWith('start:') ? startAgent(to.slice(6), message).then(name => ({ told: true, name })) : canvas.said(to, message),
+    start: (agent, message) => startAgent(agent, message),
+    agents: async () => agentRuntime ? (await control.handle('agentRuntime', { action: 'agents' })).agents.filter(one => one.installed !== false).map(({ id, name }) => ({ id, name })) : [],
+    async exported(path, name, kind) {
+      const folder = join(desktopSession()?.home ?? homedir(), 'Downloads'), bytes = readFileSync(path), day = new Date().toLocaleDateString('sv-SE'), base = `画布-${name.replace(/[\\/:*?"<>|]/g, ' ')}-${day}`
+      let file = join(folder, `${base}.${kind}`)
+      for (let n = 2; existsSync(file); n++) file = join(folder, `${base} ${n}.${kind}`)
+      writeFileSync(file, kind === 'pdf' ? onePage(bytes) : bytes); rmSync(path, { force: true })
+      return file
+    },
+  })
+  const asTask = message => [`用户在灵栖画布“${message.board}”上交代你：${message.text ?? '看他画的'}`, message.under?.app ? `他画在 ${message.under.app}（${message.under.title ?? ''}）上，圈住的是：${message.under.elements?.join('、') || '一块画面'}。` : '', message.picture ? '附的图是他画的那一块。' : '', '做完了用 link_canvas 在他屏幕上放一张卡片说结果。'].filter(Boolean).join('\n')
+  /** The part of a picture the person means, as a file an Agent run here can be given. */
+  const partOf = message => { if (!message?.picture) return []; const file = join(canvasFolder, 'assets', `said-${Date.now()}.jpg`); writeFileSync(file, Buffer.from(compactPicture(readFileSync(message.picture.path), message.picture.part).dataBase64, 'base64'), { mode: 0o600 }); return [file] }
+  async function startAgent(agent, message) {
+    const cwd = join(canvasFolder, 'work')
+    mkdirSync(cwd, { recursive: true, mode: 0o700 })
+    const { session } = await control.handle('agentRuntime', { action: 'start', agent, cwd, task: asTask(message), title: String(message.text ?? message.board).slice(0, 60), images: partOf(message), by: '画布' })
+    return session?.agentName ?? session?.agent ?? agent
+  }
+  /** The person's answer to the Agent itself, where linxiq runs it here (agent-runtime/): into its turn, or as a new one. */
+  async function tellAgent(item, said) {
+    if (!agentRuntime || !item.conversation) return false
+    const { sessions = [] } = await control.handle('agentRuntime', { action: 'sessions' })
+    const session = sessions.find(one => one.nativeId === item.conversation && one.state !== 'closed')
+    if (!session) return false
+    await control.handle('agentRuntime', { action: 'send', session: session.id, text: said, images: partOf(item.answer) })
+    return true
+  }
+  /** A small picture of this computer's screen, for a card on another of the account's (link.canvas). */
+  const smallScreen = async () => {
+    const answer = await desktopAction({ tool: 'get_desktop_state', args: { max_image_dimension: 640 }, sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' })
+    const image = answer?.images?.[0]
+    if (!image) throw new RpcError('NO_PICTURE', answer?.text || '没有取到画面')
+    return image.mimeType === 'image/png' ? compactPicture(Buffer.from(image.dataBase64, 'base64')) : { mediaType: image.mimeType, dataBase64: image.dataBase64 }
+  }
+  /** Another computer's screen twice a second, while the card is up and somebody is here to look at it; look: its window.
+   *  That computer decides whether the Agent who asked (owner) may see it. */
+  function watchScreen(device, owner, frame) {
+    let stopped = false, target
+    const run = async () => {
+      const link = await desktopController()
+      target = await link.resolve(device)
+      for (let n = 0; !stopped; n++) {
+        const began = Date.now()
+        if (n % 60 === 59) while (!stopped && await pages.idle().then(here => here?.locked || here?.idle > 10 * 60_000, () => false)) await new Promise(resolve => setTimeout(resolve, 5_000))
+        const shown = await (await link.connect(target.deviceId)).client.rpc('link.canvas', { op: 'frame', for: owner }, undefined, { timeoutMs: 8_000 }).catch(error => { if (['PERMISSION_DENIED', 'METHOD_NOT_FOUND', 'PAUSED', 'ENDED_BY_OWNER', 'DISCONNECTED_BY_OWNER'].includes(error.code)) throw error; return undefined })
+        if (!stopped && shown?.dataBase64) frame(`data:${shown.mediaType};base64,${shown.dataBase64}`)
+        await new Promise(resolve => setTimeout(resolve, Math.max(50, (shown ? 500 : 3_000) - (Date.now() - began))))
+      }
+    }
+    run().catch(error => console.warn(`canvas: ${device}: ${error.message}`))
+    return { stop() { stopped = true }, look() { if (target) void Promise.resolve(control.desktop?.view?.({ deviceId: target.deviceId })).catch(error => console.warn(`canvas: ${error.message}`)) } }
+  }
   // Agents on the sign-in screen, the lock screen and UAC prompts (computer/secure-desktop.js): the owner's switch, which
   // an administrator turns on (the service writes it, confirmed by UAC: linxiq-service.exe allow-agents-on-secure-desktop).
   const secureSwitchFile = join(home, 'service', 'secure-desktop-agents.json')
@@ -783,15 +874,16 @@ async function start() {
     refine: (op, pointer, bounds) => coordinator.pointerBounds(op, pointer, bounds),
     lookup: async (window, { role, label, index }) => {
       const named = typeof label === 'string' && label !== ''
-      const answer = await desktopAction({ tool: 'get_window_state', args: { ...window, tree_format: 'elements', include_screenshot: false, max_elements: named ? 80 : 300, ...(named ? { query: label.slice(0, 80) } : {}) },
-        sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' }).catch(() => undefined)
-      const elements = Array.isArray(answer?.data?.elements) ? answer.data.elements : []
-      const alike = elements.filter(item => (label === undefined || (item.label ?? '') === label) && (!role || item.role === role))
-      const found = alike.find(item => item.element_index === index) ?? alike[0] ?? (named ? elements.find(item => item.label === label) : undefined)
+      const elements = await windowRows(window, named ? label.slice(0, 80) : undefined, named ? 80 : 300)
+      const reads = item => (item.label ?? '') === label, words = item => String(item.label || item.value || '').trim()
+      const same = elements.filter(item => (label === undefined || reads(item)) && (!role || item.role === role))
+      // Text on a Mac stands in the value, not the name; a name may have more around it ("导出…").
+      const found = same.find(item => item.element_index === index) ?? same[0] ?? (named ? elements.find(reads) ?? elements.find(item => words(item) === label.trim())
+        ?? elements.filter(item => item.frame && words(item).includes(label.trim())).sort((a, b) => words(a).length - words(b).length)[0] : undefined)
       return found?.frame
     },
   })
-  const connectors = createConnectors({ ...settings.connectors?.computer, cards, notes, pages, secureDesktop, coordinator })
+  const connectors = createConnectors({ ...settings.connectors?.computer, canvas, pages, secureDesktop, coordinator })
   // The browsers here (browsers.js): each connects its extension over loopback and is a connector of this computer.
   // Their screen journal (takeovers, handbacks, handoff requests) joins this computer's, named by browser.
   // An extension that runs older code than its folder (linxiq was updated while the browser was closed or not yet
@@ -959,6 +1051,30 @@ async function start() {
     }
     return flowsState
   }
+  // Pinned tools of the canvas (canvas/gadgets.js), the same on the account's computers.
+  let gadgetTimer, gadgetsDue = Infinity, gadgetsSyncing
+  /** Not put off by what comes later: a tool that keeps something every second would never go. */
+  const scheduleGadgetSync = (delayMs = 4_000) => {
+    if (Date.now() + delayMs >= gadgetsDue) return
+    gadgetsDue = Date.now() + delayMs
+    clearTimeout(gadgetTimer); gadgetTimer = setTimeout(() => { gadgetsDue = Infinity; void syncGadgets() }, delayMs); gadgetTimer.unref?.()
+  }
+  const syncGadgets = () => gadgetsSyncing ??= (async () => {
+    if (!canvas || !remoteServer() || !settings.account) return
+    let link
+    try { link = await desktopController() } catch { return }
+    const others = (await link.devices({ describe: true }).catch(() => [])).filter(device => device.online !== false && device.describe?.product === 'linxiq' && device.describe?.machineId !== settings.machineId && device.describe?.canvas)
+    for (const device of others) {
+      try {
+        const { client } = await link.connect(device.deviceId), ask = params => client.rpc('link.canvas', { op: 'gadgets', ...params }, undefined, { timeoutMs: 30_000 })
+        const { have, gone } = canvas.gadgets.index(), there = await ask({ gone })
+        await canvas.gadgets.merge({ gone: there.gone })
+        for (const [name, at] of Object.entries(there.have ?? {})) if (!(have[name] >= at)) await canvas.gadgets.merge((await ask({ get: name })).doc)
+        for (const [name, at] of Object.entries(have)) if (!(there.have?.[name] >= at)) await ask({ doc: canvas.gadgets.doc(name) })
+      } catch (error) { console.warn(`canvas: sync with ${device.name}: ${error.message}`) }
+    }
+  })().catch(error => console.warn(`canvas: ${error.message}`)).finally(() => { gadgetsSyncing = null })
+  setTimeout(() => void syncGadgets(), 26_000).unref?.()
   const flowAsks = new Map()
   const flowAsksFile = join(home, 'flow-asks.json')
   const readFlowAsks = () => { try { return JSON.parse(readFileSync(flowAsksFile, 'utf8')) ?? {} } catch { return {} } }
@@ -1207,7 +1323,7 @@ async function start() {
   }
   const screenHost = createScreenHost({ screens: connectors.screens, name: settings.name, filesAllowed: () => settings.connectors?.computer?.files === true, onRemoteEnded: () => lockAfterRemote(),
     onPower: ({ action, viewer, from }) => control.audit({ at: new Date().toISOString(), event: `power-${action}`, peer: viewer, ...(from ? { peerName: String(from) } : {}) }) })
-  // The Agent's real (foreground) keyboard and mouse input holds the person's input back meanwhile; linxiq's notes take
+  // The Agent's real (foreground) keyboard and mouse input holds the person's input back meanwhile; linxiq's canvas takes
   // none of it, so an Agent cannot answer for the person.
   const inputLock = new InputLock({ screens: connectors.screens })
   setForegroundGuard(run => coordinator.foreground(() => inputLock.hold(() => pages.deaf(run))))
@@ -1267,17 +1383,13 @@ async function start() {
     secureDesktop: secureSwitch, ...(sessions ? { publicPipe: SESSION_CONTROL_PIPE } : {}), onCloseDesktopViews: reason => {
     desktopLifetime.abort(); desktopLifetime = new AbortController()
     screenHost.closeDesktopViews(reason)
-    cards.closeHud()
-    taskCards.clear('session-ended');taskBoard.clear()
   } })
-  control.hudCards = cards
   // Devices of one account trust each other: people and Agents may operate this computer without an account switch.
   // The Remote server still says whether a peer is an Agent, for the human-only task interaction below.
   async function peerKind(peerId, signal) {
     if (!remoteServer() || !runtime) throw new Error('请先登录 Linxiq 账号')
     return readPeerKind(remoteServer(), await runtime.hostAccessToken(), { clientId: peerId, signal })
   }
-  connectors.screens.subscribe(() => cards.hudState())
   control.coordinator = coordinator
   // 账号记事本 for linxiq's window (conventionsSave, conventionsDecide: the person's own), `linxiq conventions` and the
   // Agents here (conventions.js). Over the control pipe (control.js) a change is only a proposal and nothing is decided:
@@ -1324,8 +1436,8 @@ async function start() {
   const listWindows = app => connectors.call('computer', 'computer', { action: 'list_windows', args: { app } })
   const hinted = new Set()
   const isBrowserPid = browserPids(() => connectors.call('computer', 'computer', { action: 'list_windows', args: {} }))
-  // linxiq's own windows (device window, tray, cards, pages, remote view) take no remote input (own-ui.js).
-  const ownUiBlocked = ownUiGuard(() => connectors.call('computer', 'computer', { action: 'list_windows', args: {} }), { owns: pages.owns, note: pages.note })
+  // linxiq's own windows (device window, tray, pages, remote view) take no remote input (own-ui.js).
+  const ownUiBlocked = ownUiGuard(() => connectors.call('computer', 'computer', { action: 'list_windows', args: {} }), { owns: pages.owns, canvas: pages.canvas })
   const refused = (message, text) => ({ message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: false, error: text }) }], isError: true } } })
   /** linxiq's own pages (protected.js): refused to an Agent's browser session, by the runtime as by the extension. */
   const ownPage = message => ({ message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: false, errorCode: 'LINXIQ_OWN_UI',
@@ -1356,8 +1468,8 @@ async function start() {
       const share = Number.isSafeInteger(args.offset) && args.size > 0 ? `（${Math.min(100, Math.round(args.offset / args.size * 100))}%）` : ''
       return name ? `${verb} · ${name.slice(0, 60)}${share}` : verb
     }
-    if (tool === 'show_card') return '显示卡片'
     if (tool === 'note') return '放一张便签'
+    if (tool === 'canvas') return args.close ? '收起画的东西' : args.free ? '在屏幕上画' : args.steps ? '一步步教' : args.card || args.text ? '放一张卡片' : args.draw ? '在屏幕上标注' : '查看画布'
     return undefined
   }
   /**
@@ -1379,8 +1491,8 @@ async function start() {
         ok = !reply?.message?.error && reply?.message?.result?.isError !== true
         const note = coordinator.othersNote(op)
         if (note && Array.isArray(reply?.message?.result?.content)) reply.message.result.content.push({ type: 'text', text: `[linxiq] ${note}` })
-        // Answers to its notes that came while it was not waiting for them (notes.js).
-        const heard = notes?.news(op)
+        // Answers on the canvas that came while it was not waiting for them (canvas.js).
+        const heard = canvas?.news(op)
         if (heard && Array.isArray(reply?.message?.result?.content)) reply.message.result.content.push({ type: 'text', text: `[linxiq] ${heard}` })
         return reply
       } catch (error) {
@@ -1592,55 +1704,6 @@ async function start() {
     if (!LAB) void desktopWindow.show('ssh').catch(error => console.warn(`ssh: could not open 部署公钥: ${error.message}`))
     return answer
   }
-  const taskAction = async (id,event,side) => {
-    const result = await taskCards.interact(id,event,side)
-    const current = taskCards.entry(id)?.[1]
-    return {...result,token:current?.token,used:current?.used ?? []}
-  }
-  const taskViewRpc = async params => {
-    if(params?.mode==='snapshot'){
-      if(!Array.isArray(params.items)||params.items.length>128)throw Error('无效的任务工作区查询')
-      const snapshots=params.items.map(ref=>taskCards.snapshot(ref.instance,ref.ticket)).filter(Boolean)
-      const help = connectors.screens.help
-      const sameOperator = help && snapshots.some(card => {
-        const record = taskCards.entry(card.instance)?.[1]
-        return record && JSON.stringify([record.sender ?? 'local', record.operator ?? record.connectionId ?? 'local']) === help.owner
-      })
-      return {cards:snapshots,help:sameOperator ? connectors.screens.publicHelp() : undefined}
-    }
-    const card=taskCards.snapshot(params?.instance,params?.ticket)
-    if(!card||params.mode!=='action')throw Error('任务视图邀请已失效')
-    return taskAction(card.instance,params.event,'controller')
-  }
-  const taskBoard = new TaskBoard({
-    scope:taskScope,file:join(home,'remote','task-views.json'), motion:()=>settings.hud?.motion===true,
-    page:async()=>typeof __LINXIQ_TASK_PAGE__==='string'?__LINXIQ_TASK_PAGE__:(await import('./hud/build.mjs')).buildHudPage(true),
-    localState:async()=>{
-      const rows=taskCards.visible()
-      if(rows.length&&control.paused)throw Error('设备已关闭接入')
-      return rows.map(c=>({...c,events:taskCards.entry(c.instance)[1].events.slice(-8)}))
-    },
-    localPaint:(id,token)=>taskCards.painted(id,token,'workspace'),
-    localAction:(id,event)=>taskAction(id,event,'target'),
-    remote:async(id,params)=>{
-      if(id===hostId||id===continuity?.physicalDeviceId)return taskViewRpc(params)
-      const peer=await (await desktopController()).connect(id)
-      return peer.client.rpc('link.taskUi',params,undefined,{timeoutMs:5000})
-    },
-    view:id=>viewer.open(id,{control:false}),
-    launch:async url=>{
-      if(LAB){
-        if(process.env.LINXIQ_TASK_BROWSER_BIN)desktopSpawn(process.env.LINXIQ_TASK_BROWSER_BIN,[url],{stdio:'ignore'})
-        return
-      }
-      const [app,args]=process.platform==='win32'?[join(process.env.SystemRoot,'System32','rundll32.exe'),['url.dll,FileProtocolHandler',url]]:
-        process.platform==='darwin'?['/usr/bin/open',[url]]:['xdg-open',[url]]
-      const child=desktopSpawn(app,args,{stdio:'ignore',windowsHide:true})
-      child.on('error',e=>console.warn('任务工作区打开失败：'+e.message))
-    }
-  })
-
-  control.taskCount = () => taskCards.visible().length + taskBoard.refs.size
   const serviceSharing = createServiceSharing({ server: () => settings.server,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')) })
   let toolPermissionRevision = -1, toolPermissionLease
@@ -1961,7 +2024,7 @@ async function start() {
       return { devices: () => link.listed(), connect: async device => (await link.connect(device)).client, drop: device => link.drop(device), knows: endpoint => identities.trustedPeer(endpoint)?.publicKey,
         self: async () => { const { deviceId: endpoint, privateKey } = identities.current(); return { endpoint, privateKey } }, post: (path, body) => serverRequest(link, 'POST', path, body) }
     },
-    keeper: localKeeper({ home }), vault: () => vault(), prepare: folder => privateFolder(folder, { service: SERVICE }), pages, notes,
+    keeper: localKeeper({ home }), vault: () => vault(), prepare: folder => privateFolder(folder, { service: SERVICE }), pages, notes: canvas,
     agents: async (device, params, signal) => {
       const status = runtime?.hostStatus()
       if (device === hostId || device === status?.deviceId) return control.handle('agentRuntime', params, signal)
@@ -2008,7 +2071,26 @@ async function start() {
   }
   const pet = createPet({ home, settings, writeSettings, server: () => defaultServer(settings), authorization: petAuthorization, log: line => console.log(line) })
   control.pet = pet
-  control.notes = notes
+  control.canvas = canvas
+  // Those who may not draw come first: whoever was told no long ago is found again, too.
+  control.canvasLook = () => {
+    const refused = settings.canvas?.refused ?? [], names = settings.canvas?.names ?? {}
+    return { board: boards.isOpen(), refused: refused.length, artists: [...refused.map(owner => ({ owner, name: names[owner] ?? 'Agent', refused: true })),
+      ...(canvas?.artists() ?? []).filter(({ owner }) => !refused.includes(owner)).slice(0, 8).map(({ owner, from }) => ({ owner, name: from, refused: false }))].slice(0, 24) }
+  }
+  // The tray and its key: the canvas unfolds or folds up; whether an Agent may draw here.
+  control.canvasAction = async params => {
+    if (params.board === true) { await boards.toggle(); return { open: boards.isOpen() } }
+    if (typeof params.owner === 'string' && typeof params.refuse === 'boolean') {
+      const refused = new Set(settings.canvas?.refused ?? [])
+      if (params.refuse) refused.add(params.owner); else refused.delete(params.owner)
+      const names = { ...settings.canvas?.names, [params.owner]: canvas?.artists().find(one => one.owner === params.owner)?.from ?? settings.canvas?.names?.[params.owner] ?? 'Agent' }
+      settings.canvas = { ...settings.canvas, refused: [...refused], names: Object.fromEntries([...refused].map(owner => [owner, names[owner] ?? 'Agent'])) }
+      writeSettings(settings)
+      return { refused: refused.size }
+    }
+    return {}
+  }
   // The goal loop's calibration records (jev-stats.js): numbers and hosts only, on this computer; `linxiq jev stats`.
   const jevStats = createJevStatsStore({ dir: join(home, 'jev-stats'), enabled: () => settings.jevStats !== false })
   setJevRecorder(entry => jevStats.record(entry))
@@ -2019,10 +2101,11 @@ async function start() {
   }
   pet.start()
   // Notes of before a restart come back; in a service install once the person's session host is there.
-  if (!SERVICE) notes?.ready()
+  void canvasForThePerson()
+  if (!SERVICE) canvas?.ready()
   // In a service install the person's session host connects a few seconds after the runtime starts (and again after
   // they sign in): only then can she be started there.
-  sessions?.onChange(host => { if (host?.role === 'person') { pet.desktopReady(); notes?.ready() } })
+  sessions?.onChange(host => { if (host?.role === 'person') { void canvasForThePerson(); pet.desktopReady(); canvas?.ready() } })
   const closeDesktopController = async () => {
     viewer.closeAll()
     const pending = desktopLink
@@ -2078,7 +2161,6 @@ async function start() {
     try { return await operation() } finally { accountBusy = false }
   }
   async function disconnectRemote() {
-    if(!stopping){taskCards.clear('signed-out');taskBoard.clear()}
     const previous = runtime
     runtime = undefined
     await plugins.disconnect().catch(() => {})
@@ -2106,7 +2188,7 @@ async function start() {
       connectionSource: 'linxiq',
       describe: async peer => {
         const grant = peerGrant(peer)
-        const result = describe(settings, connectors, grant, browsers, agentBrowsers, grant ? {} : { agents: !!agentRuntime, system: systemCache, conventions: conventionsBrief(), flows: libraryBrief(flows().doc), vault: vaultState?.isOpen() ? { open: true } : undefined, services: services?.brief(), problems: localProblems.list() })
+        const result = describe(settings, connectors, grant, browsers, agentBrowsers, grant ? {} : { agents: !!agentRuntime, system: systemCache, conventions: conventionsBrief(), flows: libraryBrief(flows().doc), canvas: !!canvas, vault: vaultState?.isOpen() ? { open: true } : undefined, services: services?.brief(), problems: localProblems.list() })
         if (!grant) result.connectors.push(...await plugins.describe(peer))
         return result
       },
@@ -2426,7 +2508,7 @@ async function start() {
                 sent = { ...sent, params: { ...sent.params, arguments: { ...sent.params.arguments, args: { ...driverArgs, delivery_mode: 'foreground' } } } }
               }
               const reply = await control.guard(peer, connector, sent, async () => ({ message: await server(sent, { signal, caller: { ...peerOf(peer), operator: op?.key,
-                assistant: op?.assistant, task: op?.task, master: String(sent.params?._meta?.['linxiq.com/operator']?.master ?? '').slice(0, 80) } }) }), signal)
+                assistant: op?.assistant, task: op?.task, files: !grant && agentScopes.allows(peer.deviceId, 'files'), master: String(sent.params?._meta?.['linxiq.com/operator']?.master ?? '').slice(0, 80) } }) }), signal)
               // Where this step acted: the operator's cursor on the HUD moves there (pointer.js).
               if (op && !signal.aborted && message.params?.name === 'computer') pointers.seen(op, sent.params.arguments, reply)
               // A read of a browser window: its page is better operated with the browser tool (once per operator and window).
@@ -2437,13 +2519,6 @@ async function start() {
           catch (error) { throw toRpcError(error) }
         },
         /** What the owner's tray shows, for a controller's device card: online, paused, who operates. Read-only. */
-        'link.taskUi': async (params,peer) => {
-          control.check(peer)
-          if(peerGrant(peer))throw new RpcError('PERMISSION_DENIED','任务交互需要个人查看器')
-          const policy=await peerKind(peer.deviceId,peer.signal)
-          if(policy.agent)throw new RpcError('PERMISSION_DENIED','任务交互需要个人查看器')
-          return taskViewRpc(params)
-        },
         'link.status': () => {
           const status = control.status()
           return { version: status.version, name: status.name, paused: status.paused, switches: status.switches, active: status.active,
@@ -2515,7 +2590,7 @@ async function start() {
         'link.operator': (params, peer) => {
           if (params?.action !== 'end' || typeof params.session !== 'string') throw new RpcError('INVALID_ARGUMENT', 'link.operator takes { action: "end", session }')
           const gone = coordinator.find(peer.deviceId, params.session)
-          if (gone) { pointers.forget(gone); cards.operatorClosed(gone.key); connectors.screens.senderClosed({ deviceId: peer.deviceId, operator: gone.key }) }
+          if (gone) { pointers.forget(gone); connectors.screens.senderClosed({ deviceId: peer.deviceId, operator: gone.key }) }
           return { ended: coordinator.forget(gone) }
         },
         /**
@@ -2726,6 +2801,29 @@ async function start() {
               endpoint: peer.deviceId, key: runtime?.identities.trustedPeer(peer.deviceId)?.publicKey }, peer.signal)
           } catch (error) { throw error instanceof RpcError ? error : new RpcError(error.code ?? 'BROKEN', error.message, error.details) }
         },
+        /**
+         * The canvas between the account's computers (canvas.js): `{ op: 'here' }` whether the person is at this one, `{ op:
+         * 'frame', for }` a small picture of its screen for a card on another that the Agent `for` put up there, `{ op:
+         * 'gadgets', gone?, get?, doc? }` pinned tools, between the person's own computers only: what is here, one of them, or
+         * one to take over.
+         */
+        'link.canvas': async (params, peer) => {
+          ownerAllows(peer)
+          if (params?.op === 'here') { const here = canvas && await pages.idle().catch(() => undefined); return { idle: here?.idle ?? 1e12, locked: here?.locked ?? true, canvas: Boolean(canvas) } }
+          if (params?.op === 'frame') {
+            if (typeof params.for === 'string' && !agentScopes.allows(params.for, 'control')) throw new RpcError('PERMISSION_DENIED', agentScopes.refusal('control'))
+            return control.guard(peer, 'computer', { method: 'tools/call', params: { name: 'canvas', arguments: { action: 'watch' } } }, smallScreen).catch(error => { throw toRpcError(error) })
+          }
+          if (params?.op === 'gadgets') {
+            if (!canvas) throw new RpcError('NOT_AVAILABLE', '这台电脑上的灵栖没有画布')
+            const identity = !peerGrant(peer) && await peerKind(peer.deviceId, peer.signal).catch(() => undefined)
+            if (identity?.agent !== false) throw new RpcError('PERMISSION_DENIED', '只有账号本人的电脑可以同步小工具')
+            if (typeof params.get === 'string') return { doc: canvas.gadgets.doc(params.get) }
+            await canvas.gadgets.merge({ ...params.doc, gone: params.gone })
+            return canvas.gadgets.index()
+          }
+          throw new RpcError('INVALID_ARGUMENT', 'link.canvas takes op here, frame or gadgets')
+        },
         /** Reload a browser's extension from its files (after linxiq put a new version there): `{ browser }`. */
         'link.reload': async (params, peer) => {
           ownerAllows(peer)
@@ -2855,10 +2953,9 @@ async function start() {
     const exitCode = Number.isInteger(code) ? code : 0
     const deadline = setTimeout(() => process.exit(exitCode), 10_000)
     autoUpdate.stop()
-    cards.close()
-    notes?.close()
+    boards.close()
+    canvas?.close()
     pages.stop()
-    taskBoard.close()
     desktopWindow.close()
     assistBanner?.close()
     agentBrowsers.closeRelays()
@@ -3095,13 +3192,6 @@ async function start() {
     return { stopping: true, pid: process.pid }
   }
   control.desktop = {
-    offerTask: ({deviceId,invitation,group}) => taskBoard.offer(deviceId,invitation,group),
-    taskUiOpen: async ({instance,token,node}={})=>{
-      if(instance){const card=taskCards.entry(instance)?.[1];if(!card||card.token!==token)throw Error('任务卡已更新');await taskCards.checkGrant(card.sender)}
-      return taskBoard.open(instance,node)
-    },
-    taskUiAction: ({instance,...event}) => taskCards.interact(instance,event,'target'),
-    taskUiPaint: ({instance,token}) => ({accepted:taskCards.painted(instance,token)}),
     offerHelp: async ({ deviceId, endpointId, physicalDeviceId, invitation }) => {
       const uuid = v => typeof v === 'string' && /^[a-f\d-]{36}$/i.test(v)
       if (typeof deviceId === 'string' && invitation?.phase === 'browser' && uuid(invitation.id) &&
@@ -4244,7 +4334,6 @@ else if (command === 'mcp' || command === 'mcp-hub') {
     await serveLocalMcp({ version: VERSION, preview, jev, caller,
       masterName: local?.name || localSettings?.name || hostname(),
       masterId: local?.machineId || localSettings?.machineId,
-      offerTask: (device, invitation, group) => requestControl('offerTask', { deviceId:device.deviceId, invitation, group },baseHome,10000),
       ...(input ? { input, output } : {}),
       offerHelp: (device, invitation) => requestControl('offerHelp', { deviceId: device.deviceId, endpointId: device.endpointId, physicalDeviceId: device.physicalDeviceId, invitation }, baseHome, 35000),
       controller: {
@@ -4271,6 +4360,8 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       // The 做法库 on a computer of the account (link.flows): read it, propose a flow, remember a site.
       flows: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.flows', params, undefined, { timeoutMs: 30_000 }),
         { reads: params?.action === 'get', look: 'list the flows' })),
+      // Whether the person is at a computer of the account (link.canvas): where what is drawn for them goes.
+      canvas: healed((link, deviceId, params, signal) => askOver(link, deviceId, remote => remote.client.rpc('link.canvas', params, signal, { timeoutMs: 5_000 }), { reads: true })),
       // Secrets of the vault on a computer of the account (link.secrets): the first use waits for the person (up to 10 minutes).
       secrets: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.secrets', params, undefined, { timeoutMs: params?.action === 'list' ? 30_000 : 660_000 }),
         { reads: params?.action === 'list', look: 'check what the request or command was to change' })),

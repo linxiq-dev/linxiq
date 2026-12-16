@@ -27,6 +27,8 @@ const folder = join(out, 'linxiq-agent')
 mkdirSync(folder, { recursive: true })
 // The runtime; build.mjs writes preview/ and skills/linxiq/ beside it.
 execFileSync(process.execPath, [join(here, '../build.mjs'), '--out', join(folder, 'linxiq.mjs')], { stdio: ['ignore', 'ignore', 'inherit'] })
+// No screen here for the canvas to draw on.
+rmSync(join(folder, 'canvas'), { recursive: true, force: true })
 cpSync(join(here, 'README.md'), join(folder, 'README.md'))
 for (const script of ['install.sh', 'install.ps1', 'host.sh']) cpSync(join(here, script), join(out, script))
 

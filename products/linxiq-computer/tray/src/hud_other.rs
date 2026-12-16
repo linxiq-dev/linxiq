@@ -1,4 +1,4 @@
-//! The on-screen HUD outside Windows: not drawn yet (the tray icon and menu show who operates).
+//! Nothing on the screen on other systems (the tray icon and menu show who operates).
 //! Same interface as hud.rs, so the tray's logic is one piece of code.
 use std::path::{Path, PathBuf};
 
@@ -11,6 +11,9 @@ pub enum Mode {
     Attention,
 }
 
+#[derive(Clone, Copy, PartialEq, Default)]
+pub struct Canvas { pub there: bool, pub up: bool, pub open: bool, pub dot: bool }
+
 #[derive(Clone, PartialEq, Default)]
 pub struct Model {
     pub mode: Mode,
@@ -21,8 +24,9 @@ pub struct Model {
     pub running: bool,
     pub watch: bool,
     pub context: serde_json::Value,
-    pub minimal: bool,
     pub motion: bool,
+    pub color: [u8; 3],
+    pub canvas: Canvas,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -39,3 +43,4 @@ pub fn set_in_captures(_on: bool) {}
 pub fn set(_model: Model) {}
 pub fn debug(_line: &str) {}
 pub fn start(_home: PathBuf, _ask: Ask) {}
+pub fn key_taken() -> bool { false }

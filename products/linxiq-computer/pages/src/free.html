@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<!-- What an Agent draws is in the frame below, without this origin: it reaches neither this page nor the network. What the
+     rules here do not hold back (calls between browsers, connections ahead of a request) the window itself does (system.rs). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: __OWN__; style-src 'unsafe-inline' __OWN__; img-src data: blob: __OWN__; media-src data: blob: __OWN__; font-src data: __OWN__; frame-src 'self' data: blob: about:; connect-src data: blob: __OWN__; form-action 'none'; base-uri 'none'">
+<style>
+/*LOOK*/
+  /* The frame has this page's colour scheme: where it has another, the browser puts a ground behind it. */
+  iframe { position: fixed; left: 0; top: var(--strip); width: 100%; height: calc(100% - var(--strip)); border: 0; background: transparent; }
+  #still { position: fixed; left: 0; top: var(--strip); width: 100%; height: calc(100% - var(--strip)); }
+  /* Over the drawing, which cannot cover it: whose it is. */
+  #tag { position: fixed; z-index: 2; left: 0; top: 0; height: 30px; max-width: 100%; display: flex; align-items: center; gap: 8px; padding: 0 5px 0 11px; border-radius: 15px; font-size: 13px; font-weight: 500; }
+  #tag.over { left: 50%; transform: translateX(-50%); top: 6px; }
+  #tag b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; cursor: grab; }
+  #tag button { flex: none; min-width: 24px; height: 24px; padding: 0 6px; border-radius: 12px; color: var(--quiet); display: grid; place-items: center; }
+  #tag button:hover { background: var(--over); color: var(--ink); }
+  #tag button.on { color: var(--button); }
+</style>
+</head>
+<body style="--strip: 36px">
+<div id="tag" class="chip" hidden><i class="dot"></i><b id="from"></b><button id="again" hidden title="再动一次">再动一次</button><button id="pin" hidden title="钉住，以后叫它的名字就出来">钉住</button><button id="close" aria-label="关闭" title="关闭"><svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M1 1l8 8M9 1L1 9"/></svg></button></div>
+<script>
+  // linxiq-pages (app.rs) calls show(line), hear({ data } | { pinned }), near(yes), ping(n), stop(yes), freeze(picture), deaf(yes); this page says
+  // { up }, { drawn }, { hits: [[x, y, w, h], ..], keys }, { fit: [w, h] }, { value }, { state }, { errors }, { pong }, { still },
+  // { close }, { pin }, { drag }. KEY goes with every message: the frame can call the same channel, but cannot read it here.
+  const KEY = '__KEY__', INSIDE = __INSIDE__, OWN = '__OWN_URL__'
+  const post = message => window.ipc.postMessage(JSON.stringify({ ...message, key: KEY }))
+  const part = id => document.getElementById(id), strip = () => part('tag').classList.contains('over') ? 0 : 36
+  let frame, line, off = false, hits = [], keys = false, errors = [], since = 0, tried = false
+  const inside = message => frame?.contentWindow?.postMessage(message, '*')
+  /** linxiq:<name> in what the Agent wrote becomes the address this window serves that file at. */
+  const addressed = html => html.replace(/\blinxiq:([\w.\-一-鿿]+)/g, (all, name) => line.assets.includes(name) ? whole.get(name) ?? `${OWN}${encodeURIComponent(name)}` : all)
+  function show(next) {
+    line = next
+    const at = next.color[2] && matchMedia('(prefers-color-scheme: dark)').matches ? 2 : 0
+    next.color = next.color.slice(at, at + 2); document.documentElement.style.setProperty('--from', next.color[0]); document.documentElement.style.setProperty('--to', next.color[1])
+    part('from').textContent = next.from
+    part('tag').classList.toggle('over', next.over === true); document.body.style.setProperty('--strip', next.over ? '0px' : '36px')
+    part('pin').hidden = next.pin === false; part('pin').classList.toggle('on', next.pinned === true); part('pin').textContent = next.pinned ? '已钉住' : '钉住'
+    hits = []; keys = false; errors = []; since = performance.now(); whole.clear(); tried = false
+    build()
+    near(next.over === true)
+  }
+  function build() {
+    part('still')?.remove(); frame?.remove()
+    frame = document.createElement('iframe')
+    frame.sandbox = 'allow-scripts'; frame.setAttribute('allow', '')
+    const start = { data: line.data, state: line.state, dark: matchMedia('(prefers-color-scheme: dark)').matches, color: line.color, ms: line.ms, fit: line.fit === true }
+    frame.srcdoc = INSIDE.replace('__START__', () => JSON.stringify(start).replace(/</g, '\\u003c')) + addressed(line.html)
+    document.body.append(frame)
+    part('again').hidden = true
+  }
+  /** A browser that keeps the frame in a process of its own does not serve it this window's files (Chromium does so unless it
+      is told otherwise, win.rs): then they go into the page itself, once. */
+  const whole = new Map()
+  async function inline() {
+    tried = true
+    for (const name of new Set([...line.html.matchAll(/\blinxiq:([\w.\-\u4e00-\u9fff]+)/g)].map(found => found[1]).filter(name => line.assets.includes(name)))) {
+      const blob = await fetch(OWN + encodeURIComponent(name)).then(answer => answer.ok ? answer.blob() : undefined, () => undefined)
+      if (blob) whole.set(name, await new Promise(resolve => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.readAsDataURL(blob) }))
+    }
+    if (whole.size) { errors = []; build() }
+  }
+  const told = () => {
+    const tag = part('tag'), own = tag.hidden ? [] : [tag.getBoundingClientRect()].map(r => [r.x, r.y, r.width, r.height])
+    post({ hits: [...own, ...hits.map(([x, y, w, h]) => [x, y + strip(), w, h])], keys })
+  }
+  addEventListener('message', event => {
+    if (!frame || event.source !== frame.contentWindow || typeof event.data !== 'object' || !event.data) return
+    const said = event.data
+    if (said.loaded) post({ drawn: true })
+    if (Array.isArray(said.hits)) { hits = said.hits.slice(0, 200).filter(r => Array.isArray(r) && r.length === 4 && r.every(Number.isFinite)); keys = said.keys === true; told() }
+    if (Array.isArray(said.fit) && said.fit.every(Number.isFinite)) post({ fit: [said.fit[0], said.fit[1] + strip()] })
+    if (typeof said.error === 'string' && errors.length < 10) { errors.push(said.error.slice(0, 300)); post({ errors }) }
+    if (typeof said.missing === 'string' && !tried && said.missing.startsWith(OWN)) { inline(); return }
+    if (typeof said.want === 'string') post({ want: said.want })
+    if (said.pong !== undefined) post({ pong: said.pong })
+    if (typeof said.still === 'boolean') { part('again').hidden = !said.still || said.moved !== true; post({ still: said.still }); told() }
+    if (typeof said.state === 'string' && said.state.length <= 65536) { line.state = said.state; post({ state: said.state }) }
+    // An answer is the person's: whether they have just pressed or typed in there, the window knows (app.rs); not so soon after
+    // it came up that they meant what was there before.
+    if (typeof said.value === 'string' && said.value.length <= 65536 && !off && performance.now() - since > 600) post({ value: said.value })
+  })
+  let leaving
+  function near(yes) { clearTimeout(leaving); if (yes) { part('tag').hidden = false; told() } else leaving = setTimeout(() => { if (line?.over) return; part('tag').hidden = true; told() }, 700) }
+  function hear(message) {
+    if ('data' in message) { line.data = message.data; inside({ data: message.data }) }
+    if ('pinned' in message) { line.pinned = message.pinned; part('pin').classList.toggle('on', message.pinned); part('pin').textContent = message.pinned ? '已钉住' : '钉住'; told() }
+  }
+  function refused() { inside({ refused: true }) }
+  function given(file) { inside({ file }) }
+  function ping(n) { if (frame) inside({ ping: n }); else post({ pong: n }) }
+  function stop(yes) { inside({ stop: yes }) }
+  /** It does not stop: its last picture stays, the frame goes. */
+  function freeze(picture) {
+    frame?.remove(); frame = undefined; hits = []
+    const still = Object.assign(document.createElement('img'), { id: 'still', src: picture }); document.body.append(still)
+    part('again').hidden = false; told()
+  }
+  function deaf(yes) { off = yes; document.body.inert = yes; if (frame) frame.style.pointerEvents = yes ? 'none' : '' }
+  const hand = run => event => { if (event.isTrusted && !off) run(event) }
+  part('close').addEventListener('click', hand(() => post({ close: true })))
+  part('pin').addEventListener('click', hand(() => post({ pin: line.pinned !== true })))
+  part('again').addEventListener('click', hand(() => { if (frame) inside({ stop: false }); else build() }))
+  const name = part('from')
+  name.addEventListener('pointerdown', hand(event => { if (event.button === 0) { name.setPointerCapture(event.pointerId); post({ drag: 'start' }) } }))
+  name.addEventListener('pointermove', event => { if (name.hasPointerCapture(event.pointerId)) post({ drag: 'move' }) })
+  name.addEventListener('lostpointercapture', () => post({ drag: 'end' }))
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', event => inside({ dark: event.matches }))
+  addEventListener('contextmenu', event => event.preventDefault())
+  post({ up: true })
+</script>
+</body>
+</html>

@@ -36,25 +36,24 @@ node "$root/products/linxiq-computer/build.mjs" --out "$runtime" >/dev/null
 # The browser extension linxiq installs into the browsers here (browser-install.js), next to the runtime.
 extension="$out/browser-extension"
 node "$root/products/linxiq-browser/build.mjs" --out "$extension" >/dev/null
-for crate in products/linxiq-computer/tray products/linxiq-computer/view products/linxiq-computer/card products/linxiq-computer/mcp products/linxiq-computer/pet products/linxiq-computer/pages products/dsh-screen; do
+for crate in products/linxiq-computer/tray products/linxiq-computer/view products/linxiq-computer/mcp products/linxiq-computer/pet products/linxiq-computer/pages products/dsh-screen; do
   cargo build --locked --release --manifest-path "$root/$crate/Cargo.toml" --target-dir "$root/$crate/target"
 done
 tray="$root/products/linxiq-computer/tray/target/release"
 view="$root/products/linxiq-computer/view/target/release/linxiq-view"
-card="$root/products/linxiq-computer/card/target/release/linxiq-card"
 # What Agents run as their linxiq MCP server (mcp-hub.js).
 mcp="$root/products/linxiq-computer/mcp/target/release/linxiq-mcp"
 # The desktop pet's window (pet.js); its character frames are not bundled, they download when switched on.
 pet="$root/products/linxiq-computer/pet/target/release/linxiq-pet"
-# The company's window, notes beside a window and marks on the screen (company/pages.js).
+# The company's window and the canvas Agents draw on (company/pages.js).
 pages="$root/products/linxiq-computer/pages/target/release/linxiq-pages"
 screen="$root/products/dsh-screen/target/release/dsh-screen"
 if [ "$mode" = --update ]; then
   dest="${LINXIQ_HOME:-$HOME/.local/share/linxiq}/app"
   mkdir -p "$dest"
-  cp "$runtime" "$tray/linxiq-tray" "$view" "$card" "$pet" "$pages" "$mcp" "$screen" "$dest/"
+  cp "$runtime" "$tray/linxiq-tray" "$view" "$pet" "$pages" "$mcp" "$screen" "$dest/"
   rm -rf "$dest/browser-extension" && cp -R "$extension" "$dest/browser-extension"
-  for part in preview skills; do rm -rf "$dest/$part" && cp -R "$(dirname "$runtime")/$part" "$dest/$part"; done
+  for part in preview skills canvas; do rm -rf "$dest/$part" && cp -R "$(dirname "$runtime")/$part" "$dest/$part"; done
   echo "$dest (restart linxiq to load the update)"
   exit 0
 fi
@@ -103,7 +102,7 @@ else
   cp "$view" "$viewer_binary"
   cp "$screen" "$macos/"
 fi
-cp "$tray/linxiq-app" "$tray/linxiq-tray" "$card" "$mcp" "$macos/"
+cp "$tray/linxiq-app" "$tray/linxiq-tray" "$mcp" "$macos/"
 swiftc -O -target "$(uname -m)-apple-macos${minimum}" "$root/products/linxiq-computer/macos/device-key.swift" -o "$macos/linxiq-device-key"
 # Give the device and remote windows their own application identity so LaunchServices can
 # launch the menu bar app even when a window is already open.
@@ -177,9 +176,9 @@ cp "$root/products/linxiq-computer/computer/driver-deps/package.json" "$root/pro
 (cd "$drivers" && npm ci --ignore-scripts --no-audit --no-fund >/dev/null)
 [ -f "$drivers/node_modules/@trycua/cua-driver/dist/index.js" ] && [ -d "$drivers/node_modules/@trycua/cua-driver-darwin-$arch" ] || { echo 'The Mac desktop driver package is missing' >&2; exit 1; }
 cp -R "$extension" "$resources/browser-extension"
-# Beside the runtime (build.mjs writes them there): an Agent's live preview page, the linxiq skill, and an AI company's
+# Beside the runtime (build.mjs writes them there): an Agent's live preview page, the linxiq skill, the canvas's drawing libraries, and an AI company's
 # program and pages.
-for part in preview skills company; do rm -rf "$resources/$part" && cp -R "$(dirname "$runtime")/$part" "$resources/$part"; done
+for part in preview skills company canvas; do rm -rf "$resources/$part" && cp -R "$(dirname "$runtime")/$part" "$resources/$part"; done
 if [ "$mode" = --dmg ]; then
   minimum=$(
     {

@@ -89,7 +89,7 @@ test('plugin tools are routed by device ID and connector, and reject incompatibl
   const agent = client(t, controller)
 
   const tools = await agent.list()
-  assert.deepEqual(tools.map(tool => tool.name).sort(), ['link_computer', 'link_devices', 'link_notes_lookup', 'show_card'])
+  assert.deepEqual(tools.map(tool => tool.name).sort(), ['link_canvas', 'link_computer', 'link_devices', 'link_notes_lookup'])
   const notes = tools.find(tool => tool.name === 'link_notes_lookup')
   assert.match(notes.description, /Alpha, Gamma/)
   assert.equal(notes.inputSchema.properties.query.type, 'string')

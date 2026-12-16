@@ -1,4 +1,5 @@
-//! Windows HUD for desk control. The WebView and edge windows only paint. A separate
+//! What linxiq shows on a Windows screen while somebody works here: the L along the left and the lower edge and the pill in
+//! its corner; with nobody at work a dot there, which unfolds the canvas. These windows only paint. A separate
 //! non-activating layered window has a native region made up of the actual enabled buttons.
 //! The low-level mouse hook keeps local input in the HUD during foreground ownership.
 //! Keyboard ownership and Esc ×3 use the existing
@@ -6,13 +7,12 @@
 
 #[path = "hud_graphics.rs"]
 mod graphics;
-#[path = "hud_jarvis.rs"]
-mod jarvis;
 #[path = "hud_pointer.rs"]
 mod pointer;
 #[path = "hud_scene.rs"]
 mod scene;
-use crate::hud_layout::{Plate, Rail};
+use crate::hud_layout::{branch, strips, Pill, Plate, LINE};
+use crate::look;
 use graphics::{Dib, GraphicsRuntime, Surface};
 
 #[path = "ops.rs"]
@@ -36,9 +36,9 @@ pub enum Mode {
     Hidden,
     /// An explicit end removes the overlay, even if the last input guard has not finished.
     Ended,
-    /// An Agent operates the desktop (cyan).
+    /// An Agent operates the desktop.
     Agent,
-    /// The person here holds the desktop, is asked to do something, or someone else took over (orange).
+    /// The person here holds the desktop, is asked to do something, or someone else took over.
     Attention,
 }
 
@@ -55,12 +55,16 @@ pub struct Model {
     /// Use the remote-control colours while someone operates this computer.
     pub watch: bool,
     pub context: serde_json::Value,
-    /// The owner's 被控提示 (settings, control.js hudLook): the minimal prompt (a thin edge and one pill, no Jarvis
-    /// page unless a card needs it) instead of the Jarvis one.
-    pub minimal: bool,
-    /// 提示动效: the edges breathe and the Jarvis page's effects loop; off, all stays still.
+    /// 提示动效: the dot turns while a step runs; off, all stays still.
     pub motion: bool,
+    /// The colour of who is at work.
+    pub color: [u8; 3],
+    /// The canvas is there (its dot in the corner, its key), what of it is up, and whether the person wants the dot.
+    pub canvas: Canvas,
 }
+
+#[derive(Clone, Copy, PartialEq, Default)]
+pub struct Canvas { pub there: bool, pub up: bool, pub open: bool, pub dot: bool }
 
 #[derive(Clone, PartialEq, Default)]
 pub struct Button {
@@ -89,7 +93,12 @@ static LOCKED_CLICK: Mutex<Option<OwnerAction>> = Mutex::new(None);
 static RAW_MOUSE: AtomicBool = AtomicBool::new(false);
 static LOCAL_DESKTOP: AtomicBool = AtomicBool::new(false);
 static REMOTE_DESKTOP: AtomicBool = AtomicBool::new(false);
-static HUD_WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// Something of the canvas is up that Esc takes down.
+static CANVAS_UP: AtomicBool = AtomicBool::new(false);
+/// The canvas's key is another program's.
+static KEY_TAKEN: AtomicBool = AtomicBool::new(false);
+pub fn key_taken() -> bool { KEY_TAKEN.load(Ordering::Relaxed) }
+const UNFOLD: i32 = 1;
 static SUPPRESSED_BUTTONS: AtomicU32 = AtomicU32::new(0);
 
 fn desktop_exclusive() -> bool {
@@ -118,12 +127,11 @@ impl OwnerAction {
 struct HitButton {
     plate: Plate,
     action: OwnerAction,
-    rounded: bool,
 }
 
 impl HitButton {
     fn contains(&self, x: f32, y: f32) -> bool {
-        if self.rounded { self.plate.rounded_contains(x, y, 5.0) } else { self.plate.contains(x, y) }
+        self.plate.rounded_contains(x, y, self.plate.h / 2.0)
     }
 }
 
@@ -135,21 +143,11 @@ struct HitMap {
 }
 
 impl HitMap {
-    fn for_model(rect: RECT, scale: f32, rail: &Rail, model: &Model) -> Self {
-        let buttons = model.buttons.iter().zip(&rail.buttons).filter(|(b, _)| b.enabled)
-            .map(|(b, &plate)| HitButton { plate, action: OwnerAction::new(&b.action, &model.context["help"]), rounded: rail.perimeter || rail.minimal })
+    fn for_model(rect: RECT, scale: f32, pill: &Pill, model: &Model) -> Self {
+        let buttons = model.buttons.iter().zip(&pill.buttons).filter(|(b, _)| b.enabled)
+            .map(|(b, &plate)| HitButton { plate, action: OwnerAction::new(&b.action, &model.context["help"]) })
             .collect();
         Self { rect: (rect.left, rect.top, rect.right, rect.bottom), scale, buttons }
-    }
-
-    fn confirmation(&mut self, plate: Plate, token: &str) {
-        self.buttons.push(HitButton {
-            plate, rounded: true,
-            action: OwnerAction {
-                method: "hudCard".into(),
-                params: serde_json::json!({"token":token,"action":"continue","renderer":"jarvis-ui"}),
-            },
-        });
     }
 
     fn at(&self, x: i32, y: i32) -> Option<&OwnerAction> {
@@ -163,42 +161,13 @@ impl HitMap {
         let px = |value: f32| (value * self.scale).round() as i32;
         for button in &self.buttons {
             let p = button.plate;
-            let rgn = if button.rounded {
-                let diameter = px(10.0_f32.min(p.h).min(p.w));
-                CreateRoundRectRgn(px(p.x), px(p.y), px(p.x+p.w), px(p.y+p.h), diameter, diameter)
-            } else {
-                let cut = p.bevel();
-                let points = [
-                    POINT { x: px(p.x+cut), y: px(p.y) },
-                    POINT { x: px(p.x+p.w), y: px(p.y) },
-                    POINT { x: px(p.x+p.w-cut), y: px(p.y+p.h) },
-                    POINT { x: px(p.x), y: px(p.y+p.h) },
-                ];
-                CreatePolygonRgn(points.as_ptr(), points.len() as i32, WINDING)
-            };
+            let round = px(p.h);
+            let rgn = CreateRoundRectRgn(px(p.x), px(p.y), px(p.x+p.w), px(p.y+p.h), round, round);
             let combined = !rgn.is_null() && CombineRgn(result, result, rgn, RGN_OR) != 0;
             if !rgn.is_null() { DeleteObject(rgn); }
             if !combined { DeleteObject(result); return None; }
         }
         Some(result)
-    }
-}
-#[derive(Clone, PartialEq)]
-pub struct HudCard { token: String, payload: serde_json::Value }
-impl HudCard {
-    pub fn from_status(status: &serde_json::Value) -> Option<Self> {
-        let card = status.get("hudCard")?;
-        card["type"].as_str()?;
-        Some(Self { token: card["token"].as_str()?.to_owned(), payload: card.clone() })
-    }
-}
-static HUD_CARD: Mutex<Option<HudCard>> = Mutex::new(None);
-pub fn set_card(card: Option<HudCard>) {
-    if let Ok(mut value) = HUD_CARD.lock() {
-        if *value == card { return; }
-        *value = card;
-        drop(value);
-        wake();
     }
 }
 static OWNER_DOWN: Mutex<Option<OwnerAction>> = Mutex::new(None);
@@ -246,16 +215,12 @@ pub fn set_in_captures(on: bool) {
     wake();
 }
 const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
-const CYAN: [u8; 3] = [20, 170, 195];
-const ORANGE: [u8; 3] = [245, 124, 0];
-const EDGE_GLOW_WIDTH: f32 = 56.0;
-const BREATH_SECONDS: f32 = 3.2;
-
 /// Update the HUD and the desktop ownership reported by the runtime.
 pub fn set(model: Model) {
     REMOTE_ENDED.store(model.mode == Mode::Ended, Ordering::Relaxed);
     LOCAL_DESKTOP.store(model.context["local"] == true, Ordering::Relaxed);
     REMOTE_DESKTOP.store(model.context["remoteHuman"].is_string(), Ordering::Relaxed);
+    CANVAS_UP.store(model.canvas.up, Ordering::Relaxed);
     if !hud_input() { pointer::clear(); }
     if let Some(g) = GLOBAL.get() {
         let mut current = g.model.lock().unwrap();
@@ -303,40 +268,24 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 #[derive(PartialEq)]
-struct RailState {
-    model: Model,
-    hint: String,
-    hover: Option<usize>,
-    busy: Option<String>,
-    card: Option<HudCard>,
-    web_rail: bool,
-
-}
+struct Drawn { model: Model, hint: String, hover: Option<usize>, busy: Option<String>, dark: bool, turn: Option<u8> }
 
 struct Hud {
-    /// Four glow windows per monitor, with their frames and sides (0 top, 1 bottom, 2 left, 3 right).
+    /// The L: three windows on every monitor, with their places and the monitor each is on.
     edges: Vec<HWND>,
+    frames: Vec<(RECT, RECT)>,
     bar: HWND,
     shown: bool,
     level: f32,
-    /// 0 idle … 1 a step running, eased toward its target so steps in quick succession do not blink the glow.
-    energy: f32,
-    color: [u8; 3],
-    dibs: Vec<Option<Dib>>,
-    frames: Vec<(RECT, usize)>,
+    /// The pill's window, the pill in it, and what it shows.
     bar_rect: RECT,
-    rail: Rail,
-    layout_slots: (bool, bool),
+    pill: Pill,
     layer: Option<Surface>,
-    last_rail: Option<RailState>,
-    jarvis: Option<jarvis::JarvisHud>,
-    web_scene: serde_json::Value,
-    web_failed: bool,
-    failed_token: Option<String>,
-    pulse_frame: Option<u64>,
-    last_alpha: u8,
-    last_edge_alpha: u8,
-    visible_model: Model,
+    drawn: Option<Drawn>,
+    alpha: u8,
+    edge_alpha: u8,
+    /// What was shown last, for as long as it fades out.
+    visible: Model,
     scale: f32,
     started: Instant,
     edge_class: Vec<u16>,
@@ -345,45 +294,35 @@ struct Hud {
     hit: HWND,
     /// The capture setting applied to the current windows.
     in_captures: Option<bool>,
-    /// The look the current windows were made for (the minimal one's edges are thin lines).
-    minimal: bool,
+    /// The canvas's dot in the corner, while nobody is at work here.
+    idle: HWND,
+    dark: bool,
+    dark_at: Option<Instant>,
 }
 thread_local! { static HUD: RefCell<Option<Hud>> = const { RefCell::new(None) }; }
 
-/// The soft glow runs along the entire edge and fades inward. Cache the falloff across the strip.
-/// `line`: the minimal look's edge, a solid line instead of a glow.
-unsafe fn render_edge_glow(width: i32, height: i32, color: [u8; 3], side: usize, line: bool) -> Option<Dib> {
-    let mut image = Dib::new(width, height)?;
-    let horizontal = side < 2;
-    let thickness = if horizontal { height } else { width };
-    let mut ramp: Vec<[u8; 4]> = (0..thickness).map(|depth| {
-        let strength = if line { 1.0 } else { 1.0 - depth as f32 / thickness as f32 };
-        let alpha = (strength.powf(1.6) * 255.0) as u32;
-        [
-            (color[2] as u32 * alpha / 255) as u8,
-            (color[1] as u32 * alpha / 255) as u8,
-            (color[0] as u32 * alpha / 255) as u8,
-            alpha as u8,
-        ]
-    }).collect();
-    if side == 1 || side == 3 { ramp.reverse(); }
-    let rows = image.pixels().chunks_exact_mut(width as usize * 4);
-    if horizontal {
-        for (row, color) in rows.zip(ramp) {
-            for pixel in row.chunks_exact_mut(4) { pixel.copy_from_slice(&color); }
-        }
-    } else {
-        let scanline: Vec<u8> = ramp.into_iter().flatten().collect();
-        for row in rows { row.copy_from_slice(&scanline); }
+/// A part of the L, `at` of a `screen` (both physical), in linxiq's two colours from end to end.
+unsafe fn render_branch(at: &RECT, screen: &RECT, scale: f32) -> Option<Dib> {
+    let mut image = Dib::new(at.right - at.left, at.bottom - at.top)?;
+    let width = image.width as usize;
+    let size = ((screen.right - screen.left) as f32 / scale, (screen.bottom - screen.top) as f32 / scale);
+    for (i, pixel) in image.pixels().chunks_exact_mut(4).enumerate() {
+        let (x, y) = ((i % width) as f32 + 0.5 + (at.left - screen.left) as f32, (i / width) as f32 + 0.5 + (at.top - screen.top) as f32);
+        let (off, along) = branch((x / scale, y / scale), size);
+        let cover = ((LINE / 2.0 - off) * scale + 0.5).clamp(0.0, 1.0);
+        if cover <= 0.0 { continue }
+        for (to, part) in [2usize, 1, 0].into_iter().enumerate() { let (a, b) = (look::BRAND[0][part] as f32, look::BRAND[1][part] as f32); pixel[to] = ((a + (b - a) * along) * cover).round() as u8; }
+        pixel[3] = (cover * 255.0).round() as u8;
     }
     Some(image)
 }
 
-fn breathing_alpha(seconds: f32, energy: f32, level: f32) -> u8 {
-    let phase = seconds * std::f32::consts::TAU / BREATH_SECONDS;
-    let breath = 0.5 - 0.5 * phase.cos();
-    let strength = (0.32 + 0.12 * energy) + (0.5 + 0.06 * energy) * breath;
-    (level * strength * 255.0) as u8
+/// Whether Windows shows apps dark (the person's setting; looked at now and then).
+fn dark_apps() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let (mut value, mut size) = (1u32, 4u32);
+    let found = unsafe { RegGetValueW(HKEY_CURRENT_USER, wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize").as_ptr(), wide("AppsUseLightTheme").as_ptr(), RRF_RT_REG_DWORD, null_mut(), &mut value as *mut u32 as _, &mut size) } == 0;
+    found && value == 0
 }
 
 unsafe fn run() {
@@ -403,13 +342,21 @@ unsafe fn run() {
     class.hCursor = LoadCursorW(null_mut(), IDC_HAND);
     class.hbrBackground = GetStockObject(BLACK_BRUSH) as HBRUSH;
     RegisterClassW(&class);
+    let dot_class = wide("LinxiqCanvasDot");
+    class.lpfnWndProc = Some(dot_proc);
+    class.lpszClassName = dot_class.as_ptr();
+    RegisterClassW(&class);
     HUD.with(|hud| {
         *hud.borrow_mut() = Some(Hud {
-            edges: Vec::new(), bar: null_mut(), shown: false, level: 0.0, energy: 0.0, color: [0; 3], dibs: Vec::new(), frames: Vec::new(),
-            bar_rect: std::mem::zeroed(), rail: Rail::new(720.0, 0), layout_slots: (false, false), layer: None, last_rail: None, jarvis: None, web_scene: serde_json::Value::Null, web_failed: false, failed_token: None,
-            pulse_frame: None, last_alpha: 0, last_edge_alpha: 0, visible_model: Model::default(), scale: 1.0, started: Instant::now(), edge_class, bar_class, hit_class, hit: null_mut(), in_captures: None, minimal: false,
+            edges: Vec::new(), frames: Vec::new(), bar: null_mut(), shown: false, level: 0.0, bar_rect: std::mem::zeroed(), pill: Pill::default(), layer: None, drawn: None, alpha: 0, edge_alpha: 0,
+            visible: Model::default(), scale: 1.0, started: Instant::now(), edge_class, bar_class, hit_class, hit: null_mut(), in_captures: None, idle: null_mut(), dark: false, dark_at: None,
         })
     });
+    // The canvas unfolds with Ctrl+Alt+C, wherever the keyboard is (WM_HOTKEY to this thread).
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
+        if RegisterHotKey(null_mut(), UNFOLD, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'C' as u32) == 0 { KEY_TAKEN.store(true, Ordering::Relaxed); }
+    }
     // The mouse hook toggles only the action window. The keyboard hook follows desktop ownership.
     SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), GetModuleHandleW(null()), 0);
     SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), GetModuleHandleW(null()), 0);
@@ -427,10 +374,10 @@ unsafe fn run() {
                 let Ok(mut slot) = hud.try_borrow_mut() else { return false };
                 let Some(hud) = slot.as_mut() else { return false };
                 tick(hud);
-                hud.shown
+                hud.shown && (hud.level < 1.0 || hud.visible.mode != Mode::Hidden && hud.visible.motion && hud.visible.running || desktop_exclusive())
             });
             let operators = ops::tick();
-            let next = if rail || operators { 33 } else { 250 };
+            let next = if rail || operators { 33 } else { 120 };
             if next != interval {
                 KillTimer(null_mut(), timer);
                 timer = SetTimer(null_mut(), 0, next, None);
@@ -438,6 +385,7 @@ unsafe fn run() {
             }
             continue;
         }
+        if message.hwnd.is_null() && message.message == WM_HOTKEY && message.wParam as i32 == UNFOLD { unfold(); continue }
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
@@ -469,19 +417,12 @@ unsafe fn create_windows(hud: &mut Hud) {
 
 unsafe fn destroy_windows(hud: &mut Hud) {
     pointer::clear();
-    HUD_WHEEL.store(0, Ordering::Relaxed);
-    hud.jarvis = None;
-    hud.web_scene = serde_json::Value::Null;
-    hud.web_failed = false;
-    hud.failed_token = None;
     clear_hits(hud.hit);
     HIT_WINDOW.store(0, Ordering::Relaxed);
     if !hud.hit.is_null() { DestroyWindow(hud.hit); hud.hit = null_mut(); }
     hud.layer = None;
-    hud.last_rail = None;
-    hud.pulse_frame = None;
-    hud.last_alpha = 0;
-    hud.last_edge_alpha = 0;
+    hud.drawn = None;
+    (hud.alpha, hud.edge_alpha) = (0, 0);
     for edge in hud.edges.drain(..) { if !edge.is_null() { DestroyWindow(edge); } }
     if !hud.bar.is_null() { DestroyWindow(hud.bar); hud.bar = null_mut(); }
 }
@@ -490,7 +431,7 @@ unsafe fn destroy_windows(hud: &mut Hud) {
 fn locked_model() -> Model {
     let button = |label: &str, action: &str| Button { label: label.into(), action: action.into(), enabled: true };
     Model { mode: Mode::Agent, badge: "远控中", title: "Agent 正在操作这台电脑".into(), detail: String::new(), running: true, watch: false, context: serde_json::Value::Null,
-        buttons: vec![button("接管", "interrupt"), button("结束远控", "terminate")], minimal: false, motion: false }
+        buttons: vec![button("接管", "interrupt"), button("结束远控", "terminate")], color: look::BRAND[0], ..Model::default() }
 }
 
 fn model() -> Model {
@@ -502,346 +443,153 @@ unsafe extern "system" fn add_monitor(_monitor: HMONITOR, _dc: HDC, rect: *mut R
     1
 }
 
-/// The glow around every monitor (virtual-screen coordinates, physical pixels).
+/// The L on every monitor (virtual-screen coordinates, physical pixels).
 unsafe fn frames(hud: &mut Hud) {
     hud.scale = GetDpiForSystem() as f32 / 96.0;
     let mut monitors: Vec<RECT> = Vec::new();
     EnumDisplayMonitors(null_mut(), null(), Some(add_monitor), &mut monitors as *mut Vec<RECT> as LPARAM);
-    if monitors.is_empty() {
-        monitors.push(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) });
-    }
-    let depth = if hud.minimal { (3.0 * hud.scale).round().max(2.0) as i32 } else { (EDGE_GLOW_WIDTH * hud.scale).round() as i32 };
+    if monitors.is_empty() { monitors.push(RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }); }
+    let k = hud.scale;
     hud.frames = monitors.iter().flat_map(|m| {
-        let t = depth.min(m.right - m.left).min(m.bottom - m.top);
-        [
-            (RECT { left: m.left, top: m.top, right: m.right, bottom: m.top + t }, 0),
-            (RECT { left: m.left, top: m.bottom - t, right: m.right, bottom: m.bottom }, 1),
-            (RECT { left: m.left, top: m.top, right: m.left + t, bottom: m.bottom }, 2),
-            (RECT { left: m.right - t, top: m.top, right: m.right, bottom: m.bottom }, 3),
-        ]
-    }).collect();
-    hud.dibs.clear();
+        strips(((m.right - m.left) as f32 / k, (m.bottom - m.top) as f32 / k)).map(|s| (RECT { left: m.left + (s.x * k).floor() as i32, top: m.top + (s.y * k).floor() as i32,
+            right: (m.left + ((s.x + s.w) * k).ceil() as i32).min(m.right), bottom: (m.top + ((s.y + s.h) * k).ceil() as i32).min(m.bottom) }, *m))
+    }).filter(|(r, _)| r.right > r.left && r.bottom > r.top).collect();
 }
 
-/// The visual covers the primary monitor, including the taskbar reserved by the work area.
-unsafe fn place_bar(hud: &mut Hud, buttons: usize, panel: bool, progress: bool) {
+/// All of the primary monitor: the person's own pointer stays on it while the mouse is another's.
+unsafe fn primary() -> RECT {
     let mut info: MONITORINFO = std::mem::zeroed();
     info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-    if GetMonitorInfoW(primary, &mut info) == 0 {
-        info.rcMonitor = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
-        info.rcWork = info.rcMonitor;
-    }
-    let (monitor, work) = (info.rcMonitor, info.rcWork);
-    let (width, height) = ((monitor.right - monitor.left).max(1), (monitor.bottom - monitor.top).max(1));
-    let work_width = (work.right - work.left).max(1);
-    let w = work_width as f32 / hud.scale;
-    let h = (work.bottom - work.top).max(1) as f32 / hud.scale;
-    let rail = if hud.minimal { Rail::minimal(w, h, buttons, panel, progress) } else { Rail::desktop(w, h, buttons, panel, progress) };
-    hud.rail = rail.in_monitor(
-        width as f32 / hud.scale, height as f32 / hud.scale,
-        (work.left - monitor.left) as f32 / hud.scale,
-        (work.top - monitor.top) as f32 / hud.scale,
-    );
-    hud.layer = Surface::new(width, height, hud.scale);
-    hud.bar_rect = monitor;
-    if hud.layer.is_none() {
-        let compact = Rail::new((w - 16.0).max(1.0), buttons);
-        hud.rail = if panel || progress { compact.with_card() } else { compact };
-        if progress && !panel { hud.rail.progress = hud.rail.card.take(); }
-        let (bw, bh) = ((hud.rail.width * hud.scale).ceil() as i32, (hud.rail.height * hud.scale).ceil() as i32);
-        let x = work.left + (work_width - bw) / 2;
-        let y = (work.bottom - bh - (16.0 * hud.scale) as i32).max(work.top);
-        hud.bar_rect = RECT { left: x, top: y, right: x + bw, bottom: y + bh };
-        hud.layer = Surface::new(bw, bh, hud.scale);
-    }
-    hud.layout_slots = (panel, progress);
-    hud.last_rail = None;
-    hud.pulse_frame = None;
-    clear_hits(hud.hit);
+    if GetMonitorInfoW(MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY), &mut info) != 0 { return info.rcMonitor }
+    RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }
+}
+unsafe fn work_area() -> RECT {
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY), &mut info) != 0 { return info.rcWork }
+    RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }
+}
+
+/// The pill in the corner of the primary monitor, its window as large as it needs.
+unsafe fn place_pill(hud: &mut Hud, m: &Model, hint: &str) {
+    let (work, k) = (work_area(), hud.scale);
+    let area = Plate { x: 0.0, y: 0.0, w: (work.right - work.left) as f32 / k, h: (work.bottom - work.top) as f32 / k };
+    let labels: Vec<&str> = m.buttons.iter().map(|b| b.label.as_str()).collect();
+    let mut pill = Pill::new(area, &m.title, hint, &labels);
+    let window = pill.plate.grown(12.0);
+    let rect = RECT { left: work.left + (window.x * k).floor() as i32, top: work.top + (window.y * k).floor() as i32, right: work.left + ((window.x + window.w) * k).ceil() as i32, bottom: work.top + ((window.y + window.h) * k).ceil() as i32 };
+    let (x, y) = ((rect.left - work.left) as f32 / k, (rect.top - work.top) as f32 / k);
+    pill.dot = (pill.dot.0 - x, pill.dot.1 - y);
+    for p in [&mut pill.plate, &mut pill.title, &mut pill.detail].into_iter().chain(pill.buttons.iter_mut()) { p.x -= x; p.y -= y; }
+    if hud.layer.as_ref().is_none_or(|s| (s.dib.width, s.dib.height, s.scale) != (rect.right - rect.left, rect.bottom - rect.top, k)) { hud.layer = Surface::new(rect.right - rect.left, rect.bottom - rect.top, k); }
+    (hud.pill, hud.bar_rect, hud.drawn) = (pill, rect, None);
+}
+
+/// The canvas unfolds, or folds up: asked of the runtime. linxiq-pages may take the keyboard then, as the person asked for it here.
+fn unfold() {
+    let Some(g) = GLOBAL.get() else { return };
+    unsafe { AllowSetForegroundWindow(ASFW_ANY); }
+    let (home, ask) = (g.home.clone(), g.ask);
+    std::thread::spawn(move || { ask(&home, "canvas", serde_json::json!({ "board": true })); });
+}
+
+/// The canvas's dot, while nobody is at work here and the person wants it.
+unsafe fn idle_dot(hud: &mut Hud, wanted: bool) {
+    if !wanted { if !hud.idle.is_null() { DestroyWindow(hud.idle); hud.idle = null_mut(); } return }
+    let k = GetDpiForSystem() as f32 / 96.0;
+    let size = (30.0 * k).round() as i32;
+    let work = work_area();
+    let (x, y) = (work.left + (8.0 * k) as i32, work.bottom - size - (8.0 * k) as i32);
+    if !hud.idle.is_null() { let mut at: RECT = std::mem::zeroed(); GetWindowRect(hud.idle, &mut at); if (at.left, at.top) == (x, y) { return } DestroyWindow(hud.idle); }
+    hud.idle = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | graphics::COMPOSED, wide("LinxiqCanvasDot").as_ptr(), null(), WS_POPUP, x, y, size, size, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+    if hud.idle.is_null() { return }
+    graphics::prepare(hud.idle);
+    SetWindowDisplayAffinity(hud.idle, WDA_EXCLUDEFROMCAPTURE);
+    if let Some(mut s) = Surface::new(size, size, k) { s.clear(); scene::dot(&s, (15.0, 15.0), 6.0, look::BRAND[0], 2.0, None); s.present(hud.idle, x, y, 220); }
+    ShowWindow(hud.idle, SW_SHOWNOACTIVATE);
+}
+unsafe extern "system" fn dot_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message { WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT, WM_LBUTTONUP => { unfold(); 0 } _ => edge_proc(hwnd, message, wparam, lparam) }
 }
 
 unsafe fn tick(hud: &mut Hud) {
     static FIRST: AtomicBool = AtomicBool::new(true);
     if FIRST.swap(false, Ordering::Relaxed) { debug("hud first tick"); }
     let mut m = model();
+    let idle = matches!(m.mode, Mode::Hidden | Mode::Ended) && m.canvas.there && m.canvas.dot && !m.canvas.open && !INPUT_LOCK.load(Ordering::Relaxed);
+    idle_dot(hud, idle);
     if m.mode == Mode::Ended {
         hud.level = 0.0;
-        if hud.shown {
-            destroy_windows(hud);
-            hud.shown = false;
-            debug("hud hidden after remote control ended");
-        }
+        if hud.shown { destroy_windows(hud); hud.shown = false; debug("hud hidden after remote control ended"); }
         return;
     }
-    if INPUT_LOCK.load(Ordering::Relaxed) && m.mode == Mode::Hidden { m = Model { minimal: m.minimal, motion: m.motion, ..locked_model() }; }
+    if INPUT_LOCK.load(Ordering::Relaxed) && m.mode == Mode::Hidden { m = Model { motion: m.motion, canvas: m.canvas, ..locked_model() }; }
     let target = m.mode != Mode::Hidden;
-    if target { hud.visible_model = m; }
-    let m = hud.visible_model.clone();
+    if target { hud.visible = m; }
+    let m = hud.visible.clone();
     if !target { clear_hits(hud.hit); }
-    // Another look (被控提示): the windows are made again, the edges thin lines or a glow.
-    if hud.minimal != m.minimal {
-        if hud.shown { destroy_windows(hud); hud.shown = false; }
-        hud.minimal = m.minimal;
-        hud.jarvis = None;
-        hud.dibs.clear();
-    }
-    if DISPLAY_CHANGED.swap(false, Ordering::Relaxed) && hud.shown {
-        destroy_windows(hud);
-        hud.shown = false;
-    }
-    hud.level = (hud.level + if target { 0.12 } else { -0.18 }).clamp(0.0, 1.0);
-    // The last fade-out frames go straight to destroying the windows (no fully transparent frame).
-    if !target && hud.level < 0.05 { hud.level = 0.0; }
+    if DISPLAY_CHANGED.swap(false, Ordering::Relaxed) && hud.shown { destroy_windows(hud); hud.shown = false; }
+    hud.level = (hud.level + if target { 0.2 } else { -0.25 }).clamp(0.0, 1.0);
     if hud.level <= 0.0 {
-        if hud.shown {
-            destroy_windows(hud);
-            hud.shown = false;
-            debug("hud hidden");
-        }
+        if hud.shown { destroy_windows(hud); hud.shown = false; debug("hud hidden"); }
         return;
     }
+    if hud.dark_at.is_none_or(|at| at.elapsed().as_secs() >= 3) { (hud.dark, hud.dark_at) = (dark_apps(), Some(Instant::now())) }
     let showing = !hud.shown;
-    if showing {
-        debug("hud show");
-        frames(hud);
-        create_windows(hud);
-    }
-    let card = HUD_CARD.lock().ok().and_then(|c| c.clone()).filter(|_| target && m.context["local"] != true);
-    let progress = card.as_ref().is_some_and(|c| c.payload["type"] == "jarvis.progress");
-    let panel = card.is_some() && !progress || m.context["help"].is_object();
-    if showing || hud.rail.buttons.len() != m.buttons.len() || hud.layer.is_none() || hud.layout_slots != (panel, progress) {
-        place_bar(hud, m.buttons.len(), panel, progress);
-    }
-    let color = if m.mode == Mode::Attention && !m.watch { ORANGE } else { CYAN };
-    let new_color = color != hud.color || hud.dibs.is_empty();
-    if new_color {
-        hud.color = color;
-        debug("hud render");
-        hud.dibs = hud.frames.iter().map(|(r, side)| render_edge_glow(r.right - r.left, r.bottom - r.top, color, *side, hud.minimal)).collect();
-    }
-    // Breathing: a slow, deep, smooth swell (about 3 s a breath), brighter while a step runs. The step's start and
-    // end ease in (energy), so quick steps never make it jump.
-    hud.energy += ((if m.running { 1.0 } else { 0.0 }) - hud.energy) * 0.04;
-    // Still unless the owner turned 提示动效 on: then the edges breathe (slow, deep, brighter while a step runs).
-    let edge_alpha = if m.motion { breathing_alpha(hud.started.elapsed().as_secs_f32(), hud.energy, hud.level) }
-        else { (hud.level * if hud.minimal { 0.9 } else { 0.72 } * 255.0) as u8 };
-    // The edges' pixels go to the GPU when they change (shown, another colour); the breathing only changes their
-    // opacity, in steps of a few levels (some 20 a second instead of every frame): the eye sees no difference, the
-    // GPU and the compositor much less work.
-    if showing || new_color {
-        for (i, entry) in hud.dibs.iter().enumerate() {
-            if let Some(dib) = entry {
-                let r = hud.frames[i].0;
-                dib.present(hud.edges[i], r.left, r.top, edge_alpha);
-            }
+    if showing { debug("hud show"); frames(hud); create_windows(hud); }
+    let edge_alpha = (hud.level * 255.0) as u8;
+    if showing || edge_alpha != hud.edge_alpha {
+        for (i, (at, screen)) in hud.frames.iter().enumerate() {
+            if !showing && graphics::fade(hud.edges[i], edge_alpha) { continue }
+            if let Some(image) = render_branch(at, screen, hud.scale) { image.present(hud.edges[i], at.left, at.top, edge_alpha); }
         }
-        hud.last_edge_alpha = edge_alpha;
-    } else if edge_alpha.abs_diff(hud.last_edge_alpha) >= 4 || (edge_alpha == 0) != (hud.last_edge_alpha == 0) {
-        for (i, entry) in hud.dibs.iter().enumerate() {
-            if let Some(dib) = entry {
-                if !dib.fade(hud.edges[i], edge_alpha) {
-                    let r = hud.frames[i].0;
-                    dib.present(hud.edges[i], r.left, r.top, edge_alpha);
-                }
-            }
-        }
-        hud.last_edge_alpha = edge_alpha;
+        hud.edge_alpha = edge_alpha;
     }
-    draw_rail(hud, &m, target, card.as_ref());
+    draw_pill(hud, &m, target);
     if showing { hud.in_captures = None; }
     // The capture setting goes on windows that already have content, before they are shown.
     let in_captures = IN_CAPTURES.load(Ordering::Relaxed);
     if hud.in_captures != Some(in_captures) {
         let affinity = if in_captures { 0 } else { WDA_EXCLUDEFROMCAPTURE };
-        for edge in &hud.edges { SetWindowDisplayAffinity(*edge, affinity); }
-        SetWindowDisplayAffinity(hud.bar, affinity);
+        for window in hud.edges.iter().chain([&hud.bar]) { SetWindowDisplayAffinity(*window, affinity); }
         hud.in_captures = Some(in_captures);
     }
     if showing {
-        for edge in &hud.edges { ShowWindow(*edge, SW_SHOWNOACTIVATE); }
-        ShowWindow(hud.bar, SW_SHOWNOACTIVATE);
+        for window in hud.edges.iter().chain([&hud.bar]) { ShowWindow(*window, SW_SHOWNOACTIVATE); }
         hud.shown = true;
         debug("hud shown");
     }
-    if target { pointer::sync(hud.bar_rect, hud.scale, in_captures); } else { pointer::clear(); }
-    let new_card = card.as_ref().is_some_and(|c| hud.failed_token.as_ref() != Some(&c.token));
-    // The minimal look draws itself; its Jarvis page only shows a card or the tasks, and goes when they do.
-    let needs_web = !m.minimal || card.is_some() || m.context["taskCards"].as_array().is_some_and(|cards| !cards.is_empty());
-    if !needs_web { hud.jarvis = None; }
-    if target && needs_web && hud.jarvis.is_none() && (!hud.web_failed || new_card) {
-        if let Some(g) = GLOBAL.get() { hud.jarvis = Some(jarvis::JarvisHud::new(hud.bar, &g.home, g.ask)); }
-    }
-    if let Some(web) = &mut hud.jarvis {
-        let r = hud.bar_rect;
-        web.update(target.then_some(&hud.web_scene), (r.right - r.left, r.bottom - r.top));
-        let active = target && hud_input();
-        let wheel = HUD_WHEEL.swap(0, Ordering::Relaxed);
-        let wheel_at = if wheel != 0 && active {
-            pointer::position().map(|point| ((point.x-r.left) as f32 / hud.scale, (point.y-r.top) as f32 / hud.scale))
-        } else { None };
-        if active { set_hit_clickable(hud.hit, false); }
-        if let Some((x, y)) = wheel_at { web.scroll_at(x, y, wheel); }
-        if web.failed() {
-            hud.web_failed = true;
-            if let Some(card) = &card {
-                hud.failed_token = Some(card.token.clone());
-                card_event(&card.token, "failed");
-            }
-            hud.jarvis = None;
-            clear_hits(hud.hit);
-            hud.last_rail = None;
-        }
-    }
+    // Windows that came up later (the canvas's) lie over these: the stop button comes first.
+    static RAISED: Mutex<Option<Instant>> = Mutex::new(None);
+    if let Ok(mut at) = RAISED.lock() { if at.is_none_or(|at| at.elapsed().as_millis() >= 1000) {
+        *at = Some(Instant::now());
+        for window in hud.edges.iter().chain([&hud.bar, &hud.hit]) { if !window.is_null() && IsWindowVisible(*window) != 0 { SetWindowPos(*window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE); } }
+    } }
+    if target { pointer::sync(primary(), hud.scale, in_captures); } else { pointer::clear(); }
+    if target && hud_input() { set_hit_clickable(hud.hit, false); }
 }
 
-fn scene_for_web(rail: &Rail, state: &RailState) -> serde_json::Value {
-    use serde_json::json;
-    let bounds = |p: Plate| json!({"x":p.x, "y":p.y, "w":p.w, "h":p.h});
-    let buttons: Vec<_> = rail.buttons.iter().zip(&state.model.buttons).enumerate().map(|(i, (p, b))| json!({
-        "rect": bounds(*p), "action": b.action, "label": b.label, "enabled": b.enabled,
-        "busy": state.busy.as_deref() == Some(b.action.as_str()), "hover": state.hover == Some(i)
-    })).collect();
-    let confirmation = state.card.as_ref()
-        .filter(|card| card.payload["type"] == "jarvis.confirm" && !state.model.context["help"].is_object())
-        .and_then(|_| rail.confirmation_button());
-    let work = rail.work;
-    let row_y = rail.buttons.first().map_or(work.y + work.h - 16.0, |p| p.y);
-    let top = work.y + 65.0;
-    let panel_width = (work.w * 0.56).clamp(1.0, 406.0);
-    let panel_x = work.x + work.w - panel_width - 18.0;
-    let left = work.x + 16.0;
-    let mut panel = Plate { x:panel_x,y:top,w:panel_width,h:(rail.card.map_or(row_y,|p|p.y)-top-10.0).max(0.0) };
-    let context = &state.model.context;
-    let has_rows = |key: &str| context[key].as_array().is_some_and(|rows| !rows.is_empty());
-    let has_people = context["remoteController"].is_object() || has_rows("watchers");
-    let min_height = if has_people { 70.0 } else { 120.0 };
-    let conversation_panel = if rail.perimeter && panel.h >= min_height && (has_people || has_rows("conversations")) {
-        let has_panel_cards = state.model.context["taskCards"].as_array().is_some_and(|cards|
-            cards.iter().any(|card| card["tree"]["slot"] == "panel"));
-        let available = if has_panel_cards { (panel.h * 0.55).max(min_height).min(panel.h) } else { panel.h };
-        let height = available.min(220.0);
-        let reserved = Plate { h: height, ..panel };
-        panel.y += height + 8.0;
-        panel.h = (panel.h - height - 8.0).max(0.0);
-        Some(reserved)
-    } else { None };
-    let progress = Plate { x:left,y:top,w:(panel_x-left-10.0).clamp(1.0,270.0),h:(rail.progress.map_or(row_y,|p|p.y)-top-8.0).max(0.0) };
-    let right = rail.card.map_or(panel_x, |p| p.x.min(panel_x));
-    let bottom = rail.progress.map_or(row_y, |p| p.y.min(row_y));
-    let has_progress = state.model.context["taskCards"].as_array().is_some_and(|cards|
-        cards.iter().any(|card| card["tree"]["slot"] == "progress"));
-    let bench_x = if has_progress { progress.x+progress.w+10.0 } else { left };
-    let workbench = Plate { x:bench_x,y:top,w:(right-bench_x-12.0).max(1.0),h:(bottom-top-10.0).max(0.0) };
-    let slots = json!({"panel":bounds(panel),"progress":bounds(progress),"workbench":bounds(workbench)});
-    let tokens: Vec<_> = state.model.context["taskCards"].as_array().into_iter().flatten().map(|c| &c["token"]).collect();
-    let epoch = json!([slots,tokens,state.model.context["local"],rail.perimeter]).to_string();
-    json!({
-        "owner": {"badge":state.model.badge, "hint":state.hint, "running":state.model.running, "attention":state.model.mode == Mode::Attention && !state.model.watch,
-            "status":bounds(rail.status), "buttons":buttons},
-        "taskSlots":slots,"taskEpoch":epoch,"perimeter":rail.perimeter, "minimal":rail.minimal, "motion":state.model.motion, "work":bounds(rail.work), "session":state.model.context, "panel":rail.card.map(bounds), "progress":rail.progress.map(bounds), "confirmation":confirmation.map(bounds), "card":state.card.as_ref().map(|c| &c.payload),
-        "conversationPanel":conversation_panel.map(bounds)
-    })
-}
-
-unsafe fn draw_rail(hud: &mut Hud, m: &Model, target: bool, card: Option<&HudCard>) {
-    let Some(surface) = hud.layer.as_mut() else { return };
+unsafe fn draw_pill(hud: &mut Hud, m: &Model, target: bool) {
+    let hint = if desktop_exclusive() { "远控持有键鼠，点“接管”或连按 3 次 Esc" } else { &m.detail };
+    if hud.layer.is_none() || hud.drawn.as_ref().is_none_or(|d| d.model.title != m.title || d.hint != hint || d.model.buttons != m.buttons) { place_pill(hud, m, hint); }
     let r = hud.bar_rect;
-    let hint = if desktop_exclusive() { "远控持有键鼠 · 点“接管”或连按 3 次 Esc" }
-        else if m.detail.is_empty() { &m.title } else { &m.detail };
+    let Some(surface) = hud.layer.as_mut() else { return };
     let mut cursor: POINT = std::mem::zeroed();
     GetCursorPos(&mut cursor);
     let (x, y) = ((cursor.x - r.left) as f32 / hud.scale, (cursor.y - r.top) as f32 / hud.scale);
-    let web_rail = target && !m.minimal && hud.jarvis.as_ref().is_some_and(|web| web.rail_painted());
-    let hover = if target && CLICKABLE.load(Ordering::Relaxed) {
-        hud.rail.buttons.iter().enumerate().position(|(i, cell)| {
-            m.buttons[i].enabled && if hud.rail.minimal { cell.rounded_contains(x, y, cell.h / 2.0) }
-                else if hud.rail.perimeter { cell.rounded_contains(x, y, 5.0) } else { cell.contains(x, y) }
-        })
-    } else { None };
+    let hover = if target && CLICKABLE.load(Ordering::Relaxed) { hud.pill.buttons.iter().enumerate().position(|(i, p)| m.buttons[i].enabled && p.rounded_contains(x, y, p.h / 2.0)) } else { None };
     let busy = GLOBAL.get().and_then(|g| g.pressed.lock().ok()?.clone()).filter(|(_, at)| at.elapsed().as_secs() < 4).map(|(action, _)| action.method);
-    let state = RailState { model: m.clone(), hint: hint.to_owned(), hover, busy, card: card.cloned(), web_rail };
-    let changed = hud.last_rail.as_ref() != Some(&state);
-    let has_tasks = |model: &Model| model.context["taskCards"].as_array().is_some_and(|cards| !cards.is_empty());
-    let mut layout_changed = false;
-    if changed {
-        let scene = scene_for_web(&hud.rail, &state);
-        layout_changed = hud.web_scene["conversationPanel"] != scene["conversationPanel"] ||
-            hud.web_scene["taskSlots"] != scene["taskSlots"];
-        hud.web_scene = scene;
-    }
-    let repaint = changed && (!web_rail || layout_changed || hud.last_rail.as_ref().is_none_or(|s| !s.web_rail || has_tasks(&s.model) != has_tasks(m)));
-    if repaint {
-        if web_rail {
-            surface.clear();
-            // A transparent backing for WebView2. The visual window always passes input through.
-            let draw_backdrop = |area: &serde_json::Value| {
-                let size = |key: &str| area[key].as_f64().unwrap_or_default() as f32;
-                if area.is_object() {
-                    surface.web_backdrop(Plate { x:size("x"), y:size("y"), w:size("w"), h:size("h") });
-                }
-            };
-            for p in std::iter::once(&hud.rail.status).chain(hud.rail.buttons.iter()) {
-                surface.web_backdrop(*p);
-            }
-            if has_tasks(m) {
-                for slot in ["panel","progress","workbench"] { draw_backdrop(&hud.web_scene["taskSlots"][slot]); }
-            }
-            let conversations = &hud.web_scene["conversationPanel"];
-            if conversations.is_object() {
-                let dimension = |key: &str| conversations[key].as_f64().unwrap_or_default() as f32;
-                surface.web_backdrop(Plate { x: dimension("x"), y: dimension("y"), w: dimension("w"), h: dimension("h") });
-            }
-            let p = hud.rail.work;
-            if hud.rail.perimeter { surface.web_backdrop(Plate { h: 68.0_f32.min(p.h), ..p }); }
-        } else if hud.rail.minimal {
-            scene::minimal(surface, &hud.rail, m, hover, state.busy.as_deref());
-        } else {
-            scene::rail(surface, &hud.rail, m, &state.hint, hover, state.busy.as_deref());
-        }
-        if hud.rail.perimeter {
-            let (w,h) = (hud.rail.width,hud.rail.height);
-            for p in [Plate { x: 0.0, y: 0.0, w, h: 58.0 }, Plate { x: 0.0, y: h-24.0, w, h: 24.0 },
-                Plate { x: 0.0, y: 0.0, w: 24.0, h }, Plate { x: w-24.0, y: 0.0, w: 24.0, h }] { surface.web_backdrop(p); }
-        }
-        if let Some(p) = hud.rail.card { surface.web_backdrop(p); }
-        if let Some(p) = hud.rail.progress { surface.web_backdrop(p); }
-        surface.remember();
-    }
-    if changed { hud.last_rail = Some(state); }
-    let pulse = if !hud.rail.perimeter && !hud.rail.minimal && !web_rail && target && m.watch && !m.buttons.is_empty() {
-        Some((hud.started.elapsed().as_millis() / 75 % 40) as u64)
-    } else { None };
+    let turn = (m.motion && m.running).then(|| (hud.started.elapsed().as_millis() / 60 % 25) as u8);
+    let now = Drawn { model: m.clone(), hint: hint.to_owned(), hover, busy, dark: hud.dark, turn };
     let alpha = (hud.level * 255.0) as u8;
-    if repaint || pulse != hud.pulse_frame {
-        surface.restore();
-        if let Some(frame) = pulse { scene::rail_pulse(surface, &hud.rail, frame as f32 / 39.0); }
+    let changed = hud.drawn.as_ref() != Some(&now);
+    if changed { scene::pill(surface, &hud.pill, m, &now.hint, now.dark, scene::Press { hover, busy: now.busy.as_deref() }, turn.map(|t| t as f32 / 25.0)); }
+    if changed || alpha != hud.alpha {
+        if !surface.present(hud.bar, r.left, r.top, alpha) { clear_hits(hud.hit); hud.drawn = None; return }
+        hud.alpha = alpha;
     }
-    if repaint || pulse != hud.pulse_frame || alpha != hud.last_alpha {
-        if !surface.present(hud.bar, r.left, r.top, alpha) {
-            clear_hits(hud.hit);
-            hud.last_rail = None;
-            return;
-        }
-        hud.pulse_frame = pulse;
-        hud.last_alpha = alpha;
-    }
-    if target {
-        let mut hits = HitMap::for_model(r, hud.scale, &hud.rail, m);
-        if !m.context["help"].is_object() {
-            if let (Some(card), Some(plate), Some(web)) = (card, hud.rail.confirmation_button(), hud.jarvis.as_ref()) {
-                if card.payload["type"] == "jarvis.confirm" && card.payload["answered"] != true && web.card_painted(&card.token, &hud.web_scene["confirmation"]) {
-                    hits.confirmation(plate, &card.token);
-                }
-            }
-        }
-        if let Some(web) = &hud.jarvis {
-            for (plate,action) in web.task_buttons(&hud.web_scene) {
-                hits.buttons.push(HitButton { plate:*plate,action:action.clone(),rounded:true });
-            }
-        }
-        show_hits(hud.hit, hits);
-    }
+    hud.drawn = Some(now);
+    if target { show_hits(hud.hit, HitMap::for_model(r, hud.scale, &hud.pill, m)); }
 }
 
 unsafe fn clear_hits(window: HWND) {
@@ -865,18 +613,6 @@ unsafe fn show_hits(window: HWND, hits: HitMap) {
     if SetWindowPos(window, HWND_TOPMOST, left, top, right - left, bottom - top, SWP_NOACTIVATE) == 0 { return; }
     *HITS.lock().unwrap() = Some(hits);
     ShowWindow(window, SW_SHOWNOACTIVATE);
-}
-
-fn card_event(token: &str, action: &str) {
-    let Some(g) = GLOBAL.get() else { return };
-    let (home, ask) = (g.home.clone(), g.ask);
-    let event = serde_json::json!({ "token": token, "action": action, "renderer": "jarvis-ui" });
-    std::thread::spawn(move || {
-        for _ in 0..3 {
-            if ask(&home, "hudCard", event.clone()).is_some() { break; }
-            std::thread::sleep(std::time::Duration::from_millis(120));
-        }
-    });
 }
 
 fn press(action: OwnerAction) {
@@ -1001,9 +737,6 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         } else { info.pt };
         let captured = physical && suppressed_release(message, info.mouseData, locked);
         let control = guarded_mouse_action(physical, locked, message, point);
-        if physical && locked && message == WM_MOUSEWHEEL {
-            if HUD_WHEEL.fetch_add(i32::from((info.mouseData >> 16) as i16), Ordering::Relaxed) == 0 { wake(); }
-        }
         if control || captured || physical && locked {
             set_hit_clickable(HIT_WINDOW.load(Ordering::Relaxed) as HWND, false);
             return 1;
@@ -1034,6 +767,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     press(action);
                 }
                 return 1;
+            }
+            // One Esc takes what is drawn off the screen; the app it was meant for gets it all the same.
+            if first && !desktop_exclusive() && CANVAS_UP.load(Ordering::Relaxed) {
+                if let Some(g) = GLOBAL.get() { let (home, ask) = (g.home.clone(), g.ask); std::thread::spawn(move || { ask(&home, "canvas", serde_json::json!({ "clear": true })); }); }
             }
         }
         if !injected && key_down && desktop_exclusive() { return 1; }
@@ -1088,43 +825,27 @@ mod action_tests {
     }
 
     #[test]
-    fn edge_glow_fades_inward_and_breathes_on_all_four_sides() {
-        let depth = EDGE_GLOW_WIDTH as i32;
+    fn the_l_is_drawn_whole_across_its_windows() {
+        let screen = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let mut all = vec![0u8; 1920 * 1080];
         unsafe {
-            for side in 0..4 {
-                let (width, height) = if side < 2 { (180, depth) } else { (depth, 180) };
-                let mut dib = render_edge_glow(width, height, CYAN, side, false).expect("edge DIB");
-                let pixels = dib.pixels();
-                let alpha = |along: i32, inward: i32| {
-                    let (x, y) = match side {
-                        0 => (along, inward),
-                        1 => (along, height - 1 - inward),
-                        2 => (inward, along),
-                        _ => (width - 1 - inward, along),
-                    };
-                    pixels[((y * width + x) * 4 + 3) as usize]
-                };
-                let outer = alpha(90, 0);
-                let middle = alpha(90, depth / 2);
-                assert_eq!(outer, 255);
-                assert_eq!(alpha(20, depth / 2), middle);
-                assert!(middle > 70 && middle < 100);
-                assert_eq!(alpha(90, depth - 1), 0);
+            for s in strips((1920.0, 1080.0)) {
+                let at = RECT { left: s.x as i32, top: s.y as i32, right: (s.x + s.w) as i32, bottom: (s.y + s.h) as i32 };
+                let mut image = render_branch(&at, &screen, 1.0).expect("a part of the L");
+                let width = image.width as usize;
+                for (i, p) in image.pixels().chunks_exact(4).enumerate() { all[(at.top as usize + i / width) * 1920 + at.left as usize + i % width] = p[3]; }
             }
         }
-        let dim = breathing_alpha(0.0, 0.0, 1.0);
-        let bright = breathing_alpha(BREATH_SECONDS / 2.0, 0.0, 1.0);
-        assert!(bright > dim + 100);
-        assert_eq!(breathing_alpha(BREATH_SECONDS, 0.0, 1.0), dim);
-        assert_eq!(breathing_alpha(BREATH_SECONDS / 2.0, 0.0, 0.0), 0);
+        for y in (10..1040).step_by(5) { assert_eq!(all[y * 1920 + 3], 255, "down the left edge at {y}"); }
+        for x in (40..1910).step_by(5) { assert_eq!(all[1076 * 1920 + x], 255, "along the lower edge at {x}"); }
+        assert_eq!(all[1079 * 1920], 0, "its corner is round");
+        assert_eq!((all[500 * 1920 + 900], all[3 * 1920 + 900]), (0, 0));
     }
 
     static ROUTED: OnceLock<Sender<String>> = OnceLock::new();
     fn record(_home: &Path, action: &str, params: serde_json::Value) -> Option<serde_json::Value> {
-        let event = if action == "hudCard" {
-            format!("{action}:{}:{}", params["action"].as_str()?, params["token"].as_str()?)
-        } else { action.to_owned() };
-        ROUTED.get()?.send(event).ok()?;
+        let _ = params;
+        ROUTED.get()?.send(action.to_owned()).ok()?;
         Some(serde_json::json!({}))
     }
     fn click(window: HWND, plate: Plate, scale: f32) {
@@ -1141,7 +862,7 @@ mod action_tests {
         let mut model = Model { mode: Mode::Agent, badge: "远控中", buttons: vec![
             mk("接管", "interrupt", true), mk("交还给 AI", "handback", false), mk("结束远控", "terminate", true),
         ], ..Default::default() };
-        let layout = Rail::desktop(1100.0, 720.0, 3, true, true);
+        let layout = Pill::new(Plate { x: 0.0, y: 0.0, w: 1100.0, h: 720.0 }, "Codex 正在操作这台电脑", "正在：点击", &["接管", "交还给 AI", "结束远控"]);
         let scale = 1.5;
         let rect = RECT { left: -30000, top: -30000, right: -28350, bottom: -28920 };
         assert!(GLOBAL.set(Global { model: Mutex::new(model.clone()), home: std::env::temp_dir(), ask: record,
@@ -1162,7 +883,7 @@ mod action_tests {
             let region = CreateRectRgn(0, 0, 0, 0);
             assert_ne!(GetWindowRgn(window, region), 0);
             let present = |p: Plate| PtInRegion(region, ((p.x+p.w/2.0)*scale) as i32, ((p.y+p.h/2.0)*scale) as i32) != 0;
-            for passive in [layout.status, layout.card.unwrap(), layout.progress.unwrap(), layout.buttons[1]] {
+            for passive in [layout.title, layout.detail, layout.buttons[1]] {
                 assert!(!present(passive), "a passive area is in the actual Win32 window region");
             }
             assert_eq!(PtInRegion(region, 1, 1), 0);
@@ -1193,8 +914,7 @@ mod action_tests {
             show_hits(window, HitMap::for_model(rect, scale, &layout, &model));
             click(window, layout.buttons[1], scale);
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "handback");
-            click(window, layout.card.unwrap(), scale);
-            click(window, layout.progress.unwrap(), scale);
+            click(window, layout.title, scale);
             assert!(rx.try_recv().is_err(), "passive surfaces never dispatch an owner action");
             clear_hits(window);
             assert_eq!(IsWindowVisible(window), 0);

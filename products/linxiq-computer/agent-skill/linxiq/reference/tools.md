@@ -288,35 +288,46 @@ An app that wants its own `Authorization` (an API key) behind a cloud connector:
 Open one with `link_browser` `open` and its https address: it goes in without a linxiq sign-in. Sharing a service
 with other people, and publishing an address of another machine on the LAN, are the person's: ask your user.
 
-## link_note
+## link_canvas
 
-A short note (便签) on that computer's screen, beside a window, and an arrow or a circle at what you mean (指点).
+Draws on a computer's screen. One of `text`, `card`, `free`, `steps`, `live`, `gadget`; `draw` alone or with any of them.
 
 | argument | |
 |---|---|
-| `text` | One to three short sentences, at most 400 characters, no Markdown. |
-| `buttons` | Up to three answers, the likeliest first. |
-| `ask` | One line of input instead of buttons (or beside them); its value is the hint. Never a password or a code. |
-| `wait` | Seconds to wait for the answer (at most 600). Without it the call returns at once. |
-| `id` | Your name for the matter: the same `id` changes the note there. |
-| `near` | The app's name or part of the window's title, or `{pid, window_id}`. Default: the window in front. |
-| `point` | What to point at: a button's or field's name as it reads, or `{name, role}`, `{element_token}`, `{pid, window_id, x, y}` (pixels of that window's screenshot) as in `link_computer`; with `shape` (`arrow`, `circle`), `label` (a few words), `seconds` (1–30, default 8). Without `text`, only the mark. |
-| `close` | With `id`: take the note back. |
+| `device` | Left out: the computer the person is at. Needed with `near`, `draw`, `steps` and a place in a window. |
+| `id` | Your name for the matter: the same `id` changes what is there. |
+| `text` | One to three short sentences, at most 400 characters. |
+| `card` | Markdown, at most 8,000 characters: headings, tables, lists, `[ ] a box to tick`, `![](name of an asset)` (pictures, films, sounds), and blocks: ` ```图表 ` with JSON (`{"第一集": 24, "第二集": 21}`, `{"type": "line", "x": […], "y": […]}` or `{"y": {"甲": […], "乙": […]}}`, or ECharts options), ` ```进度 ` with `配音 80%` a line, ` ```diff `. |
+| `draw` | Up to 12 strokes, `verb “place” words`: 圈 circle, 指 point, 划 underline, 框 box, 号 step, 写 text, 换 replace, 亮 spotlight, 遮 cover, 连 link (`连 “甲” 到 “乙”`). Place: a control's name, or `@x,y` / `@x,y,width,height` in pixels of that window's latest screenshot. Spelled out: `{shape, on | x, y, w, h | element_token, role?, label?, to?}`. |
+| `free` | HTML, at most 1 MB, drawn without a frame in a sandbox (below). |
+| `steps` | `[{on, say, role?, near?}]`: lights one control after the other; the next once the person clicked. |
+| `live` | Another computer of the account: its picture twice a second; pressed, its window opens. |
+| `gadget` | A small tool the person pinned, by its name. |
+| `buttons`, `ask` | Up to three answers, the likeliest first; one line of input, its value is the hint. Never a password or a code. |
+| `near` | The window it is about: the app's name, part of its title, or `{pid, window_id}`. Default: the one in front. |
+| `at` | 左上 上 右上 左 中间 右 左下 下 右下; `{on: "a control"}` beside it; `{x, y}` over that place of the window; `{board: "project", x?, y?}` on that canvas only. |
+| `size` | Of a drawing: `[width, height]`, `"screen"`, `"all"`. Left out: as large as its content. |
+| `assets` | `{"cover.png": "https://… or a file's path on that computer"}`: at most 50 MB each; a path needs the owner's switch for files. |
+| `data` | For a drawing; with the `id` alone only the data changes. |
+| `moves` | Seconds a drawing may move by itself (30; then it stands still until pressed); `0`: no end. |
+| `keep` | `"pin"`: a tool worth keeping, under its `id`; `"board"`: on the canvas only; a number: gone after so many seconds. |
+| `wait` | Seconds to wait for the answer (at most 600). |
+| `look` | `true`: a picture of how it came out. A drawing's first one always comes. |
+| `close` | With `id`: take it back. |
 
-Answers: `{button}`, `{reply}`, `{closed: true}` (the person closed it without answering), `{timeout: true}` (still there),
-`{shown: false, waitingForPlace: true}` (five notes are on the screen; yours comes up when one goes; nothing is pointed at
-until then). `near` in an answer: the window you named is not on the screen, the note went beside the one in front. `{id, wait}` without
-`text` gives the answer to an earlier note, also one given while you were away (kept for a week); nothing but `device`
-lists your notes and answers. `pointing` says whether the mark was shown, or why not: a name not found in the window (read
-the window and use its `element_token`), or another window lies over that place. At most four marks are up at once.
+Answers: `{id, device, shown, drawn?, missed?, errors?, answer?}`. `answer`: `{button, ticks?}`, `{reply}`, `{value}` (what a drawing
+gave back), `{step, done}`, `{closed: true}` (closed without answering), `{timeout: true}` (still there), `{gone: why}`. `missed` says which places were not
+found, and what that window has that reads alike. `waitingForPlace`: five cards are up, yours comes when one goes. Nothing but
+`device` lists what of yours is up, what was answered, the canvases and the pinned tools. Answers are kept for a week.
 
-The mouse goes through a mark, and it goes by itself, also when its window moves or is covered; it is not in your
-screenshots, a note is. Only the person can press a note's buttons: `link_computer` cannot.
+In a drawing: the mouse goes through it but on buttons, inputs, links and elements with `data-hit` (`data-keys` where it
+wants the keyboard). `linxiq.answer(value)` gives a choice back, right after the person pressed something; `linxiq.onData(fn)`;
+`linxiq.save(value)` / `linxiq.load()`, its state (you read it with `{id}`); `await linxiq.file(name)`, an asset as a Blob; `linxiq.dark`,
+`linxiq.size`, `linxiq.onChange(fn)`. Scripts: `<script src="linxiq:three">` (`THREE`, with `OrbitControls`, `GLTFLoader`, `RoundedBoxGeometry`, `RoomEnvironment`),
+`linxiq:d3`, `linxiq:echarts`, `linxiq:mermaid` (`<pre class="mermaid">`), `linxiq:rough`, `linxiq:lottie`. Formulas: MathML. Pictures: `<img src="linxiq:cover.png">`.
+No fetch, no other address, no storage, no second window.
 
-## show_card
-
-`{ target: "screen:<computer>", … }` — `catalog: true` first; then publish a card with `id` and `tree`, update with
-`treePatch`, `wait` for an action, `close`. Receipts: `published` (stored), `shown` (drawn on the screen).
+Strokes and drawings are not in your screenshots, cards are. Only the person can press anything: `link_computer` cannot.
 
 ## link_preview
 

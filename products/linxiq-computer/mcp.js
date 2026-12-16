@@ -31,7 +31,6 @@ export function toolContent(value) {
       ...images.map(image => ({ type: 'image', data: image.dataBase64, mimeType: image.mediaType })),
     ],
     _meta: { 'linxiq.com/images': images.map(({ attachmentId, mediaType, name, width, height }) => ({ attachmentId, mediaType, name, width, height })),
-      ...(value?.taskView ? { 'linxiq.com/task-view': value.taskView } : {}),
       ...(value?.invitation ? { 'linxiq.com/handoff': value.invitation } : {}) },
   }
 }
@@ -44,7 +43,7 @@ export function toolContent(value) {
 export function mcpServer(server) {
   // Calls in flight by request id, so notifications/cancelled can stop the one it names.
   const running = new Map()
-  // caller: { deviceId, name } of the controller (show_card names it on the card).
+  // caller: { deviceId, name } of the controller (link_canvas names it on what it draws).
   return async function handle(message, { signal, caller } = {}) {
     if (!message || typeof message !== 'object' || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
       return rpcError(message?.id, -32600, 'Invalid request')

@@ -1,7 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! The linxiq tray (Windows and macOS, one program): online state and who operates this
-//! computer, the account's other computers (远程桌面…, linxiq-view), the owner's switches and,
-//! on Windows, the screen HUD. It keeps the local runtime healthy and coordinates an explicit
+//! computer, the account's other computers (远程桌面…, linxiq-view), the owner's switches and what
+//! shows on the screen while somebody works here (hud.rs, hud_mac.rs). It keeps the local runtime healthy and coordinates an explicit
 //! application shutdown. The Windows service owns its lifecycle in a system installation.
 //!
 //! The home is LINXIQ_HOME, else %LOCALAPPDATA%\linxiq (Windows) or ~/.local/share/linxiq,
@@ -10,11 +10,17 @@
 
 #[cfg(windows)]
 mod hud;
-#[cfg(any(windows, test))]
-mod hud_layout;
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "hud_mac.rs"]
+mod hud;
+#[cfg(not(any(windows, target_os = "macos")))]
 #[path = "hud_other.rs"]
 mod hud;
+#[cfg(any(windows, target_os = "macos", test))]
+mod hud_layout;
+#[cfg(any(windows, target_os = "macos"))]
+mod look;
+mod operators;
 
 mod mark;
 #[cfg(windows)]
@@ -38,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIconBuilder};
 #[cfg(windows)]
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -314,7 +320,8 @@ fn poll(p: Arc<Paths>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<()>) {
         let (connected, acting, hud_end_version) = {
             let s = shared.lock().unwrap();
             let status = s.status.as_ref();
-            let connected = status.and_then(|s| s["controllers"].as_array().map(|list| !list.is_empty())).unwrap_or(false);
+            // … or something drawn on the screen, which Esc takes down.
+            let connected = status.is_some_and(|s| s["controllers"].as_array().is_some_and(|list| !list.is_empty()) || s["canvas"]["drawn"].as_u64().unwrap_or(0) > 0);
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
             let acting = status.is_some_and(|s| {
                 s["desktop"]["heldBy"].is_string() || s["views"].as_array().is_some_and(|views| !views.is_empty()) ||
@@ -407,30 +414,30 @@ fn follow_input_lock(p: Arc<Paths>, shared: Arc<Mutex<Shared>>) {
     }
 }
 
-/// The operators on this computer for the screen (hud/ops.rs), from the runtime's status (coordinator.js snapshot).
-#[cfg(windows)]
-fn operators(status: &Option<Value>) -> Vec<hud::ops::Operator> {
+/// #rrggbb as three numbers; grey for anything else.
+fn rgb(hex: &str) -> [u8; 3] {
+    let hex = hex.trim_start_matches('#');
+    let part = |i: usize| hex.get(i..i + 2).and_then(|two| u8::from_str_radix(two, 16).ok()).unwrap_or(128);
+    [part(0), part(2), part(4)]
+}
+/// The operators on this computer for the screen, from the runtime's status (coordinator.js snapshot).
+fn operators(status: &Option<Value>) -> Vec<operators::Operator> {
     let Some(d) = status.as_ref().map(|s| &s["desktop"]) else { return Vec::new() };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
-    let color = |hex: &str| {
-        let hex = hex.trim_start_matches('#');
-        let part = |i: usize| u8::from_str_radix(hex.get(i..i + 2).unwrap_or("80"), 16).unwrap_or(128);
-        [part(0), part(2), part(4)]
-    };
     if status.as_ref().is_none_or(|s| s["paused"] == true) || d["terminated"] == true { return Vec::new(); }
     d["operators"].as_array().map(|list| list.iter().map(|op| {
         let status = op["status"].as_str().unwrap_or("idle");
         let step = op["step"].as_str().unwrap_or("");
         let target = &op["target"];
-        hud::ops::Operator {
+        operators::Operator {
             id: op["id"].as_str().unwrap_or("").to_string(),
-            color: color(op["color"].as_str().unwrap_or("#22a6c8")),
+            color: rgb(op["color"].as_str().unwrap_or("#64748b")),
             title: op["label"].as_str().unwrap_or("Agent").to_string(),
             status: match status { "running" => format!("正在：{step}"), "waiting" => format!("等待{}", op["waitingFor"].as_str().unwrap_or("")), _ if !step.is_empty() => format!("刚才：{step}"), _ => "准备中".to_string() },
             running: status == "running",
             window: if target["kind"].as_str() == Some("window") { target["window_id"].as_i64().map(|id| id as isize) } else { None },
             quiet: status == "idle" && now - op["at"].as_f64().unwrap_or(now) > 15_000.0,
-            pointer: op["pointer"].as_object().and_then(|p| Some(hud::ops::Pointer {
+            pointer: op["pointer"].as_object().and_then(|p| Some(operators::Pointer {
                 x: p.get("x")?.as_f64()? as i32, y: p.get("y")?.as_f64()? as i32,
                 click: p.get("kind").and_then(|k| k.as_str()) == Some("click"), seq: p.get("seq").and_then(|s| s.as_u64()).unwrap_or(0),
                 window: p.get("window").and_then(|w| w.as_i64()).map(|w| w as isize),
@@ -478,6 +485,13 @@ fn busy_operators(desktop: &Value) -> Vec<&Value> {
 
 fn hud_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
     let mut model = hud_state_model(runtime, status);
+    if let Some(s) = status.as_ref().filter(|_| runtime == Runtime::Running) {
+        // The owner's 提示动效 (the device window's 通用 page); the canvas, with its dot in the corner.
+        model.motion = s["hud"]["motion"] == true;
+        let canvas = &s["canvas"];
+        model.canvas = hud::Canvas { there: canvas.is_object() && s["paused"] != true, up: canvas["drawn"].as_u64().unwrap_or(0) > 0, open: canvas["board"] == true, dot: s["hud"]["dot"] != false };
+        model.color = busy_operators(&s["desktop"]).first().and_then(|op| op["color"].as_str()).map_or(look::BRAND[0], rgb);
+    }
     if matches!(model.mode, hud::Mode::Hidden | hud::Mode::Ended) { return model; }
     if let Some(s) = status {
         let desktop = &s["desktop"];
@@ -488,7 +502,7 @@ fn hud_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
         });
         model.context = json!({
             "device": s["name"], "master": help["master"].as_str().or(desktop["master"].as_str()).or(desktop["heldBy"].as_str()).or_else(|| desktop["by"][0].as_str()),
-            "taskCards": s["taskCards"], "conversations": desktop["conversations"], "help": help, "local": desktop["ownerHolds"],
+            "help": help, "local": desktop["ownerHolds"],
             "remoteHuman": desktop["heldBy"], "remoteController":controller,
             "watchers": desktop_watchers(s).collect::<Vec<_>>(),
         });
@@ -546,11 +560,11 @@ fn hud_state_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
     }
     // The operators here (the runtime's scheduler): each one's task and step; several at once are listed together.
     let operators: Vec<&Value> = d["operators"].as_array().map(|list| list.iter().collect()).unwrap_or_default();
-    let line = |op: &Value| {
+    let doing = |op: &Value| {
         let step = op["step"].as_str().unwrap_or("");
-        let doing = match op["status"].as_str() { Some("running") => format!("正在：{step}"), Some("waiting") => format!("等待{}", op["waitingFor"].as_str().unwrap_or("")), _ => format!("刚才：{step}") };
-        format!("{}：{doing}", op["label"].as_str().unwrap_or("Agent"))
+        match op["status"].as_str() { Some("running") => format!("正在：{step}"), Some("waiting") => format!("等待{}", op["waitingFor"].as_str().unwrap_or("")), _ => format!("刚才：{step}") }
     };
+    let line = |op: &Value| format!("{} {}", op["label"].as_str().unwrap_or("Agent"), doing(op));
     // An Agent operating here: on the desktop (agentActive), or with the terminal, files or a browser (only the
     // scheduler knows those: they never touch the screen). Each shows the same way, with what it does.
     let busy = busy_operators(d);
@@ -562,15 +576,8 @@ fn hud_state_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
         }
         let title = shown.first().and_then(|op| op["label"].as_str()).map(|label| format!("{label} 正在操作这台电脑")).unwrap_or_else(|| format!("{who} 正在操作这台电脑"));
         let detail = if d["agentActive"] == true && d["step"].is_string() { steps(d, "") }
-            else { shown.first().map(|op| line(op).split_once('：').map(|(_, doing)| doing.to_string()).unwrap_or_default()).unwrap_or_default() };
+            else { shown.first().map(|op| doing(op)).unwrap_or_default() };
         return hud::Model { mode: hud::Mode::Agent, badge: "远控中", title, detail, buttons: controls(), running, watch: true, ..Default::default() };
-    }
-    if s["taskCards"].as_array().is_some_and(|cards| !cards.is_empty()) || s["hudCard"].is_object() ||
-        d["conversations"].as_array().is_some_and(|rows| !rows.is_empty()) ||
-        operators.iter().any(|op| op["assistant"].is_string() || op["task"].is_string()) {
-        let running = operators.iter().any(|op| op["status"] == "running");
-        return hud::Model { mode: hud::Mode::Agent, badge: if running { "AI 操作中" } else { "AI 任务" }, title: who,
-            buttons: controls(), running, ..Default::default() };
     }
     // Connected for remote assistance, nobody operating yet: who, and the way to end it.
     if !assisted.is_empty() {
@@ -607,7 +614,6 @@ fn ended_desktop_has_no_hud_even_with_stale_tasks_and_views() {
             "heldBy": "Earlier viewer",
             "assistance": { "phase": "pending" },
         },
-        "taskCards": [{ "id": "earlier-card" }],
     }));
     let model = hud_model(Runtime::Running, &status);
     assert!(model.mode == hud::Mode::Ended);
@@ -867,7 +873,6 @@ fn runtime_command(p: &Paths) -> Command {
         command.env("LINXIQ_MODE", "lab")
             .env("LINXIQ_SERVER", server.trim())
             .env("LINXIQ_VIEW_BIN", install.join("linxiq-view.exe"))
-            .env("LINXIQ_CARD_BIN", install.join("linxiq-card.exe"))
             .env("DSH_SCREEN_BIN", p.home.join("device-drivers/screen/dsh-screen.exe"))
             .env_remove("DSH_CUA_SDK")
             .env_remove("DSH_CUA_UIA");
@@ -892,7 +897,6 @@ fn start_background(p: &Paths) {
         let view = if portable { bundled.or_else(|| pick("linxiq-view")) } else { pick("linxiq-view").or(bundled) };
         if let (Some(view), None) = (view, std::env::var_os("LINXIQ_VIEW_BIN")) { command.env("LINXIQ_VIEW_BIN", view); }
         if let (Some(screen), None) = (pick("dsh-screen"), std::env::var_os("DSH_SCREEN_BIN")) { command.env("DSH_SCREEN_BIN", screen); }
-        if let (Some(card), None) = (pick("linxiq-card"), std::env::var_os("LINXIQ_CARD_BIN")) { command.env("LINXIQ_CARD_BIN", card); }
         let pages = install.join("../Helpers/linxiq-pages.app/Contents/MacOS/linxiq-pages");
         if let (Some(pages), None) = (pages.is_file().then_some(pages).or_else(|| pick("linxiq-pages")), std::env::var_os("LINXIQ_PAGES_BIN")) { command.env("LINXIQ_PAGES_BIN", pages); }
         if let (Some(pet), None) = (pick("linxiq-pet"), std::env::var_os("LINXIQ_PET_BIN")) { command.env("LINXIQ_PET_BIN", pet); }
@@ -998,6 +1002,26 @@ fn main() {
         if p.service { service_control::start_if_stopped(); }
         return;
     }
+    #[cfg(all(debug_assertions, target_os = "macos"))]
+    if let Some(at) = std::env::args().position(|arg| arg == "--hud-preview") {
+        let given: Vec<String> = std::env::args().skip(at + 1).collect();
+        return hud::preview(Path::new(given.first().map_or(".", String::as_str)), given.get(1).and_then(|s| s.parse().ok()).unwrap_or(1.0));
+    }
+    // … on Windows on the screen itself, for so many seconds, in captures too.
+    #[cfg(all(debug_assertions, windows))]
+    if let Some(at) = std::env::args().position(|arg| arg == "--hud-preview") {
+        let seconds = std::env::args().nth(at + 1).and_then(|s| s.parse().ok()).unwrap_or(5.0);
+        hud::start(std::env::temp_dir(), |_, _, _| None);
+        hud::set_in_captures(true);
+        let button = |label: &str, action: &str| hud::Button { label: label.into(), action: action.into(), enabled: true };
+        let agent = |id: &str, title: &str, color, x, y, bounds| operators::Operator { id: id.into(), color, title: title.into(), running: true, pointer: Some(operators::Pointer { x, y, click: true, seq: 1, window: None, bounds }), ..Default::default() };
+        hud::ops::set(vec![agent("a", "Codex", [61, 107, 255], 820, 460, Some([770, 444, 100, 32])), agent("b", "Claude Code · 整理素材", [139, 92, 246], 1160, 620, None)]);
+        hud::set(hud::Model { mode: hud::Mode::Agent, title: "2 个 Agent 正在操作这台电脑".into(), detail: "Codex 正在：点击 导出；Claude Code 正在：输入".into(), buttons: vec![button("接管", "interrupt"), button("结束远控", "terminate")], running: true, motion: true, color: [61, 107, 255], canvas: hud::Canvas { there: true, up: false, open: false, dot: true }, ..Default::default() });
+        thread::sleep(Duration::from_secs_f64(seconds));
+        hud::set(hud::Model { canvas: hud::Canvas { there: true, up: false, open: false, dot: true }, ..Default::default() });
+        hud::ops::set(Vec::new());
+        return thread::sleep(Duration::from_secs_f64(seconds / 2.0));
+    }
     let paths = paths();
     if !single_instance(&paths) {
         return;
@@ -1056,8 +1080,12 @@ fn main() {
     let screen_fix_item = MenuItem::new("需要处理：允许灵栖录制屏幕…", true, None);
     let input_fix_item = MenuItem::new("需要处理：允许灵栖使用辅助功能…", true, None);
     let driver_item = MenuItem::new("需要处理：安装桌面驱动", true, None);
-    // linxiq's notes on the screen (notes.js), all at once.
-    let notes_item = MenuItem::new("关掉全部便签", true, None);
+    // The canvas (canvas.js): unfold it, take everything on the screen down, who may draw there.
+    let board_item = MenuItem::new("展开画布", true, None);
+    let notes_item = MenuItem::new("收起屏幕上的画和卡片", true, None);
+    let draw_menu = Submenu::new("谁能在屏幕上画", true);
+    let mut artists: Vec<(String, String, bool)> = Vec::new();
+    let mut artist_items: Vec<CheckMenuItem> = Vec::new();
     let restart_item = MenuItem::new("需要处理：重启灵栖（已更新）", true, None);
     let mut recent: Option<RecentDevice> = None;
     #[cfg(target_os = "macos")]
@@ -1183,7 +1211,14 @@ fn main() {
             } else if id == *company_item.id() {
                 thread::spawn(move || ask(&home, "companyWindow", json!({})));
             } else if id == *notes_item.id() {
-                thread::spawn(move || ask(&home, "closeNotes", json!({})));
+                thread::spawn(move || ask(&home, "canvas", json!({ "close": true })));
+            } else if id == *board_item.id() {
+                #[cfg(windows)]
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows_sys::Win32::UI::WindowsAndMessaging::ASFW_ANY); }
+                thread::spawn(move || ask(&home, "canvas", json!({ "board": true })));
+            } else if let Some(at) = artist_items.iter().position(|item| id == *item.id()) {
+                let (owner, refuse) = (artists[at].0.clone(), !artist_items[at].is_checked());
+                thread::spawn(move || ask(&home, "canvas", json!({ "owner": owner, "refuse": refuse })));
             } else if id == *screen_fix_item.id() || id == *input_fix_item.id() {
                 #[cfg(target_os = "macos")]
                 {
@@ -1226,12 +1261,7 @@ fn main() {
             }
         }
         if first { first = false; hud::debug("main loop first iteration"); }
-        let mut model = hud_model(runtime, &status);
-        // The owner's 被控提示 and 提示动效 (the device window's 通用 page).
-        if let Some(look) = status.as_ref().map(|s| &s["hud"]) {
-            model.minimal = look["theme"] == "minimal";
-            model.motion = look["motion"] == true;
-        }
+        let model = hud_model(runtime, &status);
         #[cfg(not(windows))]
         {
             let pending = status.as_ref().and_then(|s| {
@@ -1245,10 +1275,10 @@ fn main() {
             notified_help = pending;
         }
         if model.mode as u8 != last_mode { last_mode = model.mode as u8; hud::debug(&format!("hud mode {last_mode}: {}", model.title)); }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         hud::ops::set(operators(&status));
-        #[cfg(windows)]
-        hud::set_card(status.as_ref().and_then(hud::HudCard::from_status));
+        // On a Mac it is drawn from here: often enough for a dot that turns.
+        if cfg!(target_os = "macos") && model.motion && model.running { *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(60)); }
         hud::set(model);
         let mut v = view(runtime, &status);
         if runtime == Runtime::Failed && shared.lock().unwrap().elsewhere {
@@ -1296,13 +1326,26 @@ fn main() {
         menu_help = status.as_ref().map(|s| s["desktop"]["assistance"].clone()).unwrap_or(Value::Null);
         let pending_help = menu_help["phase"] == "pending";
         let local_holds = status.as_ref().is_some_and(|s| s["desktop"]["ownerHolds"] == true);
-        let desktop_active = status.as_ref().is_some_and(|s| s["desktop"]["agentActive"] == true || s["desktop"]["heldBy"].is_string() || s["hudCard"].is_object()) || pending_help;
+        let desktop_active = status.as_ref().is_some_and(|s| s["desktop"]["agentActive"] == true || s["desktop"]["heldBy"].is_string() || false) || pending_help;
         let assist_available = runtime == Runtime::Running && status.as_ref().is_some_and(|s| s["assist"]["available"] == true);
         let assisting = status.as_ref().is_some_and(|s| s["controllers"].as_array().is_some_and(|list| list.iter().any(|c| c["authorization"] == "assist")));
-        let notes = status.as_ref().and_then(|s| s["notes"].as_u64()).unwrap_or(0);
+        let canvas = status.as_ref().map(|s| s["canvas"].clone()).filter(Value::is_object);
+        let notes = canvas.as_ref().and_then(|c| c["count"].as_u64()).unwrap_or(0);
         if notes > 0 {
-            let label = format!("关掉全部便签（{notes}）");
+            let label = format!("收起屏幕上的画和卡片（{notes}）");
             if notes_item.text() != label { notes_item.set_text(label); }
+        }
+        if let Some(canvas) = &canvas {
+            let key = if cfg!(target_os = "macos") { "⌃⌥C" } else { "Ctrl+Alt+C" };
+            let label = format!("{}{}", if canvas["board"] == true { "收起画布" } else { "展开画布" }, if hud::key_taken() { format!("（{key} 被别的软件占了）") } else { format!("　{key}") });
+            if board_item.text() != label { board_item.set_text(label); }
+            let now: Vec<(String, String, bool)> = canvas["artists"].as_array().into_iter().flatten().filter_map(|a| Some((a["owner"].as_str()?.to_owned(), a["name"].as_str()?.to_owned(), a["refused"] == true))).collect();
+            if now != artists {
+                while draw_menu.remove_at(0).is_some() {}
+                artist_items = now.iter().map(|(_, name, refused)| CheckMenuItem::new(name, true, !refused, None)).collect();
+                for item in &artist_items { let _ = draw_menu.append(item); }
+                artists = now;
+            }
         }
         let companies = company_entry(&status).filter(|_| !login_needed);
         if let Some(label) = companies { if company_item.text() != label { company_item.set_text(label); } }
@@ -1314,7 +1357,7 @@ fn main() {
             let running = label.starts_with("正在");
             if driver_item.is_enabled() == running { driver_item.set_enabled(!running); }
         }
-        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some(), notes > 0, companies.is_some()));
+        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some(), notes > 0, companies.is_some(), canvas.is_some(), artists.is_empty()));
         if menu_structure != Some(structure) {
             while menu.remove_at(0).is_some() {}
             let _ = menu.append(&title);
@@ -1322,13 +1365,15 @@ fn main() {
             if pending_help || (desktop_active && !local_holds) { let _ = menu.append(&take_item); }
             if local_holds { let _ = menu.append(&return_item); }
             if assisting { let _ = menu.append(&end_assist_item); }
-            if notes > 0 { let _ = menu.append(&notes_item); }
             if screen_fix.is_some() { let _ = menu.append(&screen_fix_item); }
             if input_fix.is_some() { let _ = menu.append(&input_fix_item); }
             if driver_fix.is_some() { let _ = menu.append(&driver_item); }
             if restart_fix.is_some() { let _ = menu.append(&restart_item); }
             let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &devices_item]);
             if companies.is_some() { let _ = menu.append(&company_item); }
+            if canvas.is_some() { let _ = menu.append(&board_item); }
+            if notes > 0 { let _ = menu.append(&notes_item); }
+            if canvas.is_some() && !artists.is_empty() { let _ = menu.append(&draw_menu); }
             if recent.is_some() { let _ = menu.append(&recent_item); }
             if login_needed { let _ = menu.append(&account_item); }
             let _ = menu.append(&PredefinedMenuItem::separator());

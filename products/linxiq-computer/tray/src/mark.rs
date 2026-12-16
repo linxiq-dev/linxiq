@@ -8,9 +8,9 @@ pub enum Mark {
     Online,
     /// Starting, offline, reconnecting, paused: grey, the dot a ring (macOS: a template).
     Idle,
-    /// Someone watches the screen or assists: the dot turns orange.
+    /// Someone watches the screen or assists: a ring around the dot.
     Watched,
-    /// A person or an Agent operates this computer: all orange.
+    /// A person or an Agent operates this computer: the dot large, the L behind it pale.
     Busy,
     /// Signed out, to sign in again, the runtime not running: grey with a red dot.
     Alert,
@@ -25,13 +25,13 @@ impl Mark {
 
 const BLUE: [f32; 3] = [61.0, 107.0, 255.0];
 const TEAL: [f32; 3] = [21.0, 184.0, 212.0];
-const ORANGE: [f32; 3] = [255.0, 150.0, 20.0];
-const DEEP_ORANGE: [f32; 3] = [240.0, 108.0, 0.0];
 const GREY: [f32; 3] = [142.0, 148.0, 158.0];
 const RED: [f32; 3] = [235.0, 64.0, 70.0];
 const DOT: (f32, f32, f32) = (11.0, 6.5, 2.75);
 /// The ring's width (Idle), in grid units: about a pixel at 16 px.
 const RING: f32 = 1.2;
+/// How pale the L gets while somebody is at work: the dot is what counts then.
+const BEHIND: f32 = 0.42;
 
 fn rounded_box(p: (f32, f32), center: (f32, f32), half: (f32, f32), radius: f32) -> f32 {
     let q = ((p.0 - center.0).abs() - half.0 + radius, (p.1 - center.1).abs() - half.1 + radius);
@@ -49,9 +49,15 @@ fn l_shape(p: (f32, f32)) -> f32 {
     foot + (bar - foot) * h - k * h * (1.0 - h)
 }
 
-fn dot(p: (f32, f32), ring: bool) -> f32 {
-    let d = ((p.0 - DOT.0).powi(2) + (p.1 - DOT.1).powi(2)).sqrt() - DOT.2;
-    if ring { (d + RING / 2.0).abs() - RING / 2.0 } else { d }
+fn dot(p: (f32, f32), mark: Mark) -> f32 {
+    let from = ((p.0 - DOT.0).powi(2) + (p.1 - DOT.1).powi(2)).sqrt();
+    let d = from - DOT.2;
+    match mark {
+        Mark::Idle => (d + RING / 2.0).abs() - RING / 2.0,
+        Mark::Busy => from - 4.1,
+        Mark::Watched => (from - 2.0).min((from - 3.9).abs() - 0.6),
+        _ => d,
+    }
 }
 
 fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -68,17 +74,16 @@ pub fn rgba(mark: Mark, size: u32, template: bool) -> Vec<u8> {
             // Coverage from the distance in pixels: a one-pixel ramp across the edge.
             let cover = |d: f32| (0.5 - d * scale).clamp(0.0, 1.0);
             let l = cover(l_shape(p));
-            let d = cover(dot(p, mark == Mark::Idle));
+            let d = cover(dot(p, mark));
+            let l = if mark == Mark::Busy { l * BEHIND * (1.0 - d) } else { l };
             let alpha = (l + d).min(1.0);
             if alpha <= 0.0 { continue }
-            // The brand and the orange run along the diagonal, top left to bottom right.
+            // The brand runs along the diagonal, top left to bottom right. (Orange is the person's own colour: look.js.)
             let t = (((p.0 - 2.0) + (p.1 - 1.0)) / 27.0).clamp(0.0, 1.0);
             let (l_color, dot_color) = if template { ([0.0; 3], [0.0; 3]) } else {
                 match mark {
-                    Mark::Online => (mix(BLUE, TEAL, t), mix(BLUE, TEAL, t)),
+                    Mark::Online | Mark::Watched | Mark::Busy => (mix(BLUE, TEAL, t), mix(BLUE, TEAL, t)),
                     Mark::Idle => (GREY, GREY),
-                    Mark::Watched => (mix(BLUE, TEAL, t), ORANGE),
-                    Mark::Busy => (mix(ORANGE, DEEP_ORANGE, t), mix(ORANGE, DEEP_ORANGE, t)),
                     Mark::Alert => (GREY, RED),
                 }
             };

@@ -4,7 +4,7 @@
  * not use this computer at all). The Server keeps a narrowed Agent off the computers it may not reach; this computer
  * checks what it does on the ones it may.
  *
- *   control    the desktop: screenshots, input, windows, cards, taking the screen, speaking aloud
+ *   control    the desktop: screenshots, input, windows, the canvas, taking the screen, speaking aloud
  *   command    remote commands, updating linxiq (it runs an installer), and the Agents linxiq runs here (what they may do
  *              on their own is bounded as well: agent-runtime/client.js)
  *   files      files
@@ -28,6 +28,8 @@ export function abilityOf(method, params) {
   if (method === 'link.end' || method === 'link.conventions' || method === 'link.flows') return null
   // A company decides itself what each of its members may (company/here.js); it is not this computer that is used.
   if (method === 'link.company') return null
+  // A picture of this screen; where the person is, and their pinned tools, are no use of this computer.
+  if (method === 'link.canvas') return params?.op === 'frame' ? 'control' : null
   // A secret in a command needs the command ability; a request with one is the person's to allow on first use.
   if (method === 'link.secrets') return params?.action === 'run' ? 'command' : null
   if (method === 'link.update' || method === 'link.agents') return 'command'

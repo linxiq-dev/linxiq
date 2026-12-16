@@ -21,8 +21,7 @@ import { desktopAction } from '../../core/sdk/desktop/index.js'
 import { managedDeviceDrivers } from './computer/drivers.js'
 import { executeCommand, fileOperation } from './computer/operations.js'
 import { PART_ACTIONS } from './computer/file-parts.js'
-import { SHOW_CARD } from './cards.js'
-import { LINK_NOTE } from './notes.js'
+import { LINK_CANVAS } from './canvas.js'
 import { inputAnywhere } from './own-ui.js'
 import { createApplicationLookup } from './application-activity.js'
 import { grantedTool } from './peer-grant.js'
@@ -69,12 +68,12 @@ const DESCRIPTIONS = {
 }
 
 /**
- * @param {{ exec?: boolean, files?: boolean, cards?: object, notes?: object, pages?: object, secureDesktop?: object }} switches  local switches
- *   of the computer connector, the card host, the notes (notes.js), linxiq's windows that step aside
+ * @param {{ exec?: boolean, files?: boolean, canvas?: object, pages?: object, secureDesktop?: object }} switches  local switches
+ *   of the computer connector, the canvas (canvas.js), linxiq's windows that step aside
  *   (company/pages.js) and, in a Windows service install, the Agent on the secure desktop (computer/secure-desktop.js)
  * @returns {Map<string, { type: string, tools: Map<string, { name: string, description: string, inputSchema: object, tool: string }> }>}
  */
-export function createConnectors({ exec = false, files = false, cards, notes, pages = { unseen: run => run(), deaf: run => run() }, secureDesktop, coordinator } = {}) {
+export function createConnectors({ exec = false, files = false, canvas, pages = { unseen: run => run(), deaf: run => run() }, secureDesktop, coordinator } = {}) {
   const executor = new ToolRequests()
   const ctx = {
     tools: { register(definition) { executor.definitions.set(definition.name, definition) } },
@@ -100,8 +99,8 @@ export function createConnectors({ exec = false, files = false, cards, notes, pa
     const result = await desktopAction({ tool: 'list_windows', sdk: desktopSdk(), signal: AbortSignal.timeout(450) })
     return result?.data?.windows
   })
-  // A picture of the screen is without linxiq's marks on it (run_steps ends with one), and input that names no window
-  // does not reach its notes (the guard of real input, main.mjs, does the same for input to a window).
+  // A picture of the screen is without what is drawn on it (run_steps ends with one), and input that names no window
+  // does not reach the canvas (the guard of real input, main.mjs, does the same for input to a window).
   const pictures = new Set(['get_window_state', 'get_desktop_state', 'run_steps'])
   const drive = request => {
     const run = () => inputAnywhere(request) ? pages.deaf(() => act(request)) : act(request)
@@ -131,10 +130,11 @@ export function createConnectors({ exec = false, files = false, cards, notes, pa
     return [name, { name, description: DESCRIPTIONS[name], inputSchema: schemaWithout(definition.parameters, hidden, DSH_ONLY.actions), tool: deviceTool }]
   }
   const computer = new Map([tool('computer', 'device_desktop')])
-  // DivKit cards on this screen (cards.js), run by the runtime itself rather than a driver tool.
-  if (cards) computer.set('show_card', { name: 'show_card', description: SHOW_CARD.description, inputSchema: SHOW_CARD.inputSchema, own: args => cards.call(args.args, args.options) })
-  // A short note beside a window, and an arrow at what it is about (notes.js): link_note.
-  if (notes) computer.set('note', { name: 'note', ...LINK_NOTE, own: args => notes.call(args.args, { ...args.options, op: coordinator?.current() }) })
+  // What Agents draw on this screen (canvas.js): link_canvas; and link_note as Agents with an older linxiq still call it.
+  if (canvas) {
+    computer.set('canvas', { name: 'canvas', ...LINK_CANVAS, own: args => canvas.call(args.args, { ...args.options, op: coordinator?.current() }) })
+    computer.set('note', { name: 'note', description: 'Replaced by link_canvas, which takes the same and more.', inputSchema: { type: 'object' }, own: args => canvas.note(args.args, { ...args.options, op: coordinator?.current() }) })
+  }
   const command = tool('command', 'device_exec'), file = tool('files', 'device_files')
   /** Terminal and files: the owner's switches add them for the account; an assistance gets them when it was granted them. */
   const optional = new Map([command, file])
@@ -162,6 +162,8 @@ export function createConnectors({ exec = false, files = false, cards, notes, pa
     /** Run one connector tool. `requestId` makes a retried call return its first result. */
     async call(connector, name, args, { requestId = randomUUID().replaceAll('-', ''), signal, caller, grantId, grantKind } = {}) {
       const entry = connectors.get(connector)?.tools.get(name) ?? (grantKind === 'assist' && connector === 'computer' ? optional.get(name) : undefined)
+      // DivKit cards went with 0.10.23 (an Agent that still has the old list, DSH's assistant).
+      if (!entry && name === 'show_card') throw new Error('show_card is gone: use link_canvas { device, card: "Markdown" | free: "HTML" | draw | text } to show something on this screen')
       if (!entry) throw new Error(`Unknown tool ${connector}/${name}`)
       if (entry.own && grantId) throw new Error(`${name} is not available to this connection`)
       if (entry.own) return entry.own({ args: args ?? {}, options: { caller, signal, requestId } })

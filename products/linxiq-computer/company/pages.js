@@ -1,19 +1,23 @@
 /**
- * linxiq's web windows on this computer, drawn by one small program, linxiq-pages (pages/): the company's window, the
- * notes beside a window (便签) and the marks on the screen (指点). This side starts it when there is something to show,
+ * linxiq's web windows on this computer, drawn by one small program, linxiq-pages (pages/): the company's window and the
+ * canvas Agents draw on (cards, marks, free drawings, the board). This side starts it when there is something to show,
  * passes messages (one JSON a line, see pages/src/main.rs), and starts it again after a crash with what was open. It ends
  * by itself a minute after its last window, so nothing runs while nothing is shown.
  *
- *   open(spec)     { id, kind: company | note | point, …, heard?(message), closed?(by) } → { rect, window? } once it is on
- *                  the screen; the same id again shows the new content in the same window
- *   send(id, message), move(id, near), close(id)
+ *   open(spec)     { id, kind: company | card | marks | free | board, …, heard?(message), closed?(by), touched?({ scrolled }), erred?(errors) }
+ *                  → { rect, window? } once it is on the screen; the same id again shows the new content in the same window
+ *   send(id, message), move(id, near), sure(id), close(id)
+ *   give(id, files) more files for a window's page: { name: path }
+ *   keep(id, part) what the window is opened with again after a crash, where that has changed since
+ *   picture(id)    what it shows, as a PNG file of the caller's to delete, or undefined
  *   find(near)     the window that is: { window, pid, app, rect }, or undefined when it is not on the screen
  *   idle()         how long nobody has touched this computer: { idle: ms, locked }, or undefined where that is not known
- *   unseen(run)    runs a screenshot with the marks out of the picture
- *   deaf(run)      runs an Agent's real mouse and keyboard input with the notes taking none of it
- *   owns(pid), note(windowId)   which programs and windows are these (own-ui.js)
+ *   unseen(run)    runs a screenshot with marks and drawings out of the picture
+ *   deaf(run)      runs an Agent's real mouse and keyboard input with the canvas taking none of it
+ *   owns(pid), canvas(windowId)   which programs and windows are these (own-ui.js)
  */
 import { existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 import { eachLine } from '../lines.js'
@@ -23,7 +27,7 @@ const START_MS = 10_000
 const SHOW_MS = 8_000
 /** How long a screenshot or an input step waits for the windows to step aside: they answer within a few ms. */
 const ASIDE_MS = { hide: 400, deaf: 3_000 }
-/** Input still on its way to the screen when the driver answers: the notes stay deaf a little longer. */
+/** Input still on its way to the screen when the driver answers: the canvas stays deaf a little longer. */
 const AFTER_MS = { hide: 0, deaf: 150 }
 /** After the answer, until the display has really changed. */
 const FRAME_MS = 34
@@ -45,7 +49,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
  *   binary?: () => string | undefined, spawn?: typeof desktopSpawn }} options  data: a folder of the person's own
  */
 export function createPages({ data, openUrl = () => {}, log = () => {}, binary = pagesBinary, spawn = desktopSpawn }) {
-  /** id → { line, heard, closed, ready?: { rect, window }, waiting: Set } */
+  /** id → { line, heard, closed, touched, erred, ready?: { rect, window }, waiting: Set } */
   const windows = new Map()
   /** Searches under way (find): id → what takes the answer. */
   const searches = new Map()
@@ -104,7 +108,7 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
     crashes = [...crashes.filter(at => now - at < RESTART_WINDOW_MS), now]
     log(`pages: linxiq-pages ended (${code}) with ${windows.size} windows open`)
     // Marks belong to their moment, and a program that keeps ending is not started for ever.
-    for (const [id, entry] of [...windows]) if (entry.line.kind === 'point' || crashes.length > RESTARTS) gone(id, 'crash')
+    for (const [id, entry] of [...windows]) if (entry.line.kind === 'marks' || crashes.length > RESTARTS) gone(id, 'crash')
     if (!windows.size) return
     start().then(made => { for (const entry of windows.values()) { entry.ready = undefined; write(made, entry.line) } },
       error => { log(`pages: ${error.message}`); for (const id of [...windows.keys()]) gone(id, 'crash') })
@@ -112,6 +116,7 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
 
   function hear(line) {
     if ('found' in line || 'idle' in line) { searches.get(line.id)?.(line); return }
+    if ('picture' in line) { searches.get(line.file)?.(line); return }
     for (const kind of Object.values(aside)) if (kind.answer in line) { if (line[kind.answer]) for (const done of [...kind.waits]) done(); return }
     const entry = windows.get(line.id)
     if (line.error) {
@@ -121,6 +126,8 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
     else if (!entry) return
     else if (line.ready) { entry.ready = { rect: line.rect, ...(line.window ? { window: line.window } : {}) }; settle(entry, entry.ready) }
     else if (line.from) entry.heard?.(line.message)
+    else if (line.touched) entry.touched ? entry.touched(line) : write(child, { sure: true, id: line.id })
+    else if (line.errors) entry.erred?.(line.errors)
     else if (line.closed) gone(line.id, line.by)
   }
 
@@ -141,7 +148,7 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
         })
         write(to, { [name]: true })
         if (wait) {
-          // A program that does not answer would take the clicks later: it starts again, with its notes.
+          // A program that does not answer would take the clicks later: it starts again, with its windows.
           if (!await wait && name === 'deaf') { log('pages: linxiq-pages does not answer'); to.kill?.('SIGKILL') }
           await sleep(FRAME_MS)
         }
@@ -165,14 +172,18 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
 
   return {
     available: () => Boolean(binary()),
-    async open({ heard, closed, ...spec }) {
+    async open({ heard, closed, touched, erred, ...spec }) {
       const line = { open: true, ...spec }
       const known = windows.get(spec.id)
       const entry = known ?? { waiting: new Set() }
-      Object.assign(entry, { line, heard, closed, ready: undefined })
+      Object.assign(entry, { line, heard, closed, touched, erred, ready: undefined })
       windows.set(spec.id, entry)
       const shown = new Promise((resolve, reject) => {
-        const wait = { resolve, reject, timer: setTimeout(() => { entry.waiting.delete(wait); reject(new Error('窗口没有显示出来')) }, START_MS + SHOW_MS) }
+        const wait = { resolve, reject, timer: setTimeout(() => {
+          entry.waiting.delete(wait); reject(new Error('窗口没有显示出来'))
+          // Nothing that hangs while it loads stays behind, unseen and using the processor.
+          if (spec.kind !== 'company' && windows.get(spec.id) === entry && !entry.ready) { write(child, { close: true, id: spec.id }); gone(spec.id, 'stuck') }
+        }, START_MS + SHOW_MS) }
         entry.waiting.add(wait)
       })
       const running = Boolean(child)
@@ -186,17 +197,30 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
       const entry = windows.get(id)
       if (entry) { entry.line = { ...entry.line, near }; write(child, { move: true, id, near }) }
     },
+    give(id, files) { const entry = windows.get(id); if (entry && Object.keys(files).length) { entry.line = { ...entry.line, files: { ...entry.line.files, ...files } }; write(child, { files, id }) } },
+    sure(id) { if (windows.has(id)) write(child, { sure: true, id }) },
+    keep(id, part) { const entry = windows.get(id); if (entry) entry.line = { ...entry.line, ...part } },
     close(id) { if (windows.has(id)) { write(child, { close: true, id }); gone(id, 'host') } },
     async find(near) {
       const line = await ask({ find: true, near })
       return line?.found ? { window: line.window, pid: line.pid, app: line.app, rect: line.rect } : undefined
     },
+    async picture(id) {
+      if (!windows.has(id) || !child) return undefined
+      const file = join(tmpdir(), `linxiq-canvas-${process.pid}-${++found}.png`)
+      const line = await new Promise(resolve => {
+        const timer = setTimeout(resolve, SHOW_MS)
+        searches.set(file, answer => { clearTimeout(timer); resolve(answer) })
+        write(child, { picture: file, id })
+      }).finally(() => searches.delete(file))
+      return line?.picture ? file : undefined
+    },
     async idle() { const line = await ask({ idle: true }); return line && { idle: line.idle, locked: line.locked === true } },
     isOpen: id => windows.has(id),
-    unseen: run => stepAside('hide', entry => entry.line.kind === 'point', run),
-    deaf: run => stepAside('deaf', entry => entry.line.kind === 'note', run),
+    unseen: run => stepAside('hide', entry => ['marks', 'free'].includes(entry.line.kind), run),
+    deaf: run => stepAside('deaf', entry => ['card', 'free', 'board'].includes(entry.line.kind), run),
     owns: pid => Boolean(child?.pid) && child.pid === pid,
-    note: id => [...windows.values()].some(entry => entry.line.kind !== 'company' && entry.ready?.window === id),
+    canvas: id => [...windows.values()].some(entry => entry.line.kind !== 'company' && entry.ready?.window === id),
     stop() {
       stopped = true
       for (const entry of windows.values()) settle(entry, { closed: 'host' })

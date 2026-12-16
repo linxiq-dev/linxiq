@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<!-- What an Agent wrote comes as words, or as the HTML linxiq made of its Markdown (canvas/markdown.js); only the script with
+     this page's own number runs. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__KEY__'; style-src 'unsafe-inline'; img-src data: __OWN__; media-src __OWN__">
+<style>
+/*LOOK*/
+  /* The window is the card. A card longer than its display lets it be: the middle scrolls, the buttons stay. */
+  #card { display: flex; flex-direction: column; max-height: 100vh; background: var(--card); border-radius: var(--round); padding: 12px 20px 18px; overflow: hidden; }
+  #card > * { flex: none; }
+  header { display: flex; align-items: center; gap: 8px; height: 26px; margin-bottom: 4px; font-size: var(--small); color: var(--quiet); }
+  #from { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  #close { flex: none; width: 26px; height: 26px; margin-right: -8px; border-radius: 8px; color: var(--quiet); display: grid; place-items: center; }
+  #close:hover { background: var(--soft); color: var(--ink); }
+  #text { overflow-wrap: anywhere; overflow-y: auto; user-select: text; -webkit-user-select: text; max-height: 620px; flex: 0 1 auto; min-height: 0; margin: 0 -20px; padding: 0 20px; }
+  #text.plain { white-space: pre-wrap; }
+  #text.more { -webkit-mask-image: linear-gradient(#000 calc(100% - 34px), transparent); mask-image: linear-gradient(#000 calc(100% - 34px), transparent); }
+  #text > :first-child { margin-top: 0; } #text > :last-child { margin-bottom: 0; }
+  #text h1, #text h2, #text h3, #text h4 { margin: 16px 0 8px; font-size: var(--title); line-height: 1.35; letter-spacing: -.2px; } #text h3, #text h4 { font-size: 16px; }
+  #text p, #text ul, #text ol, #text pre, #text table, #text blockquote, #text .chart, #text img, #text video, #text audio { margin: 10px 0; }
+  #text ul, #text ol { padding-left: 22px; } #text li { margin: 3px 0; } #text li.tick { list-style: none; margin-left: -22px; }
+  #text a { color: var(--button); text-decoration: none; cursor: pointer; } #text a:hover { text-decoration: underline; }
+  #text code { font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; background: var(--soft); border-radius: 5px; padding: 1px 5px; }
+  #text pre { background: var(--soft); border-radius: 10px; padding: 10px 12px; overflow-x: auto; } #text pre code { background: none; padding: 0; }
+  #text blockquote { margin-left: 0; padding-left: 12px; border-left: 3px solid var(--line); color: var(--quiet); }
+  #text table { border-collapse: collapse; width: 100%; font-size: 14px; } #text th { font-weight: 400; color: var(--quiet); text-align: left; padding: 4px 8px 4px 0; } #text td { padding: 7px 8px 7px 0; border-top: 1px solid var(--line); }
+  #text hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
+  #text img, #text video { display: block; max-width: 100%; border-radius: 10px; } #text audio { width: 100%; }
+  #text del { color: var(--bad); } #text ins { color: #16a34a; text-decoration: none; }
+  .chart { height: 190px; } #live { width: 100%; min-height: 120px; }
+  .bar { height: 8px; border-radius: 4px; background: var(--soft); overflow: hidden; margin: 10px 0 4px; } .bar i { display: block; height: 100%; border-radius: 4px; background: linear-gradient(90deg, var(--from), var(--to)); } .barred { display: flex; justify-content: space-between; font-size: var(--small); color: var(--quiet); }
+  label.tick { display: flex; align-items: flex-start; gap: 9px; } label.tick input { appearance: none; -webkit-appearance: none; flex: none; width: 18px; height: 18px; margin: 3px 0 0; border-radius: 6px; border: 1.5px solid var(--quiet); display: grid; place-items: center; }
+  label.tick input:checked { background: var(--button); border-color: var(--button); } label.tick input:checked::after { content: ""; width: 9px; height: 5px; border: solid #fff; border-width: 0 0 2px 2px; transform: rotate(-45deg) translate(1px, -1px); }
+  #buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  #buttons button { flex: 1 1 auto; min-width: 72px; max-width: 100%; min-height: 36px; padding: 5px 14px; border-radius: var(--press); background: var(--soft); overflow-wrap: anywhere; font-weight: 500; }
+  #buttons button:hover { background: var(--over); }
+  #buttons button:first-child, #ask button { background: var(--button); color: #fff; font-weight: 600; }
+  #buttons button:first-child:hover, #ask button:hover { filter: brightness(1.08); }
+  #ask { display: flex; gap: 8px; margin-top: 14px; }
+  #ask input { flex: 1; min-width: 0; height: 36px; padding: 0 12px; border: 0; border-radius: var(--press); background: var(--soft); color: inherit; font: inherit; user-select: text; -webkit-user-select: text; }
+  #ask input::placeholder { color: var(--quiet); }
+  #ask button { flex: none; height: 36px; padding: 0 16px; border-radius: var(--press); }
+  #buttons:not([hidden]) + #ask button { background: var(--soft); color: inherit; font-weight: 500; }
+  #done { margin-top: 10px; font-size: var(--small); color: var(--quiet); }
+  #done::before { content: ""; display: inline-block; width: 9px; height: 5px; margin: 0 8px 3px 2px; border: solid var(--to); border-width: 0 0 2px 2px; transform: rotate(-45deg); }
+</style>
+</head>
+<body>
+<div id="card" role="dialog" aria-labelledby="text">
+  <header><i class="dot"></i><span id="from"></span><button id="close" aria-label="关闭" title="关闭"><svg width="11" height="11" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M1 1l8 8M9 1L1 9"/></svg></button></header>
+  <div id="text"></div>
+  <div id="buttons" hidden></div>
+  <form id="ask" hidden><input id="line" maxlength="500" autocomplete="off" spellcheck="false"><button>发送</button></form>
+  <div id="done" hidden></div>
+</div>
+<script nonce="__KEY__">
+  // linxiq-pages (app.rs) calls show(card), hear({ done } | { frame }) and deaf(yes); the page says { up }, { h }, { button, index, ticks },
+  // { text, ticks }, { link }, { close } and { drag }, each with its window's key.
+  const KEY = '__KEY__', OWN = '__OWN_URL__', post = message => window.ipc.postMessage(JSON.stringify({ ...message, key: KEY }))
+  const part = id => document.getElementById(id)
+  /** A press this soon after a card came up, or changed under the pointer, was meant for what was there before. */
+  const SETTLE_MS = 600
+  let answered = false, off = false, turn, content, since = 0, focused
+  const measure = () => {
+    const card = part('card')
+    card.style.maxHeight = 'none'
+    const h = Math.ceil(card.getBoundingClientRect().height)
+    card.style.maxHeight = ''
+    post({ h }); shade()
+  }
+  /** More of the text below: its last line fades. */
+  const shade = () => { const text = part('text'); text.classList.toggle('more', text.scrollHeight - text.scrollTop - text.clientHeight > 3) }
+  const meant = event => event.isTrusted && !off && performance.now() - since > SETTLE_MS
+  const ticks = () => { const list = [...part('text').querySelectorAll('input[type=checkbox]')].map(one => one.checked); return list.length ? { ticks: list } : {} }
+  function answer(message) {
+    // One answer, by the person's own hand, to what is asked now.
+    if (answered) return
+    answered = true
+    post({ ...message, ...ticks(), turn })
+  }
+  const tint = color => { const at = color[2] && matchMedia('(prefers-color-scheme: dark)').matches ? 2 : 0; document.documentElement.style.setProperty('--from', color[at]); document.documentElement.style.setProperty('--to', color[at + 1]) }
+  function show(card) {
+    answered = false
+    turn = card.turn
+    tint(card.color)
+    const now = JSON.stringify([card.text, card.html, card.buttons, card.ask]), text = part('text')
+    if (now !== content) {
+      content = now; since = performance.now(); text.scrollTop = 0
+      text.classList.toggle('plain', typeof card.html !== 'string')
+      if (typeof card.html === 'string') { text.replaceChildren(clean(card.html)); fill(text, card) } else text.textContent = card.text || ''
+    }
+    part('from').textContent = card.from || ''
+    const row = part('buttons'), list = Array.isArray(card.buttons) ? card.buttons.slice(0, 3) : []
+    row.replaceChildren(...list.map((name, index) => {
+      const button = document.createElement('button')
+      button.type = 'button'; button.textContent = name
+      button.addEventListener('click', event => meant(event) && answer({ button: name, index }))
+      return button
+    }))
+    row.hidden = !list.length
+    part('ask').hidden = typeof card.ask !== 'string'
+    const line = part('line')
+    if (typeof card.ask === 'string' && line.placeholder !== card.ask) { line.value = ''; line.placeholder = card.ask; line.setAttribute('aria-label', card.ask || '回答') }
+    part('done').hidden = true
+    measure()
+  }
+/*CLEAN*/
+  /** Pictures from the card's own files, and charts. */
+  function fill(text, { assets = [] }) {
+    for (const one of text.querySelectorAll('[data-file]')) {
+      if (!assets.includes(one.dataset.file)) { one.replaceWith(Object.assign(document.createElement('span'), { textContent: `（没有 ${one.dataset.file}）` })); continue }
+      one.src = OWN + encodeURIComponent(one.dataset.file)
+      for (const kind of ['load', 'loadedmetadata']) one.addEventListener(kind, measure, { once: true })
+    }
+    const charts = [...text.querySelectorAll('.chart')]
+    if (charts.length) tool('echarts', () => charts.forEach(one => {
+      try { draw(one, JSON.parse(one.dataset.chart)) } catch (error) { one.textContent = `图表没画出来：${error.message}`; one.style.height = 'auto'; measure() }
+    }))
+  }
+  let loading
+  function tool(name, then) {
+    if (window[name]) return then()
+    loading ??= new Promise(resolve => { const script = document.createElement('script'); script.nonce = KEY; script.src = OWN + name; script.onload = resolve; script.onerror = resolve; document.head.append(script) })
+    loading.then(() => window[name] && then())
+  }
+  /** Data for ECharts; a short form is enough: { "第一集": 24, "第二集": 21 } or { type, x: [..], y: [..] | { name: [..] } }. */
+  function draw(box, given) {
+    const look = getComputedStyle(document.documentElement), color = name => look.getPropertyValue(name).trim()
+    const short = !given.series, pairs = short && !given.x && !given.y
+    const x = pairs ? Object.keys(given) : given.x, y = pairs ? Object.values(given) : given.y, kind = given.type ?? 'bar'
+    const rows = Array.isArray(y) ? { '': y } : y
+    const axis = { axisLine: { show: false }, axisTick: { show: false }, axisLabel: { color: color('--quiet'), fontSize: 12 } }
+    const option = !short ? given : kind === 'pie'
+      ? { series: [{ type: 'pie', radius: ['48%', '78%'], itemStyle: { borderRadius: 6, borderColor: color('--card'), borderWidth: 3 }, label: { color: color('--ink') }, data: x.map((name, i) => ({ name, value: Object.values(rows)[0][i] })) }] }
+      : { grid: { left: 4, right: 8, top: Object.keys(rows).length > 1 ? 28 : 12, bottom: 2, containLabel: true }, ...(Object.keys(rows).length > 1 ? { legend: { top: 0, right: 0, itemWidth: 10, itemHeight: 10, icon: 'circle', textStyle: { color: color('--quiet') } } } : {}),
+        xAxis: { type: 'category', data: x, ...axis }, yAxis: { type: 'value', splitLine: { lineStyle: { color: color('--line') } }, ...axis },
+        series: Object.entries(rows).map(([name, data]) => ({ name, type: kind, data, smooth: .25, symbolSize: 7, lineStyle: { width: 3 }, barMaxWidth: 46, itemStyle: kind === 'bar' ? { borderRadius: 7 } : {}, label: { show: kind === 'bar' && data.length <= 8, position: 'top', color: color('--quiet') } })) }
+    const chart = window.echarts.init(box, null, { renderer: 'svg' })
+    chart.setOption(plainChart({ color: [color('--button'), '#15b8d4', '#8b5cf6', '#f59e0b', '#16a34a', '#db2777'], textStyle: { fontFamily: 'inherit', color: color('--ink') }, animation: false, ...option }))
+  }
+  function hear(message) {
+    const live = part('live')
+    if (typeof message.frame === 'string' && live) { if (!live.src) live.addEventListener('load', measure, { once: true }); live.src = message.frame; return }
+    if (typeof message.done !== 'string') return
+    part('buttons').hidden = part('ask').hidden = true
+    part('done').textContent = message.done; part('done').hidden = false
+    measure()
+  }
+  function deaf(yes) {
+    if (yes === off) return
+    // Who was writing here goes on where they were.
+    if (yes) focused = document.activeElement
+    off = yes; document.body.inert = yes
+    if (!yes && focused === part('line')) focused.focus()
+  }
+  part('ask').addEventListener('submit', event => { event.preventDefault(); const text = part('line').value.trim(); if (text && meant(event)) answer({ text }) })
+  part('close').addEventListener('click', event => { if (meant(event)) post({ close: true }) })
+  part('text').addEventListener('click', event => { if (event.target.id === 'live' && meant(event)) return post({ button: '__live', turn }); const link = event.target.closest('a[data-to]'); if (link) { event.preventDefault(); if (meant(event)) post({ link: link.dataset.to }) } })
+  const head = document.querySelector('header')
+  head.addEventListener('pointerdown', event => { if (event.button === 0 && !event.target.closest('button')) { head.setPointerCapture(event.pointerId); post({ drag: 'start' }) } })
+  head.addEventListener('pointermove', event => { if (head.hasPointerCapture(event.pointerId)) post({ drag: 'move' }) })
+  head.addEventListener('lostpointercapture', () => post({ drag: 'end' }))
+  part('text').addEventListener('scroll', shade)
+  addEventListener('resize', shade)
+  addEventListener('contextmenu', event => { if (event.target !== part('line')) event.preventDefault() })
+  post({ up: true })
+</script>
+</body>
+</html>

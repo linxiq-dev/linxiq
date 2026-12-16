@@ -107,7 +107,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
         status: {
           name: status.name, version: status.version, server: status.server, account: status.account, configured: status.configured,
           accountRequired: status.accountRequired, online: status.online, reconnecting: status.reconnecting, paused: status.paused,
-          desktop:status.desktop, taskCount:status.taskCount, switches: status.switches, hud: status.hud, pet: status.pet, update: status.update, controllers: status.controllers, blocked: status.blocked,
+          desktop:status.desktop, switches: status.switches, hud: status.hud, pet: status.pet, update: status.update, controllers: status.controllers, blocked: status.blocked,
           deviceContinuity: status.deviceContinuity, guest: status.guest === true,
           ...(assist ? { assist: { available: assist.available, code: assist.codeText, enabled: assist.enabled, confirm: assist.confirm,
             sessions: assist.sessions?.length ?? 0, ...(assist.request ? { request: assist.request } : {}) } } : {}),
@@ -213,9 +213,8 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
             await run('switches', { [request.key]: request.enabled })
             break
           case 'hud':
-            if (request.theme !== undefined && !['jarvis', 'minimal'].includes(request.theme)) throw new Error('未知的提示样式')
-            if (request.motion !== undefined && typeof request.motion !== 'boolean') throw new Error('未知的动效设置')
-            await run('hud', { theme: request.theme, motion: request.motion })
+            if ([request.motion, request.dot].some(value => value !== undefined && typeof value !== 'boolean')) throw new Error('未知的提示设置')
+            await run('hud', { motion: request.motion, dot: request.dot })
             break
           // 软件更新 (update.js): look for a newer version; fetch and install it, which the page follows by its state.
           case 'update': {
@@ -227,7 +226,6 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
             break
           }
           case 'disconnect': await run('disconnect'); break
-          case 'taskWorkspace': await run('taskUiOpen',{}); break
           case 'assistHere': await run('assistHere', { id: request.requestId, revision: request.revision }); break
           case 'interrupt': case 'handback':
             await run(request.action, Object.hasOwn(request, 'requestId') ? { id: request.requestId, revision: request.revision } : {})

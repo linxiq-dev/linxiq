@@ -9,12 +9,11 @@ linxiq connects this computer and explicitly shared local services to its Remote
 | Runtime | `main.mjs` → `.artifacts/linxiq/linxiq.mjs` (one file, `node build.mjs`) | every linxiq computer, signed in as a device host and, from that sign-in, as a controller of the account's other computers |
 | Connectors | `connectors.js`, `mcp.js` | inside the runtime: one MCP server per connector, reached over `link.mcp` |
 | Owner control and record | `control.js` | inside the runtime: control pipe for the tray, `audit.jsonl` |
-| Cards | `cards.js`, `card/` (Rust + WebView2/WKWebView: `linxiq-card`, DivKit Web 33.11.0 in `core/shared/vendor/divkit`, shared with DSH's web conversation) | `show_card`: DivKit cards an Agent puts anywhere on this screen; the person's button goes back to it |
-| Company window, notes, marks | `company/pages.js`, `notes.js`, `pages/` (Rust, tao + wry: `linxiq-pages`, the system's own web control, no port) | `link_note`: a short note (便签) beside the window the person looks at, with buttons or one line of input, and an arrow or circle at what it is about; the company's window. One process, started when there is something to show, gone a minute after the last window |
+| Company window, canvas | `company/pages.js`, `canvas.js`, `canvas/`, `pages/` (Rust, tao + wry: `linxiq-pages`, the system's own web control, no port) | `link_canvas`: what Agents draw on the person's screen (cards, strokes, free drawings, lessons), and the canvas the person unfolds; the company's window |
 | AI companies | `company/` (`index.js` puts it together), `lines.js` | those that live on this computer, each in a program of its own (`service.js`, `program.mjs`); the way to all of the account's (`where.js`), changes kept while one is away (`outbox.js`), backup, recovery and moving (`backup.js`), the person's signature (`sign.js`) and keys (`keys.js`), notes where the person is (`reminders.js`), Agents here for hosted ones (`hosted.js`), what happens on this computer and may begin work (`events.js`). For people: [docs/ai-team.md](../../docs/ai-team.md). The contract: docs/ai-team/design.md in linxiq-remote |
 | Desktop pet | `pet.js`, `pet/` (Rust: `linxiq-pet`; Windows a native layered window, `pet/src/native.rs` + `behavior.rs`; macOS a WKWebView with the page in `pet/page`) | 小糯米 on this screen, off until switched on in the tray; her character frames download on request (`pet/publish.sh`), not in the installers |
 | Remote desktop | `viewer.js`, `view/` (Rust: `linxiq-view`) | a remote computer's screen in a native window (hardware decoding, keyboard and mouse); the computers are listed in the tray |
-| Tray | `tray/` (Rust, Windows and macOS) | open the device window, reconnect to a recent device, pause incoming access, show activity; the desktop HUD on Windows |
+| Tray | `tray/` (Rust, Windows and macOS) | open the device window, reconnect to a recent device, pause incoming access, show activity; what shows on the screen while somebody works here (`hud.rs`, `hud_mac.rs`), the canvas's key and its dot |
 | Mac app | `macos/bundle.sh` | `linxiq.app`: tray, windows, dsh-screen and the runtime (no Docker) |
 | Installer | `windows/build.ps1` (NSIS, built natively on Windows, no Docker) | Windows, per user, no administrator rights |
 | Agent 接入 | `agent-setup.js`, `agent-registry.js`, `agent-skill/`, `agent-jev.js`, `local-mcp.js`, `agent-cli/` | any MCP or skills Agent: `linxiq agent setup` writes its MCP server (`linxiq mcp --as <agent>`) and the linxiq skill; each Agent its own controller identity |
@@ -141,80 +140,42 @@ Agent 专用浏览器（`agent-browsers.js`）：灵栖在每台电脑上为 Age
 
 Agent 使用 `link_computer {device, action:"handoff", args:{reason}}` 发出一个请求。主控查看器和被控端 HUD 展示同一条求助，同机只提示一次。两端都用 **接管** 和 **交还给 AI**。有求助时，接管即领取当前步骤，明确交还后才返回完成。没有求助时，接管用于临时操作目标电脑。两端同时领取只生效一次。本机用户看到主控已接管后，仍可接续同一步，旧版请求和旧持有者的交还都会失效。主控端领取步骤需要可用的输入通道。发起任务用 `link_computer {device, action:"control", args:{requestId,waitMs}}` 取得交还摘要，重新观察后续做。业务确认单独回传给发卡任务，键鼠通过「交还给 AI」释放。
 
-Windows 的透明 HUD 将设备与操作者放在顶部、任务进度放在左下、求助或业务卡放在右下，本机控制位于底部。中央显示实际桌面。macOS 主控在查看器内应答；作为目标时由本机设备窗口和托盘菜单提供接手、暂用和交还。
+有人或 Agent 在操作时，屏幕左边和底边亮成一个 L，左下角有一条控制条：谁在做什么、接管、结束远控。每个 Agent 是一个圆点，颜色固定（`look.js`），橙色只给本人。Windows 和 Mac 一样，由托盘自己画，画布出什么问题都能停。
 
-## 便签和指点（`link_note`）
+## 画布（`link_canvas`）
 
-Agent 用一句话在屏幕上放一张便签，贴在人正在看的窗口旁边：活干完了、要人选一个、出了问题。最多三个按钮，或一行输入。便签归人：放它的 Agent 走了、灵栖重启了都还在，直到人回答或关掉；回答交给正在等的 Agent，没人等就留一周，等它回来。屏幕上最多五张，第六张等有空位再出来；同一个 `id` 只改原来那张。`point` 在屏幕上画箭头或圈，指给人看，鼠标能穿过去，几秒后消失，指着的窗口动了或被挡住了就马上消失；一开始就被别的窗口盖着的，不画，告诉 Agent 为什么。最多同时四个。参数见 `agent-skill/linxiq/reference/tools.md`。
+整块屏幕是画布，Agent 画什么都行，本人能点、能展开来画。给 Agent 的用法在 `agent-skill/linxiq/`，这里写怎么实现。
 
-- **窗口**：由 `linxiq-pages` 画（`pages/`），一个进程，三种窗口：公司、便签、指点。和灵栖之间走标准输入输出，一行一个 JSON，写在 `pages/src/main.rs` 开头；页面不开端口、不联网。`company/pages.js` 负责启动它，崩了带着原来的便签重新起来（十分钟里超过三次就不再起），最后一个窗口关掉一分钟后它自己退出。
-- **放哪**：`pages/src/place.rs`。先放窗口旁边，没地方就压在窗口里挡得最少的一角，不盖住它指着的地方，也不盖住别的便签；多块屏幕、不同缩放都按那块屏幕算。
-- **不打扰**：出现时不抢焦点；点按钮不动键盘焦点，只有带输入行的便签才接键盘。Mac 上每个桌面、全屏的软件上面都看得到。
-- **只有人能按**：桌面工具碰不到它（`own-ui.js`）；Agent 真的动鼠标键盘时，便签不收鼠标和按键，按了也不算，那段时间里新出来的也一样（`pages.deaf`）。所以便签挂着不妨碍 Agent 干活。
-- **不会误点、答错**：便签刚出来或刚换了内容的 0.6 秒里按了不算，那一下多半是点原来那里的；每次换内容有一个新的号（`turn`），回答带着它，给旧问题的回答不会算到新问题上。
-- **截图**：灵栖自己截图时，箭头和圈先藏起来（Windows 上人看不出来，Mac 上会闪一下）；便签和卡片一样留在截图里。
-- **全部关掉**：托盘菜单的「关掉全部便签」。
-- **灵栖自己用**：`notes.put({ id, text, buttons, urgent, heard })`，比如有活等人验收；`urgent` 的先占空位。
+| 写法 | 窗口（`linxiq-pages` 的种类） |
+|---|---|
+| `text`、`card` | `card`：圆角卡片，贴在正在看的窗口旁边；Markdown 在 `canvas/markdown.js` 转好，里面的 HTML 一律当文字 |
+| `draw` | `marks`：同一个窗口上的几笔在一个透明窗口里，鼠标穿过去；摆放在 `pages/src/place.rs` |
+| `free` | `free`：网页，没有边框，关在沙箱里 |
+| `steps` | 一张卡片加一层聚光灯，点对了到下一步 |
+| `live` | 卡片里每秒两张另一台电脑的小图（`link.canvas {op:"frame"}`），点开是查看窗口。能不能看由那台电脑按这个 Agent 的权限决定，也记进那台的操作记录 |
+| 展开的画布 | `board`：一块全屏；内容和历史在 `canvas/boards.js` |
 
-开发版的 `linxiq-pages` 多两条调试用的话：`{ picture: <文件>, id }` 把自己的一个窗口存成图，`{ press: [x, y], id }` 往便签里点一下（只在 Mac，发布版没有）。
+- **谁管什么**：`canvas.js` 管归谁、排队、存盘、等回答；`company/pages.js` 启动窗口程序并传话；`pages/` 只管窗口。两边走标准输入输出，一行一个 JSON，写在 `pages/src/main.rs` 开头。
+- **沙箱**（`pages/src/free.html`、`inside.html`）：`<iframe sandbox="allow-scripts">`，碰不到文件、别的窗口和存储。网络靠三道：内容规矩（CSP）；Mac 的内容拦截规则加关掉视频通话接口，Windows 的启动参数（`win.rs` `walls`）；图片和视频由灵栖先取好（`canvas/assets.js`，只取公网 https；本机文件和 `link_files` 一样读：要开着“允许远程读写文件”，Agent 有文件权限，用本人的身份）。CSP 拦不住视频通话接口和预连接，所以后两道不能少。
+- **卡片里的 HTML**：`canvas/markdown.js` 只产出几种固定的标签，页面放进去时再按名单一个个挑（`pages/src/clean.js`）。展开的画布里，Agent 的画和本人的页面共用一套内容规矩，所以这道名单是卡片进去的唯一入口。
+- **冒充不了**：窗口的每条消息带一把随机钥匙，里层读不到；`linxiq.answer` 只在本人刚在画里能点的地方按过、或在里面敲过键时才算，按一次只算一个回答（`app.rs` 的 `hover`、`meant`）；鼠标经过不算，Agent 动鼠标键盘时的也不算。
+- **卡住了会自己收掉**：画每 10 秒、展开的画布每 2 秒被问一次“还在吗”，两次不应就关窗，并把网页进程一起结束（只关窗口的话，死循环的页面会一直占处理器）。画布是这样收掉的，上面的画下次都先不动，点“再试一次”才动。
+- **不吃力**：会动的默认动 30 秒就停；停了还占处理器的换成一张图；同时最多四张在动。静止时约等于零。
+- **跟着窗口**：平时每秒看 4 次，按着鼠标时每帧看。窗口滚动、改大小以后发 `touched`，`canvas.js` 重新找目标，找不到的藏起来，遮挡的改成遮住整个窗口。
+- **不打扰**：出现时不抢焦点；Agent 真的动鼠标键盘时画布不收鼠标和按键（`pages.deaf`）；刚出来 0.6 秒内按了不算；每次换内容有一个新的号（`turn`），给旧问题的回答不算到新问题上；正在输密码时全部先藏起来。
+- **截图**：灵栖自己截图时，笔迹和自由画先藏起来，卡片留着。
+- **回答**：有人等就给它；灵栖启动的 Agent 直接送进它的对话；都不行就留一周，附在它的下一次调用里。
+- **显示在哪台**：`device` 不写时，问每台电脑“多久没人碰、锁没锁”（`presence.js`，`link.canvas {op:"here"}`），放到本人正在用的那台。
+- **钉住的小工具**：`canvas/gadgets.js`，本人的电脑之间直接同步（Agent 调不了这一条）：先对一遍各自有什么、什么时候改的，只传更新的。同名而不是自己钉的，换个名字，不覆盖。
+- **快捷键**：Ctrl+Alt+C（Mac 是 Control+Option+C）展开画布，Esc 收掉笔迹和画，都由托盘听。
+- **灵栖自己用**：`canvas.put({ id, text, buttons, urgent, heard })`，比如有活等人验收；`urgent` 的先占空位。
+- **样子**：颜色和尺寸只写在 `look.js`，改完运行 `node scripts/look.mjs`，它写出 `pages/src/look.css` 和 `tray/src/look.rs`。
+- **文件**：画里用到的图片按内容起名放在 `<home>/canvas/assets`，一周没有卡片、小工具或画布（含画布的历史）用到就删。Windows 服务安装时，`<home>/canvas` 只有本人、SYSTEM 和管理员能看。
+- **旧版**：老版本灵栖的 Agent 还会调 `link_note`，设备上转给画布；`show_card` 没有了。
 
-## 卡片（`show_card`）
+自带的画图库由 `canvas/libs.mjs` 打成单个脚本（沙箱里加载不了模块），放在程序旁边的 `canvas/`。
 
-Agent 可以在被控电脑屏幕的任意位置放一张 DivKit 卡片：通知、进度、请人确认或选择、填一小段表单。与 DSH 的 `show_card` 同名同参（`id`、`card`、`patch`、`close`），`target` 写 `"screen:<电脑>"`，另有：
-
-- `placement`：`{ x, y }` 是屏幕上的点（0–1 的比例），`anchor` 是卡片的哪一点放在那里（`top-left` … `bottom-right`、`center`，默认右下角），`width` 为逻辑像素（200–1200，默认 380）；高度随内容。
-- 按钮：`linxiq://card-action?name=<名>&<参数>=<值>` 或 `linxiq://reply?text=<话>`（#44 的语义），点下后交回给放卡片的 Agent；`wait`（秒，最多 600）等人点按钮或关闭。每个按钮带序号 `seq` 并在这台电脑上保留最近 20 个：`{ id, wait, after }` 返回 `after` 之后的第一个（不给 `after` 时从上次答过的之后），回复在路上丢了也能再取。
-- `dismissAfter`：几秒后卡片自行消失（0–86400），从这次调用起算，再次调用会重新计时，给 0 改为一直留着；不给就留到 Agent 关闭或人点 ×。到时关闭时，`wait` 返回 `{ closed: true, closedBy: "timeout" }`。是否自动消失、多久消失由 Agent 决定。
-- 图片：`image_url` 可以直接写 `https://` 地址（或 `data:`），由这台电脑的卡片窗口自己加载，不用先下载转存；网址只能用来显示图片，按钮仍然打不开网址。
-- `from`：放卡片的是某个 DSH 的助手时写助手名，卡片显示「来自 <助手> · <主控名>」；主控名总会显示。
-- DSH 的助手用同一个 `show_card`（`target: "screen:<电脑>"`）：家按 #44 校验后发过来，并在后台等按钮，按 #44 第 8.2 节以 `[card-action] {...}` 或那句话回到放卡片的对话（`plugins/linxiq-home/views/pages/computer-cards.js`，#44 第 10.1 节）。
-- 卡片顶部写明来自哪个 Agent，人可以 × 关掉；和普通窗口一样出现在截图和远程画面里（Agent 和远程观看的人看到的与本机一致，只有 HUD 光圈和观看模式的遮罩不进截图）；观看模式下照样能点、能输入。
-- 被控端先检查：不超过 256 KB；没有密码输入框；动作只有 `linxiq://card-action`、`linxiq://reply` 和 DivKit 自己的 `div-action://`，卡片打不开任何网址。卡片 id 归放它的 Agent。
-
-每张卡片一个置顶窗口，由 `linxiq-card` 显示（Windows 上 WebView2，macOS 上 WKWebView），内置 DivKit Web；只有卡片里的 https 图片会联网。设备工具里是电脑连接器的 `show_card`；插件的 MCP 里就叫 `show_card`。
-
-Windows HUD 将 WebView2 的 DirectComposition 视觉树挂到托盘的控制条窗口。客户端内置 `@masterdeepak15/jarvis-ui`。默认显示设备与远控状态、右上角会话摘要与底部控制。人工远控、Agent 对话和仅查看会话共用右上角面板，按主控设备归组。原生分层窗口绘制 56 逻辑像素宽的呼吸光晕。面板使用半透明背景，展示内容允许桌面鼠标穿透，可用按钮由独立的原生命中区处理。
-
-本机输入由实际的控制权决定。远控独占键鼠时，实体鼠标操作 HUD，原生 HUD 指针独立移动。点击「接管」或连按三次 Esc 可取回桌面控制。远控释放键鼠后，本机直接操作电脑。仅查看和后台 Agent 操作期间，本机仍持有桌面键鼠。
-
-在进行中的个人 Agent 会话或远控观看会话中，Agent 用 `component` 指定客户端注册的组件类型和数据。三种模板的版本均为 `1`。提示使用 `JAlert`（`jarvis.notice`，`state` 可选 `active/success/warning/error`），进度使用 `JProgress`（`jarvis.progress`，`variant` 可选 `bar/ticks`），确认使用 `JAlert` 和 `JButton`（`jarvis.confirm`）。提示与确认使用 `JHudFrameCard`，进度独立显示在左下，三者位于同一个 HUD 窗口内，并遵从 HUD 的录屏可见性设置。接收到该次更新的页面绘制回执后，调用返回 `shown: true`、`surface: "hud"` 和 `renderer: "jarvis-ui"`。
-
-```json
-{
-  "target": "screen:TOWER-PC",
-  "id": "asset-scan",
-  "component": {
-    "type": "jarvis.progress",
-    "version": 1,
-    "props": { "title": "正在整理素材", "detail": "已处理 4 项，共 10 项", "progress": 40 }
-  }
-}
-```
-
-同一发卡会话用相同 `id` 可原地更新组件。Agent 同时显示一张业务卡。任务进度可与系统求助并排显示，系统求助优先占用右下角。确认卡接受 `title` 和可选的 `detail`，本机点击「继续」会向发卡会话返回一次 `continue`，可用 `id`、`wait` 和 `after` 等待。释放观看会话、本机接管或发卡者断开后，卡片自动收起。
-
-### 动态任务组件与工作台
-
-`show_card.tree` 接收版本化的 `linxiq.task-ui` JSON 树。JarvisUI 提供边框、动效、图表和通用控件；Linxiq 定义可远程配置的属性、插槽、布局和权限。Windows HUD 与主控任务工作区共享同一个树渲染器。Windows HUD 中可直接点业务按钮和复选框；文本、单选和视频进入任务工作区。系统接管、交还和结束由原生控制区负责。
-
-| 展示位置 | 适合的内容 |
-| --- | --- |
-| `panel` | 右侧提示、证据卡或短确认 |
-| `progress` | 左侧简短进度与阶段状态 |
-| `workbench` | 可滚动的多列指标、证据和复核表单，HUD 独立指针悬停在内容区时可以滚动 |
-
-Agent 先用 `catalog:true` 查询目标设备支持的插槽和类型，再按需查询 `catalog:{"types":["JHeatmap","button"]}`。查询 `catalog:{"templates":["task-overview","file-review","batch-health"]}` 可取回可编辑树。模板依次提供指标与台账、文件对照与复核、批量任务进展与重试。填入当前任务的数据后，通过 `show_card.tree` 发布。同一张卡用 `treePatch` 加已有的 `revision` 按节点更新。用户选择由目标端回报，已填写的兼容字段在更新时保留。未提供 `workbench` 的旧端可以使用目录中可用的插槽与组件。
-
-组件扩展时同时核对安装版本的类型声明、节点校验、默认桌面穿透、两个渲染位置和局部更新。Agent 可以用 `business.*` 在卡内复用声明式组合；新节点可以提供 `fallback`。DivKit 的部分节点可转译为相同的任务树。动态组件依照参数和事件工作，通过 `show_card` 接收业务名与字段值。
-
-| 扩展对象 | 适配方式 |
-| --- | --- |
-| 指标、表格、热图、时间线和动效 | 接入上游组件的可序列化属性。图表内容由 Agent 填入实际结果，装饰动效与任务状态分别定义。 |
-| 表单、审核、批准与重试 | 使用 Linxiq 的字段和动作协议。点击回传业务动作和字段快照，由发卡会话处理。 |
-| 标签页、折叠区和翻页 | 适合由宿主管理局部展示状态。新增此类组件时核对滚动、遮挡与可见按钮的原生命中区。 |
-| 文件导航、浮窗、命令面板 | 运行在任务工作区。涉及访问文件或驱动桌面时走现有工具授权。 |
-
-对照 DivKit，现阶段已具备组件树、局部更新、受限模板、字段和动作回执。面向更复杂界面，优先补模板的版本与类型化参数、标签页和折叠区的本地状态，以及一份可在 HUD 与工作区共同验证的组件样例。参考 [JarvisUI 集成文档](https://github.com/masterdeepak15/jarvis-ui/blob/main/INTEGRATION.md) 与 [DivKit 模板](https://divkit.tech/docs/en/concepts/templates)。
+开发版的 `linxiq-pages` 多两条调试用的话：`{ script: <代码>, id }` 在页面里跑一段，`{ press: [x, y], id }` 点一下（只在 Mac）。`linxiq-tray --hud-preview <文件夹>`（开发版，Mac）把屏幕上的提示画出来存成图。
 
 ## 说话（`link.say`）
 
@@ -336,10 +297,3 @@ python3 scripts/desktop-timings.py timings.log
 
 主控环境变量 `LINXIQ_OFFICE_PROFILE=1` 可在兼容的宿主上测试 2560 宽、30 fps、起始 4 Mbps 的平衡档。软件编码器回退到 1920 宽。常规平衡档为 1920 宽、60 fps。办公试验档的滚动文字边缘更清楚，首次解码尾延迟仍需按设备验证。
 
-### Agent 任务卡与双端工作区
-
-`show_card` 可以把 JarvisUI、任务控件、媒体和业务模板组合成一棵声明式树。每个节点使用稳定的 `id`，宿主校验类型、版本和属性。Windows 被控端的 HUD 将进度与任务面板分列在桌面两侧，图文和图表让鼠标穿过，按钮仅在可见范围内接收点击。文字编辑、选项与视频可从 HUD 展开到工作区。主控工作区按目标设备聚合，同一选择在两端同步。
-
-可通过 `tree.definitions` 声明 `business.*` 组合和参数绑定。内嵌 `divkit` 支持容器、文本、图片、输入、分隔线和业务按钮。完整独立 DivKit 卡保留 `card` 入口。组件版本不匹配时可提供 `fallback`。每台设备最多同时接受 12 张任务卡，每棵树最多 96 个节点、10 层和 192 KiB。
-
-设备记录最近 64 个事件。临时断连后，同一 Agent 会话有两分钟重新连接并用 `inspect` 恢复状态。主动结束会话会回收任务卡；卡片最迟于 24 小时后到期，也支持较短的 `dismissAfter`。工作区链接仅在发起端本机有效。Agent 调用示例见 agent-cli/README.md。

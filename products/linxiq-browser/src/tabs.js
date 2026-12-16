@@ -18,7 +18,9 @@ const LEFT = 'left' // session → tabs it left behind in the group when a page 
 const OWNERS = 'owners' // session → operator id
 const OPERATORS = 'operators' // operator id → { title, label, color, groupId? }
 /** The operators' colours (linxiq's coordinator.js COLORS) as tab group colours. */
-const GROUP_COLORS = { '#b284ff': 'purple', '#f784aa': 'pink', '#60daae': 'green', '#f4b242': 'orange', '#4ccce0': 'cyan', '#dd71ec': 'pink', '#e85262': 'red', '#b8dc36': 'yellow', '#507eec': 'blue' }
+/** Each kind of Agent its own (products/linxiq-computer/look.js), and the colours a linxiq before 0.10.23 sends. */
+const GROUP_COLORS = { '#3d6bff': 'blue', '#8b5cf6': 'purple', '#16a34a': 'green', '#0891b2': 'cyan', '#475569': 'grey', '#db2777': 'pink', '#65a30d': 'green', '#18181b': 'grey', '#64748b': 'grey',
+  '#b284ff': 'purple', '#f784aa': 'pink', '#60daae': 'green', '#f4b242': 'orange', '#4ccce0': 'cyan', '#dd71ec': 'pink', '#e85262': 'red', '#b8dc36': 'yellow', '#507eec': 'blue' }
 /**
  * chrome.storage.local: { separate: boolean } (the popup sets it); default: the current window, and in an Agent browser
  * (linxiq's own profile for Agents) a window of its own for each Agent, so Agents working at once do not cover each other.

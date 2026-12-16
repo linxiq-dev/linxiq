@@ -17,7 +17,7 @@ import { createHostedWork } from '../products/linxiq-computer/company/hosted.js'
 import { createHost } from '../products/linxiq-computer/company/host.js'
 import { createCompanyNotes, createReminders } from '../products/linxiq-computer/company/reminders.js'
 import { createSigner, verifyApproval } from '../products/linxiq-computer/company/sign.js'
-import { createNotes } from '../products/linxiq-computer/notes.js'
+import { createCanvas } from '../products/linxiq-computer/canvas.js'
 import { until } from './company-bench.mjs'
 import { playedAgent } from './played-agent.mjs'
 
@@ -38,7 +38,7 @@ function computer(id, pages, show) {
 
 if (process.platform !== 'win32') hostContract('这台电脑上的灵栖', async () => {
   const played = await playedAgent(), pages = screen(), pair = generateKeyPairSync('ed25519'), shown = new Map()
-  const own = createCompanyNotes({ notes: createNotes({ pages, doneMs: 1 }), request: async () => ({ cards: [] }), sign: async () => ({}), open() {} })
+  const own = createCompanyNotes({ notes: createCanvas({ pages, doneMs: 1 }), request: async () => ({ cards: [] }), sign: async () => ({}), open() {} })
   const desk = computer('demo-pc', pages, { show(company, name, note) { shown.set(note.id, note.turn); return own.show(company, name, note) }, take(company, id) { shown.delete(id); own.take(company, id) } })
   let handle, number = 0, there = true, employees, breaking = new AbortController()
   const lost = () => Object.assign(new Error('connection lost'), { code: 'CONNECTION_LOST' })
@@ -56,7 +56,7 @@ if (process.platform !== 'win32') hostContract('这台电脑上的灵栖', async
 
 /** A real company whose person sits before this screen; their requests and signatures as linxiq makes them. */
 async function desk(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'lx-sign-')), pages = screen(), notes = createNotes({ pages, doneMs: 1 }), opened = [], notices = [], others = [], logs = []
+  const dir = mkdtempSync(join(tmpdir(), 'lx-sign-')), pages = screen(), notes = createCanvas({ pages, doneMs: 1 }), opened = [], notices = [], others = [], logs = []
   const signer = createSigner({ file: join(dir, 'signer.json'), seal: async bytes => ({ via: 'test', data: bytes.toString('base64') }), unseal: async kept => Buffer.from(kept.data, 'base64'), label: () => '书房的电脑' })
   const ask = (action, params = {}, more = {}) => core.handle({ actor: { kind: 'person', user: 'olive' }, action, params, ...more })
   const signed = async look => signer.sign(look, (await ask('company.get')).signers)
@@ -121,7 +121,7 @@ test('没给选项的提问：便签上写着问的是什么，能直接写回�
 })
 
 test('人在哪台电脑前就弹在哪台；都不在，便签留在最后用过的那台，再请服务器提醒，不带内容', async t => {
-  const d = await desk(t), away = screen(), other = computer('laptop', away, createCompanyNotes({ notes: createNotes({ pages: away, doneMs: 1 }), request: async () => ({ cards: [] }), sign: async () => ({}), open() {} }))
+  const d = await desk(t), away = screen(), other = computer('laptop', away, createCompanyNotes({ notes: createCanvas({ pages: away, doneMs: 1 }), request: async () => ({ cards: [] }), sign: async () => ({}), open() {} }))
   d.others.push(other, { id: 'broken', ask: async () => { throw new Error('gone') } })
   const say = (id, more = {}) => d.reminders.notify({ id, turn: 1, user: 'olive', level: 'blocking', kind: 'many', count: 3, title: `有 3 件事在等你 ${id}`, text: '写一段介绍', ...more })
   d.pages.state = { idle: 20 * 60_000, locked: false }; away.state = { idle: 4_000, locked: false }
@@ -146,7 +146,7 @@ test('服务器说今天够了，就不再一遍遍地发；别的没发成，�
 
 test('公司窗口开着时，刚在窗口里办着的事不再弹一遍；过一会儿还没办才弹', async () => {
   let open = true
-  const pages = screen(), notes = createNotes({ pages, doneMs: 1 }), show = createCompanyNotes({ notes, waitMs: 60, busy: () => open, request: async () => ({ cards: [] }), sign: async () => ({}), open() {} })
+  const pages = screen(), notes = createCanvas({ pages, doneMs: 1 }), show = createCompanyNotes({ notes, waitMs: 60, busy: () => open, request: async () => ({ cards: [] }), sign: async () => ({}), open() {} })
   const note = (id, turn = 1) => ({ id, turn, kind: 'many', level: 'normal', title: `有事 ${id}`, text: '' })
   await show.show('co', '示例公司', note('a')); await show.show('co', '示例公司', note('b')); show.take('co', 'a')
   assert.deepEqual(pages.texts(), []); await until('还没办的那张', () => pages.texts().length); assert.deepEqual(pages.texts(), ['有事 b'])

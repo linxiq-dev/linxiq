@@ -1,7 +1,6 @@
-//! Non-activating target corners and per-operator cursors on the local desktop.
-use super::graphics::{opacity, Surface, Type, CYAN, SOFT, WHITE};
+//! Each Agent's dot where it acts, and the frame around what it works on, on the local desktop.
+use super::graphics::Surface;
 use super::{scene, wide, IN_CAPTURES, WDA_EXCLUDEFROMCAPTURE};
-use crate::hud_layout::Plate;
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
@@ -14,28 +13,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-#[derive(Clone, PartialEq, Default, Debug)]
-pub struct Operator {
-    pub id: String,
-    pub color: [u8; 3],
-    pub title: String,
-    pub status: String,
-    pub running: bool,
-    pub window: Option<isize>,
-    pub quiet: bool,
-    pub pointer: Option<Pointer>,
-}
-
-#[derive(Clone, PartialEq, Default, Debug)]
-pub struct Pointer {
-    pub x: i32,
-    pub y: i32,
-    pub click: bool,
-    pub seq: u64,
-    pub window: Option<isize>,
-    /// Actual screen bounds of the operated element when the driver supplied them.
-    pub bounds: Option<[i32; 4]>,
-}
+use crate::operators::Operator;
 
 static OPERATORS: Mutex<Vec<Operator>> = Mutex::new(Vec::new());
 pub fn set(operators: Vec<Operator>) {
@@ -50,11 +28,11 @@ pub fn set(operators: Vec<Operator>) {
 
 #[derive(Clone, PartialEq)]
 enum Face {
-    Tag(String),
+    /// A name, or what is done in a window: white, or dark where Windows is.
+    Tag(String, bool),
     Corner(usize, [u8; 3]),
-    Arrow([u8; 3]),
-    Badge(String, [u8; 3], bool),
-    Ripple(u8),
+    Dot([u8; 3]),
+    Ripple(u8, [u8; 3]),
 }
 
 const CLASS: &str = "LinxiqOperatorMarker";
@@ -125,17 +103,10 @@ impl Placed {
         let changed = resized || self.face.as_ref() != Some(&face);
         if changed {
             match &face {
-                Face::Tag(value) => {
-                    s.clear();
-                    let r = Plate { x: 1.0, y: 1.0, w: s.width() - 2.0, h: s.height() - 2.0 };
-                    s.plate(r, SOFT, 135, 145);
-                    s.line(&[(r.x + r.bevel(), r.y), (r.x + r.bevel() + 18.0, r.y)], opacity(CYAN, 200), 1.2);
-                    s.label(value, Plate { x: r.x + 9.0, w: r.w - 20.0, ..r }, Type::Caption, WHITE, false);
-                }
+                Face::Tag(value, dark) => scene::badge(s, value, *dark),
                 Face::Corner(index, color) => scene::corner(s, *index, *color),
-                Face::Arrow(color) => scene::arrow(s, *color),
-                Face::Badge(name, color, leftward) => scene::badge(s, name, *color, *leftward),
-                Face::Ripple(t) => scene::ripple(s, *t as f32 / 255.0),
+                Face::Dot(color) => scene::cursor(s, *color),
+                Face::Ripple(t, color) => scene::ripple(s, *t as f32 / 255.0, *color),
             }
         }
         if changed || self.alpha != alpha || !self.shown {
@@ -200,6 +171,7 @@ impl Cursor {
 }
 struct Ripple {
     owner: String,
+    color: [u8; 3],
     image: Placed,
     x: i32,
     y: i32,
@@ -212,6 +184,7 @@ struct Ops {
     ripples: Vec<Ripple>,
     in_captures: bool,
     raised: Instant,
+    dark: bool,
 }
 thread_local! { static OPS: RefCell<Option<Ops>> = const { RefCell::new(None) }; }
 
@@ -232,6 +205,7 @@ pub unsafe fn tick() -> bool {
                 ripples: Vec::new(),
                 in_captures: IN_CAPTURES.load(Ordering::Relaxed),
                 raised: Instant::now(),
+                dark: super::dark_apps(),
             }
         });
         let operators = {
@@ -271,6 +245,7 @@ impl Ops {
         let raise = self.raised.elapsed().as_secs() >= 1;
         if raise {
             self.raised = Instant::now();
+            self.dark = super::dark_apps();
         }
         self.frames(operators, scale, raise);
         self.cursors(operators, scale, raise);
@@ -281,7 +256,7 @@ impl Ops {
                 return false;
             }
             r.image.draw(
-                Face::Ripple((t * 255.0) as u8),
+                Face::Ripple((t * 255.0) as u8, r.color),
                 (r.x - size / 2, r.y - size / 2, size, size),
                 scale,
                 255,
@@ -292,6 +267,7 @@ impl Ops {
     }
 
     unsafe fn cursors(&mut self, operators: &[Operator], scale: f32, raise: bool) {
+        let dark = self.dark;
         self.cursors
             .retain(|c| operators.iter().any(|op| op.id == c.id && !op.quiet && op.pointer.is_some()));
         let px = |v: f32| (v * scale).round() as i32;
@@ -335,17 +311,12 @@ impl Ops {
             }
             let (x, y) = c.position();
             let (x, y) = (x.round() as i32, y.round() as i32);
-            c.arrow.draw(
-                Face::Arrow(op.color),
-                (x - px(3.0), y - px(3.0), px(31.0), px(32.0)),
-                scale,
-                255,
-                raise,
-            );
+            c.arrow.draw(Face::Dot(op.color), (x - px(17.0), y - px(17.0), px(34.0), px(34.0)), scale, 255, raise);
             if c.pulse && c.start.elapsed().as_millis() >= 280 && self.ripples.len() < 8 {
                 c.pulse = false;
                 self.ripples.push(Ripple {
                     owner: op.id.clone(),
+                    color: op.color,
                     image: Placed::new(&self.class),
                     x,
                     y,
@@ -355,16 +326,16 @@ impl Ops {
             let name = op.title.split(" · ").next().unwrap_or(&op.title);
             if c.measured.0 != name || c.measured.1 != scale {
                 c.measured =
-                    (name.to_owned(), scale, (measure(name, scale) + px(43.0)).clamp(px(62.0), px(230.0)));
+                    (name.to_owned(), scale, (measure(name, scale) + px(38.0)).clamp(px(58.0), px(230.0)));
             }
             let w = c.measured.2;
-            let h = px(25.0);
+            let h = px(36.0);
             let work = work_at(x, y);
-            let leftward = x + px(14.0) + w > work.right;
-            let bx = if leftward { (x - w - px(4.0)).max(work.left) } else { x + px(13.0) };
-            let by = (y + px(15.0)).clamp(work.top, (work.bottom - h).max(work.top));
+            let leftward = x + px(10.0) + w > work.right;
+            let bx = if leftward { (x - w - px(10.0)).max(work.left) } else { x + px(10.0) };
+            let by = (y - h / 2).clamp(work.top, (work.bottom - h).max(work.top));
             c.badge.draw(
-                Face::Badge(name.to_owned(), op.color, leftward),
+                Face::Tag(name.to_owned(), dark),
                 (bx, by, w, h),
                 scale,
                 255,
@@ -408,11 +379,12 @@ impl Ops {
                 });
             }
             let f = self.frames.iter_mut().find(|f| f.id == op.id).unwrap();
-            let size = (16.0 * scale).round() as i32;
+            let size = (20.0 * scale).round() as i32;
             let size = size.min((r.right - r.left) / 2).min((r.bottom - r.top) / 2).max(1);
             for (index, part) in f.corners.iter_mut().enumerate() {
-                let x = if index % 2 == 0 { r.left - 1 } else { r.right - size + 1 };
-                let y = if index < 2 { r.top - 1 } else { r.bottom - size + 1 };
+                let out = (5.0 * scale).round() as i32;
+                let x = if index % 2 == 0 { r.left - out } else { r.right - size + out };
+                let y = if index < 2 { r.top - out } else { r.bottom - size + out };
                 part.draw(
                     Face::Corner(index, op.color),
                     (x, y, size, size),
@@ -433,11 +405,11 @@ impl Ops {
             let behind = f.behind_since.is_some_and(|t| t.elapsed().as_secs() >= 3);
             let text =
                 format!("{}{}   {}", if behind { "（在其他窗口后面）" } else { "" }, op.title, op.status);
-            let h = (23.0 * scale).round() as i32;
-            let w = (r.right - r.left).min((370.0 * scale) as i32);
+            let h = (36.0 * scale).round() as i32;
+            let w = (measure(&text, scale) + (38.0 * scale) as i32).min(r.right - r.left).min((420.0 * scale) as i32);
             let top = work_at(r.left, r.top).top;
             let y = if r.top - h - 2 >= top { r.top - h - 2 } else { r.top + 3 };
-            f.tag.draw(Face::Tag(text), (r.left + 4, y, w, h), scale, 229, raise);
+            f.tag.draw(Face::Tag(text, self.dark), (r.left, y, w, h), scale, 245, raise);
         }
     }
 }

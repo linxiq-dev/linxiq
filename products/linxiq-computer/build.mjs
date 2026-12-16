@@ -10,9 +10,9 @@ import { build } from 'esbuild'
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildHudPage } from './hud/build.mjs'
 import { validateCatalog } from './plugins/catalog.js'
 import { playwrightMetadata } from './build-playwright.mjs'
+import { buildLibraries } from './canvas/libs.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url)), root = resolve(here, '../..')
 const args = process.argv.slice(2)
@@ -57,8 +57,7 @@ const result = await build({
   // Smaller to download and to start; names stay, so an error's stack and a function sent to a page read as written.
   minifyWhitespace: true, minifySyntax: true,
   define: { __LINXIQ_VERSION__: JSON.stringify(version), __LINXIQ_DEFAULT_SERVER__: JSON.stringify(server.origin),
-    __LINXIQ_PLUGIN_CATALOG__: JSON.stringify(pluginCatalog),
-    __LINXIQ_HUD_PAGE__: JSON.stringify(await buildHudPage()), __LINXIQ_TASK_PAGE__: JSON.stringify(await buildHudPage(true)) },
+    __LINXIQ_PLUGIN_CATALOG__: JSON.stringify(pluginCatalog) },
   // Native WebRTC is optional (werift is bundled). ssh2 (ssh-deploy.js) runs in JavaScript: its optional native
   // speed-ups (cpu-features, sshcrypto.node) are not built, and it does without them when they are not there.
   external: ['@roamhq/wrtc', 'cpu-features', '*.node'],
@@ -114,6 +113,9 @@ cpSync(join(here, 'agent-cli/preview'), join(beside, 'preview'), { recursive: tr
 cpSync(join(root, 'core/sdk/device/live-video.js'), join(beside, 'preview/live-video.js'))
 rmSync(join(beside, 'skills/linxiq'), { recursive: true, force: true })
 cpSync(join(here, 'agent-skill/linxiq'), join(beside, 'skills/linxiq'), { recursive: true })
+// The drawing libraries of the canvas (canvas/libs.mjs), for the computers with a screen.
+rmSync(join(beside, 'canvas'), { recursive: true, force: true })
+await buildLibraries(join(beside, 'canvas'))
 // The Mac's vault guard (vault-guard-main.mjs), a file of its own: it runs as root from its own folder, apart from
 // the runtime (vault-guard-install.js copies it there from linxiq.app once the app's signature checks).
 await build({

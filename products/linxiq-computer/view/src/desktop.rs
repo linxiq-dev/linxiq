@@ -463,9 +463,6 @@ impl Desktop {
         });
         ui.add_space(12.0);
         self.notice(ui);
-        if status["taskCount"].as_u64().unwrap_or(0)>0 && panel::action(ui,"任务工作区",false,self.pending.is_none()).clicked(){
-            self.action("taskWorkspace",json!({}));
-        }
         let desktop = &status["desktop"];
         let help = &desktop["assistance"];
         let pending = help["phase"] == "pending";
@@ -1203,17 +1200,19 @@ impl Desktop {
         }
     }
 
-    /// 被控提示 (Windows, where the tray draws it): the Jarvis look or a minimal one, and whether it moves.
+    /// What the tray draws on this computer's screen: whether its dot turns while a step runs, and the canvas's dot in the corner.
     fn hud_settings(&mut self, ui: &mut Ui, status: &Value) {
         let hud = &status["hud"];
-        if !hud.is_object() || !(cfg!(windows) || cfg!(test)) { return }
-        let minimal = hud["theme"] == "minimal";
+        if !hud.is_object() { return }
         let motion = hud["motion"] == true;
+        let dot = hud["dot"] != false;
         let enabled = self.pending.is_none();
-        let mut chosen = None;
-        setting_row(ui, "被控提示", |ui| chosen = segmented(ui, &["贾维斯", "极简"], usize::from(minimal), enabled));
-        if let Some(index) = chosen {
-            self.action("hud", json!({ "theme": if index == 1 { "minimal" } else { "jarvis" } }));
+        if status["canvas"].is_object() || cfg!(test) {
+            setting_row(ui, "左下角的圆点（点它展开画布）", |ui| {
+                if panel::toggle(ui, dot, enabled, "左下角的圆点").clicked() {
+                    self.action("hud", json!({ "dot": !dot }));
+                }
+            });
         }
         setting_row(ui, "提示动效", |ui| {
             if panel::toggle(ui, motion, enabled, "提示动效").clicked() {
@@ -1935,7 +1934,7 @@ mod ui_preview {
         json!({ "type": "state", "service": true, "browserAvailable": true, "services": true, "loading": false,
             "status": { "name": "TOWER-PC", "version": "0.10.21-rc.42", "configured": true, "online": true, "account": "me@example.test",
                 "server": "https://remote.example.test", "switches": { "files": true, "exec": true, "lockAfterRemote": false },
-                "hud": { "theme": "jarvis", "motion": false } },
+                "hud": { "motion": false, "dot": true } },
             "devices": [
                 { "deviceId": "mac", "name": "MacBook", "platform": "darwin", "online": true, "physicalDeviceId": "7392330c-0000-4000-8000-00000000abcd" },
                 { "deviceId": "k50", "name": "OFFICE-PC", "platform": "win32", "online": true },

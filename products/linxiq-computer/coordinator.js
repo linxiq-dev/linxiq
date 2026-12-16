@@ -20,6 +20,7 @@
  * Waiting is not failing: a call waits for its turn and runs; only after WAIT_MS it is refused, saying who holds what
  * and what they are doing. Each result tells an operator about the others on this computer when that changes.
  */
+import { agentLook } from './look.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
 import { appLabel } from './application-activity.js'
@@ -32,13 +33,8 @@ const WAIT_MS = 60_000
 const ACTIVE_MS = 60_000
 const FORGET_MS = 10 * 60_000
 const POLL_MS = 200
-/**
- * The operators' colours: the Cua driver's palette for named sessions (cursor-overlay theme.rs SESSION_CURSOR_FILLS),
- * in its order. An operator's driver session ends in "-<slot + 1>", the number the driver colours a session's agent
- * cursor by. Those cursors need the driver's own service or a GUI host: embedded in this runtime (macOS) or in the
- * UIAccess worker (Windows) they are not drawn (2026-11-27), so the HUD shows where Agents act.
- */
-export const COLORS = ['#b284ff', '#f784aa', '#60daae', '#f4b242', '#4ccce0', '#dd71ec', '#e85262', '#b8dc36', '#507eec']
+/** An operator's driver session ends in "-<slot + 1>": so many slots, then they begin again. */
+const SLOTS = 9
 
 const short = value => createHash('sha256').update(String(value)).digest('hex').slice(0, 8)
 const labelText = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : ''
@@ -77,10 +73,10 @@ export class Coordinator {
     let op = this.operators.get(key)
     if (!op) {
       const used = new Set([...this.operators.values()].map(item => item.slot))
-      const slot = COLORS.findIndex((_, index) => !used.has(index))
-      const at = slot >= 0 ? slot : this.operators.size % COLORS.length
+      const slot = Array.from({ length: SLOTS }, (_, index) => index).find(index => !used.has(index))
+      const at = slot ?? this.operators.size % SLOTS
       op = { key, id: short(key), deviceId: peer?.deviceId, connectionId: peer?.connectionId, controller: controller ?? 'Agent',
-        slot: at, color: COLORS[at], since: this.clock(), at: this.clock(),
+        slot: at, since: this.clock(), at: this.clock(),
         calls: 0, status: 'idle', recent: [], toldOthers: '' }
       this.operators.set(key, op)
     }
@@ -245,9 +241,12 @@ export class Coordinator {
     return [...this.operators.values()].filter(op => op.status === 'running' || op.status === 'waiting' || now - op.at < ACTIVE_MS)
   }
 
+  /** Each kind of Agent has its colour wherever it shows (look.js). */
+  color(op) { return agentLook(op.controller, op.assistant).dot[0] }
+
   /** For the screen (tray, overlay) and status: who operates, what, where, waiting for what. */
   snapshot() {
-    return this.active().filter(op => !op.hudEnded && op.connectionId !== null).map(op => ({ id: op.id, label: this.label(op), assistant: op.assistant, controller: op.controller, task: op.task, color: op.color,
+    return this.active().filter(op => !op.hudEnded && op.connectionId !== null).map(op => ({ id: op.id, label: this.label(op), assistant: op.assistant, controller: op.controller, task: op.task, color: this.color(op),
       status: op.status, ...(op.waitingFor ? { waitingFor: op.waitingFor } : {}), step: op.step, recent: op.recent.map(item => ({ ...item })), target: op.target, at: op.at, since: op.since, calls: op.calls, ...(op.pointer ? { pointer: { ...op.pointer } } : {}) }))
   }
 
@@ -369,6 +368,6 @@ export class Coordinator {
 
   /** What a browser is told about the operator of a call (its tab group and toolbar badge): id, name, colour. */
   browserMeta(op, meta = {}) {
-    return { ...meta, id: op.id, label: this.label(op), color: op.color, controller: op.controller, ...(op.assistant ? { assistant: op.assistant } : {}), ...(op.task ? { task: op.task } : {}) }
+    return { ...meta, id: op.id, label: this.label(op), color: this.color(op), controller: op.controller, ...(op.assistant ? { assistant: op.assistant } : {}), ...(op.task ? { task: op.task } : {}) }
   }
 }

@@ -30,8 +30,11 @@ const RETRY_MS = 30_000
 const NOT_THERE = ['PLUGIN_RESIDENT', 'PLUGIN_UNTRUSTED_SIGNER', 'PLUGIN_PAUSED', 'NO_SESSION']
 const BY_ID = ['enable', 'disable', 'remove', 'rollback', 'resources', 'bind', 'logs', 'settingsGet', 'settingsSet']
 
-/** linxiq's folder for them, which only its own account can read: made so before anything is written into it. */
-export async function privateFolder(folder, { service = false, icacls = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'icacls.exe'), run = promisify(execFile) } = {}) {
+/**
+ * linxiq's folder for them, which only its own account can read: made so before anything is written into it. With
+ * `person` (their Windows account) it is that person's: theirs to write, and the administrators' to see.
+ */
+export async function privateFolder(folder, { service = false, person, icacls = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'icacls.exe'), run = promisify(execFile) } = {}) {
   mkdirSync(folder, { recursive: true, mode: 0o700 })
   const at = lstatSync(folder)
   if (!at.isDirectory()) throw new Error('The folder of the resident plugins is not a folder')
@@ -41,7 +44,7 @@ export async function privateFolder(folder, { service = false, icacls = join(pro
   }
   // The service's home is readable by everybody signed in here (installer.nsi): only SYSTEM (S-1-5-18) from here down.
   // Run as the person, it is in their own profile.
-  if (service) await run(icacls, [folder, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F'], { timeout: 15_000, windowsHide: true })
+  if (service) await run(icacls, [folder, '/inheritance:r', '/grant:r', '*S-1-5-18:(OI)(CI)F', ...(person ? ['*S-1-5-32-544:(OI)(CI)F', `${person}:(OI)(CI)M`] : [])], { timeout: 15_000, windowsHide: true })
 }
 
 /**

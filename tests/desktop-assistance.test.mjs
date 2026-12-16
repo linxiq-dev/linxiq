@@ -2,7 +2,6 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DesktopControl, LOCAL_OWNER } from '../products/linxiq-computer/desktop-assistance.js'
 import { OwnerControl } from '../products/linxiq-computer/control.js'
-import { createCards } from '../products/linxiq-computer/cards.js'
 const sender = { deviceId: 'agent', connectionId: 'link', operator: 'agent:one', name: 'Codex', master: 'MacBook' }
 const local = { viewer: LOCAL_OWNER, from: '本机用户', local: true }
 const remote = { viewer: 'view-a', from: 'MacBook' }
@@ -137,15 +136,4 @@ test('关闭查看器不会被记作完成，同账号两台设备互不占用�
   await ownerPipe(a).handle('interrupt',a.publicHelp())
   assert.equal(await b.agent('local','desktop',async()=>42,'独立预览'),42)
   await assert.rejects(a.claim({...req,revision:a.publicHelp().revision},remote),e=>e.code==='LOCAL_PRIORITY')
-})
-test('更新确认的题目使旧题等待结束，一次点击只答当前问题', async()=>{
-  const cards=createCards({hudSession:()=> 'active'})
-  const push=async args=>JSON.parse((await cards.call({id:'task',...args},{caller:sender})).text)
-  async function ask(title){const p=push({component:{type:'jarvis.confirm',version:1,props:{title}}});cards.hudEvent({token:cards.hudState().token,action:'shown',renderer:'jarvis-ui'});return p}
-  await ask('问题 A');const oldToken=cards.hudState().token, old=push({wait:2})
-  await ask('问题 B');assert.equal((await old).closedBy,'replaced')
-  assert.equal(cards.hudEvent({token:oldToken,action:'continue',renderer:'jarvis-ui'}).accepted,false)
-  const current=push({wait:2});cards.hudEvent({token:cards.hudState().token,action:'continue',renderer:'jarvis-ui'})
-  assert.equal((await current).action.name,'continue')
-  cards.close()
 })

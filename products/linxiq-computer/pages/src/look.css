@@ -1,0 +1,12 @@
+/* Written by look.js: change it there. */
+:root { --card: #ffffff; --ink: #18181b; --quiet: #6b6b74; --line: #ececf0; --soft: #f4f4f6; --over: #e8e8ec; --button: #2563eb; --bad: #dc2626; --from: #3d6bff; --to: #15b8d4; --person: #ff8a3d; --round: 18px; --press: 11px; --chip: 12px; --title: 20px; --text: 15px; --small: 13px; --enter: 400ms; color-scheme: light dark; }
+@media (prefers-color-scheme: dark) { :root { --card: #12151c; --ink: #f4f4f5; --quiet: #a1a1aa; --line: #272c37; --soft: #1d222c; --over: #2a303c; --button: #2f6bf0; --bad: #f87171 } }
+@media (prefers-contrast: more) { :root { --quiet: var(--ink) } }
+* { box-sizing: border-box }
+html, body { margin: 0; background: transparent; overflow: hidden }
+body { font: 15px/1.6 -apple-system, "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif; color: var(--ink); -webkit-font-smoothing: antialiased; cursor: default; user-select: none; -webkit-user-select: none }
+button { font: inherit; color: inherit; border: 0; background: none; padding: 0 }
+[hidden] { display: none !important }
+.dot { flex: none; width: 12px; height: 12px; border-radius: 50%; background: linear-gradient(135deg, var(--from), var(--to)) }
+.chip { background: var(--card); color: var(--ink); border-radius: var(--chip); padding: 5px 13px; font-weight: 500; box-shadow: 0 4px 14px rgba(27, 42, 74, .2), 0 0 0 .5px rgba(27, 42, 74, .12) }
+:focus-visible { outline: 2px solid var(--button); outline-offset: 2px }

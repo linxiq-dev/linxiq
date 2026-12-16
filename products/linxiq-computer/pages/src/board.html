@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<!-- The canvas unfolded. What Agents drew is in frames without this origin, as in free.html. The frames take over this page's
+     rules, so scripts of any kind are let through here: an Agent's card comes in through clean() only. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: __OWN__; style-src 'unsafe-inline' __OWN__; img-src data: blob: __OWN__; media-src data: blob: __OWN__; font-src data: __OWN__; frame-src 'self' data: blob: about:; connect-src data: blob: __OWN__; form-action 'none'; base-uri 'none'">
+<style>
+/*LOOK*/
+  :root { --ground: #f5f8fc; --dots: #cdd6e4; }
+  @media (prefers-color-scheme: dark) { :root { --ground: #090b10; --dots: #262d3a; } .card, .floating { border: 1px solid var(--line) } }
+  html, body { height: 100%; }
+  #room { position: fixed; inset: 0; overflow: hidden; background-color: var(--ground); background-image: radial-gradient(var(--dots) 1px, transparent 1.2px); touch-action: none; }
+  #world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+  .item { position: absolute; transform-origin: 0 0; }
+  .item.on { outline: 2px solid var(--button); outline-offset: 4px; border-radius: 6px; }
+  .grip { position: absolute; right: -11px; bottom: -11px; width: 14px; height: 14px; border-radius: 50%; background: var(--card); border: 3px solid var(--button); cursor: nwse-resize; display: none; } .item.on > .grip { display: block; }
+  .screen img { display: block; width: 100%; height: 100%; border-radius: 14px; box-shadow: 0 20px 60px rgba(27, 42, 74, .22); pointer-events: none; }
+  .screen b { position: absolute; left: 4px; bottom: calc(100% + 8px); font-weight: 600; color: var(--quiet); display: flex; gap: 12px; align-items: center; white-space: nowrap; transform-origin: 0 100%; } .screen b button { color: var(--button); font-weight: 500; }
+  .card { background: var(--card); border-radius: var(--round); padding: 12px 20px 18px; box-shadow: 0 14px 44px rgba(27, 42, 74, .16), 0 1px 2px rgba(27, 42, 74, .1); }
+  .who { display: flex; align-items: center; gap: 8px; height: 26px; margin-bottom: 4px; font-size: var(--small); color: var(--quiet); }
+  .words { overflow-wrap: anywhere; } .words.plain { white-space: pre-wrap; }
+  .words > :first-child { margin-top: 0 } .words > :last-child { margin-bottom: 0 } .words h1, .words h2, .words h3 { margin: 14px 0 8px; font-size: var(--title); line-height: 1.35; } .words h3 { font-size: 16px; }
+  .words p, .words ul, .words ol, .words pre, .words table, .words .chart, .words img { margin: 10px 0; } .words ul, .words ol { padding-left: 22px; } .words table { border-collapse: collapse; width: 100%; font-size: 14px; } .words th { font-weight: 400; color: var(--quiet); text-align: left; } .words td { border-top: 1px solid var(--line); } .words th, .words td { padding: 6px 8px 6px 0; }
+  .words code { font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace; background: var(--soft); border-radius: 5px; padding: 1px 5px; } .words pre { background: var(--soft); border-radius: 10px; padding: 10px 12px; white-space: pre-wrap; } .words img, .words video { display: block; max-width: 100%; border-radius: 10px; } .words a { color: var(--button); cursor: pointer; }
+  .words label.tick { display: flex; gap: 9px; } .chart { height: 190px; } .bar { height: 8px; border-radius: 4px; background: var(--soft); overflow: hidden; margin: 10px 0 4px; } .bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--from), var(--to)); } .barred { display: flex; justify-content: space-between; font-size: var(--small); color: var(--quiet); }
+  .buttons { display: flex; gap: 8px; margin-top: 14px; } .buttons button { flex: 1; min-height: 36px; border-radius: var(--press); background: var(--soft); font-weight: 500; } .buttons button:first-child { background: var(--button); color: #fff; font-weight: 600; }
+  .free iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; pointer-events: none; } .free.on iframe { pointer-events: auto; } .drawing .free iframe { pointer-events: none; }
+  .free > span { position: absolute; left: 0; bottom: calc(100% + 6px); display: none; font-size: var(--small); color: var(--quiet); white-space: nowrap; align-items: center; gap: 6px; } .free:hover > span, .free.on > span { display: flex; }
+  .free .asleep { position: absolute; inset: 0; display: grid; place-items: center; border-radius: 12px; background: var(--soft); color: var(--quiet); }
+  .image img { display: block; width: 100%; height: 100%; border-radius: 12px; pointer-events: none; }
+  .text { width: max-content; max-width: 900px; font-size: 24px; line-height: 1.4; white-space: pre-wrap; min-width: 24px; outline: none; color: var(--person); font-weight: 600; } .text[contenteditable="true"] { user-select: text; -webkit-user-select: text; cursor: text; }
+  svg.ink { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; } svg.ink path.rim { fill: none; }
+  .floating { position: fixed; z-index: 5; background: var(--card); border-radius: 24px; box-shadow: 0 10px 34px rgba(27, 42, 74, .18), 0 0 0 .5px rgba(27, 42, 74, .1); display: flex; align-items: center; }
+  #say { left: 50%; bottom: 92px; transform: translateX(-50%); width: min(720px, calc(100vw - 40px)); padding: 9px 10px 9px 20px; gap: 12px; } #say i { background: var(--person); } #say input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; color: inherit; font: inherit; height: 36px; user-select: text; -webkit-user-select: text; }
+  #say input::placeholder { color: var(--quiet); } select { font: inherit; color: var(--quiet); background: none; border: 0; outline: 0; max-width: 190px; } #send { height: 38px; padding: 0 20px; border-radius: 14px; background: var(--button); color: #fff; font-weight: 600; }
+  #tools { left: 50%; bottom: 26px; transform: translateX(-50%); padding: 6px; gap: 2px; border-radius: 22px; } #tools button { height: 38px; padding: 0 15px; border-radius: 16px; } #tools button:hover { background: var(--soft); } #tools button.on { color: var(--person); font-weight: 700; background: var(--soft); } #tools output { min-width: 58px; text-align: center; color: var(--quiet); font-size: var(--small); }
+  #top { left: 20px; top: 20px; padding: 5px 6px 5px 16px; gap: 6px; border-radius: 20px; } #top b { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } #top button, #shut { height: 32px; padding: 0 12px; border-radius: 14px; color: var(--quiet); } #top button:hover, #shut:hover { background: var(--soft); color: var(--ink); } #shut { right: 20px; top: 20px; height: 42px; border-radius: 20px; padding: 0 18px; }
+  #sheet { left: 20px; top: 72px; width: 300px; max-height: 60vh; overflow: auto; flex-direction: column; align-items: stretch; padding: 10px; border-radius: var(--round); } #sheet h4 { margin: 6px 10px; font-size: var(--small); font-weight: 500; color: var(--quiet); } #sheet button { text-align: left; padding: 8px 10px; border-radius: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } #sheet button:hover { background: var(--soft); } #sheet button.on { color: var(--button); font-weight: 600; } #sheet input { height: 34px; margin: 4px 10px; padding: 0 10px; border: 0; border-radius: 10px; background: var(--soft); color: inherit; font: inherit; outline: 0; user-select: text; -webkit-user-select: text; }
+  #note { left: 50%; bottom: 160px; transform: translateX(-50%); padding: 8px 10px 8px 18px; gap: 10px; border-radius: 18px; } #note button { height: 32px; padding: 0 13px; border-radius: var(--press); background: var(--soft); font-weight: 500; } #note button:first-of-type { background: var(--button); color: #fff; }
+  #time { left: 50%; bottom: 92px; transform: translateX(-50%); width: min(720px, calc(100vw - 40px)); padding: 12px 18px; gap: 14px; } #time input { flex: 1; accent-color: var(--button); } #time button { height: 34px; padding: 0 14px; border-radius: var(--press); background: var(--soft); white-space: nowrap; } #time output { color: var(--quiet); font-size: var(--small); white-space: nowrap; }
+  .past #say { display: none; }
+</style>
+</head>
+<body>
+<div id="room"><div id="world"></div></div>
+<div id="top" class="floating"><b id="name"></b><button id="boards">换一块</button><button id="lately">最近</button><button id="past">倒回去看</button><button id="save">存成图</button></div>
+<button id="shut" class="floating">收起</button>
+<div id="sheet" class="floating" hidden></div>
+<div id="note" class="floating" hidden></div>
+<form id="say" class="floating"><i class="dot"></i><input id="words" maxlength="2000" autocomplete="off" spellcheck="false" placeholder="画一画，圈一圈，再说一句"><select id="to" aria-label="交给谁"></select><button id="send">发送</button></form>
+<div id="time" class="floating" hidden><input type="range" id="slide" min="0"><output id="when"></output><button id="branch">从这里另开一块</button><button id="now">回到现在</button></div>
+<div id="tools" class="floating"><button data-tool="move" title="V">移动</button><button data-tool="pen" title="P">画笔</button><button data-tool="ring" title="O">圈</button><button data-tool="text" title="T">写字</button><button data-tool="picture">图片</button><button data-tool="rub" title="E">擦除</button><output id="zoom">100%</output></div>
+<input type="file" id="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+<script>/*FREEHAND*/</script>
+<script>
+  // linxiq-pages (app.rs) calls show(line), hear({ item } | { gone } | { sent } | { back } | { note } | { people, agents } | { board, boards }) and deaf(yes).
+  // This page says { up }, { drawn }, { op }, { send }, { do }, { view }, { close } (canvas/boards.js), each with its window's key.
+  const KEY = '__KEY__', INSIDE = __INSIDE__, OWN = '__OWN_URL__', NS = 'http://www.w3.org/2000/svg'
+  const post = message => window.ipc.postMessage(JSON.stringify({ ...message, key: KEY }))
+  const part = id => document.getElementById(id), room = part('room'), world = part('world')
+  const id = () => Math.random().toString(36).slice(2, 10).padEnd(8, '0')
+  const make = (tag, props = {}, ...inside) => { const one = Object.assign(document.createElement(tag), props); one.append(...inside); return one }
+  let items = new Map(), shown = new Map(), view = { x: 0, y: 0, k: 1 }, tool = 'pen', chosen, off = false, fresh = new Set(), past, boards = [], recent = [], gadgets = [], undo = [], sentTo
+
+  // --- Where one looks -----------------------------------------------------------------------------------------------------
+  function look() {
+    world.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.k})`
+    const gap = 28 * view.k * (view.k < .4 ? 4 : view.k < .8 ? 2 : 1)
+    room.style.backgroundSize = `${gap}px ${gap}px`; room.style.backgroundPosition = `${view.x}px ${view.y}px`
+    part('zoom').textContent = `${Math.round(view.k * 100)}%`
+    for (const label of world.querySelectorAll('.screen b')) label.style.transform = `scale(${1 / view.k})`
+    clearTimeout(look.later); look.later = setTimeout(() => { post({ view }); wake() }, 250)
+  }
+  const at = event => [(event.clientX - view.x) / view.k, (event.clientY - view.y) / view.k]
+  function zoom(k, x = innerWidth / 2, y = innerHeight / 2) { k = Math.min(8, Math.max(.1, k)); view = { x: x - (x - view.x) * k / view.k, y: y - (y - view.y) * k / view.k, k }; look() }
+  function fit(rect, room = .62) { const k = Math.min(innerWidth * room / rect.w, innerHeight * room / rect.h, 2); view = { k, x: innerWidth / 2 - (rect.x + rect.w / 2) * k, y: innerHeight * .44 - (rect.y + rect.h / 2) * k }; look() }
+  room.addEventListener('wheel', event => { event.preventDefault(); if (event.ctrlKey || event.metaKey) zoom(view.k * Math.exp(-event.deltaY * (event.ctrlKey && !event.metaKey ? .01 : .002)), event.clientX, event.clientY); else { view.x -= event.shiftKey && !event.deltaX ? event.deltaY : event.deltaX; view.y -= event.shiftKey && !event.deltaX ? 0 : event.deltaY; look() } }, { passive: false })
+  let pinch
+  for (const kind of ['gesturestart', 'gesturechange', 'gestureend']) room.addEventListener(kind, event => { event.preventDefault(); if (kind === 'gesturestart') pinch = view.k; else zoom(pinch * event.scale, event.clientX, event.clientY) })
+
+/*CLEAN*/
+  // --- What is there ---------------------------------------------------------------------------------------------------------
+  const address = name => OWN + encodeURIComponent(name)
+  function inkOf(item) {
+    const size = item.width ?? 7, line = getStroke(item.points, { size, thinning: .45, smoothing: .6, streamline: .45, simulatePressure: !item.points.some(p => p[2] !== undefined && p[2] !== .5) })
+    const path = line.length < 3 ? '' : line.reduce((d, [x, y], i, all) => { const [nx, ny] = all[(i + 1) % all.length]; return `${d} ${x.toFixed(1)},${y.toFixed(1)} ${((x + nx) / 2).toFixed(1)},${((y + ny) / 2).toFixed(1)}` }, `M${line[0][0].toFixed(1)},${line[0][1].toFixed(1)} Q`) + 'Z'
+    const svg = document.createElementNS(NS, 'svg'); svg.setAttribute('class', 'ink')
+    for (const rim of [true, false]) { const one = document.createElementNS(NS, 'path'); one.setAttribute('d', path); if (rim) { one.setAttribute('fill', '#fff'); one.setAttribute('stroke', '#fff'); one.setAttribute('stroke-width', size * .75); one.setAttribute('stroke-linejoin', 'round') } else one.setAttribute('fill', item.color || 'var(--person)'); svg.append(one) }
+    return svg
+  }
+  function build(item) {
+    const box = make('div', { className: `item ${item.kind}` }); box.dataset.id = item.id
+    if (item.kind === 'ink') box.append(inkOf(item))
+    else if (item.kind === 'screen') { const again = make('button', { textContent: '刷新', title: '换成现在的样子' }); again.onclick = () => post({ do: 'refresh' }); box.append(make('b', {}, '你的屏幕', again), make('img', { src: address(item.file), alt: '' })) }
+    else if (item.kind === 'image') box.append(make('img', { src: address(item.file), alt: item.name ?? '' }))
+    else if (item.kind === 'text') { box.textContent = item.text; if (item.size) box.style.fontSize = `${item.size}px` }
+    else if (item.kind === 'card') {
+      const dot = make('i', { className: 'dot' }), words = make('div', { className: 'words' }); tint(dot, item.color)
+      if (item.html) { words.replaceChildren(clean(item.html)); fill(words, item) } else { words.classList.add('plain'); words.textContent = item.text }
+      box.append(make('div', { className: 'who' }, dot, item.from ?? ''), words)
+      if (item.buttons) box.append(make('div', { className: 'buttons' }, ...item.buttons.map(name => { const one = make('button', { textContent: name }); one.onclick = event => { if (event.isTrusted && !off) say({ value: name, of: item.own, to: item.owner }) }; return one })))
+    } else if (item.kind === 'free') { const dot = make('i', { className: 'dot' }); tint(dot, item.color); box.append(make('span', {}, dot, item.from ?? '')) }
+    if (['card', 'image', 'free'].includes(item.kind)) box.append(make('i', { className: 'grip' }))
+    place(box, item)
+    return box
+  }
+  const tint = (dot, color) => { if (color) { const n = color[2] && matchMedia('(prefers-color-scheme: dark)').matches ? 2 : 0; dot.style.background = `linear-gradient(135deg, ${color[n]}, ${color[n + 1]})` } }
+  function place(box, item) { box.style.left = `${item.x}px`; box.style.top = `${item.y}px`; if (item.w && item.kind !== 'text') box.style.width = `${item.w}px`; if (item.h && item.kind !== 'card') box.style.height = `${item.h}px` }
+  function put(item) {
+    const had = shown.get(item.id), box = build(item)
+    items.set(item.id, item); shown.set(item.id, box)
+    if (had) { had.replaceWith(box); if (chosen === item.id) box.classList.add('on') } else if (item.kind === 'screen') world.prepend(box); else world.append(box)
+    wake()
+  }
+  function gone(which) { shown.get(which)?.remove(); shown.delete(which); items.delete(which); fresh.delete(which); if (chosen === which) choose() }
+  const sizeOf = item => { const box = shown.get(item.id); return { x: item.x, y: item.y, w: item.w ?? box?.offsetWidth ?? 0, h: item.h ?? box?.offsetHeight ?? 0 } }
+  function inkBox(item) { const xs = item.points.map(p => p[0] + item.x), ys = item.points.map(p => p[1] + item.y); const x = Math.min(...xs), y = Math.min(...ys); return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y } }
+  function fill(words, { files = {} }) {
+    for (const one of words.querySelectorAll('[data-file]')) if (files[one.dataset.file]) one.src = address(files[one.dataset.file])
+    for (const one of words.querySelectorAll('a[data-to]')) one.onclick = () => post({ do: 'link', url: one.dataset.to })
+    const charts = [...words.querySelectorAll('.chart')]
+    if (!charts.length) return
+    const go = () => charts.forEach(one => { try { const given = JSON.parse(one.dataset.chart), pairs = !given.series && !given.x; echarts.init(one, null, { renderer: 'svg' }).setOption(plainChart(given.series ? { animation: false, ...given } : { animation: false, color: ['#2563eb', '#15b8d4', '#8b5cf6', '#f59e0b'], grid: { left: 4, right: 8, top: 16, bottom: 2, containLabel: true }, xAxis: { type: 'category', data: pairs ? Object.keys(given) : given.x }, yAxis: { type: 'value' }, series: (pairs ? [['', Object.values(given)]] : Array.isArray(given.y) ? [['', given.y]] : Object.entries(given.y)).map(([name, data]) => ({ name, type: given.type ?? 'bar', data, itemStyle: { borderRadius: 6 }, barMaxWidth: 46 })) })) } catch (error) { one.textContent = `图表没画出来：${error.message}` } })
+    if (window.echarts) go(); else { const script = make('script', { src: address('echarts') }); script.onload = go; document.head.append(script) }
+  }
+
+  // --- Drawings: at most four run, those one looks at ---------------------------------------------------------------------------
+  const frames = new Map(), wanted = new Map()
+  /** A file a drawing asked for by its own name. */
+  function given({ name, ...file }) { for (const [which, own] of wanted.get(name) ?? []) frames.get(which)?.contentWindow?.postMessage({ file: { name: own, ...file } }, '*'); wanted.delete(name) }
+  /** Asked now and then whether this page still runs: a drawing in an endless loop stops all of it. */
+  function ping(n) { post({ pong: n }) }
+  function wake() {
+    const near = [...items.values()].filter(item => item.kind === 'free').map(item => { const x = item.x * view.k + view.x, y = item.y * view.k + view.y, w = item.w * view.k, h = item.h * view.k; return { item, seen: x < innerWidth && y < innerHeight && x + w > 0 && y + h > 0 && w > 24, far: Math.hypot(x + w / 2 - innerWidth / 2, y + h / 2 - innerHeight / 2) - (item.id === chosen ? 1e6 : 0) } }).filter(one => one.seen).sort((a, b) => a.far - b.far).slice(0, 4).map(one => one.item.id)
+    for (const item of items.values()) {
+      if (item.kind !== 'free') continue
+      const box = shown.get(item.id), frame = box.querySelector('iframe')
+      if (near.includes(item.id) && !item.held) {
+        if (frame) continue
+        box.querySelector('.asleep')?.remove()
+        const made = make('iframe'); made.sandbox = 'allow-scripts'; made.setAttribute('allow', '')
+        const start = { data: item.data, state: item.saved, dark: matchMedia('(prefers-color-scheme: dark)').matches, color: (item.color ?? ['#3d6bff', '#15b8d4']).slice(0, 2), ms: 30000, fit: false }
+        const names = { ...item.files }
+        made.srcdoc = INSIDE.replace('__START__', () => JSON.stringify(start).replace(/</g, '\\u003c')) + item.free.replace(/\blinxiq:([\w.\-一-鿿]+)/g, (all, name) => names[name] ? address(names[name]) : ['three', 'd3', 'echarts', 'mermaid', 'rough', 'lottie'].includes(name) ? address(name) : all)
+        box.prepend(made); frames.set(item.id, made)
+      } else {
+        frame?.remove(); frames.delete(item.id)
+        if (box.querySelector('.asleep')?.classList.contains('held') === Boolean(item.held)) continue
+        box.querySelector('.asleep')?.remove()
+        const asleep = make('div', { className: `asleep${item.held ? ' held' : ''}`, textContent: item.held ? '上次它卡住了。' : '移近了再动' })
+        if (item.held) { const again = make('button', { textContent: '再试一次' }); again.onclick = event => { if (event.isTrusted && !off) { item.held = false; post({ do: 'wake', id: item.id }); wake() } }; asleep.append(again) }
+        box.prepend(asleep)
+      }
+    }
+  }
+  addEventListener('message', event => {
+    const [which, frame] = [...frames].find(([, frame]) => frame.contentWindow === event.source) ?? [], said = event.data, item = items.get(which)
+    if (!item || !said || typeof said !== 'object') return
+    if (typeof said.state === 'string' && said.state.length <= 65536) { item.saved = said.state; post({ op: 'change', id: which, part: { saved: said.state } }) }
+    if (typeof said.value === 'string' && said.value.length <= 65536 && !off && chosen === which && document.activeElement === frame) { try { post({ send: { value: JSON.parse(said.value), of: item.own, to: item.owner }, pressed: true }) } catch { /* not a value */ } }
+    if (typeof said.want === 'string') { const name = item.files?.[said.want]; if (!name) return frame.contentWindow.postMessage({ file: { name: said.want } }, '*'); wanted.set(name, [...(wanted.get(name) ?? []), [which, said.want]]); post({ want: name }) }
+  })
+
+  // --- The hand -------------------------------------------------------------------------------------------------------------
+  function pick(name) { if (name === 'picture') return part('file').click(); tool = name; document.body.classList.toggle('drawing', name !== 'move'); for (const one of part('tools').querySelectorAll('button')) one.classList.toggle('on', one.dataset.tool === name); room.style.cursor = { move: 'grab', pen: 'crosshair', ring: 'crosshair', text: 'text', rub: 'cell' }[name]; if (name !== 'move') choose() }
+  function choose(which) { if (chosen) shown.get(chosen)?.classList.remove('on'); chosen = which; if (which) shown.get(which)?.classList.add('on') }
+  const did = back => { undo.push(back); if (undo.length > 100) undo.shift() }
+  function add(item, again) { put(item); post({ op: 'add', item }); if (item.kind === 'ink' || item.kind === 'text') fresh.add(item.id); if (!again) did(() => remove(item.id, true)) }
+  function change(which, set, before) { const item = { ...items.get(which), ...set }; items.set(which, item); place(shown.get(which), item); post({ op: 'change', id: which, part: set }); if (before) did(() => change(which, before)) }
+  function remove(which, again) { const item = items.get(which); if (!item || item.kind === 'screen') return; gone(which); post({ op: 'remove', id: which }); if (!again && ['ink', 'text'].includes(item.kind)) did(() => add(item, true)) }
+  let hand
+  const over = event => event.target.closest?.('.item')?.dataset.id
+  function inkAt([x, y]) { const reach = 12 / view.k; return [...items.values()].reverse().find(item => item.kind === 'ink' && item.points.some(([px, py]) => Math.hypot(px + item.x - x, py + item.y - y) < reach + (item.width ?? 7) / 2))?.id }
+  room.addEventListener('pointerdown', event => {
+    if (off || past || event.target.closest('button, a, input, [contenteditable="true"]')) return
+    document.activeElement?.blur?.(); part('sheet').hidden = true
+    const [x, y] = at(event), panning = event.button === 1 || hand?.space || tool === 'move' && !over(event) && !inkAt([x, y])
+    if (event.button === 2) return
+    room.setPointerCapture(event.pointerId)
+    if (panning) { choose(); hand = { kind: 'pan', from: [event.clientX, event.clientY], view: { ...view }, space: hand?.space }; room.style.cursor = 'grabbing'; return }
+    if (tool === 'move') {
+      const which = over(event) ?? inkAt([x, y]), item = items.get(which), grip = event.target.classList?.contains('grip')
+      if (item.kind === 'screen') { choose(); hand = { kind: 'pan', from: [event.clientX, event.clientY], view: { ...view } }; return }
+      choose(which); wake()
+      hand = { kind: grip ? 'size' : 'drag', which, from: [x, y], was: { x: item.x, y: item.y, ...sizeOf(item) } }
+    } else if (tool === 'pen' || tool === 'ring') { hand = { kind: 'ink', item: { id: id(), kind: 'ink', x, y, points: [[0, 0, event.pressure || .5]], width: Math.max(2, 7 / Math.min(1.6, Math.max(.35, view.k))) } }; hand.box = make('div', { className: 'item' }); hand.box.style.left = `${x}px`; hand.box.style.top = `${y}px`; world.append(hand.box) }
+    else if (tool === 'rub') { hand = { kind: 'rub' }; const which = inkAt([x, y]) ?? over(event); if (which) remove(which) }
+    else if (tool === 'text') { event.preventDefault(); room.releasePointerCapture(event.pointerId); write({ id: id(), kind: 'text', x, y: y - 17, text: '', size: Math.round(24 / Math.min(1.5, Math.max(.4, view.k))) }) }
+  })
+  room.addEventListener('pointermove', event => {
+    if (!hand?.kind) return
+    const [x, y] = at(event)
+    if (hand.kind === 'pan') { view = { ...hand.view, x: hand.view.x + event.clientX - hand.from[0], y: hand.view.y + event.clientY - hand.from[1] }; look() }
+    else if (hand.kind === 'drag' || hand.kind === 'size') {
+      const dx = x - hand.from[0], dy = y - hand.from[1], item = items.get(hand.which), ratio = hand.was.h / hand.was.w
+      hand.set = hand.kind === 'drag' ? { x: hand.was.x + dx, y: hand.was.y + dy } : { w: Math.max(60, hand.was.w + dx), ...(item.kind === 'card' ? {} : { h: item.kind === 'image' ? Math.max(60, hand.was.w + dx) * ratio : Math.max(40, hand.was.h + dy) }) }
+      place(shown.get(hand.which), { ...item, ...hand.set })
+    } else if (hand.kind === 'ink') { for (const one of event.getCoalescedEvents?.().length ? event.getCoalescedEvents() : [event]) { const [px, py] = at(one); hand.item.points.push([Math.round((px - hand.item.x) * 10) / 10, Math.round((py - hand.item.y) * 10) / 10, Math.round((one.pressure || .5) * 100) / 100]) } hand.box.replaceChildren(inkOf(hand.item)) }
+    else if (hand.kind === 'rub') { const which = inkAt([x, y]); if (which) remove(which) }
+  })
+  for (const kind of ['pointerup', 'pointercancel']) room.addEventListener(kind, () => {
+    const had = hand; hand = had?.space ? { space: true } : undefined
+    if (had?.kind === 'pan') room.style.cursor = had.space || tool === 'move' ? 'grab' : 'crosshair'
+    if (had?.set) { const keys = Object.keys(had.set); change(had.which, Object.fromEntries(keys.map(key => [key, Math.round(had.set[key])])), Object.fromEntries(keys.map(key => [key, had.was[key]]))); wake() }
+    if (had?.kind === 'ink') {
+      had.box.remove()
+      const { item } = had, far = Math.max(...item.points.map(([x, y]) => Math.hypot(x, y)))
+      if (tool === 'ring' && far > 12) { // A ring around what the hand went round, whatever it drew.
+        const { x, y, w, h } = inkBox(item), points = []; for (let a = -2.1; a < 4.4; a += .2) points.push([w / 2 + (w / 2) * (1 + .02 * a) * Math.cos(a), h / 2 + (h / 2) * (1 + .02 * a) * Math.sin(a), .5]); Object.assign(item, { x, y, points })
+      }
+      if (far > 1.5) add(item)
+    }
+  })
+  function write(item) {
+    const had = items.has(item.id), before = item.text
+    if (!had) put(item)
+    const box = shown.get(item.id); box.contentEditable = 'true'; box.focus(); getSelection().selectAllChildren(box); getSelection().collapseToEnd()
+    box.onkeydown = event => { event.stopPropagation(); if (event.key === 'Escape' || event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); box.blur() } }
+    box.onblur = () => { box.onblur = null; box.contentEditable = 'false'; const text = box.innerText.replace(/\n$/, '').slice(0, 2000); if (!text.trim()) { had ? remove(item.id) : gone(item.id); return } const made = { ...item, text }; if (had) { items.set(item.id, made); post({ op: 'change', id: item.id, part: { text } }); fresh.add(item.id); did(() => { const back = { ...made, text: before }; put(back); post({ op: 'change', id: item.id, part: { text: before } }) }) } else { gone(item.id); add(made) } }
+  }
+  room.addEventListener('dblclick', event => { const item = items.get(over(event)); if (item?.kind === 'text' && tool === 'move' && !off) write(item) })
+
+  // --- Pictures ---------------------------------------------------------------------------------------------------------------
+  async function picture(file, [x, y]) {
+    if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) return tell('只能放图片')
+    if (file.size > 20 * 1024 * 1024) return tell('图片太大了，最大 20 MB')
+    const data = await new Promise(resolve => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.readAsDataURL(file) })
+    const size = await new Promise(resolve => { const one = new Image(); one.onload = () => resolve([one.naturalWidth, one.naturalHeight]); one.onerror = () => resolve([400, 300]); one.src = data }), k = Math.min(1, 520 / size[0], 520 / size[1])
+    post({ do: 'picture', type: file.type, name: file.name, data: data.slice(data.indexOf(',') + 1), x: Math.round(x - size[0] * k / 2), y: Math.round(y - size[1] * k / 2), w: Math.round(size[0] * k), h: Math.round(size[1] * k) })
+  }
+  const middle = () => at({ clientX: innerWidth / 2, clientY: innerHeight / 2 })
+  addEventListener('dragover', event => event.preventDefault()); addEventListener('drop', event => { event.preventDefault(); if (!off) for (const file of event.dataTransfer.files) void picture(file, at(event)) })
+  addEventListener('paste', event => { const files = [...event.clipboardData.files]; if (files.length) { event.preventDefault(); for (const file of files) void picture(file, middle()) } })
+  part('file').onchange = event => { for (const file of event.target.files) void picture(file, middle()); event.target.value = '' }
+
+  // --- Words to an Agent ----------------------------------------------------------------------------------------------------------
+  function say(given) { post({ send: given }) }
+  part('say').addEventListener('submit', event => {
+    event.preventDefault()
+    if (!event.isTrusted || off) return
+    const text = part('words').value.trim(), ink = [...fresh].filter(which => items.get(which)?.kind === 'ink'), own = [...fresh].map(which => items.get(which)).filter(Boolean)
+    if (!text && !own.length) return part('words').focus()
+    const boxes = own.map(item => item.kind === 'ink' ? inkBox(item) : sizeOf(item))
+    const x = Math.min(...boxes.map(b => b.x)), y = Math.min(...boxes.map(b => b.y)), region = boxes.length ? [x, y, Math.max(...boxes.map(b => b.x + b.w)) - x, Math.max(...boxes.map(b => b.y + b.h)) - y] : undefined
+    const written = own.filter(item => item.kind === 'text').map(item => item.text).join('；'), k = devicePixelRatio, pad = 60
+    // Where that is in this window, for the picture that goes along.
+    const left = region && Math.max(0, region[0] * view.k + view.x - pad), top = region && Math.max(0, region[1] * view.k + view.y - pad)
+    say({ text: [text, written && `画布上写着：${written}`].filter(Boolean).join('\n'), to: part('to').value, ink, region, ...(region ? { picture: [left * k, top * k, Math.min(innerWidth - left, region[2] * view.k + 2 * pad) * k, Math.min(innerHeight - top, region[3] * view.k + 2 * pad) * k] } : {}) })
+    sentTo = part('to').selectedOptions[0]?.textContent; part('words').value = ''
+  })
+  part('words').addEventListener('keydown', event => event.stopPropagation())
+  let quiet
+  function tell(text, ...buttons) { const note = part('note'); clearTimeout(quiet); note.replaceChildren(make('span', { textContent: text }), ...buttons.map(([name, run]) => { const one = make('button', { textContent: name }); one.onclick = () => { note.hidden = true; run?.() }; return one })); note.hidden = false; if (!buttons.length) quiet = setTimeout(() => { note.hidden = true }, 4000) }
+
+  // --- The sheets, the past ----------------------------------------------------------------------------------------------------
+  const sheet = (...inside) => { const box = part('sheet'); box.replaceChildren(...inside); box.hidden = false }
+  const row = (name, run, on) => { const one = make('button', { textContent: name, className: on ? 'on' : '' }); one.onclick = () => { part('sheet').hidden = true; run() }; return one }
+  let board
+  part('boards').onclick = () => {
+    if (!part('sheet').hidden) return part('sheet').hidden = true
+    const name = make('input', { placeholder: '新画布的名字，回车' }), other = make('input', { value: board.name, title: '改名，回车' })
+    name.onkeydown = event => { event.stopPropagation(); if (event.key === 'Enter' && !event.isComposing) { post({ do: 'new', name: name.value }); part('sheet').hidden = true } }
+    other.onkeydown = event => { event.stopPropagation(); if (event.key === 'Enter' && !event.isComposing) { post({ do: 'rename', name: other.value }); part('sheet').hidden = true } }
+    sheet(make('h4', { textContent: '画布' }), ...boards.map(one => row(one.name, () => post({ do: 'board', id: one.id }), one.id === board.id)), make('h4', { textContent: '新开一块' }), name, make('h4', { textContent: '这一块的名字' }), other, ...(boards.length > 1 ? [row('删掉这一块…', () => tell(`“${board.name}”上的东西会一起删掉，找不回来`, ['删掉', () => post({ do: 'drop' })], ['算了']))] : []))
+  }
+  part('lately').onclick = () => {
+    if (!part('sheet').hidden) return part('sheet').hidden = true
+    sheet(...(gadgets.length ? [make('h4', { textContent: '钉住的小工具' }), ...gadgets.map(name => row(name, () => post({ do: 'gadget', name })))] : []), make('h4', { textContent: recent.length ? '最近从屏幕上收掉的' : '最近没有收掉什么' }), ...recent.map(one => row(`${one.from}：${one.text || one.id}`, () => post({ do: 'restore', owner: one.owner, id: one.id }))))
+  }
+  part('save').onclick = () => sheet(row('存成图片', () => setTimeout(() => post({ do: 'export', kind: 'png' }), 60)), row('存成 PDF', () => setTimeout(() => post({ do: 'export', kind: 'pdf' }), 60)))
+  part('past').onclick = () => post({ do: 'back' })
+  let moving
+  part('slide').oninput = event => { clearTimeout(moving); moving = setTimeout(() => post({ do: 'back', n: Number(event.target.value) }), 40) }
+  part('branch').onclick = () => post({ do: 'branch' })
+  part('now').onclick = () => post({ do: 'back', n: Number(part('slide').max) })
+  function all(list) { const screen = items.get('screen'); for (const which of [...items.keys()]) gone(which); if (screen && !list.some(item => item.id === 'screen')) put(screen); for (const item of list) put(item) }
+  function back(given) {
+    if (!given) { past = undefined; document.body.classList.remove('past'); part('time').hidden = true; return }
+    all(given.items); part('slide').max = given.of; part('slide').value = given.n
+    const ended = given.n === given.of && past && !part('time').hidden && document.activeElement === part('now')
+    part('when').textContent = given.at ? `${new Date(given.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} · ${given.by === 'person' ? '你' : given.by}` : '还是空的'
+    past = !ended; document.body.classList.toggle('past', !ended); part('time').hidden = ended
+  }
+
+  // --- From linxiq ----------------------------------------------------------------------------------------------------------------
+  function show(line) {
+    const same = board?.id === line.board.id
+    board = line.board; boards = line.boards; recent = line.recent; gadgets = line.gadgets; undo = []; fresh = new Set(); back()
+    part('name').textContent = board.name; part('sheet').hidden = true
+    all(line.items)
+    const screen = items.get('screen')
+    if (board.view && Number.isFinite(board.view.k)) { view = board.view; look() } else if (!same || !screen) fit(screen ? sizeOf(screen) : { x: 0, y: 0, w: 1000, h: 640 }, .5)
+    pick(tool); post({ drawn: true }); setTimeout(() => part('words').focus(), 60)
+  }
+  function hear(message) {
+    if (message.item) put(message.item)
+    if (message.gone) gone(message.gone)
+    if (message.data) { const item = items.get(message.data.id); if (item) { item.data = message.data.data; frames.get(item.id)?.contentWindow?.postMessage({ data: item.data }, '*') } }
+    if (message.note) tell(message.note)
+    if ('back' in message) back(message.back)
+    if (message.board) { board = { ...board, ...message.board }; boards = message.boards; part('name').textContent = board.name }
+    if (message.people) {
+      const to = part('to'), before = to.value
+      to.replaceChildren(...message.people.map(one => make('option', { value: one.to, textContent: `交给 ${one.name}` })), ...message.agents.map(one => make('option', { value: `start:${one.agent}`, textContent: `让 ${one.name} 来做` })))
+      if (before) to.value = before
+      if (!to.options.length) to.append(make('option', { value: '', textContent: '先留着' }))
+      hear.agents = message.agents
+    }
+    if (message.sent) {
+      const { told, name = sentTo } = message.sent
+      if (told) { fresh.clear(); tell(`已经告诉 ${name}`) }
+      else tell(`${name ?? '它'} 现在不在，下次用灵栖时会看到`, ['先留着', () => fresh.clear()], ...(hear.agents ?? []).slice(0, 2).map(one => [`让 ${one.name} 来做`, () => { fresh.clear(); post({ do: 'start', agent: one.agent, name: one.name }) }]))
+    }
+  }
+  function deaf(yes) { off = yes; document.body.inert = yes }
+  for (const one of part('tools').querySelectorAll('button')) one.onclick = () => pick(one.dataset.tool)
+  part('zoom').onclick = () => { const screen = items.get('screen'); fit(screen ? sizeOf(screen) : { x: 0, y: 0, w: 1000, h: 640 }, .5) }
+  part('shut').onclick = event => { if (event.isTrusted && !off) post({ close: true }) }
+  addEventListener('keydown', event => {
+    if (off) return
+    const key = event.key.toLowerCase(), command = event.metaKey || event.ctrlKey
+    if (event.key === 'Escape') { if (!part('sheet').hidden) part('sheet').hidden = true; else if (!part('note').hidden) part('note').hidden = true; else if (past) post({ do: 'back', n: Number(part('slide').max) }); else post({ close: true }); return }
+    if (command && key === 'z') { event.preventDefault(); return undo.pop()?.() }
+    if (command && (key === '=' || key === '+')) { event.preventDefault(); return zoom(view.k * 1.25) }
+    if (command && key === '-') { event.preventDefault(); return zoom(view.k / 1.25) }
+    if (command && key === '0') { event.preventDefault(); return zoom(1) }
+    if (command) return
+    if (key === ' ') { event.preventDefault(); if (!hand) { hand = { space: true }; room.style.cursor = 'grab' } return }
+    if ((key === 'backspace' || key === 'delete') && chosen) return remove(chosen)
+    const wanted = { v: 'move', p: 'pen', o: 'ring', t: 'text', e: 'rub' }[key]
+    if (wanted) pick(wanted)
+  })
+  addEventListener('keyup', event => { if (event.key === ' ' && hand?.space) { if (!hand.kind) hand = undefined; else delete hand.space; pick(tool) } })
+  addEventListener('contextmenu', event => { if (!event.target.closest('input')) event.preventDefault() })
+  addEventListener('resize', look)
+  post({ up: true })
+</script>
+</body>
+</html>

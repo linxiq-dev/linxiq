@@ -35,6 +35,7 @@ impl Rect {
         let (x, y) = (self.x.min(other.x), self.y.min(other.y));
         Rect::new(x, y, self.right().max(other.right()) - x, self.bottom().max(other.bottom()) - y)
     }
+    fn apart_from(&self, other: &Rect) -> f64 { (self.x - other.x).hypot(self.y - other.y) }
     /// Moved (never resized) so that it lies inside `area` with `margin` to spare.
     pub fn inside(&self, area: &Rect, margin: f64) -> Rect {
         let fit = |at: f64, size: f64, from: f64, to: f64| at.min(to - margin - size).max(from + margin);
@@ -99,47 +100,150 @@ pub fn note(size: (f64, f64), target: Option<Rect>, keep: &[Rect], taken: &[Rect
         .min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, r)| r).unwrap_or_default()
 }
 
-/// A mark at `target`: the window to draw it in, and in that window's logical coordinates what is marked, the arrow from
-/// `tail` to `tip` (none for a circle) and the label's box (none without a label).
-#[derive(Debug, PartialEq)]
-pub struct Mark { pub window: Rect, pub scale: f64, pub target: Rect, pub arrow: Option<((f64, f64), (f64, f64))>, pub label: Option<Rect> }
+/// What is drawn at a place: around it, from it, over it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape { Circle, Point, Underline, Box, Step, Text, Replace, Spotlight, Cover, Link }
+impl Shape {
+    pub fn named(name: &str) -> Option<Shape> {
+        Some(match name {
+            "circle" => Shape::Circle, "point" => Shape::Point, "underline" => Shape::Underline, "box" => Shape::Box, "step" => Shape::Step, "text" => Shape::Text,
+            "replace" => Shape::Replace, "spotlight" => Shape::Spotlight, "cover" => Shape::Cover, "link" => Shape::Link, _ => return None,
+        })
+    }
+    /// Its words sit on a branch that grows out of the place.
+    fn branches(self) -> bool { !matches!(self, Shape::Text | Shape::Replace | Shape::Cover | Shape::Link) }
+}
+#[derive(Clone, Debug)]
+pub struct Mark { pub shape: Shape, pub at: Rect, pub to: Option<Rect>, pub label: String }
 
-const ARROW: f64 = 76.0;
-const LABEL: (f64, f64) = (240.0, 52.0);
+/// One mark as it is drawn, in the window's logical coordinates: the place, the branch (start, corner, end), the box of its words.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Drawn { pub at: Rect, pub to: Option<Rect>, pub branch: Option<[(f64, f64); 3]>, pub label: Option<Rect> }
+/// The window marks are drawn in, and each of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drawing { pub window: Rect, pub scale: f64, pub marks: Vec<Drawn> }
 
-/// The mark for `target`, on the side where it stays on the display and hides least of `taken` (the notes).
-pub fn mark(target: Rect, circle: bool, label: bool, taken: &[Rect], screens: &[Screen]) -> Mark {
-    let screen = screen_of(screens, &target).copied().unwrap_or(Screen { area: target.grown(400.0), scale: 1.0 });
+const WORDS: f64 = 280.0;
+/// The box a chip with `text` needs (look.css: 15 px, 5 and 13 px around): Chinese is as wide as high, the rest about half.
+fn words(text: &str) -> (f64, f64) {
+    let wide: f64 = text.chars().map(|c| if c as u32 >= 0x2e80 { 15.0 } else if c.is_ascii_uppercase() || matches!(c, 'm' | 'w' | '%' | '@') { 12.0 } else { 8.6 }).sum();
+    let lines = (wide / (WORDS - 30.0)).ceil().max(1.0);
+    (if lines > 1.0 { WORDS } else { wide.ceil() + 30.0 }, lines * 24.0 + 10.0)
+}
+
+/// Where `marks` are drawn, each with its words where they stay on the display and hide least of `taken` (the cards), of what
+/// is marked and of each other's words. All on one display: the one most of the first is on.
+pub fn marks(marks: &[Mark], taken: &[Rect], screens: &[Screen]) -> Option<Drawing> {
+    let first = marks.first()?;
+    let screen = screen_of(screens, &first.at).copied().unwrap_or(Screen { area: first.at.grown(400.0), scale: 1.0 });
     let (area, k) = (screen.area, screen.scale);
-    // What is seen of it; of something that fills the display, its edge is drawn just inside and the arrow goes to its middle.
-    let target = target.common(&area.grown(-12.0 * k)).unwrap_or(target);
-    let ring = target.grown(8.0 * k);
-    let (cx, cy) = target.center();
-    let target = if !circle && target.w + 2.0 * ARROW * k > area.w && target.h + 2.0 * ARROW * k > area.h { Rect::new(cx, cy, 0.0, 0.0).grown(6.0 * k) } else { target };
-    let (reach, lw, lh) = (if circle { 8.0 * k } else { ARROW * k }, LABEL.0 * k, LABEL.1 * k);
-    // Sides: below, above, right, left. (The arrow's tip, its tail, the label's middle.)
-    let sides = [(0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0)].map(|(dx, dy): (f64, f64)| {
-        let edge = |by: f64| (cx + dx * (target.w / 2.0 + by), cy + dy * (target.h / 2.0 + by));
-        let (tip, tail) = (edge(if circle { 8.0 * k } else { 4.0 * k }), edge(reach));
-        let middle = (tail.0 + dx * (lw / 2.0 + 4.0 * k), tail.1 + dy * (lh / 2.0 + 4.0 * k));
-        (tip, tail, Rect::new(middle.0 - lw / 2.0, middle.1 - lh / 2.0, lw, lh))
-    });
-    let (tip, tail, words) = *sides.iter().enumerate().min_by(|(i, a), (j, b)| {
-        let cost = |at: usize, (_, tail, words): &((f64, f64), (f64, f64), Rect)| {
-            let off = if area.holds(*tail) { 0.0 } else { 1e3 } + if label { 1.0 - area.shared(words) / (lw * lh) } else { 0.0 } * 10.0;
-            off + taken.iter().map(|o| o.shared(words) / (lw * lh)).sum::<f64>() * 5.0 + at as f64 * 0.1
-        };
-        cost(*i, a).total_cmp(&cost(*j, b))
-    }).map(|(_, side)| side).expect("four sides");
-    let words = label.then(|| words.inside(&area, 4.0 * k));
-    let mut window = ring;
-    if !circle { window = window.with(&Rect::new(tail.0.min(tip.0), tail.1.min(tip.1), (tail.0 - tip.0).abs(), (tail.1 - tip.1).abs())) }
-    if let Some(words) = &words { window = window.with(words) }
-    let window = window.grown(24.0 * k);
-    let window = Rect::new(window.x.floor(), window.y.floor(), window.w.ceil(), window.h.ceil());
+    // What is seen of each; something that fills the display is drawn just inside its edge.
+    let seen = |r: &Rect| r.common(&area.grown(-12.0 * k)).unwrap_or(*r);
+    let places: Vec<(Rect, Option<Rect>)> = marks.iter().map(|m| if matches!(m.shape, Shape::Cover | Shape::Replace) { (m.at, None) } else { (seen(&m.at), m.to.as_ref().map(seen)) }).collect();
+    let mut boxes: Vec<Rect> = Vec::new();
+    let mut drawn: Vec<Drawn> = Vec::new();
+    for (index, mark) in marks.iter().enumerate() {
+        let (at, to) = places[index];
+        let mut made = Drawn { at, to, ..Drawn::default() };
+        if let (Shape::Link, Some(to)) = (mark.shape, to) { made.branch = Some(between(&at, &to, k)) }
+        if !mark.label.is_empty() && !matches!(mark.shape, Shape::Replace | Shape::Cover) {
+            let (w, h) = { let (w, h) = words(&mark.label); (w * k, h * k) };
+            let others: Vec<Rect> = places.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, (r, _))| *r).collect();
+            let (branch, label) = choices(mark.shape, &at, made.branch, (w, h), &area, k).into_iter().enumerate().min_by(|(i, a), (j, b)| {
+                let cost = |order: usize, (branch, label): &(Option<[(f64, f64); 3]>, Rect)| {
+                    let own = w * h;
+                    let over = |list: &[Rect]| list.iter().map(|o| o.shared(label) / own).sum::<f64>();
+                    (1.0 - area.shared(label) / own) * 20.0 + if branch.is_some_and(|b| b.iter().any(|p| !area.grown(2.0).holds(*p))) { 8.0 } else { 0.0 }
+                        + over(&boxes) * 12.0 + over(taken) * 8.0 + over(&others) * 5.0 + if mark.shape == Shape::Text { 0.0 } else { at.shared(label) / own * 3.0 } + order as f64 * 0.1
+                };
+                cost(*i, a).total_cmp(&cost(*j, b))
+            }).map(|(_, choice)| choice)?;
+            let label = label.inside(&area, 4.0 * k);
+            boxes.push(label);
+            if mark.shape != Shape::Link { made.branch = branch }
+            made.label = Some(label);
+        }
+        drawn.push(made);
+    }
+    let mut window = if marks.iter().any(|m| m.shape == Shape::Spotlight) { area } else {
+        let mut all = drawn[0].at;
+        for d in &drawn {
+            for r in [Some(d.at), d.to, d.label].into_iter().flatten() { all = all.with(&r) }
+            for p in d.branch.into_iter().flatten() { all = all.with(&Rect::new(p.0, p.1, 0.0, 0.0)) }
+        }
+        all.grown(24.0 * k)
+    };
+    window = Rect::new(window.x.floor(), window.y.floor(), window.w.ceil(), window.h.ceil());
     let point = |(x, y): (f64, f64)| ((x - window.x) / k, (y - window.y) / k);
     let local = |r: &Rect| { let (x, y) = point((r.x, r.y)); Rect::new(x, y, r.w / k, r.h / k) };
-    Mark { window, scale: k, target: local(&target), arrow: (!circle).then(|| (point(tail), point(tip))), label: words.as_ref().map(local) }
+    let marks = drawn.iter().map(|d| Drawn { at: local(&d.at), to: d.to.as_ref().map(local), branch: d.branch.map(|b| b.map(point)), label: d.label.as_ref().map(local) }).collect();
+    Some(Drawing { window, scale: k, marks })
+}
+
+/// The ways the words of a mark can sit, the usual one first: on a branch down or up from the place, to the right or to the left.
+fn choices(shape: Shape, at: &Rect, link: Option<[(f64, f64); 3]>, (w, h): (f64, f64), area: &Rect, k: f64) -> Vec<(Option<[(f64, f64); 3]>, Rect)> {
+    let gap = 8.0 * k;
+    if let Some([from, corner, end]) = link {
+        // On the longer of the two lines.
+        let long = if (corner.0 - from.0).hypot(corner.1 - from.1) >= (end.0 - corner.0).hypot(end.1 - corner.1) { (from, corner) } else { (corner, end) };
+        let middle = ((long.0 .0 + long.1 .0) / 2.0, (long.0 .1 + long.1 .1) / 2.0);
+        return [(0.0, -1.0), (0.0, 1.0), (1.0, 0.0), (-1.0, 0.0)].map(|(dx, dy): (f64, f64)| (None, Rect::new(middle.0 - w / 2.0 + dx * (w / 2.0 + 12.0 * k), middle.1 - h / 2.0 + dy * (h / 2.0 + 12.0 * k), w, h))).into();
+    }
+    let (cx, cy) = at.center();
+    if !shape.branches() {
+        if at.w <= 1.0 { return vec![(None, Rect::new(cx - w / 2.0, cy - h / 2.0, w, h))] }
+        return vec![(None, Rect::new(at.x, at.bottom() + gap, w, h)), (None, Rect::new(at.x, at.y - gap - h, w, h)), (None, Rect::new(at.right() + gap, cy - h / 2.0, w, h)), (None, Rect::new(at.x - gap - w, cy - h / 2.0, w, h))];
+    }
+    // How far outside the place its line runs, and where the branch leaves it.
+    let edge = match shape { Shape::Circle => 10.0 * k, Shape::Box | Shape::Spotlight => 7.0 * k, Shape::Underline => 5.0 * k, _ => 0.0 };
+    // Something nearly as large as the display has its words inside it.
+    let filling = at.h + 2.0 * (h + 60.0 * k) > area.h && at.w + 2.0 * (w + 60.0 * k) > area.w;
+    let mut all = Vec::new();
+    for down in [true, false] {
+        for right in [true, false] {
+            let side = if right { 1.0 } else { -1.0 };
+            let x = match shape { Shape::Point | Shape::Step => cx, _ => cx + side * (at.w * 0.32).min(at.w / 2.0 - 4.0 * k).max(0.0) };
+            let y = if filling { cy } else if down { at.bottom() + edge } else { at.y - edge };
+            let corner = (x, if down { y + 12.0 * k + h + 12.0 * k } else { y - 30.0 * k });
+            let end = (x + side * (w + 26.0 * k), corner.1);
+            let label = Rect::new(if right { x + 18.0 * k } else { x - 18.0 * k - w }, corner.1 - 12.0 * k - h, w, h);
+            all.push((Some([(x, y), corner, end]), label));
+        }
+    }
+    all
+}
+
+/// The line from one place to another: straight where they lie side by side, else with one corner.
+fn between(a: &Rect, b: &Rect, k: f64) -> [(f64, f64); 3] {
+    let ((ax, ay), (bx, by)) = (a.center(), b.center());
+    let gap = 8.0 * k;
+    let (right, below) = (bx >= ax, by >= ay);
+    if a.y < b.bottom() && b.y < a.bottom() {
+        let y = (a.y.max(b.y) + a.bottom().min(b.bottom())) / 2.0;
+        let (from, to) = if right { (a.right() + gap, b.x - gap) } else { (a.x - gap, b.right() + gap) };
+        return [(from, y), ((from + to) / 2.0, y), (to, y)];
+    }
+    if a.x < b.right() && b.x < a.right() {
+        let x = (a.x.max(b.x) + a.right().min(b.right())) / 2.0;
+        let (from, to) = if below { (a.bottom() + gap, b.y - gap) } else { (a.y - gap, b.bottom() + gap) };
+        return [(x, from), (x, (from + to) / 2.0), (x, to)];
+    }
+    [(if right { a.right() + gap } else { a.x - gap }, ay), (bx, ay), (bx, if below { b.y - gap } else { b.bottom() + gap })]
+}
+
+/// A window of logical size `size` at one of nine spots of the display ((0, 0) top left … (1, 1) bottom right), moved off
+/// `taken` along that display's edge where there is room.
+pub fn spot(size: (f64, f64), (fx, fy): (f64, f64), taken: &[Rect], screen: &Screen) -> Rect {
+    let (area, k) = (screen.area.grown(-20.0 * screen.scale), screen.scale);
+    let (w, h) = ((size.0 * k).round().min(screen.area.w), (size.1 * k).round().min(screen.area.h));
+    let base = Rect::new((area.x + (area.w - w) * fx).round(), (area.y + (area.h - h) * fy).round(), w, h).inside(&screen.area, 0.0);
+    let gap = GAP * k;
+    let free = |r: &Rect| taken.iter().all(|o| o.grown(gap / 2.0).shared(r) == 0.0);
+    if free(&base) { return base }
+    let mut tries: Vec<Rect> = taken.iter().flat_map(|o| [Rect::new(base.x, o.bottom() + gap, w, h), Rect::new(base.x, o.y - gap - h, w, h), Rect::new(o.right() + gap, base.y, w, h), Rect::new(o.x - gap - w, base.y, w, h)])
+        .filter(|r| (screen.area.shared(r) - w * h).abs() < 1.0 && free(r)).collect();
+    tries.sort_by(|a, b| a.apart_from(&base).total_cmp(&b.apart_from(&base)));
+    tries.first().copied().unwrap_or(base)
 }
 
 /// The company window's remembered place, if enough of it is still on a display to take hold of it.
@@ -217,48 +321,91 @@ mod tests {
         assert_eq!(note(SIZE, None, &[], &[], &[]).w, 320.0);
     }
 
+    fn mark(shape: Shape, at: Rect, label: &str) -> Mark { Mark { shape, at, to: None, label: label.into() } }
+    fn on_screen(d: &Drawing, r: &Rect) -> Rect { Rect::new(r.x * d.scale + d.window.x, r.y * d.scale + d.window.y, r.w * d.scale, r.h * d.scale) }
+
     #[test]
-    fn a_mark_stays_on_the_display_and_the_arrow_ends_at_the_control() {
-        for (x, y) in [(10.0, 40.0), (1400.0, 40.0), (10.0, 880.0), (1400.0, 880.0), (700.0, 400.0)] {
-            let target = Rect::new(x, y, 90.0, 28.0);
-            let m = mark(target, false, true, &[], &[DESK]);
-            let (tail, tip) = m.arrow.unwrap();
-            let (tail, tip) = ((tail.0 + m.window.x, tail.1 + m.window.y), (tip.0 + m.window.x, tip.1 + m.window.y));
-            assert!(DESK.area.holds(tail), "{tail:?}");
-            assert!(target.grown(5.0).holds(tip) && !target.holds(tip), "{tip:?}");
-            let label = m.label.unwrap();
-            assert_eq!(Rect::new(label.x + m.window.x, label.y + m.window.y, label.w, label.h).shared(&target), 0.0);
+    fn the_words_of_a_mark_stay_on_the_display_and_off_what_is_marked() {
+        for shape in [Shape::Point, Shape::Circle, Shape::Box, Shape::Underline, Shape::Step, Shape::Text] {
+            for (x, y) in [(10.0, 40.0), (1400.0, 40.0), (10.0, 880.0), (1400.0, 880.0), (700.0, 400.0)] {
+                let target = Rect::new(x, y, 90.0, 28.0);
+                let d = marks(&[mark(shape, target, "改完从这里导出")], &[], &[DESK]).unwrap();
+                let label = on_screen(&d, &d.marks[0].label.unwrap());
+                assert!(on(&[DESK], &label), "{shape:?} {label:?}");
+                assert_eq!(label.shared(&target), 0.0, "{shape:?} {label:?}");
+                assert_eq!(d.marks[0].branch.is_some(), shape != Shape::Text);
+                if let Some(branch) = d.marks[0].branch { for (x, y) in branch { assert!(DESK.area.grown(3.0).holds((x + d.window.x, y + d.window.y)), "{shape:?} {target:?} {x} {y}") } }
+            }
         }
     }
 
     #[test]
-    fn a_mark_at_something_as_large_as_the_display_is_still_seen() {
-        for target in [DESK.area, Rect::new(-200.0, -100.0, 3000.0, 2000.0), Rect::new(0.0, 30.0, 1512.0, 300.0), Rect::new(0.0, 30.0, 300.0, 900.0), Rect::new(1480.0, 400.0, 400.0, 40.0)] {
-            let m = mark(target, false, true, &[], &[DESK]);
-            let (tail, tip) = m.arrow.unwrap();
-            for at in [tail, tip] { assert!(DESK.area.holds((at.0 + m.window.x, at.1 + m.window.y)), "{target:?} {at:?}") }
-            let ring = mark(target, true, false, &[], &[DESK]);
-            let drawn = Rect::new(ring.target.x + ring.window.x, ring.target.y + ring.window.y, ring.target.w, ring.target.h).grown(8.0);
-            assert_eq!(drawn.common(&DESK.area), Some(drawn), "{target:?}");
-        }
-    }
-
-    #[test]
-    fn a_mark_on_a_scaled_display_is_drawn_in_logical_units() {
-        let m = mark(Rect::new(3000.0, 1000.0, 200.0, 60.0), true, false, &[], &[DESK, SIDE]);
-        assert_eq!((m.scale, m.target.w, m.target.h), (2.0, 100.0, 30.0));
-        assert!(m.arrow.is_none() && m.label.is_none());
-    }
-
-    #[test]
-    fn a_mark_s_label_keeps_off_the_notes() {
+    fn the_branch_grows_out_of_the_place_and_the_words_sit_on_it() {
         let target = Rect::new(700.0, 400.0, 90.0, 28.0);
-        let below = mark(target, false, true, &[], &[DESK]);
-        let at = below.label.unwrap();
-        let taken = Rect::new(at.x + below.window.x, at.y + below.window.y, at.w, at.h);
-        let m = mark(target, false, true, &[taken], &[DESK]);
-        let at = m.label.unwrap();
-        assert_eq!(Rect::new(at.x + m.window.x, at.y + m.window.y, at.w, at.h).shared(&taken), 0.0);
+        let d = marks(&[mark(Shape::Point, target, "从这里导出")], &[], &[DESK]).unwrap();
+        let ([start, corner, end], label) = (d.marks[0].branch.unwrap(), d.marks[0].label.unwrap());
+        assert_eq!((start.0 + d.window.x, start.1 + d.window.y), (745.0, 428.0), "the middle of its lower edge");
+        assert_eq!((start.0, end.1), (corner.0, corner.1), "down, then across");
+        assert!(label.bottom() < corner.1 && label.x > start.0 && label.right() < end.0);
+    }
+
+    #[test]
+    fn something_as_large_as_the_display_is_still_marked_where_it_is_seen() {
+        for target in [DESK.area, Rect::new(-200.0, -100.0, 3000.0, 2000.0), Rect::new(0.0, 30.0, 1512.0, 300.0), Rect::new(0.0, 30.0, 300.0, 900.0), Rect::new(1480.0, 400.0, 400.0, 40.0)] {
+            for shape in [Shape::Point, Shape::Circle, Shape::Box] {
+                let d = marks(&[mark(shape, target, "这里")], &[], &[DESK]).unwrap();
+                assert!(on(&[DESK], &on_screen(&d, &d.marks[0].label.unwrap())), "{target:?}");
+                assert!(DESK.area.shared(&on_screen(&d, &d.marks[0].at)) > 0.0);
+                let start = d.marks[0].branch.unwrap()[0];
+                assert!(DESK.area.grown(3.0).holds((start.0 + d.window.x, start.1 + d.window.y)), "{target:?} {shape:?} {start:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn several_marks_share_a_window_and_their_words_keep_apart() {
+        let list: Vec<Mark> = (0..4).map(|i| mark(Shape::Step, Rect::new(300.0, 200.0 + 44.0 * i as f64, 120.0, 28.0), "先点这个，再看右边")).collect();
+        let card = Rect::new(500.0, 200.0, 320.0, 160.0);
+        let d = marks(&list, &[card], &[DESK]).unwrap();
+        let labels: Vec<Rect> = d.marks.iter().map(|m| on_screen(&d, &m.label.unwrap())).collect();
+        for (i, a) in labels.iter().enumerate() { for b in &labels[i + 1..] { assert_eq!(a.shared(b), 0.0, "{labels:?}") } }
+        assert!(d.window.w < 1000.0, "only as large as what is drawn");
+    }
+
+    #[test]
+    fn on_a_scaled_display_marks_are_drawn_in_logical_units() {
+        let d = marks(&[mark(Shape::Circle, Rect::new(3000.0, 1000.0, 200.0, 60.0), "")], &[], &[DESK, SIDE]).unwrap();
+        assert_eq!((d.scale, d.marks[0].at.w, d.marks[0].at.h), (2.0, 100.0, 30.0));
+        assert!(d.marks[0].branch.is_none() && d.marks[0].label.is_none());
+    }
+
+    #[test]
+    fn a_spotlight_takes_the_display_and_a_cover_all_of_its_place() {
+        let target = Rect::new(400.0, 300.0, 200.0, 40.0);
+        assert_eq!(marks(&[mark(Shape::Spotlight, target, "点这里")], &[], &[DESK]).unwrap().window, DESK.area);
+        let outside = Rect::new(-50.0, 10.0, 300.0, 100.0);
+        let d = marks(&[mark(Shape::Cover, outside, "")], &[], &[DESK]).unwrap();
+        assert_eq!(on_screen(&d, &d.marks[0].at), outside, "also what hangs over the display's edge");
+    }
+
+    #[test]
+    fn a_link_runs_straight_or_round_one_corner() {
+        let a = Rect::new(100.0, 100.0, 100.0, 40.0);
+        let link = |b: Rect| { let d = marks(&[Mark { shape: Shape::Link, at: a, to: Some(b), label: "改成这样".into() }], &[], &[DESK]).unwrap(); let label = d.marks[0].label.unwrap(); assert_eq!(on_screen(&d, &label).shared(&a), 0.0); d.marks[0].branch.unwrap().map(|(x, y)| (x + d.window.x, y + d.window.y)) };
+        assert_eq!(link(Rect::new(500.0, 110.0, 80.0, 40.0)).map(|p| p.1), [125.0; 3]);
+        assert_eq!(link(Rect::new(120.0, 500.0, 80.0, 40.0)).map(|p| p.0), [160.0; 3]);
+        assert_eq!(link(Rect::new(500.0, 500.0, 80.0, 40.0)), [(208.0, 120.0), (540.0, 120.0), (540.0, 492.0)]);
+    }
+
+    #[test]
+    fn a_spot_keeps_off_what_is_there() {
+        let first = spot((300.0, 200.0), (1.0, 1.0), &[], &DESK);
+        assert_eq!((first.right(), first.bottom()), (1492.0, 910.0));
+        let second = spot((300.0, 200.0), (1.0, 1.0), &[first], &DESK);
+        assert_eq!(second.shared(&first), 0.0);
+        assert!(on(&[DESK], &second));
+        assert_eq!(spot((5000.0, 5000.0), (0.5, 0.5), &[], &DESK), DESK.area);
+        assert_eq!(spot((300.0, 200.0), (0.0, 0.0), &[], &SIDE).w, 600.0);
     }
 
     #[test]

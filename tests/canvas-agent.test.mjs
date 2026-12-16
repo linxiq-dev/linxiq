@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict'
+import { createInterface } from 'node:readline'
+import { PassThrough } from 'node:stream'
+import test from 'node:test'
+import { serveLocalMcp } from '../products/linxiq-computer/local-mcp.js'
+import { LINK_CANVAS } from '../products/linxiq-computer/canvas.js'
+import { isThere, nearestFirst } from '../products/linxiq-computer/presence.js'
+
+const tool = (name, inputSchema = { type: 'object' }) => ({ name, description: name, inputSchema })
+function account(...computers) {
+  const calls = []
+  const controller = {
+    devices: async () => computers.map(({ name, tools = ['computer', 'canvas', 'note'] }) => ({ deviceId: `id-${name}`, name, platform: 'darwin', online: true, describe: { product: 'linxiq', appVersion: '1.0.0', connectors: [{ type: 'computer', tools }] } })),
+    tools: async id => ({ tools: (computers.find(one => `id-${one.name}` === id).tools ?? ['computer', 'canvas', 'note']).map(name => name === 'canvas' ? { name, ...LINK_CANVAS } : tool(name)) }),
+    resolve: async name => { const one = computers.find(one => one.name === name); if (!one) throw new Error(`no ${name}`); return { deviceId: `id-${name}`, name } },
+    canvas: async (id, { op }) => { assert.equal(op, 'here'); const one = computers.find(one => `id-${one.name}` === id); if (one.slow) return new Promise(() => {}); return { idle: one.idle, locked: one.locked === true } },
+    call: async (id, connector, name, args) => { calls.push([id.slice(3), name, args]); return { content: [{ type: 'text', text: JSON.stringify(Object.keys(args).length ? { id: args.id ?? 'new', ...(args.close ? { closed: true } : args.text || args.card ? { shown: true } : { waiting: true }) } : { onScreen: [] }) }] } },
+  }
+  return { controller, calls }
+}
+function agent(t, controller) {
+  const input = new PassThrough(), output = new PassThrough(), waiting = new Map()
+  createInterface({ input: output }).on('line', line => { const message = JSON.parse(line); waiting.get(message.id)?.(message.result ?? message.error); waiting.delete(message.id) })
+  const served = serveLocalMcp({ controller, version: 'test', input, output })
+  t.after(async () => { input.end(); await served; output.end() })
+  let next = 1
+  const request = (method, params = {}) => new Promise(resolve => { const id = next++; waiting.set(id, resolve); input.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') })
+  return { list: async () => (await request('tools/list')).tools, async draw(args) { const reply = await request('tools/call', { name: 'link_canvas', arguments: args }); const text = reply.content[0].text; return reply.isError ? { error: text } : JSON.parse(text) } }
+}
+
+test('one tool to draw with, its computer left out: it goes where the person is', async t => {
+  const { controller, calls } = account({ name: 'Tower', idle: 900_000 }, { name: 'Mac', idle: 2_000 }, { name: 'Laptop', idle: 5, locked: true })
+  const { list, draw } = agent(t, controller)
+  const tools = await list(), canvas = tools.find(one => one.name === 'link_canvas')
+  assert.equal(tools.some(one => ['link_note', 'show_card'].includes(one.name)), false)
+  assert.equal(canvas.inputSchema.required, undefined); assert.ok(canvas.inputSchema.properties.device && canvas.inputSchema.properties.free)
+  const { list: _, ...shown } = await draw({ id: 'done', text: '好了。' })
+  assert.deepEqual(shown, { id: 'done', device: 'Mac', shown: true })
+  // What is asked of it later goes where it is.
+  await draw({ id: 'done', wait: 0 }); await draw({ id: 'done', close: true })
+  assert.deepEqual(calls.map(([name, , args]) => [name, args.id, args.close ?? false]), [['Mac', 'done', false], ['Mac', 'done', false], ['Mac', 'done', true]])
+  assert.equal((await draw({ device: 'Tower', text: '在那边' })).device, 'Tower')
+  assert.match((await draw({ draw: '圈 “标题” x' })).error, /device is required/)
+  assert.match((await draw({ device: 'Tower', draw: '圈 “标题” x' })).device, /Tower/)
+  assert.deepEqual(Object.keys(await draw({})), ['Mac', 'Tower', 'Laptop'])
+})
+
+test('the same matter moves with the person and is on one computer; one that does not answer is not waited for', async t => {
+  const tower = { name: 'Tower', idle: 900_000 }, mac = { name: 'Mac', idle: 2_000 }
+  const { controller, calls } = account(tower, mac, { name: 'Old', slow: true })
+  const { draw } = agent(t, controller)
+  await draw({ id: 'a', text: '一' })
+  Object.assign(tower, { idle: 1 }); Object.assign(mac, { idle: 600_000 })
+  assert.equal((await draw({ id: 'a', text: '二' })).device, 'Tower')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.deepEqual(calls.at(-1).slice(0, 1).concat(calls.at(-1)[2].close), ['Mac', true])
+})
+
+test('what was drawn before this conversation is looked for on each computer; an answer found on the way is not asked for twice', async t => {
+  const { controller, calls } = account({ name: 'Mac', idle: 1 }, { name: 'Tower', idle: 900_000 })
+  controller.call = async (id, connector, name, args) => { calls.push([id.slice(3), args]); return { content: [{ type: 'text', text: JSON.stringify(id === 'id-Tower' ? { id: args.id, ...(args.close ? { closed: true } : { answer: args.id === 'done' ? { button: '好' } : { waiting: true } }) } : { id: args.id, unknown: true }) }] } }
+  const { draw } = agent(t, controller)
+  const found = await draw({ id: 'done', wait: 5 })
+  assert.deepEqual([found.device, found.answer], ['Tower', { button: '好' }]); assert.equal(calls.length, 2)
+  assert.equal((await draw({ id: 'old', close: true })).closed, true); assert.deepEqual(calls.at(-1), ['Tower', { id: 'old', close: true }])
+})
+
+test('a computer with an older linxiq gets what it can show', async t => {
+  const { controller, calls } = account({ name: 'Old', idle: 1, tools: ['computer', 'note'] })
+  const { draw } = agent(t, controller)
+  await draw({ text: '好了。', buttons: ['行'] })
+  await draw({ device: 'Old', text: '看这里', draw: ['圈 “标题” 大一号'] })
+  assert.deepEqual(calls.map(([, name]) => name), ['note', 'note'])
+  assert.deepEqual(calls[1][2].point, { name: '标题', shape: 'circle', label: '大一号' })
+  assert.match((await draw({ device: 'Old', free: '<p>x</p>' })).error, /older linxiq.*free/)
+})
+
+test('where the person is', () => {
+  const seen = [{ name: 'a', idle: 5, locked: true }, { name: 'b', idle: 60_000, locked: false }, { name: 'c', idle: 1_000, locked: false }]
+  assert.deepEqual(nearestFirst(seen).map(one => one.name), ['c', 'b', 'a'])
+  assert.deepEqual([isThere({ idle: 1, locked: false }), isThere({ idle: 1, locked: true }), isThere({ idle: 1e9, locked: false }), isThere(undefined)], [true, false, false, false])
+})

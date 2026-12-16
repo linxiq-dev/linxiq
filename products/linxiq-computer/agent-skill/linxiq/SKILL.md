@@ -7,7 +7,7 @@ description: Operate the user's computers and browsers through linxiq (灵栖) �
 
 linxiq connects you to the computers of the user's linxiq account: the desktop (windows, keyboard and mouse), a
 terminal, files, and every browser that has the linxiq extension, with the person's own sign-ins. It is reached
-through the MCP server `linxiq` (tools `link_*`, `show_card`). The computer you run on is one of them too.
+through the MCP server `linxiq` (tools `link_*`). The computer you run on is one of them too.
 
 ## Start
 
@@ -60,8 +60,7 @@ explains the event boundary.
 | A command, a script, logs | `link_command` | Only when the owner switched commands on for that computer: in linxiq's window there, 设置 → 本机接入 → 允许终端; on Linux, which has no window or tray, the person runs `linxiq control switches '{"exec":true}'` in its terminal (`sudo linxiq-host control switches …` on a server). |
 | Files | `link_files` | Copy one from this computer to that one or back by path (`send`, `fetch`): never pass a file's contents through yourself. Also list, stat, read, write, mkdir. A switch of its own, beside the one for commands: 允许远程读写文件 (`files` on Linux). |
 | Publish an app you run there as an https address | `link_services` | `publish {name, url: http://127.0.0.1:<port>}` (an MCP server that speaks only stdio: `{name, command}`); only the account opens it. Device `"here"` is the computer you run on: a cloud sandbox or Linux server without linxiq is added and started for you (do not install linxiq there yourself). Sharing it, or a LAN address, is the person's. |
-| Tell the person something, ask a choice | `link_note` | A short note beside the window they look at; one sentence is enough. See "Notes" below. |
-| Show a whole form or a task panel | `show_card` | Task cards on the target's screen (`catalog: true` first). |
+| Show the person something, ask a choice, mark a place in their app, draw | `link_canvas` | On their screen: a sentence, a card, strokes on what is there, or anything a web page can draw. See "Drawing on the person's screen" below. |
 | See the screen live | `link_preview` | Before a desktop session: a read-only window, or a link you open in your own browser panel or give the user. |
 
 Prefer the cheapest surface that works: command or files, then the browser, then the desktop.
@@ -71,26 +70,48 @@ When the connection breaks under a call, linxiq asks again by itself where that 
 call only if its effect is not there — a form submitted twice is worse than one more look. "Nothing was sent" means just
 that: try again.
 
-## Notes: telling the person at the computer
+## Drawing on the person's screen
 
-`link_note {device, text}` puts a short note (便签) beside the window the person is looking at. Use it for three things:
+The whole screen is a canvas. `link_canvas` puts things on it, beside and over the apps the person works in, without a
+frame and without taking their keyboard. Leave `device` out and it goes to the computer they are at now; give it when
+you mean a window there (`near`, `draw`, `steps`).
 
-- **Work is finished**: what is done and where it is. `{"text": "第 3 期成片好了，在“成片”文件夹里。"}`
-- **You need a choice** to go on: `{"id": "cover", "text": "两张封面都画好了，用哪张？", "buttons": ["第一张", "第二张"], "wait": 300}`
-- **Something went wrong** that they should know now: what, and what you need from them.
+**By yourself, unasked,** use it for four things only: work is finished (what, and where it is); you need a choice to go
+on; something went wrong they should know now; you show them how or where to do something. Do the first every time you
+finish something they were waiting for: they may not be looking at your conversation. Not for progress, greetings or
+what you are about to do. **When they ask you to show, draw, explain or compare something**, draw it: anything goes.
 
-Not for progress, greetings or what you are about to do: a note that did not need them makes them stop reading notes.
-Plain words, one to three short sentences; the likeliest answer is the first button. The same matter keeps its `id`, so
-the note changes instead of a second one appearing. `close: true` takes back one that no longer matters. `point` shows
-where you mean: `{"text": "点这个就能导出。", "point": "导出"}`.
+Pick the shortest way that does it:
 
-A note stays until the person answers or closes it, also after you are gone; the answer waits for you (`{"id": "cover",
-"wait": 0}`, and your next call there mentions it). No answer is not a yes: never go on with what you asked about.
-Leave to pay, publish or delete, and anything with a password, still goes the way linxiq has for it, not through a note.
+- **A sentence**: `{"id": "cover", "text": "两张封面都画好了，用哪张？", "buttons": ["第一张", "第二张"], "wait": 300}`
+- **Strokes on their app**: `{"device": "MacBook", "near": "封面.fig", "draw": ["圈 “标题” 标题再大一号", "指 “导出” 改完从这里导出"]}` —
+  圈 point out, 指 point, 划 underline, 框 box, 号 step 1, 2, 3, 写 write, 换 put your words over theirs (a foreign
+  interface in Chinese), 亮 light one place, 遮 cover, 连 from “A” 到 “B”. Name controls as they read there; `@x,y,width,height` of your
+  latest screenshot of that window for what has no name. They follow the window.
+- **A card**: Markdown with tables, ` ```图表 ` charts, ` ```进度 `, boxes to tick `[ ] 顺手把第四集也改了`:
+  `{"card": "## 标题越小，点的人越少\n| 期数 | 点击率 |\n|---|---|\n| 第三集 | 3.9% |", "buttons": ["照这样改", "先不动"]}`
+- **Anything**: `free`, HTML drawn on the bare screen: a 3D model, a moving explanation, a comparison to drag, a small
+  tool, a game. `{"free": "<canvas id=c></canvas><script src=\"linxiq:three\"></script><script>…</script>", "size": [320, 340], "at": "右下"}`.
+  Transparent where you draw nothing; big type, few words, the colours `var(--ink)`, `var(--button)`, `var(--from)`.
+  There is no network in it: libraries are `linxiq:three`, `d3`, `echarts`, `mermaid`, `rough`, `lottie`, pictures and films come through `assets`.
+- **A lesson**: `{"device": …, "steps": [{"on": "文件", "say": "先点文件"}, {"on": "导出", "say": "再点导出"}], "wait": 600}`
+
+**Look before you hand in.** A drawing comes back with a picture of itself and its script errors: look at it, fix what is
+cut off, unreadable or ugly, send it again under the same `id`. The same matter always keeps its `id`; `{"id", "data"}`
+changes only the data; `{"id", "close": true}` takes it back when it no longer matters. Take your strokes back when the step is done.
+
+A card stays until the person answers or closes it, also after you are gone. The answer comes with `wait`, with
+`{"id", "wait"}` later, or with your next call. No answer is not a yes: never go on with what you asked about. The
+person can also unfold the canvas (Ctrl+Alt+C, on a Mac Control+Option+C), draw on it and speak to you: you hear it
+with your next call, or `{"id": "person", "wait": 600}` waits for it. What belongs to a project goes on its canvas:
+`"at": {"board": "清珩第三集"}`.
+
+Leave to pay, publish or delete, and anything with a password, still goes the way linxiq has for it, never through this.
+All arguments: [link_canvas](reference/tools.md#link_canvas).
 
 ## linxiq's own windows and pages
 
-The tray, the device window, notes, confirmation dialogs and the linxiq site's `/app` pages are the person's: `link_computer`
+The tray, the device window, what is drawn on the screen, confirmation dialogs and the linxiq site's `/app` pages are the person's: `link_computer`
 and `link_browser` refuse them (`LINXIQ_OWN_UI`). Ask your user to do what needs them.
 
 ## Agent browsers

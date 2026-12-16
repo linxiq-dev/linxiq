@@ -1,6 +1,6 @@
 //! The local HUD cursor has its own message queue. Raw input updates the latest position and
 //! only the small, click-through sprite is moved, independently of the HUD/WebView2 refresh.
-use super::{debug, graphics::{opacity, GraphicsRuntime, Surface, ICE}, hud_input, wake, wide,
+use super::{debug, graphics::{opacity, GraphicsRuntime, Surface}, hud_input, wake, wide,
     RAW_MOUSE, WDA_EXCLUDEFROMCAPTURE};
 use std::ptr::{null, null_mut};
 use std::sync::{atomic::{AtomicUsize, Ordering}, Mutex};
@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::{LibraryLoader::GetModuleHandleW, Threading::*};
 use windows_sys::Win32::UI::{Input::*, WindowsAndMessaging::*};
+/// The person's own pointer, in their colour, while the mouse belongs to remote input.
+const PERSON: u32 = 0xffff8a3d;
 
 const FRAME: Duration = Duration::from_millis(8);
 const CONTEXT_CHANGED: u32 = WM_APP + 1;
@@ -151,9 +153,9 @@ impl Sprite {
             let Some(mut surface) = Surface::new(size, size, scale) else { return; };
             surface.clear();
             let center = size as f32 / scale / 2.0;
-            surface.arc((center, center), 6.3, 0.0, 360.0, opacity(ICE, 60), 4.2);
+            surface.arc((center, center), 6.3, 0.0, 360.0, opacity(PERSON, 60), 4.2);
             surface.arc((center, center), 6.3, 0.0, 360.0, 0xff071c29, 3.2);
-            surface.arc((center, center), 6.3, 0.0, 360.0, ICE, 1.7);
+            surface.arc((center, center), 6.3, 0.0, 360.0, PERSON, 1.7);
             if !surface.present(hwnd, x, y, 255) { return; }
             self.image = Some((scale, size));
         }

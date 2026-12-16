@@ -4,7 +4,7 @@
  *
  *   control pipe   JSON lines { id, method, params } → { id, result } | { id, error }:
  *                  status · pause { paused } · disconnect · unblock · switches { exec, files, lockAfterRemote, secureDesktop: false }
- *                  · hud { theme: jarvis | minimal, motion }
+ *                  · hud { motion, dot } · canvas { board | clear | close | owner, refuse }
  *                  interrupt · handback · terminate                       (the HUD's buttons)
  *                  inputLock { version, waitMs } · inputLockAck { version }   (input-lock.js)
  *                  peers · view { deviceId, control? } · views   other computers (viewer.js)
@@ -46,16 +46,9 @@ const errorCode = error => ({ ...(typeof error?.code === 'string' || Number.isSa
   // Why a sign-in is gone (agent-auth.js).
   ...(typeof error?.signIn === 'string' ? { signIn: error.signIn } : {}) })
 
+/** A call that shows on the desktop: it ends an earlier 结束远控. */
 function opensDesktopHud(call) {
-  const args = call.arguments ?? {}
-  if (call.name === 'computer') return args.action !== 'control'
-  if (call.name !== 'show_card') return false
-  if (args.tree !== undefined || args.treePatch !== undefined || args.component !== undefined) return true
-  let card = args.card
-  if (typeof card === 'string') {
-    try { card = JSON.parse(card) } catch { return false }
-  }
-  return card?.format === 'linxiq.task-ui' && (card.tree !== undefined || card.treePatch !== undefined)
+  return call.name === 'computer' && (call.arguments ?? {}).action !== 'control'
 }
 
 export function controlPath(home) {
@@ -64,9 +57,9 @@ export function controlPath(home) {
     : join(home, 'control.sock')
 }
 
-/** The HUD's look from the settings: Jarvis unless the owner chose the minimal one; still unless they turned motion on. */
+/** What shows on the screen: still unless the owner turned motion on; the canvas's dot in the corner unless they took it away. */
 export function hudLook(settings) {
-  return { theme: settings.hud?.theme === 'minimal' ? 'minimal' : 'jarvis', motion: settings.hud?.motion === true }
+  return { motion: settings.hud?.motion === true, dot: settings.hud?.dot !== false }
 }
 
 export class OwnerControl {
@@ -149,8 +142,8 @@ export class OwnerControl {
     let ok = false
     try { const reply = await run(); ok = !reply?.message?.error && reply?.message?.result?.isError !== true; return reply }
     finally {
-      // A copy is hundreds of pieces (computer/file-parts.js): one line a minute for each file is kept, and what failed.
-      const part = call.name === 'files' && ['put', 'get'].includes(call.arguments?.action) ? call.arguments : undefined
+      // A copy is hundreds of pieces (computer/file-parts.js), a screen watched from another computer two pictures a second: one line a minute for each file is kept, and what failed.
+      const part = call.name === 'files' && ['put', 'get'].includes(call.arguments?.action) || call.arguments?.action === 'watch' ? call.arguments : undefined
       const piece = part && `${peer.deviceId} ${part.action} ${part.path}`
       if (!piece || !ok || started - (this.pieces.get(piece) ?? 0) > PIECE_LINE_MS) {
         if (piece) { this.pieces.delete(piece); this.pieces.set(piece, started); if (this.pieces.size > 200) this.pieces.delete(this.pieces.keys().next().value) }
@@ -183,10 +176,10 @@ export class OwnerControl {
     })
     const screen = this.screens?.status('local', 'desktop')
     return {
-      taskCount:this.taskCount?.()??0, version: this.version, name: this.settings.name, machineId: this.settings.machineId, server: this.settings.server, account: host?.account,
+      version: this.version, name: this.settings.name, machineId: this.settings.machineId, server: this.settings.server, account: host?.account,
       ...(this.updates ? { update: this.updates.status() } : {}),
       ...(this.pet ? { pet: this.pet.status() } : {}),
-      ...(this.notes?.count() ? { notes: this.notes.count() } : {}),
+      ...(this.canvas ? { canvas: { count: this.canvas.count(), drawn: this.canvas.drawn(), ...this.canvasLook?.() } } : {}),
       // For the tray: 开一家公司, or the companies there are. Absent where this computer shows none.
       ...(this.companies ? { companies: this.companies.count() ?? null } : {}),
       ...(this.deviceContinuity?.() ? { deviceContinuity: this.deviceContinuity() } : {}),
@@ -272,13 +265,7 @@ export class OwnerControl {
       // The tray reads the macOS permissions (it runs as linxiq) and sends them with its reads.
       if (params.permissions) this.problems?.report(params.permissions)
       await this.waitForHudEnd(params.hudEndVersion, params.waitMs)
-      return { ...this.status(), hudCard: this.hudCards?.hudState(), taskCards:this.hudCards?.taskStates?.()??[] }
-    }
-    if (method === 'hudCard') return this.hudCards?.hudEvent(params) ?? { accepted: false }
-    if (method === 'hudPage') {
-      if (typeof __LINXIQ_HUD_PAGE__ === 'string') return __LINXIQ_HUD_PAGE__
-      const { buildHudPage } = await import('./hud/build.mjs')
-      return buildHudPage()
+      return this.status()
     }
     // Self-update (update.js createAutoUpdate): check the Remote server's hosting now; installs when nobody operates.
     if (method === 'checkUpdate') return this.updates ? this.updates.check() : { state: 'unsupported' }
@@ -472,11 +459,17 @@ export class OwnerControl {
       if (!this.pet) throw new Error('The desktop pet is not available')
       return this.pet.control(params ?? {})
     }
-    // The tray's 关掉全部便签 (notes.js): as if the person closed each one, so no answer comes from here.
-    if (method === 'closeNotes') {
-      const closed = this.notes?.closeAll() ?? { closed: 0 }
-      this.audit({ at: new Date().toISOString(), event: 'notes-closed', ...closed })
-      return closed
+    // The tray's canvas menu (canvas.js): take everything down, as if the person closed each, so no answer comes from here;
+    // Esc: strokes and drawings only; open: the canvas unfolds; who may draw here.
+    if (method === 'canvas') {
+      if (!this.canvas) throw new Error('The canvas is not available')
+      if (params.clear === true) return { closed: this.canvas.clear() }
+      if (params.close === true) {
+        const closed = this.canvas.closeAll()
+        this.audit({ at: new Date().toISOString(), event: 'canvas-closed', ...closed })
+        return closed
+      }
+      return this.canvasAction?.(params) ?? {}
     }
     // The AI companies' window (company/window.js), from the tray. It only comes up: what is done in it, the person does there.
     if (method === 'companyWindow') {
@@ -493,12 +486,11 @@ export class OwnerControl {
     // The account's other computers, opened from this one (viewer.js): peers · view { deviceId, control? } · views · window { kind }.
     if (this.desktop && Object.hasOwn(this.desktop, method)) return this.desktop[method](params)
     if (method === 'unblock') { this.blocked.clear(); this.audit({ at: new Date().toISOString(), event: 'unblocked-by-owner' }); return this.status() }
-    // The on-screen prompt while this computer is operated (the tray's HUD, Windows): the Jarvis look or a minimal
-    // one, and whether it moves (looping effects, the edges' breathing).
+    // What shows on the screen while this computer is operated (the tray's HUD): whether its dot turns; and the canvas's
+    // dot in the corner while it is not.
     if (method === 'hud') {
       const hud = { ...hudLook(this.settings) }
-      if (params.theme === 'jarvis' || params.theme === 'minimal') hud.theme = params.theme
-      if (typeof params.motion === 'boolean') hud.motion = params.motion
+      for (const key of ['motion', 'dot']) if (typeof params[key] === 'boolean') hud[key] = params[key]
       this.settings.hud = hud
       this.writeSettings(this.settings)
       return this.status()

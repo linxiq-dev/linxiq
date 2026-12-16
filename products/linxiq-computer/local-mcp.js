@@ -19,9 +19,8 @@ import { isAbsolute, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { MCP_PROTOCOL_VERSION } from './mcp.js'
 import { callAgentTool, describeAgentTool } from './agent-decision.js'
-import { SHOW_CARD as cardDefinition } from './cards.js'
-import { treeArguments } from './task-tree.js'
-import { jarvisComponentSchema, validateJarvisComponent } from './jarvis-cards.js'
+import { LINK_CANVAS } from './canvas.js'
+import { nearestFirst } from './presence.js'
 import { randomUUID } from 'node:crypto'
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { agentFromClient } from './agent-names.js'
@@ -81,10 +80,12 @@ const EVENT_KEPT_MS = 60 * 60_000
 /** link_services' device for the computer the Agent itself runs on. */
 const HERE = new Set(['here', '本机', 'this computer'])
 /** Built-in routes still work while the device list is unavailable. */
-const CONNECTOR_OF = { computer: 'computer', command: 'computer', files: 'computer', services: 'computer', browser: 'browser', show_card: 'computer', note: 'computer' }
-/** show_card keeps DSH's name and target form ("screen:<device>"), so an Agent writes it the same everywhere. */
-const SHOW_CARD = 'show_card'
+const CONNECTOR_OF = { computer: 'computer', command: 'computer', files: 'computer', services: 'computer', browser: 'browser', canvas: 'computer', note: 'computer' }
 const PREFIX = 'link_'
+/** The canvas: its device may be left out (the computer the person is at). */
+const CANVAS = `${PREFIX}canvas`
+/** How long a computer may take to say whether the person is there. */
+const THERE_MS = 1_500
 /**
  * The browser tool before any browser of the account has described it (only Agent browsers, none running yet): enough
  * to call it, which starts the browser; its full description comes with the next list.
@@ -209,7 +210,7 @@ const PLUGIN_EVENTS_TOOL = {
     additionalProperties: false,
   },
 }
-const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'devices', 'assist', 'browser_profiles', 'conventions', 'preview', 'feedback', 'plugin_events', 'company', 'online'])
+const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'show_card', 'devices', 'assist', 'browser_profiles', 'conventions', 'preview', 'feedback', 'plugin_events', 'company', 'online'])
 const ASSIST_TOOL = {
   name: ASSIST,
   description: [
@@ -370,7 +371,7 @@ function writeCatalog(file, catalog) {
   } catch {}
 }
 
-export function serveLocalMcp({ controller, version, preview, jev, caller, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, offerTask, masterName, masterId, authorizeDevice, input = process.stdin, output = process.stdout }) {
+export function serveLocalMcp({ controller, version, preview, jev, caller, openJevSettings = jev ? () => jev.store() : undefined, offerHelp, masterName, masterId, authorizeDevice, input = process.stdin, output = process.stdout }) {
   const write = message => output.write(JSON.stringify(message) + '\n')
   const cacheFile = controller.home ? join(controller.home, 'mcp-catalog.json') : null
   let catalog = cacheFile ? readCatalog(cacheFile) : { at: 0, devices: [], tools: new Map() }, sent = null, inflight = null, lastLookup = 0, lastError = null, lookups = 0, listing = null
@@ -605,11 +606,6 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const offered = results.get(device.name)?.find(same)?.offered ?? null
       lists.push({ device, connector, route, offered })
       if (isPlugin(route)) continue
-      if (connector.type === 'computer') {
-        device.hudCards = offered
-          ? device.platform === 'win32' && offered.some(tool => tool.name === SHOW_CARD && tool.inputSchema?.properties?.component)
-          : known.get(device.deviceId)?.hudCards
-      }
       if (!offered) {
         // Its tools as last seen, when the device does not answer the list now.
         for (const [name, entry] of catalog.tools) {
@@ -662,7 +658,6 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   function listTools() {
     // Consent and host connector discovery can race on a cold start. The local
     // declaration stays discoverable. Calls still check the selected host and grant.
-    const card = catalog.tools.get(SHOW_CARD) ?? {tool: cardDefinition, devices: []}
     return [
       { name: `${PREFIX}devices`, description: 'List the devices of the linxiq account and the connectors each offers: computer on a linxiq computer, and browser on each of its browsers with the linxiq extension, named <computer>/<browser> (example-pc/Edge). Pass a device name to the other link_* tools.', inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Look again now instead of using the list from the last 30 seconds.' }, email: { type: 'string', description: 'Only while this Agent is not signed in: the email of the person\'s linxiq account. The link to allow the sign-in is mailed there, and they allow it from their mailbox.' } }, additionalProperties: false } },
       ...(controller.assist ? [ASSIST_TOOL] : []),
@@ -677,14 +672,13 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       ...(controller.pluginEvents ? [PLUGIN_EVENTS_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
         inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' } }, required: ['device'], additionalProperties: false } }] : []),
-      ...[card].map(({ tool, devices }) => ({
-        name: SHOW_CARD,
-        description: `On a linxiq computer (${devices.join(', ') || 'use link_devices to choose a target'}): ${tool.description}`,
-        inputSchema: { ...tool.inputSchema, properties: { target: { type: 'string', description: `"screen:<device>"${devices.length ? `: ${devices.map(d => `screen:${d}`).join(', ')}` : ''}` }, ...(tool.inputSchema?.properties ?? {}), component: jarvisComponentSchema, ...treeArguments, ...TASK_CONTEXT }, required: ['target', ...(tool.inputSchema?.required ?? [])] },
+      ...[catalog.tools.get('canvas') ?? { tool: LINK_CANVAS, devices: [...new Set(catalog.tools.get('note')?.devices ?? [])] }].map(({ tool, devices }) => ({
+        name: CANVAS, description: tool.description,
+        inputSchema: { ...tool.inputSchema, properties: { device: { type: 'string', description: `The computer${devices.length ? `: ${devices.join(', ')}` : ''}. Leave it out for the one the person is at; needed with near, draw, steps and a place in a window, which are on that computer.` }, ...tool.inputSchema.properties, ...TASK_CONTEXT } },
       })),
       // link_services also for the computer the Agent runs on (device "here"), even where no computer offers it yet.
       ...[...catalog.tools, ...(controller.here && !catalog.tools.has('services') ? [['services', { tool: SERVICES_TOOL, devices: [] }]] : [])]
-        .filter(([name]) => name !== SHOW_CARD).map(([name, entry]) => {
+        .filter(([name]) => !['canvas', 'note', 'show_card'].includes(name)).map(([name, entry]) => {
         const { devices } = entry
         const tool = name === 'files' ? withCopies(entry.tool) : describeAgentTool(entry.tool, { jev: jevOn() })
         const here = name === 'services' && controller.here
@@ -733,6 +727,79 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       throw new Error(`No browser "${name}" is connected now (link_devices lists the browsers as <computer>/<browser>)`)
     }
     return controller.resolve(name)
+  }
+
+  /** What this Agent drew, by its id: the computer it is on. */
+  const drawnOn = new Map()
+  const oneText = (value, isError = false) => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }], ...(isError ? { isError: true } : {}) })
+  /** The account's computers that can show something, the one the person is at first. */
+  async function canvasComputers(signal) {
+    const { devices } = await discover().catch(() => catalog)
+    const able = devices.filter(device => !device.browser && device.online !== false && device.describe?.connectors?.some(connector => connector.tools?.some(tool => tool === 'canvas' || tool === 'note')))
+    if (able.length < 2 || !controller.canvas) return able
+    const seen = await Promise.all(able.map(device => Promise.race([controller.canvas(device.deviceId, { op: 'here' }, signal), new Promise((_, reject) => setTimeout(() => reject(new Error('slow')), THERE_MS).unref?.())])
+      .then(({ idle, locked }) => ({ device, idle, locked }), () => ({ device, idle: 1e13, locked: true }))))
+    return nearestFirst(seen).map(one => one.device)
+  }
+  /** A link_canvas call: which computer it goes to, as which tool of that computer (one with an older linxiq has notes only). */
+  async function canvasPlace(given, signal) {
+    const { device, ...rest } = given, known = typeof rest.id === 'string' ? drawnOn.get(rest.id) : undefined
+    const shows = ['text', 'card', 'free', 'draw', 'steps', 'live', 'gadget'].some(key => rest[key] !== undefined)
+    const inWindow = rest.near !== undefined || rest.draw !== undefined || rest.steps !== undefined || typeof rest.at === 'object' && rest.at !== null && rest.at.board === undefined
+    let name = typeof device === 'string' && device ? device : undefined
+    if (!name && !shows && rest.id === undefined) {
+      // Everything of this Agent's, wherever it is.
+      const all = {}
+      for (const one of await canvasComputers(signal)) if (one.describe.connectors.some(connector => connector.tools?.includes('canvas'))) {
+        const reply = await callTool(CANVAS, { device: one.name }, signal).catch(error => oneText(error.message, true))
+        try { all[one.name] = JSON.parse(reply.content[0].text) } catch { all[one.name] = reply.content[0].text }
+      }
+      return { reply: oneText(all) }
+    }
+    if (!name) name = !shows || inWindow ? known : undefined
+    if (!name && !shows && rest.id !== 'person') {
+      // Drawn before this conversation began: the computer that knows it.
+      for (const one of await canvasComputers(signal)) {
+        const reply = await callTool(CANVAS, { device: one.name, id: rest.id }, signal).catch(() => undefined)
+        let value
+        try { value = JSON.parse(reply.content[0].text) } catch { continue }
+        if (value.unknown === true) continue
+        drawnOn.set(rest.id, name = one.name)
+        // An answer is handed out once: this was it.
+        if (value.answer && value.answer.waiting !== true && rest.close !== true && rest.data === undefined) return { reply }
+        break
+      }
+    }
+    if (!name && inWindow) return { reply: oneText('device is required: near, draw, steps and a place in a window are on one computer (link_devices lists them)', true) }
+    if (!name) {
+      const [best] = await canvasComputers(signal)
+      if (!best && !known) return { reply: oneText('No online computer of the account can show this now.', true) }
+      name = best?.name ?? known
+    }
+    const target = await resolveDevice(name)
+    if (target.browser) return { reply: oneText('device is a computer, not a browser: what is drawn goes on its screen', true) }
+    const tools = catalog.devices.find(row => row.deviceId === target.deviceId && !row.browser)?.describe?.connectors?.flatMap(connector => connector.tools ?? []) ?? []
+    const old = tools.includes('note') && !tools.includes('canvas')
+    if (old) {
+      const { text, buttons, ask, near, id, wait, close, draw, ...more } = rest, beyond = Object.keys(more).filter(key => more[key] !== undefined && !Object.hasOwn(TASK_CONTEXT, key))
+      const point = draw !== undefined ? /^\s*(?:圈|指|circle|point)\s*[“"]([^”"]+)[”"]\s*(.*)$/.exec(Array.isArray(draw) ? draw.length === 1 ? draw[0] : '' : draw) : undefined
+      if (beyond.length || draw !== undefined && !point) return { reply: oneText(`${target.name ?? name} has an older linxiq, which shows text with buttons and one mark (圈 or 指 “a control's name”) only: update it there for ${[...beyond, ...(draw !== undefined ? ['draw'] : [])].join(', ')}.`, true) }
+      const context = Object.fromEntries(Object.keys(TASK_CONTEXT).filter(key => rest[key] !== undefined).map(key => [key, rest[key]]))
+      return { toolName: 'note', args: { device: name, ...context, ...Object.fromEntries(Object.entries({ text, buttons, ask, near, id, wait, close }).filter(([, value]) => value !== undefined)), ...(point ? { point: { name: point[1], shape: /^\s*(?:圈|circle)/.test(Array.isArray(draw) ? draw[0] : draw) ? 'circle' : 'arrow', ...(point[2] ? { label: point[2].slice(0, 40) } : {}) } } : {}) }, done: async () => {} }
+    }
+    return { toolName: 'canvas', args: { ...rest, device: name }, async done(content, failed) {
+      const first = content[0]
+      if (failed || first?.type !== 'text') return
+      let value
+      try { value = JSON.parse(first.text) } catch { return }
+      if (value.id && (value.shown || value.drawn || value.waitingForPlace)) {
+        // One matter is on one computer: it moved with the person.
+        if (known && known !== target.name && shows) void callTool(CANVAS, { device: known, id: value.id, close: true }, new AbortController().signal).catch(() => {})
+        drawnOn.delete(value.id); drawnOn.set(value.id, target.name ?? name)
+        if (drawnOn.size > 200) drawnOn.delete(drawnOn.keys().next().value)
+      }
+      first.text = JSON.stringify({ ...(value.id ? { id: value.id } : {}), device: target.name ?? name, ...value })
+    } }
   }
 
   // What each browser session of this Agent did and is on (by device, browser and session): its site, for the pace the
@@ -1228,17 +1295,13 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         : lines.length ? `Agent browsers on ${computer.name}:\n${lines.join('\n')}` : `${computer.name} has no Agent browser yet (create makes one).`
       return { content: [{ type: 'text', text }] }
     }
-    if (name === SHOW_CARD) {
-      const { target, component, ...rest } = args
-      if (typeof target !== 'string' || !target.startsWith('screen:') || target.length <= 7) return { content: [{ type: 'text', text: 'target is "screen:<device>", a linxiq computer of the account (link_devices lists them)' }], isError: true }
-      if (component !== undefined) {
-        if (rest.card !== undefined || rest.patch !== undefined || rest.close === true) throw new Error('component 不能与 card、patch 或 close 同时使用')
-        validateJarvisComponent(component)
-        rest.component = component
-      }
-      args = { ...rest, device: target.slice(7) }
-    } else if (!name.startsWith(PREFIX)) throw new Error(`Unknown tool ${name}`)
-    const toolName = name === SHOW_CARD ? SHOW_CARD : name.slice(PREFIX.length)
+    if (!name.startsWith(PREFIX)) throw new Error(`Unknown tool ${name}`)
+    let toolName = name.slice(PREFIX.length), drawn
+    if (name === CANVAS) {
+      drawn = await canvasPlace(args, signal)
+      if (drawn.reply) return drawn.reply
+      ;({ toolName, args } = drawn)
+    }
     let entry = (await discover().catch(() => catalog)).tools.get(toolName)
     if (!entry) entry = (await discover(true).catch(() => catalog)).tools.get(toolName)
     // A known tool goes ahead without the list (it may be unavailable for a moment); the device answers for itself.
@@ -1272,12 +1335,6 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     if (Boolean(target.browser) !== (entry.connector === 'browser')) throw new Error(`${target.name ?? device} does not offer ${toolName}.`)
     // A tool the device does not offer (commands and files are off until its owner switches them on there).
     const known = target.browser ? target : catalog.devices.find(row => row.deviceId === target.deviceId && !row.browser)
-    if (toolName === SHOW_CARD && (rest.tree || rest.treePatch || rest.catalog || rest.inspect) && known?.describe && known.describe.taskUiVersion !== 1) {
-      throw Error('目标设备尚未开放任务组件树，请更新客户端或使用已注册的旧卡片')
-    }
-    if (toolName === SHOW_CARD && rest.component && (known?.hudCards === false || target.browser)) {
-      throw new Error(`${target.name ?? device} 不支持原生 HUD 卡片，需要安装支持该组件的 Windows 客户端`)
-    }
     const offered = known?.describe?.connectors?.flatMap(connector => connector.tools ?? [])
     if (offered?.length && !offered.includes(toolName)) {
       const key = { command: 'exec', files: 'files' }[toolName]
@@ -1334,7 +1391,6 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         return await copyFile(rest, { target, call, signal, progress })
       }
       // Notify the master before waiting: the person there may answer this very call.
-      const waitForTask = toolName === SHOW_CARD && (rest.tree !== undefined || rest.treePatch !== undefined) && rest.wait > 0
       // A browser: the pace the site memory wants (when the call names none); what it did, for link_flows draft.
       let stateBefore
       if (toolName === 'browser' && target.browser) {
@@ -1344,7 +1400,6 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         const known = typeof rest.session === 'string' ? sessions.get(`${target.deviceId}/${target.browser}/${rest.session}`) : undefined
         stateBefore = { refs: new Map(known?.refs ?? []) }
       }
-      const input = waitForTask ? { ...rest, wait: 0 } : rest
       const helpWatch = new AbortController()
       if (target.browser && controller.browserEvents && offerHelp &&
         (rest.action === 'handoff' || rest.action === 'flow' && rest.flow?.steps?.some(step => step.action === 'person'))) {
@@ -1363,11 +1418,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         })().catch(() => {})
       }
       let result
-      try { result = await callAgentTool({ toolName, args: input, target, invoke, openJevSettings, signal }) }
+      try { result = await callAgentTool({ toolName, args: rest, target, invoke, openJevSettings, signal }) }
       finally { helpWatch.abort() }
       if (stateBefore && !result.isError) { try { afterBrowserCall(target, rest, result, stateBefore) } catch { /* the answer goes back as it is */ } }
       operation?.finish(signal.aborted ? 'cancelled' : result.isError ? 'failed' : 'returned')
       const content = compactResult(result.content)
+      if (drawn) await drawn.done(content, result.isError === true)
       if (stateBefore && !result.isError && operator.task && ['open', 'click', 'navigate', 'reload'].includes(rest.action)) {
         const current = sessions.get(`${target.deviceId}/${target.browser}/${rest.session}`)
         if (current?.host) {
@@ -1381,20 +1437,6 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         }
       }
       if (target.hereNote) { content.unshift({ type: 'text', text: target.hereNote }); delete target.hereNote }
-      const taskView=result._meta?.['linxiq.com/task-view']
-      if(!result.isError&&taskView){
-        try {
-          const shown=await offerTask?.(target,taskView,operator.session)
-          if(shown?.url)content.push({type:'text',text:'主控任务工作区（只读链接）：'+shown.url})
-          else content.push({type:'text',text:'主控工作区暂未连接；可用同一 id 的 inspect 或 wait 跟进。'})
-        }catch{content.push({type:'text',text:'目标已接收，主控工作区暂不可用。更新主控客户端后用 inspect 重新同步。'})}
-      }
-      if (waitForTask && !result.isError) {
-        const publication=JSON.parse(content[0].text)
-        const response=await invoke({id:publication.id,wait:rest.wait,after:rest.after??publication.seq,...(rest.waitFor?{waitFor:rest.waitFor}:{})})
-        if(response.isError)return response
-        content[0]={type:'text',text:JSON.stringify({...publication,...JSON.parse(response.content[0].text)})}
-      }
       const invitation = result._meta?.['linxiq.com/handoff']
       if (!result.isError && helping && invitation) {
         let surface

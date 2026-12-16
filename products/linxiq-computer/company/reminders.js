@@ -3,14 +3,14 @@
  *
  *   createReminders   at the company: looks at which of the person's computers somebody is, has the note put up there; when
  *                     they are at none, the Server sends its notice too (an email, a push: never with what it is about)
- *   createCompanyNotes   at the computer: the note itself (notes.js), and what its buttons do: an answer goes to the
+ *   createCompanyNotes   at the computer: the note itself (a card, canvas.js), and what its buttons do: an answer goes to the
  *                     company like one from its pages, and what has to be signed is signed only when all of it fits on the note
  */
 import { randomUUID } from 'node:crypto'
-import { noteOf } from '../notes.js'
+import { noteOf } from '../canvas.js'
+import { isThere, nearestFirst } from '../presence.js'
+export { HERE_MS } from '../presence.js'
 
-/** Somebody touched the computer within this time and it is not locked: they are there. */
-export const HERE_MS = 3 * 60_000
 /** What the Server answers where no reminder goes out, however often it is asked. */
 const ENOUGH = ['COMPANY_NOTICE_LIMIT', 'COMPANY_USER_NOT_FOUND']
 const KINDS = { question: 'ask', accept: 'accept', approval: 'approve' }
@@ -26,8 +26,7 @@ export function createReminders({ company, notice, computers, log = () => {} }) 
   const shown = new Map()
   async function put(given) {
     const all = await computers(), seen = await Promise.all(all.map(computer => computer.ask({ op: 'here', company: company.id }).then(({ idle, locked, notes }) => ({ computer, idle, locked, notes }), () => undefined)))
-    const able = seen.filter(one => one?.notes).sort((a, b) => Number(a.locked) - Number(b.locked) || a.idle - b.idle)
-    const there = able[0] && !able[0].locked && able[0].idle < HERE_MS
+    const able = nearestFirst(seen.filter(one => one?.notes)), there = isThere(able[0])
     // Where they were last, also when they are not there now: it is on the screen when they come back.
     if (!able[0]) return false
     const { computer } = able[0], { id, turn, kind, level, title, text, card, task, count } = given
@@ -54,12 +53,12 @@ export function createReminders({ company, notice, computers, log = () => {} }) 
 }
 
 const OPEN = '打开看看', YES = { accept: '通过', approval: '同意' }, MOST = 400, BUTTON = 24
-/** Whether a note shows this text letter for letter (notes.js takes out what nobody sees). */
+/** Whether a note shows this text letter for letter (canvas.js takes out what nobody sees). */
 const fits = text => { try { return noteOf({ text }).text === text } catch { return false } }
 const cut = (text, most) => [...text].length <= most ? text : `${[...text].slice(0, most - 1).join('')}…`
 
 /**
- * @param {{ notes: ReturnType<typeof import('../notes.js').createNotes>, request: (company: string, request: object) => Promise<any>,
+ * @param {{ notes: ReturnType<typeof import('../canvas.js').createCanvas>, request: (company: string, request: object) => Promise<any>,
  *   sign: (company: string, look: object) => Promise<object>, open: (company: string, where: string) => unknown, busy?: () => boolean, waitMs?: number, log?: (line: string) => void }} options
  *   request, sign: as the person, from linxiq's own window; busy: the company's window is up, where most of it is being
  *   dealt with already: a note for it waits a moment and comes only if it still has to
@@ -105,7 +104,7 @@ export function createCompanyNotes({ notes, request, sign, open, busy = () => fa
       }
     }
     const show = ({ text, buttons, ask }) => notes.put({ id: key, from: name, text, ...(buttons ? { buttons } : {}), ...(ask ? { ask } : {}), urgent: note.level === 'blocking', heard })
-    // A question that speaks of a password has no line to type into (notes.js): it is answered in the window.
+    // A question that speaks of a password has no line to type into (canvas.js): it is answered in the window.
     try { mine.take = show(look) } catch { look.heard = window; mine.take = show({ text: look.text, buttons: [OPEN] }) }
   }
 

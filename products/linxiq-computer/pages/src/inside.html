@@ -1,0 +1,130 @@
+<meta charset="utf-8"><style>
+:root { --from: #3d6bff; --to: #15b8d4 }
+/*LOOK*/
+</style><script>
+(() => {
+  // In every frame that shows what an Agent drew, before the Agent's own lines: what it can use (linxiq.…), where it can be
+  // pressed, and what keeps it from running for ever.
+  const start = __START__, up = parent, send = message => up.postMessage(message, '*')
+  for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport']) delete window[name]
+  const root = document.documentElement
+  const paint = dark => { const c = start.color; root.style.setProperty('--from', c[0]); root.style.setProperty('--to', c[1]); root.dataset.dark = dark }
+  paint(start.dark)
+  const changed = new Set(), fed = new Set(), wanted = new Map()
+  let data = start.data, dark = start.dark, state
+  try { state = start.state === undefined ? undefined : JSON.parse(start.state) } catch { /* not kept */ }
+  const safely = (fn, ...args) => { try { fn(...args) } catch (error) { problem(error) } }
+  window.linxiq = Object.freeze({
+    answer: value => send({ value: JSON.stringify(value ?? null) }),
+    onData(fn) { fed.add(fn); if (data !== undefined) safely(fn, data) },
+    onChange(fn) { changed.add(fn) },
+    /** One of the assets as a Blob: a model, a data file, whatever is read and not shown. */
+    file: name => new Promise((resolve, reject) => { const all = wanted.get(name) ?? []; all.push([resolve, reject]); wanted.set(name, all); send({ want: String(name) }) }),
+    save(value) { state = value; send({ state: JSON.stringify(value ?? null) }) },
+    load: () => state,
+    get data() { return data },
+    get dark() { return dark },
+    get size() { return { width: innerWidth, height: innerHeight } },
+    color: Object.freeze([...start.color]),
+  })
+
+  // --- Problems go back to the Agent -------------------------------------------------------------------------------------
+  const LINES = __LINES__
+  const problem = (error, line) => send({ error: `${line > LINES ? `第 ${line - LINES} 行：` : ''}${error?.message ?? error}` })
+  addEventListener('error', event => {
+    if (event.target === window) return problem(event.message, event.lineno)
+    send({ missing: String(event.target?.src || event.target?.href || '') })
+    problem(`没有取到 ${event.target?.src || event.target?.href || event.target?.tagName}（这里不能联网：图片和视频写进 assets，再用 linxiq:名字）`)
+  }, true)
+  addEventListener('unhandledrejection', event => problem(event.reason))
+  addEventListener('securitypolicyviolation', event => problem(`不能联网：${event.blockedURI}（图片和视频写进 assets，再用 linxiq:名字）`))
+  const complain = console.error.bind(console)
+  console.error = (...said) => { problem(said.map(String).join(' ')); complain(...said) }
+
+  // --- It moves for a while, then stands still ---------------------------------------------------------------------------
+  // Frames, fast timers, CSS animations and videos that started by themselves stop together; a timer that ticks five times a
+  // second or less goes on (a clock costs nothing). The person's press or new data sets it going again.
+  const FAST = 200, native = { frame: requestAnimationFrame.bind(window), interval: setInterval.bind(window), clear: clearInterval.bind(window), timeout: setTimeout.bind(window) }
+  let running = true, until, held = [], late = [], paused = [], moved = false
+  const loops = new Map(), chosen = new WeakSet()
+  window.requestAnimationFrame = fn => { moved = true; return running ? native.frame(fn) : -held.push(fn) }
+  window.setInterval = (fn, ms, ...rest) => {
+    if (typeof fn !== 'function' || !(ms < FAST)) return native.interval(fn, ms, ...rest)
+    const loop = { fn: () => fn(...rest), ms }, id = native.interval(loop.fn, ms)
+    if (!running) native.clear(id)
+    loop.now = id; loops.set(id, loop); moved = true
+    return id
+  }
+  window.clearInterval = id => { native.clear(loops.get(id)?.now ?? id); loops.delete(id) }
+  window.setTimeout = (fn, ms = 0, ...rest) => typeof fn !== 'function' ? native.timeout(fn, ms) : native.timeout(() => { if (running || !(ms < FAST)) fn(...rest); else late.push(() => fn(...rest)) }, ms)
+  document.addEventListener('play', event => { if (navigator.userActivation?.isActive) chosen.add(event.target); else if (!running) event.target.pause() }, true)
+  function rest() {
+    if (!running) return
+    running = false
+    for (const loop of loops.values()) native.clear(loop.now)
+    paused = [...(document.getAnimations?.() ?? []).filter(one => one.playState === 'running'), ...[...document.querySelectorAll('video,audio')].filter(one => !one.paused && !chosen.has(one))]
+    for (const one of paused) one.pause()
+    send({ still: true, moved: moved || paused.length > 0 })
+  }
+  function go(ms = start.ms) {
+    clearTimeout(until)
+    if (ms > 0) until = native.timeout(rest, ms)
+    if (running) return
+    running = true
+    for (const loop of loops.values()) loop.now = native.interval(loop.fn, loop.ms)
+    for (const one of paused) safely(() => one.play()?.catch?.(() => {}))
+    const frames = held, waiting = late; held = []; late = []; paused = []
+    for (const fn of frames) native.frame(fn)
+    for (const fn of waiting) native.timeout(fn, 0)
+    send({ still: false })
+  }
+  for (const kind of ['pointerdown', 'wheel', 'keydown', 'input']) addEventListener(kind, () => go(), { capture: true, passive: true })
+
+  // --- Where it can be pressed ---------------------------------------------------------------------------------------------
+  const PRESS = '[data-hit],button,input,a[href],select,textarea,summary,label,video[controls],audio[controls],[contenteditable]', KEYS = '[data-keys],input,textarea,[contenteditable]'
+  let last = ''
+  function tell() {
+    const list = []
+    for (const one of document.querySelectorAll(PRESS)) {
+      if (list.length >= 200) break
+      const r = one.getBoundingClientRect(), x = Math.max(r.left, 0), y = Math.max(r.top, 0), w = Math.min(r.right, innerWidth) - x, h = Math.min(r.bottom, innerHeight) - y
+      if (w > 1 && h > 1 && one.checkVisibility?.() !== false) list.push([Math.round(x), Math.round(y), Math.round(w), Math.round(h)])
+    }
+    const keys = Boolean(document.querySelector(KEYS)), now = JSON.stringify([list, keys])
+    if (now !== last) { last = now; send({ hits: list, keys }) }
+  }
+  let told = 0
+  const soon = () => { if (!told) told = native.timeout(() => { told = 0; tell() }, 60) }
+  function fit() {
+    if (!start.fit || !document.body) return
+    const style = root.style; style.width = 'max-content'; style.maxWidth = '860px'
+    const w = Math.ceil(Math.max(root.getBoundingClientRect().width, document.body.scrollWidth)); style.width = `${w}px`
+    const h = Math.ceil(document.body.scrollHeight); style.width = style.maxWidth = ''
+    send({ fit: [Math.max(w, 24), Math.max(h, 24)] })
+  }
+  addEventListener('load', () => {
+    new MutationObserver(soon).observe(root, { subtree: true, childList: true, attributes: true })
+    new ResizeObserver(soon).observe(root)
+    for (const kind of ['scroll', 'transitionend', 'animationend']) addEventListener(kind, soon, true)
+    native.interval(() => { if (running) tell() }, 500)
+    fit(); tell(); go()
+    // Not after a frame: a window that is not shown yet gets none.
+    native.timeout(() => send({ loaded: true }), 20)
+  })
+  addEventListener('resize', () => { for (const fn of changed) safely(fn); soon() })
+  addEventListener('message', event => {
+    if (event.source !== up || !event.data) return
+    const said = event.data
+    if ('ping' in said) send({ pong: said.ping })
+    if ('stop' in said) said.stop ? rest() : go()
+    if ('refused' in said) problem('linxiq.answer 只在用户刚点过或输入过之后有效；平时记东西用 linxiq.save')
+    if ('file' in said) {
+      const { name, type, data: text } = said.file, all = wanted.get(name) ?? []; wanted.delete(name)
+      const blob = text === undefined ? undefined : new Blob([Uint8Array.from(atob(text), c => c.charCodeAt(0))], { type })
+      for (const [resolve, reject] of all) blob ? resolve(blob) : reject(new Error(`没有 ${name}：写进 assets 才取得到，最大 30 MB`))
+    }
+    if ('dark' in said) { dark = said.dark; paint(dark); for (const fn of changed) safely(fn) }
+    if ('data' in said) { data = said.data; go(); for (const fn of fed) safely(fn, data); fit() }
+  })
+})()
+</script>
