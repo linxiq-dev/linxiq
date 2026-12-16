@@ -61,6 +61,12 @@ const TOOLS_TIMEOUT_MS = 6_000
 const LOOKUP_BUDGET_MS = 1_500
 /** Never ask the Server for the device list more often than this, even when asked to refresh (it rate-limits). */
 const LOOKUP_GAP_MS = 5_000
+/** Resources (or templates) listed of one plugin, at most. */
+const MAX_LISTED = 5_000
+/** How long a computer waits for plugin events to be confirmed before it gives them out again: the Agent's next call may take a while. */
+const EVENT_LEASE_MS = 120_000
+/** A computer keeps an event this long (event-router.js): after that there is nothing left to confirm. */
+const EVENT_KEPT_MS = 60 * 60_000
 /** link_services' device for the computer the Agent itself runs on. */
 const HERE = new Set(['here', '本机', 'this computer'])
 /** Built-in routes still work while the device list is unavailable. */
@@ -177,7 +183,7 @@ const ASSIST = 'link_assist'
 const PLUGIN_EVENTS = `${PREFIX}plugin_events`
 const PLUGIN_EVENTS_TOOL = {
   name: PLUGIN_EVENTS,
-  description: 'Receive and acknowledge routed real-time plugin events (such as WeChat new messages and unread alerts) from a linxiq computer over the encrypted peer channel — works both locally and remotely without accessing local files. action="poll" (default) waits up to wait_ms (0–25000 ms) for the first event and drains up to limit (1–20) queued events with auto_ack=true by default. action="ack" confirms delivery_ids polled with auto_ack=false.',
+  description: 'Receive and acknowledge routed real-time plugin events (such as WeChat new messages and unread alerts) from a linxiq computer over the encrypted peer channel — works both locally and remotely without accessing local files. action="poll" (default) waits up to wait_ms (0–25000 ms) for the first event and drains up to limit (1–20) queued events. They are confirmed to the computer by your next linxiq call after the answer (auto_ack=true, the default); events of an answer you never got come again, with the same deliveryId. action="ack" confirms delivery_ids at once, and is the only way with auto_ack=false.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -185,7 +191,7 @@ const PLUGIN_EVENTS_TOOL = {
       action: { type: 'string', enum: ['poll', 'ack'], description: 'poll (default): wait for and drain queued events; ack: manually confirm delivery_ids' },
       wait_ms: { type: 'integer', minimum: 0, maximum: 25_000, description: 'For poll: long-poll wait in milliseconds for the first event (default 20000; 0 returns immediately)' },
       limit: { type: 'integer', minimum: 1, maximum: 20, description: 'For poll: maximum events to drain in one call (default 10)' },
-      auto_ack: { type: 'boolean', description: 'For poll: automatically acknowledge delivered events (default true)' },
+      auto_ack: { type: 'boolean', description: 'For poll: your next linxiq call confirms the events of this answer (default true); false: only action="ack" does' },
       delivery_ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20, description: 'For ack: deliveryId strings returned by a prior poll' },
     },
     required: ['device'],
@@ -893,7 +899,69 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
   }
 
-  async function callTool(name, args = {}, signal, context, progress) {
+  // ---- Plugin events: confirmed to the computer once the Agent has them ------------------------------------------
+  // An answer written is not an answer read: the Agent may have given up on the call, or its app is gone. Its next tool
+  // call says that it goes on from there. Events of a call it gave up on are in its next answer; when this process goes
+  // with them, the computer gives them out again (EVENT_LEASE_MS).
+  const handed = new Map() // request id → { deviceId, items, answered }
+  const unread = new Map() // deviceId → [{ deliveryId, event }]: taken from the computer, with the Agent not yet
+  const fetching = new Map() // deviceId → the request for the next event under way: it goes on when its call is given up
+  const read = new Map() // deliveryId → { deviceId, until, told }: the Agent has it; told: the computer knows
+  const giveBack = ({ deviceId, items }) => unread.set(deviceId, [...items, ...(unread.get(deviceId) ?? [])])
+  async function confirmEvents() {
+    for (const [id, { deviceId, items, answered }] of handed) {
+      if (!answered) continue
+      handed.delete(id)
+      for (const { deliveryId } of items) read.set(deliveryId, { deviceId, until: Date.now() + EVENT_KEPT_MS, told: false })
+    }
+    await Promise.all([...read].map(async ([deliveryId, event]) => {
+      if (event.until < Date.now()) read.delete(deliveryId)
+      else if (!event.told) await controller.pluginEvents(event.deviceId, 'events/ack', { deliveryId }, {}).then(() => { event.told = true }, () => {})
+    }))
+  }
+  /** Whether another event came from the computer within `waitMs`. */
+  async function nextEvent(deviceId, waitMs, signal) {
+    let asked = fetching.get(deviceId)
+    const mine = !asked
+    if (mine) {
+      asked = controller.pluginEvents(deviceId, 'events/next', { waitMs, leaseMs: EVENT_LEASE_MS }, {}).then(delivery => {
+        if (!delivery || delivery.idle === true || typeof delivery.deliveryId !== 'string' || !delivery.event) return false
+        const { deliveryId, event } = delivery
+        // Given out again by the computer although it is here, or the Agent has it.
+        const again = read.get(deliveryId)
+        if (again) again.told = false
+        const known = again || [...handed.values(), { items: unread.get(deviceId) ?? [] }].some(({ items }) => items.some(item => item.deliveryId === deliveryId))
+        if (!known) unread.set(deviceId, [...(unread.get(deviceId) ?? []), { deliveryId, event }])
+        return true
+      }).finally(() => fetching.delete(deviceId))
+      asked.catch(() => {})
+      fetching.set(deviceId, asked)
+    }
+    let timer, gone
+    try {
+      return await Promise.race([asked, new Promise((resolve, reject) => {
+        gone = () => reject(signal.reason)
+        if (signal.aborted) gone(); else signal.addEventListener('abort', gone, { once: true })
+        if (!mine) timer = setTimeout(resolve, waitMs, false)
+      })])
+    } finally { clearTimeout(timer); signal.removeEventListener('abort', gone) }
+  }
+  async function takeEvents(deviceId, maxItems, waitMs, signal) {
+    const items = [], until = Date.now() + waitMs
+    try {
+      for (let wait = waitMs; ; wait = items.length ? 0 : Math.max(0, until - Date.now())) {
+        items.push(...(unread.get(deviceId) ?? []).splice(0, maxItems - items.length))
+        if (items.length >= maxItems) return items
+        signal.throwIfAborted()
+        try { if (!await nextEvent(deviceId, items.length ? 0 : wait, signal)) return items }
+        // What came before it is not held back by a link that broke.
+        catch (error) { if (signal.aborted || !items.length) throw error; return items }
+      }
+    } catch (error) { giveBack({ deviceId, items }); throw error }
+  }
+
+  async function callTool(name, args = {}, signal, context, progress, callId) {
+    const confirming = handed.size || read.size ? confirmEvents() : undefined
     if (name === PREVIEW && preview) {
       if (typeof args.device !== 'string' || !args.device) throw new Error('请指定要预览的电脑')
       const device = await controller.resolve(args.device)
@@ -999,24 +1067,16 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           const reply = await controller.pluginEvents(computer.deviceId, 'events/ack', { deliveryId }, { signal })
           if (reply?.accepted === true) acknowledged.push(deliveryId)
           else failed.push(deliveryId)
+          unread.set(computer.deviceId, (unread.get(computer.deviceId) ?? []).filter(item => item.deliveryId !== deliveryId))
         }
         return { content: [{ type: 'text', text: JSON.stringify({ device: computer.name, device_id: computer.deviceId, acknowledged, failed, total: delivery_ids.length }) }] }
       }
       const waitMs = Number.isInteger(wait_ms) ? Math.max(0, Math.min(25_000, wait_ms)) : 20_000
       const maxItems = Number.isInteger(limit) ? Math.max(1, Math.min(20, limit)) : 10
-      const shouldAck = auto_ack !== false
-      const events = []
-      for (let i = 0; i < maxItems; i++) {
-        signal.throwIfAborted()
-        const delivery = await controller.pluginEvents(computer.deviceId, 'events/next', { waitMs: i === 0 ? waitMs : 0 }, { signal })
-        if (!delivery || delivery.idle === true || typeof delivery.deliveryId !== 'string' || !delivery.event) break
-        let acked = false
-        if (shouldAck) {
-          const reply = await controller.pluginEvents(computer.deviceId, 'events/ack', { deliveryId: delivery.deliveryId }, { signal })
-          acked = reply?.accepted === true
-        }
-        events.push({ deliveryId: delivery.deliveryId, acked, event: delivery.event })
-      }
+      await confirming
+      const items = await takeEvents(computer.deviceId, maxItems, waitMs, signal)
+      if (items.length && callId !== undefined) handed.set(callId, { deviceId: computer.deviceId, items, confirms: auto_ack !== false })
+      const events = items.map(({ deliveryId, event }) => ({ deliveryId, acked: false, event }))
       return { content: [{ type: 'text', text: JSON.stringify({ device: computer.name, device_id: computer.deviceId, idle: events.length === 0, count: events.length, events }) }] }
     }
     if (name === SSH && controller.ssh) {
@@ -1345,7 +1405,12 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     if (method === undefined) { answers.get(id)?.(message); return }
     if (id === undefined) {
       if (method === 'notifications/roots/list_changed') roots = null
-      if (method === 'notifications/cancelled') calls.get(params?.requestId)?.abort(new Error(String(params?.reason ?? 'Cancelled by the Agent')))
+      if (method === 'notifications/cancelled') {
+        calls.get(params?.requestId)?.abort(new Error(String(params?.reason ?? 'Cancelled by the Agent')))
+        // Also when the answer was already on its way: the Agent does not take it any more.
+        const events = handed.get(params?.requestId)
+        if (events) { handed.delete(params.requestId); giveBack(events) }
+      }
       return
     }
     try {
@@ -1380,7 +1445,15 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         calls.set(id, cancel)
         const token = params._meta?.progressToken
         const progress = token === undefined ? undefined : state => write({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, ...state } })
-        try { return write({ jsonrpc: '2.0', id, result: await callTool(params.name, params.arguments ?? {}, cancel.signal, params._meta?.['linxiq.com/conversation'], progress) }) }
+        try {
+          const result = await callTool(params.name, params.arguments ?? {}, cancel.signal, params._meta?.['linxiq.com/conversation'], progress, id)
+          write({ jsonrpc: '2.0', id, result })
+          const events = handed.get(id)
+          // With auto_ack off the Agent confirms them by itself, or the computer gives them out again.
+          if (events?.confirms) events.answered = true
+          else handed.delete(id)
+          return
+        }
         catch (error) {
           const text = cancel.signal.aborted ? `Cancelled: ${cancel.signal.reason?.message ?? ''}`
             : error?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp ? await controller.signInHelp().catch(() => String(error.message))

@@ -357,7 +357,7 @@ export function createEventRouter({
       return result ?? { accepted: false, reason: 'storage' }
     },
 
-    async poll(peerId, { waitMs = 0, signal } = {}) {
+    async poll(peerId, { waitMs = 0, leaseMs, signal } = {}) {
       if (!id(peerId) || peerId.length > 251) return null
       const targetId = `peer:${peerId}`
       const until = Date.now() + (Number.isSafeInteger(waitMs) ? Math.max(0, Math.min(MAX_WAIT_MS, waitMs)) : 0)
@@ -372,7 +372,8 @@ export function createEventRouter({
               continue
             }
             item.attempts += 1
-            item.availableAt = now + peerLeaseMs
+            // The receiver may need longer than usual to say that it has it (local-mcp.js: an Agent between two calls).
+            item.availableAt = now + (Number.isSafeInteger(leaseMs) ? Math.max(peerLeaseMs, Math.min(10 * 60_000, leaseMs)) : peerLeaseMs)
             changed()
             const rule = access.allowed.get(item.ruleKey)
             return { delivery: { deliveryId: item.deliveryId, event: project(item.event, rule.includeText) } }

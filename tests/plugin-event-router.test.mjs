@@ -135,6 +135,16 @@ test('对等轮询按鉴权身份隔离，支持等待与取消，租约和确�
   assert.equal((await disk()).pending.length, 0)
 })
 
+test('领取时可以要更长的租约：Agent 两次调用之间确认得晚，也不会被重复投递', async t => {
+  const { make } = await workspace(t)
+  const router = make({ rules: [rule('1', 'peer:one')], peerLeaseMs: 20 })
+  await router.publish(event())
+  const first = await router.poll('one', { leaseMs: 60_000 })
+  assert.ok(first)
+  assert.equal(await router.poll('one', { waitMs: 80, leaseMs: 60_000 }), null)
+  assert.equal(await router.ack('one', first.deliveryId), true)
+})
+
 test('本机明确的可重试失败用同一投递 ID，未知结果持久记录，慢规则不阻塞其余规则', async t => {
   const { make, disk } = await workspace(t)
   const calls = new Map()

@@ -692,7 +692,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       const routes = destinations
       if (method === 'events/next') {
         const began = revision
-        const offered = await routes?.poll(peerId, {waitMs: params.waitMs})
+        const offered = await routes?.poll(peerId, {waitMs: params.waitMs, leaseMs: params.leaseMs})
         return response(rpcId, (available() && began === revision && routes === destinations && offered) || {idle:true})
       }
       if (method === 'events/ack') return response(rpcId, { accepted: !!(await routes?.ack(peerId, params.deliveryId)) })
