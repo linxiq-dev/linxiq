@@ -124,15 +124,20 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
     return true
   }
 
+  /** The same, where the Server knows this computer by another name than it did; throws a code of GONE where it is really gone. */
+  async function claim(one, key) {
+    try { await announce(one, key) } catch (error) {
+      if (!GONE[error.code] || error.code === 'COMPANY_NOT_FOUND' || !await ours(one)) throw error
+      await announce(one, key)
+    }
+  }
+
   async function open(one, create) {
     const { signal } = one.stop, key = await keys.unseal(one.record.key)
     one.name = openLabel(key, one.id, one.record.label)
     for (let wait = pause; !signal.aborted;) {
-      try { await announce(one, key); break } catch (error) {
-        if (GONE[error.code]) try {
-          if (error.code !== 'COMPANY_NOT_FOUND' && await ours(one)) continue
-          return leave(one, error.code)
-        } catch { /* not told: asked again */ }
+      try { await claim(one, key); break } catch (error) {
+        if (GONE[error.code]) return leave(one, error.code)
         // Nobody knows now whether it still belongs here: it waits for the Server.
         one.state = 'waiting'; one.problem = { code: 'OFFLINE', message: '还没连上灵栖服务器，连上就开张' }
         wake(one)
@@ -143,7 +148,7 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
     const asked = async (actor, action, params = {}) => { if (!one.service) throw companyError('OFFLINE', '公司程序停了'); return one.service.handle({ actor, action, params }) }
     const parts = one.parts = await hostOf({ id: one.id, get name() { return one.name }, folder: one.folder, get epoch() { return one.record.epoch }, get owner() { return one.record.owner },
       /** What this computer was called before it was signed out and in again: members here may still be known by it. */
-      was: one.record.was ?? [],
+      get was() { return one.record.was ?? [] },
       /** What the host has for the company: how runs go, who is there. */
       tell: (action, params) => asked({ kind: 'host' }, action, params),
       ask: (action, params) => asked({ kind: 'person', user: one.record.owner }, action, params),
@@ -224,16 +229,17 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
     return request(one, { ...body, id, approval: undefined }, caller)
   }
   async function read(one) {
-    const { signal } = one.stop
+    const { signal } = one.stop, known = async () => claim(one, await keys.unseal(one.record.key))
     for (let wait = pause; !signal.aborted;) {
       const began = Date.now()
-      try { const { gone } = await post(one, WATCH_MS); if (gone) return leave(one, gone); wait = pause } catch (error) {
+      try { const { gone } = await post(one, WATCH_MS); if (gone) await known(); wait = pause } catch (error) {
         if (signal.aborted) return
+        if (GONE[error.code]) return leave(one, error.code)
         // Another program of this company reads: only one may (a second linxiq with the same folder).
         if (error.code !== 'COMPANY_MAIL_READ_ELSEWHERE' && wait === pause) log(`公司 ${one.id}：取信：${error.code ?? error.message}`)
         await sleep(wait, signal); wait = Math.min(wait * 2, 60_000)
         // The Server may be another one now, or from a backup: said once more where the company is.
-        try { await announce(one, await keys.unseal(one.record.key)) } catch (again) { if (GONE[again.code]) return leave(one, again.code) }
+        try { await known() } catch (again) { if (GONE[again.code]) return leave(one, again.code) }
       }
       if (Date.now() - began < 200) await sleep(200, signal)      // a Server that does not wait
     }

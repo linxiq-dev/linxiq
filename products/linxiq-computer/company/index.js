@@ -71,12 +71,13 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   async function me() {
     const now = host(), signed = JSON.stringify(account() ?? null)
     if (!now) throw companyError('OFFLINE', '灵栖还没登录，或者还在连接')
-    if (!who || whose !== signed) {
+    // Signed in again after its sign-in had run out, this computer is another one to the Server.
+    if (!who || whose !== signed || who.device !== now.device) {
       const told = await request('GET', '/api/v1/me/ai-device-control').catch(() => { throw companyError('OFFLINE', '连不上灵栖服务器') })
       if (!told.user) throw companyError('ELSEWHERE', '灵栖服务器还不支持 AI 公司')
-      who = { user: told.user, identity: told.identity }; whose = signed
+      who = { user: told.user, identity: told.identity, device: now.device }; whose = signed
     }
-    return { ...who, name: account().account.split('@')[0], agent: false, person: true, endpoint: now.endpoint, key: now.publicKey }
+    return { user: who.user, identity: who.identity, name: account().account.split('@')[0], agent: false, person: true, endpoint: now.endpoint, key: now.publicKey }
   }
   const isHere = place => { const now = host(); return Boolean(now) && [now.device, now.endpoint, who?.identity].filter(Boolean).some(id => id === place.device || id === place.endpoint) }
 

@@ -167,6 +167,10 @@ test('退出登录再登录，这台电脑换了编号：公司还是它的，�
   assert.match((await desk.call('preview', { company: id, action: 'member.approve', params: { member: member.id, yes: true } })).shown, /在电脑“desk”（/)
   await signed('member.approve', { member: member.id, yes: true })
   await until('到岗', async () => (await desk.ask(id, 'members.list')).members.find(one => one.id === member.id).state === 'active'); assert.ok(desk.asked.every(([device]) => device === 'desk-3'))
+  // Signed in again while it runs (the sign-in had run out): the same program goes on.
+  const { pid } = desk.linxiq.here.running(id).service; desk.id = 'desk-4'; c.companies.get(id).wake?.()
+  await until('又认了', () => c.companies.get(id).place.device === 'desk-4'); assert.equal((await desk.ask(id, 'company.get')).name, '示例公司'); assert.equal(desk.linxiq.here.running(id).service.pid, pid)
+  assert.equal((await desk.call('home.computers'))[0].id, 'desk-4')
   // The same files on a computer while the one that holds the company is still the account's: a copy, not the company.
   c.computer('other'); c.companies.get(id).place.device = 'other'
   await desk.stop(); await desk.start(); await until('不抢', () => desk.linxiq.here.running(id).state === 'gone'); assert.equal(c.companies.get(id).place.device, 'other')
