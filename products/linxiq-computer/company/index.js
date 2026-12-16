@@ -42,6 +42,8 @@ const LIST_MS = 4_000
 const HOLDER = new Set(['here', 'note', 'unnote'])
 /** What its owner's window asks of the computer it lives on; what their other computers ask about copies and moves, window or not. */
 const WINDOW = new Set(['open', 'drop', 'home.backup', 'home.keepOn', 'home.confirm']), OWN = new Set(['copy', 'look', 'how', 'take'])
+/** Of those on copies kept here, what changes them. */
+const WRITES = new Set(['append', 'drop', 'forget'])
 const LOCAL = new Set([...HOLDER, ...WINDOW, ...OWN, 'list'])
 
 /** The pages, beside the runtime as it is shipped; in a checkout, where the SDK keeps them. */
@@ -118,7 +120,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     call: (params, caller, signal) => here.call(params, caller, signal),
     // Computers and Agents of this account are nobody else's business in a company of several people.
     home: async (op, args, caller) => { if (caller.user !== (await me()).user) throw companyError('ELSEWHERE', '这一步要公司老板在灵栖里做'); return homeCalls[op.slice(5)](args) } })
-  const keeping = createKeeping({ home, folder, here, keys, server, isHere, computers, name, notify, log, ask: (device, params) => rpc(device, params, 60_000), open: plan => begin(plan) })
+  const keeping = createKeeping({ home, folder, here, keys, server, isHere, computers, name, notify, log, ask: (device, params) => rpc(device, params, 60_000), open: plan => begin(plan), times: times?.keeping })
   function hostOf(company) {
     const report = ({ run, update }) => company.tell('run.update', { run, ...update }), presence = given => { void company.tell('presence', given).catch(error => log(`在不在线没有记上：${error.message}`)) }
     // Under the names this computer had before, too: what a member's `reach` says was signed, and stays as it is.
@@ -306,12 +308,13 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     if (op === 'list') return { companies: here.list(caller) }
     const own = await me()
     if (caller.agent || caller.user !== own.user) throw companyError('NOT_ALLOWED', '这件事要本人来做')
+    if (HOLDER.has(op) || op === 'copy' && WRITES.has(params.act)) {
+      // Only the computer the company lives on speaks for it, also one that has no window of its own (a rented one). It may
+      // have come there since the list was read.
+      const holds = ({ place }) => caller.identity === place.device || isHere(place) && caller.endpoint === own.endpoint
+      if (!holds(await where.get(company)) && !holds(await where.list({ fresh: true }).then(() => where.get(company)))) throw companyError('NOT_ALLOWED', '公司不在那台电脑上')
+    } else if (!caller.person && !['copy', 'look', 'how'].includes(op)) throw companyError('NOT_ALLOWED', '这件事要在灵栖自己的窗口里操作')
     if (OWN.has(op)) return keeping.fromComputer(params)
-    if (HOLDER.has(op)) {
-      // Only the computer the company lives on speaks for it, also one that has no window of its own (a rented one).
-      const { place } = await where.get(company)
-      if (caller.identity !== place.device && !(isHere(place) && caller.endpoint === own.endpoint)) throw companyError('NOT_ALLOWED', '公司不在那台电脑上')
-    } else if (!caller.person) throw companyError('NOT_ALLOWED', '这件事要在灵栖自己的窗口里操作')
     switch (op) {
       case 'here': { const idle = pages?.available() && notes ? await pages.idle().catch(() => undefined) : undefined; return { idle: idle?.idle ?? 1e12, locked: idle?.locked ?? true, notes: Boolean(idle) } }
       case 'note': await companyNotes?.show(company, String(params.name ?? 'AI 公司').slice(0, 40), params.note); return {}

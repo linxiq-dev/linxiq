@@ -20,19 +20,23 @@ const PIECE = 512 * 1024
 const LIST_MS = 10_000
 /** How often another computer is asked how far it is with a move, and how often in vain. */
 const LOOK_MS = 700, MISSES = 90
+/** stuck: how long what went wrong over there may last before the person hears of it, most of it mends itself; forget: a
+ *  computer that keeps copies holds up the deletion of a company no longer than this */
+const TIMES = { stuck: 20_000, forget: 8_000 }
 const pause = ms => new Promise(done => setTimeout(done, ms).unref?.())
 
 /**
  * @param {{ home: string, folder: () => string | undefined, here: ReturnType<typeof import('./here.js').createCompaniesHere>, keys: ReturnType<typeof import('./keys.js').createCompanyKeys>,
  *   server: ReturnType<typeof import('../../../core/sdk/company-backup/files.js').serverPort>, isHere: (place: object) => boolean,
  *   computers: () => Promise<Array<{ id: string, name: string, here?: boolean }>>, ask: (device: string, params: object) => Promise<any>, name: () => string,
- *   open?: (plan: object) => Promise<{ id: string }>, notify?: (title: string, text: string) => void, log?: (line: string) => void }} options
+ *   open?: (plan: object) => Promise<{ id: string }>, notify?: (title: string, text: string) => void, log?: (line: string) => void, times?: object }} options
  *   folder: of the account's companies; computers: the person's own ones with linxiq; ask: link.company on one of them; open: a
  *   new company (index.js)
  */
-export function createKeeping({ home, folder, here, keys, server, isHere, computers, ask: rpc, name, open, notify = () => {}, log = () => {} }) {
+export function createKeeping({ home, folder, here, keys, server, isHere, computers, ask: rpc, name, open, notify = () => {}, log = () => {}, times = {} }) {
+  const time = { ...TIMES, ...times }
   /** What a link says of itself is not for a person to read. */
-  const ask = (device, params) => rpc(device, params).catch(error => { throw Object.assign(new Error(plain(error)), { code: error.code }) })
+  const ask = (device, params) => rpc(device, params).catch(error => { throw Object.assign(new Error(error.code === 'METHOD_NOT_FOUND' ? '那台电脑上的灵栖太旧，先更新它' : plain(error)), { code: error.code }) })
   const told = new Map()
   /** What takes minutes and the page watches: job → { company, step?, checked?, error?, done? }; and whoever waits for news of it. */
   const jobs = new Map(), waiting = new Set()
@@ -116,7 +120,7 @@ export function createKeeping({ home, folder, here, keys, server, isHere, comput
     if (keys.guarded() && !(await server.get(company)).place.hosted) throw problem('VAULT_CONFIRM', `${name()} 上的保险箱由小帮手保管，要本人在那台电脑上选“搬到这里”`)
     const it = await here.home(company)
     if (!['none', 'gone', 'left'].includes(it.status().state)) throw problem('ALREADY_HERE', '那台电脑上正在办这家公司的事')
-    void it.take().catch(error => { log(`没有搬过来：${error.message}`); notify('灵栖：公司没有搬过来', error.message) })
+    void honest(company, () => it.take()).catch(error => { log(`没有搬过来：${error.message}`); notify(error.code === 'UNFINISHED' ? '灵栖：公司还没有搬完' : '灵栖：公司没有搬过来', error.message) })
     return { taking: true }
   }
 
@@ -176,24 +180,32 @@ export function createKeeping({ home, folder, here, keys, server, isHere, comput
     // Copies it kept here while the company was on another computer are of no use beside the company itself.
     if (it.status().state === 'here') copies().remove(company)
   }
+  /** What went wrong, and whether that is the end of it: one that is on its way here, or already this computer's, goes on by itself. */
+  const honest = async (company, run) => {
+    try { return await run() } catch (error) {
+      const { state, open: opened, unusable } = (await here.home(company)).status()
+      throw state === 'arriving' || state === 'here' && !opened && !unusable ? problem('UNFINISHED', `还没办完，过会儿自己接着办：${plain(error)}`) : error
+    }
+  }
   /** Brings a company back here from its backups; the computer it was on does not get it any more. confirm: see keys.js. */
-  const restore = async (company, { confirm: typed } = {}) => { const it = await here.home(company); return keys.confirmedWith(typed, () => it.restore()) }
+  const restore = async (company, { confirm: typed } = {}) => { const it = await here.home(company); return honest(company, () => keys.confirmedWith(company, typed, () => it.restore())) }
   /**
    * to: { hosted: true } or { device }. Asked for at any of the person's computers; to our hosting only where the company
    * is, because its key goes along: no other word than that of the person there will do.
    * → how it came out, once it has: { text }. onStep: how far it is (stop, pack, send, check)
    */
   async function move(company, to, { confirm: typed, onStep = () => {} } = {}) {
-    if (to.device && isHere(to)) return (await keys.confirmedWith(typed, async () => (await here.home(company)).take())).report
+    if (to.device && isHere(to)) return (await honest(company, () => keys.confirmedWith(company, typed, async () => (await here.home(company)).take()))).report
     if (to.device) {
       // Nothing is closed before the other one has said that it can take it.
       answered(await ask(to.device, { op: 'take', company }))
-      for (let misses = 0, came = false; ;) {
+      for (let misses = 0, came = false, stuck; ;) {
         await pause(LOOK_MS)
         let now
         try { now = await ask(to.device, { op: 'how', company }); misses = 0 } catch (error) { if (++misses > MISSES) throw problem('OFFLINE', `那台电脑没有回音了，不知道搬成没有（${error.message}）`); continue }
         if (now.state === 'here' && now.open) return now
         came ||= ['arriving', 'here'].includes(now.state)
+        if (!now.trouble) stuck = undefined; else if (came && Date.now() - (stuck ??= Date.now()) > time.stuck) throw problem('UNFINISHED', `那台电脑上还没办完，它过会儿自己接着办：${now.trouble.message}`)
         if (now.state === 'arriving') onStep(now.step)
         else if (now.state !== 'here' && (came || now.trouble)) throw problem(now.trouble?.code ?? 'MOVE_FAILED', now.trouble?.message ?? '没有搬成，公司还在原来的地方')
       }
@@ -222,7 +234,7 @@ export function createKeeping({ home, folder, here, keys, server, isHere, comput
     /** Deleted for good by its owner: nothing of it stays in the copies kept for it either. */
     async dropped({ id, copies: to }) {
       told.delete(id)
-      for (const { id: device, name: where } of to) await ask(device, { op: 'copy', act: 'forget', company: id }).catch(error => log(`${where} 上的备份没删掉：${error.message}`))
+      await Promise.all(to.map(({ id: device, name: where }) => inTime(ask(device, { op: 'copy', act: 'forget', company: id }), time.forget, problem('OFFLINE', '没有回音')).catch(error => log(`${where} 上的备份没删掉：${error.message}`))))
       copies().remove(id)
     },
     /** from: where it is. Its key comes out of the vault only for this computer, and with our hosting it comes along. */
@@ -242,7 +254,8 @@ export function createKeeping({ home, folder, here, keys, server, isHere, comput
      * another place, or deletes a copy, is the person's, asked on the account (confirmStep).
      */
     async command({ op, which, whole, on, to, name: wanted, password }, { confirmStep, audit, account }) {
-      if ((op === 'restore' || (op === 'move' && to === 'here')) && keys.guarded() && !password && !(await find(which)).place?.hosted) return { needs: 'password' }
+      const there = op === 'move' && to && !['here', 'hosted'].includes(to) ? await computer(to) : null, comes = to === 'here' || there?.here === true
+      if ((op === 'restore' || (op === 'move' && comes)) && keys.guarded() && !password && !(await find(which)).place?.hosted) return { needs: 'password' }
       const typed = password ? { password: String(password) } : undefined
       if (op === 'status') return status()
       const asked = (title, details) => confirmStep({ kind: 'company.move', title: title.slice(0, 120), details }).then(() => audit({ at: new Date().toISOString(), event: `company-${op}`, ...(to ? { to } : {}) }))
@@ -267,7 +280,7 @@ export function createKeeping({ home, folder, here, keys, server, isHere, comput
           await restore(id, { confirm: typed }); return now()
         case 'move': {
           if (!to) break
-          const there = ['here', 'hosted'].includes(to) ? null : await computer(to), place = to === 'hosted' ? { hosted: true } : { device: there?.id ?? (await computers()).find(each => each.here).id }
+          const place = to === 'hosted' ? { hosted: true } : { device: there?.id ?? (await computers()).find(each => each.here).id }
           await asked(`把公司「${title}」搬到${to === 'hosted' ? '灵栖托管' : ` ${there?.name ?? name()}`}`, ['公司会停一小会儿，逐条核对过再开。原来那份留到你确认。', ...(to === 'hosted' ? ['托管以后，灵栖运营的人技术上看得到公司的内容。'] : [])])
           await move(id, place, { confirm: typed }); return now()
         }

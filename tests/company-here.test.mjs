@@ -146,9 +146,10 @@ test('又来开同一家：在的那家不动；钥匙一时拿不出来，过�
   const home = join(c.dir, 'desk'), kept = localKeeper({ home, platform: 'linux' }), desk = c.computer('desk', { keeper: { ...kept, keep: key => kept.keep(key), take: one => shut ? Promise.reject(new Error('the system is not ready')) : kept.take(one) } }); await desk.start()
   const id = await opened(c, desk), again = () => desk.linxiq.device({ op: 'open', company: id, as: 'window', key: Buffer.alloc(32).toString('base64url'), name: '别的', signer: {} }, { user: USER, person: true, agent: false })
   assert.equal((await again()).name, '示例公司')
-  await desk.stop(); shut = true; await desk.start(); await until('打不开', () => stateOf(desk, id).trouble && !stateOf(desk, id).open)
-  await assert.rejects(again(), /not ready/); assert.ok(desk.file(`${id}/company.json`))
-  shut = false; await until('自己开张', async () => (await desk.ask(id, 'company.get').catch(() => ({}))).name === '示例公司')
+  await desk.stop(); shut = true; await desk.start(); await until('保险箱里有，取来接着开', () => stateOf(desk, id).open)
+  await desk.stop(); c.open = false; await desk.start(); await until('打不开', () => stateOf(desk, id).trouble && !stateOf(desk, id).open)
+  await assert.rejects(again(), /保险箱/); assert.ok(desk.file(`${id}/company.json`))
+  shut = false; await until('自己开张', async () => (await desk.ask(id, 'company.get').catch(() => ({}))).name === '示例公司'); c.open = true
   await desk.stop(); for (const name of readdirSync(join(home, 'companies'))) for (const end of ['', '-wal', '-shm']) rmSync(join(home, 'companies', name, id, `company.db${end}`), { force: true })
   await desk.start(); await until('空的', () => stateOf(desk, id).trouble?.code === 'DAMAGED'); await assert.rejects(desk.ask(id, 'company.get'), { code: 'OFFLINE', message: /可以用备份恢复/ }); assert.equal((await desk.call('home.backup', { company: id })).rescue, true)
   await desk.call('home.close', { company: id }); assert.equal(c.companies.size, 0)

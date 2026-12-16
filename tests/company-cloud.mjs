@@ -18,7 +18,7 @@ export const USER = 'u-olive'
 const { text } = (await build({ absWorkingDir: root, entryPoints: ['core/sdk/remote-crypto/src/index.ts'], bundle: true, format: 'esm', platform: 'node', write: false, logLevel: 'silent' })).outputFiles[0]
 export const crypto = await import(`data:text/javascript;base64,${Buffer.from(text).toString('base64')}`)
 const { checkMailKey, companyMailKey, openLetter, proveMailKey, sealLetter, generateKeyPair } = crypto, letters = { checkMailKey, companyMailKey, openLetter, proveMailKey, sealLetter }
-const QUICK = { home: { wait: 50, server: [50, 100, 200] }, backup: { gather: 10, retry: [50, 100] } }
+const QUICK = { home: { wait: 50, server: [50, 100, 200] }, backup: { gather: 10, retry: [50, 100] }, keeping: { stuck: 1_000, forget: 1_000 } }
 const refuse = (code, status = 409) => { throw Object.assign(new Error(code), { code, status }) }
 
 /** The Server, as far as companies go: where they are, their mail, notices. And the person's vault. */

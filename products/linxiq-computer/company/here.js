@@ -70,6 +70,8 @@ export function createCompaniesHere({ folder, keys, request: ask, server, self, 
   const sync = () => serial(async () => {
     const now = stopped ? undefined : await folder()
     if (now !== at) { const old = [...all.values()]; all.clear(); at = now; await Promise.all(old.map(one => one.home.close())) }
+    // It is connected again: whatever waited for the Server goes on now, not when its time comes.
+    for (const { home } of all.values()) if (home.status().trouble) void home.look()
     if (!at || !existsSync(at)) return
     for (const id of readdirSync(at)) if (UUID.test(id) && !all.has(id) && existsSync(join(at, id, 'place.json'))) try { void take(id).home.start() } catch (error) { log(`公司 ${id}：读不出来（${error.message}）`) }
   })

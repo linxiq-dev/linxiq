@@ -59,7 +59,9 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
   const keepUp = () => { try { save() } catch (error) { log(`online: not saved: ${error.message}`) } }
   const over = (one, why) => { one.state = 'over'; if (why) one.stopped = why; one.text = undefined; keepUp() }
   const taken = () => [...runs.values()].filter(one => one.state === 'taken')
-  const tell = (one, update) => lines.get(one.place)?.work.report({ company: one.company, run: one.run, key: one.key }, update, { signal: closing.signal }) ?? Promise.reject(failure('OFFLINE', '这家公司现在够不着'))
+  /** Where its company is by now: it may have moved since it gave this out, to our hosting (one line for all there) or home. */
+  const lineOf = one => lines.get(one.place) ?? lines.get(one.company) ?? lines.get('hosted')
+  const tell = (one, update) => lineOf(one)?.work.report({ company: one.company, run: one.run, key: one.key }, update, { signal: closing.signal }) ?? Promise.reject(failure('OFFLINE', '这家公司现在够不着'))
 
   /** Its own as the company sees it: also what is over here and the company has not heard that yet. */
   const holds = one => one.state !== 'over' || Boolean(one.unsaid) || Boolean(one.queued) && stored() > 0
@@ -110,6 +112,8 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
           try {
             const answer = await place.ask({ ...body, holds: [...runs.values()].filter(holds).map(one => one.run), listening: Boolean(waiter) || ageOf(join(folder, 'hook')) < times.stale }, AbortSignal.any([signal, cut.signal]))
             line.ok = true; line.member = answer.member !== false; line.why = line.refused = line.refusedAt = undefined
+            // Nothing comes: its company may have gone from our hosting, where the wait for all that are there goes on.
+            if (place.id === 'hosted' && !answer.items?.length && now() - placesAt > 4 * times.retry) void find()
             // A company that does not let it wait (it is just closing) is not asked all the time.
             if (!answer.items?.length && !answer.replaced && now() - from < 50 && !signal.aborted && !cut.signal.aborted) await pause(Math.min(1000, times.retry), signal)
             return answer
@@ -117,6 +121,8 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
             if (cut.signal.aborted && !signal.aborted) continue
             if (!signal.aborted) {
               line.ok = false; line.why = error.message
+              // It may have gone elsewhere: where the companies are is asked anew, not only every few minutes.
+              if (now() - placesAt > times.retry) void find()
               if (error.code === 'BUSY_ELSEWHERE') {
                 // Hosted, it takes a quarter of a minute until a program that was started again gets its own place back.
                 line.refusedAt ??= now()
@@ -209,7 +215,7 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     return answer
   }
   async function seize(one) {
-    const { place, work } = lines.get(one.place) ?? (() => { throw failure('OFFLINE', '这家公司现在够不着') })()
+    const { place, work } = lineOf(one) ?? (() => { throw failure('OFFLINE', '这家公司现在够不着') })()
     const { seized } = await place.ask({ op: 'wait', session: work.session, waitMs: 0, seize: one.run })
     if (!seized) throw failure('BUSY_ELSEWHERE', `要接过来，请本人在公司页面把 ${one.task.id} 重派一次`)
   }

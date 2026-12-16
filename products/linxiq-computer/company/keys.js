@@ -54,7 +54,9 @@ export function createCompanyKeys({ folder, vault, keeper, vaultVersion }) {
     const file = fileOf(id)
     if (known.has(file)) return known.get(file)
     if (!existsSync(file)) return undefined
-    const doc = JSON.parse((await keeper.take(JSON.parse(readFileSync(file, 'utf8')).doc)).toString('utf8'))
+    let doc
+    // Sealed for an identity this computer no longer has, or spoilt: as good as none, and the vault has the same (home.js).
+    try { doc = JSON.parse((await keeper.take(JSON.parse(readFileSync(file, 'utf8')).doc)).toString('utf8')) } catch { return undefined }
     known.set(file, doc)
     return doc
   }
@@ -81,13 +83,13 @@ export function createCompanyKeys({ folder, vault, keeper, vaultVersion }) {
     }
     return doc
   }
-  /** What the person typed to open the guard's copy; for the restore that is under way, in memory only. */
-  let confirmed
+  /** What the person typed to open the guard's copy, by company; while that one is being brought here, in memory only. */
+  const confirmed = new Map()
   return {
     list: async id => bytesOf(await here(id)),
     async recover(id) {
       const open = await openVault('这台电脑上的保险箱没打开：先在灵栖设备窗口的「保险箱」页打开，公司的钥匙在里面')
-      return bytesOf(open.companyKeys ? await open.companyKeys(itemOf(id), confirmed) : (await open.read(itemOf(id))).value)
+      return bytesOf(open.companyKeys ? await open.companyKeys(itemOf(id), confirmed.get(id)) : (await open.read(itemOf(id))).value)
     },
     /** given: the computer where the person is has put it into the vault; here it may not be open. */
     keep: (id, key, options) => change(id, { keep: b64u(key) }, options),
@@ -109,6 +111,6 @@ export function createCompanyKeys({ folder, vault, keeper, vaultVersion }) {
     /** Reading the keys out of the vault takes the person themselves here (the Mac's vault guard). */
     guarded: () => Boolean(vault().companyKeys),
     stamp: () => vaultVersion().catch(() => undefined),
-    async confirmedWith(confirm, run) { confirmed = confirm; try { return await run() } finally { confirmed = undefined } },
+    async confirmedWith(id, confirm, run) { if (confirm) confirmed.set(id, confirm); try { return await run() } finally { if (confirmed.get(id) === confirm) confirmed.delete(id) } },
   }
 }

@@ -75,8 +75,8 @@ async function followed(pc, op, args) {
 }
 
 test('替另一台电脑存备份：只能接在末尾，原样取回；旧机器的编号小了就不收；名字里混进路径的不收；Agent 不行', async t => {
-  const c = cloud(t), pc = c.computer('lab'); await pc.start()
-  const ask = (act, more = {}) => pc.linxiq.device({ op: 'copy', act, company: ID, epoch: 2, ...more }, { ...asPerson, person: false }), data = Buffer.from('sealed').toString('base64')
+  const c = cloud(t), pc = c.computer('lab'); c.companies.set(ID, { place: { device: 'desk' }, epoch: 2, people: 0, letters: [] }); await pc.start()
+  const desk = { ...asPerson, person: false, identity: 'desk' }, ask = (act, more = {}) => pc.linxiq.device({ op: 'copy', act, company: ID, epoch: 2, ...more }, desk), data = Buffer.from('sealed').toString('base64')
   assert.deepEqual(await ask('list'), { items: [] })
   assert.deepEqual(await ask('append', { file: 'c.2.1.k', offset: 0, data }), { size: 6, taken: true })
   assert.deepEqual(await ask('append', { file: 'c.2.1.k', offset: 0, data }), { size: 6, taken: true })
@@ -91,8 +91,13 @@ test('替另一台电脑存备份：只能接在末尾，原样取回；旧机�
     await assert.rejects(pc.linxiq.device({ op, act: 'list', company: ID }, { ...asPerson, user: 'u-other' }), { code: 'NOT_ALLOWED' }, op)
   }
   // What its owner decides takes their window, not just any program of theirs.
-  for (const op of ['home.keepOn', 'home.confirm']) await assert.rejects(pc.linxiq.device({ op, company: ID }, { ...asPerson, person: false }), { code: 'NOT_ALLOWED' }, op)
-  await ask('drop', { files: ['c.2.1.k'] })
+  for (const op of ['take', 'home.keepOn', 'home.confirm']) await assert.rejects(pc.linxiq.device({ op, company: ID }, { ...asPerson, person: false }), { code: 'NOT_ALLOWED' }, op)
+  // Another computer of theirs, where Agents may have the run of it, reads what is sealed and touches nothing; from the moment
+  // the company is on it, it writes.
+  for (const act of ['append', 'drop', 'forget']) await assert.rejects(pc.linxiq.device({ op: 'copy', act, company: ID, epoch: 99, file: 'c.99.1.k', offset: 0, data, files: ['c.2.1.k'] }, { ...desk, identity: 'rented' }), { code: 'NOT_ALLOWED' }, act)
+  assert.equal((await pc.linxiq.device({ op: 'copy', act: 'list', company: ID }, { ...desk, identity: 'rented' })).items.length, 1)
+  Object.assign(c.companies.get(ID), { place: { device: 'rented' }, epoch: 3 }); assert.equal((await pc.linxiq.device({ op: 'copy', act: 'append', company: ID, epoch: 3, file: 'c.3.1.k', offset: 0, data }, { ...desk, identity: 'rented' })).taken, true)
+  Object.assign(c.companies.get(ID), { place: { device: 'desk' }, epoch: 4 }); await ask('drop', { epoch: 4, files: ['c.2.1.k', 'c.3.1.k'] })
   assert.deepEqual(await ask('list'), { items: [] })
 })
 
@@ -102,11 +107,49 @@ test('接不接得了当场答：保险箱没打开的、由小帮手保管的�
   const refused = await followed(desk, 'home.move', { company: id, to: { device: 'lab' } }); assert.equal(refused.error.code, 'VAULT_LOCKED'); assert.match(refused.error.message, /lab 上的保险箱没打开/)
   c.open = true; c.guarded = true
   assert.equal((await followed(desk, 'home.move', { company: id, to: { device: 'lab' } })).error.code, 'VAULT_CONFIRM')
+  const { device } = lab.linxiq; lab.linxiq.device = async () => { throw Object.assign(new Error('Method not found'), { code: 'METHOD_NOT_FOUND' }) }
+  assert.match((await followed(desk, 'home.move', { company: id, to: { device: 'lab' } })).error.message, /那台电脑上的灵栖太旧/); lab.linxiq.device = device
   // At that computer the person types their password, and then it comes.
   await assert.rejects(lab.call('home.move', { company: id, to: { device: 'lab' } }), { code: 'PASSWORD_NEEDED' }); await assert.rejects(lab.call('home.restore', { company: id }), { code: 'PASSWORD_NEEDED' })
   assert.equal(programOf(desk, id).pid, pid, 'nothing was closed for it')
   assert.equal((await followed(lab, 'home.move', { company: id, to: { device: 'lab' }, password: '错的' })).error.code, 'PASSWORD_INVALID')
   assert.equal((await followed(lab, 'home.move', { company: id, to: { device: 'lab' }, password: c.guarded_password })).step, 'done')
+})
+
+test('两家公司同时搬到装了小帮手的 Mac：各用各的密码；命令行写这台电脑自己的名字，也先要密码', async t => {
+  const c = cloud(t), desk = c.computer('desk'), mac = c.computer('mac'); await desk.start(); await mac.start(); const ids = [await opened(c, desk), await opened(c, desk)]; c.guarded = true
+  const asks = [], means = { audit() {}, confirmStep: async step => { asks.push(step) } }; assert.deepEqual(await mac.linxiq.command({ op: 'move', which: ids[0], to: 'mac' }, means), { needs: 'password' }); assert.equal(asks.length, 0)
+  const got = await Promise.all(ids.map((company, n) => followed(mac, 'home.move', { company, to: { device: 'mac' }, password: n ? '错的' : c.guarded_password })))
+  assert.deepEqual(got.map(one => one.error?.code ?? one.step), ['done', 'PASSWORD_INVALID']); assert.deepEqual(ids.map(id => c.companies.get(id).place.device), ['mac', 'desk'])
+})
+
+test('上一次没搬成的话，不会算到这一次头上；没办完的说没办完，连上了马上自己接着办', async t => {
+  const c = cloud(t), desk = c.computer('desk'), lab = c.computer('lab'); await desk.start(); await lab.start()
+  const id = await opened(c, desk), move = () => followed(desk, 'home.move', { company: id, to: { device: 'lab' } }), { ask } = c; await add(desk, id, '一'); await synced(desk, id, ['灵栖服务器'])
+  const meddle = check => { c.ask = async (who, from, method, path, ...rest) => { if (who === lab) await check(method, path); return ask(who, from, method, path, ...rest) } }
+  meddle((method, path) => { if (/\/want$/.test(path)) throw Object.assign(new Error('这次不行'), { code: 'INVALID', status: 400 }) }); assert.match((await move()).error.message, /这次不行/)
+  // The Server takes its time: meanwhile the other computer still says what it last said.
+  let first = true; meddle(async (method, path) => { if (first && method === 'GET' && path.endsWith(id)) { first = false; await pause(1500) } }); const again = await move(); assert.equal(again.step, 'done', JSON.stringify(again))
+
+  // It is this computer's already, and then the line goes: it says so, and goes on as soon as there is one.
+  await synced(lab, id, ['灵栖服务器']); await lab.stop(); let cut = false
+  c.ask = async (who, from, method, path, ...rest) => { if (cut && who === desk) throw Object.assign(new Error('连不上灵栖服务器'), { code: 'SERVER_AWAY' }); const got = await ask(who, from, method, path, ...rest); if (who === desk && path.endsWith('/move')) cut = true; return got }
+  const back = await followed(desk, 'home.restore', { company: id }); assert.equal(back.error.code, 'UNFINISHED'); assert.match(back.error.message, /自己接着办/)
+  cut = false; c.ask = ask; await desk.linxiq.sync(); await until('接着开了', () => stateOf(desk, id).open, 900); assert.deepEqual(await tasksOf(desk, id), ['一'])
+})
+
+test('搬到另一台，在那边卡住了：不让人一直等，说它自己会接着办；后来真的办完', async t => {
+  const c = cloud(t), desk = c.computer('desk'), lab = c.computer('lab'); await desk.start(); await lab.start()
+  const id = await opened(c, desk), { ask } = c; await add(desk, id, '一'); await synced(desk, id, ['灵栖服务器']); let stuck = false
+  c.ask = async (who, from, method, path, ...rest) => { if (stuck && who === lab && /company-backup/.test(path)) throw Object.assign(new Error('连不上灵栖服务器'), { code: 'SERVER_AWAY' }); const got = await ask(who, from, method, path, ...rest); if (who === lab && path.endsWith('/move')) stuck = true; return got }
+  const got = await followed(desk, 'home.move', { company: id, to: { device: 'lab' } }); assert.equal(got.error.code, 'UNFINISHED', JSON.stringify(got)); assert.match(got.error.message, /那台电脑上还没办完/)
+  stuck = false; await until('办完了', () => stateOf(lab, id).open); assert.deepEqual(await tasksOf(desk, id), ['一'])
+})
+
+test('删公司时，存备份的那台没有回音：不因为它删不掉', async t => {
+  const c = cloud(t), desk = c.computer('desk'), lab = c.computer('lab'); await desk.start(); await lab.start()
+  const id = await opened(c, desk); await desk.call('home.keepOn', { company: id, device: 'lab' }); await synced(desk, id, ['灵栖服务器', 'lab'])
+  lab.hung = true; const from = Date.now(); await desk.call('home.close', { company: id }); assert.ok(Date.now() - from < 10_000); assert.equal(c.companies.size, 0); assert.equal(stateOf(desk, id).state, undefined)
 })
 
 test('页面上的备份和搬家：一步步报到哪了，搬完说核对了什么；在哪台电脑上点都行；搬走以后接着往原来那台备份', async t => {
