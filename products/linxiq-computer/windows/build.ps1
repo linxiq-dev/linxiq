@@ -85,8 +85,8 @@ $keeper = Join-Path (Split-Path -Parent $Runtime) 'linxiq-agent-keeper.mjs'
 if (-not (Test-Path $keeper)) { throw "No linxiq-agent-keeper.mjs next to $Runtime (products/linxiq-computer/build.mjs writes it)" }
 Copy-Item $keeper $stage
 # Beside the runtime (build.mjs writes them there): the live preview page of an Agent's `linxiq mcp` and the linxiq
-# skill `linxiq agent setup` installs into Agents.
-foreach ($name in 'preview', 'skills', 'adapters') {
+# skill `linxiq agent setup` installs into Agents; the program of an AI company and its pages.
+foreach ($name in 'preview', 'skills', 'adapters', 'company') {
   $from = Join-Path (Split-Path -Parent $Runtime) $name
   if (-not (Test-Path $from)) { throw "No $name next to $Runtime (products/linxiq-computer/build.mjs writes it)" }
   Copy-Item $from (Join-Path $stage $name) -Recurse -Force

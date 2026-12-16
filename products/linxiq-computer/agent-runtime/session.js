@@ -25,6 +25,9 @@ const STEER = '_session/steering'
 const LOOKS = new Set(['read', 'search', 'think'])
 const text = value => [{ type: 'text', text: value }]
 const firstLine = value => value.trim().split('\n')[0].slice(0, 80)
+/** The numbers a session keeps of the requests that became its turns: a repeat after a restart is known by them. */
+const KEPT_REQUESTS = 20
+const tokens = usage => Number.isFinite(usage?.inputTokens) || Number.isFinite(usage?.outputTokens) ? { in: usage.inputTokens ?? 0, out: usage.outputTokens ?? 0 } : undefined
 
 export class AgentSession {
   /**
@@ -37,6 +40,7 @@ export class AgentSession {
     this.queue = []            // messages for the turns after this one: { prompt, words }
     this.outstanding = 0       // session/prompt requests the Agent has not answered
     this.waiters = new Set()
+    this.stops = 0             // how often it was stopped while its process was still starting
     this.save = () => { record.updatedAt = this.now(); save(record) }
     this.keepRecord = () => save(record) // nothing happened in the session itself
     record.signal ??= 0
@@ -55,9 +59,9 @@ export class AgentSession {
 
   /** What a commander sees of it. */
   info() {
-    const { id, agent, title, cwd, state, access, by, ref, limits, createdAt, updatedAt, model, effort, nativeId, turns, last, signal } = this.record
+    const { id, agent, title, cwd, state, access, by, ref, limits, createdAt, updatedAt, model, effort, nativeId, turns, last, signal, error, requests } = this.record, { turn } = this
     return { id, agent, agentName: this.agent.name, title, cwd, state, access, by, ...(ref ? { ref } : {}), ...(limits ? { limits } : {}), createdAt, updatedAt, ...(model ? { model } : {}), ...(effort ? { effort } : {}),
-      nativeId, turns, ...(last ? { last } : {}), signal, seq: this.journal.last, queued: this.queue.length, live: this.live,
+      nativeId, turns, ...(turn ? { now: { turn: turn.n, steps: turn.calls.size, said: turn.reply.trim().slice(-2000) } } : {}), ...(requests ? { requests: requests.slice(-5) } : {}), ...(last ? { last } : {}), ...(state === 'failed' && error ? { error } : {}), signal, seq: this.journal.last, queued: this.queue.length, live: this.live,
       asks: [...this.asks.values()].map(({ answer, ...ask }) => ask) }
   }
 
@@ -105,6 +109,7 @@ export class AgentSession {
         this.replaying = true
         try { opened = await link.request('session/load', { ...where, sessionId: record.nativeId }) } finally { this.replaying = false }
       } else throw failure(`${this.agent.name} cannot take up an earlier conversation`, 'AGENT_CANNOT_RESUME')
+      if (record.state === 'closed') throw failure('This session was closed before it began', 'SESSION_CLOSED')
       this.link = link
       if (this.giveBack) record.held = 1
       this.images = capabilities.promptCapabilities?.image === true
@@ -116,6 +121,7 @@ export class AgentSession {
     } catch (error) {
       this.queue = []
       await this.letGo(link)
+      if (record.state === 'closed') throw error
       record.error = agentError(error)
       this.#note('failed', { error: record.error })
       record.state = 'failed'
@@ -237,15 +243,24 @@ export class AgentSession {
 
   /**
    * A message to the Agent. While it works: a word into the running turn where the Agent takes one, unless `queue`;
-   * else it waits for the turn to end. Resolves how it went: started | steered | queued.
+   * else it waits for the turn to end. Resolves how it went: started | steered | queued. `request`: the number it came
+   * with, kept with the turn it became.
    */
-  async send(words, { images = [], queue = false } = {}) {
+  async send(words, { images = [], queue = false, request } = {}) {
     if (this.record.state === 'closed') throw failure('This session is closed', 'SESSION_CLOSED')
     const prompt = [...text(words), ...images]
-    if (!this.busy) await this.open()
+    if (!this.busy) {
+      const { stops } = this
+      await this.open()
+      if (this.stops !== stops) {
+        this.record.last = { turn: this.record.turns, stopReason: 'cancelled', steps: 0, reply: '', ms: 0 }
+        this.#signal()
+        throw failure('It was stopped before it began', 'STOPPED')
+      }
+    }
     if (images.length && this.images === false) throw failure(`${this.agent.name} takes no images`, 'AGENT_NO_IMAGES')
     // Another message may have started a turn meanwhile.
-    if (!this.busy) { void this.#turn(prompt, words); return 'started' }
+    if (!this.busy) { void this.#turn(prompt, words, request); return 'started' }
     if (!queue && this.steering && this.turn && !this.stopping) {
       const params = { sessionId: this.record.nativeId, prompt }
       this.#note('steer', { text: words })
@@ -255,17 +270,18 @@ export class AgentSession {
       this.#note('steer-refused', { reason: reply.reason ?? reply.outcome ?? agentError(reply.error) })
     }
     // The turn may have ended while the Agent thought about it.
-    if (!this.busy) { void this.#turn(prompt, words); return 'started' }
-    this.queue.push({ prompt, words })
+    if (!this.busy) { void this.#turn(prompt, words, request); return 'started' }
+    this.queue.push({ prompt, words, request })
     this.save()
     return 'queued'
   }
 
-  #turn(prompt, words) {
+  #turn(prompt, words, request) {
     const { record } = this
     this.turn = { n: ++record.turns, reply: '', startedAt: this.now(), calls: new Map() }
     if (record.limits?.maxMs) this.turn.timer = setTimeout(() => void this.#limit('maxMs'), record.limits.maxMs)
     record.title ||= firstLine(words)
+    if (request) record.requests = [...(record.requests ?? []).filter(one => one.id !== request), { id: request, turn: this.turn.n }].slice(-KEPT_REQUESTS)
     delete record.error
     this.#note('turn', { n: this.turn.n, text: words, ...(record.ref ? { ref: record.ref } : {}) })
     this.#state('running')
@@ -288,25 +304,27 @@ export class AgentSession {
     // Cut off with the turn, it may have done something; after a turn that ended by itself, the Agent only did not say how it went.
     if (record.ref) for (const call of turn.calls.values()) if (!call.ended) this.#did(call, stopReason === 'end_turn' ? undefined : false)
     this.stopping = this.turn = undefined
-    record.last = { turn: turn.n, ...(error ? { error } : { stopReason }), ...(stopReason === 'cancelled' && turn.refused && !stopped ? { refused: turn.refused } : {}), ...(turn.limit ? { limit: turn.limit } : {}), steps: turn.calls.size, reply: turn.reply.trim(), ms: this.now() - turn.startedAt }
+    record.last = { turn: turn.n, ...(error ? { error } : { stopReason }), ...(stopReason === 'cancelled' && turn.refused && !stopped ? { refused: turn.refused } : {}), ...(turn.limit ? { limit: turn.limit } : {}), steps: turn.calls.size, reply: turn.reply.trim(), ms: this.now() - turn.startedAt, ...(tokens(usage) ? { tokens: tokens(usage) } : {}) }
     this.#note('turn-end', { n: turn.n, ...(error ? { error } : { stopReason }), ...(turn.limit ? { limit: turn.limit } : {}), ...(usage ? { usage } : {}) })
     const next = this.queue.shift()
     // Stopped, what it still runs is ended as well; its conversation is taken up again with the next message.
     if (stopped || (record.held && !next)) void this.letGo()
     record.state = turn.limit ? 'limit' : 'idle'
     this.#signal()
-    if (next) void (this.link ? this.#turn(next.prompt, next.words) : this.#resumeWith(next))
+    if (next) void (this.link ? this.#turn(next.prompt, next.words, next.request) : this.#resumeWith(next))
   }
 
-  async #resumeWith({ prompt, words }) {
+  async #resumeWith({ prompt, words, request }) {
     try { await this.open() } catch { return } // told by the session's own state
-    if (this.busy) this.queue.unshift({ prompt, words })
-    else void this.#turn(prompt, words)
+    if (this.busy) this.queue.unshift({ prompt, words, request })
+    else void this.#turn(prompt, words, request)
   }
 
   /** Ends the running turn, the commands it still runs, and what waits after it. The session stays, and takes the next message. */
   async stop() {
     this.queue = []
+    // Its process is still starting: what it was started for is not said to it any more (send).
+    if (this.record.state === 'starting') this.stops++
     if (!this.turn || !this.link) return
     const { link } = this
     this.#note('stop')

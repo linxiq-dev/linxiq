@@ -13,6 +13,8 @@ import { personEnvironment } from './person-env.js'
 
 /** A system notification; never throws (a computer without one just does not show it). */
 export function showNotification(title, text, { platform = process.platform, run = spawn, runAsPerson = desktopSpawn } = {}) {
+  // A test or development linxiq does not speak up on the screen of whoever works at this computer.
+  if (process.env.LINXIQ_NOTIFICATIONS === '0') return
   const quiet = child => { child.on?.('error', () => {}); child.unref?.() }
   try {
     if (platform === 'darwin') {
@@ -31,10 +33,11 @@ export function showNotification(title, text, { platform = process.platform, run
 }
 
 /**
- * @param {{ server: () => string | undefined, token: () => Promise<string>, show?: typeof showNotification,
+ * @param {{ server: () => string | undefined, token: () => Promise<string>, onHosted?: (count: number) => void, show?: typeof showNotification,
  *   fetch?: typeof fetch, log?: (line: string) => void, pause?: number }} options
+ *   onHosted: in how many companies that are hosted the person is, with every answer (company/hosted.js)
  */
-export function createNotices({ server, token, show = showNotification, fetch: request = globalThis.fetch, log = () => {}, pause = 10_000 }) {
+export function createNotices({ server, token, onHosted = () => {}, show = showNotification, fetch: request = globalThis.fetch, log = () => {}, pause = 10_000 }) {
   let running = false, stopping
   async function loop() {
     let after = 0, base
@@ -49,7 +52,8 @@ export function createNotices({ server, token, show = showNotification, fetch: r
         // A Server without notices: asked again much later.
         if (response.status === 404) { await response.body?.cancel(); await sleep(60 * pause); continue }
         if (!response.ok) { await response.body?.cancel(); await sleep(pause); continue }
-        const { items = [], next } = await response.json()
+        const { items = [], next, hosted } = await response.json()
+        if (Number.isSafeInteger(hosted)) onHosted(hosted)
         for (const notice of items) show(String(notice.title ?? '灵栖'), String(notice.text ?? ''))
         if (Number.isSafeInteger(next)) after = next
       } catch (error) {

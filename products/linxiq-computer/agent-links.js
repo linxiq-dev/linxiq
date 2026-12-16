@@ -15,8 +15,8 @@ import { askPlugin, callDevice, reach } from './link-lost.js'
 import { keepSubscriptions, TOOLS_CHANGED } from './resource-watch.js'
 
 const NAME = /^[A-Za-z0-9_.-]{1,64}$/
-/** The device RPCs an Agent's process may send through (link.conventions: read and propose in the account notebook; link.flows: the same for the 做法库; link.ssh: a computer's SSH public key; link.agents: the Agents linxiq runs there; link.alive: whether it still answers). */
-const RPCS = new Set(['link.conventions', 'link.flows', 'link.secrets', 'link.ssh', 'link.events', 'link.agents', 'link.alive'])
+/** The device RPCs an Agent's process may send through (link.conventions: read and propose in the account notebook; link.flows: the same for the 做法库; link.ssh: a computer's SSH public key; link.agents: the Agents linxiq runs there; link.company: an AI company on that computer; link.alive: whether it still answers). */
+const RPCS = new Set(['link.conventions', 'link.flows', 'link.secrets', 'link.ssh', 'link.events', 'link.agents', 'link.company', 'link.alive'])
 
 /** linxiq here does not pass this on: it is older than the Agent's process that asks. */
 const notPassedOn = message => Object.assign(new Error(message), { code: 'NOT_PASSED_ON' })
@@ -182,7 +182,7 @@ export function createAgentLinks({ baseHome, readSettings, createLink, serverReq
           return await (await reach(link, args[0])).client.rpc(args[1], args[2], signal, { timeoutMs: Math.min(Number(args[3]) || 30_000, args[1] === 'link.secrets' ? 300_000 : 120_000) })
         }
         case 'drop': link.drop(args[0]); return { dropped: true }
-        case 'server': return await serverRequest(link, args[0], args[1], args[2])
+        case 'server': return await serverRequest(link, args[0], args[1], args[2], { signal })
         default: throw notPassedOn(`Unknown Agent link request ${String(op).slice(0, 40)}`)
       }
     } finally { entry.calls--; if (!quiet) entry.used = Date.now() }
@@ -253,7 +253,7 @@ export function agentLinkProxy({ request, watch, onGone = () => {}, sessionId, s
     browserProfiles: (deviceId, params) => op('browserProfiles', [deviceId, params]),
     connect: async deviceId => ({ client: { rpc: (method, params, signal, { timeoutMs } = {}) => op('rpc', [deviceId, method, params, timeoutMs], signal) } }),
     drop: deviceId => { void op('drop', [deviceId]).catch(() => {}) },
-    server: (method, path, body) => op('server', [method, path, body]),
+    server: (method, path, body, { signal } = {}) => op('server', [method, path, body], signal),
     closeWatch,
     close: async () => {
       closeWatch()

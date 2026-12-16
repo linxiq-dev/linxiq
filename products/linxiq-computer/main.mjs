@@ -34,7 +34,7 @@
  * `session-host` in the signed-in person's session for what needs their desktop (session-link.js). The password is asked
  * in the terminal (LINXIQ_PASSWORD or LINXIQ_PASSWORD_FILE for scripted test accounts) and never stored.
  */
-import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync, renameSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync, renameSync } from 'node:fs'
 import { proxyVariables, supervise } from './daemon.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { tmpdir } from 'node:os'
@@ -65,11 +65,12 @@ import {
   companyMailKey, proveMailKey,
 } from 'linxiq-remote'
 import { ASSIST_CAPABILITY, ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
+import * as remoteCrypto from '@local/remote-crypto'
 import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, grantedTool, peerGrant } from './peer-grant.js'
 import { createConnectors } from './connectors.js'
 import { pluginBridge, userPluginSession } from './plugins/bridge.js'
 import { pluginPeers } from './plugins/peers.js'
-import { createResidents } from './plugins/residents.js'
+import { createResidents, privateFolder } from './plugins/residents.js'
 import { runPluginCli } from './plugins/cli.js'
 import { createPluginsPage } from './plugins/console.js'
 import { localCapabilities } from './computer/capabilities.js'
@@ -85,18 +86,21 @@ import { relaunchPlan, startDetached } from './self-update.js'
 import { createCards } from './cards.js'
 import { createNotes } from './notes.js'
 import { createPages } from './company/pages.js'
+import { createCompanies } from './company/index.js'
+import { reveal } from './view-files.js'
 import { readPeerKind } from './peer-kind.js'
 import { createPet } from './pet.js'
 import { playSpeech } from './speech.js'
 import { serveLocalMcp } from './local-mcp.js'
 import { askOver, askPlugin, callDevice, sayingWhy } from './link-lost.js'
+import { eachLine } from './lines.js'
 import { whereToTurnOn } from './where-to.js'
 import { fetchFile, sendFile } from './file-copy.js'
 import { OwnerControl, controlPath } from './control.js'
 import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './session-link.js'
 import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/sdk/desktop/spawn.js'
 import { createAsThePerson } from './as-the-person.js'
-import { AGENT_AUTH_LOST, healing } from './agent-auth.js'
+import { authLost, healing, onHold } from './agent-auth.js'
 import { executeCommand, localFileOperation } from './computer/operations.js'
 import { desktop as desktopFolder, readableFiles } from './computer/file-transfer.js'
 import { createSecureDesktop } from './computer/secure-desktop.js'
@@ -188,6 +192,10 @@ import { createAgentRuntime } from './agent-runtime/client.js'
 import { createAllowedAgents } from './agent-runtime/allowed.js'
 import { askElsewhere, computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
 import { AGENT_RUNTIME_COMMANDS, AGENT_RUNTIME_USAGE, runAgentRuntimeCli } from './agent-runtime/cli.js'
+import { createAgentCompanies } from './company/agent.js'
+import { callCompany, ONLINE_USAGE, runOnlineCli } from './company-tool.js'
+import { askPipe, pipePath } from './agent-runtime/pipe.js'
+import { deskClient, installDesk, isMissing, openDesk, uninstallDesk } from './online.js'
 import driverPackage from './computer/driver-deps/package.json' with { type: 'json' }
 import driverLock from './computer/driver-deps/package-lock.json' with { type: 'json' }
 
@@ -198,8 +206,11 @@ const DEFAULT_SERVER = typeof __LINXIQ_DEFAULT_SERVER__ === 'string' ? __LINXIQ_
 /** A Windows service install: this runtime is SYSTEM in session 0; the person's desktop is reached through the session host. */
 const SERVICE = process.platform === 'win32' && process.env.LINXIQ_MODE === 'service'
 const LAB = process.env.LINXIQ_MODE === 'lab'
+/** A Server on this very computer needs no HTTPS. By its name too: a browser takes passkeys at http://localhost, never at a bare address. */
+const LOOPBACK = ['localhost', '127.0.0.1', '[::1]']
 const labServer = LAB ? new URL(process.env.LINXIQ_SERVER).origin : undefined
-const baseHome = process.env.LINXIQ_HOME || join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME || join(homedir(), '.local/share'), 'linxiq')
+const usualHome = join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME || join(homedir(), '.local/share'), 'linxiq')
+const baseHome = process.env.LINXIQ_HOME || usualHome
 // An Agent's own identity: its own controller sign-in in <home>/agents/<name>, apart from the person's linxiq on
 // this computer and from other Agents. `linxiq mcp` names it after the Agent's MCP clientInfo (agent-names.js);
 // `--as <name>` or LINXIQ_AS name it by hand.
@@ -208,9 +219,16 @@ const baseHome = process.env.LINXIQ_HOME || join(process.env.LOCALAPPDATA || pro
 function linkConnectionSource(agent) {
   return agent ? 'linxiq-agent' : 'linxiq'
 }
-const agentName = (() => { const i = process.argv.indexOf('--as'); return i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined })()
+const agentName = (() => {
+  const i = process.argv.indexOf('--as'), named = i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined
+  if (named || !['online', 'company'].includes(process.argv[2])) return named
+  // Being a member of a company is an Agent's: where only one is signed in here, it is that one.
+  let all = []
+  try { all = readdirSync(join(baseHome, 'agents')).filter(name => AGENT_NAME.test(name) && existsSync(join(baseHome, 'agents', name, 'settings.json'))) } catch { /* none yet */ }
+  return all.length === 1 ? all[0] : undefined
+})()
 if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--as takes a short lowercase name, such as claude or codex'); process.exit(2) }
-const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'files', 'screen', 'status', 'view', 'update', 'feedback', 'agent', 'plugin']
+const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'files', 'screen', 'status', 'view', 'update', 'feedback', 'agent', 'plugin', 'online', 'company']
 if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.filter(name => name !== 'mcp-hub').join(', ')}`); process.exit(2) }
 const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
 // Where only plain HTTPS gets out (a cloud sandbox: no WebSocket upgrade, no UDP), linxiq's sockets to its Remote go
@@ -319,18 +337,17 @@ function requestControl(method, params, at = home, timeoutMs) {
     socket.once('error', error => ['ENOENT', 'ECONNREFUSED'].includes(error.code) ? resolve(null) : reject(error))
     socket.once('close', () => resolve(null))
     socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
-    // The socket's error settles the promise above; readline re-emits it and must not throw.
-    createInterface({ input: socket }).on('error', () => {}).once('line', line => {
+    eachLine(socket, line => {
       socket.destroy()
       try {
         const reply = JSON.parse(line)
-        if (reply.error) reject(new Error(reply.error)); else resolve(reply.result)
+        if (reply.error) reject(controlError(reply)); else resolve(reply.result)
       } catch (error) { reject(error) }
     })
   })
 }
 
-const controlError = reply => Object.assign(new Error(reply.error), ['string', 'number'].includes(typeof reply.code) ? { code: reply.code } : {})
+const controlError = reply => Object.assign(new Error(reply.error), ['string', 'number'].includes(typeof reply.code) ? { code: reply.code } : {}, typeof reply.signIn === 'string' ? { signIn: reply.signIn } : {})
 
 /**
  * One request on linxiq's control pipe here that may take long (an Agent's call through agentLink): its socket closes
@@ -349,7 +366,7 @@ function pipeCall(method, params, signal, at = baseHome) {
     // It went after the request was written: it may have been passed on (link-lost.js).
     socket.once('close', () => finish(Object.assign(new Error('linxiq on this computer closed the request'), { code: 'LINXIQ_HERE_GONE', sent: true })))
     socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
-    createInterface({ input: socket }).on('error', () => {}).once('line', line => {
+    eachLine(socket, line => {
       try {
         const reply = JSON.parse(line)
         finish(reply.error ? controlError(reply) : null, reply.result)
@@ -372,7 +389,7 @@ function pipeWatch(method, params, onEvent, onGone = () => {}, at = baseHome) {
       ? Object.assign(new Error('linxiq on this computer is not running'), { code: 'LINXIQ_HERE_GONE' }) : error))
     socket.once('close', () => settled ? stopped || onGone() : failEarly(Object.assign(new Error('linxiq on this computer closed the watch stream'), { code: 'LINXIQ_HERE_GONE' })))
     socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
-    createInterface({ input: socket, crlfDelay: Infinity }).on('error', () => {}).on('line', line => {
+    eachLine(socket, line => {
       let msg
       try { msg = JSON.parse(line) } catch { return }
       if (!settled) {
@@ -424,7 +441,7 @@ async function loginHostInBrowser(previous, server, name, announce = ({ code, ve
   if (previous.server) throw new Error('本机已经登录，请先退出当前账号')
   const endpoint = new URL(server)
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/'
-    || (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(endpoint.hostname)))
+    || (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && LOOPBACK.includes(endpoint.hostname)))
     || (LAB && endpoint.origin !== labServer)) throw new Error('请输入有效的 Remote HTTPS 地址')
   const settings = { ...previous, version: 1, server: endpoint.origin, name: name.trim(),
     machineId: previous.machineId ?? randomUUID(), connectors: { computer: { exec: false, files: false } } }
@@ -610,7 +627,7 @@ async function authorize({ account, password: secret, server, name, previous }) 
   let endpoint
   try { endpoint = new URL(server.trim()) } catch { throw new RpcError('INVALID_SERVER', '请输入有效的 Remote HTTPS 地址') }
   if (LAB && endpoint.origin !== labServer) throw new RpcError('INVALID_SERVER', '联调版只连接安装包指定的 Remote 地址')
-  const localHttp = endpoint.protocol === 'http:' && (endpoint.origin === labServer || ['127.0.0.1', '[::1]'].includes(endpoint.hostname))
+  const localHttp = endpoint.protocol === 'http:' && (endpoint.origin === labServer || LOOPBACK.includes(endpoint.hostname))
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/' ||
       (endpoint.protocol !== 'https:' && !localHttp)) throw new RpcError('INVALID_SERVER', '请输入有效的 Remote HTTPS 地址')
   if (previous.server && endpoint.origin !== new URL(previous.server).origin) throw new RpcError('ALREADY_SIGNED_IN', '切换 Remote 服务前请先退出登录')
@@ -675,7 +692,7 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
     product: 'linxiq',
     appVersion: VERSION,
     desktopAssistance: 1, taskUiVersion: 1,
-    capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', ...(extras.agents ? [RUNS_AGENTS] : [])],
+    capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.company.v1', ...(extras.agents ? [RUNS_AGENTS] : [])],
     machineId: settings.machineId,
     platform: platform(),
     mcp: { protocolVersion: MCP_PROTOCOL_VERSION },
@@ -1030,9 +1047,10 @@ async function start() {
   }
   /**
    * A Mac with the vault guard installed (vault-guard.js, the 保险箱 page installs it): the guard keeps the key and the
-   * secrets, as root; linxiq answers its requests' authorization (this process's token and DPoP proof).
+   * secrets, as root; linxiq answers its requests' authorization (this process's token and DPoP proof). It is the installed
+   * linxiq's: one running beside it from a home of its own (a test, a development run) leaves it alone.
    */
-  const guarded = () => process.platform === 'darwin' && existsSync(GUARD_SOCKET)
+  const guarded = () => process.platform === 'darwin' && resolve(home) === resolve(usualHome) && existsSync(GUARD_SOCKET)
   let guardState
   const localVault = () => {
     const file = vaultFile(home, settings.server, settings.account)
@@ -1704,7 +1722,7 @@ async function start() {
   control.confirmStep = confirmStep
   // The AI companies that live on this computer and their backups (company/backup.js). They go on while the Server is away
   // and open only once it has said that they are still here.
-  const companies = createKeeping({ home, vault: () => vault(), keeper: localKeeper({ home }), name: () => settings.name || defaultName(), log: line => console.log(line), notify: showNotification,
+  const keeping = createKeeping({ home, vault: () => vault(), keeper: localKeeper({ home }), name: () => settings.name || defaultName(), log: line => console.log(line), notify: showNotification,
     account: () => { const who = settings.account ?? runtime?.hostStatus().account; return settings.server && who ? [settings.server, who.trim().toLowerCase()] : null }, origin: () => settings.server,
     auth: async () => {
       if (!runtime) throw Object.assign(new Error('灵栖还没连上灵栖服务器'), { code: 'SERVER_AWAY' })
@@ -1723,22 +1741,22 @@ async function start() {
     if ((op === 'restore' || (op === 'move' && to === 'here')) && vault().companyKeys && !typed) return { needs: 'password' }
     const confirm = typed ? { password: String(typed) } : undefined
     // What the person says yes to is what is done: by its ID, whatever is called so by then.
-    const who = async (title, details) => { const { id, name } = await companies.find(which); await confirmStep({ kind: 'company.move', title: title(name ?? '（名字打不开）').slice(0, 120), details }); which = id }
-    const computer = async wanted => wanted && !['here', 'hosted'].includes(wanted) ? await companies.computer(String(wanted)) : null
+    const who = async (title, details) => { const { id, name } = await keeping.find(which); await confirmStep({ kind: 'company.move', title: title(name ?? '（名字打不开）').slice(0, 120), details }); which = id }
+    const computer = async wanted => wanted && !['here', 'hosted'].includes(wanted) ? await keeping.computer(String(wanted)) : null
     const record = () => control.audit({ at: new Date().toISOString(), event: `company-${op}`, ...(to ? { to } : {}) })
-    if (op === 'status') return companies.status()
+    if (op === 'status') return keeping.status()
     if (op === 'create') {
       const called = String(name ?? '').trim()
       if (!called) throw new Error('公司要有名字')
       await confirmStep({ kind: 'company.move', title: `在 ${settings.name} 上开一家公司「${called}」`.slice(0, 120), details: ['公司放在这台电脑上，内容只有这台电脑和你授权的成员看得到。', '钥匙在你的保险箱里存一份，加密备份存在灵栖服务器。'] }); record()
-      return companies.create({ name: called, owner: { name: String(settings.account ?? '').split('@')[0] || '老板' } })
+      return keeping.create({ name: called, owner: { name: String(settings.account ?? '').split('@')[0] || '老板' } })
     }
-    if (op === 'backup') return companies.backup(which, { whole: whole === true })
-    if (op === 'cancel') return companies.cancel(which)
-    if (op === 'keepOn') { const there = await computer(on); await who(title => `公司「${title}」的加密备份${there ? `也存到 ${there.name}` : '只留在服务器'}`, ['备份是加密的，要有你保险箱里的钥匙才打得开。']); record(); return companies.keepOn(which, there?.deviceId ?? null) }
-    if (op === 'restore') { await who(title => `在 ${settings.name} 上用备份接着开公司「${title}」`, ['公司以后放在这台电脑上。原来那台就算又开机，也不再算数。', '原来那台要是还好好的，请选搬家，不要选恢复。']); record(); return companies.restore(which, { confirm }) }
-    if (op === 'move' && to) { const there = await computer(to); await who(title => `把公司「${title}」搬到${to === 'here' ? ` ${settings.name}` : to === 'hosted' ? '灵栖托管' : ` ${there.name}`}`, ['公司会停一小会儿，逐条核对过再开。原来那份留到你确认。', ...(to === 'hosted' ? ['托管以后，灵栖运营的人技术上看得到公司的内容。'] : [])]); record(); return companies.move(which, there?.deviceId ?? String(to), { confirm }) }
-    if (op === 'confirm') { await who(title => `公司「${title}」搬好了，删掉原来那份`, ['删掉以后找不回来。', '如果这台电脑上有别处没有的改动，也会一起删。']); record(); return companies.confirm(which) }
+    if (op === 'backup') return keeping.backup(which, { whole: whole === true })
+    if (op === 'cancel') return keeping.cancel(which)
+    if (op === 'keepOn') { const there = await computer(on); await who(title => `公司「${title}」的加密备份${there ? `也存到 ${there.name}` : '只留在服务器'}`, ['备份是加密的，要有你保险箱里的钥匙才打得开。']); record(); return keeping.keepOn(which, there?.deviceId ?? null) }
+    if (op === 'restore') { await who(title => `在 ${settings.name} 上用备份接着开公司「${title}」`, ['公司以后放在这台电脑上。原来那台就算又开机，也不再算数。', '原来那台要是还好好的，请选搬家，不要选恢复。']); record(); return keeping.restore(which, { confirm }) }
+    if (op === 'move' && to) { const there = await computer(to); await who(title => `把公司「${title}」搬到${to === 'here' ? ` ${settings.name}` : to === 'hosted' ? '灵栖托管' : ` ${there.name}`}`, ['公司会停一小会儿，逐条核对过再开。原来那份留到你确认。', ...(to === 'hosted' ? ['托管以后，灵栖运营的人技术上看得到公司的内容。'] : [])]); record(); return keeping.move(which, there?.deviceId ?? String(to), { confirm }) }
+    if (op === 'confirm') { await who(title => `公司「${title}」搬好了，删掉原来那份`, ['删掉以后找不回来。', '如果这台电脑上有别处没有的改动，也会一起删。']); record(); return keeping.confirm(which) }
     throw new Error('linxiq company status | backup | restore | move | cancel | confirm')
   }
   // On Windows services even the plugin store and callbacks live on the person's side of session-link.
@@ -1828,7 +1846,7 @@ async function start() {
   control.pluginsChanged = () => plugins.pulse().catch(() => {})
   void agentRuntime?.resume()
   // The account's notices on this screen (notices.js): a new device signed in, a step waiting for the person.
-  const notices = createNotices({ server: () => runtime && settings.server && !runtime.hostStatus().accountRequired ? remoteServer() : undefined,
+  const notices = createNotices({ onHosted: count => companies.hosted(count), server: () => runtime && settings.server && !runtime.hostStatus().accountRequired ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   /** Agents admitted here once (agent.new), and Agents allowed on a signed-in browser lately (browser.agentUse). */
   const admittedFile = join(home, 'admitted-agents.json')
@@ -1957,6 +1975,41 @@ async function start() {
     pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites, permissions: () => accountManage.permissions,
       assist: () => assistHost.page }, log: line => console.warn(line) })
+  // The account's AI companies (company/): those that live on this computer, their window, notes and the person's signature.
+  // What speaks for the person comes from that window and those notes alone: the control pipe only opens it.
+  const companies = createCompanies({
+    home, name: () => settings.name || defaultName(), log: line => console.log(`company: ${line}`), letters: remoteCrypto,
+    account: () => settings.server && settings.account && !settings.pendingLogout ? { server: settings.server, account: settings.account } : undefined,
+    request: async (method, path, body, { signal, timeoutMs = 30_000 } = {}) => {
+      if (!runtime || !settings.server) throw Object.assign(new Error('灵栖还没连上灵栖服务器'), { code: 'UNAVAILABLE' })
+      const late = AbortSignal.timeout(timeoutMs), response = await fetch(new URL(path, settings.server), { method, signal: signal ? AbortSignal.any([signal, late]) : late,
+        headers: { authorization: `Bearer ${await runtime.hostAccessToken()}`, ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) throw Object.assign(new Error(data.error?.message ?? `HTTP ${response.status}`), { code: data.error?.code ?? `HTTP_${response.status}`, status: response.status, ...(data.error?.details ? { details: data.error.details } : {}) })
+      return data
+    },
+    host: () => {
+      const status = runtime?.hostStatus()
+      if (!status?.endpointId) return undefined
+      const { publicKey, privateKey } = runtime.currentIdentity()
+      return { device: status.deviceId, endpoint: status.endpointId, publicKey, privateKey }
+    },
+    hostKnows: endpoint => runtime?.identities.trustedPeer(endpoint)?.publicKey, refusal: device => vaultDevices.refusal(device),
+    link: async () => {
+      const link = await desktopController(), { identities } = link.runtime
+      return { devices: () => link.listed(), connect: async device => (await link.connect(device)).client, drop: device => link.drop(device), knows: endpoint => identities.trustedPeer(endpoint)?.publicKey,
+        self: async () => { const { deviceId: endpoint, privateKey } = identities.current(); return { endpoint, privateKey } }, post: (path, body) => serverRequest(link, 'POST', path, body) }
+    },
+    keeper: localKeeper({ home }), vault: () => vault(), prepare: folder => privateFolder(folder, { service: SERVICE }), pages, notes,
+    agents: async (device, params, signal) => {
+      const status = runtime?.hostStatus()
+      if (device === hostId || device === status?.deviceId) return control.handle('agentRuntime', params, signal)
+      return askElsewhere(agentsOver(await desktopController(), device), params, signal)
+    },
+    confirm: step => confirmStep({ kind: 'agent.new', waitMs: 10 * 60_000, ...step }),
+    openVault: () => desktopWindow.show('vault'), openUrl: url => openInBrowser(url), reveal: path => reveal(path),
+  })
+  if (pages.available()) control.companies = { show: () => companies.show(), count: () => companies.count() }
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
   // window of another computer open here.
@@ -2066,7 +2119,7 @@ async function start() {
     runtime = undefined
     await plugins.disconnect().catch(() => {})
     void residents.sync()
-    void companies.close().catch(error => console.warn(`companies: ${error.message}`))
+    if (!stopping) await companies.sync().catch(error => console.warn(`companies: ${error.message}`))
     resetToolPermissions()
     assistHost.stop()
     continuity = undefined
@@ -2080,6 +2133,8 @@ async function start() {
     await previous?.close()
   }
   const assistGrants = new Set()
+  /** Who is behind each connection, for the companies here (link.company). */
+  const companyPeers = new Map()
   async function connectRemote() {
     const groupServers = new Map()
     const flowRuns = new Map()
@@ -2091,9 +2146,9 @@ async function start() {
         if (!grant) result.connectors.push(...await plugins.describe(peer))
         return result
       },
-      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', ...(agentRuntime ? [RUNS_AGENTS] : [])],
+      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', 'link.company.v1', ...(agentRuntime ? [RUNS_AGENTS] : [])],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
-      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
+      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); companyPeers.delete(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
       methods: {
         'link.browserVerification': async (params, peer) => {
           ownerAllows(peer)
@@ -2681,19 +2736,6 @@ async function start() {
           return { created: { id: created.id, name: created.name, brand: created.brand, browser: created.browser, title: created.title, running: false } }
         },
         /**
-         * The person's other computers about their AI companies (company/backup.js): keeping sealed copies for one of
-         * them, taking a company it hands over, looking how things are. Never for an Agent.
-         */
-        'link.company': async (params, peer) => {
-          ownerAllows(peer)
-          const kind = !peerGrant(peer) && await peerKind(peer.deviceId, peer.signal).catch(() => undefined)
-          if (kind?.agent !== false) throw new RpcError('PERMISSION_DENIED', '只有账号本人的电脑可以存取公司的备份')
-          try {
-            if (params?.op === 'take') control.audit({ at: new Date().toISOString(), event: 'company-take', peer: peer.deviceId, peerName: control.peerName(peer.deviceId) })
-            return await companies.fromComputer(params ?? {})
-          } catch (error) { throw error instanceof RpcError ? error : new RpcError(error.code ?? 'COMPANY_FAILED', error.message) }
-        },
-        /**
          * The Agents linxiq runs here (agent-runtime/) for a controller on another computer: one request as on the control
          * pipe. It needs commands switched on: what an Agent does here is as good as a command.
          */
@@ -2707,6 +2749,27 @@ async function start() {
             if (['start', 'stop', 'close'].includes(params?.action)) control.audit({ at: new Date().toISOString(), event: `agent-${params.action}`, peer: peer.deviceId, peerName: by, agent: result.session?.agent, session: result.session?.id, ...(result.session?.ref ? { ref: result.session.ref } : {}) })
             return result
           } catch (error) { throw new RpcError(error.code ?? 'AGENT_FAILED', error.message) }
+        },
+        /**
+         * The AI companies here (company/; docs/ai-team/design.md 5 in linxiq-remote): `{ op, company, … }`. Who asks is what the
+         * Server says of the connecting device, once for each connection; only a computer of a person's, and only for its
+         * own window (`as`), may speak for that person.
+         */
+        'link.company': async (params, peer) => {
+          if (peerGrant(peer)) throw new RpcError('PERMISSION_DENIED', '此连接没有 AI 公司的权限')
+          if (!companyPeers.has(peer.connectionId)) companyPeers.set(peer.connectionId, peerKind(peer.deviceId, peer.signal).catch(error => { companyPeers.delete(peer.connectionId); throw error }))
+          const kind = await companyPeers.get(peer.connectionId).catch(() => { throw new RpcError('OFFLINE', '没问到是谁在连，过一会儿再试') })
+          if (!kind.user) throw new RpcError('ELSEWHERE', '灵栖服务器还不支持 AI 公司')
+          try {
+            // The person's other computers about backups and moving (company/backup.js), never an Agent.
+            if (['copy', 'look', 'take'].includes(params?.op)) {
+              if (kind.agent !== false) throw new RpcError('PERMISSION_DENIED', '只有账号本人的电脑可以存取公司的备份')
+              if (params.op === 'take') control.audit({ at: new Date().toISOString(), event: 'company-take', peer: peer.deviceId, peerName: control.peerName(peer.deviceId) })
+              return await keeping.fromComputer(params)
+            }
+            return await companies.device(params, { user: kind.user, name: kind.name, identity: kind.identity, agent: kind.agent !== false, person: kind.agent === false && kind.person === true && params?.as === 'window',
+              endpoint: peer.deviceId, key: runtime?.identities.trustedPeer(peer.deviceId)?.publicKey }, peer.signal)
+          } catch (error) { throw error instanceof RpcError ? error : new RpcError(error.code ?? 'BROKEN', error.message, error.details) }
         },
         /** Reload a browser's extension from its files (after linxiq put a new version there): `{ browser }`. */
         'link.reload': async (params, peer) => {
@@ -2741,7 +2804,7 @@ async function start() {
       clientVersion: LEGACY_CLIENT_VERSION,
       connectionSource: deviceHost.connectionSource,
       connectionsPerPeer: DEVICE_HOST_CONNECTIONS_PER_PEER,
-      capabilities: deviceHost.capabilities,
+      capabilities: deviceHost.capabilities, companyPages: channel => companies.page(channel),
       createPeerRouter: (context, send) => {
         if (!context.assist && !context.organization) peerSenders.set(context.connectionId, { deviceId: context.peerDeviceId, send })
         return new DeviceHostRouter({ ...deviceHost, methods }, context, logger)
@@ -2761,8 +2824,8 @@ async function start() {
       void devicePolicy.start()
       notices.start()
       checkDeviceContinuity(current)
-      if (settings.server) void companies.start().catch(error => console.warn(`companies: ${error.message}`))
       void reportSystem(current)
+      void companies.sync().catch(error => console.warn(`companies: ${error.message}`))
     }
     void assistHost.start()
   }
@@ -2847,7 +2910,7 @@ async function start() {
     browsers.close()
     pet.close()
     services?.close()
-    try { await Promise.all([disconnectRemote(), residents.close(), companies.close()]) } finally { clearTimeout(deadline); process.exit(exitCode) }
+    try { await companies.close().catch(() => {}); await keeping.close().catch(() => {}); await Promise.all([disconnectRemote(), residents.close()]) } finally { clearTimeout(deadline); process.exit(exitCode) }
   }
   try { await control.start() } catch (e) {
     if (e.code === 'EADDRINUSE') { console.error('This linxiq home is already running.'); process.exit(73) }
@@ -3031,26 +3094,35 @@ async function start() {
       try { agentSettings = JSON.parse(readFileSync(agentSettingsFile, 'utf8')) } catch {}
       const displayName = agentSettings.controller?.server === server && agentSettings.controller?.name || `${hostname()}-${name}`
       const directory = serverStorageDirectory(join(agentHome, 'remote'), server, 'client')
-      const clientApi = new ClientServerApi(server, new ServerCredentialStore(directory))
+      const credentials = new ServerCredentialStore(directory), clientApi = new ClientServerApi(server, credentials)
       clientApi.connectionSource = linkConnectionSource(name)
       try {
         const identities = new IdentityStore({ directory })
         let identity = await identities.loadOrCreate(displayName)
         clientApi.bindIdentity(identity)
         // renew: the Agent's calls are refused although it has a sign-in. Ask the Server with it; when the Server
-        // no longer takes it (removed, revoked, past its 30 days), drop it and sign the Agent in again below.
+        // no longer takes it (removed, past its 30 days), drop it and sign the Agent in again below. One the person has put on
+        // hold keeps it: it works again when they restore it, and the Agent gets no other meanwhile.
         if (renew === true && await clientApi.hasStoredAuthorization()) {
           try { await clientApi.readIdentity() }
-          catch (error) { if (!AGENT_AUTH_LOST.has(error?.code)) throw error; await clientApi.clearAuthorization() }
+          catch (error) { if (!authLost(error) || onHold(error)) throw error; await clientApi.clearAuthorization(error.signIn) }
         }
         if (!await clientApi.hasStoredAuthorization()) {
+          // The person ended the one it had (they removed it, or signed it out): only they let it in again.
+          const again = async () => settings.server && confirmStep({ kind: 'agent.new', title: `${name} 想重新接入这台电脑上的灵栖`.slice(0, 120), waitMs: 120_000,
+            details: [`账号里原来的「${displayName}」被停用、删除或退出过登录。`, '是你让它回来的就同意；不认识就拒绝，它进不来。'] })
+            .catch(error => { throw new RpcError('AGENT_NOT_ALLOWED', `${error.message} The person removed or suspended this Agent in the linxiq account; ask them before signing in again.`) })
+          const ended = await credentials.ended(identity.deviceId) === 'SIGN_IN_ENDED'
+          if (ended) await again()
           const access = await runtime.hostAccessToken()
           try {
             await clientApi.authorizeOwnedRole(identity, access, settings.account)
           } catch (error) {
             // An Agent removed on the Server (device management), or signed in before as this computer's guest, cannot
             // come back under its old identity: start a new one, as a password sign-in does.
-            if (!['DEVICE_REVOKED', 'PEER_IDENTITY_MISMATCH'].includes(error?.code)) throw error
+            if (!['DEVICE_REVOKED', 'PEER_IDENTITY_MISMATCH'].includes(error?.code) || onHold(error)) throw error
+            // Suspended or removed, the Server does not say which to one that has no sign-in left.
+            if (error.code === 'DEVICE_REVOKED' && !ended) await again()
             identity = await identities.reset(displayName)
             clientApi.bindIdentity(identity)
             await clientApi.authorizeOwnedRole(identity, access, settings.account)
@@ -3326,15 +3398,17 @@ const timing = label => { if (process.env.LINXIQ_TIMING === '1') console.error(`
  * A request to the account's Server as this controller (with --as, the Agent's own sign-in): its JSON answer, or an
  * Error carrying the Server's code (a lost sign-in then reads as one: agent-auth.js).
  */
-async function serverRequest(link, method, path, body) {
-  const { accessToken } = await link.api.authenticate()
+async function serverRequest(link, method, path, body, { signal, timeoutMs = 30_000 } = {}) {
+  const { accessToken } = await link.api.authenticate(), late = AbortSignal.timeout(timeoutMs)
   const response = await fetch(new URL(path, link.api.baseUrl), {
     method, headers: { authorization: `Bearer ${accessToken}`, ...(body ? { 'content-type': 'application/json' } : {}) },
-    ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30_000),
+    ...(body ? { body: JSON.stringify(body) } : {}), signal: signal ? AbortSignal.any([signal, late]) : late,
   })
   const data = await response.json().catch(() => ({}))
   if (response.ok) return data
   const code = data?.error?.code ?? `HTTP_${response.status}`
+  // What a company itself answers is said as it is.
+  if (path.startsWith('/api/v1/compan')) throw Object.assign(new Error(data?.error?.message ?? code), { code, status: response.status, ...(data?.error?.details ? { details: data.error.details } : {}) })
   throw Object.assign(new Error(code === 'METHOD_NOT_FOUND' ? 'The linxiq Server does not take this request (not there, or not for this account)'
     : `The linxiq Server refused the request (${code})${data?.error?.message ? `: ${data.error.message}` : ''}`), { code })
 }
@@ -3518,6 +3592,8 @@ const USAGE = `linxiq — 灵栖
 ${AGENT_RUNTIME_USAGE}
 ${COMPANY_USAGE}
 
+${ONLINE_USAGE}
+
   jev [status]                           Jev 增强的状态：开或关、key 从哪来、上次检查
   jev on | off | auto                    打开、关闭、恢复默认（有可用的 key 就开）
   jev test                               立即用 key 检查决策服务
@@ -3663,6 +3739,102 @@ async function jevCommand() {
   } catch (error) { fail(error.message) }
 }
 
+// ── An Agent's companies (company-tool.js, online.js) ──────────────────────────────────────────────────────────────────
+
+const LETTERS = remoteCrypto
+/** Over a controller of this process alone; opened when it is first needed, and anew when its sign-in had to be renewed. */
+function ownCompanies(options = {}) {
+  let link
+  const opened = () => link ??= controller().catch(error => { link = undefined; throw error })
+  const healed = healing({ open: opened, drop: async stale => { if (link && await link.catch(() => null) === stale) link = undefined; await stale.close().catch(() => {}) },
+    signInAgain: () => signInThroughLinxiq({ renew: true }), help: `请本人重新登录：${commandOfThis()} connect --as ${agentName}` })
+  const made = createAgentCompanies({ home, letters: LETTERS, server: healed(serverRequest), connect: healed(async (current, device) => (await current.connect(device)).client),
+    self: async () => { const { identities } = (await opened()).runtime, { deviceId: endpoint, privateKey } = identities.current(); return { endpoint, privateKey, knows: id => identities.trustedPeer(id)?.publicKey } }, ...options })
+  return { ...made, async close() { made.close(); await (await link?.catch(() => null))?.close() } }
+}
+/** Starts the program that waits for this Agent's work (online.js openDesk), on its own from then on. */
+function startDesk({ stay = false } = {}) {
+  const proxy = hostProxy(), log = join(home, 'online', 'desk.log')
+  mkdirSync(dirname(log), { recursive: true, mode: 0o700 })
+  const out = openSync(log, 'w', 0o600)
+  spawn(process.execPath, [process.argv[1], 'online', '--desk', ...(stay ? ['--stay'] : []), '--as', agentName], { detached: true, stdio: ['ignore', out, out], windowsHide: true,
+    env: { ...process.env, LINXIQ_HOME: baseHome, ...(proxy ? { NODE_USE_ENV_PROXY: '1' } : {}) } }).unref()
+  closeSync(out)
+}
+const deskHere = async ({ stay = false, log = () => {}, onEnd } = {}) => {
+  const companies = ownCompanies({ box: true, log })
+  try {
+    const desk = await openDesk({ home, version: VERSION, stay, log, places: companies.places, look: companies.look, keep: companies.request, stored: companies.stored, proxy: process.env.NODE_USE_ENV_PROXY === '1' && !!hostProxy(), onEnd })
+    void desk.done.then(() => companies.close())
+    return desk
+  } catch (error) { await companies.close(); throw error }
+}
+const myDesk = () => deskClient({ home, version: VERSION, proxy: !!hostProxy(), start: () => startDesk({ stay: existsSync(join(home, 'online', 'installed.json')) }), here: () => deskHere() })
+const systemRun = (file, args, input) => new Promise(resolve => {
+  const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+  let out = ''
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { out += data })
+  child.stdin.on('error', () => {}); child.stdin.end(input ?? '')
+  child.once('error', () => resolve({ code: 127, out })); child.once('close', code => resolve({ code: code ?? 1, out }))
+})
+const deskInstall = () => {
+  if (process.platform !== 'linux') throw new Error('这是给云端的 Linux 电脑用的。在你自己的电脑上，运行 linxiq online 时它自己会在后台等着。')
+  return installDesk({ home, baseHome, name: agentName, node: process.execPath, script: resolve(process.argv[1]), user: userInfo().username, userHome: homedir(), isRoot: process.getuid?.() === 0, run: systemRun, start: () => startDesk({ stay: true }) })
+}
+/** Installed on this computer, or on the one it was before, and not here: put up again, behind. */
+const bringBack = async () => { if (isMissing(home)) process.platform === 'linux' ? await deskInstall() : startDesk() }
+
+/** The Agent has a sign-in here: its own, or now one through linxiq on this computer. Else what the person has to do. */
+async function memberSignedIn() {
+  if (!agentName) { console.error('写明是哪个 Agent：--as <名称>，比如 --as muse'); return false }
+  if (readSettings()?.controller?.server) return true
+  await signInThroughLinxiq().catch(() => null)
+  if (readSettings()?.controller?.server) return true
+  console.error(`还没有登录灵栖。运行 ${commandOfThis()} connect --as ${agentName} --auth url，把打印出来的链接和确认码给本人，他在浏览器里点“允许”以后再来。`)
+  return false
+}
+async function onlineCommand() {
+  const args = process.argv.slice(3), log = line => console.error(`${new Date().toISOString()} ${line}`)
+  if (args.includes('--desk')) {
+    const stay = args.includes('--stay')
+    if (!readSettings()?.controller?.server) { log('not signed in'); process.exit(3) }
+    for (;;) {
+      try { const desk = await deskHere({ stay, log }); for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => void desk.close()); await desk.done; break } catch (error) {
+        if (error.code !== 'EADDRINUSE') throw error
+        // Another one is here already. The one that stays takes the place of one that does not, and waits for its like to end.
+        if (!stay) break
+        const other = await askPipe(pipePath(join(home, 'online'), 'desk'), 'hello').catch(() => undefined)
+        if (other && !other.stay) await askPipe(pipePath(join(home, 'online'), 'desk'), 'quit').catch(() => {})
+        await new Promise(done => setTimeout(done, other?.stay ? 5000 : 500))
+      }
+    }
+    await ServerCredentialStore.settled?.(5_000)
+    process.exit(0)
+  }
+  const offline = ['--once', '--hook', '--status', '--uninstall'].some(flag => args.includes(flag))
+  if (offline ? !agentName && !await memberSignedIn() : !await memberSignedIn()) return process.exit(3)
+  const desk = myDesk(), stop = new AbortController()
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, () => stop.abort())
+  try {
+    process.exitCode = await runOnlineCli({ args, name: agentName, home, command: commandOfThis(), desk, signal: stop.signal, print: line => console.log(line), tell: line => console.error(line), up: bringBack, install: deskInstall,
+      uninstall: () => uninstallDesk({ home, name: agentName, userHome: homedir(), isRoot: process.getuid?.() === 0, run: systemRun }) })
+  } catch (error) { console.error(error.message); process.exitCode = 1 }
+  await desk.close(); await ServerCredentialStore.settled?.(5_000)
+  process.exit(process.exitCode)
+}
+/** link_company from a terminal: `linxiq company '<json>'`, or the JSON on standard input. */
+async function companyCommand() {
+  if (!await memberSignedIn()) process.exit(3)
+  const companies = ownCompanies(), desk = myDesk()
+  let given
+  try { given = JSON.parse(positional[0] ?? await readStdin()) } catch { fail(`用法：linxiq company '{"action":"work"}' --as ${agentName}`) }
+  const answer = await callCompany(given, { companies, desk, keep: (company, request) => desk.store(company, request), mine: async () => (await pipeCall('agentRuntime', { action: 'depth', caller: process.pid })).work,
+    next: run => `接着等下一件：在后台运行 ${commandOfThis()} online --after ${run} --as ${agentName}` })
+  console[answer.isError ? 'error' : 'log'](answer.content[0].text)
+  await companies.close(); await desk.close(); await ServerCredentialStore.settled?.(5_000)
+  process.exit(answer.isError ? 1 : 0)
+}
+
 const command = process.argv[2]
 // `--help` or `-h` after any command prints the usage and nothing else: it never signs in, starts or changes anything
 // (an Agent finding out what the command does must not set it off).
@@ -3800,7 +3972,7 @@ else if (command === 'control') {
   const socket = connectSocket(announcedPipe(home))
   socket.on('error', error => fail(`The runtime is not running (${error.code ?? error.message})`))
   socket.write(JSON.stringify({ id: 1, method: request[0], params: request[1] }) + '\n')
-  createInterface({ input: socket }).once('line', line => { const reply = JSON.parse(line); console.log(JSON.stringify(reply.result ?? { error: reply.error }, null, 2)); process.exit(reply.error ? 1 : 0) })
+  eachLine(socket, line => { const reply = JSON.parse(line); console.log(JSON.stringify(reply.result ?? { error: reply.error }, null, 2)); process.exit(reply.error ? 1 : 0) })
 }
 else if (command === 'connect') await connect()
 // Remote assistance through the running linxiq: `assist` shows this computer's device code; `assist <code> [password]`
@@ -4088,6 +4260,10 @@ else if (command === 'mcp' || command === 'mcp-hub') {
   // A computer this Agent added here in an earlier session: kept running from the start.
   const kept = readSettings(join(baseHome, 'settings.json'))
   if (kept?.addedBy || kept?.supervisor === 'systemd') keepHere()
+  // … and so is its waiting for work, where that was installed: this may be a new computer with the old home.
+  const knownCompanies = () => { try { return JSON.parse(readFileSync(join(home, 'companies.json'), 'utf8')).items.length } catch { return 0 } }
+  const stays = agentName && setInterval(() => void bringBack().catch(() => {}), 60_000).unref()
+  if (agentName) void bringBack().catch(error => console.error(`linxiq online: ${error.message}`))
   const preview = createAgentPreview({
     controller: ownLink, name: agentName ?? 'Agent',
     canUseDesktop: async device => {
@@ -4101,9 +4277,13 @@ else if (command === 'mcp' || command === 'mcp-hub') {
   })
   // Jev for this Agent's intent and goal calls: the person's choice on this computer, or on with a key that works.
   const jev = createJevControl({ home: baseHome, dshFile: dshJevFile() })
+  let membership
   try {
     const local = await requestControl('status', {}, baseHome, 750).catch(() => null)
     const localSettings = readSettings(join(baseHome, 'settings.json'))
+    membership = agentName && { desk: myDesk(), known: () => knownCompanies() > 0,
+      companies: createAgentCompanies({ home, server: healed((link, ...args) => link.shared ? link.server(...args) : serverRequest(link, ...args)), connect: healed(async (link, device) => (await link.connect(device)).client) }),
+      mine: async () => local?.agentRuntime ? (await pipeCall('agentRuntime', { action: 'depth', caller })).work : undefined }
     await serveLocalMcp({ version: VERSION, preview, jev, caller,
       masterName: local?.name || localSettings?.name || hostname(),
       masterId: local?.machineId || localSettings?.machineId,
@@ -4149,6 +4329,8 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       agentsElsewhere: healed((link, deviceId, params, signal) => askElsewhere(agentsOver(link, deviceId), params, signal)),
       agentName, command: commandOfThis(),
       feedback: healed((link, method, path, body) => link.shared ? link.server(method, path, body) : serverRequest(link, method, path, body)),
+      // The account's AI companies, as this Agent sees them (company-tool.js), and its waiting for work there.
+      ...(membership ? { membership } : {}),
       // Standard MCP Resources & Subscriptions over plugin:<id> connectors.
       resources: healed(askPlugin),
       subscribeResource: heldSubscriptions.subscribe,
@@ -4170,6 +4352,8 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       },
     } })
   } finally {
+    clearInterval(stays)
+    await membership?.desk.close()
     preview?.close()
     heldSubscriptions.close()
     ownSubscriptions.close()
@@ -4343,11 +4527,13 @@ else if (command === 'reload') await withController(async link => {
   }
   console.log(`${computer.name}/${browser.name}: not back within a minute`); process.exitCode = 1
 })
-else if (command === 'company') {
+else if (command === 'company' && !process.argv[3]?.trimStart().startsWith('{')) {
   try { process.exitCode = await runCompanyCli({ args: process.argv.slice(3), password, request: params => requestControl('company', params, home, 11 * 60_000) }) }
   catch (error) { console.error(error.message); process.exitCode = 1 }
 }
 else if (command === 'agent') await agentCommand()
+else if (command === 'online') await onlineCommand()
+else if (command === 'company') await companyCommand()
 else if (command === 'jev') await jevCommand()
 else if (command === 'help' || command === '--help' || command === '-h') console.log(USAGE)
 else { console.log(USAGE); process.exitCode = command ? 1 : 0 }

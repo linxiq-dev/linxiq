@@ -52,7 +52,7 @@ test('换钥匙：新的先记在两处才用，中途断了接着用同一把�
 })
 
 test('本人的签名钥匙：一台电脑一把，重开还是它', async t => {
-  const dir = folderOf(t), keeper = localKeeper({ home: dir, platform: 'linux' }), make = () => createSigner({ file: join(dir, 'signer.json'), seal: bytes => keeper.keep(bytes), label: () => 'DESK-PC' }), first = await make().signer()
+  const dir = folderOf(t), keeper = localKeeper({ home: dir, platform: 'linux' }), make = () => createSigner({ file: join(dir, 'signer.json'), seal: bytes => keeper.keep(bytes), unseal: kept => keeper.take(kept), label: () => 'DESK-PC' }), first = await make().signer()
   assert.deepEqual(await make().signer(), first); assert.equal(first.label, 'DESK-PC')
 })
 

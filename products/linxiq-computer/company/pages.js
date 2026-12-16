@@ -8,14 +8,15 @@
  *                  the screen; the same id again shows the new content in the same window
  *   send(id, message), move(id, near), close(id)
  *   find(near)     the window that is: { window, pid, app, rect }, or undefined when it is not on the screen
+ *   idle()         how long nobody has touched this computer: { idle: ms, locked }, or undefined where that is not known
  *   unseen(run)    runs a screenshot with the marks out of the picture
  *   deaf(run)      runs an Agent's real mouse and keyboard input with the notes taking none of it
  *   owns(pid), note(windowId)   which programs and windows are these (own-ui.js)
  */
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
+import { eachLine } from '../lines.js'
 
 const EXE = process.platform === 'win32' ? 'linxiq-pages.exe' : 'linxiq-pages'
 const START_MS = 10_000
@@ -85,7 +86,7 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
         for (const kind of Object.values(aside)) for (const done of [...kind.waits]) done()
         if (!stopped && windows.size) again(code)
       })
-      createInterface({ input: made.stdout }).on('error', () => {}).on('line', text => {
+      eachLine(made.stdout, text => {
         let line; try { line = JSON.parse(text) } catch { return }
         if (line.ready === true && line.id === undefined) {
           if (stopped) { made.stdin.end(); return failed(new Error('灵栖正在退出')) }
@@ -110,7 +111,7 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
   }
 
   function hear(line) {
-    if ('found' in line) { searches.get(line.id)?.(line); return }
+    if ('found' in line || 'idle' in line) { searches.get(line.id)?.(line); return }
     for (const kind of Object.values(aside)) if (kind.answer in line) { if (line[kind.answer]) for (const done of [...kind.waits]) done(); return }
     const entry = windows.get(line.id)
     if (line.error) {
@@ -152,6 +153,16 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
     }
   }
 
+  /** A question about the screen, answered under its id. */
+  async function ask(question) {
+    const made = await start(), id = `find-${++found}`
+    return new Promise(resolve => {
+      const timer = setTimeout(resolve, SHOW_MS)
+      searches.set(id, answer => { clearTimeout(timer); resolve(answer) })
+      write(made, { ...question, id })
+    }).finally(() => searches.delete(id))
+  }
+
   return {
     available: () => Boolean(binary()),
     async open({ heard, closed, ...spec }) {
@@ -177,14 +188,10 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
     },
     close(id) { if (windows.has(id)) { write(child, { close: true, id }); gone(id, 'host') } },
     async find(near) {
-      const made = await start(), id = `find-${++found}`
-      const line = await new Promise(resolve => {
-        const timer = setTimeout(resolve, SHOW_MS)
-        searches.set(id, answer => { clearTimeout(timer); resolve(answer) })
-        write(made, { find: true, id, near })
-      }).finally(() => searches.delete(id))
+      const line = await ask({ find: true, near })
       return line?.found ? { window: line.window, pid: line.pid, app: line.app, rect: line.rect } : undefined
     },
+    async idle() { const line = await ask({ idle: true }); return line && { idle: line.idle, locked: line.locked === true } },
     isOpen: id => windows.has(id),
     unseen: run => stepAside('hide', entry => entry.line.kind === 'point', run),
     deaf: run => stepAside('deaf', entry => entry.line.kind === 'note', run),

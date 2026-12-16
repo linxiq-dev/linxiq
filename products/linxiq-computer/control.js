@@ -25,8 +25,8 @@ import { createServer, connect as connectSocket } from 'node:net'
 import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { proxyVariables, RESTART_WITH_PROXY } from './daemon.js'
+import { eachLine } from './lines.js'
 
 /** The viewer name of the person at this computer when they take the desktop from the HUD. */
 const OWNER_VIEWER = 'owner:local'
@@ -42,7 +42,9 @@ const RESOURCE_CALLS = new Set(['resources/read', 'resources/subscribe'])
 const AUDIT_LIMIT = 5 * 1024 * 1024
 const ACTIVE_MS = 15_000
 /** An error's code for the caller: a name, or the number of a JSON-RPC error. */
-const errorCode = error => typeof error?.code === 'string' || Number.isSafeInteger(error?.code) ? { code: error.code } : {}
+const errorCode = error => ({ ...(typeof error?.code === 'string' || Number.isSafeInteger(error?.code) ? { code: error.code } : {}),
+  // Why a sign-in is gone (agent-auth.js).
+  ...(typeof error?.signIn === 'string' ? { signIn: error.signIn } : {}) })
 
 function opensDesktopHud(call) {
   const args = call.arguments ?? {}
@@ -185,6 +187,8 @@ export class OwnerControl {
       ...(this.updates ? { update: this.updates.status() } : {}),
       ...(this.pet ? { pet: this.pet.status() } : {}),
       ...(this.notes?.count() ? { notes: this.notes.count() } : {}),
+      // For the tray: 开一家公司, or the companies there are. Absent where this computer shows none.
+      ...(this.companies ? { companies: this.companies.count() ?? null } : {}),
       ...(this.deviceContinuity?.() ? { deviceContinuity: this.deviceContinuity() } : {}),
       // Going out through a proxy (from the environment, or handed over), and whether one can be handed to it.
       proxy: process.env.NODE_USE_ENV_PROXY === '1' && Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy),
@@ -474,6 +478,11 @@ export class OwnerControl {
       this.audit({ at: new Date().toISOString(), event: 'notes-closed', ...closed })
       return closed
     }
+    // The AI companies' window (company/window.js), from the tray. It only comes up: what is done in it, the person does there.
+    if (method === 'companyWindow') {
+      if (!this.companies) throw new Error('AI companies are not available')
+      return this.companies.show()
+    }
     // An Agent on this computer signs in with this computer's account, as its own controller (agentSignIn { name }).
     if (method === 'agentSignIn') {
       if (!this.agents) throw new Error('Agent sign-in is not available')
@@ -534,8 +543,7 @@ export class OwnerControl {
       // A request ends with its socket: an Agent's call through agentLink is cancelled when its process lets go of it.
       const closed = new AbortController()
       socket.once('close', () => closed.abort())
-      // readline passes its input's errors on: a reply written after the caller went (EPIPE) must not end linxiq.
-      createInterface({ input: socket, crlfDelay: Infinity }).on('error', () => {}).on('line', async line => {
+      eachLine(socket, async line => {
         let request
         try { request = JSON.parse(line) } catch { return }
         if (request.method === 'agentLinkWatch') {

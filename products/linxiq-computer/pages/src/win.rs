@@ -10,6 +10,9 @@ use tao::window::{Window, WindowBuilder};
 use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_READOBJECTS};
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -133,6 +136,17 @@ pub fn windows() -> Vec<Win> {
     let mut list: Vec<Win> = Vec::new();
     unsafe { EnumWindows(Some(each), &mut list as *mut _ as LPARAM) };
     list
+}
+
+/// How long nobody has touched mouse or keys (ms), and whether the screen is locked (its desktop is then the system's).
+pub fn idle() -> (u64, bool) {
+    unsafe {
+        let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        let idle = if GetLastInputInfo(&mut last) != 0 { GetTickCount().wrapping_sub(last.dwTime) as u64 } else { u32::MAX as u64 };
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if !desktop.is_null() { CloseDesktop(desktop); }
+        (idle, desktop.is_null())
+    }
 }
 
 pub fn menu() {}

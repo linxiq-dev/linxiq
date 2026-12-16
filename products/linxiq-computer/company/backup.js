@@ -55,7 +55,7 @@ export function createKeeping({ home, account, origin, auth, name, vault, keeper
     opened = { scope, folder, noted, homes: new Map(), save: next => { writeFileAtomic(notes, JSON.stringify(next)); opened.noted = next },
       copies: createCopies({ folder: join(home, 'company-copies', scope) }),
       keys: createKeysHere({ folder, vault, keeper, vaultVersion: async () => (await request('GET', '/api/v1/device/vault')).keyVersion }),
-      signer: createSigner({ file: join(folder, 'signer.json'), seal: async bytes => { await keeper.prepare?.(folder); return keeper.keep(bytes) }, label: name }) }
+      signer: createSigner({ file: join(folder, 'signer.json'), seal: async bytes => { await keeper.prepare?.(folder); return keeper.keep(bytes) }, unseal: kept => keeper.take(kept), label: name }) }
     return opened
   }
   /** The companies as the Server has them, and what it calls this computer (which stays when linxiq is installed again). */
