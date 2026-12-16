@@ -12,7 +12,7 @@
  * A note is the person's: it stays when its Agent goes, and over a restart of linxiq, until the person answers or closes
  * it. The answer goes to whoever waits; with nobody waiting it is kept a week for its Agent (told once with that Agent's
  * next call here, and given again to every { id, wait }, so an answer lost on the way is not lost). At most five are on
- * the screen; the next one waits for a place. Notes belong to the Agent (its device ID) that put them up.
+ * the screen; the next one waits for a place (one more is kept for linxiq's own urgent ones). Notes belong to the Agent (its device ID) that put them up.
  *
  * linxiq itself puts notes up with put(): a piece of work waits for the person (company/); they are not kept here.
  */
@@ -139,11 +139,12 @@ export function createNotes({ pages, file, locate = async () => undefined, log =
       .catch(error => { if (notes.get(key) === note && note.state === 'open') note.state = 'waiting'; throw error })
     return outcome
   }
-  /** Those waiting come up as places get free: linxiq's urgent ones first, then in their order. */
+  /** Those waiting come up as places get free: linxiq's urgent ones first, then in their order. A place beyond the five is
+   *  kept for an urgent one, so that Agents' notes never stand before something that holds work up. */
   function advance() {
     if (closing) return
     const next = listed('waiting').sort((a, b) => Number(b.urgent ?? false) - Number(a.urgent ?? false) || a.at - b.at)
-    while (next.length && open() < ON_SCREEN) show(next.shift()).catch(error => log(`notes: ${error.message}`))
+    while (next.length && open() < ON_SCREEN + Number(next[0].urgent ?? false)) show(next.shift()).catch(error => log(`notes: ${error.message}`))
   }
 
   function settle(note, outcome) { for (const done of [...note.waiters]) done(outcome) }

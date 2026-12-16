@@ -148,6 +148,20 @@ pub fn windows() -> Vec<Win> {
     }).collect()
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
+    fn CGSessionCopyCurrentDictionary() -> *mut NSDictionary<NSString, AnyObject>;
+}
+/// How long nobody has touched mouse or keys (ms), and whether the screen is locked.
+pub fn idle() -> (u64, bool) {
+    // The hardware's own events; any kind.
+    let idle = unsafe { CGEventSourceSecondsSinceLastEventType(1, u32::MAX) };
+    let session = unsafe { Retained::from_raw(CGSessionCopyCurrentDictionary()) };
+    let locked = session.is_none_or(|s| s.objectForKey(&NSString::from_str("CGSSessionScreenIsLocked")).is_some_and(|v| v.downcast::<NSNumber>().is_ok_and(|n| n.as_bool())));
+    ((idle.max(0.0) * 1000.0) as u64, locked)
+}
+
 /// Copy, paste and the like reach a page only through a menu that has them.
 pub fn menu() {
     let main = main_thread();
