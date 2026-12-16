@@ -185,6 +185,8 @@ export class OwnerControl {
       ...(this.updates ? { update: this.updates.status() } : {}),
       ...(this.pet ? { pet: this.pet.status() } : {}),
       ...(this.notes?.count() ? { notes: this.notes.count() } : {}),
+      // For the tray: 开一家公司, or the companies there are. Absent where this computer shows none.
+      ...(this.companies ? { companies: this.companies.count() ?? null } : {}),
       ...(this.deviceContinuity?.() ? { deviceContinuity: this.deviceContinuity() } : {}),
       // Going out through a proxy (from the environment, or handed over), and whether one can be handed to it.
       proxy: process.env.NODE_USE_ENV_PROXY === '1' && Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy),
@@ -468,6 +470,11 @@ export class OwnerControl {
       const closed = this.notes?.closeAll() ?? { closed: 0 }
       this.audit({ at: new Date().toISOString(), event: 'notes-closed', ...closed })
       return closed
+    }
+    // The AI companies' window (company/window.js), from the tray. It only comes up: what is done in it, the person does there.
+    if (method === 'companyWindow') {
+      if (!this.companies) throw new Error('AI companies are not available')
+      return this.companies.show()
     }
     // An Agent on this computer signs in with this computer's account, as its own controller (agentSignIn { name }).
     if (method === 'agentSignIn') {
