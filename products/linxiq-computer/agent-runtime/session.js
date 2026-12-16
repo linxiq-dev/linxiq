@@ -83,11 +83,14 @@ export class AgentSession {
 
   // ── its process ────────────────────────────────────────────────────────────────────────────────────────────────
 
-  /** Starts the Agent's process and the conversation: a new one, or the one it has (nativeId). */
+  /**
+   * Starts the Agent's process and the conversation: a new one, or the one it has (nativeId). What it was started for is
+   * said to it right after, in the same breath (no follower sees it idle in between, and takes that for the end).
+   */
   async open() {
     if (this.link) return
-    this.opening ??= this.#open().finally(() => { this.opening = undefined })
-    return this.opening
+    await (this.opening ??= this.#open().finally(() => { this.opening = undefined }))
+    if (this.record.state === 'starting') this.record.state = 'idle'
   }
 
   async #open() {
@@ -120,7 +123,6 @@ export class AgentSession {
         : steersByPrompt(this.agent, link.initialized.agentInfo?.version) ? 'session/prompt' : undefined
       void link.closed.then(end => this.#gone(link, end))
       await this.#configure(opened ?? {})
-      if (record.state === 'starting') this.#state('idle')
     } catch (error) {
       this.queue = []
       await this.letGo(link)
@@ -257,7 +259,10 @@ export class AgentSession {
         throw failure('It was stopped before it began', 'STOPPED')
       }
     }
-    if (images.length && this.images === false) throw failure(`${this.agent.name} takes no images`, 'AGENT_NO_IMAGES')
+    if (images.length && this.images === false) {
+      if (!this.busy) this.#state('idle')
+      throw failure(`${this.agent.name} takes no images`, 'AGENT_NO_IMAGES')
+    }
     // Another message may have started a turn meanwhile.
     if (!this.busy) { void this.#turn(prompt, words, request); return 'started' }
     if (!queue && this.steering && this.turn && !this.stopping) {
