@@ -15,8 +15,8 @@
  */
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
+import { eachLine } from '../lines.js'
 
 const EXE = process.platform === 'win32' ? 'linxiq-pages.exe' : 'linxiq-pages'
 const START_MS = 10_000
@@ -86,7 +86,7 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
         for (const kind of Object.values(aside)) for (const done of [...kind.waits]) done()
         if (!stopped && windows.size) again(code)
       })
-      createInterface({ input: made.stdout }).on('error', () => {}).on('line', text => {
+      eachLine(made.stdout, text => {
         let line; try { line = JSON.parse(text) } catch { return }
         if (line.ready === true && line.id === undefined) {
           if (stopped) { made.stdin.end(); return failed(new Error('灵栖正在退出')) }
