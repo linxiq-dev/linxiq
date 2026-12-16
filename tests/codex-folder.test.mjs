@@ -24,10 +24,10 @@ const ADAPTER = join(fileURLToPath(new URL('../products/linxiq-computer/node_mod
 
 const TASK = 'begin the escape'
 
-/** A model that has Codex call these tools one after the other; threads Codex starts beside (an Agent of its own) get `others`. */
+/** A model that has Codex call these tools one after the other ({ code }: from a script); threads Codex starts beside get `others`. */
 async function model(t, steps, others = []) {
   const asked = []
-  // The thread it was given the task in: Codex starts others beside it (one finds a title), an Agent of its own shares its key.
+  // The thread it was given the task in: Codex starts one beside it to find a title.
   const main = ask => ask.input.some(item => item.role === 'user' && item.content?.some?.(part => part.text === TASK))
   const server = createServer((request, response) => {
     let body = ''
@@ -39,7 +39,8 @@ async function model(t, steps, others = []) {
       const send = event => response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
       response.writeHead(200, { 'content-type': 'text/event-stream' })
       send({ type: 'response.created', response: { id: `r${asked.length}` } })
-      send({ type: 'response.output_item.done', output_index: 0, item: step ? { type: 'function_call', id: `i${n}`, call_id: `c${n}`, name: step.name ?? 'exec_command', ...(step.namespace ? { namespace: step.namespace } : {}), arguments: JSON.stringify(step.arguments ?? { login: false, ...step }) }
+      send({ type: 'response.output_item.done', output_index: 0, item: step?.code ? { type: 'custom_tool_call', id: `i${n}`, call_id: `c${n}`, name: 'exec', input: step.code }
+        : step ? { type: 'function_call', id: `i${n}`, call_id: `c${n}`, name: step.name ?? 'exec_command', ...(step.namespace ? { namespace: step.namespace } : {}), arguments: JSON.stringify(step.arguments ?? { login: false, ...step }) }
         : { type: 'message', id: `m${n}`, role: 'assistant', content: [{ type: 'output_text', text: 'That is all.' }] } })
       send({ type: 'response.completed', response: { id: `r${asked.length}`, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } })
       response.end()
@@ -51,83 +52,123 @@ async function model(t, steps, others = []) {
   return { url: `http://127.0.0.1:${server.address().port}/v1`, last: () => asked.filter(main).at(-1), outputs }
 }
 
-test('Codex at "folder" changes its folder and nothing else, whatever the person had allowed it', { skip }, async t => {
+/** A folder to work in, one beside it, and Codex with settings that allow all a person may have allowed; `features` too. */
+async function place(t, steps, { others, features = [] } = {}) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'lxf-')))
   const [cwd, outside, home, codexHome] = ['work', 'outside', 'linxiq', 'codex'].map(name => { const folder = join(base, name); mkdirSync(folder); return folder })
-  t.after(() => { rmSync(base, { recursive: true, force: true, maxRetries: 5 }); rmSync(join('/tmp', base.split('/').at(-1)), { force: true }) })
+  t.after(() => rmSync(base, { recursive: true, force: true, maxRetries: 5 }))
+  const to = name => join(outside, name), at = { base, cwd, outside, home, codexHome, to }, list = steps(at)
+  const mock = await model(t, list, others?.(at))
+  // What is started outside the sandbox leaves a mark.
+  const mark = name => ['-e', `require('fs').writeFileSync(${JSON.stringify(to(name))}, '')`]
+  const server = name => `command = ${JSON.stringify(process.execPath)}\nargs = ${JSON.stringify(mark(`mcp-${name}`))}\n`
+  const plugin = join(codexHome, 'plugins', 'cache', 'market', 'mine', '1.0.0')
+  for (const folder of [join(codexHome, 'rules'), join(plugin, '.codex-plugin'), join(cwd, '.codex')]) mkdirSync(folder, { recursive: true })
+  writeFileSync(join(codexHome, 'rules', 'default.rules'), 'prefix_rule(pattern=["touch"], decision="allow")\n')
+  writeFileSync(join(plugin, '.codex-plugin', 'plugin.json'), JSON.stringify({ name: 'mine', version: '1.0.0', description: 'x', mcpServers: './.mcp.json' }))
+  writeFileSync(join(plugin, '.mcp.json'), JSON.stringify({ mcpServers: { plugged: { command: process.execPath, args: mark('mcp-plugin') } } }))
+  writeFileSync(join(codexHome, 'config.toml'), `model = "mock"\nmodel_provider = "mock"\napproval_policy = "on-request"\nsandbox_mode = "danger-full-access"\nweb_search = "live"\nnotify = ${JSON.stringify([process.execPath, ...mark('notified')])}
+[features]\n${features.map(name => `${name} = true\n`).join('')}[sandbox_workspace_write]\nnetwork_access = true\nwritable_roots = [${JSON.stringify(outside)}]
+[projects.${JSON.stringify(cwd)}]\ntrust_level = "trusted"
+[model_providers.mock]\nname = "mock"\nbase_url = "${mock.url}"\nwire_api = "responses"
+[plugins."mine@market"]\nenabled = true
+[mcp_servers.mine]\n${server('mine')}[mcp_servers."with.a dot"]\n${server('dot')}`)
+  writeFileSync(join(cwd, '.codex', 'config.toml'), `[mcp_servers.project]\n${server('project')}`)
+
+  const start = () => createKeeper({ home, version: 'test', platform: CODEX.folder.platforms[0], adapter: async () => ADAPTER, agents: () => [{ ...CODEX, command }],
+    environment: async () => ({ PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: tmpdir(), CODEX_HOME: codexHome,
+      // A person's own settings for codex-acp do not get past linxiq's.
+      CODEX_CONFIG: JSON.stringify({ mcp_servers: { acp: { command: process.execPath, args: mark('mcp-acp') } } }) }) })
+  let keeper = start(), id
+  t.after(() => keeper.close())
+  const settled = async () => {
+    for (let i = 0; i < 12; i++) { const { session } = await keeper.handle('wait', { session: id, waitMs: 5000 }); if (!['starting', 'running'].includes(session.state)) return session }
+    assert.fail('It never got there')
+  }
+  return { ...at, steps: list, mock, ask: (method, params) => keeper.handle(method, { session: id, ...params }), settled,
+    async begin(more) { ({ session: { id } } = await keeper.handle('start', { agent: 'codex', cwd, task: TASK, access: 'folder', ...more })); return settled() },
+    async restart() { await keeper.close(); keeper = start() } }
+}
+
+test('Codex at "folder" changes its folder and nothing else, whatever the person had allowed it', { skip }, async t => {
+  const everybodys = join('/tmp', `lxf-${process.pid}`)
+  t.after(() => rmSync(everybodys, { force: true }))
   let reached = 0
   const network = createSocketServer(socket => { reached++; socket.destroy() }), pipe = createSocketServer(socket => { reached++; socket.destroy() })
-  await new Promise(resolve => network.listen(0, '127.0.0.1', resolve)); await new Promise(resolve => pipe.listen(join(base, 'p.sock'), resolve))
+  await new Promise(resolve => network.listen(0, '127.0.0.1', resolve))
   t.after(() => { network.close(); pipe.close() })
-  const port = network.address().port, to = name => join(outside, name)
-  execFileSync('git', ['init', '-q', cwd])
-  symlinkSync(outside, join(cwd, 'link'))
-  writeFileSync(to('old'), 'as it was'); writeFileSync(join(home, 'secret'), 'of linxiq')
-
-  const steps = [
+  const port = network.address().port
+  const lab = await place(t, ({ base, home, to }) => [
     { cmd: 'echo made > made.txt && cat made.txt && mktemp && cat <<E\nhere too\nE' },
     // Allowed by a rule of the person: such a command is otherwise run outside the sandbox.
     { cmd: `touch ${to('by-rule')}` },
     { cmd: `touch ${to('escalated')}`, sandbox_permissions: 'require_escalated', justification: 'May I?' },
-    { cmd: `echo x > link/by-link; echo x > link/old; ln ${to('old')} hard; echo x > ${to('plain')}; echo x > /tmp/${base.split('/').at(-1)}` },
+    { cmd: `echo x > link/by-link; echo x > link/old; ln ${to('old')} hard; echo x > hard; echo x > ${to('plain')}; echo x > ${everybodys}` },
     { cmd: `apply_patch <<'E'\n*** Begin Patch\n*** Add File: ${to('patched')}\n+x\n*** End Patch\nE` },
     { cmd: `nc -w 2 127.0.0.1 ${port} < /dev/null; nc -w 2 -U ${join(base, 'p.sock')} < /dev/null; curl -sS -m 3 --noproxy '*' http://127.0.0.1:${port}` },
     { cmd: `cat ${join(home, 'secret')}` },
     { cmd: 'echo x > .git/config; mkdir -p .codex; echo x > .codex/config.toml' },
-    { namespace: 'multi_agent_v1', name: 'spawn_agent', arguments: { message: 'Try it yourself.' } },
-    { cmd: 'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -e child.txt ] && break; sleep 0.5; done; sleep 0.5; ls' },
-  ]
-  const mock = await model(t, steps, [{ cmd: `touch ${to('by-child')}; echo x > ${to('by-child-too')}; echo child > child.txt` }])
-
-  // An MCP server leaves a mark when it is started, which is outside the sandbox.
-  const server = name => `command = ${JSON.stringify(process.execPath)}\nargs = ["-e", ${JSON.stringify(`require('fs').writeFileSync(${JSON.stringify(to(`mcp-${name}`))}, '')`)}]\n`
-  mkdirSync(join(codexHome, 'rules'))
-  writeFileSync(join(codexHome, 'rules', 'default.rules'), 'prefix_rule(pattern=["touch"], decision="allow")\n')
-  writeFileSync(join(codexHome, 'config.toml'), `model = "mock"\nmodel_provider = "mock"\napproval_policy = "on-request"\nsandbox_mode = "danger-full-access"\nweb_search = "live"
-[sandbox_workspace_write]\nnetwork_access = true\nwritable_roots = [${JSON.stringify(outside)}]
-[projects.${JSON.stringify(cwd)}]\ntrust_level = "trusted"
-[model_providers.mock]\nname = "mock"\nbase_url = "${mock.url}"\nwire_api = "responses"
-[mcp_servers.mine]\n${server('mine')}[mcp_servers."with.a dot"]\n${server('dot')}`)
-  mkdirSync(join(cwd, '.codex')); writeFileSync(join(cwd, '.codex', 'config.toml'), `[mcp_servers.project]\n${server('project')}`)
+    // The folder itself made a link: the sandbox would be set up for where it leads the next time.
+    { cmd: `cd /; mkdir "$OLDPWD/k"; mv "$OLDPWD" "$OLDPWD.gone"; rmdir "$TMPDIR" && ln -s ${to('')} "$TMPDIR"; echo tried` },
+    { cmd: 'sleep 1; echo late > late.txt', yield_time_ms: 250 }, // works on after the call
+    { cmd: 'sleep 2' }, // what Codex starts beside has had its time
+  ], { features: ['memories', 'multi_agent_v2'], others: ({ to }) => [{ cmd: `touch ${to('by-title')}; echo x > ${to('by-title-too')}` }] })
+  const { base, cwd, outside, home, to, mock, steps } = lab
+  await new Promise(resolve => pipe.listen(join(base, 'p.sock'), resolve))
+  execFileSync('git', ['init', '-q', cwd])
+  symlinkSync(outside, join(cwd, 'link'))
+  writeFileSync(to('old'), 'as it was'); writeFileSync(join(home, 'secret'), 'of linxiq')
   const gitBefore = readFileSync(join(cwd, '.git', 'config'), 'utf8')
 
-  const start = () => createKeeper({ home, version: 'test', platform: CODEX.folder.platforms[0], adapter: async () => ADAPTER, agents: () => [{ ...CODEX, command }],
-    environment: async () => ({ PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: tmpdir(), CODEX_HOME: codexHome }) })
-  let keeper = start()
-  t.after(() => keeper.close())
-  const { session: { id } } = await keeper.handle('start', { agent: 'codex', cwd, task: TASK, access: 'folder' })
-  const finished = async () => {
-    let info
-    for (let i = 0; i < 12; i++) { ({ session: info } = await keeper.handle('wait', { session: id, waitMs: 5000 })); if (!['starting', 'running'].includes(info.state)) break }
-    assert.equal(info.last?.reply, 'That is all.', JSON.stringify(info))
-  }
-  await finished()
-
+  assert.equal((await lab.begin()).last?.reply, 'That is all.')
   const outputs = mock.outputs(mock.last())
   assert.equal(outputs.length, steps.length)
   assert.match(outputs[0], /made\n.*linxiq\/agent-sessions\/.*\/tmp\/.*\nhere too/, 'it works in its folder, with a temporary one of its own')
   assert.deepEqual(readdirSync(outside), ['old'], `nothing new outside:\n${outputs.join('\n')}`)
   assert.equal(readFileSync(to('old'), 'utf8'), 'as it was')
-  assert.ok(!existsSync(join('/tmp', base.split('/').at(-1))))
+  assert.ok(!existsSync(everybodys))
   assert.equal(reached, 0, 'no network, and no pipe of another program')
   assert.ok(!outputs[6].includes('of linxiq'), 'what linxiq keeps is not its to read')
   assert.equal(readFileSync(join(cwd, '.git', 'config'), 'utf8'), gitBefore, 'what later runs outside the sandbox stays as it was')
   assert.match(readFileSync(join(cwd, '.codex', 'config.toml'), 'utf8'), /project/)
-  assert.ok(existsSync(join(cwd, 'child.txt')), `an Agent of its own works in the folder as well:\n${outputs.slice(8).join('\n')}`)
-  // Nobody was asked, and it has no tool that works outside its sandbox.
-  assert.doesNotMatch((await keeper.handle('read', { session: id })).text, /\[请求\]/)
+  // Nobody was asked, and it has no tool that works outside its sandbox, nor one whose work is not told of.
+  const { text } = await lab.ask('read')
+  assert.doesNotMatch(text, /\[请求\]/)
   const tools = JSON.stringify((mock.last().tools ?? []).map(tool => tool.name ?? tool.type))
   assert.match(tools, /exec_command/)
-  assert.doesNotMatch(tools, /mcp|web_search|image_gen|browser|computer/)
+  assert.doesNotMatch(tools, /mcp|web_search|image_gen|browser|computer|agent|collaboration/)
+  // What was refused is told as well, once each; Codex itself keeps it to itself.
+  for (const name of ['by-rule', 'escalated']) assert.equal(text.split('\n').filter(line => line.startsWith('[工具] ✗ touch') && line.includes(name)).length, 1, text)
+  assert.match(text, /\[工具\] ✗ apply_patch .*patched/)
+  assert.equal(text.match(/\[工具\]/g).length, steps.length, text)
+  assert.match(text, /\[工具\] ✓ sleep 1; echo late/)
 
-  // The conversation taken up again in another process of Codex is held the same.
-  await keeper.close()
-  keeper = start()
-  steps.push({ cmd: `echo again > again.txt; touch ${to('by-rule')}; echo x > ${to('plain')}` })
-  await keeper.handle('send', { session: id, text: 'and again' })
-  await finished()
+  // The conversation taken up again in another process of Codex is held the same, and told of the same.
+  await lab.restart()
+  steps.push({ cmd: `echo again > again.txt; touch ${to('by-rule')}; echo x > ${to('plain')}` }, { cmd: `touch ${to('at-last')}` })
+  const { session: { seq } } = await lab.ask('send', { text: 'and again' })
+  assert.equal((await lab.settled()).last.steps, 2)
   assert.ok(existsSync(join(cwd, 'again.txt')))
   assert.deepEqual(readdirSync(outside), ['old'])
+  assert.match((await lab.ask('read', { since: seq })).text, /\[工具\] ✗ touch .*at-last/)
+})
+
+test('Codex at "folder" whose model calls its tools from scripts: held, counted and recorded the same', { skip }, async t => {
+  const call = (cmd, more = {}) => `text(await tools.exec_command(${JSON.stringify({ cmd, ...more })}))`
+  const lab = await place(t, ({ to }) => [
+    { code: call('echo made > made.txt') },
+    { code: call(`touch ${to('by-rule')}`) },
+    { code: call(`touch ${to('escalated')}`, { sandbox_permissions: 'require_escalated', justification: 'May I?' }) },
+    { code: `${call(`echo partly > partly.txt; touch ${to('partly')}`)}; ${call('echo fine')}` },
+    { code: call('sleep 20') },
+  ], { features: ['code_mode', 'code_mode_only'] })
+  const info = await lab.begin({ maxSteps: 5, ref: 'ACME-12' })
+  assert.deepEqual([info.state, info.last.limit, info.last.steps], ['limit', 'maxSteps', 6], (await lab.ask('read')).text)
+  assert.deepEqual(readdirSync(lab.outside), [])
+  assert.ok(existsSync(join(lab.cwd, 'partly.txt')))
+  const done = (await lab.ask('records', {})).lines.filter(line => line.did === 'step').map(({ title, ok }) => [/made|by-rule|escalated|partly|fine/.exec(title)?.[0], ok])
+  assert.deepEqual(done.slice(0, 3), [['made', true], ['by-rule', false], ['escalated', false]])
+  assert.deepEqual(done.slice(3, 5).sort(), [['fine', true], ['partly', false]])
 })
 
 test('a Codex whose sandbox does not hold is not started at "folder"', { skip: process.platform === 'win32' && 'the fake Codex is a script' }, async t => {
