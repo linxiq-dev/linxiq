@@ -772,7 +772,11 @@ export function createPluginRunner({
     const done = value => {
       if (id === undefined || current.asked.get(id) !== asking) return
       current.asked.delete(id)
-      reply(current, id, value)
+      if (session !== current) return
+      try { send(current, { id, ...value }) } catch (error) {
+        // Too long, or nothing that can be written: no reason to end the program.
+        reply(current, id, { error: { code: -32000, message: error.code === 'PLUGIN_MESSAGE_LIMIT' ? 'The answer is too long for one message' : 'The answer cannot be sent' } })
+      }
     }
     // Its own words go back: this program is linxiq's.
     Promise.resolve().then(() => run(params ?? {}, { pluginId, signal: asking.signal })).then(

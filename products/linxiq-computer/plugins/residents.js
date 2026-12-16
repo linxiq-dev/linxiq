@@ -92,6 +92,8 @@ export function createResidents({ home, service = false, identity, methods = {},
   const ready = key => serial(async () => {
     const who = closed ? null : await identity()
     if (!who || digest(who) !== key) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
+    // Another account signed in since the last look.
+    if (instance && scope !== key) await stop()
     if (!instance) { deviceId = who[2]; await open(key) }
     return instance
   })
@@ -152,8 +154,9 @@ export function createResidents({ home, service = false, identity, methods = {},
         case 'rpc': {
           if (!here?.has(req.connector.slice('plugin:'.length))) return person(req)
           const stamp = here.policyStamp()
-          const message = await here.rpc(req.peer, req.connector, req.message, { approval: req.approval, connectionId: req.connectionId ?? '' })
-          return message?.ask ? { ask: message.ask } : { pluginPolicyStamp: STAMP + stamp, message }
+          let wrote = false
+          const message = await here.rpc(req.peer, req.connector, req.message, { approval: req.approval, connectionId: req.connectionId ?? '', onWrite: () => { wrote = true } })
+          return message?.ask ? { ask: message.ask } : { pluginPolicyStamp: STAMP + stamp, message, ...(wrote && { wrote }) }
         }
         case 'stillAuthorized':
           return String(req.stamp).startsWith(STAMP) ? STAMP + here?.policyStamp() === req.stamp : person(req)

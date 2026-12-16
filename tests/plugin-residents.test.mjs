@@ -51,6 +51,7 @@ lines.on('line', async line => {
   if (task === 'stubborn') globalThis.stubborn = true
   if (task === 'eat') { held.push(Buffer.alloc(220 * 1024 * 1024, 1)); return say(held.length) }
   if (task === 'ask') return say([await ask('linxiq/hello', { a: 1 }), await ask('linxiq/broken'), await ask('linxiq/unknown')])
+  if (task === 'ask much') return say(await ask('linxiq/much'))
   if (task === 'give up') { const asked = ask('linxiq/slow'); setTimeout(() => send({ method: 'notifications/cancelled', params: { requestId: 'own-' + (next - 1) } }), 50); void asked; return say('gave up') }
   if (method === 'tools/call' && params.name === 'office_add') diary('add ' + task)
   say({ pid: process.pid, task })
@@ -73,7 +74,7 @@ function setup(t, { runner, every = 20, catalog = [], folder } = {}) {
   const start = () => {
     residents = createResidents({ home, every, identity: () => state.identity, log: line => state.log.push(line), keys: [{ id: 'linxiq-test', spki: ours.spki }],
       distribution: { entries: catalog, folder, request: () => assert.fail() }, runner: { restartBaseMs: 20, ...runner },
-      methods: { hello: params => ({ got: params }), broken: () => { throw Object.assign(new Error('not now'), { code: 'LATER' }) },
+      methods: { hello: params => ({ got: params }), much: () => ({ text: 'x'.repeat(2 * 1024 * 1024) }), broken: () => { throw Object.assign(new Error('not now'), { code: 'LATER' }) },
         slow: (params, { signal }) => new Promise((resolve, reject) => signal.addEventListener('abort', () => { state.slowEnded++; reject(signal.reason) })) } })
     person = userPluginSession({ home: join(root, 'person'), distribution: createDistribution({ entries: catalog, folder, request: () => assert.fail() }) })
     bridge = pluginBridge({ session: request => residents.session(request, theirs => state.person ? person(theirs) : Promise.reject(Object.assign(new Error('nobody'), { code: 'NO_SESSION' }))),
@@ -104,7 +105,7 @@ test('a resident plugin is installed like any other, starts with linxiq again wi
   const f = setup(t)
   await f.ready()
   const { pid } = await f.call('hello')
-  assert.deepEqual(f.diary().slice(0, 2), [`start ${pid}`, 'resident {"memoryMb":200,"methods":["hello","broken","slow"]}'])
+  assert.deepEqual(f.diary().slice(0, 2), [`start ${pid}`, 'resident {"memoryMb":200,"methods":["hello","much","broken","slow"]}'])
   const listed = await f.owner('status')
   assert.deepEqual(listed.plugins.map(({ id, state, resident }) => [id, state, resident]), [['office', 'ready', true]])
   if (process.platform !== 'win32') assert.equal(statSync(join(f.home, 'residents')).mode & 0o777, 0o700)
@@ -191,6 +192,13 @@ test('linxiq and a resident plugin ask each other things, for as long as they ta
   assert.equal(f.starts(), 1)
 })
 
+test('an answer of linxiq that is too long for one message is an error to the program, not its end', async t => {
+  const f = setup(t)
+  await f.ready()
+  assert.deepEqual(await f.call('ask much'), { error: { code: -32000, message: 'The answer is too long for one message' } })
+  assert.equal(f.starts(), 1)
+})
+
 test('a resident plugin that crashed, stopped answering or holds too much memory is started again', async t => {
   const f = setup(t, { runner: { pingEveryMs: 100, resourceTimeoutMs: 300, memoryEveryMs: 100 } })
   await f.ready()
@@ -226,6 +234,18 @@ test('it follows the account this computer is signed in to', async t => {
   f.state.identity = first
   await until(() => f.residents().has('office'), 'the sign-in')
   assert.equal(f.starts(), 2)
+})
+
+test('a plugin installed right after another account signed in goes to that account', async t => {
+  const f = setup(t, { every: 60_000 }), first = f.state.identity
+  await f.ready()
+  f.state.identity = ['https://remote.example', 'somebody', 'pc']
+  await f.owner('install', { sourceDir: pack(f.root, { version: '2.0.0' }) })
+  assert.deepEqual((await f.owner('status')).plugins.map(({ version, enabled }) => [version, enabled]), [['2.0.0', false]])
+  assert.match(f.diary().at(-1), /^end /)
+  f.state.identity = first
+  await f.residents().sync()
+  assert.deepEqual((await f.owner('status')).plugins.map(({ version, enabled }) => [version, enabled]), [['1.0.0', true]])
 })
 
 test('the folder is closed to others before anything is in it, or nothing starts', async t => {
