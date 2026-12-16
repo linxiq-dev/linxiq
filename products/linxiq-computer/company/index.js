@@ -109,7 +109,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     const all = async () => { const [own, ...rest] = await computers(); return [own, ...company.was.map(id => ({ ...own, id })), ...rest] }
     const ask = async (device, ...given) => agents(company.was.includes(device) ? (await me()).identity : device, ...given)
     const of = { file: join(company.folder, 'members.json'), company: () => company.name, report, presence, computers: all, log }
-    const employees = createEmployees({ ...of, id: company.id, ask }), online = createOnline({ ...of, file: join(company.folder, 'online.json'), look: company.ask, knows: company.knows, confirm })
+    const employees = createEmployees({ ...of, id: company.id, ask }), online = createOnline({ ...of, file: join(company.folder, 'online.json'), look: company.ask, knows: company.knows, confirm: confirm && (step => confirm({ ...step, kind: 'company.takeOver', before: 'agent.new' })) })
     const reminders = createReminders({ company, notice: body => request('POST', '/api/v1/company-notice', body), log,
       computers: async () => (await computers()).filter(one => one.online).map(one => ({ id: one.id, ask: params => one.here ? me().then(caller => device(params, caller)) : rpc(one.id, params, ASK_MS) })) })
     // Whoever has just been hired may be on a computer that was there all the time: said again, it is theirs too.

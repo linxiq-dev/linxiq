@@ -74,6 +74,15 @@ test('本人确认：推到账号上，在网页的「权限」里同意或拒�
   await assert.rejects(nowhere({ kind: 'command.each', title: 'x' }), error => error.code === 'NOT_CONFIRMED')
   const old = createConfirm({ server: () => 'https://remote.example', token: async () => 'x', fetch: async () => Response.json({ error: { code: 'INVALID_MESSAGE' } }, { status: 400 }) })
   await assert.rejects(old({ kind: 'ssh.deploy', title: 'x' }), /没能把请求推给你/)
+  // A kind that is newer than the Server is asked under the one it was asked under before.
+  const kinds = [], older = createConfirm({ server: () => 'https://remote.example', token: async () => 'x', fetch: async (_url, init = {}) => {
+    if (init.method !== 'POST') return Response.json({ status: 'allowed', by: '网页' })
+    const { kind } = JSON.parse(init.body)
+    kinds.push(kind)
+    return kind === 'agent.new' ? Response.json({ id: '00000000-0000-4000-8000-000000000002', expiresAt: Date.now() + 1000 }) : Response.json({ error: { code: 'INVALID_MESSAGE' } }, { status: 400 })
+  } })
+  assert.equal((await older({ kind: 'company.takeOver', before: 'agent.new', title: 'x' })).allowed, true)
+  assert.deepEqual(kinds, ['company.takeOver', 'agent.new'])
   // One asked before a restart is waited for again, not asked twice; gone from the Server, the caller is told (GONE).
   const seen = []
   const again = createConfirm({ server: () => 'https://remote.example', token: async () => 'host', here: step => seen.push(step), waitMs: 300,

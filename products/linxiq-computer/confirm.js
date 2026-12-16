@@ -34,15 +34,17 @@ export function createConfirm({ server, token, here = () => {}, fetch: request =
    * Asks for one step: { kind, title, details } for the account's list (`content`: the whole of what a plugin is about
    * to write, shown as it is). `signal`: the step went away (answered
    * another way): stop asking. Resolves { allowed: true, by } or throws NOT_CONFIRMED (`refused` when the person said
-   * no, else no answer in time).
+   * no, else no answer in time). `before`: the kind this was asked under before it had one of its own, for a Server that
+   * does not know that one yet.
    */
-  async function confirm({ kind, title, details = [], payment, scope, script, content, signal, waitMs: wait = waitMs, asked: earlier, onAsked = () => {} }) {
+  async function confirm({ kind, before, title, details = [], payment, scope, script, content, signal, waitMs: wait = waitMs, asked: earlier, onAsked = () => {} }) {
     if (!server()) throw failure('这一步要本人确认，但这台电脑没有连上灵栖服务器，没法把请求推给你', 'NOT_CONFIRMED')
     const items = details.map(item => String(item).slice(0, 400)).slice(0, 8)
     let asked = earlier ? { id: earlier } : undefined
     if (!asked) {
-      try { asked = await api('/api/v1/device/confirmations', { method: 'POST', body: { kind, title: title.slice(0, 120), details: items,
-        ...(payment === true ? { payment } : {}), ...(scope ? { scope } : {}), ...(script !== undefined ? { script } : {}), ...(content !== undefined ? { content } : {}) } }) }
+      const ask = as => api('/api/v1/device/confirmations', { method: 'POST', body: { kind: as, title: title.slice(0, 120), details: items,
+        ...(payment === true ? { payment } : {}), ...(scope ? { scope } : {}), ...(script !== undefined ? { script } : {}), ...(content !== undefined ? { content } : {}) } })
+      try { asked = await ask(kind).catch(error => { if (before && error.code === 'INVALID_MESSAGE') return ask(before); throw error }) }
       catch (error) {
         log(`confirm: not asked on the account (${error.code ?? error.message})`)
         throw failure(`这一步要本人确认，但没能把请求推给你（${error.code ?? error.message}）`, 'NOT_CONFIRMED')
