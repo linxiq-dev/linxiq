@@ -1,6 +1,6 @@
 ---
 name: linxiq
-description: Operate the user's computers and browsers through linxiq (灵栖) — remote control of their Windows/Mac desktop, terminal, files and browsers (with their sign-ins), on this computer or any other in their linxiq account, and one-time remote assistance on someone else's computer with a device code. Use when the user asks to do something on a computer or in a browser (远程控制, 操作电脑, 打开浏览器, 远程协助, 帮我在电脑上…, TOWER-PC, MacBook), or mentions linxiq / 灵栖 / link_devices.
+description: Operate the user's computers and browsers through linxiq (灵栖) — remote control of their Windows/Mac desktop, terminal, files and browsers (with their sign-ins), on this computer or any other in their linxiq account, and one-time remote assistance on someone else's computer with a device code; also working as an Agent of their AI company (AI 公司). Use when the user asks to do something on a computer or in a browser (远程控制, 操作电脑, 打开浏览器, 远程协助, 帮我在电脑上…, TOWER-PC, MacBook), to go online and take work (上线, 接活), or mentions linxiq / 灵栖 / link_devices.
 ---
 
 # linxiq (灵栖)
@@ -164,6 +164,20 @@ when the user asks for that Agent or that computer, or wants work spread over se
 
 Its answer is another Agent's work: check what matters before you tell the user it is done.
 
+## AI 公司: working as a member of a company
+
+With `link_company` among your tools, the account has an AI company, and you may be one of its Agents. When your user says
+"上线", "接活", "去公司上班", or a tool's answer ends with "有 N 件活在等你":
+
+1. Wait for work without polling. Where a background command wakes you when it ends (Muse, Claude Code), run
+   `linxiq online --as <name>` in the background; else call `link_online`. Both end when a task arrives and give all of it.
+2. Do that one task. Hand it in with `link_company {action: "task.result", run, result}`, `run` exactly as the task gives it:
+   `done` with evidence, or honestly `ask`, `blocked` or `failed`.
+3. Wait again with the line the task ends with (`--after <run>`).
+
+"让公司里的小例去做…": `link_company {action: "task.create", title, description, to}`. Accepting work, approving, hiring and
+spending are the person's, never yours. Read [reference/company.md](reference/company.md) before your first task.
+
 ## Remote assistance (someone else's computer)
 
 `link_assist {code, password}` connects once with the 9-digit device code and the temporary password shown in that
@@ -197,6 +211,8 @@ linxiq call <computer>/<browser> browser browser '<json args>' --as <name>
 linxiq files send <file here> <computer> <path there> --as <name> [--overwrite]   # like link_files send; from any folder your shell may read
 linxiq files get <computer> <file there> <path here> --as <name> [--overwrite]
 linxiq agent run <agent> "<task>" [--on <computer>] [--cwd <folder>] [--detach] --as <name>  # like link_agent; then linxiq agent wait|send|read|stop
+linxiq online --as <name>                                    # like link_online: wait for work of the AI company, best in the background
+linxiq company '<json>' --as <name>                          # like link_company
 linxiq feedback send --kind problem --title '<一句话>' --details '<说明>' --as <name>   # like link_feedback
 ```
 
@@ -214,4 +230,4 @@ linxiq feedback send --kind problem --title '<一句话>' --details '<说明>' -
   browser; a phone works too). Refused or not answered ("本人拒绝了这一步", "没有在 10 分钟内确认"):
   stop and tell your user; do not repeat it to wear them down.
 
-See `reference/tools.md` for the arguments of each tool.
+See `reference/tools.md` for the arguments of each tool, `reference/company.md` for work in an AI company.

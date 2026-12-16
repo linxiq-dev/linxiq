@@ -5,6 +5,7 @@
  *   link_devices         the account's devices and the connectors each offers
  *   link_<tool>          a connector tool (computer, command, files; browser) with a `device` argument
  *   link_agent           another Agent on the person's computer does a piece of work (agent-tool.js)
+ *   link_company         what the Agent does as a member of an AI company of the account; link_online waits for work there
  *   link_feedback        feedback to the team that makes linxiq, and its answers (feedback-tool.js)
  *
  * A computer's browsers with the linxiq extension are devices here too, named "<computer>/<browser>" (example-pc/Edge):
@@ -31,6 +32,7 @@ import { problemsLine } from './problems.js'
 import { SERVICES_TOOL } from './services-tool.js'
 import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
 import { AGENT_TOOL, commandAgent } from './agent-tool.js'
+import { callCompany, callOnline, COMPANY_TOOL, createNews, goingOut, ONLINE_TOOL } from './company-tool.js'
 import { computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
 import { checkLibraryFlow, flowReplayMs, flowStats, suggestFlows } from './flows.js'
 import { importPlaywrightFlow } from './flow-import.js'
@@ -207,7 +209,7 @@ const PLUGIN_EVENTS_TOOL = {
     additionalProperties: false,
   },
 }
-const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'devices', 'assist', 'browser_profiles', 'conventions', 'preview', 'feedback', 'plugin_events'])
+const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'devices', 'assist', 'browser_profiles', 'conventions', 'preview', 'feedback', 'plugin_events', 'company', 'online'])
 const ASSIST_TOOL = {
   name: ASSIST,
   description: [
@@ -260,7 +262,7 @@ export function compactResult(content) {
 
 const isPlugin = connector => typeof connector === 'string' && connector.startsWith('plugin:')
 /** Tools of linxiq itself here (link_devices …): a computer's tool never goes by the same name. */
-const OWN_TOOLS = new Set(['devices', ...[PREVIEW, ASSIST, PLUGIN_EVENTS, BROWSER_PROFILES, CONVENTIONS, FLOWS, SECRETS, SSH, AGENT_TOOL.name, FEEDBACK_TOOL.name].map(name => name.slice(PREFIX.length))])
+const OWN_TOOLS = new Set(['devices', ...[PREVIEW, ASSIST, PLUGIN_EVENTS, BROWSER_PROFILES, CONVENTIONS, FLOWS, SECRETS, SSH, AGENT_TOOL.name, COMPANY_TOOL.name, ONLINE_TOOL.name, FEEDBACK_TOOL.name].map(name => name.slice(PREFIX.length))])
 /** A tool of linxiq on a computer or in a browser, also one a newer linxiq there has and this one does not know. */
 const isBuiltinTool = (name, connector) => typeof name === 'string' && (Object.hasOwn(CONNECTOR_OF, name) ? CONNECTOR_OF[name] === connector
   : (connector === 'computer' || connector === 'browser') && /^[a-z][a-z0-9_]{0,63}$/.test(name) && !OWN_TOOLS.has(name))
@@ -432,6 +434,10 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
   })
   let assistant, agentId, clientConversation
+  // The account's AI companies. Their tools are there only where there is one; looked for once, behind.
+  const { membership } = controller, news = membership && createNews(membership)
+  /** Which conversation of the Agent this is, for the one that has a task of a company. */
+  const conversationOf = args => operatorFor(conversationInfo(args?.conversation) ?? clientConversation).session
   // A call that names no conversation is the last one's (as its task carries on): calls with and without the id were
   // two operators on the computer, each told the other was there. One that names it first takes over the calls before.
   let lastOperator
@@ -666,6 +672,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       ...(controller.secrets ? [SECRETS_TOOL] : []),
       ...(controller.ssh ? [SSH_TOOL] : []),
       ...(controller.agents || controller.agentsElsewhere ? [AGENT_TOOL] : []),
+      ...(membership?.known() ? [COMPANY_TOOL, ONLINE_TOOL] : []),
       ...(controller.feedback ? [FEEDBACK_TOOL] : []),
       ...(controller.pluginEvents ? [PLUGIN_EVENTS_TOOL] : []),
       ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
@@ -1113,6 +1120,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         computers: async () => (await discover().catch(() => catalog)).devices.filter(item => !item.browser && item.online !== false && item.describe?.capabilities?.includes(RUNS_AGENTS))
           .map(item => ({ deviceId: item.deviceId, name: item.name, here: isHere(item) })) })
     }
+    if (name === COMPANY_TOOL.name && membership) return callCompany(args, { ...membership, keep: membership.desk.store, signal, next: run => `接着等下一件：调用 link_online {"after":"${run}"}，或者在后台运行 linxiq online --after ${run}。` })
+    if (name === ONLINE_TOOL.name && membership) return callOnline(args, { desk: membership.desk, conversation: conversationOf(args), signal, progress })
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
     if (name === PLUGIN_EVENTS && controller.pluginEvents) {
       const { device, action = 'poll', wait_ms, limit, auto_ack, delivery_ids } = args
@@ -1254,7 +1263,10 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (!isDeepStrictEqual(entry.tool.inputSchema, current.tool.inputSchema)) throw new Error(`The input schema for ${toolName} changed. List the tools again before calling it.`)
       signal.throwIfAborted()
       // One ID through every repeat of this call: a write of a plugin runs once there (plugins/writes.js).
-      return controller.call(target.deviceId, connector, toolName, rest, { signal, requestId: newRequestId() })
+      const write = () => controller.call(target.deviceId, connector, toolName, rest, { signal, requestId: newRequestId() })
+      // What an Agent sends for a task of a company is told there first, and once: the company then knows what went out.
+      return membership?.known() && current.tool.annotations?.readOnlyHint === false
+        ? goingOut({ kind: toolName, args: rest, where: target.name ?? device, conversation: conversationOf(args), signal }, write, membership) : write()
     }
     if (Boolean(target.browser) !== (entry.connector === 'browser')) throw new Error(`${target.name ?? device} does not offer ${toolName}.`)
     // A tool the device does not offer (commands and files are off until its owner switches them on there).
@@ -1508,6 +1520,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     try {
       if (method === 'initialize') {
         void discover().catch(() => {})
+        void membership?.companies.list().then(toolsChanged, () => {})
         hasRoots = !!params?.capabilities?.roots
         if (params?.clientInfo?.name) ({ name: agentId, label: assistant } = agentFromClient(params.clientInfo))
         clientConversation = conversationInfo(params._meta?.['linxiq.com/conversation'])
@@ -1539,6 +1552,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         const progress = token === undefined ? undefined : state => write({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, ...state } })
         try {
           const result = await callTool(params.name, params.arguments ?? {}, cancel.signal, params._meta?.['linxiq.com/conversation'], progress, id)
+          // Work that waits for an Agent that is not online is told it with whatever it does.
+          const waits = news && membership.known() && params.name !== ONLINE_TOOL.name && Array.isArray(result?.content) ? await news().catch(() => undefined) : undefined
+          if (waits) result.content.push({ type: 'text', text: waits })
           write({ jsonrpc: '2.0', id, result })
           const events = handed.get(id)
           // With auto_ack off the Agent confirms them by itself, or the computer gives them out again.

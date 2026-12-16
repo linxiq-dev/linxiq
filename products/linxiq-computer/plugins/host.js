@@ -892,7 +892,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       catch { return { jsonrpc: '2.0', id: rpcId, error: { code: -32602, message: unfinished } } }
     }
     check(item && item.state === 'ready' && (offeredTools(item).length || item.resourceCapabilities), denied)
-    if (method === 'tools/list') return response(rpcId, { tools: offeredTools(item).map(({name, description, inputSchema}) => ({name, description, inputSchema})) })
+    if (method === 'tools/list') return response(rpcId, { tools: offeredTools(item).map(({name, description, inputSchema, effect}) => ({name, description, inputSchema, ...(effect ? { annotations: { readOnlyHint: effect === 'read' } } : {})})) })
     if (method === 'initialize') return response(rpcId, { protocolVersion: '2025-06-18', capabilities:{ tools:{}, ...(item.resourceCapabilities ? { resources: item.resourceCapabilities } : {}) }, serverInfo:{name:key,version:item.manifest.version} })
     if (['resources/list', 'resources/templates/list', 'resources/read', 'resources/subscribe'].includes(method)) {
       if (!item.resourceCapabilities) {

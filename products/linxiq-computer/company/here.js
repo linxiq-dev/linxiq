@@ -36,7 +36,7 @@ const sleep = (ms, signal) => new Promise(resolve => { const done = () => { clea
  *   server: (method: string, path: string, body?: object, options?: object) => Promise<any>,
  *   self: () => Promise<{ endpoint: string, privateKey: string }>,
  *   letters: { companyMailKey, proveMailKey, openLetter }, knownKey?: (endpoint: string) => string | undefined, refusal?: (device: { deviceId: string, identityKey: string }) => Promise<{ code: string, message: string } | undefined>,
- *   hostOf: (company: object) => { host: object, begin?: () => unknown, close?: () => unknown, online?: Function, run?: Function, seen?: (caller: object) => void, names?: () => Promise<Record<string, string>> },
+ *   hostOf: (company: object) => { host: object, begin?: () => unknown, close?: () => unknown, online?: Function, run?: Function, seen?: (caller: object) => void, allowTakeOver?: (identity: string) => void, names?: () => Promise<Record<string, string>> },
  *   log?: (line: string) => void, onChange?: (company: string) => void, program?: string, pause?: number }} options
  *   folder: of the account signed in now; server: a request with this computer's sign-in, errors carry the Server's code;
  *   knownKey, refusal: the key a device had when it came before, and why one may not come at all (vault-devices.js);
@@ -258,6 +258,15 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
           here(one)
           if (!one.parts[op]) throw companyError('INVALID', '这台电脑上的灵栖还不能让 Agent 上线等活，请更新灵栖')
           return one.parts[op](caller, params, signal)
+        // Somebody's Agent is to go on in another program of it, although the first one is at work (online.js).
+        case 'takeOver': {
+          here(one)
+          const [{ me }, { members }] = await Promise.all(['company.get', 'members.list'].map(action => request(one, { action }, caller))), member = members.find(other => other.id === params.member)
+          if (member?.reach?.by !== 'online') throw companyError('NOT_FOUND', '没有这个自己上线的 Agent')
+          if (!caller.person || !['owner', 'admin'].includes(me.access) && member.keeper !== me.member) throw companyError('NOT_ALLOWED', '只有负责它的人和管理员能点接管')
+          one.parts.allowTakeOver(member.reach.identity)
+          return {}
+        }
         default: throw companyError('INVALID', `不认识 ${String(op).slice(0, 40)}`)
       }
     },

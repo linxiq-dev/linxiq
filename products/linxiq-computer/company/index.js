@@ -92,13 +92,13 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   function hostOf(company) {
     const report = ({ run, update }) => company.tell('run.update', { run, ...update }), presence = given => { void company.tell('presence', given).catch(error => log(`在不在线没有记上：${error.message}`)) }
     const of = { file: join(company.folder, 'members.json'), company: () => company.name, report, presence, computers, log }
-    const employees = createEmployees({ ...of, ask: agents }), online = createOnline({ ...of, file: join(company.folder, 'online.json'), look: company.ask, knows: company.knows, confirm })
+    const employees = createEmployees({ ...of, id: company.id, ask: agents }), online = createOnline({ ...of, file: join(company.folder, 'online.json'), look: company.ask, knows: company.knows, confirm })
     const reminders = createReminders({ company, notice: body => request('POST', '/api/v1/company-notice', body), log,
       computers: async () => (await computers()).filter(one => one.online).map(one => ({ id: one.id, ask: params => one.here ? me().then(caller => device(params, caller)) : rpc(one.id, params, undefined, { timeoutMs: ASK_MS }) })) })
     // Whoever has just been hired may be on a computer that was there all the time: said again, it is theirs too.
     const memberTry = async given => { const answer = await employees.memberTry(given); if (answer.ok) presence({ device: given.reach.device, state: 'online', since: Date.now() }); return answer }
     return { host: createHost({ employees: { ...employees, memberTry }, online, notify: reminders.notify, unnotify: reminders.unnotify, verify: async given => verifyApproval(given, account()?.server) }),
-      online: online.online, run: online.run, seen: online.seen, names: async () => Object.fromEntries((await computers()).map(one => [one.id, one.name])), begin() { employees.start(); online.start() }, close: () => Promise.all([employees.close(), online.close()]) }
+      online: online.online, run: online.run, seen: online.seen, allowTakeOver: online.allowTakeOver, names: async () => Object.fromEntries((await computers()).map(one => [one.id, one.name])), begin() { employees.start(); online.start() }, close: () => Promise.all([employees.close(), online.close()]) }
   }
 
   // --- All of them ------------------------------------------------------------------------------------------------------------------

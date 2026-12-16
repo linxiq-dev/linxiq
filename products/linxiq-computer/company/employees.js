@@ -52,13 +52,14 @@ export function whyNot(error, { name = '那台电脑', reach = {} } = {}) {
 
 /**
  * @param {{ file: string, ask(device: string, params: object, signal?: AbortSignal): Promise<any>, computers(): Promise<object[]>,
- *   report(given: { run: string, key?: string, company?: string, update: object }): Promise<any>, presence?(given: object): void, company?: () => string,
+ *   report(given: { run: string, key?: string, company?: string, update: object }): Promise<any>, presence?(given: object): void, company?: () => string, id?: string,
  *   log?(line: string): void, now?: () => number, times?: object }} options
  *   ask        one request to the Agents on a computer of the account, here or elsewhere (agent-runtime/client.js, remote.js)
  *   computers  the account's linxiq computers: [{ id, name, online, here? }]; id is what reach.device names
+ *   company, id  the company's name and ID, where an order does not name it itself
  *   report     brings the company a run.update → its answer; throws while it cannot be reached
  */
-export function createEmployees({ file, ask, computers, report, presence = () => {}, company = () => '', log = () => {}, now = Date.now, times: given = {} }) {
+export function createEmployees({ file, ask, computers, report, presence = () => {}, company = () => '', id, log = () => {}, now = Date.now, times: given = {} }) {
   const times = { ...TIMES, ...given }, jobs = new Map(), closing = new AbortController()
   /** device → { state: 'online' | 'offline' | undefined, waits: somebody has to come first (a sign-in there, or the computer itself) } */
   const devices = new Map()
@@ -122,7 +123,7 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
     const { order } = job, { reach, task, limits } = order, device = reach.device, call = params => ask(device, params, job.stopping.signal)
     const { agents } = await call({ action: 'agents' })      // there, and somebody is signed in: from here on the program is on its way
     if (!agents.some(one => one.id === reach.agent)) throw failure(`${reach.agent} is not installed`, 'AGENT_NOT_INSTALLED')
-    const ref = [order.name ?? company(), task.id].filter(Boolean).join(' ').slice(-120), bounds = { ref, maxMs: limits.ms, maxSteps: limits.steps }
+    const ref = [order.name ?? company(), task.id].filter(Boolean).join(' ').slice(-120), bounds = { ref, maxMs: limits.ms, maxSteps: limits.steps, ...(order.company ?? id ? { work: { company: order.company ?? id, run: `${job.run}.${order.key}` } } : {}) }
     const start = (text, how, more) => { job.request = `${job.run}.${job.try}.${how}`; return call({ action: 'start', agent: reach.agent, cwd: reach.cwd, access: reach.access, ...(reach.model ? { model: reach.model } : {}), ...(reach.effort ? { effort: reach.effort } : {}),
       title: `${task.id} ${task.title}`.replace(/\s+/g, ' ').slice(0, 80), by: order.name ?? company(), depth: 0, task: text, requestId: job.request, ...bounds, ...more }) }
     job.stage = 'sent'; save()
