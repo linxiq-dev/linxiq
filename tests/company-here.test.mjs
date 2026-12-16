@@ -152,7 +152,11 @@ test('外面的事开活：从有的里面挑；插件和服务的事送到公�
 
   // The company is away: sealed and kept, and left with the Server, like a change.
   await desk.stop(); const turn = { id: 'svc-1', name: '试玩版', state: 'down', since: 5, at: Date.now(), error: '连接被拒绝', target: 'http://127.0.0.1:3000' }
-  await lap.linxiq.events.turned(turn); await until('信箱里有了', () => c.companies.get(id).letters.length === 1); assert.ok(!lap.file('outbox.json').includes('试玩版'))
+  // Another of theirs is out of reach altogether: it is told again later, this one gets no second letter for that.
+  c.companies.set('gone', { place: { device: 'off' }, label: '连不上的', epoch: 1, people: 0, letters: [], seq: 0 }); await lap.call('home.companies')
+  for (let n = 0; n < 2; n++) await assert.rejects(lap.linxiq.events.turned(turn), { code: 'OFFLINE' })
+  await until('信箱里有了', () => c.companies.get(id).letters.length); await pause(200); assert.equal(c.companies.get(id).letters.length, 1); c.companies.delete('gone'); await lap.call('home.companies')
+  assert.ok(!lap.file('outbox.json').includes('试玩版'))
   await desk.start(); await until('到了', async () => (await titles().catch(() => [])).length === 2); await lap.linxiq.events.turned(turn); assert.deepEqual(await titles(), ['修服务', '回客户'])
 
   const event = { op: 'event', company: id, source: 'service', name: 'down', of: 'svc-1', id: 'made-up' }

@@ -3,7 +3,7 @@
  * (link.company over the encrypted link to it), or hosted (HTTPS). One request() for all three. A change for a company
  * that cannot be reached is stored and sent later (outbox.js); what needs a signature never is, and reading says so.
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { whileAlive } from '../agent-runtime/remote.js'
 import { readFileSync } from 'node:fs'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
@@ -117,7 +117,8 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
     /** Something happened outside (events.js). A company that is away gets it as a letter, like a change. */
     event: (id, event) => send(id, 'event', event).catch(async error => {
       if (!UNREACHED.includes(error.code) || (await get(id)).place.hosted) throw error
-      return outbox().put(id, randomUUID(), { event })
+      // The same one told again is the same letter.
+      return outbox().put(id, createHash('sha256').update(JSON.stringify([event.source, event.name, event.id])).digest('hex'), { event })
     }),
     watch: (id, { after, waitMs = 25_000 }, signal) => send(id, 'watch', { after, waitMs }, signal, waitMs + 15_000),
     preview: (id, action, params, signal) => send(id, 'preview', { action, params }, signal),

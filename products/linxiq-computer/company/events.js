@@ -42,10 +42,9 @@ export function createCompanyEvents({ computer, companies, send, plugins, servic
     /** A service of this computer turned (services.js onTurn). For the person's own companies: it is their computer. Throws while one could not be told. */
     async turned({ id, name, state, since, at, error, target }) {
       const text = `${computer()} 上的服务「${name}」${SERVICE[state]}${error ? `：${error}` : ''}${target ? `。地址 ${target}` : ''}`
-      for (const company of (await companies()).filter(one => one.mine)) {
-        try { await send(company.id, { source: 'service', name: state, of: id, id: digest(['service', id, state, since]), at, text }) }
-        catch (problem) { if (!NEVER.includes(problem.code)) throw problem }
-      }
+      const told = await Promise.allSettled((await companies()).filter(one => one.mine).map(one => send(one.id, { source: 'service', name: state, of: id, id: digest(['service', id, state, since]), at, text })))
+      const missed = told.find(({ reason }) => reason && !NEVER.includes(reason.code))
+      if (missed) throw missed.reason
     },
     /** What there is on this computer to begin something with, for this company, and how to get more. */
     async offers(company) {

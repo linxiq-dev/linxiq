@@ -206,7 +206,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     async events({ company }, signal) {
       if ((await where.get(company)).place.hosted) return where.send(company, 'home.events', {}, signal)
       const all = await computers(), off = all.filter(one => !one.online), found = await Promise.all(all.filter(one => one.online).map(one => one.here ? events.offers(company)
-        : rpc(one.id, { op: 'events', company }, ASK_MS).catch(error => ({ items: [], notes: [error.code === 'INVALID' ? `${one.name} 上的灵栖太旧，先更新它` : `${one.name} 没有回音，上面的这次看不到`] }))))
+        : rpc(one.id, { op: 'events', company }, ASK_MS).catch(error => ({ items: [], notes: [['INVALID', 'NOT_FOUND'].includes(error.code) ? `${one.name} 上的灵栖太旧，先更新它` : `${one.name} 没有回音，上面的这次看不到`] }))))
       return { items: found.flatMap(one => one.items), notes: [...found.flatMap(one => one.notes), ...(off.length ? [`${off.map(one => one.name).join('、')} 现在不在线，上面的要等它开机才看得到`] : [])] }
     },
     open: ({ plan }) => begin(plan),
