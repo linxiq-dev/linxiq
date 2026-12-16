@@ -648,11 +648,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
    */
   async function companyEvents(act, params = {}) {
     check(available(), denied)
-    const named = (key, accountId, chatId) => ({ title: displayText(instances.get(key)?.manifest.title, 60) || key, of: chatId === '*' ? undefined : digest([accountId, chatId]).slice(0, 24),
+    const named = (key, accountId, chatId) => ({ title: displayText(instances.get(key)?.manifest.title, 60) || key, of: [accountId, chatId].includes('*') ? undefined : digest([accountId, chatId]).slice(0, 24),
       label: displayText(bindingFor(policy, key, accountId, chatId)?.label, 80) || undefined })
     switch (act) {
       case 'next': {
-        const given = await destinations?.companyNext()
+        const given = await destinations?.companyNext(Array.isArray(params.except) ? params.except : [])
         return given ? { ...given, ...named(given.event.pluginId, given.event.accountId, given.event.chatId) } : null
       }
       case 'settled': return { settled: await destinations?.companySettled(params.deliveryId, params.taken === true) === true }

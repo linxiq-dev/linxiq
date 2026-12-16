@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import test from 'node:test'
+import { pluginBridge } from '../products/linxiq-computer/plugins/bridge.js'
 import { createEventRouter } from '../products/linxiq-computer/plugins/event-router.js'
 
 function event(overrides = {}) {
@@ -343,4 +344,18 @@ test('给 AI 公司的事件：灵栖自己来取，没说收好就再给，也�
 test('写错的公司编号不算目标', async t => {
   const { make } = await workspace(t), router = make({ rules: [rule('c', 'company:nonsense')], deliver: async () => assert.fail('nobody') })
   assert.equal((await router.publish(event())).reason, 'unmatched')
+})
+
+test('一家公司送不到，不耽误另一家的：它剩下的等下一轮', async t => {
+  const { make } = await workspace(t), [away, there] = [1, 2].map(n => `0a1b2c3d-0000-4000-8000-00000000000${n}`), asked = []
+  const router = make({ rules: [rule('a', `company:${away}`), rule('b', `company:${there}`, { chatId: 'other' })], peerLeaseMs: 20 })
+  const session = async ({ kind, act, params }) => kind === 'companyEvents' ? act === 'next' ? router.companyNext(params.except) : router.companySettled(params.deliveryId, params.taken) : {}
+  // Each try at the one that is away lasts longer than an event is lent for: what was lent first is due again by then.
+  const bridge = pluginBridge({ session, identity: () => ['test'], allowed: () => true, freshAllows: async () => true, isEnabled: () => true,
+    companies: { list: async () => [], async take({ company }) { asked.push(company); if (asked.length > 20) throw Object.assign(new Error('given up'), { never: true }); if (company === away) { await sleep(40); throw new Error('no answer') } } } })
+  t.after(() => bridge.close())
+  for (const eventId of ['1', '2', '3']) await router.publish(event({ eventId }))
+  await router.publish(event({ eventId: '4', chatId: 'other' }))
+  await bridge.handleResourceNotification({ method: 'linxiq/company-event' })
+  assert.deepEqual(asked, [away, there]); assert.equal((await router.status()).pending, 3)
 })

@@ -179,16 +179,19 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       if (state?.companyDue) void fetchEvents()
     } else if (last) { last = null; await session({ kind:'disconnect' }) }
   }
-  /** Brings the companies what waits for them, one after the other. What is not settled comes again (event-router.js). */
+  /** Brings the companies what waits for them, one after the other. What is not settled comes again (event-router.js). One
+   *  that cannot be had now, which may take its time to show, holds up none of the others: the rest of its own waits too. */
   let fetching, again = false
   function fetchEvents() {
     again = true
     return fetching ??= (async () => {
       while (again && companies) {
         again = false
-        for (let given; (given = await send({ kind:'companyEvents', act:'next' }));) {
+        const except = []
+        for (let given; (given = await send({ kind:'companyEvents', act:'next', params:{ except } }));) {
           const taken = await companies.take(given).then(() => true, error => error?.never === true ? false : undefined)
-          if (taken !== undefined) await send({ kind:'companyEvents', act:'settled', params:{ deliveryId:given.deliveryId, taken } })
+          if (taken === undefined) except.push(given.company)
+          else await send({ kind:'companyEvents', act:'settled', params:{ deliveryId:given.deliveryId, taken } })
         }
       }
     })().catch(() => {}).finally(() => { fetching = undefined })

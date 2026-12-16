@@ -213,6 +213,8 @@ test('a plugin\'s event for an AI company: brought there with what it is, again 
   assert.deepEqual([taken[1].company, taken[1].title, taken[1].event.name, taken[1].event.text], [company, 'demo', 'message.received', 'from fixture'])
   const { events: [offer], others } = await bridge.companyOffers(company)
   assert.deepEqual([offer.plugin, offer.name, offer.of, offer.text, others], ['demo', 'message.received', taken[1].of, true, []])
+  // A conversation in whichever account: no event carries the mark of that, so none is asked for.
+  await local('route', { ...rule, id: 'any', accountId: '*', targetId: `company:${company}` }); assert.deepEqual((await bridge.companyOffers(company)).events.map(one => one.of), [offer.of, undefined])
   for (let i = 0; i < 100 && (await local('status')).diagnostics.events.delivered !== 1; i++) await delay(20)
   const { pending, delivered } = (await local('status')).diagnostics.events; assert.deepEqual([pending, delivered], [0, 1])
 })

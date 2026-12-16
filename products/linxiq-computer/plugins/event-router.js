@@ -414,10 +414,11 @@ export function createEventRouter({
       }) ?? false
     },
 
-    /** The next event for an AI company: { deliveryId, company, event } or null. Until settled it comes again, like a peer's. */
-    async companyNext() {
+    /** The next event for an AI company, but for none of `except`: { deliveryId, company, event } or null. Until settled it
+     *  comes again, like a peer's. */
+    async companyNext(except = []) {
       return transaction((candidate, access, now, changed) => {
-        const { item, event } = lend(candidate, access, now, isCompany, peerLeaseMs)
+        const { item, event } = lend(candidate, access, now, target => isCompany(target) && !except.includes(target.slice('company:'.length)), peerLeaseMs)
         if (!item) return null
         changed()
         return { deliveryId: item.deliveryId, company: item.targetId.slice('company:'.length), event }
