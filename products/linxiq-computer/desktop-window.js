@@ -1,9 +1,9 @@
 import { open } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { desktopSpawn } from '../../core/sdk/desktop/spawn.js'
+import { eachLine } from './lines.js'
 import { viewBinary, viewEnvironment } from './viewer.js'
 
 /** Record successful sessions per local identity. IDs for revoked devices cannot produce a menu entry. */
@@ -154,7 +154,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
     }
     child.once('error', error => { stopped(); reject(error) })
     child.once('close', code => { stopped(); reject(new Error(`设备窗口已退出（${code ?? '已关闭'}）`)) })
-    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('error', () => {}).on('line', async line => {
+    eachLine(child.stdout, async line => {
       let request
       try { request = JSON.parse(line) } catch { return }
       if (!request || typeof request !== 'object') return

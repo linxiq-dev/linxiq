@@ -17,7 +17,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import readline from 'node:readline'
+import { eachLine } from '../lines.js'
 import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -37,7 +37,7 @@ const clips = Object.entries(meta.clips).map(([id, c]) => ({ id, name: c.name ??
 let pet = null, state = null, waiting = [], closing = false
 function start() {
   pet = spawn(bin, ['--assets', assets, '--prefs', JSON.stringify({ x: 600 })], { stdio: ['pipe', 'pipe', 'inherit'] })
-  readline.createInterface({ input: pet.stdout }).on('line', line => {
+  eachLine(pet.stdout, line => {
     let message; try { message = JSON.parse(line) } catch { return }
     if (message.type === 'debug') { state = { ...message.state, bubble: message.bubble ?? null, window: message.window ?? null }; for (const done of waiting.splice(0)) done() }
   })

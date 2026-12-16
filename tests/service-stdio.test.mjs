@@ -11,12 +11,12 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 /** A stdio MCP server as small as it gets: one JSON-RPC message per line, and a few tools that show the paths. */
 const FAKE = `
-import { createInterface } from 'node:readline'
+import { linesOf } from ${JSON.stringify(new URL('../products/linxiq-computer/lines.js', import.meta.url).href)}
 const out = message => process.stdout.write(JSON.stringify(message) + '\\n')
 process.stdout.write('starting up (not JSON)\\n')
 const asked = new Map()
-createInterface({ input: process.stdin }).on('line', line => {
-  const m = JSON.parse(line)
+for await (const line of linesOf(process.stdin)) hear(JSON.parse(line))
+function hear(m) {
   if (m.method === 'initialize') return out({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1', cwd: process.cwd() } } })
   if (m.method === 'tools/list') { out({ jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info', data: 'listing' } }); return out({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'echo' }] } }) }
   if (m.method === 'tools/call' && m.params.name === 'ask') { asked.set('srv-1', m.id); return out({ jsonrpc: '2.0', id: 'srv-1', method: 'roots/list' }) }
@@ -24,7 +24,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (m.method === 'tools/call' && m.params.name === 'exit') { process.stderr.write('bye from fake\\n'); process.exit(3) }
   if (m.method === 'tools/call') return out({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: JSON.stringify(m.params.arguments ?? null) }] } })
   if (!m.method && asked.has(m.id)) { const id = asked.get(m.id); asked.delete(m.id); return out({ jsonrpc: '2.0', id, result: { roots: m.result.roots } }) }
-})
+}
 `
 
 async function setup(t, options = {}) {
@@ -89,9 +89,9 @@ test('stdio MCP：initialize 起一份命令并给会话号；请求按 SSE 回�
   assert.deepEqual(listed.map(message => message.method ?? 'answer'), ['notifications/message', 'answer'])
   assert.equal(listed[1].result.tools[0].name, 'echo')
 
-  const plain = await post(base, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'echo', arguments: { a: 1 } } }, { 'mcp-session-id': session, accept: 'application/json' })
+  const plain = await post(base, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'echo', arguments: { a: '一\u2028二' } } }, { 'mcp-session-id': session, accept: 'application/json' })
   assert.match(plain.headers.get('content-type'), /application\/json/)
-  assert.equal(JSON.parse((await plain.json()).result.content[0].text).a, 1)
+  assert.equal(JSON.parse((await plain.json()).result.content[0].text).a, '一\u2028二', 'a line end of a web page in an answer does not cut it in two')
 
   // A batch: both answers in one stream.
   const batch = await events(await post(base, [{ jsonrpc: '2.0', id: 'x', method: 'tools/call', params: { name: 'echo', arguments: 1 } }, { jsonrpc: '2.0', id: 'y', method: 'tools/call', params: { name: 'echo', arguments: 2 } }], { 'mcp-session-id': session }))

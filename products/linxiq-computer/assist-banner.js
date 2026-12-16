@@ -3,8 +3,8 @@
  * (with "confirm each connection" on) or assists this computer, on every system — macOS and Linux have no HUD, and on
  * Windows it is where a request is answered. It runs only while there is something to show.
  */
-import { createInterface } from 'node:readline'
 import { desktopSpawn } from '../../core/sdk/desktop/spawn.js'
+import { eachLine } from './lines.js'
 import { viewBinary, viewEnvironment } from './viewer.js'
 
 /**
@@ -33,7 +33,7 @@ export function createAssistBanner({ decide, end, answerVerification, log = () =
       // Closed by the person: not shown again until something new comes (a request, another assistance).
       dismissed = last
     })
-    createInterface({ input: process.stdout, crlfDelay: Infinity }).on('error', () => {}).on('line', line => {
+    eachLine(process.stdout, line => {
       let message
       try { message = JSON.parse(line) } catch { return }
       if (message?.type === 'decide' && typeof message.requestId === 'string') {

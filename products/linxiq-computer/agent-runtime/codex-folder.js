@@ -23,7 +23,7 @@ import { existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createInterface } from 'node:readline'
+import { linesOf } from '../lines.js'
 import { failure } from './connection.js'
 
 const PROFILE = 'linxiq-folder'
@@ -177,7 +177,7 @@ export async function codexGiveBack({ command, env, cwd, thread, waitMs = 20_000
   let answer
   try {
     ask({ id: 1, method: 'initialize', params: { clientInfo: { name: 'linxiq', version: '1' } } })
-    for await (const line of createInterface({ input: server.stdout })) {
+    for await (const line of linesOf(server.stdout)) {
       const { id, error, result } = given(line)
       if (id === 1 && !error) {
         ask({ method: 'initialized' })

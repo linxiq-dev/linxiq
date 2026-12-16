@@ -12,9 +12,9 @@
  */
 import { desktopSession, desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 import { screenEngineBinary, screenEnvironment } from './screen-engine.js'
+import { eachLine } from '../lines.js'
 import { sendSas } from './sas.js'
 import { randomUUID } from 'node:crypto'
-import readline from 'node:readline'
 
 const WHERE = 'the sign-in screen, the lock screen or a UAC prompt'
 export const SECURE_DESKTOP_NOT_ALLOWED = `This computer shows ${WHERE} now. Its owner has not allowed Agents to operate it (灵栖窗口的 设置 → 本机接入 → 允许 AI 操作登录界面和 UAC 提示); a person can, through the remote desktop window.`
@@ -60,7 +60,7 @@ export function createSecureDesktop({ allowed = () => false, log = () => {} } = 
     const fail = error => { for (const { reject } of pending.values()) reject(error); pending.clear() }
     child.on('error', fail)
     child.once('exit', code => { if (helper === child) helper = null; fail(new Error(`dsh-screen --desktop exited (${code})`)) })
-    readline.createInterface({ input: child.stdout }).on('line', line => {
+    eachLine(child.stdout, line => {
       let answer; try { answer = JSON.parse(line) } catch { return }
       const waiting = pending.get(answer.id); if (!waiting) return
       pending.delete(answer.id)

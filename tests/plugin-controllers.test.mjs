@@ -4,10 +4,10 @@ import { EventEmitter } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
+import { eachLine } from '../products/linxiq-computer/lines.js'
 import { createControllerTarget } from '../products/linxiq-computer/plugins/controllers.js'
 
 const event = {
@@ -18,14 +18,10 @@ const event = {
 
 function stdioProcess(onMessage, messages) {
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() })
-  const reporter = createInterface({ input: child.stdin })
   const send = message => child.stdout.write(JSON.stringify(message) + '\n')
   const reply = (message, result) => send({ id: message.id, result })
-  child.kill = () => {
-    reporter.close()
-    child.stdout.destroy()
-  }
-  reporter.on('line', line => {
+  child.kill = () => child.stdout.destroy()
+  eachLine(child.stdin, line => {
     const message = JSON.parse(line)
     messages.push(message)
     onMessage(message, { send, reply, end: () => child.stdout.end() })
@@ -320,6 +316,9 @@ test('DSH executes a fixed command and accepts only the matching receipt', async
   assert.equal(messages[0].sessionId, 'conversation-a')
   assert.deepEqual(JSON.parse(messages[0].text.split('\n\n')[1]).event, event)
   await assert.rejects(controller.deliver({ ...event, chatId: 'other' }), { code: 'DSH_SCOPE', retryable: false })
+  // It says one thing and ends, without a line feed, and with a line end of a web page in its words.
+  const brief = create({ target, spawn: () => { const child = stdioProcess(msg => child.stdout.end(JSON.stringify({ note: '一\u2028二', accepted: true, requestId: msg.requestId })), []); return child } })
+  await brief.deliver({ ...event, eventId: 'brief' })
   const lost = create({ target, spawn: () => stdioProcess((_msg, wire) => wire.end(), []) })
   await assert.rejects(lost.deliver(event), { code: 'DSH_SUBMISSION_UNKNOWN', retryable: false })
 })

@@ -22,13 +22,13 @@
  * dsh-screen bundle in this home when one is installed (hardware decoders: VideoToolbox, D3D11).
  */
 import { clipJoiner, clipPieces } from './clip-chunks.js'
+import { eachLine } from './lines.js'
 import { createFileTransfer } from './view-files.js'
 import { desktopSession, desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { existsSync, appendFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
-import readline from 'node:readline'
 import { bundleEnvironment, gstreamerEnvironment, screenEngineBinary } from './computer/screen-engine.js'
 import { gatheredDescription } from './computer/ice.js'
 import { inputInterfaceAddress } from './ice-addresses.js'
@@ -456,7 +456,7 @@ class Session {
     this.child.stderr.on('data', bytes => this.log(`view ${this.device.name} stderr: ${bytes.toString('utf8').trim().slice(0, 500)}`))
     this.child.once('exit', code => this.close(`window closed (${code})`))
     this.child.once('error', error => this.close(error.message))
-    readline.createInterface({ input: this.child.stdout }).on('line', line => {
+    eachLine(this.child.stdout, line => {
       let message
       try { message = JSON.parse(line) } catch { return }
       void this.message(message).catch(error => { this.log(`view ${this.device.name}: ${error.message}`); this.send({ type: 'error', message: error.message }) })

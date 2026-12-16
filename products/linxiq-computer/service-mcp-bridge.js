@@ -6,7 +6,7 @@
  * service has ended (404: idle too long, a stdio service restarted) is opened again with the client's own initialize,
  * and the message sent again, so the MCP client here does not see it.
  */
-import { createInterface } from 'node:readline'
+import { linesOf } from './lines.js'
 
 /**
  * @param {{ endpoint: string, token: () => Promise<string>, input?: NodeJS.ReadableStream, output?: NodeJS.WritableStream,
@@ -80,8 +80,7 @@ export async function runMcpBridge({ endpoint, token, input = process.stdin, out
     for (const item of Array.isArray(body) ? body : body ? [body] : []) deliver(item, message)
   }
 
-  const lines = createInterface({ input, crlfDelay: Infinity })
-  for await (const line of lines) {
+  for await (const line of linesOf(input)) {
     if (!line.trim()) continue
     let message
     try { message = JSON.parse(line) } catch { write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); continue }

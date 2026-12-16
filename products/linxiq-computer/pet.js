@@ -27,7 +27,7 @@ import { desktopSession, desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import readline from 'node:readline'
+import { eachLine } from './lines.js'
 
 const RESOURCE = 'linxiq-pet'
 /** The major version of the character frames this pet draws (see above). */
@@ -186,7 +186,7 @@ export function createPet({ home, settings, writeSettings, server, authorization
       // She went without being asked (a crash, the person's session ended): back again while she is switched on.
       if (!unstarted && !closing && prefs().enabled === true) restartLater()
     })
-    readline.createInterface({ input: spawned.stdout }).on('error', () => {}).on('line', line => {
+    eachLine(spawned.stdout, line => {
       let message; try { message = JSON.parse(line) } catch { return }
       if (message.type === 'prefs' && message.prefs && typeof message.prefs === 'object') save({ prefs: message.prefs })
       // The person said goodbye from her own menu: she stays off until switched on again.

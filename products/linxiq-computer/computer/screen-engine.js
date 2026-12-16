@@ -10,13 +10,13 @@
 import { serveFiles } from './file-transfer.js'
 import { sendSas } from './sas.js'
 import { clipJoiner, clipPieces } from '../clip-chunks.js'
+import { eachLine } from '../lines.js'
 import { spawnSync } from 'node:child_process'
 import { desktopSession, desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 import { randomUUID } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import readline from 'node:readline'
 
 const streams = new Map(), LIMIT = 8, OPEN_TIMEOUT_MS = 20_000, IDLE_MS = 60_000
 
@@ -168,7 +168,7 @@ function clipboardHelper(proc) {
   child.stdin.on('error', () => {})
   child.on('error', () => {})
   child.stderr.on('data', () => {})
-  readline.createInterface({ input: child.stdout }).on('line', line => {
+  eachLine(child.stdout, line => {
     let message; try { message = JSON.parse(line) } catch { return }
     if (typeof message?.type === 'string' && message.type.startsWith('clipboard')) proc.handleLine(line)
   })
@@ -315,7 +315,7 @@ function spawnProcess(binary, environment, key) {
       else { proc.error = message.message; fail(new Error(message.message)) }
     }
   }
-  readline.createInterface({ input: child.stdout }).on('line', proc.handleLine)
+  eachLine(child.stdout, proc.handleLine)
   child.once('error', error => fail(error))
   child.once('exit', code => {
     try { proc.helper?.stdin.end() } catch { /* gone */ }

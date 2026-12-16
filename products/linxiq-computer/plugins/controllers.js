@@ -2,7 +2,7 @@ import { spawn as spawnProcess } from 'node:child_process'
 import { createHash, createHmac, randomUUID } from 'node:crypto'
 import { link, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { createInterface } from 'node:readline'
+import { eachLine } from '../lines.js'
 
 const EVENT_FIELDS = ['eventId', 'pluginId', 'name', 'accountId', 'chatId', 'timestamp']
 const SAFETY_INSTRUCTIONS = [
@@ -109,7 +109,6 @@ function denyRequest({ id, method }) {
 }
 
 function codexTransport(child, requestTimeoutMs) {
-  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
   child.stderr?.resume()
   const pending = new Map()
   const watchers = new Set()
@@ -124,7 +123,6 @@ function codexTransport(child, requestTimeoutMs) {
     failure = reason
     for (const callback of pending.values()) callback(reason)
     for (const check of watchers) check()
-    lines.close()
     child.stdin.destroy()
     try { child.kill() } catch {}
   }
@@ -133,8 +131,6 @@ function codexTransport(child, requestTimeoutMs) {
   child.on('error', error => stop(transportError('无法启动 Codex app-server', error.code === 'ENOENT' || error.code === 'EACCES')))
   child.on('close', transportClosed)
   child.stdin.on('error', transportClosed)
-  child.stdout.on('error', transportClosed)
-  lines.on('close', transportClosed)
 
   function write(message) {
     if (failure) throw failure
@@ -181,7 +177,8 @@ function codexTransport(child, requestTimeoutMs) {
     })
   }
 
-  lines.on('line', line => {
+  eachLine(child.stdout, line => {
+    if (failure) return
     let message
     try { message = JSON.parse(line) } catch { return }
     if (!message || typeof message !== 'object') return
@@ -219,7 +216,7 @@ function codexTransport(child, requestTimeoutMs) {
         return
     }
     for (const check of watchers) check()
-  })
+  }, transportClosed)
 
   return {
     request,
@@ -466,7 +463,6 @@ function dshTarget({ directory, target, spawn, env, requestTimeoutMs }) {
       throw fail('DSH_EXECUTABLE', '无法启动 DSH 投递程序')
     }
     return new Promise((accept, reject) => {
-      const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
       child.stderr?.resume()
       const timeout = setTimeout(unknown, requestTimeoutMs)
       let settled = false
@@ -480,7 +476,6 @@ function dshTarget({ directory, target, spawn, env, requestTimeoutMs }) {
         clearTimeout(timeout)
         active.delete(onClose)
         signal?.removeEventListener('abort', onAbort)
-        lines.close()
         child.stdin.destroy()
         try { child.kill() } catch {}
         if (error) reject(error)
@@ -496,9 +491,7 @@ function dshTarget({ directory, target, spawn, env, requestTimeoutMs }) {
       })
       child.on('close', unknown)
       child.stdin.on('error', unknown)
-      child.stdout.on('error', unknown)
-      lines.on('close', unknown)
-      lines.on('line', line => {
+      const heard = line => {
         let response
         try { response = JSON.parse(line) } catch { return }
         if (response?.requestId !== requestId) return
@@ -506,7 +499,9 @@ function dshTarget({ directory, target, spawn, env, requestTimeoutMs }) {
         if (response.accepted === false) {
           finish(fail('DSH_REJECTED', 'DSH 未接受事件', response.retryable === true))
         }
-      })
+      }
+      // A program that says one thing and ends may leave its line unended.
+      eachLine(child.stdout, heard, rest => { heard(rest); unknown() })
       if (signal?.aborted) { onAbort(); return }
       signal?.addEventListener('abort', onAbort, { once: true })
       child.stdin.end(JSON.stringify(data) + '\n')

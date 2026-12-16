@@ -16,8 +16,8 @@
 import { randomUUID } from 'node:crypto'
 import { spawn as spawnHere } from 'node:child_process'
 import { homedir } from 'node:os'
-import { createInterface } from 'node:readline'
 import { desktopSession, desktopSpawn } from '../../core/sdk/desktop/spawn.js'
+import { eachLine } from './lines.js'
 import { personEnvironment } from './person-env.js'
 
 const IDLE_MS = 30 * 60_000
@@ -154,7 +154,7 @@ export function createStdioService({ command, cwd, spawn = startCommand, log = (
     child.stdin.on('error', () => {})
     child.stderr.on('data', bytes => { session.stderr = Buffer.concat([session.stderr, bytes]).subarray(-STDERR_KEPT) })
     let noted = false
-    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
+    eachLine(child.stdout, line => {
       if (!line.trim()) return
       let message
       try { message = JSON.parse(line) } catch {

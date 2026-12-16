@@ -5,7 +5,6 @@ const OUTPUT = 32 * 1024
 // The child owns the VM. No host function or host object is exposed to the script.
 const worker = String.raw`
 import { createContext, Script } from 'node:vm'
-import { createInterface } from 'node:readline'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { createConnection } from 'node:net'
@@ -16,6 +15,15 @@ const send = data => {
   const line = JSON.stringify(data)
   if (Buffer.byteLength(line) > OUT) throw Error('limit')
   process.stdout.write(line + '\n')
+}
+// A line ends at a line feed alone: node:readline ends one at U+2028 too, which JSON leaves in its texts as it is.
+function eachLine(stream, heard) {
+  let rest = ''
+  stream.setEncoding('utf8').on('data', text => {
+    const lines = text.split('\n')
+    lines[0] = rest + lines[0]; rest = lines.pop()
+    for (const line of lines) heard(line)
+  })
 }
 const attempted = work => { try { work(); return true } catch { return false } }
 async function verify(message) {
@@ -38,7 +46,7 @@ async function verify(message) {
 }
 
 let controller, interval, started = false
-createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
+eachLine(process.stdin, line => {
   try {
     const message = JSON.parse(line)
     if (started) { controller?.settle(line); return }

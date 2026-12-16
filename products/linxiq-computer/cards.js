@@ -27,8 +27,8 @@
 import { desktopSession, desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import readline from 'node:readline'
 import { randomUUID } from 'node:crypto'
+import { eachLine } from './lines.js'
 import { treeArguments } from './task-tree.js'
 import { jarvisComponentSchema, validateJarvisComponent } from './jarvis-cards.js'
 
@@ -183,7 +183,7 @@ export function createCards({ home, taskCards, hudSession = () => null, log = ()
           settle(card, { closed: true, closedBy: 'host-exit' })
         }
       })
-      readline.createInterface({ input: child.stdout }).on('error', () => {}).on('line', line => {
+      eachLine(child.stdout, line => {
         let message; try { message = JSON.parse(line) } catch { return }
         if (message.type === 'ready') { host = child; starting = null; resolve(child); return }
         const card = [...cards.values()].find(c => c.hostId === message.id)

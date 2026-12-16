@@ -57,6 +57,8 @@ test('script loops work through a fixed browser bridge without Node or host call
     params: { count: 3 }, dispatch: async message => { seen.push(message.method); return '演示页' } })
   assert.deepEqual(result, [['演示页', '演示页', '演示页'], 'undefined', 'undefined'])
   assert.deepEqual(seen, ['title', 'title', 'title'])
+  // The line ends of a web page, given to the script and read by it.
+  assert.deepEqual(await runIsolatedScript({ code: 'async ({page, params}) => [params.said, await page.title()]', params: { said: '一\u2028二' }, timeoutMs: 5000, dispatch: async () => '上\u2029下' }), ['一\u2028二', '上\u2029下'])
   await assert.rejects(runIsolatedScript({ code: 'async () => { while (true) {} }', timeoutMs: 400 }), /运行超时/)
   await assert.rejects(runIsolatedScript({ code: 'async () => "x".repeat(40000)', timeoutMs: 3000 }), /未能完成|超过上限/)
 })
