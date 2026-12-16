@@ -239,7 +239,7 @@ mod app {
                 Event::WindowEvent { window_id, event, .. } => {
                     let Some(id) = app.pages.iter().find(|(_, p)| matches!(&p.shown, Shown::Company(_, w) if w.id() == window_id)).map(|(id, _)| id.clone()) else { return };
                     match event {
-                        WindowEvent::CloseRequested => { app.remember(); app.close(target, &id, "person") }
+                        WindowEvent::CloseRequested => app.close(target, &id, "person"),
                         WindowEvent::Moved(_) | WindowEvent::Resized(_) => app.changed = Some(Instant::now() + Duration::from_secs(1)),
                         _ => {}
                     }
@@ -362,10 +362,13 @@ mod app {
             let kept = self.places()[id].clone();
             let kept = wire::rect(&kept["at"]).filter(|r| place::usable(*r, &system::screens()));
             if let Some(r) = kept {
-                builder = if cfg!(windows) { builder.with_position(PhysicalPosition::new(r.x, r.y)).with_inner_size(PhysicalSize::new(r.w, r.h)) }
-                    else { builder.with_position(LogicalPosition::new(r.x, r.y)).with_inner_size(LogicalSize::new(r.w, r.h)) };
+                builder = if cfg!(windows) { builder.with_inner_size(PhysicalSize::new(r.w, r.h)) } else { builder.with_inner_size(LogicalSize::new(r.w, r.h)) };
             }
             let window = builder.build(target).map_err(|e| e.to_string())?;
+            // Once it is there: given to the builder, a Mac counts the title bar in and it would creep up each time.
+            if let Some(r) = kept {
+                if cfg!(windows) { window.set_outer_position(PhysicalPosition::new(r.x, r.y)) } else { window.set_outer_position(LogicalPosition::new(r.x, r.y)) }
+            }
             let proxy = self.proxy.clone();
             let view = WebViewBuilder::new_with_web_context(&mut self.context)
                 .with_custom_protocol("linxiq".into(), move |_, request| {
@@ -467,6 +470,7 @@ mod app {
         }
 
         fn close(&mut self, target: &Target, id: &str, by: &str) {
+            if self.pages.get(id).is_some_and(|p| p.kind == Kind::Company) { self.remember() }
             let Some(page) = self.pages.remove(id) else { return };
             let kind = page.kind;
             drop(page);
