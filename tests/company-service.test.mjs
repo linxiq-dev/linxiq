@@ -10,6 +10,7 @@ import test from 'node:test'
 import { setTimeout as pause } from 'node:timers/promises'
 import { startCompany } from '../products/linxiq-computer/company/service.js'
 
+const windows = process.platform === 'win32'
 const OWNER = { kind: 'person', user: 'u-olive' }, create = { id: 'co-demo', name: '示例公司', owner: { user: 'u-olive', name: '阿榄' }, signer: { kind: 'device', publicKey: 'demo', label: '示例' } }
 const until = async (check, what, ms = 10_000) => { for (const end = Date.now() + ms; Date.now() < end;) { const value = await check(); if (value) return value; await pause(20) } throw new Error(`timed out: ${what}`) }
 function setUp(t, more = {}) {
@@ -73,6 +74,7 @@ test('a program that grows over its limit, or no longer answers, is started agai
   await small.begin()
   await until(() => small.pid && small.pid !== first, 'started again'); assert.ok(logs.some(line => /超过 1 MB/.test(line)))
   await small.close()
+  if (windows) return // Nothing there holds a process still.
   const hung = start({ silentMs: 400 })
   await hung.ready(); await hung.begin(); const pid = hung.pid
   process.kill(pid, 'SIGSTOP')
@@ -112,7 +114,7 @@ test('killed while the key is changed, at any moment: changed once, and it opens
   await assert.rejects(start({ key }).ready(), { code: 'BAD_KEY' }); const again = start({ file, key: last }); await again.ready(); assert.equal((await ask(again, 'company.get')).name, '示例公司')
 })
 
-test('killed after the file has the new key and before that was said: it goes on with the new one', async t => {
+test('killed after the file has the new key and before that was said: it goes on with the new one', { skip: windows && 'nothing there holds a process still' }, async t => {
   const { start, file, key } = setUp(t, { pauses: [400] }), company = start({ create }), next = randomBytes(32), { createCompany } = await import('../core/sdk/company/company.js'); await company.ready(); await company.begin()
   const { pid } = company; process.kill(pid, 'SIGSTOP'); const changed = company.rekey(next); changed.catch(() => {}); process.kill(pid, 'SIGKILL')
   for (;;) try { const core = await createCompany({ file, key }); await core.rekey(next); await core.close(); break } catch (error) { if (error.code !== 'BUSY') throw error; await pause(5) }
@@ -121,7 +123,7 @@ test('killed after the file has the new key and before that was said: it goes on
 
 test('its file breaks while it is open: whoever has it open hears that it cannot be opened any more', async t => {
   const lost = [], { start, file } = setUp(t), company = start({ create, lost: error => lost.push(error.code) }); await company.ready(); await company.begin(); const { pid } = company
-  process.kill(pid, 'SIGKILL'); for (const end of ['-wal', '-shm']) rmSync(file + end, { force: true }); writeFileSync(file, 'this is no database at all, and long enough to be looked at as one'.repeat(40))
+  process.kill(pid, 'SIGKILL'); for (const end of ['-wal', '-shm']) rmSync(file + end, { force: true, maxRetries: 40, retryDelay: 25 }); writeFileSync(file, 'this is no database at all, and long enough to be looked at as one'.repeat(40))
   await until(() => lost.length, 'told'); assert.deepEqual(lost, ['DAMAGED'])
 })
 

@@ -5,9 +5,10 @@ import { createPublicKey } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { canonicalJson, RELEASE_KEYS, verifyDetached, verifyReleaseManifest } from '../products/linxiq-computer/release-keys.js'
 
-const script = new URL('../scripts/sign-release.mjs', import.meta.url).pathname
+const script = fileURLToPath(new URL('../scripts/sign-release.mjs', import.meta.url))
 const run = (...args) => execFileSync(process.execPath, [script, ...args], { encoding: 'utf8', env: {} })
 
 test('the built-in release keys are two distinct Ed25519 keys', () => {

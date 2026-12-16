@@ -162,7 +162,7 @@ test('签名：只签看到的那一份，只认登记过的；钥匙封着存�
   // What another company lets this person read, to have them sign something of this one.
   await assert.rejects(d.signer.sign({ ...look, payload: { ...look.payload, company: 'co-demo' }, company: 'co-other' }, [signer]), { code: 'APPROVAL_BAD' })
   await assert.rejects(d.signer.sign(look, []), { code: 'NO_SIGNER' }); await assert.rejects(d.signer.sign(look, [{ ...signer, state: 'asked' }]), { code: 'NO_SIGNER' })
-  const kept = JSON.parse(readFileSync(file, 'utf8')); assert.equal(kept.key.via, 'test'); assert.equal(statSync(file).mode & 0o77, 0)
+  const kept = JSON.parse(readFileSync(file, 'utf8')); assert.equal(kept.key.via, 'test'); if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o77, 0)
   const again = createSigner({ file, seal: async () => { throw new Error('made anew') }, unseal: async one => Buffer.from(one.data, 'base64'), label: () => '' })
   assert.equal((await again.signer()).publicKey, signer.publicKey); assert.equal((await again.sign(look, [signer])).signer, signer.id)
 })

@@ -2,9 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { execFileSync, spawn } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { createInterface } from 'node:readline'
@@ -16,6 +15,7 @@ import { serveLocalMcp } from '../products/linxiq-computer/local-mcp.js'
 import { pluginBridge, userPluginSession } from '../products/linxiq-computer/plugins/bridge.js'
 import { createPluginHost } from '../products/linxiq-computer/plugins/host.js'
 import { createPluginRunner, signPlugin } from '../products/linxiq-computer/plugins/runner.js'
+import { tempFolder } from './temp-folder.mjs'
 
 // The controller of the SDK as it is, over connections made here (as in link-lost.test.mjs).
 registerHooks({ resolve: (name, context, next) => name === '@local/linxiq-runtime'
@@ -29,11 +29,6 @@ const UPDATED = 'notifications/resources/updated'
 async function until(check, what, ms = 8_000) {
   for (const end = Date.now() + ms; Date.now() < end;) { const value = await check(); if (value) return value; await delay(10) }
   throw new Error(`timed out: ${what}`)
-}
-function folder(t) {
-  const root = mkdtempSync(join(tmpdir(), 'lx-subs-'))
-  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
-  return root
 }
 
 const keys = generateKeyPairSync('ed25519')
@@ -194,7 +189,7 @@ function mcpClient(input, output) {
   return { rpc, say, notes, updates, told: method => notes.filter(note => note.method === method).length, lastId: () => next }
 }
 async function setting(t, options, host) {
-  const root = folder(t), pc = await computer(t, root, host), here = agentSide(t, root, pc, options)
+  const root = tempFolder('lx-subs-'), pc = await computer(t, root, host), here = agentSide(t, root, pc, options)
   return { root, pc, here }
 }
 /** A change there reaches the window, exactly once. */
@@ -504,7 +499,7 @@ test('a computer that changes again while it is being asked is asked again, and 
 })
 
 test('an idle Agent asks for nothing, and its link closes after ten minutes', async t => {
-  const root = folder(t), asked = []
+  const root = tempFolder('lx-subs-'), asked = []
   const device = { deviceId: PC, name: 'example-pc', platform: 'win32', online: true, describe: { product: 'linxiq', appVersion: '1.0.0', connectors: [{ type: 'computer', tools: ['computer'] }] } }
   t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: 1_800_000_000_000 })
   const here = agentSide(t, root, { online: true }, { createLink: async () => ({ devices: async () => { asked.push('devices'); return [device] }, resolve: async () => device,

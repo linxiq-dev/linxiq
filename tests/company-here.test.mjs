@@ -14,6 +14,7 @@ import { localKeeper } from '../products/linxiq-computer/vault.js'
 import { pause, until } from './company-bench.mjs'
 import { USER, cloud, crypto, opened, programOf, stateOf } from './company-cloud.mjs'
 
+const windows = process.platform === 'win32'
 const { sealLetter, proveMailKey, generateKeyPair } = crypto
 
 test('开公司：钥匙封着存在这台、保险箱里一把；服务器只有密文；保险箱没开就带去开，什么也不留下', async t => {
@@ -192,6 +193,7 @@ test('服务器不出声：这台上的公司照样用，等的不过一会儿�
   c.silent = true; const now = Date.now; t.mock.method(Date, 'now', () => now() + 60_000)
   const began = performance.now(); for (const pc of [desk, lap, desk, lap, lap]) await pc.ask(id, 'task.create', { title: '一', description: '做' })
   assert.ok(performance.now() - began < 3_000, `${performance.now() - began} ms`)
+  if (windows) return // Nothing there holds a process still.
   const { pid } = programOf(desk, id); process.kill(pid, 'SIGSTOP')
   await assert.rejects(desk.linxiq.where.send(id, 'request', { action: 'company.get', params: {} }, undefined, 300), { code: 'OFFLINE' }); process.kill(pid, 'SIGCONT')
 })
@@ -230,7 +232,8 @@ test('存不下就说没做，不会过后又做了；服务器换上自己的�
   const c = cloud(t), desk = c.computer('desk'), lap = c.computer('lap'); await desk.start(); await lap.start()
   const id = await opened(c, desk); await lap.ask(id, 'company.get'); await desk.stop()
   const folder = join(lap.home, 'companies', readdirSync(join(lap.home, 'companies'))[0]); chmodSync(folder, 0o500)
-  try { await assert.rejects(lap.ask(id, 'task.create', { title: '没存下的', description: '做' }), { code: 'BROKEN' }) } finally { chmodSync(folder, 0o700) }
+  // A folder on Windows takes new files whatever its mode says.
+  if (!windows) try { await assert.rejects(lap.ask(id, 'task.create', { title: '没存下的', description: '做' }), { code: 'BROKEN' }) } finally { chmodSync(folder, 0o700) }
   assert.deepEqual(await lap.ask(id, 'task.create', { title: '存下的', description: '做' }), { queued: true })
   await desk.start(); await until('到了', async () => (await desk.ask(id, 'task.list').catch(() => ({ tasks: [] }))).tasks.length); await pause(300)
   assert.deepEqual((await desk.ask(id, 'task.list')).tasks.map(one => one.title), ['存下的'])

@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { signPlugin } from '../products/linxiq-computer/plugins/runner.js'
@@ -11,6 +10,7 @@ import { checkPluginPolicy } from '../products/linxiq-computer/plugins/policy.js
 import { pluginBridge, userPluginSession } from '../products/linxiq-computer/plugins/bridge.js'
 import { createDestinations } from '../products/linxiq-computer/plugins/destinations.js'
 import { listenForPluginEvents } from '../products/linxiq-computer/plugins/listen.js'
+import { tempFolder } from './temp-folder.mjs'
 
 const peer = {deviceId:'agent'}
 const addr = {account_id:'acct',chat_id:'one'}
@@ -35,8 +35,8 @@ test('the final asynchronous policy check does not release old account data afte
   } finally { await bridge.close() }
 })
 
-function setup(t) {
-  const root = mkdtempSync(join(tmpdir(),'linxiq-signed-'))
+function setup() {
+  const root = tempFolder('linxiq-signed-')
   const sourceDir = join(root,'demo')
   mkdirSync(sourceDir)
   const {privateKey, publicKey} = generateKeyPairSync('ed25519')
@@ -65,7 +65,6 @@ function setup(t) {
   ].join('\n')
   writeFileSync(join(sourceDir,'main.mjs'),app)
   signPlugin(sourceDir,'test',key)
-  t.after(()=>rmSync(root,{recursive:true,force:true}))
   return {root,file,sourceDir,pkg,key,trust}
 }
 async function install(admin, fixture) {
@@ -87,7 +86,7 @@ function connected(t, f, answer = () => ({ by: 'web' })) {
 const refuse = message => { throw Object.assign(new Error(message), { code: 'NOT_CONFIRMED' }) }
 
 test('reading needs no question, and an agent asks once before it writes, also for calls made together', async t => {
-  const f = setup(t), release = Promise.withResolvers()
+  const f = setup(), release = Promise.withResolvers()
   const { bridge, asked, local, call } = connected(t, f, () => release.promise)
   await install(local, f)
   assert.deepEqual((await bridge.describe(peer))[0].tools, tools.map(tool => tool.name))
@@ -125,7 +124,7 @@ test('reading needs no question, and an agent asks once before it writes, also f
 })
 
 test('a write the person did not allow never reaches the plugin, and nothing is kept of it', async t => {
-  const f = setup(t)
+  const f = setup()
   const { asked, local, call } = connected(t, f, () => refuse('本人拒绝了这一步（web）'))
   await install(local, f)
   for (let i = 1; i <= 2; i++) {
@@ -139,7 +138,7 @@ test('a write the person did not allow never reaches the plugin, and nothing is 
 
 test('an answer that comes after the account, the permission or the call itself is gone runs nothing', async t => {
   for (const leave of [state => { state.account = 'different' }, state => { state.permitted = false }]) {
-    const f = setup(t), answer = Promise.withResolvers()
+    const f = setup(), answer = Promise.withResolvers()
     const { asked, state, local, call } = connected(t, f, () => answer.promise)
     await install(local, f)
     const waiting = assert.rejects(call('send_message', { text: 'late' }), { code: 'PERMISSION_DENIED' })
@@ -150,7 +149,7 @@ test('an answer that comes after the account, the permission or the call itself 
     // The account signed in since gets nothing of it.
     if (state.account === 'different') assert.deepEqual((await local('status')).writers, [])
   }
-  const f = setup(t), stopped = Promise.withResolvers(), gone = new AbortController()
+  const f = setup(), stopped = Promise.withResolvers(), gone = new AbortController()
   const { bridge, asked, local } = connected(t, f, ({ signal }) => new Promise((_resolve, reject) => {
     signal.addEventListener('abort', () => { stopped.resolve(); reject(Object.assign(new Error('gone'), { code: 'NOT_CONFIRMED' })) })
   }))
@@ -164,7 +163,7 @@ test('an answer that comes after the account, the permission or the call itself 
 })
 
 test('a newer version of the same publisher keeps what the person decided and asks only about a write it adds', async t => {
-  const f = setup(t)
+  const f = setup()
   const { asked, local, call } = connected(t, f)
   await install(local, f)
   await call('send_message')
@@ -198,7 +197,7 @@ test('a newer version of the same publisher keeps what the person decided and as
 })
 
 test('a plugin\'s event for an AI company: brought there with what it is, again until it is taken, and shown among what can begin work', async t => {
-  const f = setup(t), company = '0a1b2c3d-0000-4000-8000-000000000001', taken = []
+  const f = setup(), company = '0a1b2c3d-0000-4000-8000-000000000001', taken = []
   let away = true
   const create = given => createPluginHost({ ...given, makeDestinations: plan => createDestinations({ ...plan, routerOptions: { peerLeaseMs: 50 } }) })
   const bridge = pluginBridge({ session: userPluginSession({ home: f.root, create }), identity: () => ['test', 'owner', 'host'], allowed: () => true, freshAllows: async () => true, isEnabled: () => true,
@@ -220,7 +219,7 @@ test('a plugin\'s event for an AI company: brought there with what it is, again 
 })
 
 test('what a plugin writes to stderr and how it ended is in its log on this computer', async t => {
-  const f = setup(t), host = createPluginHost({ directory: join(f.root, 'private') })
+  const f = setup(), host = createPluginHost({ directory: join(f.root, 'private') })
   t.after(() => host.close())
   await host.start()
   await install(host.admin, f)
@@ -237,7 +236,7 @@ test('what a plugin writes to stderr and how it ended is in its log on this comp
 })
 
 test('a plugin that is a program of its own runs on this system', { skip: process.platform === 'win32' }, async t => {
-  const f = setup(t), host = createPluginHost({ directory: join(f.root, 'private') })
+  const f = setup(), host = createPluginHost({ directory: join(f.root, 'private') })
   t.after(() => host.close())
   const source = readFileSync(join(f.sourceDir, 'main.mjs'), 'utf8')
   rmSync(join(f.sourceDir, 'main.mjs'))
@@ -256,7 +255,7 @@ test('a plugin that is a program of its own runs on this system', { skip: proces
 })
 
 test('host to a separate listener to a designated Workspace Agent via the real router, no external traffic', async t => {
-  const f=setup(t)
+  const f=setup()
   const user=userPluginSession({home:f.root})
   const calls=[]
   let isAllowed=true
@@ -310,7 +309,7 @@ test('invalid and duplicate routes are refused, and the grants of an earlier ver
 })
 
 test('the owner can add narrowly typed targets without allowing arbitrary commands in the browser',async t=>{
-  const f=setup(t),host=createPluginHost({directory:join(f.root,'local')})
+  const f=setup(),host=createPluginHost({directory:join(f.root,'local')})
   try {
     await host.start()
     const add=target=>host.admin('target',target)
@@ -327,7 +326,7 @@ test('the owner can add narrowly typed targets without allowing arbitrary comman
 })
 
 test('settingsSet dynamically refreshes exposed tools when a settings-enabled plugin toggles capabilities', async t => {
-  const f = setup(t)
+  const f = setup()
   const keys = generateKeyPairSync('ed25519')
   const pub = keys.publicKey.export({ type: 'spki', format: 'pem' })
   const dir = join(f.root, 'pkg-dyn')

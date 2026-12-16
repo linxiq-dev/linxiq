@@ -284,8 +284,10 @@ test('access "folder": only where a sandbox holds the Agent, taken up before it 
   assert.deepEqual([info.access, info.last.reply], ['folder', 'Decisions: no no'])
   assert.equal((await ask('read', { session: id })).text.includes('[请求]'), false, 'nobody is asked')
   assert.deepEqual([places[0].cwd, places[0].home, places[0].temp], [realpathSync(home), home, join(home, 'agent-sessions', id, 'tmp')])
-  await ask('send', { session: id, text: 'sh echo $TMPDIR' })
-  assert.equal((await done(ask, id)).last.reply, places[0].temp)
+  if (process.platform !== 'win32') { // No sh there for the Agent of these tests to say it with.
+    await ask('send', { session: id, text: 'sh echo $TMPDIR' })
+    assert.equal((await done(ask, id)).last.reply, places[0].temp)
+  }
 
   // No sandbox at all, one not proven on this system, one that cannot be set up, one the Agent does not take up.
   const refused = async (more, why) => {

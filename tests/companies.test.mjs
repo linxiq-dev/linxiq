@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { changeKeys, createCompanyKeys } from '../products/linxiq-computer/company/keys.js'
 import { companyText, runCompanyCli } from '../products/linxiq-computer/company/backup.js'
 import { createSigner } from '../products/linxiq-computer/company/sign.js'
@@ -181,7 +181,7 @@ test('页面上的备份和搬家：一步步报到哪了，搬完说核对了�
   // Sent on from the laptop; then the copies left behind may go, also that of the time before.
   const on = await followed(lap, 'home.move', { company: id, to: { device: 'desk' } }); assert.equal(on.step, 'done', JSON.stringify(on))
   await add(lap, id, '二'); assert.deepEqual(await tasksOf(desk, id), ['一', '二']); assert.equal((await lap.call('home.backup', { company: id })).old, 'lab')
-  const files = pc => readdirSync(join(pc.home, 'companies'), { recursive: true }).filter(name => name.includes(id) && /\.db$/.test(name)).map(name => name.split('/').at(-1)).sort()
+  const files = pc => readdirSync(join(pc.home, 'companies'), { recursive: true }).filter(name => name.includes(id) && /\.db$/.test(name)).map(name => basename(name)).sort()
   assert.deepEqual([files(desk), files(lab)], [['company.db', 'company.epoch-1.db'], ['company.epoch-2.db']])
   await lap.call('home.dropOld', { company: id }); await until('lab 那份也删了', () => files(lab).length === 0); assert.deepEqual(files(desk), ['company.db'])
   assert.equal((await desk.call('home.backup', { company: id })).old, undefined)

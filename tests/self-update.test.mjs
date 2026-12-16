@@ -50,7 +50,7 @@ function packageOf(dir, marker) {
   return archive
 }
 
-test('Linux：Agent 包解到运行时旁边，再整个换掉运行时目录；写不了的目录（/opt 由 root 装的）交给定时器', async t => {
+test('Linux：Agent 包解到运行时旁边，再整个换掉运行时目录；写不了的目录（/opt 由 root 装的）交给定时器', { skip: process.platform === 'win32' }, async t => {
   const dir = scratch(t)
   const runtime = join(dir, 'host', 'runtime')
   mkdirSync(runtime, { recursive: true }); writeFileSync(join(runtime, 'linxiq.mjs'), '// old\n'); writeFileSync(join(runtime, 'stale.js'), 'gone after')
@@ -73,7 +73,7 @@ test('Linux：Agent 包解到运行时旁边，再整个换掉运行时目录；
   assert.equal(createLinuxUpdater({ runtime: join(dir, 'nowhere'), dir }).blocked(), 'linxiq is not running from its package')
 })
 
-test('Linux 换好之后怎么重新起来：守护进程或 systemd 看着就用退出码；都没有就自己先起一个新的再退出', () => {
+test('Linux 换好之后怎么重新起来：守护进程或 systemd 看着就用退出码；都没有就自己先起一个新的再退出', { skip: process.platform === 'win32' }, () => {
   assert.deepEqual(relaunchPlan({ supervised: true, env: {} }), { code: RESTART_FOR_UPDATE })
   assert.deepEqual(relaunchPlan({ supervised: false, env: { INVOCATION_ID: 'x' } }), { code: RESTART_FOR_UPDATE })
   const alone = relaunchPlan({ supervised: false, env: {}, node: '/opt/n/node', script: '/home/u/.linxiq/cli/linxiq.mjs', args: ['start'] })

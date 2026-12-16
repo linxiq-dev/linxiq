@@ -135,7 +135,7 @@ test('通道：WebSocket 打不开就改用长轮询，帧都是文本（内容 
   await until(() => polls.made.length === 2, 3000)
 })
 
-test('服务：隧道连不上就开通道、告诉服务器改走通道；隧道连上并稳定后改回隧道，通道稍后关掉', async t => {
+test('服务：隧道连不上就开通道、告诉服务器改走通道；隧道连上并稳定后改回隧道，通道稍后关掉', { skip: process.platform === 'win32' && 'its connector is a shell script' }, async t => {
   const home = await mkdtemp(join(tmpdir(), 'linxiq-channel-'))
   const connector = join(home, 'fake-cloudflared')
   // Registers a connection only after a while (as if the network let it through later).

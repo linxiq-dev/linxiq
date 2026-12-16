@@ -16,6 +16,7 @@ import { createPluginHost } from '../products/linxiq-computer/plugins/host.js'
 import { createPluginRunner, signPlugin } from '../products/linxiq-computer/plugins/runner.js'
 import { createWrites } from '../products/linxiq-computer/plugins/writes.js'
 import { createSessionLink, runSessionHost } from '../products/linxiq-computer/session-link.js'
+import { tempFolder } from './temp-folder.mjs'
 
 const signing = generateKeyPairSync('ed25519')
 const publicKey = signing.publicKey.export({ type: 'spki', format: 'pem' }), privateKey = signing.privateKey.export({ type: 'pkcs8', format: 'pem' })
@@ -54,7 +55,7 @@ createInterface({ input: process.stdin }).on('line', line => {
 const one = { account_id: 'acct', resource_id: 'one' }
 
 function fixture(t, { resources = false } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'linxiq-writes-')), source = join(root, 'source'), directory = join(root, 'plugins')
+  const root = tempFolder('linxiq-writes-'), source = join(root, 'source'), directory = join(root, 'plugins')
   mkdirSync(source)
   writeFileSync(join(source, 'plugin.json'), JSON.stringify({ manifestVersion: 2, id: 'notes', version: '1.0.0', title: 'Notes', runtime: 'node', entry: 'main.mjs',
     platforms: [`${process.platform}-${process.arch}`], ...(resources && { resources: true }), tools, events: [] }))
@@ -63,7 +64,7 @@ function fixture(t, { resources = false } = {}) {
   const updates = []
   let host
   const start = async () => { host = createPluginHost({ directory, builtinKeys: { test: publicKey }, onResourceNotification: event => updates.push(event.uri) }); await host.start() }
-  t.after(async () => { await host?.close(); rmSync(root, { recursive: true, force: true }) })
+  t.after(() => host?.close())
   const lines = name => {
     try {
       const at = join(directory, 'publishers'), [publisher] = readdirSync(at)
