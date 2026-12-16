@@ -202,7 +202,8 @@ const LAB = process.env.LINXIQ_MODE === 'lab'
 /** A Server on this very computer needs no HTTPS. By its name too: a browser takes passkeys at http://localhost, never at a bare address. */
 const LOOPBACK = ['localhost', '127.0.0.1', '[::1]']
 const labServer = LAB ? new URL(process.env.LINXIQ_SERVER).origin : undefined
-const baseHome = process.env.LINXIQ_HOME || join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME || join(homedir(), '.local/share'), 'linxiq')
+const usualHome = join(process.env.LOCALAPPDATA || process.env.XDG_STATE_HOME || join(homedir(), '.local/share'), 'linxiq')
+const baseHome = process.env.LINXIQ_HOME || usualHome
 // An Agent's own identity: its own controller sign-in in <home>/agents/<name>, apart from the person's linxiq on
 // this computer and from other Agents. `linxiq mcp` names it after the Agent's MCP clientInfo (agent-names.js);
 // `--as <name>` or LINXIQ_AS name it by hand.
@@ -1033,9 +1034,10 @@ async function start() {
   }
   /**
    * A Mac with the vault guard installed (vault-guard.js, the 保险箱 page installs it): the guard keeps the key and the
-   * secrets, as root; linxiq answers its requests' authorization (this process's token and DPoP proof).
+   * secrets, as root; linxiq answers its requests' authorization (this process's token and DPoP proof). It is the installed
+   * linxiq's: one running beside it from a home of its own (a test, a development run) leaves it alone.
    */
-  const guarded = () => process.platform === 'darwin' && existsSync(GUARD_SOCKET)
+  const guarded = () => process.platform === 'darwin' && resolve(home) === resolve(usualHome) && existsSync(GUARD_SOCKET)
   let guardState
   const localVault = () => {
     const file = vaultFile(home, settings.server, settings.account)
@@ -1943,7 +1945,7 @@ async function start() {
     hostKnows: endpoint => runtime?.identities.trustedPeer(endpoint)?.publicKey, refusal: device => vaultDevices.refusal(device),
     link: async () => {
       const link = await desktopController(), { identities } = link.runtime
-      return { devices: () => link.listed(), connect: async device => (await link.connect(device)).client, knows: endpoint => identities.trustedPeer(endpoint)?.publicKey,
+      return { devices: () => link.listed(), connect: async device => (await link.connect(device)).client, drop: device => link.drop(device), knows: endpoint => identities.trustedPeer(endpoint)?.publicKey,
         self: async () => { const { deviceId: endpoint, privateKey } = identities.current(); return { endpoint, privateKey } }, post: (path, body) => serverRequest(link, 'POST', path, body) }
     },
     keeper: localKeeper({ home }), vault: () => vault(), prepare: folder => privateFolder(folder, { service: SERVICE }), pages, notes,
