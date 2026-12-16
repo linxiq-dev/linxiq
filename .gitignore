@@ -44,9 +44,12 @@ coverage/
 /core/runtime/src/web-socket.ts
 /core/runtime/tsconfig.json
 /core/sdk/README.md
+/core/sdk/company/
+/core/sdk/company-backup/
 /core/sdk/desktop/index.js
 /core/sdk/desktop/spawn.js
 /core/sdk/desktop/worker.mjs
+/core/sdk/device/company-work.js
 /core/sdk/device/control.js
 /core/sdk/device/desktop.js
 /core/sdk/device/execution.js
@@ -78,6 +81,7 @@ coverage/
 /core/sdk/remote-controller/timeouts.js
 /core/sdk/remote-crypto/LICENSE.upstream
 /core/sdk/remote-crypto/package.json
+/core/sdk/remote-crypto/src/company-mail.ts
 /core/sdk/remote-crypto/src/index.ts
 /core/sdk/remote-crypto/src/noise.ts
 /core/sdk/remote-crypto/tsconfig.json
