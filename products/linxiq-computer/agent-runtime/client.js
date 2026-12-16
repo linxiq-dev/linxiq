@@ -10,6 +10,8 @@
  *              session was started with access "ask". A no holds for the session, no answer for its turn: one task does
  *              not send one email after another. A commander can refuse a step, never allow it: `person` never comes
  *              from a request
+ *   record     what the sessions started for a task (`ref`) did goes into this computer's operation record, also what
+ *              they did while linxiq was not running
  */
 import { spawn } from 'node:child_process'
 import { hostname } from 'node:os'
@@ -25,10 +27,10 @@ const memory = () => { const agents = new Set(); return { has: agent => agents.h
 /**
  * @param {{ home: string | (() => string), keeperFile?: string, version: string, limit?: () => string | undefined, confirm?(step: object): Promise<any>,
  *   allowed?: { has(agent: string): boolean, add(agent: string, how: object): void }, each?: () => boolean, device?: string,
- *   log?(line: string): void, ask?: typeof askKeeper, launch?(home: string): void }} options
+ *   log?(line: string): void, record?(line: object): void, ask?: typeof askKeeper, launch?(home: string): void }} options
  *   home: whose Agents they are: in a Windows service install the person's signed in now, and it throws while nobody is
  */
-export function createAgentRuntime({ home: where, keeperFile, version, limit = () => undefined, confirm, allowed = memory(), each = () => false, device = hostname(), log = () => {}, ask = askKeeper,
+export function createAgentRuntime({ home: where, keeperFile, version, limit = () => undefined, confirm, allowed = memory(), each = () => false, device = hostname(), log = () => {}, record, ask = askKeeper,
   launch = home => spawn(process.execPath, [keeperFile, home], { detached: true, stdio: 'ignore', windowsHide: true }).unref() }) {
   const homeNow = typeof where === 'function' ? where : () => where
   let starting, watching, closed = false
@@ -55,6 +57,24 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     }
   }
 
+  let noting, more
+  /** Takes down what the sessions with a `ref` did; the keeper gives each line again until it hears that it was
+   *  (one left by an earlier version knows of no such thing). */
+  function note(home) {
+    if (!record) return undefined
+    more = true // also while it is being done: the answer on its way may be from before
+    return noting ??= (async () => {
+      try {
+        for (let taken; more || taken;) {
+          more = false
+          const { lines, next } = await ask(home, 'records', taken ? { taken } : {})
+          for (const line of lines) record(line)
+          taken = lines.length ? next : undefined
+        }
+      } catch (error) { if (!['KEEPER_GONE', 'INVALID'].includes(error.code)) log(`agents: ${error.message}`) } finally { noting = undefined }
+    })()
+  }
+
   /** While an Agent is at work: what it asks goes to the person, each step once. */
   function watch() {
     if (watching || closed || !confirm) return
@@ -64,6 +84,7 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
         for (;;) {
           const { asks, busy } = await ask(home, 'asks', { known: [...held.keys()], waitMs: 25_000 })
           if (closed) return
+          await note(home)
           const there = new Set(asks.map(item => item.id))
           for (const [id, lifetime] of held) if (!there.has(id)) { lifetime.abort(); held.delete(id) }
           for (const item of asks) if (!held.has(item.id)) {
@@ -136,12 +157,20 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
         if (!ACCESS[params.access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
         if (!accessWithin(params.access, most)) throw failure(`On this computer an Agent run by linxiq may have at most "${most}" (${ACCESS[most].name}); the person can change it`, 'ACCESS_LIMIT')
       }
-      const result = await call(action, params, signal)
+      let result
+      try { result = await call(action, params, signal) } finally {
+        // What watch() does not come by: a session closed, or one that did not start.
+        if (['start', 'send', 'close'].includes(action)) void Promise.resolve().then(() => note(homeNow())).catch(() => {})
+      }
       if (action === 'start' || action === 'send') watch()
       return action === 'agents' ? { ...result, limit: ACCESS[limit()] ? limit() : 'edit' } : result
     },
     /** linxiq started again: the Agents went on meanwhile, and what they asked is taken up. */
-    async resume() { if (await Promise.resolve().then(() => ask(homeNow(), 'hello')).then(({ busy }) => busy > 0, () => false)) watch() },
+    async resume() {
+      const busy = await Promise.resolve().then(() => ask(homeNow(), 'hello')).then(there => there.busy, () => undefined)
+      if (busy) watch()
+      else if (busy === 0) await note(homeNow())
+    },
     /** Whether an Agent is at work (linxiq then does not update where that would end it). */
     get working() { return !!watching },
     close() { closed = true },

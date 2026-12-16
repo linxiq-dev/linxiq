@@ -7,19 +7,24 @@
  *   args      what makes it speak ACP
  *   adapter   for one that does not speak it: the program between (adapters.js), given the command in `commandEnv`
  *   modes     its own mode for each access level; a level it has no mode for is kept by the keeper alone (ACCESS)
+ *   folder    for one whose own sandbox holds the level "folder": { mode, platforms: where that was proven, ready(place):
+ *             readies it for one start, or throws }. Without it the level is not available for the Agent
  *   steers    it takes another session/prompt while one runs as a word into the running turn (from this version on);
  *             the others say so themselves (`_meta.steering`), or a message waits for the turn to end
  */
 import { accessSync, constants, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
+import { codexFolder, codexGiveBack, FOLDER_MODE } from './codex-folder.js'
 
 export const AGENTS = [
   { id: 'claude-code', name: 'Claude Code', command: 'claude', adapter: 'claude-agent-acp', commandEnv: 'CLAUDE_CODE_EXECUTABLE',
     modes: { read: 'default', ask: 'default', edit: 'acceptEdits', full: 'bypassPermissions' } },
   { id: 'codex', name: 'Codex', command: 'codex', adapter: 'codex-acp', commandEnv: 'CODEX_PATH',
     apps: { win32: '%LOCALAPPDATA%\\OpenAI\\Codex\\bin\\*\\codex.exe', darwin: '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex' },
-    modes: { read: 'read-only', ask: 'read-only', edit: 'workspace-write', full: 'agent-full-access' } },
+    modes: { read: 'read-only', ask: 'read-only', edit: 'workspace-write', full: 'agent-full-access' },
+    // Windows and Linux have sandboxes of their own in Codex: add them once tests/codex-folder.test.mjs passed there.
+    folder: { mode: FOLDER_MODE, platforms: ['darwin'], ready: codexFolder, giveBack: codexGiveBack } },
   { id: 'antigravity', name: 'Antigravity', command: 'agy', args: ['acp'], steers: [1, 5, 0],
     modes: { read: 'default', ask: 'default', edit: 'accept-edits' } },
   { id: 'gemini', name: 'Gemini CLI', command: 'gemini', args: ['--acp'], modes: {} },
@@ -32,16 +37,21 @@ export const AGENTS = [
 /**
  * What an Agent run by linxiq may do on its own, least first. `request` is what becomes of a step it asks about: refused,
  * asked of the person (once for each Agent on a computer; each step with `ask`), or allowed. Steps that only look are
- * never asked about.
+ * never asked about, except with `folder`, where whatever is asked for is refused: nobody is there to ask, and what holds
+ * the Agent is the sandbox it runs its commands in.
  */
 export const ACCESS = {
   read: { name: '只看', request: 'reject' },
   ask: { name: '每次改动都问', request: 'person' },
+  folder: { name: '只在文件夹里，越界一律拒绝，不联网', request: 'reject' },
   edit: { name: '可以改指定目录，其余要问', request: 'person' },
   full: { name: '全部放行', request: 'allow' },
 }
 const ORDER = Object.keys(ACCESS)
 export const accessWithin = (access, limit) => ORDER.indexOf(access) <= ORDER.indexOf(limit)
+
+/** Whether an Agent can work at the level "folder" on this computer. */
+export const keepsToFolder = (agent, platform = process.platform) => !!agent.folder?.platforms.includes(platform)
 
 /** Where programs are installed that a desktop app's own PATH does not have. */
 const usual = home => [join(home, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', join(home, '.bun', 'bin'), join(home, '.npm-global', 'bin')]

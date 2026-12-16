@@ -175,6 +175,7 @@ Section "linxiq"
   !insertmacro PrivateFolder "${HOME}\services"
   !insertmacro PrivateFile "${HOME}\settings.json"
   !insertmacro PrivateFile "${HOME}\audit.jsonl"
+  !insertmacro PrivateFile "${HOME}\agent-work.jsonl"
 
   ; The service: automatic start, started again when it ends.
   nsExec::Exec `sc.exe query ${SERVICE}`

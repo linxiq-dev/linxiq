@@ -5,6 +5,9 @@
  *
  *   <home>/agent-sessions/<id>/session.json    where a session stands; journal.jsonl: what was said (journal.js)
  *
+ * A session started for a task carries its `ref`: what it did is handed to linxiq for the computer's operation record
+ * (`records`), each line until linxiq says it has it, so that none is lost while linxiq restarts.
+ *
  * A session not used for a while lets its process go and takes the conversation up again with the next message.
  */
 import { randomBytes } from 'node:crypto'
@@ -12,7 +15,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync,
 import { homedir } from 'node:os'
 import { extname, isAbsolute, join } from 'node:path'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
-import { ACCESS, installedAgents } from './catalog.js'
+import { ACCESS, installedAgents, keepsToFolder } from './catalog.js'
 import { connectAgent, failure } from './connection.js'
 import { createJournal } from './journal.js'
 import { ancestors } from './processes.js'
@@ -23,14 +26,39 @@ const MAX_BUSY = 8
 /** An Agent run by linxiq may have others run, and those none further. */
 export const MAX_DEPTH = 2
 const PARK_MS = 15 * 60_000
+/** To give conversations back when all ends; what is not done by then is done at the next start. */
+const CLOSE_MS = 5000
 const KEEP_MS = 30 * 24 * 60 * 60_000
 const MAX_TEXT = 200_000
 const MAX_IMAGE = 10 * 1024 * 1024
 const MAX_WAIT = 55_000
+const MAX_REF = 120
+/** How far the limits of one turn may be set: a week, and more steps than any turn has. */
+const LIMITS = { maxMs: 7 * 24 * 60 * 60_000, maxSteps: 100_000 }
 const IMAGES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }
 const REQUIRED = { start: ['agent', 'task'], send: ['session', 'text'], read: ['session'], wait: ['session'], stop: ['session'], close: ['session'], answer: ['session', 'ask'] }
 
+/** The operation record takes the sessions in turn: no more than these lines and one session's in one answer. */
+const MAX_LINES = 1000
+/** A line of the operation record from linxiq's own notes in a journal: what was done, not what was said. */
+function didText({ from, event, n, ok, kind, files, title, decision, by, error, stopReason, limit }) {
+  if (from !== 'linxiq') return undefined
+  const what = { turn: { turn: n }, steer: {}, step: { title, kind, files, ok }, answered: { title, decision, by }, 'turn-end': { turn: n, ...(error ? { error } : { stopReason }), limit }, failed: { error }, closed: {} }[event]
+  const short = value => typeof value === 'string' ? value.slice(0, 200) : Array.isArray(value) ? value.map(short) : value
+  return what && { did: event, ...Object.fromEntries(Object.entries(what).filter(([, value]) => value !== undefined).map(([key, value]) => [key, short(value)])) }
+}
+
 const waitMs = value => Math.max(0, Math.min(MAX_WAIT, Number(value) || 0))
+
+const checkedRef = value => {
+  if (typeof value !== 'string' || !value.trim() || value.trim().length > MAX_REF || /[\u0000-\u001f\u007f]/.test(value)) throw failure(`ref: 1–${MAX_REF} characters on one line`, 'INVALID')
+  return value.trim()
+}
+function checkedLimits(given) {
+  const limits = Object.fromEntries(Object.keys(LIMITS).filter(name => given[name] !== undefined).map(name => [name, given[name]]))
+  for (const [name, value] of Object.entries(limits)) if (!Number.isInteger(value) || value < 1 || value > LIMITS[name]) throw failure(`${name}: a whole number from 1 to ${LIMITS[name]}`, 'INVALID')
+  return Object.keys(limits).length ? { limits } : {}
+}
 
 function imageBlocks(paths = []) {
   if (!Array.isArray(paths) || paths.length > 8) throw failure('images: up to 8 file paths', 'INVALID')
@@ -43,9 +71,9 @@ function imageBlocks(paths = []) {
 
 /**
  * @param {{ home: string, version?: string, environment(): Promise<Record<string, string>>, adapter(name: string): Promise<string>,
- *   agents?: (env: object) => object[], connect?: typeof connectAgent, log?(line: string): void, parkMs?: number, stopMs?: number, now?: () => number }} options
+ *   agents?: (env: object) => object[], connect?: typeof connectAgent, log?(line: string): void, parkMs?: number, stopMs?: number, now?: () => number, platform?: string }} options
  */
-export function createKeeper({ home, version, environment, adapter, agents = env => installedAgents({ env }), connect = connectAgent, log = () => {}, parkMs = PARK_MS, stopMs, now = Date.now }) {
+export function createKeeper({ home, version, environment, adapter, agents = env => installedAgents({ env }), connect = connectAgent, log = () => {}, parkMs = PARK_MS, stopMs, now = Date.now, platform = process.platform }) {
   const root = join(home, 'agent-sessions')
   const sessions = new Map()   // id → AgentSession
   const requests = new Map()   // requestId → the promise of what it did: the same request again does nothing new
@@ -61,17 +89,28 @@ export function createKeeper({ home, version, environment, adapter, agents = env
     return agent
   }
 
+  /** What holds an Agent in its folder here; one without it is not started at that level. */
+  function sandboxed(agent) {
+    if (!keepsToFolder(agent, platform)) throw failure(`access "folder" is not available for ${agent.name} on this computer: it has no sandbox here that is proven to hold`, 'ACCESS_UNAVAILABLE')
+    return agent.folder
+  }
+
   function keep(record, agent) {
     const folder = join(root, record.id)
     const session = new AgentSession({ record, agent, version, connect, stopMs, now,
       journal: createJournal({ file: join(folder, 'journal.jsonl'), now }),
+      ...(record.access === 'folder' && agent.folder?.giveBack ? { giveBack: async thread => {
+        const { command } = await agentOf(record.agent)
+        await agent.folder.giveBack({ command, env: await environment(), cwd: record.cwd, thread })
+      } } : {}),
       save: value => { writeFileAtomic(join(folder, 'session.json'), JSON.stringify(value, null, 2) + '\n'); for (const wake of [...followers]) wake() },
       async launch() {
         // Where it is now: it may have been updated or moved since the session began.
         const current = await agentOf(record.agent)
-        const env = await environment()
+        let env = await environment(), nodeArgs = []
+        if (record.access === 'folder') ({ env = env, nodeArgs = nodeArgs } = await sandboxed(current).ready({ command: current.command, env, cwd: record.cwd, home, temp: join(folder, 'tmp') }) ?? {})
         if (!current.adapter) return { command: current.command, args: current.args, env }
-        return { command: process.execPath, args: [await adapter(current.adapter)], env: { ...env, [current.commandEnv]: current.command } }
+        return { command: process.execPath, args: [...nodeArgs, await adapter(current.adapter)], env: { ...env, [current.commandEnv]: current.command } }
       } })
     sessions.set(record.id, session)
     return session
@@ -92,6 +131,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
         session.journal.add('linxiq', { event: 'turn-end', n: record.turns, error: record.last.error })
         session.save()
       }
+      if (record.held) session.ending = session.returned()
     }
   }
   const ready = known().then(load).catch(error => log(`agent sessions: ${error.message}`))
@@ -114,11 +154,11 @@ export function createKeeper({ home, version, environment, adapter, agents = env
   }
 
   const actions = {
-    /** How many Agents run by linxiq stand between the person and whoever asks, for a request to another computer. */
-    async depth({ caller }) { return { depth: (await commanderOf(caller))?.record.depth ?? 0 } },
+    /** How many Agents run by linxiq stand between the person and whoever asks, and the task it works for: for a request to another computer. */
+    async depth({ caller }) { const { depth = 0, ref } = (await commanderOf(caller))?.record ?? {}; return { depth, ...(ref ? { ref } : {}) } },
 
     async agents() {
-      return { agents: (await known()).map(({ id, name }) => ({ id, name })), access: Object.entries(ACCESS).map(([id, { name }]) => ({ id, name })) }
+      return { agents: (await known()).map(agent => ({ id: agent.id, name: agent.name, ...(keepsToFolder(agent, platform) ? { folder: true } : {}) })), access: Object.entries(ACCESS).map(([id, { name }]) => ({ id, name })) }
     },
 
     /** linxiq's sessions, newest first; with `history` an Agent's own earlier conversations (to take up with start { resume }). */
@@ -135,9 +175,11 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       } finally { void link.stop() }
     },
 
-    async start({ agent: id, cwd, task, title, access = 'edit', model, effort, resume, images, by, caller, depth: behind }) {
+    async start({ agent: id, cwd, task, title, access = 'edit', model, effort, resume, images, by, caller, depth: behind, ref, maxMs, maxSteps }) {
       const agent = await agentOf(id)
       if (!ACCESS[access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
+      if (access === 'folder') sandboxed(agent)
+      const limits = checkedLimits({ maxMs, maxSteps })
       if (typeof cwd === 'string' && /^~(?:$|[\\/])/.test(cwd)) cwd = join(homedir(), cwd.slice(1))
       if (typeof cwd !== 'string' || !isAbsolute(cwd) || !existsSync(cwd) || !statSync(cwd).isDirectory()) throw failure(`Not a folder on this computer: ${cwd}`, 'INVALID')
       if (resume && [...sessions.values()].some(item => item.record.nativeId === resume && item.record.state !== 'closed')) throw failure('This conversation is already one of the sessions here: send to it', 'INVALID')
@@ -145,11 +187,13 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       const commander = await commanderOf(caller)
       const depth = (commander?.record.depth ?? (Number.isInteger(behind) && behind > 0 ? behind : 0)) + 1
       if (depth > MAX_DEPTH) throw failure('An Agent run by linxiq can have others run, and those none further: do this part yourself', 'TOO_DEEP')
+      // What an Agent at work for a task has others do is done for that task too.
+      const reference = ref === undefined ? commander?.record.ref : checkedRef(ref)
       room()
       const blocks = imageBlocks(images)
       const at = now()
       const session = keep({ id: randomBytes(4).toString('hex'), agent: id, cwd: realpathSync(cwd), access, by, depth, ...(commander ? { parent: commander.id } : {}), createdAt: at, updatedAt: at, state: 'idle',
-        ...(title ? { title: String(title).slice(0, 80) } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(resume ? { nativeId: resume } : {}) }, agent)
+        ...(title ? { title: String(title).slice(0, 80) } : {}), ...(reference ? { ref: reference } : {}), ...limits, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(resume ? { nativeId: resume } : {}) }, agent)
       await session.send(task, { images: blocks })
       return { session: session.info() }
     },
@@ -178,7 +222,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       return { session: await find(id).wait({ after, ms: waitMs(ms ?? 25_000), signal }) }
     },
     async stop({ session: id }) { const session = find(id); await session.stop(); return { session: session.info() } },
-    async close({ session: id }) { const session = find(id); await session.close(); return { session: session.info() } },
+    async close({ session: id }) { const session = find(id); await session.close(); rmSync(join(root, session.id, 'tmp'), { recursive: true, force: true }); return { session: session.info() } },
     async answer({ session: id, ask, decision, values, reason, by, person }) {
       const session = find(id)
       session.answer(ask, { decision, values, reason }, { by, person: person === true })
@@ -199,6 +243,27 @@ export function createKeeper({ home, version, environment, adapter, agents = env
         signal?.addEventListener('abort', finish, { once: true })
       })
       return { asks: now_(), busy: busy().length }
+    },
+
+    /**
+     * What the sessions with a `ref` did since linxiq last took it down: { lines, next }. `taken` is the `next` of the
+     * answer before: those lines are not given again.
+     */
+    async records({ taken = {} }) {
+      for (const [id, seq] of Object.entries(taken)) {
+        const session = sessions.get(id)
+        if (session && Number.isInteger(seq) && seq > (session.record.recorded ?? 0)) { session.record.recorded = seq; session.keepRecord() }
+      }
+      const lines = [], next = {}
+      for (const { id, agent, record, journal } of sessions.values()) {
+        if (!record.ref || journal.last <= (record.recorded ?? 0) || lines.length >= MAX_LINES) continue
+        next[id] = journal.last
+        for (const entry of journal.read(record.recorded ?? 0)) {
+          const did = didText(entry)
+          if (did) lines.push({ at: new Date(entry.at).toISOString(), event: 'agent-work', agent: record.agent, agentName: agent.name, session: id, ref: record.ref, seq: entry.seq, ...did })
+        }
+      }
+      return { lines, next }
     },
 
     async hello() { return { version, pid: process.pid, busy: busy().length, live: [...sessions.values()].filter(session => session.live).length } },
@@ -227,7 +292,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
     async close() {
       closing = true
       clearInterval(sweep)
-      await Promise.all([...sessions.values()].map(async session => { if (session.busy) await session.stop(); await session.link?.stop() }))
+      await Promise.all([...sessions.values()].map(async session => { if (session.busy) await session.stop(); await session.link?.stop(); await Promise.race([session.ending, new Promise(resolve => setTimeout(resolve, CLOSE_MS))]) }))
       for (const session of sessions.values()) session.journal.close()
     },
   }

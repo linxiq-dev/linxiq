@@ -15,6 +15,7 @@ test('操作记录上报：只带记录要的字段，分批发；服务器没�
   upload.add({ at: '2026-12-11T10:00:00.000Z', peer: 'agent-1', peerName: 'MacBook-codex', connector: 'computer', tool: 'command', action: null, ok: true, ms: 12.6, arguments: { secret: 'x' } })
   upload.add({ at: new Date().toISOString(), event: 'paused-by-owner', switches: { exec: true } })
   upload.add({ at: Date.now(), nothing: true })
+  upload.add({ at: Date.now(), event: 'agent-work', did: 'step', title: 'cat secret', ref: 'ACME-12' }) // stays on this computer
   await upload.flush()
   assert.equal(sent.length, 1)
   assert.equal(sent[0].url, 'https://remote.example/api/v1/device/activity')

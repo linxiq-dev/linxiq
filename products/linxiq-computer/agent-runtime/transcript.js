@@ -12,11 +12,12 @@ export function transcript(entries, { thoughts = false } = {}) {
   for (const entry of entries) {
     if (entry.replay) continue
     const { seq, event } = entry
-    if (event === 'turn') push({ seq, kind: 'task', text: entry.text })
+    if (event === 'turn') push({ seq, kind: 'task', text: `${entry.ref ? `(${entry.ref}) ` : ''}${entry.text}` })
     else if (event === 'steer') push({ seq, kind: 'steer', text: entry.text })
     else if (event === 'asks') asks.set(entry.ask, push({ seq, kind: 'ask', text: [entry.title, ...(entry.details ?? [])].join(' — ') }))
     else if (event === 'answered') push({ seq, kind: 'answer', text: `${entry.decision}${entry.by ? ` (${entry.by})` : ''}: ${entry.title}` })
     else if (event === 'turn-end') push({ seq, kind: 'end', text: entry.error ?? entry.stopReason })
+    else if (event === 'limit') push({ seq, kind: 'note', text: `limit reached: ${entry.limit} ${entry.value}` })
     else if (event === 'failed') push({ seq, kind: 'note', text: `failed: ${entry.error}` })
     else if (event === 'closed' || event === 'stop') push({ seq, kind: 'note', text: event })
     const update = entry.method === 'session/update' ? entry.params?.update : undefined

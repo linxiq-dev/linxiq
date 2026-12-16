@@ -81,3 +81,7 @@ export function sessionAt(name) {
   return at > 0 ? { device: name.slice(0, at), session: name.slice(at + 1) } : { session: name }
 }
 export const sessionName = (device, session) => device ? `${device}/${session}` : session
+
+/** What a start asked for that an older linxiq there passed over without a word. */
+export const notKept = ({ ref, maxMs, maxSteps }, session) => Object.entries({ ref: [ref, session.ref], maxMs: [maxMs, session.limits?.maxMs], maxSteps: [maxSteps, session.limits?.maxSteps] })
+  .filter(([, [wanted, kept]]) => wanted !== undefined && kept === undefined).map(([name]) => name)

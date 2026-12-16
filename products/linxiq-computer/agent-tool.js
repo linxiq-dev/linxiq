@@ -3,7 +3,7 @@
  * puts in a word, and hears when it is done. linxiq on that computer starts and keeps the other Agent; its program,
  * sign-in, settings and tools are the person's own there. A session on another computer is called <computer>/<id>.
  */
-import { sessionAt, sessionName } from './agent-runtime/remote.js'
+import { notKept, sessionAt, sessionName } from './agent-runtime/remote.js'
 
 const ID = { type: 'string', description: 'The session as start or sessions names it (<computer>/<id> on another computer)' }
 
@@ -26,9 +26,12 @@ export const AGENT_TOOL = {
       cwd: { type: 'string', description: 'For start: the folder it works in, a full path on that computer (~ is the person\'s home there)' },
       task: { type: 'string', description: 'For start: the work, complete in itself' },
       title: { type: 'string', maxLength: 80, description: 'For start: a short name for the person\'s list' },
-      access: { type: 'string', enum: ['read', 'ask', 'edit', 'full'], description: 'For start: what it may do on its own. read: look only; ask: every change is asked of the person; edit (default): change files in cwd, ask for the rest; full: everything, where the person allows that' },
+      access: { type: 'string', enum: ['read', 'ask', 'folder', 'edit', 'full'], description: 'For start: what it may do on its own. read: look only; ask: every change is asked of the person; folder: it changes files only inside cwd, held there by the operating system, without network, and whatever else it wants is refused at once (only Agents that agents lists with "folder"); edit (default): change files in cwd, ask for the rest; full: everything, where the person allows that' },
       model: { type: 'string', description: 'For start: a model, as the Agent names it (its own default without)' },
       effort: { type: 'string', description: 'For start: how hard it thinks, as the Agent names it' },
+      ref: { type: 'string', maxLength: 120, description: 'For start: the task it is for, such as company and task number; kept with the session, and what it does is put under it in that computer\'s operation record' },
+      maxMs: { type: 'integer', minimum: 1, description: 'For start: the longest one turn may take, in ms; it is then stopped (state limit), what it did stays, and send lets it go on for as long again' },
+      maxSteps: { type: 'integer', minimum: 1, description: 'For start: the most steps (tool calls) of one turn; the same' },
       resume: { type: 'string', description: 'For start: an earlier conversation of the Agent to go on with (from sessions history)' },
       history: { type: 'boolean', description: 'For sessions: the Agent\'s own earlier conversations instead of linxiq\'s sessions' },
       images: { type: 'array', maxItems: 8, items: { type: 'string' }, description: 'For start, send: image files on that computer, full paths' },
@@ -49,22 +52,22 @@ export const AGENT_TOOL = {
 }
 
 const text = (value, isError = false) => ({ content: [{ type: 'text', text: value }], ...(isError ? { isError: true } : {}) })
-const STATE = { starting: 'starting', running: 'at work', waiting: 'waiting for an answer', idle: 'done with its turn', failed: 'failed', closed: 'closed' }
+const STATE = { starting: 'starting', running: 'at work', waiting: 'waiting for an answer', idle: 'done with its turn', failed: 'failed', closed: 'closed', limit: 'stopped at its limit, not done (limit)' }
 
 /** A session in a few lines: where it stands, what it asks, its last answer. `at`: the computer, when it is another. */
 export function sessionText(info, { reply = true, at } = {}) {
-  const lines = [`Session ${sessionName(at, info.id)} — ${info.agentName}${info.title ? `: ${info.title}` : ''}`, `state: ${STATE[info.state] ?? info.state} · access ${info.access} · ${info.cwd} · turns ${info.turns} · signal ${info.signal}${info.queued ? ` · ${info.queued} message(s) waiting` : ''}`]
+  const lines = [`Session ${sessionName(at, info.id)} — ${info.agentName}${info.title ? `: ${info.title}` : ''}${info.ref ? ` (for ${info.ref})` : ''}`, `state: ${STATE[info.state] ?? info.state} · access ${info.access} · ${info.cwd} · turns ${info.turns} · signal ${info.signal}${info.queued ? ` · ${info.queued} message(s) waiting` : ''}`]
   for (const ask of info.asks) {
     lines.push(ask.kind === 'question'
       ? `asks (question ${ask.id}): ${[ask.title, ...ask.details.filter(item => item !== ask.title)].join('\n')}\nfields: ${JSON.stringify(ask.fields)}`
       : `asks the person (permission ${ask.id}): ${[ask.title, ...ask.details].join(' — ')}`)
   }
-  if (info.state !== 'running' && info.last) lines.push(info.last.error ? `last turn failed: ${info.last.error}` : `last turn: ${info.last.stopReason}, ${Math.round(info.last.ms / 1000)} s${info.last.refused ? ` — it stopped because this step was refused: ${info.last.refused}; send it what to do instead` : ''}`)
+  if (info.state !== 'running' && info.last) lines.push(info.last.error ? `last turn failed: ${info.last.error}` : `last turn: ${info.last.stopReason}, ${Math.round(info.last.ms / 1000)} s${info.last.refused ? ` — it stopped because this step was refused: ${info.last.refused}; send it what to do instead` : ''}${info.last.limit ? ` — it reached ${info.last.limit} ${info.limits?.[info.last.limit]} after ${info.last.steps} steps; read tells what it did, send lets it go on` : ''}`)
   if (reply && !['running', 'starting'].includes(info.state) && info.last?.reply) lines.push('', info.last.reply)
   return lines.join('\n')
 }
 
-const agentList = ({ agents, limit }) => agents.length ? `${agents.map(item => `${item.id} (${item.name})`).join(', ')}; access up to "${limit}"` : 'none linxiq can run'
+const agentList = ({ agents, limit }) => agents.length ? `${agents.map(item => `${item.id} (${item.name})`).join(', ')}; access up to "${limit}"${agents.some(item => item.folder) ? `; "folder" for ${agents.filter(item => item.folder).map(item => item.id).join(', ')}` : ''}` : 'none linxiq can run'
 
 /**
  * The tool's call.
@@ -96,7 +99,8 @@ export async function commandAgent(args, { here, elsewhere, resolve, computers, 
     if (target.here && !here) return text('linxiq on this computer runs no Agents (it is not running, or an older version); name another computer with device.', true)
     const at = target.here ? undefined : device
     const ask = params => target.here ? here(params, signal) : elsewhere(target.deviceId, params, signal)
-    const from = action !== 'start' ? {} : target.here ? { by, caller } : { depth: (await here?.({ action: 'depth', caller }, signal).catch(() => undefined))?.depth ?? 0 }
+    const behind = action === 'start' && !target.here ? await here?.({ action: 'depth', caller }, signal).catch(() => undefined) : undefined
+    const from = action !== 'start' ? {} : target.here ? { by, caller } : { depth: behind?.depth ?? 0, ...(rest.ref === undefined && behind?.ref ? { ref: behind.ref } : {}) }
     const result = await ask({ action, ...rest, ...(given !== undefined ? { session: place.session } : {}), ...(waitMs !== undefined ? { waitMs } : {}), ...from, ...(action === 'answer' ? { by } : {}) })
     if (action === 'agents') return text(`${at ?? 'This computer'}: ${agentList(result)}`)
     if (result.history) return text(result.history.length ? result.history.slice(0, 40).map(item => `- ${item.resume} ${item.title ?? ''} (${item.cwd ?? ''}${item.updatedAt ? `, ${item.updatedAt}` : ''})`).join('\n') : 'No earlier conversations.')
@@ -104,7 +108,9 @@ export async function commandAgent(args, { here, elsewhere, resolve, computers, 
     const head = action === 'start' ? 'Started. ' : result.delivered ? `Message ${result.delivered}. ` : ''
     const body = action === 'read' ? `${result.text || '(nothing new)'}\n\nnext: ${result.next}\n${sessionText(result.session, { reply: false, at })}` : sessionText(result.session, { at })
     const name = sessionName(at, result.session.id)
+    const missed = action === 'start' ? notKept({ ...rest, ...from }, result.session) : []
+    const older = missed.length ? `\n\nlinxiq on that computer is older and passed over ${missed.join(', ')}${missed.some(name => name !== 'ref') ? ': nothing there stops this session by itself' : ''}.` : ''
     const wait = action === 'start' || result.delivered ? `\n\nTo be woken when it is done or asks something, run in the background: ${command} agent wait ${/^[\w./-]+$/.test(name) ? name : `"${name}"`}${at && as ? ` --as ${as}` : ''}` : ''
-    return text(head + body + wait)
+    return text(head + body + older + wait)
   } catch (error) { return text(error.message, true) }
 }

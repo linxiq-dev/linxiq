@@ -167,7 +167,7 @@ test('proxy launch flags, hostname-based SOCKS probing, and authentication scope
   assert.throws(() => checkBrowserNetwork({ mode: 'proxy', url: 'https://proxy.example.test' }), /代理地址/)
   assert.equal(checkBrowserNetwork({ mode: 'proxy', url: 'socks5://proxy.example.test', secret: '演示代理' }).secret, '演示代理')
   const socks = checkBrowserNetwork({ mode: 'proxy', url: 'socks5://proxy.example.test:1080' })
-  assert.ok(browserNetworkArgs(socks).includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'))
+  assert.ok(browserNetworkArgs(socks).includes('--webrtc-ip-handling-policy=disable_non_proxied_udp'))
   assert.ok(browserNetworkArgs(socks).some(arg => arg.includes('~NOTFOUND')))
   assert.deepEqual(browserNetworkArgs({ mode: 'direct' })[0], '--no-proxy-server')
   const result = await probeBrowserProxy(socks, 'https://remote.example.test', { request: async config => {
