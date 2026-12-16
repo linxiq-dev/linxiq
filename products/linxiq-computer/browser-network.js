@@ -16,7 +16,11 @@ export function checkBrowserNetwork(input = {}) {
   return { mode, url: `${url.protocol}//${url.host}`, ...(secret ? { secret } : {}) }
 }
 
-const WEBRTC = '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'
+/**
+ * Chrome's and Edge's name for it. The one with "force-" in front is the headless shell's alone: they start with it, say
+ * nothing, and WebRTC tells pages the address the proxy hides (tests/browser-webrtc.test.mjs).
+ */
+const WEBRTC = '--webrtc-ip-handling-policy=disable_non_proxied_udp'
 
 export function browserNetworkArgs(network = { mode: 'system' }) {
   switch (network.mode) {
