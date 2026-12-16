@@ -3745,7 +3745,10 @@ const LETTERS = remoteCrypto
 /** Over a controller of this process alone; opened when it is first needed, and anew when its sign-in had to be renewed. */
 function ownCompanies(options = {}) {
   let link
-  const opened = () => link ??= controller().catch(error => { link = undefined; throw error })
+  const opened = () => {
+    if (!readSettings()?.controller?.server) throw Object.assign(new Error('这个 Agent 还没有登录灵栖'), { code: 'AGENT_NOT_SIGNED_IN' })
+    return link ??= controller().catch(error => { link = undefined; throw error })
+  }
   const healed = healing({ open: opened, drop: async stale => { if (link && await link.catch(() => null) === stale) link = undefined; await stale.close().catch(() => {}) },
     signInAgain: () => signInThroughLinxiq({ renew: true }), help: `请本人重新登录：${commandOfThis()} connect --as ${agentName}` })
   const made = createAgentCompanies({ home, letters: LETTERS, server: healed(serverRequest), connect: healed(async (current, device) => (await current.connect(device)).client),
@@ -4281,7 +4284,7 @@ else if (command === 'mcp' || command === 'mcp-hub') {
   try {
     const local = await requestControl('status', {}, baseHome, 750).catch(() => null)
     const localSettings = readSettings(join(baseHome, 'settings.json'))
-    membership = agentName && { desk: myDesk(), known: () => knownCompanies() > 0,
+    membership = agentName && { desk: myDesk(), known: () => knownCompanies() > 0, signedIn: () => Boolean(readSettings()?.controller?.server),
       companies: createAgentCompanies({ home, server: healed((link, ...args) => link.shared ? link.server(...args) : serverRequest(link, ...args)), connect: healed(async (link, device) => (await link.connect(device)).client) }),
       mine: async () => local?.agentRuntime ? (await pipeCall('agentRuntime', { action: 'depth', caller })).work : undefined }
     await serveLocalMcp({ version: VERSION, preview, jev, caller,
