@@ -200,6 +200,36 @@ test('a command stopped by a broken link says so to whoever asks for its answer 
   assert.equal(sayingWhy(gone.signal), sayingWhy(gone.signal), 'one listener per connection')
 })
 
+test('a plugin\'s call is asked again only where linxiq knows it by its ID, there also after a restart', async () => {
+  const plugged = (events, second = async () => 'first answer') => {
+    const sent = []
+    let links = 0
+    const link = { drop() {}, connect: async () => { const reply = events[Math.min(links++, events.length - 1)]; const client = { isClosed: false, close: async () => { client.isClosed = true }, rpc: async () => reply }; return { client } },
+      async call(deviceId, connector, name, args, { requestId }) { sent.push(requestId); await this.connect(); if (sent.length > 1) return second(); throw Object.assign(new Error('gone'), { code: 'TRANSPORT_CLOSED' }) } }
+    return { sent, call: (requestId = newRequestId()) => callDevice(link, 'pc', 'plugin:notes', 'notes_send', { text: 'x' }, { requestId }) }
+  }
+  const keeps = boot => ({ boot, keeps: ['plugins'] })
+  for (const events of [[keeps('a')], [keeps('a'), keeps('b')]]) {
+    const { sent, call } = plugged(events)
+    assert.equal(await call(), 'first answer')
+    assert.deepEqual([sent.length, new Set(sent).size], [2, 1])
+  }
+  // An earlier linxiq, also while it still runs; one that was put back to an earlier version; and one updated under the
+  // call to a linxiq that keeps them, which knows nothing of what the earlier one took.
+  for (const events of [[{ boot: 'a' }], [keeps('a'), { boot: 'b' }], [{ boot: 'a' }, keeps('b')]]) {
+    const { sent, call } = plugged(events)
+    await assert.rejects(call(), error => error.code === 'MAY_HAVE_RUN' && /with this plugin/.test(error.message))
+    assert.equal(sent.length, 1)
+  }
+  // Back, but nobody signed in to Windows yet: nothing is known of the first one.
+  const { call } = plugged([keeps('a'), keeps('b')], async () => { throw Object.assign(new Error('nobody'), { code: 'NO_SESSION' }) })
+  await assert.rejects(call(), { code: 'MAY_HAVE_RUN' })
+  // linxiq here went with the call: its Agent's own link does not send a plugin's again.
+  const here = { shared: true, drop() {}, call: async () => { throw Object.assign(new Error('closed'), { code: 'LINXIQ_HERE_GONE', sent: true }) } }
+  await assert.rejects(callDevice(here, 'pc', 'plugin:notes', 'notes_send', {}), { code: 'MAY_HAVE_RUN' })
+  await assert.rejects(callDevice(here, 'pc', 'computer', 'command', {}), { code: 'LINXIQ_HERE_GONE' })
+})
+
 test('what counts as only reading', () => {
   for (const [name, args] of [['browser', { action: 'snapshot' }], ['browser', { action: 'steps', steps: [{ action: 'wait' }, { action: 'text' }] }], ['browser', { action: 'screenshot', fullPage: true }], ['computer', { action: 'get_window_state' }],
     ['computer', { action: 'list_windows' }], ['computer', { action: 'control' }], ['files', { action: 'read' }], ['services', { action: 'list' }]]) assert.equal(onlyReads(name, args), true, `${name} ${args.action}`)

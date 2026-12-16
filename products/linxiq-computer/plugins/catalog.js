@@ -16,7 +16,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 import { RELEASE_KEYS, verifyReleaseManifest } from '../release-keys.js'
 import { newerVersion } from '../update.js'
-import { pluginOwnerHint } from './hints.js'
+import { pluginOwnerError, pluginOwnerHint } from './hints.js'
 import { LXP_MAX_BYTES } from './lxp.js'
 import { createPluginStore } from './runner.js'
 
@@ -82,10 +82,10 @@ const publisherOf = pem => createHash('sha256').update(createPublicKey(pem).expo
 export function createDistribution({
   entries = typeof __LINXIQ_PLUGIN_CATALOG__ !== 'undefined' ? __LINXIQ_PLUGIN_CATALOG__ : [],
   folder = join(dirname(process.argv[1] ?? ''),'bundled-plugins'),
-  platform = process.platform+'-'+process.arch, request = globalThis.fetch, releaseKeys = RELEASE_KEYS, now = Date.now,
+  platform = process.platform+'-'+process.arch, request = globalThis.fetch, releaseKeys = RELEASE_KEYS, now = Date.now, trusted = {},
 }={}) {
   const bundled=validateCatalog(entries)
-  const builtinKeys=Object.fromEntries(bundled.map(p=>[p.keyId,p.publicKey]))
+  const builtinKeys={...Object.fromEntries(bundled.map(p=>[p.keyId,p.publicKey])),...trusted}
   let last
   const saved = directory => {
     try { return readOnlineCatalog(readFileSync(join(directory, 'catalog.json'), 'utf8'), releaseKeys) } catch { return undefined }
@@ -137,7 +137,8 @@ export function createDistribution({
       return {id,title,version,description,available:!reason,installed,...(update && {update}),...(reason && {reason})}
     }),...(failed && {notice:pluginOwnerHint('PLUGIN_CATALOG_UNAVAILABLE')})}
   }
-  async function install(host, { directory, server, id: pluginId }) {
+  /** `resident`: installs only what linxiq keeps running itself (residents.js), and otherwise everything but that. */
+  async function install(host, { directory, server, id: pluginId, resident = false }) {
     const item=(await offers({ directory, server })).items.find(p=>p.id===pluginId)
     required(item && !inaccessible(item, server), '插件包不可用')
     const source=join(folder,item.file)
@@ -156,8 +157,9 @@ export function createDistribution({
       const verifier=createPluginStore({directory:join(staging,'check'),trustedKeys:{[item.keyId]:item.publicKey}})
       const manifest=verifier.inspect(sourceDir)
       required(manifest.id===item.id && manifest.version===item.version && manifest.manifestVersion===2)
+      if (!!manifest.resident !== resident) throw pluginOwnerError(resident ? 'PLUGIN_NOT_RESIDENT' : 'PLUGIN_RESIDENT')
       // The publisher stays trusted here, also when the list cannot be read later.
-      if (builtinKeys[item.keyId] !== item.publicKey) await host.admin('trust',{keyId:item.keyId,publicKey:item.publicKey})
+      if (!resident && builtinKeys[item.keyId] !== item.publicKey) await host.admin('trust',{keyId:item.keyId,publicKey:item.publicKey})
       const result=await host.admin('install',{sourceDir})
       return {...result,installed:true}
     } finally {

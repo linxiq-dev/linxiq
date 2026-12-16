@@ -1,16 +1,33 @@
-import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
-import { createPluginHost } from './host.js'
+import { createPluginHost, UNKNOWN_END } from './host.js'
 import { pluginOwnerError, pluginOwnerHint } from './hints.js'
 import { createDistribution } from './catalog.js'
+import { digest } from './policy.js'
 
 const forbidden = () => Object.assign(Error('当前身份没有有效的插件授权'), {code:'PERMISSION_DENIED'})
+
+/**
+ * The folder of one account's plugins. Earlier versions named it by the whole hash, so long that on some Windows
+ * computers nothing could be installed in it: such a folder without a plugin goes on under the short name.
+ */
+function accountFolder(home, scope) {
+  const short = join(home, 'plugins', scope.slice(0, 20)), long = join(home, 'plugins', scope)
+  if (existsSync(short) || !existsSync(long)) return short
+  const states = join(long, 'installed', 'state')
+  let files = []
+  try { files = readdirSync(states).filter(name => name.endsWith('.json')) } catch { /* nothing was ever installed */ }
+  const installed = files.some(name => { try { return JSON.parse(readFileSync(join(states, name), 'utf8')).current !== null } catch { return true } })
+  if (installed) return long
+  // With what the person set up already (publishers they trust, receivers).
+  try { renameSync(long, short) } catch { /* in use: a new one beside it */ }
+  return short
+}
 
 // The service never opens the interactive user's policy, credentials, store or plugin executables.
 // Only this module, on the signed-in user's side of session-link, owns the instances.
 export function userPluginSession({ home, create = createPluginHost, now = Date.now, distribution = createDistribution(), onNotify }) {
-  let instance, scope, ready, expires = 0, permits = false, hostDeviceId
+  let instance, scope, ready, directory, expires = 0, permits = false, hostDeviceId
   let switchTask = Promise.resolve()
   const live = () => permits && expires > now()
   const stop = async () => {
@@ -29,15 +46,13 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
     if (req.kind === 'disconnect') { permits = false; return serial(stop) }
     if (!/^[0-9a-f]{64}$/.test(req.scope)) throw Error('无效的插件身份')
     if (typeof req.deviceId === 'string' && req.deviceId) hostDeviceId = req.deviceId
-    const shortDir = join(home, 'plugins', req.scope.slice(0, 20))
-    const legacyDir = join(home, 'plugins', req.scope)
-    const directory = existsSync(legacyDir) && !existsSync(shortDir) ? legacyDir : shortDir
     const active = await serial(async () => {
       if (scope && scope !== req.scope) await stop()
       expires = now() + 16_000
       if (instance && req.enabled !== permits) await stop()
       permits = req.enabled === true
       if (!instance) {
+        directory = accountFolder(home, req.scope)
         if (!existsSync(join(directory, 'policy.json')) && req.kind !== 'admin') return null
         if (!permits && req.kind !== 'admin') return null
         scope = req.scope
@@ -72,8 +87,9 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
     if (req.kind === 'rpc') {
       const stamp = active.policyStamp()
       if (!stamp) throw forbidden()
-      const message = await active.rpc(req.peer, req.connector, req.message, { approval: req.approval, connectionId: req.connectionId ?? '' })
-      return message?.ask ? { ask: message.ask } : { pluginPolicyStamp:stamp, message }
+      let wrote = false
+      const message = await active.rpc(req.peer, req.connector, req.message, { approval: req.approval, connectionId: req.connectionId ?? '', onWrite: () => { wrote = true } })
+      return message?.ask ? { ask: message.ask } : { pluginPolicyStamp:stamp, message, ...(wrote && { wrote }) }
     }
     if (req.kind === 'stillAuthorized') return !!req.stamp && active.policyStamp() === req.stamp
     if (req.kind === 'admitWriter') return active.admitWriter(req)
@@ -84,12 +100,13 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
 /**
  * The authenticated device router and the owner-only pipe are deliberately different entry points.
  * `confirm({ peer, ask, signal })` has the person allow one write on their account and resolves { by }, or throws
- * NOT_CONFIRMED with what to tell the Agent.
+ * NOT_CONFIRMED with what to tell the Agent. `residents` (residents.js) are linxiq's own programs among the plugins: they
+ * stay usable while the person has taken over the desktop (`enabled` says when).
  */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification }) {
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification }) {
   const scope = () => {
     const key = identity()
-    return key ? createHash('sha256').update(JSON.stringify(key)).digest('hex') : null
+    return key ? digest(key) : null
   }
   const send = req => {
     const key = scope()
@@ -97,7 +114,8 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
     const currentDeviceId = deviceId()
     return session({ ...req, scope: key, enabled: isEnabled(), ...(currentDeviceId ? { deviceId: currentDeviceId } : {}) })
   }
-  const active = () => !!scope() && isEnabled()
+  /** Whether plugins may be used now: `key` one of them, or without it any. */
+  const active = key => !!scope() && (isEnabled() || (key === undefined ? residents.any() : residents.has(key)) && residents.enabled())
   let last
   const pulse = async () => {
     const key = scope()
@@ -158,34 +176,44 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
     },
     async rpc(peer, connector, message) {
       const key = scope()
-      const permitted = () => active() && !peer.signal?.aborted && key === scope() && allowed(peer.deviceId)
+      const pluginKey = connector.slice('plugin:'.length)
+      const permitted = () => active(pluginKey) && !peer.signal?.aborted && key === scope() && allowed(peer.deviceId)
       if (!peer?.deviceId || peer.assist || peer.organization || !connector.startsWith('plugin:') ||
           !permitted() || !await freshAllows(peer.deviceId) || !permitted()) throw forbidden()
       const request = { kind:'rpc', peer:peer.deviceId, connectionId: peer.connectionId ?? '', connector, message }
-      let reply = await send(request)
+      // The person's session ended under the call (Windows signed out): the plugin may have carried it out.
+      const unknown = () => ({ jsonrpc:'2.0', id:message.id, result:{ isError:true, content:[{ type:'text', text:UNKNOWN_END }] } })
+      const ask = sent => send(sent).catch(cause => {
+        if (cause?.sent !== true || message?.method !== 'tools/call') throw cause
+        return unknown()
+      })
+      let reply = await ask(request)
       if (reply?.ask) {
-        const { ask } = reply
+        const { ask: asked } = reply
         try {
-          if (ask.once) await askOnce(peer, ask)
-          else await confirm({ peer, ask, signal:peer.signal })
+          if (asked.once) await askOnce(peer, asked)
+          else await confirm({ peer, ask:asked, signal:peer.signal })
         } catch (cause) {
           if (cause?.code !== 'NOT_CONFIRMED') throw cause
           return { jsonrpc:'2.0', id:message.id, result:{ isError:true, content:[{ type:'text', text:cause.message }] } }
         }
         // The person may take minutes: everything that let this call in is checked again before it runs.
         if (!permitted() || !await freshAllows(peer.deviceId) || !permitted()) throw forbidden()
-        reply = await send(ask.once ? request : { ...request, approval:ask.token })
+        reply = await ask(asked.once ? request : { ...request, approval:asked.token })
         if (reply?.ask) throw forbidden()
       }
       const result = reply?.pluginPolicyStamp ? reply.message : reply
       // Don't disclose data returned by a slow plugin or a long poll to a revoked/disconnected controller.
       const hasData = ['tools/call', 'resources/read', 'resources/list', 'resources/templates/list'].includes(message?.method)
         || (message?.method === 'events/next' && !result?.result?.idle)
-      if (!permitted() || (hasData && !await freshAllows(peer.deviceId)) || !permitted()) {
-        throw forbidden()
+      const given = async () => {
+        if (!permitted() || (hasData && !await freshAllows(peer.deviceId)) || !permitted()) return false
+        if (reply?.pluginPolicyStamp && !await send({kind:'stillAuthorized', stamp:reply.pluginPolicyStamp})) return false
+        return permitted()
       }
-      if (reply?.pluginPolicyStamp && !await send({kind:'stillAuthorized', stamp:reply.pluginPolicyStamp})) throw forbidden()
-      if (!permitted()) throw forbidden()
+      // A write the plugin got already is not refused: its Agent would ask for it again, and it would be done twice.
+      if (reply?.wrote) return await given().catch(() => false) ? result : unknown()
+      if (!await given()) throw forbidden()
       return result
     },
     async peerClosed(peer) {
@@ -193,7 +221,7 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       await send({ kind: 'peerClosed', peer: peer.deviceId, connectionId: peer.connectionId ?? '' }).catch(() => {})
     },
     async handleResourceNotification(event) {
-      if (!active() || !event || typeof event.method !== 'string') return
+      if (!event || !active(event.pluginId) || typeof event.method !== 'string') return
       if (event.method === 'notifications/resources/updated' && Array.isArray(event.targets)) {
         const verdicts = new Map()
         const authorized = []
@@ -201,7 +229,7 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
           if (!target?.peerId) continue
           let ok = verdicts.get(target.peerId)
           if (ok === undefined) {
-            ok = allowed(target.peerId) && await freshAllows(target.peerId).catch(() => false) && active() && allowed(target.peerId)
+            ok = allowed(target.peerId) && await freshAllows(target.peerId).catch(() => false) && active(event.pluginId) && allowed(target.peerId)
             verdicts.set(target.peerId, ok)
             if (!ok) void send({ kind: 'revokePeer', peer: target.peerId }).catch(() => {})
           }

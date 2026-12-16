@@ -68,6 +68,7 @@ import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, grantedTool, 
 import { createConnectors } from './connectors.js'
 import { pluginBridge, userPluginSession } from './plugins/bridge.js'
 import { pluginPeers } from './plugins/peers.js'
+import { createResidents } from './plugins/residents.js'
 import { runPluginCli } from './plugins/cli.js'
 import { createPluginsPage } from './plugins/console.js'
 import { localCapabilities } from './computer/capabilities.js'
@@ -1674,8 +1675,23 @@ async function start() {
   let plugins
   const localPlugins = SERVICE ? null : userPluginSession({ home, onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}) })
   sessions?.onPluginNotify(event => void plugins?.handleResourceNotification(event).catch(() => {}))
+  // The plugins that are linxiq's own programs (residents.js) run here, also in the service: not in the person's session,
+  // and from the start on, before the server is reached.
+  const residents = createResidents({ home, service: SERVICE, log: line => console.log(line),
+    identity: async () => {
+      const status = runtime?.hostStatus(), account = settings.account ?? status?.account
+      if (!settings.server || !account || stopping || status?.accountRequired) return null
+      return [settings.server, account, hostId ?? (await identities(settings).loadOrCreate(settings.name)).deviceId]
+    },
+    onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}),
+    // What such a program may ask of linxiq (linxiq/<name> requests; docs/design/plugin-runner.md).
+    methods: {
+      about: () => ({ version: VERSION, platform: platform(), service: SERVICE, device: settings.name, deviceId: hostId,
+        online: runtime?.hostStatus().online === true, paused: control.paused }),
+    } })
   plugins = pluginBridge({
-    session: request => asPerson('plugins', request, localPlugins),
+    session: request => residents.session(request, theirs => asPerson('plugins', theirs, localPlugins)),
+    residents: { has: residents.has, any: residents.any, enabled: () => !!runtime?.hostStatus().online && !control.paused && !stopping },
     peers: async () => pluginPeers({server:remoteServer(),hostId,token:await runtime.hostAccessToken()}),
     deviceId: () => hostId,
     onResourceNotification: async event => {
@@ -1972,6 +1988,7 @@ async function start() {
     const previous = runtime
     runtime = undefined
     await plugins.disconnect().catch(() => {})
+    void residents.sync()
     resetToolPermissions()
     assistHost.stop()
     continuity = undefined
@@ -2344,7 +2361,8 @@ async function start() {
          * `{ boot, cursor, events }`, waiting up to 25 s for one. Read-only; a controller wakes the conversation
          * that waits for a handback here (docs/device-connectors.md 7.2, issue #41).
          */
-        'link.events': params => connectors.screens.events({ after: params?.after, boot: params?.boot, waitMs: params?.waitMs }),
+        // `keeps`: whose requests this linxiq knows again by their ID also after a restart (link-lost.js; plugins/writes.js).
+        'link.events': async params => ({ ...await connectors.screens.events({ after: params?.after, boot: params?.boot, waitMs: params?.waitMs }), keeps: ['plugins'] }),
         /**
          * Say something aloud on this computer (the Agent's `say` naming it): `{ text, audioBase64 }`, a WAV recording the
          * home synthesized. Refused while the owner paused remote control; it goes into the local record like a tool call.
@@ -2733,7 +2751,7 @@ async function start() {
     browsers.close()
     pet.close()
     services?.close()
-    try { await disconnectRemote() } finally { clearTimeout(deadline); process.exit(exitCode) }
+    try { await Promise.all([disconnectRemote(), residents.close()]) } finally { clearTimeout(deadline); process.exit(exitCode) }
   }
   try { await control.start() } catch (e) {
     if (e.code === 'EADDRINUSE') { console.error('This linxiq home is already running.'); process.exit(73) }
@@ -3019,6 +3037,7 @@ async function start() {
     ...(!SERVICE ? { quit: requestQuit } : {}),
     ...(LAB ? { stopLab: requestQuit } : {}),
   }
+  void residents.sync()
   if (settings.server || settings.pendingLogout) {
     await changeAccount(settings.server ? async () => { await ensureController(); await connectRemote() } : () => finishLogout(settings))
       .catch(() => console.warn('Remote account state needs attention: run linxiq login.'))
