@@ -274,8 +274,8 @@ export class OwnerControl {
     if (method === 'pause') {
       this.paused = params.paused === true
       this.settings.paused = this.paused
-      await this.pluginsChanged?.()
-      this.writeSettings(this.settings)
+      // Kept first: plugins take seconds to stop, and a linxiq that ends meanwhile comes back paused all the same.
+      try { this.writeSettings(this.settings) } finally { await this.pluginsChanged?.() }
       this.audit({ at: new Date().toISOString(), event: this.paused ? 'paused-by-owner' : 'resumed-by-owner' })
       if (this.paused) { this.screens?.endHelp?.('access-disabled'); await this.onCloseDesktopViews?.('本机已暂停设备接入') }
       else this.blocked.clear()
