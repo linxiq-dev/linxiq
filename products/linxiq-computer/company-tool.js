@@ -56,7 +56,7 @@ const HAND_IN = '# 怎么交'
 export function waitedText(answer, { again, name = '你' } = {}) {
   const { work, remind, busy } = answer
   if (work) return `有活了：${work.task.id} ${work.task.title}${work.name ? `（${work.name}）` : ''}\n\n${work.text}\n\n# 交完以后\n${again(work.run)}`
-  if (remind) return `${remind.task.id} ${remind.task.title} 还在你手上，没有交，所以不给你新的。做完了现在就交；做不下去、要问人，也要说一声，不要不交就来等。\n\n${remind.text?.includes(HAND_IN) ? remind.text.slice(remind.text.indexOf(HAND_IN)) : `用 link_company 的 {"action":"work"} 看它的全文和怎么交。`}\n\n# 交完以后\n${again(remind.run)}`
+  if (remind) return `${remind.task.id} ${remind.task.title} 还在你手上，没有交，所以不给你新的。做完了现在就交；做不下去、要问人，也要说一声，不要不交就来等。\n\n${answer.whole ? remind.text : remind.text?.includes(HAND_IN) ? remind.text.slice(remind.text.indexOf(HAND_IN)) : `用 link_company 的 {"action":"work"} 看它的全文和怎么交。`}\n\n# 交完以后\n${again(remind.run)}`
   if (busy) return busy.task ? `${busy.why ? `${busy.why}。` : `${busy.task.id}（${busy.name}）正在做，是${name}的另一个对话接的，或者就是你自己。`}\n是你接的：先把它交了，再照派活文字最后那一句接着等（忘了内容就用 link_company 的 {"action":"work"} 看）。\n不是你接的：不用管它，也不要重做。要换你来做，得本人同意。` : `${busy.why}。`
   if (answer.replaced) return answer.here ? '你在这台电脑上的另一个对话上线了，接活由它来，这边不用等了。' : '你在另一台电脑上上线了，接活由那边来，这边不用等了。'
   if (answer.none) return '这个账号里还没有 AI 公司。请本人在灵栖里开一家，再把你招进去。'

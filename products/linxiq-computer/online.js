@@ -173,7 +173,8 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
       if (await settled(one)) { over(one); continue }
       if (after === one.run || conversation !== undefined && one.by === conversation) {
         // It comes for more and has not handed this in: told so once; then the company sends it again, saying what is missing.
-        if (!one.reminded) { one.reminded = now(); one.by = conversation ?? one.by; keepUp(); return { remind: shown(one) } }
+        // Without the run it may never have seen it: an app that gives a call up loses the answer. Then it gets all of it.
+        if (!one.reminded) { one.reminded = now(); one.by = conversation ?? one.by; keepUp(); return { remind: shown(one), ...(after === one.run ? {} : { whole: true }) } }
         one.unsaid = '没有交就又来接活了'; over(one); sayEnded(one)
         continue
       }

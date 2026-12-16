@@ -54,7 +54,7 @@ test('setup writes only linxiq\'s MCP server and skill, keeps everything else, b
   assert.doesNotMatch(toml, /mcp_servers\.linxiq\.env|\.linxiq-agent/)
   assert.match(toml, /\[mcp_servers\.node_repl\]\ncommand = "node"/)
   assert.match(toml, /\[mcp_servers\.computer-use\]\ncommand = "cu"/)
-  assert.match(toml, /\[mcp_servers\.linxiq\]\ncommand = "\/Apps\/linxiq\/node"\nargs = \["\/Apps\/linxiq\/linxiq\.mjs","mcp","--as","codex"\]/)
+  assert.match(toml, /\[mcp_servers\.linxiq\]\ncommand = "\/Apps\/linxiq\/node"\nargs = \["\/Apps\/linxiq\/linxiq\.mjs","mcp","--as","codex"\]\ntool_timeout_sec = 3300\n/)
   assert.match(readFileSync(join(dir, '.codex/config.toml.linxiq-backup'), 'utf8'), /\.linxiq-agent/)
 
   const antigravity = JSON.parse(readFileSync(join(dir, '.gemini/config/mcp_config.json'), 'utf8'))

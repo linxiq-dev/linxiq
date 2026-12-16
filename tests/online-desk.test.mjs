@@ -238,3 +238,8 @@ test('交的先存下了，公司那边和这边又都重启：不当成没人�
   const { runs } = await c.task('LX-1'); assert.equal(runs.length, 1); assert.equal(runs[0].live, true)
   const { params, run } = b.stored.pop(); await b.companies.request(c.id, { action: 'task.result', params, run }); assert.equal(await c.state('LX-1'), 'accepting'); wait.abort(); assert.deepEqual(await next, { gone: true })
 })
+
+test('活已经交出来，可是它的程序先放弃了那次等待：同一个对话再来等，拿到的是全文', async t => {
+  const b = await bench(t), { c, client } = b, first = client.wait({ conversation: 'chat-a' }); await b.hire(); await c.give('云上'); const { work } = await first
+  const said = await b.online_({}); assert.match(said, /还在你手上/); assert.ok(said.includes(work.text)); assert.doesNotMatch(await b.online_({}), /还在你手上/)
+})
