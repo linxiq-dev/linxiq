@@ -70,6 +70,8 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     const known = runs.get(item.run)
     if (known?.state === 'taken') void tell(known, { state: 'alive' }).catch(() => {})
     if (known) return {}
+    // A run of before this computer was there, of which the company has only the number left: it comes again, whole.
+    if (!item.prompt && !item.fresh) { void lines.get(place.id)?.work.report({ company: item.company ?? place.company, run: item.run, key: item.key }, { state: 'ended', stop: 'gone', why: '它换了一台机器，原来那一次的内容没有了' }).catch(() => {}); return {} }
     runs.set(item.run, { run: item.run, key: item.key, place: place.id, company: item.company ?? place.company, name: item.name ?? place.name, task: { id: item.task.id, title: item.task.title }, kind: item.kind, text: item.fresh ?? item.prompt, at: now(), state: 'waiting' })
     save()
     void handOut()

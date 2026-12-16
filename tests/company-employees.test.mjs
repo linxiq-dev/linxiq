@@ -161,3 +161,13 @@ test('灵栖自己的记录里没有任务内容', posix, async t => {
   b.agent(async () => block(DONE)); await c.hire('小例', b.reach); await c.give('小例', '很私密的标题'); await c.reach('LX-1', 'accepting')
   const kept = readFileSync(join(b.played.dir, 'employees.json'), 'utf8'); assert.ok(JSON.parse(kept).runs.length); assert.doesNotMatch(kept, /私密|没有问题|LX-1/)
 })
+
+test('这台电脑的钟原来快了，重启后调准：之后的回报照样算数', posix, async t => {
+  const played = await playedAgent(); t.after(() => played.close()); let ahead = 3_600_000, employees, finish
+  const c = await openCompany(t, Object.fromEntries(['runStart', 'runStop', 'runAnswer', 'memberTry'].map(name => [name, given => employees[name](given)])))
+  const open = () => { employees = createEmployees({ file: join(played.dir, 'm.json'), ask: (device, params, signal) => played.keeper.handle(params.action, params, signal), computers: async () => [{ id: 'demo-pc', name: 'LAB-PC', online: true }], times: TIMES, now: () => Date.now() + ahead,
+    report: ({ run, update }) => c.tell('run.update', { run, ...update }) }); employees.start() }
+  open(); t.after(() => employees.close()); played.agent(() => new Promise(done => { finish = () => done(block(DONE)) }))
+  await c.hire('小例', { by: 'computer', device: 'demo-pc', agent: 'demo', cwd: played.cwd, access: 'edit' }); await c.give('小例'); await c.reach('LX-1', 'working')
+  await employees.close(); ahead = 0; open(); await pause(200); finish(); await c.reach('LX-1', 'accepting')
+})
