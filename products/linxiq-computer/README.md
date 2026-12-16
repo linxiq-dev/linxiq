@@ -116,6 +116,18 @@ Agent 专用浏览器（`agent-browsers.js`）：灵栖在每台电脑上为 Age
 - **返回内容**：桌面读取结果里与文字重复的界面树（`tree_markdown`）和旧格式窗口列表在这里去掉，设备端保留给 DSH 的决策服务用。
 - **报错**：设备名写错时列出账号里的设备；重名时列出设备 ID。
 
+## 放在这台电脑上的 AI 公司（`company/`）
+
+公司的内容、备份怎么做、怎么恢复和搬家都在共享代码里（linxiq-remote `core/sdk/company`、`core/sdk/company-backup`，约定见那边 docs/ai-team/design.md 第 8 节）。这里给它灵栖的手段：
+
+- `backup.js`：这台电脑上有哪几家、各在什么状态；改动传到灵栖服务器和本人选的另一台电脑；替别的电脑存密文备份（设备方法 `link.company`，只给本人的电脑，Agent 一律拒绝）。页面和命令行用同一套函数。
+- `backup-keys.js`：公司钥匙，本机封存一份，保险箱里一份（条目 `company.<编号>`）。Agent 看不到：`link_secrets` 不列也不给。装了保险箱小帮手的 Mac 上，要取出来得本人输账号密码。
+- `sign.js`：本人在这台电脑上的签名钥匙，恢复时登记它。
+
+`linxiq company status | backup | restore | move | cancel | confirm` 给排查和测试用。恢复、搬家、删旧的那份、改备份去处，要本人在网页「权限」里同意，因为同一台电脑上的 Agent 也能执行命令。
+
+数据库用 Node 自带的 `node:sqlite`，打包时改成用到才加载，没有公司的电脑不受影响。
+
 ## 同账号互信与人工接管
 
 同一个账号下的设备互相信任：账号里的电脑、人和 Agent 可以直接操作本账号的电脑，没有账号级的 AI 开关（2026-12-03 负责人定，取消了此前的“允许 AI 操作我账号下的设备”）。各设备的系统权限、文件和终端开关，以及登录界面和 UAC 提示上的本机开关继续生效；本机托盘随时可以暂停接入或终止远控。Remote 仍区分 Agent 控制端：Agent 不能登记或批准新设备，任务交互（`link.taskUi`）只给人的查看器。
@@ -217,6 +229,7 @@ DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪
 - `settings.json`: server, name, switches (`connectors.computer.exec` / `files`, off by default), `paused`
 - `remote/`: device identity and Server credentials (never copy them elsewhere)
 - `device-drivers/`: the pinned Cua desktop driver (`current.json`) and dsh-screen (`screen/`), both installed by the installer
+- `companies/<account>/`: the AI companies on this computer, encrypted, and how each stands (`place.json`); `company-copies/<account>/`: sealed copies kept for the person's other computers
 - `audit.jsonl`: one line per tool call (when, who, tool, action, outcome, duration; never arguments or results)
 - `logs/runtime.log` is written by the Windows supervisor. Linux services use the systemd journal.
 

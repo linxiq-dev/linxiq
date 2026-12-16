@@ -446,6 +446,11 @@ export class OwnerControl {
       if (!this.browsers) throw new Error('Browsers are not available')
       return this.browsers[method](params)
     }
+    // The account's AI companies (company/backup.js): company { op: status | backup | keepOn | restore | move | cancel | confirm, which?, … }.
+    if (method === 'company') {
+      if (!this.company) throw new Error('Companies are not available')
+      return this.company(params ?? {})
+    }
     // The goal loop's calibration records (jev-stats.js): jevStats { days?, enabled? } — `linxiq jev stats`.
     if (method === 'jevStats') {
       if (!this.jevStats) throw new Error('Jev stats are not available')
