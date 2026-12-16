@@ -243,3 +243,9 @@ test('活已经交出来，可是它的程序先放弃了那次等待：同一�
   const b = await bench(t), { c, client } = b, first = client.wait({ conversation: 'chat-a' }); await b.hire(); await c.give('云上'); const { work } = await first
   const said = await b.online_({}); assert.match(said, /还在你手上/); assert.ok(said.includes(work.text)); assert.doesNotMatch(await b.online_({}), /还在你手上/)
 })
+
+test('等活的程序换了（另一个版本把它叫停了）：先来等的那个再连上，也不把后来的挤掉', async t => {
+  const b = await bench(t), { c, client, home } = b, stop = AbortSignal.timeout(4000), older = client.wait({ conversation: 'chat-a' }, stop); await b.hire(); await pause(50)
+  const other = deskClient({ home, version: 'other', here: async () => b.open({ version: 'other' }).then(desk => { t.after(() => desk.close()); return desk }), startMs: 10 }), newer = other.wait({ conversation: 'chat-b' }, stop)
+  assert.deepEqual(await older, { replaced: true, here: true }); await c.give('云上'); assert.equal((await newer).work?.task.id, 'LX-1')
+})

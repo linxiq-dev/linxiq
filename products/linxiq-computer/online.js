@@ -162,7 +162,7 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     return one.kind === 'check' ? found.task.state !== 'checking' && !found.cards?.some(card => card.state === 'open') : !['sent', 'working'].includes(found.task.state)
   }
 
-  async function wait({ conversation, after, takeOver = false, waitMs }, signal) {
+  async function wait({ conversation, after, takeOver = false, waitMs, since }, signal) {
     const until = waitMs === undefined ? Infinity : now() + waitMs
     if (!lines.size || now() - placesAt > 30_000 || [...lines.values()].some(line => line.replaced)) {
       for (const [id, line] of lines) if (line.replaced) lines.delete(id)
@@ -191,12 +191,14 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
       }
     }
     if (signal?.aborted) return { gone: true }
+    // The latest to come waits: one that only asks again, its desk having been started anew, is not that.
+    if (waiter?.since > since) return { replaced: true, here: true }
     waiter?.settle({ replaced: true, here: true })
     const refused = [...lines.values()].map(line => line.refused).find(Boolean)
     if (refused && !takeOver) return { busy: { why: refused } }
     const answer = await new Promise(resolve => {
       const settle = value => { if (waiter !== mine) return; clearTimeout(timer); signal?.removeEventListener('abort', gone); waiter = undefined; last = now(); resolve(value) }
-      const gone = () => settle({ gone: true }), mine = { conversation, takeOver, settle, refused(why) { if (!takeOver) settle({ busy: { why } }) } }
+      const gone = () => settle({ gone: true }), mine = { conversation, since, takeOver, settle, refused(why) { if (!takeOver) settle({ busy: { why } }) } }
       const timer = until === Infinity ? undefined : setTimeout(settle, Math.max(0, until - now()), { again: true })
       waiter = mine
       signal?.addEventListener('abort', gone, { once: true })
@@ -287,12 +289,13 @@ export function deskClient({ home, start, here, version, proxy = false, startMs 
     peek: (method, params) => ask(method, params, AbortSignal.timeout(2000)).catch(() => undefined),
     ask,
     async wait(params, signal) {
+      const since = Date.now()
       for (let cut = 0; ;) {
         if (signal?.aborted) return { gone: true }
         const from = Date.now()
         try {
           await ensure()
-          const answer = await ask('wait', params, signal)
+          const answer = await ask('wait', { ...params, since }, signal)
           if (!answer.restart) return answer
         } catch (error) {
           if (signal?.aborted) return { gone: true }
