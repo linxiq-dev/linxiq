@@ -102,6 +102,16 @@ test('a new phone: until somebody agrees on the computer it can only ask; the sa
   await atDesk('signer.remove', { signer: signer.id }); await until('put out', () => one.code); assert.equal(one.code, 'REMOVED')
 })
 
+test('a colleague who only looks on opens it on their phone as well, as themselves and no more', async t => {
+  const { page, ask, atDesk, answerCard } = await bench(t), theirs = passkey(), user = 'u-fig'
+  await assert.rejects((async () => { const one = await page({ user }); await one.digits(); const { out } = await one.register(theirs); throw Object.assign(new Error(out.message), out) })(), { code: 'NOT_ALLOWED' })
+  const { member } = await ask('member.propose', { name: '阿无', role: '同事', description: '看看', reach: { by: 'person', user }, access: 'viewer' }); await atDesk('member.approve', { member: member.id, yes: true })
+  const one = await page({ user }), digits = await one.digits(); assert.ok((await one.register(theirs, 'android')).asked)
+  const { card } = await answerCard(true); assert.ok(card.title.includes(`安卓手机，校验码 ${digits}`), card.title); await one.next(message => message.agreed === true)
+  assert.ok((await one.login(theirs)).in); assert.equal((await one.request('company.get')).me.access, 'viewer'); await assert.rejects(one.request('task.create', { title: 'x', description: 'y' }), { code: 'NOT_ALLOWED' })
+  assert.equal((await (await page()).login(theirs)).out.code, 'UNKNOWN', 'it is nobody else\'s')
+})
+
 test('declined on the computer: it is said, and nothing of it stays', async t => {
   const { page, answerCard, ask } = await bench(t), one = await page()
   await one.digits(); await one.register(); await answerCard(false)
