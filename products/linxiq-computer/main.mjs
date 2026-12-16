@@ -85,6 +85,9 @@ import { readPeerKind } from './peer-kind.js'
 import { createPet } from './pet.js'
 import { playSpeech } from './speech.js'
 import { serveLocalMcp } from './local-mcp.js'
+import { askOver, callDevice, sayingWhy } from './link-lost.js'
+import { whereToTurnOn } from './where-to.js'
+import { fetchFile, sendFile } from './file-copy.js'
 import { OwnerControl, controlPath } from './control.js'
 import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './session-link.js'
 import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/sdk/desktop/spawn.js'
@@ -201,7 +204,7 @@ function linkConnectionSource(agent) {
 }
 const agentName = (() => { const i = process.argv.indexOf('--as'); return i > 2 ? process.argv[i + 1] : process.env.LINXIQ_AS || undefined })()
 if (agentName !== undefined && !AGENT_NAME.test(agentName)) { console.error('--as takes a short lowercase name, such as claude or codex'); process.exit(2) }
-const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'screen', 'status', 'view', 'update', 'feedback', 'agent', 'plugin']
+const AGENT_COMMANDS = ['connect', 'mcp', 'mcp-hub', 'devices', 'tools', 'call', 'files', 'screen', 'status', 'view', 'update', 'feedback', 'agent', 'plugin']
 if (agentName !== undefined && !AGENT_COMMANDS.includes(process.argv[2])) { console.error(`--as goes with ${AGENT_COMMANDS.filter(name => name !== 'mcp-hub').join(', ')}`); process.exit(2) }
 const home = agentName ? join(baseHome, 'agents', agentName) : baseHome
 // Where only plain HTTPS gets out (a cloud sandbox: no WebSocket upgrade, no UDP), linxiq's sockets to its Remote go
@@ -335,7 +338,8 @@ function pipeCall(method, params, signal, at = baseHome) {
     signal?.addEventListener('abort', abort, { once: true })
     socket.once('error', error => finish(['ENOENT', 'ECONNREFUSED', 'EPIPE'].includes(error.code)
       ? Object.assign(new Error('linxiq on this computer is not running'), { code: 'LINXIQ_HERE_GONE' }) : error))
-    socket.once('close', () => finish(Object.assign(new Error('linxiq on this computer closed the request'), { code: 'LINXIQ_HERE_GONE' })))
+    // It went after the request was written: it may have been passed on (link-lost.js).
+    socket.once('close', () => finish(Object.assign(new Error('linxiq on this computer closed the request'), { code: 'LINXIQ_HERE_GONE', sent: true })))
     socket.once('connect', () => socket.write(JSON.stringify({ id: 1, method, params }) + '\n'))
     createInterface({ input: socket }).on('error', () => {}).once('line', line => {
       try {
@@ -1304,9 +1308,10 @@ async function start() {
       return text ? `运行命令 · ${text.slice(0, 60)}` : '运行命令'
     }
     if (tool === 'files') {
-      const verb = { read: '读取文件', write: '写入文件', list: '查看文件夹', stat: '查看文件', mkdir: '新建文件夹' }[args.action] ?? '访问文件'
+      const verb = { read: '读取文件', write: '写入文件', list: '查看文件夹', stat: '查看文件', mkdir: '新建文件夹', 'put-begin': '接收文件', put: '接收文件', 'put-end': '接收文件', 'put-drop': '停止接收文件', get: '发出文件', sha256: '发出文件' }[args.action] ?? '访问文件'
       const name = String(args.path ?? '').split(/[\\/]/).filter(Boolean).pop()
-      return name ? `${verb} · ${name.slice(0, 60)}` : verb
+      const share = Number.isSafeInteger(args.offset) && args.size > 0 ? `（${Math.min(100, Math.round(args.offset / args.size * 100))}%）` : ''
+      return name ? `${verb} · ${name.slice(0, 60)}${share}` : verb
     }
     if (tool === 'show_card') return '显示卡片'
     return undefined
@@ -2283,7 +2288,7 @@ async function start() {
           }
           if (!server) throw Object.assign(new Error(`This device has no ${connector} connector`), { code: 'CONNECTOR_NOT_FOUND' })
           // Refused while the owner paused remote control; every tool call goes into the local record.
-          const signal = AbortSignal.any([desktopLifetime.signal, peer.signal])
+          const signal = AbortSignal.any([desktopLifetime.signal, sayingWhy(peer.signal)])
           const inner = message?.params?.arguments?.args
           const target = message?.params?.name === 'computer' && Number.isSafeInteger(inner?.window_id) ? { kind: 'window', pid: inner.pid, window_id: inner.window_id } : { kind: 'computer' }
           try {
@@ -2514,7 +2519,7 @@ async function start() {
               } catch (error) { secretUses.record({ ...use, ok: false, refused: error.code ?? error.message }); throw error }
             }
             if (action === 'run') {
-              if (settings.connectors?.computer?.exec !== true) throw new RpcError('COMMANDS_OFF', `${settings.name} 没有打开“执行命令”开关`)
+              if (settings.connectors?.computer?.exec !== true) throw new RpcError('COMMANDS_OFF', `${settings.name} 没有打开「执行命令」；本人可以在那台电脑上打开：${whereToTurnOn('exec')}`)
               const pairs = Object.entries(params?.env ?? {})
               if (!pairs.length || pairs.length > 8 || pairs.some(([name]) => !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name))) throw new RpcError('INVALID_ARGUMENT', 'env maps 1–8 variable names to secrets: { "OPENAI_API_KEY": "openai" }')
               const found = await Promise.all(pairs.map(([, name]) => vaultSecrets.find(name)))
@@ -2584,7 +2589,7 @@ async function start() {
         'link.agents': async (params, peer) => {
           ownerAllows(peer)
           if (!agentRuntime) throw new RpcError('AGENTS_UNSUPPORTED', `${settings.name} 上的灵栖不能启动 Agent`)
-          if (settings.connectors?.computer?.exec !== true) throw new RpcError('PERMISSION_DENIED', `${settings.name} 没有打开「执行命令」，不能在那里启动 Agent；本人可以在那台电脑的灵栖托盘里打开`)
+          if (settings.connectors?.computer?.exec !== true) throw new RpcError('PERMISSION_DENIED', `${settings.name} 没有打开「执行命令」，不能在那里启动 Agent；本人可以在那台电脑上打开：${whereToTurnOn('exec')}`)
           const by = control.peerName(peer.deviceId)
           try {
             const result = await agentRuntime.handle({ ...params, by }, peer.signal, { elsewhere: true })
@@ -3385,6 +3390,9 @@ const USAGE = `linxiq — 灵栖
                                          主控登录（--as：某个 Agent 自己的身份）。url：打印链接和确认码，在任意设备的
                                          浏览器里登录并允许；password：在这里输入账号和密码。不写时先借本机灵栖的登录，再用 url
   devices | tools | call | screen | view | update | reload    以主控身份操作设备
+  files send <本机文件> <电脑> <那台电脑上的路径> [--overwrite]
+  files get <电脑> <那台电脑上的文件> <本机路径> [--overwrite]
+                                         复制一个文件，核对 SHA-256；已有同名文件时不覆盖（除非 --overwrite），失败不留半个文件
   mcp [--as <名称>]                      给 Agent 用的 MCP 服务（不带 --as 时按 Agent 自报的名字区分身份）
 
   agent list [--json]                    这台电脑上的 Agent，以及灵栖在其中的接入状态
@@ -3411,7 +3419,8 @@ ${AGENT_RUNTIME_USAGE}
           | pause|resume|remove <名称> | protocol <http2|quic|auto>]   --command：只支持 stdio 的 MCP 服务，每个会话在这台电脑上运行一份命令
                                          账号记事本：scope 是 general、task、server、computer:<电脑>、browser:<电脑>/<浏览器>；不记密码和钥匙
                                          Agent 专用浏览器：独立的数据目录和登录，每个 Agent 一个窗口；remove 连同登录一起删除
-  control <method> [<json>]              托盘的控制管道`
+  control <method> [<json>]              灵栖窗口和托盘用的控制管道；没有窗口的电脑（Linux）用它开关远程命令和文件：
+                                         control switches '{"exec":true,"files":true}'（false 是关）`
 
 const AGENT_STATES = { missing: '未接入', ours: '已接入', stale: '需要更新', foreign: '有同名的其他条目，没动', manual: '需手动添加', invalid: '配置文件读不出' }
 
@@ -3977,32 +3986,28 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       resolve: healed((link, name) => link.resolve(name)),
       resolveBrowser: healed((link, name) => link.resolveBrowser(name)),
       tools: healed((link, deviceId, connector) => link.tools(deviceId, connector)),
-      // A connection that broke (that computer's runtime restarted, a sandbox reaped it): opened again, tried once more.
-      call: healed(async (link, deviceId, connector, name, args, options) => {
-        try { return await link.call(deviceId, connector, name, args, options) }
-        catch (error) {
-          if (args?.action === 'flow' || !/Control socket failed|connection (?:closed|lost)|CONNECTION_(?:FAILED|CLOSED|LOST)|ECONNRESET/i.test(`${error?.code ?? ''} ${error?.message ?? ''}`)) throw error
-          link.drop(deviceId)
-          return link.call(deviceId, connector, name, args, options)
-        }
-      }),
+      // A connection that broke under it (that computer's runtime restarted, a sandbox reaped it): link-lost.js.
+      call: healed(callDevice),
       endOperator: healed((link, deviceId, session) => link.endOperator(deviceId, session)),
       // Browsers not running (link.browserOpen) and the Agent browsers of a computer (link.browserProfiles).
-      browserOpen: healed((link, deviceId, browser) => link.browserOpen(deviceId, browser)),
-      browserProfiles: healed((link, deviceId, params) => link.browserProfiles(deviceId, params)),
+      browserOpen: healed((link, deviceId, browser) => askOver(link, deviceId, () => link.browserOpen(deviceId, browser), { reads: true })),
+      browserProfiles: healed((link, deviceId, params) => askOver(link, deviceId, () => link.browserProfiles(deviceId, params), { reads: params?.action === 'list', look: 'list the Agent browsers' })),
       browserEvents: healed(async (link, deviceId, params, signal) =>
         (await link.connect(deviceId)).client.rpc('link.events', params, signal, { timeoutMs: 30_000 })),
       // The usage conventions on a computer of the account (link.conventions), and a proposal to the person's linxiq
       // here (asked at once where this computer can approve; null when no linxiq runs here).
-      conventions: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 })),
+      conventions: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.conventions', params, undefined, { timeoutMs: 30_000 }),
+        { reads: params?.action === 'get', look: 'read the notebook' })),
       // The 做法库 on a computer of the account (link.flows): read it, propose a flow, remember a site.
-      flows: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.flows', params, undefined, { timeoutMs: 30_000 })),
+      flows: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.flows', params, undefined, { timeoutMs: 30_000 }),
+        { reads: params?.action === 'get', look: 'list the flows' })),
       // Secrets of the vault on a computer of the account (link.secrets): the first use waits for the person (up to 10 minutes).
-      secrets: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.secrets', params, undefined, { timeoutMs: params?.action === 'list' ? 30_000 : 660_000 })),
+      secrets: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.secrets', params, undefined, { timeoutMs: params?.action === 'list' ? 30_000 : 660_000 }),
+        { reads: params?.action === 'list', look: 'check what the request or command was to change' })),
       proposeHere: params => requestControl('conventionsPropose', params, baseHome, 150_000),
       // SSH public keys on a computer of the account (link.ssh), and asking the person here to deploy one (null when no
       // linxiq runs here: the person deploys it in linxiq's 部署公钥 elsewhere).
-      ssh: healed(async (link, deviceId, params) => (await link.connect(deviceId)).client.rpc('link.ssh', params, undefined, { timeoutMs: 60_000 })),
+      ssh: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.ssh', params, undefined, { timeoutMs: 60_000 }), { reads: true })),
       sshDeployHere: params => requestControl('sshDeployRequest', params, baseHome, 200_000),
       // Feedback to the linxiq team (feedback-tool.js), sent and read as this Agent.
       // Other Agents on this computer, run by linxiq here (agent-tool.js).
@@ -4127,7 +4132,7 @@ else if (command === 'call') await withController(async link => {
   timing('device resolved')
   await link.connect(routed.target.deviceId)
   timing('connected')
-  const result = await link.call(routed.target.deviceId, routed.connector, name, routed.hostStarts ? withFlowStartupTime(args) : args)
+  const result = await callDevice(link, routed.target.deviceId, routed.connector, name, routed.hostStarts ? withFlowStartupTime(args) : args)
   timing('called')
   const out = option('--out') || join(tmpdir(), 'linxiq')
   for (const item of result.content ?? []) {
@@ -4140,6 +4145,28 @@ else if (command === 'call') await withController(async link => {
     }
   }
   if (result.isError) process.exitCode = 1
+})
+else if (command === 'files') await withController(async link => {
+  const [way, ...rest] = positional, overwrite = process.argv.includes('--overwrite')
+  const [local, device, path] = way === 'send' ? rest : way === 'get' ? [rest[2], rest[0], rest[1]] : []
+  if (!local || !device || !path) throw new Error('用法：linxiq files send <本机文件> <电脑> <那台电脑上的路径> [--overwrite]，或 linxiq files get <电脑> <那台电脑上的文件> <本机路径> [--overwrite]')
+  const target = await link.resolve(device), stop = new AbortController()
+  process.once('SIGINT', () => stop.abort(new Error('已取消')))
+  const ask = async args => {
+    const result = await callDevice(link, target.deviceId, 'computer', 'files', args), text = result?.content?.[0]?.text ?? ''
+    if (result?.isError) throw new Error(text)
+    return JSON.parse(text)
+  }
+  // On a terminal a line that counts up; in a log a line every ten percent.
+  let shown = -1
+  const onProgress = (done, size) => {
+    const share = Math.floor(done / size * 100)
+    if (!process.stderr.isTTY && share < shown + 10 && done < size || share === shown) return
+    shown = share
+    process.stderr.write(`${process.stderr.isTTY ? '\r' : ''}${(done / 1e6).toFixed(1)} / ${(size / 1e6).toFixed(1)} MB（${share}%）${process.stderr.isTTY && done < size ? '' : '\n'}`)
+  }
+  const { from, to, bytes, sha256, ms } = await (way === 'send' ? sendFile : fetchFile)({ ask, local, path, overwrite, signal: stop.signal, onProgress })
+  console.log(`已复制：${from} → ${to}（${way === 'send' ? target.name : '本机'}），${bytes} 字节，${(ms / 1000).toFixed(1)} 秒。两边的 SHA-256 一致：${sha256}`)
 })
 else if (command === 'screen') await withController(async link => {
   const [device, action = 'state'] = positional

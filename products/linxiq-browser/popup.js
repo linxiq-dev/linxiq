@@ -6,9 +6,9 @@ const ask = message => new Promise((resolve, reject) => chrome.runtime.sendMessa
 }))
 
 const PROBLEMS = {
-  'not-installed': '这个扩展不是 linxiq 安装的。请在 linxiq 托盘的「浏览器」里为这个浏览器安装。',
+  'not-installed': '这个扩展不是 linxiq 安装的。请在灵栖的 设置 → 浏览器管理 里为这个浏览器安装（Linux 上在终端运行 linxiq browsers install）。',
   'no-linxiq': '没有连上这台电脑的 linxiq。请确认 linxiq 正在运行。',
-  refused: 'linxiq 拒绝了这个扩展（凭据不对）。请在 linxiq 托盘的「浏览器」里重新安装。',
+  refused: 'linxiq 拒绝了这个扩展（凭据不对）。请在灵栖的 设置 → 浏览器管理 里重新安装（Linux 上在终端运行 linxiq browsers install）。',
   disconnected: '与 linxiq 的连接断开了，正在重连。',
 }
 

@@ -11,7 +11,7 @@
 (() => {
   // Once per frame and version: a copy left by an earlier version of the extension (its tabs outlive an update) does
   // not keep this one from answering with what the service worker now asks for.
-  const VERSION = 3
+  const VERSION = 4
   if (globalThis.__linxiqContent >= VERSION) return
   globalThis.__linxiqContent = VERSION
 
@@ -528,6 +528,104 @@
     return spots.find(spot => { const el = deepest(spot.x, spot.y); return el && scroller(el) === target }) ?? null
   }
 
+  // A full-page screenshot where the page scrolls inside a box of its own, with fixed bars around it: page.js takes the
+  // box a screenful at a time and joins the pictures. Meanwhile the bars over the box show once (those at its bottom on
+  // the last screenful, the others on the first) and what sticks inside it stays where it belongs in the content.
+  let area // { el, left, top, overlays: [{ el, last }], styles: Map(element → { attribute, css, properties: Map(name → [value, priority]) }), timer }
+  const within = (el, node) => { for (let n = node; n; n = parentOf(n)) if (n === el) return true; return false }
+  /** Every element, open shadow roots included. */
+  function* everyElement(root = document.documentElement) { yield root; for (const child of childrenOf(root)) yield* everyElement(child) }
+  /** The part of a box that shows, in whole pixels, as { x, y, width, height }. */
+  function shownBox(r) {
+    const x = Math.ceil(Math.max(0, r.left)), y = Math.ceil(Math.max(0, r.top))
+    return { x, y, width: Math.floor(Math.min(innerWidth, r.right)) - x, height: Math.floor(Math.min(innerHeight, r.bottom)) - y }
+  }
+  function clientBox(el) {
+    const r = el.getBoundingClientRect(), left = r.left + el.clientLeft, top = r.top + el.clientTop
+    return shownBox({ left, top, right: left + el.clientWidth, bottom: top + el.clientHeight })
+  }
+  /** The box most of the page scrolls in, or undefined where the page itself scrolls, nothing does, or a dialog covers it. */
+  function mainScroller() {
+    const page = document.scrollingElement ?? document.documentElement, pageHides = page.scrollHeight - innerHeight
+    if (pageHides > innerHeight / 10) return undefined
+    let best
+    for (const el of everyElement()) {
+      if (el === page || el.scrollHeight - el.clientHeight <= Math.max(1, pageHides) || el.clientHeight < innerHeight * 0.3 || el.clientWidth < innerWidth * 0.3) continue
+      if (!/^(auto|scroll|overlay)$/.test(getComputedStyle(el).overflowY) || el.localName === 'textarea') continue
+      const box = clientBox(el)
+      if (box.width < 1 || box.height < 1 || best && box.width * box.height <= best.size) continue
+      const spots = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]]
+      if (spots.filter(([x, y]) => within(el, deepest(box.x + box.width * x, box.y + box.height * y))).length < 3) continue
+      best = { el, box, size: box.width * box.height }
+    }
+    return best
+  }
+  function restyle(el, properties) {
+    let saved = area.styles.get(el)
+    if (!saved) area.styles.set(el, saved = { attribute: el.getAttribute('style'), css: el.style.cssText, properties: new Map() })
+    for (const [name, value] of Object.entries(properties)) {
+      if (!saved.properties.has(name)) saved.properties.set(name, [el.style.getPropertyValue(name), el.style.getPropertyPriority(name)])
+      if (value === undefined) { const [before, priority] = saved.properties.get(name); el.style.setProperty(name, before, priority) }
+      else el.style.setProperty(name, value, 'important')
+    }
+  }
+  function areaStart() {
+    areaEnd()
+    const found = mainScroller()
+    if (!found) return null
+    const { el, box } = found
+    area = { el, left: el.scrollLeft, top: el.scrollTop, overlays: [], styles: new Map(), timer: 0 }
+    const sticking = []
+    for (const node of everyElement()) {
+      const { position, top, bottom } = getComputedStyle(node)
+      if (position === 'sticky') { if (node !== el && within(el, node) && (top !== 'auto' || bottom !== 'auto')) sticking.push(node); continue }
+      if (position !== 'fixed' && (position !== 'absolute' || within(el, node)) || within(node, el)) continue
+      const r = node.getBoundingClientRect()
+      const over = shownBox({ left: Math.max(r.left, box.x), top: Math.max(r.top, box.y), right: Math.min(r.right, box.x + box.width), bottom: Math.min(r.bottom, box.y + box.height) })
+      // Over the content, not a background behind it.
+      if (over.width < 1 || over.height < 1 || !within(node, deepest(over.x + over.width / 2, over.y + over.height / 2))) continue
+      area.overlays.push({ el: node, last: r.top >= box.y + box.height / 2 })
+    }
+    restyle(el, { 'scroll-behavior': 'auto', 'scroll-snap-type': 'none' })
+    for (const node of sticking) restyle(node, { position: 'relative', top: 'auto', bottom: 'auto' })
+    for (const { el: node } of area.overlays) restyle(node, { transition: 'none' })
+    const solid = node => { const color = node && getComputedStyle(node).backgroundColor; return color && !/^(transparent|rgba\(.*, 0\))$/.test(color) ? color : undefined }
+    return { box, width: innerWidth, height: innerHeight, hidden: el.scrollHeight - el.clientHeight, background: solid(document.body) ?? solid(document.documentElement) ?? '#fff' }
+  }
+  /** The box scrolled to `top`, its overlays as this screenful has them, once drawn: → where it is and how much it hides now. */
+  async function areaAt(top, { first, last }) {
+    if (!area?.el.isConnected) throw new Error('The page changed while it was captured; take the screenshot again')
+    clearTimeout(area.timer)
+    // Given back even when the rest never comes (the extension stopped).
+    area.timer = setTimeout(areaEnd, 20_000)
+    const { el, overlays } = area
+    el.scrollTo({ top, left: area.left, behavior: 'instant' })
+    for (const overlay of overlays) restyle(overlay.el, { opacity: (overlay.last ? last : first) ? undefined : '0' })
+    const frame = () => new Promise(resolve => { requestAnimationFrame(resolve); setTimeout(resolve, 100) })
+    await frame(); await frame()
+    // Pictures that load as they come into view.
+    const box = clientBox(el)
+    for (let wait = 0; wait < 10 && [...el.querySelectorAll('img')].some(img => {
+      const r = img.getBoundingClientRect()
+      return !img.complete && r.bottom > box.y && r.top < box.y + box.height
+    }); wait++) await new Promise(resolve => setTimeout(resolve, 100))
+    return { top: el.scrollTop, hidden: el.scrollHeight - el.clientHeight }
+  }
+  function areaEnd() {
+    if (!area) return true
+    const { el, left, top, styles, timer } = area
+    clearTimeout(timer)
+    for (const [node, { attribute, css, properties }] of styles) {
+      for (const [name, [value, priority]] of properties) node.style.setProperty(name, value, priority)
+      // As the page wrote it, unless the page changed it meanwhile (or its policy refuses the attribute).
+      if (attribute === null) { if (!node.style.length) node.removeAttribute('style') }
+      else if (node.style.cssText === css) { node.setAttribute('style', attribute); if (node.style.cssText !== css) node.style.cssText = css }
+    }
+    el.scrollTo({ left, top, behavior: 'instant' })
+    area = undefined
+    return true
+  }
+
   // The page's own script errors (page.js installs the listeners in the page's world, which posts each error to this
   // world as a DOM event of a random name): the latest 20 of this document, with when they came.
   let errorBridge
@@ -614,6 +712,9 @@
     scroll: message => scroll(message.direction, message.amount, message.ref),
     scrollPosition: message => scrollPosition(message.ref),
     wheelSpot: message => wheelSpot(message.ref, message.near),
+    areaStart: () => areaStart(),
+    areaAt: message => areaAt(message.top, message),
+    areaEnd: () => areaEnd(),
     viewport: () => ({ documentId, url: location.href, width: innerWidth, height: innerHeight, scrollX, scrollY, scrollRevision,
       scale: visualViewport?.scale ?? 1, offsetX: visualViewport?.offsetLeft ?? 0, offsetY: visualViewport?.offsetTop ?? 0, dpr: devicePixelRatio }),
     page: () => ({ title: document.title, url: location.href }),

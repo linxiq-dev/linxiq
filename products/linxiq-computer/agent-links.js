@@ -11,6 +11,7 @@
  * Previews, remote assistance and the computer "here" keep a link in the process: they hold state on the connection.
  */
 import { join, resolve } from 'node:path'
+import { callDevice, reach } from './link-lost.js'
 
 const NAME = /^[A-Za-z0-9_.-]{1,64}$/
 /** The device RPCs an Agent's process may send through (link.conventions: read and propose in the account notebook; link.flows: the same for the 做法库; link.ssh: a computer's SSH public key; link.agents: the Agents linxiq runs there; link.alive: whether it still answers). */
@@ -152,7 +153,7 @@ export function createAgentLinks({ baseHome, readSettings, createLink, serverReq
         case 'resolve': return link.resolve(args[0])
         case 'resolveBrowser': return link.resolveBrowser(args[0])
         case 'tools': return link.tools(args[0], args[1])
-        case 'call': return link.call(args[0], args[1], args[2], args[3], { ...(args[4] ?? {}), signal })
+        case 'call': return await callDevice(link, args[0], args[1], args[2], args[3], { ...(args[4] ?? {}), signal })
         case 'mcp': {
           if (typeof args[1] !== 'string' || !args[1].startsWith('plugin:')) throw new Error('Not a plugin request an Agent sends through')
           return link.mcp(args[0], args[1], args[2], args[3], { signal })
@@ -210,7 +211,7 @@ export function createAgentLinks({ baseHome, readSettings, createLink, serverReq
         case 'browserProfiles': return link.browserProfiles(args[0], args[1])
         case 'rpc': {
           if (!RPCS.has(args[1])) throw notPassedOn('Not a request an Agent sends through')
-          return (await link.connect(args[0])).client.rpc(args[1], args[2], signal, { timeoutMs: Math.min(Number(args[3]) || 30_000, args[1] === 'link.secrets' ? 300_000 : 120_000) })
+          return (await reach(link, args[0])).client.rpc(args[1], args[2], signal, { timeoutMs: Math.min(Number(args[3]) || 30_000, args[1] === 'link.secrets' ? 300_000 : 120_000) })
         }
         case 'drop': link.drop(args[0]); return { dropped: true }
         case 'server': return serverRequest(link, args[0], args[1], args[2])

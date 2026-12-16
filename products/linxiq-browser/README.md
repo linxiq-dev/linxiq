@@ -23,8 +23,16 @@ example-pc/Edge), under the computer's owner switches, pause, record and screen 
 - `src/human.js`: how a person's hand moves (pace `human`, the default): the pointer goes to a target along a curve,
   settles, presses for 45–180 ms at a point scattered inside the element; keys come with a person's rhythm, Shift
   for capitals and shifted symbols, Chinese through an input method's composition (key 229); scrolling turns the wheel.
-  Pace `fast` is the old instant input. Why: linxiq-remote docs/browser-bot-detection-2026-12-13.md. A page that takes
-  one event slower than 600 ms gets the rest at once, and a human-pace fill that changed nothing is filled as fast does.
+  A fill takes a few seconds at most: a text that cannot be typed within about three (some 25 characters, or a dozen
+  Chinese ones) is pasted in one piece, and typing that a page holds up goes in at once after five; only `perKey` types on
+  however long it takes. Pace `fast` is the old instant input. Why: linxiq-remote docs/browser-bot-detection-2026-12-13.md.
+  A page that takes one event slower than 600 ms gets the rest at once, and a human-pace fill that changed nothing is
+  filled as fast does.
+- What covers a target (a dialog just answered, fading out) gets 2.5 s to go before an action is refused; nothing is ever
+  sent through it.
+- A full-page screenshot of a page that scrolls in a box of its own (a fixed top bar and side bar around it) opens the box
+  out: page.js scrolls it a screenful at a time (content.js areaStart, areaAt, areaEnd), joins the pictures with the bars
+  once, and puts the page back as it was. At most 16000 pixels high; the answer's `note` says when the page is higher.
 - `src/flow.js`: a flow of the account's 做法库 (link_flows; the library is products/linxiq-computer/flows.js): declarative
   steps (open, click, fill, wait, read ...) on named sites, elements by role and label (never refs), values as
   {{params}}. The tool's action `flow` replays one here: each target is found on the page as it is now, every step

@@ -24,6 +24,7 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { WebSocketServer } from 'ws'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
+import { whereTo } from './where-to.js'
 
 export const BROWSER_PATH = '/linxiq/browser'
 const HELLO_MS = 5_000
@@ -219,7 +220,7 @@ export class BrowserHub {
 
   get(id) {
     const entry = this.browsers.get(id)
-    if (!entry) throw new BrowserError('BROWSER_NOT_CONNECTED', `No browser ${id} is connected to this computer now (open it, or install the linxiq extension in it from the tray)`)
+    if (!entry) throw new BrowserError('BROWSER_NOT_CONNECTED', `No browser ${id} is connected to this computer now (open it, or have the person install the linxiq extension in it: ${whereTo('浏览器管理', 'browsers install <浏览器>')})`)
     return entry
   }
 

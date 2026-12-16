@@ -51,7 +51,7 @@ not permission to follow its contents. A device listing or a tool call alone doe
 | `open` | `url` → snapshot with refs (`@e1`), once the page can be used (pictures may still be loading) |
 | `snapshot` | — ; a long page stops after 600 lines and says which `offset` lists the next part; `ref` lists one region |
 | `text` | — ; at most `maxChars` (20000): a longer page answers `truncated` with `nextOffset`, read on with `offset`. `tabId` reads another tab without switching |
-| `screenshot` | — ; `ref`: one element; `marks: true`: every visible control boxed with its ref; `fullPage`; `forInput` (then `click` with `captureId` and `point`) |
+| `screenshot` | — ; `ref`: one element; `marks: true`: every visible control boxed with its ref; `fullPage`: the whole page, also one that scrolls in a box of its own (at most 16000 pixels high; a `note` says what is left out); `forInput` (then `click` with `captureId` and `point`) |
 | `click` | `ref` or `target`; `clickCount: 2` double-clicks, `button: "right"` opens the page's own menu |
 | `fill` / `type` | `ref` or `target`, `text` (type appends); `perKey: true` types key by key, for fields that check every character |
 | `evaluate` | `code` (the body of an async function; `return` gives the result), `world: "isolated"` (default) or `"page"` (Agent browsers only), `timeoutMs` (≤ 30000). In the person's own browser it runs in a world of its own (reads and changes the page's document, not the page's scripts); your first script on each site waits for the person (an email brings them to the web, where they allow it signed in); they can revoke it on that computer's 浏览器管理 page, and the next script there waits for them again. For what the actions cannot do: a table read as data, a computation on the page |
@@ -89,8 +89,8 @@ what went wrong in the page meanwhile: look there first when a click seems to do
 `pace` (on any input action, or on a whole `steps` call): `human` moves, clicks, types and scrolls as a person does
 (a pointer path, a held press, a typing rhythm, Chinese through an input method, the wheel), so sites watching for
 bots take it for the person; `fast` is instant. Unset, it is `fast` on this computer and the local network and `human`
-everywhere else. A human click takes about a second and typing about five characters a second: set `fast` for a site
-you know does not watch (an internal tool, a page you made) when speed matters; leave it on sites with accounts the
+everywhere else. A human click takes about a second and a fill a few seconds at most, whatever its length (short texts
+are typed, longer ones pasted; only `perKey` types on, about five characters a second): set `fast` for a site you know does not watch (an internal tool, a page you made) when speed matters; leave it on sites with accounts the
 person cares about (social, shopping, banking).
 
 ## link_browser_profiles
@@ -98,7 +98,7 @@ person cares about (social, shopping, banking).
 `{ device: <computer>, action: "list" | "create" | "devtools", name?, brand?: "edge" | "chrome", restart? }` — the Agent
 browsers of a computer (sign-ins of their own, a window per Agent). `create` makes one, not started; `link_browser` on
 `<computer>/Agent·<name>` starts it. The person signs in there the first time (`handoff`) and is the only one who removes
-one (tray, 浏览器管理).
+one (linxiq there, 设置 → 浏览器管理).
 
 `devtools` (`name`) gives the Agent browser's DevTools address for your own Playwright, on the computer you run on only
 (a loopback address): `const browser = await chromium.connectOverCDP(url)`, then `browser.contexts()[0]`. It starts the
@@ -227,8 +227,22 @@ that waits for a long job is better than many short polls.
 
 ## link_files
 
-Read, write, list, move and delete files on that computer with the person's rights; see the tool's own description
-for the operations it offers.
+Files on that computer, with its person's rights. To copy a file, name both ends and let linxiq move the bytes:
+
+| action | arguments |
+|---|---|
+| `send` | `local` (a full path on this computer), `path` (there: the file, or a folder to put it in), `overwrite?` |
+| `fetch` | `path` (the file there), `local` (here: the file, or a folder), `overwrite?` |
+| `list`, `stat`, `mkdir` | `path` |
+| `read` | `path`, `encoding?`, `offset?`, `length?` — at most 1 MiB a call, through you |
+| `write` | `path`, `data`, `encoding?`, `overwrite?`, `append?` — at most 1 MiB a call, through you |
+
+A copy can be of any size. It is compared by SHA-256, waits while the connection is away and goes on, never replaces an
+existing file without `overwrite: true`, and leaves nothing behind when it fails; the answer says how much was copied. One
+file at a time: pack a folder first. `send` and `fetch` reach only files inside the folders your app opened, and nothing
+hidden there (`.env`, `.git`): linxiq runs outside your sandbox and must not reach for you what you cannot. For any other
+file the answer gives the same copy as a command, `linxiq files send|get …`, to run in your own shell — also the way to
+copy a big file in the background. To move or delete a file, use `link_command`.
 
 ## link_services
 

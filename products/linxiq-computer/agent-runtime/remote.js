@@ -15,8 +15,8 @@ const ONCE = new Set(['start', 'send', 'answer'])
 /** Starting may fetch what the Agent needs first; the rest answers at once, or after the time it was asked to wait. */
 const timeoutOf = ({ action, waitMs = 0 }) => action === 'start' || action === 'send' ? 120_000 : Math.max(30_000, Number(waitMs) + 25_000)
 
-/** `answer`, or LOST once the link gives no sign of life twice. */
-async function whileAlive(answer, alive, everyMs) {
+/** `answer`, or LOST once the link gives no sign of life twice (also for the calls of link-lost.js). */
+export async function whileAlive(answer, alive, everyMs) {
   let timer, over = false
   const dead = new Promise((_, reject) => {
     const look = silent => { timer = setTimeout(async () => {

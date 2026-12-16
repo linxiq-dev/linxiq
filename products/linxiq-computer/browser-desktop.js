@@ -12,6 +12,7 @@
  *   browserPids   which processes are browsers: input the desktop tool sends to their windows goes in the foreground
  */
 import { isAbsolute } from 'node:path'
+import { whereToTurnOn } from './where-to.js'
 
 /** A browser's process (Windows) or application (macOS) name, as the desktop driver lists windows by it. */
 const PROCESS = {
@@ -53,7 +54,7 @@ function body(reply) {
  */
 export async function checkUpload(files, { filesAllowed, readable }) {
   if (!Array.isArray(files) || !files.length || files.length > 20 || files.some(file => typeof file !== 'string' || !file || file.includes('\0'))) return new Error('upload takes files: 1–20 absolute paths on this computer')
-  if (!filesAllowed) return new Error('The owner of this computer has not allowed files (linxiq tray, Files): no file of this computer can be uploaded. Ask your user to switch Files on, or to upload the file themselves.')
+  if (!filesAllowed) return new Error(`The owner of this computer has not allowed files: no file of this computer can be uploaded. Ask your user to switch them on there (${whereToTurnOn('files')}), or to upload the file themselves.`)
   const relative = files.find(file => !isAbsolute(file))
   if (relative) return new Error(`Not an absolute path on this computer: ${relative}`)
   const found = new Set(((await readable(files).catch(() => null))?.files ?? []).map(file => file.abs))

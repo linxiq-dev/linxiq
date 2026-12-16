@@ -15,7 +15,8 @@ function fakeKey() {
     sign: async text => sign('sha256', Buffer.from(text), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url') }
 }
 
-test('设备绑定时记下这台电脑给这个服务器用的密钥；凭据刷新用它签名，没绑定或密钥没了就不签', async t => {
+// The key's file is what says the key is gone; on Windows the TPM keeps the key and there is no file (the next test).
+test('设备绑定时记下这台电脑给这个服务器用的密钥；凭据刷新用它签名，没绑定或密钥没了就不签', { skip: process.platform === 'win32' && 'the key is in the TPM, not in a file' }, async t => {
   const home = await mkdtemp(join(tmpdir(), 'linxiq-refresh-prover-'))
   t.after(() => rm(home, { recursive: true, force: true }))
   const key = fakeKey(), names = []

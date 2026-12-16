@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto'
 import readline from 'node:readline'
 
 const WHERE = 'the sign-in screen, the lock screen or a UAC prompt'
-export const SECURE_DESKTOP_NOT_ALLOWED = `This computer shows ${WHERE} now. Its owner has not allowed Agents to operate it (linxiq tray: 允许 AI 操作登录界面和 UAC 提示); a person can, through the remote desktop window.`
+export const SECURE_DESKTOP_NOT_ALLOWED = `This computer shows ${WHERE} now. Its owner has not allowed Agents to operate it (灵栖窗口的 设置 → 本机接入 → 允许 AI 操作登录界面和 UAC 提示); a person can, through the remote desktop window.`
 const GUIDE = `This computer shows ${WHERE} (the secure desktop). Its windows cannot be read there: get_desktop_state gives a screenshot; click, double_click and right_click {x, y} take pixels of the latest screenshot; type_text {text} types into the focused field; press_key {key} and hotkey {keys} press keys ("enter", "tab", "escape", "backspace", arrows, letters, "ctrl"…; hotkey ["ctrl","alt","delete"] sends Ctrl+Alt+Del); scroll {x, y, direction, amount}; run_steps {steps} runs these in order. Take a screenshot again to see the result. Typing a password needs one from your user: never guess it.`
 const SUPPORTED = ['get_desktop_state', 'screenshot', 'get_window_state', 'zoom', 'list_windows', 'list_apps', 'click', 'double_click', 'right_click', 'type_text', 'press_key', 'hotkey', 'scroll', 'run_steps', 'get_guide', 'describe', 'tools', 'status']
 

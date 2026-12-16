@@ -7,6 +7,7 @@ import { desktopAction, closeDesktopWorkers } from '../../../core/sdk/desktop/in
 import { managedDeviceDrivers } from './drivers.js'
 import { videoOperation, closeVideo } from './video-client.js'
 import { personEnvironment } from '../person-env.js'
+import { PART_ACTIONS, partOperation } from './file-parts.js'
 
 /** `env`: variables added to the person's environment for this command only (link_secrets run puts its secrets there). */
 export function executeCommand({ command, cwd, timeoutMs = 30_000, shell = 'default', env } = {}, { signal } = {}) {
@@ -23,7 +24,7 @@ export function executeCommand({ command, cwd, timeoutMs = 30_000, shell = 'defa
     signal?.throwIfAborted(); const child = desktopSpawn(exe, args, { cwd, windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'], env: { ...personEnvironment(), ...(env ?? {}) }, person: true })
     const output = { stdout: [], stderr: [] }; let bytes = 0, truncated = false, reason = null
     const cancel = value => { reason ||= value; try { if (win) child.kill(); else process.kill(-child.pid, 'SIGTERM') } catch {} }
-    const timer = setTimeout(() => cancel('timeout'), timeoutMs), abort = () => cancel('cancelled')
+    const timer = setTimeout(() => cancel('timeout'), timeoutMs), abort = () => cancel(signal.reason?.code === 'CONNECTION_BROKE' ? 'connection-broke' : 'cancelled')
     signal?.addEventListener('abort', abort, { once: true }); const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort) }
     for (const name of ['stdout', 'stderr']) child[name].on('data', data => { const n = Math.min(data.length, Math.max(0, 1_048_576 - bytes)); if (n < data.length) truncated = true; bytes += n; output[name].push(data.subarray(0, n)) })
     child.once('error', e => { cleanup(); reject(e) }); child.once('close', (exitCode, signal) => { cleanup(); done({ exitCode, signal, reason, truncated, stdout: Buffer.concat(output.stdout).toString('utf8'), stderr: Buffer.concat(output.stderr).toString('utf8') }) })
@@ -35,7 +36,9 @@ export function fileOperation(request = {}) { return asPerson('files', request, 
 /** At most this much per read or write request; bigger files go in pieces (offset and length, append). */
 export const FILE_PIECE_BYTES = 1_048_576
 
-export async function localFileOperation({ action, path, data, encoding = 'utf8', overwrite = false, offset, length, append = false } = {}) {
+export async function localFileOperation(request = {}) {
+  if (PART_ACTIONS.has(request.action)) return partOperation(request)
+  const { action, path, data, encoding = 'utf8', overwrite = false, offset, length, append = false } = request
   if (typeof path !== 'string' || !path || path.includes('\0') || !['list', 'read', 'write', 'stat', 'mkdir'].includes(action)) throw new Error('Supply a file operation and path')
   const file = resolve(path)
   if (action === 'list') { const entries = await readdir(file, { withFileTypes: true }); return { path: file, entries: entries.slice(0, 1000).map(e => ({ name: e.name, directory: e.isDirectory(), symlink: e.isSymbolicLink() })), truncated: entries.length > 1000 } }

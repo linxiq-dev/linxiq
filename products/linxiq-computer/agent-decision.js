@@ -49,6 +49,9 @@ export function describeAgentTool(tool, { jev = true } = {}) {
 }
 
 const BROWSER_READS = new Set(['snapshot', 'find', 'text', 'value', 'tabs', 'screenshot', 'control', 'tools', 'wait'])
+/** Whether a browser call only looks: one that reads, or steps that all do. */
+export const onlyReadsPage = ({ action, steps } = {}) => BROWSER_READS.has(action) || action === 'downloads' ||
+  action === 'steps' && Array.isArray(steps) && steps.length > 0 && steps.every(step => BROWSER_READS.has(step?.action))
 
 async function decideDesktop({ args, target, invoke, settingsStore, signal }) {
   const { attachments, images } = captureToolImages()

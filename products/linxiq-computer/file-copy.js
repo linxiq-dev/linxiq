@@ -1,0 +1,209 @@
+/**
+ * A file copied between the computer an Agent runs on and another one of the account, from path to path: the Agent names
+ * the two, linxiq moves the bytes (computer/file-parts.js at the other end, under that computer's files switch) and
+ * compares the SHA-256 of both. Through the Agent, each MiB cost it 1.4 million characters.
+ *
+ * Who reads and writes the file here matters. linxiq's MCP server runs outside the sandbox an Agent may be in: asked for
+ * ~/.ssh/id_ed25519, or to put a file into ~/Library/LaunchAgents, it would do what the Agent itself may not. So:
+ *
+ *   link_files send, fetch   only inside the folders the Agent's app opened (MCP roots), nothing hidden there (.env,
+ *                            .git, settings of Agents), and no folder that holds the home folder
+ *   linxiq files send, get   the same copy as a command the Agent runs in its own shell: anywhere that shell may go
+ */
+import { constants } from 'node:fs'
+import { lstat, mkdir, open, realpath, rm, stat } from 'node:fs/promises'
+import { createHash, randomBytes } from 'node:crypto'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
+import { partOf, PIECE_BYTES, place, sha256Of } from './computer/file-parts.js'
+import { safeName } from './computer/file-transfer.js'
+import { linkAway } from './link-lost.js'
+
+/**
+ * Pieces under way at once: over a relay each takes a while to be answered. One at a time where they go slowly, so that
+ * the link still answers in between (link-lost.js).
+ */
+const WINDOW = 4
+const SLOW_MS = 3_000
+/** How long to wait before asking again while the link to that computer is away (about half a minute in all). */
+const WAITS = [1_000, 2_000, 4_000, 8_000, 15_000]
+const NO_FOLLOW = constants.O_NOFOLLOW ?? 0
+
+export const COPY_ACTIONS = new Set(['send', 'fetch'])
+
+/** The files tool as an Agent sees it here: what that computer offers, and the copies this end makes. */
+export function withCopies(tool) {
+  const { properties = {} } = tool.inputSchema ?? {}
+  return { ...tool,
+    description: `${tool.description} To copy a file, do not pass its contents through yourself: send {local, path} copies one from this computer to that one, fetch {path, local} from that one to this one, of any size, with its SHA-256 compared; an existing file is kept unless overwrite is true, and a copy that fails leaves nothing. local is a full path inside your workspace; for a file elsewhere, or a big one to copy in the background, run \`linxiq files send|get\` in your own shell (the answer gives you the command).`,
+    inputSchema: { ...tool.inputSchema, properties: { ...properties,
+      ...(Array.isArray(properties.action?.enum) ? { action: { ...properties.action, enum: [...properties.action.enum, ...COPY_ACTIONS] } } : {}),
+      local: { type: 'string', description: 'For send and fetch: the file on this computer, a full path; for fetch also a folder to put it in' } } } }
+}
+
+const inside = (folder, path) => { const way = relative(folder, path); return way === '' || way !== '..' && !way.startsWith(`..${sep}`) && !isAbsolute(way) }
+const outside = message => Object.assign(new Error(message), { code: 'OUTSIDE_WORKSPACE' })
+
+/**
+ * Keeps a copy inside an Agent's workspace: `check(path)` takes a path without links in it, and throws for one that is
+ * not in these folders or is hidden there.
+ */
+export async function onlyIn(folders, { home = homedir() } = {}) {
+  const own = await realpath(home).catch(() => home), real = []
+  for (const folder of folders) {
+    const path = await realpath(folder).catch(() => undefined)
+    // The home folder, or one around it, is no workspace: what starts with the person's session is in there.
+    if (path && path !== parse(path).root && !inside(path, own)) real.push(path)
+  }
+  return path => {
+    const folder = real.find(candidate => inside(candidate, path))
+    if (!folder) throw outside(`${path} is not inside your workspace (${real.join(', ') || 'your app names none'})`)
+    if (relative(folder, path).split(sep).some(part => part.startsWith('.') || part.includes(':'))) throw outside(`${path} is hidden, or inside a hidden folder`)
+  }
+}
+
+/** A path without links in it: the nearest part of it that is there, resolved, and what is missing below that. */
+async function realPlace(path) {
+  const missing = []
+  for (let there = resolve(path); ; there = dirname(there)) {
+    const real = await realpath(there).catch(() => undefined)
+    if (real !== undefined || there === dirname(there)) return { path: join(real ?? there, ...missing), missing: missing.length }
+    missing.unshift(basename(there))
+  }
+}
+
+/** The file to send, opened: what was checked is what is read, though the Agent may move links about meanwhile. */
+async function source(path, check) {
+  const { path: real, missing } = await realPlace(path)
+  check?.(real)
+  if (missing) throw new Error(`There is no file ${resolve(path)} here`)
+  const handle = await open(real, constants.O_RDONLY | NO_FOLLOW)
+  try {
+    const info = await handle.stat({ bigint: true })
+    if (!info.isFile()) throw new Error(`${path} is not a file${info.isDirectory() ? ' but a folder: send its files one by one, or pack them first' : ''}`)
+    if (check) {
+      const now = await realpath(real), seen = await stat(now, { bigint: true })
+      check(now)
+      if (seen.ino !== info.ino || seen.dev !== info.dev) throw outside(`${path} changed while it was opened`)
+    }
+    return { handle, size: Number(info.size), name: basename(resolve(path)) }
+  } catch (error) { await handle.close(); throw error }
+}
+
+/** Where a fetched file goes: { file, part, handle }, the part open for writing. */
+async function destination(path, name, { id, overwrite, check }) {
+  let file = resolve(path)
+  if (/[\\/]$/.test(path) || (await stat(file).catch(() => null))?.isDirectory()) file = join(file, safeName(name))
+  check?.(join((await realPlace(dirname(file))).path, basename(file)))
+  await mkdir(dirname(file), { recursive: true })
+  const folder = await realpath(dirname(file))
+  file = join(folder, basename(file))
+  check?.(file)
+  const taken = await lstat(file).catch(() => null)
+  if (taken?.isDirectory()) throw new Error(`${file} is a folder`)
+  if (taken && !overwrite) throw new Error(`${file} already exists here; pass overwrite: true to replace it`)
+  const part = partOf(file, id), handle = await open(part, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | NO_FOLLOW, 0o600)
+  try { if (check) check(dirname(await realpath(part))) } catch (error) { await handle.close(); await rm(part, { force: true }); throw error }
+  return { file, part, handle }
+}
+
+/** `work(offset, length, await before(offset, length))` for every piece, WINDOW at a time; the first failure ends it. */
+async function pieces(size, signal, before, work) {
+  const under = new Set()
+  let failed, slow = false
+  for (let offset = 0; offset < size && !failed; offset += PIECE_BYTES) {
+    signal?.throwIfAborted()
+    const length = Math.min(PIECE_BYTES, size - offset), got = await before(offset, length)
+    while (under.size >= (slow ? 1 : WINDOW)) await Promise.race(under)
+    const began = Date.now()
+    const run = work(offset, length, got).catch(error => { failed ??= error }).finally(() => { slow = Date.now() - began > SLOW_MS; under.delete(run) })
+    under.add(run)
+  }
+  await Promise.all(under)
+  if (failed) throw failed
+}
+
+const tooOld = error => /Supply a file operation and path/.test(String(error?.message))
+  ? new Error('linxiq on that computer is too old to copy files: update it there (it needs 0.10.23-rc.39 or later), or read and write the file in pieces') : error
+/** Asked again while the link is away: every request of a copy does the same when it comes twice. */
+const patient = (ask, signal, waits) => async args => {
+  for (let tries = 0; ; tries++) {
+    try { return await ask(args) }
+    catch (error) {
+      if (signal?.aborted || tries >= waits.length || !linkAway(error)) throw error
+      await new Promise(resolve => { const timer = setTimeout(done, waits[tries]); function done() { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve() } signal?.addEventListener('abort', done, { once: true }) })
+    }
+  }
+}
+/** How far it got goes with what stopped it. */
+const stopped = (error, done, size, left = 'no part of the file was left') => Object.assign(new Error(`${String(error?.message ?? error).replace(/\.$/, '')}. It stopped after ${megabytes(done)} of ${megabytes(size)}; ${left}.`), { code: error?.code })
+
+/**
+ * @param {{ ask(args: object): Promise<any>, local: string, path: string, overwrite?: boolean, check?: (path: string) => void,
+ *   signal?: AbortSignal, onProgress?: (done: number, size: number) => void, waits?: number[] }} options
+ *   ask: one request to that computer's files tool; check: onlyIn's
+ * @returns {Promise<{ from: string, to: string, bytes: number, sha256: string, ms: number }>}
+ */
+export async function sendFile({ ask, local, path, overwrite = false, check, signal, onProgress = () => {}, waits = WAITS }) {
+  const started = Date.now(), { handle, size, name } = await source(local, check)
+  const id = randomBytes(16).toString('hex'), again = patient(ask, signal, waits), hash = createHash('sha256')
+  let target, done = 0
+  try {
+    target = (await ask({ action: 'put-begin', path, id, name, size, overwrite }).catch(error => { throw tooOld(error) })).path
+    await pieces(size, signal, async (offset, length) => {
+      const piece = Buffer.alloc(length)
+      for (let at = 0; at < length;) {
+        const { bytesRead } = await handle.read(piece, at, length - at, offset + at)
+        if (!bytesRead) throw new Error(`${local} became shorter while it was read`)
+        at += bytesRead
+      }
+      hash.update(piece)
+      return piece
+    }, async (offset, length, piece) => {
+      await again({ action: 'put', path: target, id, offset, size, data: piece.toString('base64') })
+      onProgress(done += length, size)
+    })
+    signal?.throwIfAborted()
+    const sha256 = hash.digest('hex')
+    await again({ action: 'put-end', path: target, id, size, sha256, overwrite })
+    return { from: resolve(local), to: target, bytes: size, sha256, ms: Date.now() - started }
+  } catch (error) {
+    if (!target) throw error
+    // Not waited for long: that computer drops by itself what nobody goes on with.
+    const dropped = await Promise.race([ask({ action: 'put-drop', path: target, id }).then(() => true, () => false), new Promise(resolve => setTimeout(resolve, 3_000, false))])
+    throw stopped(error, done, size, dropped ? undefined : `${target} was not made, but that computer could not be told to remove what it has so far, a hidden file beside it that ends in .linxiq-part`)
+  } finally { await handle.close() }
+}
+
+/** The other way: options and result as for sendFile. */
+export async function fetchFile({ ask, path, local, overwrite = false, check, signal, onProgress = () => {}, waits = WAITS }) {
+  const started = Date.now(), id = randomBytes(16).toString('hex'), again = patient(ask, signal, waits)
+  const there = await ask({ action: 'sha256', path }).catch(error => { throw tooOld(error) })
+  const name = String(there.path).split(/[\\/]/).pop()
+  const { file, part, handle } = await destination(local, name, { id, overwrite, check })
+  let done = 0, open = true
+  const close = async () => { if (open) { open = false; await handle.close() } }
+  try {
+    await pieces(there.bytes, signal, async () => {}, async (offset, length) => {
+      const piece = Buffer.from((await again({ action: 'get', path: there.path, offset, length, size: there.bytes })).data, 'base64')
+      if (piece.length !== length) throw new Error(`${there.path} changed there while it was read`)
+      for (let at = 0; at < length;) at += (await handle.write(piece, at, length - at, offset + at)).bytesWritten
+      onProgress(done += length, there.bytes)
+    })
+    signal?.throwIfAborted()
+    await close()
+    if (await sha256Of(part) !== there.sha256) throw new Error('What arrived is not what that computer has (it changed there meanwhile, or was damaged on the way)')
+    await place(part, file, overwrite)
+    return { from: there.path, to: file, bytes: there.bytes, sha256: there.sha256, ms: Date.now() - started }
+  } catch (error) { throw stopped(error, done, there.bytes) } finally { await close(); await rm(part, { force: true }) }
+}
+
+const megabytes = bytes => bytes < 10_000 ? `${bytes} bytes` : `${(bytes / 1e6).toFixed(bytes < 1e6 ? 2 : 1)} MB`
+/** What was copied, in a line. */
+export const copiedText = ({ from, to, bytes, sha256, ms }, way) =>
+  `${way}: ${from} → ${to}, ${bytes} bytes${bytes >= 10_000 ? ` (${megabytes(bytes)})` : ''} in ${(ms / 1000).toFixed(1)} s${ms > 300 && bytes > 1e5 ? `, ${(bytes / 1e3 / ms).toFixed(1)} MB/s` : ''}. SHA-256 ${sha256}, the same on both computers.`
+
+const quoted = text => process.platform === 'win32' ? `"${text}"` : `'${String(text).replace(/'/g, `'\\''`)}'`
+/** The same copy as a command for the Agent's own shell. */
+export const copyCommand = ({ action, local, path, overwrite, device, command = 'linxiq', as }) =>
+  [command, 'files', ...(action === 'send' ? ['send', quoted(local), quoted(device), quoted(path)] : ['get', quoted(device), quoted(path), quoted(local)]), ...(as ? ['--as', as] : []), ...(overwrite ? ['--overwrite'] : [])].join(' ')

@@ -33,6 +33,7 @@ linxiq drivers                       install or repair the pinned desktop driver
 linxiq control [status | pause | resume | disconnect | switches <json>]
 linxiq view <device> [--view-only]   that computer's screen in a window (linxiq-view)
 linxiq connect / devices / tools / call / screen / mcp          the controller side
+linxiq files send <file> <device> <path there> | get <device> <file there> <path>   copy a file, checked by SHA-256
 linxiq service publish <name> --url http://127.0.0.1:<port>
 linxiq service publish <name> --command "<command>" [--cwd <dir>]   an MCP server that speaks only stdio
 linxiq service update <name> --url http://127.0.0.1:<port> [--key <service-key>]

@@ -121,13 +121,16 @@ export const imePunctuation = character => /[，。；：！？、“”‘’�
 const SYLLABLES = ['de', 'shi', 'yi', 'bu', 'le', 'zai', 'ren', 'you', 'wo', 'ta', 'zhe', 'ge', 'men', 'zhong', 'lai', 'shang', 'da', 'wei', 'he',
   'guo', 'di', 'dao', 'yao', 'jiu', 'chu', 'yu', 'ye', 'xia', 'sheng', 'hui', 'zi', 'nian', 'dui', 'xue', 'ke', 'hao', 'fa', 'qi', 'xin', 'mei']
 
-/** How a run of composed characters is typed: words of 1–4 characters, each with the letters of its syllables. */
-export function compositionPlan(run, rng = Math.random) {
+/**
+ * How a run of composed characters is typed: words of 1–4 characters, each with the letters of its syllables, or with
+ * `initials` only the first letter of each (简拼, as a quick typist writes common words: a third of the keys).
+ */
+export function compositionPlan(run, rng = Math.random, { initials = false } = {}) {
   const words = []
   for (let at = 0; at < run.length;) {
     const size = Math.min(run.length - at, 1 + Math.floor(rng() * 4))
     const text = run.slice(at, at + size)
-    words.push({ text, letters: [...text].map(() => SYLLABLES[Math.floor(rng() * SYLLABLES.length)]).join('') })
+    words.push({ text, letters: [...text].map(() => SYLLABLES[Math.floor(rng() * SYLLABLES.length)]).map(syllable => initials ? syllable[0] : syllable).join('') })
     at += size
   }
   return words
@@ -147,13 +150,15 @@ export function wheelSteps(amount, rng = Math.random) {
 
 /**
  * The pace for a page when the call names none: fast on this computer and the local network (a page you made, a
- * router, an internal tool: nothing there watches for bots), human anywhere else.
+ * router, an internal tool: nothing there watches for bots) and on linxiq's own addresses (the account's services are
+ * apps of its own computers), human anywhere else.
  */
 export function paceFor(url) {
   let host
   try { host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '') } catch { return 'human' }
   if (!host) return 'fast'
   if (host === 'localhost' || /\.(localhost|local|test|internal|lan|home\.arpa)$/.test(host) || host === '::1' || host === '0.0.0.0') return 'fast'
+  if (/(^|\.)linxiq\.(com|cn)$/.test(host)) return 'fast'
   const ip = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host)
   if (ip) {
     const [a, b] = [Number(ip[1]), Number(ip[2])]

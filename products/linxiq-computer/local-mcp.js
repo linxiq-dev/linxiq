@@ -15,7 +15,7 @@
  */
 import { createInterface } from 'node:readline'
 import { readFileSync, writeFileSync, renameSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { MCP_PROTOCOL_VERSION } from './mcp.js'
 import { callAgentTool, describeAgentTool } from './agent-decision.js'
@@ -36,8 +36,15 @@ import { checkLibraryFlow, flowReplayMs, flowStats, suggestFlows } from './flows
 import { importPlaywrightFlow } from './flow-import.js'
 import { exportFlow } from './flow-export.js'
 import { hostStartsFlowBrowser, withFlowStartupTime } from './browser-target.js'
+import { newRequestId } from './link-lost.js'
+import { whereToTurnOnAt } from './where-to.js'
+import { COPY_ACTIONS, copiedText, copyCommand, fetchFile, onlyIn, sendFile, withCopies } from './file-copy.js'
+import { fileURLToPath } from 'node:url'
 
 const DISCOVERY_TTL_MS = 30_000
+const ROOTS_WAIT_MS = 5_000
+/** Progress of a copy is told to the Agent's app no more often than this. */
+const PROGRESS_MS = 500
 /** What one link_files read or write request takes (computer/operations.js on the computer). */
 const FILE_PIECE_BYTES = 1_048_576
 /** The bytes a write's data makes: base64 decoded without decoding it, utf8 as it is. */
@@ -133,7 +140,7 @@ const SSH_TOOL = { name: SSH,
     required: ['action'], additionalProperties: false } }
 const BROWSER_PROFILES = `${PREFIX}browser_profiles`
 const BROWSER_PROFILES_TOOL = { name: BROWSER_PROFILES,
-  description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Each has its own sign-ins (for example a second account of a site) and each Agent works in a window of its own there. list shows them; create makes a new one, named for what it is for (it is not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it. The first sign-in is the person\'s: use link_browser handoff, never ask for a password. Only the person removes an Agent browser (linxiq tray, 浏览器管理), as its sign-ins go with it. Create one only when your user wants a browser or account apart from theirs. devtools (name) gives the Agent browser\'s DevTools address on the computer you run on, for your own Playwright: chromium.connectOverCDP(url); it starts the browser with a debugging port on loopback (restart true when it runs without one: its windows close and open again). Playwright is fast and leaves automation traces that sites watching for bots see: use it on sites that do not watch, link_browser on the rest.',
+  description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Each has its own sign-ins (for example a second account of a site) and each Agent works in a window of its own there. list shows them; create makes a new one, named for what it is for (it is not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it. The first sign-in is the person\'s: use link_browser handoff, never ask for a password. Only the person removes an Agent browser (linxiq on that computer, 设置 → 浏览器管理), as its sign-ins go with it. Create one only when your user wants a browser or account apart from theirs. devtools (name) gives the Agent browser\'s DevTools address on the computer you run on, for your own Playwright: chromium.connectOverCDP(url); it starts the browser with a debugging port on loopback (restart true when it runs without one: its windows close and open again). Playwright is fast and leaves automation traces that sites watching for bots see: use it on sites that do not watch, link_browser on the rest.',
   inputSchema: { type: 'object', properties: {
     device: { type: 'string', description: 'The computer (a name from link_devices)' },
     action: { type: 'string', enum: ['list', 'create', 'devtools'] },
@@ -373,6 +380,22 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     sent = structuredClone(current)
     write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })
   }
+  // What this server asks of the Agent's app (only where its workspace is), by request id.
+  const answers = new Map()
+  let hasRoots = false, roots = null
+  /** The folders the Agent's app opened (MCP roots), asked once and again after it says they changed; none when it names none. */
+  function workspace() {
+    if (!hasRoots) return Promise.resolve([])
+    return roots ??= new Promise(resolve => {
+      const id = `linxiq-${randomUUID()}`, done = message => { clearTimeout(timer); answers.delete(id); resolve(message?.result?.roots) }
+      const timer = setTimeout(done, ROOTS_WAIT_MS)
+      answers.set(id, done)
+      write({ jsonrpc: '2.0', id, method: 'roots/list' })
+    }).then(list => {
+      if (!Array.isArray(list)) { roots = null; return [] }
+      return list.flatMap(root => { try { return [fileURLToPath(root.uri)] } catch { return [] } })
+    })
+  }
   // Tool calls in flight by the Agent's request id, for notifications/cancelled.
   const calls = new Map()
   const operators = new Map()
@@ -598,7 +621,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       ...[...catalog.tools, ...(controller.here && !catalog.tools.has('services') ? [['services', { tool: SERVICES_TOOL, devices: [] }]] : [])]
         .filter(([name]) => name !== SHOW_CARD).map(([name, entry]) => {
         const { devices } = entry
-        const tool = describeAgentTool(entry.tool, { jev: jevOn() })
+        const tool = name === 'files' ? withCopies(entry.tool) : describeAgentTool(entry.tool, { jev: jevOn() })
         const here = name === 'services' && controller.here
           ? '; or "here": the computer you run on (a cloud sandbox or Linux server without linxiq is added to the account and started the first time, up to a minute)' : ''
         return {
@@ -842,7 +865,35 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       ...(chosen ? { pace: chosen } : {}), task: `做法库：${entry.flow.name}`.slice(0, 80) }, signal, context)
   }
 
-  async function callTool(name, args = {}, signal, context) {
+  /** link_files send and fetch: a file from path to path, read and written here by this process (file-copy.js). */
+  async function copyFile(args, { target, call, signal, progress }) {
+    const { action, local, path, overwrite = false } = args
+    const fail = text => ({ content: [{ type: 'text', text }], isError: true })
+    if (typeof local !== 'string' || !isAbsolute(local) || typeof path !== 'string' || !path) return fail(`${action} takes local (a full path on this computer) and path (the file on ${target.name ?? 'that computer'})`)
+    const ask = async request => {
+      // Giving up is told there also when this call was cancelled.
+      const result = await call(request, request.action === 'put-drop' ? undefined : signal), text = result?.content?.find(item => item.type === 'text')?.text ?? ''
+      if (result?.isError) throw new Error(text || 'That computer gave no answer')
+      return JSON.parse(text)
+    }
+    let told = 0
+    const onProgress = (done, total) => {
+      if (!progress || done < total && Date.now() - told < PROGRESS_MS) return
+      told = Date.now()
+      progress({ progress: done, total, message: `${(done / 1e6).toFixed(1)} of ${(total / 1e6).toFixed(1)} MB` })
+    }
+    try {
+      const check = await onlyIn(await workspace())
+      const done = await (action === 'send' ? sendFile : fetchFile)({ ask, local, path, overwrite: overwrite === true, check, signal, onProgress })
+      return { content: [{ type: 'text', text: copiedText(done, action === 'send' ? `Copied to ${target.name}` : `Copied from ${target.name}`) }] }
+    } catch (error) {
+      if (error.code !== 'OUTSIDE_WORKSPACE') throw error
+      return fail([`Nothing was copied: ${error.message}. linxiq runs outside the sandbox you may be in, so by itself it copies only files inside the folders your app opened, and nothing hidden there.`,
+        `For any other file, run this in your own shell, where it may do just what you may (in the background for a big file):\n${copyCommand({ action, local, path, overwrite: overwrite === true, device: target.name ?? target.deviceId, command: controller.command, as: controller.agentName })}`].join('\n'))
+    }
+  }
+
+  async function callTool(name, args = {}, signal, context, progress) {
     if (name === PREVIEW && preview) {
       if (typeof args.device !== 'string' || !args.device) throw new Error('请指定要预览的电脑')
       const device = await controller.resolve(args.device)
@@ -1077,7 +1128,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       return controller.call(target.deviceId, connector, toolName, rest, { signal })
     }
     if (Boolean(target.browser) !== (entry.connector === 'browser')) throw new Error(`${target.name ?? device} does not offer ${toolName}.`)
-    // A tool the device does not offer (commands and files are off until its owner switches them on in the tray).
+    // A tool the device does not offer (commands and files are off until its owner switches them on there).
     const known = target.browser ? target : catalog.devices.find(row => row.deviceId === target.deviceId && !row.browser)
     if (toolName === SHOW_CARD && (rest.tree || rest.treePatch || rest.catalog || rest.inspect) && known?.describe && known.describe.taskUiVersion !== 1) {
       throw Error('目标设备尚未开放任务组件树，请更新客户端或使用已注册的旧卡片')
@@ -1087,7 +1138,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     const offered = known?.describe?.connectors?.flatMap(connector => connector.tools ?? [])
     if (offered?.length && !offered.includes(toolName)) {
-      const off = toolName === 'command' || toolName === 'files' ? ` (its owner has not switched ${toolName === 'command' ? 'commands' : 'files'} on in linxiq on that computer)` : ''
+      const key = { command: 'exec', files: 'files' }[toolName]
+      const off = key ? ` (its owner has not switched ${toolName === 'command' ? 'commands' : 'files'} on there${known.assistGrant || target.browser ? '' : `; your user can, on that computer: ${whereToTurnOnAt(key, known.platform)}`})` : ''
       return { content: [{ type: 'text', text: `${target.name ?? device} does not offer ${toolName}${off}. It offers: ${offered.join(', ')}.` }], isError: true }
     }
     const helping = toolName === 'computer' && rest.action === 'handoff'
@@ -1125,14 +1177,19 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       let restarted = false
       const invoke = async input => {
         if (hostStarts) input = withFlowStartupTime(input)
-        try { return await controller.call(target.deviceId, connector, toolName, input, { signal, meta }) }
+        // One ID through every repeat of this call, so that it runs once there whatever the link does (link-lost.js).
+        try { return await controller.call(target.deviceId, connector, toolName, input, { signal, meta, requestId: newRequestId() }) }
         catch (error) {
           const gone = error?.code === 'BROWSER_NOT_CONNECTED' || /No browser \S+ is connected to this computer/.test(String(error?.message))
           if (!gone || !startHere || restarted) throw error
           restarted = true
           await start()
-          return controller.call(target.deviceId, connector, toolName, input, { signal, meta })
+          return controller.call(target.deviceId, connector, toolName, input, { signal, meta, requestId: newRequestId() })
         }
+      }
+      if (toolName === 'files' && COPY_ACTIONS.has(rest.action)) {
+        const call = (request, signal) => controller.call(target.deviceId, connector, toolName, request, { signal, meta, requestId: newRequestId() })
+        return await copyFile(rest, { target, call, signal, progress })
       }
       // Notify the master before waiting: the person there may answer this very call.
       const waitForTask = toolName === SHOW_CARD && (rest.tree !== undefined || rest.treePatch !== undefined) && rest.wait > 0
@@ -1285,13 +1342,16 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
 
   async function handle(message) {
     const { id, method, params = {} } = message
+    if (method === undefined) { answers.get(id)?.(message); return }
     if (id === undefined) {
+      if (method === 'notifications/roots/list_changed') roots = null
       if (method === 'notifications/cancelled') calls.get(params?.requestId)?.abort(new Error(String(params?.reason ?? 'Cancelled by the Agent')))
       return
     }
     try {
       if (method === 'initialize') {
         void discover().catch(() => {})
+        hasRoots = !!params?.capabilities?.roots
         if (params?.clientInfo?.name) ({ name: agentId, label: assistant } = agentFromClient(params.clientInfo))
         clientConversation = conversationInfo(params._meta?.['linxiq.com/conversation'])
         // Jev may come on now (a key the service accepts, agent-jev.js): the tools then offer intent and goals.
@@ -1318,7 +1378,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       if (method === 'tools/call') {
         const cancel = new AbortController()
         calls.set(id, cancel)
-        try { return write({ jsonrpc: '2.0', id, result: await callTool(params.name, params.arguments ?? {}, cancel.signal, params._meta?.['linxiq.com/conversation']) }) }
+        const token = params._meta?.progressToken
+        const progress = token === undefined ? undefined : state => write({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, ...state } })
+        try { return write({ jsonrpc: '2.0', id, result: await callTool(params.name, params.arguments ?? {}, cancel.signal, params._meta?.['linxiq.com/conversation'], progress) }) }
         catch (error) {
           const text = cancel.signal.aborted ? `Cancelled: ${cancel.signal.reason?.message ?? ''}`
             : error?.code === 'AGENT_NOT_SIGNED_IN' && controller.signInHelp ? await controller.signInHelp().catch(() => String(error.message))
