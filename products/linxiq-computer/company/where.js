@@ -93,7 +93,7 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
       }
     }
     const name = one.place.name ?? '放公司的电脑'
-    if (one.place.online === false && await online(one.place.device) !== true) throw companyError('OFFLINE', `${name} 不在线`)
+    if (one.place.online === false && await online(one.place.device) !== true) throw companyError('OFFLINE', `${name} 不在线`, { away: true })
     try { return await overLink(one.place.device, { op, company: id, as: 'window', ...params }, signal, timeoutMs) } catch (error) {
       if (signal?.aborted || ANSWERS.has(error.code)) throw error
       if (error.code === 'METHOD_NOT_FOUND') throw companyError('ELSEWHERE', `${name} 上的灵栖太旧，先更新它`)

@@ -92,7 +92,7 @@ test('外面的事开活：从有的里面挑；插件和服务的事送到公�
   assert.deepEqual((await lap.linxiq.events.turned({ ...turn, told: half.told })).told, []); assert.equal(await told(), 1, 'the other company has heard of it meanwhile, once')
   // Back again while that one is still away: whoever has heard that it is down hears this too, and only they.
   await lap.ask(other, 'routine.save', { title: '好了', when: { event: up }, task: { title: '好了', description: '告诉客户' } })
-  assert.deepEqual(await lap.linxiq.events.turned({ ...turn, state: 'up', told: half.told }), { told: [other], missed: undefined }); assert.equal(await told(), 2)
+  assert.deepEqual(await lap.linxiq.events.turned({ ...turn, state: 'up', told: half.told }), { told: [other], asked: [], missed: undefined }); assert.equal(await told(), 2)
   await lap.linxiq.events.take(given('3', '报价再来一份')); await until('信箱里有了', () => c.companies.get(id).letters.length === 1); assert.ok(!lap.file('outbox.json').includes('报价'))
   await desk.start(); await until('到了', async () => (await titles().catch(() => [])).length === 2); for (let n = 0; n < 2; n++) assert.deepEqual((await lap.linxiq.events.turned({ ...turn, told: half.told })).told, [id])
   assert.deepEqual(await titles(), ['修服务', '回客户', '回客户']); assert.equal(await told(), 2)
@@ -101,6 +101,18 @@ test('外面的事开活：从有的里面挑；插件和服务的事送到公�
   for (const caller of [{ user: USER, identity: 'a-1', agent: true, person: true }, { user: 'u-other', identity: 'x', agent: false, person: true }]) await assert.rejects(desk.linxiq.device(event, caller), { code: caller.agent ? 'NOT_ALLOWED' : 'NOT_FOUND' })
   await assert.rejects(desk.linxiq.device({ op: 'events', company: id }, { user: USER, identity: 'a-1', agent: true }), { code: 'NOT_ALLOWED' })
   await assert.rejects(lap.linxiq.events.take({ ...given('4', '报价'), company: randomUUID() }), error => error.never === true)
+})
+
+test('一家不回音，另一家听到了马上就记下；没记完就断电，恢复时把没把握的补说一遍，听过的只算一次', async t => {
+  const c = cloud(t), desk = c.computer('desk'), lap = c.computer('lap', { services: () => [{ id: 'svc-1', name: '试玩版' }] }); await desk.start(); await lap.start()
+  const slow = await opened(c, desk), quick = await opened(c, lap); await lap.call('home.companies')
+  const { items } = await lap.call('home.events', { company: quick }); for (const [n, title] of ['修服务', '好了'].entries()) await lap.ask(quick, 'routine.save', { title, when: { event: items[n] }, task: { title, description: '看看' } })
+  const turn = { id: 'svc-1', name: '试玩版', state: 'down', since: 5, at: 5 }, noted = [], titles = async () => (await lap.ask(quick, 'task.list')).tasks.map(one => one.title).sort()
+  desk.hung = true; void lap.linxiq.events.turned(turn, { asking: all => noted.push(all.toSorted()), heard: one => noted.push(one) })
+  await until('记下了', () => noted.length === 2, 3000); assert.deepEqual(noted, [[slow, quick].sort(), quick])
+  // What was noted is all that is left after a power cut just before the second note; the service is back when linxiq is.
+  desk.hung = false; assert.deepEqual((await lap.linxiq.events.turned({ ...turn, state: 'up', at: 9, asked: noted[0] })).told.toSorted(), [slow, quick].sort())
+  assert.deepEqual(await titles(), ['修服务', '好了'])
 })
 
 test('同事的公司里，选不到这台电脑的服务：那家听不到它们', async t => {

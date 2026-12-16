@@ -41,15 +41,20 @@ export function createCompanyEvents({ computer, companies, find, nameOf, send, t
     },
     /**
      * A service of this computer turned (services.js onTurn). For the person's own companies: it is their computer. `told`:
-     * those that have heard that it went down; only they are to hear that it is back. → { told, missed? }: who has heard of
-     * this now, and why somebody has not: that one is for the next time. Nothing is left at the Server for it, which would
-     * tell the person that mail waits for a company that may not care.
+     * those that have heard that it went down; only they are to hear that it is back. `asked`: those that may have heard it
+     * (the answer got lost, linxiq ended meanwhile): they hear first that it went down, which counts once, however often it
+     * is said. → { told, asked, missed? }: who has heard of this now, who may have, and why somebody has not: that one is for
+     * the next time. `heard` gets each as it has heard: another company may take half a minute not to answer. Nothing is left
+     * at the Server for it, which would tell the person that mail waits for a company that may not care.
      */
-    async turned({ id, name, state, since, at, error, target, told = [] }) {
-      const text = `${computer()} 上的服务「${name}」${SERVICE[state]}${error ? `：${error}` : ''}${target ? `。地址 ${target}` : ''}`
-      const due = (await companies()).filter(one => one.mine && told.includes(one.id) === (state === 'up')), event = { source: 'service', name: state, of: id, id: digest(['service', id, state, since]), at, text }
-      const all = await Promise.allSettled(due.map(one => tell(one.id, event).catch(error => { if (!NEVER.includes(error.code)) throw error })))
-      return { told: due.filter((_, n) => all[n].status === 'fulfilled').map(one => one.id), missed: all.find(one => one.status === 'rejected')?.reason }
+    async turned({ id, name, state, since, at, error, target, told = [], asked = [] }, { asking = () => {}, heard = () => {} } = {}) {
+      const back = state === 'up', text = state => `${computer()} 上的服务「${name}」${SERVICE[state]}${error ? `：${error}` : ''}${target ? `。地址 ${target}` : ''}`
+      const say = (one, state, at) => tell(one, { source: 'service', name: state, of: id, id: digest(['service', id, state, since]), at, text: text(state) }).catch(error => { if (!NEVER.includes(error.code)) throw error })
+      const due = (await companies()).filter(one => one.mine && (told.includes(one.id) || back && asked.includes(one.id)) === back).map(one => one.id)
+      if (due.length) asking(due)
+      const all = await Promise.allSettled(due.map(async one => { if (back && !told.includes(one)) await say(one, 'down', since); await say(one, state, at); heard(one) }))
+      const missed = due.map((one, n) => ({ one, error: all[n].reason })).filter(({ error }) => error)
+      return { told: due.filter((_, n) => all[n].status === 'fulfilled'), asked: missed.filter(({ error }) => !error.details?.away).map(({ one }) => one), missed: missed[0]?.error }
     },
     /** What there is on this computer to begin something with, for this company, and how to get more. */
     async offers(company) {

@@ -93,9 +93,10 @@ export function createServices({ home, server, account, token, log = () => {}, f
   transport = () => process.env.LINXIQ_SERVICE_TRANSPORT || 'auto', timing = {}, stdio = createStdioService,
   /** Each visitor's request let in: the service's name and who called (the Worker's assertion), for the activity. */
   onCall = () => {},
-  /** A service went down (two looks in a row) or is back: { id, name, target?, state, since, at, error?, told }; `since`: when
-   *  it went down, `told`: who has heard that. → { told, missed? }: who has heard this now, and why somebody has not; then
-   *  it is said again with the next look. */
+  /** A service went down (two looks in a row) or is back: { id, name, target?, state, since, at, error?, told, asked }; `since`:
+   *  when it went down, `told`: who has heard that, `asked`: who may have. → { told, asked?, missed? }: who has heard this now,
+   *  who may have, and why somebody has not; then it is said again with the next look. The second argument takes the same as it
+   *  happens, { asking(all), heard(one) }: linxiq may end before everybody has answered. */
   onTurn = async () => ({ told: [] }),
   /** Why there is no Server to ask now (not signed in, signed out there, still connecting), in the person's words. */
   notReady = () => '这台电脑还没有登录灵栖账号' }) {
@@ -324,8 +325,8 @@ export function createServices({ home, server, account, token, log = () => {}, f
   }
   /**
    * One look may come while an app starts again; after the second it is down. Kept with the service, so that a restart of
-   * linxiq tells it neither twice nor not at all: `down` { since, told, all?, over? }, who has heard of it, whether that is
-   * everybody, when it was over. Who has heard that it is down hears that it is back, also while others cannot be reached.
+   * linxiq tells it neither twice nor not at all: `down` { since, told, asked?, all?, over? }, who has heard of it, who may
+   * have, whether that is everybody, when it was over. Who has heard that it is down hears that it is back, also while others cannot be reached.
    */
   async function turn(item, result) {
     if (!result || !item.id || remote.get(item.key)?.paused) return
@@ -337,10 +338,14 @@ export function createServices({ home, server, account, token, log = () => {}, f
     try {
       // Before it is told: after a restart it is still the same turn.
       if (result.ok ? !item.down.over : !item.down || item.down.over) { item.down = result.ok ? { ...item.down, over: Date.now() } : { since: quiet.at, told: [] }; save() }
-      const { down } = item, { told, missed } = await onTurn({ id: item.id, name: item.name, state: result.ok ? 'up' : 'down', since: down.since, at: down.over ?? down.since, told: down.told, ...(item.command ? {} : { target: item.target }), ...(result.ok ? {} : { error: result.error }) })
+      const { down } = item, kept = change => { if (here()) { Object.assign(down, change); save() } }, without = (all, gone) => (all ?? []).filter(id => !gone.includes(id))
+      const { told, asked = [], missed } = await onTurn({ id: item.id, name: item.name, state: result.ok ? 'up' : 'down', since: down.since, at: down.over ?? down.since, told: down.told, asked: down.asked ?? [], ...(item.command ? {} : { target: item.target }), ...(result.ok ? {} : { error: result.error }) },
+        // Back: who has heard that is done with. Down: who is being told may have heard it from now on.
+        result.ok ? { heard: id => kept({ told: without(down.told, [id]), asked: without(down.asked, [id]) }) }
+          : { asking: all => kept({ asked: [...new Set([...down.asked ?? [], ...all])] }), heard: id => kept({ told: [...new Set([...down.told, id])], asked: without(down.asked, [id]) }) })
       if (!here()) return
-      if (!result.ok) Object.assign(down, { told: [...down.told, ...told], ...(missed ? {} : { all: true }) })
-      else if (missed) down.told = down.told.filter(id => !told.includes(id))
+      if (!result.ok) Object.assign(down, { told: [...new Set([...down.told, ...told])], asked, ...(missed ? {} : { all: true }) })
+      else if (missed) Object.assign(down, { told: without(down.told, told), asked: without(down.asked, told) })
       else delete item.down
       save()
       if (missed) throw missed

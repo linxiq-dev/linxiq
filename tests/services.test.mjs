@@ -470,10 +470,10 @@ test('服务掉线和恢复各说一次：连着两次没回答才算；没说�
     if (pathname.endsWith('/device')) { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: [item] }) }
     return Response.json({ status: 'ok' })
   }
-  let app, fails = 1, away = false
+  let app, fails = 1, away = false, cut = false
   const up = async port => { app = createServer((_req, res) => res.end('ok')).listen(port, '127.0.0.1'); await once(app, 'listening'); return app.address().port }, down = () => new Promise(resolve => { app.close(resolve); app.closeAllConnections() })
   const begin = () => createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch, timing: { beat: 40 },
-    onTurn: async turn => { turns.push(turn); if (fails-- > 0) throw new Error('not now'); return { told: ['one'], ...(away ? { missed: new Error('two is away') } : {}) } } })
+    onTurn: async (turn, note) => { turns.push(turn); if (cut) { note.asking(['one', 'two']); note.heard('one'); return new Promise(() => {}) } if (fails-- > 0) throw new Error('not now'); return { told: ['one'], ...(away ? { missed: new Error('two is away') } : {}) } } })
   const until = async (what, find) => { for (let i = 0; i < 300; i++) { if (find()) return; await new Promise(resolve => setTimeout(resolve, 20)) } assert.fail(what) }
   let services = begin()
   t.after(async () => { services.close(); app?.close(); delete process.env.LINXIQ_CLOUDFLARED; await rm(home, { recursive: true, force: true }) })
@@ -489,4 +489,8 @@ test('服务掉线和恢复各说一次：连着两次没回答才算；没说�
   away = true; await down(); await until('掉线说了一半', () => turns.length >= 6); const { since } = turns[4]; assert.ok(since > turns[0].since)
   services.close(); services = begin(); services.start(); await until('重启后还是同一次', () => turns.at(-1).since === since && turns.length >= 8); assert.deepEqual(turns.at(-1).told.slice(0, 1), ['one'])
   const before = turns.length; await up(port); await until('恢复说了', () => turns.at(-1).state === 'up'); assert.ok(turns.length > before); assert.deepEqual([turns.at(-1).since, turns.at(-1).told[0]], [since, 'one'])
+  // Its computer loses power while it is being told: one has heard it, of the other nobody knows.
+  away = false; const last = turns.length; await until('都听到恢复了', () => turns.length > last || !services.list); await new Promise(resolve => setTimeout(resolve, 100))
+  cut = true; await down(); await until('正在说', () => turns.at(-1).state === 'down'); services.close(); cut = false; await up(port); services = begin(); services.start()
+  await until('恢复了', () => turns.at(-1).state === 'up'); assert.deepEqual([turns.at(-1).told, turns.at(-1).asked], [['one'], ['two']])
 })

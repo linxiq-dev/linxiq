@@ -1872,7 +1872,7 @@ async function start() {
     }
   }
   // The service workbench (services.js): web services of this computer, opened from anywhere signed in to linxiq.
-  services = createServices({ onCall: (name, claims) => serviceCalls.count(name, claims), onTurn: turned => companies.events.turned(turned), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
+  services = createServices({ onCall: (name, claims) => serviceCalls.count(name, claims), onTurn: (turned, told) => companies.events.turned(turned, told), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line),
     // The tunnel's protocol, this computer's choice (HTTP/2 unless the person picks QUIC or auto).
     protocol: () => settings.services?.protocol ?? 'http2',
