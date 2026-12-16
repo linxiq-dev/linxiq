@@ -124,6 +124,15 @@ test('人在哪台电脑前就弹在哪台；都不在，便签留在最后用�
   await d.reminders.unnotify({ id: 'a' }); await d.reminders.unnotify({ id: 'never' }); assert.equal(away.texts().length, 1)
 })
 
+test('服务器说今天够了，就不再一遍遍地发；别的没发成，照旧再试', async t => {
+  const d = await desk(t); let asked = 0
+  const { notify } = createReminders({ company: { id: 'co-demo', name: '示例公司', epoch: 1, owner: 'olive' }, computers: async () => [d.here], notice: async () => { asked++; throw Object.assign(new Error('今天发得够多了'), { code: 'COMPANY_NOTICE_LIMIT' }) } })
+  const given = { id: 'a', turn: 1, user: 'birch', level: 'normal', kind: 'accept', title: '等你验收', text: '' }
+  await notify(given); assert.equal(asked, 1)
+  const gone = createReminders({ company: { id: 'co-demo', name: '示例公司', epoch: 1, owner: 'olive' }, computers: async () => [], notice: async () => { throw new Error('fetch failed') } })
+  await assert.rejects(gone.notify(given), 'tried again by the company')
+})
+
 test('公司窗口开着时，刚在窗口里办着的事不再弹一遍；过一会儿还没办才弹', async () => {
   let open = true
   const pages = screen(), notes = createNotes({ pages, doneMs: 1 }), show = createCompanyNotes({ notes, waitMs: 60, busy: () => open, request: async () => ({ cards: [] }), sign: async () => ({}), open() {} })
@@ -139,6 +148,8 @@ test('签名：只签看到的那一份，只认登记过的；钥匙封着存�
   const look = { shown: '同意招人：小例', payload: { v: 1, shown: sha256('同意招人：小例') } }
   assert.equal((await d.signer.sign(look, [signer])).signer, signer.id)
   await assert.rejects(d.signer.sign({ ...look, shown: '同意招人：小二' }, [signer]), { code: 'APPROVAL_BAD' })
+  // What another company lets this person read, to have them sign something of this one.
+  await assert.rejects(d.signer.sign({ ...look, payload: { ...look.payload, company: 'co-demo' }, company: 'co-other' }, [signer]), { code: 'APPROVAL_BAD' })
   await assert.rejects(d.signer.sign(look, []), { code: 'NO_SIGNER' }); await assert.rejects(d.signer.sign(look, [{ ...signer, state: 'asked' }]), { code: 'NO_SIGNER' })
   const kept = JSON.parse(readFileSync(file, 'utf8')); assert.equal(kept.key.via, 'test'); assert.equal(statSync(file).mode & 0o77, 0)
   const again = createSigner({ file, seal: async () => { throw new Error('made anew') }, unseal: async one => Buffer.from(one.data, 'base64'), label: () => '' })

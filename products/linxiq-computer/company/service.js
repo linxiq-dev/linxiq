@@ -18,6 +18,8 @@ const MB = 1024 * 1024
 /** The company aims at 100 MB; over this it is started again. Its heap is kept below, so that it rather cleans up than grows. */
 export const LIMIT_MB = 256
 const HEAP_MB = 160
+/** Node's young generation, which would otherwise take most of the limit while the company is busy (design.md 11). */
+const YOUNG_MB = 4
 /** It says so with every round of checks (20 s): silent for this long, it hangs. */
 const SILENT_MS = 100_000
 const AGAIN_MS = [300, 2_000, 10_000, 60_000]
@@ -25,9 +27,14 @@ const WELL_MS = 5 * 60_000
 /** How long a request waits for a program that is being started again. */
 const WAIT_MS = 15_000
 /** Opening fails the same way every time: no use in trying again. */
-const FOR_GOOD = ['BAD_KEY', 'NEWER', 'DAMAGED', 'INVALID']
+export const FOR_GOOD = ['BAD_KEY', 'NEWER', 'DAMAGED', 'INVALID', 'EMPTY']
 
 export const companyError = (code, message, details) => Object.assign(new Error(message), { code, ...(details ? { details } : {}) })
+/** `promise`, or after `ms` the error: what answers late answers nobody. */
+export function inTime(promise, ms, error) {
+  let timer
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(error), ms) })]).finally(() => clearTimeout(timer))
+}
 
 /** Beside the runtime as it is shipped (build.mjs); in a checkout, the source. */
 export function companyProgram() {
@@ -37,7 +44,7 @@ export function companyProgram() {
 
 export function startCompany({ file, key, host = {}, create, log = () => {}, program = companyProgram(), limitMb = LIMIT_MB, run = spawn, pauses = AGAIN_MS, waitMs = WAIT_MS, silentMs = SILENT_MS }) {
   const listeners = new Set(), waiting = new Set(), calls = new Map()
-  let child = null, state = 'starting', problem, closed = false, ticking = false, tries = 0, failures = 0, count = 0, heard = 0, timer, opening = create
+  let child = null, state = 'starting', problem, closed = false, ticking = false, empty = false, tries = 0, failures = 0, count = 0, heard = 0, timer, opening = create
   const secret = { key: Buffer.from(key).toString('base64url') }
 
   function settle(next, why) { state = next; problem = why; for (const done of [...waiting]) done() }
@@ -48,7 +55,7 @@ export function startCompany({ file, key, host = {}, create, log = () => {}, pro
 
   function start() {
     if (closed) return
-    const made = child = run(process.execPath, [`--max-old-space-size=${HEAP_MB}`, '--disable-warning=ExperimentalWarning', program], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, NODE_OPTIONS: '' } })
+    const made = child = run(process.execPath, [`--max-old-space-size=${HEAP_MB}`, `--max-semi-space-size=${YOUNG_MB}`, '--disable-warning=ExperimentalWarning', program], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, NODE_OPTIONS: '' } })
     const began = Date.now()
     heard = began; tries++
     made.stdin.on('error', () => {})
@@ -71,8 +78,10 @@ export function startCompany({ file, key, host = {}, create, log = () => {}, pro
       log(`公司程序停了（${how}），${pause / 1000} 秒后重新启动${last ? `：${last.trim()}` : ''}`)
       timer = setTimeout(start, pause)
     }
-    send('open', { file, ...secret, host: Object.keys(host), ...(opening ? { create: opening } : {}) }).then(async () => {
-      opening = undefined
+    send('open', { file, ...secret, host: Object.keys(host), ...(opening ? { create: opening } : {}) }).then(async ({ seq, empty: nothing }) => {
+      opening = undefined; empty = nothing
+      // What was written just before the one before this ended may not have been said: which tables, nobody knows.
+      for (const listener of listeners) listener({ seq, kinds: [] })
       settle('open')
       if (ticking) await send('tick')
     }).catch(error => {
@@ -125,7 +134,7 @@ export function startCompany({ file, key, host = {}, create, log = () => {}, pro
   start()
 
   return {
-    get state() { return state }, get problem() { return problem }, get pid() { return child?.pid }, ready,
+    get state() { return state }, /** Nothing in the file: it was never opened for good, or is to be restored. */ get empty() { return empty }, get problem() { return problem }, get pid() { return child?.pid }, ready,
     /** Under a number of its own where it has none: asked again after a restart, it is not done twice. */
     handle: ({ id = randomUUID(), ...request }) => call('handle', { id, ...request }),
     /** From now on it looks after the company, also after a restart. Whatever was left for it has been handed over before. */

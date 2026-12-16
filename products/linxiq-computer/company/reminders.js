@@ -11,6 +11,8 @@ import { noteOf } from '../notes.js'
 
 /** Somebody touched the computer within this time and it is not locked: they are there. */
 export const HERE_MS = 3 * 60_000
+/** What the Server answers where no reminder goes out, however often it is asked. */
+const ENOUGH = ['COMPANY_NOTICE_LIMIT', 'COMPANY_USER_NOT_FOUND']
 const KINDS = { question: 'ask', accept: 'accept', approval: 'approve' }
 
 /**
@@ -40,11 +42,13 @@ export function createReminders({ company, notice, computers, log = () => {} }) 
       const there = given.user === company.owner && await put(given).catch(error => { log(`便签没放上：${error.message}`); return false })
       if (there) return
       await notice({ company: company.id, epoch: company.epoch, id: `${given.id}:${given.turn}`.slice(0, 128), user: given.user, kind: KINDS[given.kind] ?? 'other', count: given.count ?? 1 })
+        // Enough for this person today, or no longer in the company: not said again every 20 seconds.
+        .catch(error => { if (!ENOUGH.includes(error.code)) throw error; log(`没有再发提醒：${error.message}`) })
     },
     async unnotify({ id }) {
       const on = shown.get(id)
       shown.delete(id)
-      for (const computer of await computers()) if (!on || on.has(computer.id)) await computer.ask({ op: 'unnote', company: company.id, id }).catch(() => {})
+      await Promise.all((await computers()).filter(one => !on || on.has(one.id)).map(one => one.ask({ op: 'unnote', company: company.id, id }).catch(() => {})))
     },
   }
 }

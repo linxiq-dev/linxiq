@@ -4,7 +4,7 @@
  * a move must not go on working. Then the letters left for it while this computer was off are handed in, and only then it
  * begins to look after itself, so that it settles accounts before it gives out new work.
  *
- *   <home>/companies/<account>/<company>/company.json    { version, id, epoch, key (sealed), label, after, users, senders }
+ *   <home>/companies/<account>/<company>/company.json    { version, id, epoch, key (sealed), label, after, users, senders, device, was }
  *                                        company.db       the core's file, its contents encrypted
  *
  * Who is who is decided here for every request. A person is whoever this computer's own window speaks for, or the window
@@ -15,7 +15,7 @@ import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 import { openLabel, sealLabel } from './keys.js'
-import { companyError, startCompany } from './service.js'
+import { companyError, FOR_GOOD, startCompany } from './service.js'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const RUN = /^([\w-]{1,60})\.([\w-]{1,100})$/
@@ -27,14 +27,15 @@ const GONE = { COMPANY_MOVED: '公司搬到别处去了，这台电脑上的是�
 /** Where the text a person signs is made. */
 const NAMING = /^(?:member\.|card\.answer)/
 const NAMES_MS = 30_000
-/** The company could not be asked at all: the letter stays and is handed in later. */
-const LATER = ['OFFLINE', 'CLOSED', 'AWAY', 'BROKEN']
+/** The company could not be asked at all: the letter stays and is handed in later. One its program breaks on is tried so often:
+ *  it must not stand before everybody else's for a week. */
+const LATER = ['OFFLINE', 'AWAY', 'BROKEN'], BROKEN_TRIES = 5
 const sleep = (ms, signal) => new Promise(resolve => { const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve() }, timer = setTimeout(done, ms); timer.unref?.(); if (signal?.aborted) done(); else signal?.addEventListener('abort', done) })
 
 /**
  * @param {{ folder: () => Promise<string | undefined> | string | undefined, keys: ReturnType<typeof import('./keys.js').createCompanyKeys>,
  *   server: (method: string, path: string, body?: object, options?: object) => Promise<any>,
- *   self: () => Promise<{ endpoint: string, privateKey: string }>,
+ *   self: () => Promise<{ device: string, endpoint: string, privateKey: string }>,
  *   letters: { companyMailKey, proveMailKey, openLetter }, knownKey?: (endpoint: string) => string | undefined, refusal?: (device: { deviceId: string, identityKey: string }) => Promise<{ code: string, message: string } | undefined>,
  *   hostOf: (company: object) => { host: object, begin?: () => unknown, close?: () => unknown, online?: Function, run?: Function, seen?: (caller: object) => void, allowTakeOver?: (identity: string) => void, names?: () => Promise<Record<string, string>> },
  *   log?: (line: string) => void, onChange?: (company: string) => void, program?: string, pause?: number }} options
@@ -68,25 +69,57 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
   function take(one, create) {
     Object.assign(one, { stop: new AbortController(), state: 'opening', seq: 0, changes: [], watchers: new Set(), name: undefined })
     all.set(one.id, one)
-    one.running = open(one, create).catch(error => { one.state = 'broken'; one.problem = { code: error.code ?? 'BROKEN', message: error.message }; log(`公司 ${one.id}：${error.message}`) }).finally(() => wake(one))
+    one.running = opening(one, create)
     return one
   }
+  /** Opened again where it failed only for now: a key the system does not give out yet, a program that did not start. */
+  async function opening(one, create) {
+    const { signal } = one.stop
+    for (let wait = pause; !signal.aborted; wait = Math.min(wait * 2, 60_000)) {
+      try { await open(one, create); return } catch (error) {
+        one.state = 'broken'; one.problem = { code: error.code ?? 'BROKEN', message: error.message }
+        log(`公司 ${one.id}：${error.message}`); wake(one)
+        await shut(one)
+        if (create || FOR_GOOD.includes(error.code)) return
+        await sleep(wait, signal)
+      }
+    }
+  }
+  /** Its program, and what it does through this computer. */
+  async function shut(one) {
+    const { service, parts } = one
+    one.service = one.parts = undefined
+    await Promise.all([service?.close(), parts?.close?.()])
+  }
   async function end(one) {
-    one.stop.abort()
+    one.stop.abort(); one.state = 'closed'; one.problem = { code: 'OFFLINE', message: '公司程序停了' }
     wake(one)
-    await one.service?.close()
-    await one.running
-    await one.service?.close()
-    await one.parts?.close?.()
+    await shut(one); await one.running; await shut(one)
   }
   const wake = one => { for (const look of [...one.watchers]) look() }
 
   /** Says where the company is, with the key letters to it are sealed to; learns who is in it. */
   async function announce(one, key) {
-    const { privateKey } = await self(), mail = letters.companyMailKey(key), { epoch } = one.record
+    const { privateKey, device } = await self(), mail = letters.companyMailKey(key), { epoch } = one.record
     const view = await server('POST', `/api/v1/companies/${one.id}/open`, { epoch, mail: { key: mail.publicKey, proof: letters.proveMailKey(privateKey, one.id, epoch, mail.publicKey) } }, { signal: one.stop.signal })
-    Object.assign(one.record, { epoch: Math.max(epoch, view.epoch), owner: view.owner, users: view.users ?? one.record.users, people: view.people })
+    const { was = [], device: before } = one.record
+    Object.assign(one.record, { epoch: Math.max(epoch, view.epoch), owner: view.owner, users: view.users ?? one.record.users, people: view.people, device,
+      ...(before && before !== device ? { was: [...was.filter(id => id !== device), before].slice(-20) } : {}) })
     save(one); one.mail = mail
+  }
+  /**
+   * Whether it is this computer's all the same: signing out ends a device for good, and signed in again the computer is
+   * another one to the Server. Nobody has moved the company since (the epoch is the one known here) and the computer it is
+   * said to be on is no longer the account's, so that was this one; the Server is told. A copy on another computer has no
+   * key that opens there.
+   */
+  async function ours(one) {
+    const [view, { device }] = await Promise.all([server('GET', `/api/v1/companies/${one.id}`), self()]), { epoch } = one.record
+    if (view.epoch === epoch && view.place.device && view.place.device !== device && !view.place.endpoint) view.epoch = (await server('POST', `/api/v1/companies/${one.id}/move`, { epoch, place: { device }, label: one.record.label })).epoch
+    // Told before, and the answer lost: from a holder to itself goes no other move.
+    else if (view.epoch !== epoch + 1 || view.place.device !== device) return false
+    one.record.epoch = view.epoch; save(one)
+    return true
   }
 
   async function open(one, create) {
@@ -94,7 +127,10 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
     one.name = openLabel(key, one.id, one.record.label)
     for (let wait = pause; !signal.aborted;) {
       try { await announce(one, key); break } catch (error) {
-        if (GONE[error.code]) { one.state = 'gone'; one.problem = { code: error.code, message: GONE[error.code] }; log(`公司 ${one.id}：${GONE[error.code]}`); return }
+        if (GONE[error.code]) try {
+          if (error.code !== 'COMPANY_NOT_FOUND' && await ours(one)) continue
+          return leave(one, error.code)
+        } catch { /* not told: asked again */ }
         // Nobody knows now whether it still belongs here: it waits for the Server.
         one.state = 'waiting'; one.problem = { code: 'OFFLINE', message: '还没连上灵栖服务器，连上就开张' }
         wake(one)
@@ -102,35 +138,40 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
       }
     }
     if (signal.aborted) return
+    const asked = async (actor, action, params = {}) => { if (!one.service) throw companyError('OFFLINE', '公司程序停了'); return one.service.handle({ actor, action, params }) }
     const parts = one.parts = await hostOf({ id: one.id, get name() { return one.name }, folder: one.folder, get epoch() { return one.record.epoch }, get owner() { return one.record.owner },
+      /** What this computer was called before it was signed out and in again: members here may still be known by it. */
+      was: one.record.was ?? [],
       /** What the host has for the company: how runs go, who is there. */
-      tell: (action, params) => one.service.handle({ actor: { kind: 'host' }, action, params }),
-      ask: (action, params = {}) => one.service.handle({ actor: { kind: 'person', user: one.record.owner }, action, params }),
+      tell: (action, params) => asked({ kind: 'host' }, action, params),
+      ask: (action, params) => asked({ kind: 'person', user: one.record.owner }, action, params),
       /** Throws for a key that is not this run's. */
-      knows: (run, key) => one.service.handle({ actor: { kind: 'run', run, key }, action: 'company.get', params: {} }) })
+      knows: (run, key) => asked({ kind: 'run', run, key }, 'company.get') })
     if (signal.aborted) return
     const service = one.service = startCompany({ file: join(one.folder, 'company.db'), key, host: parts.host, ...(create ? { create } : {}), ...(program ? { program } : {}), log: line => log(`公司“${one.name ?? one.id}”：${line}`) })
     service.on('change', ({ seq, kinds }) => {
-      one.seq = seq; one.changes.push({ seq, kinds }); if (one.changes.length > KEPT) one.changes.shift()
+      one.seq = seq
+      // Its program is a new one: in which tables the last changes were, nobody knows.
+      if (kinds.length) { one.changes.push({ seq, kinds }); if (one.changes.length > KEPT) one.changes.shift() } else one.changes = []
       wake(one); onChange(one.id)
       if (kinds.includes('company')) void rename(one, key).catch(error => log(`公司 ${one.id}：名字没有更新（${error.message}）`))
     })
     await service.ready(60_000)
-    one.seq = (await service.changes({ after: 0, limit: 1 })).seq
+    if (service.empty) throw companyError('EMPTY', '这家公司上次没有开成，里面什么也没有。删掉它，再开一次')
     one.state = 'open'; one.problem = undefined
     wake(one)
     let last
     try { last = await post(one, 0) } catch (error) { log(`公司 ${one.id}：先前的信没取到（${error.message}）`) }
     if (signal.aborted) return
+    if (last?.gone) return leave(one, last.gone)
     await service.begin()
     await parts.begin?.()
-    if (last?.gone) return leave(one, last.gone)
     one.reading = read(one)
   }
   function leave(one, code) {
     one.state = 'gone'; one.problem = { code, message: GONE[code] }
     log(`公司 ${one.id}：${GONE[code]}`); wake(one)
-    void one.service.close()
+    void shut(one)
   }
 
   async function rename(one, key) {
@@ -153,7 +194,7 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
       if (got.people !== one.record.people) { const view = await server('GET', `/api/v1/companies/${one.id}`); Object.assign(one.record, { users: view.users, people: got.people }); save(one) }
       for (const item of got.items) {
         try { await handIn(one, item) } catch (error) {
-          if (LATER.includes(error.code)) throw error
+          if (LATER.includes(error.code) && !(error.code === 'BROKEN' && (one.broke = one.broke?.seq === item.seq ? { seq: item.seq, tries: one.broke.tries + 1 } : { seq: item.seq, tries: 1 }).tries >= BROKEN_TRIES)) throw error
           // The sender asks again over its own connection and hears it there; here it is only gone.
           log(`公司 ${one.id}：一封信没有收（${error.code ?? error.message}）`)
         }
@@ -168,7 +209,8 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
     const sender = from.endpoint ?? from.user
     // A device met before is known by the key it had then, whatever the Server says now; a web page has a key for itself.
     const known = from.endpoint && (knownKey(from.endpoint) ?? one.record.senders?.[from.endpoint]), key = known ?? from.key
-    const refused = from.endpoint && await refusal({ deviceId: from.endpoint, identityKey: key })
+    // Which devices are the owner's, their vault may say; of other people's it knows nothing.
+    const refused = from.endpoint && from.user === one.record.owner && await refusal({ deviceId: from.endpoint, identityKey: key })
     if (refused) throw companyError(refused.code, refused.message)
     const { body } = letters.openLetter({ company: one.id, id, expires }, sealed, one.mail, { from: sender, key })
     if (from.endpoint && !known) { one.record.senders = { ...one.record.senders, [from.endpoint]: from.key }; save(one) }
@@ -213,20 +255,20 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
   const here = one => { if (one.state !== 'open') throw companyError('OFFLINE', one.problem?.message ?? '公司正在开张，马上就好') }
   /** The computers by their names, for what a person is about to read and sign. */
   async function name(one) {
-    const { pid } = one.service
+    const { service, service: { pid } } = one
     if (!one.parts.names || one.named?.pid === pid && Date.now() - one.named.at < NAMES_MS) return
     const names = await one.parts.names().catch(error => { log(`公司 ${one.id}：电脑的名字没拿到（${error.message}）`) })
     if (!names) return
-    await one.service.handle({ actor: { kind: 'host' }, action: 'names', params: { names } })
+    await service.handle({ actor: { kind: 'host' }, action: 'names', params: { names } })
     one.named = { pid, at: Date.now() }
   }
   async function request(one, { id, action, params = {}, approval, run, as }, caller) {
     here(one)
-    const actor = actorOf(one, { run, as }, caller)
+    const actor = actorOf(one, { run, as }, caller), { service } = one
     if (caller.agent) one.parts.seen?.(caller)
     if (NAMING.test(action)) await name(one)
-    try { return await one.service.handle({ actor, action, params, ...(id ? { id } : {}), ...(approval ? { approval } : {}) }) }
-    catch (error) { if (error.code === 'CLOSED' && one.state !== 'open') throw companyError('OFFLINE', '公司程序停了'); throw error }
+    try { return await service.handle({ actor, action, params, ...(id ? { id } : {}), ...(approval ? { approval } : {}) }) }
+    catch (error) { if (error.code === 'CLOSED' && one.state !== 'open') here(one); throw error }
   }
   async function watch(one, { after = 0, waitMs = 0 }, caller, signal) {
     here(one)
@@ -244,7 +286,7 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
   return {
     sync,
     list: caller => [...all.values()].filter(one => one.record.users?.some(({ user }) => user === caller.user)).map(one => ({ id: one.id, name: one.name, state: one.state, ...(one.problem ? { problem: one.problem.message } : {}) })),
-    has: id => all.has(id),
+    has: id => all.has(id), /** Open here now. */ runs: id => all.get(id)?.state === 'open',
     /** One operation of link.company for a company here; `caller`: { user, name, identity, agent, person } as linxiq found out. */
     async call({ op, company, ...params }, caller, signal) {
       const one = find(company, caller)
@@ -274,17 +316,17 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
     begin: ({ id, key, name, create }) => serial(async () => {
       if (!UUID.test(id)) throw companyError('INVALID', '公司编号不对')
       if (!at) throw companyError('OFFLINE', '这台电脑还没有登录灵栖')
-      const known = all.get(id)
-      if (known) return known
+      if (all.has(id)) return { one: all.get(id) }
       const path = join(at, id)
       const one = { id, folder: path, record: { version: 1, id, epoch: 1, key: await keys.seal(key), label: sealLabel(key, id, name), users: [{ user: create.owner.user }], owner: create.owner.user, after: 0 } }
       save(one)
-      return take(one, create)
-    }).then(async one => {
-      await Promise.race([one.running, sleep(30_000)])
+      return { one: take(one, create), made: true }
+    }).then(async ({ one, made }) => {
+      const late = AbortSignal.timeout(30_000)
+      while ((one.state === 'opening' || made && one.state === 'waiting') && !late.aborted) await sleep(50, late)
       if (one.state === 'open') return { id, name: one.name }
-      // Nothing of it stays behind: whoever opened it tries again.
-      await serial(async () => { all.delete(id); await end(one); rmSync(one.folder, { recursive: true, force: true }) })
+      // Nothing of one that has just been made stays behind: whoever opened it tries again. One that was here before is left alone.
+      if (made) await serial(async () => { all.delete(id); await end(one); rmSync(one.folder, { recursive: true, force: true }) })
       throw companyError(one.problem?.code ?? 'OFFLINE', one.problem?.message ?? '公司没有开起来，请再试一次')
     }),
     /** Away with it, its file and its key here: only once its owner has said so. */

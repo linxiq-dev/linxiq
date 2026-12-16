@@ -1,6 +1,8 @@
 // The company's program on this computer (company/service.js, program.mjs): real processes and a real file, ended in every way.
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { once } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -47,6 +49,18 @@ test('what the company asks of its host, and what the host answers; changes are 
   await assert.rejects(ask(company, 'task.update', { task: 'LX-9', version: 1 }), error => typeof error.code === 'string' && /[一-鿿]/.test(error.message))
 })
 
+test('killed after it wrote and before it said so: whoever watches hears that something changed', async t => {
+  const { start, file, key } = setUp(t), company = start({ create }), changes = []
+  await company.ready(); await company.begin()
+  const { pid } = company; process.kill(pid, 'SIGKILL')
+  // What the old one had written last, unknown to everybody.
+  const { createCompany } = await import('../core/sdk/company/company.js')
+  for (;;) { try { const core = await createCompany({ file, key }); await core.handle({ actor: OWNER, action: 'task.create', params: { title: '没说出来的', description: '做' } }); await core.close(); break } catch (error) { if (error.code !== 'BUSY') throw error; await pause(5) } }
+  company.on('change', change => changes.push(change))
+  await until(() => changes.length, 'told after the restart'); const { seq } = await company.changes({ limit: 1 })
+  assert.deepEqual(changes.at(-1), { seq, kinds: [] }); assert.ok(seq > 1)
+})
+
 test('a program that grows over its limit, or no longer answers, is started again', async t => {
   const { start, logs } = setUp(t), small = start({ create, limitMb: 1 })
   await small.ready(); const first = small.pid
@@ -80,7 +94,6 @@ test('closed: the program ends, and so does one whose linxiq went away', async t
   await company.ready(); const { pid } = company
   await company.close()
   assert.throws(() => process.kill(pid, 0)); await assert.rejects(ask(company, 'company.get'), { code: 'CLOSED' })
-  const { spawn } = await import('node:child_process'), { once } = await import('node:events')
   const parent = spawn(process.execPath, ['--input-type=module', '-e', `import { startCompany } from ${JSON.stringify(new URL('../products/linxiq-computer/company/service.js', import.meta.url).href)}
 const company = startCompany({ file: process.argv[1], key: Buffer.from(process.argv[2], 'hex') }); await company.ready(); console.log(company.pid); setInterval(() => {}, 1000)`, file, key.toString('hex')], { stdio: ['ignore', 'pipe', 'inherit'] })
   const child = Number(String((await once(parent.stdout, 'data'))[0]).trim())

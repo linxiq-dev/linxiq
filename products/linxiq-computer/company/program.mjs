@@ -33,7 +33,7 @@ const calls = {
     company = await createCompany({ file, key: Buffer.from(key, 'base64url'), ...(create ? { create } : {}), log: line => write({ log: line }),
       host: Object.fromEntries(host.map(name => [name, params => ask(name, params)])) })
     company.on('change', change => write({ change }))
-    return { id: company.id, empty: company.empty }
+    return { id: company.id, empty: company.empty, seq: (await company.changes({ limit: 1 })).seq }
   },
   handle: request => company.handle(request),
   tick: round,
