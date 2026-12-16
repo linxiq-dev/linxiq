@@ -1,0 +1,163 @@
+/** Members on computers (company/employees.js), with a real company core, a real keeper and an Agent the test plays. */
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { hostContract } from '../core/sdk/company/tests/host-contract.mjs'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createEmployees } from '../products/linxiq-computer/company/employees.js'
+import { block, DONE, openCompany, pause, until } from './company-bench.mjs'
+import { playedAgent } from './played-agent.mjs'
+
+const posix = { skip: process.platform === 'win32' && 'the Agent is reached over a socket file' }
+const lost = () => Object.assign(new Error('connection lost: that computer gives no answer'), { code: 'CONNECTION_LOST' })
+const TIMES = { wait: 300, retry: 30, retryMost: 200, lookWaiting: 100, look: 100, adopt: 50 }
+
+/** linxiq on the company's computer, and one computer with the Agent on it. */
+async function bench(t, options = {}) {
+  const played = await playedAgent(options.keeper)
+  let handle, there = true, breaking = new AbortController(), number = 0
+  const presence = [], asked = []
+  async function ask(device, params, signal) {
+    if (options.before) await options.before(params)
+    if (!there) throw lost()
+    asked.push(params)
+    const cut = breaking.signal
+    return Promise.race([played.keeper.handle(params.action, params, signal), new Promise((_, reject) => cut.addEventListener('abort', () => reject(lost()), { once: true }))])
+  }
+  const host = () => {
+    const employees = createEmployees({ file: join(played.dir, 'employees.json'), ask, company: () => '示例公司', times: { ...TIMES, ...options.times }, log: () => {},
+      computers: async () => [{ id: 'demo-pc', name: 'LAB-PC', online: there }], presence: given => { presence.push(given); void handle?.({ action: 'presence', params: given }).catch(() => {}) },
+      report: ({ run, update }) => handle({ action: 'run.update', params: { run, ...update }, id: `n${++number}` }) })
+    employees.start()
+    employees.verify = async ({ approval: { sig, payload, signer }, signers }) => ({ ok: sig === JSON.stringify(payload) && signers.some(one => one.id === signer), user: 'olive', signer })
+    return employees
+  }
+  const it = { played, presence, asked, host: host(), reach: { by: 'computer', device: 'demo-pc', agent: 'demo', cwd: played.cwd, access: 'edit' }, connect(given) { handle = given }, agent: played.agent, forget: played.forget,
+    user: 'olive', signer: { kind: 'device', publicKey: 'demo' }, sign: payload => ({ sig: JSON.stringify(payload) }), cut() { there = false; breaking.abort() }, mend() { there = true; breaking = new AbortController() }, async restart() { await it.host.close(); return it.host = host() }, async close() { await it.host.close(); await played.close() } }
+  return it
+}
+
+if (!posix.skip) hostContract('这台电脑上的灵栖：员工', t => bench(t))
+
+/** The same with a company of ours, for what the contract does not ask. */
+async function working(t, options) {
+  const b = await bench(t, options)
+  const c = await openCompany(t, Object.fromEntries(['runStart', 'runStop', 'runAnswer', 'memberTry'].map(name => [name, given => b.host[name](given)])))
+  b.connect(({ action, params }) => c.tell(action, params))
+  // Before the company's own end, which the employees still write to.
+  t.after(() => b.close())
+  return { ...b, b, c, states: () => c.reports.map(one => one.state) }
+}
+
+test('答复丢在半路：开始的那一下送到了没有说不清，就一直认这一次，不做第二遍', posix, async t => {
+  let times = 0, drop = true
+  const { b, c } = await working(t), { handle } = b.played.keeper
+  b.agent(async () => { times++; await pause(50); return block(DONE) })
+  // The computer takes the start, and the link breaks before its answer is here.
+  b.played.keeper.handle = async (action, params, signal) => { const answer = await handle(action, params, signal); if (action === 'start' && drop) { drop = false; b.cut(); throw lost() } return answer }
+  await c.hire('小例', b.reach); await c.give('小例')
+  await until('说叫不到', () => c.reports.some(one => one.state === 'away'))
+  assert.equal(c.reports[0].state, 'accepted', 'it may be at it: nobody else gets the task meanwhile')
+  b.mend(); await c.reach('LX-1', 'accepting'); assert.equal(times, 1); assert.equal((await c.task('LX-1')).runs.length, 1)
+})
+
+test('派活的那一下灵栖重启了：起来以后找回那一次，接着等', posix, async t => {
+  let times = 0, finish; const waiting = new Promise(done => { finish = done })
+  const { b, c } = await working(t), { handle } = b.played.keeper
+  b.agent(async () => { times++; await waiting; return block(DONE) })
+  let reached; const started = new Promise(done => { reached = done })
+  b.played.keeper.handle = async (action, params, signal) => { const answer = await handle(action, params, signal); if (action === 'start') { reached(); await new Promise(() => {}) } return answer }
+  await c.hire('小例', b.reach); await c.give('小例'); await started
+  b.played.keeper.handle = handle
+  await b.restart(); await c.reach('LX-1', 'working'); finish(); await c.reach('LX-1', 'accepting')
+  assert.equal(times, 1); assert.equal((await c.task('LX-1')).runs.length, 1); assert.equal(typeof JSON.parse(c.reports.at(-1).session)[2], 'string', 'it can be gone on with')
+})
+
+test('那台电脑重启：做到一半的说清是断了，再来一次接着原来的对话', posix, async t => {
+  const { b, c } = await working(t), got = []
+  b.agent(async ({ session, prompt, say }) => { got.push({ session, prompt }); if (got.length === 1) { say('改到一半'); await new Promise(() => {}) } return block(DONE) })
+  await c.hire('小例', b.reach); await c.give('小例'); await until('开工', () => got.length)
+  await pause(400); b.cut(); await b.played.again(); b.mend()
+  await c.reach('LX-1', 'accepting')
+  assert.equal(got.length, 2); assert.ok(got[1].session, 'the same conversation'); assert.match(got[1].prompt, /没有收到能用的结果/)
+  assert.ok(c.reports.some(one => one.state === 'ended' && one.stop !== 'end' && one.why))
+})
+
+test('电脑重启以后，同一次派活再送来，不会再开一个', posix, async t => {
+  const played = await playedAgent(); t.after(() => played.close())
+  let times = 0; played.agent(async () => { times++; return 'ok' })
+  const params = { agent: 'demo', cwd: played.cwd, task: 'a', requestId: 'r1.1.start' }, first = await played.keeper.handle('start', params)
+  await until('做完', async () => (await played.keeper.handle('wait', { session: first.session.id })).session.last)
+  await played.keeper.handle('send', { session: first.session.id, text: 'b', requestId: 'r2.1.send' }); await until('又做完', () => times === 2)
+  await played.again()
+  const again = await played.keeper.handle('start', params); assert.equal(again.session.id, first.session.id); assert.equal(again.turn, 1)
+  const sent = await played.keeper.handle('send', { session: first.session.id, text: 'b', requestId: 'r2.1.send' }); assert.deepEqual([sent.delivered, sent.turn], ['started', 2])
+  await pause(200); assert.equal(times, 2); assert.equal((await played.keeper.handle('sessions')).sessions.length, 1)
+})
+
+test('没人登录：说明等登录，登录以后马上送过去', posix, async t => {
+  let person = true
+  const { b, c, presence } = await working(t, { before: async () => { if (!person) throw Object.assign(new Error('nobody'), { code: 'NO_PERSON' }) } })
+  b.agent(async () => block(DONE)); await c.hire('小例', b.reach)
+  person = false; await c.give('小例')
+  const away = await until('说没人登录', () => c.reports.find(one => one.state === 'away'))
+  assert.equal(away.waits, 'login'); assert.match(away.why, /没有人登录/); assert.equal((await c.member('小例')).trouble, '等这台电脑登录')
+  assert.ok(!presence.some(one => one.state === 'offline'), 'the computer itself is on')
+  const from = Date.now(); person = true; await c.reach('LX-1', 'accepting'); assert.ok(Date.now() - from < 5000, 'not only at the company\'s next try')
+})
+
+test('改了权限：原来的对话接着聊，用新的权限；换了文件夹也一样说得清', posix, async t => {
+  const { b, c } = await working(t), got = []
+  b.agent(async ({ session }) => { got.push(session); return block(DONE) })
+  const id = await c.hire('小例', b.reach); await c.give('小例'); await c.reach('LX-1', 'accepting')
+  await c.signed('member.update', { member: id, reach: { ...b.reach, access: 'read' }, version: (await c.member('小例')).version })
+  await until('又到岗', async () => { await c.core.tick(); return (await c.member('小例')).state === 'active' })
+  await c.signed('task.accept', { task: 'LX-1', ok: false, reason: '再看一遍', version: (await c.task('LX-1')).task.version })
+  await until('第二轮', () => got.length === 2); await c.reach('LX-1', 'accepting'); assert.ok(got[1])
+  const { sessions } = await b.played.keeper.handle('sessions'); assert.deepEqual(sessions.map(one => [one.access, one.state]).sort(), [['edit', 'closed'], ['read', 'idle']])
+})
+
+test('还在启动就叫停：起来以后什么也不说，直接停', posix, async t => {
+  const { b, c } = await working(t)
+  let times = 0; b.agent(async () => { times++; return block(DONE) })
+  await c.hire('小例', b.reach)
+  b.played.hold(400); await c.give('小例'); await until('送过去了', () => b.asked.some(one => one.action === 'start'))
+  await c.ask('task.cancel', { task: 'LX-1', version: (await c.task('LX-1')).task.version })
+  await until('停了', async () => (await c.task('LX-1')).runs[0].state === 'stopped'); await pause(600); assert.equal(times, 0)
+})
+
+test('活被收回了：下一次回报就知道，把程序停掉，不再报', posix, async t => {
+  const { b, c } = await working(t); let stopped = false
+  b.agent(({ signal }) => new Promise(() => signal.addEventListener('abort', () => { stopped = true })))
+  await c.hire('小例', b.reach); await c.give('小例'); await c.reach('LX-1', 'working')
+  const stop = b.host.runStop; b.host.runStop = async () => { throw new Error('not heard') }
+  await c.ask('task.cancel', { task: 'LX-1', version: (await c.task('LX-1')).task.version })
+  await until('停了', () => stopped); await pause(500); const { length } = c.reports; await pause(500); assert.equal(c.reports.length, length)
+  b.host.runStop = stop
+})
+
+test('试叫：叫得到才算；叫不到的用人话说为什么；名单里看得到谁在忙', posix, async t => {
+  const b = await bench(t); t.after(() => b.close()); b.connect(async () => ({}))
+  const tried = more => b.host.memberTry({ member: 'm1', reach: { ...b.reach, ...more } })
+  assert.deepEqual(await tried({}), { ok: true })
+  for (const [more, words] of [[{ agent: 'codex' }, /LAB-PC上没有装 codex/], [{ cwd: join(b.reach.cwd, 'none') }, /没有这个文件夹/], [{ access: 'folder' }, /还不能“只在文件夹里”/]]) { const answer = await tried(more); assert.equal(answer.ok, false); assert.match(answer.why, words) }
+  assert.deepEqual(await b.host.roster(), [{ device: 'demo-pc', name: 'LAB-PC', agents: [{ id: 'demo', name: 'Demo', folder: false }], state: 'online' }])
+  b.agent(() => new Promise(() => {})); await b.played.keeper.handle('start', { agent: 'demo', cwd: b.reach.cwd, task: 'x' }); assert.equal((await b.host.roster())[0].state, 'busy')
+  b.cut(); const [gone] = await b.host.roster(); assert.equal(gone.state, 'offline'); assert.equal(gone.agents.length, 1); assert.match((await tried({})).why, /连不上LAB-PC/)
+})
+
+test('它自己问的：答得对不上就再问一次，不猜', posix, async t => {
+  const { b, c } = await working(t); let heard
+  b.agent(async ({ ask }) => { heard = await ask('用哪个？', ['蓝', '绿']); return block(DONE) })
+  await c.hire('小例', b.reach); await c.give('小例')
+  const open = () => until('卡片', async () => (await c.ask('card.list', { state: 'open' })).cards[0])
+  await c.ask('card.answer', { card: (await open()).id, values: { answer: '随便' } })
+  const again = await open(); assert.match(again.body.question, /对不上/)
+  await c.ask('card.answer', { card: again.id, values: { answer: '绿色的吧' } }); await c.reach('LX-1', 'accepting'); assert.equal(heard, '绿')
+})
+
+test('灵栖自己的记录里没有任务内容', posix, async t => {
+  const { b, c } = await working(t)
+  b.agent(async () => block(DONE)); await c.hire('小例', b.reach); await c.give('小例', '很私密的标题'); await c.reach('LX-1', 'accepting')
+  const kept = readFileSync(join(b.played.dir, 'employees.json'), 'utf8'); assert.ok(JSON.parse(kept).runs.length); assert.doesNotMatch(kept, /私密|没有问题|LX-1/)
+})

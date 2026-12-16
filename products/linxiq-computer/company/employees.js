@@ -1,0 +1,401 @@
+/**
+ * The members of a company that are Agents on computers (reach.by 'computer'; linxiq-remote docs/ai-team/design.md 4, 8):
+ * linxiq starts them, here or on another computer of the account, follows each run to its end and tells the company.
+ *
+ * The program works on whatever becomes of the links and of linxiq at either end (agent-runtime/keeper.js keeps it, and what
+ * it said). So a run is never lost: whoever asks for it again finds it by the run's ID, which goes with the start as its
+ * request ID, and reads what was missed. And it is never done twice: as long as it is not known whether a start arrived,
+ * nothing else is tried for that run.
+ *
+ *   <file>   { runs: [{ run, key?, company?, device, settings, stage, try, session?, turn?, signal?, over?, at }], devices }
+ *            Nothing of what was asked or answered: the company's own file is sealed, and this one is not.
+ *
+ * The number of a report is the time it was made at: it grows, also over a restart.
+ */
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
+import { failure } from '../agent-runtime/connection.js'
+
+const DAY = 24 * 60 * 60_000
+export const TIMES = { wait: 20_000, starting: 25_000, retry: 1_000, retryMost: 15_000, look: 60_000, lookWaiting: 20_000, adopt: 5_000, keep: 14 * DAY }
+const REPLY = 800_000, NOTE = 600
+const WORKING = ['starting', 'running', 'waiting']
+/** A computer that is not there now, or a link that broke: later it may be there again. */
+const GONE = /CONNECTION_|HOST_OFFLINE|NOT_SENT|MAY_HAVE_RUN|TRANSPORT_CLOSED|CLIENT_CLOSED|KEEPER_GONE|CLOSING|LINXIQ_HERE_GONE|PAUSED|DISCONNECTED_BY_OWNER|RATE_LIMITED|TIMEOUT|timed out|offline|Control socket failed|(?:connection|transport|channel|socket|client) (?:closed|lost|failed)|fetch failed|ECONN|EPIPE|ENOTFOUND|AUTH_REQUIRED|Server request failed|连不上/i
+const told = error => `${error?.code ?? ''} ${error?.message ?? ''}`
+/** What an Agent's own program says of a network it misses is not that. */
+const gone = error => error?.code !== 'AGENT_GONE' && !/ did not start: /.test(error?.message ?? '') && GONE.test(told(error))
+const pause = (ms, signal) => new Promise(resolve => {
+  const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve() }, timer = setTimeout(done, ms)
+  if (signal?.aborted) done(); else signal?.addEventListener('abort', done, { once: true })
+})
+const within = (promise, ms, message) => { let timer; return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(failure(message, 'TIMEOUT')), ms); timer.unref?.() })]).finally(() => clearTimeout(timer)) }
+
+/** Why an Agent cannot be called there, for a person to read. */
+export function whyNot(error, { name = '那台电脑', reach = {} } = {}) {
+  const { agent, cwd } = reach
+  switch (error?.code) {
+    case 'NO_PERSON': return `${name}现在没有人登录，登录以后才能启动 Agent`
+    case 'AGENT_NOT_INSTALLED': return `${name}上没有装 ${agent}`
+    case 'AGENTS_UNSUPPORTED': return `${name}上的灵栖太旧，先在那台电脑上更新`
+    case 'ACCESS_LIMIT': return `${name}不许 Agent 有这么大的权限，本人可以在那台电脑的灵栖设置里改`
+    case 'ACCESS_UNAVAILABLE': return `${name}上的 ${agent} 还不能“只在文件夹里”干活：把权限改成“只看”，或者换一台电脑`
+    case 'PAUSED': case 'DISCONNECTED_BY_OWNER': return `${name}的灵栖暂停了接入，本人可以在那台电脑上恢复`
+    case 'TOO_MANY': return `${name}上同时在跑的 Agent 太多了`
+    case 'AGENT_TIMEOUT': return `${agent} 在${name}上启动得太慢，没有等到`
+  }
+  if (/^Not a folder on this computer/.test(error?.message ?? '')) return `${name}上没有这个文件夹：${cwd}`
+  if (gone(error)) return `连不上${name}`
+  return `${agent ?? 'Agent'} 在${name}上没能启动：${String(error?.message ?? error).slice(0, 500)}`
+}
+
+/**
+ * @param {{ file: string, ask(device: string, params: object, signal?: AbortSignal): Promise<any>, computers(): Promise<object[]>,
+ *   report(given: { run: string, key?: string, company?: string, update: object }): Promise<any>, presence?(given: object): void, company?: () => string,
+ *   log?(line: string): void, now?: () => number, times?: object }} options
+ *   ask        one request to the Agents on a computer of the account, here or elsewhere (agent-runtime/client.js, remote.js)
+ *   computers  the account's linxiq computers: [{ id, name, online, here? }]; id is what reach.device names
+ *   report     brings the company a run.update → its answer; throws while it cannot be reached
+ */
+export function createEmployees({ file, ask, computers, report, presence = () => {}, company = () => '', log = () => {}, now = Date.now, times: given = {} }) {
+  const times = { ...TIMES, ...given }, jobs = new Map(), closing = new AbortController()
+  /** device → { state: 'online' | 'offline' | undefined, waits: somebody has to come first (a sign-in there, or the computer itself) } */
+  const devices = new Map()
+  let saved = { runs: [], devices: [] }
+  try { saved = { ...saved, ...JSON.parse(readFileSync(file, 'utf8')) } } catch { /* none yet */ }
+  for (const device of saved.devices) devices.set(device, {})
+  for (const { at, ...one } of saved.runs) if (at > now() - times.keep) jobs.set(one.run, { ...one, at, out: [], stopping: new AbortController() })
+
+  const save = () => {
+    for (const job of jobs.values()) if (job.over && job.at < now() - times.keep) jobs.delete(job.run)
+    const runs = [...jobs.values()].map(({ run, key, company, device, settings, stage, try: tries, session, turn, signal, over, halt, at }) => ({ run, key, company, device, settings, stage, try: tries, session, turn, signal, over, halt, at }))
+    try { writeFileAtomic(file, JSON.stringify({ runs, devices: [...devices.keys()] })) } catch (error) { log(`employees: not saved (${error.message})`) }
+  }
+  const nameOf = async device => (await computers().catch(() => [])).find(one => one.id === device)?.name ?? '那台电脑'
+
+  // ── What the company is told ───────────────────────────────────────────────────────────────────────────────────
+
+  /** One after the other, each again under its number until the company has answered. */
+  function tell(job, update) {
+    if (job.over) return
+    const waiting = job.out.at(-1)
+    // Of several "still at it" only the last is news. The first in line may be on its way already.
+    if (update.state === 'alive' && job.out.length > 1 && waiting.state === 'alive') Object.assign(waiting, update)
+    else job.out.push({ n: job.n = Math.max((job.n ?? 0) + 1, now()), ...update })
+    job.telling ??= send(job).finally(() => { job.telling = undefined })
+  }
+  async function send(job) {
+    for (let wait = times.retry; job.out.length && !closing.signal.aborted;) {
+      const update = job.out[0]
+      let answer
+      try { answer = await report({ run: job.run, key: job.key, company: job.company, update }) } catch (error) {
+        if (error.code === 'INVALID') { log(`employees: the company does not take ${update.state} of ${job.run}: ${error.message}`); answer = {} } else {
+          await pause(wait, closing.signal); wait = Math.min(wait * 2, times.retryMost); continue
+        }
+      }
+      wait = times.retry
+      if (job.over) return
+      if (answer?.stale) { job.out = []; end(job); void halt(job).catch(error => log(`employees: ${job.run} could not be stopped yet: ${error.message}`)); return }
+      job.out.shift()
+      if (['ended', 'limit', 'away'].includes(update.state) && !job.out.length && job.ending) end(job)
+    }
+  }
+  const end = job => { job.over = true; job.order = undefined; job.ending = false; save() }
+  const finish = (job, update) => { job.ending = true; tell(job, update) }
+
+  // ── Starting ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+  /** Same Agent, folder and rights: the conversation goes on in the session it is in. */
+  const settingsOf = ({ agent, cwd, access, model, effort }) => createHash('sha256').update(JSON.stringify([agent, cwd, access, model ?? null, effort ?? null])).digest('hex').slice(0, 12)
+  /** What the company keeps as a run's `session`: where its conversation is. */
+  const placeOf = (job, info) => JSON.stringify([job.device, info.id, info.nativeId ?? null, job.settings])
+  function before({ session, reach }) {
+    try {
+      const [device, id, native, settings] = JSON.parse(session)
+      return device === reach.device && typeof id === 'string' ? { id, native, same: settings === settingsOf(reach) } : null
+    } catch { return null }
+  }
+
+  /** The run as a turn of a session: of the one before, of its conversation taken up anew, or of a new one told everything. */
+  async function begin(job) {
+    const { order } = job, { reach, task, limits } = order, device = reach.device, call = params => ask(device, params, job.stopping.signal)
+    const { agents } = await call({ action: 'agents' })      // there, and somebody is signed in: from here on the program is on its way
+    if (!agents.some(one => one.id === reach.agent)) throw failure(`${reach.agent} is not installed`, 'AGENT_NOT_INSTALLED')
+    const ref = [order.name ?? company(), task.id].filter(Boolean).join(' ').slice(-120), bounds = { ref, maxMs: limits.ms, maxSteps: limits.steps }
+    const start = (text, how, more) => { job.request = `${job.run}.${job.try}.${how}`; return call({ action: 'start', agent: reach.agent, cwd: reach.cwd, access: reach.access, ...(reach.model ? { model: reach.model } : {}), ...(reach.effort ? { effort: reach.effort } : {}),
+      title: `${task.id} ${task.title}`.replace(/\s+/g, ' ').slice(0, 80), by: order.name ?? company(), depth: 0, task: text, requestId: job.request, ...bounds, ...more }) }
+    job.stage = 'sent'; save()
+    const last = order.session && before(order)
+    if (last?.same) {
+      try {
+        // What an earlier run left going there (it was taken back) ends first: two at once would be in each other's way.
+        for (let tries = 0, { session: info } = await call({ action: 'wait', session: last.id, waitMs: 0 }); WORKING.includes(info.state) && !info.requests?.some(one => one.id === `${job.run}.${job.try}.send`) && tries < 5; tries++) {
+          await call({ action: 'stop', session: last.id });
+          ({ session: info } = await call({ action: 'wait', session: last.id, after: info.signal, waitMs: 5000 }))
+        }
+        job.request = `${job.run}.${job.try}.send`
+        return await call({ action: 'send', session: last.id, text: order.prompt, queue: true, requestId: job.request, ...bounds })
+      } catch (error) { if (gone(error) || job.over || error.code === 'NO_PERSON') throw error; last.error = error }
+    }
+    // linxiq there no longer has the session, or the Agent has other rights now: its own conversation can still go on.
+    if (last?.native && (!last.same || ['NO_SESSION', 'SESSION_CLOSED'].includes(last.error?.code))) {
+      if (!last.same) await call({ action: 'close', session: last.id }).catch(error => { if (gone(error)) throw error })
+      try { return await start(order.prompt, 'resume', { resume: last.native }) } catch (error) { if (gone(error) || job.over || error.code === 'NO_PERSON') throw error }
+    }
+    return start(order.fresh ?? order.prompt, 'start')
+  }
+
+  /** linxiq here was restarted while a start was on its way, and the words of it are gone: whether it is there. */
+  async function adopt(job) {
+    const { sessions } = await ask(job.device, { action: 'sessions' }, job.stopping.signal), mine = one => one.id.startsWith(`${job.run}.`)
+    const found = sessions.filter(info => info.requests?.some(mine)), session = found.find(info => info.state !== 'failed') ?? found[0]
+    return session && { session, turn: session.requests.find(mine).turn }
+  }
+
+  async function work(job) {
+    let away = false, wait = times.retry
+    while (!job.over && !job.ending && !closing.signal.aborted) {
+      try {
+        if (!job.session) {
+          if (away) {
+            // It may have begun there, or not yet. Not worth beginning any more when the company gave it to somebody else meanwhile.
+            tell(job, { state: 'alive' }); await job.telling
+            if (job.over) return
+          }
+          if (!job.order) await Promise.race([pause(times.adopt, closing.signal), new Promise(resolve => { job.asked = resolve })])
+          const slow = setTimeout(() => { if (job.stage === 'sent' && !job.over) { job.begun = true; tell(job, { state: 'accepted', note: '正在启动' }) } }, times.starting)
+          let began
+          try { began = await (job.order ? begin(job) : adopt(job)) } finally { clearTimeout(slow) }
+          if (!began) { finish(job, { state: 'away', why: '灵栖重启了，这件还没有开始' }); return }
+          Object.assign(job, { session: began.session.id, turn: began.turn ?? began.session.turns + (began.delivered === 'queued' ? began.session.queued : 0), signal: began.session.signal - 1, stage: 'on' })
+          save()
+          if (job.over) return
+          tell(job, { state: 'accepted', session: placeOf(job, began.session) })
+        }
+        await follow(job, () => { away = false; wait = times.retry; here(job.device) })
+        return
+      } catch (error) {
+        if (job.over || closing.signal.aborted) return
+        const login = error.code === 'NO_PERSON'
+        const why = whyNot(error, { name: await nameOf(job.device), reach: job.order?.reach })
+        if (!login && !gone(error)) {
+          // It cannot be started there as things are. Once the company took it for begun, that is an end like any other.
+          if (job.session && error.code !== 'NO_SESSION') log(`employees: ${job.run}: ${told(error)}`)
+          finish(job, job.session || job.begun ? { state: 'ended', stop: 'failed', why: error.code === 'NO_SESSION' ? '那台电脑上找不到这段对话了' : why } : { state: 'away', why })
+          return
+        }
+        lost(job.device, login)
+        const waits = login ? { waits: 'login' } : {}
+        // Nothing has been sent yet: somebody else may have it.
+        if (job.stage === 'new') { finish(job, { state: 'away', why, ...waits }); return }
+        if (!away) {
+          away = true
+          if (!job.session && !job.begun) { job.begun = true; tell(job, { state: 'accepted', note: why }) }
+          tell(job, { state: 'away', why, ...waits })
+        }
+        await pause(wait, job.stopping.signal); wait = Math.min(wait * 2, times.retryMost)
+      }
+    }
+  }
+
+  // ── Following ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+  async function follow(job, reached) {
+    for (;;) {
+      const { session: info } = await ask(job.device, { action: 'wait', session: job.session, after: job.signal, waitMs: times.wait }, job.stopping.signal)
+      if (job.over || job.stopping.signal.aborted) return
+      reached()
+      if (info.signal !== job.signal) { job.signal = info.signal; save() }
+      const queued = info.state !== 'closed' && info.state !== 'failed' && info.turns < job.turn && (info.queued > 0 || WORKING.includes(info.state))
+      if (!WORKING.includes(info.state) && !queued) { finish(job, endOf(job, info)); return }
+      const permission = info.asks.find(one => one.kind === 'permission')
+      for (const one of info.asks) if (one.kind === 'question' && !job.asks?.has(one.id)) { (job.asks ??= new Map()).set(one.id, { fields: one.fields, again: 0 }); askPerson(job, one) }
+      // "Still at it", with what it said last; that also tells the company that the computer is there.
+      const note = permission ? `等本人在网页上点头：${permission.title}` : info.now?.said
+      tell(job, { state: 'alive', ...(info.now ? { steps: info.now.steps } : {}), ...(note ? { note: note.slice(-NOTE) } : {}) })
+    }
+  }
+
+  function endOf(job, info) {
+    // The turn after it, if somebody at that computer went on talking to it: its last word is then the one that counts.
+    const last = info.last?.turn >= job.turn ? info.last : undefined
+    const common = { session: placeOf(job, info), steps: last?.steps ?? 0, ...(last?.reply ? { note: last.reply.slice(-NOTE) } : {}), ...(last?.tokens ? { usage: { tokensIn: last.tokens.in, tokensOut: last.tokens.out } } : {}) }
+    if (info.state === 'limit' && last) return { state: 'limit', ...common, why: last.limit === 'maxSteps' ? `做了 ${last.steps} 步，到了上限` : `做了 ${Math.max(1, Math.round(last.ms / 60_000))} 分钟，到了上限` }
+    const ended = (stop, why) => ({ state: 'ended', stop, ...(why ? { why: why.slice(0, 1000) } : {}), ...common, ...(last?.reply ? { reply: last.reply.slice(-REPLY) } : {}) })
+    if (info.state === 'failed') return ended('failed', info.error ?? '没能启动')
+    if (!last) return ended('gone', info.state === 'closed' ? '那段对话被关掉了' : '还没有开始就停了')
+    if (last.error) return ended('died', last.error)
+    if (last.stopReason === 'end_turn') return ended('end')
+    if (last.refused) return ended('refused', `有一步没有得到允许：${last.refused}`)
+    return ended(last.stopReason ?? 'cancelled', last.stopReason === 'cancelled' ? '有人在那台电脑上叫停了' : `程序停了：${last.stopReason}`)
+  }
+
+  // ── What its program asks ──────────────────────────────────────────────────────────────────────────────────────
+
+  const wanted = fields => { const all = fields?.filter(one => one.required) ?? []; return all.length ? all : (fields ?? []).slice(0, 1) }
+  function askPerson(job, { id, title, details = [], fields }, wrong = '') {
+    const asked = wanted(fields), several = asked.length > 1, again = job.asks.get(id).again
+    const about = field => [field.title ?? (several ? field.name : ''), field.description, field.choices && several ? `可以写：${field.choices.join('、')}` : ''].filter(Boolean).join('，')
+    const question = [wrong, ...new Set([title, ...details]), ...(several ? ['一行答一个，按这个先后：', ...asked.map((field, at) => `${at + 1}. ${about(field)}`)] : [about(asked[0] ?? {})])].filter(Boolean).join('\n').slice(0, 8000)
+    const options = !several && (asked[0]?.choices ?? (asked[0]?.type === 'boolean' ? ['是', '不是'] : undefined))
+    tell(job, { state: 'asking', ask: { id: again ? `${id}~${again}` : id, question, ...(options && options.length <= 8 ? { options: options.map(String) } : {}) } })
+  }
+  /** A person's words as the form wants them; undefined where they do not fit. */
+  function valueOf({ type, choices }, words) {
+    const said = words.trim()
+    if (choices) { const one = choices.find(choice => String(choice) === said) ?? choices.find(choice => said.includes(String(choice))); return one === undefined ? undefined : type === 'array' ? [one] : one }
+    if (type === 'boolean') return /^(?:是|好|可以|行|对|同意|yes|true|y)/i.test(said) ? true : /^(?:不|否|no|false|n)/i.test(said) ? false : undefined
+    if (type === 'number' || type === 'integer') return said && Number.isFinite(Number(said)) ? Number(said) : undefined
+    return type === 'array' ? [said] : said
+  }
+
+  // ── Stopping ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+  const halt = job => job.halting ??= stopIt(job).finally(() => { job.halting = undefined })
+  async function stopIt(job) {
+    job.halt = true; save()
+    // It is still being started: the session is there before its program is, and then says nothing to it.
+    if (!job.session && job.stage === 'sent') {
+      const there = () => adopt(job).catch(error => { if (error.code === 'NO_PERSON') return undefined; throw error })
+      const starting = await there()
+      if (starting) await ask(job.device, { action: 'stop', session: starting.session.id }).catch(quiet)
+      if (job.working) await within(job.working, 20_000, '它还在启动')
+      job.session ??= (starting ?? await there())?.session.id
+    }
+    if (job.session) {
+      let { session: info } = await ask(job.device, { action: 'stop', session: job.session }).catch(quiet)
+      for (let tries = 0; info && WORKING.includes(info.state) && tries < 4; tries++) ({ session: info } = await ask(job.device, { action: 'wait', session: job.session, after: info.signal, waitMs: 5000 }).catch(quiet))
+      if (info && WORKING.includes(info.state)) throw failure('它还没有停下来', 'BUSY')
+    }
+    job.halt = false; job.stage = 'stopped'; save()
+  }
+  /** Not there, or nobody signed in to run it: nothing to stop. */
+  const quiet = error => { if (['NO_SESSION', 'SESSION_CLOSED', 'NO_PERSON'].includes(error.code)) return {}; throw error }
+
+  // ── Who is there ───────────────────────────────────────────────────────────────────────────────────────────────
+
+  let looking, timer
+  function here(device) { const one = devices.get(device) ?? {}; devices.set(device, one); if (one.state !== 'online' || one.waits) { Object.assign(one, { state: 'online', waits: false }); presence({ device, state: 'online', since: now() }) } }
+  function lost(device, login) {
+    const one = devices.get(device) ?? {}
+    devices.set(device, one)
+    one.waits = true
+    // With nobody signed in it is on, and the company knows why it does nothing (waits: 'login').
+    if (!login && one.state !== 'offline') { one.state = 'offline'; presence({ device, state: 'offline', since: now() }) }
+    plan(times.lookWaiting)
+  }
+  /** The computers of members, once a minute: more often while something waits for one. */
+  async function look() {
+    if (!devices.size) return
+    const all = await computers().catch(() => null)
+    for (const [device, one] of all ? devices : []) {
+      const found = all.find(other => other.id === device)
+      if (!found?.online && !found?.here) { if (one.state !== 'offline') { one.state = 'offline'; presence({ device, state: 'offline', since: now() }) } continue }
+      if (one.state === 'online' && !one.waits) continue
+      // On: but is linxiq there able to start anything (somebody signed in)?
+      if (await within(ask(device, { action: 'agents' }), 30_000, 'no answer').then(() => true, () => false)) here(device)
+    }
+  }
+  function plan(ms) {
+    if (closing.signal.aborted || timer && timer.due <= now() + ms) return
+    clearTimeout(timer)
+    timer = Object.assign(setTimeout(() => {
+      timer = undefined
+      looking ??= look().finally(() => { looking = undefined; plan([...devices.values()].some(one => one.waits || one.state === 'offline') ? times.lookWaiting : times.look) })
+    }, ms), { due: now() + ms })
+    timer.unref?.()
+  }
+
+  const run = job => { job.working ??= work(job).catch(error => log(`employees: ${job.run}: ${error.stack ?? error}`)).finally(() => { job.working = undefined }) }
+
+  return {
+    /** The runs of before the restart are taken up; what was to be stopped is. */
+    start() {
+      for (const job of jobs.values()) {
+        if (job.halt) void halt(job).catch(error => log(`employees: ${job.run}: ${error.message}`))
+        else if (!job.over) run(job)
+      }
+      plan(devices.size ? 0 : times.look)
+    },
+
+    async runStart(order) {
+      const { run: id, key, reach } = order, known = jobs.get(id)
+      if (known && !known.over) {
+        known.order ??= order
+        known.asked?.()
+        if (known.session) tell(known, { state: 'alive' })
+        return
+      }
+      if (known?.halt) return      // it was told to stop, and is not to be done any more
+      if (!devices.has(reach.device)) devices.set(reach.device, {})
+      // Asked again after its end: it never began (then it begins now), or its last word is said once more.
+      const job = known?.session ? Object.assign(known, { over: false, order, out: [], stopping: new AbortController() })
+        : { run: id, key, company: order.company, device: reach.device, settings: settingsOf(reach), stage: 'new', try: (known?.try ?? 0) + 1, at: now(), out: [], order, stopping: new AbortController(), n: known?.n }
+      if (job === known) job.signal = -1
+      jobs.set(id, job); save()
+      run(job); plan(times.look)
+    },
+
+    async runStop({ run: id }) {
+      const job = jobs.get(id)
+      if (!job || job.stage === 'stopped' || job.over && !job.halt) return
+      job.out = []; job.over = true
+      await halt(job)
+      job.stopping.abort()
+    },
+
+    async runAnswer({ run: id, ask: asked, answer }) {
+      const job = jobs.get(id), askId = String(asked).replace(/~\d+$/, '')
+      if (!job || job.over || !job.session) return
+      const { session: info } = await ask(job.device, { action: 'wait', session: job.session, waitMs: 0 }), one = info.asks.find(open => open.id === askId)
+      if (!one) return      // it took it back, or was stopped
+      const fields = wanted(one.fields), rows = String(answer).split('\n').filter(row => row.trim())
+      const values = Object.fromEntries(fields.map((field, at) => [field.name, valueOf(field, fields.length === 1 ? String(answer) : (rows[at] ?? rows.at(-1) ?? '').replace(/^\s*\d+[.、)]\s*/, ''))]))
+      if (Object.values(values).includes(undefined)) {
+        if (!job.asks?.has(askId)) (job.asks ??= new Map()).set(askId, { fields: one.fields, again: 0 })
+        job.asks.get(askId).again++
+        askPerson(job, one, `上次的回答“${String(answer).slice(0, 100)}”对不上，请再答一次。`)
+        return
+      }
+      await ask(job.device, { action: 'answer', session: job.session, ask: askId, values, by: company() }).catch(error => { if (error.code !== 'ASK_GONE') throw error })
+    },
+
+    /** Is the Agent there, with the folder and the rights? Its program is started once, nothing is said to its model. */
+    async memberTry({ reach }) {
+      const name = await nameOf(reach.device)
+      try {
+        const { agents, limit } = await ask(reach.device, { action: 'agents' }), agent = agents.find(one => one.id === reach.agent)
+        if (!agent) throw failure('not installed', 'AGENT_NOT_INSTALLED')
+        if (reach.access === 'folder' && !agent.folder) throw failure('no sandbox', 'ACCESS_UNAVAILABLE')
+        if (limit && LEVELS.indexOf(reach.access) > LEVELS.indexOf(limit)) throw failure('limit', 'ACCESS_LIMIT')
+        await ask(reach.device, { action: 'sessions', agent: reach.agent, history: true, cwd: reach.cwd }).catch(error => { if (error.code !== 'AGENT_CANNOT_LIST') throw error })
+        here(reach.device); save(); plan(times.look)
+        return { ok: true }
+      } catch (error) { return { ok: false, why: whyNot(error, { name, reach }) } }
+    },
+
+    /** The account's computers and the Agents each can start: [{ device, name, here?, agents: [{ id, name, folder }], limit?, state, why? }]. */
+    async roster() {
+      return Promise.all((await computers()).map(async ({ id, name, online, here: own }) => {
+        const base = { device: id, name, ...(own ? { here: true } : {}), agents: devices.get(id)?.agents ?? [] }
+        if (!online && !own) return { ...base, state: 'offline', why: `${name} 不在线` }
+        try {
+          const [{ agents, limit }, { sessions }] = await within(Promise.all([ask(id, { action: 'agents' }), ask(id, { action: 'sessions' })]), 10_000, '没有回音')
+          const found = agents.map(one => ({ id: one.id, name: one.name, folder: one.folder === true }))
+          if (devices.has(id)) devices.get(id).agents = found
+          return { ...base, agents: found, ...(limit ? { limit } : {}), state: sessions.some(one => WORKING.includes(one.state)) ? 'busy' : 'online' }
+        } catch (error) { return { ...base, state: gone(error) ? 'offline' : 'online', why: whyNot(error, { name }) } }
+      }))
+    },
+
+    async close() {
+      closing.abort(); clearTimeout(timer)
+      for (const job of jobs.values()) job.stopping.abort()
+      await Promise.race([Promise.allSettled([...jobs.values()].flatMap(job => [job.working, job.telling])), pause(2000)])
+      save()
+    },
+  }
+}
+/** Access levels, least first (agent-runtime/catalog.js), as far as a member may have them. */
+const LEVELS = ['read', 'ask', 'folder', 'edit', 'full']
