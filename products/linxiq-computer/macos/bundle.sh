@@ -36,7 +36,7 @@ node "$root/products/linxiq-computer/build.mjs" --out "$runtime" >/dev/null
 # The browser extension linxiq installs into the browsers here (browser-install.js), next to the runtime.
 extension="$out/browser-extension"
 node "$root/products/linxiq-browser/build.mjs" --out "$extension" >/dev/null
-for crate in products/linxiq-computer/tray products/linxiq-computer/view products/linxiq-computer/card products/linxiq-computer/mcp products/linxiq-computer/pet products/dsh-screen; do
+for crate in products/linxiq-computer/tray products/linxiq-computer/view products/linxiq-computer/card products/linxiq-computer/mcp products/linxiq-computer/pet products/linxiq-computer/pages products/dsh-screen; do
   cargo build --locked --release --manifest-path "$root/$crate/Cargo.toml" --target-dir "$root/$crate/target"
 done
 tray="$root/products/linxiq-computer/tray/target/release"
@@ -46,11 +46,13 @@ card="$root/products/linxiq-computer/card/target/release/linxiq-card"
 mcp="$root/products/linxiq-computer/mcp/target/release/linxiq-mcp"
 # The desktop pet's window (pet.js); its character frames are not bundled, they download when switched on.
 pet="$root/products/linxiq-computer/pet/target/release/linxiq-pet"
+# The company's window, notes beside a window and marks on the screen (company/pages.js).
+pages="$root/products/linxiq-computer/pages/target/release/linxiq-pages"
 screen="$root/products/dsh-screen/target/release/dsh-screen"
 if [ "$mode" = --update ]; then
   dest="${LINXIQ_HOME:-$HOME/.local/share/linxiq}/app"
   mkdir -p "$dest"
-  cp "$runtime" "$tray/linxiq-tray" "$view" "$card" "$pet" "$mcp" "$screen" "$dest/"
+  cp "$runtime" "$tray/linxiq-tray" "$view" "$card" "$pet" "$pages" "$mcp" "$screen" "$dest/"
   rm -rf "$dest/browser-extension" && cp -R "$extension" "$dest/browser-extension"
   for part in preview skills; do rm -rf "$dest/$part" && cp -R "$(dirname "$runtime")/$part" "$dest/$part"; done
   echo "$dest (restart linxiq to load the update)"
@@ -140,6 +142,26 @@ cat > "$helper/Contents/Info.plist" <<PLIST
   <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
+# The company's window is an app of its own too: in the Dock while it is open, and never taken for linxiq itself.
+pages_app="$app/Contents/Helpers/linxiq-pages.app/Contents"
+mkdir -p "$pages_app/MacOS" "$pages_app/Resources"
+cp "$pages" "$pages_app/MacOS/"
+cp "$root/products/linxiq-computer/brand/generated/AppIcon.icns" "$pages_app/Resources/AppIcon.icns"
+cat > "$pages_app/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>linxiq-pages</string>
+  <key>CFBundleDisplayName</key><string>灵栖</string>
+  <key>CFBundleIdentifier</key><string>com.linxiq.desktop.pages</string>
+  <key>CFBundleExecutable</key><string>linxiq-pages</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+PLIST
 cp "$runtime" "$resources/linxiq.mjs"
 # The vault guard (vault-guard-main.mjs): installed by the person from the 保险箱 page, as root, from this signed copy.
 cp "$(dirname "$runtime")/linxiq-vault-guard.mjs" "$resources/linxiq-vault-guard.mjs"
@@ -163,7 +185,7 @@ if [ "$mode" = --dmg ]; then
       printf '%s\n' "$minimum"
       while IFS= read -r -d '' binary; do
         vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }'
-      done < <(find "$macos" "$viewer_app/MacOS" "$resources/node/bin" -type f -perm -100 -print0)
+      done < <(find "$macos" "$viewer_app/MacOS" "$pages_app/MacOS" "$resources/node/bin" -type f -perm -100 -print0)
     } | sort -t . -k1,1n -k2,2n -k3,3n | tail -1
   )
 fi
