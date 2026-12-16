@@ -105,7 +105,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
       ...others.filter(device => eligible(device) && !isOwn(device)).map(device => ({ id: device.deviceId, name: device.name, online: device.online === true, platform: device.platform, ...(device.lastSeenAt ? { seenAt: device.lastSeenAt } : {}) }))]
   }
   /** A line to one that has just started again may be dead and not say so: where.js finds out, and asks once more on a new one. */
-  const rpc = (device, params, ms) => where.over(device, { as: 'window', ...params }, undefined, ms).catch(error => { throw error.code === 'TIMEOUT' ? companyError('OFFLINE', '那台电脑没有回音') : error })
+  const rpc = (device, params, ms) => where.over(device, { as: 'window', ...params }, undefined, ms).catch(error => { throw ['TIMEOUT', 'CONNECTION_LOST'].includes(error.code) ? companyError('OFFLINE', '那台电脑没有回音') : error })
 
   // --- The companies here ----------------------------------------------------------------------------------------------------
 
