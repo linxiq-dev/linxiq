@@ -15,7 +15,7 @@ import { OwnerControl } from '../products/linxiq-computer/control.js'
 import { serveLocalMcp } from '../products/linxiq-computer/local-mcp.js'
 import { pluginBridge, userPluginSession } from '../products/linxiq-computer/plugins/bridge.js'
 import { createPluginHost } from '../products/linxiq-computer/plugins/host.js'
-import { signPlugin } from '../products/linxiq-computer/plugins/runner.js'
+import { createPluginRunner, signPlugin } from '../products/linxiq-computer/plugins/runner.js'
 
 // The controller of the SDK as it is, over connections made here (as in link-lost.test.mjs).
 registerHooks({ resolve: (name, context, next) => name === '@local/linxiq-runtime'
@@ -38,7 +38,10 @@ function folder(t) {
 
 const keys = generateKeyPairSync('ed25519')
 const publicKey = keys.publicKey.export({ type: 'spki', format: 'pem' }).toString()
-/** A real plugin: it keeps subscriptions, refuses what `refuse` names, and reports a change when its tool `fire` is called. */
+/**
+ * A real plugin: it keeps subscriptions, refuses `refused`, and reports a change when its tool `fire` is called. It takes
+ * `gone` and `stuck` once: after it started again it refuses the first and never answers about the second.
+ */
 function plugin(root, id) {
   const dir = join(root, `package-${id}`)
   mkdirSync(dir, { recursive: true })
@@ -46,6 +49,9 @@ function plugin(root, id) {
     platforms: [`${process.platform}-${process.arch}`], resources: true, settings: true, tools: [{ name: `${id}_fire`, scope: 'read', effect: 'read' }], events: [] }))
   writeFileSync(join(dir, 'index.mjs'), `
 import { createInterface } from 'node:readline'
+import { existsSync, writeFileSync } from 'node:fs'
+const before = process.env.LINXIQ_PLUGIN_HOME + '/started', again = existsSync(before)
+writeFileSync(before, '')
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n')
 const subs = new Set()
 let asked = 0
@@ -59,6 +65,9 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'resources/subscribe') {
     asked++
     if (/refused/.test(params.uri)) return setTimeout(() => send({ id, error: { code: -32000, message: 'no such note' } }), 50)
+    if (again && /gone/.test(params.uri)) return send({ id, error: { code: -32000, message: 'no such note' } })
+    if (again && /stuck/.test(params.uri)) return
+    if (/slow/.test(params.uri)) return setTimeout(() => { subs.add(params.uri); reply({}) }, 500)
     subs.add(params.uri)
     return reply({})
   }
@@ -77,15 +86,15 @@ createInterface({ input: process.stdin }).on('line', line => {
 }
 
 /** A computer with linxiq: its plugin bridge, session and host, and the connections Agents have to it. */
-async function computer(t, root) {
-  const pc = { paused: false, online: true, scopes: {}, status: 200, asked: [], opened: 0, tools: ['computer'], connections: new Map() }
+async function computer(t, root, host = {}) {
+  const pc = { paused: false, online: true, scopes: {}, status: 200, checks: 0, asked: [], opened: 0, tools: ['computer'], connections: new Map() }
   const scopes = createAgentScopes({ home: join(root, 'scopes'), server: () => SERVER, token: async () => 'x',
-    fetch: async () => { const status = pc.status; if (pc.once) { pc.status = 200; pc.once = false } return new Response(status === 200 ? JSON.stringify({ items: pc.scopes }) : 'busy', { status }) } })
+    fetch: async () => { pc.checks++; const status = pc.status; if (pc.once) { pc.status = 200; pc.once = false } return new Response(status === 200 ? JSON.stringify({ items: pc.scopes }) : 'busy', { status }) } })
   await scopes.refresh()
   const event = (name, data) => ({ event: name, data })
   const say = (connection, payload) => { for (const hear of [...connection.hears]) hear(JSON.parse(JSON.stringify(payload))) }
   pc.start = async () => {
-    const session = userPluginSession({ home: join(root, 'pc'), create: options => createPluginHost({ ...options, builtinKeys: { test: publicKey } }),
+    const session = userPluginSession({ home: join(root, 'pc'), create: options => createPluginHost({ ...options, builtinKeys: { test: publicKey }, ...host }),
       onNotify: notice => void bridge.handleResourceNotification(notice) })
     const bridge = pc.bridge = pluginBridge({ session, identity: () => [SERVER, 'me@example.com', PC], deviceId: () => PC,
       allowed: id => scopes.allows(id, 'plugins'), freshAllows: id => (scopes.freshVerdict ?? scopes.freshAllows).call(scopes, id, 'plugins'),
@@ -127,6 +136,7 @@ async function computer(t, root) {
           if (pc.paused) throw Object.assign(new Error('paused'), { code: 'PAUSED' })
           answer = { message: await pc.bridge.rpc(peer, params.connector, params.message) }
         }
+        if (method === 'harness.transport.describe') await pc.described?.()
         lost()
         return JSON.parse(JSON.stringify(answer))
       } }
@@ -183,8 +193,8 @@ function mcpClient(input, output) {
   const updates = uri => notes.filter(note => note.method === UPDATED && (!uri || note.params.uri === uri)).length
   return { rpc, say, notes, updates, told: method => notes.filter(note => note.method === method).length, lastId: () => next }
 }
-async function setting(t, options) {
-  const root = folder(t), pc = await computer(t, root), here = agentSide(t, root, pc, options)
+async function setting(t, options, host) {
+  const root = folder(t), pc = await computer(t, root, host), here = agentSide(t, root, pc, options)
   return { root, pc, here }
 }
 /** A change there reaches the window, exactly once. */
@@ -365,6 +375,132 @@ test('what a computer says changed is heard without any subscription, and only t
   await pc.owner('disable', { id: 'extra' })
   await until(async () => !(await tools()).includes('link_extra_fire'), 'gone again')
   assert.equal(devices.mock.callCount(), 0, 'no look at all the computers')
+})
+
+test('plugins that started again leave nothing behind that goes on asking, and one refusal does not hold back the others', async t => {
+  const late = [], host = { makeRunner: options => {
+    const runner = createPluginRunner(options), { subscribeResource, close } = runner
+    let over = false
+    return Object.assign(runner, { close: () => { over = true; return close() }, subscribeResource: (...args) => { if (over) late.push(args[0]); return subscribeResource(...args) } })
+  } }
+  const { pc, here } = await setting(t, undefined, host), one = await here.open(), gone = `notes://${PC}/gone`
+  await one.subscribe(gone); await one.subscribe(NOTES)
+  for (const action of ['enable', 'disable']) {
+    const before = one.updates(NOTES)
+    await pc.owner(action, { id: 'extra' })
+    await until(() => one.updates(NOTES) > before, 'restored')
+  }
+  await delay(1_500)
+  assert.deepEqual(late, [], 'a plugin process that is gone is not asked')
+  assert.equal(one.updates(gone), 0)
+  await reaches(pc, one)
+})
+
+test('a plugin that says its tools again is not subscribed again, and the Agent is not told to read', async t => {
+  const runners = []
+  const { pc, here } = await setting(t, undefined, { makeRunner: options => { const runner = createPluginRunner(options); if (options.manifest.id === 'notes') runners.push(runner); return runner } })
+  const one = await here.open()
+  await one.subscribe(NOTES)
+  await runners.at(-1).refreshTools()
+  await delay(80)
+  assert.deepEqual(await pc.fire('notes:///x'), { subs: ['notes:///today'], asked: 1 })
+  assert.equal(one.updates(), 0)
+})
+
+test('a resource whose plugin never answers about it any more does not keep that plugin from working', async t => {
+  let started = 0
+  const { pc, here } = await setting(t, undefined, { makeRunner: options => createPluginRunner({ ...options, requestTimeoutMs: 700, onStatus: status => { if (status.state === 'ready' && options.manifest.id === 'notes') started++; options.onStatus(status) } }) })
+  const one = await here.open()
+  await one.subscribe(`notes://${PC}/stuck`); await one.subscribe(NOTES)
+  const first = started
+  await pc.pause(); await pc.resume()
+  // Asked once, it takes the plugin's process with it (a request it does not answer). The next one serves.
+  await until(() => started >= first + 2, 'the plugin again')
+  await delay(2_500)
+  assert.equal(started, first + 2)
+  await until(() => one.updates(NOTES), 'the other one restored')
+  await reaches(pc, one)
+})
+
+test('what was asked together with a resource the plugin does not answer about is not put off for it', async t => {
+  const { pc, here } = await setting(t, undefined, { makeRunner: options => createPluginRunner({ ...options, requestTimeoutMs: 700 }) })
+  const one = await here.open()
+  await pc.pause(); await pc.resume()
+  const stuck = one.subscribe(`notes://${PC}/stuck`)
+  await delay(350)
+  const slow = one.subscribe(`notes://${PC}/slow`)
+  assert.ok((await stuck).error); assert.ok((await slow).error)
+  await until(async () => !(await one.subscribe(`notes://${PC}/slow`)).error, 'the other one')
+  assert.ok((await one.subscribe(`notes://${PC}/stuck`)).error)
+  assert.deepEqual((await pc.fire('notes:///x')).subs, ['notes:///slow'], 'its process was not ended again')
+})
+
+test('an Agent that gives a resource up right after asking for it, without waiting, does not keep it', async t => {
+  const { pc, here } = await setting(t), one = await here.open()
+  const answers = await Promise.all([one.subscribe(NOTES), one.leave(NOTES), one.subscribe(OTHER), one.leave(OTHER), one.subscribe(OTHER)])
+  assert.deepEqual(answers.map(answer => answer.result), [{}, {}, {}, {}, {}])
+  assert.equal(here.links.subscriptionCount('codex'), 1)
+  assert.deepEqual((await pc.fire('notes:///x')).subs, ['notes:///other'])
+  await reaches(pc, one, OTHER)
+})
+
+test('a subscription given up is given up in the plugin too, also while nothing else is let through', async t => {
+  const { pc, here } = await setting(t), one = await here.open(), subs = async () => (await pc.fire('notes:///x')).subs
+  // The Server does not answer.
+  await one.subscribe(NOTES)
+  pc.status = 503
+  await one.leave(NOTES)
+  pc.status = 200
+  await until(async () => !(await subs()).length, 'given up', 2_000)
+  // Plugins are starting again for another one.
+  await one.subscribe(NOTES)
+  const enabling = pc.owner('enable', { id: 'extra' })
+  await new Promise(resolve => setImmediate(resolve))
+  await one.leave(NOTES)
+  await enabling
+  await delay(100)
+  assert.deepEqual(await subs(), [])
+})
+
+test('a link that closes while plugins start takes its subscriptions with it', async t => {
+  const { pc, here } = await setting(t), one = await here.open()
+  await one.subscribe(NOTES)
+  await pc.pause()
+  pc.paused = false; pc.online = false
+  const pulse = pc.bridge.pulse()
+  for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve))
+  for (const { client } of [...pc.connections.values()]) await client.close()
+  await pulse
+  await pc.resume()
+  await until(async () => !(await pc.fire('notes:///x')).subs.length, 'given up in the plugin', 3_000)
+})
+
+test('an update held back for a link that closed is not checked with the Server again and again', async t => {
+  const { pc, here } = await setting(t), one = await here.open()
+  await one.subscribe(NOTES)
+  pc.status = 503
+  await pc.bridge.handleResourceNotification({ pluginId: 'notes', method: UPDATED, uri: NOTES, targets: [{ peerId: 'codex', connectionId: [...pc.connections.keys()][0] }] })
+  pc.online = false
+  for (const { client } of [...pc.connections.values()]) await client.close()
+  await delay(50)
+  pc.checks = 0
+  for (let i = 0; i < 3; i++) { await pc.bridge.pulse(); await delay(20) }
+  assert.equal(pc.checks, 0)
+})
+
+test('a computer that changes again while it is being asked is asked again, and a late answer does not count', async t => {
+  const { pc, here } = await setting(t), one = await here.open()
+  const offered = async () => (await one.rpc('tools/list')).result.tools.some(tool => tool.name === 'link_extra_fire')
+  assert.equal(await offered(), false)
+  let late, describes = 0
+  const held = new Promise(resolve => { late = resolve })
+  pc.described = () => ++describes === 1 ? held : undefined
+  await pc.owner('disable', { id: 'notes' })
+  await until(() => describes, 'asked')
+  await pc.owner('enable', { id: 'extra' })
+  try { await until(offered, 'the second change', 3_000) } finally { late() }
+  await delay(200)
+  assert.equal(await offered(), true)
 })
 
 test('an idle Agent asks for nothing, and its link closes after ten minutes', async t => {

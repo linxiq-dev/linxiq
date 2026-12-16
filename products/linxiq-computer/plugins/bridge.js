@@ -9,6 +9,8 @@ const forbidden = () => Object.assign(Error('当前身份没有有效的插件�
 /** Not now, rather than no: the Agent's linxiq asks again by itself (resource-watch.js), and does not give the subscription up. */
 const away = () => Object.assign(Error('这台电脑的插件现在不能用（接入已暂停，或暂时查不到授权），请稍后再试'), {code:'PLUGIN_AWAY'})
 const UPDATED = 'notifications/resources/updated'
+/** Requests that only end subscriptions. */
+const LETS_GO = new Set(['peerClosed', 'revokePeer', 'unsubscribe'])
 export const TOOLS_CHANGED = 'notifications/tools/list_changed'
 
 // The service never opens the interactive user's policy, credentials, store or plugin executables.
@@ -55,12 +57,15 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
     if (!active) {
       if (req.kind === 'describe') return []
       if (req.kind === 'pulse') return false
-      if (req.kind === 'peerClosed' || req.kind === 'revokePeer') return { ok: true }
+      if (LETS_GO.has(req.kind)) return { ok: true }
       throw Error('插件未配置')
     }
     // Which one answers: a new one knows nothing of the subscriptions the last one had (pluginBridge restore).
     if (req.kind === 'pulse') { active.tellNotices?.(); return { instance: instanceId } }
+    // After what was sent before it (adoptSubscriptions, a subscribe), which waits for the plugins: those would come back for nobody.
+    if (LETS_GO.has(req.kind)) await ready
     if (req.kind === 'peerClosed') { await active.peerClosed?.(req.peer, req.connectionId ?? ''); return { ok: true } }
+    if (req.kind === 'unsubscribe') { await active.unsubscribe?.(req.peer, req.connectionId ?? '', req.connector, req.uri); return { ok: true } }
     if (req.kind === 'revokePeer') { await active.revokePeerSubscriptions?.(req.peer); return { ok: true } }
     if (!await ready && !(req.kind === 'admin' && ['status', 'catalog', 'configure', 'logs'].includes(req.action))) throw pluginOwnerError('PLUGIN_UNAVAILABLE')
     if (instance !== active) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
@@ -118,6 +123,7 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
     for (const [key] of items) subscribed.delete(key)
     return items.map(([, item]) => item)
   }
+  const letGo = (peer, connector, uri) => void Promise.resolve(send({ kind: 'unsubscribe', peer: peer.deviceId, connectionId: peer.connectionId ?? '', connector, uri })).catch(() => {})
   let adopter, adopting = false
   /** Updates held back while nothing may leave, or the Server did not say whether the Agent may still have them: peer and resource → event. */
   const owed = new Map()
@@ -214,11 +220,23 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
         return active() && key === scope() && !peer.signal?.aborted && allowed(peer.deviceId) ? list : []
       } catch { return [] }
     },
-    /** A subscription given up, also while the computer takes no calls (paused): the host that comes next must not get it back. */
+    /**
+     * A subscription given up, also while the computer takes no calls (paused, plugins starting, a Server that does not
+     * answer): the host must not keep it, nor the one that comes next get it back.
+     */
     unsubscribed(peer, connector, message) {
-      if (message?.method === 'resources/unsubscribe') subscribed.delete(subscriptionKey(peer, connector, message.params?.uri))
+      if (message?.method !== 'resources/unsubscribe' || !subscribed.delete(subscriptionKey(peer, connector, message.params?.uri)) || !scope()) return
+      letGo(peer, connector, message.params.uri)
     },
     async rpc(peer, connector, message) {
+      try { return await this.answer(peer, connector, message) }
+      catch (error) {
+        // The host may have taken it although the Agent hears that it did not.
+        if (message?.method === 'resources/subscribe' && peer?.deviceId && scope() && !subscribed.has(subscriptionKey(peer, connector, message.params?.uri))) letGo(peer, connector, message.params?.uri)
+        throw error
+      }
+    },
+    async answer(peer, connector, message) {
       this.unsubscribed(peer, connector, message)
       const key = scope()
       const permitted = () => active() && !peer.signal?.aborted && key === scope() && allowed(peer.deviceId)
@@ -261,7 +279,9 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
     },
     async peerClosed(peer) {
       if (!peer?.deviceId) return
-      forget(item => item.peer === peer.deviceId && item.connectionId === (peer.connectionId ?? ''))
+      const ofPeer = item => item.connectionId === (peer.connectionId ?? '')
+      forget(item => item.peer === peer.deviceId && ofPeer(item))
+      for (const [key, { targets: [target] }] of owed) if (target.peerId === peer.deviceId && ofPeer(target)) owed.delete(key)
       if (!scope()) return
       await send({ kind: 'peerClosed', peer: peer.deviceId, connectionId: peer.connectionId ?? '' }).catch(() => {})
     },

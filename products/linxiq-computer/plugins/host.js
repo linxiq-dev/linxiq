@@ -167,6 +167,8 @@ const MAX_TOTAL_SUBS = 2048
 const UPDATED = 'notifications/resources/updated'
 /** A plugin that does not take a subscription again is asked again: the first wait, and the longest. */
 const RESTORE_MS = [1_000, 60_000]
+/** A plugin that did not answer about a resource was ended for it (runner.js): it is not asked about that one again for so long. */
+const STUCK_MS = [60_000, 10 * 60_000]
 
 function toGlobalUri(uri, key, hostDeviceId) {
   if (typeof uri !== 'string') return uri
@@ -211,6 +213,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   /** Reverse index for O(1) disconnect/revocation cleanup: subscriberKey → Set<subKey>. */
   const subscriberIndex = new Map()
   let totalSubscriptions = 0
+  /** Resources a plugin did not answer about: subKey → { until, wait }. */
+  const stuck = new Map()
+  const blamed = new WeakSet()
   /** What plugins reported while nothing could leave, told afterwards. */
   const notices = new Map()
   let toldTools
@@ -255,7 +260,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     forget()
     const old = instances
     instances = new Map()
-    for (const item of old.values()) item.stop.abort()
+    for (const item of old.values()) {
+      item.stop.abort()
+      item.run = undefined
+      clearTimeout(item.retry)
+    }
     await Promise.all([stopDestinations(), ...[...old.values()].map(item => item.runner?.close())])
     for (const log of logs.values()) log.flush()
   }
@@ -384,13 +393,24 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   /** The plugin process of now (item.run) is subscribed to `localUri`; those who ask at the same time share its answer. */
   function placeSubscription(item, localUri, entry) {
-    const { run } = item, key = item.manifest.id
-    if (entry.on === run) return Promise.resolve()
+    const { run } = item, key = item.manifest.id, subKey = subKeyOf(key, localUri)
+    if (run && entry.on === run) return Promise.resolve()
     if (entry.placing?.run === run) return entry.placing.done
+    if (stuck.get(subKey)?.until > now()) return Promise.reject(pluginOwnerError('PLUGIN_BUSY'))
     const placing = entry.placing = { run }
     placing.done = item.runner.subscribeResource(localUri, { signal: item.stop.signal }).then(() => {
       entry.on = run
+      stuck.delete(subKey)
       if (!subscriptionTo(key, localUri) && item.run === run) return unsubscribePlugin(key, localUri)
+    }, cause => {
+      // Everything the plugin was asked at that time fails with this same error: the one it did not answer comes first.
+      if (cause?.code === 'PLUGIN_TIMEOUT' && cause.message.includes(' resources/subscribe ') && !blamed.has(cause)) {
+        blamed.add(cause)
+        for (const [other, { until }] of stuck) if (until + STUCK_MS[1] < now()) stuck.delete(other)
+        const wait = Math.min(STUCK_MS[1], (stuck.get(subKey)?.wait ?? STUCK_MS[0] / 2) * 2)
+        stuck.set(subKey, { wait, until: now() + wait })
+      }
+      throw cause
     }).finally(() => { if (entry.placing === placing) entry.placing = undefined })
     placing.done.catch(() => {})
     return placing.done
@@ -480,6 +500,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const localUri = toLocalUri(rawUri, key, deviceId?.())
     if (removeSubscriber(key, localUri, subscriberKeyOf(peerId, connectionId))) await unsubscribePlugin(key, localUri)
     return {}
+  }
+
+  /** Given up by an Agent, or never confirmed to it: needs no permission, and is taken also while plugins start again. */
+  async function unsubscribe(peerId, connectionId, connector, uri) {
+    await unsubscribeResource(connector.slice(7), peerId, connectionId, uri)
   }
 
   /** Subscriptions this computer's linxiq took before this host was there (bridge.js), as if they had never been gone. */
@@ -598,7 +623,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
               item.tools = state === 'ready' ? (tools ?? item.tools) : []
               item.resourceCapabilities = state === 'ready' ? (resources ?? item.runner?.resourceCapabilities?.() ?? null) : null
               item.problem = state === 'backoff' ? (pluginOwnerHint(code) ? code : item.problem ?? 'PLUGIN_BACKOFF') : undefined
-              item.run = state === 'ready' ? {} : undefined
+              // Ready is also said again by the same process (refreshTools): it still has its subscriptions.
+              item.run = state === 'ready' ? item.run ?? {} : undefined
               if (state !== 'ready') return
               void restoreSubscriptions(item)
               if (!transitioning) noticeTools()
@@ -1069,7 +1095,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       return { ok:true, ...(key && {id:key}) }
     })
   }
-  return { start, admin, admitWriter, rpc, peerClosed, revokePeerSubscriptions, adoptSubscriptions, tellNotices, description, status, policyStamp,
+  return { start, admin, admitWriter, rpc, peerClosed, revokePeerSubscriptions, unsubscribe, adoptSubscriptions, tellNotices, description, status, policyStamp,
     subscriptionCount: () => totalSubscriptions,
     matchesCatalog: (key, sha256) => store?.matchesArchive?.(key, sha256) === true,
     publisherOf: key => { try { return store?.resolve(key)?.publisher } catch { return undefined } },
