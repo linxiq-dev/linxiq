@@ -13,6 +13,8 @@ import { personEnvironment } from './person-env.js'
 
 /** A system notification; never throws (a computer without one just does not show it). */
 export function showNotification(title, text, { platform = process.platform, run = spawn, runAsPerson = desktopSpawn } = {}) {
+  // A test or development linxiq does not speak up on the screen of whoever works at this computer.
+  if (process.env.LINXIQ_NOTIFICATIONS === '0') return
   const quiet = child => { child.on?.('error', () => {}); child.unref?.() }
   try {
     if (platform === 'darwin') {

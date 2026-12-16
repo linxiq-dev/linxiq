@@ -33,11 +33,12 @@ const sleep = (ms, signal) => new Promise(resolve => { const done = () => { clea
  *   server: (method: string, path: string, body?: object, options?: object) => Promise<any>,
  *   self: () => Promise<{ endpoint: string, privateKey: string }>,
  *   letters: { companyMailKey, proveMailKey, openLetter }, knownKey?: (endpoint: string) => string | undefined, refusal?: (device: { deviceId: string, identityKey: string }) => Promise<{ code: string, message: string } | undefined>,
- *   hostOf: (company: object) => { host: object, begin?: () => unknown, close?: () => unknown, online?: Function, run?: Function },
+ *   hostOf: (company: object) => { host: object, begin?: () => unknown, close?: () => unknown, online?: Function, run?: Function, seen?: (caller: object) => void, allowTakeOver?: (identity: string) => void },
  *   log?: (line: string) => void, onChange?: (company: string) => void, program?: string, pause?: number }} options
  *   folder: of the account signed in now; server: a request with this computer's sign-in, errors carry the Server's code;
  *   knownKey, refusal: the key a device had when it came before, and why one may not come at all (vault-devices.js);
- *   hostOf: what the company does things through (host.js), for one company; online and run: for Agents that wait (online.js)
+ *   hostOf: what the company does things through (host.js), for one company; online, run, seen: for Agents that wait by
+ *   themselves (online.js)
  */
 export function createCompaniesHere({ folder, keys, server, self, letters, knownKey = () => undefined, refusal = async () => undefined, hostOf, log = () => {}, onChange = () => {}, program, pause = 5_000 }) {
   /** id → the company as it stands here */
@@ -101,8 +102,8 @@ export function createCompaniesHere({ folder, keys, server, self, letters, known
     const parts = one.parts = await hostOf({ id: one.id, get name() { return one.name }, folder: one.folder, get epoch() { return one.record.epoch }, get owner() { return one.record.owner },
       /** What the host has for the company: how runs go, who is there. */
       tell: (action, params) => one.service.handle({ actor: { kind: 'host' }, action, params }),
-      ask: (user, action, params) => one.service.handle({ actor: { kind: 'person', user }, action, params }),
-      /** Throws where the key is not that run's. */
+      ask: (action, params = {}) => one.service.handle({ actor: { kind: 'person', user: one.record.owner }, action, params }),
+      /** Throws for a key that is not this run's. */
       knows: (run, key) => one.service.handle({ actor: { kind: 'run', run, key }, action: 'company.get', params: {} }) })
     if (signal.aborted) return
     const service = one.service = startCompany({ file: join(one.folder, 'company.db'), key, host: parts.host, ...(create ? { create } : {}), ...(program ? { program } : {}), log: line => log(`公司“${one.name ?? one.id}”：${line}`) })

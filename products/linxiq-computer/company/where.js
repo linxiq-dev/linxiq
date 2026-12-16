@@ -4,25 +4,30 @@
  * that cannot be reached is stored and sent later (outbox.js); what needs a signature never is, and reading says so.
  */
 import { randomUUID } from 'node:crypto'
+import { whileAlive } from '../agent-runtime/remote.js'
 import { readFileSync } from 'node:fs'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 import { UNREACHED } from './outbox.js'
 import { companyError } from './service.js'
 
 const LIST_MS = 10_000
-const REQUEST_MS = 30_000
+/** The pages take silence for half a minute as being out of reach: they hear it from here before that. */
+const REQUEST_MS = 25_000
+/** While an answer is awaited the link is tried this often: a computer that lost its power does not say so. Where the answer
+ *  may take half a minute by itself, less often. */
+const ALIVE_MS = 2_000, WAITING_MS = 10_000
 const READS = /\.(?:get|list)$/
 /** The company's own answers, as they come over a link or from the Server; any other error is about the way there. */
 const ANSWERS = new Set(['NOT_ALLOWED', 'NOT_FOUND', 'STALE', 'INVALID', 'TAKEN', 'LIMIT', 'APPROVAL_NEEDED', 'APPROVAL_BAD', 'CLOSED', 'OFFLINE', 'BROKEN', 'BUSY_ELSEWHERE', 'BAD_KEY', 'NEWER', 'DAMAGED', 'BUSY'])
 
 /**
  * @param {{ file?: () => string | undefined, here: ReturnType<typeof import('./here.js').createCompaniesHere>, server: (method: string, path: string, body?: object, options?: object) => Promise<any>,
- *   me: () => Promise<object>, isHere: (place: object) => boolean, connect: (device: string) => Promise<{ rpc: Function }>, online?: (device: string) => Promise<boolean | undefined>,
+ *   me: () => Promise<object>, isHere: (place: object) => boolean, connect: (device: string) => Promise<{ rpc: Function }>, drop?: (device: string) => unknown, online?: (device: string) => Promise<boolean | undefined>,
  *   nameOf?: (company: string, label: object) => Promise<string | undefined>, outbox: () => ReturnType<typeof import('./outbox.js').createOutbox>, log?: (line: string) => void }} options
- *   file: where the last list is kept, for a start without the Server; me: who asks here, as here.call takes it; connect: the link to a computer; online: what the account's list says of it
+ *   file: where the last list is kept, for a start without the Server; me: who asks here, as here.call takes it; connect, drop: the link to a computer; online: what the account's list says of it
  *   (undefined: not known); nameOf: a company's name by its key, where this computer has that (the vault)
  */
-export function createWhere({ file = () => undefined, here, server, me, isHere, connect, online = async () => undefined, nameOf = async () => undefined, outbox, log = () => {} }) {
+export function createWhere({ file = () => undefined, here, server, me, isHere, connect, drop = () => {}, online = async () => undefined, nameOf = async () => undefined, outbox, log = () => {} }) {
   let known, hosting = false, at = 0, asking
   const names = new Map()
 
@@ -42,6 +47,19 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
     return find() ?? (() => { throw companyError('NOT_FOUND', '没有这家公司，或者你不在里面') })()
   }
 
+  /** Over the link to a computer; once more on a new one when it turns out to be dead. Asked twice, a change is done once. */
+  async function overLink(device, params, signal, timeoutMs) {
+    let timer
+    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(companyError('TIMEOUT', 'no answer')), timeoutMs) })
+    const ask = async () => {
+      const client = await connect(device), alive = () => client.rpc('link.alive', {}, undefined, { timeoutMs: 2_500 }).then(() => true, error => error.code === 'METHOD_NOT_FOUND')
+      return whileAlive(client.rpc('link.company', params, signal, { timeoutMs }), alive, ['watch', 'online'].includes(params.op) ? WAITING_MS : ALIVE_MS)
+    }
+    late.catch(() => {})
+    try { return await Promise.race([ask().catch(error => { if (error.code !== 'CONNECTION_LOST' || signal?.aborted) throw error; drop(device); return ask() }), late]) }
+    catch (error) { if (error.code === 'TIMEOUT' || error.code === 'CONNECTION_LOST') drop(device); throw error } finally { clearTimeout(timer) }
+  }
+
   /** One operation of link.company, at the company itself. Throws UNREACHED codes when it did not get there. */
   async function send(id, op, params, signal, timeoutMs = REQUEST_MS) {
     const one = await get(id)
@@ -58,7 +76,7 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
     }
     const name = one.place.name ?? '放公司的电脑'
     if (one.place.online === false && await online(one.place.device) !== true) throw companyError('OFFLINE', `${name} 不在线`)
-    try { return await (await connect(one.place.device)).rpc('link.company', { op, company: id, as: 'window', ...params }, signal, { timeoutMs }) } catch (error) {
+    try { return await overLink(one.place.device, { op, company: id, as: 'window', ...params }, signal, timeoutMs) } catch (error) {
       if (signal?.aborted || ANSWERS.has(error.code)) throw error
       if (error.code === 'METHOD_NOT_FOUND') throw companyError('ELSEWHERE', `${name} 上的灵栖太旧，先更新它`)
       // The person has not confirmed this computer on that one, whose vault is open (vault-devices.js).

@@ -7,6 +7,7 @@
  *                     company like one from its pages, and what has to be signed is signed only when all of it fits on the note
  */
 import { randomUUID } from 'node:crypto'
+import { noteOf } from '../notes.js'
 
 /** Somebody touched the computer within this time and it is not locked: they are there. */
 const HERE_MS = 3 * 60_000
@@ -49,14 +50,17 @@ export function createReminders({ company, notice, computers, log = () => {} }) 
 }
 
 const OPEN = '打开看看', YES = { accept: '通过', approval: '同意' }, MOST = 400, BUTTON = 24
+/** Whether a note shows this text letter for letter (notes.js takes out what nobody sees). */
+const fits = text => { try { return noteOf({ text }).text === text } catch { return false } }
 const cut = (text, most) => [...text].length <= most ? text : `${[...text].slice(0, most - 1).join('')}…`
 
 /**
  * @param {{ notes: ReturnType<typeof import('../notes.js').createNotes>, request: (company: string, request: object) => Promise<any>,
- *   sign: (company: string, look: object) => Promise<object>, open: (company: string, where: string) => unknown, log?: (line: string) => void }} options
- *   request, sign: as the person, from linxiq's own window
+ *   sign: (company: string, look: object) => Promise<object>, open: (company: string, where: string) => unknown, busy?: () => boolean, waitMs?: number, log?: (line: string) => void }} options
+ *   request, sign: as the person, from linxiq's own window; busy: the company's window is up, where most of it is being
+ *   dealt with already: a note for it waits a moment and comes only if it still has to
  */
-export function createCompanyNotes({ notes, request, sign, open, log = () => {} }) {
+export function createCompanyNotes({ notes, request, sign, open, busy = () => false, waitMs = 15_000, log = () => {} }) {
   const up = new Map(), keyOf = (company, id) => `${company}/${id}`
 
   /** What the note says and what its buttons mean. */
@@ -65,22 +69,40 @@ export function createCompanyNotes({ notes, request, sign, open, log = () => {} 
     if (!card) return look
     if (kind === 'question') {
       const { cards } = await request(company, { action: 'card.list', params: { state: 'open', mine: true } }), { question = '', options = [] } = cards.find(one => one.id === card)?.body ?? {}
-      const about = cut([title, question !== title && question].filter(Boolean).join('\n'), MOST), fits = options.length > 0 && options.length <= 3 && options.every(option => [...option].length <= BUTTON && option !== OPEN)
+      const about = cut([title, question !== title && question].filter(Boolean).join('\n'), MOST), pressed = options.length > 0 && options.length <= 3 && options.every(option => [...option].length <= BUTTON && option !== OPEN)
       const answer = words => request(company, { id: `note:${id}:${turn}`, action: 'card.answer', params: { card, values: { answer: words } } })
-      if (fits) return { text: about, buttons: options.length < 3 ? [...options, OPEN] : options, heard: ({ button }) => button === OPEN ? open(company, '/inbox') : button && answer(button) }
+      if (pressed) return { text: about, buttons: options.length < 3 ? [...options, OPEN] : options, heard: ({ button }) => button === OPEN ? open(company, '/inbox') : button && answer(button) }
       if (options.length) return { ...look, text: about }
       return { text: about, ask: '写下你的回答', heard: ({ reply }) => reply && answer(reply) }
     }
     if (!YES[kind]) return look
     // Signed is exactly what the person read: where that is longer than a note, they read it in the window.
     const params = { card, values: { ok: true } }, preview = await request(company, { action: 'card.answer', params: { ...params, preview: true } })
-    if ([...preview.shown].length > MOST) return look
-    return { text: preview.shown, exact: true, buttons: [YES[kind], OPEN], heard: async ({ button }) => {
+    if (!fits(preview.shown)) return look
+    return { text: preview.shown, buttons: [YES[kind], OPEN], heard: async ({ button }) => {
       if (button !== YES[kind]) return button === OPEN && open(company, '/inbox')
       const now = await request(company, { action: 'card.answer', params: { ...params, preview: true } })
       if (now.shown !== preview.shown) return open(company, '/inbox')
       return request(company, { id: randomUUID(), action: 'card.answer', params, approval: await sign(company, now) })
     } }
+  }
+
+  async function put(company, name, note, mine) {
+    const key = keyOf(company, note.id), window = ({ button }) => button === OPEN && open(company, '/inbox')
+    if (up.get(key) !== mine) return
+    const look = await made(company, note).catch(error => { log(`便签的内容没拿全：${error.message}`); return { text: cut(note.title, MOST), buttons: [OPEN], heard: window } })
+    // Taken back, or said anew, while its content was fetched.
+    if (up.get(key) !== mine) return
+    const heard = async answer => {
+      if (up.get(key) === mine) up.delete(key)
+      try { await look.heard(answer) } catch (error) {
+        log(`便签的回答没送到：${error.message}`)
+        notes.put({ id: `${key}/failed`, from: name, text: cut(`没办成：${error.message}`, MOST), buttons: [OPEN], heard: window })
+      }
+    }
+    const show = ({ text, buttons, ask }) => notes.put({ id: key, from: name, text, ...(buttons ? { buttons } : {}), ...(ask ? { ask } : {}), urgent: note.level === 'blocking', heard })
+    // A question that speaks of a password has no line to type into (notes.js): it is answered in the window.
+    try { mine.take = show(look) } catch { look.heard = window; mine.take = show({ text: look.text, buttons: [OPEN] }) }
   }
 
   return {
@@ -89,19 +111,8 @@ export function createCompanyNotes({ notes, request, sign, open, log = () => {} 
       if (before?.turn === note.turn) return
       const mine = { turn: note.turn }
       up.set(key, mine)
-      const look = await made(company, note).catch(error => { log(`便签的内容没拿全：${error.message}`); return { text: cut(note.title, MOST), buttons: [OPEN], heard: ({ button }) => button === OPEN && open(company, '/inbox') } })
-      // Taken back, or said anew, while its content was fetched.
-      if (up.get(key) !== mine) return
-      const heard = async answer => {
-        if (up.get(key) === mine) up.delete(key)
-        try { await look.heard(answer) } catch (error) {
-          log(`便签的回答没送到：${error.message}`)
-          notes.put({ id: `${key}/failed`, from: name, text: cut(`没办成：${error.message}`, MOST), buttons: [OPEN], heard: ({ button }) => button === OPEN && open(company, '/inbox') })
-        }
-      }
-      const put = ({ text, buttons, ask }) => notes.put({ id: key, from: name, text, ...(buttons ? { buttons } : {}), ...(ask ? { ask } : {}), urgent: note.level === 'blocking', heard })
-      // A question that speaks of a password has no line to type into (notes.js): it is answered in the window.
-      try { mine.take = put(look) } catch { look.heard = ({ button }) => button === OPEN && open(company, '/inbox'); mine.take = put({ text: look.text, buttons: [OPEN] }) }
+      if (!before && busy()) setTimeout(() => void put(company, name, note, mine).catch(error => log(`便签没放上：${error.message}`)), waitMs).unref?.()
+      else await put(company, name, note, mine)
     },
     take(company, id) { const key = keyOf(company, id), one = up.get(key); up.delete(key); one?.take?.() },
   }
