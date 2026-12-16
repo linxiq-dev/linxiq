@@ -45,6 +45,10 @@ test('换钥匙：新的先记在两处才用，中途断了接着用同一把�
   const later = changeKeys(vault.items[`company.${ID}`], { keep: Buffer.alloc(32, 9).toString('base64url') }, Date.now() + 8 * DAY)
   assert.deepEqual([later.key, ...later.before.map(one => one.key)].map(key => Buffer.from(key, 'base64url')[0]), [9, next[0]])
   assert.equal(await keys.stamp(), 3)
+  // Killed after the vault had a new one and before this computer did: what is used is what the vault has.
+  vault.items[`company.${ID}`].next = Buffer.alloc(32, 5).toString('base64url')
+  const other = await keysOn(dir, 'desk', vault).next(ID)
+  assert.equal(vault.items[`company.${ID}`].next, other.toString('base64url'))
 })
 
 test('本人的签名钥匙：一台电脑一把，重开还是它', async t => {
@@ -85,8 +89,8 @@ test('接不接得了当场答：保险箱没打开的、由小帮手保管的�
 test('另一台电脑不通：备份那一处写明差几条，不耽误服务器那一处（状态的文字）', () => {
   const at = Date.parse('2026-12-16T13:05:00Z')
   const text = companyText({ keeps: [], companies: [{ id: ID, name: '示例公司', place: { here: true, device: 'd' }, here: { state: 'here', open: true, backup: [{ name: '灵栖服务器', seq: 12, behind: 0, copies: 2, syncedAt: at, wholeAt: at },
-    { name: 'MacBook', seq: 9, behind: 3, copies: 1, syncedAt: at, wholeAt: at, error: { message: '连不上' } }], stray: { count: 2, from: { seq: 8, at }, to: { seq: 9, at }, records: [{ at, task: 'LX-3', text: '建了活' }] } }, left: { place: { device: 'x' }, name: 'DESK-PC', epoch: 1 } }] })
-  for (const part of [/示例公司/, /备份到灵栖服务器：第 12 条，一条不差；最后一次 2026\/12\/16 21:05:00/, /备份到MacBook：没传上（连不上），差 3 条/, /2 条改动别处没有（第 8 到第 9 条/, /LX-3 建了活/, /原来那份还留在DESK-PC/]) assert.match(text, part)
+    { name: 'MacBook', seq: 9, behind: 3, copies: 1, syncedAt: at, wholeAt: at, error: { message: '连不上' } }], stray: { count: 2, from: { seq: 8, at }, to: { seq: 9, at }, } }, left: { place: { device: 'x' }, name: 'DESK-PC', epoch: 1 } }] })
+  for (const part of [/示例公司/, /备份到灵栖服务器：第 12 条，一条不差；最后一次 2026\/12\/16 21:05:00/, /备份到MacBook：没传上（连不上），差 3 条/, /2 条改动别处没有（第 8 到第 9 条/, /原来那份还留在DESK-PC/]) assert.match(text, part)
 })
 
 test('linxiq company：写错了给用法；要本人同意的先说；装了小帮手的 Mac 再问一次密码', async () => {
@@ -113,4 +117,40 @@ test('服务器不通：状态照样说得出这台电脑知道的；登录换�
   assert.equal((await it.status()).away.code, 'SERVER_AWAY')
   who = null
   await assert.rejects(it.status(), { code: 'AUTH_REQUIRED' })
+})
+
+/** The Server as far as a company needs it: where each is, and a backup that takes everything. */
+async function plainServer(t) {
+  const s = { all: new Map(), slow: 0 }, { all } = s, server = createServer(async (req, res) => {
+    const body = Buffer.concat(await req.toArray()), json = req.headers['content-type'] === 'application/json' ? JSON.parse(body) : null, { pathname: path } = new URL(req.url, 'http://x'), answer = value => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
+    const view = id => ({ id, mine: true, owner: 'u', ...all.get(id) })
+    if (path === '/api/v1/companies') { if (json) all.set(json.id, { epoch: 1, place: json.place, label: json.label }); return answer(json ? view(json.id) : { user: 'u', device: 'd', items: [...all.keys()].map(view) }) }
+    if (req.method === 'GET' && s.slow) await new Promise(done => setTimeout(done, s.slow))
+    if (path.startsWith('/api/v1/companies/')) return answer(view(path.split('/')[4]))
+    if (req.method === 'PUT') return answer({ size: body.length, taken: true })
+    answer({ items: [], keyVersion: 1 })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); t.after(() => { server.close(); server.closeAllConnections() })
+  return Object.assign(s, { at: `http://127.0.0.1:${server.address().port}` })
+}
+
+test('刚登录时几处同时来问、断线马上又连上：公司只开一份，不会自己和自己抢文件', async t => {
+  const dir = folderOf(t), vault = sharedVault(), server = await plainServer(t), it = companiesOn(t, dir, { vault: () => vault, origin: () => server.at })
+  const { id } = await it.create({ name: '示例公司', owner: { name: '阿榄' } })
+  // The line was lost while something was asked, and is back at once.
+  server.slow = 300; void (await it.home(id)).look(); await new Promise(done => setTimeout(done, 100)); void it.close(); server.slow = 0
+  const homes = await Promise.all([it.home(id), it.start().then(() => it.home(id)), it.home(id)])
+  assert.equal(new Set(homes).size, 1)
+  for (let i = 0; i < 100 && !homes[0].status().open; i++) await new Promise(done => setTimeout(done, 20))
+  assert.deepEqual([homes[0].status().open, homes[0].status().trouble], [true, undefined])
+})
+
+test('别处没有的那几条是什么事，只给页面；命令行谁都能执行，只说有几条', async t => {
+  const dir = folderOf(t), vault = sharedVault(), { at, all } = await plainServer(t), it = companiesOn(t, dir, { vault: () => vault, origin: () => at })
+  const { id } = await it.create({ name: '示例公司', owner: { name: '阿榄' } }), home = await it.home(id)
+  await home.handle({ actor: { kind: 'person', user: 'u' }, action: 'task.create', params: { title: '不给别人看的事', description: '说明' } })
+  home.status = (was => () => ({ ...was(), stray: { count: 1, from: { seq: 2, at: 1 }, to: { seq: 2, at: 1 }, records: [{ at: 1, task: 'LX-1', text: '不给别人看的事' }] } }))(home.status)
+  assert.equal(JSON.stringify(await it.status()).includes('不给别人看的事'), false)
+  assert.equal((await it.status()).companies[0].here.stray.count, 1)
+  assert.equal((await it.keeping.backup(id)).stray.records[0].text, '不给别人看的事'); assert.ok(all.has(id))
 })

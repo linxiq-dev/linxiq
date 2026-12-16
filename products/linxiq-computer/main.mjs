@@ -1691,7 +1691,9 @@ async function start() {
   control.company = async ({ op, which, whole, on, to, name, password: typed }) => {
     if ((op === 'restore' || (op === 'move' && to === 'here')) && vault().companyKeys && !typed) return { needs: 'password' }
     const confirm = typed ? { password: String(typed) } : undefined
-    const who = async (title, details) => { const { name } = await companies.find(which); await confirmStep({ kind: 'company.move', title: title(name ?? '（名字打不开）').slice(0, 120), details }) }
+    // What the person says yes to is what is done: by its ID, whatever is called so by then.
+    const who = async (title, details) => { const { id, name } = await companies.find(which); await confirmStep({ kind: 'company.move', title: title(name ?? '（名字打不开）').slice(0, 120), details }); which = id }
+    const computer = async wanted => wanted && !['here', 'hosted'].includes(wanted) ? await companies.computer(String(wanted)) : null
     const record = () => control.audit({ at: new Date().toISOString(), event: `company-${op}`, ...(to ? { to } : {}) })
     if (op === 'status') return companies.status()
     if (op === 'create') {
@@ -1702,9 +1704,9 @@ async function start() {
     }
     if (op === 'backup') return companies.backup(which, { whole: whole === true })
     if (op === 'cancel') return companies.cancel(which)
-    if (op === 'keepOn') { await who(title => `公司「${title}」的加密备份${on ? `也存到 ${on}` : '只留在服务器'}`, ['备份是加密的，要有你保险箱里的钥匙才打得开。']); record(); return companies.keepOn(which, on ?? null) }
+    if (op === 'keepOn') { const there = await computer(on); await who(title => `公司「${title}」的加密备份${there ? `也存到 ${there.name}` : '只留在服务器'}`, ['备份是加密的，要有你保险箱里的钥匙才打得开。']); record(); return companies.keepOn(which, there?.deviceId ?? null) }
     if (op === 'restore') { await who(title => `在 ${settings.name} 上用备份接着开公司「${title}」`, ['公司以后放在这台电脑上。原来那台就算又开机，也不再算数。', '原来那台要是还好好的，请选搬家，不要选恢复。']); record(); return companies.restore(which, { confirm }) }
-    if (op === 'move') { await who(title => `把公司「${title}」搬到${to === 'here' ? ` ${settings.name}` : to === 'hosted' ? '灵栖托管' : ` ${to}`}`, ['公司会停一小会儿，逐条核对过再开。原来那份留到你确认。', ...(to === 'hosted' ? ['托管以后，灵栖运营的人技术上看得到公司的内容。'] : [])]); record(); return companies.move(which, String(to), { confirm }) }
+    if (op === 'move' && to) { const there = await computer(to); await who(title => `把公司「${title}」搬到${to === 'here' ? ` ${settings.name}` : to === 'hosted' ? '灵栖托管' : ` ${there.name}`}`, ['公司会停一小会儿，逐条核对过再开。原来那份留到你确认。', ...(to === 'hosted' ? ['托管以后，灵栖运营的人技术上看得到公司的内容。'] : [])]); record(); return companies.move(which, there?.deviceId ?? String(to), { confirm }) }
     if (op === 'confirm') { await who(title => `公司「${title}」搬好了，删掉原来那份`, ['删掉以后找不回来。', '如果这台电脑上有别处没有的改动，也会一起删。']); record(); return companies.confirm(which) }
     throw new Error('linxiq company status | backup | restore | move | cancel | confirm')
   }

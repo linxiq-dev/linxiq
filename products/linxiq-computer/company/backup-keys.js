@@ -26,7 +26,8 @@ const b64u = key => Buffer.from(key).toString('base64url')
 /** The doc after a change: { keep } this key is the one in use (also the end of a change), { next } is to be. */
 export function changeKeys(doc, { company, keep, next }, now = Date.now()) {
   const was = doc?.version === 1 ? doc : { version: 1, company }
-  if (next) return was.next ? was : { ...was, next }
+  // The computer the company is on says which: one left over from a change that was never written down there goes.
+  if (next) return was.next === next ? was : { ...was, next }
   if (was.key === keep && was.next === undefined) return was
   // The one just replaced counts from now.
   const before = [...(was.key && was.key !== keep ? [{ key: was.key, at: was.at, until: now + KEPT_MS }] : []), ...(was.before ?? [])].filter(one => one.key !== keep && !(one.until <= now)).slice(0, MOST)

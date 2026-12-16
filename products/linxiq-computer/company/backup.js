@@ -36,7 +36,7 @@ const scopeOf = who => createHash('sha256').update(JSON.stringify(who)).digest('
  */
 export function createKeeping({ home, account, origin, auth, name, vault, keeper, mail, computers, ask, host = () => ({}), open, notify = () => {}, onState = () => {}, log = () => {}, times = {} }) {
   const request = webRequest({ origin, auth }), server = serverPort(request), told = new Map()
-  let opened = null, starting = null
+  let opened = null, starting = null, closing = Promise.resolve()
   /** Moves the page watches: job → { company, error?, done? }; and whoever waits for the next step of one. */
   const jobs = new Map(), waiting = new Set()
 
@@ -47,6 +47,7 @@ export function createKeeping({ home, account, origin, auth, name, vault, keeper
     const scope = scopeOf(who)
     if (opened?.scope === scope) return opened
     await close()
+    if (opened?.scope === scope) return opened      // somebody else asked at the same time
     const folder = join(home, 'companies', scope), notes = join(folder, 'here.json')
     let noted = { version: 1, device: null, copies: {} }
     try { noted = { ...noted, ...JSON.parse(readFileSync(notes, 'utf8')) } } catch { /* the first time */ }
@@ -136,10 +137,13 @@ export function createKeeping({ home, account, origin, auth, name, vault, keeper
     await Promise.all(folders.map(async id => { const one = await homeOf(o, id); void one.start().catch(error => log(`公司 ${id.slice(0, 8)} 没开起来：${error.message}`)) }))
   }
   const nameOf = (o, view) => typeof view.label === 'string' ? view.label : o.keys.label(view.id, view.label)
-  /** Every company of the account, where it is, and how its backup stands where it is this computer's. */
+  /**
+   * Every company of the account, where it is, and how its backup stands where it is this computer's. Nothing of what is
+   * done in one: the command line shows this, also to an Agent. The pages have it from keeping.backup.
+   */
   async function status() {
     const o = await here(), mine = new Map()
-    for (const [id, one] of o.homes) mine.set(id, one.status())
+    for (const [id, one] of o.homes) { const { stray, ...how } = one.status(); mine.set(id, stray ? { ...how, stray: { count: stray.count, from: stray.from, to: stray.to } } : how) }
     let views = [], away = null
     try { views = (await listed(o)).filter(view => view.mine) } catch (error) { away = { code: error.code ?? 'FAILED', message: error.message } }
     const companies = await Promise.all(views.map(async view => ({ id: view.id, name: await nameOf(o, view), place: { ...view.place, here: samePlace(view.place, { device: o.noted.device }) }, epoch: view.epoch,
@@ -177,13 +181,15 @@ export function createKeeping({ home, account, origin, auth, name, vault, keeper
     return { taking: true }
   }
 
-  async function close() {
+  /** Done when the files are let go of: also for whoever opens them next. */
+  function close() {
     const was = opened; opened = null
-    if (was) await Promise.all([...was.homes.values()].map(one => one.close()))
+    if (was) closing = Promise.allSettled([closing, ...[...was.homes.values()].map(one => one.close())])
+    return closing
   }
 
   const actions = {
-    start: () => starting ??= start().finally(() => { starting = null }), close, status, find, fromComputer,
+    start: () => starting ??= start().finally(() => { starting = null }), close, status, find, computer, fromComputer,
     /** The home of a company that is here (service.js runs what is open in it): { handle, tick, on, status, … } of home.js. */
     home: async id => homeOf(await here(), id),
     /** A new company here, of the person signed in. → its status */
@@ -231,9 +237,9 @@ export function createKeeping({ home, account, origin, auth, name, vault, keeper
   /** What the company's pages ask (design.md 10, home.*) where the company is, or is to be, on this computer. Only for linxiq's own window: there it is the person. */
   const keeping = {
     async backup(company) {
-      const { it, one } = await at(company), { backup = [], trouble } = it.status(), failed = backup.find(place => place.error)
+      const { it, one } = await at(company), { backup = [], trouble, stray } = it.status(), failed = backup.find(place => place.error)
       return { copies: backup.map(({ name: where, at: when, seq }) => ({ name: where, at: when ?? null, seq })), whole: Math.max(0, ...backup.map(place => place.wholeAt ?? 0)) || undefined,
-        behind: Math.max(0, ...backup.map(place => place.behind)), ...(failed || trouble ? { trouble: failed ? `${failed.name}：${failed.error.message}` : trouble.message } : {}), ...(one.left ? { old: one.left.place.hosted ? '灵栖托管' : one.left.name ?? '原来那台电脑' } : {}) }
+        behind: Math.max(0, ...backup.map(place => place.behind)), ...(stray ? { stray } : {}), ...(failed || trouble ? { trouble: failed ? `${failed.name}：${failed.error.message}` : trouble.message } : {}), ...(one.left ? { old: one.left.place.hosted ? '灵栖托管' : one.left.name ?? '原来那台电脑' } : {}) }
     },
     async move({ company, to }) {
       const { o, it } = await at(company), job = randomUUID(), one = { company, epoch: it.status().epoch ?? 0 }
@@ -301,7 +307,7 @@ export function companyText({ companies, keeps = [], away }) {
     if (here?.trouble) lines.push(`  ${here.trouble.message}`)
     for (const place of here?.backup ?? []) lines.push(`  备份到${place.name}：${place.error ? `没传上（${place.error.message}），差 ${place.behind} 条` : place.behind ? `还差 ${place.behind} 条` : `第 ${place.seq} 条，一条不差`}；最后一次 ${clock(place.syncedAt)}；整份 ${place.copies} 份，最近 ${clock(place.wholeAt)}`)
     if (here?.report) lines.push(`  ${here.report.text}`)
-    if (here?.stray) lines.push(`  这里有 ${here.stray.count} 条改动别处没有（第 ${here.stray.from.seq} 到第 ${here.stray.to.seq} 条，${clock(here.stray.from.at)} 到 ${clock(here.stray.to.at)}）：`, ...here.stray.records.map(({ at, task, text }) => `    ${clock(at)} ${task ?? ''} ${text}`))
+    if (here?.stray) lines.push(`  这里有 ${here.stray.count} 条改动别处没有（第 ${here.stray.from.seq} 到第 ${here.stray.to.seq} 条，${clock(here.stray.from.at)} 到 ${clock(here.stray.to.at)}）。是哪些，在灵栖的公司设置里看。`)
     if (one.left) lines.push(`  原来那份还留在${one.left.place.hosted ? '灵栖托管' : one.left.name ?? '原来那台电脑'}，看过没问题就执行：linxiq company confirm ${one.id.slice(0, 8)}`)
   }
   if (!companies.length && !away) lines.push('这个账号里还没有 AI 公司。')
