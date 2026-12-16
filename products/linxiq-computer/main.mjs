@@ -84,7 +84,7 @@ import { createCanvas, LIBRARIES } from './canvas.js'
 import { createAssets } from './canvas/assets.js'
 import { createBoards } from './canvas/boards.js'
 import { onePage } from './canvas/pdf.js'
-import { alike, colorsAt, libraryFile, pixels } from './canvas/around.js'
+import { alike, colorsAt, libraryFile, lyingUnder, pixels } from './canvas/around.js'
 import { compactPicture } from './images.js'
 import { createPages } from './company/pages.js'
 import { webRequest } from '../../core/sdk/company-backup/files.js'
@@ -796,12 +796,8 @@ async function start() {
     },
     async under([x, y, w, h]) {
       const listed = await desktopAction({ tool: 'list_windows', sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' })
-      const at = [x + w / 2, y + h / 2], window = (listed?.data?.windows ?? []).filter(one => one.is_on_screen !== false && one.minimized !== true && !isOwnApp(one.app_name) && one.bounds).sort((a, b) => (b.z_index ?? 0) - (a.z_index ?? 0))
-        .find(({ bounds: b }) => at[0] >= b.x && at[1] >= b.y && at[0] < b.x + (b.width ?? b.w) && at[1] < b.y + (b.height ?? b.h))
-      if (!window) return undefined
-      const shared = ({ frame: f }) => { const fw = f.w ?? f.width, fh = f.h ?? f.height, iw = Math.min(x + w, f.x + fw) - Math.max(x, f.x), ih = Math.min(y + h, f.y + fh) - Math.max(y, f.y); return iw > 0 && ih > 0 ? iw * ih / Math.max(w * h, fw * fh) : 0 }
-      const rows = (await windowRows({ pid: window.pid, window_id: window.window_id }, undefined, 4_000)).filter(row => row.frame && String(row.label || row.value || '').trim()).map(row => [shared(row), String(row.label || row.value).trim().slice(0, 60)]).filter(([part]) => part > .02).sort((a, b) => b[0] - a[0])
-      return { app: window.app_name, title: String(window.title ?? '').slice(0, 80), window: window.window_id, pid: window.pid, elements: [...new Set(rows.map(([, label]) => label))].slice(0, 5) }
+      const windows = (listed?.data?.windows ?? []).filter(one => one.is_on_screen !== false && one.minimized !== true && !isOwnApp(one.app_name) && one.bounds).sort((a, b) => (b.z_index ?? 0) - (a.z_index ?? 0))
+      return lyingUnder([x, y, w, h], windows, window => windowRows({ pid: window.pid, window_id: window.window_id }, undefined, 4_000))
     },
     say: (to, message) => String(to).startsWith('start:') ? startAgent(to.slice(6), message).then(name => ({ told: true, name })) : canvas.said(to, message),
     start: (agent, message) => startAgent(agent, message),
