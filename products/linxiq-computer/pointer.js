@@ -167,6 +167,17 @@ export function createPointers({ lookup, point, refine, log = () => {} }) {
         })
       } catch (error) { log(`pointer: ${error.message}`) }
     },
+    /**
+     * The place on the screen an operator means (link_note's arrow), named as in its desktop calls: { element_token } of a
+     * read it made, { pid, window_id, x, y } pixels of that window's latest screenshot, or { pid, window_id, name, role? }.
+     * → { x, y, w, h, window? } in screen pixels; a bare point has no size. Undefined when it is not found.
+     */
+    async locate(op, args) {
+      if (!op || !aimed(args)) return undefined
+      const { position, win, locate } = target(state(op), 'click', args)
+      const bounds = position?.bounds ?? (position ? { x: position.x, y: position.y, w: 0, h: 0 } : await locate?.())
+      return bounds && { ...bounds, ...(win ? { window: win.window_id } : {}) }
+    },
     /** An operator is gone. */
     forget(op) { byOperator.delete(op.key) },
   }

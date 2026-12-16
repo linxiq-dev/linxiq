@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<style>
+  /* The window is the note. Dark and a little see-through; in light surroundings a softer grey, so it is no black hole
+     on a white page. Teal is linxiq's only accent. Nothing moves. */
+  :root { --ground: rgba(20, 26, 32, .88); --ink: #e7edf1; --quiet: #9fb0ba; --plate: rgba(255, 255, 255, .09); --over: rgba(255, 255, 255, .16); --teal: #3cc6da; --on-teal: #06242a; }
+  @media (prefers-color-scheme: light) { :root { --ground: rgba(44, 54, 62, .92); --ink: #f1f5f7; --quiet: #b4c2ca; --plate: rgba(255, 255, 255, .12); --over: rgba(255, 255, 255, .2); } }
+  @media (prefers-contrast: more) { :root { --ground: #12181d; --ink: #fff; --quiet: #d5dfe4; } }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: transparent; overflow: hidden; }
+  body { font: 14px/1.55 -apple-system, "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif; color: var(--ink); -webkit-font-smoothing: antialiased; cursor: default; user-select: none; -webkit-user-select: none; }
+  /* A note longer than its display lets it be: the text gives way and scrolls, the buttons stay. */
+  #note { display: flex; flex-direction: column; max-height: 100vh; background: var(--ground); border-radius: 12px; padding: 9px 14px 13px; overflow: hidden; }
+  #note > * { flex: none; }
+  header { display: flex; align-items: center; gap: 7px; height: 22px; margin-bottom: 4px; font-size: 12px; color: var(--quiet); }
+  header i { flex: none; width: 6px; height: 6px; border-radius: 3px; background: var(--teal); }
+  #from { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  button { font: inherit; color: inherit; border: 0; background: none; padding: 0; }
+  #close { flex: none; width: 22px; height: 22px; margin-right: -6px; border-radius: 6px; color: var(--quiet); display: grid; place-items: center; }
+  #close:hover { background: var(--over); color: var(--ink); }
+  #text { white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; }
+  #text { user-select: text; -webkit-user-select: text; max-height: 420px; flex: 0 1 auto; min-height: 0; }
+  #text.more { -webkit-mask-image: linear-gradient(#000 calc(100% - 34px), transparent); mask-image: linear-gradient(#000 calc(100% - 34px), transparent); }
+  #buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 11px; }
+  #buttons button { flex: 1 1 auto; min-width: 64px; max-width: 100%; min-height: 30px; padding: 4px 12px; border-radius: 8px; background: var(--plate); overflow-wrap: anywhere; }
+  #buttons button:hover { background: var(--over); }
+  #buttons button:first-child { background: var(--teal); color: var(--on-teal); font-weight: 600; }
+  #buttons button:first-child:hover { filter: brightness(1.08); }
+  #ask { display: flex; gap: 8px; margin-top: 11px; }
+  #ask input { flex: 1; min-width: 0; height: 32px; padding: 0 10px; border: 0; border-radius: 8px; background: var(--plate); color: inherit; font: inherit; user-select: text; -webkit-user-select: text; }
+  #ask input::placeholder { color: var(--quiet); }
+  #ask button { flex: none; height: 32px; padding: 0 13px; border-radius: 8px; background: var(--teal); color: var(--on-teal); font-weight: 600; }
+  #buttons:not([hidden]) + #ask button { background: var(--plate); color: inherit; font-weight: inherit; }
+  :focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
+  #done { margin-top: 8px; font-size: 13px; color: var(--teal); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div id="note" role="dialog" aria-labelledby="text">
+  <header><i></i><span id="from"></span><button id="close" aria-label="关闭便签" title="关闭"><svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M1 1l8 8M9 1L1 9"/></svg></button></header>
+  <div id="text"></div>
+  <div id="buttons" hidden></div>
+  <form id="ask" hidden><input id="line" maxlength="500" autocomplete="off" spellcheck="false"><button>发送</button></form>
+  <div id="done" hidden></div>
+</div>
+<script>
+  // linxiq-pages (main.rs) calls show(note), hear({ done }) and deaf(yes); the page says { up }, { h }, { button, index },
+  // { text }, { close } and { drag }. All words go in as text, never as HTML.
+  const post = message => window.ipc.postMessage(JSON.stringify(message))
+  const part = id => document.getElementById(id)
+  /** A press this soon after a note came up, or changed under the pointer, was meant for what was there before. */
+  const SETTLE_MS = 600
+  let answered = false, off = false, turn, content, since = 0, focused
+  const measure = () => {
+    const note = part('note')
+    note.style.maxHeight = 'none'
+    const h = Math.ceil(note.getBoundingClientRect().height)
+    note.style.maxHeight = ''
+    post({ h }); shade()
+  }
+  /** More of the text below: its last line fades. */
+  const shade = () => { const text = part('text'); text.classList.toggle('more', text.scrollHeight - text.scrollTop - text.clientHeight > 3) }
+  const meant = event => event.isTrusted && !off && performance.now() - since > SETTLE_MS
+  function answer(message) {
+    // One answer, by the person's own hand, to what is asked now.
+    if (answered) return
+    answered = true
+    post({ ...message, turn })
+  }
+  function show(note) {
+    answered = false
+    turn = note.turn
+    const now = JSON.stringify([note.text, note.buttons, note.ask])
+    if (now !== content) { content = now; since = performance.now(); part('text').scrollTop = 0 }
+    part('from').textContent = note.from || ''
+    part('text').textContent = note.text || ''
+    const row = part('buttons'), list = Array.isArray(note.buttons) ? note.buttons.slice(0, 3) : []
+    row.replaceChildren(...list.map((name, index) => {
+      const button = document.createElement('button')
+      button.type = 'button'; button.textContent = name
+      button.addEventListener('click', event => meant(event) && answer({ button: name, index }))
+      return button
+    }))
+    row.hidden = !list.length
+    part('ask').hidden = typeof note.ask !== 'string'
+    const line = part('line')
+    if (typeof note.ask === 'string' && line.placeholder !== note.ask) { line.value = ''; line.placeholder = note.ask; line.setAttribute('aria-label', note.ask || '回答') }
+    part('done').hidden = true
+    measure()
+  }
+  function hear(message) {
+    if (typeof message.done !== 'string') return
+    part('buttons').hidden = part('ask').hidden = true
+    part('done').textContent = message.done; part('done').hidden = false
+    measure()
+  }
+  function deaf(yes) {
+    if (yes === off) return
+    // Who was writing here goes on where they were.
+    if (yes) focused = document.activeElement
+    off = yes; document.body.inert = yes
+    if (!yes && focused === part('line')) focused.focus()
+  }
+  part('ask').addEventListener('submit', event => { event.preventDefault(); const text = part('line').value.trim(); if (text && meant(event)) answer({ text }) })
+  part('close').addEventListener('click', event => { if (meant(event)) post({ close: true }) })
+  const head = document.querySelector('header')
+  head.addEventListener('pointerdown', event => { if (event.button === 0 && !event.target.closest('button')) { head.setPointerCapture(event.pointerId); post({ drag: 'start' }) } })
+  head.addEventListener('pointermove', event => { if (head.hasPointerCapture(event.pointerId)) post({ drag: 'move' }) })
+  head.addEventListener('lostpointercapture', () => post({ drag: 'end' }))
+  part('text').addEventListener('scroll', shade)
+  addEventListener('resize', shade)
+  addEventListener('contextmenu', event => { if (event.target !== part('line')) event.preventDefault() })
+  post({ up: true })
+</script>
+</body>
+</html>

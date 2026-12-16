@@ -7,12 +7,14 @@
  *     - an action naming a window (pid): that window's program is linxiq's;
  *     - an action naming none (whole-screen coordinates, keys to the window in front): one of linxiq's windows is on
  *       screen (whole-screen input cannot be placed exactly, so it waits until those windows are closed or minimized).
+ *       Notes and marks (company/pages.js) may stay for hours and do not hold it up: while such input or any real
+ *       input is under way they take no mouse and no keys, and nothing pressed on them counts (pages.deaf).
  * Reads (list_windows, get_window_state, screenshots) are not input and are never refused.
  */
 import { argsObject } from '../../core/sdk/device/desktop.js'
 
-/** Device windows, tray, Lab approval prompts, cards, and the macOS app. */
-const OWN = /^(?:linxiq|灵栖)(?:-view|-tray|-lab|-card|-app)?(?:\.exe)?$/i
+/** Device windows, tray, Lab approval prompts, cards, pages and notes, and the macOS app (its helpers by their shown names). */
+const OWN = /^(?:灵栖远程|(?:linxiq|灵栖)(?:-view|-tray|-lab|-card|-app|-pages)?(?:\.exe)?)$/i
 export const isOwnApp = name => OWN.test(String(name ?? '').trim())
 
 export const OWN_UI_CODE = 'LINXIQ_OWN_UI'
@@ -22,19 +24,30 @@ const OWN_UI_SCREEN = '灵栖自己的窗口（设备窗口、确认卡等）正
 /** Desktop tools that send input (keyboard, mouse, values) to a window. */
 const INPUT = new Set(['click', 'double_click', 'right_click', 'type_text', 'set_value', 'press_key', 'hotkey', 'scroll', 'drag', 'run_steps', 'invoke_menu', 'goals'])
 
-/** The windows of a list_windows answer: { pid, own (linxiq's), onScreen }. */
+/**
+ * Input of a driver request ({ tool, args } or { tool: 'call', driverTool, driverArgs }) that names no window: it lands on
+ * whatever is at that place of the screen, or has the keyboard.
+ */
+export function inputAnywhere({ tool, action, args, driverTool, driverArgs } = {}) {
+  const raw = (tool ?? action) === 'call'
+  return INPUT.has(raw ? driverTool : tool ?? action) && !Number.isSafeInteger((raw ? driverArgs : args)?.pid)
+}
+
+/** The windows of a list_windows answer: { pid, own (linxiq's), onScreen, window }. */
 export function listedWindows(result) {
   let value = result
   if (typeof result?.text === 'string') { try { value = JSON.parse(result.text) } catch { value = result } }
   const rows = Array.isArray(value?.data?.windows) ? value.data.windows : []
-  return rows.filter(row => Number.isSafeInteger(row?.pid)).map(row => ({ pid: row.pid, own: isOwnApp(row.app_name), onScreen: row.is_on_screen !== false && row.minimized !== true }))
+  return rows.filter(row => Number.isSafeInteger(row?.pid)).map(row => ({ pid: row.pid, own: isOwnApp(row.app_name), onScreen: row.is_on_screen !== false && row.minimized !== true, window: row.window_id }))
 }
 
 /**
  * @param {() => Promise<object>} listAll  the desktop driver's list_windows for every window
+ * @param {{ owns?: (pid: number) => boolean, note?: (windowId: number) => boolean }} options  linxiq-pages: its process, also
+ *   where the driver does not list it, and which of its windows are notes and marks
  * @returns {(callArguments: object) => Promise<false | { code: string, text: string }>}
  */
-export function ownUiGuard(listAll, { ttlMs = 1500, clock = Date.now } = {}) {
+export function ownUiGuard(listAll, { ttlMs = 1500, clock = Date.now, owns = () => false, note = () => false } = {}) {
   let windows = [], at = -Infinity
   const look = async (fresh = false) => {
     if (fresh || clock() - at > ttlMs) {
@@ -48,11 +61,12 @@ export function ownUiGuard(listAll, { ttlMs = 1500, clock = Date.now } = {}) {
     if (action === 'call') { action = args?.tool; try { args = argsObject(args?.args) } catch { return false } }
     if (!INPUT.has(action)) return false
     if (Number.isSafeInteger(args?.pid)) {
+      if (owns(args.pid)) return { code: OWN_UI_CODE, text: OWN_UI_TEXT }
       // A program not in the last list (a card that just opened) is looked up again before deciding.
       let row = (await look()).find(item => item.pid === args.pid)
       if (!row) row = (await look(true)).find(item => item.pid === args.pid)
       return row?.own ? { code: OWN_UI_CODE, text: OWN_UI_TEXT } : false
     }
-    return (await look(true)).some(row => row.own && row.onScreen) ? { code: OWN_UI_CODE, text: OWN_UI_SCREEN } : false
+    return (await look(true)).some(row => row.own && row.onScreen && !note(row.window)) ? { code: OWN_UI_CODE, text: OWN_UI_SCREEN } : false
   }
 }

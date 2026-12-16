@@ -82,6 +82,8 @@ import { TaskBoard } from './task-board.js'
 import { createUpdater, createAutoUpdate } from './update.js'
 import { relaunchPlan, startDetached } from './self-update.js'
 import { createCards } from './cards.js'
+import { createNotes } from './notes.js'
+import { createPages } from './company/pages.js'
 import { readPeerKind } from './peer-kind.js'
 import { createPet } from './pet.js'
 import { playSpeech } from './speech.js'
@@ -738,6 +740,11 @@ async function start() {
     if (holder === 'human') return human?.viewer && human.viewer !== 'owner:local' ? JSON.stringify([human.viewer, human.since]) : null
     return caller?.connectionId ? `agent:${caller.connectionId}` : null
   } })
+  // The company's window, notes beside a window and marks on the screen (company/pages.js, notes.js): link_note. The web
+  // control's data and the window's place are the person's own files (a service install's home is SYSTEM's).
+  const pages = createPages({ log: line => console.log(line), openUrl: url => openInBrowser(url),
+    data: () => { const local = desktopSession()?.localAppData; return local ? join(local, 'linxiq', 'pages') : join(home, 'pages') } })
+  const notes = pages.available() ? createNotes({ pages, file: join(home, 'notes.json'), log: line => console.log(line), locate: (op, place) => pointers.locate(op, place) }) : undefined
   // Agents on the sign-in screen, the lock screen and UAC prompts (computer/secure-desktop.js): the owner's switch, which
   // an administrator turns on (the service writes it, confirmed by UAC: linxiq-service.exe allow-agents-on-secure-desktop).
   const secureSwitchFile = join(home, 'service', 'secure-desktop-agents.json')
@@ -764,7 +771,7 @@ async function start() {
       return found?.frame
     },
   })
-  const connectors = createConnectors({ ...settings.connectors?.computer, cards, secureDesktop, coordinator })
+  const connectors = createConnectors({ ...settings.connectors?.computer, cards, notes, pages, secureDesktop, coordinator })
   // The browsers here (browsers.js): each connects its extension over loopback and is a connector of this computer.
   // Their screen journal (takeovers, handbacks, handoff requests) joins this computer's, named by browser.
   // An extension that runs older code than its folder (linxiq was updated while the browser was closed or not yet
@@ -1185,9 +1192,10 @@ async function start() {
   }
   const screenHost = createScreenHost({ screens: connectors.screens, name: settings.name, filesAllowed: () => settings.connectors?.computer?.files === true, onRemoteEnded: () => lockAfterRemote(),
     onPower: ({ action, viewer, from }) => control.audit({ at: new Date().toISOString(), event: `power-${action}`, peer: viewer, ...(from ? { peerName: String(from) } : {}) }) })
-  // The Agent's real (foreground) keyboard and mouse input holds the person's input back meanwhile.
+  // The Agent's real (foreground) keyboard and mouse input holds the person's input back meanwhile; linxiq's notes take
+  // none of it, so an Agent cannot answer for the person.
   const inputLock = new InputLock({ screens: connectors.screens })
-  setForegroundGuard(run => coordinator.foreground(() => inputLock.hold(run)))
+  setForegroundGuard(run => coordinator.foreground(() => inputLock.hold(() => pages.deaf(run))))
   // A service install: the session host in the person's session starts what needs their desktop, and serves the tray.
   const sessions = SERVICE ? await createSessionLink({ linkFile: join(home, 'service', 'session-link.json'), log: line => console.log(line) }) : null
   if (sessions) useDesktopLauncher({ spawn: sessions.spawn, session: options => sessions.host(options), call: sessions.call })
@@ -1301,8 +1309,8 @@ async function start() {
   const listWindows = app => connectors.call('computer', 'computer', { action: 'list_windows', args: { app } })
   const hinted = new Set()
   const isBrowserPid = browserPids(() => connectors.call('computer', 'computer', { action: 'list_windows', args: {} }))
-  // linxiq's own windows (device window, tray, cards, remote view) take no remote input (own-ui.js).
-  const ownUiBlocked = ownUiGuard(() => connectors.call('computer', 'computer', { action: 'list_windows', args: {} }))
+  // linxiq's own windows (device window, tray, cards, pages, remote view) take no remote input (own-ui.js).
+  const ownUiBlocked = ownUiGuard(() => connectors.call('computer', 'computer', { action: 'list_windows', args: {} }), { owns: pages.owns, note: pages.note })
   const refused = (message, text) => ({ message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: false, error: text }) }], isError: true } } })
   /** linxiq's own pages (protected.js): refused to an Agent's browser session, by the runtime as by the extension. */
   const ownPage = message => ({ message: { jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: JSON.stringify({ success: false, errorCode: 'LINXIQ_OWN_UI',
@@ -1334,6 +1342,7 @@ async function start() {
       return name ? `${verb} · ${name.slice(0, 60)}${share}` : verb
     }
     if (tool === 'show_card') return '显示卡片'
+    if (tool === 'note') return '放一张便签'
     return undefined
   }
   /**
@@ -1355,6 +1364,9 @@ async function start() {
         ok = !reply?.message?.error && reply?.message?.result?.isError !== true
         const note = coordinator.othersNote(op)
         if (note && Array.isArray(reply?.message?.result?.content)) reply.message.result.content.push({ type: 'text', text: `[linxiq] ${note}` })
+        // Answers to its notes that came while it was not waiting for them (notes.js).
+        const heard = notes?.news(op)
+        if (heard && Array.isArray(reply?.message?.result?.content)) reply.message.result.content.push({ type: 'text', text: `[linxiq] ${heard}` })
         return reply
       } catch (error) {
         // Not its turn after waiting: a tool result that says who holds what, not a failure of the link.
@@ -1938,6 +1950,7 @@ async function start() {
   }
   const pet = createPet({ home, settings, writeSettings, server: () => defaultServer(settings), authorization: petAuthorization, log: line => console.log(line) })
   control.pet = pet
+  control.notes = notes
   // The goal loop's calibration records (jev-stats.js): numbers and hosts only, on this computer; `linxiq jev stats`.
   const jevStats = createJevStatsStore({ dir: join(home, 'jev-stats'), enabled: () => settings.jevStats !== false })
   setJevRecorder(entry => jevStats.record(entry))
@@ -1947,9 +1960,11 @@ async function start() {
     return { enabled: settings.jevStats !== false, ...summarizeJevStats(jevStats.read(span), { days: span }) }
   }
   pet.start()
+  // Notes of before a restart come back; in a service install once the person's session host is there.
+  if (!SERVICE) notes?.ready()
   // In a service install the person's session host connects a few seconds after the runtime starts (and again after
   // they sign in): only then can she be started there.
-  sessions?.onChange(host => { if (host?.role === 'person') pet.desktopReady() })
+  sessions?.onChange(host => { if (host?.role === 'person') { pet.desktopReady(); notes?.ready() } })
   const closeDesktopController = async () => {
     viewer.closeAll()
     const pending = desktopLink
@@ -2767,6 +2782,8 @@ async function start() {
     const deadline = setTimeout(() => process.exit(exitCode), 10_000)
     autoUpdate.stop()
     cards.close()
+    notes?.close()
+    pages.stop()
     taskBoard.close()
     desktopWindow.close()
     assistBanner?.close()

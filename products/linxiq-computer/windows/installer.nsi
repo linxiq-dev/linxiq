@@ -80,6 +80,7 @@ Section "linxiq"
   File "${STAGE}\linxiq-card.exe"
   File "${STAGE}\linxiq-mcp.exe"
   File "${STAGE}\linxiq-pet.exe"
+  File "${STAGE}\linxiq-pages.exe"
   File "${STAGE}\linxiq.mjs"
   !ifdef APP_LOCAL_CRT
     File "${STAGE}\app-local-crt\*.dll"
