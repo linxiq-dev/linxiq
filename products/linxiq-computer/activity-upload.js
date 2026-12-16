@@ -4,6 +4,8 @@
  * batches (POST /api/v1/device/activity) so the account sees who did what on which computer.
  *
  * Only the fields the record keeps (who, which tool and action, when, whether it worked): never arguments or results.
+ * What an Agent linxiq runs here did for a task (agent-work: its commands and files) stays in this computer's record.
+ *
  * A batch every 30 seconds (at most 200 a call); what could not be sent waits (the newest 2000); a Server without the
  * endpoint is asked again an hour later.
  */
@@ -23,7 +25,7 @@ export function createActivityUpload({ server, token, fetch: request = globalThi
   timer.unref?.()
 
   function add(record) {
-    if (closed || !record || typeof record !== 'object') return
+    if (closed || !record || typeof record !== 'object' || record.event === 'agent-work') return
     const item = { at: typeof record.at === 'number' ? record.at : Date.parse(record.at ?? '') || Date.now() }
     for (const field of FIELDS) if (record[field] !== undefined && record[field] !== null) item[field] = record[field]
     if (['flow-run', 'flow-step-revoked', 'browser-signin-borrowed', 'browser-signin-revoked', 'browser-vault-fill'].includes(record.event) && typeof record.target === 'string') item.target = record.target.slice(0, 200)

@@ -5,14 +5,18 @@
  */
 import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
-import { sessionAt, sessionName } from './remote.js'
+import { notKept, sessionAt, sessionName } from './remote.js'
 import { transcript } from './transcript.js'
 
 export const AGENT_RUNTIME_COMMANDS = ['run', 'sessions', 'read', 'send', 'wait', 'stop', 'close', 'answer', 'allowed', 'revoke']
-export const AGENT_RUNTIME_USAGE = `  agent run <agent> "<任务>" [--cwd <目录>] [--access read|ask|edit|full] [--model <名称>] [--effort <档位>] [--title <名称>]
+export const AGENT_RUNTIME_USAGE = `  agent run <agent> "<任务>" [--cwd <目录>] [--access read|ask|folder|edit|full] [--model <名称>] [--effort <档位>] [--title <名称>]
             [--image <文件>]... [--resume <对话>] [--detach] [--on <电脑>]
+            [--ref <编号>] [--max-minutes <分钟>] [--max-steps <步数>]
                                          让本机的另一个 Agent 干活，显示过程，直到做完；--detach：开工后马上返回会话编号；
-                                         --on：在账号里的另一台电脑上（--cwd 是那台电脑上的目录），会话写成 <电脑>/<编号>
+                                         --on：在账号里的另一台电脑上（--cwd 是那台电脑上的目录），会话写成 <电脑>/<编号>；
+                                         --access folder：只能改这个目录，越界一律拒绝，不联网（目前只有 Mac 上的 Codex）；
+                                         --ref：为哪件任务，记进会话和那台电脑的操作记录；
+                                         --max-minutes、--max-steps：一轮最多多久、多少步，到了就停下，可以再用 send 让它接着做
   agent wait <会话> [--after <信号>]      等到它做完、提问或失败，再显示结果（适合放在后台，结束时叫醒指挥者）
   agent send <会话> "<话>" [--queue]      插一句话；--queue：等这一轮做完再说
   agent read <会话> [--thoughts]          看它做了什么
@@ -24,20 +28,21 @@ export const AGENT_RUNTIME_USAGE = `  agent run <agent> "<任务>" [--cwd <目�
 
 const STR = { type: 'string' }, YES = { type: 'boolean' }
 const OPTIONS = {
-  run: { cwd: STR, access: STR, model: STR, effort: STR, title: STR, resume: STR, image: { ...STR, multiple: true }, detach: YES, on: STR },
+  run: { cwd: STR, access: STR, model: STR, effort: STR, title: STR, resume: STR, image: { ...STR, multiple: true }, detach: YES, on: STR, ref: STR, 'max-minutes': STR, 'max-steps': STR },
   sessions: { agent: STR, history: YES, on: STR }, read: { thoughts: YES, since: STR }, send: { queue: YES, image: { ...STR, multiple: true } },
   wait: { after: STR }, stop: {}, close: {}, answer: { reject: YES, reason: STR, values: STR }, allowed: {}, revoke: {},
 }
-const STATE = { starting: '正在启动', running: '正在干活', waiting: '等答复', idle: '这一轮做完了', failed: '启动失败', closed: '已关闭' }
+const STATE = { starting: '正在启动', running: '正在干活', waiting: '等答复', idle: '这一轮做完了', failed: '启动失败', closed: '已关闭', limit: '到上限停下了' }
 const SHOWN = { task: '▶ ', steer: '▶ (插话) ', text: '', thought: '· ', tool: '  ', plan: '计划\n', ask: '？请求：', answer: '  答复：', end: '■ ', note: '  ' }
 
 const stateOf = info => info.state === 'idle' && info.last?.error ? '这一轮出错了' : info.state === 'idle' && info.last?.stopReason === 'cancelled' ? '这一轮停下了' : STATE[info.state] ?? info.state
-const line = (info, on) => `${sessionName(on, info.id)}  ${info.agentName}  ${stateOf(info)}  ${info.title ?? ''}\n    ${info.cwd}  第 ${info.turns} 轮${info.last?.error ? `  ${info.last.error}` : info.last?.refused ? `  被拒绝的一步：${info.last.refused}` : ''}`
+const line = (info, on) => `${sessionName(on, info.id)}  ${info.agentName}  ${stateOf(info)}  ${info.ref ? `[${info.ref}] ` : ''}${info.title ?? ''}\n    ${info.cwd}  第 ${info.turns} 轮${info.last?.error ? `  ${info.last.error}` : info.last?.refused ? `  被拒绝的一步：${info.last.refused}` : ''}`
 function outcome(info, on) {
   const asks = info.asks.map(ask => `${ask.kind === 'question' ? `提问 ${ask.id}` : `等本人允许 ${ask.id}`}：${[ask.title, ...ask.details.filter(item => item !== ask.title)].join('\n')}${ask.fields ? `\n要填：${JSON.stringify(ask.fields)}` : ''}`)
   return [line(info, on), ...asks, ...(info.state !== 'waiting' && info.last?.reply ? ['', info.last.reply] : [])].join('\n')
 }
-const failed = info => info.state === 'failed' || !!info.last?.error
+/** Not done: it failed, or was stopped at its limit. */
+const failed = info => ['failed', 'limit'].includes(info.state) || !!info.last?.error
 
 /** Waits while it works, and while only the person can answer what it asks (they hear of it by email). */
 async function settle(call, session, { after, onAsk = () => {} } = {}) {
@@ -107,8 +112,11 @@ export async function runAgentRuntimeCli({ args, here, elsewhere, allowances, as
     if (!first || !words) usage('run <agent> "<任务>"')
     if (on && !flags.cwd) usage(`run <agent> "<任务>" --on ${on} --cwd <那台电脑上的目录>（~ 是那边的主目录）`)
     const behind = on ? (await here({ action: 'depth' }).catch(() => undefined))?.depth : undefined
+    const limits = { ...(flags['max-minutes'] !== undefined ? { maxMs: Math.round(Number(flags['max-minutes']) * 60_000) } : {}), ...(flags['max-steps'] !== undefined ? { maxSteps: Number(flags['max-steps']) } : {}) }
     const { session } = await call({ action: 'start', agent: first, task: words, depth: behind, cwd: path(flags.cwd ?? '.'), access: flags.access, model: flags.model, effort: flags.effort,
-      title: flags.title, resume: flags.resume, images: flags.image?.map(path), by: 'linxiq agent run' })
+      title: flags.title, resume: flags.resume, images: flags.image?.map(path), by: 'linxiq agent run', ref: flags.ref, ...limits })
+    const missed = notKept({ ref: flags.ref, ...limits }, session)
+    if (missed.length) output(`那台电脑上的灵栖版本较旧，没有理会 ${missed.join('、')}：它会一直做下去，要停就用 stop`)
     if (flags.detach) { show(session); return 0 }
     const name = sessionName(on, session.id)
     if (!flags.json) output(`会话 ${name}（linxiq agent stop ${name}${on && as ? ` --as ${as}` : ''} 可以打断）`)

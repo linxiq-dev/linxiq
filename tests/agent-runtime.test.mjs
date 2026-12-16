@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -255,6 +255,96 @@ test('the same request again does nothing new; wrong ones are told why', async t
   assert.deepEqual((await ask('sessions', { agent: 'fake', history: true })).history[0], { resume: 'old-1', title: 'Earlier work', cwd: '/work', updatedAt: '2026-12-01T00:00:00Z' })
 })
 
+test('access "folder": only where a sandbox holds the Agent, taken up before it works, and whatever it asks is refused', async t => {
+  const places = []
+  const fake = more => ({ agents: () => [{ id: 'fake', name: 'Fake', command: process.execPath, args: [FAKE], modes: { edit: 'accept-edits' }, ...more }], platform: 'lab' })
+  const { ask, home } = keeper(t, fake({ folder: { mode: 'accept-edits', platforms: ['lab'], ready: async place => { places.push(place); return { env: { ...place.env, TMPDIR: place.temp } } } } }))
+  assert.deepEqual((await ask('agents', {})).agents, [{ id: 'fake', name: 'Fake', folder: true }])
+  const { id } = await start(ask, home, 'steps look build', { access: 'folder' })
+  const info = await done(ask, id)
+  assert.deepEqual([info.access, info.last.reply], ['folder', 'Decisions: no no'])
+  assert.equal((await ask('read', { session: id })).text.includes('[请求]'), false, 'nobody is asked')
+  assert.deepEqual([places[0].cwd, places[0].home, places[0].temp], [realpathSync(home), home, join(home, 'agent-sessions', id, 'tmp')])
+  await ask('send', { session: id, text: 'sh echo $TMPDIR' })
+  assert.equal((await done(ask, id)).last.reply, places[0].temp)
+
+  // No sandbox at all, one not proven on this system, one that cannot be set up, one the Agent does not take up.
+  const refused = async (more, why) => {
+    const other = keeper(t, fake(more))
+    await assert.rejects(start(other.ask, other.home, 'x', { access: 'folder' }), { code: 'ACCESS_UNAVAILABLE', message: why })
+    return other
+  }
+  const bare = await refused({}, /"folder" is not available for Fake on this computer/)
+  assert.deepEqual((await bare.ask('sessions', {})).sessions, [])
+  assert.deepEqual((await bare.ask('agents', {})).agents, [{ id: 'fake', name: 'Fake' }])
+  await refused({ folder: { mode: 'accept-edits', platforms: ['elsewhere'], ready: () => assert.fail('not here') } }, /not available/)
+  await refused({ folder: { mode: 'accept-edits', platforms: ['lab'], ready: async () => { throw Object.assign(new Error('it let a file through'), { code: 'ACCESS_UNAVAILABLE' }) } } }, /it let a file through/)
+  await refused({ folder: { mode: 'sealed', platforms: ['lab'], ready: async () => ({}) } }, /did not take up the sandbox/)
+})
+
+test('limits of a turn: the step or the time beyond them stops it, what it did stays, and it goes on when told', async t => {
+  const { ask, home } = keeper(t)
+  const { id } = await start(ask, home, 'steps a b c d', { access: 'full', maxSteps: 2 })
+  let info = await done(ask, id)
+  assert.equal(info.state, 'limit')
+  assert.doesNotMatch((await ask('read', { session: id })).text, /allow \([^)]*\): Run c/, 'the step beyond is not allowed any more')
+  assert.deepEqual([info.last.limit, info.last.steps, info.last.stopReason, info.limits], ['maxSteps', 3, 'cancelled', { maxSteps: 2 }])
+  assert.match((await ask('read', { session: id })).text, /Run a\n[\s\S]*limit reached: maxSteps 2\n[\s\S]*\[结束\] cancelled$/)
+  // As many again with the next message; a turn within them ends by itself.
+  await ask('send', { session: id, text: 'steps e f' })
+  info = await done(ask, id)
+  assert.deepEqual([info.state, info.last.reply, info.last.limit], ['idle', 'Decisions: yes yes', undefined])
+
+  // Time, for one that works on and leaves a program running; what waits after it does not start by itself.
+  const { id: slow } = await start(ask, home, 'hold', { maxMs: 400 })
+  await ask('send', { session: slow, text: 'say more', queue: true })
+  info = await done(ask, slow)
+  assert.deepEqual([info.state, info.last.limit, info.turns], ['limit', 'maxMs', 1])
+  const pid = Number(/pid (\d+)/.exec(info.last.reply)[1])
+  for (let i = 0; i < 100; i++) { try { process.kill(pid, 0) } catch { break } await delay(50) }
+  assert.throws(() => process.kill(pid, 0), 'what it still ran is ended')
+  await ask('send', { session: slow, text: 'history' })
+  assert.equal((await done(ask, slow)).last.reply, 'hold')
+  for (const wrong of [{ maxMs: 0 }, { maxMs: null }, { maxSteps: 1.5 }, { maxSteps: '3' }, { maxMs: 1e12 }]) await assert.rejects(start(ask, home, 'x', wrong), { code: 'INVALID' })
+  // linxiq was ended meanwhile: it still stands at its limit.
+  const { id: third } = await start(ask, home, 'steps a b', { access: 'full', maxSteps: 1 })
+  await done(ask, third)
+  const { ask: later } = keeper(t, { home })
+  assert.equal((await later('sessions', {})).sessions.find(item => item.id === third).state, 'limit')
+})
+
+test('a session for a task carries its ref, and what it did is handed over once, also after a restart', async t => {
+  const first = keeper(t), { ask, home } = first
+  const { id } = await start(ask, home, 'steps look build', { access: 'full', ref: ' ACME / 12 ' })
+  assert.equal((await done(ask, id)).ref, 'ACME / 12')
+  assert.match((await ask('read', { session: id })).text, /^\[任务\] \(ACME \/ 12\) steps look build/)
+  const plain = await start(ask, home, 'steps look', { access: 'full' })
+  await done(ask, plain.id)
+  const { lines, next } = await ask('records', {})
+  assert.ok(lines.every(line => line.session === id && line.ref === 'ACME / 12' && line.event === 'agent-work' && line.agent === 'fake'), 'only those with a ref')
+  assert.deepEqual(lines.map(({ did, title, decision, stopReason }) => [did, title ?? stopReason, decision]), [['turn', undefined, undefined], ['answered', 'Find `*.md`', 'allow'], ['answered', 'Run build', 'allow'],
+    ['step', 'Find `*.md`', undefined], ['step', 'build', undefined], ['turn-end', 'end_turn', undefined]])
+  assert.ok(!JSON.stringify(lines).includes('steps look build'), 'what was done, not what was said')
+  // Until linxiq says it has them they are given again.
+  assert.equal((await ask('records', {})).lines.length, lines.length)
+  await first.keeper.close()
+  const { ask: later } = keeper(t, { home })
+  assert.equal((await later('records', {})).lines.length, lines.length)
+  assert.equal((await later('records', { taken: next })).lines.length, 0)
+  await later('send', { session: id, text: 'tools' })
+  await done(later, id)
+  assert.deepEqual((await later('records', {})).lines.map(line => [line.did, line.title, line.ok]), [['turn', undefined, undefined], ['step', 'Read notes.txt', true], ['turn-end', undefined, undefined]])
+  for (const ref of ['', ' ', 'x'.repeat(121), 'two\nlines', 12, null]) await assert.rejects(start(later, home, 'x', { ref }), /ref: 1–120 characters/)
+})
+
+test('what an Agent at work for a task has others do carries the same ref', posix, async t => {
+  const { ask, home } = keeper(t)
+  const first = await start(ask, home, 'env', { ref: 'ACME-12' })
+  const caller = Number(/pid (\d+)/.exec((await done(ask, first.id)).last.reply)[1])
+  assert.equal((await start(ask, home, 'say x', { caller })).ref, 'ACME-12')
+  assert.equal((await start(ask, home, 'say x', { caller, ref: 'ACME-13' })).ref, 'ACME-13')
+})
+
 // ── linxiq's side ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -415,6 +505,13 @@ test('this computer\'s limit on how far an Agent may go', posix, async t => {
   limit = 'read'
   assert.equal((await begin()).session.access, 'read')
   await assert.rejects(begin({ access: 'edit' }), /at most "read"/)
+  // The levels in their order: one computer's limit takes in all that stand before it.
+  limit = 'ask'
+  await assert.rejects(begin({ access: 'folder' }), { code: 'ACCESS_LIMIT' })
+  limit = 'folder'
+  assert.equal((await begin({ access: 'ask' })).session.access, 'ask')
+  await assert.rejects(begin({ access: 'edit' }), { code: 'ACCESS_LIMIT' })
+  await assert.rejects(begin(), { code: 'ACCESS_UNAVAILABLE' }) // it is the default then, and this Agent has no sandbox
   limit = 'full'
   assert.equal((await begin({ access: 'full' })).session.access, 'full')
   await assert.rejects(call({ action: 'quit' }), { code: 'INVALID' })
@@ -431,6 +528,29 @@ test('linxiq restarts while an Agent works: the next one finds it, and a keeper 
   assert.equal((await again.handle({ action: 'send', session: session.id, text: 'carry on' })).delivered, 'steered')
   assert.match((await again.handle({ action: 'wait', session: session.id, waitMs: 5000 })).session.last.reply, /carry on/)
   assert.equal((await askKeeper(home, 'hello')).pid, before)
+})
+
+test('what a session with a ref did comes into the operation record, each thing once, also what linxiq slept through', posix, async t => {
+  const lines = []
+  const { call, home, runtime: first } = runtime(t, { limit: () => 'full', confirm: () => assert.fail('nothing to ask'), record: line => lines.push(line) })
+  const { session } = await call({ action: 'start', agent: 'gemini', cwd: home, task: 'steps look build', access: 'full', ref: 'ACME-12' })
+  await settled(call, session.id)
+  for (let i = 0; i < 100 && lines.at(-1)?.did !== 'turn-end'; i++) await delay(20)
+  const did = () => lines.map(line => line.did)
+  assert.deepEqual(did(), ['turn', 'answered', 'answered', 'step', 'step', 'turn-end'])
+  assert.deepEqual([lines[4].ref, lines[4].session, lines[4].agentName, lines[4].title, lines[4].kind], ['ACME-12', session.id, 'Gemini CLI', 'build', 'execute'])
+  // linxiq goes; the Agent works on.
+  first.close()
+  lines.length = 0
+  await askKeeper(home, 'send', { session: session.id, text: 'tools' })
+  await settled(call, session.id)
+  const again = createAgentRuntime({ home, version: 'dev', record: line => lines.push(line), launch: () => assert.fail('there is one already') })
+  await again.resume()
+  assert.deepEqual(did(), ['turn', 'step', 'turn-end'])
+  await again.resume()
+  await again.handle({ action: 'close', session: session.id })
+  for (let i = 0; i < 100 && lines.length < 4; i++) await delay(20)
+  assert.deepEqual(did(), ['turn', 'step', 'turn-end', 'closed'])
 })
 
 test('a keeper that takes its time to end leaves the next one alone', posix, async t => {
@@ -459,6 +579,9 @@ test('link_agent: what a commanding Agent reads', async t => {
   await tool({ action: 'answer', session: id, ask: /question ([0-9a-f]{8})/.exec(waiting)[1], values: { colour: 'red' } })
   assert.match(await tool({ action: 'wait', session: id, wait_ms: 5000 }), /last turn: end_turn, 0 s\n\nAnswer: accept red$/)
   assert.match(await tool({ action: 'read', session: id }), /\[任务\] ask[\s\S]*next: \d+/)
+  const limited = /Session ([0-9a-f]{8})/.exec(await tool({ action: 'start', agent: 'fake', cwd: home, task: 'steps a b', access: 'full', ref: 'ACME-12', maxSteps: 1 }))[1]
+  assert.match(await tool({ action: 'wait', session: limited, wait_ms: 5000 }), /^Session [0-9a-f]{8} — Fake: steps a b \(for ACME-12\)\nstate: stopped at its limit[\s\S]*last turn: cancelled, 0 s — it reached maxSteps 1 after 2 steps/)
+  assert.match(await tool({ action: 'sessions' }), /\(for ACME-12\)/)
   const refused = await commandAgent({ action: 'send', session: 'nope1234', text: 'x' }, { here: request })
   assert.equal(refused.isError, true)
 })
@@ -477,6 +600,7 @@ test('link_agent on another computer: asked there, named after it, and told how 
   assert.match(started, /^Started\. Session LAB-PC\/aaaabbbb/)
   assert.match(started, /run in the background: linxiq agent wait LAB-PC\/aaaabbbb --as claude$/)
   assert.deepEqual(asked, [['here', { action: 'depth', caller: 4242 }], ['d2', { action: 'start', agent: 'codex', cwd: '~', task: 'x', depth: 1 }]])
+  assert.match(await tool({ action: 'start', agent: 'codex', device: 'LAB-PC', cwd: '~', task: 'x', ref: 'ACME-12', maxMs: 1000 }), /older and passed over ref, maxMs/)
   await tool({ action: 'send', session: 'LAB-PC/aaaabbbb', text: 'hi' })
   assert.deepEqual(asked.at(-1), ['d2', { action: 'send', text: 'hi', session: 'aaaabbbb' }])
   await tool({ action: 'stop', session: 'DESK-PC/aaaabbbb' })
@@ -504,6 +628,11 @@ test('linxiq agent run follows to the end; wait tells the outcome', async t => {
   await run('stop', stopped)
   assert.match((await run('wait', stopped)).text, /这一轮停下了/)
   assert.match((await run('sessions')).text, /Fake {2}这一轮做完了 {2}tools please/)
+  const limited = await run('run', 'fake', 'steps', 'a', 'b', '--access', 'full', '--ref', 'ACME-12', '--max-steps', '1')
+  assert.equal(limited.code, 1, 'not done')
+  assert.match(limited.text, /limit reached: maxSteps 1/)
+  assert.match((await run('sessions')).text, /Fake {2}到上限停下了 {2}\[ACME-12\] steps a b/)
+  await assert.rejects(run('run', 'fake', 'x', '--max-minutes', 'soon'), /maxMs: a whole number/)
 })
 
 test('an Agent sees link_agent where linxiq here runs Agents, and commands under its own name', async t => {
@@ -575,6 +704,7 @@ test('finding Agents, access levels, steering by version', { skip: process.platf
   assert.equal(findCommand('agy', { env: { PATH: '/nowhere' }, home }), join(home, '.local', 'bin', 'agy'))
   assert.notEqual(findCommand('codex', { env: { PATH: '/nowhere' }, home }), join(home, '.local', 'bin', 'codex'))
   assert.ok(accessWithin('read', 'edit') && accessWithin('edit', 'edit') && !accessWithin('full', 'edit'))
+  assert.ok(accessWithin('folder', 'edit') && accessWithin('ask', 'folder') && !accessWithin('folder', 'ask') && !accessWithin('edit', 'folder'))
   assert.deepEqual(['1.4.9', '1.5.0', 'v1.10.2', undefined].map(version => steersByPrompt({ steers: [1, 5, 0] }, version)), [false, true, true, false])
 })
 

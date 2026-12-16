@@ -292,7 +292,7 @@ export class OwnerControl {
       if (!this.agentRuntime) throw new Error('This linxiq does not run Agents')
       if (this.paused && ['start', 'send'].includes(params.action)) throw Object.assign(new Error('本机已暂停设备接入'), { code: 'PAUSED' })
       const result = await this.agentRuntime(params, signal)
-      if (['start', 'stop', 'close'].includes(params.action)) this.audit({ at: new Date().toISOString(), event: `agent-${params.action}`, agent: result.session?.agent, session: result.session?.id, ...(params.by ? { by: String(params.by).slice(0, 64) } : {}) })
+      if (['start', 'stop', 'close'].includes(params.action)) this.audit({ at: new Date().toISOString(), event: `agent-${params.action}`, agent: result.session?.agent, session: result.session?.id, ...(result.session?.ref ? { ref: result.session.ref } : {}), ...(params.by ? { by: String(params.by).slice(0, 64) } : {}) })
       return result
     }
     // The Agents the person lets work here without asking about each step (agent-runtime/allowed.js); giving it is the

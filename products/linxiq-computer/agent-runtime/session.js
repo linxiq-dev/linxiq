@@ -1,10 +1,14 @@
 /**
  * One Agent at work for whoever commands it: its process (connection.js), what was said (journal.js) and where it stands.
  *
- *   starting → idle ⇄ running ⇄ waiting (it asked something) … closed | failed
+ *   starting → idle ⇄ running ⇄ waiting (it asked something) … limit | closed | failed
  *
  * A turn is one piece of work: it ends when the Agent has answered every session/prompt of it. `signal` counts what a
  * commander waits for: a turn ended, a question asked, the session gone.
+ *
+ * `limits` bound one turn: maxMs, the time it takes (waiting for an answer included), and maxSteps, how many tools it
+ * calls; the turn that goes beyond is stopped, with what it still runs. The session is then at `limit`, not at work, and
+ * the next message is a turn with the same limits anew.
  *
  * The conversation itself lives in the Agent's own records; this keeps its id there (nativeId). An idle session's process
  * is let go after a while (park) and the next message picks the conversation up again.
@@ -33,9 +37,10 @@ export class AgentSession {
     this.outstanding = 0       // session/prompt requests the Agent has not answered
     this.waiters = new Set()
     this.save = () => { record.updatedAt = this.now(); save(record) }
+    this.keepRecord = () => save(record) // nothing happened in the session itself
     record.signal ??= 0
     record.turns ??= 0
-    if (!['closed', 'failed'].includes(record.state)) record.state = 'idle'
+    if (!['closed', 'failed', 'limit'].includes(record.state)) record.state = 'idle'
   }
 
   get id() { return this.record.id }
@@ -49,8 +54,8 @@ export class AgentSession {
 
   /** What a commander sees of it. */
   info() {
-    const { id, agent, title, cwd, state, access, by, createdAt, updatedAt, model, effort, nativeId, turns, last, signal } = this.record
-    return { id, agent, agentName: this.agent.name, title, cwd, state, access, by, createdAt, updatedAt, ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+    const { id, agent, title, cwd, state, access, by, ref, limits, createdAt, updatedAt, model, effort, nativeId, turns, last, signal } = this.record
+    return { id, agent, agentName: this.agent.name, title, cwd, state, access, by, ...(ref ? { ref } : {}), ...(limits ? { limits } : {}), createdAt, updatedAt, ...(model ? { model } : {}), ...(effort ? { effort } : {}),
       nativeId, turns, ...(last ? { last } : {}), signal, seq: this.journal.last, queued: this.queue.length, live: this.live,
       asks: [...this.asks.values()].map(({ answer, ...ask }) => ask) }
   }
@@ -127,7 +132,9 @@ export class AgentSession {
       const reply = await this.link.request('session/set_config_option', { sessionId, configId: item.id, value })
       configOptions = reply?.configOptions ?? configOptions
     }
-    const mode = this.agent.modes?.[record.access]
+    const folder = record.access === 'folder', mode = folder ? this.agent.folder?.mode : this.agent.modes?.[record.access]
+    // Its sandbox is the mode: an Agent that does not offer it is not held by anything.
+    if (folder && (!mode || !modes?.availableModes?.some(item => item.id === mode))) throw failure(`${this.agent.name} did not take up the sandbox for access "folder"`, 'ACCESS_UNAVAILABLE')
     if (mode && modes?.currentModeId !== mode && modes?.availableModes?.some(item => item.id === mode)) await this.link.request('session/set_mode', { sessionId, modeId: mode })
     for (const [name, category] of [['model', 'model'], ['effort', 'thought_level']]) {
       const item = option(category)
@@ -183,7 +190,32 @@ export class AgentSession {
       this.turn.messageId = update.messageId
     }
     if (kind === 'agent_message_chunk' || kind === 'tool_call') this.turn.said = kind
-    if ((kind === 'tool_call' || kind === 'tool_call_update') && update.toolCallId) this.turn.calls.set(update.toolCallId, told(this.turn.calls.get(update.toolCallId), update))
+    if ((kind === 'tool_call' || kind === 'tool_call_update') && update.toolCallId) this.#step(update)
+  }
+
+  /** A tool the Agent calls: one of the turn's steps. */
+  #step({ toolCallId, status, ...update }) {
+    const { calls } = this.turn, { maxSteps } = this.record.limits ?? {}
+    const call = told(calls.get(toolCallId), update)
+    calls.set(toolCallId, call)
+    if (this.record.ref && !call.ended && ['completed', 'failed'].includes(status)) {
+      call.ended = true
+      this.#did(call, status === 'completed')
+    }
+    if (calls.size > maxSteps) void this.#limit('maxSteps')
+  }
+
+  #did(call, ok) {
+    const { title, command, files } = stepText(call)
+    this.#note('step', { title: command ?? title, kind: call.kind ?? 'other', ...(files.length ? { files: files.slice(0, 5) } : {}), ok })
+  }
+
+  /** The turn took all it may: it is stopped, and says so. */
+  async #limit(name) {
+    if (!this.turn || this.turn.limit || this.stopping) return
+    this.turn.limit = name
+    this.#note('limit', { n: this.turn.n, limit: name, value: this.record.limits[name] })
+    await this.stop()
   }
 
   /**
@@ -215,9 +247,10 @@ export class AgentSession {
   #turn(prompt, words) {
     const { record } = this
     this.turn = { n: ++record.turns, reply: '', startedAt: this.now(), calls: new Map() }
+    if (record.limits?.maxMs) this.turn.timer = setTimeout(() => void this.#limit('maxMs'), record.limits.maxMs)
     record.title ||= firstLine(words)
     delete record.error
-    this.#note('turn', { n: this.turn.n, text: words })
+    this.#note('turn', { n: this.turn.n, text: words, ...(record.ref ? { ref: record.ref } : {}) })
     this.#state('running')
     return this.#prompt({ sessionId: record.nativeId, prompt })
   }
@@ -234,9 +267,12 @@ export class AgentSession {
   #endTurn({ stopReason, error, usage }) {
     const { turn, record } = this, stopped = !!this.stopping
     clearTimeout(this.stopping)
+    clearTimeout(turn.timer)
+    // Begun and cut off with the turn: it may have done something.
+    if (record.ref) for (const call of turn.calls.values()) if (!call.ended) this.#did(call, false)
     this.stopping = this.turn = undefined
-    record.last = { turn: turn.n, ...(error ? { error } : { stopReason }), ...(stopReason === 'cancelled' && turn.refused && !stopped ? { refused: turn.refused } : {}), reply: turn.reply.trim(), ms: this.now() - turn.startedAt }
-    this.#note('turn-end', { n: turn.n, ...(error ? { error } : { stopReason }), ...(usage ? { usage } : {}) })
+    record.last = { turn: turn.n, ...(error ? { error } : { stopReason }), ...(stopReason === 'cancelled' && turn.refused && !stopped ? { refused: turn.refused } : {}), ...(turn.limit ? { limit: turn.limit } : {}), steps: turn.calls.size, reply: turn.reply.trim(), ms: this.now() - turn.startedAt }
+    this.#note('turn-end', { n: turn.n, ...(error ? { error } : { stopReason }), ...(turn.limit ? { limit: turn.limit } : {}), ...(usage ? { usage } : {}) })
     if (stopped) {
       // What it still runs is ended as well; its conversation is taken up again with the next message.
       const { link } = this
@@ -244,7 +280,7 @@ export class AgentSession {
       this.ending = link?.stop()
     }
     const next = this.queue.shift()
-    record.state = 'idle'
+    record.state = turn.limit ? 'limit' : 'idle'
     this.#signal()
     if (next) void (this.link ? this.#turn(next.prompt, next.words) : this.#resumeWith(next))
   }
@@ -280,8 +316,11 @@ export class AgentSession {
       return { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } }
     }
     // A request may name the call only by its id (CodeBuddy): what the Agent said of it before goes with it.
+    if (this.turn && toolCall.toolCallId) this.#step(toolCall)
+    // The turn is being stopped, perhaps at this very step.
+    if (this.stopping) return { outcome: { outcome: 'cancelled' } }
     const call = told(this.turn?.calls.get(toolCall.toolCallId), toolCall), { title, details } = stepText(call)
-    if (LOOKS.has(call.kind)) {
+    if (LOOKS.has(call.kind) && this.record.access !== 'folder') {
       this.#note('answered', { title, decision: 'allow', by: 'it only looks' })
       return choose('allow')
     }
@@ -361,7 +400,7 @@ export function stepText({ title, kind, rawInput, content = [], locations = [] }
   const files = [...new Set([...(content ?? []).filter(item => item.type === 'diff').map(item => item.path), ...(locations ?? []).map(item => item.path)].filter(Boolean))]
   const words = (content ?? []).flatMap(item => item.type === 'content' && item.content?.type === 'text' ? [item.content.text] : [])
   const details = [...(line ? [line] : []), ...files.slice(0, 5), ...words].map(item => item.slice(0, 1000))
-  return { title: firstLine(title || line || kind || 'a step'), details: details.filter(item => item !== title).slice(0, 8) }
+  return { title: firstLine(title || line || kind || 'a step'), command: line, files, details: details.filter(item => item !== title).slice(0, 8) }
 }
 
 /** What an Agent told of a tool call, put together: an update names only what is new. */
