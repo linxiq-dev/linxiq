@@ -3,6 +3,7 @@
  * may do there, and link_online, waiting for work. The command `linxiq online` does the same for an Agent that is woken by
  * the end of a command. Who an Agent is, is its sign-in; what it may do, the company decides.
  */
+import { randomUUID } from 'node:crypto'
 import { hookScript, lookOnce } from './online.js'
 
 export const COMPANY_TOOL = {
@@ -55,7 +56,7 @@ const HAND_IN = '# 怎么交'
 export function waitedText(answer, { again, name = '你' } = {}) {
   const { work, remind, busy } = answer
   if (work) return `有活了：${work.task.id} ${work.task.title}${work.name ? `（${work.name}）` : ''}\n\n${work.text}\n\n# 交完以后\n${again(work.run)}`
-  if (remind) return `${remind.task.id} ${remind.task.title} 还在你手上，没有交，所以不给你新的。做完了现在就交；做不下去、要问人，也要说一声，不要不交就来等。\n\n${remind.text?.includes(HAND_IN) ? remind.text.slice(remind.text.indexOf(HAND_IN)) : `用 link_company 的 {"action":"work"} 看它的全文和怎么交。`}\n\n# 交完以后\n${again(remind.run)}`
+  if (remind) return `${remind.task.id} ${remind.task.title} 还在你手上，没有交，所以不给你新的。做完了现在就交；做不下去、要问人，也要说一声，不要不交就来等。\n\n${answer.whole ? remind.text : remind.text?.includes(HAND_IN) ? remind.text.slice(remind.text.indexOf(HAND_IN)) : `用 link_company 的 {"action":"work"} 看它的全文和怎么交。`}\n\n# 交完以后\n${again(remind.run)}`
   if (busy) return busy.task ? `${busy.why ? `${busy.why}。` : `${busy.task.id}（${busy.name}）正在做，是${name}的另一个对话接的，或者就是你自己。`}\n是你接的：先把它交了，再照派活文字最后那一句接着等（忘了内容就用 link_company 的 {"action":"work"} 看）。\n不是你接的：不用管它，也不要重做。要换你来做，得本人同意。` : `${busy.why}。`
   if (answer.replaced) return answer.here ? '你在这台电脑上的另一个对话上线了，接活由它来，这边不用等了。' : '你在另一台电脑上上线了，接活由那边来，这边不用等了。'
   if (answer.none) return '这个账号里还没有 AI 公司。请本人在灵栖里开一家，再把你招进去。'
@@ -103,7 +104,7 @@ export async function callCompany(args, { companies, desk, mine = async () => un
       result = await keep(id, request)
     }
     const ended = run && ENDS.has(action), first = run?.split('.')[0]
-    if (ended) await desk.peek('over', { run: first })
+    if (ended) await desk.peek('over', { run: first, ...(result?.queued ? { queued: true } : {}) })
     const said = result?.queued ? '公司现在不在线。已存下，等它上线就送到，不用再交一次。' : JSON.stringify(result)
     return text(ended && here && next ? `${said}\n${next(first)}` : said)
   } catch (error) { return text(error.message, true) }
@@ -119,6 +120,9 @@ const pick = (all, wanted) => {
 
 /** Where a write goes, as far as its arguments tell: the names plugins use for it. */
 const TARGETS = ['chat', 'to', 'recipient', 'contact', 'target', 'chat_id', 'resource_id', 'channel', 'email', 'address', 'name']
+/** What was said before a write whose answer did not come: asked again under the same number it is the same one, not a second
+ *  that the company refuses because nobody knows how the first went. */
+const unheard = new Map()
 /** Refused before anything was done. */
 const NOTHING_DONE = /^(?:NOT_SENT|NOT_CONFIRMED|PERMISSION_DENIED|PAUSED|PLUGIN_(?!WRITE_UNKNOWN|TIMEOUT)\w+)$/
 /**
@@ -136,19 +140,31 @@ export async function goingOut({ kind, args, where, conversation, signal }, writ
     return over ? text(`没有发出去：${over.task} 已经不用你做了（${over.why}）。要是这一下和它无关，再来一次就行。`, true) : write()
   }
   const field = TARGETS.find(name => typeof args?.[name] === 'string' && args[name].trim())
-  const say = (action, params) => companies.request(work.company, { action, params, run: work.run }, signal)
+  const step = { action: 'external.begin', params: { kind: kind.slice(0, 60), to: `${field ? `${args[field]}，` : ''}${where}`.slice(0, 500), summary: JSON.stringify(args).slice(0, 8000) }, run: work.run }, same = JSON.stringify(step)
+  if (!unheard.has(same)) unheard.set(same, randomUUID())
   let begun
-  try { begun = await say('external.begin', { kind: kind.slice(0, 60), to: `${field ? `${args[field]}，` : ''}${where}`.slice(0, 500), summary: JSON.stringify(args).slice(0, 8000) }) } catch (error) {
+  try { begun = await companies.request(work.company, { ...step, id: unheard.get(same) }, signal); unheard.delete(same) } catch (error) {
     return text(`没有发出去：${UNREACHED.has(error.code) ? '公司现在够不着，不能确认这件活还算不算数。过一会儿再试' : error.message}`, true)
   }
   if (begun.already) return text('这个已经做成过了，没有再做一遍。')
-  const end = outcome => companies.request(work.company, { action: 'external.end', params: { external: begun.external, outcome }, run: work.run }).catch(error => UNREACHED.has(error.code) && desk.store(work.company, { action: 'external.end', params: { external: begun.external, outcome }, run: work.run })).catch(() => {})
+  /** → what is left for the Agent to do about it, where the company can be told neither now nor later. */
+  async function end(outcome) {
+    const params = { external: begun.external, outcome }, request = { action: 'external.end', params, run: work.run }
+    try { await companies.request(work.company, request) } catch (error) {
+      if (UNREACHED.has(error.code)) try { await desk.store(work.company, request) } catch { return `（这一下的结果没能告诉公司。交活以前，先用 link_company 补报：${JSON.stringify({ action: 'external.end', ...params, run: work.run })}）` }
+    }
+    return undefined
+  }
+  const also = (result, ...lines) => lines.some(Boolean) ? { ...result, content: [...result?.content ?? [], ...lines.filter(Boolean).map(line => ({ type: 'text', text: line }))] } : result
   try {
     const result = await write(), words = (result?.content ?? []).map(part => part.text ?? '').join('\n')
     const unknown = /"status"\s*:\s*"(?:unknown|partial)"|不知道有没有做成|may (?:already )?have been carried out/.test(words)
-    await end(unknown ? 'unknown' : result?.isError ? 'not' : 'done')
-    return unknown ? { ...result, content: [...result.content, { type: 'text', text: '不知道这一下做成了没有。这件活已经停下来等人看，不要再做，也不要另外想办法做。' }] } : result
-  } catch (error) { await end(NOTHING_DONE.test(error?.code ?? '') ? 'not' : 'unknown'); throw error }
+    const left = await end(unknown ? 'unknown' : result?.isError ? 'not' : 'done')
+    return also(result, unknown && '不知道这一下做成了没有。这件活已经停下来等人看，不要再做，也不要另外想办法做。', left)
+  } catch (error) {
+    const left = await end(NOTHING_DONE.test(error?.code ?? '') ? 'not' : 'unknown')
+    throw left ? Object.assign(error, { message: `${error.message}\n${left}` }) : error
+  }
 }
 
 const HOUR = 3_600_000

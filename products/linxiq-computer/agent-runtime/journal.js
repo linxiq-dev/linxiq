@@ -33,7 +33,8 @@ export function createJournal({ file, keep = 4000, now = Date.now }) {
     get last() { return last },
     add(from, message) {
       const entry = JSON.parse(JSON.stringify({ seq: ++last, at: now(), from, ...message }, shorten))
-      if (handle !== undefined) writeSync(handle, JSON.stringify(entry) + '\n')
+      // A full disk ends no Agent: the line is kept as long as this process is.
+      if (handle !== undefined) try { writeSync(handle, JSON.stringify(entry) + '\n') } catch { /* not on disk */ }
       entries.push(entry)
       if (entries.length > keep * 1.25) entries = entries.slice(-keep)
       wake()

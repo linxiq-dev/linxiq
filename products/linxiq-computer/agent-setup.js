@@ -138,6 +138,7 @@ function readJsonFile(file) {
 // Codex's TOML: linxiq's table [mcp_servers.linxiq] and its sub-tables ([mcp_servers.linxiq.env]).
 const LINXIQ_TABLE = /^\s*\[\s*mcp_servers\s*\.\s*(?:"linxiq"|linxiq)\s*(?:\.[^\]]*)?\]\s*(?:#.*)?$/
 const TABLE = /^\s*\[/
+const TOOL_SECONDS = 3300 // more than one link_online takes (company-tool.js)
 
 function tomlLinxiq(text) {
   const lines = text.split(/\r?\n/), kept = [], own = []
@@ -184,7 +185,9 @@ function writeMcp(ctx, agent) {
   if (mcp.toml) {
     const { kept } = tomlLinxiq(existsSync(mcp.toml) ? readFileSync(mcp.toml, 'utf8') : '')
     while (kept.length && !kept.at(-1).trim()) kept.pop()
-    const block = [`[mcp_servers.${SERVER}]`, `command = ${JSON.stringify(wanted.command)}`, `args = ${JSON.stringify(wanted.args)}`]
+    const block = [`[mcp_servers.${SERVER}]`, `command = ${JSON.stringify(wanted.command)}`, `args = ${JSON.stringify(wanted.args)}`,
+      // Codex gives a tool up after a minute or two; link_online waits for work, a write for the person's word.
+      `tool_timeout_sec = ${TOOL_SECONDS}`]
     writeWhole(mcp.toml, [...kept, ...(kept.length ? [''] : []), ...block, ''].join('\n'))
     return
   }

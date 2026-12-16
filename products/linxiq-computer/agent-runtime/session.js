@@ -52,8 +52,10 @@ export class AgentSession {
   get live() { return !!this.link }
   get busy() { return ['starting', 'running', 'waiting'].includes(this.record.state) }
 
-  #state(state) { this.record.state = state; this.save(); this.#wake() }
-  #signal() { this.record.signal++; this.save(); this.#wake() }
+  // Once it is at work a full disk does not stop it; before that (#open) it is not begun without a record of it.
+  #kept() { try { this.save() } catch { /* as it is in memory */ } }
+  #state(state) { this.record.state = state; this.#kept(); this.#wake() }
+  #signal() { this.record.signal++; this.#kept(); this.#wake() }
   #wake() { for (const done of [...this.waiters]) done() }
   #note(event, fields = {}) { this.journal.add('linxiq', { event, ...fields }) }
 
@@ -81,18 +83,22 @@ export class AgentSession {
 
   // ── its process ────────────────────────────────────────────────────────────────────────────────────────────────
 
-  /** Starts the Agent's process and the conversation: a new one, or the one it has (nativeId). */
+  /**
+   * Starts the Agent's process and the conversation: a new one, or the one it has (nativeId). What it was started for is
+   * said to it right after, in the same breath (no follower sees it idle in between, and takes that for the end).
+   */
   async open() {
     if (this.link) return
-    this.opening ??= this.#open().finally(() => { this.opening = undefined })
-    return this.opening
+    await (this.opening ??= this.#open().finally(() => { this.opening = undefined }))
+    if (this.record.state === 'starting') this.record.state = 'idle'
   }
 
   async #open() {
     const { record } = this
-    this.#state('starting')
+    this.record.state = 'starting'
     let link
     try {
+      this.save(); this.#wake()
       await this.ending // one process at a time writes the Agent's records of a conversation
       const launch = await this.launch(this.agent)
       link = await this.connect({ ...launch, cwd: record.cwd, version: this.version,
@@ -117,7 +123,6 @@ export class AgentSession {
         : steersByPrompt(this.agent, link.initialized.agentInfo?.version) ? 'session/prompt' : undefined
       void link.closed.then(end => this.#gone(link, end))
       await this.#configure(opened ?? {})
-      if (record.state === 'starting') this.#state('idle')
     } catch (error) {
       this.queue = []
       await this.letGo(link)
@@ -258,7 +263,10 @@ export class AgentSession {
         throw failure('It was stopped before it began', 'STOPPED')
       }
     }
-    if (images.length && this.images === false) throw failure(`${this.agent.name} takes no images`, 'AGENT_NO_IMAGES')
+    if (images.length && this.images === false) {
+      if (!this.busy) this.#state('idle')
+      throw failure(`${this.agent.name} takes no images`, 'AGENT_NO_IMAGES')
+    }
     // Another message may have started a turn meanwhile.
     if (!this.busy) { void this.#turn(prompt, words, request); return 'started' }
     if (!queue && this.steering && this.turn && !this.stopping) {
@@ -320,9 +328,13 @@ export class AgentSession {
     else void this.#turn(prompt, words, request)
   }
 
-  /** Ends the running turn, the commands it still runs, and what waits after it. The session stays, and takes the next message. */
-  async stop() {
-    this.queue = []
+  /**
+   * Ends the running turn, the commands it still runs, and what waits after it. The session stays, and takes the next message.
+   * `turn`: only that one; nothing when it is over already, and what others asked for after it stays.
+   */
+  async stop({ turn } = {}) {
+    if (this.record.turns > turn || this.record.turns === turn && !this.turn) return
+    if (turn === undefined || turn > this.record.turns) this.queue = []
     // Its process is still starting: what it was started for is not said to it any more (send).
     if (this.record.state === 'starting') this.stops++
     if (!this.turn || !this.link) return

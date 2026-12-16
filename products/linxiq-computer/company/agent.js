@@ -17,13 +17,13 @@ const pause = (ms, signal) => new Promise(resolve => { const done = () => { clea
 const final = error => ['NOT_ALLOWED', 'NOT_FOUND', 'INVALID'].includes(error.code) ? Object.assign(error, { status: 403 }) : error
 
 /**
- * @param {{ home: string, server(method: string, path: string, body?: object, options?: object): Promise<any>, connect(device: string): Promise<{ rpc: Function }>,
+ * @param {{ home: string, server(method: string, path: string, body?: object, options?: object): Promise<any>, connect(device: string): Promise<{ rpc: Function }>, drop(device: string): unknown,
  *   self?(): Promise<{ endpoint: string, privateKey: string, knows(endpoint: string): string | undefined }>, letters?: object, box?: boolean, awayMs?: number, log?(line: string): void }} options
  *   server: a request with the Agent's sign-in, errors carry the Server's code; box: this process keeps what cannot be
  *   delivered now; only one for each Agent may (its desk)
  */
-export function createAgentCompanies({ home, server, connect, self, letters, box = false, awayMs = AWAY_MS, log = () => {} }) {
-  const where = createWhere({ file: () => join(home, 'companies.json'), here: NOWHERE, server, me: async () => ({}), isHere: () => false, connect, outbox: () => outbox, log })
+export function createAgentCompanies({ home, server, connect, drop, self, letters, box = false, awayMs = AWAY_MS, log = () => {} }) {
+  const where = createWhere({ file: () => join(home, 'companies.json'), here: NOWHERE, server, me: async () => ({}), isHere: () => false, connect, drop, outbox: () => outbox, log })
   const outbox = !box ? { count: () => 0, flush: async () => {}, put: async () => { throw companyError('OFFLINE', '公司现在够不着') } }
     : createOutbox({ file: join(home, 'company-outbox.json'), letters, self, log,
       async place(id) { const { place, epoch, mail } = await where.get(id); return { epoch, mail, identityKey: (await self()).knows(place.endpoint) } },

@@ -4,6 +4,7 @@ import test from 'node:test'
 import { join } from 'node:path'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { createAgentCompanies } from '../products/linxiq-computer/company/agent.js'
 import { createOnline } from '../products/linxiq-computer/company/online.js'
 import { DONE, openCompany, pause, until } from './company-bench.mjs'
 
@@ -15,7 +16,7 @@ async function bench(t, options = {}) {
   let online
   const c = await openCompany(t, Object.fromEntries(['runStart', 'runStop', 'runAnswer', 'memberTry'].map(name => [name, given => online[name](given)])))
   const make = () => {
-    online = createOnline({ file: join(dir, 'online.json'), company: () => c.name, times: { ...TIMES, ...options.times }, log: line => c.logs.push(line),
+    online = createOnline({ ...(options.now ? { now: options.now } : {}), file: join(dir, 'online.json'), company: () => c.name, times: { ...TIMES, ...options.times }, log: line => c.logs.push(line),
       report: ({ run, update }) => c.tell('run.update', { run, ...update }), presence: given => void c.tell('presence', given).catch(() => {}),
       look: (action, params) => c.ask(action, params), knows: (run, key) => c.handle({ actor: { kind: 'run', run, key }, action: 'company.get' }),
       confirm: step => { asked.push(step); return options.confirm?.(step) ?? new Promise(() => {}) } })
@@ -119,4 +120,32 @@ test('没人接的收回以后，又有人在等了：不等下一次重试，�
   await c.give('云上'); await until('送到', () => one.runs().length)
   await until('没人接，收回', async () => { await c.core.tick(); return (await c.member('云上')).trouble }, 9000); await one.stop()
   const two = agent('session-b'); await until('再给', () => two.runs().length, 3000)
+})
+
+test('那个 Agent 的钟快一小时，机器又换了：公司那边说的话照样算数，活重新给一份完整的', async t => {
+  const b = await bench(t), { c, agent, hire } = b, one = agent('session-a'); await hire(); await c.give('云上'); await until('送到', () => one.runs().length)
+  await one.say(one.runs()[0], { state: 'accepted', n: Date.now() + 3_600_000 }); await one.stop()
+  // Nobody here has its words any more either.
+  await b.again(); await pause(450); const two = agent('session-b'); await until('再给一份', () => two.runs().length)
+  assert.notEqual(two.runs()[0].run, one.runs()[0].run); assert.ok(two.runs()[0].prompt)
+})
+
+test('接管问过本人：说了不同意，同一件活不再问第二遍', async t => {
+  const b = await bench(t, { confirm: async () => { throw Object.assign(new Error('本人拒绝了'), { refused: true }) } }), { c, agent, hire, asked } = b, one = agent('session-a'); await hire(); await c.give('云上'); await until('送到', () => one.runs().length); await one.say(one.runs()[0], { state: 'accepted' })
+  const two = agent('session-b', { takeOver: () => true }); await until('知道了', () => /不同意/.test(two.refused?.message)); await pause(300); assert.equal(asked.length, 1); assert.equal(await c.state('LX-1'), 'working')
+})
+
+test('放公司的电脑把钟拨回去一天：走了的照样算离线', async t => {
+  let shift = 0
+  const b = await bench(t, { now: () => Date.now() + shift }), { c, agent, hire } = b, one = agent('session-a'); await hire(); await one.stop(); shift = -86_400_000
+  await until('离线', async () => (await c.member('云上')).presence === 'offline', 3000)
+})
+
+test('放公司的电脑断电，连接不会说自己断了：云端这边丢掉它，在新的连接上接着问', { timeout: 15_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'lxa-')), links = []; let link
+  const open = () => { const mine = { dead: links.length === 0, rpc: async method => mine.dead ? method === 'link.alive' ? Promise.reject(new Error('timed out')) : new Promise(() => {}) : { ok: true } }; links.push(mine); return mine }
+  const companies = createAgentCompanies({ home, connect: async () => link ??= open(), drop: () => { link = undefined },
+    server: async () => ({ items: [{ id: 'c1', place: { device: 'demo-pc', endpoint: 'demo-pc', name: 'DESK-PC', online: true } }] }) })
+  t.after(() => { companies.close(); rmSync(home, { recursive: true, force: true }) })
+  assert.deepEqual(await companies.request('c1', { action: 'task.get', params: { task: 'LX-1' } }), { ok: true }); assert.equal(links.length, 2)
 })

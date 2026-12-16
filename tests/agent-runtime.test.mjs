@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createHash } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createKeeper } from '../products/linxiq-computer/agent-runtime/keeper.js'
@@ -17,7 +17,7 @@ import { askElsewhere, computerNamed, sessionAt, sessionName } from '../products
 import { createAgentRuntime } from '../products/linxiq-computer/agent-runtime/client.js'
 import { createAllowedAgents } from '../products/linxiq-computer/agent-runtime/allowed.js'
 import { createAgentsPage } from '../products/linxiq-computer/agents-window.js'
-import { askKeeper } from '../products/linxiq-computer/agent-runtime/pipe.js'
+import { askKeeper, askPipe } from '../products/linxiq-computer/agent-runtime/pipe.js'
 import { createAdapters } from '../products/linxiq-computer/agent-runtime/adapters.js'
 import { accessWithin, findCommand, steersByPrompt } from '../products/linxiq-computer/agent-runtime/catalog.js'
 import { runAgentRuntimeCli } from '../products/linxiq-computer/agent-runtime/cli.js'
@@ -855,4 +855,18 @@ test('a long transcript keeps its end', () => {
   assert.match(text, /^… \(\d+ earlier left out\)\n/)
   assert.match(text, /task 49$/)
   assert.ok(text.length < 140)
+})
+
+test('several that start at once where a killed one left its socket: one serves, and everybody reaches that one', { skip: process.platform === 'win32' && 'a named pipe has one owner' }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lx-pipe-')), path = join(dir, 'desk.sock'), module = new URL('../products/linxiq-computer/agent-runtime/pipe.js', import.meta.url).href
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const run = (code, until) => new Promise(done => { const child = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'inherit'] }); let out = ''; child.stdout.on('data', data => { out += data; if (out.includes('\n')) done({ out: out.trim(), child }) }); child.once('close', () => done({ out: out.trim(), child })) })
+  for (let round = 0; round < 10; round++) {
+    await run(`import { createServer } from 'node:net'; import { rmSync } from 'node:fs'; rmSync(${JSON.stringify(path)}, { force: true }); createServer().listen(${JSON.stringify(path)}, () => process.kill(process.pid, 'SIGKILL'))`)
+    const at = Date.now() + 500
+    const all = await Promise.all(Array.from({ length: 8 }, () => run(`import { servePipe } from ${JSON.stringify(module)}; while (Date.now() < ${at}); servePipe(${JSON.stringify(path)}, async () => process.pid).then(() => console.log('serves'), error => { console.log(error.code); process.exit() })`)))
+    const serving = all.filter(({ out }) => out === 'serves')
+    try { assert.equal(serving.length, 1, `round ${round}: ${all.map(({ out }) => out)}`); assert.equal(await askPipe(path, 'who'), serving[0].child.pid) } finally { for (const { child } of all) child.kill() }
+  }
+  assert.deepEqual(readdirSync(dir).filter(name => name !== 'desk.sock'), [])
 })
