@@ -27,10 +27,12 @@ import { askPipe, isServed, pipePath, servePipe } from './agent-runtime/pipe.js'
 export const TIMES = { idle: 60_000, beat: 30_000, stale: 150_000, places: 5 * 60_000, heard: 3_000, forgotten: 3 * 60 * 60_000, keep: 2 * 24 * 60 * 60_000, seize: 15_000, retry: 5_000 }
 const failure = (code, message) => Object.assign(new Error(message), { code })
 const pause = (ms, signal) => new Promise(resolve => { const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve() }, timer = setTimeout(done, ms); if (signal?.aborted) done(); else signal?.addEventListener('abort', done, { once: true }) })
+const WORD = /^[\w-]{1,100}$/
 const folderOf = home => join(home, 'online')
 const readJson = (file, otherwise) => { try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return otherwise } }
 const touch = file => { try { const at = new Date(); utimesSync(file, at, at) } catch { try { closeSync(openSync(file, 'a', 0o600)) } catch { /* read only: then nobody learns of it */ } } }
-const ageOf = file => { try { return Date.now() - statSync(file).mtimeMs } catch { return Infinity } }
+/** A clock that was set back makes nothing fresh. */
+const ageOf = file => { try { return Math.abs(Date.now() - statSync(file).mtimeMs) } catch { return Infinity } }
 
 /**
  * The desk. places(): where work comes from: [{ id, company?, name?, ask(body, signal) }], ask as company-work.js wants it (a
@@ -42,7 +44,7 @@ const ageOf = file => { try { return Date.now() - statSync(file).mtimeMs } catch
 export async function openDesk({ home, places, look, keep, stored = () => 0, stay = false, version = 'dev', proxy = false, onEnd = () => {}, log = () => {}, now = Date.now, times: given = {} }) {
   const times = { ...TIMES, ...given }, folder = folderOf(home), closing = new AbortController()
   mkdirSync(folder, { recursive: true, mode: 0o700 })
-  /** run → { run, key, place, company, name, task: { id, title }, kind, text, at, state: 'waiting' | 'taken' | 'over', by?, takenAt?, reminded?, stopped? } */
+  /** run → { run, key, place, company, name, task: { id, title }, kind, text, at, state: 'waiting' | 'taken' | 'over', by?, takenAt?, reminded?, stopped?, unsaid?: why it ended, until the company has heard that, queued? } */
   const runs = new Map((readJson(join(folder, 'work.json'), { runs: [] }).runs ?? []).map(one => [one.run, one]))
   const lines = new Map()       // place → { work, ask, ok, refused }
   let waiter, placesAt = 0, finding, last = now(), trouble
@@ -53,9 +55,15 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     writeFileAtomic(join(folder, 'work.json'), JSON.stringify({ runs: [...runs.values()] }))
     writeFileAtomic(join(folder, 'wake'), open.map(one => `${one.task.id} ${one.run}\n`).join(''))
   }
-  const over = (one, why) => { one.state = 'over'; if (why) one.stopped = why; one.text = undefined; save() }
+  /** On a full disk work goes on from memory; only what comes new is not taken up then (take). */
+  const keepUp = () => { try { save() } catch (error) { log(`online: not saved: ${error.message}`) } }
+  const over = (one, why) => { one.state = 'over'; if (why) one.stopped = why; one.text = undefined; keepUp() }
   const taken = () => [...runs.values()].filter(one => one.state === 'taken')
   const tell = (one, update) => lines.get(one.place)?.work.report({ company: one.company, run: one.run, key: one.key }, update, { signal: closing.signal }) ?? Promise.reject(failure('OFFLINE', '这家公司现在够不着'))
+
+  /** Its own as the company sees it: also what is over here and the company has not heard that yet. */
+  const holds = one => one.state !== 'over' || Boolean(one.unsaid) || Boolean(one.queued) && stored() > 0
+  const sayEnded = one => { void tell(one, { state: 'ended', stop: 'end', why: one.unsaid }).then(() => { one.unsaid = undefined; keepUp() }, () => {}) }
 
   // ── The companies ──────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -67,13 +75,16 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     }
     if (item.type === 'try') return {}
     if (item.type !== 'run') return { ok: false, why: '这种东西它接不了' }
+    // They go into a command line and into the text the Agent reads.
+    if (![item.run, item.key, item.task?.id].every(word => WORD.test(word))) return { ok: false, why: '写法不对' }
     const known = runs.get(item.run)
+    if (known?.unsaid) sayEnded(known)
     if (known?.state === 'taken') void tell(known, { state: 'alive' }).catch(() => {})
     if (known) return {}
     // A run of before this computer was there, of which the company has only the number left: it comes again, whole.
     if (!item.prompt && !item.fresh) { void lines.get(place.id)?.work.report({ company: item.company ?? place.company, run: item.run, key: item.key }, { state: 'ended', stop: 'gone', why: '它换了一台机器，原来那一次的内容没有了' }).catch(() => {}); return {} }
     runs.set(item.run, { run: item.run, key: item.key, place: place.id, company: item.company ?? place.company, name: item.name ?? place.name, task: { id: item.task.id, title: item.task.title }, kind: item.kind, text: item.fresh ?? item.prompt, at: now(), state: 'waiting' })
-    save()
+    try { save() } catch (error) { runs.delete(item.run); throw failure('DISK', `它那台电脑存不下来：${error.message}`) }
     void handOut()
     return {}
   }
@@ -97,7 +108,7 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
         for (;;) {
           const cut = line.cut = new AbortController(), from = now()
           try {
-            const answer = await place.ask({ ...body, holds: [...runs.values()].filter(one => one.state !== 'over').map(one => one.run), listening: Boolean(waiter) || ageOf(join(folder, 'hook')) < times.stale }, AbortSignal.any([signal, cut.signal]))
+            const answer = await place.ask({ ...body, holds: [...runs.values()].filter(holds).map(one => one.run), listening: Boolean(waiter) || ageOf(join(folder, 'hook')) < times.stale }, AbortSignal.any([signal, cut.signal]))
             line.ok = true; line.member = answer.member !== false; line.why = line.refused = line.refusedAt = undefined
             // A company that does not let it wait (it is just closing) is not asked all the time.
             if (!answer.items?.length && !answer.replaced && now() - from < 50 && !signal.aborted && !cut.signal.aborted) await pause(Math.min(1000, times.retry), signal)
@@ -117,6 +128,9 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
         }
       } })
     lines.set(place.id, Object.assign(line, { work: work.start() }))
+    // That somebody is at it may not have been heard before this program ended.
+    for (const one of taken()) if (one.place === place.id) void tell(one, { state: 'alive' }).then(answer => { if (answer?.stale && one.state === 'taken') over(one, '这件活收回了') }, () => {})
+    for (const one of runs.values()) if (one.place === place.id && one.unsaid) sayEnded(one)
   }
 
   // ── The conversations ──────────────────────────────────────────────────────────────────────────────────────────
@@ -132,7 +146,7 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
       if (answer?.stale) { over(one); continue }
       if (waiter !== to || one.state !== 'waiting') continue
       Object.assign(one, { state: 'taken', by: to.conversation, takenAt: now() })
-      save(); to.settle({ work: shown(one) })
+      keepUp(); to.settle({ work: shown(one) })
     }
   })().catch(error => log(`online: ${error.stack ?? error}`)).finally(() => {
     giving = undefined
@@ -148,7 +162,7 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     return one.kind === 'check' ? found.task.state !== 'checking' && !found.cards?.some(card => card.state === 'open') : !['sent', 'working'].includes(found.task.state)
   }
 
-  async function wait({ conversation, after, takeOver = false, waitMs }, signal) {
+  async function wait({ conversation, after, takeOver = false, waitMs, since }, signal) {
     const until = waitMs === undefined ? Infinity : now() + waitMs
     if (!lines.size || now() - placesAt > 30_000 || [...lines.values()].some(line => line.replaced)) {
       for (const [id, line] of lines) if (line.replaced) lines.delete(id)
@@ -159,8 +173,9 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
       if (await settled(one)) { over(one); continue }
       if (after === one.run || conversation !== undefined && one.by === conversation) {
         // It comes for more and has not handed this in: told so once; then the company sends it again, saying what is missing.
-        if (!one.reminded) { one.reminded = now(); one.by = conversation ?? one.by; save(); return { remind: shown(one) } }
-        over(one); void tell(one, { state: 'ended', stop: 'end', why: '没有交就又来接活了' }).catch(() => {})
+        // Without the run it may never have seen it: an app that gives a call up loses the answer. Then it gets all of it.
+        if (!one.reminded) { one.reminded = now(); one.by = conversation ?? one.by; keepUp(); return { remind: shown(one), ...(after === one.run ? {} : { whole: true }) } }
+        one.unsaid = '没有交就又来接活了'; over(one); sayEnded(one)
         continue
       }
       const busy = { task: one.task, name: one.name, run: one.run, at: one.takenAt }
@@ -176,12 +191,14 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
       }
     }
     if (signal?.aborted) return { gone: true }
+    // The latest to come waits: one that only asks again, its desk having been started anew, is not that.
+    if (waiter?.since > since) return { replaced: true, here: true }
     waiter?.settle({ replaced: true, here: true })
     const refused = [...lines.values()].map(line => line.refused).find(Boolean)
     if (refused && !takeOver) return { busy: { why: refused } }
     const answer = await new Promise(resolve => {
       const settle = value => { if (waiter !== mine) return; clearTimeout(timer); signal?.removeEventListener('abort', gone); waiter = undefined; last = now(); resolve(value) }
-      const gone = () => settle({ gone: true }), mine = { conversation, takeOver, settle, refused(why) { if (!takeOver) settle({ busy: { why } }) } }
+      const gone = () => settle({ gone: true }), mine = { conversation, since, takeOver, settle, refused(why) { if (!takeOver) settle({ busy: { why } }) } }
       const timer = until === Infinity ? undefined : setTimeout(settle, Math.max(0, until - now()), { again: true })
       waiter = mine
       signal?.addEventListener('abort', gone, { once: true })
@@ -203,13 +220,13 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     wait,
     hello: () => ({ version, pid: process.pid, stay, proxy, reached: placesAt > 0, online: [...lines.values()].some(line => line.ok), waiting: Boolean(waiter), places: [...lines.values()].map(({ place, ok, replaced, member, why }) => ({ id: place.id, name: place.name, ok: ok === true, ...(member === false ? { member } : {}), ...(why ? { why } : {}), ...(replaced ? { replaced } : {}) })), ...(trouble ? { why: trouble.message } : {}) }),
     store: ({ company, request }) => keep(company, request),
-    /** It was handed in here: the company need not be asked. */
-    over({ run }) { const one = runs.get(run); if (one?.state === 'taken') over(one); return {} },
+    /** It was handed in here: the company need not be asked. `queued`: what was handed in is stored until the company is back. */
+    over({ run, queued }) { const one = runs.get(run); if (one?.state === 'taken') { if (queued) one.queued = true; over(one) } return {} },
     work: () => ({ taken: taken().map(shown), waiting: [...runs.values()].filter(one => one.state === 'waiting').map(({ task, name }) => ({ task, name })) }),
     /** For the end of another tool's answer: what waits, and what is not to be done any more (said once; `by`: to that conversation). */
     news({ by } = {}) {
-      const stopped = [...runs.values()].filter(one => one.stopped && !one.told && (by === undefined || one.by === by))
-      if (stopped.length) { for (const one of stopped) one.told = true; save() }
+      const stopped = [...runs.values()].filter(one => one.stopped && !one.told && (by === undefined || one.by === undefined || one.by === by))
+      if (stopped.length) { for (const one of stopped) one.told = true; keepUp() }
       return { waiting: [...runs.values()].filter(one => one.state === 'waiting').map(one => one.task.id), stopped: stopped.map(one => ({ task: one.task.id, why: one.stopped })) }
     },
     /** Another program takes its place: a newer version, or one that has the way out this one lacks. */
@@ -225,7 +242,7 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     closing.abort(); clearInterval(beat); server.close()
     waiter?.settle({ restart: true })
     await Promise.race([Promise.all([...lines.values()].map(line => line.work.stop())), pause(2000)])
-    if (process.platform !== 'win32') rmSync(join(folder, 'beat'), { force: true })
+    try { rmSync(join(folder, 'beat'), { force: true }) } catch { /* read only: it grows old by itself */ }
     ended(); onEnd()
     return done
   }
@@ -236,7 +253,7 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     if (!stay && !waiter && !atWork && !stored() && now() - last > times.idle && ageOf(join(folder, 'hook')) > times.stale) void close()
   }
   const beat = setInterval(alive, times.beat)
-  touch(join(folder, 'beat')); save()
+  touch(join(folder, 'beat')); keepUp()
   void find().then(handOut)
   return { path, close, done, actions }
 }
@@ -272,12 +289,13 @@ export function deskClient({ home, start, here, version, proxy = false, startMs 
     peek: (method, params) => ask(method, params, AbortSignal.timeout(2000)).catch(() => undefined),
     ask,
     async wait(params, signal) {
+      const since = Date.now()
       for (let cut = 0; ;) {
         if (signal?.aborted) return { gone: true }
         const from = Date.now()
         try {
           await ensure()
-          const answer = await ask('wait', params, signal)
+          const answer = await ask('wait', { ...params, since }, signal)
           if (!answer.restart) return answer
         } catch (error) {
           if (signal?.aborted) return { gone: true }
@@ -326,7 +344,7 @@ echo "wake $(printf '%s\\n' "$new" | cut -d' ' -f1 | paste -sd' ' -)"
 const unitName = name => `linxiq-online-${name}.service`
 /** What keeps the desk running on a Linux computer, and puts itself up again on a new one that has the same home. */
 export function unitText({ name, node, script, baseHome, user }) {
-  const word = value => /[\s"\\%$]/.test(value) ? `"${value.replace(/(["\\])/g, '\\$1').replaceAll('%', '%%').replaceAll('$', '$$$$')}"` : value
+  const word = value => /[\s"'\\%$]/.test(value) ? `"${value.replace(/(["\\])/g, '\\$1').replaceAll('%', '%%').replaceAll('$', '$$$$')}"` : value
   return ['[Unit]', `Description=linxiq (灵栖): ${name} waits for work`, 'Wants=network-online.target', 'After=network-online.target', 'StartLimitIntervalSec=0', '',
     '[Service]', ...(user ? [`User=${user}`] : []), `Environment=${word(`LINXIQ_HOME=${baseHome}`)}`, `ExecStart=${word(node)} ${word(script)} online --desk --stay --as ${name}`, 'Restart=always', 'RestartSec=5', '',
     '[Install]', `WantedBy=${user ? 'multi-user.target' : 'default.target'}`, ''].join('\n')
