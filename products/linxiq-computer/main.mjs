@@ -1952,6 +1952,7 @@ async function start() {
       if (device === hostId || device === status?.deviceId) return control.handle('agentRuntime', params, signal)
       return askElsewhere(agentsOver(await desktopController(), device), params, signal)
     },
+    confirm: step => confirmStep({ kind: 'agent.new', waitMs: 10 * 60_000, ...step }),
     openVault: () => desktopWindow.show('vault'), openUrl: url => openInBrowser(url), reveal: path => reveal(path),
   })
   control.companies = { show: to => companies.show(to), count: () => companies.count() }

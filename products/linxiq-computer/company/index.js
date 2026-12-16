@@ -16,6 +16,7 @@ import { createEmployees } from './employees.js'
 import { createCompaniesHere } from './here.js'
 import { createHost } from './host.js'
 import { accountFolder, createCompanyKeys, newCompanyKey, openLabel, sealLabel } from './keys.js'
+import { createOnline } from './online.js'
 import { createOutbox } from './outbox.js'
 import { createCompanyNotes, createReminders } from './reminders.js'
 import { companyError } from './service.js'
@@ -45,13 +46,13 @@ export function pagesFile() {
  *     knows(endpoint: string): string | undefined, post(path: string, body: object): Promise<any> }>,
  *   keeper: object, vault: () => object, prepare?: (folder: string) => Promise<void>, letters: object,
  *   pages?: object, notes?: object, agents: (device: string, params: object, signal?: AbortSignal) => Promise<any>,
- *   makeOnline?: Function, keeping?: object, openVault: () => unknown, openUrl: (url: string) => void, reveal?: (path: string) => Promise<any>,
+ *   confirm?: (step: { title: string, details: string[] }) => Promise<any>, keeping?: object, openVault: () => unknown, openUrl: (url: string) => void, reveal?: (path: string) => Promise<any>,
  *   log?: (line: string) => void, program?: string }} options
  *   account: signed in now; request: to the Server with this computer's own sign-in; host: this computer as the Server knows it;
  *   hostKnows, knows: the pinned key of a device that came here, of a computer reached from here; link: the controller side;
  *   agents: one request to the Agents on a computer of the account; keeping: copies and moving (backup.js)
  */
-export function createCompanies({ home, account, name, request, host, hostKnows, refusal, link, keeper, vault, prepare, letters, pages, notes, agents, makeOnline, keeping = {}, openVault, openUrl, reveal, log = () => {}, program }) {
+export function createCompanies({ home, account, name, request, host, hostKnows, refusal, link, keeper, vault, prepare, letters, pages, notes, agents, confirm, keeping = {}, openVault, openUrl, reveal, log = () => {}, program }) {
   const root = join(home, 'companies')
   let prepared
   /** The folder of the companies, nobody's but linxiq's; made before the first thing is written into it. */
@@ -89,12 +90,11 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   function hostOf(company) {
     const report = ({ run, update }) => company.tell('run.update', { run, ...update }), presence = given => { void company.tell('presence', given).catch(error => log(`在不在线没有记上：${error.message}`)) }
     const of = { file: join(company.folder, 'members.json'), company: () => company.name, report, presence, computers, log }
-    const employees = createEmployees({ ...of, ask: agents }), online = makeOnline?.({ ...of, file: join(company.folder, 'online.json') })
+    const employees = createEmployees({ ...of, ask: agents }), online = createOnline({ ...of, file: join(company.folder, 'online.json'), look: company.ask, knows: company.knows, confirm })
     const reminders = createReminders({ company, notice: body => request('POST', '/api/v1/company-notice', body), log,
       computers: async () => (await computers()).filter(one => one.online).map(one => ({ id: one.id, ask: params => one.here ? me().then(caller => device(params, caller)) : rpc(one.id, params, undefined, { timeoutMs: ASK_MS }) })) })
     return { host: createHost({ employees, online, notify: reminders.notify, unnotify: reminders.unnotify, verify: async given => verifyApproval(given, account()?.server) }),
-      ...(online?.online ? { online: online.online } : {}), ...(online?.run ? { run: online.run } : {}),
-      begin() { employees.start(); online?.start?.() }, close: () => Promise.all([employees.close(), online?.close()]) }
+      online: online.online, run: online.run, seen: online.seen, begin() { employees.start(); online.start() }, close: () => Promise.all([employees.close(), online.close()]) }
   }
 
   // --- All of them ------------------------------------------------------------------------------------------------------------------
