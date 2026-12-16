@@ -12,7 +12,7 @@
  */
 import { join, resolve } from 'node:path'
 import { askPlugin, callDevice, reach } from './link-lost.js'
-import { keepSubscriptions } from './resource-watch.js'
+import { keepSubscriptions, TOOLS_CHANGED } from './resource-watch.js'
 
 const NAME = /^[A-Za-z0-9_.-]{1,64}$/
 /** The device RPCs an Agent's process may send through (link.conventions: read and propose in the account notebook; link.flows: the same for the 做法库; link.ssh: a computer's SSH public key; link.agents: the Agents linxiq runs there; link.alive: whether it still answers). */
@@ -39,7 +39,7 @@ export function createAgentLinks({ baseHome, readSettings, createLink, serverReq
   const links = new Map() // agent → { link: Promise<LinkController>, used, calls }
   const watched = new Map() // agent → its subscriptions (resource-watch.js), also while its link is replaced
   const sessions = new Map() // sessionId → { agent, emit, stream }
-  const asking = new Map() // quiet requests under way, shared by the sessions that heard the same announcement
+  const asking = new Map() // quiet requests under way ({ agent, deviceId, answer }), shared by the sessions that heard the same announcement
   const close = agent => {
     const entry = links.get(agent)
     links.delete(agent)
@@ -55,7 +55,11 @@ export function createAgentLinks({ baseHome, readSettings, createLink, serverReq
         }
       }
       watched.set(agent, kept = keepSubscriptions({ open: () => open(agent, home, true).link, retryMs,
-        onEvent: (event, holders) => tell(event, holders ?? sessions.keys()),
+        onEvent: (event, holders) => {
+          // What is being answered now may be from before this change.
+          if (event.method === TOOLS_CHANGED) for (const [key, asked] of asking) if (asked.agent === agent && asked.deviceId === event.deviceId) asking.delete(key)
+          tell(event, holders ?? sessions.keys())
+        },
         // The next try uses whatever sign-in there is then. When no process is renewing it already, one is asked to.
         onSignedOut: (holders, tries) => { close(agent); if (tries > 1) tell({ method: SIGNED_OUT }, [...holders].slice(0, 1)) } }))
     }
@@ -128,12 +132,13 @@ export function createAgentLinks({ baseHome, readSettings, createLink, serverReq
     if (quiet) {
       if (!links.has(agent)) throw new Error('No link is open')
       const key = JSON.stringify([agent, op, args])
-      let answer = asking.get(key)
-      if (!answer) {
-        asking.set(key, answer = answerTo(agent, home, op, args, undefined, true).finally(() => asking.delete(key)))
-        answer.catch(() => {})
+      let asked = asking.get(key)
+      if (!asked) {
+        asking.set(key, asked = { agent, deviceId: args[0] })
+        asked.answer = answerTo(agent, home, op, args, undefined, true).finally(() => { if (asking.get(key) === asked) asking.delete(key) })
+        asked.answer.catch(() => {})
       }
-      return answer
+      return asked.answer
     }
     return answerTo(agent, home, op, args, signal, false)
   }

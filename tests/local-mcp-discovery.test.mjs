@@ -140,3 +140,42 @@ test('resources are listed over all the pages of a plugin', async t => {
   assert.deepEqual((await request('resources/templates/list', {})).result.resourceTemplates.slice(0, 3).map(item => item.uriTemplate), ['demo://pc/t1/{id}', 'demo://pc/t2/{id}', 'demo://pc/t3/{id}'])
   assert.ok(cursors.length <= 8)
 })
+
+test('a plugin whose list never ends is not listed for ever', async t => {
+  const input = new PassThrough(), output = new PassThrough()
+  const pc = { deviceId: 'pc', name: 'TOWER-PC', platform: 'win32', online: true, describe: { product: 'linxiq', appVersion: '1.0.0', connectors: [{ type: 'plugin:demo', tools: [], resources: {} }, { type: 'plugin:full', tools: [], resources: {} }] } }
+  let pages = 0, over = false
+  t.after(() => { over = true })
+  const controller = { devices: async () => [pc], tools: async () => ({ tools: [] }), resolve: async () => pc, call: async () => ({}),
+    resources: async (deviceId, connector) => {
+      await new Promise(resolve => setImmediate(resolve))
+      if (connector === 'plugin:full') return { resources: Array.from({ length: 4_000 }, (_, i) => ({ uri: `full:///${i}` })), nextCursor: 'more' }
+      return { resources: [], ...(over ? {} : { nextCursor: String(++pages) }) }
+    } }
+  const served = serveLocalMcp({ controller, version: 'test', input, output })
+  t.after(() => { input.end(); return served })
+  const { request } = client(input, output)
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } })
+  const { result } = await Promise.race([request('resources/list', {}), new Promise((_, reject) => setTimeout(() => reject(new Error(`no answer after ${pages} pages`)), 5_000))])
+  assert.equal(result.resources.length, 5_000)
+})
+
+test('a change that could not be looked at is looked at with the next call', async t => {
+  const input = new PassThrough(), output = new PassThrough()
+  const pc = { deviceId: 'pc', name: 'TOWER-PC', platform: 'win32', online: true, describe: { product: 'linxiq', appVersion: '1.0.0', connectors: [{ type: 'computer', tools: ['computer'] }] } }
+  let announce, looked = 0, now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const controller = { devices: async () => { looked++; return [pc] }, tools: async () => ({ tools: [tool('computer')] }), resolve: async () => pc, call: async () => ({}),
+    onResourceNotification: listener => { announce = listener; return () => {} }, describe: async () => { throw new Error('the link broke') } }
+  const served = serveLocalMcp({ controller, version: 'test', input, output })
+  t.after(() => { input.end(); return served })
+  const { request } = client(input, output)
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } })
+  await request('tools/list', {})
+  const before = looked
+  announce({ deviceId: 'pc', method: 'notifications/tools/list_changed' })
+  await new Promise(resolve => setTimeout(resolve, 400))
+  now += 10_000
+  await request('tools/list', {})
+  assert.equal(looked, before + 1)
+})

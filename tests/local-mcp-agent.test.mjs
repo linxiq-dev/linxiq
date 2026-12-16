@@ -226,6 +226,52 @@ test('events of an answer the Agent never got come again, and the computer hears
   assert.deepEqual(got(await poll()), ['message 5'])
 })
 
+/** Two computers with events for an Agent; `next` and `ack` answer for them. */
+async function eventful(t, answers) {
+  const input = new PassThrough(), output = new PassThrough()
+  const computers = ['pc-1', 'pc-2'].map(deviceId => ({ deviceId, name: deviceId, platform: 'win32', online: true, describe: { product: 'linxiq', appVersion: '1.0.0', connectors: [{ type: 'computer', tools: ['computer'] }] } }))
+  const controller = { devices: async () => computers, tools: async () => ({ tools: [] }), resolve: async name => computers.find(computer => computer.name === name), call: async () => ({}),
+    pluginEvents: async (deviceId, method, params) => { await new Promise(resolve => setImmediate(resolve)); return method === 'events/ack' ? answers.ack(deviceId, params) : answers.next(deviceId, params) } }
+  const served = serveLocalMcp({ controller, version: 'test', input, output })
+  t.after(() => { input.end(); return served })
+  const { request } = client(input, output)
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codex', version: '1' } })
+  let calls = 1
+  return { poll: async (device = 'pc-1', more = {}) => { calls++; const { result } = await request('tools/call', { name: 'link_plugin_events', arguments: { device, wait_ms: 0, ...more } }); return result.isError ? result : JSON.parse(result.content[0].text).events.map(item => item.event.text) },
+    cancel: () => input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: calls } }) + '\n') }
+}
+const within = (promise, ms = 2_000) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('no answer')), ms))])
+
+test('a computer that gives out the same event for ever is not asked for ever', async t => {
+  let over = false
+  t.after(() => { over = true })
+  const { poll } = await eventful(t, { next: () => over ? { idle: true } : { deliveryId: 'same', event: { text: 'same' } }, ack: () => ({ accepted: false }) })
+  assert.deepEqual(await within(poll()), ['same'])
+  assert.deepEqual(await within(poll()), [])
+})
+
+test('events of one computer do not wait for another that does not take its confirmation', async t => {
+  const queue = { 'pc-1': ['a'], 'pc-2': ['b'] }
+  let answer
+  t.after(() => answer?.({ accepted: true }))
+  const { poll } = await eventful(t, { next: deviceId => { const text = queue[deviceId].shift(); return text ? { deliveryId: text, event: { text } } : { idle: true } }, ack: () => new Promise(resolve => { answer = resolve }) })
+  assert.deepEqual(await poll('pc-1'), ['a'])
+  assert.deepEqual(await within(poll('pc-2')), ['b'])
+})
+
+test('an event kept here for longer than the computer waits is left to the computer: another window may have had it since', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const queue = ['old']
+  const { poll, cancel } = await eventful(t, { next: () => { const text = queue.shift(); return text ? { deliveryId: text, event: { text } } : { idle: true } }, ack: () => ({ accepted: true }) })
+  assert.deepEqual(await poll(), ['old'])
+  cancel()
+  t.mock.timers.setTime(Date.now() + 10 * 60_000)
+  assert.deepEqual(await poll(), [])
+  // Given out again by the computer, it is taken as any other.
+  queue.push('old')
+  assert.deepEqual(await poll(), ['old'])
+})
+
 async function until(check) {
   for (let i = 0; i < 500; i++) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 10)) }
   throw new Error('timed out')

@@ -28,8 +28,9 @@ const LANES = 8
 /** The permission was taken back, the computer left the account, or the plugin knows no such resource (JSON-RPC codes). */
 const FOR_GOOD = new Set(['PERMISSION_DENIED', 'DEVICE_NOT_FOUND', -32601, -32602])
 export const refusedForGood = error => FOR_GOOD.has(error?.code)
-/** What keeps one subscription of a computer from being restored keeps them all: it is not reached, takes nothing now, or the sign-in here is over. */
-const sameForAll = error => authLost(error) || linkAway(error) || error?.code === 'PAUSED' || error?.code === 'PLUGIN_AWAY'
+/** What keeps one subscription of a computer from being restored keeps them all: it is not reached, takes nothing now (from this Agent), or the sign-in here is over. */
+const NOT_NOW = new Set(['PAUSED', 'PLUGIN_AWAY', 'DISCONNECTED_BY_OWNER'])
+const sameForAll = error => authLost(error) || linkAway(error) || NOT_NOW.has(error?.code)
 
 const pause = (ms, waiting) => new Promise(resolve => {
   const timer = setTimeout(resolve, ms)
@@ -82,13 +83,15 @@ export function keepSubscriptions({ open, onEvent, onSignedOut = () => {}, retry
   }
   function told(deviceId, client, payload) {
     if (closed) return
+    // None is known when one that came later is gone already.
+    const current = (newest.get(deviceId) ?? client) === client
     if (payload?.event === 'link.tools') {
-      if (newest.get(deviceId) === client) onEvent({ deviceId, method: TOOLS_CHANGED })
+      if (current) onEvent({ deviceId, method: TOOLS_CHANGED })
       return
     }
     const { connector, method, uri } = payload?.event === 'plugin.resource' && payload.data || {}
     if (typeof connector !== 'string' || !connector.startsWith('plugin:')) return
-    if (method === RESOURCES_CHANGED && newest.get(deviceId) === client) onEvent({ deviceId, connector, method })
+    if (method === RESOURCES_CHANGED && current) onEvent({ deviceId, connector, method })
     if (![UPDATED, ENDED].includes(method) || typeof uri !== 'string') return
     const key = keyOf(deviceId, connector, uri), sub = subs.get(key)
     if (method === ENDED) { if (sub?.on === client) end(key, sub) }
@@ -118,7 +121,11 @@ export function keepSubscriptions({ open, onEvent, onSignedOut = () => {}, retry
       sub.on = placed
       if (subs.get(key) !== sub) { if (!subs.has(key)) leave(key, sub) }
       else if (before && before !== placed) onEvent({ deviceId: sub.deviceId, connector: sub.connector, method: UPDATED, uri: sub.uri }, sub.holders)
-    })().finally(() => {
+    })().catch(error => {
+      // Given up meanwhile: the computer may have it all the same, from now or from before.
+      if (!subs.has(key)) leave(key, sub, sub.next ?? sub.on)
+      throw error
+    }).finally(() => {
       sub.placing = sub.next = undefined
       // The link was replaced while the computer answered.
       if (subs.get(key) === sub && sub.on && !live(sub)) void restore(sub.deviceId)
@@ -153,8 +160,7 @@ export function keepSubscriptions({ open, onEvent, onSignedOut = () => {}, retry
     } finally { restoring.delete(deviceId) }
   }
 
-  function leave(key, sub) {
-    const client = sub.on
+  function leave(key, sub, client = sub.on) {
     if (!client || client.isClosed === true) return undefined
     const gone = (async () => {
       const link = await open()
@@ -208,28 +214,29 @@ export function keepSubscriptions({ open, onEvent, onSignedOut = () => {}, retry
 /**
  * @param {{ subscribe(deviceId: string, connector: string, uri: string, options?: any): Promise<any>, unsubscribe(deviceId: string, connector: string, uri: string, options?: any): Promise<any>,
  *   onEvent(event: any): void, ready?: (since: number) => Promise<boolean>, retryMs?: number[] }} options
- *   ready: whether it makes sense to try now (`since`: when they were lost)
+ *   ready: whether it makes sense to try now (`since`: when they were last lost)
  */
 export function holdSubscriptions({ subscribe, unsubscribe, onEvent, ready = async () => true, retryMs: [first, longest] = RETRY_MS }) {
   const held = new Map() // uri → { deviceId, connector }
   /** Those not known to be subscribed any more; false once the Agent was told to read it again. */
   const lost = new Map()
-  let running = false, since = 0, times = 0
-  async function restore() {
-    if (running) return
-    running = true
+  const asks = new Set() // the Agent's own subscribes under way: { uri, over }, over once it gave the resource up
+  const running = new Set() // deviceId: each computer by itself, as one may keep its answer waiting for long
+  let since = 0, times = 0
+  const lostOf = deviceId => [...lost.keys()].filter(uri => held.get(uri)?.deviceId === deviceId)
+  async function restore(deviceId) {
+    if (running.has(deviceId)) return
+    running.add(deviceId)
     try {
-      for (let wait = first; lost.size;) {
+      for (let wait = first, uris; (uris = lostOf(deviceId)).length;) {
         // Asked often while linxiq here starts again (that costs nothing), less and less often when a computer does not answer.
         if (!await ready(since)) { await pause(first); continue }
-        const away = new Set()
-        for (const uri of [...lost.keys()]) {
+        for (const uri of uris) {
           const entry = held.get(uri), time = times
-          if (!entry) { lost.delete(uri); continue }
-          if (away.has(entry.deviceId)) continue
+          if (!entry || !lost.has(uri)) continue
           try { await subscribe(entry.deviceId, entry.connector, uri) }
           catch (error) {
-            if (!refusedForGood(error)) { if (sameForAll(error)) away.add(entry.deviceId); continue }
+            if (!refusedForGood(error)) { if (sameForAll(error)) break; continue }
             lost.delete(uri)
             if (held.get(uri) === entry) held.delete(uri)
             continue
@@ -239,26 +246,29 @@ export function holdSubscriptions({ subscribe, unsubscribe, onEvent, ready = asy
           lost.delete(uri)
           if (silent && held.has(uri)) onEvent({ ...entry, method: UPDATED, uri })
         }
-        if (!lost.size) return
+        if (!lostOf(deviceId).length) return
         await pause(wait)
         wait = Math.min(longest, wait * 2)
       }
-    } finally { running = false }
+    } finally { running.delete(deviceId) }
   }
   return {
     async subscribe(deviceId, connector, uri, options) {
-      const time = times
+      const time = times, ask = { uri, over: false }
+      asks.add(ask)
       try { await subscribe(deviceId, connector, uri, options) }
       catch (error) {
         if (refusedForGood(error)) { held.delete(uri); lost.delete(uri) }
         throw error
-      }
+      } finally { asks.delete(ask) }
+      if (ask.over) return
       held.set(uri, { deviceId, connector })
       if (time === times) lost.delete(uri)
-      else { lost.set(uri, true); void restore() }
+      else { lost.set(uri, true); void restore(deviceId) }
     },
     unsubscribe(deviceId, connector, uri, options) {
       held.delete(uri); lost.delete(uri)
+      for (const ask of asks) if (ask.uri === uri) ask.over = true
       return unsubscribe(deviceId, connector, uri, options)
     },
     event(event) {
@@ -270,9 +280,9 @@ export function holdSubscriptions({ subscribe, unsubscribe, onEvent, ready = asy
     lost() {
       times++
       if (!held.size) return
-      if (!lost.size) since = Date.now()
+      since = Date.now()
       for (const uri of held.keys()) lost.set(uri, true)
-      void restore()
+      for (const deviceId of new Set([...held.values()].map(entry => entry.deviceId))) void restore(deviceId)
     },
     close() { held.clear(); lost.clear() },
   }

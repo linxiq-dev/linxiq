@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { holdSubscriptions, UPDATED } from '../products/linxiq-computer/resource-watch.js'
+import { holdSubscriptions, keepSubscriptions, TOOLS_CHANGED, UPDATED } from '../products/linxiq-computer/resource-watch.js'
 
 const fail = code => Object.assign(new Error(code), { code })
 function setting({ ready } = {}) {
@@ -49,4 +49,95 @@ test('told to read again once, when the computer said so already or the stream b
   answer(); await delay(10)
   assert.deepEqual(told, ['a', 'a'])
   held.close()
+})
+
+test('given up while it is still being subscribed, it is not made again later', async () => {
+  const asked = []
+  let answer
+  const held = holdSubscriptions({ retryMs: [5, 20], onEvent: () => {}, unsubscribe: async () => {}, subscribe: (device, connector, uri) => { asked.push(uri); return new Promise(resolve => { answer = resolve }) } })
+  const first = held.subscribe('pc', 'plugin:x', 'a')
+  await held.unsubscribe('pc', 'plugin:x', 'a')
+  answer(); await first
+  held.lost(); await delay(40)
+  assert.deepEqual(asked, ['a'])
+  held.close()
+})
+
+test('linxiq here starting again is waited for each time, whatever another computer still keeps waiting', async () => {
+  const since = []
+  const { held, meets } = setting({ ready: async at => { since.push(at); return true } })
+  await held.subscribe('off', 'plugin:x', 'a')
+  meets.set('a', Array.from({ length: 1000 }, () => fail('HOST_OFFLINE')))
+  held.lost(); await delay(40)
+  const again = Date.now()
+  held.lost(); await delay(40)
+  assert.ok(since.at(-1) >= again, 'counted from this time, not from the first')
+  held.close()
+})
+
+test('a computer that does not answer keeps only its own subscriptions waiting', async () => {
+  const told = []
+  let silent = false
+  const held = holdSubscriptions({ retryMs: [5, 20], onEvent: event => told.push(event.uri), unsubscribe: async () => {},
+    subscribe: async device => { if (silent && device === 'silent') await new Promise(() => {}) } })
+  await held.subscribe('silent', 'plugin:x', 'a'); await held.subscribe('pc', 'plugin:y', 'b')
+  silent = true
+  held.lost(); await delay(40)
+  assert.deepEqual(told, ['b'])
+  held.close()
+})
+
+/** A link controller whose connections and answers the test makes. */
+function links({ refuse = () => undefined } = {}) {
+  const asked = [], told = []
+  const link = { now: undefined, keep() {}, drop() {}, connect: async () => link.now,
+    async mcp(deviceId, connector, method, { uri }) { const { client } = await this.connect(deviceId); asked.push([client.name, method.split('/')[1], uri]); const error = refuse(client, method, uri); if (error) throw error; return {} } }
+  const make = name => {
+    const hears = [], closes = []
+    const client = { name, isClosed: false, onEvent: fn => hears.push(fn), onClose: fn => closes.push(fn), say: payload => hears.forEach(fn => fn(payload)), close: async () => { client.isClosed = true; closes.forEach(fn => fn()) } }
+    return { client }
+  }
+  const kept = keepSubscriptions({ open: async () => link, retryMs: [5, 20], onEvent: event => told.push(event.method) })
+  kept.follow(link)
+  return { link, kept, make, asked, told }
+}
+
+test('a link that was opened late and closed at once does not silence the one in use', async () => {
+  const { link, kept, make, told } = links(), used = link.now = make('used'), late = make('late')
+  link.keep('pc', Promise.resolve(used)); await delay(1)
+  link.keep('pc', Promise.resolve(late)); await delay(1)
+  await late.client.close(); await delay(1)
+  used.client.say({ event: 'link.tools', data: {} })
+  assert.deepEqual(told, [TOOLS_CHANGED])
+  kept.close()
+})
+
+test('given up while the computer refuses to confirm it: the computer is told', async () => {
+  let no
+  const { link, kept, make, asked } = links({ refuse: (client, method) => method === 'resources/subscribe' ? no : undefined })
+  link.now = make('one')
+  await kept.subscribe('window', 'pc', 'plugin:x', 'a')
+  no = Object.assign(new Error('busy'), { code: -32000 })
+  const again = kept.subscribe('window', 'pc', 'plugin:x', 'a').catch(error => error.code)
+  await kept.unsubscribe('window', 'pc', 'plugin:x', 'a')
+  assert.equal(await again, -32000)
+  await delay(10)
+  assert.deepEqual(asked.at(-1), ['one', 'unsubscribe', 'a'])
+  assert.equal(kept.size, 0)
+  kept.close()
+})
+
+test('a computer whose person sent this Agent away is not asked once for every subscription', async () => {
+  let no
+  const { link, kept, make, asked } = links({ refuse: () => no })
+  const first = link.now = make('one')
+  for (let i = 0; i < 100; i++) await kept.subscribe('window', 'pc', 'plugin:x', `n${i}`)
+  no = fail('DISCONNECTED_BY_OWNER')
+  asked.length = 0
+  link.now = make('two')
+  await first.client.close()
+  await delay(3)
+  assert.ok(asked.length > 0 && asked.length <= 8, `${asked.length} requests`)
+  assert.equal(kept.size, 100)
+  kept.close()
 })
