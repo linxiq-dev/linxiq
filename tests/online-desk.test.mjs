@@ -24,9 +24,9 @@ async function bench(t, { desk: more = {}, confirm, start = true } = {}) {
   const final = error => { if (['NOT_ALLOWED', 'NOT_FOUND', 'INVALID'].includes(error.code)) error.status = 403; throw error }
   /** As company/agent.js has it, without a link. */
   const companies = { list: async () => [{ id: c.id, name: c.name, online: there }],
-    async request(id, { action, params = {}, run }) { off(); const [at, key] = run?.split('.') ?? []; return c.handle({ actor: run ? { kind: 'run', run: at, key } : { kind: 'agent', identity: 'cloud-1' }, action, params }) } }
+    async request(id, { id: number, action, params = {}, run }) { off(); const [at, key] = run?.split('.') ?? []; return c.handle({ actor: run ? { kind: 'run', run: at, key } : { kind: 'agent', identity: 'cloud-1' }, action, params, ...(number ? { id: number } : {}) }) } }
   const places = async () => [{ id: c.id, company: c.id, name: c.name, async ask({ op, ...body }, signal) { off(); return op === 'wait' ? online.online(CALLER, { ...body, waitMs: Math.min(body.waitMs, 400) }, signal) : online.run(CALLER, body).catch(final) } }]
-  const stored = [], open = options => openDesk({ home, places, look: ({ company, run, key, task }) => companies.request(company, { action: 'task.get', params: { task: task.id }, run: `${run}.${key}` }), keep: async (company, request) => { stored.push(request); return { queued: true } }, stored: () => 0, times: { ...DESK, ...more }, log: line => c.logs.push(line), ...options })
+  const stored = [], open = options => openDesk({ home, places, look: ({ company, run, key, task }) => companies.request(company, { action: 'task.get', params: { task: task.id }, run: `${run}.${key}` }), keep: async (company, request) => { stored.push(request); return { queued: true } }, stored: () => stored.length, times: { ...DESK, ...more }, log: line => c.logs.push(line), ...options })
   const client = deskClient({ home, here: async () => desk = await open(), startMs: 10 })
   if (start) desk = await open()
   t.after(async () => { await desk?.close(); await online.close(); rmSync(home, { recursive: true, force: true }) })
@@ -186,4 +186,55 @@ test('常驻：能装成系统服务就装，不能就装成用户服务，都�
   const ran = []; await uninstallDesk({ home: join(dir, 'lx', 'agents', 'muse'), name: 'muse', userHome: dir, isRoot: true, run: async (file, args) => { ran.push([file, ...args].join(' ')); return { code: 0 } } })
   assert.ok(ran.includes('systemctl disable --now linxiq-online-muse.service')); assert.equal(isMissing(join(dir, 'lx', 'agents', 'muse')), false)
   assert.match(unitText({ name: 'muse', node: '/a%b/node', script: '/x$y.mjs', baseHome: '/h' }), /"\/a%%b\/node" "\/x\$\$y\.mjs"/)
+})
+
+test('它那台电脑磁盘满了：新来的活不收，说清为什么；已经收下的照样交到等的人手里', { skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'it writes there all the same' }, async t => {
+  const b = await bench(t), { c, client, home } = b, folder = join(home, 'online'); await b.hire(); chmodSync(folder, 0o500)
+  try {
+  await c.give('云上'); await until('说了为什么', () => c.reports.some(one => one.state === 'away' && /存不下来/.test(one.why))); assert.deepEqual((await client.ask('work')).waiting, [])
+  chmodSync(folder, 0o700); await b.off(false); const found = client.wait({ conversation: 'chat-a' }); await c.core.tick()
+  const { work } = await Promise.race([found, pause(8000).then(() => ({}))]); assert.equal(work?.task.id, 'LX-1')
+  // Full again just when the next one is handed over.
+  await b.result(work); await c.give('云上'); await until('收下了', async () => (await client.ask('work')).waiting.length); chmodSync(folder, 0o500)
+  assert.equal((await client.wait({ conversation: 'chat-a', after: work.run })).work.task.id, 'LX-2')
+  } finally { chmodSync(folder, 0o700) }
+})
+
+test('没交就又来接活，“这一轮完了”还没说到公司，程序就被杀了：起来以后补说，活马上重派', async t => {
+  const b = await bench(t), { c, client } = b; const first = client.wait({ conversation: 'chat-a' }); await b.hire(); await c.give('云上'); const { work } = await first
+  assert.ok((await client.wait({ conversation: 'chat-a' })).remind); b.off(true); const next = client.wait({ conversation: 'chat-a' }); await until('记下了', async () => !(await client.ask('work')).taken.length)
+  await b.again(); b.off(false); const given = await next; assert.ok(given.work, JSON.stringify(given)); const again = given.work; assert.equal(again.task.id, 'LX-1'); assert.notEqual(again.run, work.run)
+})
+
+test('命令行接的活被收回了：这个对话接着用插件发消息，第一次也拦下', async t => {
+  const b = await bench(t), { c, client } = b, first = client.wait({}); await b.hire(); await c.give('云上'); await first
+  await c.ask('task.cancel', { task: 'LX-1', version: (await c.task('LX-1')).task.version }); await until('知道了', async () => !(await client.ask('work')).taken.length)
+  let sent = 0; const go = () => goingOut({ kind: 'wechat_send', args: { text: '你好' }, where: 'LAB-PC', conversation: 'chat-a' }, async () => { sent++; return { content: [] } }, { companies: b.companies, desk: client })
+  assert.match((await go()).content[0].text, /已经不用你做了/); assert.equal(sent, 0); await go(); assert.equal(sent, 1)
+})
+
+test('对外发之前那句话的回音丢了：没有发，再来一次照样能发，只发一次；结果报不上去的，告诉它怎么补报', async t => {
+  const b = await bench(t), { c, client } = b, first = client.wait({ conversation: 'chat-a' }); await b.hire(); await c.give('云上'); await first
+  let sent = 0, drop = 'external.begin'
+  const companies = { ...b.companies, async request(id, request) { const answer = request.action === 'external.end' && drop === request.action ? undefined : await b.companies.request(id, request); if (drop === request.action) { if (drop === 'external.begin') drop = undefined; throw Object.assign(new Error('连不上'), { code: 'OFFLINE' }) } return answer } }
+  const go = (text, desk = client) => goingOut({ kind: 'wechat_send', args: { text }, where: 'LAB-PC', conversation: 'chat-a' }, async () => { sent++; return { content: [{ type: 'text', text: 'ok' }] } }, { companies, desk })
+  assert.match((await go('你好')).content[0].text, /没有发出去/); assert.equal(sent, 0)
+  assert.equal((await go('你好')).content[0].text, 'ok'); assert.equal(sent, 1)
+  // A hosted company: nobody keeps it for later.
+  drop = 'external.end'; const left = (await go('再见', { ...client, store: async () => { throw Object.assign(new Error('连不上'), { code: 'OFFLINE' }) } })).content.at(-1).text
+  const [given] = /\{.*\}/.exec(left); drop = undefined; assert.match(await b.company(JSON.parse(given)).then(answer => `${answer.error} ${answer.said}`), /^false/); assert.equal((await go('再见')).content[0].text, '这个已经做成过了，没有再做一遍。')
+})
+
+test('编号里夹着别的东西的活不收：它要写进命令和钩子里', async t => {
+  const b = await bench(t, { start: false }); let given = [{ id: 'run:x', type: 'run', run: 'r1; rm -rf ~', key: 'k', task: { id: 'LX-1', title: 'a' }, prompt: 'a' }]; const done = []
+  const desk = await b.open({ places: async () => [{ id: 'hosted', name: '托管', async ask(body) { done.push(...body.done ?? []); await pause(20); const items = given; given = []; return { items } } }] }); t.after(() => desk.close())
+  await until('答了', () => done.length); assert.equal(done[0].ok, false); assert.deepEqual(desk.actions.work().waiting, [])
+})
+
+test('交的先存下了，公司那边和这边又都重启：不当成没人做，等存下的送到，不重派', async t => {
+  const b = await bench(t), { c, client } = b, first = client.wait({ conversation: 'chat-a' }); await b.hire(); await c.give('云上'); const { work } = await first
+  b.off(true); assert.match((await b.company({ action: 'task.result', run: `${work.run}.${work.key}`, result: DONE })).said, /已存下/); await b.again()
+  const wait = new AbortController(), next = client.wait({ conversation: 'chat-a' }, wait.signal); b.off(false); await pause(700)
+  const { runs } = await c.task('LX-1'); assert.equal(runs.length, 1); assert.equal(runs[0].live, true)
+  const { params, run } = b.stored.pop(); await b.companies.request(c.id, { action: 'task.result', params, run }); assert.equal(await c.state('LX-1'), 'accepting'); wait.abort(); assert.deepEqual(await next, { gone: true })
 })
