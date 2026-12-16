@@ -1,6 +1,6 @@
 # 插件事件路由
 
-插件把已观测到的事件交给本机路由器。路由器按本人配置的规则把事件交给本机目标，或保留在源设备，等待规则指定的 Agent 设备通过已鉴权连接拉取。
+插件把已观测到的事件交给本机路由器。路由器按本人配置的规则把事件交给本机目标，或保留在源设备，等待规则指定的 Agent 设备通过已鉴权连接拉取；给 AI 公司的由灵栖取走、送到公司。
 
 ## 事件和规则
 
@@ -18,6 +18,8 @@
 | `await publish(event, { fromPeer })` | `{ accepted: true, queued }` 表示持久接纳。`reason: 'duplicate'` 和 `reason: 'unmatched'` 也返回 `accepted: true`，两者的 `queued` 都是 `0`。拒绝时 `accepted: false`，`reason` 为 `invalid`、`expired`、`disabled`、`full` 或 `storage`。`expired` 包括超过允许未来时钟偏差的事件。 |
 | `await poll(peerId, { waitMs, signal })` | 从 `peer:<peerId>` 的当前授权范围拉取 `{ deliveryId, event }`。最长等待 25 秒，空队列、没有权限、取消或关闭时返回 `null`。`peerId` 来自传输层验证的 Agent 设备身份。 |
 | `await ack(peerId, deliveryId)` | 当前授权设备确认自己已拉取的投递后返回 `true`。规则及设备授权仍有效且成功记录仍在审计保留范围内时，同一设备可重复确认。 |
+| `await companyNext()` | 取下一条给 AI 公司（`company:<公司编号>`）的事件：`{ deliveryId, company, event }`，没有就是 `null`。灵栖自己来取，租约和重试同对等拉取。 |
+| `await companySettled(deliveryId, taken)` | 公司收下了（`true`），或者永远不会收（`false`，记为失败）。没说的，租约到期后再给。 |
 | `await status()` | 返回开关、存储错误和本机队列计数。 |
 | `await close()` | 唤醒等待中的对等调用，尝试中止进行中的本机投递，并保留尚未开始的队列。 |
 
