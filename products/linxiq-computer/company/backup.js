@@ -37,7 +37,7 @@ export function createKeeping({ home, folder, here, keys, server, isHere, comput
   const time = { ...TIMES, ...times }
   /** What a link says of itself is not for a person to read. */
   const ask = (device, params) => rpc(device, params).catch(error => { throw Object.assign(new Error(error.code === 'METHOD_NOT_FOUND' ? '那台电脑上的灵栖太旧，先更新它' : plain(error)), { code: error.code }) })
-  const told = new Map()
+  const told = new Map(), taking = new Set()
   /** What takes minutes and the page watches: job → { company, step?, checked?, error?, done? }; and whoever waits for news of it. */
   const jobs = new Map(), waiting = new Set()
   const news = () => { for (const heard of [...waiting]) heard() }
@@ -118,9 +118,12 @@ export function createKeeping({ home, folder, here, keys, server, isHere, comput
     if (!(await keys.state()).ready) throw problem('VAULT_LOCKED', `${name()} 上的保险箱没打开，公司的钥匙在里面。先在那台电脑上打开`)
     // From our hosting it comes with its key.
     if (keys.guarded() && !(await server.get(company)).place.hosted) throw problem('VAULT_CONFIRM', `${name()} 上的保险箱由小帮手保管，要本人在那台电脑上选“搬到这里”`)
-    const it = await here.home(company)
-    if (!['none', 'gone', 'left'].includes(it.status().state)) throw problem('ALREADY_HERE', '那台电脑上正在办这家公司的事')
-    void honest(company, () => it.take()).catch(error => { log(`没有搬过来：${error.message}`); notify(error.code === 'UNFINISHED' ? '灵栖：公司还没有搬完' : '灵栖：公司没有搬过来', error.message) })
+    const it = await here.home(company), { state } = it.status()
+    // Asked once more, because the first answer was lost or the person pressed again: it is on its way, or here already.
+    if (taking.has(company) || state === 'arriving' || state === 'here' && isHere((await server.get(company)).place)) return { taking: true }
+    if (!['none', 'gone', 'left'].includes(state)) throw problem('ALREADY_HERE', '那台电脑上正在办这家公司的事')
+    taking.add(company)
+    void honest(company, () => it.take()).catch(error => { log(`没有搬过来：${error.message}`); notify(error.code === 'UNFINISHED' ? '灵栖：公司还没有搬完' : '灵栖：公司没有搬过来', error.message) }).finally(() => taking.delete(company))
     return { taking: true }
   }
 

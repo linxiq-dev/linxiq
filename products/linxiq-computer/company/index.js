@@ -99,7 +99,8 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     return [{ id: own.identity, name: name(), online: true, here: true, platform: process.platform },
       ...others.filter(eligible).map(device => ({ id: device.deviceId, name: device.name, online: device.online === true, platform: device.platform, ...(device.lastSeenAt ? { seenAt: device.lastSeenAt } : {}) }))]
   }
-  const rpc = (device, params, ms) => inTime(link().then(one => one.connect(device)).then(client => client.rpc('link.company', { as: 'window', ...params }, undefined, { timeoutMs: ms })), ms, companyError('OFFLINE', '那台电脑没有回音'))
+  /** A line to one that has just started again may be dead and not say so: where.js finds out, and asks once more on a new one. */
+  const rpc = (device, params, ms) => where.over(device, { as: 'window', ...params }, undefined, ms).catch(error => { throw error.code === 'TIMEOUT' ? companyError('OFFLINE', '那台电脑没有回音') : error })
 
   // --- The companies here ----------------------------------------------------------------------------------------------------
 

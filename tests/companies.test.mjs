@@ -146,6 +146,15 @@ test('搬到另一台，在那边卡住了：不让人一直等，说它自己�
   stuck = false; await until('办完了', () => stateOf(lab, id).open); assert.deepEqual(await tasksOf(desk, id), ['一'])
 })
 
+test('要搬去的那台刚重启过，原来那条线其实已经断了：换一条再问，只接一次，不让人干等', async t => {
+  const c = cloud(t), desk = c.computer('desk'), lab = c.computer('lab'); await desk.start(); await lab.start()
+  const id = await opened(c, desk); await synced(desk, id, ['灵栖服务器']); const { device } = lab.linxiq, asked = []
+  // The first request arrives, and its answer does not; nor does anything else on that line.
+  lab.linxiq.device = async (params, ...rest) => { asked.push(params.op); if (params.op === 'take' && !lab.begun) { lab.begun = 2; await device(params, ...rest); return new Promise(() => {}) } return device(params, ...rest) }
+  const from = Date.now(), got = await followed(desk, 'home.move', { company: id, to: { device: 'lab' } }); assert.equal(got.step, 'done', JSON.stringify(got)); assert.ok(Date.now() - from < 20_000)
+  assert.equal(asked.filter(op => op === 'take').length, 2); assert.equal(c.companies.get(id).epoch, 2); assert.ok(!lab.logs.some(line => /没有搬过来/.test(line)), lab.logs.join('\n'))
+})
+
 test('删公司时，存备份的那台没有回音：不因为它删不掉', async t => {
   const c = cloud(t), desk = c.computer('desk'), lab = c.computer('lab'); await desk.start(); await lab.start()
   const id = await opened(c, desk); await desk.call('home.keepOn', { company: id, device: 'lab' }); await synced(desk, id, ['灵栖服务器', 'lab'])
