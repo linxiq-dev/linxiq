@@ -460,7 +460,7 @@ test('服务自己的 Authorization：存在这台电脑上，列表只说“有
   assert.equal(seen.at(-1), undefined)
 })
 
-test('服务掉线和恢复各说一次：连着两次没回答才算；没说成就接着说；重启灵栖不重说，也不漏说', async t => {
+test('服务掉线和恢复各说一次：连着两次没回答才算；没说成就接着说；重启灵栖不重说，也不漏说；有一家总够不着，别的照样听得到恢复', async t => {
   const home = await mkdtemp(join(tmpdir(), 'linxiq-service-turn-')), connector = join(home, 'fake-cloudflared'), turns = []
   await writeFile(connector, '#!/bin/sh\nsleep 30\n'); await chmod(connector, 0o755); process.env.LINXIQ_CLOUDFLARED = connector
   const fetch = async (url, init = {}) => {
@@ -470,10 +470,10 @@ test('服务掉线和恢复各说一次：连着两次没回答才算；没说�
     if (pathname.endsWith('/device')) { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: [item] }) }
     return Response.json({ status: 'ok' })
   }
-  let app, fails = 1
+  let app, fails = 1, away = false
   const up = async port => { app = createServer((_req, res) => res.end('ok')).listen(port, '127.0.0.1'); await once(app, 'listening'); return app.address().port }, down = () => new Promise(resolve => { app.close(resolve); app.closeAllConnections() })
   const begin = () => createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch, timing: { beat: 40 },
-    onTurn: async turn => { turns.push(turn); if (fails-- > 0) throw new Error('not now') } })
+    onTurn: async turn => { turns.push(turn); if (fails-- > 0) throw new Error('not now'); return { told: ['one'], ...(away ? { missed: new Error('two is away') } : {}) } } })
   const until = async (what, find) => { for (let i = 0; i < 300; i++) { if (find()) return; await new Promise(resolve => setTimeout(resolve, 20)) } assert.fail(what) }
   let services = begin()
   t.after(async () => { services.close(); app?.close(); delete process.env.LINXIQ_CLOUDFLARED; await rm(home, { recursive: true, force: true }) })
@@ -484,5 +484,9 @@ test('服务掉线和恢复各说一次：连着两次没回答才算；没说�
   await new Promise(resolve => setTimeout(resolve, 200)); assert.equal(turns.length, 2)
   services.close(); services = begin(); services.start(); await new Promise(resolve => setTimeout(resolve, 300)); assert.equal(turns.length, 2, 'told before the restart')
   await up(port); await until('恢复说了', () => turns.length === 3); assert.deepEqual([turns[2].state, turns[2].since], ['up', turns[0].since])
-  await new Promise(resolve => setTimeout(resolve, 200)); assert.equal(turns.length, 3)
+  await new Promise(resolve => setTimeout(resolve, 200)); assert.equal(turns.length, 3); assert.deepEqual(turns.map(turn => turn.told), [[], [], ['one']])
+  // One company that cannot be reached all the while: the other hears that it is down, and that it is back, also after a restart.
+  away = true; await down(); await until('掉线说了一半', () => turns.length >= 6); const { since } = turns[4]; assert.ok(since > turns[0].since)
+  services.close(); services = begin(); services.start(); await until('重启后还是同一次', () => turns.at(-1).since === since && turns.length >= 8); assert.deepEqual(turns.at(-1).told.slice(0, 1), ['one'])
+  const before = turns.length; await up(port); await until('恢复说了', () => turns.at(-1).state === 'up'); assert.ok(turns.length > before); assert.deepEqual([turns.at(-1).since, turns.at(-1).told[0]], [since, 'one'])
 })

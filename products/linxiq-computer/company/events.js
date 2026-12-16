@@ -14,23 +14,21 @@ import { createHash } from 'node:crypto'
 const HAPPENED = { 'message.received': '来了新消息', 'message': '来了新消息' }
 const SERVICE = { down: '掉线了', up: '恢复了' }
 /** The company will not take this, however often it is asked. */
-const NEVER = ['NOT_ALLOWED', 'NOT_FOUND', 'INVALID', 'CLOSED', 'ELSEWHERE']
+const NEVER = ['NOT_ALLOWED', 'NOT_FOUND', 'INVALID', 'CLOSED', 'ELSEWHERE', 'EMPTY']
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 40)
 const cut = (text, most) => [...String(text)].slice(0, most).join('')
 
 /**
- * @param {{ computer: () => string, companies: () => Promise<{ id: string, name: string, mine: boolean }[]>, send: (company: string, event: object) => Promise<any>, tell: (company: string, event: object) => Promise<any>,
+ * @param {{ computer: () => string, companies: () => Promise<{ id: string, mine: boolean }[]>, find: (company: string) => Promise<{ mine: boolean }>, nameOf: (company: object) => Promise<string>, send: (company: string, event: object) => Promise<any>, tell: (company: string, event: object) => Promise<any>,
  *   plugins?: { offers: (company: string) => Promise<{ events: object[], others: string[] } | null> }, services?: () => { id?: string, name: string }[], log?: (line: string) => void }} options
  *   send: brings one event to a company, or stores it on its way there; tell: only brings it; both throw { code }
  */
-export function createCompanyEvents({ computer, companies, send, tell, plugins, services = () => [], log = () => {} }) {
-  /** Who has heard of a turn of a service already, while others could not be reached. */
-  const heard = new Map()
+export function createCompanyEvents({ computer, companies, find, nameOf, send, tell, plugins, services = () => [], log = () => {} }) {
   const happened = (title, name) => `${title}${HAPPENED[name] ?? `有新的事（${name}）`}`
 
   return {
     /** For the plugins (bridge.js `companies`): the companies their events can go to, and one such event. */
-    list: companies,
+    list: async () => Promise.all((await companies()).map(async one => ({ id: one.id, mine: one.mine === true, name: await nameOf(one) }))),
     async take({ company, event, title, label, of }) {
       const words = `${happened(title, event.name)}${label ? `，来自「${label}」` : ''}（${computer()}）`
       try {
@@ -42,25 +40,25 @@ export function createCompanyEvents({ computer, companies, send, tell, plugins, 
       }
     },
     /**
-     * A service of this computer turned (services.js onTurn). For the person's own companies: it is their computer. Throws
-     * while one could not be told, and is asked again: nothing is left at the Server for it, which would tell the person that
-     * mail waits for a company that may not care.
+     * A service of this computer turned (services.js onTurn). For the person's own companies: it is their computer. `told`:
+     * those that have heard that it went down; only they are to hear that it is back. → { told, missed? }: who has heard of
+     * this now, and why somebody has not: that one is for the next time. Nothing is left at the Server for it, which would
+     * tell the person that mail waits for a company that may not care.
      */
-    async turned({ id, name, state, since, at, error, target }) {
+    async turned({ id, name, state, since, at, error, target, told = [] }) {
       const text = `${computer()} 上的服务「${name}」${SERVICE[state]}${error ? `：${error}` : ''}${target ? `。地址 ${target}` : ''}`
-      const turn = digest(['service', id, state, since]), told = heard.get(turn) ?? new Set(), mine = (await companies()).filter(one => one.mine && !told.has(one.id))
-      heard.set(turn, told)
-      const all = await Promise.allSettled(mine.map(one => tell(one.id, { source: 'service', name: state, of: id, id: turn, at, text }).catch(error => { if (!NEVER.includes(error.code)) throw error }).then(() => told.add(one.id))))
-      const missed = all.find(one => one.status === 'rejected')
-      if (missed) throw missed.reason
-      heard.delete(turn)
+      const due = (await companies()).filter(one => one.mine && told.includes(one.id) === (state === 'up')), event = { source: 'service', name: state, of: id, id: digest(['service', id, state, since]), at, text }
+      const all = await Promise.allSettled(due.map(one => tell(one.id, event).catch(error => { if (!NEVER.includes(error.code)) throw error })))
+      return { told: due.filter((_, n) => all[n].status === 'fulfilled').map(one => one.id), missed: all.find(one => one.status === 'rejected')?.reason }
     },
     /** What there is on this computer to begin something with, for this company, and how to get more. */
     async offers(company) {
-      const here = computer(), given = await plugins?.offers(company), one = services().filter(service => service.id)
+      const here = computer(), given = await plugins?.offers(company), { mine } = await find(company).catch(() => ({}))
+      // Of its services only the person's own companies hear (turned).
+      const published = mine ? services().filter(service => service.id) : []
       return {
         items: [...(given?.events ?? []).map(({ plugin, name, of, title, label, text }) => ({ source: `plugin:${plugin}`, name, ...(of ? { of } : {}), said: cut(`${label ? `「${label}」` : ''}${happened(title, name)}（${here}${text ? '' : '，不带内容'}）`, 160) })),
-          ...['down', 'up'].flatMap(state => one.map(({ id, name }) => ({ source: 'service', name: state, of: id, said: cut(`服务「${name}」${SERVICE[state]}（${here}）`, 160) })))],
+          ...['down', 'up'].flatMap(state => published.map(({ id, name }) => ({ source: 'service', name: state, of: id, said: cut(`服务「${name}」${SERVICE[state]}（${here}）`, 160) })))],
         notes: (given?.others ?? []).map(title => `想用「${title}」的事开活：在 ${here} 的灵栖设置里打开“插件中心”，进「${title}」的设置，把要的那一项“事件交给”这家公司`),
       }
     },

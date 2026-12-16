@@ -272,6 +272,8 @@ export function createCompaniesHere({ folder, keys, server, self, letters, webLe
   }
   /** A company here that this caller may know of; to everybody else there is none. */
   function find(id, caller) {
+    // Just started, and not looked yet which there are, or stopping: to say "none" would have what was brought here thrown away.
+    if (!at) throw companyError('OFFLINE', '灵栖正在启动，马上就好')
     const one = all.get(id)
     if (!one || !one.record.users?.some(({ user }) => user === caller.user)) throw companyError('NOT_FOUND', '这台电脑上没有这家公司')
     return one
@@ -365,6 +367,6 @@ export function createCompaniesHere({ folder, keys, server, self, letters, webLe
     /** For what keeps its copies (backup.js): the running company with its key, its record and how it is told of a new epoch. */
     running: id => { const one = all.get(id); return one && { id, folder: one.folder, record: one.record, service: one.service, name: one.name, state: one.state, key: () => keys.unseal(one.record.key), save: () => save(one) } },
     ids: () => [...all.keys()],
-    async close() { stopped = true; await serial(async () => { await Promise.all([...all.values()].map(end)); all.clear() }) },
+    async close() { stopped = true; await serial(async () => { await Promise.all([...all.values()].map(end)); all.clear(); at = undefined }) },
   }
 }

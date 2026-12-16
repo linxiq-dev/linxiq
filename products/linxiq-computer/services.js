@@ -93,9 +93,10 @@ export function createServices({ home, server, account, token, log = () => {}, f
   transport = () => process.env.LINXIQ_SERVICE_TRANSPORT || 'auto', timing = {}, stdio = createStdioService,
   /** Each visitor's request let in: the service's name and who called (the Worker's assertion), for the activity. */
   onCall = () => {},
-  /** A service went down (two looks in a row) or is back: { id, name, target?, state, since, at, error? }; `since`: when it
-   *  went down. Until this resolves once it is said again with every look. */
-  onTurn = async () => {},
+  /** A service went down (two looks in a row) or is back: { id, name, target?, state, since, at, error?, told }; `since`: when
+   *  it went down, `told`: who has heard that. → { told, missed? }: who has heard this now, and why somebody has not; then
+   *  it is said again with the next look. */
+  onTurn = async () => ({ told: [] }),
   /** Why there is no Server to ask now (not signed in, signed out there, still connecting), in the person's words. */
   notReady = () => '这台电脑还没有登录灵栖账号' }) {
   let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting, publishing = false
@@ -322,21 +323,28 @@ export function createServices({ home, server, account, token, log = () => {}, f
     await call('POST', '/api/v1/services/heartbeat', { items: results.map(([key, result]) => ({ key, ...result })) }).catch(error => log(`services: heartbeat: ${error.message}`))
   }
   /**
-   * One look may come while an app starts again; after the second it is down. What was told is kept with the service
-   * (`down`), so that a restart of linxiq tells it neither twice nor not at all.
+   * One look may come while an app starts again; after the second it is down. Kept with the service, so that a restart of
+   * linxiq tells it neither twice nor not at all: `down` { since, told, all?, over? }, who has heard of it, whether that is
+   * everybody, when it was over. Who has heard that it is down hears that it is back, also while others cannot be reached.
    */
   async function turn(item, result) {
     if (!result || !item.id || remote.get(item.key)?.paused) return
-    const before = silent.get(item.key), down = result.ok ? undefined : { times: (before?.times ?? 0) + 1, at: before?.at ?? Date.now() }
-    if (down) silent.set(item.key, down); else silent.delete(item.key)
-    if (telling.has(item.key) || !(down ? !item.down && down.times > 1 : item.down)) return
-    const { list } = files(), since = down?.at ?? item.down
+    const before = silent.get(item.key), quiet = { times: (before?.times ?? 0) + 1, at: before?.at ?? Date.now() }
+    if (result.ok) silent.delete(item.key); else silent.set(item.key, quiet)
+    if (telling.has(item.key) || (result.ok ? !item.down : quiet.times < 2 || item.down?.all && !item.down.over)) return
+    const { list } = files(), here = () => items.includes(item) && files().list === list
     telling.add(item.key)
     try {
-      await onTurn({ id: item.id, name: item.name, state: down ? 'down' : 'up', since, at: down?.at ?? Date.now(), ...(item.command ? {} : { target: item.target }), ...(down ? { error: result.error } : {}) })
-      if (!items.includes(item) || files().list !== list) return
-      if (down) item.down = since; else delete item.down
-      untold.delete(item.key); save()
+      // Before it is told: after a restart it is still the same turn.
+      if (result.ok ? !item.down.over : !item.down || item.down.over) { item.down = result.ok ? { ...item.down, over: Date.now() } : { since: quiet.at, told: [] }; save() }
+      const { down } = item, { told, missed } = await onTurn({ id: item.id, name: item.name, state: result.ok ? 'up' : 'down', since: down.since, at: down.over ?? down.since, told: down.told, ...(item.command ? {} : { target: item.target }), ...(result.ok ? {} : { error: result.error }) })
+      if (!here()) return
+      if (!result.ok) Object.assign(down, { told: [...down.told, ...told], ...(missed ? {} : { all: true }) })
+      else if (missed) down.told = down.told.filter(id => !told.includes(id))
+      else delete item.down
+      save()
+      if (missed) throw missed
+      untold.delete(item.key)
     } catch (error) {
       // Said once: it is tried with every look, and a company may be away for days.
       if (!untold.has(item.key)) log(`services: ${item.name}: ${error.message}`)

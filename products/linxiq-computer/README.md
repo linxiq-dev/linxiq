@@ -125,7 +125,7 @@ Agent 专用浏览器（`agent-browsers.js`）：灵栖在每台电脑上为 Age
 - `backup.js`：这台电脑上有哪几家、各在什么状态；改动传到灵栖服务器和本人选的另一台电脑；替别的电脑存密文备份（设备方法 `link.company`，只给本人的电脑，Agent 一律拒绝）。页面和命令行用同一套函数。
 - `backup-keys.js`：公司钥匙，本机封存一份，保险箱里一份（条目 `company.<编号>`）。Agent 看不到：`link_secrets` 不列也不给。装了保险箱小帮手的 Mac 上，要取出来得本人输账号密码。
 - `sign.js`：本人在这台电脑上的签名钥匙，恢复时登记它。
-- `events.js`：外面的事开活。插件的事件走它自己的队列（`plugins/event-router.js` 的接收方 `company:<公司>`），公司收下了才算送到；服务掉线、恢复由 `services.js` 连着看两次后报，只报给本人自己的公司，够不着就随下一次检查再报。插件的事件在公司不在时封成信存进 `outbox.js`。
+- `events.js`：外面的事开活。插件的事件走它自己的队列（`plugins/event-router.js` 的接收方 `company:<公司>`），公司收下了才算送到；服务掉线、恢复由 `services.js` 连着看两次后报，只报给本人自己的公司，够不着就随下一次检查再报；听说过掉线的那几家，才会听到恢复。插件的事件在公司不在时封成信存进 `outbox.js`。
 
 `linxiq company status | backup | restore | move | cancel | confirm` 给排查和测试用。恢复、搬家、删旧的那份、改备份去处，要本人在网页「权限」里同意，因为同一台电脑上的 Agent 也能执行命令。
 
