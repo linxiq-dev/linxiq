@@ -91,7 +91,8 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
       const update = job.out[0]
       let answer
       try { answer = await report({ run: job.run, key: job.key, company: job.company, update }) } catch (error) {
-        if (error.code === 'INVALID') { log(`employees: the company does not take ${update.state} of ${job.run}: ${error.message}`); answer = {} } else {
+        // Too many questions are open: this one is asked when the next look still finds it waiting.
+        if (error.code === 'LIMIT' && update.state === 'asking') { job.asks?.delete(update.ask.id.replace(/~\d+$/, '')); answer = {} } else if (error.code === 'INVALID') { log(`employees: the company does not take ${update.state} of ${job.run}: ${error.message}`); answer = {} } else {
           await pause(wait, closing.signal); wait = Math.min(wait * 2, times.retryMost); continue
         }
       }
