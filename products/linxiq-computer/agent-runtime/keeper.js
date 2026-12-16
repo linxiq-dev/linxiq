@@ -42,7 +42,8 @@ const MAX_LINES = 1000
 function didText({ from, event, n, ok, kind, files, title, decision, by, error, stopReason, limit }) {
   if (from !== 'linxiq') return undefined
   const what = { turn: { turn: n }, steer: {}, step: { title, kind, files, ok }, answered: { title, decision, by }, 'turn-end': { turn: n, ...(error ? { error } : { stopReason }), limit }, failed: { error }, closed: {} }[event]
-  return what && { did: event, ...Object.fromEntries(Object.entries(what).filter(([, value]) => value !== undefined).map(([key, value]) => [key, typeof value === 'string' ? value.slice(0, 200) : value])) }
+  const short = value => typeof value === 'string' ? value.slice(0, 200) : Array.isArray(value) ? value.map(short) : value
+  return what && { did: event, ...Object.fromEntries(Object.entries(what).filter(([, value]) => value !== undefined).map(([key, value]) => [key, short(value)])) }
 }
 
 const waitMs = value => Math.max(0, Math.min(MAX_WAIT, Number(value) || 0))
@@ -146,8 +147,8 @@ export function createKeeper({ home, version, environment, adapter, agents = env
   }
 
   const actions = {
-    /** How many Agents run by linxiq stand between the person and whoever asks, for a request to another computer. */
-    async depth({ caller }) { return { depth: (await commanderOf(caller))?.record.depth ?? 0 } },
+    /** How many Agents run by linxiq stand between the person and whoever asks, and the task it works for: for a request to another computer. */
+    async depth({ caller }) { const { depth = 0, ref } = (await commanderOf(caller))?.record ?? {}; return { depth, ...(ref ? { ref } : {}) } },
 
     async agents() {
       return { agents: (await known()).map(agent => ({ id: agent.id, name: agent.name, ...(keepsToFolder(agent, platform) ? { folder: true } : {}) })), access: Object.entries(ACCESS).map(([id, { name }]) => ({ id, name })) }

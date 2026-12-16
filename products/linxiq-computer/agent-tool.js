@@ -99,7 +99,8 @@ export async function commandAgent(args, { here, elsewhere, resolve, computers, 
     if (target.here && !here) return text('linxiq on this computer runs no Agents (it is not running, or an older version); name another computer with device.', true)
     const at = target.here ? undefined : device
     const ask = params => target.here ? here(params, signal) : elsewhere(target.deviceId, params, signal)
-    const from = action !== 'start' ? {} : target.here ? { by, caller } : { depth: (await here?.({ action: 'depth', caller }, signal).catch(() => undefined))?.depth ?? 0 }
+    const behind = action === 'start' && !target.here ? await here?.({ action: 'depth', caller }, signal).catch(() => undefined) : undefined
+    const from = action !== 'start' ? {} : target.here ? { by, caller } : { depth: behind?.depth ?? 0, ...(rest.ref === undefined && behind?.ref ? { ref: behind.ref } : {}) }
     const result = await ask({ action, ...rest, ...(given !== undefined ? { session: place.session } : {}), ...(waitMs !== undefined ? { waitMs } : {}), ...from, ...(action === 'answer' ? { by } : {}) })
     if (action === 'agents') return text(`${at ?? 'This computer'}: ${agentList(result)}`)
     if (result.history) return text(result.history.length ? result.history.slice(0, 40).map(item => `- ${item.resume} ${item.title ?? ''} (${item.cwd ?? ''}${item.updatedAt ? `, ${item.updatedAt}` : ''})`).join('\n') : 'No earlier conversations.')
@@ -107,8 +108,8 @@ export async function commandAgent(args, { here, elsewhere, resolve, computers, 
     const head = action === 'start' ? 'Started. ' : result.delivered ? `Message ${result.delivered}. ` : ''
     const body = action === 'read' ? `${result.text || '(nothing new)'}\n\nnext: ${result.next}\n${sessionText(result.session, { reply: false, at })}` : sessionText(result.session, { at })
     const name = sessionName(at, result.session.id)
-    const missed = action === 'start' ? notKept(rest, result.session) : []
-    const older = missed.length ? `\n\nlinxiq on that computer is older and passed over ${missed.join(', ')}: nothing there stops this session by itself.` : ''
+    const missed = action === 'start' ? notKept({ ...rest, ...from }, result.session) : []
+    const older = missed.length ? `\n\nlinxiq on that computer is older and passed over ${missed.join(', ')}${missed.some(name => name !== 'ref') ? ': nothing there stops this session by itself' : ''}.` : ''
     const wait = action === 'start' || result.delivered ? `\n\nTo be woken when it is done or asks something, run in the background: ${command} agent wait ${/^[\w./-]+$/.test(name) ? name : `"${name}"`}${at && as ? ` --as ${as}` : ''}` : ''
     return text(head + body + older + wait)
   } catch (error) { return text(error.message, true) }

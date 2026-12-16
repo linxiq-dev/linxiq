@@ -268,8 +268,8 @@ export class AgentSession {
     const { turn, record } = this, stopped = !!this.stopping
     clearTimeout(this.stopping)
     clearTimeout(turn.timer)
-    // Begun and cut off with the turn: it may have done something.
-    if (record.ref) for (const call of turn.calls.values()) if (!call.ended) this.#did(call, false)
+    // Cut off with the turn, it may have done something; after a turn that ended by itself, the Agent only did not say how it went.
+    if (record.ref) for (const call of turn.calls.values()) if (!call.ended) this.#did(call, stopReason === 'end_turn' ? undefined : false)
     this.stopping = this.turn = undefined
     record.last = { turn: turn.n, ...(error ? { error } : { stopReason }), ...(stopReason === 'cancelled' && turn.refused && !stopped ? { refused: turn.refused } : {}), ...(turn.limit ? { limit: turn.limit } : {}), steps: turn.calls.size, reply: turn.reply.trim(), ms: this.now() - turn.startedAt }
     this.#note('turn-end', { n: turn.n, ...(error ? { error } : { stopReason }), ...(turn.limit ? { limit: turn.limit } : {}), ...(usage ? { usage } : {}) })

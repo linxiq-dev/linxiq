@@ -57,18 +57,19 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     }
   }
 
-  let noting
+  let noting, more
   /** Takes down what the sessions with a `ref` did; the keeper gives each line again until it hears that it was
    *  (one left by an earlier version knows of no such thing). */
   function note(home) {
     if (!record) return undefined
+    more = true // also while it is being done: the answer on its way may be from before
     return noting ??= (async () => {
       try {
-        for (let taken; ;) {
+        for (let taken; more || taken;) {
+          more = false
           const { lines, next } = await ask(home, 'records', taken ? { taken } : {})
-          if (!lines.length) return
           for (const line of lines) record(line)
-          taken = next
+          taken = lines.length ? next : undefined
         }
       } catch (error) { if (!['KEEPER_GONE', 'INVALID'].includes(error.code)) log(`agents: ${error.message}`) } finally { noting = undefined }
     })()
@@ -156,9 +157,12 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
         if (!ACCESS[params.access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
         if (!accessWithin(params.access, most)) throw failure(`On this computer an Agent run by linxiq may have at most "${most}" (${ACCESS[most].name}); the person can change it`, 'ACCESS_LIMIT')
       }
-      const result = await call(action, params, signal)
+      let result
+      try { result = await call(action, params, signal) } finally {
+        // What watch() does not come by: a session closed, or one that did not start.
+        if (['start', 'send', 'close'].includes(action)) void Promise.resolve().then(() => note(homeNow())).catch(() => {})
+      }
       if (action === 'start' || action === 'send') watch()
-      if (action === 'close') void note(homeNow())
       return action === 'agents' ? { ...result, limit: ACCESS[limit()] ? limit() : 'edit' } : result
     },
     /** linxiq started again: the Agents went on meanwhile, and what they asked is taken up. */

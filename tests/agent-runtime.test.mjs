@@ -23,6 +23,7 @@ import { accessWithin, findCommand, steersByPrompt } from '../products/linxiq-co
 import { runAgentRuntimeCli } from '../products/linxiq-computer/agent-runtime/cli.js'
 import { transcript, transcriptText } from '../products/linxiq-computer/agent-runtime/transcript.js'
 import { commandAgent } from '../products/linxiq-computer/agent-tool.js'
+import { OwnerControl } from '../products/linxiq-computer/control.js'
 import { serveLocalMcp } from '../products/linxiq-computer/local-mcp.js'
 import { runMcpHub } from '../products/linxiq-computer/mcp-hub.js'
 
@@ -325,6 +326,7 @@ test('a session for a task carries its ref, and what it did is handed over once,
   assert.deepEqual(lines.map(({ did, title, decision, stopReason }) => [did, title ?? stopReason, decision]), [['turn', undefined, undefined], ['answered', 'Find `*.md`', 'allow'], ['answered', 'Run build', 'allow'],
     ['step', 'Find `*.md`', undefined], ['step', 'build', undefined], ['turn-end', 'end_turn', undefined]])
   assert.ok(!JSON.stringify(lines).includes('steps look build'), 'what was done, not what was said')
+  assert.ok(lines.filter(line => line.did === 'step').every(line => line.ok === undefined), 'the Agent did not say how these went: they are not put down as failed')
   // Until linxiq says it has them they are given again.
   assert.equal((await ask('records', {})).lines.length, lines.length)
   await first.keeper.close()
@@ -343,6 +345,9 @@ test('what an Agent at work for a task has others do carries the same ref', posi
   const caller = Number(/pid (\d+)/.exec((await done(ask, first.id)).last.reply)[1])
   assert.equal((await start(ask, home, 'say x', { caller })).ref, 'ACME-12')
   assert.equal((await start(ask, home, 'say x', { caller, ref: 'ACME-13' })).ref, 'ACME-13')
+  // For those it has work on another computer, which cannot look it up here.
+  assert.deepEqual(await ask('depth', { caller }), { depth: 1, ref: 'ACME-12' })
+  assert.deepEqual(await ask('depth', { caller: process.pid }), { depth: 0 })
 })
 
 // ── linxiq's side ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -551,6 +556,43 @@ test('what a session with a ref did comes into the operation record, each thing 
   await again.handle({ action: 'close', session: session.id })
   for (let i = 0; i < 100 && lines.length < 4; i++) await delay(20)
   assert.deepEqual(did(), ['turn', 'step', 'turn-end', 'closed'])
+  // One that did not start.
+  await assert.rejects(again.handle({ action: 'start', agent: 'gemini', cwd: home, task: 'x', model: 'huge', ref: 'ACME-13' }), /no model/)
+  for (let i = 0; i < 100 && lines.length < 5; i++) await delay(20)
+  assert.deepEqual([lines.at(-1).did, lines.at(-1).ref], ['failed', 'ACME-13'])
+})
+
+test('what happens while the record is being fetched is fetched as well', async t => {
+  const lines = [], there = [{ seq: 1 }]
+  let taken = 0, answer
+  const made = createAgentRuntime({ home: 'x', version: 'test', record: line => lines.push(line.seq), ask: async (_home, method, params) => {
+    if (method !== 'records') return {}
+    taken = params.taken?.s ?? taken
+    const fresh = there.filter(line => line.seq > taken) // as it is now; the answer takes its time
+    if (!fresh.length && !answer) await new Promise(resolve => { answer = resolve })
+    return { lines: fresh, next: fresh.length ? { s: fresh.at(-1).seq } : {} }
+  } })
+  after(t, () => made.close())
+  await made.handle({ action: 'close', session: 'a' })
+  while (!answer) await delay(1)
+  there.push({ seq: 2 })
+  await made.handle({ action: 'close', session: 'a' })
+  await delay(5)
+  answer()
+  await delay(20)
+  assert.deepEqual(lines, [1, 2])
+})
+
+test('what Agents did for a task has a file of its own beside the operation record, and does not push that out', t => {
+  const home = folder(t), control = new OwnerControl({ home, settings: {}, runtime: () => null })
+  const read = name => readFileSync(join(home, name), 'utf8').trim().split('\n').map(line => JSON.parse(line).event)
+  control.audit({ event: 'paused-by-owner' })
+  writeFileSync(join(home, 'agent-work.jsonl'), 'x'.repeat(6 * 1024 * 1024))
+  for (let i = 0; i < 40; i++) control.audit({ event: 'agent-work', title: 'ls' })
+  control.audit({ event: 'resumed-by-owner' })
+  assert.deepEqual(read('audit.jsonl'), ['paused-by-owner', 'resumed-by-owner'])
+  assert.equal(read('agent-work.jsonl').length, 40)
+  assert.ok(existsSync(join(home, 'agent-work.1.jsonl')) && !existsSync(join(home, 'audit.1.jsonl')))
 })
 
 test('a keeper that takes its time to end leaves the next one alone', posix, async t => {
@@ -587,10 +629,10 @@ test('link_agent: what a commanding Agent reads', async t => {
 })
 
 test('link_agent on another computer: asked there, named after it, and told how many stand behind', async () => {
-  const asked = []
+  const asked = [], behind = { depth: 1 }
   const info = { id: 'aaaabbbb', agentName: 'Codex', state: 'running', access: 'edit', cwd: '/work', turns: 1, signal: 0, queued: 0, asks: [] }
   const tool = args => commandAgent(args, { by: 'claude-code', as: 'claude', caller: 4242,
-    here: async params => { asked.push(['here', params]); return params.action === 'depth' ? { depth: 1 } : { agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit', session: info } },
+    here: async params => { asked.push(['here', params]); return params.action === 'depth' ? behind : { agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit', session: info } },
     elsewhere: async (deviceId, params) => { asked.push([deviceId, params]); if (deviceId === 'd3') throw new Error('offline now'); return { agents: [], limit: 'read', session: info, sessions: undefined } },
     resolve: async name => name === 'DESK-PC' ? { deviceId: 'd1', name, here: true } : name === 'LAB-PC' ? { deviceId: 'd2', name, here: false } : Promise.reject(new Error(`No device named "${name}"`)),
     computers: async () => [{ deviceId: 'd1', name: 'DESK-PC', here: true }, { deviceId: 'd2', name: 'LAB-PC', here: false }, { deviceId: 'd3', name: 'TOWER-PC', here: false }] }).then(reply => reply.content[0].text)
@@ -601,6 +643,12 @@ test('link_agent on another computer: asked there, named after it, and told how 
   assert.match(started, /run in the background: linxiq agent wait LAB-PC\/aaaabbbb --as claude$/)
   assert.deepEqual(asked, [['here', { action: 'depth', caller: 4242 }], ['d2', { action: 'start', agent: 'codex', cwd: '~', task: 'x', depth: 1 }]])
   assert.match(await tool({ action: 'start', agent: 'codex', device: 'LAB-PC', cwd: '~', task: 'x', ref: 'ACME-12', maxMs: 1000 }), /older and passed over ref, maxMs/)
+  // It works for a task here itself: what it has done there is for the same, unless it names another.
+  behind.ref = 'ACME-12'
+  assert.match(await tool({ action: 'start', agent: 'codex', device: 'LAB-PC', cwd: '~', task: 'x' }), /passed over ref\.\n/)
+  assert.equal(asked.at(-1)[1].ref, 'ACME-12')
+  await tool({ action: 'start', agent: 'codex', device: 'LAB-PC', cwd: '~', task: 'x', ref: 'ACME-13' })
+  assert.equal(asked.at(-1)[1].ref, 'ACME-13')
   await tool({ action: 'send', session: 'LAB-PC/aaaabbbb', text: 'hi' })
   assert.deepEqual(asked.at(-1), ['d2', { action: 'send', text: 'hi', session: 'aaaabbbb' }])
   await tool({ action: 'stop', session: 'DESK-PC/aaaabbbb' })
@@ -633,6 +681,13 @@ test('linxiq agent run follows to the end; wait tells the outcome', async t => {
   assert.match(limited.text, /limit reached: maxSteps 1/)
   assert.match((await run('sessions')).text, /Fake {2}到上限停下了 {2}\[ACME-12\] steps a b/)
   await assert.rejects(run('run', 'fake', 'x', '--max-minutes', 'soon'), /maxMs: a whole number/)
+  // An older linxiq on another computer: --json stays JSON.
+  const lines = [], older = { id: 'aaaabbbb', agentName: 'Codex', state: 'idle', asks: [] }, asked = []
+  const there = async params => { asked.push(params); return { session: older } }
+  await runAgentRuntimeCli({ args: ['run', 'codex', 'x', '--on', 'LAB-PC', '--cwd', '~', '--max-steps', '3', '--json', '--detach'], here: async () => ({ depth: 1, ref: 'ACME-12' }),
+    elsewhere: async () => there, cwd: home, output: line => lines.push(line) })
+  assert.deepEqual(JSON.parse(lines.join('\n')).passedOver, ['ref', 'maxSteps'])
+  assert.deepEqual([asked[0].depth, asked[0].ref], [1, 'ACME-12'])
 })
 
 test('an Agent sees link_agent where linxiq here runs Agents, and commands under its own name', async t => {

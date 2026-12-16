@@ -111,17 +111,18 @@ export async function runAgentRuntimeCli({ args, here, elsewhere, allowances, as
   if (command === 'run') {
     if (!first || !words) usage('run <agent> "<任务>"')
     if (on && !flags.cwd) usage(`run <agent> "<任务>" --on ${on} --cwd <那台电脑上的目录>（~ 是那边的主目录）`)
-    const behind = on ? (await here({ action: 'depth' }).catch(() => undefined))?.depth : undefined
+    const behind = on ? await here({ action: 'depth' }).catch(() => undefined) : undefined, ref = flags.ref ?? behind?.ref
     const limits = { ...(flags['max-minutes'] !== undefined ? { maxMs: Math.round(Number(flags['max-minutes']) * 60_000) } : {}), ...(flags['max-steps'] !== undefined ? { maxSteps: Number(flags['max-steps']) } : {}) }
-    const { session } = await call({ action: 'start', agent: first, task: words, depth: behind, cwd: path(flags.cwd ?? '.'), access: flags.access, model: flags.model, effort: flags.effort,
-      title: flags.title, resume: flags.resume, images: flags.image?.map(path), by: 'linxiq agent run', ref: flags.ref, ...limits })
-    const missed = notKept({ ref: flags.ref, ...limits }, session)
-    if (missed.length) output(`那台电脑上的灵栖版本较旧，没有理会 ${missed.join('、')}：它会一直做下去，要停就用 stop`)
-    if (flags.detach) { show(session); return 0 }
+    const { session } = await call({ action: 'start', agent: first, task: words, depth: behind?.depth, cwd: path(flags.cwd ?? '.'), access: flags.access, model: flags.model, effort: flags.effort,
+      title: flags.title, resume: flags.resume, images: flags.image?.map(path), by: 'linxiq agent run', ref, ...limits })
+    const missed = notKept({ ref, ...limits }, session)
+    if (missed.length && !flags.json) output(`那台电脑上的灵栖版本较旧，没有理会 ${missed.join('、')}${missed.some(name => name !== 'ref') ? '：它会一直做下去，要停就用 stop' : ''}`)
+    const passed = flags.json && missed.length ? { passedOver: missed } : {}
+    if (flags.detach) { show({ ...session, ...passed }); return 0 }
     const name = sessionName(on, session.id)
     if (!flags.json) output(`会话 ${name}（linxiq agent stop ${name}${on && as ? ` --as ${as}` : ''} 可以打断）`)
     const info = flags.json ? await settle(call, session.id) : await follow(call, session.id, output)
-    if (flags.json) show(info)
+    if (flags.json) show({ ...info, ...passed })
     else if (info.asks.length || info.last?.refused) output(outcome(info, on))
     return failed(info) ? 1 : 0
   }

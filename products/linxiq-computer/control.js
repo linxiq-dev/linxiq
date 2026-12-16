@@ -12,6 +12,8 @@
  *   control.json   in the home: the pipe's path and this process, for the tray to find it
  *   audit.jsonl    one line per tool call: when, who, which tool and action, outcome, duration;
  *                  never arguments or results (no typed text, no page content)
+ *   agent-work.jsonl   what the Agents linxiq runs here did for a task (its `ref`; agent-runtime/), commands included. A
+ *                  file of its own: an Agent at work writes thousands of lines, and those above must not go for them
  *
  * Pausing stops desktop control without dropping unrelated shared-service connections.
  * Disconnecting drops the current controllers; they may connect again at once, and the next call of
@@ -78,6 +80,7 @@ export class OwnerControl {
       if (this.desktopEnded && this.screens.status('local', 'desktop').holder === 'human') this.setDesktopEnded(false)
     })
     this.auditFile = join(home, 'audit.jsonl')
+    this.workFile = join(home, 'agent-work.jsonl')
   }
 
   setDesktopEnded(ended) {
@@ -154,8 +157,9 @@ export class OwnerControl {
     // The account's activity gets the same line (activity-upload.js), sent in batches.
     try { this.onAudit?.(record) } catch { /* never breaks a call */ }
     try {
-      if (existsSync(this.auditFile) && statSync(this.auditFile).size > AUDIT_LIMIT) renameSync(this.auditFile, join(this.home, 'audit.1.jsonl'))
-      appendFileSync(this.auditFile, JSON.stringify(record) + '\n')
+      const file = record.event === 'agent-work' ? this.workFile : this.auditFile
+      if (existsSync(file) && statSync(file).size > AUDIT_LIMIT) renameSync(file, file.replace(/\.jsonl$/, '.1.jsonl'))
+      appendFileSync(file, JSON.stringify(record) + '\n', { mode: 0o600 })
     } catch { /* the record must never break a call */ }
   }
 

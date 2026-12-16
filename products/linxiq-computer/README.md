@@ -218,6 +218,7 @@ DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪
 - `remote/`: device identity and Server credentials (never copy them elsewhere)
 - `device-drivers/`: the pinned Cua desktop driver (`current.json`) and dsh-screen (`screen/`), both installed by the installer
 - `audit.jsonl`: one line per tool call (when, who, tool, action, outcome, duration; never arguments or results)
+- `agent-work.jsonl`: what the Agents linxiq runs here did for a task (`ref`: the task, then each turn, command, files and answer). It stays on this computer. Both files keep the 5 MB before in `*.1.jsonl`
 - `logs/runtime.log` is written by the Windows supervisor. Linux services use the systemd journal.
 
 ## 部署
