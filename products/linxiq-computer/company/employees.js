@@ -97,6 +97,8 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
       }
       wait = times.retry
       if (job.over) return
+      // It knows a higher number than any from here: this clock was ahead before linxiq started again. Said once more.
+      if (answer?.ignored && answer.n > update.n) { job.n = Math.max(job.n, answer.n); for (const one of job.out) one.n = ++job.n; continue }
       if (answer?.stale) { job.out = []; end(job); void halt(job).catch(error => log(`employees: ${job.run} could not be stopped yet: ${error.message}`)); return }
       job.out.shift()
       if (['ended', 'limit', 'away'].includes(update.state) && !job.out.length && job.ending) end(job)

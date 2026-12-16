@@ -51,6 +51,7 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
   /** The run this member has now, as the company sees it, or null. */
   async function current(identity) {
     const { members } = await look('members.list'), member = members.find(one => one.reach?.by === 'online' && one.reach.identity === identity)
+    entryOf(identity).member = Boolean(member)
     if (!member) return null
     for (const id of [member.busy?.task, ...[...entryOf(identity).runs.values()].map(order => order.task.id)]) {
       if (!id) continue
@@ -146,7 +147,8 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
       if (closed) throw failure('OFFLINE', '公司正在关')
       if (signal?.aborted) return { items: [] }
       const items = due(entry)
-      if (items.length || now() >= until) return { items }
+      // Waiting is open to every Agent of the account; work goes to members. Its side says so.
+      if (items.length || now() >= until) return { items, ...(entry.member === false ? { member: false } : {}) }
       const soon = Math.min(until, ...[...entry.items.values()].map(job => job.handedAt + times.again))
       await new Promise(resolve => {
         const over = () => { clearTimeout(timer); signal?.removeEventListener('abort', over); if (entry.waiting === over) entry.waiting = null; resolve() }
@@ -203,6 +205,7 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
     /** It has to be there; more cannot be tried. */
     async memberTry({ reach }) {
       const entry = all.get(reach.identity)
+      if (entry) entry.member = true
       if (entry?.there !== 'online') return { ok: false, why: '它还没有上线：让它运行 linxiq online，或者调用 link_online' }
       // Who was waiting before they were a member was nobody the company knew.
       presence({ identity: reach.identity, state: 'online', since: now() })

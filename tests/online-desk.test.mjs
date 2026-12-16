@@ -5,9 +5,9 @@ import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { callCompany, callOnline, createNews, goingOut, howLong, runOnlineCli } from '../products/linxiq-computer/company-tool.js'
+import { callCompany, callOnline, createNews, goingOut, howLong, runOnlineCli, standing } from '../products/linxiq-computer/company-tool.js'
 import { createOnline } from '../products/linxiq-computer/company/online.js'
-import { deskClient, hookScript, isMissing, lookOnce, openDesk } from '../products/linxiq-computer/online.js'
+import { deskClient, hookScript, installDesk, isMissing, lookOnce, openDesk, uninstallDesk, unitText } from '../products/linxiq-computer/online.js'
 import { DONE, openCompany, pause, until } from './company-bench.mjs'
 
 const CALLER = { identity: 'cloud-1', agent: true, name: 'cloud' }, SIDE = { wait: 400, again: 150, give: 800, away: 600, silent: 200, look: 40 }
@@ -141,6 +141,14 @@ test('对外发的东西：先记后发；发过的不再发；不知道成没�
   assert.equal(await c.state('LX-1'), 'unclear'); const refused = await go({ args: { chat: '示例群', text: '再来' } }); assert.equal(refused.isError, true); assert.match(refused.content[0].text, /LX-1 已经不用你做了/); assert.equal(sent.length, 2); assert.ok(work)
 })
 
+test('说得清等得有没有用：还没招、够不着、都好', async t => {
+  const b = await bench(t), { client } = b, told = []; const wait = client.wait({}); await until('连上', async () => (await client.ask('hello')).online)
+  assert.match(standing(await client.ask('hello')).join(), /示例公司：还没有把你招进去/); await b.hire(); await until('招了', async () => !standing(await client.ask('hello')).length)
+  b.off(true); await until('够不着', async () => /现在够不着（DESK-PC 不在线）/.test(standing(await client.ask('hello')).join()))
+  await runOnlineCli({ args: ['--status'], name: 'muse', home: b.home, command: 'linxiq', desk: client, print: line => told.push(line), tell() {} }); assert.match(told[0], /^在等活[\s\S]*够不着/)
+  b.off(false); await b.c.give('云上'); assert.ok((await wait).work)
+})
+
 test('等多久：几小时，或者等到几点', () => {
   const now = new Date(2026, 0, 2, 17, 30)
   assert.equal(howLong({ hours: 1.5 }), 5_400_000); assert.equal(howLong({ until: '18:00' }, now), 1_800_000); assert.equal(howLong({ until: '17:00' }, now), 23.5 * 3_600_000); assert.equal(howLong({}), undefined)
@@ -150,4 +158,25 @@ test('等多久：几小时，或者等到几点', () => {
 test('本机的文件只有本人能读', { skip: process.platform === 'win32' && 'no modes there' }, async t => {
   const b = await bench(t), first = b.client.wait({}); await b.hire(); await b.c.give('云上'); await first
   assert.equal(statSync(join(b.home, 'online', 'work.json')).mode & 0o777, 0o600); assert.equal(statSync(join(b.home, 'online')).mode & 0o777, 0o700); assert.equal(statSync(b.desk.path).mode & 0o777, 0o600)
+})
+
+test('常驻：能装成系统服务就装，不能就装成用户服务，都没有就在后台跑；重装的办法留在自己的文件夹里', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lxi-')); t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const install = async (works, more = {}) => {
+    const ran = [], files = {}; let started = 0
+    const done = await installDesk({ home: join(dir, 'lx', 'agents', 'muse'), baseHome: join(dir, 'lx'), name: 'muse', node: '/opt/my node/bin/node', script: '/opt/lx/linxiq.mjs', user: 'me', userHome: dir, isRoot: false, start: () => { started++ },
+      run: async (file, args, input) => { const line = [file, ...args].join(' '); ran.push(line); if (input) files[args.at(-1)] = input; return { code: works(line) ? 0 : 1, out: '' } }, ...more })
+    return { ...done, ran, files, started }
+  }
+  const system = await install(() => true); assert.equal(system.how, 'system'); assert.equal(system.started, 0)
+  const unit = system.files['/etc/systemd/system/linxiq-online-muse.service']; assert.match(unit, /User=me\n[\s\S]*ExecStart="\/opt\/my node\/bin\/node" \/opt\/lx\/linxiq\.mjs online --desk --stay --as muse\nRestart=always/); assert.match(unit, /WantedBy=multi-user\.target/)
+  assert.ok(system.ran.every(line => /^(?:systemctl --version|sudo -n )/.test(line)), system.ran.join('\n'))
+  const user = await install(line => !line.startsWith('sudo')); assert.equal(user.how, 'user'); assert.match(readFileSync(join(dir, '.config/systemd/user/linxiq-online-muse.service'), 'utf8'), /WantedBy=default\.target/); assert.ok(user.ran.includes('loginctl enable-linger me'))
+  const none = await install(() => false); assert.equal(none.how, 'process'); assert.equal(none.started, 1)
+  const up = readFileSync(none.up, 'utf8'); assert.match(up, /LINXIQ_HOME='[^']+lx' exec '\/opt\/my node\/bin\/node' '\/opt\/lx\/linxiq\.mjs' online --install --as muse/); assert.equal(isMissing(join(dir, 'lx', 'agents', 'muse')), true)
+  // As root there is no sudo.
+  assert.ok((await install(() => true, { isRoot: true })).ran.every(line => !line.startsWith('sudo')))
+  const ran = []; await uninstallDesk({ home: join(dir, 'lx', 'agents', 'muse'), name: 'muse', userHome: dir, isRoot: true, run: async (file, args) => { ran.push([file, ...args].join(' ')); return { code: 0 } } })
+  assert.ok(ran.includes('systemctl disable --now linxiq-online-muse.service')); assert.equal(isMissing(join(dir, 'lx', 'agents', 'muse')), false)
+  assert.match(unitText({ name: 'muse', node: '/a%b/node', script: '/x$y.mjs', baseHome: '/h' }), /"\/a%%b\/node" "\/x\$\$y\.mjs"/)
 })
