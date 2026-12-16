@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { createPluginHost } from './host.js'
@@ -6,11 +6,15 @@ import { pluginOwnerError, pluginOwnerHint } from './hints.js'
 import { createDistribution } from './catalog.js'
 
 const forbidden = () => Object.assign(Error('当前身份没有有效的插件授权'), {code:'PERMISSION_DENIED'})
+/** Not now, rather than no: the Agent's linxiq asks again by itself (resource-watch.js), and does not give the subscription up. */
+const away = () => Object.assign(Error('这台电脑的插件现在不能用（接入已暂停，或暂时查不到授权），请稍后再试'), {code:'PLUGIN_AWAY'})
+const UPDATED = 'notifications/resources/updated'
+export const TOOLS_CHANGED = 'notifications/tools/list_changed'
 
 // The service never opens the interactive user's policy, credentials, store or plugin executables.
 // Only this module, on the signed-in user's side of session-link, owns the instances.
 export function userPluginSession({ home, create = createPluginHost, now = Date.now, distribution = createDistribution(), onNotify }) {
-  let instance, scope, ready, expires = 0, permits = false, hostDeviceId
+  let instance, instanceId, scope, ready, expires = 0, permits = false, hostDeviceId
   let switchTask = Promise.resolve()
   const live = () => permits && expires > now()
   const stop = async () => {
@@ -41,8 +45,9 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
         if (!existsSync(join(directory, 'policy.json')) && req.kind !== 'admin') return null
         if (!permits && req.kind !== 'admin') return null
         scope = req.scope
+        instanceId = randomUUID()
         instance = create({ directory, enabled: live, builtinKeys: distribution.builtinKeys, deviceId: () => hostDeviceId,
-          onResourceNotification: event => onNotify?.(event) })
+          onResourceNotification: event => onNotify?.(event), onToolsChanged: () => onNotify?.({ method: TOOLS_CHANGED }) })
         ready = instance.start().then(() => true, () => false)
       }
       return instance
@@ -53,7 +58,8 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
       if (req.kind === 'peerClosed' || req.kind === 'revokePeer') return { ok: true }
       throw Error('插件未配置')
     }
-    if (req.kind === 'pulse') return true
+    // Which one answers: a new one knows nothing of the subscriptions the last one had (pluginBridge restore).
+    if (req.kind === 'pulse') { active.tellNotices?.(); return { instance: instanceId } }
     if (req.kind === 'peerClosed') { await active.peerClosed?.(req.peer, req.connectionId ?? ''); return { ok: true } }
     if (req.kind === 'revokePeer') { await active.revokePeerSubscriptions?.(req.peer); return { ok: true } }
     if (!await ready && !(req.kind === 'admin' && ['status', 'catalog', 'configure', 'logs'].includes(req.action))) throw pluginOwnerError('PLUGIN_UNAVAILABLE')
@@ -68,6 +74,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
       return value
     }
     if (!live()) throw Error('插件已暂停')
+    if (req.kind === 'adoptSubscriptions') return active.adoptSubscriptions(req.items)
     if (req.kind === 'describe') return active.description(req.peer)
     if (req.kind === 'rpc') {
       const stamp = active.policyStamp()
@@ -83,10 +90,12 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
 
 /**
  * The authenticated device router and the owner-only pipe are deliberately different entry points.
+ * `freshAllows(id)` asks the Server: true, false, or undefined when it did not answer. Only false takes subscriptions
+ * away, which `onSubscriptionsEnded([{ peer, connectionId, connector, uri }])` is for telling.
  * `confirm({ peer, ask, signal })` has the person allow one write on their account and resolves { by }, or throws
  * NOT_CONFIRMED with what to tell the Agent.
  */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification }) {
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded }) {
   const scope = () => {
     const key = identity()
     return key ? createHash('sha256').update(JSON.stringify(key)).digest('hex') : null
@@ -98,14 +107,63 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
     return session({ ...req, scope: key, enabled: isEnabled(), ...(currentDeviceId ? { deviceId: currentDeviceId } : {}) })
   }
   const active = () => !!scope() && isEnabled()
+  /**
+   * What the Agents connected here subscribed to, by connection: kept here, where the connections are. The plugin host
+   * comes and goes (paused, the person took the desktop, their session on a service install), and each new one adopts these.
+   */
+  const subscribed = new Map() // key → { account, peer, connectionId, connector, uri }
+  const subscriptionKey = (peer, connector, uri) => JSON.stringify([peer.deviceId, peer.connectionId ?? '', connector, uri])
+  const forget = gone => {
+    const items = [...subscribed].filter(([, item]) => gone(item))
+    for (const [key] of items) subscribed.delete(key)
+    return items.map(([, item]) => item)
+  }
+  let adopter, adopting = false
+  /** Updates held back while nothing may leave, or the Server did not say whether the Agent may still have them: peer and resource → event. */
+  const owed = new Map()
+  const owe = (event, target) => owed.set(JSON.stringify([target, event.uri]), { ...event, targets: [target] })
+  async function restore(instance) {
+    if (instance === adopter || adopting) return
+    adopting = true
+    try {
+      const account = scope(), items = [...subscribed.values()].filter(item => item.account === account)
+      // The new host reports every resource it adopts: what was held back is in that.
+      owed.clear()
+      if (items.length) await send({ kind:'adoptSubscriptions', items })
+      adopter = instance
+    } finally { adopting = false }
+  }
   let last
   const pulse = async () => {
     const key = scope()
-    if (key) { last = key; await send({ kind:'pulse' }) }
-    else if (last) { last = null; await session({ kind:'disconnect' }) }
+    if (key) {
+      last = key
+      const state = await send({ kind:'pulse' })
+      if (!state?.instance) return
+      await restore(state.instance)
+      const waiting = [...owed.values()]
+      owed.clear()
+      for (const event of waiting) void push(event).catch(() => {})
+    } else if (last) { last = null; await session({ kind:'disconnect' }) }
   }
   const timer = setInterval(() => void pulse().catch(() => {}), 4000)
   timer.unref()
+
+  async function push(event) {
+    const verdicts = new Map(), targets = []
+    for (const target of event.targets) {
+      if (!target?.peerId) continue
+      if (!verdicts.has(target.peerId)) verdicts.set(target.peerId, await freshAllows(target.peerId).catch(() => undefined))
+      const verdict = active() ? verdicts.get(target.peerId) : undefined
+      if (verdict === true && allowed(target.peerId)) targets.push(target)
+      else if (verdict === false) {
+        const ended = forget(item => item.peer === target.peerId)
+        void send({ kind: 'revokePeer', peer: target.peerId }).catch(() => {})
+        if (ended.length) onSubscriptionsEnded?.(ended)
+      } else if (verdict === undefined) owe(event, target)
+    }
+    if (targets.length) await onResourceNotification?.({ ...event, targets })
+  }
 
   /** First writes of one Agent with one plugin, made at the same time: the person is asked once for all of them. */
   const asking = new Map()
@@ -156,13 +214,25 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
         return active() && key === scope() && !peer.signal?.aborted && allowed(peer.deviceId) ? list : []
       } catch { return [] }
     },
+    /** A subscription given up, also while the computer takes no calls (paused): the host that comes next must not get it back. */
+    unsubscribed(peer, connector, message) {
+      if (message?.method === 'resources/unsubscribe') subscribed.delete(subscriptionKey(peer, connector, message.params?.uri))
+    },
     async rpc(peer, connector, message) {
+      this.unsubscribed(peer, connector, message)
       const key = scope()
       const permitted = () => active() && !peer.signal?.aborted && key === scope() && allowed(peer.deviceId)
-      if (!peer?.deviceId || peer.assist || peer.organization || !connector.startsWith('plugin:') ||
-          !permitted() || !await freshAllows(peer.deviceId) || !permitted()) throw forbidden()
+      if (!peer?.deviceId || peer.assist || peer.organization || !connector.startsWith('plugin:')) throw forbidden()
+      const subscribing = message?.method === 'resources/subscribe', subscription = subscriptionKey(peer, connector, message?.params?.uri)
+      const refused = verdict => subscribing && !peer.signal?.aborted && (!active() || key !== scope() || verdict === undefined) ? away() : forbidden()
+      if (!permitted()) throw refused(false)
+      const verdict = await freshAllows(peer.deviceId)
+      if (!verdict || !permitted()) throw refused(verdict)
       const request = { kind:'rpc', peer:peer.deviceId, connectionId: peer.connectionId ?? '', connector, message }
-      let reply = await send(request)
+      let reply
+      try { reply = await send(request) }
+      // The host refuses like this while plugins start again.
+      catch (error) { throw subscribing && error?.code === 'PERMISSION_DENIED' ? refused(undefined) : error }
       if (reply?.ask) {
         const { ask } = reply
         try {
@@ -184,32 +254,22 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       if (!permitted() || (hasData && !await freshAllows(peer.deviceId)) || !permitted()) {
         throw forbidden()
       }
-      if (reply?.pluginPolicyStamp && !await send({kind:'stillAuthorized', stamp:reply.pluginPolicyStamp})) throw forbidden()
-      if (!permitted()) throw forbidden()
+      if (reply?.pluginPolicyStamp && !await send({kind:'stillAuthorized', stamp:reply.pluginPolicyStamp})) throw refused(undefined)
+      if (!permitted()) throw refused(false)
+      if (subscribing && result?.result) subscribed.set(subscription, { account: key, peer: peer.deviceId, connectionId: peer.connectionId ?? '', connector, uri: message.params.uri })
       return result
     },
     async peerClosed(peer) {
-      if (!scope() || !peer?.deviceId) return
+      if (!peer?.deviceId) return
+      forget(item => item.peer === peer.deviceId && item.connectionId === (peer.connectionId ?? ''))
+      if (!scope()) return
       await send({ kind: 'peerClosed', peer: peer.deviceId, connectionId: peer.connectionId ?? '' }).catch(() => {})
     },
     async handleResourceNotification(event) {
-      if (!active() || !event || typeof event.method !== 'string') return
-      if (event.method === 'notifications/resources/updated' && Array.isArray(event.targets)) {
-        const verdicts = new Map()
-        const authorized = []
-        for (const target of event.targets) {
-          if (!target?.peerId) continue
-          let ok = verdicts.get(target.peerId)
-          if (ok === undefined) {
-            ok = allowed(target.peerId) && await freshAllows(target.peerId).catch(() => false) && active() && allowed(target.peerId)
-            verdicts.set(target.peerId, ok)
-            if (!ok) void send({ kind: 'revokePeer', peer: target.peerId }).catch(() => {})
-          }
-          if (ok) authorized.push(target)
-        }
-        if (authorized.length) await onResourceNotification?.({ ...event, targets: authorized })
-        return
-      }
+      if (!event || typeof event.method !== 'string') return
+      if (!active()) { if (event.method === UPDATED) for (const target of event.targets ?? []) owe(event, target); return }
+      if (event.method === UPDATED && Array.isArray(event.targets)) { await push(event); return }
+      if (event.method === TOOLS_CHANGED) { await onToolsChanged?.(); return }
       if (event.method === 'notifications/resources/list_changed') {
         await onResourceNotification?.(event)
       }

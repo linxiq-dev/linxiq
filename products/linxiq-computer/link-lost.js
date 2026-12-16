@@ -151,6 +151,10 @@ export function callDevice(link, deviceId, connector, name, args, { requestId = 
     }
   }, { repeats: true, watches: true, look: LOOK[name], signal })
 }
+
+/** A request to a plugin connector there that may come twice: its resources, and its events (an answered one comes again). */
+export const askPlugin = (link, deviceId, connector, method, params, options) => link.shared ? link.mcp(deviceId, connector, method, params, options)
+  : askOver(link, deviceId, () => link.mcp(deviceId, connector, method, params, options), { reads: method !== 'tools/call', signal: options?.signal })
 export const newRequestId = () => randomUUID().replaceAll('-', '')
 
 const saying = new WeakMap()

@@ -174,16 +174,23 @@ test('only built-ins are persisted, and a legacy on-disk plugin catalog is disca
   assert.doesNotMatch(await readFile(file, 'utf8'), /plugin:notes|notes_lookup/)
 })
 
-test('an idle MCP client gets a catalog notification after a plugin is disabled', async t => {
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 1_000_000 })
+test('an idle MCP client asks nothing by itself, and gets a catalog notification when the computer says a plugin was disabled', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 1_000_000 })
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)) }
   const alpha = machine('id-alpha', 'Alpha', '2.0.0', [makeConnector('plugin:notes', [notesTool])])
   const account = simulatedAccount([alpha])
   account.definitions.set('id-alpha/plugin:notes', [notesTool])
-  const agent = client(t, account.controller)
+  let announce
+  const agent = client(t, { ...account.controller, onResourceNotification: listener => { announce = listener; return () => {} }, describe: async () => alpha.describe })
   assert.ok((await agent.list()).some(tool => tool.name === 'link_notes_lookup'))
   alpha.describe.connectors.pop()
-  t.mock.timers.tick(30_000)
-  await new Promise(resolve => setImmediate(resolve))
+  const reads = account.toolReads.length
+  for (let i = 0; i < 20; i++) { t.mock.timers.tick(30_000); await settle() }
+  assert.equal(account.toolReads.length, reads)
+  assert.deepEqual(agent.notes, [])
+  announce({ deviceId: 'id-alpha', method: changed })
+  t.mock.timers.tick(1_000)
+  await settle()
   assert.deepEqual(agent.notes, [changed])
   assert.ok(!(await agent.list()).some(tool => tool.name === 'link_notes_lookup'))
 })

@@ -37,6 +37,8 @@ export const RESTART_EXIT = 75
 export const SIGNED_OUT_EXIT = 2
 const AUDIT_LIMIT = 5 * 1024 * 1024
 const ACTIVE_MS = 15_000
+/** An error's code for the caller: a name, or the number of a JSON-RPC error. */
+const errorCode = error => typeof error?.code === 'string' || Number.isSafeInteger(error?.code) ? { code: error.code } : {}
 
 function opensDesktopHud(call) {
   const args = call.arguments ?? {}
@@ -525,12 +527,12 @@ export class OwnerControl {
             const ack = await this.agentLinkWatch(request.params, closed.signal, emit)
             if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, result: ack ?? { watching: true } }) + '\n')
           } catch (error) {
-            if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error), ...(typeof error?.code === 'string' ? { code: error.code } : {}) }) + '\n')
+            if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error), ...errorCode(error) }) + '\n')
           }
           return
         }
         try { socket.write(JSON.stringify({ id: request.id, result: await this.handle(request.method, request.params, closed.signal) }) + '\n') }
-        catch (error) { if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error), ...(typeof error?.code === 'string' ? { code: error.code } : {}) }) + '\n') }
+        catch (error) { if (!socket.destroyed) socket.write(JSON.stringify({ id: request.id, error: String(error?.message ?? error), ...errorCode(error) }) + '\n') }
       })
     })
     await new Promise((resolve, reject) => { this.server.once('error', reject); this.server.listen(path, resolve) })
