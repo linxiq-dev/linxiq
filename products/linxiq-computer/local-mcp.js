@@ -250,7 +250,11 @@ export function compactResult(content) {
 }
 
 const isPlugin = connector => typeof connector === 'string' && connector.startsWith('plugin:')
-const isBuiltinTool = (name, connector) => typeof name === 'string' && Object.hasOwn(CONNECTOR_OF, name) && CONNECTOR_OF[name] === connector
+/** Tools of linxiq itself here (link_devices …): a computer's tool never goes by the same name. */
+const OWN_TOOLS = new Set(['devices', ...[PREVIEW, ASSIST, PLUGIN_EVENTS, BROWSER_PROFILES, CONVENTIONS, FLOWS, SECRETS, SSH, AGENT_TOOL.name, FEEDBACK_TOOL.name].map(name => name.slice(PREFIX.length))])
+/** A tool of linxiq on a computer or in a browser, also one a newer linxiq there has and this one does not know. */
+const isBuiltinTool = (name, connector) => typeof name === 'string' && (Object.hasOwn(CONNECTOR_OF, name) ? CONNECTOR_OF[name] === connector
+  : (connector === 'computer' || connector === 'browser') && /^[a-z][a-z0-9_]{0,63}$/.test(name) && !OWN_TOOLS.has(name))
 
 function parsePluginResourceUri(uri) {
   if (typeof uri !== 'string' || !uri.length || uri.length > 1024 || /[\u0000-\u001f]/.test(uri)) return null
@@ -582,6 +586,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       else tools.set('browser', { tool: BROWSER_FALLBACK, connector: 'browser', devices: closed })
     }
     const plugins = pluginTools(lists)
+    // A name a plugin has is the plugin's, whatever another computer calls by it.
     for (const [name, entry] of plugins.tools) tools.set(name, entry)
     const described = devices.map(device => ({ ...device, describe: { ...device.describe,
       connectors: (device.describe.connectors ?? []).flatMap(connector => {
@@ -591,7 +596,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         const names = Array.isArray(connector.tools) ? connector.tools : []
         const offered = [...new Set(names.filter(name => isPlugin(route)
           ? plugins.tools.get(name)?.routes.get(device.deviceId) === route
-          : isBuiltinTool(name, connector.type)))]
+          : isBuiltinTool(name, connector.type) && !plugins.tools.has(name)))]
         return offered.length || (isPlugin(route) && connector.resources) ? [{ ...connector, tools: offered }] : []
       }) } }))
     catalog = { at: Date.now(), devices: described, tools, rejected: plugins.rejected }
@@ -1349,13 +1354,26 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     return endpoints
   }
 
+  /** A plugin's whole list: it gives it a page at a time, and the Agent gets one list of all plugins. */
+  async function everyPage(device, route, method, field, signal) {
+    const items = [], seen = new Set()
+    for (let cursor; ;) {
+      let result
+      try { result = await controller.resources(device.deviceId, route, method, cursor === undefined ? {} : { cursor }, { signal }) }
+      catch (error) { if (cursor === undefined || signal?.aborted) throw error; return items }
+      items.push(...(Array.isArray(result?.[field]) ? result[field] : []))
+      cursor = result?.nextCursor
+      if (typeof cursor !== 'string' || !cursor || seen.has(cursor) || items.length >= MAX_LISTED) return items
+      seen.add(cursor)
+    }
+  }
+
   async function handleResourceRpc(method, params, signal) {
     if (!controller.resources) throw Object.assign(new Error(`Method not found: ${method}`), { rpcCode: -32601 })
     if (method === 'resources/list') {
       const endpoints = await resourceEndpoints()
       const settled = await Promise.allSettled(endpoints.map(async ({ device, route, pluginId }) => {
-        const result = await controller.resources(device.deviceId, route, 'resources/list', {}, { signal })
-        return (result?.resources ?? []).map(item => item && typeof item === 'object'
+        return (await everyPage(device, route, 'resources/list', 'resources', signal)).map(item => item && typeof item === 'object'
           ? { ...item, uri: ensureGlobalPluginUri(item.uri, pluginId, device.deviceId) } : item)
       }))
       const resources = settled.flatMap(entry => entry.status === 'fulfilled' ? entry.value : [])
@@ -1364,8 +1382,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     if (method === 'resources/templates/list') {
       const endpoints = await resourceEndpoints()
       const settled = await Promise.allSettled(endpoints.map(async ({ device, route, pluginId }) => {
-        const result = await controller.resources(device.deviceId, route, 'resources/templates/list', {}, { signal })
-        return (result?.resourceTemplates ?? []).map(item => item && typeof item === 'object'
+        return (await everyPage(device, route, 'resources/templates/list', 'resourceTemplates', signal)).map(item => item && typeof item === 'object'
           ? { ...item, uriTemplate: ensureGlobalPluginUri(item.uriTemplate, pluginId, device.deviceId) } : item)
       }))
       const resourceTemplates = settled.flatMap(entry => entry.status === 'fulfilled' ? entry.value : [])
