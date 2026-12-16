@@ -29,8 +29,8 @@
       const to = Math.atan2(by - my, bx - mx), wing = turn => `${bx - 15 * Math.cos(to + turn)} ${by - 15 * Math.sin(to + turn)}`
       d = `M${ax} ${ay}Q${mx} ${my} ${bx} ${by}M${wing(.5)}L${bx} ${by}L${wing(-.5)}`
     } else {
-      // Around it: a ring for something small or round, a rounded frame for something long.
-      const left = x - 8, top = y - 8, wide = w + 16, high = h + 16, r = Math.min(wide, high) / 2
+      // Around it: a ring for something small, a frame with round corners for something large (a ring would cut its corners off).
+      const left = x - 8, top = y - 8, wide = w + 16, high = h + 16, low = Math.min(wide, high), r = low > 72 ? 18 : low / 2
       d = `M${left + r} ${top}H${left + wide - r}A${r} ${r} 0 0 1 ${left + wide} ${top + r}V${top + high - r}A${r} ${r} 0 0 1 ${left + wide - r} ${top + high}H${left + r}A${r} ${r} 0 0 1 ${left} ${top + high - r}V${top + r}A${r} ${r} 0 0 1 ${left + r} ${top}Z`
     }
     for (const path of document.querySelectorAll('path')) path.setAttribute('d', d)

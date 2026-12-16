@@ -14,8 +14,10 @@
 //!
 //!   args    --data <folder>      the web control's data and places.json; the person's own folder
 //!   stdin   { open: true, id, kind: "company", title, file }
-//!           { open: true, id, kind: "note", from, text, buttons?: [..], ask?, near?, keep?: [rect, ..] }   keep: never covered
-//!           { open: true, id, kind: "point", at: rect, shape: "arrow" | "circle", label?, ms }
+//!           { open: true, id, kind: "note", from, text, buttons?: [..], ask?, turn?, near?, keep?: [rect, ..] }
+//!                                 keep: never covered; turn: comes back with the answer, so it belongs to what was asked
+//!           { open: true, id, kind: "point", at: rect, window?, shape: "arrow" | "circle", label?, ms }
+//!                                 window: the one `at` is in; an error when it is covered there or gone
 //!                                 the same id again: the same window with the new content
 //!           { send: true, id, message }       to the page: company's window.linxiq.on(…); a note: { done: text }
 //!           { move: true, id, near }          a note beside another window
@@ -24,9 +26,10 @@
 //!           { deaf: true | false }            notes take no mouse and no keys, while an Agent's real input is under way → { deaf }
 //!           { find: true, id, near }          which window that is → { found, id, window, pid, app, rect }
 //!   near    { window: <id> } | { name: <part of the app's name or the title> } | { rect } | absent: the window in front
+//!           (a note whose window is not there goes beside the one in front; find says that it is not there)
 //!   stdout  { ready: true }                   the program is up
 //!           { ready: true, id, window?, rect }   the window is up and shows its content
-//!           { from: true, id, message }       company: what the page sent; a note: { button, index } | { text }
+//!           { from: true, id, message }       company: what the page sent; a note: { button, index, turn? } | { text, turn? }
 //!           { closed: true, id, by: "person" | "host" | "time" | "moved" }
 //!           { link: true, id, url }           a link of the company's page: for the person's browser
 //!           { error: true, id?, text }
@@ -74,13 +77,26 @@ mod wire {
     fn looked_at(w: &Win) -> bool {
         w.rect.w >= 160.0 && w.rect.h >= 100.0 && !["linxiq-tray", "linxiq-card", "linxiq-pet", "小糯米"].iter().any(|own| w.app.eq_ignore_ascii_case(own))
     }
-    /// The window `near` means among `windows` (front first); the one in front when it names none or one not there.
-    pub fn choose<'a>(near: &Value, windows: &'a [Win]) -> Option<&'a Win> {
-        let front = || windows.iter().find(|w| looked_at(w));
-        if let Some(id) = near["window"].as_i64() { return windows.iter().find(|w| w.id == id).or_else(front) }
-        let Some(name) = near["name"].as_str().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()) else { return front() };
+    /// The window `near` means among `windows` (front first): the one it names, if that is there; the one in front when it names none.
+    pub fn named<'a>(near: &Value, windows: &'a [Win]) -> Option<&'a Win> {
+        if let Some(id) = near["window"].as_i64() { return windows.iter().find(|w| w.id == id) }
+        let mut seen = windows.iter().filter(|w| looked_at(w));
+        let Some(name) = near["name"].as_str().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()) else { return seen.next() };
         let has = |text: &str| text.to_lowercase().contains(&name);
-        windows.iter().filter(|w| looked_at(w)).find(|w| has(&w.app)).or_else(|| windows.iter().filter(|w| looked_at(w)).find(|w| has(&w.title))).or_else(front)
+        seen.clone().find(|w| has(&w.app)).or_else(|| seen.find(|w| has(&w.title)))
+    }
+    /// Where a note goes: the same, else the window in front.
+    pub fn choose<'a>(near: &Value, windows: &'a [Win]) -> Option<&'a Win> { named(near, windows).or_else(|| named(&Value::Null, windows)) }
+
+    /// Whether `at` in `window` is seen there, or why not: an arrow at what lies over it would point at the wrong thing.
+    /// Another window of the same program counts as it (a sheet, a dialog, a list that dropped down).
+    pub fn seen(window: i64, at: (f64, f64), windows: &[Win]) -> Result<(), String> {
+        let Some(own) = windows.iter().find(|w| w.id == window) else { return Err("that window is not on the screen now".into()) };
+        match windows.iter().find(|w| w.rect.holds(at)) {
+            Some(top) if top.pid == own.pid => Ok(()),
+            Some(top) => Err(format!("a window of {} lies over that place", if top.app.is_empty() { "another program" } else { &top.app })),
+            None => Err("that place is scrolled or moved out of its window".into()),
+        }
     }
 
     /// The file of `folder` a page asks for by `path`; nothing outside the folder.
@@ -124,6 +140,17 @@ mod wire {
             assert_eq!(id(json!({ "name": "mail" })), Some(4));
             assert_eq!(id(json!({ "name": "  " })), Some(2));
             assert_eq!(choose(&json!(null), &[]), None);
+            for gone in [json!({ "window": 99 }), json!({ "name": "pages" })] { assert_eq!(named(&gone, &list), None, "asked for by name: not another one") }
+            assert_eq!(named(&json!(null), &list).map(|w| w.id), Some(2));
+        }
+        #[test]
+        fn a_place_is_seen_only_where_its_own_program_is_on_top() {
+            let mut list = vec![win(1, "Safari", ""), win(2, "Notes", "Open"), win(3, "Notes", "Shopping")];
+            list[0].pid = 7; list[0].rect = Rect::new(0.0, 0.0, 300.0, 300.0);
+            assert!(seen(3, (100.0, 100.0), &list).unwrap_err().contains("Safari"));
+            assert_eq!(seen(3, (400.0, 100.0), &list), Ok(()), "its own dialog lies there");
+            assert!(seen(3, (900.0, 100.0), &list).is_err());
+            assert!(seen(9, (400.0, 100.0), &list).is_err());
         }
         #[test]
         fn a_page_reads_only_its_own_folder() {
@@ -289,7 +316,7 @@ mod app {
             }
             if line["find"] == true {
                 let windows = system::windows();
-                let found = wire::choose(&line["near"], &windows);
+                let found = wire::named(&line["near"], &windows);
                 return emit(json!({ "found": found.is_some(), "id": id, "window": found.map(|w| w.id), "pid": found.map(|w| w.pid), "app": found.map(|w| &w.app), "rect": found.map(|w| wire::written(&w.rect)) }));
             }
             if line["open"] == true {
@@ -327,6 +354,7 @@ mod app {
                 }
                 Kind::Point => {
                     let at = wire::rect(&line["at"]).ok_or("at: four numbers")?;
+                    if let Some(window) = line["window"].as_i64() { wire::seen(window, at.center(), &system::windows())? }
                     let notes = self.notes("");
                     let mark = place::mark(at, line["shape"] == "circle", line["label"].as_str().is_some_and(|l| !l.is_empty()), &notes, &system::screens());
                     self.pages.remove(id);

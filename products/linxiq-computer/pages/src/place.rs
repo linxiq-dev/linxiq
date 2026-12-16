@@ -20,6 +20,11 @@ impl Rect {
         let h = self.bottom().min(other.bottom()) - self.y.max(other.y);
         w.max(0.0) * h.max(0.0)
     }
+    pub fn common(&self, other: &Rect) -> Option<Rect> {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let (w, h) = (self.right().min(other.right()) - x, self.bottom().min(other.bottom()) - y);
+        (w > 0.0 && h > 0.0).then(|| Rect::new(x, y, w, h))
+    }
     /// How far apart two rectangles are (0 when they touch).
     pub fn apart(&self, other: &Rect) -> f64 {
         let x = (self.x - other.right()).max(other.x - self.right()).max(0.0);
@@ -106,8 +111,11 @@ const LABEL: (f64, f64) = (240.0, 52.0);
 pub fn mark(target: Rect, circle: bool, label: bool, taken: &[Rect], screens: &[Screen]) -> Mark {
     let screen = screen_of(screens, &target).copied().unwrap_or(Screen { area: target.grown(400.0), scale: 1.0 });
     let (area, k) = (screen.area, screen.scale);
+    // What is seen of it; of something that fills the display, its edge is drawn just inside and the arrow goes to its middle.
+    let target = target.common(&area.grown(-12.0 * k)).unwrap_or(target);
     let ring = target.grown(8.0 * k);
     let (cx, cy) = target.center();
+    let target = if !circle && target.w + 2.0 * ARROW * k > area.w && target.h + 2.0 * ARROW * k > area.h { Rect::new(cx, cy, 0.0, 0.0).grown(6.0 * k) } else { target };
     let (reach, lw, lh) = (if circle { 8.0 * k } else { ARROW * k }, LABEL.0 * k, LABEL.1 * k);
     // Sides: below, above, right, left. (The arrow's tip, its tail, the label's middle.)
     let sides = [(0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0)].map(|(dx, dy): (f64, f64)| {
@@ -220,6 +228,18 @@ mod tests {
             assert!(target.grown(5.0).holds(tip) && !target.holds(tip), "{tip:?}");
             let label = m.label.unwrap();
             assert_eq!(Rect::new(label.x + m.window.x, label.y + m.window.y, label.w, label.h).shared(&target), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_mark_at_something_as_large_as_the_display_is_still_seen() {
+        for target in [DESK.area, Rect::new(-200.0, -100.0, 3000.0, 2000.0), Rect::new(0.0, 30.0, 1512.0, 300.0), Rect::new(0.0, 30.0, 300.0, 900.0), Rect::new(1480.0, 400.0, 400.0, 40.0)] {
+            let m = mark(target, false, true, &[], &[DESK]);
+            let (tail, tip) = m.arrow.unwrap();
+            for at in [tail, tip] { assert!(DESK.area.holds((at.0 + m.window.x, at.1 + m.window.y)), "{target:?} {at:?}") }
+            let ring = mark(target, true, false, &[], &[DESK]);
+            let drawn = Rect::new(ring.target.x + ring.window.x, ring.target.y + ring.window.y, ring.target.w, ring.target.h).grown(8.0);
+            assert_eq!(drawn.common(&DESK.area), Some(drawn), "{target:?}");
         }
     }
 

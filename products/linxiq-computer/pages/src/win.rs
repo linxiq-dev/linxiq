@@ -54,9 +54,20 @@ impl Layer {
             if !left_out { ShowWindow(self.hwnd(), if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE }); }
         }
     }
+    /// Window styles switched here, not by tao: it was shown without tao (which would activate it), so tao takes it for
+    /// hidden and takes it off the screen with every style it changes.
+    fn style(&self, bits: u32, on: bool) {
+        unsafe {
+            let now = GetWindowLongPtrW(self.hwnd(), GWL_EXSTYLE);
+            let next = if on { now | bits as isize } else { now & !(bits as isize) };
+            if next == now { return }
+            SetWindowLongPtrW(self.hwnd(), GWL_EXSTYLE, next);
+            SetWindowPos(self.hwnd(), std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
     /// Takes no mouse while an Agent's real input is under way (the page refuses keys then: note.html).
-    pub fn deaf(&self, deaf: bool) { let _ = self.window.set_ignore_cursor_events(deaf); }
-    pub fn typing(&self, typing: bool) { self.window.set_focusable(typing) }
+    pub fn deaf(&self, deaf: bool) { self.style(WS_EX_TRANSPARENT | WS_EX_LAYERED, deaf) }
+    pub fn typing(&self, typing: bool) { self.style(WS_EX_NOACTIVATE, !typing) }
     pub fn number(&self) -> i64 { self.hwnd() as i64 }
 }
 
