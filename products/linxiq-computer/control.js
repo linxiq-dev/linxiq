@@ -25,8 +25,8 @@ import { createServer, connect as connectSocket } from 'node:net'
 import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { proxyVariables, RESTART_WITH_PROXY } from './daemon.js'
+import { eachLine } from './lines.js'
 
 /** The viewer name of the person at this computer when they take the desktop from the HUD. */
 const OWNER_VIEWER = 'owner:local'
@@ -538,8 +538,7 @@ export class OwnerControl {
       // A request ends with its socket: an Agent's call through agentLink is cancelled when its process lets go of it.
       const closed = new AbortController()
       socket.once('close', () => closed.abort())
-      // readline passes its input's errors on: a reply written after the caller went (EPIPE) must not end linxiq.
-      createInterface({ input: socket, crlfDelay: Infinity }).on('error', () => {}).on('line', async line => {
+      eachLine(socket, async line => {
         let request
         try { request = JSON.parse(line) } catch { return }
         if (request.method === 'agentLinkWatch') {

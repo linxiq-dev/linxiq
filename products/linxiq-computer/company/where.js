@@ -8,9 +8,13 @@ import { whileAlive } from '../agent-runtime/remote.js'
 import { readFileSync } from 'node:fs'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 import { UNREACHED } from './outbox.js'
-import { companyError } from './service.js'
+import { companyError, inTime } from './service.js'
 
 const LIST_MS = 10_000
+/** A Server that does not answer holds up nobody who knows already where the company is. */
+const LOOK_MS = 1_000
+/** How long the person waits for what was stored before. */
+const FLUSH_MS = 5_000
 /** The pages take silence for half a minute as being out of reach: they hear it from here before that. */
 const REQUEST_MS = 25_000
 /** While an answer is awaited the link is tried this often: a computer that lost its power does not say so. Where the answer
@@ -18,7 +22,7 @@ const REQUEST_MS = 25_000
 const ALIVE_MS = 2_000, WAITING_MS = 10_000
 const READS = /\.(?:get|list)$/
 /** The company's own answers, as they come over a link or from the Server; any other error is about the way there. */
-const ANSWERS = new Set(['NOT_ALLOWED', 'NOT_FOUND', 'STALE', 'INVALID', 'TAKEN', 'LIMIT', 'APPROVAL_NEEDED', 'APPROVAL_BAD', 'CLOSED', 'OFFLINE', 'BROKEN', 'BUSY_ELSEWHERE', 'BAD_KEY', 'NEWER', 'DAMAGED', 'BUSY'])
+const ANSWERS = new Set(['NOT_ALLOWED', 'NOT_FOUND', 'STALE', 'INVALID', 'TAKEN', 'LIMIT', 'APPROVAL_NEEDED', 'APPROVAL_BAD', 'CLOSED', 'OFFLINE', 'BROKEN', 'BUSY_ELSEWHERE', 'BAD_KEY', 'NEWER', 'DAMAGED', 'BUSY', 'LETTER_INVALID', 'LETTER_SENDER_UNKNOWN'])
 
 /**
  * @param {{ file?: () => string | undefined, here: ReturnType<typeof import('./here.js').createCompaniesHere>, server: (method: string, path: string, body?: object, options?: object) => Promise<any>,
@@ -28,44 +32,48 @@ const ANSWERS = new Set(['NOT_ALLOWED', 'NOT_FOUND', 'STALE', 'INVALID', 'TAKEN'
  *   (undefined: not known); nameOf: a company's name by its key, where this computer has that (the vault)
  */
 export function createWhere({ file = () => undefined, here, server, me, isHere, connect, drop = () => {}, online = async () => undefined, nameOf = async () => undefined, outbox, log = () => {} }) {
-  let known, hosting = false, at = 0, asking
+  let known, hosting = false, at = 0, asking, turn = 0
   const names = new Map()
+  /** Also when the clock was set back meanwhile. */
+  const old = () => Math.abs(Date.now() - at) > LIST_MS
 
   /** Where they are now; the last known while the Server does not answer. */
   async function list({ fresh = false } = {}) {
     if (!known) try { known = JSON.parse(readFileSync(file() ?? '', 'utf8')).items } catch { known = [] }
-    if (fresh || Date.now() - at > LIST_MS) await (asking ??= server('GET', '/api/v1/companies').then(answer => {
+    const mine = turn
+    if (fresh || old()) await (asking ??= server('GET', '/api/v1/companies').then(answer => {
+      if (mine !== turn) return      // another account's by now
       const before = JSON.stringify(known)
       known = answer.items; hosting = answer.hosting === true; at = Date.now()
       if (file() && JSON.stringify(known) !== before) writeFileAtomic(file(), JSON.stringify({ version: 1, items: known }) + '\n', 0o600)
-    }).finally(() => { asking = undefined })).catch(() => { if (!known.length) throw companyError('OFFLINE', '连不上灵栖服务器，看不到有哪些公司') })
-    return known
+    }).finally(() => { if (mine === turn) asking = undefined })).catch(() => { if (!known?.length) throw companyError('OFFLINE', '连不上灵栖服务器，看不到有哪些公司') })
+    return known ?? []
   }
   async function get(id) {
     const find = () => known?.find(one => one.id === id)
-    if (!find() || Date.now() - at > LIST_MS) await list({ fresh: !find() }).catch(error => { if (!find()) throw error })
+    if (!find()) await list({ fresh: true })
+    else if (old() && !asking) await inTime(list(), LOOK_MS).catch(() => {})
     return find() ?? (() => { throw companyError('NOT_FOUND', '没有这家公司，或者你不在里面') })()
   }
 
   /** Over the link to a computer; once more on a new one when it turns out to be dead. Asked twice, a change is done once. */
   async function overLink(device, params, signal, timeoutMs) {
-    let timer
-    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(companyError('TIMEOUT', 'no answer')), timeoutMs) })
     const ask = async () => {
       const client = await connect(device), alive = () => client.rpc('link.alive', {}, undefined, { timeoutMs: 2_500 }).then(() => true, error => error.code === 'METHOD_NOT_FOUND')
       return whileAlive(client.rpc('link.company', params, signal, { timeoutMs }), alive, ['watch', 'online'].includes(params.op) ? WAITING_MS : ALIVE_MS)
     }
-    late.catch(() => {})
-    try { return await Promise.race([ask().catch(error => { if (error.code !== 'CONNECTION_LOST' || signal?.aborted) throw error; drop(device); return ask() }), late]) }
-    catch (error) { if (error.code === 'TIMEOUT' || error.code === 'CONNECTION_LOST') drop(device); throw error } finally { clearTimeout(timer) }
+    const twice = ask().catch(error => { if (error.code !== 'CONNECTION_LOST' || signal?.aborted) throw error; drop(device); return ask() })
+    try { return await inTime(twice, timeoutMs, companyError('TIMEOUT', 'no answer')) }
+    catch (error) { if (error.code === 'TIMEOUT' || error.code === 'CONNECTION_LOST') drop(device); throw error }
   }
 
   /** One operation of link.company, at the company itself. Throws UNREACHED codes when it did not get there. */
   async function send(id, op, params, signal, timeoutMs = REQUEST_MS) {
-    const one = await get(id)
-    if (isHere(one.place)) {
+    // Open here, the Server has said so; no need to ask it again.
+    const one = here.runs(id) ? undefined : await get(id)
+    if (!one || isHere(one.place)) {
       if (!here.has(id)) throw companyError('OFFLINE', '公司应该在这台电脑上，可是没找到它的文件')
-      return here.call({ op, company: id, as: 'window', ...params }, await me(), signal)
+      return inTime(here.call({ op, company: id, as: 'window', ...params }, await me(), signal), timeoutMs, companyError('OFFLINE', '公司程序没有回音，正在重启它'))
     }
     if (one.place.hosted) {
       try { return (await server('POST', `/api/v1/companies/${id}/call`, { op, as: 'window', ...params }, { signal, timeoutMs })).result } catch (error) {
@@ -88,17 +96,20 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
 
   return {
     list, get, send, hosting: () => hosting, count: () => known?.length,
-    forget() { known = undefined; at = 0; names.clear() },
+    forget() { known = asking = undefined; at = 0; turn++; names.clear() },
     /** One action. Under a number of its own where none is given: however often it is sent, it is done once. */
     async request(id, { id: number = randomUUID(), action, params = {}, approval, run }, signal) {
       const change = !READS.test(action) && params.preview !== true, box = outbox()
       // What was stored before goes first, so that a later change does not overtake an earlier one.
-      const behind = change && box.count(id) && (await box.flush(), box.count(id))
+      // Where that takes long, this one waits behind it in the box.
+      if (change && !approval && box.count(id)) await inTime(box.flush(), FLUSH_MS).catch(() => {})
       try {
-        if (behind && !approval) throw companyError('OFFLINE', '前面还有没送到的')
+        if (change && !approval && box.count(id)) throw companyError('OFFLINE', '前面还有没送到的')
         return await send(id, 'request', { id: number, action, params, ...(approval ? { approval } : {}), ...(run ? { run } : {}) }, signal)
       } catch (error) {
-        if (!change || approval || signal?.aborted || !UNREACHED.includes(error.code) || (await get(id)).place.hosted) throw error
+        // A program that broke: the person sees it and tries again; what an Agent hands in must not be lost for it.
+        const later = UNREACHED.includes(error.code) || run && error.code === 'BROKEN'
+        if (!change || approval || signal?.aborted || !later || (await get(id)).place.hosted) throw error
         return box.put(id, number, { action, params, as: 'window', ...(run ? { run } : {}) })
       }
     },

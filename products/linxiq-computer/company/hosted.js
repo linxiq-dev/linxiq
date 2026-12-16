@@ -13,6 +13,7 @@ import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 import { createEmployees } from './employees.js'
 
 const OFFER_MS = 5 * 60_000
+const REFUSED_MS = 24 * 3600_000
 const ACCESS = { folder: '只在文件夹里改', read: '只看', edit: '可以改' }
 
 /**
@@ -23,7 +24,7 @@ const ACCESS = { folder: '只在文件夹里改', read: '只看', edit: '可以�
  *   present: whether the person is at this computer now
  */
 export function createHostedWork({ folder, ask, agents, self, nameOf = async () => 'AI 公司', notes, present = async () => false, confirm, tested = () => false, log = () => {}, pause }) {
-  const file = `${folder}/hosted.json`, asking = new Set()
+  const file = `${folder}/hosted.json`, asking = new Set(), refused = new Map()
   let allowed = [], offer, offeredAt = 0, running = false
   try { allowed = JSON.parse(readFileSync(file, 'utf8')).allowed } catch { /* nobody yet */ }
 
@@ -32,10 +33,12 @@ export function createHostedWork({ folder, ask, agents, self, nameOf = async () 
     if (mine) return
     const what = createHash('sha256').update(JSON.stringify([company, reach.agent, reach.cwd, reach.access])).digest('hex').slice(0, 32)
     if (allowed.includes(what)) return
+    // The company tries again and again: whoever has just said no is not asked each time.
+    if (Math.abs(Date.now() - refused.get(what)) < REFUSED_MS) throw new Error('这台电脑的主人没有同意')
     if (confirm && !asking.has(what)) {
       asking.add(what)
       void confirm({ title: `公司“${name}”想让 ${reach.agent} 在这台电脑上干活`, details: ['这是别人的公司，派来的活会在你的电脑上做', `文件夹：${reach.cwd}`, `权限：${ACCESS[reach.access] ?? reach.access}`, '同意以后，同样的不再问'] })
-        .then(() => { allowed.push(what); writeFileAtomic(file, JSON.stringify({ version: 1, allowed }) + '\n', 0o600) }, error => log(`没有同意“${name}”在这里干活：${error.message}`)).finally(() => asking.delete(what))
+        .then(() => { allowed.push(what); writeFileAtomic(file, JSON.stringify({ version: 1, allowed }) + '\n', 0o600) }, error => { if (error.refused) refused.set(what, Date.now()); log(`没有同意“${name}”在这里干活：${error.message}`) }).finally(() => asking.delete(what))
     }
     throw new Error('等这台电脑的主人点头')
   }

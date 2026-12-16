@@ -14,7 +14,6 @@
  * It keeps one controller and its encrypted connections for as long as the Agent runs, so calls after
  * the first reuse them. The tool list follows the devices online; changes send tools/list_changed.
  */
-import { createInterface } from 'node:readline'
 import { readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -39,6 +38,7 @@ import { importPlaywrightFlow } from './flow-import.js'
 import { exportFlow } from './flow-export.js'
 import { hostStartsFlowBrowser, withFlowStartupTime } from './browser-target.js'
 import { newRequestId } from './link-lost.js'
+import { eachLine } from './lines.js'
 import { ENDED, refusedForGood, RESOURCES_CHANGED, TOOLS_CHANGED, UPDATED } from './resource-watch.js'
 import { whereToTurnOnAt } from './where-to.js'
 import { COPY_ACTIONS, copiedText, copyCommand, fetchFile, onlyIn, sendFile, withCopies } from './file-copy.js'
@@ -1590,17 +1590,14 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
 
   const jevWatch = jev ? setInterval(() => { void jev.check().then(toolsChanged, () => {}) }, 60_000) : null
   jevWatch?.unref?.()
-  const lines = createInterface({ input, crlfDelay: Infinity })
   // The Agent went (its end of the pipe closed): what is still written is dropped, not an error that ends this process.
-  lines.on('error', () => {})
   output.on?.('error', () => {})
-  lines.on('line', line => {
+  return new Promise(done => eachLine(input, line => {
     if (!line.trim()) return
     let message
     try { message = JSON.parse(line) } catch { return write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }) }
     void handle(message)
-  })
-  return new Promise(done => lines.once('close', () => {
+  }, () => {
     sent = null
     if (jevWatch) clearInterval(jevWatch)
     for (const timer of changed.values()) clearTimeout(timer)

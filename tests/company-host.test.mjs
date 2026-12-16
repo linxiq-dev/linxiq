@@ -13,6 +13,7 @@ import { canonical } from '../core/sdk/company/canonical.js'
 import { hostContract } from '../core/sdk/company/tests/host-contract.mjs'
 import { createCompany } from '../core/sdk/company/company.js'
 import { createEmployees } from '../products/linxiq-computer/company/employees.js'
+import { createHostedWork } from '../products/linxiq-computer/company/hosted.js'
 import { createHost } from '../products/linxiq-computer/company/host.js'
 import { createCompanyNotes, createReminders } from '../products/linxiq-computer/company/reminders.js'
 import { createSigner, verifyApproval } from '../products/linxiq-computer/company/sign.js'
@@ -124,6 +125,15 @@ test('人在哪台电脑前就弹在哪台；都不在，便签留在最后用�
   await d.reminders.unnotify({ id: 'a' }); await d.reminders.unnotify({ id: 'never' }); assert.equal(away.texts().length, 1)
 })
 
+test('服务器说今天够了，就不再一遍遍地发；别的没发成，照旧再试', async t => {
+  const d = await desk(t); let asked = 0
+  const { notify } = createReminders({ company: { id: 'co-demo', name: '示例公司', epoch: 1, owner: 'olive' }, computers: async () => [d.here], notice: async () => { asked++; throw Object.assign(new Error('今天发得够多了'), { code: 'COMPANY_NOTICE_LIMIT' }) } })
+  const given = { id: 'a', turn: 1, user: 'birch', level: 'normal', kind: 'accept', title: '等你验收', text: '' }
+  await notify(given); assert.equal(asked, 1)
+  const gone = createReminders({ company: { id: 'co-demo', name: '示例公司', epoch: 1, owner: 'olive' }, computers: async () => [], notice: async () => { throw new Error('fetch failed') } })
+  await assert.rejects(gone.notify(given), 'tried again by the company')
+})
+
 test('公司窗口开着时，刚在窗口里办着的事不再弹一遍；过一会儿还没办才弹', async () => {
   let open = true
   const pages = screen(), notes = createNotes({ pages, doneMs: 1 }), show = createCompanyNotes({ notes, waitMs: 60, busy: () => open, request: async () => ({ cards: [] }), sign: async () => ({}), open() {} })
@@ -139,8 +149,22 @@ test('签名：只签看到的那一份，只认登记过的；钥匙封着存�
   const look = { shown: '同意招人：小例', payload: { v: 1, shown: sha256('同意招人：小例') } }
   assert.equal((await d.signer.sign(look, [signer])).signer, signer.id)
   await assert.rejects(d.signer.sign({ ...look, shown: '同意招人：小二' }, [signer]), { code: 'APPROVAL_BAD' })
+  // What another company lets this person read, to have them sign something of this one.
+  await assert.rejects(d.signer.sign({ ...look, payload: { ...look.payload, company: 'co-demo' }, company: 'co-other' }, [signer]), { code: 'APPROVAL_BAD' })
   await assert.rejects(d.signer.sign(look, []), { code: 'NO_SIGNER' }); await assert.rejects(d.signer.sign(look, [{ ...signer, state: 'asked' }]), { code: 'NO_SIGNER' })
   const kept = JSON.parse(readFileSync(file, 'utf8')); assert.equal(kept.key.via, 'test'); assert.equal(statSync(file).mode & 0o77, 0)
   const again = createSigner({ file, seal: async () => { throw new Error('made anew') }, unseal: async one => Buffer.from(one.data, 'base64'), label: () => '' })
   assert.equal((await again.signer()).publicKey, signer.publicKey); assert.equal((await again.sign(look, [signer])).signer, signer.id)
+})
+
+test('别人的公司要用这台电脑：主人拒绝了就记住，不一遍遍地问；没回答的再问；同意了不再问', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'lx-hosted-')), asked = [], said = new Map(); let answer = { refused: true }, next = []
+  const work = createHostedWork({ folder: dir, pause: 1, agents: async () => ({ agents: [{ id: 'demo', name: 'Demo', folder: true }], sessions: [] }), self: async () => ({ id: 'desk', name: '书房' }),
+    confirm: async step => { asked.push(step.title); if (answer) throw Object.assign(new Error('没有同意'), answer) },
+    async ask(body, signal) { for (const one of body.done ?? []) said.set(one.id, one); if (!next.length) await new Promise((done, fail) => { const timer = setTimeout(done, 20); signal.addEventListener('abort', () => { clearTimeout(timer); fail(signal.reason) }) }); const items = next; next = []; return { items } } })
+  t.after(async () => { await work.close(); rmSync(dir, { recursive: true, force: true }) }); work.sync(1)
+  let n = 0; const tried = async cwd => { const id = `try-${++n}`; next.push({ id, type: 'try', company: 'co-demo', name: '河边书店', mine: false, member: 'm', reach: { by: 'computer', device: 'desk', agent: 'demo', cwd, access: 'folder' } }); return until(id, () => said.get(id)) }
+  assert.match((await tried('/a')).why, /等这台电脑的主人点头/); for (let at = 0; at < 3; at++) assert.match((await tried('/a')).why, /没有同意/)
+  assert.equal(asked.length, 1); answer = { expired: true }; await tried('/b'); await tried('/b'); assert.equal(asked.length, 3)
+  answer = undefined; await tried('/c'); assert.equal((await tried('/c')).ok, true); assert.equal((await tried('/c')).ok, true); assert.equal(asked.length, 4)
 })
