@@ -64,7 +64,7 @@ const LOOKUP_GAP_MS = 5_000
 /** link_services' device for the computer the Agent itself runs on. */
 const HERE = new Set(['here', '本机', 'this computer'])
 /** Built-in routes still work while the device list is unavailable. */
-const CONNECTOR_OF = { computer: 'computer', command: 'computer', files: 'computer', services: 'computer', browser: 'browser', show_card: 'computer' }
+const CONNECTOR_OF = { computer: 'computer', command: 'computer', files: 'computer', services: 'computer', browser: 'browser', show_card: 'computer', note: 'computer' }
 /** show_card keeps DSH's name and target form ("screen:<device>"), so an Agent writes it the same everywhere. */
 const SHOW_CARD = 'show_card'
 const PREFIX = 'link_'

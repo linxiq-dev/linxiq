@@ -887,6 +887,8 @@ fn start_background(p: &Paths) {
         if let (Some(view), None) = (view, std::env::var_os("LINXIQ_VIEW_BIN")) { command.env("LINXIQ_VIEW_BIN", view); }
         if let (Some(screen), None) = (pick("dsh-screen"), std::env::var_os("DSH_SCREEN_BIN")) { command.env("DSH_SCREEN_BIN", screen); }
         if let (Some(card), None) = (pick("linxiq-card"), std::env::var_os("LINXIQ_CARD_BIN")) { command.env("LINXIQ_CARD_BIN", card); }
+        let pages = install.join("../Helpers/linxiq-pages.app/Contents/MacOS/linxiq-pages");
+        if let (Some(pages), None) = (pages.is_file().then_some(pages).or_else(|| pick("linxiq-pages")), std::env::var_os("LINXIQ_PAGES_BIN")) { command.env("LINXIQ_PAGES_BIN", pages); }
         if let (Some(pet), None) = (pick("linxiq-pet"), std::env::var_os("LINXIQ_PET_BIN")) { command.env("LINXIQ_PET_BIN", pet); }
     }
     #[cfg(windows)]
@@ -1046,6 +1048,8 @@ fn main() {
     let screen_fix_item = MenuItem::new("需要处理：允许灵栖录制屏幕…", true, None);
     let input_fix_item = MenuItem::new("需要处理：允许灵栖使用辅助功能…", true, None);
     let driver_item = MenuItem::new("需要处理：安装桌面驱动", true, None);
+    // linxiq's notes on the screen (notes.js), all at once.
+    let notes_item = MenuItem::new("关掉全部便签", true, None);
     let restart_item = MenuItem::new("需要处理：重启灵栖（已更新）", true, None);
     let mut recent: Option<RecentDevice> = None;
     #[cfg(target_os = "macos")]
@@ -1168,6 +1172,8 @@ fn main() {
                 thread::spawn(move || ask(&home, "pause", json!({ "paused": paused })));
             } else if id == *end_assist_item.id() {
                 thread::spawn(move || ask(&home, "assistEnd", json!({})));
+            } else if id == *notes_item.id() {
+                thread::spawn(move || ask(&home, "closeNotes", json!({})));
             } else if id == *screen_fix_item.id() || id == *input_fix_item.id() {
                 #[cfg(target_os = "macos")]
                 {
@@ -1283,6 +1289,11 @@ fn main() {
         let desktop_active = status.as_ref().is_some_and(|s| s["desktop"]["agentActive"] == true || s["desktop"]["heldBy"].is_string() || s["hudCard"].is_object()) || pending_help;
         let assist_available = runtime == Runtime::Running && status.as_ref().is_some_and(|s| s["assist"]["available"] == true);
         let assisting = status.as_ref().is_some_and(|s| s["controllers"].as_array().is_some_and(|list| list.iter().any(|c| c["authorization"] == "assist")));
+        let notes = status.as_ref().and_then(|s| s["notes"].as_u64()).unwrap_or(0);
+        if notes > 0 {
+            let label = format!("关掉全部便签（{notes}）");
+            if notes_item.text() != label { notes_item.set_text(label); }
+        }
         let needs = problems(&status);
         let need = |id: &str| needs.iter().find(|(key, _)| key == id).map(|(_, label)| label.clone());
         let (screen_fix, input_fix, driver_fix, restart_fix) = (need("screen-recording"), need("accessibility"), need("desktop-driver"), need("restart-needed"));
@@ -1291,7 +1302,7 @@ fn main() {
             let running = label.starts_with("正在");
             if driver_item.is_enabled() == running { driver_item.set_enabled(!running); }
         }
-        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some()));
+        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some(), notes > 0));
         if menu_structure != Some(structure) {
             while menu.remove_at(0).is_some() {}
             let _ = menu.append(&title);
@@ -1299,6 +1310,7 @@ fn main() {
             if pending_help || (desktop_active && !local_holds) { let _ = menu.append(&take_item); }
             if local_holds { let _ = menu.append(&return_item); }
             if assisting { let _ = menu.append(&end_assist_item); }
+            if notes > 0 { let _ = menu.append(&notes_item); }
             if screen_fix.is_some() { let _ = menu.append(&screen_fix_item); }
             if input_fix.is_some() { let _ = menu.append(&input_fix_item); }
             if driver_fix.is_some() { let _ = menu.append(&driver_item); }

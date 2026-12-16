@@ -176,6 +176,7 @@ export class OwnerControl {
       taskCount:this.taskCount?.()??0, version: this.version, name: this.settings.name, machineId: this.settings.machineId, server: this.settings.server, account: host?.account,
       ...(this.updates ? { update: this.updates.status() } : {}),
       ...(this.pet ? { pet: this.pet.status() } : {}),
+      ...(this.notes?.count() ? { notes: this.notes.count() } : {}),
       ...(this.deviceContinuity?.() ? { deviceContinuity: this.deviceContinuity() } : {}),
       // Going out through a proxy (from the environment, or handed over), and whether one can be handed to it.
       proxy: process.env.NODE_USE_ENV_PROXY === '1' && Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy),
@@ -453,6 +454,12 @@ export class OwnerControl {
     if (method === 'pet') {
       if (!this.pet) throw new Error('The desktop pet is not available')
       return this.pet.control(params ?? {})
+    }
+    // The tray's 关掉全部便签 (notes.js): as if the person closed each one, so no answer comes from here.
+    if (method === 'closeNotes') {
+      const closed = this.notes?.closeAll() ?? { closed: 0 }
+      this.audit({ at: new Date().toISOString(), event: 'notes-closed', ...closed })
+      return closed
     }
     // An Agent on this computer signs in with this computer's account, as its own controller (agentSignIn { name }).
     if (method === 'agentSignIn') {

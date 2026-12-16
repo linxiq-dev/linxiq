@@ -22,6 +22,8 @@ import { managedDeviceDrivers } from './computer/drivers.js'
 import { executeCommand, fileOperation } from './computer/operations.js'
 import { PART_ACTIONS } from './computer/file-parts.js'
 import { SHOW_CARD } from './cards.js'
+import { LINK_NOTE } from './notes.js'
+import { inputAnywhere } from './own-ui.js'
 import { createApplicationLookup } from './application-activity.js'
 import { grantedTool } from './peer-grant.js'
 
@@ -67,11 +69,12 @@ const DESCRIPTIONS = {
 }
 
 /**
- * @param {{ exec?: boolean, files?: boolean, cards?: object, secureDesktop?: object }} switches  local switches of the computer connector, the
- *   card host and, in a Windows service install, the Agent on the secure desktop (computer/secure-desktop.js)
+ * @param {{ exec?: boolean, files?: boolean, cards?: object, notes?: object, pages?: object, secureDesktop?: object }} switches  local switches
+ *   of the computer connector, the card host, the notes (notes.js), linxiq's windows that step aside
+ *   (company/pages.js) and, in a Windows service install, the Agent on the secure desktop (computer/secure-desktop.js)
  * @returns {Map<string, { type: string, tools: Map<string, { name: string, description: string, inputSchema: object, tool: string }> }>}
  */
-export function createConnectors({ exec = false, files = false, cards, secureDesktop, coordinator } = {}) {
+export function createConnectors({ exec = false, files = false, cards, notes, pages = { unseen: run => run(), deaf: run => run() }, secureDesktop, coordinator } = {}) {
   const executor = new ToolRequests()
   const ctx = {
     tools: { register(definition) { executor.definitions.set(definition.name, definition) } },
@@ -97,7 +100,14 @@ export function createConnectors({ exec = false, files = false, cards, secureDes
     const result = await desktopAction({ tool: 'list_windows', sdk: desktopSdk(), signal: AbortSignal.timeout(450) })
     return result?.data?.windows
   })
-  const drive = request => desktopAction({
+  // A picture of the screen is without linxiq's marks on it (run_steps ends with one), and input that names no window
+  // does not reach its notes (the guard of real input, main.mjs, does the same for input to a window).
+  const pictures = new Set(['get_window_state', 'get_desktop_state', 'run_steps'])
+  const drive = request => {
+    const run = () => inputAnywhere(request) ? pages.deaf(() => act(request)) : act(request)
+    return pictures.has(request.tool ?? request.action) && request.args?.include_screenshot !== false ? pages.unseen(run) : run()
+  }
+  const act = request => desktopAction({
     ...request,
     ...(coordinator?.current() ? {
       aroundOperation: async (tool, args, send) => {
@@ -123,6 +133,8 @@ export function createConnectors({ exec = false, files = false, cards, secureDes
   const computer = new Map([tool('computer', 'device_desktop')])
   // DivKit cards on this screen (cards.js), run by the runtime itself rather than a driver tool.
   if (cards) computer.set('show_card', { name: 'show_card', description: SHOW_CARD.description, inputSchema: SHOW_CARD.inputSchema, own: args => cards.call(args.args, args.options) })
+  // A short note beside a window, and an arrow at what it is about (notes.js): link_note.
+  if (notes) computer.set('note', { name: 'note', ...LINK_NOTE, own: args => notes.call(args.args, { ...args.options, op: coordinator?.current() }) })
   const command = tool('command', 'device_exec'), file = tool('files', 'device_files')
   /** Terminal and files: the owner's switches add them for the account; an assistance gets them when it was granted them. */
   const optional = new Map([command, file])
