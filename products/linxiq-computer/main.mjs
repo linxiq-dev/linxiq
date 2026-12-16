@@ -3693,7 +3693,7 @@ async function jevCommand() {
 
 // ── An Agent's companies (company-tool.js, online.js) ──────────────────────────────────────────────────────────────────
 
-const LETTERS = { checkMailKey, companyMailKey, openLetter, proveMailKey, sealLetter }
+const LETTERS = remoteCrypto
 /** Over a controller of this process alone; opened when it is first needed, and anew when its sign-in had to be renewed. */
 function ownCompanies(options = {}) {
   let link
