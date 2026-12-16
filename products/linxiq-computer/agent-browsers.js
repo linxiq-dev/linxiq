@@ -269,7 +269,8 @@ export class AgentBrowsers {
 
   /**
    * Start it again where it runs without a window and can open none any more: Edge goes on in the background once its last
-   * window is closed, and refuses every new one. Nothing is open in it then; its sign-ins are kept in its folder.
+   * window is closed, and refuses every new one. Nothing is open in it then; its sign-ins are kept in its folder. With a
+   * blank window this time, which keeps it going.
    */
   async revive(which) {
     const profile = this.find(which)
@@ -282,7 +283,7 @@ export class AgentBrowsers {
         if (this.connected(profile.browser)) return false
         this.releaseRelay(profile.id)
         this.log(`browsers: Agent browser ${profile.name} had no window and could open none: started again`)
-        return (await this.start(this.find(profile.id), false)).connected !== false
+        return (await this.start(this.find(profile.id), true)).connected !== false
       })().finally(() => this.reviving.delete(profile.id))
       this.reviving.set(profile.id, pending)
     }
@@ -330,7 +331,14 @@ export class AgentBrowsers {
     }
     this.launch(profile.brand, args)
     this.log(`browsers: Agent browser ${profile.name} started (${profile.brand})`)
-    return { opened: true, connected: await this.waitFor(profile.browser, 30_000), browser: profile.browser }
+    let connected = await this.waitFor(profile.browser, window ? 30_000 : 12_000)
+    if (!connected && !window) {
+      // Without a window some Edge profiles end again at once (Windows 11, Edge 158, 2026-12-17): with a blank one it stays.
+      this.log(`browsers: Agent browser ${profile.name} did not stay without a window: started with one`)
+      this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension, window: true, network, extra }))
+      connected = await this.waitFor(profile.browser, 30_000)
+    }
+    return { opened: true, connected, browser: profile.browser }
   }
 
   /**
