@@ -311,6 +311,12 @@ mod app {
                 } });
                 return emit(json!({ "picture": system::picture(number, file), "id": id }));
             }
+            // Development builds only: what a hand would do in the page, and what stands there.
+            #[cfg(debug_assertions)]
+            if let (Some(code), Some(page)) = (line["script"].as_str(), self.pages.get(&id)) {
+                let _ = page.shown.view().evaluate_script_with_callback(code, move |said| emit(json!({ "script": serde_json::from_str::<Value>(&said).unwrap_or(Value::Null), "id": id })));
+                return;
+            }
             #[cfg(all(debug_assertions, target_os = "macos"))]
             if let (Some(at), Some(Shown::Layer(layer))) = (line["press"].as_array(), self.pages.get(&id).map(|p| &p.shown)) {
                 layer.press(at[0].as_f64().unwrap_or(0.0), at[1].as_f64().unwrap_or(0.0));

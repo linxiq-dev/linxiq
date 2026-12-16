@@ -101,7 +101,8 @@ test('提问在便签上答，答案进了公司；一件事只一张，处理�
   await until('便签', () => d.pages.texts().some(text => text.includes('蓝的还是绿的')))
   const [card] = (await d.ask('card.list', { state: 'open' })).cards
   await d.reminders.notify({ id: card.id, turn: 1, user: 'olive', level: 'normal', kind: 'question', card: card.id, title: card.title, text: '' })
-  assert.equal(d.pages.texts().length, 1); assert.deepEqual(d.pages.note('蓝的还是').buttons, ['蓝的', '绿的', '打开看看'])
+  assert.equal(d.pages.texts().length, 1); assert.equal(d.pages.texts()[0].split('蓝的还是').length, 2, 'the question stands there once')
+  assert.deepEqual(d.pages.note('蓝的还是').buttons, ['蓝的', '绿的', '打开看看'])
   d.pages.press('蓝的还是', { button: '绿的' })
   const comments = await until('回答', async () => { const { comments } = await d.ask('task.get', { task: task.id }); return comments.some(one => /答：绿的/.test(one.text)) && comments })
   assert.equal(comments.filter(one => one.kind === 'answer').length, 1)

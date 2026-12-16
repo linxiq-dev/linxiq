@@ -13,6 +13,7 @@
  *   session     one program of the Agent: a new one takes an idle one's place; that of one at work only when the person said so
  *   holds       the runs that program has taken up: what it does not have and should, it gets again
  *   listening   somebody waits there for work now, not only the program
+ *   seize       a run this program has: another conversation beside it is to have the task instead, if the person says so
  *
  * Nothing is kept for an Agent here: what it was not given yet is in the company's own file, which asks again. On disk is who
  * was there, so that after a restart the company hears who did not come back.
@@ -20,7 +21,7 @@
 import { readFileSync } from 'node:fs'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 
-export const TIMES = { wait: 25_000, again: 5_000, give: 20_000, away: 60_000, silent: 15_000, look: 5_000, mayTakeOver: 10 * 60_000 }
+export const TIMES = { wait: 25_000, again: 5_000, give: 20_000, away: 60_000, silent: 15_000, back: 30_000, look: 5_000, mayTakeOver: 10 * 60_000 }
 const failure = (code, message) => Object.assign(new Error(message), { code })
 const SESSION = /^[\w-]{8,64}$/
 /** What an Agent's side may say of a run; the rest is the company's and its host's. */
@@ -34,16 +35,18 @@ const SAYS = { accepted: ['note'], alive: ['note', 'steps'], ended: ['reply', 's
  */
 export function createOnline({ file, report, presence, look, knows, confirm, company = () => '', log = () => {}, now = Date.now, times: given = {} }) {
   const times = { ...TIMES, ...given }, all = new Map()
+  const began = now()
   let closed = false, sweeper
   const entryOf = identity => {
-    if (!all.has(identity)) all.set(identity, { identity, session: null, replaced: [], items: new Map(), runs: new Map(), waiting: null, lastAt: 0, there: undefined, mayTakeOver: 0 })
+    if (!all.has(identity)) all.set(identity, { identity, session: null, replaced: [], items: new Map(), runs: new Map(), waiting: null, lastAt: 0, heardAt: 0, there: undefined, mayTakeOver: 0 })
     return all.get(identity)
   }
-  try { for (const one of JSON.parse(readFileSync(file, 'utf8')).members) Object.assign(entryOf(one.identity), { session: one.session, replaced: one.replaced }) } catch { /* none yet */ }
+  try { for (const one of JSON.parse(readFileSync(file, 'utf8')).members) Object.assign(entryOf(one.identity), { session: one.session, replaced: one.replaced, lastAt: now() }) } catch { /* none yet */ }
   const save = () => { try { writeFileAtomic(file, JSON.stringify({ members: [...all.values()].map(({ identity, session, replaced }) => ({ identity, session, replaced })) })) } catch (error) { log(`online: not saved (${error.message})`) } }
 
   const say = (entry, state) => { if (entry.there === state) return; entry.there = state; presence({ identity: entry.identity, state, since: now() }) }
-  const alive = entry => Boolean(entry.waiting) || now() - entry.lastAt < times.silent
+  /** The program that has the place: here a moment ago, or, right after this linxiq started, perhaps about to come back. */
+  const alive = entry => Boolean(entry.waiting) || now() - entry.heardAt < times.silent || !entry.heardAt && now() - began < times.back
 
   /** The run this member has now, as the company sees it, or null. */
   async function current(identity) {
@@ -62,7 +65,8 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
   /** Another program of this Agent than before. */
   async function change(entry, { session, holds = [], takeOver }) {
     const had = await current(entry.identity).catch(error => { log(`online: ${error.message}`); return null })
-    if (had && entry.session && alive(entry)) {
+    // Who has the task's text and key is the one at work, in a program that was started again.
+    if (had?.startedAt && entry.session && alive(entry) && !holds.includes(had.id)) {
       const task = `${had.task}`
       if (!(takeOver && now() < entry.mayTakeOver)) {
         if (takeOver) askPerson(entry, had)
@@ -74,6 +78,7 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
       const order = entry.runs.get(had.id)
       if (order) entry.items.set(`run:${had.id}`, { item: itemOf(order, true), handedAt: 0, settle: () => {} })
       else if (had.startedAt) await anew(entry, had.id, '它换了一台机器，原来那一次的内容没有了')
+      else { await report({ run: had.id, update: { n: now(), state: 'away', why: '没送到就断了' } }); entry.there = undefined }
     }
     if (entry.session && entry.session !== session) entry.replaced = [...entry.replaced, entry.session].slice(-20)
     entry.session = session; save()
@@ -111,15 +116,23 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
     return job.promise
   }
 
-  async function online(caller, { session, done = [], waitMs = 0, holds, listening, takeOver = false }, signal) {
+  async function online(caller, { session, done = [], waitMs = 0, holds, listening, takeOver = false, seize }, signal) {
     if (!caller?.identity || !caller.agent) throw failure('NOT_ALLOWED', '只有 Agent 能上线等活')
     if (typeof session !== 'string' || !SESSION.test(session) || !Array.isArray(done) || holds !== undefined && !Array.isArray(holds)) throw failure('INVALID', '写法不对')
     const entry = entryOf(caller.identity)
     if (entry.replaced.includes(session)) return { items: [], replaced: true }
     // One after the other: two that come at once would both find the place free.
     if (entry.session !== session) await (entry.changing = (entry.changing ?? Promise.resolve()).catch(() => {}).then(() => entry.session !== session && change(entry, { session, holds, takeOver })))
+    if (seize !== undefined) {
+      const had = await current(entry.identity)
+      if (had?.id !== seize) return { items: [], seized: true }
+      if (now() >= entry.mayTakeOver) { askPerson(entry, had); throw failure('BUSY_ELSEWHERE', `${had.name} 的另一个对话正在做 ${had.task}。已经请本人点头，同意以后就接过来`) }
+      entry.mayTakeOver = 0
+      await anew(entry, had.id, '本人让另一个对话接管了')
+      return { items: [], seized: true }
+    }
     entry.waiting?.()
-    entry.lastAt = now()
+    entry.lastAt = entry.heardAt = now()
     // Nobody took what came before; now there is somebody: the company need not wait until its next try.
     if (listening && !entry.listening) entry.there = undefined
     entry.listening = listening === true
@@ -130,7 +143,8 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
       entry.items.delete(id); job.settle({ ok: answer.ok !== false, why: answer.why })
     }
     for (const until = now() + Math.min(Math.max(Number(waitMs) || 0, 0), times.wait); ;) {
-      if (signal?.aborted || closed) return { items: [] }
+      if (closed) throw failure('OFFLINE', '公司正在关')
+      if (signal?.aborted) return { items: [] }
       const items = due(entry)
       if (items.length || now() >= until) return { items }
       const soon = Math.min(until, ...[...entry.items.values()].map(job => job.handedAt + times.again))
@@ -139,7 +153,7 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
         const timer = setTimeout(over, Math.max(5, soon - now()))
         signal?.addEventListener('abort', over, { once: true }); entry.waiting = over
       })
-      entry.lastAt = now()
+      entry.lastAt = entry.heardAt = now()
       if (entry.replaced.includes(session)) return { items: [], replaced: true }
       // A newer request of the same program: that one gets what comes.
       if (entry.waiting) return { items: [] }
@@ -158,13 +172,13 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
       if (entry && (answer?.stale || update.state === 'ended')) entry.runs.delete(run)
       return answer
     },
+    /** An Agent at work that uses its tools is there, also without a program that waits. */
+    seen(caller) { const entry = all.get(caller?.identity); if (entry && entry.there === 'online') entry.lastAt = now() },
     /** Its person says that the next program may take the place of the one at work. */
     allowTakeOver(identity) { entryOf(identity).mayTakeOver = now() + times.mayTakeOver },
 
     start() {
-      // Those who were there before have a minute to come back.
-      const from = now()
-      for (const entry of all.values()) entry.lastAt = Math.max(entry.lastAt, from)
+      // Those who were there before have had a minute to come back by the time the first is called away.
       sweeper = setInterval(() => { for (const entry of all.values()) if (entry.there !== 'offline' && !entry.waiting && now() - entry.lastAt >= times.away) { entry.listening = false; say(entry, 'offline') } }, times.look)
       sweeper.unref?.()
     },

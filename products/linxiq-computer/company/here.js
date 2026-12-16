@@ -24,6 +24,9 @@ const WATCH_MS = 25_000
 const KEPT = 300
 /** What the Server says when a company is no longer this computer's. */
 const GONE = { COMPANY_MOVED: '公司搬到别处去了，这台电脑上的是旧的', COMPANY_ELSEWHERE: '公司不放在这台电脑上了', COMPANY_NOT_FOUND: '公司已经删掉了' }
+/** Where the text a person signs is made. */
+const NAMING = /^(?:member\.|card\.answer)/
+const NAMES_MS = 30_000
 /** The company could not be asked at all: the letter stays and is handed in later. */
 const LATER = ['OFFLINE', 'CLOSED', 'AWAY', 'BROKEN']
 const sleep = (ms, signal) => new Promise(resolve => { const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve() }, timer = setTimeout(done, ms); timer.unref?.(); if (signal?.aborted) done(); else signal?.addEventListener('abort', done) })
@@ -33,13 +36,13 @@ const sleep = (ms, signal) => new Promise(resolve => { const done = () => { clea
  *   server: (method: string, path: string, body?: object, options?: object) => Promise<any>,
  *   self: () => Promise<{ endpoint: string, privateKey: string }>,
  *   letters: { companyMailKey, proveMailKey, openLetter }, knownKey?: (endpoint: string) => string | undefined, refusal?: (device: { deviceId: string, identityKey: string }) => Promise<{ code: string, message: string } | undefined>,
- *   hostOf: (company: object) => { host: object, begin?: () => unknown, close?: () => unknown, online?: Function, run?: Function, seen?: (caller: object) => void },
+ *   hostOf: (company: object) => { host: object, begin?: () => unknown, close?: () => unknown, online?: Function, run?: Function, seen?: (caller: object) => void, allowTakeOver?: (identity: string) => void, names?: () => Promise<Record<string, string>> },
  *   webLetter?: (company: string, item: object, body: object) => Promise<{ action: string, params: object }>,
  *   log?: (line: string) => void, onChange?: (company: string, kinds: string[]) => void, program?: string, pause?: number }} options
  *   folder: of the account signed in now; server: a request with this computer's sign-in, errors carry the Server's code;
  *   knownKey, refusal: the key a device had when it came before, and why one may not come at all (vault-devices.js);
  *   hostOf: what the company does things through (host.js), for one company; online, run, seen: for Agents that wait by
- *   themselves (online.js)
+ *   themselves (online.js); names: the account's computers, id → name
  */
 export function createCompaniesHere({ folder, keys, server, self, letters, webLetter, knownKey = () => undefined, refusal = async () => undefined, hostOf, log = () => {}, onChange = () => {}, program, pause = 5_000 }) {
   /** id → the company as it stands here */
@@ -214,10 +217,20 @@ export function createCompaniesHere({ folder, keys, server, self, letters, webLe
     return one
   }
   const here = one => { if (one.state !== 'open') throw companyError('OFFLINE', one.problem?.message ?? '公司正在开张，马上就好') }
+  /** The computers by their names, for what a person is about to read and sign. */
+  async function name(one) {
+    const { pid } = one.service
+    if (!one.parts.names || one.named?.pid === pid && Date.now() - one.named.at < NAMES_MS) return
+    const names = await one.parts.names().catch(error => { log(`公司 ${one.id}：电脑的名字没拿到（${error.message}）`) })
+    if (!names) return
+    await one.service.handle({ actor: { kind: 'host' }, action: 'names', params: { names } })
+    one.named = { pid, at: Date.now() }
+  }
   async function request(one, { id, action, params = {}, approval, run, as }, caller) {
     here(one)
     const actor = actorOf(one, { run, as }, caller)
     if (caller.agent) one.parts.seen?.(caller)
+    if (NAMING.test(action)) await name(one)
     try { return await one.service.handle({ actor, action, params, ...(id ? { id } : {}), ...(approval ? { approval } : {}) }) }
     catch (error) { if (error.code === 'CLOSED' && one.state !== 'open') throw companyError('OFFLINE', '公司程序停了'); throw error }
   }
@@ -251,6 +264,15 @@ export function createCompaniesHere({ folder, keys, server, self, letters, webLe
           here(one)
           if (!one.parts[op]) throw companyError('INVALID', '这台电脑上的灵栖还不能让 Agent 上线等活，请更新灵栖')
           return one.parts[op](caller, params, signal)
+        // Somebody's Agent is to go on in another program of it, although the first one is at work (online.js).
+        case 'takeOver': {
+          here(one)
+          const [{ me }, { members }] = await Promise.all(['company.get', 'members.list'].map(action => request(one, { action }, caller))), member = members.find(other => other.id === params.member)
+          if (member?.reach?.by !== 'online') throw companyError('NOT_FOUND', '没有这个自己上线的 Agent')
+          if (!caller.person || !['owner', 'admin'].includes(me.access) && member.keeper !== me.member) throw companyError('NOT_ALLOWED', '只有负责它的人和管理员能点接管')
+          one.parts.allowTakeOver(member.reach.identity)
+          return {}
+        }
         default: throw companyError('INVALID', `不认识 ${String(op).slice(0, 40)}`)
       }
     },
