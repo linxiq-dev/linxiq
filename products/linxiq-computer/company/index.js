@@ -1,25 +1,28 @@
 /**
- * linxiq's AI companies on this computer, put together (docs/ai-team/design.md 5, 8): those that live here (here.js), the
- * way to all of the account's (where.js), their window (window.js), notes (reminders.js), the person's signature (sign.js)
- * and keys (keys.js). main.mjs hands in what linxiq has and passes on:
+ * linxiq's AI companies on this computer, put together (docs/ai-team/design.md 5, 8): those that live here (here.js), their
+ * backups and moves (backup.js), the way to all of the account's (where.js), their window (window.js), notes (reminders.js),
+ * the person's signature (sign.js) and keys (keys.js). main.mjs hands in what linxiq has and passes on:
  *
  *   device(params, caller, signal)   the device method link.company. caller: { user, name, identity, agent, person, endpoint,
  *                                    key }, as the Server and the connection say, never as the request does
  *   show(to?)                        the window, from the tray; with no company yet it begins with opening one
  *   sync()                           after linxiq signed in, connected or signed out
+ *   command(params, means)           `linxiq company`, from the control pipe (backup.js)
  *   hosted(count)                    the Server's word in how many hosted companies the person is (notices.js)
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { serverPort } from '../../../core/sdk/company-backup/files.js'
+import { createKeeping } from './backup.js'
 import { createEmployees } from './employees.js'
 import { createCompaniesHere } from './here.js'
 import { createHost } from './host.js'
 import { createHostedWork } from './hosted.js'
-import { accountFolder, createCompanyKeys, newCompanyKey, openLabel, sealLabel } from './keys.js'
+import { accountFolder, createCompanyKeys, newCompanyKey } from './keys.js'
 import { createOnline } from './online.js'
-import { createOutbox } from './outbox.js'
+import { createOutbox, UNREACHED } from './outbox.js'
 import { createCompanyNotes, createReminders, HERE_MS } from './reminders.js'
 import { companyError, inTime } from './service.js'
 import { createSigner, verifyApproval } from './sign.js'
@@ -36,7 +39,10 @@ const ASK_MS = 8_000
 /** How long the account's list of computers is waited for: it comes from the Server, which may not answer. */
 const LIST_MS = 4_000
 /** What a company's computer asks for it where its person may be; with the rest, what linxiq answers without the company. */
-const HOLDER = new Set(['here', 'note', 'unnote']), LOCAL = new Set([...HOLDER, 'open', 'drop', 'list'])
+const HOLDER = new Set(['here', 'note', 'unnote'])
+/** What its owner's window asks of the computer it lives on; what their other computers ask about copies and moves, window or not. */
+const WINDOW = new Set(['open', 'drop', 'home.backup', 'home.keepOn', 'home.confirm']), OWN = new Set(['copy', 'look', 'how', 'take'])
+const LOCAL = new Set([...HOLDER, ...WINDOW, ...OWN, 'list'])
 
 /** The pages, beside the runtime as it is shipped; in a checkout, where the SDK keeps them. */
 export function pagesFile() {
@@ -52,19 +58,19 @@ export function pagesFile() {
  *     knows(endpoint: string): string | undefined, post(path: string, body: object): Promise<any> }>,
  *   keeper: object, vault: () => object, prepare?: (folder: string) => Promise<void>, letters: object,
  *   pages?: object, notes?: object, agents: (device: string, params: object, signal?: AbortSignal) => Promise<any>,
- *   confirm?: (step: { title: string, details: string[] }) => Promise<any>, keeping?: object, openVault: () => unknown, openUrl: (url: string) => void, reveal?: (path: string) => Promise<any>,
- *   log?: (line: string) => void, program?: string }} options
- *   account: signed in now; request: to the Server with this computer's own sign-in; host: this computer as the Server knows it;
+ *   confirm?: (step: { title: string, details: string[] }) => Promise<any>, notify?: (title: string, text: string) => void, openVault: () => unknown, openUrl: (url: string) => void, reveal?: (path: string) => Promise<any>,
+ *   log?: (line: string) => void, program?: string, pause?: number, times?: object }} options
+ *   account: signed in now; request: to the Server with this computer's own sign-in (webRequest of files.js); host: this computer as the Server knows it;
  *   hostKnows, knows: the pinned key of a device that came here, of a computer reached from here; link: the controller side;
- *   agents: one request to the Agents on a computer of the account; keeping: copies and moving (backup.js)
+ *   agents: one request to the Agents on a computer of the account; notify: the system's notification, for what the person has to know
  */
-export function createCompanies({ home, account, name, request, host, hostKnows, refusal, link, keeper, vault, prepare, letters, pages, notes, agents, confirm, keeping = {}, openVault, openUrl, reveal, log = () => {}, program, pause }) {
+export function createCompanies({ home, account, name, request, host, hostKnows, refusal, link, keeper, vault, prepare, letters, pages, notes, agents, confirm, notify, openVault, openUrl, reveal, log = () => {}, program, pause, times }) {
   const root = join(home, 'companies')
   let prepared
   /** The folder of the companies, nobody's but linxiq's; made before the first thing is written into it. */
   const ready = () => prepared ??= Promise.resolve(prepare?.(root)).catch(error => { prepared = undefined; throw error })
   const folder = () => { const who = account(); return who && join(root, accountFolder(who.server, who.account)) }
-  const keys = createCompanyKeys({ keeper, vault })
+  const keys = createCompanyKeys({ folder, keeper, vault, vaultVersion: async () => (await request('GET', '/api/v1/device/vault')).keyVersion }), server = serverPort(request)
 
   // --- This computer, as the Server knows it -------------------------------------------------------------------------------
 
@@ -95,14 +101,17 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
 
   // --- The companies here ----------------------------------------------------------------------------------------------------
 
-  const here = createCompaniesHere({ folder, keys, server: request, self: async () => host() ?? (() => { throw companyError('OFFLINE', '灵栖还在连接') })(), letters, knownKey: hostKnows, refusal, hostOf, log, program, pause,
+  const here = createCompaniesHere({ folder, keys, request, server, letters, knownKey: hostKnows, refusal, hostOf, log, program, pause, times,
+    self: async () => { const { endpoint, privateKey } = host() ?? (() => { throw companyError('OFFLINE', '灵栖还在连接') })(); return { device: (await me()).identity, endpoint, privateKey } },
+    peers: one => keeping.peers(one), signer: async () => ({ user: (await me()).user, ...await signing().signer() }), dropped: one => keeping.dropped(one), onState: id => { where.stale(); keeping.heard(id) },
     webLetter: (company, item, body) => web.letter(company, item, body), onChange: (company, kinds) => { if (!kinds.length || kinds.some(kind => kind === 'signers' || kind === 'members')) void web.changed(company).catch(error => log(`网页：${error.message}`)) } })
   // Pages in browsers, over the Server: their person is known by their passkey alone, and gets no further than a window here.
   const web = createWebPeers({ crypto: letters, identity: host, origin: () => { const at = account()?.server; return at && new URL(at).origin }, log,
-    mailKey: async company => { const one = here.running(company); return one && one.state !== 'gone' ? letters.companyMailKey(await one.key()) : undefined },
+    mailKey: async company => here.runs(company) ? letters.companyMailKey((await keys.list(company))[0]) : undefined,
     call: (params, caller, signal) => here.call(params, caller, signal),
     // Computers and Agents of this account are nobody else's business in a company of several people.
     home: async (op, args, caller) => { if (caller.user !== (await me()).user) throw companyError('ELSEWHERE', '这一步要公司老板在灵栖里做'); return homeCalls[op.slice(5)](args) } })
+  const keeping = createKeeping({ home, folder, here, keys, server, isHere, computers, name, notify, log, ask: (device, params) => rpc(device, params, 60_000), open: plan => begin(plan) })
   function hostOf(company) {
     const report = ({ run, update }) => company.tell('run.update', { run, ...update }), presence = given => { void company.tell('presence', given).catch(error => log(`在不在线没有记上：${error.message}`)) }
     // Under the names this computer had before, too: what a member's `reach` says was signed, and stays as it is.
@@ -138,8 +147,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     }
     return box
   }
-  const nameByKey = async (id, label) => { const kept = await keys.load(id); return kept && [kept.key, ...kept.before].map(key => openLabel(key, id, label)).find(Boolean) }
-  const where = createWhere({ file: () => { const at = folder(); return at && join(at, 'known.json') }, here, server: request, me, isHere, outbox, log, nameOf: nameByKey, connect: async device => (await link()).connect(device), drop: device => void link().then(one => one.drop?.(device), () => {}),
+  const where = createWhere({ file: () => { const at = folder(); return at && join(at, 'known.json') }, here, server: request, me, isHere, outbox, log, nameOf: keys.label, connect: async device => (await link()).connect(device), drop: device => void link().then(one => one.drop?.(device), () => {}),
     online: async device => (await computers()).find(one => one.id === device)?.online })
 
   // --- The person: their signature, the window, notes -------------------------------------------------------------------------
@@ -148,7 +156,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   const signing = () => {
     const at = folder()
     if (!at) throw companyError('OFFLINE', '灵栖还没登录')
-    if (signerOf !== at) { signerOf = at; signer = createSigner({ file: join(at, 'signer.json'), seal: keys.seal, unseal: keys.unseal, label: name }) }
+    if (signerOf !== at) { signerOf = at; signer = createSigner({ file: join(at, 'signer.json'), seal: async bytes => { await keeper.prepare?.(at); return keeper.keep(bytes) }, unseal: kept => keeper.take(kept), label: name }) }
     return signer
   }
   const sign = async (company, look) => signing().sign({ ...look, company }, (await where.request(company, { action: 'company.get' })).signers ?? [])
@@ -161,50 +169,74 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   }
   /** The person's vault takes the company's key; where it cannot, they are led to it. */
   async function needVault() {
-    const state = await keys.vault().catch(error => { throw companyError('OFFLINE', `没问到保险箱开没开：${error.message}`) })
+    const state = await keys.state().catch(error => { throw companyError('OFFLINE', `没问到保险箱开没开：${error.message}`) })
     if (!state.ready) { void Promise.resolve().then(openVault).catch(error => log(`保险箱页没打开：${error.message}`)); throw companyError('VAULT_LOCKED', state.enabled ? '先在这台电脑上打开保险箱，公司的钥匙要存一把进去' : '先开通保险箱，公司的钥匙要存一把进去') }
   }
-  async function begin({ name: called, goal, place }) {
+  async function begin({ name: called, goal, place, owner }) {
     const own = await me(), id = randomUUID(), zone = Intl.DateTimeFormat().resolvedOptions().timeZone, about = { name: called, ...(goal ? { goal } : {}), zone, signer: await signing().signer() }
     if (place.hosted) {
       await request('POST', '/api/v1/companies', { id, place: { hosted: true }, label: called })
       try { await where.list({ fresh: true }); await where.send(id, 'request', { id: `create:${id}`, action: 'company.create', params: about }) } catch (error) { await request('DELETE', `/api/v1/companies/${id}`).catch(() => {}); throw error }
     } else {
       await needVault()
-      const key = newCompanyKey(), open = { op: 'open', company: id, key: key.toString('base64url'), ...about, owner: own.name.slice(0, 40) }
+      const key = newCompanyKey(), open = { op: 'open', company: id, key: key.toString('base64url'), ...about, owner: owner ?? own.name.slice(0, 40) }
       // Into the vault before anything is written with it: from then on it can be got back.
-      await keys.save(id, { key, name: called })
-      try {
-        await request('POST', '/api/v1/companies', { id, place: { device: place.device }, label: sealLabel(key, id, called) })
-        if (isHere(place)) await device(open, own); else await rpc(place.device, open, 60_000)
-      } catch (error) {
-        // It may be open there all the same, and only the answer lost: its key stays as long as the Server has it.
-        await request('DELETE', `/api/v1/companies/${id}`).then(() => keys.forget(id)).catch(() => {})
+      await keys.give(id, key)
+      try { if (isHere(place)) await device(open, own); else await rpc(place.device, open, 60_000) } catch (error) {
+        // With no answer it may be open there all the same, or will be: its key stays.
+        if (!UNREACHED.includes(error.code) && !/TIMEOUT|CONNECTION_LOST/.test(error.code)) await keys.erase(id).catch(() => {})
         throw error.code === 'METHOD_NOT_FOUND' ? companyError('ELSEWHERE', '那台电脑上的灵栖太旧，先更新它') : error
       }
     }
     return (await places()).items.find(one => one.id === id)
   }
-  const elsewhere = what => async () => { throw companyError('ELSEWHERE', `这台电脑上的灵栖还不能${what}`) }
+  /** One thing about a company's copies, at the computer it lives on. */
+  const atHome = async (one, op, args = {}, signal) => isHere(one.place) ? device({ op, company: one.id, ...args }, await me()) : where.send(one.id, op, args, signal, 60_000)
+  /** Where it was before its last move, while what is left there waits for the person's word. */
+  const old = ({ left, settled }) => left && !(settled >= left.epoch) ? { old: left.place.hosted ? '灵栖托管' : left.name ?? '原来那台电脑' } : {}
+  const about = async id => { await where.list({ fresh: true }); return where.get(id) }
   let led = false
   const homeCalls = {
     companies: places, computers: async () => (await computers()).map(({ platform, ...one }) => ({ here: false, ...one, system: { darwin: 'macOS', win32: 'Windows', linux: 'Linux' }[platform] ?? platform })),
     candidates,
     async vault() {
-      const { ready } = await keys.vault()
+      const { ready } = await keys.state()
       // Led there once; after that they say themselves that they have been.
       if (!ready && !led) { led = true; void Promise.resolve().then(openVault).catch(error => log(`保险箱页没打开：${error.message}`)) }
       return { ready }
     },
     open: ({ plan }) => begin(plan),
-    backup: async ({ company }, signal) => (await where.get(company)).place.hosted ? where.send(company, 'home.backup', {}, signal) : (keeping.backup ?? elsewhere('备份公司'))(company), move: args => (keeping.move ?? elsewhere('搬公司'))(args), moving: args => (keeping.moving ?? elsewhere('搬公司'))(args), dropOld: ({ company }) => (keeping.dropOld ?? elsewhere('搬公司'))(company),
+    /**
+     * How its backup stands, from where the company is; away: that cannot be asked now; rescue: it can be brought back here from
+     * the copies; stray: changes this computer has and no other place.
+     */
+    async backup({ company }, signal) {
+      const one = await about(company), stray = isHere(one.place) ? undefined : here.homes().find(({ id }) => id === company)?.home.status().stray
+      const got = await atHome(one, 'home.backup', {}, signal).catch(error => { if (error.code !== 'OFFLINE' || one.place.hosted) throw error; return { copies: [], behind: 0, away: error.message, ...(one.mine ? { rescue: true } : {}) } })
+      return { ...got, ...(stray ? { stray } : {}), ...(one.mine ? old(one) : {}) }
+    },
+    /** Copies also on another computer, or (null) only at the Server. */
+    keepOn: async ({ company, device: to = null }) => atHome(await about(company), 'home.keepOn', { device: to }),
+    restore: ({ company, password }) => keeping.beginRestore(company, password),
+    move: ({ company, to, password }) => keeping.beginMove(company, to, password),
+    moving: (args, signal) => keeping.moving(args, signal),
+    /** The person has looked: what it left behind may go, also what this computer has and no other place. */
+    async dropOld({ company }) {
+      const one = await about(company), here_ = here.homes().find(({ id }) => id === company)?.home.status().state
+      if (!one.place.hosted) await atHome(one, 'home.confirm')
+      else if (here_ !== 'gone') throw companyError('ELSEWHERE', `原来那份在${one.left?.name ? ` ${one.left.name} ` : '原来那台电脑'}上，到那台电脑的灵栖里点`)
+      if (here_ === 'gone') await keeping.confirm(company)
+    },
     async close({ company }) {
       const one = await where.get(company)
       if (!one.mine) throw companyError('NOT_ALLOWED', '只有老板本人能删')
-      if (one.place.device) await (isHere(one.place) ? device({ op: 'drop', company }, await me()) : rpc(one.place.device, { op: 'drop', company }, 30_000).catch(error => { throw companyError('OFFLINE', `${one.place.name ?? '放公司的电脑'} 连不上，等它在线再删，免得留一份在那里（${error.message}）`) }))
+      if (one.place.device && (!isHere(one.place) || here.homes().some(({ id }) => id === company))) await (isHere(one.place) ? device({ op: 'drop', company }, await me()) : rpc(one.place.device, { op: 'drop', company }, 30_000).catch(error => { throw companyError('OFFLINE', `${one.place.name ?? '放公司的电脑'} 连不上，等它在线再删，免得留一份在那里（${error.message}）`) }))
       await request('DELETE', `/api/v1/companies/${company}`)
-      await keeping.forget?.(company)
-      if (one.place.device) await keys.forget(company).catch(error => log(`保险箱里的公司钥匙没清掉：${error.message}`))
+      // What it left behind when it moved: on the computer before, where that can be told now; here; and what is kept here for its computer.
+      const before = one.left?.place
+      if (before?.device && !isHere(before)) await rpc(before.device, { op: 'drop', company }, ASK_MS).catch(error => log(`${one.left.name ?? '原来那台电脑'} 上留着的那份没删掉：${error.message}`))
+      await here.drop(company, await me()); await keeping.dropped({ id: company, copies: [] })
+      if (one.place.device) await keys.erase(company).catch(error => log(`保险箱里的公司钥匙没清掉：${error.message}`))
       await where.list({ fresh: true })
     },
     async invite({ company, email }) { const { link: url, emailed } = await request('POST', `/api/v1/companies/${company}/invites`, { email }); return { link: url, emailed } },
@@ -266,6 +298,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     if (op === 'list') return { companies: here.list(caller) }
     const own = await me()
     if (caller.agent || caller.user !== own.user) throw companyError('NOT_ALLOWED', '这件事要本人来做')
+    if (OWN.has(op)) return keeping.fromComputer(params)
     if (HOLDER.has(op)) {
       // Only the computer the company lives on speaks for it, also one that has no window of its own (a rented one).
       const { place } = await where.get(company)
@@ -279,14 +312,18 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
         const key = Buffer.from(String(params.key), 'base64url')
         if (key.length !== 32) throw companyError('INVALID', '公司的钥匙不对')
         const { name: called, goal, zone, signer: first, owner } = params
-        return here.begin({ id: company, key, name: called, create: { id: company, name: called, ...(goal ? { goal } : {}), ...(zone ? { zone } : {}), owner: { user: caller.user, name: String(owner ?? caller.name ?? '老板').slice(0, 40) }, signer: first } })
+        return here.begin({ id: company, key, create: { name: called, ...(goal ? { goal } : {}), ...(zone ? { zone } : {}), owner: { user: caller.user, name: String(owner ?? caller.name ?? '老板').slice(0, 40) }, signer: first } })
       }
       case 'drop': return here.drop(company, caller)
+      case 'home.backup': return keeping.backup(company)
+      case 'home.keepOn': return keeping.keepOn(company, params.device)
+      case 'home.confirm': await keeping.confirm(company); return {}
     }
   }
 
   return {
-    device, show, where, here, keys, hosted,
+    device, show, where, here, hosted,
+    command: (params, means) => keeping.command(params, { ...means, account: account()?.account.split('@')[0].slice(0, 40) }),
     /** A page that has come for a company here (the SDK's companyPages). */
     page: channel => web.open(channel),
     async sync() {

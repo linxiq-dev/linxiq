@@ -68,17 +68,27 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
   }
 
   /** One operation of link.company, at the company itself. Throws UNREACHED codes when it did not get there. */
-  async function send(id, op, params, signal, timeoutMs = REQUEST_MS) {
+  async function send(id, op, params, signal, timeoutMs) {
+    const before = here.runs(id) ? undefined : (await get(id)).epoch
+    try { return await sendOnce(id, op, params, signal, timeoutMs) } catch (error) {
+      // It has moved since the list was read: nothing was done there, and where it is now it is asked the same.
+      if (!error.details?.moved || signal?.aborted) throw error
+      const now = await list({ fresh: true }).then(() => get(id))
+      if (now.epoch === before) throw error
+      return sendOnce(id, op, params, signal, timeoutMs)
+    }
+  }
+  async function sendOnce(id, op, params, signal, timeoutMs = REQUEST_MS) {
     // Open here, the Server has said so; no need to ask it again.
     const one = here.runs(id) ? undefined : await get(id)
     if (!one || isHere(one.place)) {
-      if (!here.has(id)) throw companyError('OFFLINE', '公司应该在这台电脑上，可是没找到它的文件')
+      if (!here.has(id)) throw companyError('OFFLINE', '公司登记在这台电脑上，可是没找到它的文件')
       return inTime(here.call({ op, company: id, as: 'window', ...params }, await me(), signal), timeoutMs, companyError('OFFLINE', '公司程序没有回音，正在重启它'))
     }
     if (one.place.hosted) {
       try { return (await server('POST', `/api/v1/companies/${id}/call`, { op, as: 'window', ...params }, { signal, timeoutMs })).result } catch (error) {
         if (signal?.aborted || ANSWERS.has(error.code)) throw error
-        if (error.code === 'COMPANY_ELSEWHERE' || error.code === 'COMPANY_NOT_FOUND') { at = 0; throw companyError('OFFLINE', '公司刚搬了地方，正在重新找') }
+        if (error.code === 'COMPANY_ELSEWHERE' || error.code === 'COMPANY_NOT_FOUND') { at = 0; throw companyError('OFFLINE', '公司刚搬了地方，正在重新找', { moved: true }) }
         throw companyError('OFFLINE', '连不上托管的公司，过一会儿再试')
       }
     }
@@ -96,7 +106,7 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
 
   return {
     list, get, send, /** Whether companies are hosted there, and where that is: { region? } or undefined. */
-    hosting: () => hosting, count: () => known?.length,
+    hosting: () => hosting, count: () => known?.length, /** One may have gone elsewhere: asked anew with the next look. */ stale() { at = 0 },
     forget() { known = asking = undefined; at = 0; turn++; names.clear() },
     /** One action. Under a number of its own where none is given: however often it is sent, it is done once. */
     async request(id, { id: number = randomUUID(), action, params = {}, approval, run }, signal) {

@@ -6,82 +6,15 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { chmodSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import { build } from 'esbuild'
 import { createOutbox } from '../products/linxiq-computer/company/outbox.js'
-import { createCompanies } from '../products/linxiq-computer/company/index.js'
 import { localKeeper } from '../products/linxiq-computer/vault.js'
 import { pause, until } from './company-bench.mjs'
+import { USER, cloud, crypto, opened, programOf, stateOf } from './company-cloud.mjs'
 
-const root = fileURLToPath(new URL('..', import.meta.url)), USER = 'u-olive'
-const { text } = (await build({ absWorkingDir: root, entryPoints: ['core/sdk/remote-crypto/src/index.ts'], bundle: true, format: 'esm', platform: 'node', write: false, logLevel: 'silent' })).outputFiles[0]
-const crypto = await import(`data:text/javascript;base64,${Buffer.from(text).toString('base64')}`)
-const { checkMailKey, companyMailKey, openLetter, proveMailKey, sealLetter, generateKeyPair } = crypto, letters = { checkMailKey, companyMailKey, openLetter, proveMailKey, sealLetter }
-const refuse = (code, status = 409) => { throw Object.assign(new Error(code), { code, status }) }
-
-/** The Server, as far as companies go: where they are, their mail, notices. And the person's vault. */
-function cloud(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'lx-here-')), companies = new Map(), all = [], it = { dir, companies, notices: [], vault: new Map(), up: true, open: true, computers: all }
-  t.after(async () => { await Promise.all(all.map(one => one.linxiq?.close())); rmSync(dir, { recursive: true, force: true }) })
-  const view = (id, one) => ({ id, mine: true, owner: USER, epoch: one.epoch, label: one.label, people: one.people, users: [{ user: USER }], mail: one.mail,
-    place: one.place.hosted || !all.some(pc => pc.id === one.place.device) ? { online: false, ...one.place } : { ...one.place, name: one.place.device, endpoint: `${one.place.device}-host`, online: all.find(pc => pc.id === one.place.device)?.on === true, identityKey: all.find(pc => pc.id === one.place.device)?.host.publicKey } })
-  /** One request, by a computer (`who`) with its host's sign-in or its controller's. */
-  it.ask = async (who, from, method, path, body, { signal } = {}) => {
-    if (it.silent) await new Promise((_, reject) => signal?.addEventListener('abort', () => reject(signal.reason)))
-    if (!it.up) throw new TypeError('fetch failed')
-    if (!who.on) throw new Error('this computer is off')
-    const url = new URL(path, 'http://x'), [, , , area, id, what] = url.pathname.split('/'), one = companies.get(id), holds = epoch => { if (!one) refuse('COMPANY_NOT_FOUND', 404); if (epoch < one.epoch) refuse('COMPANY_MOVED'); if (one.place.device !== who.id) refuse('COMPANY_ELSEWHERE', 403) }
-    if (url.pathname === '/api/v1/me/ai-device-control') return { user: USER, identity: who.id, agent: false, person: true }
-    if (url.pathname === '/api/v1/company-notice') { holds(body.epoch); it.notices.push(body); return {} }
-    if (area === 'companies' && !id) { if (method === 'GET') return { hosting: false, items: [...companies].map(([key, value]) => view(key, value)) }; companies.set(body.id, { place: body.place, label: body.label, epoch: 1, people: 0, letters: [], seq: 0 }); return {} }
-    if (area === 'companies' && what === 'open') { holds(body.epoch); Object.assign(one, { mail: body.mail, epoch: Math.max(one.epoch, body.epoch) }); return view(id, one) }
-    if (area === 'companies' && what === 'move') { if (body.epoch !== one.epoch) refuse('COMPANY_MOVED'); Object.assign(one, { epoch: one.epoch + 1, place: body.place, label: body.label, mail: undefined }); if (it.lost) { it.lost = false; throw new TypeError('fetch failed') } return view(id, one) }
-    if (area === 'companies' && method === 'DELETE') { companies.delete(id); return {} }
-    if (area === 'companies' && method === 'PATCH') { holds(body.epoch); one.label = body.label; return {} }
-    if (area === 'companies') return one ? view(id, one) : refuse('COMPANY_NOT_FOUND', 404)
-    if (what === 'ack') { holds(body.epoch); one.letters = one.letters.filter(letter => letter.seq > body.upTo); return {} }
-    if (method === 'POST') { if (!one?.mail) refuse('COMPANY_NOT_OPEN'); one.letters.push({ ...body, seq: ++one.seq, at: 1, from: { user: USER, ...from } }); one.wake?.(); return { seq: one.seq } }
-    holds(Number(url.searchParams.get('epoch')))
-    const after = Number(url.searchParams.get('after')), found = () => one.letters.filter(letter => letter.seq > after)
-    if (!found().length && Number(url.searchParams.get('wait'))) await new Promise(resolve => { const timer = setTimeout(resolve, 300); one.wake = () => { clearTimeout(timer); resolve() }; signal?.addEventListener('abort', one.wake) })
-    if (!who.on) throw new Error('this computer is off')
-    holds(Number(url.searchParams.get('epoch')))
-    return { items: found(), people: one.people }
-  }
-  const shelf = { status: async () => ({ enabled: true, open: it.open }), read: async id => ({ value: it.vault.get(id) }), async update(id, merge) { it.vault.set(id, structuredClone(merge(it.vault.get(id)))) } }
-  /** A computer with linxiq on it. */
-  it.computer = (id, more = {}) => {
-    const keys = () => { const { publicKey, privateKey } = generateKeyPair(); return { publicKey, privateKey } }, name = id, pc = { id, name, on: true, host: keys(), client: keys(), logs: [], led: 0, sent: [], home: join(dir, id), windows: new Map() }
-    const caller = (to, as) => ({ user: USER, name, identity: pc.id, agent: false, person: as === 'window' && !pc.rented, endpoint: `${id}-client`, key: pc.client.publicKey })
-    const pages = { available: () => true, idle: async () => ({ idle: 0, locked: false }), isOpen: key => pc.windows.has(key), async open(spec) { pc.windows.set(spec.id, spec) }, send(key, message) { if (pc.windows.has(key)) pc.sent.push(message) }, close: key => pc.windows.delete(key) }
-    pc.begin = () => { pc.linxiq = createCompanies({ home: pc.home, name: () => id, log: line => pc.logs.push(line), letters, pages, pause: 50, account: () => pc.signedOut ? undefined : { server: 'http://x', account: 'olive@example.test' }, request: (...given) => it.ask(pc, { kind: 'device', window: !pc.rented, device: pc.id, endpoint: `${id}-host`, key: pc.host.publicKey }, ...given),
-      host: () => ({ device: pc.id, endpoint: `${id}-host`, ...pc.host }), hostKnows: endpoint => all.find(one => `${one.id}-client` === endpoint)?.client.publicKey, keeper: localKeeper({ home: pc.home, platform: 'linux' }), vault: () => shelf, agents: async (...asked) => { (pc.asked ??= []).push(asked); return { agents: [{ id: 'demo', name: 'Demo' }], sessions: [] } }, openVault: () => { pc.led++ }, openUrl: url => { pc.opened = url },
-      link: async () => ({ devices: async () => all.filter(one => one !== pc && one.linxiq).map(one => ({ deviceId: one.id, name: one.id, online: one.on })), self: async () => ({ endpoint: `${id}-client`, privateKey: pc.client.privateKey }), knows: endpoint => all.find(one => `${one.id}-host` === endpoint)?.host.publicKey,
-        post: (path, body) => it.ask(pc, { kind: 'device', window: !pc.rented, device: id, endpoint: `${id}-client`, key: pc.client.publicKey }, 'POST', path, body),
-        async connect(to) { const other = all.find(one => one.id === to); if (!other?.on) throw Object.assign(new Error('offline'), { code: 'HOST_OFFLINE' }); return { async rpc(method, params) { if (other.hung) return new Promise(() => {}); if (method === 'link.alive') return {}; if (!other.on) throw Object.assign(new Error('offline'), { code: 'HOST_OFFLINE' }); return structuredClone(await other.linxiq.device(structuredClone(params), caller(to, params.as))) } } } }), ...more }); return pc.linxiq.sync() }
-    pc.stop = async () => { pc.on = false; await pc.linxiq.close() }
-    pc.start = async () => { pc.on = true; await pc.begin() }
-    let n = 0
-    /** As the pages in its window ask. */
-    pc.call = async (op, args = {}) => {
-      if (!pc.windows.has('company')) await pc.linxiq.show()
-      const own = ++n + 1000 * all.indexOf(pc); pc.windows.get('company').heard({ n: own, op, args })
-      const answer = await until(`${op} 有回音`, () => pc.sent.find(one => one.n === own), 20_000)
-      if (answer.error) throw Object.assign(new Error(answer.error.message), answer.error)
-      return answer.result
-    }
-    pc.ask = (company, action, params = {}, rest = {}) => pc.call('request', { company, action, params, ...rest })
-    pc.file = name => { const at = join(pc.home, 'companies'); return readFileSync(join(at, readdirSync(at)[0], name), 'utf8') }
-    all.push(pc)
-    return pc
-  }
-  return it
-}
-const opened = async (c, pc, at = pc.id) => (await pc.call('home.open', { plan: { name: '示例公司', place: { device: at } } })).id
+const { sealLetter, proveMailKey, generateKeyPair } = crypto
 
 test('开公司：钥匙封着存在这台、保险箱里一把；服务器只有密文；保险箱没开就带去开，什么也不留下', async t => {
   const c = cloud(t), desk = c.computer('desk'); await desk.start()
@@ -89,8 +22,8 @@ test('开公司：钥匙封着存在这台、保险箱里一把；服务器只�
   assert.deepEqual(await desk.call('home.vault'), { ready: false }); await desk.call('home.vault'); assert.equal(desk.led, 1, 'led there once, not with every look')
   await assert.rejects(opened(c, desk), { code: 'VAULT_LOCKED' }); assert.equal(c.companies.size + c.vault.size, 0)
   c.open = true
-  const id = await opened(c, desk), kept = c.vault.get(`company.${id}`), record = JSON.parse(desk.file(`${id}/company.json`))
-  assert.equal(Buffer.from(kept.key, 'base64url').length, 32); assert.ok(record.key.via); assert.ok(!JSON.stringify([...c.companies]).includes('示例')); assert.ok(!JSON.stringify(record).includes('示例'))
+  const id = await opened(c, desk), kept = c.vault.get(`company.${id}`), sealed = desk.file(`${id}/key.json`)
+  assert.equal(Buffer.from(kept.key, 'base64url').length, 32); assert.ok(JSON.parse(sealed).doc.via); assert.ok(!sealed.includes(kept.key)); assert.ok(!JSON.stringify([...c.companies]).includes('示例')); for (const name of ['company', 'place']) assert.ok(!desk.file(`${id}/${name}.json`).includes('示例'))
   assert.deepEqual((await desk.call('home.companies')).items.map(one => [one.id, one.name, one.place.online]), [[id, '示例公司', true]])
   await assert.rejects(desk.call('home.open', { plan: { name: ' ', place: { device: 'desk' } } })); assert.equal(c.companies.size, 1, 'what did not open leaves nothing')
   assert.equal(readdirSync(join(desk.home, 'companies', readdirSync(join(desk.home, 'companies'))[0])).filter(name => /^[\da-f-]{36}$/.test(name)).length, 1)
@@ -141,16 +74,17 @@ test('公司搬走了：旧的这份不开张，开着的也停下；服务器�
   c.up = false; await desk.start(); await pause(200); await assert.rejects(desk.linxiq.device({ op: 'watch', company: id, as: 'window' }, { user: USER, person: true, agent: false }), { code: 'OFFLINE' })
   c.up = true; await until('连上就开张', async () => (await desk.ask(id, 'company.get').catch(() => ({}))).name === '示例公司')
   Object.assign(c.companies.get(id), { epoch: 2, place: { device: 'other' } })
-  await until('停下', () => desk.linxiq.here.running(id).state === 'gone'); await until('程序也停了', () => desk.linxiq.here.running(id).service === undefined && desk.logs.some(line => /搬到别处/.test(line)))
-  await desk.stop(); await desk.start(); await pause(300); assert.equal(desk.linxiq.here.running(id).service, undefined, 'not even started')
+  await until('停下', () => stateOf(desk, id).state === 'gone'); await until('程序也停了', () => programOf(desk, id) === undefined)
+  await assert.rejects(desk.linxiq.device({ op: 'watch', company: id, as: 'window' }, { user: USER, person: true, agent: false }), { code: 'OFFLINE', message: /搬到别处/ })
+  await desk.stop(); await desk.start(); await pause(300); assert.equal(programOf(desk, id), undefined, 'not even started')
 })
 
 test('退出登录就停，换回来接着开；彻底删掉什么都不剩', async t => {
   const c = cloud(t), desk = c.computer('desk'); await desk.start()
-  const id = await opened(c, desk), { pid } = desk.linxiq.here.running(id).service
+  const id = await opened(c, desk), { pid } = programOf(desk, id)
   desk.signedOut = true; await desk.linxiq.sync(); assert.throws(() => process.kill(pid, 0)); assert.equal(desk.windows.size, 0, 'the window of the account before closes')
   desk.signedOut = false; await desk.linxiq.sync(); await until('又开了', async () => (await desk.ask(id, 'company.get').catch(() => ({}))).name === '示例公司')
-  await desk.call('home.close', { company: id }); assert.equal(c.companies.size, 0); assert.equal(c.vault.get(`company.${id}`).key, undefined); assert.equal(desk.linxiq.here.ids().length, 0)
+  await desk.call('home.close', { company: id }); assert.equal(c.companies.size, 0); assert.equal(c.vault.get(`company.${id}`).key, undefined); assert.equal(desk.linxiq.here.homes().length, 0)
   assert.throws(() => desk.file(`${id}/company.json`), { code: 'ENOENT' })
 })
 
@@ -163,17 +97,17 @@ test('退出登录再登录，这台电脑换了编号：公司还是它的，�
     await desk.stop(); desk.id = at; c.lost = lost; await desk.start(); await back()
     assert.equal(c.companies.get(id).place.device, at)
   }
-  assert.equal(c.companies.get(id).epoch, 3); assert.deepEqual(JSON.parse(desk.file(`${id}/company.json`)).was, ['desk', 'desk-2'])
+  assert.equal(c.companies.get(id).epoch, 3); assert.deepEqual(JSON.parse(desk.file(`${id}/place.json`)).was, ['desk', 'desk-2']); assert.equal(c.companies.get(id).settled, 2, 'nothing was left behind')
   assert.match((await desk.call('preview', { company: id, action: 'member.approve', params: { member: member.id, yes: true } })).shown, /在电脑“desk”（/)
   await signed('member.approve', { member: member.id, yes: true })
   await until('到岗', async () => (await desk.ask(id, 'members.list')).members.find(one => one.id === member.id).state === 'active'); assert.ok(desk.asked.every(([device]) => device === 'desk-3'))
   // Signed in again while it runs (the sign-in had run out): the same program goes on.
-  const { pid } = desk.linxiq.here.running(id).service; desk.id = 'desk-4'; c.companies.get(id).wake?.()
-  await until('又认了', () => c.companies.get(id).place.device === 'desk-4'); assert.equal((await desk.ask(id, 'company.get')).name, '示例公司'); assert.equal(desk.linxiq.here.running(id).service.pid, pid)
+  const { pid } = programOf(desk, id); desk.id = 'desk-4'; c.companies.get(id).wake?.()
+  await until('又认了', () => c.companies.get(id).place.device === 'desk-4'); assert.equal((await desk.ask(id, 'company.get')).name, '示例公司'); assert.equal(programOf(desk, id).pid, pid)
   assert.equal((await desk.call('home.computers'))[0].id, 'desk-4')
   // The same files on a computer while the one that holds the company is still the account's: a copy, not the company.
   c.computer('other'); c.companies.get(id).place.device = 'other'
-  await desk.stop(); await desk.start(); await until('不抢', () => desk.linxiq.here.running(id).state === 'gone'); assert.equal(c.companies.get(id).place.device, 'other')
+  await desk.stop(); await desk.start(); await until('不抢', () => stateOf(desk, id).state === 'gone'); assert.equal(c.companies.get(id).place.device, 'other')
 })
 
 test('关掉的公司说关掉了，不说不在线，也不替人存着；重新开张以后照常', async t => {
@@ -192,7 +126,7 @@ test('服务器不出声：这台上的公司照样用，等的不过一会儿�
   c.silent = true; const now = Date.now; t.mock.method(Date, 'now', () => now() + 60_000)
   const began = performance.now(); for (const pc of [desk, lap, desk, lap, lap]) await pc.ask(id, 'task.create', { title: '一', description: '做' })
   assert.ok(performance.now() - began < 3_000, `${performance.now() - began} ms`)
-  const { pid } = desk.linxiq.here.running(id).service; process.kill(pid, 'SIGSTOP')
+  const { pid } = programOf(desk, id); process.kill(pid, 'SIGSTOP')
   await assert.rejects(desk.linxiq.where.send(id, 'request', { action: 'company.get', params: {} }, undefined, 300), { code: 'OFFLINE' }); process.kill(pid, 'SIGCONT')
 })
 
@@ -208,11 +142,11 @@ test('又来开同一家：在的那家不动；钥匙一时拿不出来，过�
   const home = join(c.dir, 'desk'), kept = localKeeper({ home, platform: 'linux' }), desk = c.computer('desk', { keeper: { ...kept, keep: key => kept.keep(key), take: one => shut ? Promise.reject(new Error('the system is not ready')) : kept.take(one) } }); await desk.start()
   const id = await opened(c, desk), again = () => desk.linxiq.device({ op: 'open', company: id, as: 'window', key: Buffer.alloc(32).toString('base64url'), name: '别的', signer: {} }, { user: USER, person: true, agent: false })
   assert.equal((await again()).name, '示例公司')
-  await desk.stop(); shut = true; await desk.start(); await until('打不开', () => desk.linxiq.here.running(id).state === 'broken')
+  await desk.stop(); shut = true; await desk.start(); await until('打不开', () => stateOf(desk, id).trouble && !stateOf(desk, id).open)
   await assert.rejects(again(), /not ready/); assert.ok(desk.file(`${id}/company.json`))
   shut = false; await until('自己开张', async () => (await desk.ask(id, 'company.get').catch(() => ({}))).name === '示例公司')
   await desk.stop(); for (const name of readdirSync(join(home, 'companies'))) for (const end of ['', '-wal', '-shm']) rmSync(join(home, 'companies', name, id, `company.db${end}`), { force: true })
-  await desk.start(); await until('空的', () => desk.linxiq.here.running(id).state === 'broken'); await assert.rejects(desk.ask(id, 'company.get'), { code: 'OFFLINE', message: /没有开成/ })
+  await desk.start(); await until('空的', () => stateOf(desk, id).trouble?.code === 'DAMAGED'); await assert.rejects(desk.ask(id, 'company.get'), { code: 'OFFLINE', message: /可以用备份恢复/ }); assert.equal((await desk.call('home.backup', { company: id })).rescue, true)
   await desk.call('home.close', { company: id }); assert.equal(c.companies.size, 0)
 })
 
@@ -233,7 +167,7 @@ test('存不下就说没做，不会过后又做了；服务器换上自己的�
 
 test('程序总在一封信上出错：试几次就放过它，不挡着后面的', async t => {
   const c = cloud(t), desk = c.computer('desk'), lap = c.computer('lap'); await desk.start(); await lap.start()
-  const id = await opened(c, desk); await lap.ask(id, 'company.get'); const { service } = desk.linxiq.here.running(id), { handle } = service; let tries = 0
+  const id = await opened(c, desk); await lap.ask(id, 'company.get'); const service = programOf(desk, id), { handle } = service; let tries = 0
   service.handle = request => { if (request.params?.title === '会出错的') { tries++; return Promise.reject(Object.assign(new Error('坏了'), { code: 'BROKEN' })) } return handle(request) }
   const { mail } = c.companies.get(id); for (const title of ['会出错的', '后面的']) { const head = { id: randomUUID(), expires: Date.now() + 60_000 }, one = c.companies.get(id); one.letters.push({ ...head, seq: ++one.seq, from: { kind: 'device', window: true, user: USER, device: 'lap', endpoint: 'lap-client', key: lap.client.publicKey }, sealed: sealLetter({ company: id, ...head }, mail.key, { from: 'lap-client', privateKey: lap.client.privateKey }, { as: 'window', action: 'task.create', params: { title, description: '做' } }) }) }
   await until('后面的到了', async () => (await desk.ask(id, 'task.list')).tasks.some(one => one.title === '后面的'), 20_000); assert.equal(tries, 5)

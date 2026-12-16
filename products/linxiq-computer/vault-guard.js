@@ -27,7 +27,7 @@ import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { openLabel } from '../../core/sdk/company-backup/label.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
-import { bytesOf, changeKeys, COMPANY_ITEM } from './company/backup-keys.js'
+import { bytesOf, changeKeys, COMPANY_ITEM } from './company/keys.js'
 import { AccountVault, localKeeper, vaultFile } from './vault.js'
 import { fromB64u, openItem } from './vault-crypto.js'
 import { exportKeePass, readKeePass } from './vault-export.js'
@@ -35,7 +35,7 @@ import { requestWithSecret, VaultSecrets } from './vault-secrets.js'
 
 const fail = (message, code) => Object.assign(new Error(message), { code })
 const SECRETS_ITEM = 'secrets'
-/** What may never leave the guard as it is: the secrets, and the keys of the person's AI companies (company/backup-keys.js). */
+/** What may never leave the guard as it is: the secrets, and the keys of the person's AI companies (company/keys.js). */
 const withheld = id => id === SECRETS_ITEM || COMPANY_ITEM.test(id)
 const company = id => { if (!COMPANY_ITEM.test(id)) throw fail('Not a company', 'INVALID_ARGUMENT'); return id }
 

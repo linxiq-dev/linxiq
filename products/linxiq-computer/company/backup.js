@@ -1,86 +1,54 @@
 /**
- * The AI companies that live on this computer, and the backups it keeps for those on the owner's other computers
- * (linxiq-remote docs/ai-team/design.md 8). What a backup is, how a company comes back and how it moves is shared code
- * (core/sdk/company-backup); this gives it linxiq's means: the Server with this computer's sign-in, the vault, the link
- * to the other computers.
+ * Backup, recovery and moving of the AI companies of a person, as their pages, the command line and their other computers
+ * ask for it (linxiq-remote docs/ai-team/design.md 8.1). How it is done is shared code: each company's home
+ * (core/sdk/company-backup/home.js), which here.js has; this gives the homes the person's other computers, keeps sealed
+ * copies for those, and watches what takes minutes.
  *
- *   <home>/companies/<account>/<company>/   a company here, and where it stands (home.js)
- *   <home>/companies/<account>/here.json    what the Server calls this computer, and where else each company is copied to
- *   <home>/company-copies/<account>/        sealed copies kept here for the others
+ *   <home>/company-copies/<account>/        sealed copies kept here for the person's other computers
  *
- * The pages, the command line and link.company call the same functions: status, backup, keepOn, restore, move, cancel,
- * confirm. Who may call them is for those to see to (control.js, main.mjs).
+ * Who may call what is for index.js (pages, links) and command() (the control pipe, where an Agent gets to as well) to see to.
  */
-import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
-import { createCopies, problem, serverPort, webRequest } from '../../../core/sdk/company-backup/files.js'
-import { createHome, samePlace } from '../../../core/sdk/company-backup/home.js'
-import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
-import { createKeysHere } from './backup-keys.js'
-import { createSigner } from './sign.js'
+import { randomUUID } from 'node:crypto'
+import { basename, join } from 'node:path'
+import { createCopies, problem } from '../../../core/sdk/company-backup/files.js'
+import { UUID } from './here.js'
+import { inTime } from './service.js'
 
-const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 /** One piece over the link: well below what one message may carry, in base64. */
-const PIECE = 512 * 1024, ASK_MS = 60_000
-const scopeOf = who => createHash('sha256').update(JSON.stringify(who)).digest('hex').slice(0, 20)
+const PIECE = 512 * 1024
+/** A computer that may be off holds up a recovery no longer than this: what it has is of use only where the rest has gaps. */
+const LIST_MS = 10_000
+/** How often another computer is asked how far it is with a move, and how often in vain. */
+const LOOK_MS = 700, MISSES = 90
+const pause = ms => new Promise(done => setTimeout(done, ms).unref?.())
 
 /**
- * @param {{ home: string, account: () => [string, string] | null, origin: () => string, auth: (method: string, url: string) => Promise<object>,
- *   name: () => string, vault: () => object, keeper: object, mail: (id: string, key: Buffer, epoch: number) => Promise<{ key: string, proof: string }>,
- *   computers: () => Promise<Array<{ deviceId: string, name: string, online?: boolean, self?: boolean }>>,
- *   ask: (deviceId: string, params: object) => Promise<any>, host?: (id: string) => object, open?: Function, notify?: (title: string, text: string) => void,
- *   onState?: (id: string) => void, log?: (line: string) => void, times?: object }} options
- *   account: the Server and the account signed in to, or null; computers: the person's own ones with linxiq;
- *   ask: link.company on one of them; host: what each company's core needs outside (design.md 4); open: see home.js
+ * @param {{ home: string, folder: () => string | undefined, here: ReturnType<typeof import('./here.js').createCompaniesHere>, keys: ReturnType<typeof import('./keys.js').createCompanyKeys>,
+ *   server: ReturnType<typeof import('../../../core/sdk/company-backup/files.js').serverPort>, isHere: (place: object) => boolean,
+ *   computers: () => Promise<Array<{ id: string, name: string, here?: boolean }>>, ask: (device: string, params: object) => Promise<any>, name: () => string,
+ *   open?: (plan: object) => Promise<{ id: string }>, notify?: (title: string, text: string) => void, log?: (line: string) => void }} options
+ *   folder: of the account's companies; computers: the person's own ones with linxiq; ask: link.company on one of them; open: a
+ *   new company (index.js)
  */
-export function createKeeping({ home, account, origin, auth, name, vault, keeper, mail, computers, ask, host = () => ({}), open, notify = () => {}, onState = () => {}, log = () => {}, times = {} }) {
-  const request = webRequest({ origin, auth }), server = serverPort(request), told = new Map()
-  let opened = null, starting = null, closing = Promise.resolve()
-  /** Moves the page watches: job → { company, error?, done? }; and whoever waits for the next step of one. */
+export function createKeeping({ home, folder, here, keys, server, isHere, computers, ask, name, open, notify = () => {}, log = () => {} }) {
+  const told = new Map()
+  /** What takes minutes and the page watches: job → { company, step?, checked?, error?, done? }; and whoever waits for news of it. */
   const jobs = new Map(), waiting = new Set()
+  const news = () => { for (const heard of [...waiting]) heard() }
+  const change = (ms, signal) => new Promise(done => { const heard = () => { clearTimeout(timer); waiting.delete(heard); signal?.removeEventListener('abort', heard); done() }, timer = setTimeout(heard, ms); timer.unref?.(); waiting.add(heard); signal?.addEventListener('abort', heard, { once: true }) })
 
-  /** Everything of the account signed in now; another account's is closed first. */
-  async function here() {
-    const who = account()
-    if (!who) throw problem('AUTH_REQUIRED', '先登录灵栖')
-    const scope = scopeOf(who)
-    if (opened?.scope === scope) return opened
-    await close()
-    if (opened?.scope === scope) return opened      // somebody else asked at the same time
-    const folder = join(home, 'companies', scope), notes = join(folder, 'here.json')
-    let noted = { version: 1, device: null, copies: {} }
-    try { noted = { ...noted, ...JSON.parse(readFileSync(notes, 'utf8')) } } catch { /* the first time */ }
-    mkdirSync(folder, { recursive: true, mode: 0o700 })
-    opened = { scope, folder, noted, homes: new Map(), save: next => { writeFileAtomic(notes, JSON.stringify(next)); opened.noted = next },
-      copies: createCopies({ folder: join(home, 'company-copies', scope) }),
-      keys: createKeysHere({ folder, vault, keeper, vaultVersion: async () => (await request('GET', '/api/v1/device/vault')).keyVersion }),
-      signer: createSigner({ file: join(folder, 'signer.json'), seal: async bytes => { await keeper.prepare?.(folder); return keeper.keep(bytes) }, unseal: kept => keeper.take(kept), label: name }) }
-    return opened
+  let kept, keptOf
+  function copies() {
+    const at = folder()
+    if (!at) throw problem('AUTH_REQUIRED', '先登录灵栖')
+    if (keptOf !== at) { keptOf = at; kept = createCopies({ folder: join(home, 'company-copies', basename(at)) }) }
+    return kept
   }
-  /** The companies as the Server has them, and what it calls this computer (which stays when linxiq is installed again). */
-  async function listed(o) {
-    const { device, user, items } = await server.list()
-    if (device && (device !== o.noted.device || user !== o.noted.user)) o.save({ ...o.noted, device, user })
-    return items
-  }
-  async function homeOf(o, id) {
-    if (o.homes.has(id)) return o.homes.get(id)
-    if (!o.noted.device) await listed(o)
-    if (o.homes.has(id)) return o.homes.get(id)
-    const made = createHome({ id, folder: join(o.folder, id), here: { device: o.noted.device }, server, keys: o.keys, log: line => log(`公司 ${id.slice(0, 8)}：${line}`), host: host(id), ...(open ? { open } : {}), ...times,
-      mail: (key, epoch) => mail(id, key, epoch),
-      signer: async () => ({ user: (await server.get(id)).owner, ...await o.signer.signer() }),
-      onState: () => { tell(o, id); for (const heard of [...waiting]) heard(); onState(id) },
-      peers: { targets: company => o.noted.copies[company] ?? [], store: (device, company, epoch) => storeOn(device, company, epoch), sources: company => others(o, company),
-        // Only so that it looks at once; one that cannot be reached finds out when it asks the Server.
-        nudge: async (place, company) => { if (place?.device) await ask(place.endpoint ?? place.device, { op: 'look', company }) } } })
-    o.homes.set(id, made)
-    return made
-  }
+
   /** What the person has to know, once each. */
-  function tell(o, id) {
-    const now = o.homes.get(id)?.status(), before = told.get(id)
+  function heard(id) {
+    news()
+    const now = here.homes().find(one => one.id === id)?.home.status(), before = told.get(id)
     if (!now) return
     const key = JSON.stringify([now.state, now.epoch, Boolean(now.stray)])
     if (before === key) return
@@ -91,30 +59,42 @@ export function createKeeping({ home, account, origin, auth, name, vault, keeper
 
   // --- The other computers -----------------------------------------------------------------------------------------------
 
+  const answered = answer => { if (answer?.error) throw Object.assign(new Error(answer.error.message), answer.error); return answer }
   const storeOn = (device, company, epoch = 0) => {
-    const call = async (act, more) => {
-      const answer = await ask(device, { op: 'copy', act, company, epoch, ...more })
-      if (answer?.error) throw Object.assign(new Error(answer.error.message), answer.error)
-      return answer
-    }
+    const call = async (act, more) => answered(await ask(device, { op: 'copy', act, company, epoch, ...more }))
     return { piece: PIECE, list: () => call('list'), append: (file, offset, bytes) => call('append', { file, offset, data: Buffer.from(bytes).toString('base64') }),
       read: async (file, offset, length) => Buffer.from((await call('read', { file, offset, length })).data, 'base64'), sum: file => call('sum', { file }), drop: files => call('drop', { files }) }
   }
   /** Every computer of the person that can be asked now, and this one's own copies. */
-  async function others(o, company) {
-    const there = (await computers().catch(error => { log(`没问到别的电脑有没有备份：${error.message}`); return [] })).filter(one => !one.self)
-    return [{ id: 'here', name: '这台电脑上存的备份', store: o.copies.of(company) }, ...there.map(one => ({ id: one.deviceId, name: one.name, store: storeOn(one.deviceId, company) }))]
+  async function sources(company) {
+    const there = (await computers().catch(error => { log(`没问到别的电脑有没有备份：${error.message}`); return [] })).filter(one => !one.here)
+    return [{ id: 'here', name: '这台电脑上存的备份', store: copies().of(company) }, ...there.map(one => {
+      const store = storeOn(one.id, company)
+      return { id: one.id, name: one.name, store: { ...store, list: () => inTime(store.list(), LIST_MS, problem('OFFLINE', '没有回音')) } }
+    })]
   }
-  /** link.company of another of the person's own computers: keeping copies for it, looking how things are. */
+  /** For home.js: where a company is copied to besides the Server, and where else copies may be. */
+  const peers = one => ({ targets: () => one.record.copies ?? [], store: storeOn, sources,
+    // Only so that it looks at once; one that cannot be reached finds out when it asks the Server.
+    nudge: async (place, company) => { if (place?.device) await ask(place.endpoint ?? place.device, { op: 'look', company }) },
+    /** It has moved here: copied to where it was copied before, and to the computer it comes from in the place of this one. */
+    async arrived(company, before, from) {
+      const others = before.filter(one => !isHere({ device: one.id }))
+      if (others.length < before.length && from && !isHere({ device: from })) others.push({ id: from, name: (await computers()).find(one => one.id === from)?.name ?? '原来那台电脑' })
+      if (others.length) await here.keepOn(company, others)
+    } })
+
+  /** link.company of another of the person's own computers: keeping copies for it, looking how things are, taking a company. */
   async function fromComputer({ op, act, company, epoch = 0, file, offset, length, data, files }) {
-    const o = await here()
-    if (!ID.test(company ?? '')) throw problem('INVALID', '公司编号不对')
+    if (!UUID.test(company ?? '')) throw problem('INVALID', '公司编号不对')
     if (op === 'take') return take(company)
-    if (op === 'look') { void o.homes.get(company)?.look(); return {} }
+    const it = here.homes().find(one => one.id === company)?.home
+    if (op === 'look') { void it?.look(); return {} }
+    if (op === 'how') { const { state, open: opened, step, trouble, report } = it?.status() ?? (await here.home(company)).status(); return { state, open: opened, ...(step ? { step } : {}), ...(trouble ? { trouble } : {}), ...(report ? { text: report.text } : {}) } }
     if (op !== 'copy') throw problem('INVALID', '不认识这个请求')
-    const store = o.copies.of(company, epoch), whole = value => { if (!Number.isSafeInteger(value) || value < 0) throw problem('INVALID', '参数不对'); return value }
+    const store = copies().of(company, epoch), whole = value => { if (!Number.isSafeInteger(value) || value < 0) throw problem('INVALID', '参数不对'); return value }
     try {
-      if (act === 'forget') { o.copies.remove(company); return {} }
+      if (act === 'forget') { copies().remove(company); return {} }
       if (act === 'list') return await store.list()
       if (act === 'sum') return await store.sum(String(file))
       if (act === 'read') return { data: (await store.read(String(file), whole(offset), Math.min(whole(length), PIECE))).toString('base64') }
@@ -127,29 +107,34 @@ export function createKeeping({ home, account, origin, auth, name, vault, keeper
     } catch (error) { return { error: { code: error.code ?? 'FAILED', message: error.message } } }
     throw problem('INVALID', '不认识这个请求')
   }
+  /** Another computer of the person, where it is, hands it over: this one takes it, in its own time. */
+  async function take(company) {
+    if (!(await keys.state()).ready) throw problem('VAULT_LOCKED', `${name()} 上的保险箱没打开，公司的钥匙在里面。先在那台电脑上打开`)
+    if (keys.guarded()) throw problem('VAULT_CONFIRM', `${name()} 上的保险箱由小帮手保管，要本人在那台电脑上选“搬到这里”`)
+    const it = await here.home(company)
+    if (!['none', 'gone', 'left'].includes(it.status().state)) throw problem('ALREADY_HERE', '那台电脑上正在办这家公司的事')
+    void it.take().catch(error => { log(`没有搬过来：${error.message}`); notify('灵栖：公司没有搬过来', error.message) })
+    return { taking: true }
+  }
 
   // --- For the pages and the command line ----------------------------------------------------------------------------------
 
-  async function start() {
-    const o = await here()
-    const folders = readdirSync(o.folder).filter(one => ID.test(one) && existsSync(join(o.folder, one, 'place.json')))
-    // What the Server calls this computer is known from before; only a first start has to wait for it.
-    await Promise.all(folders.map(async id => { const one = await homeOf(o, id); void one.start().catch(error => log(`公司 ${id.slice(0, 8)} 没开起来：${error.message}`)) }))
-  }
-  const nameOf = (o, view) => typeof view.label === 'string' ? view.label : o.keys.label(view.id, view.label)
+  const nameOf = view => typeof view.label === 'string' ? view.label : keys.label(view.id, view.label)
+  const settled = view => !view.left || view.settled >= view.left.epoch
   /**
    * Every company of the account, where it is, and how its backup stands where it is this computer's. Nothing of what is
-   * done in one: the command line shows this, also to an Agent. The pages have it from keeping.backup.
+   * done in one: the command line shows this, also to an Agent. The pages have it from backup().
    */
   async function status() {
-    const o = await here(), mine = new Map()
-    for (const [id, one] of o.homes) { const { stray, ...how } = one.status(); mine.set(id, stray ? { ...how, stray: { count: stray.count, from: stray.from, to: stray.to } } : how) }
+    copies()
+    const mine = new Map()
+    for (const { id, home: it, copies: to } of here.homes()) { const { stray, ...how } = it.status(); mine.set(id, { how: stray ? { ...how, stray: { count: stray.count, from: stray.from, to: stray.to } } : how, to }) }
     let views = [], away = null
-    try { views = (await listed(o)).filter(view => view.mine) } catch (error) { away = { code: error.code ?? 'FAILED', message: error.message } }
-    const companies = await Promise.all(views.map(async view => ({ id: view.id, name: await nameOf(o, view), place: { ...view.place, here: samePlace(view.place, { device: o.noted.device }) }, epoch: view.epoch,
-      ...(view.wanted ? { wanted: view.wanted } : {}), ...(view.left && !(view.settled >= view.left.epoch) ? { left: view.left } : {}), ...(mine.has(view.id) ? { here: mine.get(view.id) } : {}), copies: o.noted.copies[view.id] ?? [] })))
-    for (const [id, one] of mine) if (!views.some(view => view.id === id)) companies.push({ id, name: null, here: one, copies: o.noted.copies[id] ?? [] })
-    return { companies, keeps: o.copies.list(), ...(away ? { away } : {}) }
+    try { views = (await server.list()).items.filter(view => view.mine) } catch (error) { away = { code: error.code ?? 'FAILED', message: error.message } }
+    const companies = await Promise.all(views.map(async view => ({ id: view.id, name: await nameOf(view), place: { ...view.place, here: isHere(view.place) }, epoch: view.epoch,
+      ...(view.wanted ? { wanted: view.wanted } : {}), ...(settled(view) ? {} : { left: view.left }), ...(mine.has(view.id) ? { here: mine.get(view.id).how } : {}), copies: mine.get(view.id)?.to ?? [] })))
+    for (const [id, { how, to }] of mine) if (!views.some(view => view.id === id)) companies.push({ id, name: null, here: how, copies: to })
+    return { companies, keeps: copies().list(), ...(away ? { away } : {}) }
   }
   /** One of them, by ID, its beginning, or name; none named: the only one. */
   async function find(which) {
@@ -159,131 +144,136 @@ export function createKeeping({ home, account, origin, auth, name, vault, keeper
     if (found.length > 1) throw problem('INVALID', `写明是哪一家：${found.map(one => `${one.name ?? '（打不开名字）'} ${one.id}`).join('、')}`)
     throw away ? Object.assign(new Error(away.message), away) : problem('NOT_FOUND', which ? `没有“${which}”这家公司` : '这个账号里还没有公司')
   }
-  /** After something was done with one: how it stands, as status() says it. */
-  const after = async (id, done) => { await done; return { companies: [await find(id)] } }
-  async function at(which) { const o = await here(), one = await find(which); return { o, one, it: await homeOf(o, one.id) } }
-  /** A computer by name, for a move or for copies. → { device, name } */
+  /** A computer by name, for a move or for copies. */
   async function computer(wanted) {
-    const all = await computers(), found = all.filter(one => one.deviceId === wanted || one.name === wanted || one.name?.toLowerCase() === String(wanted).toLowerCase())
+    const all = await computers(), found = all.filter(one => one.id === wanted || one.name === wanted || one.name?.toLowerCase() === String(wanted).toLowerCase())
     if (found.length !== 1) throw problem('NOT_FOUND', found.length ? `有 ${found.length} 台电脑都叫“${wanted}”` : `没有“${wanted}”这台电脑。有：${all.map(one => one.name).join('、')}`)
     return found[0]
   }
 
-  /** Another computer of the person, where it is, hands it over: this one takes it, in its own time. */
-  async function take(company) {
-    const o = await here(), open = vault()
-    await open.ready?.()
-    if (!open.isOpen()) throw problem('VAULT_LOCKED', `${name()} 上的保险箱没打开，公司的钥匙在里面。先在那台电脑上打开`)
-    if (open.companyKeys) throw problem('VAULT_CONFIRM', `${name()} 上的保险箱由小帮手保管，要本人在那台电脑上选“搬到这里”`)
-    const it = await homeOf(o, company)
-    if (!['none', 'gone', 'left'].includes(it.status().state)) throw problem('ALREADY_HERE', '那台电脑上正在办这家公司的事')
-    void it.take().catch(error => { log(`没有搬过来：${error.message}`); notify('灵栖：公司没有搬过来', error.message) })
-    return { taking: true }
+  /** How it stands with the backup of one that is here; stray: what this computer has of it that no other place does. */
+  async function backup(company) {
+    const { state, backup: places = [], trouble, stray, unusable } = (await here.home(company)).status(), lost = ['none', 'gone', 'left'].includes(state), failed = places.find(place => place.error), also = here.homes().find(one => one.id === company)?.copies[0]
+    return { copies: places.map(({ name: where, at: when, seq }) => ({ name: where, at: when ?? null, seq })), whole: Math.max(0, ...places.map(place => place.wholeAt ?? 0)) || undefined, behind: Math.max(0, ...places.map(place => place.behind)),
+      ...(also ? { also } : {}), ...(stray ? { stray } : {}), ...(unusable || lost ? { rescue: true } : {}), ...(trouble || failed || lost ? { trouble: trouble?.message ?? (lost ? '公司登记在这台电脑上，可是没找到它的文件' : undefined) ?? `${failed.name}：${failed.error.message}` } : {}) }
+  }
+  /** Copies also on another computer (its ID); null: no longer (what is there stays sealed there until it is deleted there). */
+  async function keepOn(company, device) {
+    const there = device ? await computer(device) : null, it = await here.home(company)
+    if (it.status().state !== 'here') throw problem('NOT_HERE', '这家公司现在没有开在这里')
+    if (there?.here) throw problem('INVALID', '公司就在这台电脑上，备份要放在另一台')
+    if (there) await storeOn(there.id, company).list()      // it answers, and can keep them
+    await here.keepOn(company, there ? [{ id: there.id, name: there.name }] : [])
+    return { copies: there ? [{ id: there.id, name: there.name }] : [] }
+  }
+  /** All is well where it is now: the old copies may go. On a computer it left: also changes nobody else has. */
+  async function confirm(company) {
+    const it = await here.home(company)
+    await it.confirm()
+    // Copies it kept here while the company was on another computer are of no use beside the company itself.
+    if (it.status().state === 'here') copies().remove(company)
+  }
+  /** Brings a company back here from its backups; the computer it was on does not get it any more. confirm: see keys.js. */
+  const restore = async (company, { confirm: typed } = {}) => { const it = await here.home(company); return keys.confirmedWith(typed, () => it.restore()) }
+  /**
+   * to: { hosted: true } or { device }. Asked for at any of the person's computers; to our hosting only where the company
+   * is, because its key goes along: no other word than that of the person there will do.
+   * → how it came out, once it has: { text }. onStep: how far it is (stop, pack, send, check)
+   */
+  async function move(company, to, { confirm: typed, onStep = () => {} } = {}) {
+    if (to.device && isHere(to)) return (await keys.confirmedWith(typed, async () => (await here.home(company)).take())).report
+    if (to.device) {
+      // Nothing is closed before the other one has said that it can take it.
+      answered(await ask(to.device, { op: 'take', company }))
+      for (let misses = 0, came = false; ;) {
+        await pause(LOOK_MS)
+        let now
+        try { now = await ask(to.device, { op: 'how', company }); misses = 0 } catch (error) { if (++misses > MISSES) throw problem('OFFLINE', `那台电脑没有回音了，不知道搬成没有（${error.message}）`); continue }
+        if (now.state === 'here' && now.open) return now
+        came ||= ['arriving', 'here'].includes(now.state)
+        if (now.state === 'arriving') onStep(now.step)
+        else if (now.state !== 'here' && (came || now.trouble)) throw problem(now.trouble?.code ?? 'MOVE_FAILED', now.trouble?.message ?? '没有搬成，公司还在原来的地方')
+      }
+    }
+    const it = await here.home(company)
+    if (it.status().state !== 'here') throw problem('NOT_HERE', '要在放公司的那台电脑上搬到托管')
+    await it.leave({ hosted: true })
+    while (it.status().state === 'leaving') await change(2000)
+    const { state, trouble, seq } = it.status()
+    if (state !== 'gone') throw problem(trouble?.code ?? 'MOVE_FAILED', trouble?.message ?? '没有搬成，公司还在原来的地方')
+    return { text: `搬过去了，${seq} 条改动逐条核对过，和原来的一样。` }
   }
 
-  /** Done when the files are let go of: also for whoever opens them next. */
-  function close() {
-    const was = opened; opened = null
-    if (was) closing = Promise.allSettled([closing, ...[...was.homes.values()].map(one => one.close())])
-    return closing
+  /** What takes minutes, for the page: begun, then asked after. */
+  function begin(company, run) {
+    const job = randomUUID(), one = { company }
+    for (const [id, old] of jobs) if (old.done) jobs.delete(id)
+    jobs.set(job, one)
+    void run(step => { if (step && step !== one.step) { one.step = step; news() } }).then(result => { one.checked = result?.text }, error => { one.error = { code: error.code ?? 'FAILED', message: error.message } }).finally(() => { one.done = true; news() })
+    return { job }
   }
+  const typedBy = password => { if (!password && keys.guarded()) throw problem('PASSWORD_NEEDED', '公司的钥匙在保险箱里，由小帮手保管。输入灵栖密码，取出来才能接着开'); return password ? { password: String(password) } : undefined }
 
-  const actions = {
-    start: () => starting ??= start().finally(() => { starting = null }), close, status, find, computer, fromComputer,
-    /** The home of a company that is here (service.js runs what is open in it): { handle, tick, on, status, … } of home.js. */
-    home: async id => homeOf(await here(), id),
-    /** A new company here, of the person signed in. → its status */
-    async create({ name: called, goal, zone = 'Asia/Shanghai', owner }) {
-      const o = await here(), id = randomUUID()
-      await listed(o)
-      return (await homeOf(o, id)).create({ name: called, ...(goal ? { goal } : {}), zone, owner: { user: o.noted.user, name: owner.name }, signer: await o.signer.signer() })
+  return {
+    peers, heard, fromComputer, status, find, backup, keepOn, confirm, restore, move,
+    /** Deleted for good by its owner: nothing of it stays in the copies kept for it either. */
+    async dropped({ id, copies: to }) {
+      told.delete(id)
+      for (const { id: device, name: where } of to) await ask(device, { op: 'copy', act: 'forget', company: id }).catch(error => log(`${where} 上的备份没删掉：${error.message}`))
+      copies().remove(id)
     },
-    async backup(which, { whole = false } = {}) { const { it, one } = await at(which); return { name: one.name, places: await it.backup({ whole }) } },
-    /** Copies also on another computer; null: no longer (what is there stays sealed there until it is deleted there). */
-    async keepOn(which, wanted) {
-      const { o, one, it } = await at(which), there = wanted ? await computer(wanted) : null
-      if (there?.self) throw problem('INVALID', '公司就在这台电脑上，备份要放在另一台')
-      if (there) await storeOn(there.deviceId, one.id).list()      // it answers, and can keep them
-      o.save({ ...o.noted, copies: { ...o.noted.copies, [one.id]: there ? [{ id: there.deviceId, name: there.name }] : [] } })
-      it.retarget()
-      return { name: one.name, copies: o.noted.copies[one.id] }
-    },
-    /** Brings a company back here from its backups; the computer it was on does not get it any more. confirm: see backup-keys.js. */
-    async restore(which, { confirm } = {}) { const { o, one, it } = await at(which); return after(one.id, o.keys.confirmedWith(confirm, () => it.restore())) },
-    /** to: 'here', 'hosted', or a computer (its name). Asked for here: that computer does the rest. */
-    async move(which, to, { confirm } = {}) {
-      const { o, one, it } = await at(which), here_ = one.place?.here
-      const come = () => after(one.id, o.keys.confirmedWith(confirm, () => it.take()))
-      if (to === 'here') return come()
-      if (to === 'hosted') { if (!here_) throw problem('NOT_HERE', '要在放公司的那台电脑上搬到托管'); return after(one.id, it.leave({ hosted: true })) }
-      const there = await computer(to)
-      if (there.self) return come()
-      if (!here_) throw problem('NOT_HERE', `要在放公司的那台电脑上，或者在 ${there.name} 上搬`)
-      // Nothing is closed here before the other one has said that it can take it.
-      const answer = await ask(there.deviceId, { op: 'take', company: one.id })
-      if (answer?.error) throw Object.assign(new Error(answer.error.message), answer.error)
-      return after(one.id)
-    },
-    async cancel(which) { const { one, it } = await at(which); return after(one.id, it.cancel()) },
-    /** All is well where it is now: the old copies may go. On a computer it left: also changes nobody else has. */
-    async confirm(which) {
-      const { o, one, it } = await at(which), done = await after(one.id, it.confirm())
-      // Copies it kept here while the company was on another computer are of no use beside the company itself.
-      if (it.status().state === 'here') o.copies.remove(one.id)
-      return done
-    },
-  }
-
-  /** What the company's pages ask (design.md 10, home.*) where the company is, or is to be, on this computer. Only for linxiq's own window: there it is the person. */
-  const keeping = {
-    async backup(company) {
-      const { it, one } = await at(company), { backup = [], trouble, stray } = it.status(), failed = backup.find(place => place.error)
-      return { copies: backup.map(({ name: where, at: when, seq }) => ({ name: where, at: when ?? null, seq })), whole: Math.max(0, ...backup.map(place => place.wholeAt ?? 0)) || undefined,
-        behind: Math.max(0, ...backup.map(place => place.behind)), ...(stray ? { stray } : {}), ...(failed || trouble ? { trouble: failed ? `${failed.name}：${failed.error.message}` : trouble.message } : {}), ...(one.left ? { old: one.left.place.hosted ? '灵栖托管' : one.left.name ?? '原来那台电脑' } : {}) }
-    },
-    async move({ company, to }) {
-      const { o, it } = await at(company), job = randomUUID(), one = { company, epoch: it.status().epoch ?? 0 }
-      for (const [id, old] of jobs) if (old.done) jobs.delete(id)
-      jobs.set(job, one)
-      const comes = to.device === o.noted.device
-      void (async () => {
-        await actions.move(company, to.hosted ? 'hosted' : comes ? 'here' : to.device)
-        // Where it leaves from here: until the other place has it, or it goes on here.
-        const began = Date.now()
-        for (let left = false; !comes && ['here', 'leaving'].includes(it.status().state); left ||= it.status().state === 'leaving') {
-          if (it.status().state === 'here' && (left || Date.now() - began > 60_000)) break
-          await new Promise(done => { const heard = () => { waiting.delete(heard); done() }; waiting.add(heard); setTimeout(heard, 2000).unref?.() })
-        }
-        const { state, trouble, report, seq } = it.status()
-        if (comes ? state !== 'here' : state !== 'gone') throw problem(trouble?.code ?? 'MOVE_FAILED', trouble?.message ?? '没有搬成，公司还在原来的地方')
-        // It is the other place's; a moment later it is open there.
-        for (let n = 0; n < 120 && !comes && !(await server.get(company).catch(() => ({}))).openedAt; n++) await new Promise(done => setTimeout(done, 500))
-        one.checked = comes ? report?.text : `${seq ? `${seq} 条改动` : '内容'}逐条核对过，和原来的一样。`
-      })().catch(error => { one.error = { code: error.code ?? 'FAILED', message: error.message } }).finally(() => { one.done = true; for (const heard of [...waiting]) heard() })
-      return { job }
-    },
+    beginMove: (company, to, password) => { const typed = to.device && isHere(to) ? typedBy(password) : undefined; return begin(company, onStep => move(company, to, { confirm: typed, onStep })) },
+    beginRestore: (company, password) => { const typed = typedBy(password); return begin(company, async () => { const { report, trouble } = await restore(company, { confirm: typed }); return report ?? { text: trouble?.message } }) },
     /** → { step: stop | pack | send | check | done, checked?, error? }; waits while it is still `after`, at most 25 seconds. */
     async moving({ job, after }, signal) {
       const one = jobs.get(job)
-      if (!one) throw problem('NOT_FOUND', '没有这次搬家')
-      const it = await homeOf(await here(), one.company), now = () => one.error ? { step: after ?? 'stop', error: one.error } : one.done ? { step: 'done', checked: one.checked } : { step: it.status().step ?? after ?? 'stop' }
-      for (const until = Date.now() + 25_000; !one.done && now().step === after && Date.now() < until && !signal?.aborted;) await new Promise(done => { const heard = () => { clearTimeout(timer); waiting.delete(heard); signal?.removeEventListener('abort', heard); done() }, timer = setTimeout(heard, until - Date.now()); waiting.add(heard); signal?.addEventListener('abort', heard, { once: true }) })
+      if (!one) throw problem('NOT_FOUND', '灵栖重新启动过，这次搬家看不到进度了。看一眼“放在哪”，就知道搬成没有')
+      const it = await here.home(one.company), now = () => one.error ? { step: after ?? 'stop', error: one.error } : one.done ? { step: 'done', checked: one.checked } : { step: one.step ?? it.status().step ?? after ?? 'stop' }
+      for (const until = Date.now() + 25_000; !one.done && now().step === after && Date.now() < until && !signal?.aborted;) await change(until - Date.now(), signal)
       return now()
     },
-    async dropOld(company) { await actions.confirm(company); return {} },
-    /** Its owner has closed it for good: nothing of it stays here, nor in the copies kept for it. */
-    async forget(company) {
-      const o = await here(), one = o.homes.get(company)
-      if (!ID.test(company)) throw problem('INVALID', '公司编号不对')
-      await one?.close(); o.homes.delete(company); told.delete(company)
-      for (const { id, name: where } of o.noted.copies[company] ?? []) await ask(id, { op: 'copy', act: 'forget', company }).catch(error => log(`${where} 上的备份没删掉：${error.message}`))
-      const { [company]: _gone, ...copies } = o.noted.copies
-      o.save({ ...o.noted, copies })
-      await o.keys.forget(company); o.copies.remove(company)
-      rmSync(join(o.folder, company), { recursive: true, force: true })
+
+    /**
+     * `linxiq company` (control pipe). Any program of this person reaches the pipe, an Agent too: what takes a company to
+     * another place, or deletes a copy, is the person's, asked on the account (confirmStep).
+     */
+    async command({ op, which, whole, on, to, name: wanted, password }, { confirmStep, audit, account }) {
+      if ((op === 'restore' || (op === 'move' && to === 'here')) && keys.guarded() && !password) return { needs: 'password' }
+      const typed = password ? { password: String(password) } : undefined
+      if (op === 'status') return status()
+      const asked = (title, details) => confirmStep({ kind: 'company.move', title: title.slice(0, 120), details }).then(() => audit({ at: new Date().toISOString(), event: `company-${op}`, ...(to ? { to } : {}) }))
+      if (op === 'create') {
+        const called = String(wanted ?? '').trim()
+        if (!called) throw new Error('公司要有名字')
+        await asked(`在 ${name()} 上开一家公司「${called}」`, ['公司放在这台电脑上，内容只有这台电脑和你授权的成员看得到。', '钥匙在你的保险箱里存一份，加密备份存在灵栖服务器。'])
+        return open({ name: called, place: { device: (await computers()).find(one => one.here).id }, owner: account })
+      }
+      // What the person says yes to is what is done: by its ID, whatever is called so by then.
+      const one = await find(which), { id } = one, title = one.name ?? '（名字打不开）', now = async () => ({ companies: [await find(id)] })
+      switch (op) {
+        case 'backup': return { name: one.name, places: await (await here.home(id)).backup({ whole: whole === true }) }
+        case 'cancel': await (await here.home(id)).cancel(); return now()
+        case 'keepOn': {
+          const there = on ? await computer(on) : null
+          await asked(`公司「${title}」的加密备份${there ? `也存到 ${there.name}` : '只留在服务器'}`, ['备份是加密的，要有你保险箱里的钥匙才打得开。'])
+          return { name: one.name, ...await keepOn(id, there?.id ?? null) }
+        }
+        case 'restore':
+          await asked(`在 ${name()} 上用备份接着开公司「${title}」`, ['公司以后放在这台电脑上。原来那台就算又开机，也不再算数。', '原来那台要是还好好的，请选搬家，不要选恢复。'])
+          await restore(id, { confirm: typed }); return now()
+        case 'move': {
+          if (!to) break
+          const there = ['here', 'hosted'].includes(to) ? null : await computer(to), place = to === 'hosted' ? { hosted: true } : { device: there?.id ?? (await computers()).find(each => each.here).id }
+          await asked(`把公司「${title}」搬到${to === 'hosted' ? '灵栖托管' : ` ${there?.name ?? name()}`}`, ['公司会停一小会儿，逐条核对过再开。原来那份留到你确认。', ...(to === 'hosted' ? ['托管以后，灵栖运营的人技术上看得到公司的内容。'] : [])])
+          await move(id, place, { confirm: typed }); return now()
+        }
+        case 'confirm':
+          await asked(`公司「${title}」搬好了，删掉原来那份`, ['删掉以后找不回来。', '如果这台电脑上有别处没有的改动，也会一起删。'])
+          await confirm(id); return now()
+      }
+      throw new Error('linxiq company status | backup | restore | move | cancel | confirm')
     },
   }
-  return { ...actions, keeping }
 }
 
 // --- linxiq company ---------------------------------------------------------------------------------------------------------
