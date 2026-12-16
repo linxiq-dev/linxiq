@@ -106,7 +106,7 @@ export class AgentSession {
         try { opened = await link.request('session/load', { ...where, sessionId: record.nativeId }) } finally { this.replaying = false }
       } else throw failure(`${this.agent.name} cannot take up an earlier conversation`, 'AGENT_CANNOT_RESUME')
       this.link = link
-      if (this.giveBack) record.held = true
+      if (this.giveBack) record.held = 1
       this.images = capabilities.promptCapabilities?.image === true
       this.steering = link.initialized._meta?.steering?.supported === true ? STEER
         : steersByPrompt(this.agent, link.initialized.agentInfo?.version) ? 'session/prompt' : undefined
@@ -167,11 +167,15 @@ export class AgentSession {
     return this.ending = (async () => { await before; await link?.stop(); await this.returned() })()
   }
 
-  /** Also for one a keeper that was killed still held. What cannot be given back (no turn began, or it was deleted) is left at that. */
+  /**
+   * Also for one a keeper that was killed still held. `held` counts the tries: a busy computer, or an Agent just being
+   * updated, gets two more (the keeper's sweep); what cannot be given back (no turn began, or it was deleted) is left at that.
+   */
   async returned() {
-    if (!this.record.held || !this.giveBack) return
-    this.record.held = undefined
-    await this.giveBack(this.record.nativeId).catch(() => {})
+    const { record } = this
+    if (!record.held || !this.giveBack) return
+    try { await this.giveBack(record.nativeId); record.held = undefined }
+    catch { record.held = record.held < 3 ? Number(record.held) + 1 : undefined }
     this.keepRecord()
   }
 

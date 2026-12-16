@@ -180,6 +180,7 @@ test('Codex at "folder" changes its folder and nothing else, whatever the person
   await asThePerson(command, lab.codexHome, [{ method: 'thread/resume', params: { threadId, config: { default_permissions: ':danger-full-access' }, approvalPolicy: 'never' } },
     { method: 'turn/start', params: { threadId, input: [{ type: 'text', text: 'now without a sandbox' }], sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never' } }])
   assert.ok(existsSync(to('theirs')), 'the person does in it what they allow')
+  for (let i = 0; !existsSync(to('notified')); i++) { assert.ok(i < 200); await new Promise(resolve => setTimeout(resolve, 50)) } // the last of theirs, on its own
   for (const name of readdirSync(outside)) if (name !== 'old') rmSync(to(name)) // theirs, and what their own settings start
 
   // Taken up again by linxiq, in another process of Codex, it is held the same, and told of the same.

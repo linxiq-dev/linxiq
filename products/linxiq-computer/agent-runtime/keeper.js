@@ -270,7 +270,10 @@ export function createKeeper({ home, version, environment, adapter, agents = env
   }
 
   const sweep = setInterval(() => {
-    for (const session of sessions.values()) if (session.live && !session.busy && session.record.updatedAt < now() - parkMs) void session.park().catch(() => {})
+    for (const session of sessions.values()) {
+      if (session.live && !session.busy && session.record.updatedAt < now() - parkMs) void session.park().catch(() => {})
+      else if (!session.live && !session.busy && session.record.held) void session.letGo()
+    }
   }, Math.min(60_000, parkMs))
   sweep.unref?.()
 
