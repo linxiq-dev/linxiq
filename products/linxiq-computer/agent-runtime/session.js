@@ -52,8 +52,10 @@ export class AgentSession {
   get live() { return !!this.link }
   get busy() { return ['starting', 'running', 'waiting'].includes(this.record.state) }
 
-  #state(state) { this.record.state = state; this.save(); this.#wake() }
-  #signal() { this.record.signal++; this.save(); this.#wake() }
+  // Once it is at work a full disk does not stop it; before that (#open) it is not begun without a record of it.
+  #kept() { try { this.save() } catch { /* as it is in memory */ } }
+  #state(state) { this.record.state = state; this.#kept(); this.#wake() }
+  #signal() { this.record.signal++; this.#kept(); this.#wake() }
   #wake() { for (const done of [...this.waiters]) done() }
   #note(event, fields = {}) { this.journal.add('linxiq', { event, ...fields }) }
 
@@ -90,9 +92,10 @@ export class AgentSession {
 
   async #open() {
     const { record } = this
-    this.#state('starting')
+    this.record.state = 'starting'
     let link
     try {
+      this.save(); this.#wake()
       await this.ending // one process at a time writes the Agent's records of a conversation
       const launch = await this.launch(this.agent)
       link = await this.connect({ ...launch, cwd: record.cwd, version: this.version,
@@ -316,9 +319,13 @@ export class AgentSession {
     else void this.#turn(prompt, words, request)
   }
 
-  /** Ends the running turn, the commands it still runs, and what waits after it. The session stays, and takes the next message. */
-  async stop() {
-    this.queue = []
+  /**
+   * Ends the running turn, the commands it still runs, and what waits after it. The session stays, and takes the next message.
+   * `turn`: only that one; nothing when it is over already, and what others asked for after it stays.
+   */
+  async stop({ turn } = {}) {
+    if (this.record.turns > turn || this.record.turns === turn && !this.turn) return
+    if (turn === undefined || turn > this.record.turns) this.queue = []
     // Its process is still starting: what it was started for is not said to it any more (send).
     if (this.record.state === 'starting') this.stops++
     if (!this.turn || !this.link) return

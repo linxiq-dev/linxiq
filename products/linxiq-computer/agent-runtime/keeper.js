@@ -33,6 +33,7 @@ const MAX_TEXT = 200_000
 const MAX_IMAGE = 10 * 1024 * 1024
 const MAX_WAIT = 55_000
 const MAX_REF = 120
+const MAX_LISTED = 500
 /** How far the limits of one turn may be set: a week, and more steps than any turn has. */
 const LIMITS = { maxMs: 7 * 24 * 60 * 60_000, maxSteps: 100_000 }
 const IMAGES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }
@@ -186,9 +187,16 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       return { agents: (await known()).map(agent => ({ id: agent.id, name: agent.name, ...(keepsToFolder(agent, platform) ? { folder: true } : {}) })), access: Object.entries(ACCESS).map(([id, { name }]) => ({ id, name })) }
     },
 
-    /** linxiq's sessions, newest first; with `history` an Agent's own earlier conversations (to take up with start { resume }). */
-    async sessions({ agent, history, cwd }) {
-      if (!history) return { sessions: [...sessions.values()].map(session => session.info()).filter(info => !agent || info.agent === agent).sort((a, b) => b.updatedAt - a.updatedAt) }
+    /**
+     * linxiq's sessions, newest first, their answers cut short (a month of them whole is more than a link carries at once);
+     * `request`: only those that took one whose number begins so. With `history` an Agent's own earlier conversations (to
+     * take up with start { resume }).
+     */
+    async sessions({ agent, request, history, cwd }) {
+      if (!history) {
+        const all = [...sessions.values()].map(session => session.info()).filter(info => (!agent || info.agent === agent) && (!request || info.requests?.some(one => one.id.startsWith(request))))
+        return { sessions: all.map(info => info.last?.reply?.length > MAX_LISTED ? { ...info, last: { ...info.last, reply: info.last.reply.slice(-MAX_LISTED) } } : info).sort((a, b) => b.updatedAt - a.updatedAt) }
+      }
       const entry = await agentOf(agent)
       if (cwd !== undefined) cwd = folderHere(cwd)
       const env = await environment()
@@ -253,7 +261,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
     async wait({ session: id, after, waitMs: ms }, signal) {
       return { session: await find(id).wait({ after, ms: waitMs(ms ?? 25_000), signal }) }
     },
-    async stop({ session: id }) { const session = find(id); await session.stop(); return { session: session.info() } },
+    async stop({ session: id, turn }) { const session = find(id); await session.stop({ turn }); return { session: session.info() } },
     async close({ session: id }) { const session = find(id); await session.close(); rmSync(join(root, session.id, 'tmp'), { recursive: true, force: true }); return { session: session.info() } },
     async answer({ session: id, ask, decision, values, reason, by, person }) {
       const session = find(id)
