@@ -170,13 +170,13 @@ function consoleTarget(t) {
 /**
  * The account and resource an MCP resource belongs to, for a plugin whose content the person chooses in linxiq: such a
  * plugin names its resources <plugin>:///<account ID>/<resource ID>[/…], each ID percent-encoded. Undefined for any other
- * address, and for one that could mean another place than it says (a "." or ".." segment).
+ * address, and for one that could mean another place than it says (a "." or ".." segment, also behind an encoded slash).
  */
 function uriAddress(localUri, key) {
   if (typeof localUri !== 'string' || !localUri.startsWith(`${key}:///`)) return undefined
   let segments
   try { segments = localUri.slice(key.length + 4).split(/[?#]/)[0].split('/').map(decodeURIComponent) } catch { return undefined }
-  if (segments.some(segment => segment === '.' || segment === '..' || segment.includes('\\'))) return undefined
+  if (segments.some(segment => segment.includes('\\') || segment.split('/').some(part => part === '.' || part === '..'))) return undefined
   const [accountId, resourceId] = segments
   return id(accountId) && id(resourceId) ? { accountId, resourceId } : undefined
 }
@@ -346,14 +346,14 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (previews.size >= 256 || previews.has(preview.operation_id)) return
     previews.set(preview.operation_id, { key, peer, tool: tool.prepares, text: preview.text, until: now() + PREVIEW_MS })
   }
-  async function invoke(item, peer, name, args, requestId, token) {
+  async function invoke(item, peer, name, args, requestId, token, onWrite) {
     const admitted = admit(item, peer, name, args)
     check(admitted, denied)
     if (admitted.refused) throw pluginOwnerError(admitted.refused)
     const { tool } = admitted
     if (tool.effect !== 'write') return run(item, peer, admitted, args, requestId)
     const ask = toAsk(item, peer, tool, args, token)
-    return ask ? { ask } : write(item, peer, admitted, args, requestId)
+    return ask ? { ask } : write(item, peer, admitted, args, requestId, onWrite)
   }
   /** One call in the plugin, and what an Agent gets of its answer. `answered` has it before anything else is checked. */
   async function run(item, peer, admitted, args, requestId, { onSend, answered } = {}) {
@@ -375,7 +375,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   const subjectOf = (key, name, args) => digest([key, name, args])
   /** A write the person allowed. From here on this request never runs again: a repeat gets this reply (`repeated`). */
-  function write(item, peer, admitted, args, requestId) {
+  function write(item, peer, admitted, args, requestId, onWrite) {
     const key = item.manifest.id, tool = admitted.tool.name
     const name = writeName(peer, requestId), subject = subjectOf(key, tool, args)
     let sent = false
@@ -385,6 +385,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         throw error.code?.startsWith('PLUGIN_') ? error : fault('PLUGIN_WRITE_UNKEPT')
       }
       sent = true
+      onWrite?.()
     } }).catch(cause => {
       if (!sent) throw cause
       audit('write.unfinished', { pluginId: key, peer: digest(peer), tool, ...(cause.code && { code: cause.code }) })
@@ -400,8 +401,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     return reply
   }
   /** The reply to a write this Agent asked for before with the same request ID; undefined when there was none. */
-  function repeated(peer, key, { name: tool, arguments: args = {} }, requestId) {
-    const name = writeName(peer, requestId), subject = subjectOf(key, tool, args)
+  function repeated(peer, key, { name: tool, arguments: given }, requestId) {
+    const args = given ?? {}, name = writeName(peer, requestId), subject = subjectOf(key, tool, args)
     const running = writing.get(name), kept = running ?? writes.find(name)
     if (!kept) return undefined
     if (kept.subject !== undefined && kept.subject !== subject) return refusal('PLUGIN_REQUEST_REUSED')
@@ -768,8 +769,11 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     })
   }
   const told = cause => ({ isError:true, content:[{ type:'text', text:cause.message === denied ? denied : agentMessages[cause.code] ?? unfinished }] })
-  /** One MCP message of an Agent. A write that needs the person answers { ask } instead: bridge.js asks and calls again (`approval`). */
-  async function rpc(peerId, connector, message, { approval, connectionId = '' } = {}) {
+  /**
+   * One MCP message of an Agent. A write that needs the person answers { ask } instead: bridge.js asks and calls again (`approval`).
+   * `onWrite` hears that the plugin got the write, now or at an earlier request: whatever becomes of the answer, it may be done.
+   */
+  async function rpc(peerId, connector, message, { approval, connectionId = '', onWrite } = {}) {
     check(available() && id(peerId) && message?.jsonrpc === '2.0' && typeof connector === 'string' && connector.startsWith('plugin:'), denied)
     const { method, params = {}, id: rpcId } = message
     if (rpcId === undefined) return null
@@ -788,6 +792,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     // Before anything is awaited, so that two of the same request at once are told apart, and before the plugin has to
     // be there: after a restart it may not be yet.
     const earlier = requestId && repeated(peerId, key, params, requestId)
+    if (earlier) onWrite?.()
     if (earlier) return response(rpcId, await Promise.resolve(earlier).catch(told))
     const item = instances.get(key)
     check(item && item.state === 'ready' && (offeredTools(item).length || item.resourceCapabilities), denied)
@@ -843,7 +848,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     }
     check(method === 'tools/call' && typeof params.name === 'string', denied)
     try {
-      const result = await invoke(item, peerId, params.name, params.arguments ?? {}, requestId ?? randomUUID(), approval)
+      const result = await invoke(item, peerId, params.name, params.arguments ?? {}, requestId ?? randomUUID(), approval, onWrite)
       return result.ask ? { ask: result.ask } : response(rpcId, result)
     } catch (cause) {
       audit('tool.refused', { pluginId:key, peer:digest(peerId), ...(cause.code && { code: cause.code }) })

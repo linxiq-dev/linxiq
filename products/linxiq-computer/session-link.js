@@ -166,13 +166,15 @@ export async function createSessionLink({ linkFile, log = () => {}, token = rand
     socket.on('error', () => {})
     socket.on('close', () => {
       clearTimeout(timer)
-      if (!hello || hosts[hello.role]?.socket !== socket) return
+      if (!hello) return
+      // Its calls went with it, also when a newer host (the person signed in again) took its place already.
+      for (const [id, call] of calls) if (call.host === hello) { calls.delete(id); call.reject(Object.assign(new Error('The session host went away'), { code: 'NO_SESSION', sent: true })) }
+      if (hosts[hello.role]?.socket !== socket) return
       hosts[hello.role] = null
       if (hello.role === 'screen') screenExpectedUntil = Date.now() + screenGraceMs
       log(`${hello.role === 'screen' ? 'screen' : 'session'} host disconnected`)
-      // Its children and calls went with it.
+      // So did its children.
       for (const [id, child] of children) if (child.host === hello) { children.delete(id); child.exited(null, 'SIGKILL') }
-      for (const [id, call] of calls) if (call.host === hello) { calls.delete(id); call.reject(Object.assign(new Error('The session host went away'), { code: 'NO_SESSION', sent: true })) }
       events.emit('change', null)
     })
   })

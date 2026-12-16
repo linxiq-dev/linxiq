@@ -154,7 +154,8 @@ export function callDevice(link, deviceId, connector, name, args, { requestId = 
       drop(link, deviceId, remote)
       const took = await run, back = took.boot && await link.connect(deviceId).catch(() => undefined)
       const now = back && await runOf(back)
-      if (!now || !(plugin ? now.plugins : now.boot === took.boot)) throw error
+      // Updated meanwhile, it keeps them now, and knows nothing of this one, which the earlier one took.
+      if (!now || !(plugin ? took.plugins && now.plugins : now.boot === took.boot)) throw error
       const again = watched(back, send(once(link, back, signal)))
       // Nobody signed in there yet, the plugin not started: no answer about the first one either.
       return plugin ? again.catch(() => { throw error }) : again

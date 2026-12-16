@@ -87,8 +87,9 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
     if (req.kind === 'rpc') {
       const stamp = active.policyStamp()
       if (!stamp) throw forbidden()
-      const message = await active.rpc(req.peer, req.connector, req.message, { approval: req.approval, connectionId: req.connectionId ?? '' })
-      return message?.ask ? { ask: message.ask } : { pluginPolicyStamp:stamp, message }
+      let wrote = false
+      const message = await active.rpc(req.peer, req.connector, req.message, { approval: req.approval, connectionId: req.connectionId ?? '', onWrite: () => { wrote = true } })
+      return message?.ask ? { ask: message.ask } : { pluginPolicyStamp:stamp, message, ...(wrote && { wrote }) }
     }
     if (req.kind === 'stillAuthorized') return !!req.stamp && active.policyStamp() === req.stamp
     if (req.kind === 'admitWriter') return active.admitWriter(req)
@@ -181,9 +182,10 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
           !permitted() || !await freshAllows(peer.deviceId) || !permitted()) throw forbidden()
       const request = { kind:'rpc', peer:peer.deviceId, connectionId: peer.connectionId ?? '', connector, message }
       // The person's session ended under the call (Windows signed out): the plugin may have carried it out.
+      const unknown = () => ({ jsonrpc:'2.0', id:message.id, result:{ isError:true, content:[{ type:'text', text:UNKNOWN_END }] } })
       const ask = sent => send(sent).catch(cause => {
         if (cause?.sent !== true || message?.method !== 'tools/call') throw cause
-        return { jsonrpc:'2.0', id:message.id, result:{ isError:true, content:[{ type:'text', text:UNKNOWN_END }] } }
+        return unknown()
       })
       let reply = await ask(request)
       if (reply?.ask) {
@@ -204,11 +206,14 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       // Don't disclose data returned by a slow plugin or a long poll to a revoked/disconnected controller.
       const hasData = ['tools/call', 'resources/read', 'resources/list', 'resources/templates/list'].includes(message?.method)
         || (message?.method === 'events/next' && !result?.result?.idle)
-      if (!permitted() || (hasData && !await freshAllows(peer.deviceId)) || !permitted()) {
-        throw forbidden()
+      const given = async () => {
+        if (!permitted() || (hasData && !await freshAllows(peer.deviceId)) || !permitted()) return false
+        if (reply?.pluginPolicyStamp && !await send({kind:'stillAuthorized', stamp:reply.pluginPolicyStamp})) return false
+        return permitted()
       }
-      if (reply?.pluginPolicyStamp && !await send({kind:'stillAuthorized', stamp:reply.pluginPolicyStamp})) throw forbidden()
-      if (!permitted()) throw forbidden()
+      // A write the plugin got already is not refused: its Agent would ask for it again, and it would be done twice.
+      if (reply?.wrote) return await given().catch(() => false) ? result : unknown()
+      if (!await given()) throw forbidden()
       return result
     },
     async peerClosed(peer) {

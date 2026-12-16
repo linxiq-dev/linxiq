@@ -214,8 +214,9 @@ test('a plugin\'s call is asked again only where linxiq knows it by its ID, ther
     assert.equal(await call(), 'first answer')
     assert.deepEqual([sent.length, new Set(sent).size], [2, 1])
   }
-  // An earlier linxiq, also while it still runs, and one that was put back to an earlier version.
-  for (const events of [[{ boot: 'a' }], [keeps('a'), { boot: 'b' }]]) {
+  // An earlier linxiq, also while it still runs; one that was put back to an earlier version; and one updated under the
+  // call to a linxiq that keeps them, which knows nothing of what the earlier one took.
+  for (const events of [[{ boot: 'a' }], [keeps('a'), { boot: 'b' }], [{ boot: 'a' }, keeps('b')]]) {
     const { sent, call } = plugged(events)
     await assert.rejects(call(), error => error.code === 'MAY_HAVE_RUN' && /with this plugin/.test(error.message))
     assert.equal(sent.length, 1)

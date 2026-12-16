@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { spawn } from 'node:child_process'
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -11,9 +11,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { activityText } from '../products/linxiq-computer/activity-text.js'
 import { OwnerControl } from '../products/linxiq-computer/control.js'
 import { serveLocalMcp } from '../products/linxiq-computer/local-mcp.js'
-import { pluginBridge } from '../products/linxiq-computer/plugins/bridge.js'
+import { pluginBridge, userPluginSession } from '../products/linxiq-computer/plugins/bridge.js'
 import { createPluginHost } from '../products/linxiq-computer/plugins/host.js'
 import { createPluginRunner, signPlugin } from '../products/linxiq-computer/plugins/runner.js'
+import { createWrites } from '../products/linxiq-computer/plugins/writes.js'
 import { createSessionLink, runSessionHost } from '../products/linxiq-computer/session-link.js'
 
 const signing = generateKeyPairSync('ed25519')
@@ -83,7 +84,7 @@ function fixture(t, { resources = false } = {}) {
     rpc: (method, params) => host.rpc('agent', 'plugin:notes', { jsonrpc: '2.0', id: 1, method, params }) }
 }
 async function until(check) {
-  for (let attempt = 0; attempt < 500; attempt++) { if (check()) return; await delay(10) }
+  for (let attempt = 0; attempt < 500; attempt++) { if (await check()) return; await delay(10) }
   assert.fail('Never came')
 }
 
@@ -107,6 +108,10 @@ test('a write asked for again with its request ID gets the first answer: at once
   assert.equal(reused.isError, true)
   assert.match(reused.text, /没有执行/)
   assert.equal(f.wrote().length, 3)
+  // No arguments is no arguments, however it is written.
+  const bare = randomUUID(), empty = await f.call(bare, null)
+  assert.deepEqual(await f.call(bare, null), empty)
+  assert.equal(f.wrote().length, 4)
   // A read is simply done again.
   assert.notDeepEqual(await f.call(id + 'r', args, { tool: 'look' }), await f.call(id + 'r', args, { tool: 'look' }))
 })
@@ -150,6 +155,66 @@ test('linxiq killed in the middle of a write: the next one does not do it again'
   assert.deepEqual(f.wrote(), ['killed'])
 })
 
+test('a write taken back under the Agent, by a pause or another setting, is never said to have been refused', async t => {
+  const f = fixture(t), state = { enabled: true, allowed: true }
+  const bridge = pluginBridge({ session: userPluginSession({ home: f.root, create: options => createPluginHost({ ...options, builtinKeys: { test: publicKey } }) }),
+    identity: () => ['https://remote.example', 'me', 'pc'], allowed: () => state.allowed, freshAllows: async () => state.allowed, isEnabled: () => state.enabled, confirm: async () => ({ by: 'web' }) })
+  t.after(() => bridge.close().catch(() => {}))
+  const owner = (action, params) => bridge.owner({ action, params })
+  await owner('install', { sourceDir: f.source })
+  await owner('enable', { id: 'notes' })
+  const [scope] = readdirSync(join(f.root, 'plugins')), [publisher] = readdirSync(join(f.root, 'plugins', scope, 'publishers'))
+  const wrote = () => { try { return readFileSync(join(f.root, 'plugins', scope, 'publishers', publisher, 'notes', 'data', 'writes.txt'), 'utf8') } catch { return '' } }
+  const call = (id, task, tool = 'send') => bridge.rpc({ deviceId: 'agent' }, 'plugin:notes', { jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: `notes_${tool}`, arguments: { task, ms: 400 }, _meta: { 'linxiq.com/requestId': id } } })
+  const under = async (task, change) => {
+    const id = randomUUID(), calling = call(id, task)
+    await until(() => wrote().includes(task))
+    await change()
+    const { result } = await calling
+    assert.equal(result.isError, true, task)
+    assert.match(result.content[0].text, /已经交给插件/, task)
+    assert.doesNotMatch(result.content[0].text, /done/)
+    return id
+  }
+  await call(randomUUID(), 'first')
+  const id = await under('route', () => owner('target', { id: 'mine', type: 'codex' }))
+  await until(async () => (await bridge.describe({ deviceId: 'agent' })).length)
+  await under('paused', async () => { state.enabled = false; await bridge.pulse() })
+  // Nothing new runs while it is paused, and that is said as such.
+  await assert.rejects(call(randomUUID(), 'later'), { code: 'PERMISSION_DENIED' })
+  state.enabled = true
+  await until(async () => (await bridge.describe({ deviceId: 'agent' })).length)
+  await under('revoked', () => { state.allowed = false })
+  await assert.rejects(call(id, 'route'), { code: 'PERMISSION_DENIED' })
+  state.allowed = true
+  // What was only read is refused as before.
+  const looking = call(randomUUID(), 'look', 'look')
+  await delay(100)
+  state.allowed = false
+  await assert.rejects(looking, { code: 'PERMISSION_DENIED' })
+  assert.equal(wrote(), 'first\nroute\npaused\nrevoked\n')
+})
+
+test('what writes answered is gone after a day, also when nothing more is written, and a full record makes room', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'linxiq-kept-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const names = () => readdirSync(join(directory, 'writes')).sort()
+  const aged = (name, hours) => { const at = new Date(Date.now() - hours * 3_600_000); utimesSync(join(directory, 'writes', `${name}.json`), at, at) }
+  let later = 0
+  const writes = createWrites({ directory, limit: 3, now: () => Date.now() + later })
+  for (const name of ['a', 'b', 'c']) { writes.sent(name, 's'); writes.done(name, 's', { content: [] }) }
+  assert.throws(() => writes.sent('d', 's'), { code: 'PLUGIN_BUSY' })
+  // A repeat comes within minutes: rather than refuse every write for a day, those of more than an hour ago go.
+  aged('a', 2)
+  later = 61_000
+  writes.sent('d', 's')
+  assert.deepEqual(names(), ['b.json', 'c.json', 'd.json'])
+  aged('b', 25)
+  createWrites({ directory }).find('other')
+  assert.deepEqual(names(), ['c.json', 'd.json'])
+})
+
 test('a write that cannot be remembered is not sent, and may be asked for again', async t => {
   const f = fixture(t)
   await f.ready()
@@ -187,7 +252,7 @@ test('MCP resources are those of the content the person chose, and what a write 
   assert.deepEqual(await listed(), ['notes:///acct/one', 'notes:///acct/one/pages/1'])
   // Nothing of another one comes along in an answer either.
   assert.deepEqual((await f.rpc('resources/read', { uri: 'notes:///acct/one' })).result.contents.map(part => part.text), ['text of notes:///acct/one'])
-  for (const uri of ['notes:///acct/two', 'notes:///accounts', 'notes:///acct/one/../two', 'notes:///acct/one/%2e%2e/two', 'notes:///acct', 'notes:///acct%2Fone']) {
+  for (const uri of ['notes:///acct/two', 'notes:///accounts', 'notes:///acct/one/../two', 'notes:///acct/one/%2e%2e/two', 'notes:///acct', 'notes:///acct%2Fone', 'notes:///acct/one/x%2F..%2F..%2F..%2Ftwo']) {
     for (const method of ['resources/read', 'resources/subscribe']) assert.match((await f.rpc(method, { uri })).error?.message ?? 'allowed', /没有允许使用/, `${method} ${uri}`)
   }
   assert.deepEqual((await f.rpc('resources/subscribe', { uri: 'notes:///acct/one' })).result, {})
@@ -267,7 +332,7 @@ test('an Agent\'s call of a plugin tool carries a request ID of its own, for eve
 })
 
 test('the person\'s Windows session ends under a call: the Agent hears that it may have been done', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'linxiq-session-')), took = Promise.withResolvers()
+  const dir = mkdtempSync(join(tmpdir(), 'linxiq-session-'))
   const link = await createSessionLink({ linkFile: join(dir, 'link.json') })
   const { port, token } = JSON.parse(readFileSync(join(dir, 'link.json'), 'utf8'))
   const bridge = pluginBridge({ session: request => link.call('plugins', request), identity: () => ['https://remote.example', 'me', 'pc'],
@@ -276,12 +341,25 @@ test('the person\'s Windows session ends under a call: the Agent hears that it m
   const call = () => bridge.rpc({ deviceId: 'agent' }, 'plugin:notes', { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'notes_send', arguments: {} } })
   // Nobody there: nothing was sent.
   await assert.rejects(call(), { code: 'NO_SESSION' })
-  const here = new Promise(resolve => link.onChange(host => host && resolve(host)))
-  void runSessionHost({ port, token, controlPipe: join(dir, 'control.sock'), handlers: { plugins: () => { took.resolve(); return new Promise(() => {}) } } })
-  const host = await here, calling = call()
-  await took.promise
-  host.socket.destroy()
-  const reply = await calling
-  assert.deepEqual([reply.id, reply.result.isError], [7, true])
-  assert.match(reply.result.content[0].text, /不知道有没有做成/)
+  let hosts = 0
+  const signIn = async () => {
+    const asked = Promise.withResolvers(), here = new Promise(resolve => { const off = link.onChange(host => { if (host) { off(); resolve(host) } }) })
+    const ready = new Promise(resolve => void runSessionHost({ port, token, controlPipe: join(dir, `control-${++hosts}.sock`), onReady: resolve,
+      handlers: { plugins: request => { if (request.kind !== 'rpc') return null; asked.resolve(); return new Promise(() => {}) } } }))
+    const [host] = await Promise.all([here, ready])
+    return { host, asked: asked.promise }
+  }
+  const unknown = reply => {
+    assert.deepEqual([reply.id, reply.result.isError], [7, true])
+    assert.match(reply.result.content[0].text, /不知道有没有做成/)
+  }
+  const first = await signIn(), calling = call()
+  await first.asked
+  first.host.socket.destroy()
+  unknown(await calling)
+  // They sign in again elsewhere: the new session takes the place of one whose call still runs.
+  const second = await signIn(), running = call()
+  await second.asked
+  await signIn()
+  unknown(await Promise.race([running, delay(2_000).then(() => assert.fail('No answer'))]))
 })
