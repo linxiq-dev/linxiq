@@ -340,7 +340,11 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
     start() {
       for (const job of jobs.values()) {
         if (job.halt) void haltAtLast(job)
-        else if (!job.over) run(job)
+        else if (!job.over) {
+          // That it had begun may not have been heard: without that word, "out of reach" would mean that somebody else may have it.
+          if (job.session) tell(job, { state: 'accepted' })
+          run(job)
+        }
       }
       plan(devices.size ? 0 : times.look)
     },

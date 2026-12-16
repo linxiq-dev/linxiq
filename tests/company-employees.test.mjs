@@ -244,3 +244,19 @@ test('那台电脑上会话再多，列出来也不会大到传不过来', posix
   const { sessions: [listed] } = await played.keeper.handle('sessions'); assert.equal(listed.last.reply.length, 500); assert.match(listed.last.reply, /完$/)
   assert.equal((await played.keeper.handle('sessions', { request: 'r1.' })).sessions.length, 1); assert.equal((await played.keeper.handle('sessions', { request: 'r2.' })).sessions.length, 0)
 })
+
+test('它的程序刚起来、话还没说给它的那一刻，跟着看的人看不到“闲着”：不当成没开始就停了，不再派一遍', posix, async t => {
+  const played = await playedAgent(); t.after(() => played.close()); played.agent(async () => { await pause(100); return 'ok' })
+  await played.keeper.handle('agents'); played.hold(200); const begun = played.keeper.handle('start', { agent: 'demo', cwd: played.cwd, task: 'a', requestId: 'r1.1.start' }), seen = []
+  const { sessions: [{ id }] } = await until('有了', async () => { const found = await played.keeper.handle('sessions'); return found.sessions.length && found })
+  for (let after = -1; ;) { const { session } = await played.keeper.handle('wait', { session: id, after: Math.max(after, 0), waitMs: 5000 }); seen.push([session.state, session.turns]); if (session.last) break; after = session.signal }
+  await begun; assert.deepEqual(seen.filter(([state, turns]) => state === 'idle' && !turns), [])
+})
+
+test('“接手了”还没说到公司灵栖就重启，起来又正好连不上那台：先补说接手了，不给别人再做一遍', posix, async t => {
+  const { b, c } = await working(t); let times = 0, finish
+  b.agent(() => new Promise(done => { times++; finish = () => done(block(DONE)) })); await c.hire('小例', b.reach); await c.give('小例')
+  await until('送过去了', () => b.asked.some(one => one.action === 'start')); c.deaf = true; await until('开工', () => times); await pause(100); assert.ok(!c.reports.length, 'nobody heard of it')
+  b.cut(); await b.restart(); await pause(100); c.deaf = false; await until('说了看不见', () => c.reports.some(one => one.state === 'away')); assert.equal(c.reports[0].state, 'accepted')
+  b.mend(); await c.core.tick(); await pause(300); finish(); await c.reach('LX-1', 'accepting'); assert.equal(times, 1); assert.equal((await c.task('LX-1')).runs.length, 1)
+})
