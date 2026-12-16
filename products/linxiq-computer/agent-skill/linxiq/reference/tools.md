@@ -302,7 +302,7 @@ Draws on a computer's screen. One of `text`, `card`, `free`, `steps`, `live`, `g
 | `free` | HTML, at most 1 MB, drawn without a frame in a sandbox (below). |
 | `steps` | `[{on, say, role?, near?}]`: lights one control after the other; the next once the person clicked. |
 | `live` | Another computer of the account: its picture twice a second; pressed, its window opens. |
-| `gadget` | A small tool the person pinned, by its name. |
+| `gadget` | A small tool that is pinned, by its name; with `close: true` one of yours is pinned no longer. |
 | `buttons`, `ask` | Up to three answers, the likeliest first; one line of input, its value is the hint. Never a password or a code. |
 | `near` | The window it is about: the app's name, part of its title, or `{pid, window_id}`. Default: the one in front. |
 | `at` | 左上 上 右上 左 中间 右 左下 下 右下; `{on: "a control"}` beside it; `{x, y}` over that place of the window; `{board: "project", x?, y?}` on that canvas only. |

@@ -361,6 +361,11 @@ test('an Agent that calls itself linxiq is shown as an Agent; its answer reaches
   assert.match(notes.news({ deviceId: 'x', key: 'x:2' }), /用哪张/)
 })
 
+test('a card says which Agent it is of: its kind, or the name the person gave it', async () => {
+  const { draw, made, shown } = fixture(), of = async (name, assistant) => { await draw({ id: 'x', text: '一' }, { caller: { deviceId: 'a', name, assistant } }); return made.open.get(shown('x')).from }
+  assert.deepEqual([await of('Studio-Pro.local-claude-code', 'Claude Code'), await of('小木', 'Codex'), await of('x-linxiq', 'linxiq'), await of('', undefined)], ['Claude Code', '小木', 'Agent“linxiq”', 'Agent'])
+})
+
 test('strokes: the short lines, the same spelled out, and what is wrong with them', () => {
   const [ring, point, first, second, link] = strokesOf(['圈 “标题” 标题再大一号', '指“导出”改完从这里导出', '号 @10,20 一', '号 @10,20,30,40 二', '连 “甲” 到 “乙” 换到这边'])
   assert.deepEqual(ring, { shape: 'circle', target: { name: '标题' }, label: '标题再大一号' })
@@ -552,6 +557,8 @@ test('what is another Agent’s stays so: a pinned name, the name of a library',
   await draw({ id: 'mine', gadget: '钟' }, { caller: CLAUDE })
   made.say({ from: true, id: shown('mine'), message: { state: '{"n":3}' } }); await turn()
   assert.deepEqual([canvas.gadgets.names(), canvas.gadgets.get('钟').owner, canvas.gadgets.get('钟').saved], [['钟', '钟 2'], 'codex', '{"n":3}'])
+  await assert.rejects(draw({ gadget: '钟', close: true }, { caller: CLAUDE }), /another Agent/)
+  assert.deepEqual([(await draw({ gadget: '钟', close: true })).unpinned, canvas.gadgets.names(), [...made.open.keys()].includes('["codex","钟"]')], [true, ['钟 2'], false])
   await assert.rejects(draw({ card: '```图表\n{"a":1}\n```', assets: { echarts: 'data:text/javascript,alert(1)' } }), /library/)
 })
 
@@ -564,6 +571,15 @@ test('what waited for a place comes up as what it is; a time given holds for a c
   press('c0', { button: '好' }); press('c1', { button: '好' }); await until(() => shown('teach') && shown('there') && watched.length)
   await until(() => made.lines.some(line => line.kind === 'marks'))
   assert.match(made.open.get(shown('teach')).text, /第 1 步/); assert.deepEqual(watched, [['HOME-PC', 'claude']])
+})
+
+test('another computer’s picture is asked for only as long as its card is there', async () => {
+  for (const by of ['time', 'person', 'stuck']) {
+    let stopped = 0
+    const { draw, made, shown } = fixture({ watch: () => ({ stop() { stopped++ }, look() {} }) })
+    await draw({ id: 'there', live: 'HOME-PC' }); assert.equal(stopped, 0)
+    made.say({ closed: true, id: shown('there'), by }); await turn(); assert.equal(stopped, 1, by)
+  }
 })
 
 test('new words take the strokes of the old ones down, new strokes take their place', async () => {

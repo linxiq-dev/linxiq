@@ -763,7 +763,8 @@ async function start() {
   const canvasAssets = createAssets({ folder: join(canvasFolder, 'assets'), filesAllowed: () => settings.connectors?.computer?.files === true, file: request => filesAsThePerson('files', request, localFileOperation), log: line => console.log(line) })
   /** What is drawn, said and kept here is the person's: on a service install theirs to write (Agents started from the canvas work there) and nobody else's to read. */
   const canvasForThePerson = async () => { const person = SERVICE && desktopSession()?.user; if (person) await privateFolder(canvasFolder, { service: true, person }).catch(error => console.warn(`canvas: ${error.message}`)) }
-  /** The rows of a window that can be named, as the HUD's own driver session reads them. */
+  /** The rows of a window that can be named, as the HUD's own driver session reads them; most: nodes it goes through (a browser's or
+   *  an Electron app's window has thousands, the driver stops after a second by itself). */
   const windowRows = async (window, query, most) => {
     const answer = await desktopAction({ tool: 'get_window_state', args: { ...window, tree_format: 'elements', include_screenshot: false, max_elements: most, ...(query ? { query } : {}) },
       sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' }).catch(() => undefined)
@@ -771,7 +772,7 @@ async function start() {
   }
   const canvas = pages.available() ? createCanvas({ pages, folder: canvasFolder, before: join(home, 'notes.json'), assets: canvasAssets, log: line => console.log(line),
     locate: (op, place) => pointers.locate(op, place),
-    names: async (window, name) => alike(name, (await windowRows(window, undefined, 400)).map(row => row.label || row.value)),
+    names: async (window, name) => alike(name, (await windowRows(window, undefined, 4_000)).map(row => row.label || row.value)),
     colors: async (window, [x, y, w, h]) => {
       const answer = await desktopAction({ tool: 'get_window_state', args: { ...window, include_accessibility_tree: false, display_only: true }, sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' })
       const image = answer?.images?.[0], bounds = answer?.data?.window_bounds
@@ -803,7 +804,7 @@ async function start() {
         .find(({ bounds: b }) => at[0] >= b.x && at[1] >= b.y && at[0] < b.x + (b.width ?? b.w) && at[1] < b.y + (b.height ?? b.h))
       if (!window) return undefined
       const shared = ({ frame: f }) => { const fw = f.w ?? f.width, fh = f.h ?? f.height, iw = Math.min(x + w, f.x + fw) - Math.max(x, f.x), ih = Math.min(y + h, f.y + fh) - Math.max(y, f.y); return iw > 0 && ih > 0 ? iw * ih / Math.max(w * h, fw * fh) : 0 }
-      const rows = (await windowRows({ pid: window.pid, window_id: window.window_id }, undefined, 400)).filter(row => row.frame && String(row.label || row.value || '').trim()).map(row => [shared(row), String(row.label || row.value).trim().slice(0, 60)]).filter(([part]) => part > .02).sort((a, b) => b[0] - a[0])
+      const rows = (await windowRows({ pid: window.pid, window_id: window.window_id }, undefined, 4_000)).filter(row => row.frame && String(row.label || row.value || '').trim()).map(row => [shared(row), String(row.label || row.value).trim().slice(0, 60)]).filter(([part]) => part > .02).sort((a, b) => b[0] - a[0])
       return { app: window.app_name, title: String(window.title ?? '').slice(0, 80), window: window.window_id, pid: window.pid, elements: [...new Set(rows.map(([, label]) => label))].slice(0, 5) }
     },
     say: (to, message) => String(to).startsWith('start:') ? startAgent(to.slice(6), message).then(name => ({ told: true, name })) : canvas.said(to, message),
