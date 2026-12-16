@@ -18,6 +18,7 @@ linxiq connects this computer and explicitly shared local services to its Remote
 | Installer | `windows/build.ps1` (NSIS, built natively on Windows, no Docker) | Windows, per user, no administrator rights |
 | Agent 接入 | `agent-setup.js`, `agent-registry.js`, `agent-skill/`, `agent-jev.js`, `local-mcp.js`, `agent-cli/` | any MCP or skills Agent: `linxiq agent setup` writes its MCP server (`linxiq mcp --as <agent>`) and the linxiq skill; each Agent its own controller identity |
 | Agent sessions | `mcp-hub.js`, `mcp/` (Rust: `linxiq-mcp`) | what an Agent runs for each of its windows: a program of a few MB that passes lines on to one `linxiq mcp-hub` process for all windows of that Agent; started by the first, ended a few minutes after the last |
+| AI company: members | `company/employees.js` (Agents linxiq starts on a computer), `company/online.js` (those that wait by themselves), at the company's computer; `online.js`, `company-tool.js`, `company/agent.js` beside an Agent | `link_company`, `link_online`, `linxiq online`: a small program for each Agent's sign-in (`linxiq online --desk`) holds one request open to each company while somebody waits or works, about 110 MB, and ends a minute after. The contract is in linxiq-remote, `docs/ai-team/design.md` |
 
 DSH controls linxiq computers through the device-tools plugin (`device_desktop`, `device_exec`, `device_files` forward to `link.mcp`). Intents, `find` and goals are decided in DSH, which observes and acts through the same computer connector.
 
@@ -35,6 +36,8 @@ linxiq control [status | pause | resume | disconnect | switches <json>]
 linxiq view <device> [--view-only]   that computer's screen in a window (linxiq-view)
 linxiq connect / devices / tools / call / screen / mcp          the controller side
 linxiq files send <file> <device> <path there> | get <device> <file there> <path>   copy a file, checked by SHA-256
+linxiq online [--as <agent>]         an Agent waits for work from its AI company; ends when a task arrives
+linxiq company '<json>'              what the tool link_company does, from a terminal
 linxiq service publish <name> --url http://127.0.0.1:<port>
 linxiq service publish <name> --command "<command>" [--cwd <dir>]   an MCP server that speaks only stdio
 linxiq service update <name> --url http://127.0.0.1:<port> [--key <service-key>]
