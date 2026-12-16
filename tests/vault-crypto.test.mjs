@@ -36,7 +36,7 @@ test('a box opens only with its key and what it was sealed for', () => {
   assert.equal(open(key, box, 'item|a').toString(), '秘密')
   assert.throws(() => open(randomBytes(32), box, 'item|a'), { code: 'VAULT_TAMPERED' })
   assert.throws(() => open(key, box, 'item|b'), { code: 'VAULT_TAMPERED' })
-  const changed = { ...box, ct: box.ct.slice(0, -2) + (box.ct.endsWith('A') ? 'BB' : 'AA') }
+  const changed = { ...box, ct: (box.ct.startsWith('A') ? 'B' : 'A') + box.ct.slice(1) }
   assert.throws(() => open(key, changed, 'item|a'), { code: 'VAULT_TAMPERED' })
 })
 
