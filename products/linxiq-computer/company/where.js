@@ -22,7 +22,7 @@ const REQUEST_MS = 25_000
 const ALIVE_MS = 2_000, WAITING_MS = 10_000
 const READS = /\.(?:get|list)$/
 /** The company's own answers, as they come over a link or from the Server; any other error is about the way there. */
-const ANSWERS = new Set(['NOT_ALLOWED', 'NOT_FOUND', 'STALE', 'INVALID', 'TAKEN', 'LIMIT', 'APPROVAL_NEEDED', 'APPROVAL_BAD', 'CLOSED', 'OFFLINE', 'BROKEN', 'BUSY_ELSEWHERE', 'BAD_KEY', 'NEWER', 'DAMAGED', 'BUSY', 'LETTER_INVALID', 'LETTER_SENDER_UNKNOWN'])
+const ANSWERS = new Set(['NOT_ALLOWED', 'NOT_FOUND', 'STALE', 'INVALID', 'TAKEN', 'LIMIT', 'APPROVAL_NEEDED', 'APPROVAL_BAD', 'CLOSED', 'OFFLINE', 'EMPTY', 'BROKEN', 'BUSY_ELSEWHERE', 'BAD_KEY', 'NEWER', 'DAMAGED', 'BUSY', 'LETTER_INVALID', 'LETTER_SENDER_UNKNOWN'])
 
 /**
  * @param {{ file?: () => string | undefined, here: ReturnType<typeof import('./here.js').createCompaniesHere>, server: (method: string, path: string, body?: object, options?: object) => Promise<any>,

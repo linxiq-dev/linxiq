@@ -169,11 +169,12 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     const state = await keys.vault().catch(error => { throw companyError('OFFLINE', `没问到保险箱开没开：${error.message}`) })
     if (!state.ready) { void Promise.resolve().then(openVault).catch(error => log(`保险箱页没打开：${error.message}`)); throw companyError('VAULT_LOCKED', state.enabled ? '先在这台电脑上打开保险箱，公司的钥匙要存一把进去' : '先开通保险箱，公司的钥匙要存一把进去') }
   }
-  async function begin({ name: called, goal, place }) {
-    const own = await me(), id = randomUUID(), zone = Intl.DateTimeFormat().resolvedOptions().timeZone, about = { name: called, ...(goal ? { goal } : {}), zone, signer: await signing().signer() }
+  /** `again`: a hosted one that was begun and got no further; not given up for failing once more. */
+  async function begin({ name: called, goal, place, company: again }) {
+    const own = await me(), id = again ?? randomUUID(), zone = Intl.DateTimeFormat().resolvedOptions().timeZone, about = { name: called, ...(goal ? { goal } : {}), zone, signer: await signing().signer() }
     if (place.hosted) {
       await request('POST', '/api/v1/companies', { id, place: { hosted: true }, label: called })
-      try { await where.list({ fresh: true }); await where.send(id, 'request', { id: `create:${id}`, action: 'company.create', params: about }) } catch (error) { await request('DELETE', `/api/v1/companies/${id}`).catch(() => {}); throw error }
+      try { await where.list({ fresh: true }); await where.send(id, 'request', { id: `create:${id}`, action: 'company.create', params: about }) } catch (error) { if (!again) await request('DELETE', `/api/v1/companies/${id}`).catch(() => {}); throw error }
     } else {
       await needVault()
       const key = newCompanyKey(), open = { op: 'open', company: id, key: key.toString('base64url'), ...about, owner: own.name.slice(0, 40) }
@@ -196,10 +197,10 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     companies: places, computers: async () => (await computers()).map(({ platform, ...one }) => ({ here: false, ...one, system: { darwin: 'macOS', win32: 'Windows', linux: 'Linux' }[platform] ?? platform })),
     candidates,
     async vault() {
-      const { ready } = await keys.vault()
+      const { ready, enabled } = await keys.vault()
       // Led there once; after that they say themselves that they have been.
       if (!ready && !led) { led = true; void Promise.resolve().then(openVault).catch(error => log(`保险箱页没打开：${error.message}`)) }
-      return { ready }
+      return { ready, enabled }
     },
     /** What could begin a task by itself, on all of the person's computers that are on: { items, notes } (events.js). */
     async events({ company }, signal) {

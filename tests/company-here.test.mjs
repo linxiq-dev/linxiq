@@ -86,7 +86,7 @@ const opened = async (c, pc, at = pc.id) => (await pc.call('home.open', { plan: 
 test('开公司：钥匙封着存在这台、保险箱里一把；服务器只有密文；保险箱没开就带去开，什么也不留下', async t => {
   const c = cloud(t), desk = c.computer('desk'); await desk.start()
   c.open = false
-  assert.deepEqual(await desk.call('home.vault'), { ready: false }); await desk.call('home.vault'); assert.equal(desk.led, 1, 'led there once, not with every look')
+  assert.deepEqual(await desk.call('home.vault'), { ready: false, enabled: true }); await desk.call('home.vault'); assert.equal(desk.led, 1, 'led there once, not with every look')
   await assert.rejects(opened(c, desk), { code: 'VAULT_LOCKED' }); assert.equal(c.companies.size + c.vault.size, 0)
   c.open = true
   const id = await opened(c, desk), kept = c.vault.get(`company.${id}`), record = JSON.parse(desk.file(`${id}/company.json`))
@@ -229,6 +229,15 @@ test('名单里在线、其实不回音的电脑，不耽误这台上的便签',
   await until('便签', () => notes.size, 15_000); assert.ok(Date.now() - began < 12_000); assert.equal(c.notices.length, 0)
 })
 
+test('让另一处接管：在窗口里点得到，只有人能点', async t => {
+  const c = cloud(t), desk = c.computer('desk'), lap = c.computer('lap'); await desk.start(); await lap.start()
+  const id = await opened(c, desk), propose = async (name, reach) => (await desk.ask(id, 'member.propose', { name, role: '同事', description: '干活', reach })).member
+  const online = await propose('小穆', { by: 'online', identity: 'a-1' }), there = await propose('小码', { by: 'computer', device: 'desk', agent: 'demo', cwd: '/' })
+  for (const pc of [desk, lap]) assert.deepEqual(await pc.call('takeOver', { company: id, member: online.id }), {})
+  await assert.rejects(lap.call('takeOver', { company: id, member: there.id }), { code: 'NOT_FOUND' })
+  await assert.rejects(desk.linxiq.device({ op: 'takeOver', company: id, member: online.id, as: 'window' }, { user: USER, identity: 'a-1', agent: true, person: true }), { code: 'NOT_ALLOWED' })
+})
+
 test('又来开同一家：在的那家不动；钥匙一时拿不出来，过一会儿自己开张；没开成的空壳说得清，删得掉', async t => {
   const c = cloud(t); let shut = false
   const home = join(c.dir, 'desk'), kept = localKeeper({ home, platform: 'linux' }), desk = c.computer('desk', { keeper: { ...kept, keep: key => kept.keep(key), take: one => shut ? Promise.reject(new Error('the system is not ready')) : kept.take(one) } }); await desk.start()
@@ -238,7 +247,7 @@ test('又来开同一家：在的那家不动；钥匙一时拿不出来，过�
   await assert.rejects(again(), /not ready/); assert.ok(desk.file(`${id}/company.json`))
   shut = false; await until('自己开张', async () => (await desk.ask(id, 'company.get').catch(() => ({}))).name === '示例公司')
   await desk.stop(); for (const name of readdirSync(join(home, 'companies'))) for (const end of ['', '-wal', '-shm']) rmSync(join(home, 'companies', name, id, `company.db${end}`), { force: true })
-  await desk.start(); await until('空的', () => desk.linxiq.here.running(id).state === 'broken'); await assert.rejects(desk.ask(id, 'company.get'), { code: 'OFFLINE', message: /没有开成/ })
+  await desk.start(); await until('空的', () => desk.linxiq.here.running(id).state === 'broken'); await assert.rejects(desk.ask(id, 'company.get'), { code: 'EMPTY', message: /没有开成/ })
   await desk.call('home.close', { company: id }); assert.equal(c.companies.size, 0)
 })
 

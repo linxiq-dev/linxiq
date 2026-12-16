@@ -170,6 +170,7 @@ export function createWebPeers({ identity, origin, crypto, mailKey, call, home, 
         case 'request': return call({ op, company, id, action, params: action === 'task.create' && isObject(params) ? { ...params, source: one.source } : params, ...(approval ? { approval } : {}) }, caller, signal)
         case 'preview': return call({ op, company, action, params }, caller, signal)
         case 'watch': return call({ op, company, after, waitMs }, caller, signal)
+        case 'takeOver': return call({ op, company, member: args.member }, caller, signal)
         default:
           if (home && ['home.candidates', 'home.backup', 'home.events'].includes(op)) return home(op, { company }, caller)
           throw companyError('ELSEWHERE', '这一步要在装了灵栖的电脑上做')

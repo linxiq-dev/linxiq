@@ -276,7 +276,7 @@ export function createCompaniesHere({ folder, keys, server, self, letters, webLe
     if (!one || !one.record.users?.some(({ user }) => user === caller.user)) throw companyError('NOT_FOUND', '这台电脑上没有这家公司')
     return one
   }
-  const here = one => { if (one.state !== 'open') throw companyError('OFFLINE', one.problem?.message ?? '公司正在开张，马上就好') }
+  const here = one => { if (one.state !== 'open') throw companyError(one.problem?.code === 'EMPTY' ? 'EMPTY' : 'OFFLINE', one.problem?.message ?? '公司正在开张，马上就好') }
   /** The computers by their names, for what a person is about to read and sign. */
   async function name(one) {
     const { service, service: { pid } } = one

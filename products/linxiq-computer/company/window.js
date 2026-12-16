@@ -19,6 +19,7 @@ export function createCompanyWindow({ pages, file, where, sign, home, log = () =
     request: ({ company, ...request }, signal) => where.request(company, request, signal),
     watch: ({ company, ...request }, signal) => where.watch(company, request, signal),
     preview: ({ company, action, params }, signal) => where.preview(company, action, params, signal),
+    takeOver: ({ company, member }, signal) => where.send(company, 'takeOver', { member }, signal),
     sign: ({ company, payload, shown }) => sign(company, { payload, shown }),
   }
   async function heard(message) {
