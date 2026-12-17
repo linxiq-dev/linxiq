@@ -109,7 +109,7 @@ if [ -n "$update" ]; then
   # 主控不算，Agent 一直连着）：这次不升级，等下一次。
   [ "$(cat "$PREFIX/runtime/.version" 2>/dev/null || true)" != "$version" ] || exit 0
   busy=$(runuser -u "$ACCOUNT" -- env LINXIQ_HOME="$STATE" HOME="$STATE" "$node" "$PREFIX/runtime/linxiq.mjs" control status 2>/dev/null \
-    | "$node" -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{try{const s=JSON.parse(t);console.log(s.active||s.taskCount>0||s.desktop?.agentActive||s.screen?.holder==="human"||(s.views??[]).length>0?"yes":"no")}catch{console.log("no")}})' || echo no)
+    | "$node" -e 'let t="";process.stdin.on("data",d=>t+=d).on("end",()=>{try{const s=JSON.parse(t);console.log(s.active||s.taskCount>0||s.terminals>0||s.desktop?.agentActive||s.screen?.holder==="human"||(s.views??[]).length>0?"yes":"no")}catch{console.log("no")}})' || echo no)
   [ "$busy" != yes ] || { say "有人正在用这台电脑，$version 下次再装。"; exit 0; }
 fi
 say "下载灵栖 $version…"

@@ -34,6 +34,17 @@ test('only the selected offline registration is removed, regardless of duplicate
   assert.deepEqual(removed, ['old'])
 })
 
+test('a computer without a screen is listed as one: no window opens on it, its terminal does', async () => {
+  const rows = [{ name: 'SERVER-1', deviceId: 'srv', platform: 'linux', online: true }, { name: 'LAB-PC', deviceId: 'pc', platform: 'win32', online: true }]
+  const link = { listed: async () => rows, connections: new Map(), resolve: async id => rows.find(row => row.deviceId === id || row.name === id), connect: async id => ({ client: { id } }) }
+  const viewer = createDesktopViewer({ controller: async () => link, name: 'viewer', self: () => 'self' })
+  assert.deepEqual((await viewer.peers({ background: true })).map(({ name, desktop }) => [name, desktop]), [['SERVER-1', false], ['LAB-PC', true]])
+  await assert.rejects(viewer.open('srv'), { code: 'NO_DESKTOP', message: 'SERVER-1 没有桌面，看不了画面，请打开它的终端' })
+  assert.deepEqual(await viewer.terminals.find('SERVER-1'), { deviceId: 'srv', name: 'SERVER-1', online: true })
+  assert.equal((await viewer.terminals.connect('srv')).client.id, 'srv')
+  viewer.closeAll()
+})
+
 test('reading the list links ahead to the three own computers online most recently viewed, each at most once a minute', async () => {
   const rows = [
     { name: 'old', deviceId: 'old', platform: 'win32', online: true },

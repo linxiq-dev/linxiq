@@ -130,6 +130,8 @@ pub enum Icon {
     Check,
     Assist,
     Agent,
+    Terminal,
+    Server,
 }
 
 pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
@@ -313,6 +315,17 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
                 at(cx, cy + r), at(cx - w, cy + w), at(cx - r, cy), at(cx - w, cy - w), at(cx, cy - r)];
             painter.line(star(-1.6, 1.4, 6.2, 1.5), stroke);
             painter.line(star(5.0, -5.0, 2.8, 0.7), stroke);
+        }
+        Icon::Terminal => {
+            rect(-7.5, -6.0, 15.0, 12.0, 2.5);
+            painter.line(vec![at(-4.2, -2.4), at(-1.6, 0.0), at(-4.2, 2.4)], stroke);
+            line(0.6, 2.6, 4.2, 2.6);
+        }
+        Icon::Server => {
+            rect(-7.0, -6.8, 14.0, 5.8, 1.8);
+            rect(-7.0, 1.0, 14.0, 5.8, 1.8);
+            line(-4.0, -3.9, -3.2, -3.9);
+            line(-4.0, 3.9, -3.2, 3.9);
         }
         Icon::Copy => {
             rect(-4.5, -2.5, 10.5, 10.5, 2.0);

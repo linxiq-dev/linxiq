@@ -27,7 +27,7 @@ export function grantedTool(name, permissions) {
  * its operator (link.operator, when its plugin closes).
  */
 export function foreignMethodAllowed(name, grant) {
-  return name.startsWith('deviceTools/screen') || name === 'link.mcp' || (grant.kind === 'assist' && name === 'link.operator')
+  return name.startsWith('deviceTools/screen') || name === 'link.mcp' || (name === 'link.terminal' && grant.permissions.commands === true) || (grant.kind === 'assist' && name === 'link.operator')
 }
 
 export function deniedText(grant) {

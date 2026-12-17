@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { validateCatalog } from './plugins/catalog.js'
 import { playwrightMetadata } from './build-playwright.mjs'
 import { buildLibraries } from './canvas/libs.mjs'
+import { buildTerminal } from './terminal/build.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url)), root = resolve(here, '../..')
 const args = process.argv.slice(2)
@@ -116,6 +117,8 @@ cpSync(join(here, 'agent-skill/linxiq'), join(beside, 'skills/linxiq'), { recurs
 // The drawing libraries of the canvas (canvas/libs.mjs), for the computers with a screen.
 rmSync(join(beside, 'canvas'), { recursive: true, force: true })
 await buildLibraries(join(beside, 'canvas'))
+// The terminals of this computer, and the window for those of another (terminal/).
+await buildTerminal(join(beside, 'terminal'))
 // The Mac's vault guard (vault-guard-main.mjs), a file of its own: it runs as root from its own folder, apart from
 // the runtime (vault-guard-install.js copies it there from linxiq.app once the app's signature checks).
 await build({

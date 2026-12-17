@@ -13,5 +13,10 @@ allowBuilds:
 ignoredOptionalDependencies:
   - '@openai/codex-*'
 
+# The Agent CLI package is built on any computer and runs a terminal on Linux servers: node-pty's native part for them too.
+supportedArchitectures:
+  os: [current, linux]
+  cpu: [current, x64, arm64]
+
 patchedDependencies:
   werift@0.26.0: patches/werift@0.26.0.patch

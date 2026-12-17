@@ -86,7 +86,7 @@ if (-not (Test-Path $keeper)) { throw "No linxiq-agent-keeper.mjs next to $Runti
 Copy-Item $keeper $stage
 # Beside the runtime (build.mjs writes them there): the live preview page of an Agent's `linxiq mcp` and the linxiq
 # skill `linxiq agent setup` installs into Agents; the program of an AI company and its pages.
-foreach ($name in 'preview', 'skills', 'adapters', 'company', 'canvas') {
+foreach ($name in 'preview', 'skills', 'adapters', 'company', 'canvas', 'terminal') {
   $from = Join-Path (Split-Path -Parent $Runtime) $name
   if (-not (Test-Path $from)) { throw "No $name next to $Runtime (products/linxiq-computer/build.mjs writes it)" }
   Copy-Item $from (Join-Path $stage $name) -Recurse -Force
@@ -177,7 +177,7 @@ if ($AppLocalCrt) {
   New-Item -ItemType Directory -Force $appCrt | Out-Null
   # Keep the CRT beside the executable or native Node add-on that loads it. GStreamer also prepends
   # its own folder to PATH for the screen helper and plugin scanner.
-  $nativeAddons = @(Get-ChildItem -LiteralPath (Join-Path $drivers 'node_modules') -Filter '*.node' -File -Recurse |
+  $nativeAddons = @(Get-ChildItem -LiteralPath (Join-Path $drivers 'node_modules'), (Join-Path $stage 'terminal') -Filter '*.node' -File -Recurse |
     Select-Object -ExpandProperty DirectoryName -Unique)
   foreach ($target in (@($appCrt, $screen) + $nativeAddons)) {
     Copy-Item -LiteralPath $crtFiles -Destination $target

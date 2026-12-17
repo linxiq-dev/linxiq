@@ -213,6 +213,9 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
       !device.harnessVersion && ['win32', 'darwin', 'linux'].includes(device.platform)
   }
 
+  /** Whether a computer has a screen to look at: no Linux computer has one for linxiq (dsh-screen runs on Windows and macOS). */
+  const hasDesktop = device => device.platform !== 'linux'
+
   const aheadAt = new Map() // device ID → when it was last linked ahead
   const readyAt = new Map() // device ID → when it was last asked to have its screen ready
   const checked = new Map() // device ID → when its kept link was last checked
@@ -229,7 +232,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
       else connectAhead(link, deviceId)
       // Someone is looking at the device list: each likely computer has its screen ready for ten minutes (its standby
       // stream, screen-engine.js), asked at most once a minute. Computers nobody lists keep no standby.
-      if (ready) readyAhead(deviceId, link.connections.get(deviceId))
+      if (ready && hasDesktop(likely.find(device => device.deviceId === deviceId))) readyAhead(deviceId, link.connections.get(deviceId))
     }
   }
 
@@ -275,7 +278,7 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     const devices = await retry(() => link.listed())
     linkAhead(link, devices.filter(eligible), { ready: !background })
     return devices.filter(eligible)
-      .map(device => ({ deviceId: device.deviceId, name: device.name, platform: device.platform, online: device.online === true,
+      .map(device => ({ deviceId: device.deviceId, name: device.name, platform: device.platform, online: device.online === true, desktop: hasDesktop(device),
         organizationShare: device.organizationShare, needsUpgrade: device.needsUpgrade, physicalDeviceId: device.physicalDeviceId,
         ...(device.assistGrant ? { assist: { grantId: device.assistGrant.grantId, permissions: device.assistGrant.permissions, endsAt: device.assistGrant.endsAt } } : {}),
         recent: recent(device.physicalDeviceId ?? device.deviceId) ?? recent(device.deviceId),
@@ -336,6 +339,8 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
       existing.send({ type: 'focus' })
       return { deviceId: device.deviceId, name: device.name, already: true }
     }
+    // Its place is a terminal (terminal/window.js), not a window that has nothing to show.
+    if (!hasDesktop(device)) throw Object.assign(new Error(`${device.name} 没有桌面，看不了画面，请打开它的终端`), { code: 'NO_DESKTOP', deviceId: device.deviceId })
     if (!device.online) throw new Error(device.needsUpgrade ? `${device.name} 需要更新 linxiq 后才能通过组织连接` : device.assistGrant ? `${device.name} 不在线，或者这次协助已经结束` : `${device.name} 不在线`)
     const session = new Session({ link, device, name, log, started, localAddresses, control: control && process.env.LINXIQ_VIEW_ONLY !== '1', takeWindow,
       onPresented: mode => onPresented(device.physicalDeviceId ?? device.deviceId, mode),
@@ -350,7 +355,18 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     return { deviceId: device.deviceId, name: device.name, session }
   }
 
+  /** What the terminal window needs of the account's computers (terminal/window.js). */
+  const terminals = {
+    async find(nameOrId) {
+      const link = await controller()
+      const { deviceId, name, online } = listedOnline(link, nameOrId) ?? await retry(() => link.resolve(nameOrId))
+      return { deviceId, name, online: online === true }
+    },
+    connect: async deviceId => (await controller()).connect(deviceId),
+  }
+
   return {
+    terminals,
     peers, open, removeOffline,
     async invalidatePeers() { (await controller()).cache = undefined },
     list: () => [...sessions.values()].map(session => ({ deviceId: session.device.deviceId, name: session.device.name, control: session.control, stats: session.stats })),

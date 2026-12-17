@@ -5,7 +5,7 @@
  *   node products/linxiq-computer/agent-cli/build.mjs [--out <dir>]     default .artifacts/linxiq/agent-cli
  *
  * Writes into <dir>:
- *   linxiq-agent/                       linxiq.mjs, linxiq-agent-keeper.mjs, adapters/, preview/, skills/linxiq/, README.md
+ *   linxiq-agent/                       linxiq.mjs, linxiq-agent-keeper.mjs, adapters/, terminal/, preview/, skills/linxiq/, README.md
  *   linxiq-agent-<version>.tar.gz/.zip  that folder, for the Remote's resource linxiq-agent
  *   install.sh, install.ps1, host.sh    published with them; the Remote serves them at /install/agent.sh|ps1 and
  *                                       /install/host.sh (a Linux server: this runtime as a systemd service) with
@@ -15,6 +15,7 @@ import { execFileSync } from 'node:child_process'
 import { cpSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { buildTerminal } from '../terminal/build.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url)), root = resolve(here, '../../..')
 const args = process.argv.slice(2)
@@ -29,6 +30,8 @@ mkdirSync(folder, { recursive: true })
 execFileSync(process.execPath, [join(here, '../build.mjs'), '--out', join(folder, 'linxiq.mjs')], { stdio: ['ignore', 'ignore', 'inherit'] })
 // No screen here for the canvas to draw on.
 rmSync(join(folder, 'canvas'), { recursive: true, force: true })
+// Nor a window for terminals; but a Linux server of either kind gives one.
+await buildTerminal(join(folder, 'terminal'), { linux: true })
 cpSync(join(here, 'README.md'), join(folder, 'README.md'))
 for (const script of ['install.sh', 'install.ps1', 'host.sh']) cpSync(join(here, script), join(out, script))
 

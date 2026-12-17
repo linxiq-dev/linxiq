@@ -53,7 +53,7 @@ if [ "$mode" = --update ]; then
   mkdir -p "$dest"
   cp "$runtime" "$tray/linxiq-tray" "$view" "$pet" "$pages" "$mcp" "$screen" "$dest/"
   rm -rf "$dest/browser-extension" && cp -R "$extension" "$dest/browser-extension"
-  for part in preview skills canvas; do rm -rf "$dest/$part" && cp -R "$(dirname "$runtime")/$part" "$dest/$part"; done
+  for part in preview skills canvas terminal; do rm -rf "$dest/$part" && cp -R "$(dirname "$runtime")/$part" "$dest/$part"; done
   echo "$dest (restart linxiq to load the update)"
   exit 0
 fi
@@ -178,7 +178,7 @@ cp "$root/products/linxiq-computer/computer/driver-deps/package.json" "$root/pro
 cp -R "$extension" "$resources/browser-extension"
 # Beside the runtime (build.mjs writes them there): an Agent's live preview page, the linxiq skill, the canvas's drawing libraries, and an AI company's
 # program and pages.
-for part in preview skills company canvas; do rm -rf "$resources/$part" && cp -R "$(dirname "$runtime")/$part" "$resources/$part"; done
+for part in preview skills company canvas terminal; do rm -rf "$resources/$part" && cp -R "$(dirname "$runtime")/$part" "$resources/$part"; done
 if [ "$mode" = --dmg ]; then
   minimum=$(
     {
@@ -220,7 +220,7 @@ slim() { # <file> [<entitlements>]
   strip -x "$file" 2>/dev/null
   codesign --force --sign "${identity:--}" ${keychain[@]+"${keychain[@]}"} ${2:+--options runtime --entitlements "$2"} "$file" 2>/dev/null
 }
-while IFS= read -r -d '' library; do slim "$library"; done < <(find "$drivers/node_modules" -type f \( -name '*.dylib' -o -name '*.node' \) -print0)
+while IFS= read -r -d '' library; do slim "$library"; done < <(find "$drivers/node_modules" "$resources/terminal/node_modules" -type f \( -name '*.dylib' -o -name '*.node' -o -name spawn-helper \) -print0)
 if [ -f "$resources/node/bin/node" ]; then
   codesign -d --entitlements - --xml "$resources/node/bin/node" > "$stage/node.entitlements" 2>/dev/null
   chmod u+w "$resources/node/bin/node" && slim "$resources/node/bin/node" "$stage/node.entitlements"

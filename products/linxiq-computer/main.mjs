@@ -96,6 +96,8 @@ import { serveLocalMcp } from './local-mcp.js'
 import { askOver, askPlugin, callDevice, sayingWhy } from './link-lost.js'
 import { eachLine } from './lines.js'
 import { whereToTurnOn } from './where-to.js'
+import { createTerminals } from './terminal/host.js'
+import { createTerminalWindow, terminalPage } from './terminal/window.js'
 import { fetchFile, sendFile } from './file-copy.js'
 import { OwnerControl, controlPath } from './control.js'
 import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './session-link.js'
@@ -688,7 +690,8 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
   if (grant) {
     const tools = connectors.toolsFor(grant)
     return { kind: 'device', product: 'linxiq', appVersion: VERSION, platform: platform(),
-      capabilities: ['device.host.v1', ...(tools.length ? ['link.mcp.v1'] : [])],
+      capabilities: ['device.host.v1', ...(tools.length ? ['link.mcp.v1'] : []), ...(foreignMethodAllowed('link.terminal', grant) ? ['link.terminal.v1'] : [])],
+      desktop: process.platform !== 'linux',
       connectors: tools.length ? [{ type: 'computer', name: settings.name, tools }] : [],
       ...(grant.kind === 'assist' ? { assist: { endsAt: grant.assist.endsAt, permissions: grant.permissions } } : {}) }
   }
@@ -697,9 +700,11 @@ function describe(settings, connectors, grant, browsers, agentBrowsers, extras =
     product: 'linxiq',
     appVersion: VERSION,
     desktopAssistance: 1,
-    capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.company.v1', ...(extras.agents ? [RUNS_AGENTS] : [])],
+    capabilities: ['device.host.v1', 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.company.v1', 'link.terminal.v1', ...(extras.agents ? [RUNS_AGENTS] : [])],
     machineId: settings.machineId,
     platform: platform(),
+    // Whether it has a screen to be seen and operated: no Linux computer has one for linxiq (dsh-screen runs on Windows and macOS).
+    desktop: process.platform !== 'linux',
     mcp: { protocolVersion: MCP_PROTOCOL_VERSION },
     connectors: [...connectors.connectors.values()].map(({ type, tools }) => ({ type, name: `${settings.name}`, tools: [...tools.keys()] })),
     // The browsers here with the linxiq extension (browsers.js): one connector each, browser:<id>.
@@ -1337,6 +1342,8 @@ async function start() {
     limit: () => settings.agentRuntime?.limit, device: settings.name || defaultName(), log: line => console.log(line), confirm: step => confirmStep(step), record: line => control.audit(line) })
   // Authenticated peer channels on this device host, keyed by connectionId, for E2E resource push delivery.
   const peerSenders = new Map()
+  /** What each connection is told by (link.terminal), also one of an assistance or an organization's member. */
+  const terminalSenders = new Map()
   const eventFrame = (event, data) => ({ v: 1, id: randomUUID(), type: 'event', timestamp: Date.now(), payload: { event, data } })
   /**
    * What this computer offers changed: said to the Agents connected now (local-mcp.js computerChanged), so that none has
@@ -1351,11 +1358,16 @@ async function start() {
   const control = new OwnerControl({ home, version: VERSION, settings, writeSettings, runtime: () => runtime, screens: connectors.screens, views: () => screenHost.views(), inputLock,
     problems: localProblems, installDrivers: installDriversHere, ...(agentLinks ? { agentLink: agentLinks.handle, agentLinkWatch: agentLinks.watch } : {}), ...(agentRuntime ? { agentRuntime: agentRuntime.handle, allowedAgents } : {}), refreshProof: createRefreshProver(home),
     authorizeSwitches: patch => changeToolPermissions(patch),
-    onSwitches(switches) { connectors.switches(switches); announceTools(); if (!switches.files) screenHost.restrictOrganizationFiles() },
+    onSwitches(switches) { connectors.switches(switches); announceTools(); if (!switches.exec) terminals.endAll(); if (!switches.files) screenHost.restrictOrganizationFiles() },
     secureDesktop: secureSwitch, ...(sessions ? { publicPipe: SESSION_CONTROL_PIPE } : {}), onCloseDesktopViews: reason => {
     desktopLifetime.abort(); desktopLifetime = new AbortController()
     screenHost.closeDesktopViews(reason)
+    terminals.endAll()
   } })
+  /** The terminals here that the person opened from another of their computers (link.terminal). */
+  const terminals = createTerminals({ log: line => console.log(line), told: (event, { deviceId }) =>
+    control.audit({ at: new Date().toISOString(), event: `terminal-${event}`, peer: deviceId, peerName: control.peerName(deviceId) }) })
+  control.terminals = terminals
   // Devices of one account trust each other: people and Agents may operate this computer without an account switch.
   // The Remote server still says whether a peer is an Agent, for the human-only task interaction below.
   async function peerKind(peerId, signal) {
@@ -1561,6 +1573,10 @@ async function start() {
   const desktopRecents = createDesktopRecents(home, () => hostId, line => console.warn(line))
   const viewer = createDesktopViewer({ controller: desktopController, name: settings.name, self: () => hostId, log: line => console.log(line),
     recent: desktopRecents.get, onPresented: desktopRecents.record, localAddresses: iceAddresses })
+  const terminalWindow = createTerminalWindow({ pages, link: viewer.terminals, file: terminalPage, log: line => console.log(line) })
+  // While an Agent's real mouse and keyboard input is under way, a terminal open here hears nothing of it.
+  const deafPages = pages.deaf
+  pages.deaf = async run => { terminalWindow.deaf(true); try { return await deafPages(run) } finally { setTimeout(() => terminalWindow.deaf(false), 150) } }
   let accountPage, browsersPage, agentsPage
   const conventionsPage = createConventionsPage({ view: () => control.conventions.conventions(), save: request => control.conventions.conventionsSave(request),
     approvals: () => openApprovals(), log: line => console.log(line) })
@@ -1881,8 +1897,8 @@ async function start() {
   }
   /** The policy's device items for one call of a controller (assist.invite is the control pipe's: control.js). */
   async function holdFor(name, params, peer, grant, ability) {
-    // Looking on at an Agent's work is not another command.
-    const looking = name === 'link.agents' && !['start', 'send'].includes(params?.action)
+    // Looking on at an Agent's work is not another command; nor is what the person types in their terminal, once it is open.
+    const looking = name === 'link.agents' && !['start', 'send'].includes(params?.action) || name === 'link.terminal' && params?.op !== 'open'
     const who = () => whoAsks(peer.deviceId)
     // Whether the caller is an Agent, asked of the Server once per controller.
     const isAgent = async () => {
@@ -1905,7 +1921,7 @@ async function start() {
     }
     if (ability === 'command' && !looking && devicePolicy.value('command.each') === 'confirm') {
       const args = params?.message?.params?.arguments ?? {}
-      const command = name === 'link.update' ? '更新这台电脑上的灵栖' : name === 'link.agents' ? `让 ${params.agent ?? `会话 ${params.session}`} 做：${params.task ?? params.text}` : typeof args.command === 'string' ? args.command : JSON.stringify(args).slice(0, 300)
+      const command = name === 'link.update' ? '更新这台电脑上的灵栖' : name === 'link.terminal' ? '打开终端' : name === 'link.agents' ? `让 ${params.agent ?? `会话 ${params.session}`} 做：${params.task ?? params.text}` : typeof args.command === 'string' ? args.command : JSON.stringify(args).slice(0, 300)
       await held('command.each', asks(await who(), `要在 ${settings.name || defaultName()} 上运行一条命令`), [...(typeof args.description === 'string' ? [`用来做什么：${args.description.slice(0, 300)}（它自己说的）`] : []), '你在这台电脑的设置里打开了“每条命令都问我”，所以来问你。同意只管这一条。'], peer, command)
     }
   }
@@ -2030,7 +2046,7 @@ async function start() {
     enabled: () => settings.autoUpdate !== false && process.env.LINXIQ_AUTO_UPDATE !== '0',
     busy: () => {
       const now = control.status()
-      return now.active || now.desktop?.agentActive || now.desktop?.agentRunning || now.screen?.holder === 'human' || screenHost.views().length > 0 || viewer.list().length > 0
+      return now.active || now.terminals > 0 || now.desktop?.agentActive || now.desktop?.agentRunning || now.screen?.holder === 'human' || screenHost.views().length > 0 || viewer.list().length > 0
         // A Windows installer ends what runs from linxiq's folder, the Agents' keeper too.
         || (process.platform === 'win32' && agentRuntime?.working)
     },
@@ -2157,9 +2173,9 @@ async function start() {
         if (!grant) result.connectors.push(...await plugins.describe(peer))
         return result
       },
-      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', 'link.company.v1', ...(agentRuntime ? [RUNS_AGENTS] : [])],
+      capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', 'link.company.v1', 'link.terminal.v1', ...(agentRuntime ? [RUNS_AGENTS] : [])],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
-      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); companyPeers.delete(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
+      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); terminalSenders.delete(peer.connectionId); terminals.peerClosed(peer.connectionId); companyPeers.delete(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
       methods: {
         'link.browserVerification': async (params, peer) => {
           ownerAllows(peer)
@@ -2778,6 +2794,22 @@ async function start() {
          * 'gadgets', gone?, get?, doc? }` pinned tools, between the person's own computers only: what is here, one of them, or
          * one to take over.
          */
+        'link.terminal': async (params, peer) => {
+          ownerAllows(peer)
+          const { op, ...request } = params ?? {}, grant = peerGrant(peer)
+          if (!['open', 'attach', 'input', 'resize', 'ack', 'busy', 'close'].includes(op)) throw new RpcError('INVALID_ARGUMENT', 'link.terminal takes op open, attach, input, resize, ack, busy or close')
+          if (op === 'open' || op === 'attach') {
+            // Only a person's own window: an Agent runs commands with link_command, under its rules.
+            if (!grant) {
+              const kind = await peerKind(peer.deviceId, peer.signal).catch(() => { throw new RpcError('OFFLINE', '没问到是谁在连，过一会儿再试') })
+              if (kind.agent !== false) throw new RpcError('PERMISSION_DENIED', '终端只有本人能打开。Agent 请用 link_command 运行命令')
+            }
+            // An assistance and a share come with what they were granted (peer-grant.js); the person's own computers go by the switch.
+            if (grant?.kind !== 'assist' && settings.connectors?.computer?.exec !== true) throw new RpcError('TERMINAL_OFF', `${settings.name || defaultName()} 没有打开「允许终端」。可以在那台电脑上打开：${whereToTurnOn('exec')}`)
+          }
+          const to = { deviceId: peer.deviceId, connectionId: peer.connectionId, send: data => terminalSenders.get(peer.connectionId)?.(eventFrame('link.terminal', data)) }
+          try { return await terminals[op](request, to) } catch (error) { throw new RpcError(error.code ?? 'TERMINAL_FAILED', error.message) }
+        },
         'link.canvas': async (params, peer) => {
           ownerAllows(peer)
           if (params?.op === 'here') { const here = canvas && await pages.idle().catch(() => undefined); return { idle: here?.idle ?? 1e12, locked: here?.locked ?? true, canvas: Boolean(canvas) } }
@@ -2831,6 +2863,7 @@ async function start() {
       capabilities: deviceHost.capabilities, companyPages: channel => companies.page(channel),
       createPeerRouter: (context, send) => {
         if (!context.assist && !context.organization) peerSenders.set(context.connectionId, { deviceId: context.peerDeviceId, send })
+        terminalSenders.set(context.connectionId, send)
         return new DeviceHostRouter({ ...deviceHost, methods }, context, logger)
       },
       rtcFactoryProvider: options => loadNodeRtcFactory({ ...options, nativeNodeHint: process.env.DSH_REMOTE_NODE }),
@@ -3182,6 +3215,13 @@ async function start() {
     },
     desktopWindow: ({ tab } = {}) => desktopWindow.show(tab),
     peers: params => viewer.peers(params ?? {}),
+    /** A terminal on another computer of the account, in a window here. */
+    terminal: async ({ deviceId } = {}) => {
+      if (typeof deviceId !== 'string' || !deviceId) throw new Error('无法识别该设备')
+      const opened = await terminalWindow.open(deviceId)
+      desktopRecents.record((await viewer.peers({ background: true }).catch(() => [])).find(peer => peer.deviceId === opened.deviceId)?.physicalDeviceId ?? opened.deviceId, false)
+      return opened
+    },
     replaceDevice: ({ deviceId, password: secret } = {}) => changeAccount(async () => {
       if (typeof deviceId !== 'string' || !deviceId || deviceId.length > 256 || (secret !== undefined && (typeof secret !== 'string' || !secret || secret.length > 1024))) {
         throw new Error('请选择要替换的离线设备')
@@ -3198,7 +3238,10 @@ async function start() {
         }[error.code] ?? error.message ?? '暂时无法完成设备替换')
       }
     }),
-    view: async ({ deviceId, control, focusOnly }) => { const { session: _session, ...opened } = await viewer.open(deviceId, { control: control !== false, focusOnly: focusOnly === true }); return opened },
+    view: async ({ deviceId, control, focusOnly }) => {
+      // Without a screen the terminal is what opens (the tray's 最近的电脑).
+      if (!focusOnly && (await viewer.peers({ background: true }).catch(() => [])).find(peer => peer.deviceId === deviceId)?.desktop === false) return control.desktop.terminal({ deviceId })
+      const { session: _session, ...opened } = await viewer.open(deviceId, { control: control !== false, focusOnly: focusOnly === true }); return opened },
     /**
      * Help someone (remote assistance): their device code and temporary password, or an invite code; or an invite made
      * for this account (`inviteId`). The computer opens in the remote window, controlled when the assistance allows.
