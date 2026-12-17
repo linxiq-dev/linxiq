@@ -8,7 +8,7 @@
 //!
 //! Node and linxiq.mjs are found beside this program: an installed Windows linxiq keeps them in its folder, the Mac
 //! app in Contents/Resources. LINXIQ_MCP_NODE and LINXIQ_MCP_SCRIPT name others (tests, a build in a source tree);
-//! LINXIQ_MCP_WAIT is how many seconds the hub may take to start.
+//! LINXIQ_MCP_WAIT is how many seconds the hub may take to start, LINXIQ_MCP_AGAIN how many a lost one may take to come back.
 #![cfg_attr(not(test), deny(unused_must_use))]
 
 use serde::Deserialize;
@@ -27,7 +27,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// How long the first hub may take before this program runs linxiq itself (an Agent may give up on a server after ten
 /// seconds). One that ends at once is not waited for.
 const FIRST_WAIT: Duration = Duration::from_secs(6);
-/// How long a lost hub may take to come back: linxiq may be replacing itself with a newer version.
+/// How long a lost hub may take to come back: linxiq may be replacing itself with a newer version. After that the Agent is
+/// told so, and the hub is looked for now and then: an Agent does not start this program again when it ends.
 const AGAIN_WAIT: Duration = Duration::from_secs(90);
 /// After a lost hub none is started for a moment: an installer ends all of linxiq at once and then replaces its Node,
 /// which a process started in between would hold on to.
@@ -37,6 +38,11 @@ const START_AGAIN: Duration = Duration::from_secs(8);
 /// The hub's last words after the Agent has gone (it lets go of windows and tabs).
 const FAREWELL: Duration = Duration::from_secs(10);
 const AGAIN_ID: &str = "\"linxiq-mcp-again\"";
+/// Between two looks for a hub that did not come back in time.
+const AWAY_PAUSE: Duration = Duration::from_secs(20);
+/// A window opened while linxiq is being replaced waits this long for it.
+const REPLACED_WAIT: Duration = Duration::from_secs(60);
+const AWAY: &str = "linxiq on this computer is not running (it may be updating). Nothing was sent: try again in a minute, or ask the person to open linxiq.";
 const RESTARTED: &str = "linxiq on this computer restarted while this was running. It is not known how far it got: look at the result before doing it again.";
 
 struct Runtime {
@@ -131,6 +137,19 @@ fn find_runtime() -> Option<Runtime> {
     .into_iter()
     .find(|(node, script)| node.is_file() && script.is_file())
     .map(|(node, script)| Runtime { node, script })
+}
+
+/// The same, waited for while a Windows installer has node.exe out of the way (windows/replace.nsh).
+fn find_runtime_replaced() -> Option<Runtime> {
+    let deadline = Instant::now() + REPLACED_WAIT;
+    loop {
+        let found = find_runtime();
+        let replaced = || env::current_exe().is_ok_and(|program| program.with_file_name("node").is_dir());
+        if found.is_some() || !replaced() || Instant::now() >= deadline {
+            return found;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// linxiq's own folder for this person (main.mjs baseHome).
@@ -299,6 +318,8 @@ struct Shared {
     /// Its opening lines, said again to a new hub.
     opening: Mutex<(Option<String>, Option<String>)>,
     gone: Mutex<bool>,
+    /// The hub did not come back in time: the Agent is told, instead of waiting.
+    away: Mutex<bool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -316,7 +337,7 @@ fn opening_again(line: &str) -> Option<String> {
 fn from_agent(shared: &Shared, input: impl Read) {
     let mut input = BufReader::with_capacity(64 * 1024, input);
     let mut bytes = Vec::new();
-    loop {
+    'lines: loop {
         bytes.clear();
         match input.read_until(b'\n', &mut bytes) {
             Ok(0) | Err(_) => break,
@@ -341,6 +362,12 @@ fn from_agent(shared: &Shared, input: impl Read) {
         let mut up = lock(&shared.up);
         loop {
             while up.is_none() {
+                if *lock(&shared.away) {
+                    if let Some(id) = &id {
+                        refuse(id, AWAY);
+                    }
+                    continue 'lines;
+                }
                 up = shared.back.wait(up).unwrap_or_else(|held| held.into_inner());
             }
             if let Some(id) = &id {
@@ -392,12 +419,40 @@ fn say(line: &[u8]) {
     }
 }
 
+fn refuse(id: &str, why: &str) {
+    let text = serde_json::Value::from(why);
+    say(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":{text}}}}}\n").as_bytes());
+}
+
 fn answer_lost(shared: &Shared) {
     let lost = std::mem::take(&mut *lock(&shared.pending));
     for id in lost {
-        let text = serde_json::Value::from(RESTARTED);
-        say(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":{text}}}}}\n").as_bytes());
+        refuse(&id, RESTARTED);
     }
+}
+
+/// The hub again after it went away, however long that takes (the Agent's end ends this program, from_agent).
+fn session_again(shared: &Shared, runtime: &Runtime, directory: &Path, name: &str) -> (Up, Down) {
+    if let Some(link) = session(runtime, directory, name, seconds("LINXIQ_MCP_AGAIN", AGAIN_WAIT), SETTLE) {
+        return link;
+    }
+    eprintln!("linxiq-mcp: linxiq on this computer did not come back yet");
+    {
+        // Said with the way held: a line that waits for it hears of this, and none begins to wait after it.
+        let _up = lock(&shared.up);
+        *lock(&shared.away) = true;
+        shared.back.notify_all();
+    }
+    loop {
+        thread::sleep(AWAY_PAUSE.min(seconds("LINXIQ_MCP_AGAIN", AWAY_PAUSE)));
+        if let Some(link) = session(runtime, directory, name, FIRST_WAIT, Duration::ZERO) {
+            return link;
+        }
+    }
+}
+
+fn seconds(key: &str, otherwise: Duration) -> Duration {
+    env::var(key).ok().and_then(|text| text.parse().ok()).map_or(otherwise, Duration::from_secs)
 }
 
 fn run_directly(runtime: &Runtime, arguments: &[OsString]) -> ! {
@@ -435,7 +490,7 @@ fn main() {
     if arguments.first().is_some_and(|first| first == "mcp") {
         arguments.remove(0);
     }
-    let Some(runtime) = find_runtime() else {
+    let Some(runtime) = find_runtime_replaced() else {
         eprintln!("linxiq-mcp: linxiq is not installed here (no Node or linxiq.mjs beside this program)");
         exit(1);
     };
@@ -445,7 +500,7 @@ fn main() {
     let directory = home.join("mcp-hub");
     #[cfg(windows)]
     keep_own_pipes();
-    let wait = env::var("LINXIQ_MCP_WAIT").ok().and_then(|text| text.parse().ok()).map_or(FIRST_WAIT, Duration::from_secs);
+    let wait = seconds("LINXIQ_MCP_WAIT", FIRST_WAIT);
     let Some((up, mut down)) = session(&runtime, &directory, &name, wait, Duration::ZERO) else { run_directly(&runtime, &arguments) };
 
     let shared = Arc::new(Shared::default());
@@ -460,16 +515,14 @@ fn main() {
         // The hub went away. Nobody writes while it is gone; a line it did not take waits for the next one.
         *lock(&shared.up) = None;
         answer_lost(&shared);
-        let Some((mut up, next)) = session(&runtime, &directory, &name, AGAIN_WAIT, SETTLE) else {
-            eprintln!("linxiq-mcp: linxiq on this computer did not come back");
-            exit(1);
-        };
+        let (mut up, next) = session_again(&shared, &runtime, &directory, &name);
         down = next;
         let (opening, opened) = lock(&shared.opening).clone();
         let said = opening.as_deref().and_then(opening_again).into_iter().chain(opened);
         let taken = said.into_iter().all(|line| up.write_all(line.as_bytes()).is_ok());
         if taken && up.flush().is_ok() {
             *lock(&shared.up) = Some(up);
+            *lock(&shared.away) = false;
             shared.back.notify_all();
             // Its tools may be others now (a newer linxiq): the Agent asks for them again.
             say(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n");

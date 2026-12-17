@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -167,6 +167,27 @@ test('when the shared process goes away the session goes on in a new one, and on
   const after = (await one.next()).result
   assert.notEqual(after.pid, before.pid)
   assert.deepEqual([after.version, after.client, after.opened], ['2', 'codex app', true])
+})
+
+test('linxiq that does not come back in time: the Agent is told so, and goes on when it is there again', built, async t => {
+  const { home, agent } = fakeRuntime(t), script = join(home, 'linxiq.mjs')
+  const one = agent(['--as', 'codex'], { LINXIQ_MCP_AGAIN: '5' })
+  await one.open('codex app')
+  renameSync(script, script + '.away')
+  one.send('die', undefined, false)
+  await new Promise(resolve => setTimeout(resolve, 500))
+  // Asked while it is away: answered after the time it may take, and at once from then on.
+  one.send('who')
+  assert.match((await one.next()).error.message, /not running.*Nothing was sent/)
+  const began = Date.now()
+  one.send('who')
+  assert.match((await one.next()).error.message, /not running/)
+  assert.ok(Date.now() - began < 1_000)
+  assert.equal(one.child.exitCode, null)
+  renameSync(script + '.away', script)
+  assert.equal((await one.next()).method, 'notifications/tools/list_changed')
+  const { client, opened } = await one.ask('who')
+  assert.deepEqual([client, opened], ['codex app', true])
 })
 
 test('windows opened together, and those that lose their process together, start one', built, async t => {

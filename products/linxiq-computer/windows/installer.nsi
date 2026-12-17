@@ -43,18 +43,7 @@ BrandingText "linxiq ${VERSION}"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-; Stop the service, then whatever else of linxiq still runs from its folders (the tray and the session host in
-; each session, the drivers), so their files can be replaced. The Agents' linxiq-mcp goes first: it starts linxiq's
-; Node again when the process it talks to is gone.
-!macro StopLinxiq
-  SetShellVarContext current
-  nsExec::Exec `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$s = Get-Service ${SERVICE} -ErrorAction SilentlyContinue; if ($$s -and $$s.Status -ne 'Stopped') { Stop-Service ${SERVICE} -Force -ErrorAction SilentlyContinue; try { $$s.WaitForStatus('Stopped', '00:00:20') } catch {} }"`
-  Pop $0
-  nsExec::Exec `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$roots = @('$INSTDIR', '${HOME}\device-drivers'); Get-CimInstance Win32_Process | Where-Object { $$p = $$_.ExecutablePath; $$p -and ($$roots | Where-Object { $$p.StartsWith($$_, [StringComparison]::OrdinalIgnoreCase) }) } | Sort-Object { $$_.Name -ne 'linxiq-mcp.exe' } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
-  Pop $0
-  SetShellVarContext all
-  Sleep 1000
-!macroend
+!include "${__FILEDIR__}\replace.nsh"
 
 Function .onInit
   SetShellVarContext all
@@ -71,19 +60,23 @@ Function un.onInit
 FunctionEnd
 
 Section "linxiq"
-  !insertmacro StopLinxiq
+  !insertmacro SetLinxiqAside
+  !insertmacro StopLinxiq $R8
 
   SetOutPath "$INSTDIR"
   File "${STAGE}\linxiq-service.exe"
   File "${STAGE}\linxiq-tray.exe"
   File "${STAGE}\linxiq-view.exe"
   Delete "$INSTDIR\linxiq-card.exe"
-  File "${STAGE}\linxiq-mcp.exe"
+  !insertmacro NewAgentProgram
   File "${STAGE}\linxiq-pet.exe"
   File "${STAGE}\linxiq-pages.exe"
   File "${STAGE}\linxiq.mjs"
   !ifdef APP_LOCAL_CRT
+    ; Those an Agent's linxiq-mcp has loaded cannot be written, and are the same ones.
+    SetOverwrite try
     File "${STAGE}\app-local-crt\*.dll"
+    SetOverwrite on
   !endif
   !ifdef BUNDLED_PLUGIN
     SetOutPath "$INSTDIR\bundled-plugins"
@@ -92,7 +85,6 @@ Section "linxiq"
   !endif
   File "${STAGE}\linxiq-agent-keeper.mjs"
   File /r "${STAGE}\browser-extension"
-  File /r "${STAGE}\node"
   RMDir /r "$INSTDIR\extension"
   ; Beside the runtime: an Agent's live preview page and the linxiq skill (`linxiq agent setup`), and the linxiq command.
   RMDir /r "$INSTDIR\preview"
@@ -108,6 +100,7 @@ Section "linxiq"
   File /r "${STAGE}\preview"
   File /r "${STAGE}\skills"
   File /r "${STAGE}\bin"
+  !insertmacro NewNode
   ; $INSTDIR\bin on the machine PATH, once. The value is read and written as it is in the registry (REG_EXPAND_SZ,
   ; %SystemRoot% kept): .NET's SetEnvironmentVariable would store it expanded as REG_SZ.
   nsExec::ExecToLog `powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$k=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment',$$true); $$p=[string]$$k.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$d='$INSTDIR\bin'; if (-not (($$p -split ';') -contains $$d)) { $$k.SetValue('Path',($$p.TrimEnd(';')+';'+$$d),[Microsoft.Win32.RegistryValueKind]::ExpandString) }; $$k.Close()"`
@@ -242,7 +235,7 @@ Section "linxiq"
 SectionEnd
 
 Section "Uninstall"
-  !insertmacro StopLinxiq
+  !insertmacro StopLinxiq ""
   nsExec::Exec `sc.exe delete ${SERVICE}`
   Pop $0
   DeleteRegKey HKLM "${UNINSTALL_KEY}"
