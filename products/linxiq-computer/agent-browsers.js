@@ -29,6 +29,7 @@ import { browserInstalled, extensionFolder, extensionIn, extensionSource, launch
 import { agentBrowserName, brandName, browserId } from './browsers.js'
 import { browserNetworkArgs, checkBrowserNetwork } from './browser-network.js'
 import { checkFingerprintConfig, defaultFingerprintConfig, fingerprintLaunchArgs } from './fingerprint-kernel.js'
+import { localeForCountry } from './proxy-pool.js'
 import { whereTo } from './where-to.js'
 
 /** Browsers an Agent browser can be (Edge/Chrome for daily use; fingerprint for isolated C++ fingerprint kernel). */
@@ -58,6 +59,35 @@ export function agentName(value) {
 }
 
 const VALID_WINDOW_STATES = new Set(['normal', 'maximized', 'minimized', 'fullscreen'])
+const VALID_ACTIVITY_MODES = new Set(['reload', 'interact', 'both'])
+
+export function normalizeGeo(geo) {
+  if (!geo || typeof geo !== 'object') return null
+  const out = {}
+  if (typeof geo.country === 'string' && /^[A-Z]{2}$/i.test(geo.country.trim())) out.country = geo.country.trim().toUpperCase()
+  if (typeof geo.timezone === 'string' && /^[A-Za-z0-9_/+.-]{2,64}$/.test(geo.timezone.trim())) out.timezone = geo.timezone.trim()
+  if (typeof geo.lang === 'string' && /^[A-Za-z0-9_-]{2,24}$/.test(geo.lang.trim())) out.lang = geo.lang.trim()
+  if (typeof geo.acceptLanguage === 'string' && geo.acceptLanguage.trim()) out.acceptLanguage = geo.acceptLanguage.trim().slice(0, 120)
+  return Object.keys(out).length ? out : null
+}
+
+function normalizeKeepaliveConfig(input, existing = null) {
+  if (!input || typeof input !== 'object') return undefined
+  const mode = VALID_ACTIVITY_MODES.has(input.activityMode)
+    ? input.activityMode
+    : (VALID_ACTIVITY_MODES.has(existing?.activityMode) ? existing.activityMode : undefined)
+  const selector = typeof input.activitySelector === 'string' && input.activitySelector.trim()
+    ? input.activitySelector.trim().slice(0, 200)
+    : (typeof existing?.activitySelector === 'string' && existing.activitySelector.trim() ? existing.activitySelector.trim().slice(0, 200) : undefined)
+  return {
+    enabled: input.enabled === true,
+    ...(typeof input.url === 'string' && /^https?:\/\//i.test(input.url) ? { url: input.url.slice(0, 500) } : (existing?.url ? { url: existing.url } : {})),
+    minIntervalSec: Math.max(60, Math.min(Number(input.minIntervalSec) || existing?.minIntervalSec || 600, 86400)),
+    maxIntervalSec: Math.max(120, Math.min(Number(input.maxIntervalSec) || existing?.maxIntervalSec || 1200, 86400)),
+    ...(mode && mode !== 'reload' ? { activityMode: mode } : {}),
+    ...(selector ? { activitySelector: selector } : {}),
+  }
+}
 
 /** Validate and normalize persisted window bounds (`{ left, top, width, height, state? }`). */
 export function normalizeWindowBounds(bounds) {
@@ -333,7 +363,7 @@ export class AgentBrowsers {
   }
 
   /** A new Agent browser (not started): Edge/Chrome by default for daily use; or brand 'fingerprint' for isolated fingerprint kernel. */
-  create({ name, brand, network, display, fingerprint, keepalive, idleCloseMinutes } = {}) {
+  create({ name, brand, network, display, fingerprint, geo, keepalive, idleCloseMinutes } = {}) {
     const clean = agentName(name)
     const profiles = this.read()
     if (profiles.length >= MAX) throw Object.assign(new Error(`This computer already has ${MAX} Agent browsers; the person can remove some there: ${whereTo('浏览器管理', 'browsers agent remove <名称>')}`), { code: 'LIMIT_REACHED' })
@@ -344,13 +374,9 @@ export class AgentBrowsers {
     const checkedNetwork = network !== undefined ? checkBrowserNetwork(network) : undefined
     const chosenDisplay = display === 'headless' ? 'headless' : undefined
     const chosenFp = chosen === 'fingerprint' ? checkFingerprintConfig(fingerprint ?? defaultFingerprintConfig()) : undefined
+    const checkedGeo = normalizeGeo(geo)
     const checkedIdle = Number.isFinite(idleCloseMinutes) && idleCloseMinutes > 0 ? Math.min(Math.round(idleCloseMinutes), 1440) : undefined
-    const checkedKeepalive = keepalive && typeof keepalive === 'object' ? {
-      enabled: keepalive.enabled === true,
-      ...(typeof keepalive.url === 'string' && /^https?:\/\//i.test(keepalive.url) ? { url: keepalive.url.slice(0, 500) } : {}),
-      minIntervalSec: Math.max(60, Math.min(Number(keepalive.minIntervalSec) || 600, 86400)),
-      maxIntervalSec: Math.max(120, Math.min(Number(keepalive.maxIntervalSec) || 1200, 86400)),
-    } : undefined
+    const checkedKeepalive = normalizeKeepaliveConfig(keepalive)
     let id
     do id = `agent-${randomBytes(3).toString('hex')}`; while (profiles.some(item => item.id === id))
     const profile = {
@@ -358,6 +384,7 @@ export class AgentBrowsers {
       ...(checkedNetwork ? { network: checkedNetwork } : {}),
       ...(chosenDisplay ? { display: chosenDisplay } : {}),
       ...(chosenFp ? { fingerprint: chosenFp } : {}),
+      ...(checkedGeo ? { geo: checkedGeo } : {}),
       ...(checkedIdle ? { idleCloseMinutes: checkedIdle } : {}),
       ...(checkedKeepalive ? { keepalive: checkedKeepalive } : {}),
     }
@@ -446,9 +473,10 @@ export class AgentBrowsers {
 
   async launchProfile(profile, window, network, extra = []) {
     const extension = this.prepare(profile), data = agentDataFolder(this.home, profile.id)
+    const effectiveGeo = network?.geo ?? profile.geo
     const launchOpts = {
       brand: profile.brand, data, extension, window, network, extra,
-      fingerprint: profile.fingerprint, geo: network?.geo, display: profile.display, windowBounds: profile.windowBounds,
+      fingerprint: profile.fingerprint, geo: effectiveGeo, display: profile.display, windowBounds: profile.windowBounds,
     }
     const args = agentLaunchArgs(launchOpts)
     if (!LOADS_EXTENSION.has(profile.brand) && !samePath(extensionIn(join(data, 'Default')).path, extension)) {
@@ -550,11 +578,17 @@ export class AgentBrowsers {
     const network = checkBrowserNetwork(profile.network)
     if (network.mode === 'pool') {
       if (!this.proxyGateway) throw Object.assign(new Error('本机代理池网关未启用，请先配置代理池'), { code: 'PROXY_GATEWAY_UNAVAILABLE' })
+      // Exclude nodes already pinned by OTHER profiles so every pinned profile gets its own dedicated fixed IP
+      const excludeNodeIds = !network.nodeId
+        ? this.read().filter(p => p.id !== profile.id && p.network?.mode === 'pool' && p.network?.nodeId).map(p => p.network.nodeId)
+        : []
       const lease = await this.proxyGateway.lease({
         ownerId: `browser:${profile.id}`,
         country: network.country,
         bucket: network.bucket,
         nodeId: network.nodeId,
+        pinNode: Boolean(network.pinNode),
+        excludeNodeIds,
         preferResidential: network.preferResidential,
         preferIpv4: network.preferIpv4,
       })
@@ -562,15 +596,43 @@ export class AgentBrowsers {
         await this.proxyGateway.release(lease.leaseId).catch(() => {})
         throw Object.assign(new Error(`代理出口地区（${lease.country}）与设定地区（${network.country}）不一致，已阻止启动`), { code: 'PROXY_GEO_MISMATCH' })
       }
+      const countryCode = (lease.country || network.country || '').toUpperCase()
+      const loc = countryCode ? localeForCountry(countryCode) : null
+      // Timezone aligns with exit IP/country; language stays uniform English (`en-US`) unless explicitly overridden
+      const alignedGeo = {
+        country: countryCode || loc?.country || '',
+        timezone: profile.geo?.timezone || lease.timezone || loc?.timezone || '',
+        lang: profile.geo?.lang || 'en-US',
+        acceptLanguage: profile.geo?.acceptLanguage || 'en-US,en;q=0.9',
+      }
+      // Persist pinned nodeId & aligned geo on first pin so cold restarts keep the exact same IP & timezone
+      if (network.pinNode === true && lease.nodeId && network.nodeId !== lease.nodeId) {
+        const nextNetwork = { ...network, nodeId: lease.nodeId }
+        const nextGeo = normalizeGeo(alignedGeo)
+        this.write(this.read().map(item => item.id === profile.id
+          ? { ...item, network: nextNetwork, ...(nextGeo ? { geo: nextGeo } : {}) }
+          : item))
+      }
       this.exits.set(profile.id, {
-        ip: lease.exitIp, region: lease.country, city: lease.city, timezone: lease.timezone,
-        lang: lease.lang, port: lease.port, leaseId: lease.leaseId, nodeName: lease.nodeName,
+        ip: lease.exitIp, region: lease.country, city: lease.city, timezone: alignedGeo.timezone,
+        lang: alignedGeo.lang, acceptLanguage: alignedGeo.acceptLanguage, port: lease.port, leaseId: lease.leaseId, nodeName: lease.nodeName, nodeId: lease.nodeId,
       })
-      return { mode: 'proxy', url: lease.http, geo: { timezone: lease.timezone, lang: lease.lang, country: lease.country }, leaseId: lease.leaseId }
+      return { mode: 'proxy', url: lease.http, geo: alignedGeo, leaseId: lease.leaseId }
     }
-    if (network.mode === 'proxy') this.exits.set(profile.id, await this.probeProxy(network))
-    else this.exits.delete(profile.id)
-    return network
+    if (network.mode === 'proxy') {
+      const exit = await this.probeProxy(network)
+      this.exits.set(profile.id, exit)
+      const loc = exit?.country ? localeForCountry(exit.country) : null
+      const alignedGeo = normalizeGeo({
+        country: profile.geo?.country || exit?.country,
+        timezone: profile.geo?.timezone || loc?.timezone,
+        lang: profile.geo?.lang || 'en-US',
+        acceptLanguage: profile.geo?.acceptLanguage || 'en-US,en;q=0.9',
+      })
+      return alignedGeo ? { ...network, geo: alignedGeo } : network
+    }
+    this.exits.delete(profile.id)
+    return profile.geo ? { ...network, geo: profile.geo } : network
   }
 
   /**
@@ -598,13 +660,19 @@ export class AgentBrowsers {
           nodeId: saved.nodeId,
           port: saved.port,
           strictPort: true,
+          pinNode: Boolean(network.pinNode),
           country: network.country,
           bucket: network.bucket,
           preferResidential: network.preferResidential,
           preferIpv4: network.preferIpv4,
         })
       } catch (err) {
-        if (err?.code !== 'PROXY_NODE_NOT_FOUND') throw err
+        if (err?.code !== 'PROXY_NODE_NOT_FOUND' || network.pinNode === true) {
+          if (network.pinNode === true && err?.code === 'PROXY_NODE_NOT_FOUND') {
+            throw Object.assign(new Error(`固定节点 ${saved.nodeId} 已不存在，为防止切换 IP 已拒绝自动漂移`), { code: 'PROXY_PINNED_NODE_UNAVAILABLE' })
+          }
+          throw err
+        }
         lease = await this.proxyGateway.lease({
           ownerId,
           port: saved.port,
@@ -634,8 +702,20 @@ export class AgentBrowsers {
     if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
     if (!this.proxyGateway) throw Object.assign(new Error('本机代理池网关未启用'), { code: 'PROXY_GATEWAY_UNAVAILABLE' })
     const lease = await this.proxyGateway.rebind(`browser:${profile.id}`, { nodeId, sameCountry })
-    const exit = { ip: lease.exitIp, region: lease.country, city: lease.city, timezone: lease.timezone, lang: lease.lang, port: lease.port, leaseId: lease.leaseId, nodeName: lease.nodeName }
+    const exit = { ip: lease.exitIp, region: lease.country, city: lease.city, timezone: lease.timezone, lang: lease.lang, acceptLanguage: lease.acceptLanguage, port: lease.port, leaseId: lease.leaseId, nodeName: lease.nodeName, nodeId: lease.nodeId }
     this.exits.set(profile.id, exit)
+    if (profile.network?.mode === 'pool' && (profile.network.pinNode === true || profile.network.nodeId)) {
+      const nextNetwork = { ...profile.network, nodeId: lease.nodeId }
+      const nextGeo = normalizeGeo({
+        country: lease.country,
+        timezone: lease.timezone,
+        lang: profile.geo?.lang || 'en-US',
+        acceptLanguage: profile.geo?.acceptLanguage || 'en-US,en;q=0.9',
+      })
+      this.write(this.read().map(item => item.id === profile.id
+        ? { ...item, network: nextNetwork, ...(nextGeo ? { geo: nextGeo } : {}) }
+        : item))
+    }
     this.log(`browsers: Agent browser ${profile.name} hot-swapped IP to ${lease.exitIp} (${lease.country})`)
     return { browser: profile.browser, title: profile.title, exit, restarted: false }
   }
@@ -659,16 +739,11 @@ export class AgentBrowsers {
     if (profile) this.lastUsed.set(profile.id, this.now())
   }
 
-  /** Update persistent keepalive settings (e.g., randomized refresh for cloud-agent web apps). */
+  /** Update persistent keepalive settings (e.g., randomized refresh & anti-sleep interaction for cloud-agent web apps). */
   setKeepalive(which, input) {
     const profile = this.find(which)
     if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
-    const keepalive = input && input.enabled === true ? {
-      enabled: true,
-      ...(typeof input.url === 'string' && /^https?:\/\//i.test(input.url) ? { url: input.url.slice(0, 500) } : (profile.keepalive?.url ? { url: profile.keepalive.url } : {})),
-      minIntervalSec: Math.max(60, Math.min(Number(input.minIntervalSec) || profile.keepalive?.minIntervalSec || 600, 86400)),
-      maxIntervalSec: Math.max(120, Math.min(Number(input.maxIntervalSec) || profile.keepalive?.maxIntervalSec || 1200, 86400)),
-    } : undefined
+    const keepalive = input && input.enabled === true ? normalizeKeepaliveConfig(input, profile.keepalive) : undefined
     this.write(this.read().map(item => {
       if (item.id !== profile.id) return item
       const { keepalive: _old, ...rest } = item

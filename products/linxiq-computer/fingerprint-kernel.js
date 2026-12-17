@@ -159,6 +159,7 @@ export function fingerprintLaunchArgs({ fingerprint, geo, display = 'visible', m
   }
   if (geo?.timezone) args.push(`--timezone=${geo.timezone}`)
   if (geo?.lang) args.push(`--lang=${geo.lang}`)
+  if (geo?.acceptLanguage) args.push(`--accept-lang=${geo.acceptLanguage}`)
   if (display === 'headless') args.push('--headless=new')
   return args
 }

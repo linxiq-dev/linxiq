@@ -112,22 +112,24 @@ export function hasStickyPlaceholder(proxyUrl) {
   return value.includes('{session}') || value.includes('{rand}') || value.includes('{rand8}') || SESSION_TOKEN_RE.test(value)
 }
 
-export function instantiateStickyProxy(proxyUrl, { dynamic = false } = {}) {
+export function instantiateStickyProxy(proxyUrl, { dynamic = false, sessionKey = '' } = {}) {
   let out = String(proxyUrl ?? '').trim()
   if (!out) return ''
-  let replaced = false
-  if (out.includes('{session}')) { out = out.replaceAll('{session}', randomBytes(6).toString('hex')); replaced = true }
-  if (out.includes('{rand}')) { out = out.replaceAll('{rand}', randomBytes(4).toString('hex')); replaced = true }
-  if (out.includes('{rand8}')) {
-    const digits = Array.from(randomBytes(8), b => String(b % 10)).join('')
-    out = out.replaceAll('{rand8}', digits)
-    replaced = true
+  const key = String(sessionKey ?? '').trim()
+  const hex = len => key
+    ? createHash('sha256').update(`${key}:${len}`).digest('hex').slice(0, len)
+    : randomBytes(Math.ceil(len / 2)).toString('hex').slice(0, len)
+  const digits = len => {
+    const src = key ? createHash('sha256').update(`${key}:d:${len}`).digest() : randomBytes(len)
+    return Array.from({ length: len }, (_, i) => String(src[i % src.length] % 10)).join('')
   }
+  let replaced = false
+  if (out.includes('{session}')) { out = out.replaceAll('{session}', hex(12)); replaced = true }
+  if (out.includes('{rand}')) { out = out.replaceAll('{rand}', hex(8)); replaced = true }
+  if (out.includes('{rand8}')) { out = out.replaceAll('{rand8}', digits(8)); replaced = true }
   if (replaced || !dynamic) return out
   return out.replace(SESSION_TOKEN_RE, (_all, prefix, oldToken) => {
-    const fresh = /^\d+$/.test(oldToken)
-      ? Array.from(randomBytes(oldToken.length), b => String(b % 10)).join('')
-      : randomBytes(Math.ceil(oldToken.length / 2)).toString('hex').slice(0, oldToken.length)
+    const fresh = /^\d+$/.test(oldToken) ? digits(oldToken.length) : hex(oldToken.length)
     return `${prefix}${fresh}`
   })
 }

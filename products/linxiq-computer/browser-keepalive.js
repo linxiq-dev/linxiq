@@ -78,7 +78,12 @@ export class BrowserKeepalive {
         this.scheduleNext(profile)
         return record
       }
-      const res = await this.callKeepalive(profile.browser, { url, protectUrls: [url] })
+      const res = await this.callKeepalive(profile.browser, {
+        url,
+        protectUrls: [url],
+        ...(profile.keepalive?.activityMode ? { activityMode: profile.keepalive.activityMode } : {}),
+        ...(profile.keepalive?.activitySelector ? { activitySelector: profile.keepalive.activitySelector } : {}),
+      })
       if (res?.skipped === true) {
         const record = {
           at: this.now(),
@@ -102,6 +107,7 @@ export class BrowserKeepalive {
         ...(res?.title ? { title: res.title } : {}),
         healthy,
         ...(res?.visibilityState ? { visibilityState: res.visibilityState } : {}),
+        ...(res?.interaction ? { interaction: res.interaction } : {}),
         ...(res?.error ? { error: res.error } : {}),
       }
       this.lastResult.set(profile.id, record)

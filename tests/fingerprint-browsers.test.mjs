@@ -316,3 +316,82 @@ test('A4 & A2: AgentBrowsers saves/restores windowBounds on graceful stop and re
     assert.ok(reopenArgs.includes('--window-size=1120,760'))
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
+
+test('Fixed IP pinning: each pinned profile gets an exclusive node, aligns timezone to IP, uses uniform English lang, and fails closed if pinned node disappears', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'linxiq-pin-ip-'))
+  try {
+    const extSrc = fakeExtensionSource(home)
+    const pool = new ProxyPool({ home, device: () => 'example-pc' })
+    const src = await pool.addSource({
+      name: 'JP-Nodes',
+      bucket: 'residential',
+      kind: 'uri-list',
+      content: 'socks5://u:p@192.0.2.10:1080#JP-01\nsocks5://u:p@192.0.2.11:1080#JP-02',
+    })
+    await pool.syncSource(src.id)
+    const [n1, n2] = await pool.listNodes()
+    await pool.recordProbe(n1.id, { ok: true, exitIp: '192.0.2.10', ipv4: '192.0.2.10', country: 'JP', city: 'Tokyo', timezone: 'Asia/Tokyo', isp: 'NTT', latencyMs: 60 })
+    await pool.recordProbe(n2.id, { ok: true, exitIp: '192.0.2.11', ipv4: '192.0.2.11', country: 'JP', city: 'Osaka', timezone: 'Asia/Tokyo', isp: 'KDDI', latencyMs: 70 })
+
+    const makeGw = () => new MihomoGateway({
+      home,
+      pool,
+      binary: () => '/fake/mihomo',
+      spawnProc: () => Object.assign(new EventEmitter(), { exitCode: null, kill() { this.exitCode = 0; this.emit('exit', 0) } }),
+      fetchApi: async () => ({ ok: true, status: 204 }),
+      probe: async port => {
+        const lease = [...gw.leases.values()].find(l => l.port === port)
+        const ip = lease?.nodeId === n2.id ? '192.0.2.11' : '192.0.2.10'
+        return { ok: true, exitIp: ip, ipv4: ip, hasIpv6Drift: false, country: 'JP', city: 'Tokyo', timezone: 'Asia/Tokyo', lang: 'ja-JP', acceptLanguage: 'ja-JP,ja;q=0.9', isp: 'NTT', latencyMs: 65 }
+      },
+    })
+
+    let gw = makeGw()
+    const running = new Set()
+    const launched = []
+    const browsers = new AgentBrowsers({
+      home,
+      token: () => 'tok',
+      connected: id => running.has(id),
+      waitFor: async id => running.has(id),
+      installed: brand => brand === 'fingerprint',
+      source: () => extSrc,
+      launch: (brand, args) => {
+        launched.push({ brand, args })
+        const id = browsers.list().find(p => args.some(a => a.includes(p.id)))?.browser
+        if (id) running.add(id)
+      },
+      kill: async dataDir => { for (const p of browsers.list()) if (dataDir.includes(p.id)) running.delete(p.browser) },
+      proxyGateway: gw,
+    })
+
+    const p1 = browsers.create({ name: 'Pin-1', brand: 'fingerprint', network: { mode: 'pool', country: 'JP', bucket: 'residential', pinNode: true } })
+    const p2 = browsers.create({ name: 'Pin-2', brand: 'fingerprint', network: { mode: 'pool', country: 'JP', bucket: 'residential', pinNode: true } })
+
+    await browsers.open(p1.id)
+    await browsers.open(p2.id)
+
+    const saved1 = browsers.find(p1.id)
+    const saved2 = browsers.find(p2.id)
+    // Distinct exclusive pinned nodes
+    assert.ok(saved1.network.nodeId)
+    assert.ok(saved2.network.nodeId)
+    assert.notEqual(saved1.network.nodeId, saved2.network.nodeId)
+
+    // Aligned timezone (Asia/Tokyo) + uniform English language (en-US)
+    assert.ok(launched[0].args.includes('--timezone=Asia/Tokyo'))
+    assert.ok(launched[0].args.includes('--lang=en-US'))
+    assert.ok(launched[0].args.includes('--accept-lang=en-US,en;q=0.9'))
+
+    // Cold stop & reopen preserves exact pinned nodeId
+    await browsers.stop(p1.id)
+    await browsers.open(p1.id)
+    assert.equal(browsers.find(p1.id).exit.nodeId, saved1.network.nodeId)
+
+    // Remove source so pinned node disappears -> restoreNetwork must FAIL CLOSED (no silent IP drift)
+    await pool.removeSource(src.id)
+    gw = makeGw()
+    browsers.proxyGateway = gw
+    await assert.rejects(() => browsers.restoreNetwork(p2.browser), err => err?.code === 'PROXY_PINNED_NODE_UNAVAILABLE' || err?.code === 'PROXY_NO_NODE')
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})

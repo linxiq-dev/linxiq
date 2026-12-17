@@ -439,9 +439,9 @@ export class MihomoGateway {
     return { chosen, backups: ranked.slice(1, 12) }
   }
 
-  materializeClash(node, alias) {
+  materializeClash(node, alias, { sessionKey = '' } = {}) {
     if (node.dynamicSession && node.templateUrl) {
-      const url = instantiateStickyProxy(node.templateUrl, { dynamic: true })
+      const url = instantiateStickyProxy(node.templateUrl, { dynamic: true, sessionKey })
       const parsed = parseProxyUriToClash(url)
       if (parsed) return { ...parsed, name: alias }
     }
@@ -459,7 +459,7 @@ export class MihomoGateway {
       for (const n of allNodes) {
         const alias = n.dynamicSession ? `${lease.leaseId}_${n.id}` : n.id
         if (!addedProxies.has(alias)) {
-          const item = this.materializeClash(n, alias)
+          const item = this.materializeClash(n, alias, { sessionKey: lease.pinNode ? lease.ownerId : '' })
           if (n.frontProxy) {
             const frontAlias = `front_${n.sourceId}`
             if (!addedProxies.has(frontAlias)) {
@@ -553,7 +553,7 @@ export class MihomoGateway {
   }
 
   /** Lease a dedicated loopback proxy port (`http://127.0.0.1:<port>` + `socks5://127.0.0.1:<port>`). */
-  async lease({ ownerId, nodeId, port: requestedPort, strictPort = false, country, bucket, preferResidential = true, preferIpv4 = true, excludeIps = [], probe = true } = {}) {
+  async lease({ ownerId, nodeId, port: requestedPort, strictPort = false, pinNode = false, country, bucket, preferResidential = true, preferIpv4 = true, excludeIps = [], excludeNodeIds = [], probe = true } = {}) {
     // Resolve/download Mihomo BEFORE acquiring `this.serial` so slow downloads never block `release` or other ops.
     const resolvedBin = (!this.proc || this.proc.exitCode !== null) ? await this.resolveBinary() : null
     return this.enqueue(async () => {
@@ -567,7 +567,7 @@ export class MihomoGateway {
       }
       if (existing) this.leases.delete(existing.leaseId)
 
-      const { chosen, backups } = await this.pickCandidate({ nodeId, country, bucket, preferResidential, preferIpv4, excludeIps })
+      const { chosen, backups } = await this.pickCandidate({ nodeId, country, bucket, preferResidential, preferIpv4, excludeIps, excludeNodeIds })
       const leaseId = `lease_${randomBytes(4).toString('hex')}`
       let port
       if (existing && (!requestedPort || existing.port === requestedPort)) {
@@ -592,6 +592,7 @@ export class MihomoGateway {
         port,
         group: `SLOT_${leaseId}`,
         nodeId: chosen.id,
+        pinNode: Boolean(pinNode),
         clashName,
         node: chosen,
         backups,

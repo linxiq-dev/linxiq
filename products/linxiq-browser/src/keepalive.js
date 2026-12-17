@@ -167,6 +167,76 @@ async function defaultProbeHealth(tabId) {
   }
 }
 
+/**
+ * Safe non-destructive in-page activity pulse to prevent cloud-app idle sleep.
+ * Strictly refuses to click links, buttons, form controls, or interactive handlers.
+ */
+function pageActivityScript(selector) {
+  const interactiveSelector = 'a,button,input,textarea,select,option,[role="button"],[role="link"],[onclick],form,summary,[contenteditable="true"]'
+  const isSafe = el => Boolean(el && el.nodeType === 1 && !el.closest(interactiveSelector))
+
+  let target = null
+  if (selector && typeof selector === 'string') {
+    try {
+      const candidate = document.querySelector(selector)
+      if (isSafe(candidate)) target = candidate
+    } catch { /* ignore invalid selector */ }
+  }
+  if (!target) {
+    const candidates = [
+      document.querySelector('main'),
+      document.body,
+    ].filter(Boolean)
+    for (const el of candidates) {
+      if (isSafe(el)) { target = el; break }
+    }
+  }
+
+  let clicked = false
+  let targetTag = ''
+  if (target) {
+    const rect = target.getBoundingClientRect()
+    const cx = Math.max(2, Math.min(window.innerWidth - 2, Math.round(rect.left + Math.min(rect.width * 0.15, 24))))
+    const cy = Math.max(2, Math.min(window.innerHeight - 2, Math.round(rect.top + Math.min(rect.height * 0.15, 24))))
+    const hit = document.elementFromPoint(cx, cy) || target
+    if (isSafe(hit)) {
+      const evInit = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, view: window }
+      hit.dispatchEvent(new MouseEvent('mousemove', evInit))
+      hit.dispatchEvent(new MouseEvent('mousedown', evInit))
+      hit.dispatchEvent(new MouseEvent('mouseup', evInit))
+      hit.dispatchEvent(new MouseEvent('click', evInit))
+      clicked = true
+      targetTag = hit.tagName
+    }
+  }
+
+  // Subtle reversible scroll pulse to trigger scroll/activity listeners without moving viewport
+  const prevY = window.scrollY
+  let scrolled = false
+  if (document.documentElement && document.documentElement.scrollHeight > window.innerHeight + 8) {
+    const delta = prevY + 24 < document.documentElement.scrollHeight ? 24 : -24
+    window.scrollBy(0, delta)
+    window.scrollTo(window.scrollX, prevY)
+    scrolled = true
+  }
+
+  return { performed: clicked || scrolled, clicked, scrolled, targetTag }
+}
+
+async function defaultPerformActivity(tabId, selector = '') {
+  if (!chrome.scripting?.executeScript) return { performed: false, clicked: false, scrolled: false }
+  try {
+    const [res] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: pageActivityScript,
+      args: [selector || ''],
+    })
+    return res?.result ?? { performed: false, clicked: false, scrolled: false }
+  } catch {
+    return { performed: false, clicked: false, scrolled: false }
+  }
+}
+
 async function defaultHasAgentActivity() { return false }
 function defaultHasHumanTakeover() { return false }
 async function defaultIsRecording() { return false }
@@ -174,7 +244,14 @@ async function defaultIsRecording() { return false }
 /**
  * Execute one gentle keepalive cycle inside an Agent browser.
  */
-export async function runKeepalive({ url, protectUrls = [], userActiveMs = DEFAULT_USER_ACTIVE_MS, syncOnly = false } = {}, deps = {}) {
+export async function runKeepalive({
+  url,
+  protectUrls = [],
+  userActiveMs = DEFAULT_USER_ACTIVE_MS,
+  syncOnly = false,
+  activityMode = 'reload',
+  activitySelector = '',
+} = {}, deps = {}) {
   const checkAgent = deps.isAgentBrowser ?? (() => false)
   if (!checkAgent()) {
     throw new RpcError('FORBIDDEN', '保活只允许在 Agent 浏览器中运行，不能用于个人浏览器')
@@ -191,6 +268,7 @@ export async function runKeepalive({ url, protectUrls = [], userActiveMs = DEFAU
   const checkRecording = deps.isRecording ?? defaultIsRecording
   const inspectDraft = deps.inspectDraft ?? defaultInspectDraft
   const probeHealth = deps.probeHealth ?? defaultProbeHealth
+  const performActivity = deps.performActivity ?? defaultPerformActivity
   const getUserActiveAt = deps.getLastUserActivityAt ?? getLastUserActivityAt
 
   const allUrls = [...(url ? [url] : []), ...(Array.isArray(protectUrls) ? protectUrls : [])]
@@ -226,18 +304,25 @@ export async function runKeepalive({ url, protectUrls = [], userActiveMs = DEFAU
     })
 
   let targetTab = matching[0]
-  let action = 'reload'
+  const mode = ['reload', 'interact', 'both'].includes(activityMode) ? activityMode : 'reload'
+  let action = mode === 'interact' ? 'interact' : 'reload'
+  let didNavigate = false
 
   if (targetTab) {
-    // Check for unsent draft or active typing before reloading
+    // Check for unsent draft or active typing before reloading or interacting
     if (!targetTab.discarded) {
       const draft = await inspectDraft(targetTab.id)
       if (draft?.userTyping) return { ok: true, skipped: true, reason: 'user-active', tabId: targetTab.id, url: targetTab.url }
       if (draft?.hasUnsentInput) return { ok: true, skipped: true, reason: 'unsent-input', tabId: targetTab.id, url: targetTab.url }
     }
-    await tabsApi.reload(targetTab.id)
+    if (mode !== 'interact' || targetTab.discarded) {
+      await tabsApi.reload(targetTab.id)
+      didNavigate = true
+      action = mode === 'both' ? 'reload+interact' : 'reload'
+    }
   } else {
     action = 'open'
+    didNavigate = true
     const existingWin = normalWindows[0]
     if (existingWin) {
       // Normal background tab inside existing normal window — no new window, no tab group, no focus steal
@@ -251,7 +336,13 @@ export async function runKeepalive({ url, protectUrls = [], userActiveMs = DEFAU
     }
   }
 
-  await waitLoaded(targetTab.id, 15_000)
+  if (didNavigate) await waitLoaded(targetTab.id, 15_000)
+
+  let interaction = null
+  if (mode === 'interact' || mode === 'both') {
+    interaction = await performActivity(targetTab.id, activitySelector)
+  }
+
   const refreshed = await tabsApi.get(targetTab.id).catch(() => targetTab)
   const probe = await probeHealth(targetTab.id)
   const health = isPageHealthy(refreshed, probe)
@@ -265,6 +356,7 @@ export async function runKeepalive({ url, protectUrls = [], userActiveMs = DEFAU
     title: refreshed.title || probe?.title || '',
     healthy: health.healthy,
     ...(health.visibilityState ? { visibilityState: health.visibilityState } : {}),
+    ...(interaction ? { interaction } : {}),
     ...(health.reason ? { error: health.reason } : {}),
   }
 }

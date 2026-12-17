@@ -307,3 +307,59 @@ test('A5 & A6: discardIdleTabs protects by keepalive URL origin, and closeSessio
   assert.equal(closed.closed, true)
   assert.deepEqual(order.map(x => x[0]), ['ungroup', 'remove'])
 })
+
+test('Anti-sleep interaction keepalive: supports interact and reload+interact modes with safe non-interactive activity and respects busy guards', async () => {
+  const { runKeepalive } = await import('../products/linxiq-browser/src/keepalive.js')
+  const reloaded = []
+  const interacted = []
+  const deps = {
+    isAgentBrowser: () => true,
+    storage: { data: {}, async get(k) { return { [k]: this.data[k] } }, async set(o) { Object.assign(this.data, o) } },
+    windows: { getAll: async () => [{ id: 1, type: 'normal' }] },
+    tabs: {
+      query: async () => [{ id: 10, windowId: 1, url: 'https://muse.example.com/workspace', status: 'complete', groupId: -1, lastAccessed: 100 }],
+      reload: async id => { reloaded.push(id) },
+      get: async id => ({ id, windowId: 1, url: 'https://muse.example.com/workspace', title: 'Workspace', status: 'complete' }),
+    },
+    loaded: async () => true,
+    inspectDraft: async () => ({ hasUnsentInput: false, userTyping: false }),
+    probeHealth: async () => ({ readyState: 'complete', visibilityState: 'visible', title: 'Workspace', htmlLength: 1000, textContentLength: 200, childCount: 5 }),
+    performActivity: async (tabId, selector) => {
+      interacted.push({ tabId, selector })
+      return { performed: true, clicked: true, scrolled: true, targetTag: 'MAIN' }
+    },
+    getLastUserActivityAt: () => 0,
+  }
+
+  // Mode 'interact': performs safe activity WITHOUT reloading page
+  const resInteract = await runKeepalive({
+    url: 'https://muse.example.com/workspace',
+    activityMode: 'interact',
+    activitySelector: 'main',
+  }, deps)
+  assert.equal(resInteract.ok, true)
+  assert.equal(resInteract.action, 'interact')
+  assert.equal(reloaded.length, 0)
+  assert.deepEqual(interacted, [{ tabId: 10, selector: 'main' }])
+  assert.equal(resInteract.interaction.clicked, true)
+
+  // Mode 'both': reloads AND performs safe activity
+  const resBoth = await runKeepalive({
+    url: 'https://muse.example.com/workspace',
+    activityMode: 'both',
+    activitySelector: 'main',
+  }, deps)
+  assert.equal(resBoth.ok, true)
+  assert.equal(resBoth.action, 'reload+interact')
+  assert.equal(reloaded.length, 1)
+  assert.equal(interacted.length, 2)
+
+  // Busy guard still skips interaction when user has unsent input
+  const resDraft = await runKeepalive({
+    url: 'https://muse.example.com/workspace',
+    activityMode: 'interact',
+  }, { ...deps, inspectDraft: async () => ({ hasUnsentInput: true, userTyping: false }) })
+  assert.equal(resDraft.skipped, true)
+  assert.equal(resDraft.reason, 'unsent-input')
+  assert.equal(interacted.length, 2)
+})
