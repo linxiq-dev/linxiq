@@ -1208,7 +1208,7 @@ async function start() {
   let guardState
   const localVault = () => {
     const file = vaultFile(home, settings.server, settings.account)
-    if (vaultState?.file !== file) vaultState = new AccountVault({ file, account: () => settings.account, name: () => settings.name, api: vaultApi, keeper: localKeeper({ home }), log: line => console.log(line) })
+    if (vaultState?.file !== file) vaultState = new AccountVault({ file, account: () => settings.account, vaultPolicy: () => settings.vaultPolicy ?? (settings.role === 'worker' ? 'none' : 'auto'), name: () => settings.name, api: vaultApi, keeper: localKeeper({ home }), log: line => console.log(line) })
     return vaultState
   }
   const vault = () => {
@@ -1243,6 +1243,7 @@ async function start() {
     if (!runtime || !settings.server || !settings.account) return
     // Not open here: only when this computer asked another for the key (askHandoff), whether it was handed over (with
     // the guard, it says).
+    if (settings.vaultPolicy === 'none' || !settings.vaultPolicy && settings.role === 'worker') return
     if (!guarded() && !vault().isOpen() && !vault().readLocal()?.asked) return
     // A computer that had the vault was removed: the person is told once, here, where it is open (the page makes the new key).
     try {
@@ -1277,7 +1278,7 @@ async function start() {
   const vaultSecrets = new Proxy({}, { get: (_, name) => { const target = guarded() ? guardSecrets : localSecrets; const value = target[name]; return typeof value === 'function' ? value.bind(target) : value } })
   const secretUses = new SecretUses({ vault: () => vault(), device: () => settings.name, log: line => console.warn(line) })
   // The device list the person confirmed, in the vault (vault-devices.js): where it is open, only those connect.
-  const vaultDevices = new VaultDevices({ vault: () => vault(), device: () => settings.name, log: line => console.warn(line),
+  const vaultDevices = new VaultDevices({ vault: () => vault(), device: () => settings.name, vaultPolicy: () => settings.vaultPolicy ?? (settings.role === 'worker' ? 'none' : 'auto'), log: line => console.warn(line),
     notify: item => showNotification(`灵栖：${item.name} ${item.changed ? '换了身份' : '是新设备'}，等你确认`, `它要连你开着保险箱的电脑。在灵栖设备窗口的「保险箱」页核对数字 ${item.code} 后确认；不认识就去「设备与客户端」移除。`) })
   useVaultHooks({ devices: vaultDevices, vault: () => vault(), account: () => settings.account })
   async function allowSecret(secret, agent, what, signal) {
@@ -2872,8 +2873,8 @@ async function start() {
           if (action === 'list') return { browsers: agentBrowsers.list().map(({ id, name, brand, browser, title, running, createdAt, display, exit, keepalive, network, fingerprint }) => ({
             id, name, brand, browser, title, running, createdAt,
             ...(display ? { display } : {}),
-            ...(exit ? { region: exit.region ?? '未知', exitIp: exit.ip, ...(exit.timezone ? { timezone: exit.timezone } : {}) } : {}),
-            ...(network?.mode ? { networkMode: network.mode, ...(network.country ? { networkCountry: network.country } : {}) } : {}),
+            ...(exit ? { region: exit.region ?? '未知', exitIp: exit.ip, ...(exit.nodeId ? { nodeId: exit.nodeId } : {}), ...(exit.timezone ? { timezone: exit.timezone } : {}) } : {}),
+            ...(network?.mode ? { networkMode: network.mode, ...(network.country ? { networkCountry: network.country } : {}), ...(network.nodeId ? { nodeId: network.nodeId } : {}) } : {}),
             ...(fingerprint ? { fingerprintSeed: fingerprint.seed, brandVersion: fingerprint.brandVersion } : {}),
             ...(keepalive ? { keepalive, keepaliveStatus: browserKeepalive.status(id) } : {}),
           })) }
@@ -2905,13 +2906,13 @@ async function start() {
           }
           let created
           try {
-            created = agentBrowsers.create({
+            created = await agentBrowsers.createBound({
               name: params?.name, brand: params?.brand, network: params?.network,
-              display: params?.display, keepalive: params?.keepalive, idleCloseMinutes: params?.idleCloseMinutes,
+              display: params?.display, geo: params?.geo, keepalive: params?.keepalive, idleCloseMinutes: params?.idleCloseMinutes,
             })
           } catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
           control.audit({ at: new Date().toISOString(), event: 'agent-browser-created', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), browser: created.browser, name: created.name })
-          return { created: { id: created.id, name: created.name, brand: created.brand, browser: created.browser, title: created.title, running: false, ...(created.display ? { display: created.display } : {}), ...(created.keepalive ? { keepalive: created.keepalive } : {}) } }
+          return { created: { id: created.id, name: created.name, brand: created.brand, browser: created.browser, title: created.title, running: false, ...(created.network?.nodeId ? { nodeId: created.network.nodeId } : {}), ...(created.exit?.ip ? { exitIp: created.exit.ip } : {}), ...(created.display ? { display: created.display } : {}), ...(created.keepalive ? { keepalive: created.keepalive } : {}) } }
         },
         /**
          * The Agents linxiq runs here (agent-runtime/) for a controller on another computer: one request as on the control
@@ -2940,7 +2941,7 @@ async function start() {
           if (!kind.user) throw new RpcError('ELSEWHERE', '灵栖服务器还不支持 AI 公司')
           try {
             if (params?.op === 'take' && kind.agent === false) control.audit({ at: new Date().toISOString(), event: 'company-take', peer: peer.deviceId, peerName: control.peerName(peer.deviceId) })
-            return await companies.device(params, { user: kind.user, name: kind.name, identity: kind.identity, agent: kind.agent !== false, person: kind.agent === false && kind.person === true && params?.as === 'window',
+            return await companies.device(params, { user: kind.user, name: kind.name, identity: kind.identity, ...(kind.enrollTokenId ? { enrollTokenId: kind.enrollTokenId } : {}), agent: kind.agent !== false, person: kind.agent === false && kind.person === true && params?.as === 'window',
               endpoint: peer.deviceId, key: runtime?.identities.trustedPeer(peer.deviceId)?.publicKey }, peer.signal)
           } catch (error) { throw error instanceof RpcError ? error : new RpcError(error.code ?? 'BROKEN', error.message, error.details) }
         },
@@ -3635,14 +3636,20 @@ function browserSignInError(error) {
 
 async function connect() {
   const method = connectAuth()
+  const enrollmentToken = option('--enroll-token') || process.env.LINXIQ_ENROLL_TOKEN
+  const requestedVaultPolicy = option('--vault-policy')
+  if (requestedVaultPolicy && !['none', 'on_demand', 'auto'].includes(requestedVaultPolicy)) fail('--vault-policy 只能是 none、on_demand 或 auto')
   // An Agent on a computer whose linxiq is signed in takes that sign-in (no password), unless a way or an account is named.
-  if (agentName && !method && !option('--server')) {
+  if (enrollmentToken && (!agentName || method)) fail('Use --enroll-token only with connect --as, without --auth')
+  if (!enrollmentToken && agentName && !method && !option('--server')) {
     const through = await signInThroughLinxiq().catch(error => { console.error(`linxiq on this computer did not sign the Agent in: ${error.message}`); return null })
     if (through) { console.log(`Signed in with this computer's linxiq account as "${through.name}".`); return }
   }
   const settings = readSettings() ?? {}
   const server = new URL(option('--server') || settings.controller?.server || settings.server || process.env.LINXIQ_SERVER || DEFAULT_SERVER).origin
-  const name = option('--name') || settings.controller?.name || `${hostname()}-${agentName ?? 'controller'}`
+  const name = option('--name') || (enrollmentToken ? agentName : settings.controller?.name) || `${hostname()}-${agentName ?? 'controller'}`
+  if (enrollmentToken && name !== agentName) fail('Enrollment requires identical --name and --as')
+  if (enrollmentToken && !server.startsWith('https://') && !['localhost', '127.0.0.1', '[::1]'].includes(new URL(server).hostname)) fail('Enrollment requires HTTPS')
   let account, secret
   if (method === 'password') {
     account = option('--account') || await ask('Account (email): ')
@@ -3654,6 +3661,13 @@ async function connect() {
   const link = new LinkController({ home, server, name, logger: quietLogger(), connectionSource: linkConnectionSource(agentName) })
   await link.start()
   try {
+    if (enrollmentToken) {
+      const result = await link.enrollWithToken(enrollmentToken, requestedVaultPolicy)
+      const vaultPolicy = result?.enrollment?.vaultPolicy ?? 'none'
+      writeSettings({ ...settings, version: 1, controller: { server, name, ...(result.account ? { account: result.account } : {}), vaultPolicy, enrollTokenId: result.enrollment?.tokenId, role: result.enrollment?.enrollmentRole } })
+      console.log(`已用入职码登录 ${server}${result.account ? `（${result.account}）` : ''}，主控名称「${name}」。`)
+      return
+    }
     if (method === 'password') {
       try { await link.signIn(account, secret) } catch (error) { fail(`Sign-in failed: ${error.message}`) }
       writeSettings({ ...settings, version: 1, controller: { server, name } })
@@ -3862,6 +3876,7 @@ const USAGE = `linxiq — 灵栖
   plugin identity --as <name>          查询主控 ID
   systemd-unit [--system]               打印让 systemd 常驻运行灵栖的 unit（不含代理凭据，代理由 Agent 在内存里交给它）
   assist [<设备码> [<临时密码>]]          连接别人的电脑做远程协助
+  connect --as <名称> --name <名称> [--enroll-token <入职码>] [--server <地址>]  也可用 LINXIQ_ENROLL_TOKEN，权限由签发模板决定
   connect [--as <名称>] [--auth url|password]
                                          主控登录（--as：某个 Agent 自己的身份）。url：打印链接和确认码，在任意设备的
                                          浏览器里登录并允许；password：在这里输入账号和密码。不写时先借本机灵栖的登录，再用 url

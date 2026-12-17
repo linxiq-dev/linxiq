@@ -18,8 +18,8 @@ const VAULT_EXPECTED = Symbol.for('linxiq.vaultExpected')
 
 export class VaultDevices {
   /** @param {{ vault: () => import('./vault.js').AccountVault, device: () => string, log?: (line: string) => void, notify?: (device: object) => void }} options */
-  constructor({ vault, device, log = () => {}, notify = () => {} }) {
-    Object.assign(this, { vault, device, log, notify })
+  constructor({ vault, device, log = () => {}, notify = () => {}, vaultPolicy = () => 'on_demand' }) {
+    Object.assign(this, { vault, device, log, notify, vaultPolicy })
     /** deviceId → identityKey, as last read (undefined: not read, or the vault is not open here). */
     this.allowed = undefined
     this.loading = undefined
@@ -36,7 +36,11 @@ export class VaultDevices {
    * from the account leave it.
    */
   async review() {
-    const listed = await this.directory()
+    // Cloud workers enrolled with vaultPolicy=none must never create a device-list
+    // request or a pending approval. An explicit future secret access can still
+    // use the vault APIs directly after policy is changed by the owner.
+    if (this.vaultPolicy() === 'none') return { confirmed: [], pending: [], skipped: true }
+    const listed = (await this.directory()).filter(item => !['none', 'on_demand'].includes(item.vaultPolicy))
     const now = Date.now(), by = this.device()
     const entry = item => ({ identityKey: item.identityKey, name: item.name, platform: item.platform, role: item.role, ...(item.agent ? { agent: true } : {}) })
     const doc = await this.vault().update(ITEM, current => {

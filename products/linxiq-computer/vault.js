@@ -121,8 +121,8 @@ export function vaultFile(home, server, account) {
  *   keeper: ReturnType<typeof localKeeper>, log?: (line: string) => void }} options
  */
 export class AccountVault {
-  constructor({ file, account, name = () => 'linxiq', api, keeper, log = () => {} }) {
-    Object.assign(this, { file, account, name, api, keeper, log })
+  constructor({ file, account, name = () => 'linxiq', api, keeper, log = () => {}, vaultPolicy = () => 'auto' }) {
+    Object.assign(this, { file, account, name, api, keeper, log, vaultPolicy })
     this.key = undefined
   }
 
@@ -134,10 +134,11 @@ export class AccountVault {
   /** Nothing to wait for here (the guard's client asks the guard first: vault-guard-client.js). */
   async ready() {}
   /** Whether the key is here (it does not ask the Server). */
-  isOpen() { return Boolean(this.key || this.readLocal()?.key) }
+  isOpen() { return this.vaultPolicy() !== 'none' && Boolean(this.key || this.readLocal()?.key) }
 
   /** The vault key, from memory or from where it is kept here. */
   async vaultKey() {
+    if (this.vaultPolicy() === 'none') throw fail('Vault access is disabled for this device', 'VAULT_NOT_ALLOWED')
     if (this.key) return this.key
     const local = this.readLocal()
     if (!local?.key) throw fail('The vault is not open on this computer', 'VAULT_LOCKED')
@@ -206,6 +207,7 @@ export class AccountVault {
    * passwordLock false: the password changed where the key was not at hand (relock fixes it from here).
    */
   async status() {
+    if (this.vaultPolicy() === 'none') return { enabled: false, open: false, handoffs: [] }
     const server = await this.api('GET', '/api/v1/device/vault')
     if (!server.enabled) return this.noVault(server)
     await this.follow(server).catch(error => this.log(`vault: new key not taken (${error.code ?? error.message})`))
@@ -241,6 +243,7 @@ export class AccountVault {
    * same six digits as here, and hands it over once the person confirmed there (approveHandoff).
    */
   async askHandoff() {
+    if (this.vaultPolicy() === 'none') throw fail('Request an individual secret instead of the vault key', 'VAULT_NOT_ALLOWED')
     const server = await this.api('GET', '/api/v1/device/vault')
     if (!server.enabled) throw fail('This account has no vault', 'VAULT_NOT_ENABLED')
     if (this.isOpen()) throw fail('The vault is open here already', 'VAULT_OPEN')
