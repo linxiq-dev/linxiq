@@ -270,7 +270,13 @@ if [ -z "$up" ]; then back; die "灵栖没能启动。日志：$([ "$how" = syst
 # 换账号成功：旧的程序收掉，登录和设置的备份留着。
 if [ -n "$backup" ]; then
   as_root rm -rf "$OLD_PREFIX" /etc/systemd/system/linxiq-update.service /etc/systemd/system/linxiq-update.timer
-  printf '#!/bin/sh\nexec %s "$@"\n' "$SHIM" > "$work/host" && chmod 755 "$work/host" && as_root cp "$work/host" /usr/local/bin/linxiq-host
+  # 旧的管理命令照样能用：它习惯加 sudo 运行，那时也要回到这个账号，不然找的是 root 的灵栖。
+  cat > "$work/host" <<EOF
+#!/bin/sh
+[ "\$(id -un)" = "$who" ] || exec sudo -u "$who" -H "$SHIM" "\$@"
+exec "$SHIM" "\$@"
+EOF
+  chmod 755 "$work/host" && as_root cp "$work/host" /usr/local/bin/linxiq-host
   as_root systemctl daemon-reload
 fi
 
