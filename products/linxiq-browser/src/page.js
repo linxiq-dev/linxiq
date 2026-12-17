@@ -8,6 +8,7 @@
  */
 import { withDebugger, nextEvent, DialogUnseen } from './cdp.js'
 import * as human from './human.js'
+import { getTrustedSites, trustedSiteFor } from './trusted-sites.js'
 
 /**
  * Pace of input: "human" (the default) moves, presses and types as a person does (human.js) so that sites watching
@@ -808,7 +809,19 @@ async function typeCharacter(send, character) {
  */
 export async function fill(tabId, ref, text, { append = false, perKey = false, pace, allowPrivate = false } = {}) {
   const { frameId, local } = parse(tabId, ref)
-  if (!allowPrivate) await ask(tabId, frameId, { linxiq: 'checkFlowInput', ref: local })
+  // The owner's explicit handoff and vault fill have already checked their own target.
+  if (!allowPrivate) {
+    let trustedOtp = false
+    if (!append && /^\d{6}$/.test(text)) {
+      const sites = await getTrustedSites()
+      if (sites.length) {
+        const [top, field] = await Promise.all([0, frameId].map(id => chrome.webNavigation.getFrame({ tabId, frameId: id })))
+        trustedOtp = trustedSiteFor(top?.url, sites) && trustedSiteFor(field?.url, sites)
+          && new URL(top.url).origin === new URL(field.url).origin
+      }
+    }
+    await ask(tabId, frameId, { linxiq: 'checkFlowInput', ref: local, trustedOtp })
+  }
   if (perKey && [...text].length > PER_KEY_MAX) throw new Error(`perKey types at most ${PER_KEY_MAX} characters`)
   const slow = humanPace(pace)
   const at = await clearPoint(tabId, ref, { spread: slow })

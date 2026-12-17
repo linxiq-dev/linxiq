@@ -59,7 +59,7 @@ export function agentName(value) {
 }
 
 const VALID_WINDOW_STATES = new Set(['normal', 'maximized', 'minimized', 'fullscreen'])
-const VALID_ACTIVITY_MODES = new Set(['reload', 'interact', 'both'])
+const VALID_ACTIVITY_MODES = new Set(['reload', 'interact', 'both', 'cdp_focus', 'focus_rotate'])
 
 export function normalizeGeo(geo) {
   if (!geo || typeof geo !== 'object') return null
@@ -86,6 +86,10 @@ function normalizeKeepaliveConfig(input, existing = null) {
     maxIntervalSec: Math.max(120, Math.min(Number(input.maxIntervalSec) || existing?.maxIntervalSec || 1200, 86400)),
     ...(mode && mode !== 'reload' ? { activityMode: mode } : {}),
     ...(selector ? { activitySelector: selector } : {}),
+    ...(mode === 'focus_rotate' ? {
+      yieldToUserInput: input.yieldToUserInput !== false,
+      ...(Number.isFinite(Number(input.focusDurationMs)) ? { focusDurationMs: Math.max(1000, Math.min(3000, Math.round(Number(input.focusDurationMs)))) } : {}),
+    } : {}),
   }
 }
 
@@ -388,9 +392,35 @@ export class AgentBrowsers {
       ...(checkedIdle ? { idleCloseMinutes: checkedIdle } : {}),
       ...(checkedKeepalive ? { keepalive: checkedKeepalive } : {}),
     }
-    this.write([...profiles, profile])
+    try {
+      this.write([...profiles, profile])
+    } catch (error) {
+      // The profile is not usable until its complete descriptor is persisted.
+      // Restore the exact prior ledger if an atomic write implementation fails.
+      try { if (this.read().some(item => item.id === id)) this.write(profiles) } catch { /* preserve original error */ }
+      throw error
+    }
     this.log(`browsers: Agent browser ${clean} (${chosen}, ${id}) created`)
     return this.list().find(item => item.id === id)
+  }
+
+  /** Bind before returning success. Never remove existing profiles or user data. */
+  async createBound(options) {
+    const { network } = options
+    if (network?.mode !== 'pool' || !network.pinNode) return this.create(options)
+    if (network.nodeId && this.read().some(p => p.network?.nodeId === network.nodeId)) {
+      throw Object.assign(Error('代理节点已绑定其他浏览器'), { code: 'PROXY_NODE_IN_USE' })
+    }
+    const profile = this.create(options)
+    try {
+      await this.prepareNetwork(profile)
+      return this.find(profile.id)
+    } catch (error) {
+      this.exits.delete(profile.id)
+      await this.proxyGateway?.release('browser:' + profile.id).catch(() => {})
+      this.write(this.read().filter(p => p.id !== profile.id))
+      throw error
+    }
   }
 
   /** The extension's folder for this Agent browser, with the files of this linxiq and its link.json. */
@@ -450,9 +480,14 @@ export class AgentBrowsers {
   }
 
   async start(profile, window) {
+    const data = agentDataFolder(this.home, profile.id)
+    const hadData = existsSync(data)
     const network = await this.prepareNetwork(profile)
     if (network.mode !== 'proxy' || !network.secret || !network.url.startsWith('socks5:')) {
-      return this.launchProfile(profile, window, network)
+      try { return await this.launchProfile(profile, window, network) } catch (error) {
+        if (!hadData) rmSync(data, { recursive: true, force: true })
+        throw error
+      }
     }
     const relay = await this.createRelay(network)
     this.releaseRelay(profile.id)
@@ -464,6 +499,7 @@ export class AgentBrowsers {
       return result
     } catch (error) {
       this.releaseRelay(profile.id)
+      if (!hadData) rmSync(data, { recursive: true, force: true })
       throw error
     } finally {
       entry.opening = false
@@ -592,12 +628,24 @@ export class AgentBrowsers {
         preferResidential: network.preferResidential,
         preferIpv4: network.preferIpv4,
       })
+      if (network.nodeId && network.pinNode && network.nodeId !== lease.nodeId) {
+        await this.proxyGateway.release(lease.leaseId).catch(() => {})
+        throw Object.assign(Error('固定节点不匹配'), { code: 'PROXY_NODE_MISMATCH' })
+      }
+      if (lease.hasIpv6Drift === true) {
+        await this.proxyGateway.release(lease.leaseId).catch(() => {})
+        throw Object.assign(new Error('代理节点存在 IPv6 漂移，已阻止绑定'), { code: 'PROXY_IPV6_DRIFT' })
+      }
       if (network.country && lease.country && lease.country.toUpperCase() !== network.country.toUpperCase()) {
         await this.proxyGateway.release(lease.leaseId).catch(() => {})
         throw Object.assign(new Error(`代理出口地区（${lease.country}）与设定地区（${network.country}）不一致，已阻止启动`), { code: 'PROXY_GEO_MISMATCH' })
       }
       const countryCode = (lease.country || network.country || '').toUpperCase()
       const loc = countryCode ? localeForCountry(countryCode) : null
+      if (profile.geo?.timezone && lease.timezone && profile.geo.timezone !== lease.timezone) {
+        await this.proxyGateway.release(lease.leaseId).catch(() => {})
+        throw Object.assign(new Error('代理出口时区与国家不一致，已阻止绑定'), { code: 'PROXY_TIMEZONE_MISMATCH' })
+      }
       // Timezone aligns with exit IP/country; language stays uniform English (`en-US`) unless explicitly overridden
       const alignedGeo = {
         country: countryCode || loc?.country || '',

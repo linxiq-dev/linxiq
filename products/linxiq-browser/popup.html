@@ -40,6 +40,10 @@
   <div class="ops"><button id="record">录制此标签页</button><span class="meta" id="record-state"></span></div>
   <label class="check"><input type="checkbox" id="separate"> 在单独的窗口中打开标签组</label>
   <p class="meta" id="separate-note"></p>
+  <label for="trusted-sites">完全信任白名单网站（仅放行验证码）</label>
+  <textarea id="trusted-sites" rows="3" placeholder="每行一个精确域名，例如 muse.ai"></textarea>
+  <p class="meta">默认为空。只允许精确主机名，不包含子域名、密码或支付字段。</p>
+  <button class="quiet" id="trusted-sites-save">保存白名单</button>
   <button class="quiet" id="reconnect" hidden>重新连接</button>
   <div class="error" id="error"></div>
 </main>

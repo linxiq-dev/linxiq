@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { BrowserKeepalive } from '../products/linxiq-computer/browser-keepalive.js'
+import { BrowserKeepalive, windowsInputIdleMs } from '../products/linxiq-computer/browser-keepalive.js'
+import { isLoginUrl, runKeepalive } from '../products/linxiq-browser/src/keepalive.js'
 
 /** Minimal chrome.* mock so extension modules (`keepalive.js`, `tabs.js`) can be unit-tested in Node. */
 function installChromeMock() {
@@ -362,4 +363,130 @@ test('Anti-sleep interaction keepalive: supports interact and reload+interact mo
   assert.equal(resDraft.skipped, true)
   assert.equal(resDraft.reason, 'unsent-input')
   assert.equal(interacted.length, 2)
+})
+
+test('focus_rotate sends bounded focus pulse and user-input yield policy', async () => {
+  let nowMs = 10_000
+  const calls = []
+  const profiles = {
+    list: () => [{ id: 'agent-a1b2c3', title: 'Focus', browser: 'fingerprint-agent-focus', running: true,
+      keepalive: { enabled: true, url: 'https://muse.example/', activityMode: 'focus_rotate', focusDurationMs: 9000, yieldToUserInput: true, minIntervalSec: 60, maxIntervalSec: 60 } }],
+  }
+  const ka = new BrowserKeepalive({ profiles, now: () => nowMs, rng: () => 0.5,
+    getInputIdleMs: async () => 120_000,
+    callKeepalive: async (browser, params) => { calls.push({ browser, params }); return { ok: true, action: 'focus_rotate', healthy: true } } })
+  await ka.tick()
+  nowMs = ka.status('agent-a1b2c3').nextAt
+  await ka.tick()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].params.activityMode, 'focus_rotate')
+  assert.equal(calls[0].params.focusDurationMs, 3000)
+  assert.equal(calls[0].params.yieldToUserInput, true)
+  assert.equal(Number.isFinite(calls[0].params.focusSeed), true)
+})
+
+test('Windows input idle probe is a hidden bounded PowerShell dependency', async () => {
+  const calls = []
+  const idle = await windowsInputIdleMs({ platform: 'win32', exec: (file, args, options, callback) => {
+    calls.push({ file, args, options })
+    callback(null, '12345\n', '')
+  } })
+  assert.equal(idle, 12345)
+  assert.match(calls[0].file, /System32.*powershell\.exe$/i)
+  assert.equal(calls[0].options.windowsHide, true)
+  assert.equal(calls[0].options.timeout, 1500)
+  assert.equal(argsContain(calls[0].args, '-WindowStyle'), true)
+})
+
+function argsContain(args, value) { return Array.isArray(args) && args.includes(value) }
+
+test('yieldToUserInput false bypasses recent activity, login URL is session expiry', async () => {
+  assert.equal(isLoginUrl('https://muse.example/sign-in'), true)
+  assert.equal(isLoginUrl('https://muse.example/workspace'), false)
+  const result = await runKeepalive({ url: 'https://muse.example/', activityMode: 'cdp_focus', yieldToUserInput: false }, {
+    isAgentBrowser: () => true,
+    storage: { async get() { return {} }, async set() {} },
+    windows: { getAll: async () => [{ id: 1, type: 'normal', focused: false }] },
+    tabs: {
+      query: async () => [{ id: 20, windowId: 1, url: 'https://muse.example/', status: 'complete', active: false, groupId: -1 }],
+      get: async () => ({ id: 20, windowId: 1, url: 'https://muse.example/sign-in', title: 'Sign in', status: 'complete' }),
+    },
+    loaded: async () => true,
+    inspectDraft: async () => ({ hasUnsentInput: false, userTyping: false }),
+    probeHealth: async () => ({ readyState: 'complete', visibilityState: 'hidden', title: 'Sign in', htmlLength: 500, childCount: 2 }),
+    getLastUserActivityAt: () => 100_000,
+    now: () => 100_001,
+    debugger: { async attach() {}, async sendCommand() {}, async detach() {} },
+  })
+  assert.equal(result.sessionExpired, true)
+  assert.equal(result.ok, false)
+})
+
+test('focus rotation is globally serialized across scheduler instances', async () => {
+  let release
+  const hold = new Promise(resolve => { release = resolve })
+  const make = id => new BrowserKeepalive({
+    profiles: { list: () => [{ id, title: id, browser: `fingerprint-${id}`, running: true, keepalive: { enabled: true, url: 'https://muse.example/', activityMode: 'focus_rotate', minIntervalSec: 60, maxIntervalSec: 60 } }] },
+    getInputIdleMs: async () => 120_000,
+    callKeepalive: async () => { await hold; return { ok: true, healthy: true, action: 'focus_rotate' } },
+  })
+  const one = make('agent-111111'), two = make('agent-222222')
+  const first = one.ping(one.profiles.list()[0])
+  await new Promise(resolve => setTimeout(resolve, 5))
+  const second = await two.ping(two.profiles.list()[0])
+  assert.equal(second.skipped, true)
+  assert.equal(second.reason, 'focus-busy')
+  release()
+  await first
+})
+
+test('runKeepalive focus_rotate briefly focuses the Agent window and restores the user window', async () => {
+  const focusChanges = []
+  const tabChanges = []
+  const deps = {
+    isAgentBrowser: () => true,
+    storage: { async get() { return {} }, async set() {} },
+    windows: {
+      getAll: async () => [{ id: 1, type: 'normal', focused: true }, { id: 2, type: 'normal', focused: false }],
+      update: async (id, props) => { focusChanges.push({ id, props }); return { id } },
+    },
+    tabs: {
+      query: async filter => filter.active ? [{ id: 9, windowId: 1, active: true }] : [{ id: 20, windowId: 2, url: 'https://muse.example/', status: 'complete', active: false, groupId: -1 }],
+      get: async id => ({ id, windowId: 2, url: 'https://muse.example/', title: 'Muse', status: 'complete' }),
+      reload: async () => {},
+      update: async (id, props) => { tabChanges.push({ id, props }); },
+    },
+    loaded: async () => true,
+    inspectDraft: async () => ({ hasUnsentInput: false, userTyping: false }),
+    probeHealth: async () => ({ readyState: 'complete', visibilityState: 'visible', title: 'Muse', htmlLength: 500, childCount: 2 }),
+    getLastUserActivityAt: () => 0,
+    now: () => 100_000,
+  }
+  const result = await runKeepalive({ url: 'https://muse.example/', activityMode: 'focus_rotate', focusDurationMs: 1 }, deps)
+  assert.equal(result.action, 'focus_rotate')
+  assert.deepEqual(focusChanges.map(item => item.id), [2, 1])
+  assert.deepEqual(tabChanges, [{ id: 20, props: { active: true } }, { id: 9, props: { active: true } }])
+})
+
+test('runKeepalive cdp_focus enables and detaches the DevTools focus emulation', async () => {
+  const commands = []
+  const deps = {
+    isAgentBrowser: () => true,
+    storage: { async get() { return {} }, async set() {} },
+    windows: { getAll: async () => [{ id: 1, type: 'normal', focused: false }] },
+    tabs: {
+      query: async () => [{ id: 20, windowId: 1, url: 'https://muse.example/', status: 'complete', active: false, groupId: -1 }],
+      get: async id => ({ id, windowId: 1, url: 'https://muse.example/', title: 'Muse', status: 'complete' }),
+      reload: async () => {},
+    },
+    loaded: async () => true,
+    inspectDraft: async () => ({ hasUnsentInput: false, userTyping: false }),
+    probeHealth: async () => ({ readyState: 'complete', visibilityState: 'hidden', title: 'Muse', htmlLength: 500, childCount: 2 }),
+    getLastUserActivityAt: () => 0,
+    debugger: { async attach(target, version) { commands.push(['attach', target, version]) }, async sendCommand(target, name, params) { commands.push(['command', name, params]) }, async detach(target) { commands.push(['detach', target]) } },
+  }
+  const result = await runKeepalive({ url: 'https://muse.example/', activityMode: 'cdp_focus' }, deps)
+  assert.equal(result.action, 'cdp_focus')
+  assert.equal(commands[1][1], 'Emulation.setFocusEmulationEnabled')
+  assert.deepEqual(commands.at(-1), ['detach', { tabId: 20 }])
 })

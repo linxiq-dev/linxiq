@@ -12,8 +12,28 @@
  * post-reload health check.
  */
 import { isAgentProfile } from './browsers.js'
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { join } from 'node:path'
 
 const DEFAULT_RETRY_SEC = 120
+let focusInFlight = false
+const sessionExpiredUrl = value => {
+  try { return /(?:^|\/)(?:login|signin|sign-in)(?:\/|$)/i.test(new URL(value).pathname) } catch { return false }
+}
+
+/** Read the Windows input idle clock without touching any window. Test callers inject this dependency. */
+export function windowsInputIdleMs({ platform = process.platform, exec = execFile } = {}) {
+  if (platform !== 'win32') return Promise.resolve(null)
+  const script = '$sig=@"\nusing System; using System.Runtime.InteropServices; public static class I { [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref L l); public struct L { public uint cbSize; public uint dwTime; } }\n"@; Add-Type $sig; $x=New-Object I+L; $x.cbSize=[Runtime.InteropServices.Marshal]::SizeOf($x); if (![I]::GetLastInputInfo([ref]$x)) { exit 1 }; ([long][Environment]::TickCount - $x.dwTime) -band 4294967295'
+  return new Promise(resolve => {
+    exec(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', script], { windowsHide: true, timeout: 1500, maxBuffer: 4096 }, (error, stdout) => {
+      if (error) return resolve(null)
+      const value = Number.parseInt(String(stdout).trim(), 10)
+      resolve(Number.isFinite(value) && value >= 0 ? value : null)
+    })
+  })
+}
 
 export class BrowserKeepalive {
   /**
@@ -22,10 +42,11 @@ export class BrowserKeepalive {
    *   callBrowser?: (browserId: string, params: object) => Promise<object>,
    *   now?: () => number, rng?: () => number, pollMs?: number, retryDelaySec?: number, log?: (line: string) => void }} options
    */
-  constructor({ profiles, callKeepalive, callBrowser, now = Date.now, rng = Math.random, pollMs = 30_000, retryDelaySec = DEFAULT_RETRY_SEC, log = () => {} }) {
+  constructor({ profiles, callKeepalive, callBrowser, now = Date.now, rng = Math.random, pollMs = 30_000, retryDelaySec = DEFAULT_RETRY_SEC, getInputIdleMs = windowsInputIdleMs, log = () => {} }) {
     const invoke = callKeepalive ?? callBrowser
-    Object.assign(this, { profiles, callKeepalive: invoke, now, rng, pollMs, retryDelaySec, log })
+    Object.assign(this, { profiles, callKeepalive: invoke, now, rng, pollMs, retryDelaySec, getInputIdleMs, log })
     this.nextAt = new Map() // profileId -> epoch ms
+    this.seeds = new Map() // profileId -> stable scheduling seed
     this.inflight = new Set()
     this.lastResult = new Map() // profileId -> { at, ok, skipped?, reason?, action?, url?, title?, healthy?, visibilityState?, error? }
     this.timer = null
@@ -36,8 +57,17 @@ export class BrowserKeepalive {
     const maxSec = Math.max(minSec, Number(profile.keepalive?.maxIntervalSec) || Math.max(1200, minSec))
     const minMs = minSec * 1000
     const maxMs = maxSec * 1000
-    const delay = Math.round(minMs + this.rng() * (maxMs - minMs))
-    const at = this.now() + delay
+    // Keep one independent seed per account. The jitter remains injectable for
+    // deterministic tests and the seed is forwarded to focus rotation.
+    const seed = this.seeds.get(profile.id) ?? createHash('sha256').update(profile.id).digest().readUInt32BE() / 2 ** 32
+    this.seeds.set(profile.id, seed)
+    const jitter = this.rng()
+    // Focus rotation gets a bounded per-profile phase in addition to interval
+    // jitter, preventing a fleet restored at the same time from converging.
+    const focus = profile.keepalive?.activityMode === 'focus_rotate'
+    const phase = focus ? seed : 0
+    const fraction = focus ? (jitter + phase) % 1 : jitter
+    const at = this.now() + Math.round(minMs + fraction * (maxMs - minMs || (focus ? 30_000 : 0)))
     this.nextAt.set(profile.id, at)
     return at
   }
@@ -61,7 +91,10 @@ export class BrowserKeepalive {
       if (this.now() < due) continue
       await this.ping(profile)
     }
-    for (const id of this.nextAt.keys()) if (!activeIds.has(id)) this.nextAt.delete(id)
+    for (const id of this.nextAt.keys()) if (!activeIds.has(id)) {
+      this.nextAt.delete(id)
+      this.seeds.delete(id)
+    }
   }
 
   async ping(profile) {
@@ -70,6 +103,26 @@ export class BrowserKeepalive {
     }
     if (this.inflight.has(profile.id)) return null
     this.inflight.add(profile.id)
+    const focus = profile.keepalive?.activityMode === 'focus_rotate'
+    if (focus && focusInFlight) {
+      this.inflight.delete(profile.id)
+      const record = { at: this.now(), ok: true, skipped: true, reason: 'focus-busy' }
+      this.lastResult.set(profile.id, record)
+      this.scheduleRetry(profile)
+      return record
+    }
+    if (focus) focusInFlight = true
+    if (focus && profile.keepalive?.yieldToUserInput !== false) {
+      const idle = await Promise.resolve().then(() => this.getInputIdleMs()).catch(() => null)
+      if ((Number.isFinite(idle) && idle < 60_000) || (idle === null && process.platform === 'win32')) {
+        focusInFlight = false
+        this.inflight.delete(profile.id)
+        const record = { at: this.now(), ok: true, skipped: true, reason: 'user-active', inputIdleMs: idle }
+        this.lastResult.set(profile.id, record)
+        this.scheduleRetry(profile)
+        return record
+      }
+    }
     try {
       const url = profile.keepalive?.url
       if (!url) {
@@ -83,6 +136,11 @@ export class BrowserKeepalive {
         protectUrls: [url],
         ...(profile.keepalive?.activityMode ? { activityMode: profile.keepalive.activityMode } : {}),
         ...(profile.keepalive?.activitySelector ? { activitySelector: profile.keepalive.activitySelector } : {}),
+        ...(profile.keepalive?.activityMode === 'focus_rotate' ? {
+          focusDurationMs: Math.max(1000, Math.min(3000, Number(profile.keepalive.focusDurationMs) || 1500)),
+          focusSeed: this.seeds.get(profile.id),
+          yieldToUserInput: profile.keepalive.yieldToUserInput !== false,
+        } : {}),
       })
       if (res?.skipped === true) {
         const record = {
@@ -108,6 +166,7 @@ export class BrowserKeepalive {
         healthy,
         ...(res?.visibilityState ? { visibilityState: res.visibilityState } : {}),
         ...(res?.interaction ? { interaction: res.interaction } : {}),
+        ...((res?.sessionExpired || sessionExpiredUrl(res?.url)) ? { sessionExpired: true } : {}),
         ...(res?.error ? { error: res.error } : {}),
       }
       this.lastResult.set(profile.id, record)
@@ -122,6 +181,7 @@ export class BrowserKeepalive {
       this.log(`keepalive: ${profile.title} failed (${error.message})`)
       return record
     } finally {
+      if (focus) focusInFlight = false
       this.inflight.delete(profile.id)
     }
   }

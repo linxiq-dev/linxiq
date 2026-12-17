@@ -14,6 +14,9 @@ import { RpcError } from './link.js'
 
 export const KEEPALIVE_URLS_KEY = 'keepaliveUrls'
 const DEFAULT_USER_ACTIVE_MS = 60_000
+const FOCUS_MIN_MS = 1000
+const FOCUS_MAX_MS = 3000
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 let lastUserActivityAt = 0
 
@@ -33,6 +36,14 @@ export function normalizeOrigin(url) {
   } catch {
     return ''
   }
+}
+
+/** Login/authorization pages are a terminal session signal, never a healthy keepalive. */
+export function isLoginUrl(url) {
+  try {
+    const parsed = new URL(String(url ?? ''))
+    return /(?:^|\/)(?:login|signin|sign-in)(?:\/|$)/i.test(parsed.pathname)
+  } catch { return false }
 }
 
 export function matchesKeepaliveUrl(tabUrl, keepaliveUrls) {
@@ -251,6 +262,9 @@ export async function runKeepalive({
   syncOnly = false,
   activityMode = 'reload',
   activitySelector = '',
+  focusDurationMs = 1500,
+  focusSeed = 0,
+  yieldToUserInput = true,
 } = {}, deps = {}) {
   const checkAgent = deps.isAgentBrowser ?? (() => false)
   if (!checkAgent()) {
@@ -285,7 +299,7 @@ export async function runKeepalive({
   if (await checkAgentBusy()) return { ok: true, skipped: true, reason: 'agent-active' }
 
   const recentUserAt = getUserActiveAt()
-  if (recentUserAt > 0 && now() - recentUserAt < userActiveMs) {
+  if (yieldToUserInput && recentUserAt > 0 && now() - recentUserAt < userActiveMs) {
     return { ok: true, skipped: true, reason: 'user-active' }
   }
 
@@ -304,8 +318,8 @@ export async function runKeepalive({
     })
 
   let targetTab = matching[0]
-  const mode = ['reload', 'interact', 'both'].includes(activityMode) ? activityMode : 'reload'
-  let action = mode === 'interact' ? 'interact' : 'reload'
+  const mode = ['reload', 'interact', 'both', 'cdp_focus', 'focus_rotate'].includes(activityMode) ? activityMode : 'reload'
+  let action = ['interact', 'focus_rotate', 'cdp_focus'].includes(mode) ? mode : 'reload'
   let didNavigate = false
 
   if (targetTab) {
@@ -315,7 +329,7 @@ export async function runKeepalive({
       if (draft?.userTyping) return { ok: true, skipped: true, reason: 'user-active', tabId: targetTab.id, url: targetTab.url }
       if (draft?.hasUnsentInput) return { ok: true, skipped: true, reason: 'unsent-input', tabId: targetTab.id, url: targetTab.url }
     }
-    if (mode !== 'interact' || targetTab.discarded) {
+    if (!['interact', 'focus_rotate', 'cdp_focus'].includes(mode) || targetTab.discarded) {
       await tabsApi.reload(targetTab.id)
       didNavigate = true
       action = mode === 'both' ? 'reload+interact' : 'reload'
@@ -336,6 +350,48 @@ export async function runKeepalive({
     }
   }
 
+  // Focus rotation is an explicit, short foreground pulse. Preserve the user's
+  // focused window/tab and restore it after the page has observed visibility.
+  let focus = null
+  if (mode === 'focus_rotate' && targetTab?.id) {
+    if (yieldToUserInput && getUserActiveAt() > 0 && now() - getUserActiveAt() < userActiveMs) {
+      return { ok: true, skipped: true, reason: 'user-active', tabId: targetTab.id, url: targetTab.url }
+    }
+    const windows = await windowsApi.getAll({ windowTypes: ['normal'] }).catch(() => [])
+    const previous = windows.find(w => w.focused)
+    const priorTab = (await tabsApi.query({ active: true })).find(tab => tab.windowId === previous?.id)
+    try {
+      if (windowsApi.update) await windowsApi.update(targetTab.windowId, { focused: true })
+      if (tabsApi.update) await tabsApi.update(targetTab.id, { active: true })
+      const duration = Math.max(FOCUS_MIN_MS, Math.min(FOCUS_MAX_MS, Number(focusDurationMs) || 1500))
+      // Seed is accepted for deterministic staggering telemetry and diagnostics.
+      focus = { durationMs: duration, seed: Number.isFinite(focusSeed) ? focusSeed : 0 }
+      await sleep(duration)
+    } finally {
+      const restore = !getUserActiveAt() || now() - getUserActiveAt() > 3000
+      if (restore && previous?.id !== undefined && windowsApi.update) await windowsApi.update(previous.id, { focused: true }).catch(() => {})
+      if (restore && priorTab?.id !== undefined && tabsApi.update) await tabsApi.update(priorTab.id, { active: true }).catch(() => {})
+    }
+    action = 'focus_rotate'
+  }
+
+  if (mode === 'cdp_focus' && targetTab?.id) {
+    const debuggerApi = deps.debugger ?? chrome.debugger
+    if (!debuggerApi?.attach || !debuggerApi?.sendCommand) {
+      return { ok: true, skipped: true, reason: 'cdp-unavailable', tabId: targetTab.id, url: targetTab.url }
+    }
+    const debugTarget = { tabId: targetTab.id }
+    let attached = false
+    try {
+      await debuggerApi.attach(debugTarget, '1.3')
+      attached = true
+      await debuggerApi.sendCommand(debugTarget, 'Emulation.setFocusEmulationEnabled', { enabled: true })
+      action = 'cdp_focus'
+    } finally {
+      if (attached) await debuggerApi.detach(debugTarget).catch(() => {})
+    }
+  }
+
   if (didNavigate) await waitLoaded(targetTab.id, 15_000)
 
   let interaction = null
@@ -346,17 +402,19 @@ export async function runKeepalive({
   const refreshed = await tabsApi.get(targetTab.id).catch(() => targetTab)
   const probe = await probeHealth(targetTab.id)
   const health = isPageHealthy(refreshed, probe)
+  const sessionExpired = isLoginUrl(refreshed.url || url)
 
   return {
-    ok: health.healthy,
+    ok: health.healthy && !sessionExpired,
     skipped: false,
     action,
     tabId: refreshed.id,
     url: refreshed.url || url,
     title: refreshed.title || probe?.title || '',
     healthy: health.healthy,
+    ...(sessionExpired ? { sessionExpired: true, error: '检测到登录页，登录会话已失效' } : {}),
     ...(health.visibilityState ? { visibilityState: health.visibilityState } : {}),
     ...(interaction ? { interaction } : {}),
-    ...(health.reason ? { error: health.reason } : {}),
+    ...(health.reason && !sessionExpired ? { error: health.reason } : {}),
   }
 }

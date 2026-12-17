@@ -83,6 +83,16 @@ async function refresh() {
     $('error').textContent = ''
   } catch (error) { $('error').textContent = error.message }
 }
+async function refreshTrustedSites() {
+  try { $('trusted-sites').value = (await ask({ type: 'trusted-sites-get' })).join('\n') } catch (error) { $('error').textContent = error.message }
+}
+$('trusted-sites-save').addEventListener('click', async () => {
+  const button = $('trusted-sites-save'); button.disabled = true
+  try {
+    const sites = await ask({ type: 'trusted-sites-set', sites: $('trusted-sites').value.split(/\r?\n|,/).map(value => value.trim()).filter(Boolean) })
+    $('trusted-sites').value = sites.join('\n'); $('error').textContent = '白名单已保存'
+  } catch (error) { $('error').textContent = error.message } finally { button.disabled = false }
+})
 let recordingActive = false
 function renderRecording(state) {
   recordingActive = state.active
@@ -111,4 +121,5 @@ $('separate').addEventListener('change', async () => {
 })
 
 refresh()
+refreshTrustedSites()
 setInterval(refresh, 2000)

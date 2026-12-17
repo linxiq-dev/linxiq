@@ -16,6 +16,7 @@ import { noteUserActivity } from './keepalive.js'
 import { screens } from './screen.js'
 import { answerPerson } from './handoff.js'
 import { recordInput, recordingStatus, startRecording, stopRecording } from './recording.js'
+import { getTrustedSites, setTrustedSites } from './trusted-sites.js'
 
 const methods = device(() => ({ name: linkStatus().id ?? 'browser' }), peerName)
 // This browser's screen journal (takeovers, handbacks, handoff requests) joins its computer's.
@@ -69,6 +70,10 @@ chrome.windows?.onBoundsChanged?.addListener(win => {
 })
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message?.type === 'keepalive-user-activity' && sender.tab) {
+    if (isAgentBrowser()) noteUserActivity(Number.isFinite(message.at) ? message.at : Date.now())
+    return false
+  }
   if (message?.type === 'recorded-input' && sender.id === chrome.runtime.id && sender.tab) {
     void recordInput(message, sender).catch(() => {})
     return false
@@ -79,6 +84,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     switch (message?.type) {
       case 'status': return linkStatus()
       case 'reconnect': return connect()
+      case 'trusted-sites-get': return getTrustedSites()
+      case 'trusted-sites-set':
+        if (sender.url !== chrome.runtime.getURL('popup.html')) throw new Error('请在灵栖扩展设置页操作')
+        return setTrustedSites(message.sites)
       // The popup: the tabs an assistant operates, and the person's buttons for one of them.
       case 'operated': return operatedTabs()
       case 'press': return pressHud(Number(message.tabId), String(message.action))

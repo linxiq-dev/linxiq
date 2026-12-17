@@ -176,6 +176,15 @@
   // A script of an Agent's may not press them: from its first one on, a click or a form sent by a program on a button that
   // pays does nothing here, unless somebody pressed something just now (the page's own code may pass a real click on).
   let scripted = false, real = 0
+  let activitySentAt = 0
+  const reportHumanActivity = event => {
+    if (!event.isTrusted) return
+    const at = Date.now()
+    if (at - activitySentAt < 500) return
+    activitySentAt = at
+    try { chrome.runtime.sendMessage({ type: 'keepalive-user-activity', at }).catch?.(() => {}) } catch { /* extension context gone */ }
+  }
+  for (const type of ['mousedown', 'pointerdown', 'touchstart', 'keydown', 'wheel']) addEventListener(type, reportHumanActivity, true)
   function guardScripts() {
     if (scripted) return
     scripted = true
@@ -518,20 +527,23 @@
     else if (el.isContentEditable) { const range = document.createRange(); range.selectNodeContents(el); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range) }
     return true
   }
-  function checkFlowInput(ref) {
+  function checkFlowInput(ref, trustedOtp = false) {
     if (!ref && !document.hasFocus()) return false
     const el = ref ? element(ref) : document.activeElement
     if (!el) return false
     if (!el.matches('input, textarea, [contenteditable], [role="textbox"]')) return true
     const wording = [nameOf(el), el.getAttribute('placeholder'), el.getAttribute('name'), el.id].join(' ')
-    if (secret(el) || /密码|验证码|动态码|安全码|卡号|password|passcode|one[ -]?time[ -]?(?:code|password)|verification[ -]?code|\botp\b/i.test(wording)) {
+    const sensitive = el.matches('input[type=password], [autocomplete*="password" i], [autocomplete*="cc-" i], [data-linxiq-vault-filled=true]') ||
+      /密码|支付|安全码|银行卡|卡号|password|passcode|payment|credit.?card|card.?number|security.?code|cvv|cvc/i.test(wording)
+    if (trustedOtp && !sensitive && verificationField(el)) return true
+    if (sensitive || secret(el) || /密码|验证码|动态码|安全码|卡号|password|passcode|one[ -]?time[ -]?(?:code|password)|verification[ -]?code|\botp\b/i.test(wording)) {
       throw new Error('需要本人填写密码、验证码或支付信息')
     }
     return true
   }
   function verificationField(el) {
     return el.matches('input, textarea') && (el.matches('[autocomplete~=one-time-code]') ||
-      /验证码|动态码|verification[ -]?code|one[ -]?time[ -]?code|\botp\b/i.test([nameOf(el, 'textbox'), el.id, el.name].join(' ')))
+      /验证码|动态码|verification[ -]?code|one[ -]?time[ -]?code|\botp\b/i.test([nameOf(el, 'textbox'), el.id, el.name, el.getAttribute('placeholder')].join(' ')))
   }
   function fillTyped(ref, text, append) {
     const el = element(ref)
@@ -774,7 +786,7 @@
     focus: message => { focus(message.ref); return true },
     selectText: message => selectText(message.ref, message.text),
     prepareFill: message => prepareFill(message.ref, message.append, message.select !== false),
-    checkFlowInput: message => checkFlowInput(message.ref),
+    checkFlowInput: message => checkFlowInput(message.ref, message.trustedOtp === true),
     verificationField: message => verificationField(element(message.ref)),
     vaultField: message => {
       const el = element(message.ref)

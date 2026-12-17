@@ -141,6 +141,11 @@ export function fingerprintLaunchArgs({ fingerprint, geo, display = 'visible', m
   const sizeArg = hasSavedSize ? `${Math.round(windowBounds.width)},${Math.round(windowBounds.height)}` : fp.windowSize
   const args = [
     '--disable-background-networking',
+    // Keep cloud-agent pages running when their window is occluded or idle.
+    // These flags affect only the dedicated Agent fingerprint process.
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--disable-background-timer-throttling',
     '--disable-component-update',
     '--disable-default-apps',
     '--disable-features=TabGroupsSaveV2,TabGroupsSaveUIUpdate,TabGroupSyncServiceDesktopMigration',
