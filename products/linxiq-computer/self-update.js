@@ -121,8 +121,11 @@ const MAC_SCRIPT = `#!/bin/sh
 app=$1 staged=$2 old=$3 log=$4
 # linxiq itself starts this, and macOS's pgrep and pkill leave out every process they descend from: run as its child it
 # would find no linxiq to stop, and swap the app under one that goes on running. So it goes on apart, as nobody's child.
-if [ -z "$LINXIQ_UPDATE_APART" ]; then
-  LINXIQ_UPDATE_APART=1 /bin/sh "$0" "$@" </dev/null >/dev/null 2>&1 &
+# An argument says so, not the environment: the linxiq opened below inherits that, and so would the next update's script
+# (to rc.56: every second update in a row left the old one running; tray/src/bin/linxiq-app.rs ends such a one).
+unset LINXIQ_UPDATE_APART
+if [ "$5" != apart ]; then
+  /bin/sh "$0" "$1" "$2" "$3" "$4" apart </dev/null >/dev/null 2>&1 &
   exit 0
 fi
 wait=\${LINXIQ_UPDATE_WAIT:-20} started=\${LINXIQ_UPDATE_START_WAIT:-30}

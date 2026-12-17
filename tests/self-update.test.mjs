@@ -133,7 +133,7 @@ function macScene(t) {
   writeFileSync(opener, `#!/bin/sh\necho "$*" >> '${opened}'\n`, { mode: 0o755 })
   let ran
   const updater = createMacUpdater({ app, dir: join(dir, 'updates'), arch: 'arm64', detached: (file, args) => { ran = [file, args] } })
-  const run = (env = {}) => spawnSync(ran[0], ran[1], { env: { ...process.env, LINXIQ_UPDATE_APART: '1', LINXIQ_UPDATE_OPEN: opener, LINXIQ_UPDATE_START_WAIT: '0', ...env }, encoding: 'utf8' })
+  const run = (env = {}) => spawnSync(ran[0], [...ran[1], 'apart'], { env: { ...process.env, LINXIQ_UPDATE_OPEN: opener, LINXIQ_UPDATE_START_WAIT: '0', ...env }, encoding: 'utf8' })
   return { dir, app, staging, opened, log, updater, run, args: () => ran[1] }
 }
 
@@ -205,13 +205,15 @@ test('Mac：更新脚本由正在运行的灵栖自己启动：照样能停掉�
   program('MacOS/linxiq-app', `/bin/sh '${place('MacOS/linxiq-tray')}' &`)
   program('MacOS/linxiq-tray', `/bin/sh '${place('Resources/linxiq.mjs')}' daemon &`)
   program('Resources/linxiq.mjs', `if [ "$1" = daemon ]; then /bin/sh '${place('Resources/linxiq.mjs')}' start &`, `else /bin/sh ${args().map(value => `'${value}'`).join(' ')} &`, 'fi')
-  const env = { ...process.env, LINXIQ_UPDATE_OPEN: join(dir, 'fake-open'), LINXIQ_UPDATE_START_WAIT: '0', LINXIQ_UPDATE_WAIT: '5' }
-  delete env.LINXIQ_UPDATE_APART
+  // A linxiq that an update before opened: what that one's script had in its environment is in this one's too.
+  const env = { ...process.env, LINXIQ_UPDATE_APART: '1', LINXIQ_UPDATE_OPEN: join(dir, 'fake-open'), LINXIQ_UPDATE_START_WAIT: '0', LINXIQ_UPDATE_WAIT: '5' }
+  writeFileSync(env.LINXIQ_UPDATE_OPEN, `#!/bin/sh\necho "$*\${LINXIQ_UPDATE_APART:+ marked}" >> '${opened}'\n`, { mode: 0o755 })
   spawn('/bin/sh', [place('MacOS/linxiq-app')], { stdio: 'ignore', env })
   const running = () => (existsSync(pids) ? readFileSync(pids, 'utf8') : '').trim().split('\n').filter(Boolean).map(Number).filter(pid => { try { process.kill(pid, 0); return true } catch { return false } })
   t.after(() => { for (const pid of running()) try { process.kill(pid, 'SIGKILL') } catch {} })
   for (let i = 0; i < 200 && !existsSync(opened); i++) await new Promise(resolve => setTimeout(resolve, 50))
   assert.equal(readFileSync(pids, 'utf8').trim().split('\n').length, 4, 'the whole linxiq ran')
+  assert.doesNotMatch(readFileSync(opened, 'utf8'), /marked/, 'what it opens is told nothing the next update would go by')
   assert.match(readFileSync(log, 'utf8'), /start: .*\n.*swapped/)
   assert.equal(readFileSync(join(app, 'Contents', 'v'), 'utf8'), 'rc30')
   await new Promise(resolve => setTimeout(resolve, 200))
