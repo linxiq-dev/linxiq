@@ -117,13 +117,13 @@
     const charts = [...text.querySelectorAll('.chart')]
     if (charts.length) tool('echarts', () => charts.forEach(one => {
       try { draw(one, JSON.parse(one.dataset.chart)) } catch (error) { one.textContent = `图表没画出来：${error.message}`; one.style.height = 'auto'; measure() }
-    }))
+    }), () => { charts.forEach(one => { one.textContent = '图表没画出来：图表库未加载'; one.style.height = 'auto' }); measure() })
   }
-  let loading
-  function tool(name, then) {
+  const loading = {}
+  function tool(name, then, fail) {
     if (window[name]) return then()
-    loading ??= new Promise(resolve => { const script = document.createElement('script'); script.nonce = KEY; script.src = OWN + name; script.onload = resolve; script.onerror = resolve; document.head.append(script) })
-    loading.then(() => window[name] && then())
+    loading[name] ??= new Promise(resolve => { const script = document.createElement('script'); script.nonce = KEY; script.src = OWN + name; script.onload = resolve; script.onerror = () => { delete loading[name]; script.remove(); resolve() }; document.head.append(script) })
+    loading[name].then(() => window[name] ? then() : fail?.())
   }
   /** Data for ECharts; a short form is enough: { "第一集": 24, "第二集": 21 } or { type, x: [..], y: [..] | { name: [..] } }. */
   function draw(box, given) {

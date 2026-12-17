@@ -308,6 +308,32 @@ test('invalid and duplicate routes are refused, and the grants of an earlier ver
   assert.deepEqual(old.bindings.demo.map(binding => binding.resourceId), ['one'])
 })
 
+test('plugin:events returns idle and ack=false cleanly before any plugins are configured', async () => {
+  const root = tempFolder('lx-plugin-empty-')
+  let enabled = true
+  const bridge = pluginBridge({
+    session: userPluginSession({ home: root }),
+    identity: () => ['test', 'owner', 'host'],
+    allowed: () => true,
+    freshAllows: async () => true,
+    confirm: async () => { throw Error('no prompt') },
+    isEnabled: () => enabled,
+  })
+  try {
+    const polled = await bridge.rpc(peer, 'plugin:events', message('events/next', { waitMs: 0 }))
+    assert.deepEqual(polled.result, { idle: true })
+    const acked = await bridge.rpc(peer, 'plugin:events', message('events/ack', { deliveryId: '00000000-0000-4000-8000-000000000001' }))
+    assert.deepEqual(acked.result, { accepted: false })
+    await assert.rejects(bridge.rpc({ ...peer, organization: {} }, 'plugin:events', message('events/next', { waitMs: 0 })))
+    await assert.rejects(bridge.rpc({ ...peer, assist: {} }, 'plugin:events', message('events/next', { waitMs: 0 })))
+    enabled = false
+    await assert.rejects(bridge.rpc(peer, 'plugin:events', message('events/next', { waitMs: 0 })))
+  } finally {
+    await bridge.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('the owner can add narrowly typed targets without allowing arbitrary commands in the browser',async t=>{
   const f=setup(),host=createPluginHost({directory:join(f.root,'local')})
   try {

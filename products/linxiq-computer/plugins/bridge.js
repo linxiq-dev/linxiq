@@ -77,6 +77,10 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
       if (req.kind === 'describe') return []
       if (req.kind === 'pulse') return false
       if (LETS_GO.has(req.kind)) return { ok: true }
+      if (permits && req.kind === 'rpc' && req.connector === 'plugin:events' && req.message?.jsonrpc === '2.0' && req.message?.id !== undefined) {
+        if (req.message.method === 'events/next') return { jsonrpc: '2.0', id: req.message.id, result: { idle: true } }
+        if (req.message.method === 'events/ack') return { jsonrpc: '2.0', id: req.message.id, result: { accepted: false } }
+      }
       throw Error('插件未配置')
     }
     // Which one answers: a new one knows nothing of the subscriptions the last one had (pluginBridge restore).

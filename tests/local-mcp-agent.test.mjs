@@ -272,6 +272,30 @@ test('an event kept here for longer than the computer waits is left to the compu
   assert.deepEqual(await poll(), ['old'])
 })
 
+test('link_agent agents lists organization-shared online computers as unavailable instead of omitting them', async t => {
+  const input = new PassThrough(), output = new PassThrough()
+  const own = { deviceId: 'pc-1', name: 'DESK-PC', platform: 'win32', online: true,
+    describe: { product: 'linxiq', appVersion: '0.10.23', machineId: 'here-id', capabilities: ['link.agents.v1'], connectors: [{ type: 'computer', tools: ['computer'] }] } }
+  const shared = { deviceId: 'pc-2', name: 'HOME-PC', platform: 'win32', online: true, organizationShare: { organizationId: 'org-1' },
+    describe: { product: 'linxiq', appVersion: '0.10.23', connectors: [{ type: 'computer', tools: ['computer', 'command', 'files'] }] } }
+  const controller = {
+    devices: async () => [own, shared],
+    tools: async () => ({ tools: [] }),
+    resolve: async name => [own, shared].find(d => d.name === name),
+    call: async () => ({}),
+    agents: async () => ({ agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit' }),
+    agentsElsewhere: async () => { throw new Error('should not be called for org-shared computer') },
+  }
+  const served = serveLocalMcp({ controller, masterId: 'here-id', version: 'test', input, output })
+  t.after(() => { input.end(); return served })
+  const { request } = client(input, output)
+  await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'antigravity', version: '1' } })
+  const reply = await request('tools/call', { name: 'link_agent', arguments: { action: 'agents' } })
+  assert.equal(reply.result.isError, undefined)
+  assert.match(reply.result.content[0].text, /- DESK-PC \(this computer\): codex \(Codex\); access up to "edit"/)
+  assert.match(reply.result.content[0].text, /- HOME-PC: not available \(organization-shared computer \(owner account only\)\)/)
+})
+
 async function until(check) {
   for (let i = 0; i < 500; i++) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 10)) }
   throw new Error('timed out')
