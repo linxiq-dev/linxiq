@@ -6,10 +6,12 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
+import http from 'node:http'
 import {
   ProxyPool,
   VAULT_ITEM,
   classifyIpRisk,
+  fetchSubscriptionText,
   hasStickyPlaceholder,
   instantiateStickyProxy,
   maskProxyUrl,
@@ -17,7 +19,7 @@ import {
   parseProxyUriToClash,
   parseSubscriptionText,
 } from '../products/linxiq-computer/proxy-pool.js'
-import { MihomoGateway, ensureMihomoBinary, MIHOMO_MANIFEST, MIHOMO_VERSION } from '../products/linxiq-computer/mihomo-gateway.js'
+import { MihomoGateway, ensureMihomoBinary, isOwnMihomoCommand, MIHOMO_MANIFEST, MIHOMO_VERSION } from '../products/linxiq-computer/mihomo-gateway.js'
 import { KERNEL_MANIFEST } from '../products/linxiq-computer/fingerprint-kernel.js'
 
 function fakeVault() {
@@ -274,5 +276,244 @@ test('every program fetched on demand has its version in the address and a SHA-2
       return sha256
     })
     assert.equal(new Set(sums).size, sums.length)
+  }
+})
+
+async function makePoolWithTwoNodes(home) {
+  const pool = new ProxyPool({ home, device: () => 'example-pc' })
+  const src = await pool.addSource({
+    name: '测试节点',
+    bucket: 'residential',
+    kind: 'uri-list',
+    content: 'socks5://u:p@192.0.2.1:1080#TW-01\nsocks5://u:p@192.0.2.2:1080#JP-01',
+  })
+  await pool.syncSource(src.id)
+  const [n1, n2] = await pool.listNodes()
+  await pool.recordProbe(n1.id, { ok: true, exitIp: '192.0.2.11', ipv4: '192.0.2.11', country: 'TW', city: 'Taipei', timezone: 'Asia/Taipei', isp: 'Chunghwa Telecom', latencyMs: 80 })
+  await pool.recordProbe(n2.id, { ok: true, exitIp: '192.0.2.22', ipv4: '192.0.2.22', country: 'JP', city: 'Tokyo', timezone: 'Asia/Tokyo', isp: 'NTT', latencyMs: 90 })
+  return { pool, n1, n2 }
+}
+
+test('A1: MihomoGateway.status() only checks findBinary and never triggers download when binary is missing', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'linxiq-a1-status-'))
+  try {
+    const { pool } = await makePoolWithTwoNodes(home)
+    let downloadCalls = 0
+    const gw = new MihomoGateway({
+      home,
+      pool,
+      findBinary: () => null,
+      binary: async () => { downloadCalls++; return '/fake/mihomo' },
+    })
+    const st = gw.status()
+    assert.equal(st.binaryFound, false)
+    assert.equal(st.running, false)
+    assert.equal(downloadCalls, 0)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('A1: download failure/timeout causes no unhandledRejection and subsequent lease succeeds', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'linxiq-a1-fail-'))
+  const unhandled = []
+  const onUnhandled = err => unhandled.push(err)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const { pool } = await makePoolWithTwoNodes(home)
+    let attempt = 0
+    const gw = new MihomoGateway({
+      home,
+      pool,
+      findBinary: () => null,
+      binary: async () => {
+        attempt++
+        if (attempt === 1) throw new Error('curl: (28) Operation timed out after 90000 milliseconds')
+        return '/fake/mihomo'
+      },
+      spawnProc: () => Object.assign(new EventEmitter(), { pid: 42001, exitCode: null, kill() { this.exitCode = 0; this.emit('exit', 0) } }),
+      fetchApi: async () => ({ ok: true, status: 204 }),
+      probe: async () => ({ ok: true, exitIp: '192.0.2.11', ipv4: '192.0.2.11', hasIpv6Drift: false, country: 'TW', city: 'Taipei', timezone: 'Asia/Taipei', lang: 'zh-TW', acceptLanguage: 'zh-TW,zh;q=0.9', isp: 'Chunghwa Telecom', latencyMs: 80 }),
+      inspectPid: async () => '',
+    })
+
+    await assert.rejects(gw.lease({ ownerId: 'browser:agent-a1', country: 'TW' }), /timed out/)
+    await new Promise(r => setTimeout(r, 20))
+    assert.equal(unhandled.length, 0)
+    assert.equal(gw.status().running, false)
+
+    const okLease = await gw.lease({ ownerId: 'browser:agent-a1', country: 'TW' })
+    assert.equal(okLease.exitIp, '192.0.2.11')
+    assert.equal(gw.status().leaseCount, 1)
+    await gw.release(okLease.leaseId)
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('A1: slow download runs outside serial queue so release() is not blocked', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'linxiq-a1-serial-'))
+  try {
+    const { pool } = await makePoolWithTwoNodes(home)
+    let releaseDownload
+    let downloadStarted = false
+    const slowBinary = new Promise(resolve => { releaseDownload = resolve })
+
+    const gw = new MihomoGateway({
+      home,
+      pool,
+      findBinary: () => null,
+      binary: async () => { downloadStarted = true; return slowBinary },
+      spawnProc: () => Object.assign(new EventEmitter(), { pid: 42002, exitCode: null, kill() { this.exitCode = 0; this.emit('exit', 0) } }),
+      fetchApi: async () => ({ ok: true, status: 204 }),
+      probe: async () => ({ ok: true, exitIp: '192.0.2.11', ipv4: '192.0.2.11', hasIpv6Drift: false, country: 'TW', city: 'Taipei', timezone: 'Asia/Taipei', lang: 'zh-TW', acceptLanguage: 'zh-TW,zh;q=0.9', isp: 'Chunghwa Telecom', latencyMs: 80 }),
+      inspectPid: async () => '',
+    })
+
+    // Seed an existing lease entry whose daemon died (proc === null), then start a slow lease that triggers download.
+    gw.leases.set('lease_existing', { leaseId: 'lease_existing', ownerId: 'browser:agent-old', port: 18099, group: 'SLOT_lease_existing', nodeId: 'n', clashName: 'n', node: { id: 'n', name: 'N', bucket: 'residential' }, backups: [], exit: null, createdAt: Date.now() })
+
+    const pendingLease = gw.lease({ ownerId: 'browser:agent-new', country: 'TW' })
+    await new Promise(r => setTimeout(r, 20))
+    assert.equal(downloadStarted, true)
+
+    // release() must complete immediately without waiting for slowBinary!
+    const t0 = Date.now()
+    const rel = await gw.release('lease_existing')
+    const elapsed = Date.now() - t0
+    assert.equal(rel.released, true)
+    assert.ok(elapsed < 1000, `release waited ${elapsed}ms behind download`)
+
+    releaseDownload('/fake/mihomo')
+    const leased = await pendingLease
+    assert.equal(leased.exitIp, '192.0.2.11')
+    await gw.release(leased.leaseId)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('A2: MihomoGateway persists leases across restart and cleans only its own orphan mihomo process', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'linxiq-a2-orphan-'))
+  try {
+    const { pool, n1 } = await makePoolWithTwoNodes(home)
+    const killedPids = []
+    const procCommands = new Map()
+
+    const makeGw = () => new MihomoGateway({
+      home,
+      pool,
+      binary: () => '/fake/mihomo',
+      findBinary: () => '/fake/mihomo',
+      spawnProc: (bin, args) => {
+        const pid = 51000 + procCommands.size + 1
+        procCommands.set(pid, `${bin} ${args.join(' ')}`)
+        return Object.assign(new EventEmitter(), { pid, exitCode: null, kill() { this.exitCode = 0; procCommands.delete(pid); this.emit('exit', 0) } })
+      },
+      fetchApi: async () => ({ ok: true, status: 204 }),
+      probe: async () => ({ ok: true, exitIp: '192.0.2.11', ipv4: '192.0.2.11', hasIpv6Drift: false, country: 'TW', city: 'Taipei', timezone: 'Asia/Taipei', lang: 'zh-TW', acceptLanguage: 'zh-TW,zh;q=0.9', isp: 'Chunghwa Telecom', latencyMs: 80 }),
+      inspectPid: async pid => procCommands.get(pid) ?? '',
+      killPid: pid => { killedPids.push(pid); procCommands.delete(pid) },
+    })
+
+    const gw1 = makeGw()
+    const leased = await gw1.lease({ ownerId: 'browser:agent-a20001', nodeId: n1.id })
+    const orphanPid = gw1.proc.pid
+    assert.ok(existsSync(gw1.pidFile))
+    assert.ok(existsSync(gw1.leasesFile))
+    assert.equal(gw1.savedLease('browser:agent-a20001').port, leased.port)
+    assert.equal(gw1.savedLease('browser:agent-a20001').nodeId, n1.id)
+
+    // Simulate crash: linxiq exits abruptly without releasing lease or killing mihomo (pidFile & leasesFile stay on disk)
+    const gw2 = makeGw()
+    const cleaned = await gw2.cleanupOrphan()
+    assert.equal(cleaned.cleaned, true)
+    assert.equal(cleaned.pid, orphanPid)
+    assert.deepEqual(killedPids, [orphanPid])
+    assert.equal(existsSync(gw2.pidFile), false)
+
+    // Verify safety: a stale PID pointing to the user's OWN Clash/Mihomo config is NEVER killed!
+    const userClashPid = 62222
+    procCommands.set(userClashPid, 'C:\\Program Files\\Clash Verge\\verge-mihomo.exe -f C:\\Users\\me\\.config\\clash\\config.yaml')
+    writeFileSync(gw2.pidFile, JSON.stringify({ version: 1, pid: userClashPid, configFile: gw2.configFile }))
+    assert.equal(isOwnMihomoCommand(procCommands.get(userClashPid), gw2.configFile), false)
+    const refused = await gw2.cleanupOrphan()
+    assert.equal(refused.cleaned, false)
+    assert.equal(refused.reason, 'mismatch')
+    assert.equal(killedPids.includes(userClashPid), false)
+
+    // Persisted lease is still intact for reconnect recovery on exact port & nodeId
+    const saved = gw2.savedLease('browser:agent-a20001')
+    assert.equal(saved.port, leased.port)
+    assert.equal(saved.nodeId, n1.id)
+    const recovered = await gw2.lease({ ownerId: 'browser:agent-a20001', nodeId: saved.nodeId, port: saved.port, strictPort: true })
+    assert.equal(recovered.port, leased.port)
+    assert.equal(recovered.nodeId, n1.id)
+
+    // Explicit release removes persisted lease
+    await gw2.release('browser:agent-a20001')
+    assert.equal(gw2.savedLease('browser:agent-a20001'), null)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('A7: fetchSubscriptionText honors frontProxy and surfaces readable HTTP 403 error detail', async () => {
+  const subYaml = 'proxies:\n  - { name: "JP-01", type: socks5, server: 192.0.2.50, port: 1080 }\n'
+  const originServer = http.createServer((req, res) => {
+    if (req.headers['x-via-mock-proxy'] === '1') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end(subYaml)
+    } else {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ error: 'AUTH_FAIL，IP鉴权失败，请先登陆', code: 'AUTH_FAIL' }))
+    }
+  })
+  const proxyServer = http.createServer((req, res) => {
+    // Forward proxy: attach marker header to simulate allowed proxy exit IP
+    const target = new URL(req.url)
+    const upstream = http.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: target.pathname + target.search,
+      method: req.method,
+      headers: { ...req.headers, 'x-via-mock-proxy': '1' },
+    }, upRes => {
+      res.writeHead(upRes.statusCode, upRes.headers)
+      upRes.pipe(res)
+    })
+    upstream.on('error', err => { res.writeHead(502); res.end(err.message) })
+    req.pipe(upstream)
+  })
+
+  await new Promise(resolve => originServer.listen(0, '127.0.0.1', resolve))
+  await new Promise(resolve => proxyServer.listen(0, '127.0.0.1', resolve))
+  const originPort = originServer.address().port
+  const proxyPort = proxyServer.address().port
+  const home = mkdtempSync(join(tmpdir(), 'linxiq-a7-sub-'))
+
+  try {
+    const subUrl = `http://127.0.0.1:${originPort}/sub`
+    const proxyUrl = `http://127.0.0.1:${proxyPort}`
+
+    // 1. Direct fetch gets 403 and preserves readable JSON error detail instead of bare "HTTP 403"
+    await assert.rejects(
+      fetchSubscriptionText(subUrl, { env: {}, platform: 'linux' }),
+      err => err.message.includes('HTTP 403') && err.message.includes('AUTH_FAIL'),
+    )
+
+    // 2. ProxyPool.syncSource passes src.frontProxy -> routes through proxy -> 200 OK & parses node
+    const pool = new ProxyPool({ home, device: () => 'example-pc' })
+    const src = await pool.addSource({
+      name: '需要前置代理的订阅',
+      bucket: 'airport',
+      kind: 'subscription',
+      url: subUrl,
+      frontProxy: proxyUrl,
+    })
+    const synced = await pool.syncSource(src.id)
+    assert.equal(synced[0].ok, true)
+    assert.equal(synced[0].nodes, 1)
+    const nodes = await pool.listNodes()
+    assert.equal(nodes[0].name, 'JP-01')
+  } finally {
+    originServer.close()
+    proxyServer.close()
+    rmSync(home, { recursive: true, force: true })
   }
 })

@@ -937,7 +937,19 @@ async function start() {
   })
   const browsers = new BrowserHub({ file: browsersFile(home), log: line => console.log(line),
     onChange: () => { verification.refresh(); agentBrowsers.refreshRelays() },
-    computer: () => ({ name: settings.name, platform: process.platform, protected: ownBrowserPages(settings) }), onConnect: reloadOutdated,
+    computer: () => ({ name: settings.name, platform: process.platform, protected: ownBrowserPages(settings) }),
+    onConnect: entry => {
+      reloadOutdated(entry)
+      void agentBrowsers.restoreNetwork(entry.id).catch(err => console.warn(`browsers: restore proxy for ${entry.id} failed (${err.message})`))
+      const profile = agentBrowsers.find(entry.id)
+      if (profile?.keepalive?.enabled && profile.keepalive.url) {
+        void browsers.call(entry.id, 'link.keepalive', { url: profile.keepalive.url, syncOnly: true }, null, { timeoutMs: 10_000 }).catch(() => {})
+      }
+      if (profile?.windowBounds && profile.display !== 'headless') {
+        void browsers.call(entry.id, 'link.window-bounds', { bounds: profile.windowBounds }, null, { timeoutMs: 5_000 }).catch(() => {})
+      }
+    },
+    onWindowBounds: (id, bounds) => agentBrowsers.saveWindowBounds(id, bounds),
     onForeground: (id, bounds) => {
       if (process.platform !== 'darwin') return false
       const profile = agentBrowsers.find(id)
@@ -1317,8 +1329,10 @@ async function start() {
   }
   const proxyPool = new ProxyPool({ home, vault: () => vault(), device: () => settings.name, log: line => console.log(line) })
   const proxyGateway = new MihomoGateway({ home, pool: proxyPool, log: line => console.log(line) })
+  void proxyGateway.cleanupOrphan().catch(err => console.warn(`mihomo-gateway: orphan cleanup failed (${err.message})`))
   const agentBrowsers = new AgentBrowsers({ home, token: () => browsers.token(), port: () => loopbackPort,
     connected: id => browsers.list().some(item => item.id === id), waitFor: (id, ms) => browsers.waitFor(id, ms),
+    gracefulClose: id => browsers.call(id, 'link.close-windows', {}, null, { timeoutMs: 5_000 }),
     privateProfile: id => signins.has(id) || privateVaultProfiles().includes(id) || Boolean(agentBrowsers.find(id)?.network?.secret),
     probeProxy: network => probeBrowserProxy(network, remoteServer(), { credentials: proxyCredentials }),
     createRelay: async network => openSocksRelay(network.url, await proxyCredentials(network)),
@@ -1326,15 +1340,7 @@ async function start() {
     install: desktopInstall, log: line => console.log(line) })
   const browserKeepalive = new BrowserKeepalive({
     profiles: agentBrowsers,
-    callBrowser: async (browserId, browserArgs) => {
-      const reqId = `keepalive-${Date.now()}-${randomUUID().slice(0, 8)}`
-      const reply = await browsers.call(browserId, 'link.mcp', {
-        connector: 'browser',
-        message: { jsonrpc: '2.0', id: reqId, method: 'tools/call', params: { name: 'browser', arguments: browserArgs, _meta: { 'linxiq.com/requestId': reqId } } },
-      }, null, { timeoutMs: 25_000 })
-      const text = reply?.message?.result?.content?.[0]?.text
-      try { return text ? JSON.parse(text) : reply } catch { return { raw: text } }
-    },
+    callKeepalive: (browserId, params) => browsers.call(browserId, 'link.keepalive', params, null, { timeoutMs: 25_000 }),
     log: line => console.log(line),
   })
   browserKeepalive.start()

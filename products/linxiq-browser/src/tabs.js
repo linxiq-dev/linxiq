@@ -207,6 +207,39 @@ export async function bindSession(session, tabId) {
 }
 
 /**
+ * Ungroup a tab if it belongs to one of our linxiq groups and is the last tab remaining in that group,
+ * so Chromium does not archive the emptied group into Saved Tab Groups / bookmarks bar on close.
+ * Returns the saved group metadata so it can be restored if a `beforeunload` dialog keeps the tab open.
+ */
+async function ungroupIfLastInOurGroup(tabId, groups) {
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+  if (!tab || tab.groupId === undefined || tab.groupId === -1 || !groups.has(tab.groupId)) return null
+  const peers = await chrome.tabs.query({ groupId: tab.groupId }).catch(() => [])
+  if (peers.length > 1) return null
+  const meta = await chrome.tabGroups.get(tab.groupId).catch(() => undefined)
+  await chrome.tabs.ungroup(tabId).catch(() => {})
+  return meta ? { title: meta.title, color: meta.color, windowId: tab.windowId } : { windowId: tab.windowId }
+}
+
+async function regroupAfterCancel(tabId, meta) {
+  if (!meta) return
+  try {
+    const groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: meta.windowId } })
+    await chrome.tabGroups.update(groupId, { ...(meta.title ? { title: meta.title } : {}), ...(meta.color ? { color: meta.color } : {}) })
+  } catch { /* best effort */ }
+}
+
+/** Ungroup all tabs in linxiq groups (used before graceful window close so Chromium doesn't archive them). */
+export async function ungroupAllOurGroups() {
+  const groups = await ourGroups().catch(() => new Set())
+  if (!groups.size) return 0
+  const tabs = (await Promise.all([...groups].map(groupId => chrome.tabs.query({ groupId }).catch(() => [])))).flat()
+  const ids = tabs.map(t => t.id).filter(Number.isInteger)
+  if (ids.length) await chrome.tabs.ungroup(ids).catch(() => {})
+  return ids.length
+}
+
+/**
  * End the session: its tab and the tabs it left behind (pages that opened a new tab) close, unless another session
  * uses them. `closeTab(tabId)` closes one tab and answers { closed } or, when its page asks before leaving,
  * { dialog } / { unseen }: then the session stays, working in that tab, until the dialog is answered (dialog), and
@@ -214,21 +247,30 @@ export async function bindSession(session, tabId) {
  * again goes on with what is left. → { closed: true } when the session is gone.
  */
 export async function closeSession(session, closeTab = async tabId => { await chrome.tabs.remove(tabId).catch(() => {}); return { closed: true } }) {
+  const groups = await ourGroups()
   const tab = await sessionTab(session)
   if (tab) {
+    const ungrouped = await ungroupIfLastInOurGroup(tab.id, groups)
     const outcome = await closeTab(tab.id)
-    if (!outcome.closed) return { ...outcome, closed: false, tabId: tab.id }
+    if (!outcome.closed) {
+      await regroupAfterCancel(tab.id, ungrouped)
+      return { ...outcome, closed: false, tabId: tab.id }
+    }
   }
   const left = await stored(LEFT), behind = left[session] ?? []
-  const groups = await ourGroups(), map = await sessions()
+  const map = await sessions()
   const used = new Set(Object.entries(map).filter(([name]) => name !== session).map(([, id]) => id))
   for (const id of behind) {
     if (used.has(id)) continue
     const old = await chrome.tabs.get(id).catch(() => undefined)
     if (!old || !groups.has(old.groupId)) continue
+    const ungrouped = await ungroupIfLastInOurGroup(id, groups)
     const outcome = await closeTab(id)
     // This tab asks before leaving: the session works in it until the answer.
-    if (!outcome.closed) { map[session] = id; await save(map); return { ...outcome, closed: false, tabId: id } }
+    if (!outcome.closed) {
+      await regroupAfterCancel(id, ungrouped)
+      map[session] = id; await save(map); return { ...outcome, closed: false, tabId: id }
+    }
   }
   delete map[session]; await save(map)
   delete left[session]; await store(LEFT, left)
@@ -326,19 +368,34 @@ export function loaded(tabId, ms = 15_000) {
   })
 }
 
+const KEEPALIVE_URLS_KEY = 'keepaliveUrls'
+
+function originOfUrl(url) {
+  try {
+    const u = new URL(String(url ?? ''))
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin.toLowerCase() : ''
+  } catch { return '' }
+}
+
 /**
  * Discard inactive non-keepalive tabs inside an Agent browser to reclaim renderer RAM while preserving
- * tab strips and login cookies. Never discards active, pinned, audible, or `keepalive`-session tabs.
+ * tab strips and login cookies. Protects active, pinned, audible, and keepalive-URL-matched normal tabs.
  */
-export async function discardIdleTabs({ idleMs = 10 * 60_000, preserveSessions = ['keepalive'] } = {}) {
-  if (!isAgentBrowser()) return []
-  const map = await sessions()
-  const protectedIds = new Set(preserveSessions.map(name => map[name]).filter(Number.isInteger))
+export async function discardIdleTabs({ idleMs = 10 * 60_000, preserveUrls, agent = isAgentBrowser() } = {}) {
+  if (!agent) return []
+  let urls = Array.isArray(preserveUrls) ? preserveUrls : null
+  if (!urls) {
+    const saved = await chrome.storage.local.get(KEEPALIVE_URLS_KEY).catch(() => ({}))
+    urls = Array.isArray(saved?.[KEEPALIVE_URLS_KEY]) ? saved[KEEPALIVE_URLS_KEY] : []
+  }
+  const protectedOrigins = new Set(urls.map(originOfUrl).filter(Boolean))
   const cutoff = Date.now() - Math.max(60_000, idleMs)
   const discarded = []
   const all = await chrome.tabs.query({ discarded: false })
   for (const tab of all) {
-    if (!tab.id || tab.active || tab.pinned || tab.audible || protectedIds.has(tab.id)) continue
+    if (!tab.id || tab.active || tab.pinned || tab.audible) continue
+    const tabOrigin = originOfUrl(tab.url)
+    if (tabOrigin && protectedOrigins.has(tabOrigin)) continue
     if (typeof tab.lastAccessed === 'number' && tab.lastAccessed > cutoff) continue
     try { await chrome.tabs.discard(tab.id); discarded.push(tab.id) } catch { /* tab cannot be discarded */ }
   }

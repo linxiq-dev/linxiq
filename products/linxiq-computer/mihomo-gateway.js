@@ -17,6 +17,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { desktopSession } from '../../core/sdk/desktop/spawn.js'
+import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { fetchPinned } from './pinned-download.js'
 import { instantiateStickyProxy, localeForCountry, parseProxyUriToClash } from './proxy-pool.js'
 
@@ -43,14 +44,16 @@ export const MIHOMO_MANIFEST = Object.freeze({
   },
 })
 
-export function findMihomoBinary(home) {
-  const binName = isWin() ? 'mihomo.exe' : 'mihomo'
-  const local = desktopSession()?.localAppData ?? process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local')
+export function findMihomoBinary(home, { platform = process.platform, includeGlobal = true } = {}) {
+  const win = platform === 'win32'
+  const binName = win ? 'mihomo.exe' : 'mihomo'
+  const globalMatch = includeGlobal && platform === process.platform
+  const local = globalMatch ? (desktopSession()?.localAppData ?? process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local')) : null
   const candidates = [
-    process.env.LINXIQ_MIHOMO_BIN,
+    globalMatch ? process.env.LINXIQ_MIHOMO_BIN : null,
     join(home, 'bin', binName),
-    join(local, 'linxiq', 'bin', binName),
-    ...(isWin() ? ['C:\\ProgramData\\linxiq\\bin\\mihomo.exe'] : ['/usr/local/bin/mihomo', '/usr/bin/mihomo']),
+    ...(local ? [join(local, 'linxiq', 'bin', binName)] : []),
+    ...(globalMatch ? (win ? ['C:\\ProgramData\\linxiq\\bin\\mihomo.exe'] : ['/usr/local/bin/mihomo', '/usr/bin/mihomo']) : []),
   ].filter(Boolean)
   return candidates.find(file => existsSync(file)) ?? null
 }
@@ -75,7 +78,7 @@ export async function ensureMihomoBinary(home, {
   extractZip,
   assets = MIHOMO_MANIFEST.assets,
 } = {}) {
-  const existing = findMihomoBinary(home)
+  const existing = findMihomoBinary(home, { platform, includeGlobal: !download && platform === process.platform })
   if (existing) return existing
   const targetKey = `${platform}-${arch}`
   const asset = assets[targetKey]
@@ -95,7 +98,7 @@ export async function ensureMihomoBinary(home, {
     try {
       log(`mihomo-gateway: downloading pinned mihomo ${MIHOMO_VERSION} (${targetKey})...`)
       await fetchPinned(asset, archivePath, download ?? ((url, file) =>
-        runBin(platform === 'win32' ? 'curl.exe' : 'curl', ['-L', '--fail', '--retry', '3', '-o', file, url], 180_000)))
+        runBin(platform === 'win32' ? 'curl.exe' : 'curl', ['-L', '--fail', '--connect-timeout', '15', '--max-time', '90', '--retry', '3', '-o', file, url], 105_000)))
       const staged = `${destPath}.${process.pid}.tmp`
       if (asset.archive === 'gz') {
         writeFileSync(staged, gunzipSync(readFileSync(archivePath)))
@@ -137,6 +140,54 @@ export function findFreePort(preferred = 0) {
       server.close(() => resolve(port))
     })
   })
+}
+
+function tryBindPort(port) {
+  return new Promise(resolve => {
+    const server = createServer()
+    server.unref()
+    server.once('error', () => resolve(false))
+    server.listen(port, '127.0.0.1', () => server.close(() => resolve(true)))
+  })
+}
+
+async function waitPortFree(port, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  while (true) {
+    if (await tryBindPort(port)) return true
+    if (Date.now() >= deadline) return false
+    await sleep(120)
+  }
+}
+
+const normPath = (p, platform = process.platform) => {
+  const s = String(p ?? '')
+  return platform === 'win32' ? s.replaceAll('/', '\\').toLowerCase() : s
+}
+
+/** Verify a process command line belongs specifically to linxiq's own Mihomo gateway config (never user's Clash). */
+export function isOwnMihomoCommand(commandLine, configFile, platform = process.platform) {
+  if (!commandLine || !configFile) return false
+  const cmd = normPath(commandLine, platform)
+  const cfg = normPath(configFile, platform)
+  return cmd.includes('mihomo') && cmd.includes(cfg)
+}
+
+async function inspectPidCommand(pid, platform = process.platform) {
+  if (!Number.isInteger(pid) || pid <= 0) return ''
+  try {
+    if (platform === 'win32') {
+      const out = await runBin('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        `Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty CommandLine`,
+      ], 10_000)
+      return out.trim()
+    }
+    const out = await runBin('ps', ['-p', String(pid), '-o', 'command='], 10_000)
+    return out.trim()
+  } catch {
+    return ''
+  }
 }
 
 function curlJson(proxyUrl, targetUrl, { timeoutSec = 8, call = execFile } = {}) {
@@ -194,14 +245,45 @@ export async function probeProxyPort(port, { call = execFile } = {}) {
 
 export class MihomoGateway {
   /**
-   * @param {{ home: string, pool: import('./proxy-pool.js').ProxyPool, binary?: () => string | null | Promise<string | null>,
+   * @param {{ home: string, pool: import('./proxy-pool.js').ProxyPool,
+   *   binary?: () => string | null | Promise<string | null>,
+   *   findBinary?: () => string | null,
    *   probe?: (port: number) => Promise<object>, spawnProc?: typeof spawn, fetchApi?: typeof fetch,
-   *   log?: (line: string) => void }} options
+   *   inspectPid?: (pid: number) => Promise<string>, killPid?: (pid: number, signal?: string | number) => void,
+   *   platform?: string, log?: (line: string) => void }} options
    */
-  constructor({ home, pool, binary = () => ensureMihomoBinary(home, { log }), probe = probeProxyPort, spawnProc = spawn, fetchApi = fetch, log = () => {} }) {
-    Object.assign(this, { home, pool, binary, probe, spawnProc, fetchApi, log })
+  constructor({
+    home,
+    pool,
+    binary,
+    findBinary,
+    probe = probeProxyPort,
+    spawnProc = spawn,
+    fetchApi = fetch,
+    inspectPid,
+    killPid = process.kill.bind(process),
+    platform = process.platform,
+    log = () => {},
+  }) {
+    const hasCustomBinary = typeof binary === 'function'
+    Object.assign(this, {
+      home,
+      pool,
+      binary: hasCustomBinary ? binary : () => ensureMihomoBinary(home, { log }),
+      findBinary: typeof findBinary === 'function' ? findBinary : () => findMihomoBinary(home),
+      hasCustomBinary,
+      probe,
+      spawnProc,
+      fetchApi,
+      inspectPid: typeof inspectPid === 'function' ? inspectPid : pid => inspectPidCommand(pid, platform),
+      killPid,
+      platform,
+      log,
+    })
     this.workDir = join(home, 'mihomo-gateway')
     this.configFile = join(this.workDir, 'gateway.json')
+    this.pidFile = join(this.workDir, 'gateway.pid.json')
+    this.leasesFile = join(this.workDir, 'leases.json')
     this.leases = new Map() // leaseId -> { leaseId, ownerId, port, group, nodeId, clashName, node, exit, backups, createdAt }
     this.proc = null
     this.ctrlPort = null
@@ -214,6 +296,111 @@ export class MihomoGateway {
     const next = this.serial.then(work)
     this.serial = next.catch(() => {})
     return next
+  }
+
+  /** Resolve binary outside `this.serial` so slow downloads never block `release` or other queued ops. */
+  async resolveBinary() {
+    if (!this.hasCustomBinary) {
+      const local = this.findBinary()
+      if (local) return local
+    }
+    const bin = await this.binary()
+    if (!bin) throw Object.assign(new Error('未找到 Mihomo 代理内核（可设置 LINXIQ_MIHOMO_BIN 或将其放入 linxiq/bin/mihomo）'), { code: 'MIHOMO_NOT_FOUND' })
+    return bin
+  }
+
+  readSavedLeases() {
+    try {
+      const doc = JSON.parse(readFileSync(this.leasesFile, 'utf8'))
+      return doc && typeof doc.leases === 'object' && doc.leases ? doc.leases : {}
+    } catch { return {} }
+  }
+
+  writeSavedLeases(leases) {
+    mkdirSync(this.workDir, { recursive: true })
+    writeFileAtomic(this.leasesFile, JSON.stringify({ version: 1, leases }, null, 2) + '\n', 0o600)
+  }
+
+  saveLeaseRecord(entry) {
+    if (!entry?.ownerId) return
+    const saved = this.readSavedLeases()
+    saved[entry.ownerId] = {
+      ownerId: entry.ownerId,
+      port: entry.port,
+      nodeId: entry.nodeId,
+      country: entry.exit?.country || entry.node?.country || '',
+      bucket: entry.node?.bucket || '',
+      updatedAt: Date.now(),
+    }
+    try { this.writeSavedLeases(saved) } catch (err) { this.log(`mihomo-gateway: failed to persist lease (${err.message})`) }
+  }
+
+  savedLease(ownerId) {
+    if (!ownerId) return null
+    const rec = this.readSavedLeases()[ownerId]
+    return rec && Number.isInteger(rec.port) && rec.port > 0 && typeof rec.nodeId === 'string' ? rec : null
+  }
+
+  clearSavedLease(ownerId) {
+    if (!ownerId) return
+    const saved = this.readSavedLeases()
+    if (!(ownerId in saved)) return
+    delete saved[ownerId]
+    try { this.writeSavedLeases(saved) } catch { /* ignore */ }
+  }
+
+  writePidRecord(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return
+    mkdirSync(this.workDir, { recursive: true })
+    try {
+      writeFileAtomic(this.pidFile, JSON.stringify({
+        version: 1,
+        pid,
+        configFile: this.configFile,
+        startedAt: Date.now(),
+      }, null, 2) + '\n', 0o600)
+    } catch { /* ignore */ }
+  }
+
+  removePidRecord() {
+    try { rmSync(this.pidFile, { force: true }) } catch { /* ignore */ }
+  }
+
+  /**
+   * Clean up an orphan Mihomo process left behind by a previous crashed linxiq process.
+   * Verifies both PID and exact `gateway.json` config path so unrelated user Clash/Mihomo instances are never touched.
+   */
+  async cleanupOrphan() {
+    let saved
+    try { saved = JSON.parse(readFileSync(this.pidFile, 'utf8')) } catch { return { cleaned: false, reason: 'none' } }
+    const pid = Number(saved?.pid)
+    const configFile = typeof saved?.configFile === 'string' ? saved.configFile : this.configFile
+    if (!Number.isInteger(pid) || pid <= 0) {
+      this.removePidRecord()
+      return { cleaned: false, reason: 'invalid' }
+    }
+    if (this.proc && this.proc.pid === pid && this.proc.exitCode === null) {
+      return { cleaned: false, reason: 'active' }
+    }
+    const cmdLine = await this.inspectPid(pid).catch(() => '')
+    if (!cmdLine) {
+      this.removePidRecord()
+      return { cleaned: false, reason: 'not-running' }
+    }
+    if (!isOwnMihomoCommand(cmdLine, configFile, this.platform)) {
+      this.log(`mihomo-gateway: stale PID ${pid} does not match ${configFile}, refusing to kill`)
+      this.removePidRecord()
+      return { cleaned: false, reason: 'mismatch' }
+    }
+    try { this.killPid(pid) } catch { /* may already be exiting */ }
+    for (let i = 0; i < 15; i++) {
+      const still = await this.inspectPid(pid).catch(() => '')
+      if (!still) break
+      await sleep(100)
+    }
+    this.removePidRecord()
+    this.log(`mihomo-gateway: cleaned up orphan mihomo process (pid ${pid})`)
+    return { cleaned: true, pid }
   }
 
   activeExitIps(excludeLeaseId = null) {
@@ -252,9 +439,9 @@ export class MihomoGateway {
     return { chosen, backups: ranked.slice(1, 12) }
   }
 
-  materializeClash(node, alias) {
+  materializeClash(node, alias, { sessionKey = '' } = {}) {
     if (node.dynamicSession && node.templateUrl) {
-      const url = instantiateStickyProxy(node.templateUrl, { dynamic: true })
+      const url = instantiateStickyProxy(node.templateUrl, { dynamic: true, sessionKey })
       const parsed = parseProxyUriToClash(url)
       if (parsed) return { ...parsed, name: alias }
     }
@@ -272,7 +459,7 @@ export class MihomoGateway {
       for (const n of allNodes) {
         const alias = n.dynamicSession ? `${lease.leaseId}_${n.id}` : n.id
         if (!addedProxies.has(alias)) {
-          const item = this.materializeClash(n, alias)
+          const item = this.materializeClash(n, alias, { sessionKey: lease.pinNode ? lease.ownerId : '' })
           if (n.frontProxy) {
             const frontAlias = `front_${n.sourceId}`
             if (!addedProxies.has(frontAlias)) {
@@ -324,7 +511,7 @@ export class MihomoGateway {
     return false
   }
 
-  async applyConfig() {
+  async applyConfig(resolvedBin = null) {
     if (!this.leases.size) { await this.stop(); return }
     mkdirSync(this.workDir, { recursive: true })
     if (!this.ctrlPort) this.ctrlPort = await findFreePort(18990)
@@ -347,10 +534,18 @@ export class MihomoGateway {
       await this.stop()
     }
 
-    const bin = await this.binary()
+    await this.cleanupOrphan().catch(() => {})
+    const bin = resolvedBin || await this.resolveBinary()
     if (!bin) throw Object.assign(new Error('未找到 Mihomo 代理内核（可设置 LINXIQ_MIHOMO_BIN 或将其放入 linxiq/bin/mihomo）'), { code: 'MIHOMO_NOT_FOUND' })
-    this.proc = this.spawnProc(bin, ['-d', this.workDir, '-f', this.configFile], { stdio: 'ignore', windowsHide: true })
-    this.proc.on('exit', () => { this.proc = null })
+    const proc = this.spawnProc(bin, ['-d', this.workDir, '-f', this.configFile], { stdio: 'ignore', windowsHide: true })
+    this.proc = proc
+    this.writePidRecord(proc.pid)
+    proc.on('exit', () => {
+      if (this.proc === proc) {
+        this.proc = null
+        this.removePidRecord()
+      }
+    })
     if (!await this.waitController(8000)) {
       await this.stop()
       throw Object.assign(new Error('Mihomo 代理网关启动超时'), { code: 'MIHOMO_START_FAILED' })
@@ -358,18 +553,38 @@ export class MihomoGateway {
   }
 
   /** Lease a dedicated loopback proxy port (`http://127.0.0.1:<port>` + `socks5://127.0.0.1:<port>`). */
-  lease({ ownerId, nodeId, country, bucket, preferResidential = true, preferIpv4 = true, excludeIps = [], probe = true } = {}) {
+  async lease({ ownerId, nodeId, port: requestedPort, strictPort = false, pinNode = false, country, bucket, preferResidential = true, preferIpv4 = true, excludeIps = [], excludeNodeIds = [], probe = true } = {}) {
+    // Resolve/download Mihomo BEFORE acquiring `this.serial` so slow downloads never block `release` or other ops.
+    const resolvedBin = (!this.proc || this.proc.exitCode !== null) ? await this.resolveBinary() : null
     return this.enqueue(async () => {
-      // Reuse existing active lease for same ownerId if country/node matches
+      // Reuse existing active lease for same ownerId if country/node/port matches
       const existing = ownerId ? [...this.leases.values()].find(l => l.ownerId === ownerId) : null
-      if (existing && (!country || existing.exit?.country === String(country).toUpperCase()) && (!nodeId || existing.nodeId === nodeId)) {
+      if (existing
+        && (!country || existing.exit?.country === String(country).toUpperCase())
+        && (!nodeId || existing.nodeId === nodeId)
+        && (!requestedPort || existing.port === requestedPort)) {
         return this.formatLease(existing)
       }
       if (existing) this.leases.delete(existing.leaseId)
 
-      const { chosen, backups } = await this.pickCandidate({ nodeId, country, bucket, preferResidential, preferIpv4, excludeIps })
+      const { chosen, backups } = await this.pickCandidate({ nodeId, country, bucket, preferResidential, preferIpv4, excludeIps, excludeNodeIds })
       const leaseId = `lease_${randomBytes(4).toString('hex')}`
-      const port = existing?.port ?? await findFreePort(this.nextPort++)
+      let port
+      if (existing && (!requestedPort || existing.port === requestedPort)) {
+        port = existing.port
+      } else if (Number.isInteger(requestedPort) && requestedPort > 0) {
+        if (!this.proc || this.proc.exitCode !== null) await this.cleanupOrphan().catch(() => {})
+        const takenByOther = [...this.leases.values()].some(l => l.port === requestedPort)
+        const free = !takenByOther && await waitPortFree(requestedPort, 2000)
+        if (!free) {
+          if (strictPort) throw Object.assign(new Error(`代理端口 ${requestedPort} 已被占用，无法恢复原租约`), { code: 'PROXY_PORT_IN_USE' })
+          port = await findFreePort(this.nextPort++)
+        } else {
+          port = requestedPort
+        }
+      } else {
+        port = await findFreePort(this.nextPort++)
+      }
       const clashName = chosen.dynamicSession ? `${leaseId}_${chosen.id}` : chosen.id
       const entry = {
         leaseId,
@@ -377,6 +592,7 @@ export class MihomoGateway {
         port,
         group: `SLOT_${leaseId}`,
         nodeId: chosen.id,
+        pinNode: Boolean(pinNode),
         clashName,
         node: chosen,
         backups,
@@ -385,17 +601,18 @@ export class MihomoGateway {
       }
       this.leases.set(leaseId, entry)
       try {
-        await this.applyConfig()
+        await this.applyConfig(resolvedBin)
         if (probe) {
           const exit = await this.probe(port)
           if (!exit?.ok) throw Object.assign(new Error(`所选代理节点 ${chosen.name} 不可达`), { code: 'PROXY_UNREACHABLE' })
           entry.exit = exit
           await this.pool.recordProbe(chosen.id, exit).catch(() => {})
         }
+        this.saveLeaseRecord(entry)
         return this.formatLease(entry)
       } catch (error) {
         this.leases.delete(leaseId)
-        await this.applyConfig().catch(() => {})
+        await this.applyConfig(resolvedBin).catch(() => {})
         throw error
       }
     })
@@ -441,6 +658,7 @@ export class MihomoGateway {
         entry.exit = exit
         await this.pool.recordProbe(chosen.id, exit).catch(() => {})
       }
+      this.saveLeaseRecord(entry)
       return this.formatLease(entry)
     })
   }
@@ -448,8 +666,12 @@ export class MihomoGateway {
   release(leaseIdOrOwner) {
     return this.enqueue(async () => {
       const entry = this.leases.get(leaseIdOrOwner) ?? [...this.leases.values()].find(l => l.ownerId === leaseIdOrOwner)
-      if (!entry) return { released: false }
+      if (!entry) {
+        this.clearSavedLease(leaseIdOrOwner)
+        return { released: false }
+      }
       this.leases.delete(entry.leaseId)
+      this.clearSavedLease(entry.ownerId)
       await this.applyConfig()
       return { released: true, leaseId: entry.leaseId, ownerId: entry.ownerId }
     })
@@ -458,7 +680,7 @@ export class MihomoGateway {
   status() {
     return {
       running: Boolean(this.proc && this.proc.exitCode === null),
-      binaryFound: Boolean(this.binary()),
+      binaryFound: Boolean(this.findBinary()),
       leaseCount: this.leases.size,
       leases: [...this.leases.values()].map(l => this.formatLease(l)),
     }
@@ -497,6 +719,7 @@ export class MihomoGateway {
       try { proc.kill() } catch {}
       await sleep(150)
     }
+    this.removePidRecord()
     try { rmSync(this.configFile, { force: true }) } catch {}
   }
 }

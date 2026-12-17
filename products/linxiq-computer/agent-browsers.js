@@ -29,6 +29,7 @@ import { browserInstalled, extensionFolder, extensionIn, extensionSource, launch
 import { agentBrowserName, brandName, browserId } from './browsers.js'
 import { browserNetworkArgs, checkBrowserNetwork } from './browser-network.js'
 import { checkFingerprintConfig, defaultFingerprintConfig, fingerprintLaunchArgs } from './fingerprint-kernel.js'
+import { localeForCountry } from './proxy-pool.js'
 import { whereTo } from './where-to.js'
 
 /** Browsers an Agent browser can be (Edge/Chrome for daily use; fingerprint for isolated C++ fingerprint kernel). */
@@ -57,19 +58,68 @@ export function agentName(value) {
   return name
 }
 
+const VALID_WINDOW_STATES = new Set(['normal', 'maximized', 'minimized', 'fullscreen'])
+const VALID_ACTIVITY_MODES = new Set(['reload', 'interact', 'both'])
+
+export function normalizeGeo(geo) {
+  if (!geo || typeof geo !== 'object') return null
+  const out = {}
+  if (typeof geo.country === 'string' && /^[A-Z]{2}$/i.test(geo.country.trim())) out.country = geo.country.trim().toUpperCase()
+  if (typeof geo.timezone === 'string' && /^[A-Za-z0-9_/+.-]{2,64}$/.test(geo.timezone.trim())) out.timezone = geo.timezone.trim()
+  if (typeof geo.lang === 'string' && /^[A-Za-z0-9_-]{2,24}$/.test(geo.lang.trim())) out.lang = geo.lang.trim()
+  if (typeof geo.acceptLanguage === 'string' && geo.acceptLanguage.trim()) out.acceptLanguage = geo.acceptLanguage.trim().slice(0, 120)
+  return Object.keys(out).length ? out : null
+}
+
+function normalizeKeepaliveConfig(input, existing = null) {
+  if (!input || typeof input !== 'object') return undefined
+  const mode = VALID_ACTIVITY_MODES.has(input.activityMode)
+    ? input.activityMode
+    : (VALID_ACTIVITY_MODES.has(existing?.activityMode) ? existing.activityMode : undefined)
+  const selector = typeof input.activitySelector === 'string' && input.activitySelector.trim()
+    ? input.activitySelector.trim().slice(0, 200)
+    : (typeof existing?.activitySelector === 'string' && existing.activitySelector.trim() ? existing.activitySelector.trim().slice(0, 200) : undefined)
+  return {
+    enabled: input.enabled === true,
+    ...(typeof input.url === 'string' && /^https?:\/\//i.test(input.url) ? { url: input.url.slice(0, 500) } : (existing?.url ? { url: existing.url } : {})),
+    minIntervalSec: Math.max(60, Math.min(Number(input.minIntervalSec) || existing?.minIntervalSec || 600, 86400)),
+    maxIntervalSec: Math.max(120, Math.min(Number(input.maxIntervalSec) || existing?.maxIntervalSec || 1200, 86400)),
+    ...(mode && mode !== 'reload' ? { activityMode: mode } : {}),
+    ...(selector ? { activitySelector: selector } : {}),
+  }
+}
+
+/** Validate and normalize persisted window bounds (`{ left, top, width, height, state? }`). */
+export function normalizeWindowBounds(bounds) {
+  if (!bounds || typeof bounds !== 'object') return null
+  const left = Math.round(Number(bounds.left))
+  const top = Math.round(Number(bounds.top))
+  const width = Math.round(Number(bounds.width))
+  const height = Math.round(Number(bounds.height))
+  if (!Number.isFinite(left) || !Number.isFinite(top) || !Number.isFinite(width) || !Number.isFinite(height)) return null
+  if (width < 200 || width > 16_384 || height < 150 || height > 16_384) return null
+  if (left < -16_384 || left > 16_384 || top < -16_384 || top > 16_384) return null
+  const state = VALID_WINDOW_STATES.has(bounds.state) ? bounds.state : 'normal'
+  return { left, top, width, height, state }
+}
+
 /**
  * How an Agent browser starts: its data folder, the extension (where the brand loads it so), no first-run pages; a
- * blank window when the person opens it, none when an Agent does (each Agent's tabs open a window of their own).
+ * blank window when the person opens it or when it is a visible fingerprint browser (Chromium fingerprint kernel exits
+ * under `--no-startup-window`), none when an Agent starts daily Edge/Chrome (each Agent's tabs open a window of their own).
  */
-export function agentLaunchArgs({ brand, data, extension, window = false, extra = [], network, fingerprint, geo, display = 'visible' }) {
+export function agentLaunchArgs({ brand, data, extension, window = false, extra = [], network, fingerprint, geo, display = 'visible', windowBounds } = {}) {
   const isFp = brand === 'fingerprint'
   const headless = isFp && display === 'headless' && !window
-  const fpArgs = isFp ? fingerprintLaunchArgs({ fingerprint, geo, display: headless ? 'headless' : 'visible' }) : []
-  const startup = window || headless ? ['about:blank'] : ['--no-startup-window']
+  const bounds = headless ? null : normalizeWindowBounds(windowBounds)
+  const fpArgs = isFp ? fingerprintLaunchArgs({ fingerprint, geo, display: headless ? 'headless' : 'visible', windowBounds: bounds ?? undefined }) : []
+  const boundsArgs = !isFp && bounds ? [`--window-position=${bounds.left},${bounds.top}`, `--window-size=${bounds.width},${bounds.height}`] : []
+  const startsWithWindow = window || headless || (isFp && display !== 'headless')
+  const startup = startsWithWindow ? ['about:blank'] : ['--no-startup-window']
   return [`--user-data-dir=${data}`, ...(LOADS_EXTENSION.has(brand) ? [`--load-extension=${extension}`] : []),
     '--no-first-run', '--no-default-browser-check', '--disable-sync', SILENT_DEBUGGER,
     ...(brand === 'edge' ? [EDGE_NO_IMPLICIT_SIGNIN] : []),
-    ...fpArgs, ...browserNetworkArgs(network), ...extra, ...startup]
+    ...fpArgs, ...boundsArgs, ...browserNetworkArgs(network), ...extra, ...startup]
 }
 /**
  * No "linxiq started debugging this browser" bar in an Agent browser: the extension's input goes through the debugger,
@@ -165,21 +215,80 @@ async function profilePids(data) {
   return list.split(/\s+/).filter(value => /^\d+$/.test(value)).map(Number)
 }
 
-/** End the processes of a browser whose data folder is data (its --user-data-dir), and only those. */
-export async function killDataFolder(data, { platform = process.platform, exec = run, kill = process.kill.bind(process) } = {}) {
+async function windowsProfilePidList(data, exec) {
+  const out = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    windowsProfileProcesses(data) + ' | ForEach-Object { "$($_.ProcessId)`t$($_.CommandLine)" }']).catch(() => '')
+  const rows = []
+  for (const line of String(out).split(/\r?\n/)) {
+    const idx = line.indexOf('\t')
+    const pidText = (idx >= 0 ? line.slice(0, idx) : line).trim()
+    if (!/^\d+$/.test(pidText)) continue
+    rows.push({ pid: Number(pidText), commandLine: idx >= 0 ? line.slice(idx + 1) : '' })
+  }
+  return rows
+}
+
+/**
+ * Gracefully end the processes of a browser whose data folder is `data` (its `--user-data-dir`), and only those.
+ * On Windows:
+ *   1. Ask open windows to close normally (`CloseMainWindow`) and wait for profile save + exit.
+ *   2. For background processes kept alive by extensions, send graceful `taskkill /PID` (no `/F`) to the main browser process.
+ *   3. Force-kill (`Stop-Process -Force`) ONLY if processes still remain after timeout.
+ */
+export async function killDataFolder(data, {
+  platform = process.platform,
+  exec = run,
+  kill = process.kill.bind(process),
+  gracefulMs = 5000,
+  bgGraceMs = 3000,
+  pollMs = 250,
+} = {}) {
   if (platform === 'win32') {
+    let procs = await windowsProfilePidList(data, exec)
+    if (!procs.length) return { graceful: true, forced: false }
+
+    // Phase 1: close visible windows cleanly so Chromium flushes Preferences (`exit_type: "Normal"`).
+    await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      windowsProfileProcesses(data)
+      + ' | ForEach-Object { $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($p -and $p.MainWindowHandle -ne 0) { $null = $p.CloseMainWindow() } }',
+    ]).catch(() => '')
+
+    const waitUntilGone = async timeout => {
+      const deadline = Date.now() + timeout
+      while (Date.now() < deadline) {
+        await sleep(pollMs)
+        procs = await windowsProfilePidList(data, exec)
+        if (!procs.length) return true
+      }
+      procs = await windowsProfilePidList(data, exec)
+      return !procs.length
+    }
+
+    if (await waitUntilGone(gracefulMs)) return { graceful: true, forced: false }
+
+    // Phase 2: gracefully ask lingering background root browser process (MV3 extension keepalive) to exit.
+    const roots = procs.filter(p => !/\s--type=/.test(p.commandLine))
+    const targets = roots.length ? roots : procs
+    for (const { pid } of targets) {
+      await exec('taskkill.exe', ['/PID', String(pid)]).catch(() => '')
+    }
+    if (await waitUntilGone(bgGraceMs)) return { graceful: true, forced: false }
+
+    // Phase 3: force-kill ONLY after graceful timeout elapsed.
     await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
       windowsProfileProcesses(data) + ' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }']).catch(() => '')
-    return
+    return { graceful: false, forced: true }
   }
   const pids = await posixProfilePids(data, exec)
   for (const pid of pids) { try { kill(pid, 'SIGTERM') } catch { /* gone already */ } }
-  if (!pids.length) return
-  await sleep(3000)
+  if (!pids.length) return { graceful: true, forced: false }
+  await sleep(Math.min(3000, gracefulMs))
   const remaining = await posixProfilePids(data, exec)
+  let forced = false
   for (const pid of pids) {
-    if (remaining.includes(pid)) { try { kill(pid, 'SIGKILL') } catch { /* ended */ } }
+    if (remaining.includes(pid)) { forced = true; try { kill(pid, 'SIGKILL') } catch { /* ended */ } }
   }
+  return { graceful: !forced, forced }
 }
 
 export class AgentBrowsers {
@@ -191,18 +300,43 @@ export class AgentBrowsers {
    *   install: the extensions page flow (installExtension with this computer's desktop driver), for Chrome.
    */
   constructor({ home, token, port = () => undefined, connected, waitFor, install, launch = launchBrowser, installed = browserInstalled,
-    source = extensionSource, setup = enableDeveloperMode, now = Date.now, log = () => {}, kill = killDataFolder,
+    source = extensionSource, setup = enableDeveloperMode, now = Date.now, log = () => {}, kill = killDataFolder, gracefulClose = null,
     privateProfile = () => false, probeProxy = async () => { throw new Error('无法检测代理') },
     createRelay = async () => { throw new Error('无法启动本机 SOCKS5 转接') }, proxyGateway = null }) {
-    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log, kill, privateProfile, probeProxy, createRelay, proxyGateway })
+    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log, kill, gracefulClose, privateProfile, probeProxy, createRelay, proxyGateway })
     this.file = agentBrowsersFile(home)
     this.opening = new Map()
     this.debugOpening = new Map()
     this.reviving = new Map()
+    this.restoring = new Map()
     this.networkChanges = new Set()
     this.exits = new Map()
     this.relays = new Map()
     this.lastUsed = new Map()
+  }
+
+  /** Persist last known window bounds (`{ left, top, width, height, state }`) for an Agent browser. */
+  saveWindowBounds(which, bounds) {
+    const clean = normalizeWindowBounds(bounds)
+    if (!clean) return null
+    const profile = this.find(which)
+    if (!profile) return null
+    const cur = profile.windowBounds
+    if (cur && cur.left === clean.left && cur.top === clean.top && cur.width === clean.width && cur.height === clean.height && cur.state === clean.state) {
+      return cur
+    }
+    this.write(this.read().map(item => item.id === profile.id ? { ...item, windowBounds: clean } : item))
+    return clean
+  }
+
+  /** Ask extension to capture window bounds & close windows cleanly before OS-level graceful stop. */
+  async closeGracefully(profile) {
+    if (this.connected(profile.browser) && typeof this.gracefulClose === 'function') {
+      const res = await this.gracefulClose(profile.browser).catch(() => null)
+      if (res?.bounds) this.saveWindowBounds(profile.id, res.bounds)
+      for (let i = 0; i < 20 && this.connected(profile.browser); i++) await sleep(100)
+    }
+    await this.kill(agentDataFolder(this.home, profile.id))
   }
 
   read() {
@@ -229,7 +363,7 @@ export class AgentBrowsers {
   }
 
   /** A new Agent browser (not started): Edge/Chrome by default for daily use; or brand 'fingerprint' for isolated fingerprint kernel. */
-  create({ name, brand, network, display, fingerprint, keepalive, idleCloseMinutes } = {}) {
+  create({ name, brand, network, display, fingerprint, geo, keepalive, idleCloseMinutes } = {}) {
     const clean = agentName(name)
     const profiles = this.read()
     if (profiles.length >= MAX) throw Object.assign(new Error(`This computer already has ${MAX} Agent browsers; the person can remove some there: ${whereTo('浏览器管理', 'browsers agent remove <名称>')}`), { code: 'LIMIT_REACHED' })
@@ -240,13 +374,9 @@ export class AgentBrowsers {
     const checkedNetwork = network !== undefined ? checkBrowserNetwork(network) : undefined
     const chosenDisplay = display === 'headless' ? 'headless' : undefined
     const chosenFp = chosen === 'fingerprint' ? checkFingerprintConfig(fingerprint ?? defaultFingerprintConfig()) : undefined
+    const checkedGeo = normalizeGeo(geo)
     const checkedIdle = Number.isFinite(idleCloseMinutes) && idleCloseMinutes > 0 ? Math.min(Math.round(idleCloseMinutes), 1440) : undefined
-    const checkedKeepalive = keepalive && typeof keepalive === 'object' ? {
-      enabled: keepalive.enabled === true,
-      ...(typeof keepalive.url === 'string' && /^https?:\/\//i.test(keepalive.url) ? { url: keepalive.url.slice(0, 500) } : {}),
-      minIntervalSec: Math.max(60, Math.min(Number(keepalive.minIntervalSec) || 600, 86400)),
-      maxIntervalSec: Math.max(120, Math.min(Number(keepalive.maxIntervalSec) || 1200, 86400)),
-    } : undefined
+    const checkedKeepalive = normalizeKeepaliveConfig(keepalive)
     let id
     do id = `agent-${randomBytes(3).toString('hex')}`; while (profiles.some(item => item.id === id))
     const profile = {
@@ -254,6 +384,7 @@ export class AgentBrowsers {
       ...(checkedNetwork ? { network: checkedNetwork } : {}),
       ...(chosenDisplay ? { display: chosenDisplay } : {}),
       ...(chosenFp ? { fingerprint: chosenFp } : {}),
+      ...(checkedGeo ? { geo: checkedGeo } : {}),
       ...(checkedIdle ? { idleCloseMinutes: checkedIdle } : {}),
       ...(checkedKeepalive ? { keepalive: checkedKeepalive } : {}),
     }
@@ -284,7 +415,7 @@ export class AgentBrowsers {
     if (debugging) return debugging.then(() => this.open(which, { window }))
     if (profile.running) {
       // The person asks to see it: a new window in the running browser (it takes the arguments of a second start).
-      if (window) this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data: agentDataFolder(this.home, profile.id), extension: extensionFolder(this.home, profile.browser), window }))
+      if (window) this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data: agentDataFolder(this.home, profile.id), extension: extensionFolder(this.home, profile.browser), window, windowBounds: profile.windowBounds }))
       return Promise.resolve({ opened: false, connected: true, browser: profile.browser })
     }
     let pending = this.opening.get(profile.id)
@@ -342,7 +473,11 @@ export class AgentBrowsers {
 
   async launchProfile(profile, window, network, extra = []) {
     const extension = this.prepare(profile), data = agentDataFolder(this.home, profile.id)
-    const launchOpts = { brand: profile.brand, data, extension, window, network, extra, fingerprint: profile.fingerprint, geo: network?.geo, display: profile.display }
+    const effectiveGeo = network?.geo ?? profile.geo
+    const launchOpts = {
+      brand: profile.brand, data, extension, window, network, extra,
+      fingerprint: profile.fingerprint, geo: effectiveGeo, display: profile.display, windowBounds: profile.windowBounds,
+    }
     const args = agentLaunchArgs(launchOpts)
     if (!LOADS_EXTENSION.has(profile.brand) && !samePath(extensionIn(join(data, 'Default')).path, extension)) {
       // Chrome, the first time: the extension through its extensions page (the person's desktop, about half a minute).
@@ -359,10 +494,11 @@ export class AgentBrowsers {
       this.log(`browsers: Agent browser ${profile.name}: setting it up (developer mode)`)
       await this.setup({ data, start: devExtra => this.launch(profile.brand, agentLaunchArgs({ ...launchOpts, window: true, extra: devExtra })) })
     }
+    const startsWithWindow = window || (profile.brand === 'fingerprint' && profile.display !== 'headless')
     this.launch(profile.brand, args)
     this.log(`browsers: Agent browser ${profile.name} started (${profile.brand}${profile.display === 'headless' && !window ? ', headless' : ''})`)
-    let connected = await this.waitFor(profile.browser, window ? 30_000 : 12_000)
-    if (!connected && !window && profile.display !== 'headless') {
+    let connected = await this.waitFor(profile.browser, startsWithWindow ? 30_000 : 12_000)
+    if (!connected && !startsWithWindow && profile.display !== 'headless') {
       // Without a window some Edge profiles end again at once (Windows 11, Edge 158, 2026-12-17): with a blank one it stays.
       this.log(`browsers: Agent browser ${profile.name} did not stay without a window: started with one`)
       this.launch(profile.brand, agentLaunchArgs({ ...launchOpts, window: true }))
@@ -408,7 +544,7 @@ export class AgentBrowsers {
       await beforeRestart?.()
       signal?.throwIfAborted()
       if (this.privateProfile(profile.id)) throw new Error('这个浏览器包含受保护的登录或代填状态，不能开启调试')
-      await this.kill(data)
+      await this.closeGracefully(profile)
       for (let i = 0; i < 40 && this.connected(profile.browser); i++) await sleep(250)
       if (this.connected(profile.browser)) throw new Error('这个 Agent 浏览器尚未退出，无法开启本机调试')
       await sleep(500)
@@ -442,11 +578,17 @@ export class AgentBrowsers {
     const network = checkBrowserNetwork(profile.network)
     if (network.mode === 'pool') {
       if (!this.proxyGateway) throw Object.assign(new Error('本机代理池网关未启用，请先配置代理池'), { code: 'PROXY_GATEWAY_UNAVAILABLE' })
+      // Exclude nodes already pinned by OTHER profiles so every pinned profile gets its own dedicated fixed IP
+      const excludeNodeIds = !network.nodeId
+        ? this.read().filter(p => p.id !== profile.id && p.network?.mode === 'pool' && p.network?.nodeId).map(p => p.network.nodeId)
+        : []
       const lease = await this.proxyGateway.lease({
         ownerId: `browser:${profile.id}`,
         country: network.country,
         bucket: network.bucket,
         nodeId: network.nodeId,
+        pinNode: Boolean(network.pinNode),
+        excludeNodeIds,
         preferResidential: network.preferResidential,
         preferIpv4: network.preferIpv4,
       })
@@ -454,15 +596,104 @@ export class AgentBrowsers {
         await this.proxyGateway.release(lease.leaseId).catch(() => {})
         throw Object.assign(new Error(`代理出口地区（${lease.country}）与设定地区（${network.country}）不一致，已阻止启动`), { code: 'PROXY_GEO_MISMATCH' })
       }
+      const countryCode = (lease.country || network.country || '').toUpperCase()
+      const loc = countryCode ? localeForCountry(countryCode) : null
+      // Timezone aligns with exit IP/country; language stays uniform English (`en-US`) unless explicitly overridden
+      const alignedGeo = {
+        country: countryCode || loc?.country || '',
+        timezone: profile.geo?.timezone || lease.timezone || loc?.timezone || '',
+        lang: profile.geo?.lang || 'en-US',
+        acceptLanguage: profile.geo?.acceptLanguage || 'en-US,en;q=0.9',
+      }
+      // Persist pinned nodeId & aligned geo on first pin so cold restarts keep the exact same IP & timezone
+      if (network.pinNode === true && lease.nodeId && network.nodeId !== lease.nodeId) {
+        const nextNetwork = { ...network, nodeId: lease.nodeId }
+        const nextGeo = normalizeGeo(alignedGeo)
+        this.write(this.read().map(item => item.id === profile.id
+          ? { ...item, network: nextNetwork, ...(nextGeo ? { geo: nextGeo } : {}) }
+          : item))
+      }
       this.exits.set(profile.id, {
+        ip: lease.exitIp, region: lease.country, city: lease.city, timezone: alignedGeo.timezone,
+        lang: alignedGeo.lang, acceptLanguage: alignedGeo.acceptLanguage, port: lease.port, leaseId: lease.leaseId, nodeName: lease.nodeName, nodeId: lease.nodeId,
+      })
+      return { mode: 'proxy', url: lease.http, geo: alignedGeo, leaseId: lease.leaseId }
+    }
+    if (network.mode === 'proxy') {
+      const exit = await this.probeProxy(network)
+      this.exits.set(profile.id, exit)
+      const loc = exit?.country ? localeForCountry(exit.country) : null
+      const alignedGeo = normalizeGeo({
+        country: profile.geo?.country || exit?.country,
+        timezone: profile.geo?.timezone || loc?.timezone,
+        lang: profile.geo?.lang || 'en-US',
+        acceptLanguage: profile.geo?.acceptLanguage || 'en-US,en;q=0.9',
+      })
+      return alignedGeo ? { ...network, geo: alignedGeo } : network
+    }
+    this.exits.delete(profile.id)
+    return profile.geo ? { ...network, geo: profile.geo } : network
+  }
+
+  /**
+   * Restore a persisted pool-backed Mihomo lease (exact `port` and `nodeId`) when an already-running
+   * Agent browser reconnects after linxiq restarts or crashes, so the browser regains internet without restarting.
+   */
+  async restoreNetwork(which) {
+    const profile = this.find(which)
+    if (!profile || profile.network?.mode !== 'pool' || !this.proxyGateway) return null
+    if (this.opening.has(profile.id) || this.networkChanges.has(profile.id)) return null
+    const ownerId = `browser:${profile.id}`
+    const alreadyActive = this.proxyGateway.status().leases.some(l => l.ownerId === ownerId)
+    if (alreadyActive) return null
+    if (this.restoring.has(profile.id)) return this.restoring.get(profile.id)
+
+    const saved = typeof this.proxyGateway.savedLease === 'function' ? this.proxyGateway.savedLease(ownerId) : null
+    if (!saved) return null
+
+    const job = (async () => {
+      const network = checkBrowserNetwork(profile.network)
+      let lease
+      try {
+        lease = await this.proxyGateway.lease({
+          ownerId,
+          nodeId: saved.nodeId,
+          port: saved.port,
+          strictPort: true,
+          pinNode: Boolean(network.pinNode),
+          country: network.country,
+          bucket: network.bucket,
+          preferResidential: network.preferResidential,
+          preferIpv4: network.preferIpv4,
+        })
+      } catch (err) {
+        if (err?.code !== 'PROXY_NODE_NOT_FOUND' || network.pinNode === true) {
+          if (network.pinNode === true && err?.code === 'PROXY_NODE_NOT_FOUND') {
+            throw Object.assign(new Error(`固定节点 ${saved.nodeId} 已不存在，为防止切换 IP 已拒绝自动漂移`), { code: 'PROXY_PINNED_NODE_UNAVAILABLE' })
+          }
+          throw err
+        }
+        lease = await this.proxyGateway.lease({
+          ownerId,
+          port: saved.port,
+          strictPort: true,
+          country: network.country,
+          bucket: network.bucket,
+          preferResidential: network.preferResidential,
+          preferIpv4: network.preferIpv4,
+        })
+      }
+      const exit = {
         ip: lease.exitIp, region: lease.country, city: lease.city, timezone: lease.timezone,
         lang: lease.lang, port: lease.port, leaseId: lease.leaseId, nodeName: lease.nodeName,
-      })
-      return { mode: 'proxy', url: lease.http, geo: { timezone: lease.timezone, lang: lease.lang, country: lease.country }, leaseId: lease.leaseId }
-    }
-    if (network.mode === 'proxy') this.exits.set(profile.id, await this.probeProxy(network))
-    else this.exits.delete(profile.id)
-    return network
+      }
+      this.exits.set(profile.id, exit)
+      this.log(`browsers: Agent browser ${profile.name} restored proxy lease on port ${lease.port} (${lease.nodeName})`)
+      return lease
+    })().finally(() => this.restoring.delete(profile.id))
+
+    this.restoring.set(profile.id, job)
+    return job
   }
 
   /** Hot-swap an active pool-backed Agent browser's exit IP WITHOUT restarting the browser. */
@@ -471,8 +702,20 @@ export class AgentBrowsers {
     if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
     if (!this.proxyGateway) throw Object.assign(new Error('本机代理池网关未启用'), { code: 'PROXY_GATEWAY_UNAVAILABLE' })
     const lease = await this.proxyGateway.rebind(`browser:${profile.id}`, { nodeId, sameCountry })
-    const exit = { ip: lease.exitIp, region: lease.country, city: lease.city, timezone: lease.timezone, lang: lease.lang, port: lease.port, leaseId: lease.leaseId, nodeName: lease.nodeName }
+    const exit = { ip: lease.exitIp, region: lease.country, city: lease.city, timezone: lease.timezone, lang: lease.lang, acceptLanguage: lease.acceptLanguage, port: lease.port, leaseId: lease.leaseId, nodeName: lease.nodeName, nodeId: lease.nodeId }
     this.exits.set(profile.id, exit)
+    if (profile.network?.mode === 'pool' && (profile.network.pinNode === true || profile.network.nodeId)) {
+      const nextNetwork = { ...profile.network, nodeId: lease.nodeId }
+      const nextGeo = normalizeGeo({
+        country: lease.country,
+        timezone: lease.timezone,
+        lang: profile.geo?.lang || 'en-US',
+        acceptLanguage: profile.geo?.acceptLanguage || 'en-US,en;q=0.9',
+      })
+      this.write(this.read().map(item => item.id === profile.id
+        ? { ...item, network: nextNetwork, ...(nextGeo ? { geo: nextGeo } : {}) }
+        : item))
+    }
     this.log(`browsers: Agent browser ${profile.name} hot-swapped IP to ${lease.exitIp} (${lease.country})`)
     return { browser: profile.browser, title: profile.title, exit, restarted: false }
   }
@@ -481,7 +724,7 @@ export class AgentBrowsers {
   async stop(which) {
     const profile = this.find(which)
     if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
-    await this.kill(agentDataFolder(this.home, profile.id))
+    await this.closeGracefully(profile)
     for (let i = 0; i < 30 && this.connected(profile.browser); i++) await sleep(100)
     this.releaseRelay(profile.id)
     await this.proxyGateway?.release(`browser:${profile.id}`).catch(() => {})
@@ -496,16 +739,11 @@ export class AgentBrowsers {
     if (profile) this.lastUsed.set(profile.id, this.now())
   }
 
-  /** Update persistent keepalive settings (e.g., randomized refresh for cloud-agent web apps). */
+  /** Update persistent keepalive settings (e.g., randomized refresh & anti-sleep interaction for cloud-agent web apps). */
   setKeepalive(which, input) {
     const profile = this.find(which)
     if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
-    const keepalive = input && input.enabled === true ? {
-      enabled: true,
-      ...(typeof input.url === 'string' && /^https?:\/\//i.test(input.url) ? { url: input.url.slice(0, 500) } : (profile.keepalive?.url ? { url: profile.keepalive.url } : {})),
-      minIntervalSec: Math.max(60, Math.min(Number(input.minIntervalSec) || profile.keepalive?.minIntervalSec || 600, 86400)),
-      maxIntervalSec: Math.max(120, Math.min(Number(input.maxIntervalSec) || profile.keepalive?.maxIntervalSec || 1200, 86400)),
-    } : undefined
+    const keepalive = input && input.enabled === true ? normalizeKeepaliveConfig(input, profile.keepalive) : undefined
     this.write(this.read().map(item => {
       if (item.id !== profile.id) return item
       const { keepalive: _old, ...rest } = item
@@ -563,12 +801,12 @@ export class AgentBrowsers {
       this.write(this.read().map(item => item.id === profile.id ? { ...item, network } : item))
       if (exit) this.exits.set(profile.id, exit); else this.exits.delete(profile.id)
       if (profile.running) {
-        await this.kill(agentDataFolder(this.home, profile.id))
+        await this.closeGracefully(profile)
         for (let i = 0; i < 40 && this.connected(profile.browser); i++) await sleep(100)
         if (this.connected(profile.browser)) throw new Error('浏览器尚未退出，请关闭后重新打开')
         this.releaseRelay(profile.id)
         await this.proxyGateway?.release(`browser:${profile.id}`).catch(() => {})
-        await this.start({ ...profile, network }, profile.display !== 'headless')
+        await this.start({ ...this.find(profile.id), network }, profile.display !== 'headless')
       }
       return { network, exit: this.exits.get(profile.id) ?? exit, restarted: profile.running }
     } finally {

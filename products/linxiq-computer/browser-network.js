@@ -16,6 +16,7 @@ export function checkBrowserNetwork(input = {}) {
       ...(country ? { country } : {}),
       ...(bucket ? { bucket } : {}),
       ...(nodeId ? { nodeId } : {}),
+      ...(input.pinNode === true ? { pinNode: true } : {}),
       preferResidential: input.preferResidential !== false,
       preferIpv4: input.preferIpv4 !== false,
       sticky: input.sticky !== false,
