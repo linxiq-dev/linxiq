@@ -244,9 +244,15 @@ DSH 的助手用 `say` 点名这台电脑时（用户 2026-11-21 定：投影仪
 
 ### Linux 无桌面部署
 
-一条命令：`curl -fsSL <站点>/install/host.sh | sudo sh`（[agent-cli/host.sh](agent-cli/host.sh)，随 Agent 包发布，Remote 换成自己的地址后提供）。它在 `/opt/linxiq` 装灵栖自带的 Node.js 22（官方站点或国内镜像，按脚本里写死的 SHA-256 核对）和站点发布的运行时（同 Agent 包，按站点给的 SHA-256 核对），建无登录权限的 `linxiq` 系统用户（状态在 `/var/lib/linxiq`），装 systemd 服务 `linxiq`（同 [linux/linxiq.service](linux/linxiq.service)）和管理命令 `linxiq-host`（以 `linxiq` 用户运行 CLI）。还没加入账号时运行 `login --auth url` 显示确认码，本人在已登录的客户端批准后才启动服务。再运行一次就是升级；`sh -s -- --name <名称>` 指定设备名，`--uninstall [--purge]` 移除。发布本机服务：`sudo linxiq-host service publish <名称> --url http://127.0.0.1:<端口>`；账号里的 Agent 也能用 `link_services` 在这台服务器上发布（只限本机回环地址）。2026-12-10 在 gcp-tw（Ubuntu 24.04 x64）实测：安装、批准加入、命令行和 Agent 发布、浏览器免登录打开都通过。
+在自己电脑的灵栖里点 设备 → ＋（添加电脑），复制那条命令到那台电脑上运行：`curl -fsSL <站点>/install/host.sh | sh -s -- --code <接入码>`（[agent-cli/host.sh](agent-cli/host.sh)，随 Agent 包发布，Remote 换成自己的地址后提供）。接入码十分钟内有效、只能用一次，里面写着这台电脑的两个方向：别的电脑能不能连它，它上面的 Agent 能不能操作别的电脑（以后在网页的设备页改）。不带接入码也能装：运行 `login --auth url` 显示确认码，本人在已登录的客户端批准。
 
-从自己的电脑用现有 SSH 运维通道转发 **同一个**本机管理端口，例如 `ssh -N -L 127.0.0.1:17783:127.0.0.1:17783 <server>`。在服务器上执行 `sudo linxiq-host manage --url` 并自己在浏览器打开一次。这个地址里的启动凭据只供本机管理，不可发送到公开渠道。
+它以**运行命令的那个人**的身份装，不另建系统用户：程序在 `~/.linxiq/app`（灵栖自带的 Node.js 22 按脚本里写死的 SHA-256 核对，运行时按站点给的核对），状态在 `~/.local/share/linxiq`，命令是 `~/.local/bin/linxiq`。有 systemd 又能 sudo 的装成系统服务（`User=` 写本人）；只有 systemd 的装成用户服务；都没有就在后台运行。程序文件夹归本人，灵栖自己升级自己。`--name <名称>` 指定设备名，`--uninstall [--purge]` 移除。
+
+以前装在 `/opt/linxiq`、以 `linxiq` 用户运行的服务器：本人再运行一次这条命令就搬到自己名下，设备身份、名称和开关都保留，旧的先备份，启动不了会退回去。旧的定时升级只换程序，不搬家。
+
+发布本机服务：`linxiq service publish <名称> --url http://127.0.0.1:<端口>`；账号里的 Agent 也能用 `link_services` 在这台服务器上发布（只限本机回环地址）。
+
+从自己的电脑用现有 SSH 运维通道转发 **同一个**本机管理端口，例如 `ssh -N -L 127.0.0.1:17783:127.0.0.1:17783 <server>`。在服务器上执行 `linxiq manage --url` 并自己在浏览器打开一次。这个地址里的启动凭据只供本机管理，不可发送到公开渠道。
 
 ## Windows installer
 
