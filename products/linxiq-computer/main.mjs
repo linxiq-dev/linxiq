@@ -415,6 +415,13 @@ async function login() {
   // Not the bare computer name: a DSH Host on the same computer is usually listed under it already.
   const name = option('--name') || previous.name || defaultName()
   const mode = option('--auth') ?? (option('--email') ? 'url' : undefined)
+  if (option('--code')) {
+    try {
+      const joined = await joinWithCode(previous, server, name, option('--code'))
+      console.log(`已加入灵栖账号 ${joined.account}，设备名称为「${joined.name}」。`)
+    } catch (error) { console.error(`没有加入：${error.message}`); process.exitCode = 1 }
+    return
+  }
   if (mode && !['url', 'password'].includes(mode)) fail('登录方式仅支持 --auth url 或 --auth password')
   if (mode === 'url' || (!mode && process.platform === 'linux' && !option('--account') && !process.env.LINXIQ_PASSWORD)) {
     try {
@@ -436,6 +443,37 @@ async function login() {
     }
     console.log(`已登录 ${result.server}（${result.account}），设备名称为「${result.name}」。`)
   } catch (error) { console.error(`登录失败：${error.message}`); process.exitCode = 1 }
+}
+
+/**
+ * Joins the account with a code made on one of the person's signed-in computers (添加电脑; the Server's join-codes.ts): nothing
+ * to confirm here. What this computer may was chosen with the code: whether the others connect to it (reach: then with a
+ * terminal and files), and whether the Agents on it operate them (control).
+ */
+async function joinWithCode(previous, server, name, code) {
+  if (previous.server) throw new Error('这台电脑已经登录了，请先退出（linxiq logout）')
+  const endpoint = new URL(server)
+  if (endpoint.pathname !== '/' || endpoint.search || (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && LOOPBACK.includes(endpoint.hostname)))) throw new Error('请输入有效的灵栖服务器地址')
+  if (!/^[a-z0-9]{5}(?:-[a-z0-9]{5}){4}$/i.test(code)) throw new Error('加入码不完整，请重新复制整条命令')
+  const settings = { ...previous, version: 1, server: endpoint.origin, name: name.trim(), machineId: previous.machineId ?? randomUUID(), connectors: { computer: { exec: false, files: false } } }
+  if (!settings.name || settings.name.length > 80) throw new Error('设备名称应为 1–80 个字符')
+  const own = identities(settings)
+  let host = await own.loadOrCreate(settings.name)
+  const ask = async () => {
+    const device = { deviceId: host.deviceId, identityKey: host.publicKey, name: host.name, role: 'host', platform: process.platform, clientVersion: VERSION }
+    const response = await fetch(new URL('/api/v1/auth/join', endpoint), { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(35_000), headers: { 'content-type': 'application/json' }, body: JSON.stringify({ v: 1, code, device }) })
+    return { status: response.status, data: await response.json().catch(() => ({})) }
+  }
+  let { status, data } = await ask()
+  // The code is spent only when it is taken: a removed identity is told before that.
+  if (data?.error?.code === 'DEVICE_REVOKED') { host = await own.reset(settings.name); ({ status, data } = await ask()) }
+  if (status !== 200) throw new Error({ JOIN_CODE_INVALID: '加入码已过期或用过了。在灵栖设备窗口的「添加电脑」里重新复制一条命令', RATE_LIMITED: '试得太频繁，过一分钟再来',
+    METHOD_NOT_FOUND: '这个灵栖服务器还不支持加入码，去掉 --code 再运行，用确认码加入' }[data?.error?.code] ?? `服务器没有同意（${data?.error?.code ?? status}）`)
+  const { accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt } = data.tokens
+  await new ServerCredentialStore(own.directory).save({ serverUrl: endpoint.origin, deviceId: host.deviceId, authorizationMethod: 'account', account: data.account, accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt })
+  const next = { ...settings, account: data.account, connectors: { computer: { exec: data.reach === true, files: data.reach === true } }, access: { reach: data.reach === true, control: data.control === true } }
+  writeSettings(next)
+  return next
 }
 
 async function loginHostInBrowser(previous, server, name, announce = ({ code, verificationUrl, emailed, email: to }) => {
@@ -3655,7 +3693,7 @@ function launchAgentMcp() {
 
 const USAGE = `linxiq — 灵栖
 
-  login | logout | join                 登录、退出、加入账号（本机设备）
+  login [--code <加入码>] | logout | join   登录、退出、加入账号（本机设备）；加入码在灵栖设备窗口的「添加电脑」里
   status | start | daemon | drivers     运行状态、启动、后台运行、桌面驱动
   plugin ui | status                     在灵栖主窗口中管理本机插件和它们的设置
   plugin install <文件或目录> | installCatalog <id> | enable <id> | disable <id> | rollback <id> | remove <id>
