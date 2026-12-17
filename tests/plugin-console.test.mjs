@@ -23,6 +23,37 @@ function page(t, invoke, options) {
 
 const actionCalls = ui => ui.calls.filter(({ action }) => !queries.includes(action))
 
+test('the settings panel can read a pending page again without repeating a change', async t => {
+  let pending = true
+  const ui = page(t, action => {
+    if (action === 'status') return { ...empty, plugins: [enabled('wechat')] }
+    if (action === 'settingsGet' || action === 'settingsSet') {
+      return { title: pending ? 'Detecting' : 'Detected', refreshPending: pending }
+    }
+  })
+  await ui.refresh()
+  await ui.act('settingsGet', { id: 'wechat' }, 1)
+  assert.equal(ui.state().settings.wechat.refreshPending, true)
+  await ui.act('settingsPoll', { id: 'other' }, 2)
+  await ui.act('settingsSet', { id: 'wechat', change: { action: 'refresh' } }, 3)
+  pending = false
+  await ui.act('settingsPoll', { id: 'wechat' }, 4)
+  assert.equal(ui.state().settings.wechat.refreshPending, undefined)
+  assert.equal(ui.state().settings.wechat.title, 'Detected')
+  await ui.act('settingsPoll', { id: 'wechat' }, 5)
+  assert.deepEqual(actionCalls(ui).map(({ action }) => action), ['settingsGet', 'settingsSet', 'settingsGet'])
+  assert.deepEqual(ui.results().map(({ ok }) => ok), [true, false, true, true, false])
+})
+
+test('a settings timeout describes the settings request', async t => {
+  const ui = page(t, action => {
+    if (action === 'settingsGet') throw pluginOwnerError('PLUGIN_TIMEOUT')
+  })
+  await ui.refresh()
+  await ui.act('settingsGet', { id: 'wechat' })
+  assert.equal(ui.state().error, '读取插件设置超时，请稍后重试。')
+})
+
 test('opening the native page and refreshing the overview do not discover local chat resources', async t => {
   const ui = page(t, action => action === 'status' ? { ...empty, plugins: [enabled('wechat')] } : undefined)
   await ui.refresh()

@@ -266,6 +266,23 @@ test('resource discovery can take longer than the stdio initialization timeout',
   assert.deepEqual(states, ['starting', 'ready'])
 })
 
+test('plugin settings reads and changes have the resource discovery budget', async t => {
+  const { root, store, run } = temporary(t)
+  const slow = fixtureNode.replace("  if (method === 'plugins/resources') send(", `  if (method === 'plugins/settings.get' || method === 'plugins/settings.set') {
+    await new Promise(resolve => setTimeout(resolve, 1_500))
+    send({ id, result: { title:'Settings', method } })
+  }
+  if (method === 'plugins/resources') send(`)
+  const source = makePackage(join(root, 'package'), { ...manifest, settings: true }, slow)
+  signPlugin(source, 'fake', privatePem)
+  store.install(source)
+  const states = []
+  const runner = run({ requestTimeoutMs: 1_250, onStatus: value => states.push(value.state) })
+  assert.equal((await runner.settingsGet()).method, 'plugins/settings.get')
+  assert.equal((await runner.settingsSet({ action: 'refresh' })).method, 'plugins/settings.set')
+  assert.deepEqual(states, ['starting', 'ready'])
+})
+
 const compiler = process.platform === 'win32' && join(process.env.SystemRoot ?? 'C:/Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe')
 test('Windows launches the exact signed native executable without a shell or inherited secrets', {
   skip: !compiler || !existsSync(compiler) || !['x64', 'ia32'].includes(process.arch),

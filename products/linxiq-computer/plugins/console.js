@@ -3,19 +3,21 @@ import { pluginOwnerHint, pluginResourceDiagnostics } from './hints.js'
 
 const labels = {
   install: '安装插件', installCatalog: '安装插件', enable: '启用插件', disable: '停用插件', remove: '移除插件', rollback: '回滚插件',
-  settingsGet: '读取插件设置', settingsSet: '保存插件设置', logs: '读取运行日志',
+  settingsGet: '读取插件设置', settingsPoll: '更新实例状态', settingsSet: '保存插件设置', logs: '读取运行日志',
 }
 const messages = {
   status: '暂时无法读取状态，请检查本机灵栖服务。', catalog: '暂时无法读取插件列表，请重试。', peers: '暂时无法读取主控列表。',
   install: '安装失败，请检查路径、签名和本机受信公钥。',
   installCatalog: '未能安装插件，请检查网络和本机服务后重试。',
   settingsGet: '暂时无法读取插件设置，请确认插件已就绪后重试。',
+  settingsPoll: '暂时无法更新插件状态，请刷新后重试。',
   settingsSet: '保存插件设置失败，请重试。', logs: '暂时无法读取运行日志。',
 }
 const invalidRequest = '请求内容无效。'
 const unavailableScope = Symbol('unavailable plugin account scope')
 const changesPlugin = new Set(['enable', 'disable', 'remove', 'rollback', 'installCatalog', 'install'])
-const readOnly = new Set(['settingsGet', 'settingsSet', 'logs'])
+const settingsActions = new Set(['settingsGet', 'settingsPoll', 'settingsSet'])
+const readOnly = new Set([...settingsActions, 'logs'])
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const boundedText = (value, max) => typeof value === 'string' ? value.slice(0, max) : ''
 const id = value => typeof value === 'string' && value.length <= 256 && /^[^\s\p{C}]{1,256}$/u.test(value)
@@ -111,6 +113,7 @@ function safeSettingsPage(result) {
   }, 16).filter(section => section.title)
   return {
     title: boundedText(result.title, 128),
+    ...(result.refreshPending === true && { refreshPending: true }),
     ...(typeof result.subtitle === 'string' && result.subtitle && { subtitle: boundedText(result.subtitle, 320) }),
     ...(typeof result.notice === 'string' && result.notice && { notice: boundedText(result.notice, 240) }),
     ...(typeof result.warning === 'string' && result.warning && { warning: boundedText(result.warning, 320) }),
@@ -275,28 +278,34 @@ export function createPluginsPage({ invoke, scope = () => undefined }) {
         publish(completed(false))
         return
       }
+      if (action === 'settingsPoll' && (selectedPlugin !== params.id || data.settings[params.id]?.refreshPending !== true)) {
+        publish(completed(false))
+        return
+      }
 
       const operation = { action, title: '正在' + labels[action] + '…' }
       const isLatest = () => current(expected) && active === operation
       active = operation
       notice = error = undefined
-      if (action === 'settingsGet' || action === 'settingsSet') {
+      if (settingsActions.has(action)) {
         if (selectedPlugin !== params.id) data.settings = {}
         selectedPlugin = params.id
       }
       publish()
       let result
       try {
-        result = await run(action, action === 'settingsGet' || action === 'settingsSet'
+        result = await run(action === 'settingsPoll' ? 'settingsGet' : action, settingsActions.has(action)
           ? { ...params, context: { peers: data.peers.items, targets: data.status.targets } } : params)
         if (!isLatest()) return
-        if ((action === 'settingsGet' || action === 'settingsSet') && selectedPlugin === params.id) data.settings = { [params.id]: safeSettingsPage(result) }
+        if (settingsActions.has(action) && selectedPlugin === params.id) data.settings = { [params.id]: safeSettingsPage(result) }
         // Read for the person at this computer; one plugin's at a time.
         if (action === 'logs') data.logs = { [params.id]: boundedText(result.text, 65_536) }
       } catch (cause) {
         if (!isLatest()) return
         active = undefined
-        error = pluginOwnerHint(cause?.code) ?? messages[action] ?? ('未能' + labels[action] + '。请核对本机设置后重试。')
+        error = settingsActions.has(action) && cause?.code === 'PLUGIN_TIMEOUT'
+          ? labels[action] + '超时，请稍后重试。'
+          : pluginOwnerHint(cause?.code) ?? messages[action] ?? ('未能' + labels[action] + '。请核对本机设置后重试。')
         publish(completed(false))
         if (changesPlugin.has(action)) await refreshPage({ force:true })
         return
@@ -306,7 +315,7 @@ export function createPluginsPage({ invoke, scope = () => undefined }) {
       active = undefined
       if (!readOnly.has(action)) notice = (action === 'installCatalog' || action === 'install') && result.kept === true ? '已更新插件，原来的设置和授权都保留。' : '已' + labels[action] + '。'
       publish(completed(true, item))
-      if (action !== 'settingsGet' && action !== 'logs') await refreshPage({ full: true, force: true })
+      if (action === 'settingsSet' || !readOnly.has(action)) await refreshPage({ full: true, force: true })
     }
 
     publish()
