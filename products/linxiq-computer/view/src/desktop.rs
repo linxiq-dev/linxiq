@@ -1474,10 +1474,11 @@ fn by_presence(left: &Value, right: &Value) -> std::cmp::Ordering {
 fn has_desktop(peer: &Value) -> bool {
     peer["desktop"].as_bool().unwrap_or(peer["platform"] != "linux")
 }
-/// A terminal there: on the account's own computers, and where the share or the assistance gives one.
+/// A terminal there: on the account's own computers, where the share gives one, and on a computer one helps: the person
+/// there allows it when it is opened, if the code did not.
 fn has_terminal(peer: &Value) -> bool {
     let given = |by: &str| peer[by].is_null() || peer[by]["permissions"]["commands"] == true;
-    given("assist") && given("organizationShare")
+    (given("assist") || peer["assist"]["permissions"]["mode"] == "control") && given("organizationShare")
 }
 fn can_control(peer: &Value) -> bool {
     if peer["assist"].is_object() {
@@ -1757,7 +1758,9 @@ mod theme_tests {
             (json!({ "platform": "linux" }), false, true),
             (json!({ "platform": "linux", "desktop": true }), true, true),
             (json!({ "platform": "darwin", "desktop": false }), false, true),
-            (json!({ "platform": "win32", "assist": given(false) }), true, false),
+            // Asked for when it is opened; where one may only look there is nothing to ask for.
+            (json!({ "platform": "win32", "assist": given(false) }), true, true),
+            (json!({ "platform": "win32", "assist": { "permissions": { "mode": "view", "commands": false } } }), true, false),
             (json!({ "platform": "win32", "assist": given(true) }), true, true),
             (json!({ "platform": "linux", "organizationShare": given(false) }), false, false),
         ] {

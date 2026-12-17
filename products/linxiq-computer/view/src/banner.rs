@@ -3,8 +3,9 @@
 //! show and closes its stdin when there is not.
 //!
 //!   stdin   { "type": "state", "request"?: { "id", "controller", "permissions", "source", "expiresAt" },
-//!             "sessions": [{ "grantId", "controller", "permissions", "endsAt" }] }
-//!   stdout  { "type": "ready" } · { "type": "decide", "requestId", "allow" } · { "type": "end", "grantId"? }
+//!             "sessions": [{ "grantId", "controller", "permissions", "endsAt", "helpers"? }],
+//!             "ask"?: { "id", "title", "detail", "note"? } }   what those who assist want more; note: only to be read
+//!   stdout  { "type": "ready" } · { "type": "decide", "requestId", "allow" } · { "type": "allow", "id", "allow" } · { "type": "end", "grantId"? }
 use crate::assist::{ends, who};
 use crate::gfx::{self, Blank, Gfx};
 use crate::manage::{line, now_ms, rights, text};
@@ -54,8 +55,9 @@ impl Banner {
             return;
         }
         let asked = message["request"]["id"].as_str().map(str::to_owned);
-        let new_request = asked.is_some() && asked != self.state["request"]["id"].as_str().map(str::to_owned);
-        if asked.is_none() || asked != self.answered {
+        let wanted = message["ask"]["id"].as_str();
+        let new_request = asked.is_some() && asked != self.state["request"]["id"].as_str().map(str::to_owned) || wanted.is_some() && wanted != self.state["ask"]["id"].as_str();
+        if self.answered.is_some() && self.answered != asked && self.answered.as_deref() != wanted {
             self.answered = None;
         }
         let verifying = self.verification.update(&message["verification"]);
@@ -74,7 +76,8 @@ impl Banner {
     fn height(&self) -> f64 {
         let sessions = self.state["sessions"].as_array().map_or(0, Vec::len) as f64;
         let request = if self.state["request"].is_object() { 132.0 } else { 0.0 };
-        (request + if sessions > 0.0 { 46.0 + sessions * 50.0 + if sessions > 1.0 { 34.0 } else { 0.0 } } else { 0.0 }).max(90.0)
+        let ask = if self.state["ask"].is_object() { 150.0 } else { 0.0 };
+        (request + ask + if sessions > 0.0 { 46.0 + sessions * 50.0 + if sessions > 1.0 { 34.0 } else { 0.0 } } else { 0.0 }).max(90.0)
             + 16.0 + if self.verification.visible() { 126.0 } else { 0.0 }
     }
 
@@ -97,7 +100,7 @@ impl Banner {
                     if request["source"] == "invite" { "一次性协助码" } else { "设备码和临时密码" })).weak().size(12.0));
                 ui.add_space(4.0);
                 line(ui, 36.0, |ui| {
-                    if panel::device_action(ui, Icon::Connect, "允许", ActionTone::Primary, open).clicked() {
+                    if panel::device_action(ui, Icon::Check, "允许", ActionTone::Primary, open).clicked() {
                         self.answered = Some(id.clone());
                         emit(json!({ "type": "decide", "requestId": id, "allow": true }));
                     }
@@ -110,9 +113,27 @@ impl Banner {
                 });
                 self.wake_at = Some(Instant::now() + Duration::from_millis(500));
             }
+            let ask = &state["ask"];
+            if ask.is_object() {
+                let id = text(ask, "id").to_owned();
+                let note = ask["note"] == true;
+                let open = self.answered.as_deref() != Some(id.as_str()) || note;
+                ui.add(egui::Label::new(RichText::new(text(ask, "title")).color(colors.ink).size(14.0).strong()).wrap());
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new(text(ask, "detail")).weak().size(12.0)).wrap());
+                ui.add_space(6.0);
+                line(ui, 36.0, |ui| {
+                    let mut say = |allow: bool| { self.answered = Some(id.clone()); emit(json!({ "type": "allow", "id": id, "allow": allow })); };
+                    if note { if panel::device_action(ui, Icon::Check, "知道了", ActionTone::Secondary, true).clicked() { say(false) } }
+                    else {
+                        if panel::device_action(ui, Icon::Check, "允许", ActionTone::Primary, open).clicked() { say(true) }
+                        if panel::device_action(ui, Icon::Close, "不允许", ActionTone::Secondary, open).clicked() { say(false) }
+                    }
+                });
+            }
             let sessions = state["sessions"].as_array().cloned().unwrap_or_default();
             if !sessions.is_empty() {
-                if request.is_object() {
+                if request.is_object() || ask.is_object() {
                     ui.add_space(6.0);
                     ui.separator();
                 }
@@ -126,7 +147,7 @@ impl Banner {
                         let width = (ui.available_width() - 96.0).max(80.0);
                         ui.allocate_ui_with_layout(egui::vec2(width, 40.0), Layout::top_down(Align::Min), |ui| {
                             ui.set_width(width);
-                            ui.add(egui::Label::new(RichText::new(who(&session["controller"])).color(colors.ink).size(13.0)).truncate());
+                            ui.add(egui::Label::new(RichText::new(session["helpers"].as_str().map_or_else(|| who(&session["controller"]), str::to_owned)).color(colors.ink).size(13.0)).truncate());
                             ui.add(egui::Label::new(RichText::new(format!("{} · {}", rights(&session["permissions"]), ends(session["endsAt"].as_u64())))
                                 .weak().size(12.0)).truncate());
                         });
@@ -259,5 +280,42 @@ mod tests {
             assert!(texts.iter().any(|text| text.contains(expected)), "{expected} missing in {texts:?}");
         }
         assert!(banner.height() > 200.0);
+    }
+
+    /// `LINXIQ_UI_PREVIEW=<folder> cargo test banner_preview -- --ignored`: how it asks.
+    #[test]
+    #[ignore = "writes images for reviewing the look; set LINXIQ_UI_PREVIEW"]
+    fn banner_preview() {
+        let Some(folder) = std::env::var_os("LINXIQ_UI_PREVIEW") else { return };
+        let session = json!({ "grantId": "g", "controller": { "name": "MacBook", "kind": "person", "guest": false }, "permissions": { "mode": "control", "files": true }, "endsAt": now_ms() + 110 * 60_000, "helpers": "王工、Claude Code" });
+        for (name, ask) in [("ask", json!({ "id": "a", "title": "王工的 AI（Claude Code）想一起操作这台电脑", "detail": "能看屏幕、动鼠标键盘、在屏幕上画。来自 MacBook-claude-code，只在这次协助里有效" })),
+            ("terminal", json!({ "id": "a", "title": "王工想打开这台电脑的终端", "detail": "能用命令改这台电脑上的东西。来自 MacBook，只在这次协助里有效" })),
+            ("note", json!({ "id": "a", "title": "这次没能加上", "detail": "请打开灵栖的“远程协助”，把“AI 操作”勾上，再把新的临时密码发给对方", "note": true })), ("working", Value::Null)] {
+            let mut banner = Banner::model();
+            banner.line(json!({ "type": "state", "sessions": [session], "ask": ask }));
+            let mut ready = false;
+            let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(WIDTH as f32, banner.height() as f32)).with_pixels_per_point(2.0).wgpu().build_ui(move |ui| {
+                if !ready { gfx::install_panel_fonts(ui.ctx()); ui.ctx().set_theme(egui::Theme::Light); panel::configure(ui.ctx()); ready = true; return; }
+                banner.draw(ui)
+            });
+            harness.run_steps(4);
+            harness.render().expect("render").save(std::path::Path::new(&folder).join(format!("banner-{name}.png"))).expect("save");
+        }
+    }
+
+    #[test]
+    fn what_an_agent_wants_more_is_asked_by_name() {
+        let mut banner = Banner::model();
+        let session = json!({ "grantId": "g", "controller": { "name": "MacBook", "kind": "person", "guest": false }, "permissions": { "mode": "control", "files": true }, "endsAt": now_ms() + 60_000, "helpers": "王工、Claude Code" });
+        let mut texts = |ask: Value| {
+            banner.line(json!({ "type": "state", "sessions": [session], "ask": ask }));
+            let mut output = egui::Context::default().run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(380.0, banner.height() as f32))), ..Default::default() }, |ui| banner.draw(ui));
+            output.textures_delta.clear();
+            output.shapes.iter().filter_map(|clipped| match &clipped.shape { egui::epaint::Shape::Text(text) => Some(text.galley.text().replace('\n', "")), _ => None }).collect::<Vec<_>>().join("|")
+        };
+        let asked = texts(json!({ "id": "a", "title": "王工的 AI（Claude Code）想一起操作这台电脑", "detail": "来自 MacBook" }));
+        for expected in ["王工的 AI（Claude Code）想一起操作这台电脑", "来自 MacBook", "不允许", "王工、Claude Code", "结束"] { assert!(asked.contains(expected), "{expected} missing in {asked}") }
+        let noted = texts(json!({ "id": "a", "title": "这次没能加上", "detail": "请打开", "note": true }));
+        assert!(noted.contains("知道了") && !noted.contains("不允许"), "{noted}");
     }
 }

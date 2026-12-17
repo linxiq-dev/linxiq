@@ -65,7 +65,7 @@ import {
 } from 'linxiq-remote'
 import { ASSIST_CAPABILITY, ORGANIZATION_SHARING_CAPABILITY } from '@local/remote-protocol'
 import * as remoteCrypto from '@local/remote-crypto'
-import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, grantedTool, peerGrant } from './peer-grant.js'
+import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, assistGuestsAre, grantedTool, peerGrant } from './peer-grant.js'
 import { createConnectors } from './connectors.js'
 import { pluginBridge, userPluginSession } from './plugins/bridge.js'
 import { pluginPeers } from './plugins/peers.js'
@@ -82,6 +82,9 @@ import { createUpdater, createAutoUpdate } from './update.js'
 import { relaunchPlan, startDetached } from './self-update.js'
 import { createCanvas, LIBRARIES } from './canvas.js'
 import { createAssets } from './canvas/assets.js'
+import { createMirrors } from './canvas/mirror.js'
+import { createAssistGuests } from './assist-guests.js'
+import { createAssistTalks } from './assist-talks.js'
 import { alike, colorsAt, libraryFile, pixels } from './canvas/around.js'
 import { compactPicture } from './images.js'
 import { createPages } from './company/pages.js'
@@ -783,6 +786,10 @@ async function start() {
     settings.canvas = { ...settings.canvas, refused, names: Object.fromEntries(refused.map(one => [one, names[one] ?? 'Agent'])) }
     writeSettings(settings)
   }
+  /** What the person here is called by those they help, and by those who help them, until they say otherwise there. */
+  const calledHere = () => settings.nickname || settings.name || defaultName()
+  // The discussions of those who help this computer, as their linxiq shows them here.
+  const mirrors = createMirrors({ pages, you: () => settings.name || defaultName() })
   const canvas = pages.available() ? createCanvas({ pages, folder: canvasFolder, before: join(home, 'notes.json'), assets: canvasAssets, log: line => console.log(line),
     locate: (op, place) => pointers.locate(op, place),
     names: async (window, name) => alike(name, (await windowRows(window, undefined, 4_000)).map(row => row.label || row.value)),
@@ -796,6 +803,7 @@ async function start() {
     picture: file => compactPicture(readFileSync(file)), deliver: tellAgent,
     libraries: name => LIBRARIES.includes(name) ? libraryFile(name) : undefined,
     refused: owner => settings.canvas?.refused?.includes(owner) === true, refuse: (owner, name) => mayDraw(owner, false, name),
+    helped: mirrors, you: calledHere, rename: name => { settings.nickname = name; writeSettings(settings) },
     pinned: how => scheduleGadgetSync(how === 'tool' ? 4_000 : 3 * 60_000),
     watch: (device, owner, frame) => watchScreen(device, owner, frame),
   }) : undefined
@@ -1573,7 +1581,9 @@ async function start() {
   const desktopRecents = createDesktopRecents(home, () => hostId, line => console.warn(line))
   const viewer = createDesktopViewer({ controller: desktopController, name: settings.name, self: () => hostId, log: line => console.log(line),
     recent: desktopRecents.get, onPresented: desktopRecents.record, localAddresses: iceAddresses })
-  const terminalWindow = createTerminalWindow({ pages, link: viewer.terminals, file: terminalPage, log: line => console.log(line) })
+  /** The discussions with those this computer helps (assist-talks.js), kept here by the canvas. */
+  const talks = canvas && createAssistTalks({ link: desktopController, helping: (grant, relay) => canvas.discussions.helping(grant, relay), busy: deviceId => Boolean(viewer.session(deviceId)), log: line => console.log(line) })
+  const terminalWindow = createTerminalWindow({ pages, link: { ...viewer.terminals, allow: (deviceId, waitMs) => talks?.ask(deviceId, { add: 'commands', person: calledHere(), waitMs }, waitMs + 15_000) }, file: terminalPage, log: line => console.log(line) })
   control.typing = () => terminalWindow.typing()
   // While an Agent's real mouse and keyboard input is under way, a terminal open here hears nothing of it.
   const deafPages = pages.deaf
@@ -1980,13 +1990,20 @@ async function start() {
   // Above the other windows while someone asks to connect or assists here (assist-banner.js).
   const assistBanner = createAssistBanner({ log: line => console.warn(line),
     decide: (requestId, allow) => assistHost.actions.decide({ requestId, allow }),
-    end: grantId => assistHost.actions.end(grantId ? { grantId } : {}),
+    end: grantId => assistHost.actions.end(grantId ? { grantId } : {}), allow: (id, yes) => guests.answer(id, yes),
     answerVerification: (id, value) => verification.answer(id, value) })
   verificationHud = assistBanner
-  const assistChanged = state => assistBanner?.show(state)
+  const showAssist = () => { const state = assistHost.status(); assistBanner.show({ ...state, ...(state.sessions ? { sessions: state.sessions.map(one => ({ ...one, helpers: guests.helpers(one) })) } : {}), asking: guests.asking() }) }
+  // Who of an assistance may do what here, and what they ask for while it goes on (assist-guests.js).
+  const guests = createAssistGuests({ file: join(home, 'assist', 'guests.json'), sessions: () => assistHost.status().sessions, widen: (grantId, add) => assistHost.actions.widen({ grantId, add }),
+    changed: () => showAssist(), ended: grantId => { canvas?.leave(grantId); mirrors.drop(grantId); talkPeers.delete(grantId) }, log: line => console.warn(line) })
+  assistGuestsAre(guests)
+  /** The connection a discussion is shown over: gone, its window here says so. */
+  const talkPeers = new Map()
+  const assistChanged = () => { guests.follow(); showAssist() }
   const assistHost = createAssistHost({ home, server: () => runtime ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')),
-    log: line => console.log(line), onChange: state => assistChanged(state) })
+    log: line => console.log(line), onChange: () => assistChanged() })
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
@@ -2150,6 +2167,7 @@ async function start() {
     if (!stopping) await companies.sync().catch(error => console.warn(`companies: ${error.message}`))
     resetToolPermissions()
     assistHost.stop()
+    talks?.stop()
     continuity = undefined
     continuityPending = undefined
     desktopLifetime.abort()
@@ -2161,6 +2179,14 @@ async function start() {
     await previous?.close()
   }
   const assistGrants = new Set()
+  /** A new assistance came in: its password is spent, the page and the screen show who assists, and who began it is known
+   *  before anybody of it does something. */
+  async function newAssist(peer) {
+    const grantId = peer?.assist?.grantId
+    if (!grantId || assistGrants.has(grantId)) return
+    assistGrants.add(grantId)
+    await Promise.race([assistHost.refresh(true).catch(() => {}), new Promise(resolve => setTimeout(resolve, 4_000))])
+  }
   /** Who is behind each connection, for the companies here (link.company). */
   const companyPeers = new Map()
   async function connectRemote() {
@@ -2169,6 +2195,7 @@ async function start() {
     const deviceHost = {
       connectionSource: 'linxiq',
       describe: async peer => {
+        await newAssist(peer)
         const grant = peerGrant(peer)
         const result = describe(settings, connectors, grant, browsers, agentBrowsers, grant ? {} : { agents: !!agentRuntime, system: systemCache, conventions: conventionsBrief(), flows: libraryBrief(flows().doc), canvas: !!canvas, vault: vaultState?.isOpen() ? { open: true } : undefined, services: services?.brief(), problems: localProblems.list() })
         if (!grant) result.connectors.push(...await plugins.describe(peer))
@@ -2176,7 +2203,7 @@ async function start() {
       },
       capabilities: () => ['device.host.v1', ORGANIZATION_SHARING_CAPABILITY, ASSIST_CAPABILITY, 'link.mcp.v1', 'link.screen.v1', 'link.status.v1', 'link.events.v1', 'link.end.v1', 'link.say.v1', 'link.operator.v1', 'link.company.v1', 'link.terminal.v1', ...(agentRuntime ? [RUNS_AGENTS] : [])],
       // A person's control ends with the connection it was taken on (the view closed or the network dropped).
-      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); terminalSenders.delete(peer.connectionId); terminals.peerClosed(peer.connectionId); companyPeers.delete(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) void assistHost.refresh(true); groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId); cards.peerClosed(peer.connectionId) },
+      onPeerClosed: peer => { peerSenders.delete(peer.connectionId); terminalSenders.delete(peer.connectionId); terminals.peerClosed(peer.connectionId); companyPeers.delete(peer.connectionId); void plugins.peerClosed(peer).catch(() => {}); if (peer.assist) { void assistHost.refresh(true); if (talkPeers.get(peer.assist.grantId) === peer.connectionId) mirrors.away(peer.assist.grantId) } groupServers.delete(peer.connectionId); connectors.screens.senderClosed(peer); connectors.screens.releaseViewer(peer.connectionId); screenHost.peerClosed(peer.connectionId); browsers.peerClosed(peer.connectionId); coordinator.connectionClosed(peer.connectionId) },
       methods: {
         'link.browserVerification': async (params, peer) => {
           ownerAllows(peer)
@@ -2455,13 +2482,14 @@ async function start() {
           const grant = peerGrant(peer)
           if (grant) {
             if (connector !== 'computer') throw new RpcError('PERMISSION_DENIED', '此连接只开放已授权的电脑工具')
-            if (message?.method === 'tools/call' && !grantedTool(message.params?.name, grant.permissions)) {
+            if (message?.method === 'tools/call' && !grantedTool(message.params?.name, grant.permissions, grant.kind)) {
               throw new RpcError('PERMISSION_DENIED', grant.kind === 'assist' ? '此工具不在本次协助的权限内' : '此工具未获组织授权')
             }
             server = groupServers.get(peer.connectionId)
             if (!server) {
               server = mcpServer({ name: 'linxiq-computer', version: VERSION, connector,
-                tools: () => connectors.toolEntries(grant),
+                // As they are now: the person here may have allowed more since.
+                tools: () => connectors.toolEntries(peerGrant(peer)),
                 call: async (name, args, options) => labelled(await connectors.call(connector, name, args, { ...options, grantId: grant.grantId, grantKind: grant.kind }), settings.name),
               })
               groupServers.set(peer.connectionId, server)
@@ -2496,7 +2524,8 @@ async function start() {
                 sent = { ...sent, params: { ...sent.params, arguments: { ...sent.params.arguments, args: { ...driverArgs, delivery_mode: 'foreground' } } } }
               }
               const reply = await control.guard(peer, connector, sent, async () => ({ message: await server(sent, { signal, caller: { ...peerOf(peer), operator: op?.key,
-                assistant: op?.assistant, task: op?.task, files: !grant && agentScopes.allows(peer.deviceId, 'files'), master: String(sent.params?._meta?.['linxiq.com/operator']?.master ?? '').slice(0, 80) } }) }), signal)
+                assistant: op?.assistant, task: op?.task, files: !grant && agentScopes.allows(peer.deviceId, 'files'),
+                ...(grant?.kind === 'assist' ? { guest: { grantId: grant.grantId, person: guests.personOf(grant.grantId), files: grant.permissions.files === true } } : {}), master: String(sent.params?._meta?.['linxiq.com/operator']?.master ?? '').slice(0, 80) } }) }), signal)
               // Where this step acted: the operator's cursor on the HUD moves there (pointer.js).
               if (op && !signal.aborted && message.params?.name === 'computer') pointers.seen(op, sent.params.arguments, reply)
               // A read of a browser window: its page is better operated with the browser tool (once per operator and window).
@@ -2831,6 +2860,26 @@ async function start() {
           }
           throw new RpcError('INVALID_ARGUMENT', 'link.canvas takes op here, news, frame or gadgets')
         },
+        /**
+         * Those who help this computer (an assistance): `{ op: 'ask', add, agent?, person?, waitMs? }` more than the code allowed,
+         * which the person here allows or not on the strip that says who assists (assist-guests.js); and, from the helper's own
+         * linxiq alone, the discussion: `{ op: 'show', … }` and `{ op: 'next', after, boot, waitMs }` (canvas/mirror.js).
+         */
+        'link.assist': async (params, peer) => {
+          ownerAllows(peer)
+          const grant = peerGrant(peer), { op, ...request } = params ?? {}
+          if (grant?.kind !== 'assist') throw new RpcError('PERMISSION_DENIED', '只有进行中的远程协助能用')
+          const { grantId } = grant, waitMs = Number(request.waitMs) || 0
+          if (op === 'ask') return guests.ask(peer, request, waitMs, peer.signal).catch(error => { throw new RpcError(error.code ?? 'FAILED', error.message) })
+          if (op !== 'show' && op !== 'next') throw new RpcError('INVALID_ARGUMENT', 'link.assist takes op ask, show or next')
+          // An Agent speaks through linxiq of its user, which says that it is an Agent.
+          if (grant.assist.controller.kind !== 'person') throw new RpcError('PERMISSION_DENIED', '讨论由对方本人的灵栖转来')
+          if (!canvas) throw new RpcError('METHOD_NOT_FOUND', '这台电脑上的灵栖没有画布')
+          talkPeers.set(grantId, peer.connectionId)
+          if (op === 'next') return mirrors.next(grantId, request, waitMs, peer.signal)
+          if (request.person) guests.named(grantId, request.person)
+          return mirrors.show(grantId, request).catch(error => { throw new RpcError('FAILED', error.message) })
+        },
         /** Reload a browser's extension from its files (after linxiq put a new version there): `{ browser }`. */
         'link.reload': async (params, peer) => {
           ownerAllows(peer)
@@ -2841,6 +2890,7 @@ async function start() {
     }
     const methods = Object.fromEntries(Object.entries(deviceHost.methods).map(([name, handler]) => [name, async (params, peer) => {
       if (runtime !== current) throw new RpcError('AUTH_REQUIRED', '此设备的 Remote 连接已关闭')
+      await newAssist(peer)
       const grant = peerGrant(peer)
       if (grant && !foreignMethodAllowed(name, grant)) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
       // An Agent of the account the person narrowed (agent-scopes.js): only what it was left on this computer.
@@ -2851,8 +2901,6 @@ async function start() {
       }
       // What the policy has the person confirm on this computer (device-policy.js).
       await holdFor(name, params, peer, grant, ability)
-      // A new assistance came in: its password is spent, and the page and the screen show who assists.
-      if (grant?.kind === 'assist' && !assistGrants.has(grant.grantId)) { assistGrants.add(grant.grantId); void assistHost.refresh(true) }
       return handler(params, peer)
     }]))
     await reachServer(remoteServer())
@@ -2889,6 +2937,8 @@ async function start() {
       void companies.sync().catch(error => console.warn(`companies: ${error.message}`))
     }
     void assistHost.start()
+    // Assistances this computer gives already: their discussions go on.
+    void talks?.resume().catch(error => console.warn(`assist: ${error.message}`))
   }
   /**
    * Signed in to no account: enroll (or renew) this computer's guest and connect as it. Nothing when the Server takes
@@ -2961,6 +3011,7 @@ async function start() {
     const exitCode = Number.isInteger(code) ? code : 0
     const deadline = setTimeout(() => process.exit(exitCode), 10_000)
     autoUpdate.stop()
+    talks?.stop(); mirrors.close()
     canvas?.close()
     pages.stop()
     desktopWindow.close()
@@ -3282,13 +3333,20 @@ async function start() {
       let redeemed
       try { redeemed = await redeemAssist(link, inviteId ? { inviteId } : assistCredentials(code, password), { onWaiting }) }
       catch (error) { throw Object.assign(new Error(assistMessage(error)), { code: error?.code }) }
+      void talks?.begin({ grantId: redeemed.grantId, deviceId: redeemed.device.deviceId, name: redeemed.device.name })
       const { session: _session, ...opened } = await viewer.open(redeemed.device.deviceId, { control: wantControl !== false && redeemed.permissions?.mode === 'control' })
       return { ...redeemed, ...opened }
     },
     /** Invites made for this account, to take from the device list. */
     assistIncoming: async () => settings.server ? incomingInvites(await desktopController()) : [],
     /** End an assistance this computer gives someone else (its remote window closes with it). */
-    assistEndRemote: async ({ grantId }) => { await endAssist(await desktopController(), grantId); return { ended: true } },
+    assistEndRemote: async ({ grantId }) => { await endAssist(await desktopController(), grantId); talks?.ended(grantId); return { ended: true } },
+    /** An Agent here began an assistance, or works on one: whether there is a discussion with the person there. */
+    assistJoined: async ({ grantId, deviceId, name }) => {
+      if (!talks || typeof grantId !== 'string' || typeof deviceId !== 'string') return { discussion: false }
+      ;(await desktopController()).cache = undefined
+      return { discussion: await Promise.race([talks.begin({ grantId, deviceId, name: String(name ?? '').slice(0, 80) || '对方的电脑' }), new Promise(resolve => setTimeout(() => resolve(false), 12_000))]) === true }
+    },
     views: () => viewer.list(),
     ...(!SERVICE ? { quit: requestQuit } : {}),
     ...(LAB ? { stopLab: requestQuit } : {}),
@@ -4446,6 +4504,10 @@ else if (command === 'mcp' || command === 'mcp-hub') {
         try { return await redeemAssist(current, assistCredentials(code, password)) }
         catch (error) { throw new Error(assistMessage(error)) }
       },
+      // More than the code allowed: asked of the person there (link.assist), who is told whose Agent this is.
+      assistAsk: healed((link, deviceId, params, signal) => askOver(link, deviceId, remote => remote.client.rpc('link.assist', { op: 'ask', person: localSettings?.nickname || local?.name || localSettings?.name || hostname(), ...params }, signal, { timeoutMs: (Number(params.waitMs) || 0) + 15_000 }), { reads: true })),
+      // The discussion with that person is kept by linxiq here: told that there is an assistance. → { discussion }
+      assistJoined: params => requestControl('assistJoined', params, baseHome, 15_000).catch(() => null),
     } })
   } finally {
     clearInterval(stays)

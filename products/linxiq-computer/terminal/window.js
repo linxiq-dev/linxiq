@@ -7,7 +7,7 @@
  *   page → linxiq   { ready } (for linxiq-pages, which keeps it) | { hello } (a page that shows nothing yet) | { new: deviceId } | { again: tab } | { size: tab, cols, rows } | { type: tab, text } | { seen: tab, at } |
  *                   { close: tab, sure? } | { closeAll: true } | { focus }, and { closing } from the window itself
  *   linxiq → page   { tabs: [{ tab, deviceId, name, state, text?, way? }], show? } | { out: tab, data } | { clear: tab, missed } | { busy: tab, name, all? } | { deaf }
- *   state           opening | open | away (the connection broke; it is being made again) | over | failed
+ *   state           opening (text: what it waits for) | open | away (the connection broke; it is being made again) | over | failed
  */
 import { dirname, join } from 'node:path'
 import { KEEP_MS } from './host.js'
@@ -25,7 +25,8 @@ const WAY = { LAN: '直连', P2P: '直连', TURN: '经服务器转发', Relay: '
 
 /**
  * @param {{ pages: object, file: () => string, log?: (line: string) => void, now?: () => number, wait?: (ms: number) => Promise<void>,
- *   link: { find(deviceId: string): Promise<{ deviceId: string, name: string, online: boolean }>, connect(deviceId: string): Promise<{ client: object }> } }} options
+ *   link: { find(deviceId: string): Promise<{ deviceId: string, name: string, online: boolean }>, connect(deviceId: string): Promise<{ client: object }>,
+ *     allow?(deviceId: string, waitMs: number): Promise<object> } }} options   allow: asks the person at a computer one helps for a terminal (link.assist ask)
  */
 export function createTerminalWindow({ pages, file, link, log = () => {}, now = Date.now, wait = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   const tabs = new Map()
@@ -99,7 +100,26 @@ export function createTerminalWindow({ pages, file, link, log = () => {}, now = 
       for (const data of first) shown(tab, data)
       if (tab.size !== `${tab.cols}x${tab.rows}`) sized(tab)
       flush(tab)
-    } catch (error) { if (tabs.has(tab.tab)) set(tab, 'failed', words(error, tab.name)) }
+    } catch (error) {
+      if (!tabs.has(tab.tab)) return
+      const asked = error?.code === 'PERMISSION_DENIED' && link.allow ? await allowed(tab) : undefined
+      if (!tabs.has(tab.tab)) return
+      if (asked === true) return open(tab)
+      set(tab, 'failed', asked ?? words(error, tab.name))
+    }
+  }
+  /** Somebody this computer helps allows a terminal when asked: waits for what they say. → true, or why not, or nothing where it is not theirs to say */
+  async function allowed(tab) {
+    set(tab, 'opening', `已经请 ${tab.name} 那边的人允许，等他点一下“允许”…`)
+    for (;;) {
+      let said
+      try { said = await link.allow(tab.deviceId, 50_000) } catch { return undefined }
+      if (said?.granted) return true
+      if (said?.refused) return `${tab.name} 那边的人没有允许打开终端`
+      if (said?.unsupported) return `服务器还不能当场加终端。请对方打开灵栖的“远程协助”，勾上“终端”，再发一次新的临时密码`
+      if (said?.view) return '这次协助只能看，不能打开终端'
+      if (!said?.waiting || !tabs.has(tab.tab)) return undefined
+    }
   }
   /** The connection broke: the shell goes on over there; back to it, for as long as it is kept. */
   async function away(tab) {

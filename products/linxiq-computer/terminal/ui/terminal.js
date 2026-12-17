@@ -101,7 +101,7 @@ function told(item) {
   const own = screenOf(item.tab)
   own.state = item.state
   own.term.options.cursorBlink = item.state === 'open'
-  if (item.state === 'opening') say(own, `正在连接 ${item.name}…`)
+  if (item.state === 'opening') say(own, item.text ?? `正在连接 ${item.name}…`)
   else if (item.state === 'away') say(own, '连接断了，正在接回来。里面的程序没有停。')
   else if (item.state === 'failed') say(own, item.text, ['再试一次', () => send({ again: item.tab })])
   else if (item.state === 'over') say(own, `${item.text ?? '已退出'}。`, ['重新打开', () => send({ again: item.tab })], ['关闭', () => send({ close: item.tab }), true])
