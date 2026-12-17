@@ -78,11 +78,27 @@ impl Agents {
         let busy = state["busy"].is_string();
         ui.push_id("agents_page", |ui| {
             feedback(ui, &state);
+            // Just signed in here for the first time: this comes next, and may be left for later.
+            if state["welcome"] == true {
+                line(ui, 44.0, |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("登录好了。让这台电脑上的 AI 也用上灵栖").color(colors.ink).strong().size(15.0));
+                        ui.label(RichText::new("接入以后，你在它们的对话里就能说“去某台电脑上做什么”").weak().size(12.0));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if panel::link_action(ui, "先不用", ActionTone::Secondary, !busy).clicked() {
+                            send = Some(json!({ "type": "later" }));
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
             let agents: Vec<Value> = state["agents"].as_array().cloned().unwrap_or_default().into_iter().filter(shown).collect();
             line(ui, 30.0, |ui| {
-                ui.label(RichText::new(format!("这台电脑上有 {} 个 Agent", agents.len())).weak().size(13.0));
+                let ready = agents.iter().filter(|agent| agent["state"] == "ready").count();
+                ui.label(RichText::new(format!("找到 {} 个 Agent，接好 {ready} 个", agents.len())).weak().size(13.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if panel::device_action(ui, Icon::Agent, "全部接入", ActionTone::Primary, !busy && !agents.is_empty()).clicked() {
+                    if panel::device_action(ui, Icon::Agent, "全部接入", ActionTone::Primary, !busy && ready < agents.len()).clicked() {
                         send = Some(json!({ "type": "setup" }));
                     }
                     if panel::link_action(ui, "刷新", ActionTone::Secondary, !busy).clicked() {
@@ -99,30 +115,34 @@ impl Agents {
                     if index > 0 {
                         divider(ui);
                     }
-                    let mcp = agent["mcp"]["state"].as_str().unwrap_or("");
-                    let ready = agent["ready"] == true;
-                    let stale = agent["stale"] == true;
+                    // Set up is both: the MCP server, and the skill that tells it how (agent-setup.js).
+                    let how = agent["state"].as_str().unwrap_or("none");
+                    let ready = how == "ready";
+                    let lacks = |part: &str| agent["lacks"].as_array().is_some_and(|parts| parts.iter().any(|one| one == part));
+                    let by_hand = agent["config"].is_object();
                     let id = agent["id"].clone();
                     line(ui, 40.0, |ui| {
                         panel::tile(ui, Icon::Agent, ready);
                         ui.label(RichText::new(agent["name"].as_str().unwrap_or("")).color(colors.ink).strong());
-                        match (ready, stale, mcp) {
-                            (true, _, _) => panel::chip(ui, "已接入", Tone::Success),
-                            (_, true, _) => panel::chip(ui, "需要更新", Tone::Warning),
-                            (_, _, "foreign") => panel::chip(ui, "已有同名的 MCP 服务", Tone::Warning),
-                            (_, _, "invalid") => panel::chip(ui, "配置文件读不出", Tone::Warning),
+                        match how {
+                            "ready" => panel::chip(ui, "已接入", Tone::Success),
+                            "partial" => panel::chip(ui, if lacks("mcp") { "还差 MCP" } else { "还差技能" }, Tone::Warning),
+                            "stale" => panel::chip(ui, "需要更新", Tone::Warning),
+                            "foreign" => panel::chip(ui, "里面有同名的别的东西", Tone::Warning),
+                            "invalid" => panel::chip(ui, "它的设置读不出来", Tone::Warning),
                             _ => panel::chip(ui, "未接入", Tone::Neutral),
                         };
-                        if mcp == "manual" {
-                            panel::chip(ui, "MCP 需手动添加", Tone::Neutral);
-                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ready {
                                 if panel::link_action(ui, "移除", ActionTone::Destructive, !busy).clicked() {
                                     send = Some(json!({ "type": "remove", "id": id }));
                                 }
+                            } else if by_hand && !lacks("skill") {
+                                // linxiq does not know where its settings are: the person pastes this in.
+                                let config = serde_json::to_string_pretty(&json!({ "mcpServers": agent["config"] })).unwrap_or_default();
+                                panel::copy_action(ui, "复制 MCP 配置", &config, 13.0, colors.accent);
                             } else {
-                                let label = if stale { "更新" } else { "接入" };
+                                let label = match how { "stale" => "更新", "partial" => "补齐", _ => "接入" };
                                 if panel::device_action(ui, Icon::Agent, label, ActionTone::Primary, !busy).clicked() {
                                     send = Some(json!({ "type": "setup", "id": id }));
                                 }
@@ -143,7 +163,7 @@ impl Agents {
                         }
                         line(ui, 36.0, |ui| {
                             ui.label(RichText::new(item["name"].as_str().or(item["agent"].as_str()).unwrap_or("")).color(colors.ink));
-                            ui.label(RichText::new("别的 Agent 派它干活时，可以自己运行命令").weak().size(12.0));
+                            ui.label(RichText::new("被派活时可以自己运行命令").weak().size(12.0));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if panel::link_action(ui, "收回", ActionTone::Destructive, !busy).clicked() {
                                     send = Some(json!({ "type": "disallow", "agent": item["agent"] }));
@@ -155,33 +175,27 @@ impl Agents {
             }
 
             ui.add_space(14.0);
-            panel::section(ui, "其他 Agent");
+            panel::section(ui, "不在上面的 Agent");
             panel::card(ui, false, |ui| {
-                let config = serde_json::to_string_pretty(&json!({ "mcpServers": state["config"]["mcpServers"] })).unwrap_or_default();
-                line(ui, 36.0, |ui| {
-                    ui.label(RichText::new("MCP 服务").color(colors.ink));
+                line(ui, 40.0, |ui| {
+                    ui.label(RichText::new("让它自己接入").color(colors.ink));
+                    ui.label(RichText::new("把这段话发给它就行").weak().size(12.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        panel::copy_action(ui, "复制配置", &config, 13.0, colors.accent);
+                        panel::copy_action(ui, "复制这段话", state["prompt"].as_str().unwrap_or(""), 13.0, colors.accent);
                     });
                 });
                 divider(ui);
                 let shared = state["shared"]["state"].as_str().unwrap_or("");
-                line(ui, 36.0, |ui| {
-                    ui.label(RichText::new("通用 skill").color(colors.ink));
-                    ui.label(RichText::new(state["shared"]["dir"].as_str().unwrap_or("")).weak().size(12.0));
+                let config = serde_json::to_string_pretty(&json!({ "mcpServers": state["config"]["mcpServers"] })).unwrap_or_default();
+                line(ui, 40.0, |ui| {
+                    ui.label(RichText::new("自己动手装").color(colors.ink));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if shared == "ours" {
-                            panel::chip(ui, "已安装", Tone::Success);
-                        } else if panel::link_action(ui, if shared == "stale" { "更新" } else { "安装" }, ActionTone::Secondary, !busy && state["skill"] == true).clicked() {
+                            panel::chip(ui, "技能已装好", Tone::Success).on_hover_text(state["shared"]["dir"].as_str().unwrap_or(""));
+                        } else if panel::link_action(ui, if shared == "stale" { "更新技能" } else { "安装技能" }, ActionTone::Secondary, !busy && state["skill"] == true).clicked() {
                             send = Some(json!({ "type": "shared" }));
                         }
-                    });
-                });
-                divider(ui);
-                line(ui, 36.0, |ui| {
-                    ui.label(RichText::new("让 AI 自己接入").color(colors.ink));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        panel::copy_action(ui, "复制提示词", state["prompt"].as_str().unwrap_or(""), 13.0, colors.accent);
+                        panel::copy_action(ui, "复制 MCP 配置", &config, 13.0, colors.accent);
                     });
                 });
             });

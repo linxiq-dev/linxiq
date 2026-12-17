@@ -16,6 +16,9 @@
  * States: MCP missing | ours | stale (linxiq's, but another command, e.g. an older install) | foreign (another
  * server named linxiq) | manual (the Agent's MCP settings are not known: add it by hand) | invalid (unreadable file);
  * a skill folder missing | ours | stale | foreign (a "linxiq" folder without the marker).
+ *
+ * An Agent is set up (`state` of its row) with both: the MCP server, by which it can use linxiq, and the skill, which tells
+ * it how and when. ready | partial (`lacks` says what: 'mcp', 'skill') | stale | foreign | invalid | none.
  */
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -28,13 +31,14 @@ const SKILL = 'linxiq'
 const MARKER = '.linxiq.json'
 
 /**
- * Where this linxiq is and whose home it sets up: { home, platform, env, execPath, script, shim?, skillSource }.
+ * Where this linxiq is and whose home it sets up: { home, platform, env, execPath, script, shim?, skillSource, connected?(id) }
+ * (connected: that Agent has signed in here, so the MCP server it had to be given by hand is there).
  * The MCP command runs this linxiq's Node and runtime by absolute path (a desktop Agent may not have a login
  * shell's PATH); on macOS and Linux, a shim of linxiq's own (~/.local/bin/linxiq) when there is one.
  */
 export function agentContext({ home = homedir(), platform = process.platform, env = process.env, execPath = process.execPath,
-  script = process.argv[1], shim, native = nativeMcp(script, platform), skillSource } = {}) {
-  return { home, platform, env, execPath, script, shim, native, skillSource }
+  script = process.argv[1], shim, native = nativeMcp(script, platform), skillSource, connected = () => false } = {}) {
+  return { home, platform, env, execPath, script, shim, native, skillSource, connected }
 }
 
 /**
@@ -222,9 +226,15 @@ const sharedDir = ctx => join(ctx.home, ...SHARED_SKILLS.split('/'))
 function row(ctx, agent) {
   const mcp = mcpState(ctx, agent)
   const skills = agent.skills.map(dir => ({ dir: join(dir, SKILL), state: skillState(ctx, dir), shared: dir === sharedDir(ctx) }))
-  const ready = ['ours', 'manual'].includes(mcp.state) && skills.every(skill => skill.state === 'ours')
-  const stale = mcp.state === 'stale' || skills.some(skill => skill.state === 'stale')
-  return { id: agent.id, name: agent.name, detected: detected(agent), mcp, skills, ready, stale }
+  const reaches = mcp.state === 'ours' || mcp.state === 'manual' && ctx.connected(agent.id) === true, taught = skills.every(skill => skill.state === 'ours')
+  const ready = reaches && taught, stale = mcp.state === 'stale' || skills.some(skill => skill.state === 'stale')
+  // The skill in the folder every Agent shares may be another's: it alone is no beginning of setting this one up.
+  const begun = reaches || skills.some(skill => skill.state === 'ours' && !skill.shared)
+  const state = ready ? 'ready' : stale ? 'stale' : ['foreign', 'invalid'].includes(mcp.state) ? mcp.state : skills.some(skill => skill.state === 'foreign') ? 'foreign' : begun ? 'partial' : 'none'
+  const lacks = [...(reaches ? [] : ['mcp']), ...(taught ? [] : ['skill'])]
+  return { id: agent.id, name: agent.name, detected: detected(agent), mcp, skills, ready, stale, state, lacks,
+    // What the person pastes into its settings, where linxiq does not know them.
+    ...(mcp.state === 'manual' && !reaches ? { config: manualConfig(ctx, agent.id).mcpServers } : {}) }
 }
 
 export function scanAgents(ctx) {
@@ -272,8 +282,8 @@ export function refreshSkills(ctx) {
 }
 
 /** The MCP server for an Agent that is not listed: the JSON most Agents take, and where the skill goes. */
-export function manualConfig(ctx) {
-  const entry = mcpEntry(ctx)
+export function manualConfig(ctx, id) {
+  const entry = mcpEntry(ctx, id)
   return { mcpServers: { [SERVER]: { command: entry.command, args: entry.args } }, skillFolder: join(sharedDir(ctx), SKILL) }
 }
 

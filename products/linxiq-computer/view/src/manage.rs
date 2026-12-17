@@ -837,7 +837,8 @@ pub(crate) fn feedback(ui: &mut Ui, state: &Value) {
             } else {
                 panel::dot(ui, color);
             }
-            ui.label(RichText::new(text).color(color).size(13.0));
+            // A long one takes more lines, and does not push the page wider than its window.
+            ui.add(egui::Label::new(RichText::new(text).color(color).size(13.0)).wrap());
         });
     });
     ui.add_space(8.0);

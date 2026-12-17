@@ -4,7 +4,8 @@
  * and Jev 增强 (agent-jev.js). Everything is done on the person's click.
  *
  *   state   { agents, shared, config, prompt, jev, allowed: [{ agent, name, at }], busy?, notice?, error? }
- *   actions { type: 'refresh' } | { type: 'setup', id? } | { type: 'remove', id } | { type: 'shared' } | { type: 'disallow', agent }
+ *           welcome: the person has just signed in here for the first time, and is asked whether to set them up
+ *   actions { type: 'refresh' } | { type: 'later' } | { type: 'setup', id? } | { type: 'remove', id } | { type: 'shared' } | { type: 'disallow', agent }
  *           | { type: 'jev', op: 'on' | 'off' | 'auto' | 'test' | 'key' | 'clearKey' | 'proxy', key?, mode?, url? }
  */
 import { checkProblem } from './agent-jev.js'
@@ -12,9 +13,10 @@ import { checkProblem } from './agent-jev.js'
 /** The words to paste to an AI on this computer so that it sets itself up; `command` runs this linxiq. */
 export function setupPrompt(command) {
   return [
-    '请把你自己接入灵栖（linxiq），让你能操作我账号里的电脑和浏览器：',
+    '请把你自己接入灵栖（linxiq），让你能操作我账号里的电脑和浏览器。要装好两样：MCP 服务（让你能用）和 linxiq 技能（教你怎么用），缺一样都不算接好。',
     `1. 在终端运行：${command} agent setup`,
-    '   它会为这台电脑上的 Agent 写好 linxiq 的 MCP 服务和 linxiq skill，只改 linxiq 自己的条目。',
+    '   它会为这台电脑上认得的 Agent 把两样都写好，只改 linxiq 自己的条目。',
+    `   结果里没有你：运行 ${command} agent config，把打印的 MCP 配置加进你自己的设置，再把它说的技能文件夹放到你读技能的地方（没有技能功能就跳过）。`,
     '2. 重新加载你的 MCP 配置（必要时重启你自己），然后调用 link_devices，确认能看到我的设备。',
     '3. 如果提示还没登录，把返回里的授权链接和确认码原样发给我，我在浏览器里登录并允许；不要向我要密码。',
     '4. Jev 增强是可选的：需要时提醒我设置环境变量 JEV_API_KEY，或在灵栖的 设置 → Agent 接入 里填写，不要向我要 key，也不要替我填写。',
@@ -27,11 +29,12 @@ export function setupPrompt(command) {
  *   log?: (line: string) => void }} options
  */
 export function createAgentsPage({ agents, jev, command, allowed, log = () => {} }) {
-  let busy = null, notice, error
+  let busy = null, notice, error, welcome = false, shown
 
   function open(send) {
     let data = {}
-    const publish = () => send({ type: 'state', ...data, busy, notice, error })
+    const publish = () => send({ type: 'state', ...data, busy, notice, error, ...(welcome ? { welcome } : {}) })
+    shown = publish
     async function refresh() {
       try {
         const [list, config, jevState] = await Promise.all([agents({ op: 'list' }), agents({ op: 'config' }), jev({ op: 'status' })])
@@ -57,9 +60,14 @@ export function createAgentsPage({ agents, jev, command, allowed, log = () => {}
           const rows = result.results ?? (result.id ? [result] : [])
           const problems = rows.flatMap(row => (row.problems ?? []).map(problem => `${row.name}：${problem}`))
           if (problems.length) throw new Error(problems.join('；'))
-          return `${rows.length ? rows.map(row => row.name).join('、') : 'skill'} 已接入。在 Agent 里重新加载 MCP（或重启它）后生效。`
+          // Where linxiq does not know an Agent's settings, the person puts the MCP server in by hand.
+          const names = list => list.map(row => row.name).join('、'), done = rows.filter(row => row.state === 'ready'), left = rows.filter(row => row.state !== 'ready')
+          if (rows.length && done.length) welcome = false
+          return [...(done.length ? [`${names(done)} 已接入，重启它以后就能用`] : []), ...(left.length ? [`${names(left)} 的技能装好了，还差 MCP：点它旁边的“复制 MCP 配置”，粘贴到它的设置里`] : []),
+            ...(rows.length ? [] : ['技能已装好'])].join('。') + '。'
         })
       }
+      if (m?.type === 'later') { welcome = false; return publish() }
       if (m?.type === 'remove' && m.id) return run(`正在移除 ${nameOf(m.id)} 里的灵栖…`, () => agents({ op: 'remove', id: m.id }), () => `已从 ${nameOf(m.id)} 移除灵栖的 MCP 服务和 skill。`)
       if (m?.type === 'disallow' && m.agent) {
         const name = data.allowed?.find(item => item.agent === m.agent)?.name ?? m.agent
@@ -91,5 +99,8 @@ export function createAgentsPage({ agents, jev, command, allowed, log = () => {}
     return { handle, refresh }
   }
 
-  return { open }
+  return { open,
+    /** The page is opened for someone who has just signed in. */
+    greet() { welcome = true; shown?.() },
+  }
 }

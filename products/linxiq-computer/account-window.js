@@ -24,7 +24,7 @@ const message = error => TEXT[error?.code] ?? error?.message ?? String(error)
  *           loginBrowser?: (request: object) => Promise<object>, logout: () => Promise<object>, signedIn: () => boolean,
  *           account?: () => string | undefined, log?: (line: string) => void, fetch?: typeof fetch }} options
  */
-export function createAccountPage({ settings, defaults, login, loginBrowser, logout, signedIn, fixedServer, account: currentAccount = () => undefined, log = () => {}, fetch: request = fetch }) {
+export function createAccountPage({ settings, defaults, login, loginBrowser, logout, signedIn, fixedServer, account: currentAccount = () => undefined, signed = () => {}, log = () => {}, fetch: request = fetch }) {
   let busy = false, active, joining
 
   async function api(server, path, body) {
@@ -81,6 +81,7 @@ export function createAccountPage({ settings, defaults, login, loginBrowser, log
           }) })
           active?.init()
           active?.send({ type: 'done', text: `已登录 ${result.account}` })
+          signed()
         } else {
           if (m.type === 'signup') await api(target, '/api/v1/auth/signup', m.invite ? { invite: m.invite, email: m.email, password: m.password } : { email: m.email, code: m.code, password: m.password })
           if (m.type === 'reset') await api(target, '/api/v1/auth/password-reset', { email: m.email, code: m.code, ...await newPasswordProof(target, m.email, m.password) })
@@ -89,6 +90,7 @@ export function createAccountPage({ settings, defaults, login, loginBrowser, log
           log(`account page: signed in as ${result.account}`)
           active?.init()
           active?.send({ type: 'done', text: `已登录 ${result.account}` })
+          signed()
         }
       } catch (error) {
         active?.send({ type: 'error', message: message(error) })

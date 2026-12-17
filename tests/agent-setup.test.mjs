@@ -67,9 +67,29 @@ test('setup writes only linxiq\'s MCP server and skill, keeps everything else, b
 
   const before = readFileSync(join(dir, '.claude.json'), 'utf8')
   const again = scanAgents(ctx)
-  assert.ok(again.agents.filter(agent => agent.detected).every(agent => agent.ready), 'all ready')
+  // WorkBuddy's settings are not known: it has the skill, and the person gives it the MCP server.
+  assert.deepEqual(again.agents.filter(agent => agent.detected).map(agent => [agent.id, agent.state, agent.lacks.join()]).filter(([, state]) => state !== 'ready'), [['workbuddy', 'partial', 'mcp']])
+  const byHand = again.agents.find(agent => agent.id === 'workbuddy')
+  assert.deepEqual(Object.keys(byHand.config), ['linxiq']); assert.ok(byHand.config.linxiq.args.includes('mcp'))
+  assert.equal(scanAgents({ ...ctx, connected: id => id === 'workbuddy' }).agents.find(agent => agent.id === 'workbuddy').state, 'ready', 'it has signed in here: it has the server')
   setupAgent(ctx, 'claude-code')
   assert.equal(readFileSync(join(dir, '.claude.json'), 'utf8'), before)
+})
+
+test('an Agent is set up with the MCP server and the skill: with one of them it says what it lacks', t => {
+  const dir = home(t), ctx = contextFor(dir), of = id => scanAgents(ctx).agents.find(agent => agent.id === id)
+  assert.deepEqual([of('cursor').state, of('cursor').lacks], ['none', ['mcp', 'skill']])
+  setupAgent(ctx, 'cursor', { skills: false })
+  assert.deepEqual([of('cursor').state, of('cursor').lacks, of('cursor').ready], ['partial', ['skill'], false])
+  assert.equal(setupAgent(ctx, 'cursor').state, 'ready')
+  setupAgent(ctx, 'claude-code', { mcp: false })
+  assert.deepEqual([of('claude-code').state, of('claude-code').lacks], ['partial', ['mcp']])
+  // The shared folder's skill is there for others, and is no beginning of setting up one that reads it too.
+  setupShared(ctx)
+  assert.deepEqual([of('antigravity').state, of('antigravity').lacks], ['none', ['mcp', 'skill']])
+  rmSync(join(dir, '.cursor/skills/linxiq'), { recursive: true })
+  writeFileSync(join(dir, '.cursor/mcp.json'), JSON.stringify({ mcpServers: { linxiq: { command: 'something-else' } } }))
+  assert.equal(of('cursor').state, 'foreign')
 })
 
 test('a folder or server named linxiq that is not linxiq\'s stays; an unreadable file is reported, not replaced', t => {

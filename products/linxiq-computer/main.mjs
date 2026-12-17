@@ -3074,6 +3074,32 @@ async function start() {
     control.agentSetup.agentSetup({ op: 'refresh' }).then(({ updated }) => { if (updated?.length) console.log(`agents: skill updated in ${updated.join(', ')}`) }, () => {})
     control.agentSetup.jev({ op: 'check' }).catch(() => {})
   }, 6_000).unref?.()
+  /**
+   * AIs that came to this computer since linxiq last looked: the person is told of each once, and sets it up (or not) on the
+   * Agent 接入 page. Nothing is written into an AI's settings without them. The first look only remembers what is there.
+   */
+  const lookForAgents = async () => {
+    const here = (await control.agentSetup.agentSetup({ op: 'list' })).agents.filter(agent => agent.detected), known = settings.agentsKnown
+    const fresh = here.filter(agent => !known?.includes(agent.id))
+    if (known && !fresh.length) return []
+    settings.agentsKnown = [...new Set([...(known ?? []), ...here.map(agent => agent.id)])]
+    writeSettings(settings)
+    const ask = known ? fresh.filter(agent => agent.state === 'none') : []
+    if (ask.length) showNotification(`灵栖：发现 ${ask.map(agent => agent.name).join('、')}`, '想让它也能用灵栖，到灵栖设备窗口的 设置 → Agent 接入 点一下“接入”。')
+    return here
+  }
+  if (!LAB && platform() !== 'linux') {
+    setTimeout(() => void lookForAgents().catch(error => console.log(`agents: ${error.message}`)), 120_000).unref?.()
+    setInterval(() => void lookForAgents().catch(() => {}), 12 * 3_600_000).unref?.()
+  }
+  /** Signed in here for the first time: the AIs on this computer come next. */
+  const firstSignIn = async () => {
+    if (settings.agentsKnown || LAB) return
+    const here = await lookForAgents()
+    if (!here.some(agent => agent.state !== 'ready')) return
+    agentsPage.greet()
+    await desktopWindow.show('agents')
+  }
   control.account = {
     login: ({ account, password: secret, server, name, remote }) => changeAccount(async () => {
       if (settings.server && runtime && !runtime.hostStatus().accountRequired) throw new RpcError('ALREADY_SIGNED_IN', '当前已登录 Remote，请先退出再切换账号')
@@ -3130,6 +3156,7 @@ async function start() {
     login: credentials => control.account.login(credentials), loginBrowser: request => control.account.loginBrowser(request),
     logout: () => control.account.logout(),
     signedIn: () => Boolean(settings.server && !runtime?.hostStatus().accountRequired), account: () => runtime?.hostStatus().account, log: line => console.log(line),
+    signed: () => void firstSignIn().catch(error => console.log(`agents: ${error.message}`)),
   })
   process.once('SIGINT', stop); process.once('SIGTERM', stop)
   control.agents = {
@@ -3537,7 +3564,9 @@ function commandOfThis() {
 }
 
 /** Setting up the person's Agents (agent-setup.js): their home folder, this linxiq's runtime and skill. */
-const agentSetupContext = () => agentContext({ home: homedir(), shim: ownShim(), skillSource: skillSourceNear(process.argv[1]) })
+const agentSetupContext = () => agentContext({ home: homedir(), shim: ownShim(), skillSource: skillSourceNear(process.argv[1]),
+  // It has signed in here by itself: it has the MCP server, also where its settings are not known.
+  connected: id => existsSync(join(personHome(), 'agents', id, 'settings.json')) })
 
 /** The Agent 接入 operations; run as the person (a service install runs them in the person's session host). */
 function agentsOperation({ op = 'list', id, mcp = true, skills = true } = {}) {
@@ -3672,6 +3701,8 @@ ${ONLINE_USAGE}
   control <method> [<json>]              灵栖窗口和托盘用的控制管道；没有窗口的电脑（Linux）用它开关远程命令和文件：
                                          control switches '{"exec":true,"files":true}'（false 是关）`
 
+/** An Agent as a whole: it needs the MCP server and the skill. */
+const SETUP_STATES = { ready: '已接入', partial: '没接全', none: '未接入', stale: '需要更新', foreign: '有同名的其他条目，没动', invalid: '配置文件读不出' }
 const AGENT_STATES = { missing: '未接入', ours: '已接入', stale: '需要更新', foreign: '有同名的其他条目，没动', manual: '需手动添加', invalid: '配置文件读不出' }
 
 /** The Agents on another computer, over a controller's link to it (agent-runtime/remote.js). */
@@ -3709,7 +3740,7 @@ async function agentCommand() {
   const ids = process.argv.flatMap((value, i, all) => value === '--agent' && all[i + 1] ? [all[i + 1]] : [])
   const mcp = !process.argv.includes('--skills-only'), skills = !process.argv.includes('--mcp-only')
   const skillText = rows => rows.map(skill => `${skill.dir}（${AGENT_STATES[skill.state]}）`).join('，')
-  const line = agent => `${agent.detected ? '●' : '○'} ${agent.name} (${agent.id})\n    MCP：${AGENT_STATES[agent.mcp.state]}${agent.mcp.file ? `  ${agent.mcp.file}` : ''}\n    skill：${skillText(agent.skills)}${agent.problems?.length ? `\n    问题：${agent.problems.join('；')}` : ''}`
+  const line = agent => `${agent.detected ? '●' : '○'} ${agent.name} (${agent.id})：${SETUP_STATES[agent.state]}\n    MCP：${AGENT_STATES[agent.mcp.state]}${agent.mcp.file ? `  ${agent.mcp.file}` : ''}\n    skill：${skillText(agent.skills)}${agent.problems?.length ? `\n    问题：${agent.problems.join('；')}` : ''}`
   try {
     if (sub === 'list') {
       const scan = agentsOperation({ op: 'list' })
