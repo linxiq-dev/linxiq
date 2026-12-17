@@ -11,6 +11,7 @@
 import { device, pressHud } from './device.js'
 import { list as operatedTabs } from './hud.js'
 import { startLink, connect, isAgentBrowser, linkStatus, peerName, proxyCredentials, send } from './link.js'
+import { discardIdleTabs } from './tabs.js'
 import { screens } from './screen.js'
 import { answerPerson } from './handoff.js'
 import { recordInput, recordingStatus, startRecording, stopRecording } from './recording.js'
@@ -37,7 +38,15 @@ for (const event of [chrome.webRequest?.onCompleted, chrome.webRequest?.onErrorO
 }
 
 chrome.alarms.create('linxiq-keepalive', { periodInMinutes: 1 })
-chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'linxiq-keepalive') starting = starting.then(() => connect()) })
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === 'linxiq-keepalive') {
+    starting = starting.then(async () => {
+      const st = await connect()
+      if (isAgentBrowser()) await discardIdleTabs().catch(() => {})
+      return st
+    })
+  }
+})
 chrome.runtime.onStartup.addListener(() => {})
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {

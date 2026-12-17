@@ -31,7 +31,7 @@ const HELLO_MS = 5_000
 const PING_MS = 20_000
 const CALL_MS = 120_000
 const MAX_MESSAGE = 64 * 1024 * 1024
-const BRANDS = { chrome: 'Chrome', edge: 'Edge', brave: 'Brave', opera: 'Opera', vivaldi: 'Vivaldi', chromium: 'Chromium' }
+const BRANDS = { chrome: 'Chrome', edge: 'Edge', brave: 'Brave', opera: 'Opera', vivaldi: 'Vivaldi', chromium: 'Chromium', fingerprint: 'Fingerprint Chrome' }
 
 export const brandName = brand => BRANDS[brand] ?? (brand ? brand[0].toUpperCase() + brand.slice(1) : 'Browser')
 /** A browser profile's connector ID: brand and profile folder, lowercase letters, digits and dashes. */

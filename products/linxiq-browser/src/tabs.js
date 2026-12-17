@@ -325,3 +325,22 @@ export function loaded(tabId, ms = 15_000) {
     check(); poll = setInterval(check, 250)
   })
 }
+
+/**
+ * Discard inactive non-keepalive tabs inside an Agent browser to reclaim renderer RAM while preserving
+ * tab strips and login cookies. Never discards active, pinned, audible, or `keepalive`-session tabs.
+ */
+export async function discardIdleTabs({ idleMs = 10 * 60_000, preserveSessions = ['keepalive'] } = {}) {
+  if (!isAgentBrowser()) return []
+  const map = await sessions()
+  const protectedIds = new Set(preserveSessions.map(name => map[name]).filter(Number.isInteger))
+  const cutoff = Date.now() - Math.max(60_000, idleMs)
+  const discarded = []
+  const all = await chrome.tabs.query({ discarded: false })
+  for (const tab of all) {
+    if (!tab.id || tab.active || tab.pinned || tab.audible || protectedIds.has(tab.id)) continue
+    if (typeof tab.lastAccessed === 'number' && tab.lastAccessed > cutoff) continue
+    try { await chrome.tabs.discard(tab.id); discarded.push(tab.id) } catch { /* tab cannot be discarded */ }
+  }
+  return discarded
+}

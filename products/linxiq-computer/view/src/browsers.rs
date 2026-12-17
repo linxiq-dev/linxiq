@@ -7,17 +7,46 @@ use crate::stream::emit;
 use egui::{Align, Layout, RichText};
 use serde_json::{json, Value};
 
-#[derive(Default)]
 pub struct Browsers {
     state: Option<Value>,
     /// The name typed for a new Agent browser.
     name: String,
+    /// Brand for new Agent browser: "default" (Edge/Chrome) or "fingerprint".
+    create_brand: String,
+    /// Network mode for new Agent browser: "system" or "pool".
+    create_net_mode: String,
+    create_country: String,
+    create_headless: bool,
+    create_keepalive: bool,
+    create_keepalive_url: String,
     /// The Agent browser whose removal waits for a second click.
     confirm: Option<String>,
     network_id: Option<String>,
     network_mode: String,
     network_url: String,
     network_item: String,
+    network_country: String,
+}
+
+impl Default for Browsers {
+    fn default() -> Self {
+        Self {
+            state: None,
+            name: String::new(),
+            create_brand: "default".into(),
+            create_net_mode: "system".into(),
+            create_country: String::new(),
+            create_headless: false,
+            create_keepalive: false,
+            create_keepalive_url: String::new(),
+            confirm: None,
+            network_id: None,
+            network_mode: String::new(),
+            network_url: String::new(),
+            network_item: String::new(),
+            network_country: String::new(),
+        }
+    }
 }
 
 impl Browsers {
@@ -107,11 +136,23 @@ impl Browsers {
             for agent in &agents {
                 let id = agent["id"].as_str().unwrap_or("").to_string();
                 let running = agent["running"].as_bool() == Some(true);
-                let brand = if agent["brand"] == "chrome" { "Chrome" } else { "Edge" };
+                let brand = match agent["brand"].as_str() {
+                    Some("chrome") => "Chrome",
+                    Some("fingerprint") => "指纹内核",
+                    _ => "Edge",
+                };
+                let is_headless = agent["display"].as_str() == Some("headless");
+                let is_pool = agent["network"]["mode"].as_str() == Some("pool");
+                let is_keepalive = agent["keepalive"]["enabled"].as_bool() == Some(true);
                 line(ui, 40.0, |ui| {
                     panel::tile(ui, Icon::Browser, running);
                     ui.label(RichText::new(agent["name"].as_str().unwrap_or("")).color(colors.ink).strong());
                     if running { panel::chip(ui, &format!("{brand} · 运行中"), Tone::Success); } else { panel::chip(ui, &format!("{brand} · 未运行"), Tone::Neutral); }
+                    if is_headless { panel::chip(ui, "后台", Tone::Neutral); }
+                    if is_keepalive { panel::chip(ui, "保活", Tone::Success); }
+                    if let Some(seed) = agent["fingerprint"]["seed"].as_u64() {
+                        panel::chip(ui, &format!("指纹 #{}", seed % 10000), Tone::Neutral);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.confirm.as_deref() == Some(id.as_str()) {
                             if panel::link_action(ui, "取消", ActionTone::Secondary, true).clicked() { self.confirm = None; }
@@ -121,6 +162,14 @@ impl Browsers {
                             }
                         } else {
                             if panel::link_action(ui, "删除", ActionTone::Destructive, !busy && !running).clicked() { self.confirm = Some(id.clone()); }
+                            if running {
+                                if panel::link_action(ui, "关停省内存", ActionTone::Secondary, !busy).clicked() {
+                                    *send = Some(json!({ "type": "agent-stop", "name": id }));
+                                }
+                                if is_pool && panel::link_action(ui, "热切 IP", ActionTone::Secondary, !busy).clicked() {
+                                    *send = Some(json!({ "type": "agent-switch-ip", "name": id, "sameCountry": true }));
+                                }
+                            }
                             if panel::link_action(ui, "打开", ActionTone::Primary, !busy).clicked() {
                                 *send = Some(json!({ "type": "agent-open", "name": id }));
                             }
@@ -129,6 +178,7 @@ impl Browsers {
                                 self.network_mode = agent["network"]["mode"].as_str().unwrap_or("system").into();
                                 self.network_url = agent["network"]["url"].as_str().unwrap_or("").into();
                                 self.network_item = agent["network"]["secret"].as_str().unwrap_or("").into();
+                                self.network_country = agent["network"]["country"].as_str().unwrap_or("").into();
                             }
                         }
                     });
@@ -139,7 +189,7 @@ impl Browsers {
                 if self.network_id.as_deref() == Some(id.as_str()) {
                     ui.push_id(("network", &id), |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            for (value, label) in [("system", "跟随系统"), ("direct", "直连"), ("proxy", "代理")] {
+                            for (value, label) in [("system", "跟随系统"), ("direct", "直连"), ("proxy", "单条代理"), ("pool", "代理池")] {
                                 ui.selectable_value(&mut self.network_mode, value.to_string(), label);
                             }
                         });
@@ -148,12 +198,20 @@ impl Browsers {
                                 panel::field(ui, &mut self.network_url, "代理地址（http:// 或 socks5://）", 240.0, false, !busy);
                                 panel::field(ui, &mut self.network_item, "保险箱代理条目（可选）", 180.0, false, !busy);
                             });
+                        } else if self.network_mode == "pool" {
+                            ui.horizontal_wrapped(|ui| {
+                                panel::field(ui, &mut self.network_country, "目标国家代码（可选，如 JP / TW / US）", 220.0, false, !busy);
+                            });
                         }
                         ui.horizontal(|ui| {
                             if panel::link_action(ui, "取消", ActionTone::Secondary, !busy).clicked() { self.network_id = None; }
                             if panel::link_action(ui, "保存网络设置", ActionTone::Primary, !busy).clicked() {
-                                *send = Some(json!({ "type": "agent-network", "name": id,
-                                    "network": { "mode": self.network_mode, "url": self.network_url.trim(), "secret": self.network_item.trim() } }));
+                                let net = if self.network_mode == "pool" {
+                                    json!({ "mode": "pool", "country": self.network_country.trim().to_uppercase(), "preferResidential": true })
+                                } else {
+                                    json!({ "mode": self.network_mode, "url": self.network_url.trim(), "secret": self.network_item.trim() })
+                                };
+                                *send = Some(json!({ "type": "agent-network", "name": id, "network": net }));
                                 self.network_id = None;
                             }
                         });
@@ -177,8 +235,38 @@ impl Browsers {
                 panel::field(ui, &mut self.name, "新的名称，比如 小红书", 200.0, false, !busy);
                 let name = self.name.trim().to_string();
                 if panel::device_action(ui, Icon::Browser, "新建", ActionTone::Primary, !busy && !name.is_empty()).clicked() {
-                    *send = Some(json!({ "type": "agent-create", "name": name }));
+                    let mut payload = json!({ "type": "agent-create", "name": name });
+                    if self.create_brand == "fingerprint" {
+                        payload["brand"] = json!("fingerprint");
+                        if self.create_headless { payload["display"] = json!("headless"); }
+                    }
+                    if self.create_net_mode == "pool" {
+                        payload["network"] = json!({ "mode": "pool", "country": self.create_country.trim().to_uppercase(), "preferResidential": true });
+                    }
+                    if self.create_keepalive {
+                        payload["keepalive"] = json!({ "enabled": true, "url": self.create_keepalive_url.trim(), "minIntervalSec": 600, "maxIntervalSec": 1200 });
+                    }
+                    *send = Some(payload);
                     self.name.clear();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("内核：").weak().size(12.0));
+                ui.selectable_value(&mut self.create_brand, "default".to_string(), "日常默认");
+                ui.selectable_value(&mut self.create_brand, "fingerprint".to_string(), "独立指纹 (Chrome 148)");
+                ui.add_space(8.0);
+                ui.label(RichText::new("网络：").weak().size(12.0));
+                ui.selectable_value(&mut self.create_net_mode, "system".to_string(), "系统默认");
+                ui.selectable_value(&mut self.create_net_mode, "pool".to_string(), "代理池");
+                if self.create_net_mode == "pool" {
+                    panel::field(ui, &mut self.create_country, "国家(如TW)", 90.0, false, !busy);
+                }
+                if self.create_brand == "fingerprint" {
+                    ui.checkbox(&mut self.create_headless, "后台无窗口省内存");
+                }
+                ui.checkbox(&mut self.create_keepalive, "随机保活");
+                if self.create_keepalive {
+                    panel::field(ui, &mut self.create_keepalive_url, "保活网址（如 https://muse.ai）", 180.0, false, !busy);
                 }
             });
         });

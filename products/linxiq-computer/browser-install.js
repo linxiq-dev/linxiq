@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url'
 import { desktopKeep, desktopSession, desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { brandName, browserId } from './browsers.js'
+import { findFingerprintKernel } from './fingerprint-kernel.js'
 
 /** The extension's ID (fixed by the public key in its manifest). */
 export const EXTENSION_ID = 'mfacepnecfamadkniiklkokeihlijbba'
@@ -148,6 +149,7 @@ const isDir = path => { try { return statSync(path).isDirectory() } catch { retu
 
 /** Whether a browser is installed here (its program found where it installs; on Linux, its command on the PATH). */
 export function browserInstalled(brand) {
+  if (brand === 'fingerprint') return Boolean(findFingerprintKernel())
   const browser = known().find(item => item.brand === brand)
   if (!browser) return false
   if (process.platform === 'win32') return browser.exe.some(isFile)
@@ -160,6 +162,12 @@ export function browserInstalled(brand) {
  * restarts (desktopKeep; macOS: a new instance of the app, since a profile in a data folder of its own is another one).
  */
 export function launchBrowser(brand, args) {
+  if (brand === 'fingerprint') {
+    const exe = findFingerprintKernel()
+    if (!exe) throw new Error('指纹浏览器内核尚未安装，请在「浏览器管理」安装或设置 LINXIQ_FINGERPRINT_CHROME')
+    desktopKeep(exe, args)
+    return
+  }
   const browser = known().find(item => item.brand === brand)
   if (!browser) throw new Error(`${brandName(brand)} is not a browser linxiq knows`)
   if (process.platform === 'darwin') return desktopSpawn('open', ['-na', browser.app, '--args', ...args], { stdio: 'ignore', detached: true }).unref()
