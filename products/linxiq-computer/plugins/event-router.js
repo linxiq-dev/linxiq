@@ -391,8 +391,9 @@ export function createEventRouter({
         if (!result) return null
         if (result.delivery) return result.delivery
         const delay = result.next - Date.now()
-        if (delay <= 0 || waiters.size >= MAX_WAITERS) return null
-        await waitForPoll(Math.min(delay, recheckMs), signal)
+        // Only the end of the waiting is an answer: an event that came due just now is looked at once more.
+        if (delay <= 0 && result.next >= until || waiters.size >= MAX_WAITERS) return null
+        if (delay > 0) await waitForPoll(Math.min(delay, recheckMs), signal)
       }
       return null
     },

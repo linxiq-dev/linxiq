@@ -108,6 +108,21 @@ test('验证标识和时间，拒绝回显、过期和未来事件；持久隔�
   assert.equal(await router.poll('agent'), null)
 })
 
+test('轮询正好在租约到期那一刻醒来，也会把事件再给一次，不提前说没有', async t => {
+  const { make } = await workspace(t)
+  const router = make({ rules: [rule('a', 'peer:agent-a')], peerLeaseMs: 200 })
+  // The time goes on by a millisecond whenever it is read, so that the lease runs out between two looks at it.
+  let clock = Date.now()
+  t.mock.method(Date, 'now', () => ++clock)
+  await router.publish(event({ timestamp: new Date(clock).toISOString() }))
+  const first = await router.poll('agent-a')
+  assert.ok(first)
+  for (let before = 1; before <= 12; before++) {
+    clock += 200 - before
+    assert.deepEqual(await router.poll('agent-a', { waitMs: 1000 }), first, `looked at ${before} ms before`)
+  }
+})
+
 test('对等轮询按鉴权身份隔离，支持等待与取消，租约和确认跨重启持久', async t => {
   const { make, disk } = await workspace(t)
   const rules = [rule('a', 'peer:agent-a'), rule('b', 'peer:agent-b', { accountId: 'account-2' })]
