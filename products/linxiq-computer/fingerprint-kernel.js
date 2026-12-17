@@ -159,7 +159,15 @@ export function fingerprintLaunchArgs({ fingerprint, geo, display = 'visible', m
   }
   if (geo?.timezone) args.push(`--timezone=${geo.timezone}`)
   if (geo?.lang) args.push(`--lang=${geo.lang}`)
-  if (geo?.acceptLanguage) args.push(`--accept-lang=${geo.acceptLanguage}`)
+  if (geo?.acceptLanguage) {
+    // Chromium's --accept-lang expects plain language tags (e.g. "en-US,en") and adds ;q= weights itself.
+    const cleanAcceptLang = String(geo.acceptLanguage)
+      .split(',')
+      .map(part => part.split(';')[0].trim())
+      .filter(Boolean)
+      .join(',')
+    if (cleanAcceptLang) args.push(`--accept-lang=${cleanAcceptLang}`)
+  }
   if (display === 'headless') args.push('--headless=new')
   return args
 }

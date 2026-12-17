@@ -26,7 +26,7 @@ test('fingerprint Agent browser generates deterministic seed, Chrome brand, geo 
     display: 'headless',
     network: { mode: 'proxy', url: 'http://127.0.0.1:18001' },
     fingerprint: { seed: 2094583647, windowSize: '1440,900' },
-    geo: { timezone: 'Asia/Taipei', lang: 'zh-TW' },
+    geo: { timezone: 'Asia/Taipei', lang: 'en-US', acceptLanguage: 'en-US,en;q=0.9' },
   })
   assert.ok(args.includes('--load-extension=C:\\ext\\p1'))
   assert.ok(args.includes('--silent-debugger-extension-api'))
@@ -34,7 +34,8 @@ test('fingerprint Agent browser generates deterministic seed, Chrome brand, geo 
   assert.ok(args.includes('--fingerprint-brand=Chrome'))
   assert.ok(args.includes(`--fingerprint-brand-version=${FINGERPRINT_KERNEL_VERSION}`))
   assert.ok(args.includes('--timezone=Asia/Taipei'))
-  assert.ok(args.includes('--lang=zh-TW'))
+  assert.ok(args.includes('--lang=en-US'))
+  assert.ok(args.includes('--accept-lang=en-US,en'))
   assert.ok(args.includes('--proxy-server=http://127.0.0.1:18001'))
   assert.ok(args.includes('--webrtc-ip-handling-policy=disable_non_proxied_udp'))
   assert.ok(args.includes('--headless=new'))
@@ -381,7 +382,7 @@ test('Fixed IP pinning: each pinned profile gets an exclusive node, aligns timez
     // Aligned timezone (Asia/Tokyo) + uniform English language (en-US)
     assert.ok(launched[0].args.includes('--timezone=Asia/Tokyo'))
     assert.ok(launched[0].args.includes('--lang=en-US'))
-    assert.ok(launched[0].args.includes('--accept-lang=en-US,en;q=0.9'))
+    assert.ok(launched[0].args.includes('--accept-lang=en-US,en'))
 
     // Cold stop & reopen preserves exact pinned nodeId
     await browsers.stop(p1.id)
