@@ -672,9 +672,9 @@ test('link_agent on another computer: asked there, named after it, and told how 
   const withOrg = await commandAgent({ action: 'agents' }, {
     here: async () => ({ agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit' }),
     elsewhere: async () => { throw new Error('should not query unavailable org-shared computer') },
-    computers: async () => [{ deviceId: 'd1', name: 'DESK-PC', here: true }, { deviceId: 'd4', name: 'HOME-PC', here: false, unavailable: 'organization-shared computer (owner account only)' }],
+    computers: async () => [{ deviceId: 'd1', name: 'DESK-PC', here: true }, { deviceId: 'd4', name: 'SHARED-PC', here: false, unavailable: 'organization-shared computer (owner account only)' }],
   }).then(reply => reply.content[0].text)
-  assert.equal(withOrg, 'Agents linxiq can run:\n- DESK-PC (this computer): codex (Codex); access up to "edit"\n- HOME-PC: not available (organization-shared computer (owner account only))')
+  assert.equal(withOrg, 'Agents linxiq can run:\n- DESK-PC (this computer): codex (Codex); access up to "edit"\n- SHARED-PC: not available (organization-shared computer (owner account only))')
   asked.length = 0
   const started = await tool({ action: 'start', agent: 'codex', device: 'LAB-PC', cwd: '~', task: 'x' })
   assert.match(started, /^Started\. Session LAB-PC\/aaaabbbb/)

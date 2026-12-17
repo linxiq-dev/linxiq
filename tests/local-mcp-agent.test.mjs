@@ -276,7 +276,7 @@ test('link_agent agents lists organization-shared online computers as unavailabl
   const input = new PassThrough(), output = new PassThrough()
   const own = { deviceId: 'pc-1', name: 'DESK-PC', platform: 'win32', online: true,
     describe: { product: 'linxiq', appVersion: '0.10.23', machineId: 'here-id', capabilities: ['link.agents.v1'], connectors: [{ type: 'computer', tools: ['computer'] }] } }
-  const shared = { deviceId: 'pc-2', name: 'HOME-PC', platform: 'win32', online: true, organizationShare: { organizationId: 'org-1' },
+  const shared = { deviceId: 'pc-2', name: 'SHARED-PC', platform: 'win32', online: true, organizationShare: { organizationId: 'org-1' },
     describe: { product: 'linxiq', appVersion: '0.10.23', connectors: [{ type: 'computer', tools: ['computer', 'command', 'files'] }] } }
   const controller = {
     devices: async () => [own, shared],
@@ -293,7 +293,7 @@ test('link_agent agents lists organization-shared online computers as unavailabl
   const reply = await request('tools/call', { name: 'link_agent', arguments: { action: 'agents' } })
   assert.equal(reply.result.isError, undefined)
   assert.match(reply.result.content[0].text, /- DESK-PC \(this computer\): codex \(Codex\); access up to "edit"/)
-  assert.match(reply.result.content[0].text, /- HOME-PC: not available \(organization-shared computer \(owner account only\)\)/)
+  assert.match(reply.result.content[0].text, /- SHARED-PC: not available \(organization-shared computer \(owner account only\)\)/)
 })
 
 async function until(check) {
