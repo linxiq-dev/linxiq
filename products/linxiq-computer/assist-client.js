@@ -18,6 +18,7 @@ const TEXT = {
   RATE_LIMITED: '尝试次数太多，请 10 分钟后再试',
   INVALID_MESSAGE: '设备码是 9 位数字，临时密码是 6 位字母或数字',
   METHOD_NOT_FOUND: 'Remote 服务需要更新后才能使用远程协助',
+  CONTROL_NOT_ALLOWED: '这台电脑没有主控权，不能去协助别人。要用的话，请本人在灵栖的设备页给它打开主控',
 }
 export const assistMessage = error => TEXT[error?.code] ?? error?.message ?? String(error)
 

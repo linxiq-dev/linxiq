@@ -101,7 +101,8 @@ export function createAssets({ folder, filesAllowed = () => false, file = localF
     }
     if (/^[a-z][a-z\d+.-]+:\/\//i.test(source)) return fetched(source, name, AbortSignal.any([AbortSignal.timeout(TIME_MS), ...(signal ? [signal] : [])]))
     if (!isAbsolute(source)) throw new Error('文件路径要写全')
-    if (!filesAllowed()) throw new Error('这台电脑没有开“允许远程读写文件”，读不了本机文件；换成 https 地址，或者请用户在这台电脑的灵栖里打开')
+    // In an assistance it is the person's leave that counts, not the switch for their own Agents.
+    if (files !== 'granted' && !filesAllowed()) throw new Error('这台电脑没有开“允许远程读写文件”，读不了本机文件；换成 https 地址，或者请用户在这台电脑的灵栖里打开')
     if (!files) throw new Error('你没有读这台电脑上文件的权限；换成 https 地址')
     const at = await file({ action: 'stat', path: source })
     if (at.directory) throw new Error('不是一个文件')
@@ -110,7 +111,7 @@ export function createAssets({ folder, filesAllowed = () => false, file = localF
   }
 
   return {
-    /** files: whoever asks may read files here. */
+    /** files: whoever asks may read files here; 'granted': an assistance's permission, whatever the switch says. */
     async take(assets, signal, { files = false } = {}) {
       if (assets === undefined) return {}
       if (!assets || typeof assets !== 'object' || Array.isArray(assets)) throw new Error('assets: { "cover.png": "https://… 或文件路径" }')

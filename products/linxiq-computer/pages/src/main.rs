@@ -25,7 +25,8 @@
 //!                                 drawn; watch: say { hit: true } once the person has clicked there
 //!           { open: true, id, kind: "free", from, agent?, color, html, size?: [w, h] | "screen" | "all", at?: rect | spot?: [0..1, 0..1] | beside?: rect | near?,
 //!             window?, files?: { name: path }, data?, state?, ms?, pin? }     ms: how long it may move by itself (0: no end)
-//!           { open: true, id, kind: "discussion", name, color, messages: [{ n, at, who, name, text, picture?, about?, did? }], listening, files?, about?, focus? }
+//!           { open: true, id, kind: "discussion", name, color, messages: [{ n, at, who, name, text, picture?, about?, did? }], listening, files?, about?, focus?,
+//!             me?, you?, note?, away?, sending? }   with others than one Agent: which of the people this one is, and what they are called
 //!                                 the same id again: the same window with the new content
 //!           { send: true, id, message }       to the page: company's window.linxiq.receive(message); the others' hear(message)
 //!           { move: true, id, near }          a card beside another window
@@ -44,7 +45,7 @@
 //!           { ready: true, id, window?, rect }   the window is up and shows its content
 //!           { from: true, id, message }       company: what the page sent; a card: { button, index, turn?, ticks? } | { text, .. } | { refuse } | { reply };
 //!                                             free: { value } | { state } | { pin } | { refuse } | { reply };
-//!                                             a discussion: { say, about?, picture? }
+//!                                             a discussion: { say, about?, picture? } | { name }
 //!           { touched: true, id, scrolled }   the window the marks are in was clicked in, or scrolled or resized: are they still right?
 //!           { errors: [text, ..], id }        what went wrong in a free page
 //!           { closed: true, id, by: "person" | "host" | "time" | "gone" | "stuck" }

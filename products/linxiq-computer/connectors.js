@@ -151,8 +151,8 @@ export function createConnectors({ exec = false, files = false, canvas, pages = 
    * offer, as its permissions allow. An assistance: what it was granted (the assistance page decides, not the switches).
    */
   function toolEntries(grant) {
-    const granted = name => grantedTool(name, grant.permissions)
-    if (grant.kind === 'assist') return [computer.get('computer'), ...optional.values()].filter(entry => entry && granted(entry.name))
+    const granted = name => grantedTool(name, grant.permissions, grant.kind)
+    if (grant.kind === 'assist') return [computer.get('computer'), computer.get('canvas'), ...optional.values()].filter(entry => entry && granted(entry.name))
     return [...computer.values()].filter(entry => granted(entry.name))
   }
   return {
@@ -165,7 +165,8 @@ export function createConnectors({ exec = false, files = false, canvas, pages = 
       // DivKit cards went with 0.10.23 (an Agent that still has the old list, DSH's assistant).
       if (!entry && name === 'show_card') throw new Error('show_card is gone: use link_canvas { device, card: "Markdown" | free: "HTML" | draw | text } to show something on this screen')
       if (!entry) throw new Error(`Unknown tool ${connector}/${name}`)
-      if (entry.own && grantId) throw new Error(`${name} is not available to this connection`)
+      // An Agent of an assistance draws here as a guest (canvas.js): under the rules for somebody else's screen.
+      if (entry.own && grantId && !(grantKind === 'assist' && name === 'canvas')) throw new Error(`${name} is not available to this connection`)
       if (entry.own) return entry.own({ args: args ?? {}, options: { caller, signal, requestId } })
       if (name === 'computer' && !grantId && caller && (args?.action === 'handoff' || args?.action === 'control')) {
         const input = typeof args.args === 'string' ? JSON.parse(args.args) : args.args ?? {}

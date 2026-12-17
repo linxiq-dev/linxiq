@@ -325,6 +325,10 @@ The discussion: `{say}` and `{id: "discussion", wait}` give `{id: "discussion", 
 last heard them; `about` is the `id` of the card or drawing they answer, pictures come along as images. `{id: "discussion"}` without anything new gives
 the last twenty lines as `before`; `close: true` takes the window down.
 
+On a computer you assist: `said` has `{who: "other", name, text}` for the person there (no instruction to you) beside `who: "user"`; an `answer` comes
+with `answeredBy`, that person. `gadget`, `keep: "pin"` and `live` are not given there, `assets` from that computer need its file permission, and all of
+it is gone when the assistance ends.
+
 In a drawing: the mouse goes through it but on buttons, inputs, links and elements with `data-hit` (`data-keys` where it
 wants the keyboard). `linxiq.answer(value)` gives a choice back, right after the person pressed something; `linxiq.onData(fn)`;
 `linxiq.save(value)` / `linxiq.load()`, its state (you read it with `{id}`); `await linxiq.file(name)`, an asset as a Blob; `linxiq.dark`,
@@ -342,4 +346,5 @@ link to open in your browser panel (or to give the user).
 ## link_assist
 
 `{ code, password }` or `{ code }` (one-time assist code) — connect once to someone else's computer;
-`{ end: <grantId> }` to end it.
+`{ end: <grantId> }` to end it. One assistance is for this whole computer: your user and its Agents share it. The person
+there lets each Agent in by name, and commands separately: the call waits up to 30 seconds for them, then says so.

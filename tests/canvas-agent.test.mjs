@@ -106,6 +106,28 @@ test('what the person said where an Agent drew comes with its work on another co
   await work({ device: 'Mac', action: 'list_windows' }); await work({ device: 'Tower', action: 'list_windows' }); assert.equal(asked.length, 1)
 })
 
+test('a computer one helps: the person there is asked once, when it is wanted; what is said goes through linxiq here', async t => {
+  const { controller, calls } = account({ name: 'Mac', idle: 1 }), devices = controller.devices, asked = [], joined = []
+  const may = new Set(), answers = [{ waiting: true }, { refused: true }, { granted: true }, { granted: true }], grant = { grantId: 'g1', permissions: { mode: 'control', files: true, commands: false, agents: false } }
+  controller.devices = async () => [...await devices(), { deviceId: 'id-Lin', name: 'Lin', platform: 'win32', online: true, assistGrant: grant, describe: { product: 'linxiq', appVersion: '1.0.0', platform: 'win32', desktop: true, connectors: may.size ? [{ type: 'computer', tools: [...may] }] : [] } }]
+  const tools = controller.tools; controller.tools = async id => id === 'id-Lin' ? { tools: [...may].map(name => name === 'canvas' ? { name, ...LINK_CANVAS } : tool(name)) } : tools(id)
+  const resolve = controller.resolve; controller.resolve = async name => name === 'Lin' || name === 'id-Lin' ? { deviceId: 'id-Lin', name: 'Lin', platform: 'win32', online: true } : resolve(name)
+  controller.assistAsk = async (id, { add, agent }) => { asked.push([id, add, agent]); const answer = answers.shift(); if (answer.granted) for (const name of add === 'agents' ? ['computer', 'canvas', 'files'] : ['command']) may.add(name); return answer }
+  controller.assistJoined = async params => { joined.push(params.grantId); return { discussion: true } }
+  controller.here = async () => ({ machineId: 'm-mac' }); const listed = controller.devices; controller.devices = async () => (await listed()).map(one => one.name === 'Mac' ? { ...one, describe: { ...one.describe, machineId: 'm-mac' } } : one)
+  const { draw, work } = agent(t, controller)
+  assert.match((await work({ device: 'Lin', action: 'list_windows' }))[0], /asked on their screen.*has not answered yet/); assert.equal(calls.length, 0)
+  assert.match((await work({ device: 'Lin', action: 'list_windows' }))[0], /did not allow you to work there.*do not ask again/)
+  await draw({ device: 'Lin', id: 'light', text: '灯是什么颜色？' }); assert.deepEqual(calls.at(-1).slice(0, 2), ['Lin', 'canvas'])
+  await work({ device: 'Lin', command: 'dir' }, 'link_command'); assert.deepEqual(calls.at(-1).slice(0, 2), ['Lin', 'command'])
+  assert.deepEqual(asked, [['id-Lin', 'agents', 'Agent'], ['id-Lin', 'agents', 'Agent'], ['id-Lin', 'agents', 'Agent'], ['id-Lin', 'commands', 'Agent']])
+  // It is nobody's own screen: what is for the user does not go there by itself.
+  assert.equal((await draw({ text: '好了。' })).device, 'Mac')
+  controller.call = async (id, connector, name, args) => { calls.push([id.slice(3), name, args]); return { content: [{ type: 'text', text: JSON.stringify({ id: 'discussion', shown: true }) }] } }
+  assert.deepEqual(await draw({ device: 'Lin', say: '灯绿了吗？' }), { device: 'Lin', id: 'discussion', shown: true }); assert.deepEqual(calls.at(-1), ['Mac', 'canvas', { say: '灯绿了吗？', with: 'id-Lin' }])
+  controller.assistJoined = async () => null; assert.match((await work({ device: 'Lin', say: 'x' }, 'link_canvas'))[0], /no discussion with Lin.*card/)
+})
+
 test('where the person is', () => {
   const seen = [{ name: 'a', idle: 5, locked: true }, { name: 'b', idle: 60_000, locked: false }, { name: 'c', idle: 1_000, locked: false }]
   assert.deepEqual(nearestFirst(seen).map(one => one.name), ['c', 'b', 'a'])

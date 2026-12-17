@@ -213,6 +213,12 @@ export function createAssistHost({ home, server, token, log = () => {}, fetch: r
       await refresh(true)
       return { ended: result.count ?? 0 }
     },
+    /** This assistance may do more, as the person here just allowed: 'agents', 'commands'. */
+    async widen({ grantId, add }) {
+      ready()
+      try { await call(`/api/v1/assist/sessions/${encodeURIComponent(String(grantId))}`, { method: 'PATCH', body: { add } }) }
+      finally { await refresh(true) }
+    },
     async decide({ requestId, allow }) {
       ready()
       try { await call(`/api/v1/assist/requests/${encodeURIComponent(String(requestId))}`, { method: 'POST', body: { allow: allow === true } }) }

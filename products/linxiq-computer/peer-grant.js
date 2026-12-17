@@ -10,23 +10,31 @@ export const FOREIGN_SCREEN_METHODS = new Set([
   'screenRtcFeatures', 'screenRtcOpen', 'screenRtcCandidate', 'screenRtcKeepalive', 'screenRtcClose',
 ])
 
+/** Who of an assistance may do what now (assist-guests.js); until that is there, what the link was signed with. */
+let guests
+export function assistGuestsAre(found) { guests = found }
+
 /** The grant a peer came in with, or undefined for a device of this computer's account. */
 export function peerGrant(peer) {
-  if (peer?.assist) return { kind: 'assist', grantId: peer.assist.grantId, permissions: peer.assist.permissions, assist: peer.assist }
+  if (peer?.assist) return { kind: 'assist', grantId: peer.assist.grantId, permissions: guests?.permissions(peer) ?? peer.assist.permissions, admitted: guests?.admitted(peer) ?? true, assist: peer.assist }
   if (peer?.organization) return { kind: 'organization', grantId: peer.organization.grantId, permissions: peer.organization.permissions, organization: peer.organization }
   return undefined
 }
 
-/** Whether a computer connector tool is granted: the computer tool needs Agent tools, files and command their own. */
-export function grantedTool(name, permissions) {
-  return (name === 'computer' && permissions.agents) || (name === 'files' && permissions.files) || (name === 'command' && permissions.commands)
+/** Whether a computer connector tool is granted: the computer tool needs Agent tools, files and command their own. Who may
+ *  work here in an assistance may also draw; a share is for work, not for somebody else's screen. */
+export function grantedTool(name, permissions, kind) {
+  return (name === 'computer' && permissions.agents) || (name === 'canvas' && kind === 'assist' && permissions.agents) || (name === 'files' && permissions.files) || (name === 'command' && permissions.commands)
 }
 
 /**
  * The device-host methods open to such a peer: the screen and the granted tools. An assistance's Agent may also end
- * its operator (link.operator, when its plugin closes).
+ * its operator (link.operator, when its plugin closes), and everybody of it may ask for more and talk (link.assist): that
+ * is all an Agent may which the person here did not let in.
  */
 export function foreignMethodAllowed(name, grant) {
+  if (grant.kind === 'assist' && name === 'link.assist') return true
+  if (grant.admitted === false) return false
   return name.startsWith('deviceTools/screen') || name === 'link.mcp' || (name === 'link.terminal' && grant.permissions.commands === true) || (grant.kind === 'assist' && name === 'link.operator')
 }
 

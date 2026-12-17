@@ -558,7 +558,7 @@ impl App {
             else if message["front"] == true { if let Some(layer) = page.shown.layer() { if !page.away { layer.front() } } }
             else if message["back"] == true { if let Some(layer) = page.shown.layer() { if layer.keyed() { layer.back() } } }
             else if message["close"] == true { self.close(target, id, "person") }
-            else if message["say"].is_string() { emit(json!({ "from": true, "id": id, "message": spoken(message) })) },
+            else if message["say"].is_string() || message["name"].is_string() { emit(json!({ "from": true, "id": id, "message": spoken(message) })) },
         }
     }
 
