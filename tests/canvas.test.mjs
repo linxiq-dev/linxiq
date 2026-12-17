@@ -664,17 +664,17 @@ test('what waited for a place comes up as what it is; a time given holds for a c
   for (let n = 0; n < ON_SCREEN; n++) await draw({ id: `c${n}`, text: '一句', buttons: ['好'], ...(n ? {} : { keep: 20 }) })
   assert.equal(made.open.get(shown('c0')).seconds, 20)
   assert.equal((await draw({ id: 'teach', steps: [{ on: '导出', say: '点这里' }] })).waitingForPlace, true)
-  await draw({ id: 'there', live: 'HOME-PC' }, { caller: CLAUDE })
+  await draw({ id: 'there', live: 'example-pc' }, { caller: CLAUDE })
   press('c0', { button: '好' }); press('c1', { button: '好' }); await until(() => shown('teach') && shown('there') && watched.length)
   await until(() => made.lines.some(line => line.kind === 'marks'))
-  assert.match(made.open.get(shown('teach')).text, /第 1 步/); assert.deepEqual(watched, [['HOME-PC', 'claude']])
+  assert.match(made.open.get(shown('teach')).text, /第 1 步/); assert.deepEqual(watched, [['example-pc', 'claude']])
 })
 
 test('another computer’s picture is asked for only as long as its card is there', async () => {
   for (const by of ['time', 'person', 'stuck']) {
     let stopped = 0
     const { draw, made, shown } = fixture({ watch: () => ({ stop() { stopped++ }, look() {} }) })
-    await draw({ id: 'there', live: 'HOME-PC' }); assert.equal(stopped, 0)
+    await draw({ id: 'there', live: 'example-pc' }); assert.equal(stopped, 0)
     made.say({ closed: true, id: shown('there'), by }); await turn(); assert.equal(stopped, 1, by)
   }
 })

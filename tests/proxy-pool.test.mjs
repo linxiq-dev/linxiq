@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
@@ -16,7 +17,8 @@ import {
   parseProxyUriToClash,
   parseSubscriptionText,
 } from '../products/linxiq-computer/proxy-pool.js'
-import { MihomoGateway, ensureMihomoBinary, MIHOMO_VERSION } from '../products/linxiq-computer/mihomo-gateway.js'
+import { MihomoGateway, ensureMihomoBinary, MIHOMO_MANIFEST, MIHOMO_VERSION } from '../products/linxiq-computer/mihomo-gateway.js'
+import { KERNEL_MANIFEST } from '../products/linxiq-computer/fingerprint-kernel.js'
 
 function fakeVault() {
   const store = new Map()
@@ -190,6 +192,9 @@ test('MihomoGateway leases distinct loopback ports, hot-swaps upstream without r
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 
+/** The pinned assets, with the SHA-256 of what a test serves in place of one. */
+const serving = (target, data) => ({ ...MIHOMO_MANIFEST.assets, [target]: { ...MIHOMO_MANIFEST.assets[target], sha256: createHash('sha256').update(data).digest('hex') } })
+
 test('ensureMihomoBinary downloads & extracts pinned release for .gz and .zip targets', async () => {
   const home = mkdtempSync(join(tmpdir(), 'mihomo-dl-test-'))
   const prevEnv = process.env.LINXIQ_MIHOMO_BIN
@@ -202,6 +207,7 @@ test('ensureMihomoBinary downloads & extracts pinned release for .gz and .zip ta
     const unixBin = await ensureMihomoBinary(unixHome, {
       platform: 'darwin',
       arch: 'arm64',
+      assets: serving('darwin-arm64', gzipSync(fakePayload)),
       download: async (url, out) => {
         seenUrl = url
         writeFileSync(out, gzipSync(fakePayload))
@@ -216,6 +222,7 @@ test('ensureMihomoBinary downloads & extracts pinned release for .gz and .zip ta
     const winBin = await ensureMihomoBinary(winHome, {
       platform: 'win32',
       arch: 'x64',
+      assets: serving('win32-x64', Buffer.alloc(256, 0x50)),
       download: async (url, out) => {
         seenWinUrl = url
         writeFileSync(out, Buffer.alloc(256, 0x50))
@@ -229,5 +236,43 @@ test('ensureMihomoBinary downloads & extracts pinned release for .gz and .zip ta
   } finally {
     if (prevEnv !== undefined) process.env.LINXIQ_MIHOMO_BIN = prevEnv
     rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a download that is not the pinned one is never unpacked: replaced, broken off or missing', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'mihomo-pin-test-'))
+  const prevEnv = process.env.LINXIQ_MIHOMO_BIN
+  delete process.env.LINXIQ_MIHOMO_BIN
+  try {
+    const real = gzipSync(Buffer.alloc(4096, 7))
+    for (const served of [gzipSync(Buffer.from('another program')), real.subarray(0, real.length - 4), null]) {
+      let unpacked = 0
+      const run = platform => ensureMihomoBinary(home, {
+        platform, arch: 'x64', assets: serving(`${platform}-x64`, real),
+        download: async (_url, out) => { if (served) writeFileSync(out, served) },
+        extractZip: async () => { unpacked++ },
+      })
+      await assert.rejects(run('linux'), { code: 'DOWNLOAD_MISMATCH' })
+      await assert.rejects(run('win32'), { code: 'DOWNLOAD_MISMATCH' })
+      assert.equal(unpacked, 0)
+      assert.deepEqual(readdirSync(join(home, 'bin')), [], 'nothing of it stays')
+    }
+    // The right one, after that: it is not remembered as failed.
+    const bin = await ensureMihomoBinary(home, { platform: 'linux', arch: 'x64', assets: serving('linux-x64', real), download: async (_url, out) => writeFileSync(out, real) })
+    assert.ok(existsSync(bin))
+  } finally {
+    if (prevEnv !== undefined) process.env.LINXIQ_MIHOMO_BIN = prevEnv
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('every program fetched on demand has its version in the address and a SHA-256 of its own', () => {
+  for (const { version, assets } of [MIHOMO_MANIFEST, KERNEL_MANIFEST]) {
+    const sums = Object.values(assets).map(({ url, sha256 }) => {
+      assert.ok(url.startsWith('https://github.com/') && url.includes(version), url)
+      assert.match(sha256, /^[0-9a-f]{64}$/, url)
+      return sha256
+    })
+    assert.equal(new Set(sums).size, sums.length)
   }
 })

@@ -12,28 +12,33 @@
  */
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { desktopSession } from '../../core/sdk/desktop/spawn.js'
+import { fetchPinned } from './pinned-download.js'
 
 export const FINGERPRINT_KERNEL_VERSION = '148.0.7778.215'
 
+/** The SHA-256 GitHub lists for each asset of that release: a new version needs its own. */
 export const KERNEL_MANIFEST = Object.freeze({
   version: FINGERPRINT_KERNEL_VERSION,
   assets: {
     win32: {
       url: `https://github.com/adryfish/fingerprint-chromium/releases/download/${FINGERPRINT_KERNEL_VERSION}/ungoogled-chromium_${FINGERPRINT_KERNEL_VERSION}-1.1_windows_x64.zip`,
+      sha256: '9ef3f471b7a6641b4224532522b29141ce3746e27d55788d88e2fd951f362579',
       archive: 'zip',
       exeName: 'chrome.exe',
     },
     darwin: {
       url: `https://github.com/adryfish/fingerprint-chromium/releases/download/${FINGERPRINT_KERNEL_VERSION}/ungoogled-chromium_${FINGERPRINT_KERNEL_VERSION}-1.1_macos.dmg`,
+      sha256: 'b72f091e2e1a7583eed389c4b8e3534ed355e568af8c8bbf8fc30a25e23ca679',
       archive: 'dmg',
       exeName: 'Chromium.app/Contents/MacOS/Chromium',
     },
     linux: {
       url: `https://github.com/adryfish/fingerprint-chromium/releases/download/${FINGERPRINT_KERNEL_VERSION}/ungoogled-chromium-${FINGERPRINT_KERNEL_VERSION}-1-x86_64_linux.tar.xz`,
+      sha256: '70d239830332e5820aa34dfcb284161cac0429eee25da642830afe04bda717f4',
       archive: 'tar.xz',
       exeName: 'chrome',
     },
@@ -171,12 +176,9 @@ export async function ensureFingerprintKernel(home = '', { log = () => {} } = {}
   const dest = kernelsRoot(home)
   mkdirSync(dest, { recursive: true })
   const archivePath = join(dest, `kernel.${asset.archive}`)
-  const curl = process.platform === 'win32' ? 'curl.exe' : 'curl'
   log(`browsers: downloading pinned fingerprint-chromium ${FINGERPRINT_KERNEL_VERSION}...`)
-  await runCommand(curl, ['-L', '--fail', '--retry', '3', '-o', archivePath, asset.url], 300_000)
-  if (!existsSync(archivePath) || statSync(archivePath).size < 20_000_000) {
-    throw new Error('下载指纹内核不完整，请重试')
-  }
+  await fetchPinned(asset, archivePath, (url, file) =>
+    runCommand(process.platform === 'win32' ? 'curl.exe' : 'curl', ['-L', '--fail', '--retry', '3', '-o', file, url], 300_000))
   const tar = process.platform === 'win32' ? 'tar.exe' : 'tar'
   await runCommand(tar, ['-xf', archivePath, '-C', dest], 120_000)
   const exe = findFingerprintKernel(home)

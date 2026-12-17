@@ -11,27 +11,35 @@
  */
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { desktopSession } from '../../core/sdk/desktop/spawn.js'
+import { fetchPinned } from './pinned-download.js'
 import { instantiateStickyProxy, localeForCountry, parseProxyUriToClash } from './proxy-pool.js'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const isWin = () => process.platform === 'win32'
 
 export const MIHOMO_VERSION = 'v1.19.34'
+/** The SHA-256 GitHub lists for each asset of that release: a new version needs its own. */
 export const MIHOMO_MANIFEST = Object.freeze({
   version: MIHOMO_VERSION,
   assets: {
-    'win32-x64': { archive: 'zip', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-windows-amd64-${MIHOMO_VERSION}.zip` },
-    'win32-arm64': { archive: 'zip', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-windows-arm64-${MIHOMO_VERSION}.zip` },
-    'darwin-arm64': { archive: 'gz', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-darwin-arm64-${MIHOMO_VERSION}.gz` },
-    'darwin-x64': { archive: 'gz', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-darwin-amd64-${MIHOMO_VERSION}.gz` },
-    'linux-x64': { archive: 'gz', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-${MIHOMO_VERSION}.gz` },
-    'linux-arm64': { archive: 'gz', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-arm64-${MIHOMO_VERSION}.gz` },
+    'win32-x64': { archive: 'zip', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-windows-amd64-${MIHOMO_VERSION}.zip`,
+      sha256: 'f6b855de8722781caea62686f0301f89625fc558d48c1103ffdd98dad7f7f488' },
+    'win32-arm64': { archive: 'zip', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-windows-arm64-${MIHOMO_VERSION}.zip`,
+      sha256: '076cb04a21377675bcf009b8d1dd83006ce2464aa537e37bce1faf6d3504f554' },
+    'darwin-arm64': { archive: 'gz', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-darwin-arm64-${MIHOMO_VERSION}.gz`,
+      sha256: '1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c' },
+    'darwin-x64': { archive: 'gz', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-darwin-amd64-${MIHOMO_VERSION}.gz`,
+      sha256: '089b033be801ff365b6558851115238b443b237433aa0841bc3fa41ad75a3927' },
+    'linux-x64': { archive: 'gz', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-${MIHOMO_VERSION}.gz`,
+      sha256: '223fab877e5795ce780ba39902e5f0b1113c1256ae244a7160f1165e017e9ccc' },
+    'linux-arm64': { archive: 'gz', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-arm64-${MIHOMO_VERSION}.gz`,
+      sha256: 'daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f' },
   },
 })
 
@@ -65,11 +73,12 @@ export async function ensureMihomoBinary(home, {
   arch = process.arch,
   download,
   extractZip,
+  assets = MIHOMO_MANIFEST.assets,
 } = {}) {
   const existing = findMihomoBinary(home)
   if (existing) return existing
   const targetKey = `${platform}-${arch}`
-  const asset = MIHOMO_MANIFEST.assets[targetKey]
+  const asset = assets[targetKey]
   if (!asset) {
     throw Object.assign(new Error(`当前平台 (${targetKey}) 暂无预置 Mihomo 内核，请设置 LINXIQ_MIHOMO_BIN`), { code: 'MIHOMO_NOT_FOUND' })
   }
@@ -85,15 +94,8 @@ export async function ensureMihomoBinary(home, {
     const archivePath = join(tmpDir, `mihomo.${asset.archive}`)
     try {
       log(`mihomo-gateway: downloading pinned mihomo ${MIHOMO_VERSION} (${targetKey})...`)
-      if (download) {
-        await download(asset.url, archivePath)
-      } else {
-        const curl = platform === 'win32' ? 'curl.exe' : 'curl'
-        await runBin(curl, ['-L', '--fail', '--retry', '3', '-o', archivePath, asset.url], 180_000)
-      }
-      if (!existsSync(archivePath) || statSync(archivePath).size < 100) {
-        throw new Error('下载 Mihomo 压缩包失败或文件不完整')
-      }
+      await fetchPinned(asset, archivePath, download ?? ((url, file) =>
+        runBin(platform === 'win32' ? 'curl.exe' : 'curl', ['-L', '--fail', '--retry', '3', '-o', file, url], 180_000)))
       const staged = `${destPath}.${process.pid}.tmp`
       if (asset.archive === 'gz') {
         writeFileSync(staged, gunzipSync(readFileSync(archivePath)))
