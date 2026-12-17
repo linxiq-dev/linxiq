@@ -188,7 +188,7 @@ export class OwnerControl {
       takesProxy: typeof process.send === 'function', ...(process.env.INVOCATION_ID ? { supervisor: 'systemd' } : {}),
       online: host?.online === true, reconnecting: host?.reconnecting === true, accountRequired: host?.accountRequired === true, error: host?.error,
       configured: !!this.settings.server, ...(this.guest?.() ? { guest: true } : {}), ...(this.assist ? { assist: this.assist.status() } : {}), paused: this.paused, switches: { exec: this.settings.connectors?.computer?.exec === true, files: this.settings.connectors?.computer?.files === true, ...(this.secureDesktop ? { secureDesktop: this.secureDesktop.allowed() } : {}), ...(process.platform === 'win32' ? { lockAfterRemote: this.settings.lockAfterRemote === true } : {}) },
-      controllers, active: controllers.some(controller => controller.active), hudEndVersion: this.hudEndVersion, hud: hudLook(this.settings),
+      controllers, active: controllers.some(controller => controller.active), hudEndVersion: this.hudEndVersion, hud: hudLook(this.settings), terminals: this.terminals?.list().length ?? 0,
       // What the person here has to fix (problems.js): the tray marks it and offers the fix.
       problems: this.problems?.list() ?? [], ...(this.agentLink ? { agentLinks: 1 } : {}), ...(this.agentRuntime ? { agentRuntime: 1 } : {}), ...(this.problems?.installState ? { driverInstall: this.problems.installState } : {}),
       screen: screen ? { holder: screen.holder, ...(screen.human ? { human: screen.human.from } : {}) } : undefined,
@@ -236,6 +236,7 @@ export class OwnerControl {
     // person here disconnected it (as after 终止远控) instead of carrying on unaware; calls after that work again.
     this.endedBy = undefined
     for (const peer of peers) this.ended.set(peer.deviceId, now)
+    this.terminals?.endAll()
     for (const peer of peers) await runtime.connections.revoke(peer.deviceId).catch(() => {})
     for (const peer of peers) this.audit({ at: new Date(now).toISOString(), event: 'disconnected-by-owner', peer: peer.deviceId, peerName: peer.name })
     return { disconnected: peers.length }

@@ -1,0 +1,32 @@
+:root { --ground: #ffffff; --bar: #f4f4f6; --ink: #18181b; --quiet: #6b6b74; --line: #e4e4ea; --over: #e8e8ec; --button: #2563eb; --bad: #dc2626; --note: #fff7ed; --warm: #9a3412; color-scheme: light dark }
+@media (prefers-color-scheme: dark) { :root { --ground: #12151c; --bar: #0c0f15; --ink: #f4f4f5; --quiet: #a1a1aa; --line: #272c37; --over: #232935; --button: #2f6bf0; --bad: #f87171; --note: #2a2118; --warm: #fdba74 } }
+* { box-sizing: border-box }
+html, body { height: 100%; margin: 0; overflow: hidden; background: var(--ground) }
+body { display: flex; flex-direction: column; font: 13px/1.5 -apple-system, "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif; color: var(--ink); -webkit-font-smoothing: antialiased; user-select: none; -webkit-user-select: none; cursor: default }
+button { font: inherit; color: inherit; border: 0; background: none; padding: 0 }
+[hidden] { display: none !important }
+:focus-visible { outline: 2px solid var(--button); outline-offset: -2px }
+#bar { flex: none; display: flex; align-items: flex-end; gap: 4px; height: 40px; padding: 6px 12px 0 8px; background: var(--bar); border-bottom: 1px solid var(--line) }
+#tabs { display: flex; min-width: 0; gap: 2px; overflow: hidden }
+.tab { display: flex; align-items: center; gap: 8px; min-width: 60px; max-width: 220px; height: 34px; padding: 0 6px 0 12px; border-radius: 9px 9px 0 0; color: var(--quiet) }
+.tab:hover { background: var(--over) }
+.tab[aria-selected=true] { background: var(--ground); color: var(--ink); box-shadow: 0 0 0 1px var(--line); clip-path: inset(-2px -2px 0 -2px) }
+.tab b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.tab i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #16a34a }
+.tab[data-state=opening] i, .tab[data-state=away] i { background: #f59e0b }
+.tab[data-state=over] i { background: var(--quiet) }
+.tab[data-state=failed] i { background: var(--bad) }
+.tab button { flex: none; width: 20px; height: 20px; border-radius: 6px; opacity: 0 }
+.tab:hover button, .tab[aria-selected=true] button, .tab button:focus-visible { opacity: 1 }
+.tab button:hover, #add:hover { background: var(--over) }
+svg { display: block; width: 14px; height: 14px; margin: auto; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round }
+#add { flex: none; width: 28px; height: 28px; margin-bottom: 3px; border-radius: 8px; color: var(--quiet) }
+#way { margin-left: auto; padding-bottom: 8px; color: var(--quiet); white-space: nowrap; font-size: 12px }
+#screens { position: relative; flex: 1; min-height: 0 }
+.screen { position: absolute; inset: 0; display: flex; flex-direction: column; visibility: hidden }
+.screen.on { visibility: visible }
+.note { position: absolute; z-index: 5; top: 10px; right: 18px; max-width: calc(100% - 36px); display: flex; align-items: center; gap: 12px; padding: 8px 10px 8px 14px; border-radius: 12px; background: var(--note); color: var(--warm); box-shadow: 0 4px 16px rgba(10, 16, 30, .22), 0 0 0 1px var(--line) }
+.note span { flex: 1 }
+.note button { height: 28px; padding: 0 12px; border-radius: 8px; background: var(--button); color: #fff; white-space: nowrap }
+.note button.plain { background: none; color: inherit; box-shadow: inset 0 0 0 1px currentColor }
+.term { flex: 1; min-height: 0; padding: 8px 4px 4px 12px; cursor: text }
