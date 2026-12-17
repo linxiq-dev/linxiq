@@ -346,6 +346,7 @@ pub fn idle() -> (u64, bool) {
 pub fn menu() {}
 pub fn in_dock(_: &crate::Target, _: bool) {}
 
+pub fn company_number(window: &Window) -> i64 { window.hwnd() as i64 }
 pub fn company_rect(window: &Window) -> Rect {
     let (at, size) = (window.outer_position().unwrap_or_default(), window.inner_size());
     Rect::new(at.x as f64, at.y as f64, size.width as f64, size.height as f64)

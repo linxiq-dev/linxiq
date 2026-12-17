@@ -129,7 +129,7 @@ window.linxiq = { receive(message) {
     const done = () => { own.asking = false; say(own, ''); own.term.focus() }
     own.asking = true
     show(message.busy)
-    say(own, `${message.name} 还在运行，关掉这个终端会结束它。`, ['关掉', () => send({ close: own.tab, sure: true })], ['先留着', done, true])
+    say(own, `${message.name} 还在运行，关掉${message.all ? '窗口' : '这个终端'}会结束它。`, [message.all ? '关掉窗口' : '关掉', () => send(message.all ? { closeAll: true } : { close: own.tab, sure: true })], ['先留着', done, true])
   } else if ('deaf' in message) deaf = message.deaf
 } }
 
@@ -137,5 +137,7 @@ $('add').onclick = () => { const item = list.find(other => other.tab === current
 new ResizeObserver(() => fitted()).observe($('screens'))
 dark.addEventListener('change', () => { for (const { term } of screens.values()) term.options.theme = colours() })
 document.fonts?.ready.then(() => { for (const own of screens.values()) own.size = ''; fitted() })
-addEventListener('focus', () => screens.get(current)?.term.focus())
+addEventListener('focus', () => { send({ focus: true }); screens.get(current)?.term.focus() })
+addEventListener('blur', () => send({ focus: false }))
 send({ ready: true })
+if (document.hasFocus()) send({ focus: true })

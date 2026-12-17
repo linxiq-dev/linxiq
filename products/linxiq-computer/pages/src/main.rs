@@ -15,7 +15,7 @@
 //! (points on a Mac, physical pixels on Windows: what the desktop driver gives). Sizes are logical.
 //!
 //!   args    --data <folder>      the web control's data and places.json; the person's own folder
-//!   stdin   { open: true, id, kind: "company", title, file }
+//!   stdin   { open: true, id, kind: "company", title, file, asks? }        asks: closed by the person, it says { closing: true } and stays
 //!           { open: true, id, kind: "card", from, agent?, color, text | html, buttons?: [..], ask?, turn?, near?, spot?, keep?: [rect, ..], wide?, files? }
 //!                                 agent: the person can say that it is to draw no more (refuse); keep: never covered; turn: comes back with the answer, so it belongs to what was asked
 //!           { open: true, id, kind: "marks", color, marks: [{ shape, at: rect, to?: rect, label?, text?, n?, ground?, ink?, lost? }], window?, ms?, watch?: rect }

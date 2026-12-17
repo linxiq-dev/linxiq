@@ -14,7 +14,8 @@
  *   idle()         how long nobody has touched this computer: { idle: ms, locked }, or undefined where that is not known
  *   unseen(run)    runs a screenshot with marks and drawings out of the picture
  *   deaf(run)      runs an Agent's real mouse and keyboard input with the canvas taking none of it
- *   owns(pid), canvas(windowId)   which programs and windows are these (own-ui.js)
+ *   owns(pid), canvas(windowId)   which programs and windows are these (own-ui.js); aside in a company window's spec: it may stay
+ *                  open beside an Agent's work and steps aside by itself (the terminal: terminal/window.js deaf)
  */
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -220,7 +221,7 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
     unseen: run => stepAside('hide', entry => ['marks', 'free'].includes(entry.line.kind), run),
     deaf: run => stepAside('deaf', entry => ['card', 'free'].includes(entry.line.kind), run),
     owns: pid => Boolean(child?.pid) && child.pid === pid,
-    canvas: id => [...windows.values()].some(entry => entry.line.kind !== 'company' && entry.ready?.window === id),
+    canvas: id => [...windows.values()].some(entry => (entry.line.kind !== 'company' || entry.line.aside === true) && entry.ready?.window === id),
     stop() {
       stopped = true
       for (const entry of windows.values()) settle(entry, { closed: 'host' })

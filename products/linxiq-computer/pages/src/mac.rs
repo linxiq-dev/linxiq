@@ -389,6 +389,12 @@ pub fn in_dock(target: &crate::Target, shown: bool) {
     target.set_activation_policy_at_runtime(if shown { ActivationPolicy::Regular } else { ActivationPolicy::Accessory });
 }
 
+/// The window's number in the list of windows, as a layer's.
+pub fn company_number(window: &tao::window::Window) -> i64 {
+    use tao::platform::macos::WindowExtMacOS;
+    let window = window.ns_window() as *const objc2_app_kit::NSWindow;
+    if window.is_null() { 0 } else { unsafe { (*window).windowNumber() as i64 } }
+}
 pub fn company_rect(window: &tao::window::Window) -> Rect {
     let k = window.scale_factor();
     let (at, size) = (window.outer_position().unwrap_or_default().to_logical::<f64>(k), window.inner_size().to_logical::<f64>(k));

@@ -464,7 +464,8 @@ export class OwnerControl {
     // Esc: strokes and drawings only; what went lately or a pinned tool comes up again; an Agent may draw here again.
     if (method === 'canvas') {
       if (!this.canvas) throw new Error('The canvas is not available')
-      if (params.clear === true) return { closed: this.canvas.clear() }
+      // In a terminal Esc is the program's in there (vim), again and again: what is drawn stays.
+      if (params.clear === true) return { closed: this.typing?.() ? 0 : this.canvas.clear() }
       if (params.close === true) {
         const closed = this.canvas.closeAll()
         this.audit({ at: new Date().toISOString(), event: 'canvas-closed', ...closed })

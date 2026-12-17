@@ -5,8 +5,8 @@
  * yet heard of there.
  *
  *   page → linxiq   { ready } | { new: deviceId } | { again: tab } | { size: tab, cols, rows } | { type: tab, text } | { seen: tab, at } |
- *                   { close: tab, sure? }
- *   linxiq → page   { tabs: [{ tab, deviceId, name, state, text?, way? }], show? } | { out: tab, data } | { clear: tab, missed } | { busy: tab, name } | { deaf }
+ *                   { close: tab, sure? } | { closeAll: true } | { focus }, and { closing } from the window itself
+ *   linxiq → page   { tabs: [{ tab, deviceId, name, state, text?, way? }], show? } | { out: tab, data } | { clear: tab, missed } | { busy: tab, name, all? } | { deaf }
  *   state           opening | open | away (the connection broke; it is being made again) | over | failed
  */
 import { dirname, join } from 'node:path'
@@ -31,7 +31,7 @@ export function createTerminalWindow({ pages, file, link, log = () => {}, now = 
   const tabs = new Map()
   /** Connections heard already: what comes over one is for the tabs on it. */
   const heard = new WeakSet()
-  let count = 0, deaf = false
+  let count = 0, deaf = false, focus = false
 
   const tell = message => pages.send(ID, message)
   const draw = show => tell({ tabs: [...tabs.values()].map(({ tab, deviceId, name, state, text, way }) => ({ tab, deviceId, name, state, ...(text ? { text } : {}), ...(way ? { way } : {}) })), ...(show ? { show } : {}) })
@@ -149,6 +149,14 @@ export function createTerminalWindow({ pages, file, link, log = () => {}, now = 
     drop(tab)
     if (tabs.size) draw(); else pages.close(ID)
   }
+  /** The whole window: at once when nothing runs in it. */
+  async function leave() {
+    const open = [...tabs.values()].filter(tab => tab.state === 'open')
+    const names = (await Promise.all(open.map(tab => ask(tab, 'busy', {}, 4000).catch(() => ({ name: null }))))).map(({ name }) => name)
+    const first = names.findIndex(Boolean)
+    if (first < 0) { pages.close(ID); return }
+    tell({ busy: open[first].tab, name: [...new Set(names.filter(Boolean))].join('、'), all: true })
+  }
   function add(device) {
     const tab = { tab: ++count, deviceId: device.deviceId, name: device.name, state: 'opening', cols: 80, rows: 24, at: 0, acked: 0, n: 0, typed: 0, sent: [], waiting: '' }
     tabs.set(tab.tab, tab)
@@ -157,6 +165,9 @@ export function createTerminalWindow({ pages, file, link, log = () => {}, now = 
   }
 
   async function heardFrom(message) {
+    if (message?.closing) return leave()
+    if (message?.closeAll) return pages.close(ID)
+    if (typeof message?.focus === 'boolean') { focus = message.focus; return }
     const of = key => tabs.get(message[key])
     if (message?.ready) { if (deaf) tell({ deaf }); return draw([...tabs.keys()].at(-1)) }
     if (typeof message?.new === 'string') { add(await link.find(message.new)); return }
@@ -182,13 +193,15 @@ export function createTerminalWindow({ pages, file, link, log = () => {}, now = 
       const device = await link.find(deviceId)
       if (device.online === false) throw new Error(`${device.name} 不在线`)
       add(device)
-      await pages.open({ id: ID, kind: 'company', title: '灵栖终端', file: file(), heard: message => void heardFrom(message).catch(error => log(`terminal: ${error.stack ?? error}`)),
-        closed: () => { for (const tab of [...tabs.values()]) drop(tab) } })
+      await pages.open({ id: ID, kind: 'company', title: '灵栖终端', file: file(), asks: true, aside: true, heard: message => void heardFrom(message).catch(error => log(`terminal: ${error.stack ?? error}`)),
+        closed: () => { focus = false; for (const tab of [...tabs.values()]) drop(tab) } })
       return { deviceId: device.deviceId, name: device.name }
     },
     /** While an Agent's real input is under way nothing typed here counts (company/pages.js deaf). */
     deaf(on) { deaf = on; if (pages.isOpen(ID)) tell({ deaf }) },
     isOpen: () => pages.isOpen(ID),
+    /** The person types in it: an Esc is the program's in there, not for what is drawn on the screen. */
+    typing: () => focus && pages.isOpen(ID),
     count: () => tabs.size,
     close() { for (const tab of [...tabs.values()]) drop(tab); pages.close(ID) },
   }

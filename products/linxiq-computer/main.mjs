@@ -1574,6 +1574,7 @@ async function start() {
   const viewer = createDesktopViewer({ controller: desktopController, name: settings.name, self: () => hostId, log: line => console.log(line),
     recent: desktopRecents.get, onPresented: desktopRecents.record, localAddresses: iceAddresses })
   const terminalWindow = createTerminalWindow({ pages, link: viewer.terminals, file: terminalPage, log: line => console.log(line) })
+  control.typing = () => terminalWindow.typing()
   // While an Agent's real mouse and keyboard input is under way, a terminal open here hears nothing of it.
   const deafPages = pages.deaf
   pages.deaf = async run => { terminalWindow.deaf(true); try { return await deafPages(run) } finally { setTimeout(() => terminalWindow.deaf(false), 150) } }

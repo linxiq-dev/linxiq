@@ -203,7 +203,14 @@ pub fn main() {
             Event::WindowEvent { window_id, event, .. } => {
                 let Some(id) = app.pages.iter().find(|(_, p)| matches!(&p.shown, Shown::Company(_, w) if w.id() == window_id)).map(|(id, _)| id.clone()) else { return };
                 match event {
-                    WindowEvent::CloseRequested => app.close(target, &id, "person"),
+                    // One that asks first (a program runs in a terminal) is told; pressed once more, it goes.
+                    WindowEvent::CloseRequested => match app.pages.get_mut(&id) {
+                        Some(page) if page.data["asks"] == true && !page.pressed.is_some_and(|at| at.elapsed() < Duration::from_secs(3)) => {
+                            page.pressed = Some(Instant::now());
+                            emit(json!({ "from": true, "id": id, "message": { "closing": true } }));
+                        }
+                        _ => app.close(target, &id, "person"),
+                    },
                     WindowEvent::Moved(_) | WindowEvent::Resized(_) => app.changed = Some(Instant::now() + Duration::from_secs(1)),
                     _ => {}
                 }
@@ -579,7 +586,7 @@ impl App {
     fn up(&self, id: &str) -> Value {
         let Some(page) = self.pages.get(id) else { return json!(null) };
         match &page.shown {
-            Shown::Company(_, window) => json!({ "ready": true, "id": id, "rect": wire::written(&system::company_rect(window)) }),
+            Shown::Company(_, window) => json!({ "ready": true, "id": id, "window": system::company_number(window), "rect": wire::written(&system::company_rect(window)) }),
             Shown::Layer(layer) => json!({ "ready": true, "id": id, "window": layer.number(), "rect": wire::written(&layer.rect()) }),
         }
     }

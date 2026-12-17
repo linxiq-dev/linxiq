@@ -201,6 +201,31 @@ test('the window: it asks before a running program ends, and says what is wrong 
   assert.equal(odd.page.tabs[0].text, '没能连上 SERVER-1，再试一次'); assert.match(odd.lines.join('\n'), /boom/)
 })
 
+test('the window closes at once when nothing runs in it, and asks when something does; pressed anyway, it goes', posix, async () => {
+  const at = bench()
+  await at.window.open('srv'); await until(() => at.state() === 'open')
+  at.say({ new: 'srv' }); await until(() => at.page.tabs.length === 2 && at.page.tabs.every(tab => tab.state === 'open'))
+  at.say({ type: 2, text: "tail -f /dev/null | (echo u''p; cat)\r" })
+  await until(() => /\nup\r\n/.test(at.page.text), () => at.page.text)
+  at.say({ closing: true })
+  await until(() => at.page.busy)
+  assert.deepEqual([at.page.busy.busy, at.page.busy.all, at.isOpen()], [2, true, true])
+  at.say({ closeAll: true })
+  await until(() => !at.isOpen()); await until(() => !at.terminals.list().length)
+  const idle = bench()
+  await idle.window.open('srv'); await until(() => idle.state() === 'open')
+  idle.say({ closing: true }); await until(() => !idle.isOpen())
+})
+
+test('the window: while the person types in it an Esc is the shell’s', posix, async () => {
+  const at = bench()
+  await at.window.open('srv'); await until(() => at.state() === 'open')
+  assert.equal(at.window.typing(), false)
+  at.say({ focus: true }); assert.equal(at.window.typing(), true)
+  at.say({ focus: false }); assert.equal(at.window.typing(), false)
+  at.say({ focus: true }); at.window.close(); assert.equal(at.window.typing(), false)
+})
+
 test('the window: what an Agent’s keyboard input puts in it is not typed', posix, async () => {
   const at = bench()
   await at.window.open('srv'); await until(() => at.state() === 'open')
