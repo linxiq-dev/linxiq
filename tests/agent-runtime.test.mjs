@@ -669,6 +669,12 @@ test('link_agent on another computer: asked there, named after it, and told how 
     resolve: async name => name === 'DESK-PC' ? { deviceId: 'd1', name, here: true } : name === 'LAB-PC' ? { deviceId: 'd2', name, here: false } : Promise.reject(new Error(`No device named "${name}"`)),
     computers: async () => [{ deviceId: 'd1', name: 'DESK-PC', here: true }, { deviceId: 'd2', name: 'LAB-PC', here: false }, { deviceId: 'd3', name: 'TOWER-PC', here: false }] }).then(reply => reply.content[0].text)
   assert.equal(await tool({ action: 'agents' }), 'Agents linxiq can run:\n- DESK-PC (this computer): codex (Codex); access up to "edit"\n- LAB-PC: none linxiq can run\n- TOWER-PC: not now: offline now')
+  const withOrg = await commandAgent({ action: 'agents' }, {
+    here: async () => ({ agents: [{ id: 'codex', name: 'Codex' }], limit: 'edit' }),
+    elsewhere: async () => { throw new Error('should not query unavailable org-shared computer') },
+    computers: async () => [{ deviceId: 'd1', name: 'DESK-PC', here: true }, { deviceId: 'd4', name: 'HOME-PC', here: false, unavailable: 'organization-shared computer (owner account only)' }],
+  }).then(reply => reply.content[0].text)
+  assert.equal(withOrg, 'Agents linxiq can run:\n- DESK-PC (this computer): codex (Codex); access up to "edit"\n- HOME-PC: not available (organization-shared computer (owner account only))')
   asked.length = 0
   const started = await tool({ action: 'start', agent: 'codex', device: 'LAB-PC', cwd: '~', task: 'x' })
   assert.match(started, /^Started\. Session LAB-PC\/aaaabbbb/)

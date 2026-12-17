@@ -1466,7 +1466,8 @@ async function start() {
     if (tool === 'files') {
       const verb = { read: '读取文件', write: '写入文件', list: '查看文件夹', stat: '查看文件', mkdir: '新建文件夹', 'put-begin': '接收文件', put: '接收文件', 'put-end': '接收文件', 'put-drop': '停止接收文件', get: '发出文件', sha256: '发出文件' }[args.action] ?? '访问文件'
       const name = String(args.path ?? '').split(/[\\/]/).filter(Boolean).pop()
-      const share = Number.isSafeInteger(args.offset) && args.size > 0 ? `（${Math.min(100, Math.round(args.offset / args.size * 100))}%）` : ''
+      const chunk = Number.isSafeInteger(args.length) ? args.length : typeof args.data === 'string' ? Math.floor(args.data.replace(/=+$/, '').length * 3 / 4) : 0
+      const share = Number.isSafeInteger(args.offset) && args.size > 0 ? `（${Math.min(100, Math.round((args.offset + chunk) / args.size * 100))}%）` : ''
       return name ? `${verb} · ${name.slice(0, 60)}${share}` : verb
     }
     if (tool === 'note') return '放一张便签'
@@ -4518,6 +4519,7 @@ else if (command === 'files') await withController(async link => {
     process.stderr.write(`${process.stderr.isTTY ? '\r' : ''}${(done / 1e6).toFixed(1)} / ${(size / 1e6).toFixed(1)} MB（${share}%）${process.stderr.isTTY && done < size ? '' : '\n'}`)
   }
   const { from, to, bytes, sha256, ms } = await (way === 'send' ? sendFile : fetchFile)({ ask, local, path, overwrite, signal: stop.signal, onProgress })
+    .catch(error => { throw new Error(String(error?.message ?? error).replace(/pass overwrite: true/g, 'pass --overwrite')) })
   console.log(`已复制：${from} → ${to}（${way === 'send' ? target.name : '本机'}），${bytes} 字节，${(ms / 1000).toFixed(1)} 秒。两边的 SHA-256 一致：${sha256}`)
 })
 else if (command === 'screen') await withController(async link => {

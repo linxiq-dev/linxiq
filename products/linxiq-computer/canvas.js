@@ -70,7 +70,7 @@ const PROPERTIES = {
   id: { type: 'string', minLength: 1, maxLength: LIMITS.id, description: 'Your name for this matter: the same id again changes what is there.' },
   text: { type: 'string', minLength: 1, maxLength: LIMITS.text, description: 'One to three short sentences.' },
   card: { type: 'string', minLength: 1, maxLength: LIMITS.card, description: 'Markdown: headings, tables, "[ ] a box to tick", ![](name of an asset), and code blocks: 图表 (JSON: {"第一集":24,"第二集":21} or {type:"line"|"bar"|"pie", x, y} or ECharts options), 进度 ("配音 80%" a line), diff.' },
-  draw: { description: `Strokes, up to ${STROKES}: “verb “place” your words”. Verbs: 圈 circle, 指 point, 划 underline, 框 box, 号 step (numbers itself), 写 text, 换 replace (your words over what stands there), 亮 spotlight, 遮 cover, 连 link (“A” 到 “B”). Place: a control's name as it reads there, or @x,y or @x,y,width,height in pixels of that window's latest screenshot.`,
+  draw: { description: `Strokes, up to ${STROKES}: “verb “control” your words” or “verb @x,y your words” (no quotes around @x,y). Verbs: 圈 circle, 指 point, 划 underline, 框 box, 号 step (numbers itself), 写 text, 换 replace (your words over what stands there), 亮 spotlight, 遮 cover, 连 link (“A” 到 “B”). Place: a control's name in quotes as it reads there, or unquoted @x,y or @x,y,width,height in pixels of that window's latest screenshot (read the window with get_window_state first).`,
     anyOf: [{ type: 'string', maxLength: 4000 }, { type: 'array', minItems: 1, maxItems: STROKES, items: { anyOf: [{ type: 'string', maxLength: 400 }, { type: 'object' }] } }] },
   free: { type: 'string', minLength: 1, maxLength: LIMITS.free, description: 'HTML with its scripts and styles: anything, drawn on the bare screen without a frame. See the description.' },
   buttons: { type: 'array', maxItems: 3, items: { type: 'string', minLength: 1, maxLength: LIMITS.button }, description: 'Up to three answers, the likeliest first.' },
@@ -201,7 +201,8 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
 
   // --- The windows -------------------------------------------------------------------------------------------------------
 
-  const files = item => ({ ...item.files, ...Object.fromEntries(LIBRARIES.filter(name => (item.free ?? item.html ?? '').includes(name)).map(name => [name, libraries(name)]).filter(([, path]) => path)) })
+  const uses = (item, name) => (item.free ?? item.html ?? '').includes(name) || (name === 'echarts' && Boolean(item.html?.includes('class="chart"')))
+  const files = item => ({ ...item.files, ...Object.fromEntries(LIBRARIES.filter(name => uses(item, name)).map(name => [name, libraries(name)]).filter(([, path]) => path)) })
   const color = item => { const { dot, dark } = agentLook(item.from, item.assistant); return [...dot, ...dark] }
   /** Puts it on the screen, or its new content. */
   async function show(item) {
@@ -370,6 +371,9 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     const { w, h, ...point } = wanted
     const at = await locate(op, point).catch(error => { log(`canvas: ${error.message}`) })
     if (!at) {
+      if (!wanted.name && !wanted.element_token && Number.isFinite(wanted.x) && Number.isFinite(wanted.y)) {
+        return { problem: 'no screenshot of that window yet for @x,y coordinates; read the window first (get_window_state) or name a control in quotes' }
+      }
       const like = wanted.name ? await names({ pid: wanted.pid, window_id: wanted.window_id }, wanted.name).catch(() => []) : []
       return { problem: `${wanted.name ? `“${plain(wanted.name, 40)}”` : 'that place'} was not found in that window${like.length ? `; it has: ${like.map(name => plain(name, 40)).join('、')}` : wanted.name ? '; read the window and draw with @x,y,width,height of its screenshot' : ''}` }
     }

@@ -89,6 +89,7 @@ export async function commandAgent(args, { here, elsewhere, resolve, computers, 
       if (here && !list.some(item => item.here)) list.unshift({ name: 'this computer', here: true })
       if (!list.length) return text('No computer of this account that is online runs Agents through linxiq (it needs a newer linxiq there).')
       const told = await Promise.all(list.map(async item => {
+        if (item.unavailable) return `- ${item.name}: not available (${item.unavailable})`
         const answer = await (item.here && here ? here({ action }, signal) : elsewhere(item.deviceId, { action }, signal)).then(agentList, error => `not now: ${error.message}`)
         return `- ${item.name}${item.here ? ' (this computer)' : ''}: ${answer}`
       }))

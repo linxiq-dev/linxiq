@@ -620,3 +620,18 @@ test('each kind of Agent has its colour, and the person’s orange is nobody’s
   for (const [file, text] of Object.entries(WRITTEN)) assert.equal(readFileSync(new URL(`../products/linxiq-computer/${file}`, import.meta.url), 'utf8'), text(), `${file}: node scripts/look.mjs`)
   assert.ok(existsSync(new URL('../products/linxiq-computer/canvas/libs.mjs', import.meta.url)))
 })
+
+test('a card with a chart block gets the bundled echarts library even when its text does not mention echarts', async () => {
+  const { draw, made, shown } = fixture({ libraries: name => `/lib/${name}.js` })
+  await draw({ id: 'chart-card', card: '## 对比\n```图表\n{"rc.38": 13, "rc.50": 16}\n```' })
+  const line = made.open.get(shown('chart-card'))
+  assert.equal(line.kind, 'card')
+  assert.match(line.html, /class="chart"/)
+  assert.deepEqual(line.files, { echarts: '/lib/echarts.js' })
+})
+
+test('drawing at @x,y coordinates without a prior window screenshot explains how to get one', async () => {
+  const { draw } = fixture({ locate: async () => undefined })
+  await assert.rejects(draw({ draw: '写 @60,60 测试标注' }), /no screenshot of that window yet.*get_window_state/)
+  await assert.rejects(draw({ draw: [{ shape: 'box', x: 10, y: 20, w: 30, h: 40, label: '框' }] }), /no screenshot of that window yet.*get_window_state/)
+})
