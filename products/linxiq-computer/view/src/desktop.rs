@@ -538,7 +538,7 @@ impl Desktop {
             if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                 let peer = rows[self.row];
                 if is_available(peer) {
-                    self.open(peer, can_control(peer));
+                    if has_desktop(peer) { self.open(peer, can_control(peer)) } else { self.terminal(peer) }
                 }
             }
         }
@@ -732,7 +732,9 @@ impl Desktop {
                 );
                 panel::paint_icon(
                     ui,
-                    if peer["platform"] == "darwin" {
+                    if !has_desktop(peer) {
+                        Icon::Server
+                    } else if peer["platform"] == "darwin" {
                         Icon::Laptop
                     } else {
                         Icon::Computer
@@ -744,10 +746,9 @@ impl Desktop {
                         colors.muted
                     },
                 );
-                // Room for the row's buttons: 连接 and 仅查看, and 结束 for an assistance.
-                // 部署公钥 beside the others for the account's own computers online.
-                let own = online && peer["assist"].is_null() && peer["organizationShare"].is_null();
-                let buttons = if peer["assist"].is_object() { 310.0 } else if own { 285.0 } else { 205.0 };
+                // Room for the row's buttons: 连接, 仅查看 and 终端, and 结束 for an assistance.
+                let buttons = 12.0 + if peer["assist"].is_object() { 105.0 } else { 0.0 }
+                    + if has_desktop(peer) { 195.0 } else { 0.0 } + if has_terminal(peer) { 88.0 } else { 0.0 };
                 let label_width = (ui.available_width() - buttons).max(90.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(label_width, 39.0),
@@ -772,12 +773,15 @@ impl Desktop {
                             self.row = index;
                         }
                         if title.double_clicked() && is_available(peer) {
-                            self.open(peer, can_control(peer));
+                            if has_desktop(peer) { self.open(peer, can_control(peer)) } else { self.terminal(peer) }
                         }
                         ui.add_space(3.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             ui.label(RichText::new(system(peer)).size(12.0).weak());
+                            if !has_desktop(peer) {
+                                ui.label(RichText::new("· 无桌面").size(12.0).weak());
+                            }
                             let (label, color) = if open {
                                 ("会话已打开", colors.success)
                             } else if online {
@@ -826,25 +830,28 @@ impl Desktop {
                         self.action("assist-end-remote", json!({ "grantId": peer["assist"]["grantId"] }));
                     }
                     if open {
+                        if has_terminal(peer) && panel::device_action(ui, Icon::Terminal, "终端", ActionTone::Secondary, enabled).clicked() {
+                            self.terminal(peer);
+                        }
                         if panel::device_action(ui, Icon::Computer, "返回会话", primary, enabled).clicked() {
                             self.open(peer, false);
                         }
                     } else if online {
+                        // A computer without a screen has its terminal, and nothing to watch.
+                        let desktop = has_desktop(peer);
+                        if has_terminal(peer)
+                            && panel::device_action(ui, Icon::Terminal, "终端", if desktop { ActionTone::Secondary } else { primary }, enabled).clicked()
+                        {
+                            self.terminal(peer);
+                        }
                         let tone = if can_control(peer) { ActionTone::Secondary } else { primary };
-                        if panel::device_action(ui, Icon::Eye, "仅查看", tone, enabled).clicked() {
+                        if desktop && panel::device_action(ui, Icon::Eye, "仅查看", tone, enabled).clicked() {
                             self.open(peer, false);
                         }
-                        if can_control(peer)
+                        if desktop && can_control(peer)
                             && panel::device_action(ui, Icon::Connect, "连接", primary, enabled).clicked()
                         {
                             self.open(peer, true);
-                        }
-                        // Its SSH public key onto a server (ssh.rs): the 部署公钥 page with this computer chosen.
-                        if peer["assist"].is_null() && peer["organizationShare"].is_null()
-                            && panel::link_action(ui, "部署公钥", ActionTone::Secondary, enabled).clicked()
-                        {
-                            self.ssh.select(text(peer, "deviceId"));
-                            self.switch_page("ssh");
                         }
                     } else if peer["canRemove"] == true {
                         let device = text(peer, "deviceId");
@@ -970,6 +977,11 @@ impl Desktop {
 
     fn open(&mut self, peer: &Value, control: bool) {
         self.action("view", json!({ "device": text(peer, "deviceId"), "control": control, "focusOnly": peer["open"] == true }));
+    }
+
+    /// A terminal on it, in a window of its own (terminal/window.js).
+    fn terminal(&mut self, peer: &Value) {
+        self.action("terminal", json!({ "device": text(peer, "deviceId") }));
     }
 
     fn access_row(&mut self, ui: &mut Ui, status: &Value) {
@@ -1459,6 +1471,15 @@ fn by_presence(left: &Value, right: &Value) -> std::cmp::Ordering {
         .then_with(|| text(left, "name").to_lowercase().cmp(&text(right, "name").to_lowercase()))
 }
 
+/// Whether there is a screen to see there; a runtime that does not say is one from before 0.10.23-rc.51.
+fn has_desktop(peer: &Value) -> bool {
+    peer["desktop"].as_bool().unwrap_or(peer["platform"] != "linux")
+}
+/// A terminal there: on the account's own computers, and where the share or the assistance gives one.
+fn has_terminal(peer: &Value) -> bool {
+    let given = |by: &str| peer[by].is_null() || peer[by]["permissions"]["commands"] == true;
+    given("assist") && given("organizationShare")
+}
 fn can_control(peer: &Value) -> bool {
     if peer["assist"].is_object() {
         return peer["assist"]["permissions"]["mode"] == "control";
@@ -1730,6 +1751,22 @@ mod theme_tests {
     use super::*;
 
     #[test]
+    fn a_computer_without_a_screen_has_a_terminal_and_nothing_to_watch() {
+        let given = |commands: bool| json!({ "permissions": { "mode": "control", "commands": commands } });
+        for (peer, desktop, terminal) in [
+            (json!({ "platform": "win32" }), true, true),
+            (json!({ "platform": "linux" }), false, true),
+            (json!({ "platform": "linux", "desktop": true }), true, true),
+            (json!({ "platform": "darwin", "desktop": false }), false, true),
+            (json!({ "platform": "win32", "assist": given(false) }), true, false),
+            (json!({ "platform": "win32", "assist": given(true) }), true, true),
+            (json!({ "platform": "linux", "organizationShare": given(false) }), false, false),
+        ] {
+            assert_eq!((has_desktop(&peer), has_terminal(&peer)), (desktop, terminal), "{peer}");
+        }
+    }
+
+    #[test]
     fn appearance_follows_system_changes_with_manual_overrides() {
         let ctx = egui::Context::default();
         ctx.options_mut(|options| options.fallback_theme = egui::Theme::Light);
@@ -1938,6 +1975,7 @@ mod ui_preview {
             "devices": [
                 { "deviceId": "mac", "name": "MacBook", "platform": "darwin", "online": true, "physicalDeviceId": "7392330c-0000-4000-8000-00000000abcd" },
                 { "deviceId": "k50", "name": "OFFICE-PC", "platform": "win32", "online": true },
+                { "deviceId": "srv", "name": "relay-tw", "platform": "linux", "online": true, "desktop": false, "physicalDeviceId": "a1b2330c-0000-4000-8000-0000940332aa" },
                 { "deviceId": "wt", "name": "LAB-PC", "platform": "win32", "online": true,
                   "organizationShare": { "organizationName": "示例团队", "permissions": { "mode": "control" } } }] })
     }

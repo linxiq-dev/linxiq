@@ -2,4 +2,5 @@ Linxiq
 
 The Remote SDK is distributed separately and carries its own notices.
 The canvas carries drawing libraries an Agent can use without a network: three.js, Mermaid, Rough.js, lottie-web, perfect-freehand and marked (MIT), D3 (ISC) and Apache ECharts (Apache-2.0, https://echarts.apache.org; with ZRender, BSD-3-Clause). Their licenses are included next to them (canvas/LICENSES.txt).
+The terminal uses node-pty (MIT, Microsoft Corporation and Christopher Jeffrey; prebuilt by Simon Lydell, https://github.com/lydell/node-pty) and, in its window, xterm.js (MIT, The xterm.js authors). Their licenses are included next to them.
 The Agent keeper embeds the Agent Client Protocol TypeScript SDK, and codex-acp is included as published (both Apache-2.0, https://github.com/agentclientprotocol). Their license is included next to them.

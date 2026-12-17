@@ -99,6 +99,7 @@ import { askOver, askPlugin, callDevice, sayingWhy } from './link-lost.js'
 import { eachLine } from './lines.js'
 import { whereToTurnOn } from './where-to.js'
 import { createTerminals } from './terminal/host.js'
+import { createTerminalWindow, terminalPage } from './terminal/window.js'
 import { fetchFile, sendFile } from './file-copy.js'
 import { OwnerControl, controlPath } from './control.js'
 import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './session-link.js'
@@ -1601,6 +1602,10 @@ async function start() {
   const desktopRecents = createDesktopRecents(home, () => hostId, line => console.warn(line))
   const viewer = createDesktopViewer({ controller: desktopController, name: settings.name, self: () => hostId, log: line => console.log(line),
     recent: desktopRecents.get, onPresented: desktopRecents.record, localAddresses: iceAddresses })
+  const terminalWindow = createTerminalWindow({ pages, link: viewer.terminals, file: terminalPage, log: line => console.log(line) })
+  // While an Agent's real mouse and keyboard input is under way, a terminal open here hears nothing of it.
+  const deafPages = pages.deaf
+  pages.deaf = async run => { terminalWindow.deaf(true); try { return await deafPages(run) } finally { setTimeout(() => terminalWindow.deaf(false), 150) } }
   let accountPage, browsersPage, agentsPage
   const conventionsPage = createConventionsPage({ view: () => control.conventions.conventions(), save: request => control.conventions.conventionsSave(request),
     approvals: () => openApprovals(), log: line => console.log(line) })
@@ -3251,6 +3256,13 @@ async function start() {
     },
     desktopWindow: ({ tab } = {}) => desktopWindow.show(tab),
     peers: params => viewer.peers(params ?? {}),
+    /** A terminal on another computer of the account, in a window here. */
+    terminal: async ({ deviceId } = {}) => {
+      if (typeof deviceId !== 'string' || !deviceId) throw new Error('无法识别该设备')
+      const opened = await terminalWindow.open(deviceId)
+      desktopRecents.record((await viewer.peers({ background: true }).catch(() => [])).find(peer => peer.deviceId === opened.deviceId)?.physicalDeviceId ?? opened.deviceId, false)
+      return opened
+    },
     replaceDevice: ({ deviceId, password: secret } = {}) => changeAccount(async () => {
       if (typeof deviceId !== 'string' || !deviceId || deviceId.length > 256 || (secret !== undefined && (typeof secret !== 'string' || !secret || secret.length > 1024))) {
         throw new Error('请选择要替换的离线设备')
@@ -3267,7 +3279,10 @@ async function start() {
         }[error.code] ?? error.message ?? '暂时无法完成设备替换')
       }
     }),
-    view: async ({ deviceId, control, focusOnly }) => { const { session: _session, ...opened } = await viewer.open(deviceId, { control: control !== false, focusOnly: focusOnly === true }); return opened },
+    view: async ({ deviceId, control, focusOnly }) => {
+      // Without a screen the terminal is what opens (the tray's 最近的电脑).
+      if (!focusOnly && (await viewer.peers({ background: true }).catch(() => [])).find(peer => peer.deviceId === deviceId)?.desktop === false) return control.desktop.terminal({ deviceId })
+      const { session: _session, ...opened } = await viewer.open(deviceId, { control: control !== false, focusOnly: focusOnly === true }); return opened },
     /**
      * Help someone (remote assistance): their device code and temporary password, or an invite code; or an invite made
      * for this account (`inviteId`). The computer opens in the remote window, controlled when the assistance allows.

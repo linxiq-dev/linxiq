@@ -9,9 +9,12 @@
  *   linxiq → page   { tabs: [{ tab, deviceId, name, state, text?, way? }], show? } | { out: tab, data } | { clear: tab, missed } | { busy: tab, name } | { deaf }
  *   state           opening | open | away (the connection broke; it is being made again) | over | failed
  */
+import { dirname, join } from 'node:path'
 import { KEEP_MS } from './host.js'
 
 const ID = 'terminal'
+/** The window's page beside the runtime (build.mjs builds it). */
+export const terminalPage = () => join(dirname(process.argv[1] ?? '.'), 'terminal', 'ui', 'index.html')
 const PIPELINED = 64 * 1024
 const WAITS = [300, 1000, 2000, 4000, 8000]
 /** What may be put right by connecting anew. */

@@ -193,6 +193,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
             if (typeof request.device !== 'string') throw new Error('无法识别该设备')
             await viewer.open(request.device, { control: request.control === true, focusOnly: request.focusOnly === true })
             break
+          case 'terminal': await run('terminal', { deviceId: request.device }); break
           case 'remove-device':
             await viewer.removeOffline(request.device)
             listGeneration++
@@ -254,7 +255,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
         }
         push()
         send({ type: 'result', id: request.id, action: request.action, result })
-        if (['view', 'remove-device', 'replace-device', 'assist-connect', 'assist-end-remote'].includes(request.action)) { if (request.action !== 'view') await viewer.invalidatePeers().catch(() => {}); void refresh() }
+        if (['view', 'terminal', 'remove-device', 'replace-device', 'assist-connect', 'assist-end-remote'].includes(request.action)) { if (!['view', 'terminal'].includes(request.action)) await viewer.invalidatePeers().catch(() => {}); void refresh() }
       } catch (error) { send({ type: 'result', id: request.id, action: request.action, error: error.message }) }
     })
     await ready

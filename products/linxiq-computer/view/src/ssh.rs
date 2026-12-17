@@ -50,11 +50,6 @@ impl Ssh {
         self.state = Some(message);
     }
 
-    /// Opened from a computer's row: that computer chosen.
-    pub fn select(&mut self, device: &str) {
-        self.device = device.to_owned();
-    }
-
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         let Some(state) = self.state.clone() else {
             ui.add_space(12.0);
