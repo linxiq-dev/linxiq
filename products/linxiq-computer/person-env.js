@@ -24,3 +24,15 @@ export function personEnvironment(env = process.env) {
   if (typeof clean.DSH_CUA_UIA === 'string' && clean.DSH_CUA_UIA.toLowerCase() === uia.toLowerCase()) delete clean.DSH_CUA_UIA
   return clean
 }
+
+/**
+ * What a command or a terminal starts with: the person's environment, with a language. An app started from the desktop has
+ * none, and programs then take text for another encoding: pbcopy garbles Chinese, file names show as question marks.
+ * Windows has no such variable (operations.js sets PowerShell's encoding).
+ */
+export const commandEnvironment = (env = process.env, platform = process.platform) => withLanguage(personEnvironment(env), platform)
+
+export function withLanguage(env, platform = process.platform) {
+  if (platform === 'win32' || env.LC_ALL || env.LC_CTYPE || env.LANG) return env
+  return { ...env, LC_CTYPE: platform === 'darwin' ? 'UTF-8' : 'C.UTF-8' }
+}

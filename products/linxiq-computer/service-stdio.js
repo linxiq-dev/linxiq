@@ -18,7 +18,7 @@ import { spawn as spawnHere } from 'node:child_process'
 import { homedir } from 'node:os'
 import { desktopSession, desktopSpawn } from '../../core/sdk/desktop/spawn.js'
 import { eachLine } from './lines.js'
-import { personEnvironment } from './person-env.js'
+import { commandEnvironment } from './person-env.js'
 
 const IDLE_MS = 30 * 60_000
 const MAX_SESSIONS = 8
@@ -46,7 +46,7 @@ export function stdioCommand(command, cwd) {
 export function startCommand({ command, cwd }) {
   const win = process.platform === 'win32'
   return desktopSpawn(win ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh', win ? ['/d', '/s', '/c', `"${command}"`] : ['-c', command], {
-    cwd: cwd ?? desktopSession({})?.profile ?? homedir(), env: personEnvironment(), stdio: ['pipe', 'pipe', 'pipe'],
+    cwd: cwd ?? desktopSession({})?.profile ?? homedir(), env: commandEnvironment(), stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true, windowsVerbatimArguments: true, detached: !win, person: true,
   })
 }

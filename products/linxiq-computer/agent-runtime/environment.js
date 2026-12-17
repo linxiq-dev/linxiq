@@ -8,7 +8,7 @@
  */
 import { execFile } from 'node:child_process'
 import { homedir, userInfo } from 'node:os'
-import { personEnvironment } from '../person-env.js'
+import { personEnvironment, withLanguage } from '../person-env.js'
 
 const BARE = ['HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'SSH_AUTH_SOCK', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'DISPLAY', 'WAYLAND_DISPLAY']
 const MARK = '__linxiq_environment__'
@@ -37,7 +37,8 @@ export function createEnvironment({ platform = process.platform, env = process.e
     if (platform === 'win32') return personEnvironment(env)
     if (!kept || now() - at > 10 * 60_000) {
       at = now()
-      kept = read({ env }).then(found => found ?? personEnvironment(env))
+      // A Terminal window sets the language itself; the login shell read here does not.
+      kept = read({ env }).then(found => withLanguage(found ?? personEnvironment(env), platform))
     }
     return { ...await kept }
   }

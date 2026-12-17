@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { desktopAction, closeDesktopWorkers } from '../../../core/sdk/desktop/index.js'
 import { managedDeviceDrivers } from './drivers.js'
 import { videoOperation, closeVideo } from './video-client.js'
-import { personEnvironment } from '../person-env.js'
+import { commandEnvironment } from '../person-env.js'
 import { PART_ACTIONS, partOperation } from './file-parts.js'
 
 /** `env`: variables added to the person's environment for this command only (link_secrets run puts its secrets there). */
@@ -21,7 +21,7 @@ export function executeCommand({ command, cwd, timeoutMs = 30_000, shell = 'defa
   const args = win ? ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')] : ['-c', script]
   return new Promise((done, reject) => {
     // The person's environment, not linxiq's own (person-env.js); in a service install the session host makes it there.
-    signal?.throwIfAborted(); const child = desktopSpawn(exe, args, { cwd, windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'], env: { ...personEnvironment(), ...(env ?? {}) }, person: true })
+    signal?.throwIfAborted(); const child = desktopSpawn(exe, args, { cwd, windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'], env: { ...commandEnvironment(), ...(env ?? {}) }, person: true })
     const output = { stdout: [], stderr: [] }; let bytes = 0, truncated = false, reason = null
     const cancel = value => { reason ||= value; try { if (win) child.kill(); else process.kill(-child.pid, 'SIGTERM') } catch {} }
     const timer = setTimeout(() => cancel('timeout'), timeoutMs), abort = () => cancel(signal.reason?.code === 'CONNECTION_BROKE' ? 'connection-broke' : 'cancelled')

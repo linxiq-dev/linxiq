@@ -18,7 +18,7 @@ import { homedir, userInfo } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { desktopSession, desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 import { eachLine } from '../lines.js'
-import { personEnvironment } from '../person-env.js'
+import { commandEnvironment } from '../person-env.js'
 
 export const KEEP_MS = 10 * 60_000
 const KEPT = 2 * 1024 * 1024
@@ -130,10 +130,8 @@ export function createTerminals({ spawn = desktopSpawn, shell = shellOf, worker 
       if ([...terminals.values()].filter(item => item.deviceId === to.deviceId).length >= MOST) throw terminalError('TERMINAL_MANY', `一台电脑最多同时开 ${MOST} 个终端，先关掉几个`)
       const { file, args } = shell()
       const home = desktopSession()?.profile ?? homedir()
-      const env = { ...personEnvironment(), TERM: 'xterm-256color', COLORTERM: 'truecolor', TERM_PROGRAM: 'linxiq' }
+      const env = { ...commandEnvironment(), TERM: 'xterm-256color', COLORTERM: 'truecolor', TERM_PROGRAM: 'linxiq' }
       for (const name of Object.keys(env)) if (/^(?:VSCODE_|TERM_SESSION_ID$|ITERM_|npm_)/.test(name) || name === 'NODE_OPTIONS' || name === 'ELECTRON_RUN_AS_NODE') delete env[name]
-      // An app started from the desktop has no language: Chinese file names would show as question marks.
-      if (process.platform !== 'win32' && !env.LC_ALL && !env.LC_CTYPE && !env.LANG) env.LC_CTYPE = process.platform === 'darwin' ? 'UTF-8' : 'C.UTF-8'
       const child = spawn(process.execPath, [worker()], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env, person: true })
       const terminal = { id: randomUUID(), key: randomBytes(24).toString('base64url'), deviceId: to.deviceId, to, child, shell: basename(file), openedAt: Date.now(),
         kept: Buffer.alloc(0), parts: [], first: 0, at: 0, sent: 0, acked: 0, typed: 0, held: false, flowed: 0, asks: new Map(), early: new Map() }
