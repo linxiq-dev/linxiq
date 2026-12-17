@@ -205,8 +205,7 @@ With `link_company` among your tools, the account has an AI company, and you may
    `done` with evidence, or honestly `ask`, `blocked` or `failed`.
 3. Wait again with the line the task ends with (`--after <run>`).
 
-"让公司里的小例去做…": `link_company {action: "task.create", title, description, to}`. Accepting work, approving, hiring and
-spending are the person's, never yours. Read [reference/company.md](reference/company.md) before your first task.
+"让公司里的小例去做…": `link_company {action: "task.create", title, description, to}`. Only use a delegated company management action within its explicit scope. Acceptance, spending and irreversible decisions require the person. Read [reference/company.md](reference/company.md) before your first task.
 
 ## Remote assistance (someone else's computer)
 

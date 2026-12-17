@@ -46,7 +46,7 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
   try { for (const one of JSON.parse(readFileSync(file, 'utf8')).members) Object.assign(entryOf(one.identity), { session: one.session, replaced: one.replaced, lastAt: now() }) } catch { /* none yet */ }
   const save = () => { try { writeFileAtomic(file, JSON.stringify({ members: [...all.values()].map(({ identity, session, replaced }) => ({ identity, session, replaced })) })) } catch (error) { log(`online: not saved (${error.message})`) } }
 
-  const say = (entry, state) => { if (entry.there === state) return; entry.there = state; presence({ identity: entry.identity, state, since: now() }) }
+  const say = (entry, state) => { if (entry.there === state) return; entry.there = state; entry.presenceDone = Promise.resolve(presence({ identity: entry.identity, ...(entry.name ? { name: entry.name } : {}), ...(entry.enrollTokenId ? { enrollTokenId: entry.enrollTokenId } : {}), state, since: now() })).catch(error => log(`presence: ${error.message}`)) }
   /** The word of this side on a run. The Agent's clock may be ahead, and with it the number of what it said last: then once more above that. */
   async function tell(run, update) {
     const n = now(), answer = await report({ run, update: { n, ...update } })
@@ -133,6 +133,11 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
     if (!caller?.identity || !caller.agent) throw failure('NOT_ALLOWED', '只有 Agent 能上线等活')
     if (typeof session !== 'string' || !SESSION.test(session) || !Array.isArray(done) || holds !== undefined && !Array.isArray(holds)) throw failure('INVALID', '写法不对')
     const entry = entryOf(caller.identity)
+    // The authenticated controller may carry the server-issued enrollment
+    // metadata. It is passed through presence only, never accepted from the
+    // online request body.
+    if (typeof caller.name === 'string') entry.name = caller.name.slice(0, 60)
+    if (typeof caller.enrollTokenId === 'string') entry.enrollTokenId = caller.enrollTokenId.slice(0, 120)
     if (entry.replaced.includes(session)) return { items: [], replaced: true }
     // One after the other: two that come at once would both find the place free.
     if (entry.session !== session) await (entry.changing = (entry.changing ?? Promise.resolve()).catch(() => {}).then(() => entry.session !== session && change(entry, { session, holds, takeOver })))
@@ -150,6 +155,11 @@ export function createOnline({ file, report, presence, look, knows, confirm, com
     if (listening && !entry.listening) entry.there = undefined
     entry.listening = listening === true
     say(entry, 'online')
+    await entry.presenceDone
+    // An Agent may be a brand-new identity. The presence call can have
+    // admitted it through a pre-approved rule, so refresh membership before
+    // returning the long-poll result.
+    if (!entry.member) await current(entry.identity)
     for (const { id, ...answer } of done) {
       const job = entry.items.get(id)
       if (!job) continue

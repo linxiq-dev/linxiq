@@ -129,7 +129,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     home: async (op, args, caller) => { if (caller.user !== (await me()).user) throw companyError('ELSEWHERE', '这一步要公司老板在灵栖里做'); return homeCalls[op.slice(5)](args) } })
   const keeping = createKeeping({ home, folder, here, keys, server, isHere, computers, name, notify, log, ask: (device, params) => rpc(device, params, 60_000), open: plan => begin(plan), times: times?.keeping })
   function hostOf(company) {
-    const report = ({ run, update }) => company.tell('run.update', { run, ...update }), presence = given => { void company.tell('presence', given).catch(error => log(`在不在线没有记上：${error.message}`)) }
+    const report = ({ run, update }) => company.tell('run.update', { run, ...update }), presence = given => company.tell('presence', given).catch(error => log(`在不在线没有记上：${error.message}`))
     // Under the names this computer had before, too: what a member's `reach` says was signed, and stays as it is.
     const before = one => one.here ? company.was : company.others[one.id] ?? []
     const all = async () => (await computers()).flatMap(one => [one, ...before(one).map(id => ({ ...one, id }))])

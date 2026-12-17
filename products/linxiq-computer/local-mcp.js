@@ -194,6 +194,7 @@ const BROWSER_PROFILES_TOOL = { name: BROWSER_PROFILES,
     restart: { type: 'boolean', description: 'For devtools: restart with a debugging port when running without one.' },
     brand: { type: 'string', enum: ['edge', 'chrome', 'fingerprint'], description: 'For create: edge/chrome for daily Agent use (default); "fingerprint" for C++ isolated fingerprint kernel.' },
     display: { type: 'string', enum: ['visible', 'headless'], description: 'For create with fingerprint: "visible" (default) or "headless" (--headless=new, ~270 MB RAM).' },
+    geo: { type: 'object', properties: { country: { type: 'string' }, timezone: { type: 'string' }, lang: { type: 'string' }, acceptLanguage: { type: 'string' } }, additionalProperties: false },
     network: {
       type: 'object',
       description: 'For create: optional network binding, e.g. { "mode": "pool", "country": "TW", "bucket": "residential" }.',
@@ -201,7 +202,7 @@ const BROWSER_PROFILES_TOOL = { name: BROWSER_PROFILES,
         mode: { type: 'string', enum: ['system', 'direct', 'pool'] },
         country: { type: 'string' },
         bucket: { type: 'string', enum: ['residential', 'airport', 'custom'] },
-        nodeId: { type: 'string' },
+        nodeId: { type: 'string' }, pinNode: { type: 'boolean' },
         preferResidential: { type: 'boolean' },
         preferIpv4: { type: 'boolean' },
       },
@@ -215,6 +216,8 @@ const BROWSER_PROFILES_TOOL = { name: BROWSER_PROFILES,
         url: { type: 'string' },
         minIntervalSec: { type: 'integer', minimum: 60, maximum: 86400 },
         maxIntervalSec: { type: 'integer', minimum: 120, maximum: 86400 },
+        activityMode: { type: 'string', enum: ['focus_rotate', 'cdp_focus', 'interact', 'reload', 'both'] },
+        activitySelector: { type: 'string' }, focusDurationMs: { type: 'integer', minimum: 1000, maximum: 3000 }, yieldToUserInput: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -1341,7 +1344,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
             ...(item.organizationShare && !item.describe?.capabilities?.includes(RUNS_AGENTS) ? { unavailable: 'organization-shared computer (owner account only)' } : {}) })) })
     }
     if ([COMPANY_TOOL.name, ONLINE_TOOL.name].includes(name) && membership && !membership.signedIn()) throw Object.assign(new Error('This Agent is not signed in to linxiq yet'), { code: 'AGENT_NOT_SIGNED_IN' })
-    if (name === COMPANY_TOOL.name && membership) return callCompany(args, { ...membership, keep: membership.desk.store, signal, next: run => `接着等下一件：调用 link_online {"after":"${run}"}，或者在后台运行 linxiq online --after ${run}。` })
+    if (name === COMPANY_TOOL.name && membership) return callCompany(args, { ...membership, companyScopes: membership.companyScopes, ownerConfirmed: membership.ownerConfirmed === true, keep: membership.desk.store, signal, next: run => `接着等下一件：调用 link_online {"after":"${run}"}，或者在后台运行 linxiq online --after ${run}。` })
     if (name === ONLINE_TOOL.name && membership) return callOnline(args, { desk: membership.desk, conversation: conversationOf(args), signal, progress })
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
     if (name === PLUGIN_EVENTS && controller.pluginEvents) {
@@ -1430,7 +1433,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const computer = await controller.resolve(device)
       await authorizeDevice?.(computer, signal)
       const reply = await controller.proxies(computer.deviceId, { action, ...rest })
-      return { content: [{ type: 'text', text: JSON.stringify(reply, null, 2) }] }
+      return { content: [{ type: 'text', text: JSON.stringify(reply, null, 2) }], structuredContent: { device: computer.name, action, ...reply } }
     }
     if (name === BROWSER_PROFILES && controller.browserProfiles) {
       const { device, action, name: profileName, brand, display, network, keepalive, idleCloseMinutes, nodeId, sameCountry } = args
@@ -1466,6 +1469,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         ...(brand ? { brand } : {}),
         ...(display ? { display } : {}),
         ...(network ? { network } : {}),
+        ...(args.geo ? { geo: args.geo } : {}),
         ...(keepalive ? { keepalive } : {}),
         ...(idleCloseMinutes ? { idleCloseMinutes } : {}),
       }
@@ -1476,7 +1480,14 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       const text = action === 'create'
         ? `Created ${lines[0]}. Use link_browser with device "${computer.name}/${reply.created.title}"; its first sign-in is the person's (link_browser handoff).`
         : lines.length ? `Agent browsers on ${computer.name}:\n${lines.join('\n')}` : `${computer.name} has no Agent browser yet (create makes one).`
-      return { content: [{ type: 'text', text }] }
+      return {
+        content: [{ type: 'text', text }],
+        structuredContent: {
+          device: computer.name,
+          action,
+          ...(action === 'create' ? { browser: reply.created } : { browsers: listed }),
+        },
+      }
     }
     if (!name.startsWith(PREFIX)) throw new Error(`Unknown tool ${name}`)
     let toolName = name.slice(PREFIX.length), drawn

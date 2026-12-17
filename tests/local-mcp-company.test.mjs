@@ -50,3 +50,11 @@ test('手上有活时用插件发消息，先向公司登记，再发，再报�
 test('还没登录：给登录的链接，不去等', async t => {
   const b = bench(t, { signedIn: false }); await start(b); assert.equal((await b.tool('link_online')).content[0].text, 'open this link'); assert.equal(b.desk.waits.length, 0)
 })
+
+test('link_company sends business parameters unchanged to the trusted operations receiver', async t => {
+  const b = bench(t)
+  await start(b)
+  await until('ready', async () => (await b.names()).includes('link_company'))
+  await b.tool('link_company', { action: 'ops.roster.pause', member: 'worker', version: 7 })
+  assert.deepEqual(b.said, [['ops.roster.pause', undefined, { member: 'worker', version: 7 }]])
+})

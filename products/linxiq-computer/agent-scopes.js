@@ -20,6 +20,15 @@ import { dirname, join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 
 export const ABILITIES = ['control', 'command', 'files', 'browser', 'services', 'plugins']
+// Company management is an independent, per-company grant. It must never be
+// inferred from a desktop ability such as `command` or `services`.
+export const COMPANY_MANAGEMENT_SCOPES = [
+  'company.ops.read',
+  'company.ops.roster',
+  'company.ops.dispatch',
+  'company.ops.approval_relay',
+  'company.ops.policy',
+]
 const EVERY_MS = 30_000
 const NAMES = { control: '操作桌面', command: '执行命令', files: '读写文件', browser: '操作浏览器', services: '管理和调用服务', plugins: '使用插件' }
 
