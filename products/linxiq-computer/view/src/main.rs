@@ -52,6 +52,7 @@ mod vault;
 mod ssh;
 mod services;
 mod plugins;
+mod add;
 mod agents;
 mod manage;
 mod assist;

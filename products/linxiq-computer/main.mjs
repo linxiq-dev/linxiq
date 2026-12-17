@@ -122,6 +122,7 @@ import { createFlowsPage } from './flows-window.js'
 import { createVaultPage } from './vault-window.js'
 import { sshOperation } from './ssh-deploy.js'
 import { createSshPage } from './ssh-window.js'
+import { createAddPage } from './add-window.js'
 import { createServices } from './services.js'
 import { createActivityUpload, createCallCounter } from './activity-upload.js'
 import { abilityOf, createAgentScopes } from './agent-scopes.js'
@@ -1705,6 +1706,17 @@ async function start() {
       .map(device => ({ deviceId: device.deviceId, name: device.name, platform: device.describe?.platform ?? device.platform, self: device.deviceId === hostId }))
       .sort((a, b) => Number(b.self) - Number(a.self) || String(a.name).localeCompare(String(b.name)))
   }
+  /** 添加电脑 (add-window.js): a code for a computer to join the account by. */
+  const addPage = createAddPage({ site: () => settings.server, log: line => console.log(line), computers: () => viewer.peers({ background: true }),
+    make: async what => {
+      if (!settings.server || !runtime) throw Object.assign(new Error('not signed in'), { code: 'NOT_SIGNED_IN' })
+      const response = await fetch(new URL('/api/v1/device/join-codes', settings.server), { method: 'POST', signal: AbortSignal.timeout(15_000),
+        headers: { authorization: `Bearer ${await runtime.hostAccessToken()}`, 'content-type': 'application/json' }, body: JSON.stringify(what) })
+      const answer = await response.json().catch(() => ({}))
+      // A Server from before the codes does not know the address.
+      if (!response.ok) throw Object.assign(new Error(answer?.error?.message ?? `HTTP ${response.status}`), { code: response.status === 404 ? 'METHOD_NOT_FOUND' : answer?.error?.code })
+      return answer
+    } })
   const sshPage = createSshPage({ computers: sshComputers, publicKey: device => deviceSsh(device, { action: 'publicKey' }),
     deploy: async (device, request) => {
       const { request: _asked, ...target } = request
@@ -2028,7 +2040,7 @@ async function start() {
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
-    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
+    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, add: () => addPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites, permissions: () => accountManage.permissions,
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // The account's AI companies (company/): those that live on this computer, their window, notes and the person's signature.

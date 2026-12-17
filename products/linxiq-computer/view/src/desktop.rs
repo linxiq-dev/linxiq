@@ -16,10 +16,11 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 16] = [
+const SECTIONS: [(&str, &str, Icon); 17] = [
     ("account", "账户", Icon::Person),
     ("permissions", "权限", Icon::Shield),
     ("plugins", "插件中心", Icon::Plugins),
+    ("add", "添加电脑", Icon::Plus),
     ("assist", "远程协助", Icon::Assist),
     ("clients", "设备与客户端", Icon::Computer),
     ("organizations", "组织", Icon::People),
@@ -113,6 +114,7 @@ pub struct Desktop {
     flows: Flows,
     vault: Vault,
     ssh: Ssh,
+    add: crate::add::Add,
     services: Services,
     plugins: Plugins,
     agents: Agents,
@@ -160,6 +162,7 @@ impl Desktop {
             flows: Flows::default(),
             vault: Vault::default(),
             ssh: Ssh::default(),
+            add: Default::default(),
             services: Services::default(),
             plugins: Plugins::default(),
             agents: Agents::default(),
@@ -216,6 +219,9 @@ impl Desktop {
         // 服务 keeps its form and open cards while the window stays on the home page.
         if page == "workbench" && self.page != "devices" {
             self.services = Services::default();
+        }
+        if page == "add" {
+            self.add = crate::add::Add::default();
         }
         if page == "agents" {
             self.agents = Agents::default();
@@ -280,6 +286,7 @@ impl Desktop {
                 "flows" => self.flows.line(message["data"].clone()),
                 "vault" => self.vault.line(message["data"].clone()),
                 "ssh" => self.ssh.line(message["data"].clone()),
+                "add" => self.add.line(message["data"].clone()),
                 "workbench" => self.services.line(message["data"].clone()),
                 "plugins" => self.plugins.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
@@ -456,6 +463,9 @@ impl Desktop {
                     }
                     if assist {
                         self.connect_button(ui);
+                    }
+                    if !signed_out && panel::icon_button(ui, Icon::Plus, "添加电脑", false).clicked() {
+                        self.switch_page("add");
                     }
                     self.device_search(ui, focus_search);
                 });
@@ -1085,7 +1095,7 @@ impl Desktop {
                     if key == "browsers" && state["browserAvailable"] != true {
                         continue;
                     }
-                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "flows" || key == "vault" || key == "ssh") && !signed_in(status) {
+                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "flows" || key == "vault" || key == "ssh" || key == "add") && !signed_in(status) {
                         continue;
                     }
                     // A Server with open signup has no signup invites (organization invites are under 组织).
@@ -1156,6 +1166,7 @@ impl Desktop {
                 "flows" => self.flows.draw(ui),
                 "vault" => self.vault.draw(ui),
                 "ssh" => self.ssh.draw(ui),
+                "add" => if let Some(device) = self.add.draw(ui) { self.action("terminal", json!({ "device": device })) },
                 "agents" => self.agents.draw(ui),
                 "access" => {
                     self.access_row(ui, status);
@@ -2111,6 +2122,10 @@ mod ui_preview {
                     { "id": "a5", "scope": "browser:TOWER-PC/Edge", "text": "已登录 X、Google", "by": "MacBook" }],
                 "proposals": [
                     { "id": "p1", "by": "Codex", "at": 1, "reason": "用户说以后渲染都放 26 主机", "change": { "kind": "add", "scope": "task", "text": "Blender 渲染、训练 → 26 主机（RTX 4090）" } }] }),
+            "add" => json!({ "type": "state", "site": "https://linxiq.example.test", "coded": true,
+                "commands": { "linux": "curl -fsSL https://linxiq.example.test/install/host.sh | sh", "agentWindows": "irm https://linxiq.example.test/install/agent.ps1 | iex", "agentMac": "curl -fsSL https://linxiq.example.test/install/agent.sh | sh" },
+                "made": { "command": "curl -fsSL https://linxiq.example.test/install/host.sh | sh -s -- --code k7mp2-9xwq4-hd3nt-c8vre-6jbys", "reach": true, "control": false,
+                    "expiresAt": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 571_000 } }),
             "ssh" => json!({ "type": "state", "notice": "已把 DESK-PC 的公钥加到 root@203.0.113.10",
                 "computers": [{ "deviceId": "mac", "name": "MacBook", "platform": "darwin", "self": true }, { "deviceId": "pc", "name": "DESK-PC", "platform": "win32", "self": false }],
                 "prefill": { "request": "r1", "device": "pc", "deviceName": "DESK-PC", "host": "203.0.113.10", "port": 22, "user": "root", "name": "hk-relay", "by": "Codex",
@@ -2167,6 +2182,9 @@ mod ui_preview {
         }
         if page == "ssh" {
             desktop.ssh.line(panel(page));
+        }
+        if page == "add" {
+            desktop.add.line(panel(page));
         }
         if page == "workbench" {
             desktop.services.line(panel(page));
@@ -2259,6 +2277,10 @@ mod ui_preview {
                 render(page, page, dark, 480.0);
             }
             render("ssh", "ssh", dark, 900.0);
+            render_with("add", "add", dark, egui::vec2(760.0, 640.0), |desktop| desktop.add.preview(false, false));
+            render_with("add-narrow", "add", dark, egui::vec2(560.0, 760.0), |desktop| desktop.add.preview(false, false));
+            render_with("add-agents", "add", dark, egui::vec2(760.0, 560.0), |desktop| desktop.add.preview(true, true));
+            render_with("add-desktop", "add", dark, egui::vec2(760.0, 560.0), |desktop| desktop.add.preview(false, true));
             // 软件更新: each state the updater can be in.
             for (name, update) in [
                 ("current", json!({ "state": "current" })),

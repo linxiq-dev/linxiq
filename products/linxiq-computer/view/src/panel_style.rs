@@ -132,6 +132,7 @@ pub enum Icon {
     Agent,
     Terminal,
     Server,
+    Plus,
 }
 
 pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
@@ -320,6 +321,10 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: egui::Pos2, color: Color32) {
             rect(-7.5, -6.0, 15.0, 12.0, 2.5);
             painter.line(vec![at(-4.2, -2.4), at(-1.6, 0.0), at(-4.2, 2.4)], stroke);
             line(0.6, 2.6, 4.2, 2.6);
+        }
+        Icon::Plus => {
+            line(0.0, -6.0, 0.0, 6.0);
+            line(-6.0, 0.0, 6.0, 0.0);
         }
         Icon::Server => {
             rect(-7.0, -6.8, 14.0, 5.8, 1.8);
