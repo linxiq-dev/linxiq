@@ -24,22 +24,14 @@ export function compactImage(image) {
   }
 }
 
-function cut({ width, height, data }, [x, y, w, h]) {
-  const left = Math.max(0, Math.round(x)), top = Math.max(0, Math.round(y)), right = Math.min(width, Math.round(x + w)), bottom = Math.min(height, Math.round(y + h))
-  if (right - left < 2 || bottom - top < 2) return { width, height, data }
-  const out = Buffer.alloc((right - left) * (bottom - top) * 4)
-  for (let row = top; row < bottom; row++) data.copy(out, (row - top) * (right - left) * 4, (row * width + left) * 4, (row * width + right) * 4)
-  return { width: right - left, height: bottom - top, data: out }
-}
 /** The longer side of a picture an Agent gets of what it drew. */
 const SEEN = 1100
 /**
  * A PNG with see-through parts (what an Agent drew, as its window shows it) as a small JPEG on a plain light ground, so
  * that dark and white strokes are both seen.
  */
-/** `part` [x, y, w, h]: that of it only, in its pixels. */
-export function compactPicture(bytes, part, ground = [214, 222, 235]) {
-  const whole = pngjs.PNG.sync.read(bytes), { width, height, data } = part ? cut(whole, part) : whole, k = Math.max(1, Math.max(width, height) / SEEN), w = Math.max(1, Math.round(width / k)), h = Math.max(1, Math.round(height / k))
+export function compactPicture(bytes, ground = [214, 222, 235]) {
+  const { width, height, data } = pngjs.PNG.sync.read(bytes), k = Math.max(1, Math.max(width, height) / SEEN), w = Math.max(1, Math.round(width / k)), h = Math.max(1, Math.round(height / k))
   const out = Buffer.alloc(w * h * 4, 255)
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     // The mean of the pixels it stands for.

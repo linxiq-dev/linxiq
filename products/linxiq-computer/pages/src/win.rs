@@ -21,7 +21,7 @@ use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDes
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_SPACE};
-use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use wry::{WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
@@ -36,7 +36,7 @@ impl Layer {
     pub fn new(target: &crate::Target, kind: Kind, title: &str, size: (f64, f64), typing: bool, builder: WebViewBuilder) -> Result<Layer, String> {
         let window = WindowBuilder::new()
             .with_title(title).with_decorations(false).with_transparent(true).with_always_on_top(true).with_resizable(false)
-            .with_visible(false).with_focused(false).with_focusable(kind == Kind::Board || kind == Kind::Card && typing)
+            .with_visible(false).with_focused(false).with_focusable(kind == Kind::Card && typing)
             .with_inner_size(LogicalSize::new(size.0, size.1))
             .with_skip_taskbar(true).with_undecorated_shadow(false).with_window_classname(CLASS)
             .build(target).map_err(|e| e.to_string())?;
@@ -57,19 +57,6 @@ impl Layer {
             ShowWindow(self.hwnd(), SW_SHOWNOACTIVATE);
             SetWindowPos(self.hwnd(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
-    }
-    /// Up, and with the keyboard: the person asked for it. Windows gives that only to a program in front, which the one the
-    /// person was in is until now.
-    pub fn front(&self) {
-        self.show();
-        unsafe {
-            let (front, own) = (GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut()), GetCurrentThreadId());
-            if front != 0 && front != own { AttachThreadInput(own, front, 1); }
-            SetForegroundWindow(self.hwnd());
-            BringWindowToTop(self.hwnd());
-            if front != 0 && front != own { AttachThreadInput(own, front, 0); }
-        }
-        let _ = self.view.focus();
     }
     /// Off the screen, or back on it.
     pub fn off(&self, off: bool) { if off { unsafe { ShowWindow(self.hwnd(), SW_HIDE); } } else { self.show() } }

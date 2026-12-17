@@ -23,7 +23,6 @@
     "echarts": "6.1.0",
     "lottie-web": "5.13.0",
     "mermaid": "12.4.1",
-    "perfect-freehand": "1.2.3",
     "roughjs": "4.6.6",
     "three": "0.187.0"
   }

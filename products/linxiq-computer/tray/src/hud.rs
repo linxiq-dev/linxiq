@@ -1,5 +1,5 @@
 //! What linxiq shows on a Windows screen while somebody works here: the L along the left and the lower edge and the pill in
-//! its corner; with nobody at work a dot there, which unfolds the canvas. These windows only paint. A separate
+//! its corner. These windows only paint. A separate
 //! non-activating layered window has a native region made up of the actual enabled buttons.
 //! The low-level mouse hook keeps local input in the HUD during foreground ownership.
 //! Keyboard ownership and Esc ×3 use the existing
@@ -59,12 +59,9 @@ pub struct Model {
     pub motion: bool,
     /// The colour of who is at work.
     pub color: [u8; 3],
-    /// The canvas is there (its dot in the corner, its key), what of it is up, and whether the person wants the dot.
-    pub canvas: Canvas,
+    /// Something an Agent drew is up that Esc takes down.
+    pub drawn: bool,
 }
-
-#[derive(Clone, Copy, PartialEq, Default)]
-pub struct Canvas { pub there: bool, pub up: bool, pub open: bool, pub dot: bool }
 
 #[derive(Clone, PartialEq, Default)]
 pub struct Button {
@@ -93,12 +90,8 @@ static LOCKED_CLICK: Mutex<Option<OwnerAction>> = Mutex::new(None);
 static RAW_MOUSE: AtomicBool = AtomicBool::new(false);
 static LOCAL_DESKTOP: AtomicBool = AtomicBool::new(false);
 static REMOTE_DESKTOP: AtomicBool = AtomicBool::new(false);
-/// Something of the canvas is up that Esc takes down.
-static CANVAS_UP: AtomicBool = AtomicBool::new(false);
-/// The canvas's key is another program's.
-static KEY_TAKEN: AtomicBool = AtomicBool::new(false);
-pub fn key_taken() -> bool { KEY_TAKEN.load(Ordering::Relaxed) }
-const UNFOLD: i32 = 1;
+/// Something an Agent drew is up that Esc takes down.
+static DRAWN: AtomicBool = AtomicBool::new(false);
 static SUPPRESSED_BUTTONS: AtomicU32 = AtomicU32::new(0);
 
 fn desktop_exclusive() -> bool {
@@ -220,7 +213,7 @@ pub fn set(model: Model) {
     REMOTE_ENDED.store(model.mode == Mode::Ended, Ordering::Relaxed);
     LOCAL_DESKTOP.store(model.context["local"] == true, Ordering::Relaxed);
     REMOTE_DESKTOP.store(model.context["remoteHuman"].is_string(), Ordering::Relaxed);
-    CANVAS_UP.store(model.canvas.up, Ordering::Relaxed);
+    DRAWN.store(model.drawn, Ordering::Relaxed);
     if !hud_input() { pointer::clear(); }
     if let Some(g) = GLOBAL.get() {
         let mut current = g.model.lock().unwrap();
@@ -294,8 +287,6 @@ struct Hud {
     hit: HWND,
     /// The capture setting applied to the current windows.
     in_captures: Option<bool>,
-    /// The canvas's dot in the corner, while nobody is at work here.
-    idle: HWND,
     dark: bool,
     dark_at: Option<Instant>,
 }
@@ -342,21 +333,12 @@ unsafe fn run() {
     class.hCursor = LoadCursorW(null_mut(), IDC_HAND);
     class.hbrBackground = GetStockObject(BLACK_BRUSH) as HBRUSH;
     RegisterClassW(&class);
-    let dot_class = wide("LinxiqCanvasDot");
-    class.lpfnWndProc = Some(dot_proc);
-    class.lpszClassName = dot_class.as_ptr();
-    RegisterClassW(&class);
     HUD.with(|hud| {
         *hud.borrow_mut() = Some(Hud {
             edges: Vec::new(), frames: Vec::new(), bar: null_mut(), shown: false, level: 0.0, bar_rect: std::mem::zeroed(), pill: Pill::default(), layer: None, drawn: None, alpha: 0, edge_alpha: 0,
-            visible: Model::default(), scale: 1.0, started: Instant::now(), edge_class, bar_class, hit_class, hit: null_mut(), in_captures: None, idle: null_mut(), dark: false, dark_at: None,
+            visible: Model::default(), scale: 1.0, started: Instant::now(), edge_class, bar_class, hit_class, hit: null_mut(), in_captures: None, dark: false, dark_at: None,
         })
     });
-    // The canvas unfolds with Ctrl+Alt+C, wherever the keyboard is (WM_HOTKEY to this thread).
-    {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
-        if RegisterHotKey(null_mut(), UNFOLD, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'C' as u32) == 0 { KEY_TAKEN.store(true, Ordering::Relaxed); }
-    }
     // The mouse hook toggles only the action window. The keyboard hook follows desktop ownership.
     SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), GetModuleHandleW(null()), 0);
     SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), GetModuleHandleW(null()), 0);
@@ -385,7 +367,6 @@ unsafe fn run() {
             }
             continue;
         }
-        if message.hwnd.is_null() && message.message == WM_HOTKEY && message.wParam as i32 == UNFOLD { unfold(); continue }
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
@@ -485,45 +466,11 @@ unsafe fn place_pill(hud: &mut Hud, m: &Model, hint: &str) {
     (hud.pill, hud.bar_rect, hud.drawn) = (pill, rect, None);
 }
 
-/// The canvas unfolds, or folds up: asked of the runtime. linxiq-pages may take the keyboard then, as the person asked for it here.
-fn unfold() {
-    let Some(g) = GLOBAL.get() else { return };
-    unsafe { AllowSetForegroundWindow(ASFW_ANY); }
-    let (home, ask) = (g.home.clone(), g.ask);
-    std::thread::spawn(move || { ask(&home, "canvas", serde_json::json!({ "board": true })); });
-}
-
-/// The canvas's dot, while nobody is at work here and the person wants it.
-unsafe fn idle_dot(hud: &mut Hud, wanted: bool) {
-    if !wanted { if !hud.idle.is_null() { DestroyWindow(hud.idle); hud.idle = null_mut(); } return }
-    let k = GetDpiForSystem() as f32 / 96.0;
-    let size = (30.0 * k).round() as i32;
-    let work = work_area();
-    let (x, y) = (work.left + (8.0 * k) as i32, work.bottom - size - (8.0 * k) as i32);
-    if !hud.idle.is_null() { let mut at: RECT = std::mem::zeroed(); GetWindowRect(hud.idle, &mut at); if (at.left, at.top) == (x, y) { return } DestroyWindow(hud.idle); }
-    hud.idle = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | graphics::COMPOSED, wide("LinxiqCanvasDot").as_ptr(), null(), WS_POPUP, x, y, size, size, null_mut(), null_mut(), GetModuleHandleW(null()), null());
-    if hud.idle.is_null() { return }
-    graphics::prepare(hud.idle);
-    SetWindowDisplayAffinity(hud.idle, WDA_EXCLUDEFROMCAPTURE);
-    if let Some(mut s) = Surface::new(size, size, k) { s.clear(); scene::dot(&s, (15.0, 15.0), 6.0, look::BRAND[0], 2.0, None); s.present(hud.idle, x, y, 220); }
-    ShowWindow(hud.idle, SW_SHOWNOACTIVATE);
-}
-unsafe extern "system" fn dot_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match message { WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT, WM_LBUTTONUP => { unfold(); 0 } _ => edge_proc(hwnd, message, wparam, lparam) }
-}
-
 unsafe fn tick(hud: &mut Hud) {
     static FIRST: AtomicBool = AtomicBool::new(true);
     if FIRST.swap(false, Ordering::Relaxed) { debug("hud first tick"); }
     let mut m = model();
-    let idle = matches!(m.mode, Mode::Hidden | Mode::Ended) && m.canvas.there && m.canvas.dot && !m.canvas.open && !INPUT_LOCK.load(Ordering::Relaxed);
-    idle_dot(hud, idle);
-    if m.mode == Mode::Ended {
-        hud.level = 0.0;
-        if hud.shown { destroy_windows(hud); hud.shown = false; debug("hud hidden after remote control ended"); }
-        return;
-    }
-    if INPUT_LOCK.load(Ordering::Relaxed) && m.mode == Mode::Hidden { m = Model { motion: m.motion, canvas: m.canvas, ..locked_model() }; }
+    if INPUT_LOCK.load(Ordering::Relaxed) && m.mode == Mode::Hidden { m = Model { motion: m.motion, drawn: m.drawn, ..locked_model() }; }
     let target = m.mode != Mode::Hidden;
     if target { hud.visible = m; }
     let m = hud.visible.clone();
@@ -769,7 +716,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 return 1;
             }
             // One Esc takes what is drawn off the screen; the app it was meant for gets it all the same.
-            if first && !desktop_exclusive() && CANVAS_UP.load(Ordering::Relaxed) {
+            if first && !desktop_exclusive() && DRAWN.load(Ordering::Relaxed) {
                 if let Some(g) = GLOBAL.get() { let (home, ask) = (g.home.clone(), g.ask); std::thread::spawn(move || { ask(&home, "canvas", serde_json::json!({ "clear": true })); }); }
             }
         }

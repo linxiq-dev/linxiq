@@ -1200,25 +1200,24 @@ impl Desktop {
         }
     }
 
-    /// What the tray draws on this computer's screen: whether its dot turns while a step runs, and the canvas's dot in the corner.
+    /// What the tray draws on this computer's screen: whether its dot turns while a step runs, and which Agents
+    /// the person told to draw nothing here any more (only where there are some).
     fn hud_settings(&mut self, ui: &mut Ui, status: &Value) {
         let hud = &status["hud"];
         if !hud.is_object() { return }
         let motion = hud["motion"] == true;
-        let dot = hud["dot"] != false;
         let enabled = self.pending.is_none();
-        if status["canvas"].is_object() || cfg!(test) {
-            setting_row(ui, "左下角的圆点（点它展开画布）", |ui| {
-                if panel::toggle(ui, dot, enabled, "左下角的圆点").clicked() {
-                    self.action("hud", json!({ "dot": !dot }));
-                }
-            });
-        }
         setting_row(ui, "提示动效", |ui| {
             if panel::toggle(ui, motion, enabled, "提示动效").clicked() {
                 self.action("hud", json!({ "motion": !motion }));
             }
         });
+        for agent in status["canvas"]["refused"].as_array().into_iter().flatten() {
+            let (Some(owner), Some(name)) = (agent["owner"].as_str(), agent["name"].as_str()) else { continue };
+            setting_row(ui, &format!("不让 {name} 在屏幕上画"), |ui| {
+                if panel::link_action(ui, "放开", ActionTone::Secondary, enabled).clicked() { self.action("canvas", json!({ "owner": owner })) }
+            });
+        }
     }
 
     #[cfg(windows)]
@@ -1934,7 +1933,7 @@ mod ui_preview {
         json!({ "type": "state", "service": true, "browserAvailable": true, "services": true, "loading": false,
             "status": { "name": "TOWER-PC", "version": "0.10.21-rc.42", "configured": true, "online": true, "account": "me@example.test",
                 "server": "https://remote.example.test", "switches": { "files": true, "exec": true, "lockAfterRemote": false },
-                "hud": { "motion": false, "dot": true } },
+                "hud": { "motion": false }, "canvas": { "refused": [{ "owner": "a1", "name": "Codex" }] } },
             "devices": [
                 { "deviceId": "mac", "name": "MacBook", "platform": "darwin", "online": true, "physicalDeviceId": "7392330c-0000-4000-8000-00000000abcd" },
                 { "deviceId": "k50", "name": "OFFICE-PC", "platform": "win32", "online": true },

@@ -102,9 +102,8 @@ changes only the data; `{"id", "close": true}` takes it back when it no longer m
 
 A card stays until the person answers or closes it, also after you are gone. The answer comes with `wait`, with
 `{"id", "wait"}` later, or with your next call. No answer is not a yes: never go on with what you asked about. The
-person can also unfold the canvas (Ctrl+Alt+C, on a Mac Control+Option+C), draw on it and speak to you: you hear it
-with your next call, or `{"id": "person", "wait": 600}` waits for it. What belongs to a project goes on its canvas:
-`"at": {"board": "清珩第三集"}`.
+person does not draw; they press, drag and fill in what you put there. If they do not want you to draw on that
+computer, you are told so: say it in the conversation instead.
 
 Leave to pay, publish or delete, and anything with a password, still goes the way linxiq has for it, never through this.
 All arguments: [link_canvas](reference/tools.md#link_canvas).

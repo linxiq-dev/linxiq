@@ -34,7 +34,7 @@
  * `session-host` in the signed-in person's session for what needs their desktop (session-link.js). The password is asked
  * in the terminal (LINXIQ_PASSWORD or LINXIQ_PASSWORD_FILE for scripted test accounts) and never stored.
  */
-import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync, renameSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync, existsSync, rmdirSync, rmSync, renameSync } from 'node:fs'
 import { proxyVariables, supervise } from './daemon.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { tmpdir } from 'node:os'
@@ -82,9 +82,7 @@ import { createUpdater, createAutoUpdate } from './update.js'
 import { relaunchPlan, startDetached } from './self-update.js'
 import { createCanvas, LIBRARIES } from './canvas.js'
 import { createAssets } from './canvas/assets.js'
-import { createBoards } from './canvas/boards.js'
-import { onePage } from './canvas/pdf.js'
-import { alike, colorsAt, libraryFile, lyingUnder, pixels } from './canvas/around.js'
+import { alike, colorsAt, libraryFile, pixels } from './canvas/around.js'
 import { compactPicture } from './images.js'
 import { createPages } from './company/pages.js'
 import { webRequest } from '../../core/sdk/company-backup/files.js'
@@ -143,7 +141,7 @@ import { matchProxyChallenge, probeBrowserProxy } from './browser-network.js'
 import { openSocksRelay } from './socks-relay.js'
 import { prepareFlowRunner, runPlaywrightFlow, withFlowNavigation } from './playwright-flow.js'
 import { resolveToolTarget, withFlowStartupTime } from './browser-target.js'
-import { ownUiGuard, isOwnApp } from './own-ui.js'
+import { ownUiGuard } from './own-ui.js'
 import { protectedPage } from '../linxiq-browser/src/protected.js'
 import { Conventions, conventionsFiles, liveEntries, purposes, SCOPE_NAMES, summaryFor } from './conventions.js'
 import { allowFlowStep, flowChangeLines, FlowLibrary, flowReplayMs, flowsFile, flowStats, guidePreview, libraryBrief, liveFlows, replayFlow } from './flows.js'
@@ -758,10 +756,14 @@ async function start() {
   const pages = createPages({ log: line => console.log(line), openUrl: url => openInBrowser(url),
     data: () => { const local = desktopSession()?.localAppData; return local ? join(local, 'linxiq', 'pages') : join(home, 'pages') } })
   const canvasFolder = join(home, 'canvas')
+  // The canvas could be unfolded and drawn on from 0.10.23-rc.47 to rc.50: what was kept of that goes. An Agent started from it
+  // worked in work/: what it made there stays.
+  rmSync(join(canvasFolder, 'boards'), { recursive: true, force: true })
+  try { rmdirSync(join(canvasFolder, 'work')) } catch { /* there was none, or something is in it */ }
   // A file of this computer that is to be drawn is read as link_files reads it: as the person, never as the service.
   const filesAsThePerson = createAsThePerson({ service: SERVICE, desktopSession, asPerson, nobody: () => new Error('那台电脑上还没有人登录 Windows，读不了它的文件') })
   const canvasAssets = createAssets({ folder: join(canvasFolder, 'assets'), filesAllowed: () => settings.connectors?.computer?.files === true, file: request => filesAsThePerson('files', request, localFileOperation), log: line => console.log(line) })
-  /** What is drawn, said and kept here is the person's: on a service install theirs to write (Agents started from the canvas work there) and nobody else's to read. */
+  /** What is drawn, said and kept here is the person's: on a service install theirs to write and nobody else's to read. */
   const canvasForThePerson = async () => { const person = SERVICE && desktopSession()?.user; if (person) await privateFolder(canvasFolder, { service: true, person }).catch(error => console.warn(`canvas: ${error.message}`)) }
   /** The rows of a window that can be named, as the HUD's own driver session reads them; most: nodes it goes through (a browser's or
    *  an Electron app's window has thousands, the driver stops after a second by itself). */
@@ -769,6 +771,12 @@ async function start() {
     const answer = await desktopAction({ tool: 'get_window_state', args: { ...window, tree_format: 'elements', include_screenshot: false, max_elements: most, ...(query ? { query } : {}) },
       sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' }).catch(() => undefined)
     return Array.isArray(answer?.data?.elements) ? answer.data.elements : []
+  }
+  /** Whether an Agent may draw here; names: those who may not, as the person saw them, for when they change their mind. */
+  const mayDraw = (owner, may, name) => {
+    const names = { ...settings.canvas?.names, ...(name ? { [owner]: name } : {}) }, refused = [...new Set([...settings.canvas?.refused ?? [], owner])].filter(one => !may || one !== owner)
+    settings.canvas = { ...settings.canvas, refused, names: Object.fromEntries(refused.map(one => [one, names[one] ?? 'Agent'])) }
+    writeSettings(settings)
   }
   const canvas = pages.available() ? createCanvas({ pages, folder: canvasFolder, before: join(home, 'notes.json'), assets: canvasAssets, log: line => console.log(line),
     locate: (op, place) => pointers.locate(op, place),
@@ -780,56 +788,19 @@ async function start() {
       const shot = pixels(image), k = shot.width / bounds.width
       return colorsAt(shot, [(x - bounds.x) * k, (y - bounds.y) * k, w * k, h * k])
     },
-    picture: (file, part) => compactPicture(readFileSync(file), part), deliver: tellAgent,
-    boards: Object.fromEntries(['put', 'names', 'take', 'feed', 'files', 'has'].map(name => [name, (...given) => boards[name](...given)])),
+    picture: file => compactPicture(readFileSync(file)), deliver: tellAgent,
     libraries: name => LIBRARIES.includes(name) ? libraryFile(name) : undefined,
-    refused: owner => settings.canvas?.refused?.includes(owner) === true,
+    refused: owner => settings.canvas?.refused?.includes(owner) === true, refuse: (owner, name) => mayDraw(owner, false, name),
     pinned: how => scheduleGadgetSync(how === 'tool' ? 4_000 : 3 * 60_000),
     watch: (device, owner, frame) => watchScreen(device, owner, frame),
   }) : undefined
-  /** The canvas unfolded (canvas/boards.js): the screen as it is in its middle, what lies under what the person drew. */
-  const boards = createBoards({ folder: join(canvasFolder, 'boards'), pages, log: line => console.log(line), openUrl: url => openInBrowser(url), canvas: () => canvas, people: () => canvas?.artists() ?? [],
-    libraries: name => LIBRARIES.includes(name) ? libraryFile(name) : undefined, keep: async (name, data) => (await canvasAssets.take({ [name]: `data:;base64,${data}` }))[name],
-    async snapshot() {
-      const answer = await desktopAction({ tool: 'get_desktop_state', args: {}, sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' }), image = answer?.images?.[0], data = answer?.data
-      if (!image) return undefined
-      const path = (await canvasAssets.take({ 'screen.png': `data:${image.mimeType};base64,${image.dataBase64}` }))['screen.png'], k = process.platform === 'darwin' && data?.scale_factor > 0 ? data.scale_factor : 1
-      // The main display, in the system's units: points on a Mac, pixels on Windows.
-      const { width, height } = pixels(image)
-      return { path, rect: [0, 0, Math.round((data?.screenshot_original_width ?? width) / k), Math.round((data?.screenshot_original_height ?? height) / k)] }
-    },
-    async under([x, y, w, h]) {
-      const listed = await desktopAction({ tool: 'list_windows', sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' })
-      const windows = (listed?.data?.windows ?? []).filter(one => one.is_on_screen !== false && one.minimized !== true && !isOwnApp(one.app_name) && one.bounds).sort((a, b) => (b.z_index ?? 0) - (a.z_index ?? 0))
-      return lyingUnder([x, y, w, h], windows, window => windowRows({ pid: window.pid, window_id: window.window_id }, undefined, 4_000))
-    },
-    say: (to, message) => String(to).startsWith('start:') ? startAgent(to.slice(6), message).then(name => ({ told: true, name })) : canvas.said(to, message),
-    start: (agent, message) => startAgent(agent, message),
-    agents: async () => agentRuntime ? (await control.handle('agentRuntime', { action: 'agents' })).agents.filter(one => one.installed !== false).map(({ id, name }) => ({ id, name })) : [],
-    async exported(path, name, kind) {
-      const folder = join(desktopSession()?.home ?? homedir(), 'Downloads'), bytes = readFileSync(path), day = new Date().toLocaleDateString('sv-SE'), base = `画布-${name.replace(/[\\/:*?"<>|]/g, ' ')}-${day}`
-      let file = join(folder, `${base}.${kind}`)
-      for (let n = 2; existsSync(file); n++) file = join(folder, `${base} ${n}.${kind}`)
-      writeFileSync(file, kind === 'pdf' ? onePage(bytes) : bytes); rmSync(path, { force: true })
-      return file
-    },
-  })
-  const asTask = message => [`用户在灵栖画布“${message.board}”上交代你：${message.text ?? '看他画的'}`, message.under?.app ? `他画在 ${message.under.app}（${message.under.title ?? ''}）上，圈住的是：${message.under.elements?.join('、') || '一块画面'}。` : '', message.picture ? '附的图是他画的那一块。' : '', '做完了用 link_canvas 在他屏幕上放一张卡片说结果。'].filter(Boolean).join('\n')
-  /** The part of a picture the person means, as a file an Agent run here can be given. */
-  const partOf = message => { if (!message?.picture) return []; const file = join(canvasFolder, 'assets', `said-${Date.now()}.jpg`); writeFileSync(file, Buffer.from(compactPicture(readFileSync(message.picture.path), message.picture.part).dataBase64, 'base64'), { mode: 0o600 }); return [file] }
-  async function startAgent(agent, message) {
-    const cwd = join(canvasFolder, 'work')
-    mkdirSync(cwd, { recursive: true, mode: 0o700 })
-    const { session } = await control.handle('agentRuntime', { action: 'start', agent, cwd, task: asTask(message), title: String(message.text ?? message.board).slice(0, 60), images: partOf(message), by: '画布' })
-    return session?.agentName ?? session?.agent ?? agent
-  }
   /** The person's answer to the Agent itself, where linxiq runs it here (agent-runtime/): into its turn, or as a new one. */
   async function tellAgent(item, said) {
     if (!agentRuntime || !item.conversation) return false
     const { sessions = [] } = await control.handle('agentRuntime', { action: 'sessions' })
     const session = sessions.find(one => one.nativeId === item.conversation && one.state !== 'closed')
     if (!session) return false
-    await control.handle('agentRuntime', { action: 'send', session: session.id, text: said, images: partOf(item.answer) })
+    await control.handle('agentRuntime', { action: 'send', session: session.id, text: said })
     return true
   }
   /** A small picture of this computer's screen, for a card on another of the account's (link.canvas). */
@@ -2077,23 +2048,12 @@ async function start() {
   const pet = createPet({ home, settings, writeSettings, server: () => defaultServer(settings), authorization: petAuthorization, log: line => console.log(line) })
   control.pet = pet
   control.canvas = canvas
-  // Those who may not draw come first: whoever was told no long ago is found again, too.
-  control.canvasLook = () => {
-    const refused = settings.canvas?.refused ?? [], names = settings.canvas?.names ?? {}
-    return { board: boards.isOpen(), refused: refused.length, artists: [...refused.map(owner => ({ owner, name: names[owner] ?? 'Agent', refused: true })),
-      ...(canvas?.artists() ?? []).filter(({ owner }) => !refused.includes(owner)).slice(0, 8).map(({ owner, from }) => ({ owner, name: from, refused: false }))].slice(0, 24) }
-  }
-  // The tray and its key: the canvas unfolds or folds up; whether an Agent may draw here.
+  // For the tray: what went lately, the pinned tools; for the settings: who may not draw here.
+  control.canvasLook = () => ({ recent: canvas?.recent().slice(0, 8) ?? [], gadgets: canvas?.gadgets.names() ?? [],
+    refused: (settings.canvas?.refused ?? []).map(owner => ({ owner, name: settings.canvas.names?.[owner] ?? 'Agent' })) })
   control.canvasAction = async params => {
-    if (params.board === true) { await boards.toggle(); return { open: boards.isOpen() } }
-    if (typeof params.owner === 'string' && typeof params.refuse === 'boolean') {
-      const refused = new Set(settings.canvas?.refused ?? [])
-      if (params.refuse) refused.add(params.owner); else refused.delete(params.owner)
-      const names = { ...settings.canvas?.names, [params.owner]: canvas?.artists().find(one => one.owner === params.owner)?.from ?? settings.canvas?.names?.[params.owner] ?? 'Agent' }
-      settings.canvas = { ...settings.canvas, refused: [...refused], names: Object.fromEntries([...refused].map(owner => [owner, names[owner] ?? 'Agent'])) }
-      writeSettings(settings)
-      return { refused: refused.size }
-    }
+    if (typeof params.gadget === 'string' || typeof params.restore?.owner === 'string') return { shown: canvas?.restore(params.restore ?? { gadget: params.gadget }) === true }
+    if (typeof params.owner === 'string' && params.refuse === false) mayDraw(params.owner, true)
     return {}
   }
   // The goal loop's calibration records (jev-stats.js): numbers and hosts only, on this computer; `linxiq jev stats`.
@@ -2964,7 +2924,6 @@ async function start() {
     const exitCode = Number.isInteger(code) ? code : 0
     const deadline = setTimeout(() => process.exit(exitCode), 10_000)
     autoUpdate.stop()
-    boards.close()
     canvas?.close()
     pages.stop()
     desktopWindow.close()

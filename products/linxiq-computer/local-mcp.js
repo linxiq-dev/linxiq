@@ -745,7 +745,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   async function canvasPlace(given, signal) {
     const { device, ...rest } = given, known = typeof rest.id === 'string' ? drawnOn.get(rest.id) : undefined
     const shows = ['text', 'card', 'free', 'draw', 'steps', 'live', 'gadget'].some(key => rest[key] !== undefined)
-    const inWindow = rest.near !== undefined || rest.draw !== undefined || rest.steps !== undefined || typeof rest.at === 'object' && rest.at !== null && rest.at.board === undefined
+    const inWindow = rest.near !== undefined || rest.draw !== undefined || rest.steps !== undefined || typeof rest.at === 'object' && rest.at !== null
     let name = typeof device === 'string' && device ? device : undefined
     if (!name && !shows && rest.id === undefined) {
       // Everything of this Agent's, wherever it is.

@@ -17,9 +17,7 @@ const LOOK_CSS: &str = include_str!("look.css");
 const CARD_PAGE: &str = include_str!("card.html");
 const MARKS_PAGE: &str = include_str!("marks.html");
 const FREE_PAGE: &str = include_str!("free.html");
-const BOARD_PAGE: &str = include_str!("board.html");
 const INSIDE: &str = include_str!("inside.html");
-const FREEHAND: &str = include_str!("freehand.js");
 const CLEAN: &str = include_str!("clean.js");
 const CARD_WIDTH: f64 = 320.0;
 const WIDE_WIDTH: f64 = 480.0;
@@ -38,8 +36,6 @@ const BEAT: Duration = Duration::from_secs(10);
 const ANSWER: Duration = Duration::from_secs(3);
 /// So long a drawing may take to come up before it has to answer.
 const BUILD: Duration = Duration::from_secs(10);
-/// The canvas covers the screen and has the keyboard: it is asked more often than a drawing, and goes when it does not answer.
-const BOARD_BEAT: Duration = Duration::from_secs(2);
 /// How long after the person pressed or typed in a drawing it may hand in their answer; how often its page may be lost.
 const PRESSED: Duration = Duration::from_secs(2);
 const LOST: u32 = 2;
@@ -106,7 +102,7 @@ struct Page {
     /// Goes with every message of the page, where something else in the same window could speak too.
     key: String,
     files: Files,
-    /// The window's walls stand, and what an Agent drew went in (free, board).
+    /// The window's walls stand, and what an Agent drew went in (free).
     walled: bool,
     sent: bool,
     process: Option<i32>,
@@ -193,8 +189,8 @@ pub fn main() {
                 (page.up, page.sent) = (false, false);
                 page.lost += 1;
                 page.beat.rest(Instant::now() + BUILD);
-                // What ends its own page each time, or the canvas, which would stand there empty, goes.
-                if page.lost > LOST || page.kind == Kind::Board { app.close(target, &id, "stuck") } else if page.html.is_empty() { let _ = page.shown.view().reload(); } else { let _ = page.shown.view().load_html(&page.html); }
+                // What ends its own page each time goes.
+                if page.lost > LOST { app.close(target, &id, "stuck") } else if page.html.is_empty() { let _ = page.shown.view().reload(); } else { let _ = page.shown.view().load_html(&page.html); }
             },
             Event::UserEvent(Happened::Walled(id, done)) => match done {
                 Ok(()) => { if let Some(page) = app.pages.get_mut(&id) { page.walled = true } app.begin(&id) }
@@ -240,7 +236,7 @@ impl App {
             system::pressed();
             system::pressed_since();
             for page in self.pages.values_mut() {
-                if !matches!(page.kind, Kind::Card | Kind::Free | Kind::Board) { continue }
+                if !matches!(page.kind, Kind::Card | Kind::Free) { continue }
                 // A drawing takes the mouse again when the pointer is found in it.
                 if let Some(free) = &mut page.free { free.inside = false }
                 let quiet = self.deaf || page.kind == Kind::Free;
@@ -304,7 +300,7 @@ impl App {
         let inside = INSIDE.replace("/*LOOK*/", LOOK_CSS);
         let lines = inside.matches('\n').count();
         let inside = serde_json::to_string(&inside.replace("__LINES__", &lines.to_string())).unwrap_or_default().replace("</", "<\\/");
-        let html = page.replace("/*LOOK*/", LOOK_CSS).replace("__INSIDE__", &inside).replace("__OWN_URL__", OWN.1).replace("__OWN__", OWN.0).replace("/*FREEHAND*/", FREEHAND).replace("/*CLEAN*/", CLEAN).replace("__KEY__", &key);
+        let html = page.replace("/*LOOK*/", LOOK_CSS).replace("__INSIDE__", &inside).replace("__OWN_URL__", OWN.1).replace("__OWN__", OWN.0).replace("/*CLEAN*/", CLEAN).replace("__KEY__", &key);
         (html, key, Arc::new(Mutex::new(files)))
     }
     /// What a page is told to show: its line, without the paths of its files.
@@ -347,25 +343,6 @@ impl App {
             }
             Kind::Marks => self.open_marks(target, id, line),
             Kind::Free => self.open_free(target, id, line),
-            Kind::Board => {
-                if let Some(page) = self.pages.get_mut(id) {
-                    page.data = line.clone();
-                    refile(page, line);
-                    page.sent = false;
-                    self.begin(id);
-                    return Ok(());
-                }
-                let (html, key, files) = self.prepared(BOARD_PAGE, line);
-                let screens = system::displays();
-                let at = wire::rect(&line["at"]).map(|r| r.center()).unwrap_or_else(system::pointer);
-                let screen = screens.iter().find(|s| s.area.holds(at)).or(screens.first()).copied().ok_or("there is no display")?;
-                let layer = system::Layer::new(target, kind, "灵栖画布", (screen.area.w / screen.scale, screen.area.h / screen.scale), true, WebViewBuilder::new_with_web_context(&mut self.context).small(&html, id, &files, &self.proxy))?;
-                system::mind(&layer, &self.proxy, id);
-                layer.set_rect(&screen.area);
-                self.pages.insert(id.into(), page(kind, Shown::Layer(layer), line, (html, key), files));
-                self.wall(id);
-                Ok(())
-            }
         }
     }
 
@@ -515,7 +492,7 @@ impl App {
         if page.kind != Kind::Company && message["key"].as_str() != Some(page.key.as_str()) { return }
         if message[if page.kind == Kind::Company { "ready" } else { "up" }] == true {
             page.up = true;
-            if matches!(page.kind, Kind::Free | Kind::Board) { return self.begin(id) }
+            if page.kind == Kind::Free { return self.begin(id) }
             let view = page.shown.view();
             if page.kind != Kind::Company { call(view, "show", &App::told(page)) }
             for said in page.waiting.drain(..) { call(view, heard_by(page.kind), &said) }
@@ -540,20 +517,8 @@ impl App {
             else if deaf {}
             else if let Some(step) = message["drag"].as_str() { self.drag(id, step) }
             else if message["close"] == true { self.close(target, id, "person") }
-            else if message["button"].is_string() || message["text"].is_string() { emit(json!({ "from": true, "id": id, "message": spoken(message) })) },
+            else if message["button"].is_string() || message["text"].is_string() || message["refuse"] == true { emit(json!({ "from": true, "id": id, "message": spoken(message) })) },
             Kind::Free => self.drawn(target, id, message),
-            Kind::Board => if message["drawn"] == true {
-                page.beat.rest(Instant::now() + BOARD_BEAT);
-                if let Some(layer) = page.shown.layer() { layer.front() }
-                emit(self.up(id));
-            }
-            else if message["pong"].as_u64() == Some(page.beat.count) { page.beat.rest(Instant::now() + BOARD_BEAT) }
-            else if let Some(name) = message["want"].as_str() { self.give(id, name) }
-            else if deaf {}
-            else if message["close"] == true { self.close(target, id, "person") }
-            // A choice made in one of the drawings there: the person's only if they have just pressed.
-            else if message["pressed"] == true && !page.meant() {}
-            else { emit(json!({ "from": true, "id": id, "message": spoken(message) })) },
         }
     }
 
@@ -591,7 +556,7 @@ impl App {
         else if message["close"] == true { self.close(target, id, "person") }
         // Its page may say so by itself; that a hand was there is known here.
         else if message["value"].is_string() && !page.meant() { call(page.shown.view(), "refused", &json!(true)) }
-        else if message["value"].is_string() || message["pin"].is_boolean() { emit(json!({ "from": true, "id": id, "message": spoken(message) })) }
+        else if message["value"].is_string() || message["pin"].is_boolean() || message["refuse"] == true { emit(json!({ "from": true, "id": id, "message": spoken(message) })) }
     }
 
     /// A file of the window's own, asked for by name: to its page, as base64.
@@ -727,7 +692,7 @@ impl App {
         for id in self.pages.iter().filter(|(_, p)| p.until.is_some_and(|at| at <= now)).map(|(id, _)| id.clone()).collect::<Vec<_>>() { self.close(target, &id, "time") }
         for page in self.pages.values() { if let Some(at) = page.until { soon(at) } }
         let anchored = self.pages.values().any(|p| p.anchor.is_some());
-        let drawings = self.pages.values().any(|p| p.free.as_ref().is_some_and(|f| f.drawn) || p.kind == Kind::Board);
+        let drawings = self.pages.values().any(|p| p.free.as_ref().is_some_and(|f| f.drawn));
         // Something of an Agent's runs, or is about to.
         let runs = self.pages.values().any(|p| p.sent);
         let shown = self.pages.values().any(|p| p.kind != Kind::Company);
@@ -836,8 +801,6 @@ impl App {
         let now = Instant::now();
         for page in self.pages.values_mut() {
             if typed && page.shown.layer().is_some_and(|layer| layer.keyed()) { page.pressed = Some(now) }
-            // The canvas is all the person's while it is there.
-            if clicked && page.kind == Kind::Board { (page.pressed, page.pressing) = (Some(now), true) }
             if page.pressing { if held { page.pressed = Some(now) } else { page.pressing = false } }
             let (Some(free), Shown::Layer(layer)) = (&mut page.free, &page.shown) else { continue };
             if !free.drawn || page.away { continue }
@@ -962,7 +925,7 @@ fn served(files: &Files, request: &Request<Vec<u8>>) -> Response<Cow<'static, [u
 
 trait Pages<'a> { fn small(self, html: &str, id: &str, files: &Files, proxy: &EventLoopProxy<Happened>) -> Self; fn heard(self, id: &str, proxy: &EventLoopProxy<Happened>) -> Self; }
 impl<'a> Pages<'a> for WebViewBuilder<'a> {
-    /// The page of a card, a mark, a drawing or the board: built in, nothing to load but the window's own files, nowhere to go.
+    /// The page of a card, a mark or a drawing: built in, nothing to load but the window's own files, nowhere to go.
     fn small(self, html: &str, id: &str, files: &Files, proxy: &EventLoopProxy<Happened>) -> Self {
         let files = files.clone();
         system::walls(self).with_html(html).with_incognito(true).with_accept_first_mouse(true)

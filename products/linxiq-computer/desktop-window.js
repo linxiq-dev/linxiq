@@ -213,8 +213,13 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
             await run('switches', { [request.key]: request.enabled })
             break
           case 'hud':
-            if ([request.motion, request.dot].some(value => value !== undefined && typeof value !== 'boolean')) throw new Error('未知的提示设置')
-            await run('hud', { motion: request.motion, dot: request.dot })
+            if (typeof request.motion !== 'boolean') throw new Error('未知的提示设置')
+            await run('hud', { motion: request.motion })
+            break
+          // An Agent the person told to draw no more may draw here again (canvas.js).
+          case 'canvas':
+            if (typeof request.owner !== 'string') throw new Error('缺少 Agent')
+            await run('canvas', { owner: request.owner, refuse: false })
             break
           // 软件更新 (update.js): look for a newer version; fetch and install it, which the page follows by its state.
           case 'update': {

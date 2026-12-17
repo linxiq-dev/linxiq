@@ -305,12 +305,12 @@ Draws on a computer's screen. One of `text`, `card`, `free`, `steps`, `live`, `g
 | `gadget` | A small tool that is pinned, by its name; with `close: true` one of yours is pinned no longer. |
 | `buttons`, `ask` | Up to three answers, the likeliest first; one line of input, its value is the hint. Never a password or a code. |
 | `near` | The window it is about: the app's name, part of its title, or `{pid, window_id}`. Default: the one in front. |
-| `at` | 左上 上 右上 左 中间 右 左下 下 右下; `{on: "a control"}` beside it; `{x, y}` over that place of the window; `{board: "project", x?, y?}` on that canvas only. |
+| `at` | 左上 上 右上 左 中间 右 左下 下 右下; `{on: "a control"}` beside it; `{x, y}` over that place of the window. |
 | `size` | Of a drawing: `[width, height]`, `"screen"`, `"all"`. Left out: as large as its content. |
 | `assets` | `{"cover.png": "https://… or a file's path on that computer"}`: at most 50 MB each; a path needs the owner's switch for files. |
 | `data` | For a drawing; with the `id` alone only the data changes. |
 | `moves` | Seconds a drawing may move by itself (30; then it stands still until pressed); `0`: no end. |
-| `keep` | `"pin"`: a tool worth keeping, under its `id`; `"board"`: on the canvas only; a number: gone after so many seconds. |
+| `keep` | `"pin"`: a tool worth keeping, under its `id`; a number: gone after so many seconds. |
 | `wait` | Seconds to wait for the answer (at most 600). |
 | `look` | `true`: a picture of how it came out. A drawing's first one always comes. |
 | `close` | With `id`: take it back. |
@@ -318,7 +318,7 @@ Draws on a computer's screen. One of `text`, `card`, `free`, `steps`, `live`, `g
 Answers: `{id, device, shown, drawn?, missed?, errors?, answer?}`. `answer`: `{button, ticks?}`, `{reply}`, `{value}` (what a drawing
 gave back), `{step, done}`, `{closed: true}` (closed without answering), `{timeout: true}` (still there), `{gone: why}`. `missed` says which places were not
 found, and what that window has that reads alike. `waitingForPlace`: five cards are up, yours comes when one goes. Nothing but
-`device` lists what of yours is up, what was answered, the canvases and the pinned tools. Answers are kept for a week.
+`device` lists what of yours is up, what was answered and the pinned tools. Answers are kept for a week.
 
 In a drawing: the mouse goes through it but on buttons, inputs, links and elements with `data-hit` (`data-keys` where it
 wants the keyboard). `linxiq.answer(value)` gives a choice back, right after the person pressed something; `linxiq.onData(fn)`;

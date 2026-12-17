@@ -9,7 +9,7 @@ linxiq connects this computer and explicitly shared local services to its Remote
 | Runtime | `main.mjs` → `.artifacts/linxiq/linxiq.mjs` (one file, `node build.mjs`) | every linxiq computer, signed in as a device host and, from that sign-in, as a controller of the account's other computers |
 | Connectors | `connectors.js`, `mcp.js` | inside the runtime: one MCP server per connector, reached over `link.mcp` |
 | Owner control and record | `control.js` | inside the runtime: control pipe for the tray, `audit.jsonl` |
-| Company window, canvas | `company/pages.js`, `canvas.js`, `canvas/`, `pages/` (Rust, tao + wry: `linxiq-pages`, the system's own web control, no port) | `link_canvas`: what Agents draw on the person's screen (cards, strokes, free drawings, lessons), and the canvas the person unfolds; the company's window |
+| Company window, canvas | `company/pages.js`, `canvas.js`, `canvas/`, `pages/` (Rust, tao + wry: `linxiq-pages`, the system's own web control, no port) | `link_canvas`: what Agents draw on the person's screen (cards, strokes, free drawings, lessons); the company's window |
 | AI companies | `company/` (`index.js` puts it together), `lines.js` | those that live on this computer, each in a program of its own (`service.js`, `program.mjs`); the way to all of the account's (`where.js`), changes kept while one is away (`outbox.js`), backup, recovery and moving (`backup.js`), the person's signature (`sign.js`) and keys (`keys.js`), notes where the person is (`reminders.js`), Agents here for hosted ones (`hosted.js`), what happens on this computer and may begin work (`events.js`). For people: [docs/ai-team.md](../../docs/ai-team.md). The contract: docs/ai-team/design.md in linxiq-remote |
 | Desktop pet | `pet.js`, `pet/` (Rust: `linxiq-pet`; Windows a native layered window, `pet/src/native.rs` + `behavior.rs`; macOS a WKWebView with the page in `pet/page`) | 小糯米 on this screen, off until switched on in the tray; her character frames download on request (`pet/publish.sh`), not in the installers |
 | Remote desktop | `viewer.js`, `view/` (Rust: `linxiq-view`) | a remote computer's screen in a native window (hardware decoding, keyboard and mouse); the computers are listed in the tray |
@@ -144,7 +144,7 @@ Agent 使用 `link_computer {device, action:"handoff", args:{reason}}` 发出一
 
 ## 画布（`link_canvas`）
 
-整块屏幕是画布，Agent 画什么都行，本人能点、能展开来画。给 Agent 的用法在 `agent-skill/linxiq/`，这里写怎么实现。
+桌面就是画布：Agent 在上面画，画什么都行；人在上面点、拖、填，不用另开界面，也不用拿笔画。给 Agent 的用法在 `agent-skill/linxiq/`，这里写怎么实现。
 
 | 写法 | 窗口（`linxiq-pages` 的种类） |
 |---|---|
@@ -153,13 +153,12 @@ Agent 使用 `link_computer {device, action:"handoff", args:{reason}}` 发出一
 | `free` | `free`：网页，没有边框，关在沙箱里 |
 | `steps` | 一张卡片加一层聚光灯，点对了到下一步 |
 | `live` | 卡片里每秒两张另一台电脑的小图（`link.canvas {op:"frame"}`），点开是查看窗口。能不能看由那台电脑按这个 Agent 的权限决定，也记进那台的操作记录 |
-| 展开的画布 | `board`：一块全屏；内容和历史在 `canvas/boards.js` |
 
 - **谁管什么**：`canvas.js` 管归谁、排队、存盘、等回答；`company/pages.js` 启动窗口程序并传话；`pages/` 只管窗口。两边走标准输入输出，一行一个 JSON，写在 `pages/src/main.rs` 开头。
 - **沙箱**（`pages/src/free.html`、`inside.html`）：`<iframe sandbox="allow-scripts">`，碰不到文件、别的窗口和存储。网络靠三道：内容规矩（CSP）；Mac 的内容拦截规则加关掉视频通话接口，Windows 的启动参数（`win.rs` `walls`）；图片和视频由灵栖先取好（`canvas/assets.js`，只取公网 https；本机文件和 `link_files` 一样读：要开着“允许远程读写文件”，Agent 有文件权限，用本人的身份）。CSP 拦不住视频通话接口和预连接，所以后两道不能少。
-- **卡片里的 HTML**：`canvas/markdown.js` 只产出几种固定的标签，页面放进去时再按名单一个个挑（`pages/src/clean.js`）。展开的画布里，Agent 的画和本人的页面共用一套内容规矩，所以这道名单是卡片进去的唯一入口。
+- **卡片里的 HTML**：`canvas/markdown.js` 只产出几种固定的标签，页面放进去时再按名单一个个挑（`pages/src/clean.js`）。卡片和灵栖自己的按钮在同一个页面里，所以这道名单是 Agent 的字进去的唯一入口。
 - **冒充不了**：窗口的每条消息带一把随机钥匙，里层读不到；`linxiq.answer` 只在本人刚在画里能点的地方按过、或在里面敲过键时才算，按一次只算一个回答（`app.rs` 的 `hover`、`meant`）；鼠标经过不算，Agent 动鼠标键盘时的也不算。
-- **卡住了会自己收掉**：画每 10 秒、展开的画布每 2 秒被问一次“还在吗”，两次不应就关窗，并把网页进程一起结束（只关窗口的话，死循环的页面会一直占处理器）。画布是这样收掉的，上面的画下次都先不动，点“再试一次”才动。
+- **卡住了会自己收掉**：画每 10 秒被问一次“还在吗”，两次不应就关窗，并把网页进程一起结束（只关窗口的话，死循环的页面会一直占处理器）。
 - **不吃力**：会动的默认动 30 秒就停；停了还占处理器的换成一张图；同时最多四张在动。静止时约等于零。
 - **跟着窗口**：平时每秒看 4 次，按着鼠标时每帧看。窗口滚动、改大小以后发 `touched`，`canvas.js` 重新找目标，找不到的藏起来，遮挡的改成遮住整个窗口。
 - **不打扰**：出现时不抢焦点；Agent 真的动鼠标键盘时画布不收鼠标和按键（`pages.deaf`）；刚出来 0.6 秒内按了不算；每次换内容有一个新的号（`turn`），给旧问题的回答不算到新问题上；正在输密码时全部先藏起来。
@@ -167,10 +166,12 @@ Agent 使用 `link_computer {device, action:"handoff", args:{reason}}` 发出一
 - **回答**：有人等就给它；灵栖启动的 Agent 直接送进它的对话；都不行就留一周，附在它的下一次调用里。
 - **显示在哪台**：`device` 不写时，问每台电脑“多久没人碰、锁没锁”（`presence.js`，`link.canvas {op:"here"}`），放到本人正在用的那台。
 - **钉住的小工具**：`canvas/gadgets.js`，本人的电脑之间直接同步（Agent 调不了这一条）：先对一遍各自有什么、什么时候改的，只传更新的。同名而不是自己钉的，换个名字，不覆盖。
-- **快捷键**：Ctrl+Alt+C（Mac 是 Control+Option+C）展开画布，Esc 收掉笔迹和画，都由托盘听。
+- **Esc** 收掉笔迹和画，由托盘听；不拦这个键，原来的软件照样收到。
+- **谁能画**：本人账号里的 Agent 都能。点一下画或卡片上它的名字，选“别让它再画”，它的东西一起收掉，以后再画会被告诉“用户不让”；放开在设备窗口的设置里，没关过谁就不显示。
+- **托盘菜单**：全部收起、最近收掉的（列八样，一周内都能找回）、钉住的小工具。
 - **灵栖自己用**：`canvas.put({ id, text, buttons, urgent, heard })`，比如有活等人验收；`urgent` 的先占空位。
 - **样子**：颜色和尺寸只写在 `look.js`，改完运行 `node scripts/look.mjs`，它写出 `pages/src/look.css` 和 `tray/src/look.rs`。
-- **文件**：画里用到的图片按内容起名放在 `<home>/canvas/assets`，一周没有卡片、小工具或画布（含画布的历史）用到就删。Windows 服务安装时，`<home>/canvas` 只有本人、SYSTEM 和管理员能看。
+- **文件**：画里用到的图片按内容起名放在 `<home>/canvas/assets`，一周没有卡片或小工具用到就删。Windows 服务安装时，`<home>/canvas` 只有本人、SYSTEM 和管理员能看。
 - **旧版**：老版本灵栖的 Agent 还会调 `link_note`，设备上转给画布；`show_card` 没有了。
 
 自带的画图库由 `canvas/libs.mjs` 打成单个脚本（沙箱里加载不了模块），放在程序旁边的 `canvas/`。

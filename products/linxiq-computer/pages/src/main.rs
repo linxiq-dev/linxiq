@@ -10,21 +10,19 @@
 //!             they follow the window they are in, and step aside while it is covered or gone from the screen
 //!   free      anything an Agent drew as a page, without a frame. Its page runs in a sandbox: no files, no network, no other
 //!             window; the mouse goes through but where it can be pressed (free.html, inside.html)
-//!   board     the canvas unfolded: the whole display, the person draws on it (board.html)
 //!
 //! JSON lines. Rectangles are [x, y, width, height] in the system's units, origin at the primary display's top left
 //! (points on a Mac, physical pixels on Windows: what the desktop driver gives). Sizes are logical.
 //!
 //!   args    --data <folder>      the web control's data and places.json; the person's own folder
 //!   stdin   { open: true, id, kind: "company", title, file }
-//!           { open: true, id, kind: "card", from, color, text | html, buttons?: [..], ask?, turn?, near?, spot?, keep?: [rect, ..], wide?, files? }
-//!                                 keep: never covered; turn: comes back with the answer, so it belongs to what was asked
+//!           { open: true, id, kind: "card", from, agent?, color, text | html, buttons?: [..], ask?, turn?, near?, spot?, keep?: [rect, ..], wide?, files? }
+//!                                 agent: the person can say that it is to draw no more (refuse); keep: never covered; turn: comes back with the answer, so it belongs to what was asked
 //!           { open: true, id, kind: "marks", color, marks: [{ shape, at: rect, to?: rect, label?, text?, n?, ground?, ink?, lost? }], window?, ms?, watch?: rect }
 //!                                 window: the one they are in; an error when none of them is seen there now; lost: keeps its turn, is not
 //!                                 drawn; watch: say { hit: true } once the person has clicked there
-//!           { open: true, id, kind: "free", from, color, html, size?: [w, h] | "screen" | "all", at?: rect | spot?: [0..1, 0..1] | beside?: rect | near?,
+//!           { open: true, id, kind: "free", from, agent?, color, html, size?: [w, h] | "screen" | "all", at?: rect | spot?: [0..1, 0..1] | beside?: rect | near?,
 //!             window?, files?: { name: path }, data?, state?, ms?, pin? }     ms: how long it may move by itself (0: no end)
-//!           { open: true, id, kind: "board", .. }                            the display the pointer is on; the rest is the page's (board.html)
 //!                                 the same id again: the same window with the new content
 //!           { send: true, id, message }       to the page: company's window.linxiq.receive(message); the others' hear(message)
 //!           { move: true, id, near }          a card beside another window
@@ -41,8 +39,8 @@
 //!           (a card whose window is not there goes beside the one in front; find says that it is not there)
 //!   stdout  { ready: true }                   the program is up
 //!           { ready: true, id, window?, rect }   the window is up and shows its content
-//!           { from: true, id, message }       company, board: what the page sent; a card: { button, index, turn?, ticks? } | { text, .. };
-//!                                             free: { value } | { state } | { pin }
+//!           { from: true, id, message }       company: what the page sent; a card: { button, index, turn?, ticks? } | { text, .. } | { refuse };
+//!                                             free: { value } | { state } | { pin } | { refuse }
 //!           { touched: true, id, scrolled }   the window the marks are in was clicked in, or scrolled or resized: are they still right?
 //!           { errors: [text, ..], id }        what went wrong in a free page
 //!           { closed: true, id, by: "person" | "host" | "time" | "gone" | "stuck" }
@@ -71,7 +69,7 @@ fn main() { app::main() }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Win { pub id: i64, pub pid: i64, pub app: String, pub title: String, pub rect: place::Rect }
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Kind { Company, Card, Marks, Free, Board }
+pub enum Kind { Company, Card, Marks, Free }
 /// Whether a window is on the screen, only off it now (minimized, another desktop), or closed for good.
 #[derive(Debug, Clone, PartialEq)]
 pub enum There { Here(Win), Away, Gone }
@@ -87,7 +85,7 @@ mod wire {
 
     pub fn kind(value: &Value) -> Option<Kind> {
         match value.as_str()? {
-            "company" => Some(Kind::Company), "card" => Some(Kind::Card), "marks" => Some(Kind::Marks), "free" => Some(Kind::Free), "board" => Some(Kind::Board), _ => None,
+            "company" => Some(Kind::Company), "card" => Some(Kind::Card), "marks" => Some(Kind::Marks), "free" => Some(Kind::Free), _ => None,
         }
     }
     pub fn rect(value: &Value) -> Option<Rect> {

@@ -1,10 +1,8 @@
 //! What linxiq shows on a Mac's screen while somebody works here, drawn by the tray itself and by nothing else: the L along
-//! the left and the lower edge, the pill in its corner with the owner's buttons, each Agent's dot where it acts; with nobody
-//! at work a dot in the corner, which unfolds the canvas. Panels that take no focus; only the pill's buttons and the dot take
-//! the mouse, and only a hand's: input another program sends is not heard.
+//! the left and the lower edge, the pill in its corner with the owner's buttons, each Agent's dot where it acts.
+//! Panels that take no focus; only the pill's buttons take the mouse, and only a hand's: input another program sends is not heard.
 //!
-//! Esc three times takes over, once takes what is drawn off the screen (both go on to the app they were meant for);
-//! Control+Option+C unfolds the canvas.
+//! Esc three times takes over, once takes what is drawn off the screen (both go on to the app they were meant for).
 use crate::hud_layout::{branch, letters, strips, Pill, Plate, LINE};
 use crate::look;
 use crate::operators::Operator;
@@ -31,8 +29,6 @@ pub enum Mode {
     Agent,
     Attention,
 }
-#[derive(Clone, Copy, PartialEq, Default)]
-pub struct Canvas { pub there: bool, pub up: bool, pub open: bool, pub dot: bool }
 #[derive(Clone, PartialEq, Default)]
 pub struct Model {
     pub mode: Mode,
@@ -45,15 +41,13 @@ pub struct Model {
     pub context: serde_json::Value,
     pub motion: bool,
     pub color: [u8; 3],
-    pub canvas: Canvas,
+    pub drawn: bool,
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct Button { pub label: String, pub action: String, pub enabled: bool }
 
 type Ask = fn(&Path, &str, serde_json::Value) -> Option<serde_json::Value>;
 static GLOBAL: OnceLock<(PathBuf, Ask)> = OnceLock::new();
-static KEY_TAKEN: AtomicBool = AtomicBool::new(false);
-pub fn key_taken() -> bool { KEY_TAKEN.load(Ordering::Relaxed) }
 pub fn debug(_line: &str) {}
 /// The person's input is not held back on a Mac.
 pub fn set_input_lock(_on: bool) {}
@@ -74,8 +68,6 @@ enum Face {
     Name(String, bool),
     /// Around what an Agent works with.
     Frame([u8; 3]),
-    /// The canvas's dot in the corner.
-    Idle,
 }
 
 struct Shown { face: RefCell<Option<Face>> }
@@ -111,7 +103,6 @@ impl HudView {
         let (at, height) = (unsafe { event.locationInWindow() }, self.bounds().size.height);
         let (x, y) = (at.x as f32, (height - at.y) as f32);
         match self.ivars().face.borrow().as_ref() {
-            Some(Face::Idle) => unfold(),
             Some(Face::Pill(pill, model, ..)) => {
                 for (plate, button) in pill.buttons.iter().zip(&model.buttons) {
                     if button.enabled && plate.rounded_contains(x, y, plate.h / 2.0) { press(&button.action, &model.context["help"]) }
@@ -138,7 +129,6 @@ fn press(action: &str, help: &serde_json::Value) {
     std::thread::spawn(move || ask(&home, &action, params));
 }
 fn canvas(params: serde_json::Value) { if let Some((home, ask)) = GLOBAL.get().cloned() { std::thread::spawn(move || ask(&home, "canvas", params)); } }
-fn unfold() { canvas(serde_json::json!({ "board": true })) }
 
 // --- Drawing --------------------------------------------------------------------------------------------------------------
 
@@ -238,7 +228,6 @@ unsafe fn draw(face: &Face, bounds: CGRect) {
                 path.stroke();
             }
         }
-        Face::Idle => { round((w / 2.0, h / 2.0), 8.0, &color([255; 3], 0.85)); round((w / 2.0, h / 2.0), 6.0, &color(look::BRAND[0], 0.9)) }
     }
 }
 
@@ -286,7 +275,7 @@ impl Panel {
 
 struct Cursor { dot: Panel, name: Panel, frame: Panel, seq: u64 }
 #[derive(Default)]
-struct Hud { branch: Vec<Panel>, screens: Vec<Plate>, pill: Option<Panel>, idle: Option<Panel>, cursors: HashMap<String, Cursor>, began: Option<Instant>, up: bool, held: bool }
+struct Hud { branch: Vec<Panel>, screens: Vec<Plate>, pill: Option<Panel>, cursors: HashMap<String, Cursor>, began: Option<Instant>, up: bool, held: bool }
 thread_local! { static HUD: RefCell<Hud> = RefCell::new(Hud::default()); }
 
 fn all_of(mtm: MainThreadMarker, visible: bool) -> Vec<Plate> {
@@ -308,17 +297,12 @@ fn dark(mtm: MainThreadMarker) -> bool {
 pub fn set(model: Model) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     HUD.with_borrow_mut(|hud| {
-        hud.up = model.canvas.up;
+        hud.up = model.drawn;
         let busy = !matches!(model.mode, Mode::Hidden | Mode::Ended);
         hud.held = model.buttons.iter().any(|b| b.action == "interrupt" && b.enabled);
         let screens = all_of(mtm, false);
         if !busy || screens != hud.screens { hud.branch.clear(); hud.screens = Vec::new() }
         let work = all_of(mtm, true).first().copied().unwrap_or(Plate { x: 0.0, y: 0.0, w: 1000.0, h: 700.0 });
-        // The canvas's dot, while the corner is free.
-        if busy || !model.canvas.there || !model.canvas.dot || model.canvas.open { hud.idle = None } else {
-            let at = Plate { x: work.x + 8.0, y: work.y + work.h - 38.0, w: 30.0, h: 30.0 };
-            hud.idle.get_or_insert_with(|| Panel::new(mtm, at, true)).show(mtm, at, Face::Idle);
-        }
         if !busy { hud.pill = None; hud.began = None; return }
         if hud.branch.is_empty() {
             for screen in &screens {
@@ -395,7 +379,6 @@ pub mod ops {
 /// Once the event loop is up: the keys, wherever the keyboard is.
 pub fn start(home: PathBuf, ask: Ask) {
     if GLOBAL.set((home, ask)).is_err() { return }
-    if !unfold_key() { KEY_TAKEN.store(true, Ordering::Relaxed) }
     // Esc is only listened to (with the Accessibility permission linxiq has); it goes on to the app in front.
     let heard = block2::RcBlock::new(|event: std::ptr::NonNull<NSEvent>| {
         let event = unsafe { event.as_ref() };
@@ -411,30 +394,6 @@ pub fn start(home: PathBuf, ask: Ask) {
     std::mem::forget(monitor);
 }
 
-/// Control+Option+C through Carbon's hot keys, which need no permission. → whether it is ours
-fn unfold_key() -> bool {
-    use std::ffi::c_void;
-    #[repr(C)]
-    struct Kind { class: u32, kind: u32 }
-    #[repr(C)]
-    struct Id { signature: u32, id: u32 }
-    #[link(name = "Carbon", kind = "framework")]
-    extern "C" {
-        fn GetApplicationEventTarget() -> *mut c_void;
-        fn InstallEventHandler(target: *mut c_void, handler: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i32, count: usize, kinds: *const Kind, data: *mut c_void, out: *mut *mut c_void) -> i32;
-        fn RegisterEventHotKey(code: u32, modifiers: u32, id: Id, target: *mut c_void, options: u32, out: *mut *mut c_void) -> i32;
-    }
-    extern "C" fn pressed(_: *mut c_void, _: *mut c_void, _: *mut c_void) -> i32 { unfold(); 0 }
-    const C: u32 = 8;
-    const CONTROL_OPTION: u32 = 0x1000 | 0x0800;
-    unsafe {
-        let kind = Kind { class: u32::from_be_bytes(*b"keyb"), kind: 5 };
-        let (mut handler, mut key) = (std::ptr::null_mut(), std::ptr::null_mut());
-        InstallEventHandler(GetApplicationEventTarget(), pressed, 1, &kind, std::ptr::null_mut(), &mut handler) == 0
-            && RegisterEventHotKey(C, CONTROL_OPTION, Id { signature: u32::from_be_bytes(*b"lxiq"), id: 1 }, GetApplicationEventTarget(), 0, &mut key) == 0
-    }
-}
-
 /// Development builds only, `linxiq-tray --hud-preview <folder> [seconds]`: what shows while two Agents work here, without a
 /// runtime, and a PNG of each part.
 #[cfg(debug_assertions)]
@@ -447,7 +406,7 @@ pub fn preview(folder: &Path, seconds: f64) {
     let button = |label: &str, action: &str| Button { label: label.into(), action: action.into(), enabled: true };
     let agent = |id: &str, title: &str, color, x, y, bounds| Operator { id: id.into(), color, title: title.into(), running: true, pointer: Some(Pointer { x, y, click: true, seq: 1, window: None, bounds }), ..Default::default() };
     ops::set(vec![agent("a", "Codex", [61, 107, 255], 420, 360, Some([370, 344, 100, 32])), agent("b", "Claude Code · 整理素材", [139, 92, 246], 760, 520, None)]);
-    let model = Model { mode: Mode::Agent, title: "2 个 Agent 正在操作这台电脑".into(), detail: "Codex：正在：点击 导出；Claude Code：正在：输入".into(), buttons: vec![button("接管", "interrupt"), button("结束远控", "terminate")], running: true, motion: true, color: [61, 107, 255], canvas: Canvas { there: true, up: false, open: false, dot: true }, ..Default::default() };
+    let model = Model { mode: Mode::Agent, title: "2 个 Agent 正在操作这台电脑".into(), detail: "Codex：正在：点击 导出；Claude Code：正在：输入".into(), buttons: vec![button("接管", "interrupt"), button("结束远控", "terminate")], running: true, motion: true, color: [61, 107, 255], ..Default::default() };
     set(model.clone());
     wait(seconds);
     let save = |panel: &Panel, name: &str| unsafe {
@@ -463,8 +422,7 @@ pub fn preview(folder: &Path, seconds: f64) {
         if let Some(pill) = &hud.pill { save(pill, "pill.png") }
         for (id, c) in &hud.cursors { save(&c.dot, &format!("dot-{id}.png")); save(&c.name, &format!("name-{id}.png")); if c.frame.panel.isVisible() { save(&c.frame, &format!("frame-{id}.png")) } }
     });
-    set(Model { canvas: model.canvas, ..Model::default() });
+    set(Model::default());
     ops::set(Vec::new());
     wait(0.3);
-    HUD.with_borrow(|hud| if let Some(idle) = &hud.idle { save(idle, "idle.png") });
 }

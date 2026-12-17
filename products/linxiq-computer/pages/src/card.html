@@ -14,6 +14,8 @@
   #from { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   #close { flex: none; width: 26px; height: 26px; margin-right: -8px; border-radius: 8px; color: var(--quiet); display: grid; place-items: center; }
   #close:hover { background: var(--soft); color: var(--ink); }
+  .agent #from { cursor: pointer; } .agent #from:hover { color: var(--ink); }
+  #refuse { flex: none; height: 24px; padding: 0 10px; border-radius: 8px; background: var(--soft); color: var(--bad); }
   #text { overflow-wrap: anywhere; overflow-y: auto; user-select: text; -webkit-user-select: text; max-height: 620px; flex: 0 1 auto; min-height: 0; margin: 0 -20px; padding: 0 20px; }
   #text.plain { white-space: pre-wrap; }
   #text.more { -webkit-mask-image: linear-gradient(#000 calc(100% - 34px), transparent); mask-image: linear-gradient(#000 calc(100% - 34px), transparent); }
@@ -49,7 +51,7 @@
 </head>
 <body>
 <div id="card" role="dialog" aria-labelledby="text">
-  <header><i class="dot"></i><span id="from"></span><button id="close" aria-label="关闭" title="关闭"><svg width="11" height="11" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M1 1l8 8M9 1L1 9"/></svg></button></header>
+  <header><i class="dot"></i><span id="from"></span><button id="refuse" hidden title="以后它不能在这块屏幕上画，到灵栖设置里可以放开">别让它再画</button><button id="close" aria-label="关闭" title="关闭"><svg width="11" height="11" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M1 1l8 8M9 1L1 9"/></svg></button></header>
   <div id="text"></div>
   <div id="buttons" hidden></div>
   <form id="ask" hidden><input id="line" maxlength="500" autocomplete="off" spellcheck="false"><button>发送</button></form>
@@ -57,7 +59,7 @@
 </div>
 <script nonce="__KEY__">
   // linxiq-pages (app.rs) calls show(card), hear({ done } | { frame }) and deaf(yes); the page says { up }, { h }, { button, index, ticks },
-  // { text, ticks }, { link }, { close } and { drag }, each with its window's key.
+  // { text, ticks }, { link }, { close }, { refuse } and { drag }, each with its window's key.
   const KEY = '__KEY__', OWN = '__OWN_URL__', post = message => window.ipc.postMessage(JSON.stringify({ ...message, key: KEY }))
   const part = id => document.getElementById(id)
   /** A press this soon after a card came up, or changed under the pointer, was meant for what was there before. */
@@ -91,7 +93,7 @@
       text.classList.toggle('plain', typeof card.html !== 'string')
       if (typeof card.html === 'string') { text.replaceChildren(clean(card.html)); fill(text, card) } else text.textContent = card.text || ''
     }
-    part('from').textContent = card.from || ''
+    part('from').textContent = card.from || ''; part('refuse').hidden = true; document.body.classList.toggle('agent', card.agent === true)
     const row = part('buttons'), list = Array.isArray(card.buttons) ? card.buttons.slice(0, 3) : []
     row.replaceChildren(...list.map((name, index) => {
       const button = document.createElement('button')
@@ -158,9 +160,13 @@
   part('ask').addEventListener('submit', event => { event.preventDefault(); const text = part('line').value.trim(); if (text && meant(event)) answer({ text }) })
   part('close').addEventListener('click', event => { if (meant(event)) post({ close: true }) })
   part('text').addEventListener('click', event => { if (event.target.id === 'live' && meant(event)) return post({ button: '__live', turn }); const link = event.target.closest('a[data-to]'); if (link) { event.preventDefault(); if (meant(event)) post({ link: link.dataset.to }) } })
+  part('refuse').addEventListener('click', event => { if (meant(event)) post({ refuse: true }) })
   const head = document.querySelector('header')
-  head.addEventListener('pointerdown', event => { if (event.button === 0 && !event.target.closest('button')) { head.setPointerCapture(event.pointerId); post({ drag: 'start' }) } })
+  /** Where the name was pressed: let go there, it asks whether its Agent may go on drawing; further on, the card was moved. */
+  let named
+  head.addEventListener('pointerdown', event => { if (event.button === 0 && !event.target.closest('button')) { named = event.target === part('from') && document.body.classList.contains('agent') ? [event.screenX, event.screenY] : undefined; head.setPointerCapture(event.pointerId); post({ drag: 'start' }) } })
   head.addEventListener('pointermove', event => { if (head.hasPointerCapture(event.pointerId)) post({ drag: 'move' }) })
+  head.addEventListener('pointerup', event => { if (named && event.isTrusted && !off && Math.hypot(event.screenX - named[0], event.screenY - named[1]) < 4) part('refuse').hidden = !part('refuse').hidden; named = undefined })
   head.addEventListener('lostpointercapture', () => post({ drag: 'end' }))
   part('text').addEventListener('scroll', shade)
   addEventListener('resize', shade)

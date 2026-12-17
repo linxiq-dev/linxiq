@@ -24,11 +24,6 @@ export const LIBRARIES = {
   rough: "import rough from 'roughjs'; window.rough = rough",
   lottie: "import lottie from 'lottie-web/build/player/lottie_light.js'; window.lottie = lottie",
 }
-/** The person's pen on the board (perfect-freehand, MIT), small enough to be part of the page: pages/src/freehand.js. */
-export async function freehand() {
-  const made = await build({ stdin: { contents: "import { getStroke } from 'perfect-freehand'; window.getStroke = getStroke", resolveDir: here }, bundle: true, format: 'iife', platform: 'browser', target: 'safari16', minify: true, legalComments: 'none', write: false })
-  return `/* perfect-freehand 1.2.3, Copyright (c) 2021 Stephen Ruiz Ltd, MIT License. Written by scripts/look.mjs. */\n${made.outputFiles[0].text.trim()}\n`
-}
 export async function buildLibraries(folder) {
   mkdirSync(folder, { recursive: true })
   await Promise.all(Object.entries(LIBRARIES).map(([name, contents]) => build({
@@ -36,7 +31,7 @@ export async function buildLibraries(folder) {
     bundle: true, format: 'iife', platform: 'browser', target: ['safari16', 'chrome110'], minify: true, legalComments: 'none', logLevel: 'error', define: { 'process.env.NODE_ENV': '"production"' },
   })))
   // Whose they are, as their licenses ask.
-  const find = createRequire(import.meta.url), whose = ['three', 'd3', 'echarts', 'mermaid', 'roughjs', 'lottie-web', 'perfect-freehand', 'marked'].map(name => {
+  const find = createRequire(import.meta.url), whose = ['three', 'd3', 'echarts', 'mermaid', 'roughjs', 'lottie-web', 'marked'].map(name => {
     let at = dirname(find.resolve(name))
     while (!existsSync(join(at, 'package.json')) || JSON.parse(readFileSync(join(at, 'package.json'), 'utf8')).name !== name) at = dirname(at)
     const { version } = JSON.parse(readFileSync(join(at, 'package.json'), 'utf8')), files = readdirSync(at).filter(file => /^(?:license|notice|copying)/i.test(file)).flatMap(file => statSync(join(at, file)).isDirectory() ? readdirSync(join(at, file)).map(one => join(file, one)) : [file])

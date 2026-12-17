@@ -46,9 +46,9 @@ impl HasWindowHandle for Handle {
 
 /// A card's corners, as in look.css.
 const ROUND: f64 = 18.0;
-/// Cards over ordinary windows; drawings, marks and the canvas over menus too (they may be about one), under the tray's
+/// Cards over ordinary windows; drawings and marks over menus too (they may be about one), under the tray's
 /// stop button (tray/src/hud_mac.rs).
-fn level(kind: Kind) -> isize { match kind { Kind::Card | Kind::Company => 3, Kind::Free => 101, Kind::Marks => 102, Kind::Board => 103 } }
+fn level(kind: Kind) -> isize { match kind { Kind::Card | Kind::Company => 3, Kind::Free => 101, Kind::Marks => 102 } }
 
 fn main_thread() -> MainThreadMarker { MainThreadMarker::new().expect("windows are made on the main thread") }
 
@@ -116,8 +116,6 @@ impl Layer {
     pub fn rect(&self) -> Rect { from_cocoa(self.panel.frame()) }
     pub fn set_rect(&self, r: &Rect) { self.panel.setFrame_display(turned(r), true); self.panel.invalidateShadow(); }
     pub fn show(&self) { self.panel.orderFrontRegardless() }
-    /// Up, and with the keyboard: the person asked for it.
-    pub fn front(&self) { self.panel.orderFrontRegardless(); self.panel.makeKeyWindow() }
     /// Off the screen, or back on it.
     pub fn off(&self, off: bool) { if off { self.panel.orderOut(None) } else { self.panel.orderFrontRegardless() } }
     /// Out of the picture for a screenshot, its place kept.

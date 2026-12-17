@@ -15,7 +15,6 @@
  *   { id, wait }          the answer, also one given while nobody waited
  *   { id, close: true }   take it back; { gadget, close: true }: a tool of its own is pinned no longer
  *   {}                    this Agent's: on the screen, waiting, answered
- *   { id: "person", wait } what the person says next on the canvas they unfolded (canvas/boards.js), with what they drew
  *
  * A card is the person's: it stays when its Agent goes, and over a restart of linxiq, until the person answers or closes
  * it. The answer goes to whoever waits; with nobody waiting to the Agent itself where linxiq can reach it (deliver), else it
@@ -76,7 +75,7 @@ const PROPERTIES = {
   buttons: { type: 'array', maxItems: 3, items: { type: 'string', minLength: 1, maxLength: LIMITS.button }, description: 'Up to three answers, the likeliest first.' },
   ask: { type: 'string', maxLength: LIMITS.ask, description: 'One line of input; this is its hint. Never ask for a password or a code.' },
   near: { description: 'The window it is about: the app\'s name or part of its title, or { pid, window_id } (default: the one in front).', ...place },
-  at: { description: 'Where, for a card or a drawing: one of 左上 上 右上 左 中间 右 左下 下 右下 (top-left … bottom-right) of the display; { on: "a control\'s name" } beside it, going with its window; { x, y } in pixels of the window\'s latest screenshot, over it and going with it; { board: "project", x?, y? } on that canvas, not on the screen.',
+  at: { description: 'Where, for a card or a drawing: one of 左上 上 右上 左 中间 右 左下 下 右下 (top-left … bottom-right) of the display; { on: "a control\'s name" } beside it, going with its window; { x, y } in pixels of the window\'s latest screenshot, over it and going with it.',
     anyOf: [{ type: 'string', maxLength: 40 }, { type: 'object' }] },
   size: { description: 'Of a drawing: [width, height], "screen" (the whole display) or "all" (every display). Left out: as large as its content.', anyOf: [{ type: 'array', minItems: 2, maxItems: 2, items: { type: 'number' } }, { type: 'string', enum: ['screen', 'all'] }] },
   assets: { type: 'object', description: 'Pictures, films, models it uses: { "cover.png": "https://… | a file\'s path on that computer (where you may read files)" }; in a drawing linxiq:cover.png, in a card ![](cover.png).', additionalProperties: { type: 'string' } },
@@ -84,7 +83,7 @@ const PROPERTIES = {
   steps: { type: 'array', minItems: 1, maxItems: 30, description: 'A lesson: [{ on: "导出", say: "点这里" }, …].', items: { type: 'object', additionalProperties: false, properties: { on: { type: 'string', maxLength: 200 }, role: { type: 'string', maxLength: 60 }, say: { type: 'string', maxLength: 120 }, near: place }, required: ['on', 'say'] } },
   live: { type: 'string', maxLength: 120, description: 'Another computer of the account: its picture, kept current.' },
   gadget: { type: 'string', maxLength: 40, description: 'A small tool that is pinned, by its name; with close: true one of yours is pinned no longer.' },
-  keep: { description: '"pin": it is a small tool worth keeping, under its id; "board": on the canvas only, not on the screen; a number: gone after so many seconds.', anyOf: [{ type: 'string', enum: ['pin', 'board'] }, { type: 'number', minimum: 1, maximum: 86_400 }] },
+  keep: { description: '"pin": it is a small tool worth keeping, under its id; a number: gone after so many seconds.', anyOf: [{ type: 'string', enum: ['pin'] }, { type: 'number', minimum: 1, maximum: 86_400 }] },
   moves: { type: 'number', minimum: 0, maximum: 600, description: 'Seconds a drawing may move by itself (default 30; then it stands still until it is pressed). 0: for as long as it is there; only for something the person watches.' },
   wait: { type: 'number', minimum: 0, maximum: WAIT_MAX_S, description: 'Seconds to wait for the person\'s answer.' },
   look: { type: 'boolean', description: 'true: a picture of how it came out (a drawing\'s first picture always comes).' },
@@ -95,7 +94,7 @@ export const LINK_CANVAS = {
     'Draw on the person\'s screen. The whole screen is a canvas: say one sentence, mark places in their apps, put up a card, or draw anything a web page can draw, without a frame. Use it for: work that is finished (what, and where it is), a choice you need, something that went wrong, showing how or where to do something; and whatever they ask you to draw or show. Not for progress or chatter.',
     'Shortest first. { "text": "两张封面都画好了，用哪张？", "buttons": ["第一张", "第二张"], "wait": 300 } · { "near": "封面.fig", "draw": ["圈 “标题” 标题再大一号", "指 “导出” 改完从这里导出"] } · { "card": "## 标题越小，点的人越少\\n| 期数 | 点击率 |\\n|---|---|\\n| 第三集 | 3.9% |\\n\\n[ ] 顺手把第四集也改了", "buttons": ["照这样改", "先不动"] } · { "free": "<canvas id=c></canvas><script>…</script>", "size": [320, 340], "at": "右下" }.',
     'free: HTML, transparent where you draw nothing; the mouse goes through everywhere but buttons, inputs, links and elements with data-hit (data-keys when it wants the keyboard). Libraries are there, no network is: <script src="linxiq:three"> (THREE with OrbitControls, GLTFLoader), linxiq:d3, linxiq:echarts, linxiq:mermaid, linxiq:rough, linxiq:lottie; pictures and films through assets. In it: linxiq.answer(value) gives the person\'s choice back (only right after they pressed there, one answer a press), linxiq.onData(fn) gets data, linxiq.save(value) / linxiq.load() keep its state, await linxiq.file(name) reads an asset, linxiq.dark says whether the surroundings are dark. Colours that fit: var(--card) var(--ink) var(--quiet) var(--soft) var(--button) var(--from) var(--to). You get a picture of it and its script errors: look, and fix it before you go on.',
-    'The answer comes with wait, or later with { id, wait }, or with your next call here. No answer is not a yes. Only the person can press anything here. They can also unfold the canvas, draw on it and speak to you: { "id": "person", "wait": 600 } waits for that. Leave to pay, publish or delete, and anything with a password, does not go this way: it goes through linxiq\'s own.',
+    'The answer comes with wait, or later with { id, wait }, or with your next call here. No answer is not a yes. Only the person can press anything here. Leave to pay, publish or delete, and anything with a password, does not go this way: it goes through linxiq\'s own.',
     'The same matter keeps its id, so it changes instead of a second one appearing; close: true takes back what no longer matters. Call it with nothing to see what of yours is up and what was answered.',
   ].join(' '),
   inputSchema: { type: 'object', additionalProperties: false, properties: PROPERTIES },
@@ -135,19 +134,19 @@ const below = ({ text, buttons }) => !text && !buttons ? '' : `
 /**
  * @param {{ pages: ReturnType<typeof import('./company/pages.js').createPages>, folder?: string, before?: string,
  *   locate?: (op: object | undefined, point: object) => Promise<object | undefined>, names?: (window: object, name: string) => Promise<string[]>,
- *   colors?: (window: object, at: number[]) => Promise<{ ground?: string, ink?: string } | undefined>, picture?: (file: string, part?: number[]) => object | undefined,
+ *   colors?: (window: object, at: number[]) => Promise<{ ground?: string, ink?: string } | undefined>, picture?: (file: string) => object | undefined,
  *   libraries?: (name: string) => string | undefined, assets?: ReturnType<typeof import('./canvas/assets.js').createAssets>,
- *   boards?: object, watch?: (device: string, owner: string, frame: (image: string) => void) => { stop: () => void, look: () => void }, deliver?: (item: object, said: string) => Promise<boolean>,
- *   refused?: (owner: string) => boolean, pinned?: (how: 'tool' | 'state') => void, log?: (line: string) => void, clock?: () => number, doneMs?: number, lookMs?: number }} options
+ *   watch?: (device: string, owner: string, frame: (image: string) => void) => { stop: () => void, look: () => void }, deliver?: (item: object, said: string) => Promise<boolean>,
+ *   refused?: (owner: string) => boolean, refuse?: (owner: string, from: string) => void, pinned?: (how: 'tool' | 'state') => void, log?: (line: string) => void, clock?: () => number, doneMs?: number, lookMs?: number }} options
  *   folder: where what is up, answers and gadgets are kept; before: the file notes were kept in until 0.10.23; locate: pointer.js;
- *   names: what a window has that reads like a name; colors: what stands at a place; picture: a PNG file, or a part of it, as an image for the
+ *   names: what a window has that reads like a name; colors: what stands at a place; picture: a PNG file as an image for the
  *   Agent; libraries: a drawing library's file; watch: frames of another computer's screen, as far as `owner` may see it, and its window (look) when the
  *   person presses the picture; deliver: an answer to its Agent
- *   where it can be reached now; refused: the person does not want this Agent to draw here; pinned:
+ *   where it can be reached now; refused: the person does not want this Agent to draw here; refuse: they just said so, on something of it; pinned:
  *   a tool was pinned or unpinned, or only keeps something new
  */
 export function createCanvas({ pages, folder, before, locate = async () => undefined, names = async () => [], colors = async () => undefined, picture = () => undefined, libraries = () => undefined,
-  assets, boards, watch, deliver = async () => false, refused = () => false, pinned = () => {}, log = () => {}, clock = Date.now, doneMs = DONE_MS, lookMs = LOOK_MS }) {
+  assets, watch, deliver = async () => false, refused = () => false, refuse = () => {}, pinned = () => {}, log = () => {}, clock = Date.now, doneMs = DONE_MS, lookMs = LOOK_MS }) {
   /** key → { key, id, owner, operator?, assistant?, from, part: card | free | steps | live, text?, html?, …, strokes?, at, state: waiting | open | answered, answer?, values?, told?, waiters, heard?, urgent?, turn } */
   const items = new Map()
   /** Answered cards still on the screen, saying so: key → the timer that takes them down. They have their place until then. */
@@ -155,8 +154,6 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   /** What went in the last week, newest first, to be found again. */
   let recent = []
   let closing = false, turns = 0, saving, swept = 0
-  /** Agents that wait for the person's next words, or for the answer to something of theirs on a board: { owner, of?, done }. */
-  const listening = new Set()
   const file = folder && join(folder, 'items.json')
   const keyOf = (owner, id) => JSON.stringify([owner, id])
   const listed = (state, part) => [...items.values()].filter(item => item.state === state && (part === undefined || (part === 'card') === (item.part !== 'free')))
@@ -171,7 +168,8 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     const kept = from ? JSON.parse(readFileSync(from, 'utf8')) : []
     recent = (kept.recent ?? []).filter(one => clock() - one.gone < KEEP_MS)
     for (const saved of Array.isArray(kept) ? kept : kept.items ?? []) {
-      if (typeof saved?.owner !== 'string' || typeof saved.id !== 'string' || clock() - saved.at > 4 * KEEP_MS) continue
+      // said: the person's words from the canvas they could unfold and draw on (0.10.23-rc.47 to rc.50); there is none any more.
+      if (typeof saved?.owner !== 'string' || typeof saved.id !== 'string' || clock() - saved.at > 4 * KEEP_MS || saved.part === 'said') continue
       const item = { part: 'card', ...saved, key: keyOf(saved.owner, saved.id), state: saved.answer ? 'answered' : 'waiting', waiters: new Set() }
       items.set(item.key, item)
     }
@@ -189,7 +187,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     try { mkdirSync(dirname(file), { recursive: true, mode: 0o700 }); writeFileAtomic(file, JSON.stringify({ items: list, recent }), 0o600) } catch (error) { log(`canvas: not saved (${error.message})`) }
     if (!assets || clock() - swept < SWEEP_MS) return
     swept = clock()
-    assets.sweep(new Set([...boards?.files?.() ?? [], ...[...items.values(), ...recent, ...tools.names().map(tools.get)].flatMap(item => Object.values(item?.files ?? {})).map(path => basename(path))]), clock())
+    assets.sweep(new Set([...items.values(), ...recent, ...tools.names().map(tools.get)].flatMap(item => Object.values(item?.files ?? {})).map(path => basename(path))), clock())
   }
   const soon = () => { saving ??= setTimeout(save, 1_000); saving.unref?.() }
   /** It is gone from the screen; a week long it can be found again. */
@@ -204,10 +202,12 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   const uses = (item, name) => (item.free ?? item.html ?? '').includes(name) || (name === 'echarts' && Boolean(item.html?.includes('class="chart"')))
   const files = item => ({ ...item.files, ...Object.fromEntries(LIBRARIES.filter(name => uses(item, name)).map(name => [name, libraries(name)]).filter(([, path]) => path)) })
   const color = item => { const { dot, dark } = agentLook(item.from, item.assistant); return [...dot, ...dark] }
+  /** An Agent's, whom the person can tell to draw no more: not linxiq's own, nor a tool the person opened themselves. */
+  const anAgents = item => !item.heard && item.owner !== 'linxiq' && item.owner !== 'person'
   /** Puts it on the screen, or its new content. */
   async function show(item) {
     item.state = 'open'
-    const common = { id: item.key, from: item.from, color: color(item), ...(item.seconds ? { seconds: item.seconds } : {}), heard: message => answered(item, message), closed: by => closed(item, by) }
+    const common = { id: item.key, from: item.from, color: color(item), ...(anAgents(item) ? { agent: true } : {}), ...(item.seconds ? { seconds: item.seconds } : {}), heard: message => answered(item, message), closed: by => closed(item, by) }
     const line = item.part === 'free'
       ? { ...common, kind: 'free', html: item.free + below(item), files: files(item), ...(item.size ? { size: grown(item) } : {}), ...where(item), ms: (item.moves ?? MOVES_MS / 1000) * 1000,
         ...(item.data !== undefined ? { data: item.data } : {}), ...(item.saved !== undefined ? { state: item.saved } : {}), pinned: Boolean(item.pinned), ...(item.heard ? { pin: false } : {}),
@@ -265,6 +265,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   }
   function answered(item, message) {
     if (items.get(item.key) !== item || item.state !== 'open') return
+    if (message?.refuse === true) { if (anAgents(item)) unwanted(item); return }
     if (item.part === 'free') return drawn(item, message)
     // An answer to what the card said before it was changed is none to what it says now.
     if (message?.turn !== item.turn) return
@@ -313,6 +314,20 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
       remember(item); pages.close(markOf(item)); settle(item, { gone: why ?? by })
       items.delete(item.key); save()
     }
+    advance()
+  }
+  /** As if the person closed it. */
+  function dismiss(item) {
+    const shown = item.state === 'open'
+    if (item.part === 'steps') still(item)
+    if (!item.part) { pages.close(markOf(item)); items.delete(item.key); return }
+    void finish(item, { closed: true })
+    if (shown) pages.close(item.key)
+  }
+  /** Nothing more of this Agent here: what it has up goes, too. */
+  function unwanted({ owner, from }) {
+    refuse(owner, from)
+    for (const item of [...items.values()]) if (item.owner === owner && item.state !== 'answered') dismiss(item)
     advance()
   }
   /** Taken back by its Agent or linxiq. */
@@ -486,51 +501,19 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   }
   function unpin(item) { if (item.pinned) tools.drop(item.pinned, clock()); item.pinned = undefined; soon() }
 
-  // --- The person's own words, from the canvas they unfolded ------------------------------------------------------------------
-
-  const spoken = ({ board, text, under, on, value, of }) => [`用户在画布“${board}”上${value !== undefined ? `对“${of ?? '你的东西'}”选了 ${JSON.stringify(value)}` : `对你说：${text || '（只画了几笔）'}`}`,
-    under?.app ? `圈住的是 ${under.app} 里的${under.elements?.length ? `“${under.elements.join('、')}”` : '一块'}` : '', on?.length ? `画在这些上面：${on.map(one => one.id ?? one.text ?? one.name ?? one.kind).join('、')}` : ''].filter(Boolean).join('；')
-  /** → { told: whether the Agent has it already, name } */
-  async function said(owner, message) {
-    const artist = artists().find(one => one.owner === owner), id = `said-${(++turns).toString(36)}${clock().toString(36).slice(-4)}`
-    const item = { owner, id, from: artist?.from ?? 'Agent', assistant: artist?.assistant, conversation: artist?.conversation, part: 'said', text: message.text ?? message.board, at: clock(), key: keyOf(owner, id), state: 'answered', answeredAt: clock(), answer: message, told: false, waiters: new Set() }
-    items.set(item.key, item)
-    const waiter = [...listening].find(one => one.owner === owner && (one.of === undefined || message.value !== undefined && message.of === one.of))
-    if (waiter) { item.told = true; waiter.done({ id, ...message }) }
-    else item.told = await Promise.resolve(deliver(item, `${spoken(message)}${message.picture ? `。图和位置：link_canvas { "id": "${id}" }` : ''}`)).catch(error => { log(`canvas: ${error.message}`); return false })
-    save()
-    return { told: item.told, name: item.from }
-  }
-  /** What the person said to `owner` on a board (about `of`, where that is given): the first not told yet, else the next. */
-  function spokenTo(owner, of, seconds, signal) {
-    const heard = [...items.values()].find(item => item.owner === owner && item.part === 'said' && !item.told && (of === undefined || item.answer.value !== undefined && item.answer.of === of))
-    if (heard) { heard.told = true; save(); return Promise.resolve({ id: heard.id, ...heard.answer }) }
-    if (!(seconds > 0)) return Promise.resolve({ waiting: true })
-    return new Promise(resolve => {
-      const one = { owner, of, done: outcome => { clearTimeout(timer); listening.delete(one); signal?.removeEventListener('abort', gone); resolve(outcome) } }, gone = () => one.done({ cancelled: true })
-      const timer = setTimeout(() => one.done({ timeout: true }), Math.min(seconds, WAIT_MAX_S) * 1000)
-      for (const other of listening) if (other.owner === owner && other.of === of) other.done({ cancelled: true })
-      listening.add(one); signal?.addEventListener('abort', gone, { once: true })
-      if (signal?.aborted) gone()
-    })
-  }
-  /** Who drew something lately, newest first: { owner, from, color, … } (whom the person's words go to). */
-  function artists() {
-    const all = [...items.values(), ...recent].filter(item => item.owner !== 'linxiq' && !item.heard).sort((a, b) => (b.gone ?? b.at) - (a.gone ?? a.at)), known = new Map()
-    for (const { owner, from, assistant, operator, conversation } of all) if (!known.has(owner) && owner !== 'person') known.set(owner, { owner, from, assistant, operator, conversation, color: color({ from, assistant }) })
-    return [...known.values()]
-  }
-
   // --- The tool -----------------------------------------------------------------------------------------------------------
 
   const nearOf = near => typeof near === 'string' && near.trim() ? { name: plain(near, LIMITS.near) } : Number.isSafeInteger(near?.window_id) ? { window: near.window_id } : undefined
   const summary = item => ({ id: item.id, ...(item.part && item.part !== 'card' ? { kind: item.part } : {}), text: plain(item.text ?? (item.html ?? item.free ?? '').replace(/<(script|style)[\s\S]*?<\/\1>|<[^>]*>/g, ' ').replace(/\s+/g, ' '), 60) })
-  const sentence = (item, answer) => item.part === 'said' ? `${spoken(answer)}${answer.picture ? `（图和位置：link_canvas { "id": "${item.id}" }）` : ''}` : `${item.part === 'free' ? '画' : '卡片'}“${plain(item.text ?? summary(item).text, 40) || item.id}”（${item.id}）${answer.closed ? '被关掉了，没有回答'
+  /** What went, as the tray lists it; kept, as the tray asks every second or so and a drawing may be long. */
+  const titles = new WeakMap()
+  function titleOf(one) { if (!titles.has(one)) titles.set(one, `${one.from}：${[...(summary(one).text || one.id)].slice(0, 24).join('')}`); return titles.get(one) }
+  const sentence = (item, answer) => `${item.part === 'free' ? '画' : '卡片'}“${plain(item.text ?? summary(item).text, 40) || item.id}”（${item.id}）${answer.closed ? '被关掉了，没有回答'
     : answer.done === true ? '的步骤都做完了' : answer.lost ? `停在第 ${answer.step} 步：${answer.why}` : answer.stopped ? `在第 ${answer.step} 步停下了` : `的回答：${saidOf(answer)}${answer.ticks ? `（勾选：${answer.ticks.map(on => on ? '是' : '否').join('、')}）` : ''}`}`
 
   async function call(args = {}, { caller, signal, op } = {}) {
     const owner = caller?.deviceId ?? 'local', images = [], reply = value => ({ text: JSON.stringify(value), ...(images.length ? { images } : {}) })
-    if (refused(owner)) throw new Error('用户不让你在屏幕上画（他在灵栖托盘里关掉了），有话在对话里说')
+    if (refused(owner)) throw new Error('用户不让你在屏幕上画（他在灵栖里关掉了），有话在对话里说')
     const given = args.id === undefined ? undefined : plain(args.id, LIMITS.id)
     const mine = () => [...items.values()].filter(item => item.owner === owner && !item.heard)
     const kinds = ['text', 'card', 'free', 'steps', 'live', 'gadget'].filter(name => args[name] !== undefined)
@@ -539,25 +522,14 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
         if (args.close || args.wait !== undefined || args.data !== undefined) throw new Error('close, wait and data need the id')
         const told = mine().filter(item => item.state === 'answered'), chosen = mine().filter(item => item.state !== 'answered' && item.values?.some(one => !one.told))
         const value = { onScreen: mine().filter(item => item.state === 'open').map(summary), waitingForPlace: mine().filter(item => item.state === 'waiting').map(summary),
-          answers: [...told.map(item => ({ ...summary(item), answer: item.answer.picture ? { ...item.answer, picture: `link_canvas { "id": "${item.id}" } shows it` } : item.answer })), ...chosen.flatMap(item => item.values.filter(one => !one.told).map(one => ({ ...summary(item), answer: { value: one.value } })))],
-          ...(boards ? { boards: boards.names() } : {}), gadgets: tools.names() }
+          answers: [...told.map(item => ({ ...summary(item), answer: item.answer })), ...chosen.flatMap(item => item.values.filter(one => !one.told).map(one => ({ ...summary(item), answer: { value: one.value } })))],
+          gadgets: tools.names() }
         for (const item of told) item.told = true
         for (const item of chosen) for (const one of item.values) one.told = true
         if (told.length || chosen.length) save()
         return reply(value)
       }
-      if (given === 'person') {
-        const { id: which = 'person', ...answer } = await spokenTo(owner, undefined, Number(args.wait), signal)
-        return reply({ id: which, answer: pictured(answer, images) })
-      }
       const item = items.get(keyOf(owner, given))
-      if (!item && boards?.has?.(owner, given)) {
-        if (args.close === true) { boards.take(owner, given); return reply({ id: given, closed: true }) }
-        if (args.data !== undefined && !boards.feed(owner, given, dataOf(args.data))) throw new Error('data is for a drawing (free)')
-        if (args.data !== undefined && !(args.wait > 0)) return reply({ id: given, changed: true })
-        const { id: _said, ...answer } = await spokenTo(owner, given, Number(args.wait), signal)
-        return reply({ id: given, onCanvas: true, answer })
-      }
       if (!item) return reply({ id: given, unknown: true, hint: 'You have nothing with this id here (answers are kept for a week).' })
       if (args.close === true) { withdraw(item); return reply({ id: given, closed: true }) }
       if (args.data !== undefined) {
@@ -568,7 +540,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
         return reply({ id: given, shown: item.state === 'open', ...(item.errors ? { errors: item.errors } : {}), ...(args.wait > 0 ? { answer: await waitFor(item, Number(args.wait), signal) } : {}) })
       }
       if (args.look) await seen(item, images)
-      return reply({ id: given, ...(item.state === 'open' ? { shown: true } : {}), ...(args.wait > 0 || !args.look || item.state === 'answered' || item.values?.some(one => !one.told) ? { answer: pictured(await waitFor(item, Number(args.wait) || 0, signal), images) } : {}), ...(item.saved !== undefined ? { state: JSON.parse(item.saved) } : {}) })
+      return reply({ id: given, ...(item.state === 'open' ? { shown: true } : {}), ...(args.wait > 0 || !args.look || item.state === 'answered' || item.values?.some(one => !one.told) ? { answer: await waitFor(item, Number(args.wait) || 0, signal) } : {}), ...(item.saved !== undefined ? { state: JSON.parse(item.saved) } : {}) })
     }
     if (args.close === true && args.gadget !== undefined) {
       const name = plain(args.gadget, 40), tool = tools.get(name)
@@ -617,15 +589,6 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     const kind = plain(caller?.assistant ?? op?.assistant, 40), slug = text => String(text ?? '').toLowerCase().replace(/[^a-z\d]+/g, '-')
     const called = slug(kind).length > 2 && slug(caller?.name).endsWith(slug(kind)) ? kind : plain(caller?.name, 40) || 'Agent', from = /^\s*(?:灵栖|linxiq)/i.test(called) ? `Agent“${called}”` : called
     const about = { owner, id, operator: op?.key, from, assistant: caller?.assistant ?? op?.assistant, conversation: op?.conversationId }
-    // On a canvas only: kept there, nothing on the screen.
-    const board = args.keep === 'board' ? { board: typeof args.at?.board === 'string' ? args.at.board : undefined, ...(typeof args.at === 'object' ? args.at : {}) } : typeof args.at?.board === 'string' ? args.at : undefined
-    if (board) {
-      if (!boards) throw new Error('canvases are not available here')
-      if (!content || !['card', 'free'].includes(part)) throw new Error('on a canvas go text, card and free')
-      Object.assign(result, await boards.put({ ...about, ...content, color: color(about) }, board))
-      if (Number(args.wait) > 0) { const { id: _said, ...answer } = await spokenTo(owner, id, Number(args.wait), signal); result.answer = answer }
-      return reply(result)
-    }
     let near = nearOf(args.near)
     // Said, not guessed: the person may have closed that window, and the one in front is another.
     let astray = Boolean(near) && !await pages.find(near).catch(() => undefined)
@@ -656,7 +619,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
       if (!was && content.part !== 'free' && mine().filter(one => one.state === 'waiting').length >= QUEUED) throw new Error(`${QUEUED} of yours already wait for a place on the screen: change or close one of them by its id`)
       if (content.part === 'free' && was?.part !== 'free') {
         const up = listed('open', 'free')
-        if (up.filter(one => one.owner === owner).length >= DRAWINGS / 2 || up.length >= DRAWINGS) throw new Error(`${up.length} drawings are on the screen already: change one by its id, close one (${up.filter(one => one.owner === owner).map(one => one.id).join(', ') || 'none is yours'}), or put it on a canvas (keep: "board")`)
+        if (up.filter(one => one.owner === owner).length >= DRAWINGS / 2 || up.length >= DRAWINGS) throw new Error(`${up.length} drawings are on the screen already: change one by its id, close one (${up.filter(one => one.owner === owner).map(one => one.id).join(', ') || 'none is yours'})`)
       }
       item = add({ ...about, ...content, ...(near && !content.near ? { near } : {}), ...(spot ? { spot } : {}), ...(typeof args.keep === 'number' ? { seconds: args.keep } : {}) }, Boolean(strokeList))
       if (args.keep === 'pin' && part === 'free') { item.pinned = undefined; pin(item); if (item.pinned !== id) result.pinned = item.pinned }
@@ -695,13 +658,6 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   }
   const dataOf = data => { const text = JSON.stringify(data); if (text === undefined || text.length > LIMITS.data) throw new Error(`data: JSON of at most ${LIMITS.data / 1024} KB`); return data }
   const sizeOf = size => { if (size === 'screen' || size === 'all') return size; if (!Array.isArray(size) || size.length !== 2 || !size.every(one => Number.isFinite(one) && one >= 16 && one <= 8000)) throw new Error('size: [width, height], "screen" or "all"'); return size.map(Math.round) }
-  /** An answer with a picture of the person's: the picture goes along, not where it lies. */
-  function pictured(answer, images) {
-    if (!answer?.picture) return answer
-    const { picture: shot, ...rest } = answer
-    try { const image = picture(shot.path, shot.part); if (image) images.push(image) } catch (error) { log(`canvas: ${error.message}`) }
-    return rest
-  }
   async function seen(item, images) {
     // Another computer's screen is looked at on that computer, not here.
     if (item.state !== 'open' || item.part === 'live') return
@@ -764,11 +720,11 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     /** The tray's 全部收起: as if the person closed each. */
     closeAll() {
       const all = [...items.values()].filter(item => item.state !== 'answered')
-      for (const item of all) { const shown = item.state === 'open'; if (item.part === 'steps') still(item); if (!item.part) { pages.close(markOf(item)); items.delete(item.key); continue } void finish(item, { closed: true }); if (shown) pages.close(item.key) }
+      for (const item of all) dismiss(item)
       return { closed: all.length }
     },
-    artists, said,
-    recent: () => recent.map(one => ({ ...summary(one), from: one.from, gone: one.gone, owner: one.owner, part: one.part })),
+    /** What went lately, newest first, for the tray: { owner, id, name }. */
+    recent: () => recent.map(one => ({ owner: one.owner, id: one.id, name: titleOf(one) })),
     /** The person takes something back from 最近, or opens a pinned tool. */
     restore({ owner, id, gadget: name }) {
       const found = name ? tools.get(name) : recent.find(one => one.owner === owner && one.id === id)

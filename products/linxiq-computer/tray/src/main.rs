@@ -486,10 +486,9 @@ fn busy_operators(desktop: &Value) -> Vec<&Value> {
 fn hud_model(runtime: Runtime, status: &Option<Value>) -> hud::Model {
     let mut model = hud_state_model(runtime, status);
     if let Some(s) = status.as_ref().filter(|_| runtime == Runtime::Running) {
-        // The owner's 提示动效 (the device window's 通用 page); the canvas, with its dot in the corner.
+        // The owner's 提示动效 (the device window's 通用 page); whether Esc has a drawing to take down.
         model.motion = s["hud"]["motion"] == true;
-        let canvas = &s["canvas"];
-        model.canvas = hud::Canvas { there: canvas.is_object() && s["paused"] != true, up: canvas["drawn"].as_u64().unwrap_or(0) > 0, open: canvas["board"] == true, dot: s["hud"]["dot"] != false };
+        model.drawn = s["canvas"]["drawn"].as_u64().unwrap_or(0) > 0;
         model.color = busy_operators(&s["desktop"]).first().and_then(|op| op["color"].as_str()).map_or(look::BRAND[0], rgb);
     }
     if matches!(model.mode, hud::Mode::Hidden | hud::Mode::Ended) { return model; }
@@ -858,6 +857,15 @@ fn view(runtime: Runtime, status: &Option<Value>) -> View {
     }
 }
 
+/// A submenu's items as they are now: each what it says and what it asks of the canvas. Made anew only where they changed.
+fn refill(menu: &Submenu, listed: &mut Vec<(String, Value)>, items: &mut Vec<MenuItem>, now: Vec<(String, Value)>) {
+    if now == *listed { return }
+    while menu.remove_at(0).is_some() {}
+    *items = now.iter().map(|(name, _)| MenuItem::new(name, true, None)).collect();
+    for item in items.iter() { let _ = menu.append(item); }
+    *listed = now;
+}
+
 /// The menu's way to the AI companies, where linxiq here shows them: opening the first one, or those there are.
 fn company_entry(status: &Option<Value>) -> Option<&'static str> {
     let count = status.as_ref()?.get("companies")?;
@@ -1016,9 +1024,9 @@ fn main() {
         let button = |label: &str, action: &str| hud::Button { label: label.into(), action: action.into(), enabled: true };
         let agent = |id: &str, title: &str, color, x, y, bounds| operators::Operator { id: id.into(), color, title: title.into(), running: true, pointer: Some(operators::Pointer { x, y, click: true, seq: 1, window: None, bounds }), ..Default::default() };
         hud::ops::set(vec![agent("a", "Codex", [61, 107, 255], 820, 460, Some([770, 444, 100, 32])), agent("b", "Claude Code · 整理素材", [139, 92, 246], 1160, 620, None)]);
-        hud::set(hud::Model { mode: hud::Mode::Agent, title: "2 个 Agent 正在操作这台电脑".into(), detail: "Codex 正在：点击 导出；Claude Code 正在：输入".into(), buttons: vec![button("接管", "interrupt"), button("结束远控", "terminate")], running: true, motion: true, color: [61, 107, 255], canvas: hud::Canvas { there: true, up: false, open: false, dot: true }, ..Default::default() });
+        hud::set(hud::Model { mode: hud::Mode::Agent, title: "2 个 Agent 正在操作这台电脑".into(), detail: "Codex 正在：点击 导出；Claude Code 正在：输入".into(), buttons: vec![button("接管", "interrupt"), button("结束远控", "terminate")], running: true, motion: true, color: [61, 107, 255], ..Default::default() });
         thread::sleep(Duration::from_secs_f64(seconds));
-        hud::set(hud::Model { canvas: hud::Canvas { there: true, up: false, open: false, dot: true }, ..Default::default() });
+        hud::set(hud::Model::default());
         hud::ops::set(Vec::new());
         return thread::sleep(Duration::from_secs_f64(seconds / 2.0));
     }
@@ -1080,12 +1088,12 @@ fn main() {
     let screen_fix_item = MenuItem::new("需要处理：允许灵栖录制屏幕…", true, None);
     let input_fix_item = MenuItem::new("需要处理：允许灵栖使用辅助功能…", true, None);
     let driver_item = MenuItem::new("需要处理：安装桌面驱动", true, None);
-    // The canvas (canvas.js): unfold it, take everything on the screen down, who may draw there.
-    let board_item = MenuItem::new("展开画布", true, None);
-    let notes_item = MenuItem::new("收起屏幕上的画和卡片", true, None);
-    let draw_menu = Submenu::new("谁能在屏幕上画", true);
-    let mut artists: Vec<(String, String, bool)> = Vec::new();
-    let mut artist_items: Vec<CheckMenuItem> = Vec::new();
+    // What Agents drew on the screen (canvas.js): all of it down, what went lately up again, the tools the person pinned.
+    let notes_item = MenuItem::new("全部收起", true, None);
+    let gone_menu = Submenu::new("最近收掉的", true);
+    let tools_menu = Submenu::new("钉住的小工具", true);
+    let (mut gone, mut gone_items): (Vec<(String, Value)>, Vec<MenuItem>) = Default::default();
+    let (mut tools, mut tool_items): (Vec<(String, Value)>, Vec<MenuItem>) = Default::default();
     let restart_item = MenuItem::new("需要处理：重启灵栖（已更新）", true, None);
     let mut recent: Option<RecentDevice> = None;
     #[cfg(target_os = "macos")]
@@ -1212,13 +1220,8 @@ fn main() {
                 thread::spawn(move || ask(&home, "companyWindow", json!({})));
             } else if id == *notes_item.id() {
                 thread::spawn(move || ask(&home, "canvas", json!({ "close": true })));
-            } else if id == *board_item.id() {
-                #[cfg(windows)]
-                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows_sys::Win32::UI::WindowsAndMessaging::ASFW_ANY); }
-                thread::spawn(move || ask(&home, "canvas", json!({ "board": true })));
-            } else if let Some(at) = artist_items.iter().position(|item| id == *item.id()) {
-                let (owner, refuse) = (artists[at].0.clone(), !artist_items[at].is_checked());
-                thread::spawn(move || ask(&home, "canvas", json!({ "owner": owner, "refuse": refuse })));
+            } else if let Some(what) = gone_items.iter().zip(&gone).chain(tool_items.iter().zip(&tools)).find(|(item, _)| id == *item.id()).map(|(_, (_, what))| what.clone()) {
+                thread::spawn(move || ask(&home, "canvas", what));
             } else if id == *screen_fix_item.id() || id == *input_fix_item.id() {
                 #[cfg(target_os = "macos")]
                 {
@@ -1332,21 +1335,12 @@ fn main() {
         let canvas = status.as_ref().map(|s| s["canvas"].clone()).filter(Value::is_object);
         let notes = canvas.as_ref().and_then(|c| c["count"].as_u64()).unwrap_or(0);
         if notes > 0 {
-            let label = format!("收起屏幕上的画和卡片（{notes}）");
+            let label = format!("全部收起（{notes}）");
             if notes_item.text() != label { notes_item.set_text(label); }
         }
-        if let Some(canvas) = &canvas {
-            let key = if cfg!(target_os = "macos") { "⌃⌥C" } else { "Ctrl+Alt+C" };
-            let label = format!("{}{}", if canvas["board"] == true { "收起画布" } else { "展开画布" }, if hud::key_taken() { format!("（{key} 被别的软件占了）") } else { format!("　{key}") });
-            if board_item.text() != label { board_item.set_text(label); }
-            let now: Vec<(String, String, bool)> = canvas["artists"].as_array().into_iter().flatten().filter_map(|a| Some((a["owner"].as_str()?.to_owned(), a["name"].as_str()?.to_owned(), a["refused"] == true))).collect();
-            if now != artists {
-                while draw_menu.remove_at(0).is_some() {}
-                artist_items = now.iter().map(|(_, name, refused)| CheckMenuItem::new(name, true, !refused, None)).collect();
-                for item in &artist_items { let _ = draw_menu.append(item); }
-                artists = now;
-            }
-        }
+        let listed = |key: &str, one: fn(&Value) -> Option<(String, Value)>| canvas.as_ref().and_then(|c| c[key].as_array()).into_iter().flatten().filter_map(one).collect::<Vec<_>>();
+        refill(&gone_menu, &mut gone, &mut gone_items, listed("recent", |one| Some((one["name"].as_str()?.to_owned(), json!({ "restore": { "owner": one["owner"], "id": one["id"] } })))));
+        refill(&tools_menu, &mut tools, &mut tool_items, listed("gadgets", |one| Some((one.as_str()?.to_owned(), json!({ "gadget": one })))));
         let companies = company_entry(&status).filter(|_| !login_needed);
         if let Some(label) = companies { if company_item.text() != label { company_item.set_text(label); } }
         let needs = problems(&status);
@@ -1357,7 +1351,7 @@ fn main() {
             let running = label.starts_with("正在");
             if driver_item.is_enabled() == running { driver_item.set_enabled(!running); }
         }
-        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some(), notes > 0, companies.is_some(), canvas.is_some(), artists.is_empty()));
+        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some(), notes > 0, companies.is_some(), gone.is_empty(), tools.is_empty()));
         if menu_structure != Some(structure) {
             while menu.remove_at(0).is_some() {}
             let _ = menu.append(&title);
@@ -1371,9 +1365,9 @@ fn main() {
             if restart_fix.is_some() { let _ = menu.append(&restart_item); }
             let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &devices_item]);
             if companies.is_some() { let _ = menu.append(&company_item); }
-            if canvas.is_some() { let _ = menu.append(&board_item); }
             if notes > 0 { let _ = menu.append(&notes_item); }
-            if canvas.is_some() && !artists.is_empty() { let _ = menu.append(&draw_menu); }
+            if !gone.is_empty() { let _ = menu.append(&gone_menu); }
+            if !tools.is_empty() { let _ = menu.append(&tools_menu); }
             if recent.is_some() { let _ = menu.append(&recent_item); }
             if login_needed { let _ = menu.append(&account_item); }
             let _ = menu.append(&PredefinedMenuItem::separator());

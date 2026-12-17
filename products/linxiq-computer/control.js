@@ -4,7 +4,7 @@
  *
  *   control pipe   JSON lines { id, method, params } → { id, result } | { id, error }:
  *                  status · pause { paused } · disconnect · unblock · switches { exec, files, lockAfterRemote, secureDesktop: false }
- *                  · hud { motion, dot } · canvas { board | clear | close | owner, refuse }
+ *                  · hud { motion } · canvas { clear | close | restore | gadget | owner, refuse: false }
  *                  interrupt · handback · terminate                       (the HUD's buttons)
  *                  inputLock { version, waitMs } · inputLockAck { version }   (input-lock.js)
  *                  peers · view { deviceId, control? } · views   other computers (viewer.js)
@@ -57,9 +57,9 @@ export function controlPath(home) {
     : join(home, 'control.sock')
 }
 
-/** What shows on the screen: still unless the owner turned motion on; the canvas's dot in the corner unless they took it away. */
+/** What shows on the screen: still unless the owner turned motion on. */
 export function hudLook(settings) {
-  return { motion: settings.hud?.motion === true, dot: settings.hud?.dot !== false }
+  return { motion: settings.hud?.motion === true }
 }
 
 export class OwnerControl {
@@ -460,7 +460,7 @@ export class OwnerControl {
       return this.pet.control(params ?? {})
     }
     // The tray's canvas menu (canvas.js): take everything down, as if the person closed each, so no answer comes from here;
-    // Esc: strokes and drawings only; open: the canvas unfolds; who may draw here.
+    // Esc: strokes and drawings only; what went lately or a pinned tool comes up again; an Agent may draw here again.
     if (method === 'canvas') {
       if (!this.canvas) throw new Error('The canvas is not available')
       if (params.clear === true) return { closed: this.canvas.clear() }
@@ -486,11 +486,10 @@ export class OwnerControl {
     // The account's other computers, opened from this one (viewer.js): peers · view { deviceId, control? } · views · window { kind }.
     if (this.desktop && Object.hasOwn(this.desktop, method)) return this.desktop[method](params)
     if (method === 'unblock') { this.blocked.clear(); this.audit({ at: new Date().toISOString(), event: 'unblocked-by-owner' }); return this.status() }
-    // What shows on the screen while this computer is operated (the tray's HUD): whether its dot turns; and the canvas's
-    // dot in the corner while it is not.
+    // What shows on the screen while this computer is operated (the tray's HUD): whether its dot turns.
     if (method === 'hud') {
       const hud = { ...hudLook(this.settings) }
-      for (const key of ['motion', 'dot']) if (typeof params[key] === 'boolean') hud[key] = params[key]
+      if (typeof params.motion === 'boolean') hud.motion = params.motion
       this.settings.hud = hud
       this.writeSettings(this.settings)
       return this.status()

@@ -49,22 +49,3 @@ export function libraryFile(name, program = process.argv[1]) {
   const here = program ? dirname(program) : process.cwd()
   return [join(here, 'canvas', `${name}.js`), join(here, '..', 'Resources', 'canvas', `${name}.js`), join(here, '..', '..', '.artifacts', 'linxiq', 'canvas', `${name}.js`)].find(existsSync)
 }
-
-/**
- * What lies under a place [x, y, w, h] of the screen: the window in front there and the names in it that the place takes
- * in, the best fitting first. A window with nothing to name in all of it (the see-through one a remote control program
- * lays over the screen) is looked through, unless there is no other.
- * windows: as the desktop driver lists them, front first; rowsOf: the rows of one of them.
- */
-export async function lyingUnder([x, y, w, h], windows, rowsOf) {
-  const at = [x + w / 2, y + h / 2], side = (box, long, short) => box[long] ?? box[short]
-  const there = windows.filter(({ bounds: b }) => at[0] >= b.x && at[1] >= b.y && at[0] < b.x + side(b, 'width', 'w') && at[1] < b.y + side(b, 'height', 'h')).slice(0, 4)
-  const told = (window, elements = []) => ({ app: window.app_name, title: String(window.title ?? '').slice(0, 80), window: window.window_id, pid: window.pid, elements })
-  for (const window of there) {
-    const rows = (await rowsOf(window)).map(row => ({ name: String(row.label || row.value || '').trim().slice(0, 60), box: row.frame })).filter(({ name, box }) => name && box)
-    if (!rows.length) continue
-    const shared = box => { const bw = side(box, 'width', 'w'), bh = side(box, 'height', 'h'), iw = Math.min(x + w, box.x + bw) - Math.max(x, box.x), ih = Math.min(y + h, box.y + bh) - Math.max(y, box.y); return iw > 0 && ih > 0 ? iw * ih / Math.max(w * h, bw * bh) : 0 }
-    return told(window, [...new Set(rows.map(({ name, box }) => [shared(box), name]).filter(([part]) => part > .02).sort((a, b) => b[0] - a[0]).map(([, name]) => name))].slice(0, 5))
-  }
-  return there.length ? told(there[0]) : undefined
-}

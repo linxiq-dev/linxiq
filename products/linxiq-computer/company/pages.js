@@ -1,10 +1,10 @@
 /**
  * linxiq's web windows on this computer, drawn by one small program, linxiq-pages (pages/): the company's window and the
- * canvas Agents draw on (cards, marks, free drawings, the board). This side starts it when there is something to show,
+ * canvas Agents draw on (cards, marks, free drawings). This side starts it when there is something to show,
  * passes messages (one JSON a line, see pages/src/main.rs), and starts it again after a crash with what was open. It ends
  * by itself a minute after its last window, so nothing runs while nothing is shown.
  *
- *   open(spec)     { id, kind: company | card | marks | free | board, …, heard?(message), closed?(by), touched?({ scrolled }), erred?(errors) }
+ *   open(spec)     { id, kind: company | card | marks | free, …, heard?(message), closed?(by), touched?({ scrolled }), erred?(errors) }
  *                  → { rect, window? } once it is on the screen; the same id again shows the new content in the same window
  *   send(id, message), move(id, near), sure(id), close(id)
  *   give(id, files) more files for a window's page: { name: path }
@@ -218,7 +218,7 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
     async idle() { const line = await ask({ idle: true }); return line && { idle: line.idle, locked: line.locked === true } },
     isOpen: id => windows.has(id),
     unseen: run => stepAside('hide', entry => ['marks', 'free'].includes(entry.line.kind), run),
-    deaf: run => stepAside('deaf', entry => ['card', 'free', 'board'].includes(entry.line.kind), run),
+    deaf: run => stepAside('deaf', entry => ['card', 'free'].includes(entry.line.kind), run),
     owns: pid => Boolean(child?.pid) && child.pid === pid,
     canvas: id => [...windows.values()].some(entry => entry.line.kind !== 'company' && entry.ready?.window === id),
     stop() {

@@ -9,7 +9,7 @@ import { createPages } from '../products/linxiq-computer/company/pages.js'
 import { createCanvas, DRAWINGS, noteOf, ON_SCREEN } from '../products/linxiq-computer/canvas.js'
 import { cardOf } from '../products/linxiq-computer/canvas/markdown.js'
 import { strokesOf } from '../products/linxiq-computer/canvas/marks.js'
-import { alike, colorsAt, lyingUnder } from '../products/linxiq-computer/canvas/around.js'
+import { alike, colorsAt } from '../products/linxiq-computer/canvas/around.js'
 import { createAssets, isPublic } from '../products/linxiq-computer/canvas/assets.js'
 import { agentLook, WRITTEN } from '../products/linxiq-computer/look.js'
 import { createPointers } from '../products/linxiq-computer/pointer.js'
@@ -523,6 +523,30 @@ test('an answer goes to its Agent itself where it can be reached; one the person
   await assert.rejects(draw({ text: 'x' }, { caller: CLAUDE }), /不让你/)
 })
 
+test('the person says on something of an Agent’s that it is to draw no more: all of its goes, nobody else’s', async () => {
+  const no = new Map()
+  const { draw, press, shown, made, canvas } = fixture({ refused: owner => no.has(owner), refuse: (owner, name) => no.set(owner, name) })
+  await draw({ id: 'card', text: '一句' }); await draw({ id: 'x', free: '<p>x</p>' }); await draw({ id: 'other', text: '别的' }, { caller: CLAUDE })
+  canvas.put({ id: 'own', text: '有活等你验收' }); await turn()
+  assert.deepEqual(['card', 'x', 'own'].map(id => made.open.get(shown(id)).agent), [true, true, undefined])
+  press('own', { refuse: true }); await turn()
+  assert.ok(shown('own'), 'linxiq’s own cannot be told so')
+  press('x', { refuse: true }); await turn()
+  assert.deepEqual([...no], [['codex', 'Codex']])
+  assert.deepEqual(['card', 'x', 'other', 'own'].map(shown).map(Boolean), [false, false, true, true])
+  await assert.rejects(draw({ text: 'x' }), /不让你/)
+  assert.deepEqual(canvas.recent().map(one => [one.owner, one.id, one.name]), [['codex', 'x', 'Codex：x'], ['codex', 'card', 'Codex：一句']])
+})
+
+test('there is no canvas beside the screen: what was said on one is not read any more, and none is drawn on', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'linxiq-canvas-'))
+  writeFileSync(join(folder, 'items.json'), JSON.stringify({ items: [{ owner: 'codex', id: 'said-1', from: 'Codex', part: 'said', text: '改暖色', at: Date.now(), answeredAt: Date.now(), answer: { board: '画布', text: '改暖色' } }], recent: [] }))
+  const { draw, canvas } = fixture({ folder })
+  assert.equal(canvas.news({ deviceId: 'codex', key: 'codex:1' }), undefined)
+  assert.deepEqual(await draw({}), { onScreen: [], waitingForPlace: [], answers: [], gadgets: [] })
+  await assert.rejects(draw({ text: 'x', at: { board: '第三集' } }), /at: \{ on/)
+})
+
 test('files for a drawing come from the public internet or, where the owner lets them be read, from this computer', async () => {
   for (const [address, open] of [['127.0.0.1', false], ['10.1.2.3', false], ['192.168.1.1', false], ['::1', false], ['fe80::1', false], ['::ffff:10.0.0.1', false], ['100.64.1.1', false], ['8.8.8.8', true], ['2606:4700::1', true]]) assert.equal(isPublic(address), open, address)
   const folder = mkdtempSync(join(tmpdir(), 'linxiq-assets-')), own = join(folder, 'cover.png')
@@ -604,14 +628,6 @@ test('names that read alike, and the colours of a place', () => {
   const width = 40, height = 20, data = Buffer.alloc(width * height * 4, 255)
   for (let y = 6; y < 14; y++) for (let x = 10; x < 30; x += 2) data.set([20, 20, 30, 255], (y * width + x) * 4)
   assert.deepEqual(colorsAt({ width, height, data }, [2, 2, 36, 16]), { ground: '#ffffff', ink: '#14141e' })
-})
-
-test('what the person circled: the window in front there that has something in it, and the names the ring is round', async () => {
-  const box = (x, y, width, height) => ({ x, y, width, height }), full = box(0, 0, 1000, 600), rows = { 1: [], 2: [{ label: '新对话', frame: { x: 10, y: 10, w: 100, h: 30 } }, { value: '设置', frame: { x: 10, y: 500, w: 100, h: 30 } }], 3: [{ label: '别的', frame: full }] }
-  const windows = [{ window_id: 9, app_name: 'small', bounds: box(800, 0, 100, 100) }, { window_id: 1, app_name: 'overlay', bounds: full }, { window_id: 2, app_name: 'Notes', title: 'a', pid: 5, bounds: full }, { window_id: 3, app_name: 'behind', bounds: full }]
-  assert.deepEqual(await lyingUnder([5, 5, 120, 40], windows, async window => rows[window.window_id]), { app: 'Notes', title: 'a', window: 2, pid: 5, elements: ['新对话'] })
-  assert.deepEqual((await lyingUnder([400, 300, 50, 50], windows, async window => rows[window.window_id])).elements, [], 'a place without a name is in that window all the same')
-  assert.equal((await lyingUnder([5, 5, 9, 9], windows.slice(0, 2), async () => [])).app, 'overlay'); assert.equal(await lyingUnder([5, 5, 9, 9], [], async () => []), undefined)
 })
 
 test('each kind of Agent has its colour, and the person’s orange is nobody’s; what draws has the colours of look.js', () => {
