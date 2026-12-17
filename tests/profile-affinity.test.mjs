@@ -52,3 +52,11 @@ test('failed pinned creation removes only the new ledger entry', async t => {
   await assert.rejects(agents.createBound({ name: 'new', network: { mode: 'pool', pinNode: true } }), /missing node/)
   assert.deepEqual(agents.list().map(p => p.id), [previous.id])
 })
+
+test('a different IP on the same fixed node aborts the transaction', async t => {
+  const { agents } = setup(t, { lease: async () => ({ leaseId: 'lease', nodeId: 'fixture', exitIp: '192.0.2.2',
+    country: 'SG', timezone: 'Asia/Singapore', hasIpv6Drift: false }), release: async () => {} })
+  await assert.rejects(agents.createBound({ name: 'new', network: { mode: 'pool', nodeId: 'fixture', pinNode: true,
+    expectedExitIp: '192.0.2.1' } }), { code: 'PROXY_EXIT_MISMATCH' })
+  assert.equal(agents.list().length, 0)
+})

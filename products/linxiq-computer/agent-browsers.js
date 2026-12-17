@@ -632,6 +632,10 @@ export class AgentBrowsers {
         await this.proxyGateway.release(lease.leaseId).catch(() => {})
         throw Object.assign(Error('固定节点不匹配'), { code: 'PROXY_NODE_MISMATCH' })
       }
+      if (network.expectedExitIp && (lease.exitIp !== network.expectedExitIp || lease.hasIpv6Drift !== false || !lease.timezone || !lease.country)) {
+        await this.proxyGateway.release(lease.leaseId).catch(() => {})
+        throw Object.assign(Error('固定出口发生变化或缺少验证信息'), { code: 'PROXY_EXIT_MISMATCH' })
+      }
       if (lease.hasIpv6Drift === true) {
         await this.proxyGateway.release(lease.leaseId).catch(() => {})
         throw Object.assign(new Error('代理节点存在 IPv6 漂移，已阻止绑定'), { code: 'PROXY_IPV6_DRIFT' })
@@ -654,8 +658,8 @@ export class AgentBrowsers {
         acceptLanguage: profile.geo?.acceptLanguage || 'en-US,en;q=0.9',
       }
       // Persist pinned nodeId & aligned geo on first pin so cold restarts keep the exact same IP & timezone
-      if (network.pinNode === true && lease.nodeId && network.nodeId !== lease.nodeId) {
-        const nextNetwork = { ...network, nodeId: lease.nodeId }
+      if (network.pinNode === true && lease.nodeId && (network.nodeId !== lease.nodeId || !network.expectedExitIp && lease.exitIp)) {
+        const nextNetwork = { ...network, nodeId: lease.nodeId, ...(lease.exitIp ? { expectedExitIp: lease.exitIp } : {}) }
         const nextGeo = normalizeGeo(alignedGeo)
         this.write(this.read().map(item => item.id === profile.id
           ? { ...item, network: nextNetwork, ...(nextGeo ? { geo: nextGeo } : {}) }

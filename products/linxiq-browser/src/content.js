@@ -536,13 +536,13 @@
     const sensitive = el.matches('input[type=password], [autocomplete*="password" i], [autocomplete*="cc-" i], [data-linxiq-vault-filled=true]') ||
       /密码|支付|安全码|银行卡|卡号|password|passcode|payment|credit.?card|card.?number|security.?code|cvv|cvc/i.test(wording)
     if (trustedOtp && !sensitive && verificationField(el)) return true
-    if (sensitive || secret(el) || /密码|验证码|动态码|安全码|卡号|password|passcode|one[ -]?time[ -]?(?:code|password)|verification[ -]?code|\botp\b/i.test(wording)) {
+    if (sensitive || secret(el) || verificationField(el) || /密码|验证码|动态码|安全码|卡号|password|passcode|one[ -]?time[ -]?(?:code|password)|verification[ -]?code|\botp\b/i.test(wording)) {
       throw new Error('需要本人填写密码、验证码或支付信息')
     }
     return true
   }
   function verificationField(el) {
-    return el.matches('input, textarea') && (el.matches('[autocomplete~=one-time-code]') ||
+    return el.matches('input, textarea') && (el.matches('[autocomplete~=one-time-code]') || el.matches('input[inputmode=numeric][maxlength="6"]') ||
       /验证码|动态码|verification[ -]?code|one[ -]?time[ -]?code|\botp\b/i.test([nameOf(el, 'textbox'), el.id, el.name, el.getAttribute('placeholder')].join(' ')))
   }
   function fillTyped(ref, text, append) {

@@ -17,6 +17,7 @@ export function checkBrowserNetwork(input = {}) {
       ...(bucket ? { bucket } : {}),
       ...(nodeId ? { nodeId } : {}),
       ...(input.pinNode === true ? { pinNode: true } : {}),
+      ...(input.pinNode === true && isIP(String(input.expectedExitIp ?? '')) ? { expectedExitIp: input.expectedExitIp } : {}),
       preferResidential: input.preferResidential !== false,
       preferIpv4: input.preferIpv4 !== false,
       sticky: input.sticky !== false,

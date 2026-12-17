@@ -31,3 +31,19 @@ test('link_browser fill path permits a mocked one-time-code DOM only on exact tr
   assert.equal(await fill(7, 'e1', '123456', { pace: 'fast' }), '123456')
 })
 
+test('actual content-script checks keep payment and password fields private even with a misleading OTP label', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { runInNewContext } = await import('node:vm')
+  const content = readFileSync(new URL('../products/linxiq-browser/src/content.js', import.meta.url), 'utf8')
+  const source = content.slice(content.indexOf('  function checkFlowInput('), content.indexOf('  function fillTyped('))
+  for (const [label, type, accepted] of [['OTP', 'text', true], ['Verification code', 'password', false],
+    ['Card number OTP', 'text', false], ['支付验证码', 'text', false], ['OTP', 'cc-number', false]]) {
+    const field = { getAttribute: () => '', matches: selector => selector.startsWith('input,') ||
+      selector.includes('[autocomplete~=one-time-code]') || (type === 'password' && selector.includes('type=password')) ||
+      (type === 'cc-number' && selector.includes('cc-')) }
+    const check = runInNewContext(source + '\ncheckFlowInput', { element: () => field, nameOf: () => label, secret: () => true })
+    assert.throws(() => check('e1', false), /本人/)
+    if (accepted) assert.equal(check('e1', true), true)
+    else assert.throws(() => check('e1', true), /本人/)
+  }
+})
