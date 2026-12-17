@@ -46,6 +46,7 @@ mod local;
 mod prefs;
 mod signin;
 mod browsers;
+mod proxies;
 mod conventions;
 mod flows;
 mod vault;

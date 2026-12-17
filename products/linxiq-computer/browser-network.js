@@ -5,7 +5,22 @@ const failure = () => new Error('代理未通过连通性检查，浏览器未�
 
 export function checkBrowserNetwork(input = {}) {
   const mode = input.mode ?? 'system'
-  if (!['system', 'direct', 'proxy'].includes(mode)) throw new Error('请选择跟随系统、直连或代理')
+  if (!['system', 'direct', 'proxy', 'pool'].includes(mode)) throw new Error('请选择跟随系统、直连、单条代理或代理池')
+  if (mode === 'pool') {
+    const country = typeof input.country === 'string' ? input.country.trim().toUpperCase() : ''
+    if (country && !/^[A-Z]{2}$/.test(country)) throw new Error('代理池国家代码应为两位字母（如 JP、TW、US）')
+    const bucket = typeof input.bucket === 'string' && ['residential', 'airport', 'custom'].includes(input.bucket) ? input.bucket : undefined
+    const nodeId = typeof input.nodeId === 'string' && input.nodeId.trim() ? input.nodeId.trim().slice(0, 64) : undefined
+    return {
+      mode: 'pool',
+      ...(country ? { country } : {}),
+      ...(bucket ? { bucket } : {}),
+      ...(nodeId ? { nodeId } : {}),
+      preferResidential: input.preferResidential !== false,
+      preferIpv4: input.preferIpv4 !== false,
+      sticky: input.sticky !== false,
+    }
+  }
   if (mode !== 'proxy') return { mode }
   let url
   try { url = new URL(input.url) } catch { throw new Error('请输入代理地址') }

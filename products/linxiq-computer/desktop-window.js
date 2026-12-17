@@ -54,7 +54,7 @@ async function recentActivity(home) {
 /** Hosts the native device and settings window. Only its fixed, local actions are dispatched. */
 export function createDesktopWindow({ home, viewer, control, service, lab, pages = {}, log = () => {} }) {
   let current
-  const tabs = new Set(['devices', 'settings', 'account', 'clients', 'organizations', 'invites', 'assist', 'access', 'general', 'about', 'connections', 'browsers', 'agents', 'plugins', 'conventions', 'flows', 'vault', 'ssh', 'add', 'services', 'workbench', 'permissions'])
+  const tabs = new Set(['devices', 'settings', 'account', 'clients', 'organizations', 'invites', 'assist', 'access', 'general', 'about', 'connections', 'browsers', 'proxies', 'agents', 'plugins', 'conventions', 'flows', 'vault', 'ssh', 'add', 'services', 'workbench', 'permissions'])
 
   async function show(tab = 'devices', { page } = {}) {
     if (tab === 'extensions') tab = control.browsers ? 'browsers' : 'access'
@@ -101,6 +101,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
       // The device page's 连接协助 card and this computer's code (the password stays on the 远程协助 page).
       const message = {
         type: 'state', devices, listError, loading: updating && !devices.length, service, lab, browserAvailable: !!control.browsers,
+        proxiesAvailable: typeof pages.proxies === 'function',
         invites: control.invitesAvailable?.() ?? true,
         services: control.servicesAvailable?.() ?? false,
         plugins: typeof pages.plugins === 'function',

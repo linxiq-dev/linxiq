@@ -28,12 +28,16 @@ import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { browserInstalled, extensionFolder, extensionIn, extensionSource, launchBrowser, linkPort, prepareExtension } from './browser-install.js'
 import { agentBrowserName, brandName, browserId } from './browsers.js'
 import { browserNetworkArgs, checkBrowserNetwork } from './browser-network.js'
+import { checkFingerprintConfig, defaultFingerprintConfig, fingerprintLaunchArgs } from './fingerprint-kernel.js'
 import { whereTo } from './where-to.js'
 
-/** Browsers an Agent browser can be (Edge first: it loads the extension by itself). */
-export const AGENT_BRANDS = ['edge', 'chrome']
+/** Browsers an Agent browser can be (Edge/Chrome for daily use; fingerprint for isolated C++ fingerprint kernel). */
+export const AGENT_BRANDS = ['edge', 'chrome', 'fingerprint']
+const DAILY_BRANDS = ['edge', 'chrome']
 /** Brands that load the extension from the command line (branded Chrome does not, since 137). */
-const LOADS_EXTENSION = new Set(['edge'])
+const LOADS_EXTENSION = new Set(['edge', 'fingerprint'])
+/** Brands that need developer mode flipped on once via extensions page before keeping --load-extension. */
+const NEEDS_DEV_MODE = new Set(['edge'])
 const MAX = 32
 
 export const agentBrowsersFile = home => join(home, 'agent-browsers.json')
@@ -57,9 +61,15 @@ export function agentName(value) {
  * How an Agent browser starts: its data folder, the extension (where the brand loads it so), no first-run pages; a
  * blank window when the person opens it, none when an Agent does (each Agent's tabs open a window of their own).
  */
-export function agentLaunchArgs({ brand, data, extension, window = false, extra = [], network }) {
+export function agentLaunchArgs({ brand, data, extension, window = false, extra = [], network, fingerprint, geo, display = 'visible' }) {
+  const isFp = brand === 'fingerprint'
+  const headless = isFp && display === 'headless' && !window
+  const fpArgs = isFp ? fingerprintLaunchArgs({ fingerprint, geo, display: headless ? 'headless' : 'visible' }) : []
+  const startup = window || headless ? ['about:blank'] : ['--no-startup-window']
   return [`--user-data-dir=${data}`, ...(LOADS_EXTENSION.has(brand) ? [`--load-extension=${extension}`] : []),
-    '--no-first-run', '--no-default-browser-check', '--disable-sync', SILENT_DEBUGGER, ...(brand === 'edge' ? [EDGE_NO_IMPLICIT_SIGNIN] : []), ...browserNetworkArgs(network), ...extra, ...(window ? ['about:blank'] : ['--no-startup-window'])]
+    '--no-first-run', '--no-default-browser-check', '--disable-sync', SILENT_DEBUGGER,
+    ...(brand === 'edge' ? [EDGE_NO_IMPLICIT_SIGNIN] : []),
+    ...fpArgs, ...browserNetworkArgs(network), ...extra, ...startup]
 }
 /**
  * No "linxiq started debugging this browser" bar in an Agent browser: the extension's input goes through the debugger,
@@ -183,8 +193,8 @@ export class AgentBrowsers {
   constructor({ home, token, port = () => undefined, connected, waitFor, install, launch = launchBrowser, installed = browserInstalled,
     source = extensionSource, setup = enableDeveloperMode, now = Date.now, log = () => {}, kill = killDataFolder,
     privateProfile = () => false, probeProxy = async () => { throw new Error('无法检测代理') },
-    createRelay = async () => { throw new Error('无法启动本机 SOCKS5 转接') } }) {
-    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log, kill, privateProfile, probeProxy, createRelay })
+    createRelay = async () => { throw new Error('无法启动本机 SOCKS5 转接') }, proxyGateway = null }) {
+    Object.assign(this, { home, token, port, connected, waitFor, install, launch, installed, source, setup, now, log, kill, privateProfile, probeProxy, createRelay, proxyGateway })
     this.file = agentBrowsersFile(home)
     this.opening = new Map()
     this.debugOpening = new Map()
@@ -192,6 +202,7 @@ export class AgentBrowsers {
     this.networkChanges = new Set()
     this.exits = new Map()
     this.relays = new Map()
+    this.lastUsed = new Map()
   }
 
   read() {
@@ -217,18 +228,35 @@ export class AgentBrowsers {
     return this.list().find(item => [item.id, item.browser, item.name.toLowerCase(), item.title.toLowerCase()].includes(wanted))
   }
 
-  /** A new Agent browser (not started): Edge when it is installed here, else Chrome; or the brand asked for. */
-  create({ name, brand } = {}) {
+  /** A new Agent browser (not started): Edge/Chrome by default for daily use; or brand 'fingerprint' for isolated fingerprint kernel. */
+  create({ name, brand, network, display, fingerprint, keepalive, idleCloseMinutes } = {}) {
     const clean = agentName(name)
     const profiles = this.read()
     if (profiles.length >= MAX) throw Object.assign(new Error(`This computer already has ${MAX} Agent browsers; the person can remove some there: ${whereTo('浏览器管理', 'browsers agent remove <名称>')}`), { code: 'LIMIT_REACHED' })
     if (profiles.some(item => item.name.toLowerCase() === clean.toLowerCase())) throw Object.assign(new Error(`This computer already has an Agent browser named ${clean}`), { code: 'ALREADY_EXISTS' })
     if (brand !== undefined && !AGENT_BRANDS.includes(brand)) throw Object.assign(new Error(`An Agent browser is ${AGENT_BRANDS.map(brandName).join(' or ')}`), { code: 'INVALID_ARGUMENT' })
-    const chosen = brand ?? AGENT_BRANDS.find(item => this.installed(item))
+    const chosen = brand ?? DAILY_BRANDS.find(item => this.installed(item))
     if (!chosen || !this.installed(chosen)) throw Object.assign(new Error(`${brand ? brandName(brand) : 'Neither Edge nor Chrome'} is installed on this computer`), { code: 'BROWSER_NOT_INSTALLED' })
+    const checkedNetwork = network !== undefined ? checkBrowserNetwork(network) : undefined
+    const chosenDisplay = display === 'headless' ? 'headless' : undefined
+    const chosenFp = chosen === 'fingerprint' ? checkFingerprintConfig(fingerprint ?? defaultFingerprintConfig()) : undefined
+    const checkedIdle = Number.isFinite(idleCloseMinutes) && idleCloseMinutes > 0 ? Math.min(Math.round(idleCloseMinutes), 1440) : undefined
+    const checkedKeepalive = keepalive && typeof keepalive === 'object' ? {
+      enabled: keepalive.enabled === true,
+      ...(typeof keepalive.url === 'string' && /^https?:\/\//i.test(keepalive.url) ? { url: keepalive.url.slice(0, 500) } : {}),
+      minIntervalSec: Math.max(60, Math.min(Number(keepalive.minIntervalSec) || 600, 86400)),
+      maxIntervalSec: Math.max(120, Math.min(Number(keepalive.maxIntervalSec) || 1200, 86400)),
+    } : undefined
     let id
     do id = `agent-${randomBytes(3).toString('hex')}`; while (profiles.some(item => item.id === id))
-    const profile = { id, name: clean, brand: chosen, createdAt: new Date(this.now()).toISOString() }
+    const profile = {
+      id, name: clean, brand: chosen, createdAt: new Date(this.now()).toISOString(),
+      ...(checkedNetwork ? { network: checkedNetwork } : {}),
+      ...(chosenDisplay ? { display: chosenDisplay } : {}),
+      ...(chosenFp ? { fingerprint: chosenFp } : {}),
+      ...(checkedIdle ? { idleCloseMinutes: checkedIdle } : {}),
+      ...(checkedKeepalive ? { keepalive: checkedKeepalive } : {}),
+    }
     this.write([...profiles, profile])
     this.log(`browsers: Agent browser ${clean} (${chosen}, ${id}) created`)
     return this.list().find(item => item.id === id)
@@ -314,30 +342,33 @@ export class AgentBrowsers {
 
   async launchProfile(profile, window, network, extra = []) {
     const extension = this.prepare(profile), data = agentDataFolder(this.home, profile.id)
-    const args = agentLaunchArgs({ brand: profile.brand, data, extension, window, network, extra })
+    const launchOpts = { brand: profile.brand, data, extension, window, network, extra, fingerprint: profile.fingerprint, geo: network?.geo, display: profile.display }
+    const args = agentLaunchArgs(launchOpts)
     if (!LOADS_EXTENSION.has(profile.brand) && !samePath(extensionIn(join(data, 'Default')).path, extension)) {
       // Chrome, the first time: the extension through its extensions page (the person's desktop, about half a minute).
       if (!this.install) throw Object.assign(new Error('Chrome needs the extension installed once, on the desktop of this computer'), { code: 'BROWSER_SETUP_NEEDED' })
       this.log(`browsers: Agent browser ${profile.name}: installing the extension in Chrome`)
       await this.install({ brand: profile.brand, profile: profile.id, profileName: profile.name, link: { agent: true },
-        launch: () => this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension, window: true, network, extra })),
+        launch: () => this.launch(profile.brand, agentLaunchArgs({ ...launchOpts, window: true })),
         ...(extra.length ? { launchPids: () => profilePids(data) } : {}) })
+      this.lastUsed.set(profile.id, this.now())
       return { opened: true, connected: true, browser: profile.browser, installed: true }
     }
-    if (LOADS_EXTENSION.has(profile.brand) && !developerModeOn(join(data, 'Default'))) {
+    if (NEEDS_DEV_MODE.has(profile.brand) && !developerModeOn(join(data, 'Default'))) {
       // A new Edge Agent browser: developer mode on, once, so it keeps the extension at its next starts.
       this.log(`browsers: Agent browser ${profile.name}: setting it up (developer mode)`)
-      await this.setup({ data, start: extra => this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension, window: true, extra, network })) })
+      await this.setup({ data, start: devExtra => this.launch(profile.brand, agentLaunchArgs({ ...launchOpts, window: true, extra: devExtra })) })
     }
     this.launch(profile.brand, args)
-    this.log(`browsers: Agent browser ${profile.name} started (${profile.brand})`)
+    this.log(`browsers: Agent browser ${profile.name} started (${profile.brand}${profile.display === 'headless' && !window ? ', headless' : ''})`)
     let connected = await this.waitFor(profile.browser, window ? 30_000 : 12_000)
-    if (!connected && !window) {
+    if (!connected && !window && profile.display !== 'headless') {
       // Without a window some Edge profiles end again at once (Windows 11, Edge 158, 2026-12-17): with a blank one it stays.
       this.log(`browsers: Agent browser ${profile.name} did not stay without a window: started with one`)
-      this.launch(profile.brand, agentLaunchArgs({ brand: profile.brand, data, extension, window: true, network, extra }))
+      this.launch(profile.brand, agentLaunchArgs({ ...launchOpts, window: true }))
       connected = await this.waitFor(profile.browser, 30_000)
     }
+    if (connected) this.lastUsed.set(profile.id, this.now())
     return { opened: true, connected, browser: profile.browser }
   }
 
@@ -409,9 +440,93 @@ export class AgentBrowsers {
 
   async prepareNetwork(profile) {
     const network = checkBrowserNetwork(profile.network)
+    if (network.mode === 'pool') {
+      if (!this.proxyGateway) throw Object.assign(new Error('本机代理池网关未启用，请先配置代理池'), { code: 'PROXY_GATEWAY_UNAVAILABLE' })
+      const lease = await this.proxyGateway.lease({
+        ownerId: `browser:${profile.id}`,
+        country: network.country,
+        bucket: network.bucket,
+        nodeId: network.nodeId,
+        preferResidential: network.preferResidential,
+        preferIpv4: network.preferIpv4,
+      })
+      if (network.country && lease.country && lease.country.toUpperCase() !== network.country.toUpperCase()) {
+        await this.proxyGateway.release(lease.leaseId).catch(() => {})
+        throw Object.assign(new Error(`代理出口地区（${lease.country}）与设定地区（${network.country}）不一致，已阻止启动`), { code: 'PROXY_GEO_MISMATCH' })
+      }
+      this.exits.set(profile.id, {
+        ip: lease.exitIp, region: lease.country, city: lease.city, timezone: lease.timezone,
+        lang: lease.lang, port: lease.port, leaseId: lease.leaseId, nodeName: lease.nodeName,
+      })
+      return { mode: 'proxy', url: lease.http, geo: { timezone: lease.timezone, lang: lease.lang, country: lease.country }, leaseId: lease.leaseId }
+    }
     if (network.mode === 'proxy') this.exits.set(profile.id, await this.probeProxy(network))
     else this.exits.delete(profile.id)
     return network
+  }
+
+  /** Hot-swap an active pool-backed Agent browser's exit IP WITHOUT restarting the browser. */
+  async switchIp(which, { nodeId, sameCountry = true } = {}) {
+    const profile = this.find(which)
+    if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
+    if (!this.proxyGateway) throw Object.assign(new Error('本机代理池网关未启用'), { code: 'PROXY_GATEWAY_UNAVAILABLE' })
+    const lease = await this.proxyGateway.rebind(`browser:${profile.id}`, { nodeId, sameCountry })
+    const exit = { ip: lease.exitIp, region: lease.country, city: lease.city, timezone: lease.timezone, lang: lease.lang, port: lease.port, leaseId: lease.leaseId, nodeName: lease.nodeName }
+    this.exits.set(profile.id, exit)
+    this.log(`browsers: Agent browser ${profile.name} hot-swapped IP to ${lease.exitIp} (${lease.country})`)
+    return { browser: profile.browser, title: profile.title, exit, restarted: false }
+  }
+
+  /** Gracefully stop a running Agent browser to free RAM (cold state: sign-ins, cookies & seed stay on disk). */
+  async stop(which) {
+    const profile = this.find(which)
+    if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
+    await this.kill(agentDataFolder(this.home, profile.id))
+    for (let i = 0; i < 30 && this.connected(profile.browser); i++) await sleep(100)
+    this.releaseRelay(profile.id)
+    await this.proxyGateway?.release(`browser:${profile.id}`).catch(() => {})
+    this.exits.delete(profile.id)
+    this.lastUsed.delete(profile.id)
+    this.log(`browsers: Agent browser ${profile.name} stopped (cold)`)
+    return { stopped: profile.id, name: profile.name, running: this.connected(profile.browser) }
+  }
+
+  touch(which) {
+    const profile = this.find(which)
+    if (profile) this.lastUsed.set(profile.id, this.now())
+  }
+
+  /** Update persistent keepalive settings (e.g., randomized refresh for cloud-agent web apps). */
+  setKeepalive(which, input) {
+    const profile = this.find(which)
+    if (!profile) throw Object.assign(new Error(`No Agent browser ${which} on this computer`), { code: 'BROWSER_NOT_FOUND' })
+    const keepalive = input && input.enabled === true ? {
+      enabled: true,
+      ...(typeof input.url === 'string' && /^https?:\/\//i.test(input.url) ? { url: input.url.slice(0, 500) } : (profile.keepalive?.url ? { url: profile.keepalive.url } : {})),
+      minIntervalSec: Math.max(60, Math.min(Number(input.minIntervalSec) || profile.keepalive?.minIntervalSec || 600, 86400)),
+      maxIntervalSec: Math.max(120, Math.min(Number(input.maxIntervalSec) || profile.keepalive?.maxIntervalSec || 1200, 86400)),
+    } : undefined
+    this.write(this.read().map(item => {
+      if (item.id !== profile.id) return item
+      const { keepalive: _old, ...rest } = item
+      return keepalive ? { ...rest, keepalive } : rest
+    }))
+    return this.find(profile.id)
+  }
+
+  /** Reap idle non-keepalive browsers whose `idleCloseMinutes` has elapsed. */
+  async reapIdle() {
+    const reaped = []
+    for (const profile of this.list()) {
+      if (!profile.running || profile.keepalive?.enabled === true || !profile.idleCloseMinutes) continue
+      const last = this.lastUsed.get(profile.id)
+      if (!last) { this.lastUsed.set(profile.id, this.now()); continue }
+      if (this.now() - last >= profile.idleCloseMinutes * 60_000) {
+        await this.stop(profile.id).catch(() => {})
+        reaped.push(profile.id)
+      }
+    }
+    return reaped
   }
 
   releaseRelay(id) {
@@ -452,9 +567,10 @@ export class AgentBrowsers {
         for (let i = 0; i < 40 && this.connected(profile.browser); i++) await sleep(100)
         if (this.connected(profile.browser)) throw new Error('浏览器尚未退出，请关闭后重新打开')
         this.releaseRelay(profile.id)
-        await this.start({ ...profile, network }, true)
+        await this.proxyGateway?.release(`browser:${profile.id}`).catch(() => {})
+        await this.start({ ...profile, network }, profile.display !== 'headless')
       }
-      return { network, exit, restarted: profile.running }
+      return { network, exit: this.exits.get(profile.id) ?? exit, restarted: profile.running }
     } finally {
       this.networkChanges.delete(profile.id)
     }

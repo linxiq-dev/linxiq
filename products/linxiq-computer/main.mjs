@@ -118,6 +118,11 @@ import { browserHint, browserPids, checkUpload, FOREGROUND_IN_BROWSERS, mixedSte
 import { stepLabel } from '../../core/sdk/device/step-label.js'
 import { scanBrowsers, installExtension, prepareExtension, extensionSource, extensionFolder, openBrowser, linkPort } from './browser-install.js'
 import { createBrowsersPage } from './browsers-window.js'
+import { createProxiesPage } from './proxies-window.js'
+import { ProxyPool } from './proxy-pool.js'
+import { MihomoGateway } from './mihomo-gateway.js'
+import { BrowserKeepalive } from './browser-keepalive.js'
+import { ensureFingerprintKernel, findFingerprintKernel } from './fingerprint-kernel.js'
 import { createPayments } from './payments.js'
 import { asks } from './site-names.js'
 import { createConventionsPage } from './conventions-window.js'
@@ -1310,12 +1315,31 @@ async function start() {
     if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) throw new Error('代理条目缺少登录字段')
     return { username, password }
   }
+  const proxyPool = new ProxyPool({ home, vault: () => vault(), device: () => settings.name, log: line => console.log(line) })
+  const proxyGateway = new MihomoGateway({ home, pool: proxyPool, log: line => console.log(line) })
   const agentBrowsers = new AgentBrowsers({ home, token: () => browsers.token(), port: () => loopbackPort,
     connected: id => browsers.list().some(item => item.id === id), waitFor: (id, ms) => browsers.waitFor(id, ms),
     privateProfile: id => signins.has(id) || privateVaultProfiles().includes(id) || Boolean(agentBrowsers.find(id)?.network?.secret),
     probeProxy: network => probeBrowserProxy(network, remoteServer(), { credentials: proxyCredentials }),
     createRelay: async network => openSocksRelay(network.url, await proxyCredentials(network)),
+    proxyGateway,
     install: desktopInstall, log: line => console.log(line) })
+  const browserKeepalive = new BrowserKeepalive({
+    profiles: agentBrowsers,
+    callBrowser: async (browserId, browserArgs) => {
+      const reqId = `keepalive-${Date.now()}-${randomUUID().slice(0, 8)}`
+      const reply = await browsers.call(browserId, 'link.mcp', {
+        connector: 'browser',
+        message: { jsonrpc: '2.0', id: reqId, method: 'tools/call', params: { name: 'browser', arguments: browserArgs, _meta: { 'linxiq.com/requestId': reqId } } },
+      }, null, { timeoutMs: 25_000 })
+      const text = reply?.message?.result?.content?.[0]?.text
+      try { return text ? JSON.parse(text) : reply } catch { return { raw: text } }
+    },
+    log: line => console.log(line),
+  })
+  browserKeepalive.start()
+  const idleBrowserReaper = setInterval(() => { void agentBrowsers.reapIdle().catch(() => {}) }, 60_000)
+  idleBrowserReaper.unref?.()
   const signinCall = (id, request) => browsers.call(id, 'link.cookies', request, null, { timeoutMs: 30_000 })
   const signins = new BrowserSignins({ file: () => join(home, 'browser-signins.json'),
     owner: () => settings.account && createHash('sha256').update(JSON.stringify([settings.server, settings.account])).digest('hex'),
@@ -1683,6 +1707,7 @@ async function start() {
   } : undefined
   const vaultPage = createVaultPage({ vault: () => vault(), secrets: vaultSecrets, uses: secretUses, devices: vaultDevices, exportVault, guard: guardPage,
     ownCode: async () => deviceCode((await hostIdentities().loadOrCreate(settings.name || defaultName())).publicKey), openUrl: url => openInBrowser(url), synced: () => scheduleVaultSync(500), log: line => console.log(line) })
+  const proxiesPage = createProxiesPage({ pool: proxyPool, gateway: proxyGateway, log: line => console.log(line) })
   // SSH public keys (ssh-deploy.js): this computer's own key, deployed to a server with the password the person types
   // in linxiq's 部署公钥 page, here or on another of their computers (it comes over the end-to-end link, link.ssh).
   // As the person (the session host on a Windows service install): the key and ~/.ssh are theirs. linxiq is not in the
@@ -2059,7 +2084,7 @@ async function start() {
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
   const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
-    pages: { account: () => accountPage, browsers: () => browsersPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, add: () => addPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
+    pages: { account: () => accountPage, browsers: () => browsersPage, proxies: () => proxiesPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, add: () => addPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
       organizations: () => accountManage.organizations, invites: () => accountManage.invites, permissions: () => accountManage.permissions,
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // The account's AI companies (company/): those that live on this computer, their window, notes and the person's signature.
@@ -2816,15 +2841,35 @@ async function start() {
             return done
           } catch (error) { throw new RpcError(error.code ?? 'SSH_DEPLOY_FAILED', error.message) }
         },
+        /** Account-wide proxy pool & local Mihomo multi-port gateway (proxy-pool.js + mihomo-gateway.js). */
+        'link.proxies': async (params, peer) => {
+          ownerAllows(peer)
+          const action = params?.action ?? 'status'
+          try {
+            if (action === 'status') return proxyGateway.status()
+            if (action === 'sources') return { sources: await proxyPool.listSources() }
+            if (action === 'nodes') return { nodes: await proxyPool.listNodes({ bucket: params?.bucket, country: params?.country, onlyHealthy: params?.onlyHealthy === true }) }
+            if (action === 'sync') return { synced: await proxyPool.syncSource(params?.source) }
+            if (action === 'lease') return { lease: await proxyGateway.lease({ ownerId: params?.ownerId, nodeId: params?.nodeId, country: params?.country, bucket: params?.bucket, preferResidential: params?.preferResidential !== false, preferIpv4: params?.preferIpv4 !== false, excludeIps: Array.isArray(params?.excludeIps) ? params.excludeIps : [] }) }
+            if (action === 'rebind') return { lease: await proxyGateway.rebind(params?.leaseId ?? params?.ownerId, { nodeId: params?.nodeId, sameCountry: params?.sameCountry !== false, excludeIps: Array.isArray(params?.excludeIps) ? params.excludeIps : [] }) }
+            if (action === 'release') return await proxyGateway.release(params?.leaseId ?? params?.ownerId)
+            throw new RpcError('INVALID_ARGUMENT', 'link.proxies takes action status, sources, nodes, sync, lease, rebind or release')
+          } catch (error) { throw error instanceof RpcError ? error : new RpcError(error.code ?? 'PROXY_FAILED', error.message) }
+        },
         /**
-         * The Agent browsers here (agent-browsers.js): `{ action: 'list' }`, or `{ action: 'create', name, brand? }` for a
-         * new one (not started). Removing one is the person's, in the tray: it takes its sign-ins with it.
+         * The Agent browsers here (agent-browsers.js): list, create (edge/chrome/fingerprint), stop, switch_ip, keepalive, devtools.
+         * Removing one is the person's, in the tray: it takes its sign-ins with it.
          */
         'link.browserProfiles': async (params, peer) => {
           ownerAllows(peer)
           const action = params?.action ?? 'list'
-          if (action === 'list') return { browsers: agentBrowsers.list().map(({ id, name, brand, browser, title, running, createdAt, exit }) => ({
-            id, name, brand, browser, title, running, createdAt, ...(exit ? { region: exit.region ?? '未知' } : {}),
+          if (action === 'list') return { browsers: agentBrowsers.list().map(({ id, name, brand, browser, title, running, createdAt, display, exit, keepalive, network, fingerprint }) => ({
+            id, name, brand, browser, title, running, createdAt,
+            ...(display ? { display } : {}),
+            ...(exit ? { region: exit.region ?? '未知', exitIp: exit.ip, ...(exit.timezone ? { timezone: exit.timezone } : {}) } : {}),
+            ...(network?.mode ? { networkMode: network.mode, ...(network.country ? { networkCountry: network.country } : {}) } : {}),
+            ...(fingerprint ? { fingerprintSeed: fingerprint.seed, brandVersion: fingerprint.brandVersion } : {}),
+            ...(keepalive ? { keepalive, keepaliveStatus: browserKeepalive.status(id) } : {}),
           })) }
           if (action === 'devtools') {
             // Playwright on this computer (the Agent's own): the Agent browser's DevTools endpoint on loopback.
@@ -2833,11 +2878,34 @@ async function start() {
             control.audit({ at: new Date().toISOString(), event: 'agent-browser-devtools', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), browser: found.browser, restarted: found.restarted === true })
             return { devtools: found }
           }
-          if (action !== 'create') throw new RpcError('INVALID_ARGUMENT', 'link.browserProfiles takes action list, create or devtools')
+          if (action === 'stop') {
+            let stopped
+            try { stopped = await agentBrowsers.stop(params?.name) } catch (error) { throw new RpcError(error.code ?? 'BROWSER_FAILED', error.message) }
+            return { stopped }
+          }
+          if (action === 'switch_ip') {
+            let switched
+            try { switched = await agentBrowsers.switchIp(params?.name, { nodeId: params?.nodeId, sameCountry: params?.sameCountry !== false }) } catch (error) { throw new RpcError(error.code ?? 'PROXY_FAILED', error.message) }
+            return { switched }
+          }
+          if (action === 'keepalive') {
+            let updated
+            try { updated = agentBrowsers.setKeepalive(params?.name, params?.keepalive) } catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
+            return { browser: updated.browser, title: updated.title, keepalive: updated.keepalive ?? null }
+          }
+          if (action !== 'create') throw new RpcError('INVALID_ARGUMENT', 'link.browserProfiles takes action list, create, devtools, stop, switch_ip or keepalive')
+          if (params?.brand === 'fingerprint' && !findFingerprintKernel(home)) {
+            try { await ensureFingerprintKernel(home, { log: line => console.log(line) }) } catch (error) { throw new RpcError(error.code ?? 'KERNEL_INSTALL_FAILED', error.message) }
+          }
           let created
-          try { created = agentBrowsers.create({ name: params?.name, brand: params?.brand }) } catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
+          try {
+            created = agentBrowsers.create({
+              name: params?.name, brand: params?.brand, network: params?.network,
+              display: params?.display, keepalive: params?.keepalive, idleCloseMinutes: params?.idleCloseMinutes,
+            })
+          } catch (error) { throw new RpcError(error.code ?? 'INVALID_ARGUMENT', error.message) }
           control.audit({ at: new Date().toISOString(), event: 'agent-browser-created', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), browser: created.browser, name: created.name })
-          return { created: { id: created.id, name: created.name, brand: created.brand, browser: created.browser, title: created.title, running: false } }
+          return { created: { id: created.id, name: created.name, brand: created.brand, browser: created.browser, title: created.title, running: false, ...(created.display ? { display: created.display } : {}), ...(created.keepalive ? { keepalive: created.keepalive } : {}) } }
         },
         /**
          * The Agents linxiq runs here (agent-runtime/) for a controller on another computer: one request as on the control
@@ -3068,7 +3136,10 @@ async function start() {
     pages.stop()
     desktopWindow.close()
     assistBanner?.close()
+    browserKeepalive.stop()
+    clearInterval(idleBrowserReaper)
     agentBrowsers.closeRelays()
+    void proxyGateway.stop().catch(() => {})
     browsers.close()
     pet.close()
     services?.close()
@@ -3120,8 +3191,14 @@ async function start() {
       // The Agent browsers (agent-browsers.js), for the tray's 浏览器 page and `linxiq browsers agent`: the person may
       // also remove one here (nowhere else).
       agentBrowsers: () => ({ browsers: agentBrowsers.list() }),
-      agentBrowserCreate: ({ name, brand } = {}) => agentBrowsers.create({ name, brand }),
+      agentBrowserCreate: async ({ name, brand, display, network, keepalive, idleCloseMinutes } = {}) => {
+        if (brand === 'fingerprint' && !findFingerprintKernel(home)) await ensureFingerprintKernel(home, { log: line => console.log(line) })
+        return agentBrowsers.create({ name, brand, display, network, keepalive, idleCloseMinutes })
+      },
       agentBrowserOpen: ({ name } = {}) => agentBrowsers.open(name, { window: true }),
+      agentBrowserStop: ({ name } = {}) => agentBrowsers.stop(name),
+      agentBrowserSwitchIp: ({ name, nodeId, sameCountry = true } = {}) => agentBrowsers.switchIp(name, { nodeId, sameCountry }),
+      agentBrowserKeepalive: ({ name, keepalive } = {}) => agentBrowsers.setKeepalive(name, keepalive),
       agentBrowserRemove: ({ name } = {}) => {
         const removed = agentBrowsers.remove(name)
         control.audit({ at: new Date().toISOString(), event: 'agent-browser-removed-by-owner', browser: removed.removed, name: removed.name })
@@ -3131,8 +3208,11 @@ async function start() {
     // Browser management in the device panel: the extension in each browser.
     browsersPage = createBrowsersPage({ list: () => ({ ...control.browsers.browsers(), agentBrowsers: agentBrowsers.list().map(profile => ({
       ...profile, signins: signins.list(profile.id).map(({ site, revoking }) => ({ site, revoking })),
+      keepaliveStatus: browserKeepalive.status(profile.id),
     })) }), install: request => control.browsers.browserInstall(request),
       agents: { create: request => control.browsers.agentBrowserCreate(request), open: request => control.browsers.agentBrowserOpen(request),
+        stop: request => control.browsers.agentBrowserStop(request), switchIp: request => control.browsers.agentBrowserSwitchIp(request),
+        keepalive: request => control.browsers.agentBrowserKeepalive(request),
         remove: request => control.browsers.agentBrowserRemove(request), revoke: (id, site) => signins.revoke(id, site),
         network: (id, network) => agentBrowsers.setNetwork(id, network) },
       log: line => console.log(line) })
@@ -4511,6 +4591,8 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       // Browsers not running (link.browserOpen) and the Agent browsers of a computer (link.browserProfiles).
       browserOpen: healed((link, deviceId, browser) => askOver(link, deviceId, () => link.browserOpen(deviceId, browser), { reads: true })),
       browserProfiles: healed((link, deviceId, params) => askOver(link, deviceId, () => link.browserProfiles(deviceId, params), { reads: params?.action === 'list', look: 'list the Agent browsers' })),
+      proxies: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.proxies', params, undefined, { timeoutMs: 45_000 }),
+        { reads: ['status', 'sources', 'nodes'].includes(params?.action), look: 'inspect the proxy pool' })),
       browserEvents: healed(async (link, deviceId, params, signal) =>
         (await link.connect(deviceId)).client.rpc('link.events', params, signal, { timeoutMs: 30_000 })),
       // The usage conventions on a computer of the account (link.conventions), and a proposal to the person's linxiq

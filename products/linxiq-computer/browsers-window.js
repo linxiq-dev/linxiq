@@ -25,15 +25,34 @@ export function createBrowsersPage({ list, install, agents, log = () => {} }) {
         send({ type: 'state', ...data, error: problem.message })
       }
     }
-    /** An Agent browser: create one, open it (a window, to sign in), remove it (the person's confirmed second click). */
+    /** An Agent browser: create one, open it (a window, to sign in), stop it (cold), or remove it (the person's confirmed second click). */
     async function agent(m) {
-      busy = m.type === 'agent-open' ? '正在打开 Agent 浏览器…' : m.type === 'agent-remove' ? '正在删除…' : '正在新建…'
+      busy = m.type === 'agent-open' ? '正在打开 Agent 浏览器…'
+        : m.type === 'agent-stop' ? '正在关闭以释放内存…'
+        : m.type === 'agent-switch-ip' ? '正在免重启热切出口 IP…'
+        : m.type === 'agent-keepalive' ? '正在更新保活设置…'
+        : m.type === 'agent-remove' ? '正在删除…'
+        : '正在新建…'
       notice = error = undefined
       void publish()
       try {
-        if (m.type === 'agent-create') notice = `已新建 Agent·${agents.create({ name: m.name }).name}`
-        else if (m.type === 'agent-open') notice = (await agents.open({ name: m.name })).connected === false ? '浏览器已打开，扩展还没连上' : undefined
-        else notice = `已删除 Agent·${agents.remove({ name: m.name }).name}`
+        if (m.type === 'agent-create') {
+          const created = await agents.create({ name: m.name, brand: m.brand, display: m.display, network: m.network, keepalive: m.keepalive, idleCloseMinutes: m.idleCloseMinutes })
+          notice = `已新建 Agent·${created.name}`
+        } else if (m.type === 'agent-open') {
+          notice = (await agents.open({ name: m.name })).connected === false ? '浏览器已打开，扩展还没连上' : undefined
+        } else if (m.type === 'agent-stop' && agents.stop) {
+          await agents.stop({ name: m.name })
+          notice = '已关闭该浏览器释放内存（登录态与指纹已保留）'
+        } else if (m.type === 'agent-switch-ip' && agents.switchIp) {
+          const done = await agents.switchIp({ name: m.name, sameCountry: m.sameCountry !== false })
+          notice = `已免重启热切出口 IP：${done.exit?.ip ?? ''}（${done.exit?.region ?? ''}）`
+        } else if (m.type === 'agent-keepalive' && agents.keepalive) {
+          await agents.keepalive({ name: m.name, keepalive: m.keepalive })
+          notice = m.keepalive?.enabled ? '已开启随机间隔常驻保活' : '已关闭常驻保活'
+        } else {
+          notice = `已删除 Agent·${agents.remove({ name: m.name }).name}`
+        }
       } catch (problem) { error = problem.message }
       finally { busy = null; void publish(); void refresh() }
     }
@@ -58,7 +77,7 @@ export function createBrowsersPage({ list, install, agents, log = () => {} }) {
         finally { busy = null; await refresh() }
         return
       }
-      if (agents && ['agent-create', 'agent-open', 'agent-remove'].includes(m?.type) && typeof m.name === 'string') { await agent(m); return }
+      if (agents && ['agent-create', 'agent-open', 'agent-stop', 'agent-switch-ip', 'agent-keepalive', 'agent-remove'].includes(m?.type) && typeof m.name === 'string') { await agent(m); return }
       if (m?.type !== 'install') return
       busy = `正在安装到 ${m.profileName || m.profile}…（请约半分钟内不要动鼠标键盘）`
       notice = error = undefined

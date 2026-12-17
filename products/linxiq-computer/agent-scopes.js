@@ -33,6 +33,7 @@ export function abilityOf(method, params) {
   // A secret in a command needs the command ability; a request with one is the person's to allow on first use.
   if (method === 'link.secrets') return params?.action === 'run' ? 'command' : null
   if (method === 'link.update' || method === 'link.agents' || method === 'link.terminal') return 'command'
+  if (method === 'link.proxies') return ['status', 'sources', 'nodes'].includes(params?.action) ? null : 'browser'
   if (method === 'link.browserOpen' || method === 'link.browserProfiles' || method === 'link.reload') return 'browser'
   if (method === 'link.mcp') {
     const connector = typeof params?.connector === 'string' ? params.connector : ''

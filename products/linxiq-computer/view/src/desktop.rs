@@ -3,7 +3,7 @@ use crate::gfx::{self, Blank, Gfx};
 use crate::panel_style::{self as panel, ActionTone, Icon, Palette};
 use crate::stream::emit;
 use crate::plugins::Plugins;
-use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, flows::Flows, manage::Manage, services::Services, signin::SignIn, ssh::Ssh, vault::Vault};
+use crate::{agents::Agents, assist::Assist, browsers::Browsers, conventions::Conventions, flows::Flows, manage::Manage, proxies::Proxies, services::Services, signin::SignIn, ssh::Ssh, vault::Vault};
 use crate::{read_stdin, winit, Event};
 use egui::{Align, Button, Layout, RichText, Ui};
 use serde_json::{json, Value};
@@ -16,7 +16,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Theme, Window, WindowId};
 
-const SECTIONS: [(&str, &str, Icon); 17] = [
+const SECTIONS: [(&str, &str, Icon); 18] = [
     ("account", "账户", Icon::Person),
     ("permissions", "权限", Icon::Shield),
     ("plugins", "插件中心", Icon::Plugins),
@@ -27,6 +27,7 @@ const SECTIONS: [(&str, &str, Icon); 17] = [
     ("invites", "邀请注册", Icon::Ticket),
     ("access", "本机接入", Icon::Shield),
     ("browsers", "浏览器管理", Icon::Browser),
+    ("proxies", "代理池", Icon::Connect),
     ("agents", "Agent 接入", Icon::Agent),
     ("conventions", "账号记事本", Icon::Check),
     ("flows", "做法库", Icon::Folder),
@@ -110,6 +111,7 @@ pub struct Desktop {
     confirm_update: bool,
     account: SignIn,
     browsers: Browsers,
+    proxies: Proxies,
     conventions: Conventions,
     flows: Flows,
     vault: Vault,
@@ -158,6 +160,7 @@ impl Desktop {
             confirm_update: false,
             account: SignIn::new(),
             browsers: Browsers::default(),
+            proxies: Proxies::default(),
             conventions: Conventions::default(),
             flows: Flows::default(),
             vault: Vault::default(),
@@ -206,6 +209,9 @@ impl Desktop {
         }
         if page == "browsers" {
             self.browsers = Browsers::default();
+        }
+        if page == "proxies" {
+            self.proxies = Proxies::default();
         }
         if page == "conventions" {
             self.conventions = Conventions::default();
@@ -282,6 +288,7 @@ impl Desktop {
             Some("panel") if message["tab"] == self.page => match self.page.as_str() {
                 "account" => self.account.line(message["data"].clone()),
                 "browsers" => self.browsers.line(message["data"].clone()),
+                "proxies" => self.proxies.line(message["data"].clone()),
                 "conventions" => self.conventions.line(message["data"].clone()),
                 "flows" => self.flows.line(message["data"].clone()),
                 "vault" => self.vault.line(message["data"].clone()),
@@ -1095,6 +1102,9 @@ impl Desktop {
                     if key == "browsers" && state["browserAvailable"] != true {
                         continue;
                     }
+                    if key == "proxies" && state["proxiesAvailable"] != true {
+                        continue;
+                    }
                     if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "flows" || key == "vault" || key == "ssh" || key == "add") && !signed_in(status) {
                         continue;
                     }
@@ -1162,6 +1172,7 @@ impl Desktop {
                 }
                 "assist" => self.assist.draw(ui),
                 "browsers" => self.browsers.draw(ui),
+                "proxies" => self.proxies.draw(ui),
                 "conventions" => self.conventions.draw(ui),
                 "flows" => self.flows.draw(ui),
                 "vault" => self.vault.draw(ui),
@@ -2071,6 +2082,10 @@ mod ui_preview {
                     { "id": "agent-3f9a2c", "name": "小红书", "brand": "edge", "running": true },
                     { "id": "agent-77b1e0", "name": "小红书号2", "brand": "edge", "running": false },
                     { "id": "agent-0c4d11", "name": "工作", "brand": "chrome", "running": false }] }),
+            "proxies" => json!({ "type": "state",
+                "gateway": { "running": true, "leaseCount": 1, "leases": [{ "leaseId": "l1", "ownerId": "browser:agent-3f9a2c", "port": 18001, "exitIp": "192.0.2.11", "country": "TW", "timezone": "Asia/Taipei" }] },
+                "sources": [{ "id": "src-1", "name": "TW家宽", "bucket": "residential", "kind": "subscription", "maskedUrl": "https://sub.example.com", "nodeCount": 2 }],
+                "nodes": [{ "id": "n1", "name": "TW-01", "country": "TW", "exitIp": "192.0.2.11", "ipRisk": "residential", "latencyMs": 85 }] }),
             "workbench" => json!({ "type": "state", "available": true, "tunnel": { "running": true, "connections": 4, "protocol": "http2", "connected": { "protocol": "http2", "location": "hkg08" } }, "workbench": "https://linxiq.cn:20443/app/services", "notice": "已发布「OpenGame」",
                 "items": [
                     { "key": "opengame", "name": "OpenGame", "target": "http://localhost:3000", "entry": "/play?level=2", "url": "https://opengame-k3x9q2-dev.linxiq.com/play?level=2", "status": "online" },
@@ -2191,6 +2206,9 @@ mod ui_preview {
         }
         if page == "workbench" {
             desktop.services.line(panel(page));
+        }
+        if page == "proxies" {
+            desktop.proxies.line(panel(page));
         }
         if page == "browsers" {
             desktop.browsers.line(panel(page));

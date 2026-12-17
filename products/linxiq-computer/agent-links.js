@@ -16,7 +16,7 @@ import { keepSubscriptions, TOOLS_CHANGED } from './resource-watch.js'
 
 const NAME = /^[A-Za-z0-9_.-]{1,64}$/
 /** The device RPCs an Agent's process may send through (link.conventions: read and propose in the account notebook; link.flows: the same for the 做法库; link.ssh: a computer's SSH public key; link.agents: the Agents linxiq runs there; link.company: an AI company on that computer; link.alive: whether it still answers; link.canvas: whether the person is there, what they said to it there; link.assist: asking the person at a computer it helps for more). */
-const RPCS = new Set(['link.conventions', 'link.flows', 'link.secrets', 'link.ssh', 'link.events', 'link.agents', 'link.company', 'link.alive', 'link.canvas', 'link.assist'])
+const RPCS = new Set(['link.conventions', 'link.flows', 'link.secrets', 'link.proxies', 'link.ssh', 'link.events', 'link.agents', 'link.company', 'link.alive', 'link.canvas', 'link.assist'])
 
 /** linxiq here does not pass this on: it is older than the Agent's process that asks. */
 const notPassedOn = message => Object.assign(new Error(message), { code: 'NOT_PASSED_ON' })

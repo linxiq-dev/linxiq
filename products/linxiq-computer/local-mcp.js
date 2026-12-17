@@ -159,15 +159,68 @@ const SSH_TOOL = { name: SSH,
     name: { type: 'string', description: 'For deploy: a name to reach it with (`ssh <name>`), e.g. the notebook\'s' },
     reason: { type: 'string', description: 'For deploy: why, in your user\'s words (shown to the person)' } },
     required: ['action'], additionalProperties: false } }
+const PROXIES = `${PREFIX}proxies`
+const PROXIES_TOOL = {
+  name: PROXIES,
+  description: 'Account-wide proxy pool and per-computer Mihomo multi-port gateway (账号级代理池底座). Sources and credentials stay encrypted in the account vault and are never shown to Agents. status shows the local Mihomo daemon and active leases; sources/nodes list sanitized pools and nodes (country, city, timezone, ipRisk, exitIp, latency); sync refreshes sources; lease allocates a dedicated unauthenticated loopback port (http://127.0.0.1:<port> & socks5://127.0.0.1:<port>) for a browser, plugin, or script; rebind hot-swaps an active lease to another node without restarting its consumer; release closes a lease (when 0 leases remain, Mihomo stops automatically).',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      device: { type: 'string', description: 'The computer (a name from link_devices)' },
+      action: { type: 'string', enum: ['status', 'sources', 'nodes', 'sync', 'lease', 'rebind', 'release'] },
+      source: { type: 'string', description: 'For sync: optional source id or name (omit to sync all enabled sources).' },
+      bucket: { type: 'string', enum: ['residential', 'airport', 'custom'], description: 'For nodes/lease: filter by bucket.' },
+      country: { type: 'string', description: 'For nodes/lease: two-letter country code (e.g. JP, TW, HK, US, SG).' },
+      onlyHealthy: { type: 'boolean', description: 'For nodes: return only probed healthy nodes.' },
+      ownerId: { type: 'string', description: 'For lease/rebind/release: logical owner identifier (e.g. script:task1).' },
+      leaseId: { type: 'string', description: 'For rebind/release: lease ID returned by lease.' },
+      nodeId: { type: 'string', description: 'For lease/rebind: explicit node ID from nodes.' },
+      sameCountry: { type: 'boolean', description: 'For rebind: keep the same country when picking a replacement node (default true).' },
+      preferResidential: { type: 'boolean', description: 'For lease: prefer residential/ISP nodes over datacenter (default true).' },
+      preferIpv4: { type: 'boolean', description: 'For lease: prefer pure IPv4 exits without IPv6 drift (default true).' },
+      excludeIps: { type: 'array', items: { type: 'string' }, description: 'For lease/rebind: exit IPs to avoid (for cross-machine IP deduplication).' },
+    },
+    required: ['device', 'action'],
+    additionalProperties: false,
+  },
+}
 const BROWSER_PROFILES = `${PREFIX}browser_profiles`
 const BROWSER_PROFILES_TOOL = { name: BROWSER_PROFILES,
-  description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Each has its own sign-ins (for example a second account of a site) and each Agent works in a window of its own there. list shows them; create makes a new one, named for what it is for (it is not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it. The first sign-in is the person\'s: use link_browser handoff, never ask for a password. Only the person removes an Agent browser (linxiq on that computer, 设置 → 浏览器管理), as its sign-ins go with it. Create one only when your user wants a browser or account apart from theirs. devtools (name) gives the Agent browser\'s DevTools address on the computer you run on, for your own Playwright: chromium.connectOverCDP(url); it starts the browser with a debugging port on loopback (restart true when it runs without one: its windows close and open again). Playwright is fast and leaves automation traces that sites watching for bots see: use it on sites that do not watch, link_browser on the rest.',
+  description: 'Agent browsers on a linxiq computer: browser profiles of their own that linxiq keeps for Agents, apart from the person\'s own browsers. Daily Agent browsers default to Edge/Chrome; pass brand "fingerprint" for the verified C++ fingerprint-chromium kernel (distinct Canvas/WebGL/Audio/Timezone/Lang per profile, low-RAM, optional headless). list shows them; create makes a new one (not started) — then use link_browser with device "<computer>/Agent·<name>", which starts it; stop gracefully closes a running profile to 0 RAM while keeping sign-ins & seed on disk; switch_ip hot-swaps a pool-backed profile\'s exit IP without restarting the browser; keepalive configures randomized refresh intervals for persistent cloud-agent web apps (e.g. Muse). Only the person removes an Agent browser (设置 → 浏览器管理). devtools (name) gives the Agent browser\'s loopback DevTools address for local Playwright.',
   inputSchema: { type: 'object', properties: {
     device: { type: 'string', description: 'The computer (a name from link_devices)' },
-    action: { type: 'string', enum: ['list', 'create', 'devtools'] },
-    name: { type: 'string', description: 'For create: 1–24 characters, what it is for (小红书, 工作). For devtools: the Agent browser (its name or title).' },
-    restart: { type: 'boolean', description: 'For devtools: start it again with a debugging port when it runs without one (its windows close and open again).' },
-    brand: { type: 'string', enum: ['edge', 'chrome'], description: 'For create: Edge by default where it is installed (Chrome needs a one-time setup of about half a minute on that desktop)' } },
+    action: { type: 'string', enum: ['list', 'create', 'devtools', 'stop', 'switch_ip', 'keepalive'] },
+    name: { type: 'string', description: 'Profile name (1–24 chars) or title (Agent·<name>).' },
+    restart: { type: 'boolean', description: 'For devtools: restart with a debugging port when running without one.' },
+    brand: { type: 'string', enum: ['edge', 'chrome', 'fingerprint'], description: 'For create: edge/chrome for daily Agent use (default); "fingerprint" for C++ isolated fingerprint kernel.' },
+    display: { type: 'string', enum: ['visible', 'headless'], description: 'For create with fingerprint: "visible" (default) or "headless" (--headless=new, ~270 MB RAM).' },
+    network: {
+      type: 'object',
+      description: 'For create: optional network binding, e.g. { "mode": "pool", "country": "TW", "bucket": "residential" }.',
+      properties: {
+        mode: { type: 'string', enum: ['system', 'direct', 'pool'] },
+        country: { type: 'string' },
+        bucket: { type: 'string', enum: ['residential', 'airport', 'custom'] },
+        nodeId: { type: 'string' },
+        preferResidential: { type: 'boolean' },
+        preferIpv4: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    keepalive: {
+      type: 'object',
+      description: 'For create/keepalive: randomized refresh to prevent cloud-agent sleep.',
+      properties: {
+        enabled: { type: 'boolean' },
+        url: { type: 'string' },
+        minIntervalSec: { type: 'integer', minimum: 60, maximum: 86400 },
+        maxIntervalSec: { type: 'integer', minimum: 120, maximum: 86400 },
+      },
+      additionalProperties: false,
+    },
+    idleCloseMinutes: { type: 'integer', minimum: 1, maximum: 1440, description: 'For create: auto-stop idle non-keepalive browser to free RAM.' },
+    nodeId: { type: 'string', description: 'For switch_ip: optional explicit replacement node ID.' },
+    sameCountry: { type: 'boolean', description: 'For switch_ip: keep replacement in the same country (default true).' } },
     required: ['device', 'action'], additionalProperties: false } }
 /**
  * Who calls (linxiq.com/operator): one session per process of this plugin, the Agent application (MCP clientInfo) and
@@ -215,7 +268,7 @@ const PLUGIN_EVENTS_TOOL = {
     additionalProperties: false,
   },
 }
-const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'show_card', 'devices', 'assist', 'browser_profiles', 'conventions', 'preview', 'feedback', 'plugin_events', 'company', 'online'])
+const RESERVED_NAMES = new Set([...Object.keys(CONNECTOR_OF), 'show_card', 'devices', 'assist', 'browser_profiles', 'proxies', 'conventions', 'preview', 'feedback', 'plugin_events', 'company', 'online'])
 const ASSIST_TOOL = {
   name: ASSIST,
   description: [
@@ -268,7 +321,7 @@ export function compactResult(content) {
 
 const isPlugin = connector => typeof connector === 'string' && connector.startsWith('plugin:')
 /** Tools of linxiq itself here (link_devices …): a computer's tool never goes by the same name. */
-const OWN_TOOLS = new Set(['devices', ...[PREVIEW, ASSIST, PLUGIN_EVENTS, BROWSER_PROFILES, CONVENTIONS, FLOWS, SECRETS, SSH, AGENT_TOOL.name, COMPANY_TOOL.name, ONLINE_TOOL.name, FEEDBACK_TOOL.name].map(name => name.slice(PREFIX.length))])
+const OWN_TOOLS = new Set(['devices', ...[PREVIEW, ASSIST, PLUGIN_EVENTS, BROWSER_PROFILES, PROXIES, CONVENTIONS, FLOWS, SECRETS, SSH, AGENT_TOOL.name, COMPANY_TOOL.name, ONLINE_TOOL.name, FEEDBACK_TOOL.name].map(name => name.slice(PREFIX.length))])
 /** A tool of linxiq on a computer or in a browser, also one a newer linxiq there has and this one does not know. */
 const isBuiltinTool = (name, connector) => typeof name === 'string' && (Object.hasOwn(CONNECTOR_OF, name) ? CONNECTOR_OF[name] === connector
   : (connector === 'computer' || connector === 'browser') && /^[a-z][a-z0-9_]{0,63}$/.test(name) && !OWN_TOOLS.has(name))
@@ -667,6 +720,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       { name: `${PREFIX}devices`, description: 'List the devices of the linxiq account and the connectors each offers: computer on a linxiq computer, and browser on each of its browsers with the linxiq extension, named <computer>/<browser> (example-pc/Edge). Pass a device name to the other link_* tools.', inputSchema: { type: 'object', properties: { refresh: { type: 'boolean', description: 'Look again now instead of using the list from the last 30 seconds.' }, email: { type: 'string', description: 'Only while this Agent is not signed in: the email of the person\'s linxiq account. The link to allow the sign-in is mailed there, and they allow it from their mailbox.' } }, additionalProperties: false } },
       ...(controller.assist ? [ASSIST_TOOL] : []),
       ...(controller.browserProfiles ? [BROWSER_PROFILES_TOOL] : []),
+      ...(controller.proxies ? [PROXIES_TOOL] : []),
       ...(controller.conventions ? [CONVENTIONS_TOOL] : []),
       ...(controller.flows ? [FLOWS_TOOL] : []),
       ...(controller.secrets ? [SECRETS_TOOL] : []),
@@ -1369,10 +1423,19 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         : `Proposed; the person is asked on their account (an email brings them to the web's 权限 page) and it takes effect once they allow it there. Tell your user.`
       return { content: [{ type: 'text', text: textOut }] }
     }
-    if (name === BROWSER_PROFILES && controller.browserProfiles) {
-      const { device, action, name: profileName, brand } = args
+    if (name === PROXIES && controller.proxies) {
+      const { device, action, ...rest } = args
       if (typeof device !== 'string' || !device || device.includes('/')) return { content: [{ type: 'text', text: 'device is a computer of the account (link_devices lists them), not a browser' }], isError: true }
-      if (!['list', 'create', 'devtools'].includes(action)) return { content: [{ type: 'text', text: 'action is list, create or devtools' }], isError: true }
+      if (!['status', 'sources', 'nodes', 'sync', 'lease', 'rebind', 'release'].includes(action)) return { content: [{ type: 'text', text: 'action is status, sources, nodes, sync, lease, rebind or release' }], isError: true }
+      const computer = await controller.resolve(device)
+      await authorizeDevice?.(computer, signal)
+      const reply = await controller.proxies(computer.deviceId, { action, ...rest })
+      return { content: [{ type: 'text', text: JSON.stringify(reply, null, 2) }] }
+    }
+    if (name === BROWSER_PROFILES && controller.browserProfiles) {
+      const { device, action, name: profileName, brand, display, network, keepalive, idleCloseMinutes, nodeId, sameCountry } = args
+      if (typeof device !== 'string' || !device || device.includes('/')) return { content: [{ type: 'text', text: 'device is a computer of the account (link_devices lists them), not a browser' }], isError: true }
+      if (!['list', 'create', 'devtools', 'stop', 'switch_ip', 'keepalive'].includes(action)) return { content: [{ type: 'text', text: 'action is list, create, devtools, stop, switch_ip or keepalive' }], isError: true }
       const computer = await controller.resolve(device)
       await authorizeDevice?.(computer, signal)
       if (action === 'devtools') {
@@ -1385,10 +1448,31 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
           `Playwright on this computer: const browser = await chromium.connectOverCDP('${devtools.url}'); const context = browser.contexts()[0]; then context.newPage() or context.pages().`,
           'Leave the browser open when done (browser.close() would quit it): disconnect by ending your script. Its sign-ins are the Agent browser\'s; never ask for passwords.'].join('\n') }] }
       }
-      const reply = await controller.browserProfiles(computer.deviceId, action === 'create' ? { action, name: profileName, ...(brand ? { brand } : {}) } : { action })
+      if (action === 'stop') {
+        const reply = await controller.browserProfiles(computer.deviceId, { action, name: profileName })
+        catalog.at = 0
+        return { content: [{ type: 'text', text: `Stopped ${computer.name}/Agent·${reply.stopped?.name ?? profileName} (cold state; cookies & fingerprint seed kept on disk).` }] }
+      }
+      if (action === 'switch_ip') {
+        const reply = await controller.browserProfiles(computer.deviceId, { action, name: profileName, ...(nodeId ? { nodeId } : {}), ...(sameCountry !== undefined ? { sameCountry } : {}) })
+        return { content: [{ type: 'text', text: `Hot-swapped ${computer.name}/${reply.switched?.title ?? profileName} without restarting: exit ${reply.switched?.exit?.ip ?? ''} (${reply.switched?.exit?.region ?? ''}).` }] }
+      }
+      if (action === 'keepalive') {
+        const reply = await controller.browserProfiles(computer.deviceId, { action, name: profileName, keepalive })
+        return { content: [{ type: 'text', text: JSON.stringify(reply, null, 2) }] }
+      }
+      const createPayload = {
+        action, name: profileName,
+        ...(brand ? { brand } : {}),
+        ...(display ? { display } : {}),
+        ...(network ? { network } : {}),
+        ...(keepalive ? { keepalive } : {}),
+        ...(idleCloseMinutes ? { idleCloseMinutes } : {}),
+      }
+      const reply = await controller.browserProfiles(computer.deviceId, action === 'create' ? createPayload : { action })
       catalog.at = 0
       const listed = action === 'create' ? [reply.created] : reply.browsers ?? []
-      const lines = listed.map(item => `${computer.name}/${item.title} (${item.brand}, ${item.running ? 'running' : 'not running: link_browser starts it'}${item.region ? `, region: ${item.region}` : ''})`)
+      const lines = listed.map(item => `${computer.name}/${item.title} (${item.brand}${item.display === 'headless' ? '/headless' : ''}, ${item.running ? 'running' : 'not running: link_browser starts it'}${item.region ? `, region: ${item.region}` : ''}${item.exitIp ? `, ip: ${item.exitIp}` : ''}${item.keepalive?.enabled ? ', keepalive' : ''})`)
       const text = action === 'create'
         ? `Created ${lines[0]}. Use link_browser with device "${computer.name}/${reply.created.title}"; its first sign-in is the person's (link_browser handoff).`
         : lines.length ? `Agent browsers on ${computer.name}:\n${lines.join('\n')}` : `${computer.name} has no Agent browser yet (create makes one).`
