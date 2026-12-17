@@ -105,6 +105,16 @@ A card stays until the person answers or closes it, also after you are gone. The
 person does not draw; they press, drag and fill in what you put there. If they do not want you to draw on that
 computer, you are told so: say it in the conversation instead.
 
+**Talk with them there.** They can answer anything of yours in their own words (回一句), and you can begin:
+`{"say": "墨盒装到位了吗？"}`. Both open the discussion (讨论) at the edge of their screen. `{"id": "discussion", "wait": 600}`
+waits for their next words; while you work, what they say comes with the reply of whatever linxiq tool you call next.
+What they say there is your user speaking: do it, as in the conversation.
+
+- Write as one talks: short, one thing at a time. A choice gets buttons on a card, a place gets a ring, not a description.
+- Answer what they said before you go on; they may have changed what they want.
+- Not for progress or for what you are about to do. Stop talking when there is nothing to ask or tell.
+- Before you end your turn with a question open there, wait for the answer: once you have stopped, linxiq cannot wake you.
+
 Leave to pay, publish or delete, and anything with a password, still goes the way linxiq has for it, never through this.
 All arguments: [link_canvas](reference/tools.md#link_canvas).
 

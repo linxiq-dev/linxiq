@@ -290,7 +290,7 @@ with other people, and publishing an address of another machine on the LAN, are 
 
 ## link_canvas
 
-Draws on a computer's screen. One of `text`, `card`, `free`, `steps`, `live`, `gadget`; `draw` alone or with any of them.
+Draws on a computer's screen. One of `text`, `card`, `free`, `steps`, `live`, `gadget`; `draw` alone or with any of them; `say` alone.
 
 | argument | |
 |---|---|
@@ -311,7 +311,8 @@ Draws on a computer's screen. One of `text`, `card`, `free`, `steps`, `live`, `g
 | `data` | For a drawing; with the `id` alone only the data changes. |
 | `moves` | Seconds a drawing may move by itself (30; then it stands still until pressed); `0`: no end. |
 | `keep` | `"pin"`: a tool worth keeping, under its `id`; a number: gone after so many seconds. |
-| `wait` | Seconds to wait for the answer (at most 600). |
+| `say` | Alone: a line to the person in the discussion (讨论), at most 2,000 characters. Never asks for a password or a code. |
+| `wait` | Seconds to wait for the answer (at most 600); with `say` or `id: "discussion"` for their next words there. |
 | `look` | `true`: a picture of how it came out. A drawing's first one always comes. |
 | `close` | With `id`: take it back. |
 
@@ -319,6 +320,10 @@ Answers: `{id, device, shown, drawn?, missed?, errors?, answer?}`. `answer`: `{b
 gave back), `{step, done}`, `{closed: true}` (closed without answering), `{timeout: true}` (still there), `{gone: why}`. `missed` says which places were not
 found, and what that window has that reads alike. `waitingForPlace`: five cards are up, yours comes when one goes. Nothing but
 `device` lists what of yours is up, what was answered and the pinned tools. Answers are kept for a week.
+
+The discussion: `{say}` and `{id: "discussion", wait}` give `{id: "discussion", said: [{who: "user", text, about?, picture?}]}`: what they said since you
+last heard them; `about` is the `id` of the card or drawing they answer, pictures come along as images. `{id: "discussion"}` without anything new gives
+the last twenty lines as `before`; `close: true` takes the window down.
 
 In a drawing: the mouse goes through it but on buttons, inputs, links and elements with `data-hit` (`data-keys` where it
 wants the keyboard). `linxiq.answer(value)` gives a choice back, right after the person pressed something; `linxiq.onData(fn)`;

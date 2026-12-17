@@ -17,11 +17,14 @@ const LOOK_CSS: &str = include_str!("look.css");
 const CARD_PAGE: &str = include_str!("card.html");
 const MARKS_PAGE: &str = include_str!("marks.html");
 const FREE_PAGE: &str = include_str!("free.html");
+const DISCUSSION_PAGE: &str = include_str!("discussion.html");
 const INSIDE: &str = include_str!("inside.html");
 const CLEAN: &str = include_str!("clean.js");
 const CARD_WIDTH: f64 = 320.0;
 const WIDE_WIDTH: f64 = 480.0;
 const COMPANY: (f64, f64) = (1100.0, 720.0);
+/// How much of the display a discussion takes at most, and where its upper edge is until the person moves it.
+const TALK: (f64, f64) = (0.7, 0.14);
 /// The strip over a free drawing where whose it is shows up, as in free.html.
 const STRIP: f64 = 36.0;
 /// How often the windows that marks and drawings belong to are looked at; how often the pointer is, while drawings are up;
@@ -111,10 +114,13 @@ struct Page {
     lost: u32,
     pressed: Option<Instant>,
     pressing: bool,
-    /// A card's height as its page says (logical); whether it is on the screen; held by the person.
+    /// A card's height as its page says (logical), a discussion's width too; whether it is on the screen; held by the person.
     height: f64,
+    width: f64,
     placed: bool,
     held: Option<((f64, f64), Rect)>,
+    /// A discussion's right upper corner: it opens and folds under it.
+    corner: Option<(f64, f64)>,
     near: Value,
     until: Option<Instant>,
     anchor: Option<Anchor>,
@@ -243,7 +249,7 @@ impl App {
             system::pressed();
             system::pressed_since();
             for page in self.pages.values_mut() {
-                if !matches!(page.kind, Kind::Card | Kind::Free) { continue }
+                if !matches!(page.kind, Kind::Card | Kind::Free | Kind::Discussion) { continue }
                 // A drawing takes the mouse again when the pointer is found in it.
                 if let Some(free) = &mut page.free { free.inside = false }
                 let quiet = self.deaf || page.kind == Kind::Free;
@@ -346,6 +352,20 @@ impl App {
                 let mut made = page(kind, Shown::Layer(layer), line, (html, key), files);
                 made.until = until;
                 self.pages.insert(id.into(), made);
+                Ok(())
+            }
+            Kind::Discussion => {
+                if let Some(page) = self.pages.get_mut(id) {
+                    page.data = line.clone();
+                    refile(page, line);
+                    if page.up { call(page.shown.view(), "show", &App::told(page)) }
+                    return Ok(());
+                }
+                let (html, key, files) = self.prepared(DISCUSSION_PAGE, line);
+                let layer = system::Layer::new(target, kind, "灵栖讨论", (260.0, 46.0), true, WebViewBuilder::new_with_web_context(&mut self.context).small(&html, id, &files, &self.proxy))?;
+                system::mind(&layer, &self.proxy, id);
+                if self.deaf { layer.deaf(true) }
+                self.pages.insert(id.into(), page(kind, Shown::Layer(layer), line, (html, key), files));
                 Ok(())
             }
             Kind::Marks => self.open_marks(target, id, line),
@@ -503,7 +523,7 @@ impl App {
             let view = page.shown.view();
             if page.kind != Kind::Company { call(view, "show", &App::told(page)) }
             for said in page.waiting.drain(..) { call(view, heard_by(page.kind), &said) }
-            if page.kind == Kind::Card && deaf { call(view, "deaf", &json!(true)) }
+            if matches!(page.kind, Kind::Card | Kind::Discussion) && deaf { call(view, "deaf", &json!(true)) }
             if page.kind == Kind::Company { emit(self.up(id)) }
             return;
         }
@@ -524,8 +544,21 @@ impl App {
             else if deaf {}
             else if let Some(step) = message["drag"].as_str() { self.drag(id, step) }
             else if message["close"] == true { self.close(target, id, "person") }
-            else if message["button"].is_string() || message["text"].is_string() || message["refuse"] == true { emit(json!({ "from": true, "id": id, "message": spoken(message) })) },
+            else if message["button"].is_string() || message["text"].is_string() || message["refuse"] == true || message["reply"] == true { emit(json!({ "from": true, "id": id, "message": spoken(message) })) },
             Kind::Free => self.drawn(target, id, message),
+            Kind::Discussion => if let Some((w, h)) = message["size"].as_array().and_then(|s| Some((s.first()?.as_f64()?, s.get(1)?.as_f64()?))) {
+                (page.width, page.height) = (w.clamp(40.0, 800.0), h.clamp(30.0, 4000.0));
+                self.place_talk(id);
+                emit(self.up(id));
+            }
+            else if let Some(url) = message["link"].as_str() { if !deaf { outside(id, url) } }
+            // Only the person's own hand, as on a card.
+            else if deaf {}
+            else if let Some(step) = message["drag"].as_str() { self.drag(id, step) }
+            else if message["front"] == true { if let Some(layer) = page.shown.layer() { if !page.away { layer.front() } } }
+            else if message["back"] == true { if let Some(layer) = page.shown.layer() { if layer.keyed() { layer.back() } } }
+            else if message["close"] == true { self.close(target, id, "person") }
+            else if message["say"].is_string() { emit(json!({ "from": true, "id": id, "message": spoken(message) })) },
         }
     }
 
@@ -563,7 +596,7 @@ impl App {
         else if message["close"] == true { self.close(target, id, "person") }
         // Its page may say so by itself; that a hand was there is known here.
         else if message["value"].is_string() && !page.meant() { call(page.shown.view(), "refused", &json!(true)) }
-        else if message["value"].is_string() || message["pin"].is_boolean() || message["refuse"] == true { emit(json!({ "from": true, "id": id, "message": spoken(message) })) }
+        else if message["value"].is_string() || message["pin"].is_boolean() || message["refuse"] == true || message["reply"] == true { emit(json!({ "from": true, "id": id, "message": spoken(message) })) }
     }
 
     /// A file of the window's own, asked for by name: to its page, as base64.
@@ -593,7 +626,7 @@ impl App {
 
     /// Where the cards and drawings on the screen are, and the words of marks, but `id`'s. A drawing over the whole display takes no place.
     fn taken(&self, id: &str) -> Vec<Rect> {
-        self.pages.iter().filter(|(other, p)| other.as_str() != id && matches!(p.kind, Kind::Card | Kind::Free) && p.placed && !p.free.as_ref().is_some_and(|f| f.over))
+        self.pages.iter().filter(|(other, p)| other.as_str() != id && matches!(p.kind, Kind::Card | Kind::Free | Kind::Discussion) && p.placed && !p.free.as_ref().is_some_and(|f| f.over))
             .filter_map(|(_, p)| p.shown.layer().map(|layer| layer.rect()))
             .chain(self.pages.iter().filter(|(other, p)| other.as_str() != id && !p.away).flat_map(|(_, p)| p.words.iter().copied())).collect()
     }
@@ -622,6 +655,27 @@ impl App {
             place::note((width, page.height), beside, &keep, &taken, &screens)
         };
         layer.set_rect(&rect);
+        if !page.placed { page.placed = true; if secret { page.away = true } else { layer.show() } }
+    }
+
+    /// A discussion to its place: at the right edge, or where the person moved one; folded or open, its right upper corner stays.
+    fn place_talk(&mut self, id: &str) {
+        let others: Vec<Rect> = self.pages.iter().filter(|(other, p)| other.as_str() != id && p.kind == Kind::Discussion && p.placed).filter_map(|(_, p)| p.shown.layer().map(|layer| layer.rect())).collect();
+        let (screens, secret, kept) = (system::screens(), self.secret, pair_of(&self.places()["discussion"]));
+        let Some(page) = self.pages.get_mut(id) else { return };
+        let Shown::Layer(layer) = &page.shown else { return };
+        let kept = kept.filter(|at| screens.iter().any(|s| s.area.holds((at.0 - 20.0 * s.scale, at.1 + 10.0 * s.scale))));
+        let Some(screen) = (match page.corner.or(kept) { Some(at) => screens.iter().find(|s| s.area.holds((at.0 - 1.0, at.1 + 1.0))), None => screens.iter().find(|s| s.area.holds(system::pointer())) }).or(screens.first()) else { return };
+        let (area, k) = (screen.area, screen.scale);
+        let (w, h) = ((page.width * k).round(), (page.height * k).min(area.h * TALK.0).round());
+        let corner = page.corner.unwrap_or_else(|| {
+            let mut at = kept.unwrap_or((area.right() - 16.0 * k, area.y + (area.h * TALK.1).round()));
+            // Under those that are there already.
+            while let Some(other) = others.iter().find(|o| o.shared(&Rect::new(at.0 - w, at.1, w, h)) > 0.0) { let next = other.bottom() + 12.0 * k; if next + 46.0 * k > area.bottom() { break } at.1 = next }
+            at
+        });
+        page.corner = Some(corner);
+        layer.set_rect(&Rect::new(corner.0 - w, corner.1, w, h).inside(&area, 4.0));
         if !page.placed { page.placed = true; if secret { page.away = true } else { layer.show() } }
     }
 
@@ -665,7 +719,14 @@ impl App {
         match (step, &page.held) {
             ("start", _) => page.held = Some((at, layer.rect())),
             ("move", Some((from, rect))) => layer.set_rect(&Rect::new(rect.x + at.0 - from.0, rect.y + at.1 - from.1, rect.w, rect.h)),
-            _ => page.held = None,
+            _ => {
+                let moved = page.held.take().is_some_and(|(from, _)| (from.0 - at.0).abs() + (from.1 - at.1).abs() > 4.0);
+                if page.kind == Kind::Discussion && moved {
+                    let rect = layer.rect();
+                    page.corner = Some((rect.right(), rect.y));
+                    self.kept("discussion", json!([rect.right(), rect.y]));
+                }
+            }
         }
     }
 
@@ -725,7 +786,7 @@ impl App {
         if now == self.secret { return }
         self.secret = now;
         for page in self.pages.values_mut() {
-            if !matches!(page.kind, Kind::Card | Kind::Free) || !page.placed { continue }
+            if !matches!(page.kind, Kind::Card | Kind::Free | Kind::Discussion) || !page.placed { continue }
             let there = page.anchor.as_ref().is_none_or(|a| a.window == 0 || matches!(system::window(a.window), There::Here(_)));
             let off = now || !there;
             if off != page.away { page.away = off; if let Shown::Layer(layer) = &page.shown { layer.off(off) } }
@@ -874,15 +935,19 @@ impl App {
                 if !window.is_minimized() && !window.is_maximized() && window.fullscreen().is_none() { places[id] = json!({ "at": wire::written(&system::company_rect(window)) }) }
             }
         }
-        if let (Some(data), true) = (&self.data, places != before) {
-            let _ = std::fs::create_dir_all(data);
-            let _ = std::fs::write(data.join("places.json"), places.to_string());
-        }
+        if places != before { self.store(&places) }
+    }
+    /// Where the person put something of this name.
+    fn kept(&self, name: &str, value: Value) { let mut places = self.places(); places[name] = value; self.store(&places) }
+    fn store(&self, places: &Value) {
+        let Some(data) = &self.data else { return };
+        let _ = std::fs::create_dir_all(data);
+        let _ = std::fs::write(data.join("places.json"), places.to_string());
     }
 }
 
 fn page(kind: Kind, shown: Shown, line: &Value, (html, key): (String, String), files: Files) -> Page {
-    Page { kind, shown, html, up: false, waiting: Vec::new(), data: line.clone(), key, files, walled: false, sent: false, process: None, beat: Beat::from(Instant::now()), lost: 0, pressed: None, pressing: false, height: 0.0, placed: false, held: None, near: line["near"].clone(), until: None, anchor: None, free: None, watch: Value::Null, from: (0.0, 0.0), since: Instant::now(), words: Vec::new(), away: false }
+    Page { kind, shown, html, up: false, waiting: Vec::new(), data: line.clone(), key, files, walled: false, sent: false, process: None, beat: Beat::from(Instant::now()), lost: 0, pressed: None, pressing: false, height: 0.0, width: 0.0, placed: false, held: None, corner: None, near: line["near"].clone(), until: None, anchor: None, free: None, watch: Value::Null, from: (0.0, 0.0), since: Instant::now(), words: Vec::new(), away: false }
 }
 impl Page {
     /// What the page hands in as the person's answer is theirs: they have just pressed there, and for one answer only.
@@ -905,6 +970,8 @@ fn refile(page: &mut Page, line: &Value) {
 /// A page's message without what is between it and this program.
 fn spoken(message: &Value) -> Value { let mut said = message.clone(); if let Some(said) = said.as_object_mut() { said.remove("key"); } said }
 fn pair(value: &Value) -> Option<(f64, f64)> { let list = value.as_array().filter(|l| l.len() == 2)?; Some((list[0].as_f64()?.clamp(0.0, 1.0), list[1].as_f64()?.clamp(0.0, 1.0))) }
+/// A point of the screens.
+fn pair_of(value: &Value) -> Option<(f64, f64)> { let list = value.as_array().filter(|l| l.len() == 2)?; Some((list[0].as_f64()?, list[1].as_f64()?)).filter(|at| at.0.is_finite() && at.1.is_finite()) }
 /// linxiq:// as wry serves it (on Windows http://linxiq.<host>).
 fn own(url: &str) -> bool { url.starts_with("linxiq://company/") || url.starts_with("http://linxiq.company/") || url == "about:blank" }
 fn outside(id: &str, url: &str) { if url.starts_with("https://") || url.starts_with("http://") { emit(json!({ "link": true, "id": id, "url": url })) } }
@@ -932,7 +999,7 @@ fn served(files: &Files, request: &Request<Vec<u8>>) -> Response<Cow<'static, [u
 
 trait Pages<'a> { fn small(self, html: &str, id: &str, files: &Files, proxy: &EventLoopProxy<Happened>) -> Self; fn heard(self, id: &str, proxy: &EventLoopProxy<Happened>) -> Self; }
 impl<'a> Pages<'a> for WebViewBuilder<'a> {
-    /// The page of a card, a mark or a drawing: built in, nothing to load but the window's own files, nowhere to go.
+    /// The page of a card, a mark, a drawing or a discussion: built in, nothing to load but the window's own files, nowhere to go.
     fn small(self, html: &str, id: &str, files: &Files, proxy: &EventLoopProxy<Happened>) -> Self {
         let files = files.clone();
         system::walls(self).with_html(html).with_incognito(true).with_accept_first_mouse(true)

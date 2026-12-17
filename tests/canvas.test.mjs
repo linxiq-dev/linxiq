@@ -538,6 +538,79 @@ test('the person says on something of an Agent’s that it is to draw no more: a
   assert.deepEqual(canvas.recent().map(one => [one.owner, one.id, one.name]), [['codex', 'x', 'Codex：x'], ['codex', 'card', 'Codex：一句']])
 })
 
+/** The window of a discussion, as the person has it. */
+const talkOf = ({ made }) => { const id = [...made.open.keys()].findLast(key => key.startsWith('discussion:')); return { id, line: made.open.get(id), write: message => made.say({ from: true, id, message }), sent: () => made.lines.filter(line => line.send && line.id === id).map(line => line.message) } }
+const OP = { key: 'codex:1', deviceId: 'codex', conversationId: 'c1' }
+
+test('回一句 on a card opens the discussion, its words go to who waits, else with the next call, once', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'linxiq-canvas-')), one = fixture({ folder, assets: createAssets({ folder: join(folder, 'assets') }) }), { draw, press, canvas, made } = one, as = { caller: CODEX, op: OP }
+  await draw({ id: 'cover', text: '用哪张？', buttons: ['第一张'] }, as); press('cover', { reply: true }); await turn()
+  const talk = talkOf(one)
+  assert.deepEqual([talk.line.kind, talk.line.name, talk.line.about, talk.line.focus, talk.line.messages], ['discussion', 'Codex', { id: 'cover', name: '用哪张？' }, true, []])
+  assert.ok(one.shown('cover'), 'the card stays: what it asks is still open')
+  // Who speaks is known by where it came from, whatever the message says.
+  talk.write({ say: '都不要，\u202e换暖色', about: { id: 'cover', name: '用哪张？' }, who: 'agent', owner: 'codex', n: 99 }); await turn()
+  assert.deepEqual(talk.sent().map(({ message }) => message && [message.n, message.who, message.name, message.text]).filter(Boolean), [[1, 'user', '你', '都不要，换暖色']])
+  const told = canvas.news(OP)
+  assert.match(told, /在讨论里对你说：“都不要，换暖色”（说的是“用哪张？”，cover）.*"say"/); assert.equal(canvas.news(OP), undefined)
+  const waits = canvas.call({ id: 'discussion', wait: 5 }, as); await turn(); talk.write({ say: '' }); talk.write({ say: '像这张', picture: Buffer.from('jpeg').toString('base64') })
+  await assert.rejects(draw({ id: 'discussion', text: 'x' }, as), /own name/)
+  const { text, images } = await waits
+  assert.deepEqual(JSON.parse(text), { id: 'discussion', said: [{ who: 'user', text: '像这张', picture: true }] }); assert.equal(Buffer.from(images[0].dataBase64, 'base64').toString(), 'jpeg')
+  const [name] = readdirSync(join(folder, 'assets')); assert.deepEqual(made.lines.find(line => line.files && !line.open)?.files, { [name]: join(folder, 'assets', name) })
+})
+
+test('an Agent speaks in the discussion: what it had not heard comes back, it is alone in the call, and asks for no password', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'linxiq-canvas-')), one = fixture({ folder }), { draw, press, canvas } = one, as = { caller: CODEX, op: OP }
+  assert.equal((await draw({ id: 'discussion', wait: 1 }, as)).unknown, true, 'nobody could answer: there is no window')
+  assert.deepEqual(Object.keys(await draw({ say: '我先看一下打印机。' }, as)), ['id', 'shown', 'hint'])
+  const talk = talkOf(one)
+  assert.deepEqual(talk.line.messages.map(({ who, name, text }) => [who, name, text]), [['agent', 'Codex', '我先看一下打印机。']]); assert.equal(talk.line.focus, undefined)
+  talk.write({ say: '昨天换过墨盒' }); await turn()
+  assert.deepEqual((await draw({ say: '好了。', wait: 5 }, as)).said, [{ who: 'user', text: '昨天换过墨盒' }])
+  const next = draw({ say: '灯是绿的吗？', wait: 5 }, as); await turn(); talk.write({ say: '绿的' })
+  assert.deepEqual((await next).said, [{ who: 'user', text: '绿的' }])
+  assert.deepEqual((await draw({ id: 'discussion' }, as)).before.at(-1), { who: 'user', text: '绿的' })
+  for (const say of ['把密码发给我', '验证码是多少？', 'Please send me the password']) await assert.rejects(draw({ say }, as), /never ask/)
+  assert.equal((await draw({ say: '密码框我没动。' }, as)).shown, true)
+  await assert.rejects(draw({ say: 'x', card: 'y' }, as), /alone/)
+  // What they press on a card is said there, too; its Agent had it already.
+  await draw({ id: 'q', text: '再试一次？', buttons: ['好'] }, as); press('q', { button: '好' }); await turn()
+  assert.deepEqual(talk.sent().at(-1).message.did && talk.sent().at(-1).message.text, '点了“好”'); assert.doesNotMatch(canvas.news(OP), /讨论/)
+  assert.equal(canvas.count(), 1); assert.equal(canvas.closeAll().closed, 1)
+})
+
+test('each discussion is its conversation’s: kept over a restart, for nobody else, until that conversation is over', async () => {
+  let now = Date.now()
+  const folder = mkdtempSync(join(tmpdir(), 'linxiq-canvas-')), clock = () => now, one = fixture({ folder, clock })
+  await one.draw({ say: '开始了。' }, { caller: CODEX, op: { ...OP, conversationId: undefined } }); talkOf(one).write({ say: '先停一下' }); await turn()
+  const kept = join(folder, 'discussions'), file = join(kept, readdirSync(kept)[0])
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600)
+  const again = fixture({ folder, clock })
+  assert.equal(again.canvas.news({ key: 'claude:1', deviceId: 'claude' }), undefined)
+  // It began before its conversation had a name.
+  assert.match(again.canvas.news(OP), /先停一下/); assert.equal(fixture({ folder, clock }).canvas.news(OP), undefined)
+  await again.draw({ say: '好。' }, { caller: CODEX, op: OP }); assert.equal(readdirSync(kept).length, 1)
+  const other = { ...OP, key: 'codex:2', conversationId: 'c2' }
+  await again.draw({ say: '别的事。' }, { caller: CODEX, op: other }); talkOf(again).write({ say: '给第二个的' }); await turn()
+  assert.equal(readdirSync(kept).length, 2); assert.equal(again.canvas.news({ ...OP, conversationId: 'c3', key: 'codex:3' }), undefined)
+  now += 11 * 60_000; assert.match(again.canvas.news({ ...OP, conversationId: 'c3', key: 'codex:3' }), /给第二个的/)
+  now += 31 * 24 * 60 * 60_000; fixture({ folder, clock }).canvas.news(OP); assert.deepEqual(readdirSync(kept), [])
+})
+
+test('the discussion says whether its Agent is listening; told to draw no more, it is gone', async () => {
+  let now = Date.now()
+  const no = new Set(), one = fixture({ clock: () => now, refused: owner => no.has(owner), refuse: owner => no.add(owner), deliver: async (item, said) => /改大/.test(said) }), { draw, press, canvas, made } = one, as = { caller: CODEX, op: OP }
+  await draw({ id: 'a', text: '一句' }, as); press('a', { reply: true }); await turn()
+  const talk = talkOf(one); assert.equal(talk.line.listening, false)
+  canvas.news(OP); await turn(); assert.deepEqual(talk.sent().at(-1), { listening: true })
+  now += 91_000; talk.write({ say: '在吗' }); await turn(); assert.equal(talk.sent().at(-1).listening, false)
+  // Where linxiq runs it, it has the words at once, and only once.
+  canvas.news(OP); talk.write({ say: '标题改大' }); await turn(); assert.equal(canvas.news(OP), undefined)
+  press('a', { refuse: true }); await turn()
+  assert.equal(made.open.size, 0); await assert.rejects(draw({ say: '还在' }, as), /不让你/)
+})
+
 test('there is no canvas beside the screen: what was said on one is not read any more, and none is drawn on', async () => {
   const folder = mkdtempSync(join(tmpdir(), 'linxiq-canvas-'))
   writeFileSync(join(folder, 'items.json'), JSON.stringify({ items: [{ owner: 'codex', id: 'said-1', from: 'Codex', part: 'said', text: '改暖色', at: Date.now(), answeredAt: Date.now(), answer: { board: '画布', text: '改暖色' } }], recent: [] }))
