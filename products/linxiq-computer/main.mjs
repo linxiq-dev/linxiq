@@ -1454,7 +1454,7 @@ async function start() {
       return name ? `${verb} · ${name.slice(0, 60)}${share}` : verb
     }
     if (tool === 'note') return '放一张便签'
-    if (tool === 'canvas') return args.close ? '收起画的东西' : args.free ? '在屏幕上画' : args.steps ? '一步步教' : args.card || args.text ? '放一张卡片' : args.draw ? '在屏幕上标注' : '查看画布'
+    if (tool === 'canvas') return args.say ? '在讨论里说话' : args.id === 'discussion' ? '在讨论里听你说' : args.close ? '收起画的东西' : args.free ? '在屏幕上画' : args.steps ? '一步步教' : args.card || args.text ? '放一张卡片' : args.draw ? '在屏幕上标注' : '查看画布'
     return undefined
   }
   /**
@@ -2789,12 +2789,6 @@ async function start() {
               endpoint: peer.deviceId, key: runtime?.identities.trustedPeer(peer.deviceId)?.publicKey }, peer.signal)
           } catch (error) { throw error instanceof RpcError ? error : new RpcError(error.code ?? 'BROKEN', error.message, error.details) }
         },
-        /**
-         * The canvas between the account's computers (canvas.js): `{ op: 'here' }` whether the person is at this one, `{ op:
-         * 'frame', for }` a small picture of its screen for a card on another that the Agent `for` put up there, `{ op:
-         * 'gadgets', gone?, get?, doc? }` pinned tools, between the person's own computers only: what is here, one of them, or
-         * one to take over.
-         */
         'link.terminal': async (params, peer) => {
           ownerAllows(peer)
           const { op, ...request } = params ?? {}, grant = peerGrant(peer)
@@ -2811,9 +2805,18 @@ async function start() {
           const to = { deviceId: peer.deviceId, connectionId: peer.connectionId, send: data => terminalSenders.get(peer.connectionId)?.(eventFrame('link.terminal', data)) }
           try { return await terminals[op](request, to) } catch (error) { throw new RpcError(error.code ?? 'TERMINAL_FAILED', error.message) }
         },
+        /**
+         * The canvas between the account's computers (canvas.js): `{ op: 'here' }` whether the person is at this one, `{ op:
+         * 'frame', for }` a small picture of its screen for a card on another that the Agent `for` put up there, `{ op:
+         * 'gadgets', gone?, get?, doc? }` pinned tools, between the person's own computers only: what is here, one of them, or
+         * one to take over; `{ op: 'news', session, conversation? }` what the person answered an Agent here while it works on
+         * another computer.
+         */
         'link.canvas': async (params, peer) => {
           ownerAllows(peer)
           if (params?.op === 'here') { const here = canvas && await pages.idle().catch(() => undefined); return { idle: here?.idle ?? 1e12, locked: here?.locked ?? true, canvas: Boolean(canvas) } }
+          // Each hears only what was said to itself: by the device ID its connection has.
+          if (params?.op === 'news') return { news: typeof params.session === 'string' ? canvas?.news({ deviceId: peer.deviceId, key: `${peer.deviceId}:${params.session}`, ...(typeof params.conversation === 'string' ? { conversationId: params.conversation } : {}) }) : undefined }
           if (params?.op === 'frame') {
             if (typeof params.for === 'string' && !agentScopes.allows(params.for, 'control')) throw new RpcError('PERMISSION_DENIED', agentScopes.refusal('control'))
             return control.guard(peer, 'computer', { method: 'tools/call', params: { name: 'canvas', arguments: { action: 'watch' } } }, smallScreen).catch(error => { throw toRpcError(error) })
@@ -2826,7 +2829,7 @@ async function start() {
             await canvas.gadgets.merge({ ...params.doc, gone: params.gone })
             return canvas.gadgets.index()
           }
-          throw new RpcError('INVALID_ARGUMENT', 'link.canvas takes op here, frame or gadgets')
+          throw new RpcError('INVALID_ARGUMENT', 'link.canvas takes op here, news, frame or gadgets')
         },
         /** Reload a browser's extension from its files (after linxiq put a new version there): `{ browser }`. */
         'link.reload': async (params, peer) => {
@@ -4406,7 +4409,7 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       flows: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.flows', params, undefined, { timeoutMs: 30_000 }),
         { reads: params?.action === 'get', look: 'list the flows' })),
       // Whether the person is at a computer of the account (link.canvas): where what is drawn for them goes.
-      canvas: healed((link, deviceId, params, signal) => askOver(link, deviceId, remote => remote.client.rpc('link.canvas', params, signal, { timeoutMs: 5_000 }), { reads: true })),
+      canvas: healed((link, deviceId, params, signal) => askOver(link, deviceId, remote => remote.client.rpc('link.canvas', params, signal, { timeoutMs: 5_000 }), { reads: params?.op !== 'news' })),
       // Secrets of the vault on a computer of the account (link.secrets): the first use waits for the person (up to 10 minutes).
       secrets: healed((link, deviceId, params) => askOver(link, deviceId, remote => remote.client.rpc('link.secrets', params, undefined, { timeoutMs: params?.action === 'list' ? 30_000 : 660_000 }),
         { reads: params?.action === 'list', look: 'check what the request or command was to change' })),

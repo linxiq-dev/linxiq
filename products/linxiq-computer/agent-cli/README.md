@@ -114,10 +114,12 @@ node products/linxiq-computer/agent-cli/build.mjs     # → .artifacts/linxiq/ag
 {"card":"## 标题越小，点的人越少\n| 期数 | 点击率 |\n|---|---|\n| 第三集 | 3.9% |","buttons":["照这样改","先不动"]}
 {"id":"clock","free":"<h1 id=t style=\"font-size:72px\"></h1><script>setInterval(()=>t.textContent=new Date().toLocaleTimeString(),1000)</script>","at":"右下"}
 {"id":"cover","close":true}
+{"say":"墨盒装到位了吗？","wait":300}
 ```
 
 - 自由画（`free`）第一次会带回一张成品图和脚本报错，先看再交差。
 - 回答随 `wait` 回来，或者用 `{"id","wait"}` 再取，没取的会附在下一次调用里。
+- `say` 在屏幕右边的讨论里说一句，用户在那里用自己的话回；他也可以在任何卡片、画上点“回一句”。`{"id":"discussion","wait":300}` 等他的下一句。
 - 需要人在桌面上完成一步时，用 `link_computer` 的 `handoff`。
 
 同一个对话派出的协作代理，复用相同的 `conversation: { id, title, goal }`，也可以在 `_meta["linxiq.com/conversation"]` 里提供。

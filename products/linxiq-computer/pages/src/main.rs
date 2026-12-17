@@ -10,6 +10,8 @@
 //!             they follow the window they are in, and step aside while it is covered or gone from the screen
 //!   free      anything an Agent drew as a page, without a frame. Its page runs in a sandbox: no files, no network, no other
 //!             window; the mouse goes through but where it can be pressed (free.html, inside.html)
+//!   discussion   the person and an Agent in their own words (讨论), at the right edge of the display: a strip, or the talk
+//!             open under it; only linxiq's own page, words never as HTML (discussion.html)
 //!
 //! JSON lines. Rectangles are [x, y, width, height] in the system's units, origin at the primary display's top left
 //! (points on a Mac, physical pixels on Windows: what the desktop driver gives). Sizes are logical.
@@ -23,6 +25,7 @@
 //!                                 drawn; watch: say { hit: true } once the person has clicked there
 //!           { open: true, id, kind: "free", from, agent?, color, html, size?: [w, h] | "screen" | "all", at?: rect | spot?: [0..1, 0..1] | beside?: rect | near?,
 //!             window?, files?: { name: path }, data?, state?, ms?, pin? }     ms: how long it may move by itself (0: no end)
+//!           { open: true, id, kind: "discussion", name, color, messages: [{ n, at, who, name, text, picture?, about?, did? }], listening, files?, about?, focus? }
 //!                                 the same id again: the same window with the new content
 //!           { send: true, id, message }       to the page: company's window.linxiq.receive(message); the others' hear(message)
 //!           { move: true, id, near }          a card beside another window
@@ -39,8 +42,9 @@
 //!           (a card whose window is not there goes beside the one in front; find says that it is not there)
 //!   stdout  { ready: true }                   the program is up
 //!           { ready: true, id, window?, rect }   the window is up and shows its content
-//!           { from: true, id, message }       company: what the page sent; a card: { button, index, turn?, ticks? } | { text, .. } | { refuse };
-//!                                             free: { value } | { state } | { pin } | { refuse }
+//!           { from: true, id, message }       company: what the page sent; a card: { button, index, turn?, ticks? } | { text, .. } | { refuse } | { reply };
+//!                                             free: { value } | { state } | { pin } | { refuse } | { reply };
+//!                                             a discussion: { say, about?, picture? }
 //!           { touched: true, id, scrolled }   the window the marks are in was clicked in, or scrolled or resized: are they still right?
 //!           { errors: [text, ..], id }        what went wrong in a free page
 //!           { closed: true, id, by: "person" | "host" | "time" | "gone" | "stuck" }
@@ -69,7 +73,7 @@ fn main() { app::main() }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Win { pub id: i64, pub pid: i64, pub app: String, pub title: String, pub rect: place::Rect }
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Kind { Company, Card, Marks, Free }
+pub enum Kind { Company, Card, Marks, Free, Discussion }
 /// Whether a window is on the screen, only off it now (minimized, another desktop), or closed for good.
 #[derive(Debug, Clone, PartialEq)]
 pub enum There { Here(Win), Away, Gone }
@@ -85,7 +89,7 @@ mod wire {
 
     pub fn kind(value: &Value) -> Option<Kind> {
         match value.as_str()? {
-            "company" => Some(Kind::Company), "card" => Some(Kind::Card), "marks" => Some(Kind::Marks), "free" => Some(Kind::Free), _ => None,
+            "company" => Some(Kind::Company), "card" => Some(Kind::Card), "marks" => Some(Kind::Marks), "free" => Some(Kind::Free), "discussion" => Some(Kind::Discussion), _ => None,
         }
     }
     pub fn rect(value: &Value) -> Option<Rect> {

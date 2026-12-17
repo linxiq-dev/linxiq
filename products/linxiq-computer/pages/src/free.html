@@ -20,11 +20,11 @@
 </style>
 </head>
 <body style="--strip: 36px">
-<div id="tag" class="chip" hidden><i class="dot"></i><b id="from"></b><button id="refuse" hidden title="以后它不能在这块屏幕上画，到灵栖设置里可以放开">别让它再画</button><button id="again" hidden title="再动一次">再动一次</button><button id="pin" hidden title="钉住，以后叫它的名字就出来">钉住</button><button id="close" aria-label="关闭" title="关闭"><svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M1 1l8 8M9 1L1 9"/></svg></button></div>
+<div id="tag" class="chip" hidden><i class="dot"></i><b id="from"></b><button id="refuse" hidden title="以后它不能在这块屏幕上画，到灵栖设置里可以放开">别让它再画</button><button id="reply" hidden title="在讨论里用自己的话说">回一句</button><button id="again" hidden title="再动一次">再动一次</button><button id="pin" hidden title="钉住，以后叫它的名字就出来">钉住</button><button id="close" aria-label="关闭" title="关闭"><svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M1 1l8 8M9 1L1 9"/></svg></button></div>
 <script>
   // linxiq-pages (app.rs) calls show(line), hear({ data } | { pinned }), near(yes), ping(n), stop(yes), freeze(picture), deaf(yes); this page says
   // { up }, { drawn }, { hits: [[x, y, w, h], ..], keys }, { fit: [w, h] }, { value }, { state }, { errors }, { pong }, { still },
-  // { close }, { pin }, { refuse }, { drag }. KEY goes with every message: the frame can call the same channel, but cannot read it here.
+  // { close }, { pin }, { refuse }, { reply }, { drag }. KEY goes with every message: the frame can call the same channel, but cannot read it here.
   const KEY = '__KEY__', INSIDE = __INSIDE__, OWN = '__OWN_URL__'
   const post = message => window.ipc.postMessage(JSON.stringify({ ...message, key: KEY }))
   const part = id => document.getElementById(id), strip = () => part('tag').classList.contains('over') ? 0 : 36
@@ -36,7 +36,7 @@
     line = next
     const at = next.color[2] && matchMedia('(prefers-color-scheme: dark)').matches ? 2 : 0
     next.color = next.color.slice(at, at + 2); document.documentElement.style.setProperty('--from', next.color[0]); document.documentElement.style.setProperty('--to', next.color[1])
-    part('from').textContent = next.from; part('refuse').hidden = true
+    part('from').textContent = next.from; part('refuse').hidden = true; part('reply').hidden = next.agent !== true
     part('tag').classList.toggle('over', next.over === true); document.body.style.setProperty('--strip', next.over ? '0px' : '36px')
     part('pin').hidden = next.pin === false; part('pin').classList.toggle('on', next.pinned === true); part('pin').textContent = next.pinned ? '已钉住' : '钉住'
     hits = []; keys = false; errors = []; since = performance.now(); whole.clear(); tried = false
@@ -105,6 +105,7 @@
   part('pin').addEventListener('click', hand(() => post({ pin: line.pinned !== true })))
   part('again').addEventListener('click', hand(() => { if (frame) inside({ stop: false }); else build() }))
   part('refuse').addEventListener('click', hand(() => post({ refuse: true })))
+  part('reply').addEventListener('click', hand(() => post({ reply: true })))
   const name = part('from')
   /** Where the name was pressed: let go there, it asks whether its Agent may go on drawing; further on, the drawing was moved. */
   let named

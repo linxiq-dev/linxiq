@@ -25,7 +25,7 @@ function agent(t, controller) {
   t.after(async () => { input.end(); await served; output.end() })
   let next = 1
   const request = (method, params = {}) => new Promise(resolve => { const id = next++; waiting.set(id, resolve); input.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') })
-  return { list: async () => (await request('tools/list')).tools, async draw(args) { const reply = await request('tools/call', { name: 'link_canvas', arguments: args }); const text = reply.content[0].text; return reply.isError ? { error: text } : JSON.parse(text) } }
+  return { work: async (args, name = 'link_computer') => (await request('tools/call', { name, arguments: args })).content.map(one => one.text), list: async () => (await request('tools/list')).tools, async draw(args) { const reply = await request('tools/call', { name: 'link_canvas', arguments: args }); const text = reply.content[0].text; return reply.isError ? { error: text } : JSON.parse(text) } }
 }
 
 test('one tool to draw with, its computer left out: it goes where the person is', async t => {
@@ -79,6 +79,31 @@ test('a computer with an older linxiq gets what it can show', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 60_000 })
   assert.equal((await other.draw({ device: 'New', free: '<p>x</p>' })).error, undefined); assert.equal(later.calls.at(-1)[1], 'canvas')
   assert.match((await other.draw({ device: 'Server', text: '一' })).error, /cannot show this/)
+})
+
+test('what is said goes to the discussion where the person is; a computer without a desktop shows nothing', async t => {
+  const tower = { name: 'Tower', idle: 900_000 }, { controller, calls } = account(tower, { name: 'Mac', idle: 1 }, { name: 'Server', idle: 1e12 })
+  const devices = controller.devices; controller.devices = async () => (await devices()).map(one => one.name === 'Server' ? { ...one, describe: { ...one.describe, desktop: false } } : one)
+  controller.call = async (id, connector, name, args) => { calls.push([id.slice(3), args]); return { content: [{ type: 'text', text: JSON.stringify(id === 'id-Tower' ? { onScreen: [], answers: [] } : args.say || args.id === 'discussion' ? { id: 'discussion', shown: true } : {}) }] } }
+  const { draw, work } = agent(t, controller)
+  assert.deepEqual(await draw({ say: '在看了。' }), { id: 'discussion', device: 'Mac', shown: true })
+  await draw({ id: 'discussion', wait: 1 }); assert.deepEqual(calls.at(-1), ['Mac', { id: 'discussion', wait: 1 }])
+  assert.match((await work({ device: 'Tower', say: 'x' }, 'link_canvas'))[0], /older linxiq without discussions/)
+  assert.match((await draw({ device: 'Server', text: '一' })).error, /no desktop/)
+  assert.deepEqual(Object.keys(await draw({})), ['Mac', 'Tower'])
+})
+
+test('what the person said where an Agent drew comes with its work on another computer', async t => {
+  const { controller } = account({ name: 'Mac', idle: 1 }, { name: 'Tower', idle: 900_000 }), asked = [], here = controller.canvas
+  let news = '用户在讨论里对你说：“换暖色”'
+  controller.canvas = async (id, params) => { if (params.op !== 'news') return here(id, params); asked.push([id, typeof params.session]); const said = news; news = undefined; return { news: said } }
+  const { draw, work } = agent(t, controller)
+  assert.equal((await work({ device: 'Tower', action: 'list_windows' })).length, 1); assert.deepEqual(asked, [])
+  await draw({ id: 'a', text: '一' })
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 10_000 })
+  assert.match((await work({ device: 'Tower', action: 'list_windows' })).at(-1), /Mac: .*换暖色/); assert.deepEqual(asked, [['id-Mac', 'string']])
+  // That computer's own replies bring it along; and it is not asked again and again.
+  await work({ device: 'Mac', action: 'list_windows' }); await work({ device: 'Tower', action: 'list_windows' }); assert.equal(asked.length, 1)
 })
 
 test('where the person is', () => {

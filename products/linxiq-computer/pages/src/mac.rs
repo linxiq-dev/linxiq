@@ -48,7 +48,7 @@ impl HasWindowHandle for Handle {
 const ROUND: f64 = 18.0;
 /// Cards over ordinary windows; drawings and marks over menus too (they may be about one), under the tray's
 /// stop button (tray/src/hud_mac.rs).
-fn level(kind: Kind) -> isize { match kind { Kind::Card | Kind::Company => 3, Kind::Free => 101, Kind::Marks => 102 } }
+fn level(kind: Kind) -> isize { match kind { Kind::Card | Kind::Company | Kind::Discussion => 3, Kind::Free => 101, Kind::Marks => 102 } }
 
 fn main_thread() -> MainThreadMarker { MainThreadMarker::new().expect("windows are made on the main thread") }
 
@@ -92,14 +92,14 @@ impl Layer {
         panel.setBecomesKeyOnlyIfNeeded(true);
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
-        panel.setHasShadow(kind == Kind::Card);
+        panel.setHasShadow(matches!(kind, Kind::Card | Kind::Discussion));
         panel.setLevel(level(kind));
         panel.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary
             | NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle);
         if matches!(kind, Kind::Marks | Kind::Free) { panel.setIgnoresMouseEvents(true); }
         let handle = Handle(panel.contentView().ok_or("the panel has no view")?);
         let view = without_coming_forward(|| builder.with_transparent(true).build(&handle)).map_err(|e| e.to_string())?;
-        if kind == Kind::Card {
+        if matches!(kind, Kind::Card | Kind::Discussion) {
             // Rounded here, not only in the page: the window's shadow follows this shape.
             if let Some(view) = panel.contentView() {
                 view.setWantsLayer(true);
@@ -116,6 +116,10 @@ impl Layer {
     pub fn rect(&self) -> Rect { from_cocoa(self.panel.frame()) }
     pub fn set_rect(&self, r: &Rect) { self.panel.setFrame_display(turned(r), true); self.panel.invalidateShadow(); }
     pub fn show(&self) { self.panel.orderFrontRegardless() }
+    /// Up, and with the keyboard: the person asked to write there.
+    pub fn front(&self) { self.panel.orderFrontRegardless(); self.panel.makeKeyWindow() }
+    /// The keyboard goes back to the app in front, which never stopped being that.
+    pub fn back(&self) { self.panel.orderOut(None); self.panel.orderFrontRegardless() }
     /// Off the screen, or back on it.
     pub fn off(&self, off: bool) { if off { self.panel.orderOut(None) } else { self.panel.orderFrontRegardless() } }
     /// Out of the picture for a screenshot, its place kept.

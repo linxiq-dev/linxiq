@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<!-- What was said is words only, never HTML; only the script with this page's own number runs. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__KEY__'; style-src 'unsafe-inline'; img-src data: __OWN__">
+<style>
+/*LOOK*/
+  /* The window is the discussion: a strip while folded, at its right upper corner the talk opens downwards. */
+  #discussion { width: 100vw; height: 100vh; display: flex; flex-direction: column; background: var(--card); border-radius: var(--round); overflow: hidden; }
+  header { flex: none; display: flex; align-items: center; gap: 8px; height: 46px; padding: 0 8px 0 14px; cursor: grab; }
+  .face { flex: none; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-style: normal; font-weight: 600; color: #fff; background: var(--person); }
+  .face.agent { background: linear-gradient(135deg, var(--from), var(--to)); }
+  #faces { display: flex; } #faces .face:first-child { position: relative; box-shadow: 0 0 0 2px var(--card); } #faces .face + .face { margin-left: -7px; }
+  #title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; } #title span { font-weight: 400; color: var(--quiet); }
+  header button { flex: none; height: 26px; padding: 0 8px; border-radius: 8px; color: var(--quiet); font-size: var(--small); display: grid; place-items: center; } header button:hover { background: var(--soft); color: var(--ink); } #close { width: 26px; padding: 0; }
+  #count { flex: none; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--button); color: #fff; font-size: 12px; font-style: normal; font-weight: 600; display: grid; place-items: center; }
+  .folded #fold, .folded #close, .folded #scroll, .folded #state, .folded form { display: none; } .folded header { padding-right: 14px; cursor: pointer; } .folded #title { font-weight: 400; }
+  #scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; border-top: 1px solid var(--line); } #list { width: 360px; padding: 12px 16px 6px; display: flex; flex-direction: column; gap: 4px; }
+  .one { display: flex; gap: 9px; margin-top: 8px; } .one.same { margin-top: 0; } .one.same > .face { visibility: hidden; height: 0; } .one > div { min-width: 0; flex: 1; }
+  .one b { display: block; font-size: var(--small); font-weight: 500; line-height: 24px; color: var(--quiet); } .one.same b { display: none; }
+  .one p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; } .one a { color: var(--button); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+  .one img { display: block; max-width: 100%; max-height: 220px; margin: 4px 0; border-radius: 10px; }
+  .about { display: block; font-size: var(--small); color: var(--quiet); padding-left: 9px; border-left: 3px solid var(--line); margin: 2px 0 3px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .did, .when { align-self: center; font-size: var(--small); color: var(--quiet); margin: 6px 0 2px; }
+  #state { flex: none; padding: 6px 16px 0; font-size: var(--small); line-height: 1.5; color: var(--quiet); }
+  form { flex: none; margin: 8px 12px 12px; padding: 6px; border-radius: 14px; background: var(--soft); display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: end; } form:focus-within { box-shadow: 0 0 0 1.5px var(--button); } textarea:focus-visible { outline: 0; }
+  #on { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; padding: 2px 4px 0 8px; font-size: var(--small); color: var(--quiet); } #on span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  #on button, #shot button { flex: none; width: 22px; height: 22px; border-radius: 7px; color: var(--quiet); display: grid; place-items: center; } #on button:hover, #shot button:hover { background: var(--over); }
+  #shot { grid-column: 1 / -1; display: flex; gap: 6px; padding: 4px 4px 0 8px; } #shot img { max-height: 72px; max-width: 160px; border-radius: 8px; }
+  textarea { font: inherit; color: inherit; background: none; border: 0; outline: 0; resize: none; padding: 4px 4px 4px 8px; height: 32px; max-height: 120px; overflow-y: auto; user-select: text; -webkit-user-select: text; } textarea::placeholder { color: var(--quiet); }
+  #send { height: 32px; padding: 0 15px; border-radius: 10px; background: var(--button); color: #fff; font-weight: 600; } #send:hover { filter: brightness(1.08); }
+</style>
+</head>
+<body>
+<div id="discussion" class="folded" role="log" aria-label="讨论">
+  <header><span id="faces"><i class="face">你</i><i class="face agent"></i></span><span id="title"></span><em id="count" hidden></em><button id="fold" title="收成一小条">收起</button><button id="close" aria-label="关闭" title="关掉，它再说话时会再出来"><svg width="11" height="11" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M1 1l8 8M9 1L1 9"/></svg></button></header>
+  <div id="scroll"><div id="list"></div></div>
+  <div id="state" hidden></div>
+  <form id="say"><div id="on" hidden><span></span><button type="button" aria-label="不是说它" title="不是说它">×</button></div><div id="shot" hidden><img alt="要发的图"><button type="button" aria-label="不发这张图" title="不发这张图">×</button></div><textarea id="words" rows="1" maxlength="2000" spellcheck="false" placeholder="说点什么，也可以贴图" aria-label="说点什么"></textarea><button id="send">发送</button></form>
+</div>
+<script nonce="__KEY__">
+  // linxiq-pages (app.rs) calls show(line), hear({ message } | { listening } | { about, focus } | { note }) and deaf(yes); the page says { up },
+  // { size: [w, h] }, { front } (the keyboard goes here), { back } (… and back to where it was), { say, about?, picture? }, { link }, { close } and { drag }, each with its window's key.
+  const KEY = '__KEY__', OWN = '__OWN_URL__', post = message => window.ipc.postMessage(JSON.stringify({ ...message, key: KEY }))
+  const part = id => document.getElementById(id), discussion = part('discussion'), list = part('list'), words = part('words')
+  const make = (tag, props = {}, ...inside) => { const one = Object.assign(document.createElement(tag), props); one.append(...inside); return one }
+  /** So long after the last word or touch it folds by itself. A press this soon after something came was meant for what was there. */
+  const FOLD_MS = 30_000, SETTLE_MS = 400, WIDE = 360, STRIP = [260, 46], PICTURE = 1600
+  let line = { name: 'Agent', messages: [] }, off = false, last, unseen = 0, folding, about, picture, since = 0, size = ''
+
+  const folded = () => discussion.classList.contains('folded')
+  function measure() {
+    let next = STRIP
+    if (!folded()) {
+      words.style.height = '32px'; words.style.height = `${Math.min(120, words.scrollHeight)}px`
+      const rest = ['header', '#state', 'form'].reduce((sum, name) => { const one = document.querySelector(name), style = getComputedStyle(one); return sum + (one.hidden ? 0 : one.offsetHeight + parseFloat(style.marginTop) + parseFloat(style.marginBottom)) }, 1)
+      next = [WIDE, Math.ceil(Math.max(220, rest + list.offsetHeight))]
+    }
+    if (String(next) !== size) { size = String(next); post({ size: next }) }
+  }
+  /** The last words are in sight, also once the window has its new size; not while one reads further up. */
+  const scroll = part('scroll')
+  let low = true
+  function end() { low = true; scroll.scrollTop = 1e9 }
+  scroll.addEventListener('scroll', () => { low = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 40 }, { passive: true })
+  addEventListener('resize', () => { const was = low; measure(); if (was) end() })
+  function fold(yes) {
+    discussion.classList.toggle('folded', yes)
+    if (yes) { words.blur(); if (document.hasFocus()) post({ back: true }) } else rest()
+    head(); measure()
+    if (!yes) end()
+  }
+  /** It folds once nobody touched it for a while: not while the person writes, or has the keyboard here. */
+  function rest() { clearTimeout(folding); folding = setTimeout(() => { if (folded()) return; if (words.value.trim() || picture || document.hasFocus()) return rest(); fold(true) }, FOLD_MS) }
+  function seen() { unseen = 0; part('count').hidden = true }
+  function head() {
+    const title = part('title'), said = last && (last.text || '（一张图）').replace(/\s+/g, ' ')
+    title.replaceChildren(...folded() && last ? [make('span', { textContent: `${last.who === 'user' ? '你' : last.name}${last.did ? '' : '：'}${said}` })] : ['讨论', make('span', { textContent: `　${line.name}` })])
+    title.title = folded() ? said ?? '' : ''
+  }
+  const tint = color => { if (!color) return; const at = color[2] && matchMedia('(prefers-color-scheme: dark)').matches ? 2 : 0; document.documentElement.style.setProperty('--from', color[at]); document.documentElement.style.setProperty('--to', color[at + 1]) }
+
+  /** Words, with their addresses to press: shown whole, so that one sees where they lead. */
+  function written(text) {
+    const box = make('p'), address = /https?:\/\/[^\s<>"'，。；！？、（）“”]+/g
+    let at = 0
+    for (const found of text.matchAll(address)) { box.append(text.slice(at, found.index), make('a', { textContent: found[0], onclick: event => { if (event.isTrusted && !off) post({ link: found[0] }) } })); at = found.index + found[0].length }
+    box.append(text.slice(at))
+    return box
+  }
+  const clock = at => { const day = new Date(at), today = new Date().toDateString() === day.toDateString(); return day.toLocaleString('zh-CN', { ...(today ? {} : { month: 'numeric', day: 'numeric' }), hour: '2-digit', minute: '2-digit', hour12: false }) }
+  function put(one) {
+    if (last && one.n <= last.n) return false
+    if (!last || one.at - last.at > 10 * 60_000) list.append(make('div', { className: 'when', textContent: clock(one.at) }))
+    if (one.did) list.append(make('div', { className: 'did', textContent: `你${one.text}` }))
+    else {
+      const same = last && !last.did && last.who === one.who && last.owner === one.owner && one.at - last.at < 10 * 60_000
+      const box = make('div', {}, make('b', { textContent: one.who === 'user' ? '你' : one.name }))
+      if (one.about) box.append(make('span', { className: 'about', textContent: one.about.name }))
+      if (one.picture) { const shown = make('img', { alt: '图', src: OWN + encodeURIComponent(one.picture) }); shown.addEventListener('load', measure, { once: true }); box.append(shown) }
+      if (one.text) box.append(written(one.text))
+      list.append(make('div', { className: `one${same ? ' same' : ''}` }, make('i', { className: `face${one.who === 'agent' ? ' agent' : ''}`, textContent: one.who === 'user' ? '你' : '' }), box))
+    }
+    last = one
+    return true
+  }
+  function state() {
+    const box = part('state')
+    box.hidden = line.listening !== false
+    box.textContent = `${line.name} 现在没在听。它下次用灵栖时会看到；等不及，就回到原来的对话里说一句。`
+  }
+  function show(next) {
+    line = { ...next, messages: next.messages ?? [] }; tint(next.color)
+    if (!part('count').dataset.up) { part('count').dataset.up = 'yes'; last = undefined; list.replaceChildren() }
+    for (const one of line.messages) put(one)
+    state(); on(next.about)
+    since = performance.now()
+    fold(false); end()
+    if (next.focus) take()
+  }
+  /** The keyboard: the person asked to write. */
+  function take() { post({ front: true }); setTimeout(() => words.focus(), 60) }
+  function on(next) { about = next; part('on').hidden = !next; if (next) part('on').querySelector('span').textContent = `说的是：${next.name}` }
+  function shot(next) { picture = next; part('shot').hidden = !next; if (next) part('shot').querySelector('img').src = `data:image/jpeg;base64,${next}` }
+  part('shot').querySelector('img').addEventListener('load', measure)
+  function hear(message) {
+    if (message.message && put(message.message)) {
+      since = performance.now()
+      if (message.message.who !== 'user' && !document.hasFocus()) { unseen++; part('count').textContent = unseen; part('count').hidden = false }
+      if (folded() && !message.message.did) fold(false); else { head(); measure(); end(); rest() }
+    }
+    if ('listening' in message) { line.listening = message.listening; state(); measure() }
+    if (message.about) on(message.about)
+    if (message.about || message.focus) { if (folded()) fold(false); measure() }
+    if (message.focus) take()
+    if (message.note) { const box = part('state'); box.hidden = false; box.textContent = message.note; measure() }
+  }
+  function deaf(yes) { if (yes === off) return; const had = yes && document.activeElement === words; off = yes; document.body.inert = yes; if (yes) deaf.had = had; else if (deaf.had) words.focus() }
+
+  /** A picture as it goes out: not larger than it needs to be, and nothing in it but what is seen. */
+  async function taken(file) {
+    if (!/^image\//.test(file.type)) return hear({ note: '这里只能放图片' })
+    const map = await createImageBitmap(file).catch(() => undefined)
+    if (!map) return hear({ note: '这张图打不开' })
+    const k = Math.min(1, PICTURE / Math.max(map.width, map.height)), canvas = make('canvas', { width: Math.max(1, Math.round(map.width * k)), height: Math.max(1, Math.round(map.height * k)) }), pen = canvas.getContext('2d')
+    pen.fillStyle = '#fff'; pen.fillRect(0, 0, canvas.width, canvas.height); pen.drawImage(map, 0, 0, canvas.width, canvas.height)
+    shot(canvas.toDataURL('image/jpeg', .86).split(',')[1]); state(); measure(); rest()
+  }
+  function send() {
+    const text = words.value.trim()
+    if (!text && !picture) return words.focus()
+    post({ say: text, ...(about ? { about: { id: about.id, name: about.name } } : {}), ...(picture ? { picture } : {}) })
+    words.value = ''; on(undefined); shot(undefined); state(); measure(); rest()
+  }
+  const meant = event => event.isTrusted && !off
+  part('say').addEventListener('submit', event => { event.preventDefault(); if (meant(event)) send() })
+  words.addEventListener('keydown', event => {
+    if (event.isComposing || off) return
+    if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); if (meant(event)) send() }
+    else if (event.key === 'Escape') { if (about) on(undefined); else if (picture) shot(undefined); else return fold(true); measure() }
+  })
+  words.addEventListener('input', () => { measure(); rest() })
+  addEventListener('paste', event => { const file = [...event.clipboardData.files][0]; if (file && !off) { event.preventDefault(); void taken(file) } })
+  addEventListener('dragover', event => event.preventDefault())
+  addEventListener('drop', event => { event.preventDefault(); const file = event.dataTransfer.files[0]; if (file && !off) void taken(file) })
+  part('on').querySelector('button').onclick = event => { if (meant(event)) { on(undefined); measure() } }
+  part('shot').querySelector('button').onclick = event => { if (meant(event)) { shot(undefined); measure() } }
+  part('fold').onclick = event => { if (meant(event)) { seen(); fold(true) } }
+  part('close').onclick = event => { if (meant(event) && performance.now() - since > SETTLE_MS) post({ close: true }) }
+  for (const kind of ['pointermove', 'pointerdown', 'wheel', 'focusin']) addEventListener(kind, () => { if (!folded()) seen(); rest() }, { passive: true })
+  // The strip is pressed to open it; held, it goes with the hand, like the head of the open one.
+  const bar = document.querySelector('header')
+  let from
+  bar.addEventListener('pointerdown', event => { if (event.button !== 0 || off || event.target.closest('button')) return; from = [event.screenX, event.screenY]; bar.setPointerCapture(event.pointerId); post({ drag: 'start' }) })
+  bar.addEventListener('pointermove', event => { if (bar.hasPointerCapture(event.pointerId)) post({ drag: 'move' }) })
+  bar.addEventListener('pointerup', event => { if (from && meant(event) && folded() && Math.hypot(event.screenX - from[0], event.screenY - from[1]) < 4) { seen(); fold(false) } from = undefined })
+  bar.addEventListener('lostpointercapture', () => post({ drag: 'end' }))
+  addEventListener('contextmenu', event => { if (event.target !== words) event.preventDefault() })
+  post({ up: true })
+</script>
+</body>
+</html>

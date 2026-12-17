@@ -153,11 +153,17 @@ Agent 使用 `link_computer {device, action:"handoff", args:{reason}}` 发出一
 | `free` | `free`：网页，没有边框，关在沙箱里 |
 | `steps` | 一张卡片加一层聚光灯，点对了到下一步 |
 | `live` | 卡片里每秒两张另一台电脑的小图（`link.canvas {op:"frame"}`），点开是查看窗口。能不能看由那台电脑按这个 Agent 的权限决定，也记进那台的操作记录 |
+| `say` | `discussion`：讨论，屏幕右边的一小条，有话说时展开；内容在 `canvas/discussion.js` |
 
 - **谁管什么**：`canvas.js` 管归谁、排队、存盘、等回答；`company/pages.js` 启动窗口程序并传话；`pages/` 只管窗口。两边走标准输入输出，一行一个 JSON，写在 `pages/src/main.rs` 开头。
 - **沙箱**（`pages/src/free.html`、`inside.html`）：`<iframe sandbox="allow-scripts">`，碰不到文件、别的窗口和存储。网络靠三道：内容规矩（CSP）；Mac 的内容拦截规则加关掉视频通话接口，Windows 的启动参数（`win.rs` `walls`）；图片和视频由灵栖先取好（`canvas/assets.js`，只取公网 https；本机文件和 `link_files` 一样读：要开着“允许远程读写文件”，Agent 有文件权限，用本人的身份）。CSP 拦不住视频通话接口和预连接，所以后两道不能少。
 - **卡片里的 HTML**：`canvas/markdown.js` 只产出几种固定的标签，页面放进去时再按名单一个个挑（`pages/src/clean.js`）。卡片和灵栖自己的按钮在同一个页面里，所以这道名单是 Agent 的字进去的唯一入口。
 - **冒充不了**：窗口的每条消息带一把随机钥匙，里层读不到；`linxiq.answer` 只在本人刚在画里能点的地方按过、或在里面敲过键时才算，按一次只算一个回答（`app.rs` 的 `hover`、`meant`）；鼠标经过不算，Agent 动鼠标键盘时的也不算。
+- **讨论**：人和 Agent 用自己的话说。人在任何卡片、画上点“回一句”，或者 Agent 用 `say` 开口，就有了；一个 Agent 的一段对话一个。
+  - 谁说的按来路记：窗口里本人发的是 `user`，`link_canvas` 来的是 `agent`，消息自己怎么写都不认。字只当字显示，网址显示完整的、点了才开；图在页面里先缩小、重新编码，不带原文件里的别的信息。
+  - Agent 怎么听到：正在等（`{ id: "discussion", wait }`）就马上；灵栖启动的直接送进它的对话；其余的附在它下一次调用灵栖的返回里，它在别的电脑上干活时也一样（`local-mcp.js` 的 `fromScreens` 问画过东西的那几台，`link.canvas {op:"news"}`）。90 秒没用过灵栖、也没在等，窗口上就写“现在没在听”。
+  - 新消息会展开，不抢键盘；30 秒没人碰就收成一条，正在写字不收。挪过的位置记在 `places.json`。
+  - 记录在 `<home>/canvas/discussions`，一段对话一个文件，30 天后删；重启前没送到的话，重启后照样送。
 - **卡住了会自己收掉**：画每 10 秒被问一次“还在吗”，两次不应就关窗，并把网页进程一起结束（只关窗口的话，死循环的页面会一直占处理器）。
 - **不吃力**：会动的默认动 30 秒就停；停了还占处理器的换成一张图；同时最多四张在动。静止时约等于零。
 - **跟着窗口**：平时每秒看 4 次，按着鼠标时每帧看。窗口滚动、改大小以后发 `touched`，`canvas.js` 重新找目标，找不到的藏起来，遮挡的改成遮住整个窗口。
@@ -171,7 +177,7 @@ Agent 使用 `link_computer {device, action:"handoff", args:{reason}}` 发出一
 - **托盘菜单**：全部收起、最近收掉的（列八样，一周内都能找回）、钉住的小工具。
 - **灵栖自己用**：`canvas.put({ id, text, buttons, urgent, heard })`，比如有活等人验收；`urgent` 的先占空位。
 - **样子**：颜色和尺寸只写在 `look.js`，改完运行 `node scripts/look.mjs`，它写出 `pages/src/look.css` 和 `tray/src/look.rs`。
-- **文件**：画里用到的图片按内容起名放在 `<home>/canvas/assets`，一周没有卡片或小工具用到就删。Windows 服务安装时，`<home>/canvas` 只有本人、SYSTEM 和管理员能看。
+- **文件**：画里用到的图片按内容起名放在 `<home>/canvas/assets`，一周没有卡片、小工具或讨论用到就删。Windows 服务安装时，`<home>/canvas` 只有本人、SYSTEM 和管理员能看。
 - **旧版**：老版本灵栖的 Agent 还会调 `link_note`，设备上转给画布；`show_card` 没有了。
 
 自带的画图库由 `canvas/libs.mjs` 打成单个脚本（沙箱里加载不了模块），放在程序旁边的 `canvas/`。
