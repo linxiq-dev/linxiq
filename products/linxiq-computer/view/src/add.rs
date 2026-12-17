@@ -91,7 +91,7 @@ impl Add {
     fn linux(&mut self, ui: &mut egui::Ui, state: &Value, colors: Palette) -> Option<String> {
         if !self.agents {
             ui.checkbox(&mut self.control, "它上面的 AI 也能操作我的其他电脑");
-            ui.label(RichText::new("不勾更稳妥：服务器就算被人攻破，也碰不到你的其他电脑。以后能改。").weak().size(12.0));
+            ui.label(RichText::new("不勾更稳妥：服务器就算被人攻破，也碰不到你的其他电脑。以后在网页的设备页能改。").weak().size(12.0));
             ui.add_space(12.0);
         }
         let mut opened = None;
