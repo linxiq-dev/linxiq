@@ -140,4 +140,5 @@ document.fonts?.ready.then(() => { for (const own of screens.values()) own.size 
 addEventListener('focus', () => { send({ focus: true }); screens.get(current)?.term.focus() })
 addEventListener('blur', () => send({ focus: false }))
 send({ ready: true })
+send({ hello: true })
 if (document.hasFocus()) send({ focus: true })

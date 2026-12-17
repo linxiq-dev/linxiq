@@ -138,7 +138,7 @@ function bench({ open, lose = () => false } = {}) {
     links.set(id, { client, cut() { links.delete(id); terminals.peerClosed(to.connectionId); for (const hear of closes) hear() } })
     return links.get(id)
   } }
-  const pages = { open: async given => { spec = given; shown = true; spec.heard({ ready: true }) }, isOpen: () => shown, send: (_id, message) => { if (shown) { said.push(message); hear(message) } }, close: () => { shown = false; spec.closed('host') } }
+  const pages = { open: async given => { spec = given; shown = true; setTimeout(() => spec.heard({ hello: true }), 5) }, isOpen: () => shown, send: (_id, message) => { if (shown) { said.push(message); hear(message) } }, close: () => { shown = false; spec.closed('host') } }
   const page = { text: '', tabs: [], busy: undefined, cleared: 0 }, sized = new Set()
   const hear = message => {
     if (message.tabs) { page.tabs = message.tabs; for (const { tab } of message.tabs) if (!sized.has(tab)) { sized.add(tab); queueMicrotask(() => spec.heard({ size: tab, cols: 90, rows: 25 })) } }
@@ -146,7 +146,7 @@ function bench({ open, lose = () => false } = {}) {
     if (message.busy) page.busy = message
   }
   const window = createTerminalWindow({ pages, link, file: () => '/ui/index.html', log: line => lines.push(line), wait: ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, 40))) })
-  return { terminals, window, page, said, lines, isOpen: () => shown, state: () => page.tabs[0]?.state, say: message => spec.heard(message), cut: (ms = 150) => { off = true; for (const one of [...links.values()]) one.cut(); setTimeout(() => { off = false }, ms) } }
+  return { terminals, window, page, said, lines, again: () => { page.text = ''; spec.heard({ hello: true }) }, isOpen: () => shown, state: () => page.tabs[0]?.state, say: message => spec.heard(message), cut: (ms = 150) => { off = true; for (const one of [...links.values()]) one.cut(); setTimeout(() => { off = false }, ms) } }
 }
 
 test('the window: typing through a broken connection loses nothing and types nothing twice', posix, async () => {
@@ -212,6 +212,17 @@ test('the window: what the shell says first is shown, also when it is here befor
   leaky.say({ type: 1, text: 'echo after\r' })
   await until(() => /needle\r\n[^]*\nafter\r\n/.test(leaky.page.text), () => JSON.stringify(leaky.page.text))
   assert.equal(leaky.page.text.match(/\nneedle\r\n/g).length, 1)
+})
+
+test('the window: its page comes up anew with what the terminals showed', posix, async () => {
+  const at = bench()
+  await at.window.open('srv'); await until(() => at.state() === 'open')
+  at.say({ type: 1, text: "echo ear''lier\r" }); await until(() => /\nearlier\r\n/.test(at.page.text))
+  at.again()
+  await until(() => /\nearlier\r\n/.test(at.page.text), () => JSON.stringify(at.page.text))
+  at.say({ type: 1, text: "echo la''ter\r" })
+  await until(() => /\nlater\r\n/.test(at.page.text), () => JSON.stringify(at.page.text))
+  assert.equal(at.page.text.match(/\nearlier\r\n/g).length, 1)
 })
 
 test('the window closes at once when nothing runs in it, and asks when something does; pressed anyway, it goes', posix, async () => {

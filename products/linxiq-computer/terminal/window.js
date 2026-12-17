@@ -4,7 +4,7 @@
  * goes through here, with what has to outlive a broken connection: up to where the page has it, and what was typed and not
  * yet heard of there.
  *
- *   page → linxiq   { ready } | { new: deviceId } | { again: tab } | { size: tab, cols, rows } | { type: tab, text } | { seen: tab, at } |
+ *   page → linxiq   { ready } (for linxiq-pages, which keeps it) | { hello } (a page that shows nothing yet) | { new: deviceId } | { again: tab } | { size: tab, cols, rows } | { type: tab, text } | { seen: tab, at } |
  *                   { close: tab, sure? } | { closeAll: true } | { focus }, and { closing } from the window itself
  *   linxiq → page   { tabs: [{ tab, deviceId, name, state, text?, way? }], show? } | { out: tab, data } | { clear: tab, missed } | { busy: tab, name, all? } | { deaf }
  *   state           opening | open | away (the connection broke; it is being made again) | over | failed
@@ -188,7 +188,13 @@ export function createTerminalWindow({ pages, file, link, log = () => {}, now = 
     if (message?.closeAll) return pages.close(ID)
     if (typeof message?.focus === 'boolean') { focus = message.focus; return }
     const of = key => tabs.get(message[key])
-    if (message?.ready) { if (deaf) tell({ deaf }); return draw([...tabs.keys()].at(-1)) }
+    if (message?.hello) {
+      if (deaf) tell({ deaf })
+      draw([...tabs.keys()].at(-1))
+      // The page came up anew (linxiq-pages went and is back): what its terminals showed is fetched again.
+      for (const tab of tabs.values()) if (tab.state === 'open' && tab.at > 0) { tab.at = 0; void fetch(tab) }
+      return
+    }
     if (typeof message?.new === 'string') { add(await link.find(message.new)); return }
     const tab = of('size') ?? of('type') ?? of('seen') ?? of('close') ?? of('again')
     if (!tab) return
