@@ -157,6 +157,8 @@ test('the window: typing through a broken connection loses nothing and types not
   at.say({ type: 1, text: 'cat > /dev/null; echo\r' })
   at.say({ type: 1, text: 'stty size\r' })
   at.say({ type: 1, text: '\x04' })
+  // Wait for cat to exit before checking the continuous echo. Otherwise the shell's prompt may split 0,1,… .
+  await until(() => /stty size[\s\S]*[$#%] ?$/.test(at.page.text))
   let typed = ''
   for (let i = 0; i < 120; i++) { const text = `${i},`; typed += text; at.say({ type: 1, text }); if (i === 40 || i === 80) at.cut(60); if (i % 10 === 0) await new Promise(resolve => setTimeout(resolve, 12)) }
   await until(() => at.state() === 'open' && at.page.text.replace(/[\s\r\n]/g, '').includes(typed.slice(0, -1)), () => `${at.state()} ${at.page.text.slice(-600)}`)
