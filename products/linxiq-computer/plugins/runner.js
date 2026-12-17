@@ -951,8 +951,8 @@ export function createPluginRunner({
     throw error
   }
 
-  async function resourceRequest(current, method, params, options) {
-    const result = await request(current, method, params, method === 'plugins/resources' ? resourceTimeoutMs : requestTimeoutMs, options)
+  async function resourceRequest(current, method, params, options, timeoutMs = requestTimeoutMs) {
+    const result = await request(current, method, params, timeoutMs, options)
     return shaped(current, object(result), result, 'Invalid plugin resource response')
   }
 
@@ -1061,7 +1061,7 @@ export function createPluginRunner({
       if (!usesResources) throw fail('PLUGIN_RESOURCE_UNAVAILABLE', 'Plugin does not declare resource management')
       if (typeof wake !== 'boolean') throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid plugin wake request')
       if (signal?.aborted) throw cancelled()
-      return resourceRequest(await awaitSignal(startSession(), signal), 'plugins/resources', wake ? { wake:true } : {}, { signal })
+      return resourceRequest(await awaitSignal(startSession(), signal), 'plugins/resources', wake ? { wake:true } : {}, { signal }, resourceTimeoutMs)
     },
     async settingsGet(context = {}, { signal } = {}) {
       if (manifest.manifestVersion !== 2 || manifest.settings !== true) {
@@ -1069,7 +1069,7 @@ export function createPluginRunner({
       }
       if (!object(context)) throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid plugin settings context')
       if (signal?.aborted) throw cancelled()
-      return resourceRequest(await awaitSignal(startSession(), signal), 'plugins/settings.get', { context }, { signal })
+      return resourceRequest(await awaitSignal(startSession(), signal), 'plugins/settings.get', { context }, { signal }, resourceTimeoutMs)
     },
     async settingsSet(change = {}, context = {}, { signal } = {}) {
       if (manifest.manifestVersion !== 2 || manifest.settings !== true) {
@@ -1077,7 +1077,7 @@ export function createPluginRunner({
       }
       if (!object(change) || !object(context)) throw fail('PLUGIN_INVALID_ARGUMENTS', 'Invalid plugin settings update')
       if (signal?.aborted) throw cancelled()
-      return resourceRequest(await awaitSignal(startSession(), signal), 'plugins/settings.set', { change, context }, { signal })
+      return resourceRequest(await awaitSignal(startSession(), signal), 'plugins/settings.set', { change, context }, { signal }, resourceTimeoutMs)
     },
     async bind(resources) {
       if (!usesResources) throw fail('PLUGIN_RESOURCE_UNAVAILABLE', 'Plugin does not declare resource management')

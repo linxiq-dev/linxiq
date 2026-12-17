@@ -5,6 +5,7 @@ use egui::{Align, ComboBox, Layout, RichText, Ui};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 type Action = (&'static str, Value);
 
@@ -46,6 +47,7 @@ struct OpenSettings {
     plugin: String,
     version: String,
     drafts: BTreeMap<String, String>,
+    poll_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -94,6 +96,14 @@ impl Plugins {
             if done["ok"] == true && matches!(text(done, "action"), "settingsGet" | "settingsSet") {
                 if let Some(open) = &mut self.open_settings {
                     open.drafts.clear();
+                }
+            }
+            if matches!(text(done, "action"), "settingsGet" | "settingsPoll" | "settingsSet") {
+                if let Some(open) = &mut self.open_settings {
+                    open.poll_at = (done["ok"] == true
+                        && text(done, "id") == open.plugin
+                        && message["settings"][&open.plugin]["refreshPending"] == true)
+                        .then(|| Instant::now() + Duration::from_secs(1));
                 }
             }
         }
@@ -241,6 +251,19 @@ impl Plugins {
             .inner;
         if let Some(cmd) = requested {
             self.dispatch(cmd);
+        }
+        if !self.busy() && self.confirm.is_none() {
+            if let Some(open) = &mut self.open_settings {
+                if let Some(poll_at) = open.poll_at {
+                    if let Some(remaining) = poll_at.checked_duration_since(Instant::now()) {
+                        ui.ctx().request_repaint_after(remaining);
+                    } else {
+                        open.poll_at = None;
+                        let poll = ("settingsPoll", json!({"id": open.plugin}));
+                        self.send(poll);
+                    }
+                }
+            }
         }
         self.confirmation(ui);
     }
@@ -530,6 +553,7 @@ impl Plugins {
                                         plugin: id.to_owned(),
                                         version: text(item, "version").to_owned(),
                                         drafts: BTreeMap::new(),
+                                        poll_at: None,
                                     });
                                     action = Some(("settingsGet", json!({"id": id})));
                                 }
@@ -1028,6 +1052,7 @@ impl Plugins {
                     plugin: "connector".into(),
                     version: "1.6.0".into(),
                     drafts: BTreeMap::new(),
+                    poll_at: None,
                 });
             }
             _ => {}
@@ -1038,6 +1063,28 @@ impl Plugins {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_settings_poll_preserves_drafts_and_stops_after_detection() {
+        let mut plugins = Plugins::default();
+        plugins.preview("settings");
+        let mut state = plugins.state.clone();
+        state["settings"]["connector"]["refreshPending"] = json!(true);
+        state["completed"] = json!({"seq": 1, "id": "connector", "action": "settingsGet", "ok": true});
+        plugins.pending = Some(1);
+        plugins.line(state.clone());
+        let open = plugins.open_settings.as_mut().unwrap();
+        assert!(open.poll_at.is_some());
+        open.drafts.insert("draft".into(), "unsaved text".into());
+
+        state["settings"]["connector"]["refreshPending"] = json!(false);
+        state["completed"] = json!({"seq": 2, "id": "connector", "action": "settingsPoll", "ok": true});
+        plugins.pending = Some(2);
+        plugins.line(state);
+        let open = plugins.open_settings.unwrap();
+        assert!(open.poll_at.is_none());
+        assert_eq!(open.drafts["draft"], "unsaved text");
+    }
 
     #[test]
     fn manager_installs_enables_and_opens_plugin_provided_settings_without_extra_modals() {
