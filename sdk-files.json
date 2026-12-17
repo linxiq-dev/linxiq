@@ -1,6 +1,6 @@
 {
   "name": "@linxiq/remote-sdk",
-  "version": "0.1.1-rc.28",
+  "version": "0.1.1-rc.29",
   "files": [
     "core/runtime/LICENSE.upstream",
     "core/runtime/README.md",
@@ -39,6 +39,7 @@
     "core/sdk/company-backup/restore.js",
     "core/sdk/company/NOTICE",
     "core/sdk/company/approvals.js",
+    "core/sdk/company/auto-hire.js",
     "core/sdk/company/canonical.js",
     "core/sdk/company/cards.js",
     "core/sdk/company/check.js",
@@ -46,6 +47,7 @@
     "core/sdk/company/company.js",
     "core/sdk/company/crypt.js",
     "core/sdk/company/ids.js",
+    "core/sdk/company/ops.js",
     "core/sdk/company/org.js",
     "core/sdk/company/people.js",
     "core/sdk/company/prompt.js",
