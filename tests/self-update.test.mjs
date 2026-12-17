@@ -2,11 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { RESTART_FOR_UPDATE, createLinuxUpdater, createMacUpdater, relaunchPlan, siteRelease } from '../products/linxiq-computer/self-update.js'
-import { createAutoUpdate } from '../products/linxiq-computer/update.js'
+import { createAutoUpdate, tidyUpdates } from '../products/linxiq-computer/update.js'
 import { testReleaseKey } from './release-test-key.mjs'
 
 const BASE = 'https://linxiq.cn:20443'
@@ -317,5 +317,39 @@ test('自动更新（Linux）：Agent 包旁边的 SHA256SUMS 要有发布签名
     const status = await createAutoUpdate({ home: dir, version: '0.10.22', server: () => BASE, platform: 'linux', fetch, updater, releaseKeys: ours.keys }).check()
     assert.equal(status.state, 'error', id); assert.match(status.error, error, id)
     assert.ok(!fetched.some(path => path.endsWith('.tar.gz')), `${id}: the package is not downloaded`)
+  }
+})
+
+test('更新完清掉旧安装包：比现在旧的删，当前的、还没装的新版和别的文件都留着', t => {
+  const dir = scratch(t), since = Date.now() - 60_000
+  const put = (name, before = true) => { const path = join(dir, name); writeFileSync(path, 'x'.repeat(10)); if (before) utimesSync(path, new Date(since - 1000), new Date(since - 1000)); return name }
+  const old = ['linxiq-setup-0.10.9.exe', 'linxiq-setup-0.10.20-245a9f55.exe', 'linxiq-setup-0.10.23-rc.9.exe', 'linxiq-0.10.23-rc.37-macos-arm64.dmg', 'linxiq-agent-0.10.22-rc.31.tar.gz',
+    'linxiq-setup-update.exe', 'linxiq-setup.exe.part', 'linxiq-0.10.23-rc.57-macos-arm64.dmg.part'].map(name => put(name))
+  const stay = ['linxiq-setup-0.10.23-rc.57.exe', 'linxiq-0.10.23-rc.57-macos-arm64.dmg', 'linxiq-agent-0.10.23-rc.58.tar.gz', 'linxiq-setup-0.10.23.exe', 'linxiq-setup-mine.exe', 'install-mac.log', 'install-mac.sh', '照片.zip'].map(name => put(name))
+  // This run's own upload and download are under way.
+  stay.push(put('linxiq-setup-0.10.23-rc.58.exe.part', false))
+  for (const name of ['mount-1RLv5s', 'mount-7fABMA', 'codex-before-rc4', 'mount-aaaaaa']) mkdirSync(join(dir, name))
+  writeFileSync(join(dir, 'mount-7fABMA', 'linxiq.app'), '')
+  for (const name of ['mount-1RLv5s', 'mount-7fABMA', 'codex-before-rc4']) utimesSync(join(dir, name), new Date(since - 1000), new Date(since - 1000))
+  const went = tidyUpdates(dir, { version: '0.10.23-rc.57', since })
+  assert.deepEqual(went, { count: old.length, bytes: old.length * 10 })
+  assert.deepEqual(readdirSync(dir).sort(), [...stay, 'mount-7fABMA', 'codex-before-rc4', 'mount-aaaaaa'].sort(), '还挂着东西的挂载点、刚建的、别人的文件夹都不动')
+  assert.deepEqual(tidyUpdates(join(dir, 'none'), { version: '0.10.23', since }), { count: 0, bytes: 0 }, '还没有更新过')
+})
+
+test('清理在启动一分钟后做一次；不自己更新的（测试用的那份）什么都不删', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  for (const [possible, left] of [[true, ['linxiq-setup-0.10.23.exe']], [false, ['linxiq-setup-0.10.22.exe', 'linxiq-setup-0.10.23.exe']]]) {
+    const home = scratch(t), dir = join(home, 'updates'), lines = []
+    mkdirSync(dir)
+    for (const name of ['linxiq-setup-0.10.22.exe', 'linxiq-setup-0.10.23.exe']) writeFileSync(join(dir, name), 'x')
+    const updater = createAutoUpdate({ home, version: '0.10.23', platform: 'win32', possible: () => possible, enabled: () => false, log: line => lines.push(line), server: () => BASE, fetch: () => assert.fail('自动更新关着') })
+    updater.start()
+    t.mock.timers.tick(59_000)
+    assert.equal(readdirSync(dir).length, 2, '刚启动时先不动')
+    t.mock.timers.tick(1_000)
+    assert.deepEqual(readdirSync(dir).sort(), left)
+    assert.equal(lines.filter(line => /removed 1 old package \(/.test(line)).length, possible ? 1 : 0)
+    updater.stop()
   }
 })

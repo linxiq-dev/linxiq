@@ -17,7 +17,7 @@
 import { RELEASE_KEYS, verifyDetached, verifyReleaseManifest } from './release-keys.js'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { createLinuxUpdater, createMacUpdater, siteRelease } from './self-update.js'
 
@@ -132,6 +132,37 @@ export function newerVersion(a, b) {
   return next.length > current.length
 }
 
+/** The packages these updates keep in <home>/updates, by the version in their names: Windows, the Mac, the Agent package. */
+const PACKAGE = /^linxiq-(?:setup-(.+)\.exe|(.+)-macos-arm64\.dmg|agent-(.+)\.tar\.gz)$/i
+/** What an update leaves there without a version: an uploaded installer, a download or upload cut short. */
+const LEFTOVER = /^linxiq-(?:setup-update\.exe|.+\.part)$/i
+
+/**
+ * Removes what earlier updates left in <home>/updates: the packages older than the linxiq running now, and uploads,
+ * partial downloads and empty DMG mount points from before it started (`since`). This version's package and a newer one
+ * stay, and so does every file not named like these. Returns { count, bytes } of what went.
+ */
+export function tidyUpdates(dir, { version, since }) {
+  let names = [], count = 0, bytes = 0
+  try { names = readdirSync(dir) } catch { /* no update yet */ }
+  for (const name of names) {
+    const path = join(dir, name), packaged = PACKAGE.exec(name)
+    try {
+      const info = statSync(path), before = info.mtimeMs < since
+      if (info.isDirectory()) {
+        // rmdir, not a recursive delete: one that is still mounted, or holds anything, stays.
+        if (before && /^mount-\w{6}$/.test(name)) rmdirSync(path)
+        continue
+      }
+      const old = packaged && newerVersion(version, packaged[1] ?? packaged[2] ?? packaged[3])
+      if (!old && !(before && LEFTOVER.test(name))) continue
+      rmSync(path)
+      count++; bytes += info.size
+    } catch { /* in use, or not ours to delete: the next start tries again */ }
+  }
+  return { count, bytes }
+}
+
 function installerUrl(base, release) {
   const local = new URL(`/api/v1/resources/${RELEASES}/${encodeURIComponent(release.version)}/${encodeURIComponent(release.installer)}`, base)
   if (release.url === undefined || release.url === local.href || release.url === local.pathname) return local
@@ -146,7 +177,7 @@ function installerUrl(base, release) {
 
 export function createAutoUpdate({ home, version, server, possible = () => true, enabled = () => true, busy = () => false, log = () => {}, platform = process.platform, run = defaultRun, releaseKeys = RELEASE_KEYS, fetch: request = globalThis.fetch,
   updater = platformUpdater(platform, join(home, 'updates')), restart = () => {} }) {
-  const dir = join(home, 'updates')
+  const dir = join(home, 'updates'), since = Date.now()
   let state = { state: 'idle' }, checking = null, ready = null, timers = [], retry
   const later = (ms, fn) => { const timer = setTimeout(fn, ms); timer.unref?.(); timers.push(timer); return timer }
   /** The update `next` is there, but somebody operates this computer: later. */
@@ -316,10 +347,17 @@ export function createAutoUpdate({ home, version, server, possible = () => true,
     return ['installing', 'restarting'].includes(state.state) ? state : check({ look, interrupt })
   }
 
+  /** Once per start, a minute in: an update that got this far went through, and the packages before it are done with. */
+  function tidy() {
+    if (!possible()) return
+    const { count, bytes } = tidyUpdates(dir, { version, since })
+    if (count) log(`auto-update: removed ${count} old package${count === 1 ? '' : 's'} (${Math.round(bytes / 1e6)} MB)`)
+  }
+
   return {
     start() {
       if (platform !== 'win32' && !updater) return
-      later(FIRST_CHECK_MS, () => void check())
+      later(FIRST_CHECK_MS, () => { tidy(); void check() })
       const every = setInterval(() => void check(), CHECK_EVERY_MS); every.unref?.(); timers.push(every)
     },
     check: () => check(),
