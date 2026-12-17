@@ -101,16 +101,18 @@ person cares about (social, shopping, banking).
 
 ## link_browser_profiles
 
-`{ device: <computer>, action: "list" | "create" | "devtools", name?, brand?: "edge" | "chrome", restart? }` — the Agent
-browsers of a computer (sign-ins of their own, a window per Agent). `create` makes one, not started; `link_browser` on
-`<computer>/Agent·<name>` starts it. The person signs in there the first time (`handoff`) and is the only one who removes
-one (linxiq there, 设置 → 浏览器管理).
+`{ device: <computer>, action: "list" | "create" | "devtools" | "stop" | "switch_ip" | "keepalive", name?, brand?: "edge" | "chrome" | "fingerprint", display?: "visible" | "headless", network?, keepalive?, idleCloseMinutes?, nodeId?, sameCountry?, restart? }` — the Agent
+browsers of a computer (sign-ins of their own, a window per Agent). Daily Agent browsers default to `edge`/`chrome`; pass `brand: "fingerprint"` for the pinned C++ `fingerprint-chromium` kernel (deterministic 32-bit seed, distinct Canvas/WebGL/Audio/Timezone/Lang, low-RAM flags, optional `display: "headless"`). `create` makes one, not started; `link_browser` on `<computer>/Agent·<name>` starts it. Pass `network: { mode: "pool", country?, bucket?, nodeId?, preferResidential?, preferIpv4? }` to bind an isolated exit IP from the account proxy pool (`link_proxies`), and `keepalive: { enabled: true, url?, minIntervalSec?, maxIntervalSec? }` for independent randomized periodic refreshes (e.g. preventing cloud-agent auto-sleep). `stop` gracefully closes a running profile to 0 RAM while keeping cookies and fingerprint seed on disk; `switch_ip` hot-swaps a pool-backed profile's exit IP without restarting the browser or disconnecting the extension; `keepalive` updates refresh settings on an existing profile. The person signs in there the first time (`handoff`) and is the only one who removes one (linxiq there, 设置 → 浏览器管理).
 
 `devtools` (`name`) gives the Agent browser's DevTools address for your own Playwright, on the computer you run on only
 (a loopback address): `const browser = await chromium.connectOverCDP(url)`, then `browser.contexts()[0]`. It starts the
 browser with a debugging port; one running without it starts again only with `restart: true` (its windows close and
 open again). End your script without `browser.close()` (that quits the browser). Playwright is fast but sites that
 watch for bots see it: use it on internal tools and sites that do not watch, `link_browser` on the rest.
+
+## link_proxies
+
+`{ device: <computer>, action: "status" | "sources" | "nodes" | "sync" | "lease" | "rebind" | "release", source?, bucket?, country?, onlyHealthy?, ownerId?, leaseId?, nodeId?, sameCountry?, preferResidential?, preferIpv4?, excludeIps? }` — the account-wide proxy pool (stored encrypted in AccountVault) and each computer's on-demand single-process Mihomo multi-port gateway (0 RAM when 0 leases remain; `ipv6: false`, `MATCH,REJECT`). Raw subscription URLs and proxy credentials are never shown to Agents. `status` reports the local gateway and active leases; `sources` and `nodes` list sanitized pools and nodes (country, timezone, residential/datacenter risk, IPv6 drift, exit IP, latency); `sync` refreshes sources; `lease` allocates an unauthenticated loopback mixed port (`http://127.0.0.1:<port>` & `socks5://127.0.0.1:<port>`) for a browser, plugin, or script; `rebind` hot-swaps an active lease's upstream exit IP without restarting its consumer; `release` frees a lease.
 
 ## link_conventions
 

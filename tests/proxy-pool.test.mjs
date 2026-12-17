@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import {
   ProxyPool,
   VAULT_ITEM,
@@ -15,7 +16,7 @@ import {
   parseProxyUriToClash,
   parseSubscriptionText,
 } from '../products/linxiq-computer/proxy-pool.js'
-import { MihomoGateway } from '../products/linxiq-computer/mihomo-gateway.js'
+import { MihomoGateway, ensureMihomoBinary, MIHOMO_VERSION } from '../products/linxiq-computer/mihomo-gateway.js'
 
 function fakeVault() {
   const store = new Map()
@@ -187,4 +188,46 @@ test('MihomoGateway leases distinct loopback ports, hot-swaps upstream without r
     assert.equal(gw.status().running, false)
     assert.equal(killedCount, 1)
   } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('ensureMihomoBinary downloads & extracts pinned release for .gz and .zip targets', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'mihomo-dl-test-'))
+  const prevEnv = process.env.LINXIQ_MIHOMO_BIN
+  delete process.env.LINXIQ_MIHOMO_BIN
+  try {
+    // 1. Unix .gz target (darwin-arm64)
+    const unixHome = join(home, 'unix')
+    const fakePayload = Buffer.from(Array.from({ length: 512 }, (_, i) => (i * 37 + 13) & 0xff))
+    let seenUrl = ''
+    const unixBin = await ensureMihomoBinary(unixHome, {
+      platform: 'darwin',
+      arch: 'arm64',
+      download: async (url, out) => {
+        seenUrl = url
+        writeFileSync(out, gzipSync(fakePayload))
+      },
+    })
+    assert.ok(seenUrl.includes(`mihomo-darwin-arm64-${MIHOMO_VERSION}.gz`))
+    assert.deepEqual(readFileSync(unixBin), fakePayload)
+
+    // 2. Windows .zip target (win32-x64)
+    const winHome = join(home, 'win')
+    let seenWinUrl = ''
+    const winBin = await ensureMihomoBinary(winHome, {
+      platform: 'win32',
+      arch: 'x64',
+      download: async (url, out) => {
+        seenWinUrl = url
+        writeFileSync(out, Buffer.alloc(256, 0x50))
+      },
+      extractZip: async (_archive, destDir) => {
+        writeFileSync(join(destDir, 'mihomo-windows-amd64.exe'), 'FAKE-PE')
+      },
+    })
+    assert.ok(seenWinUrl.includes(`mihomo-windows-amd64-${MIHOMO_VERSION}.zip`))
+    assert.equal(readFileSync(winBin, 'utf8'), 'FAKE-PE')
+  } finally {
+    if (prevEnv !== undefined) process.env.LINXIQ_MIHOMO_BIN = prevEnv
+    rmSync(home, { recursive: true, force: true })
+  }
 })

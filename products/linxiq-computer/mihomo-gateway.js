@@ -11,15 +11,29 @@
  */
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { gunzipSync } from 'node:zlib'
 import { desktopSession } from '../../core/sdk/desktop/spawn.js'
 import { instantiateStickyProxy, localeForCountry, parseProxyUriToClash } from './proxy-pool.js'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const isWin = () => process.platform === 'win32'
+
+export const MIHOMO_VERSION = 'v1.19.34'
+export const MIHOMO_MANIFEST = Object.freeze({
+  version: MIHOMO_VERSION,
+  assets: {
+    'win32-x64': { archive: 'zip', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-windows-amd64-${MIHOMO_VERSION}.zip` },
+    'win32-arm64': { archive: 'zip', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-windows-arm64-${MIHOMO_VERSION}.zip` },
+    'darwin-arm64': { archive: 'gz', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-darwin-arm64-${MIHOMO_VERSION}.gz` },
+    'darwin-x64': { archive: 'gz', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-darwin-amd64-${MIHOMO_VERSION}.gz` },
+    'linux-x64': { archive: 'gz', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-${MIHOMO_VERSION}.gz` },
+    'linux-arm64': { archive: 'gz', url: `https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-arm64-${MIHOMO_VERSION}.gz` },
+  },
+})
 
 export function findMihomoBinary(home) {
   const binName = isWin() ? 'mihomo.exe' : 'mihomo'
@@ -31,6 +45,80 @@ export function findMihomoBinary(home) {
     ...(isWin() ? ['C:\\ProgramData\\linxiq\\bin\\mihomo.exe'] : ['/usr/local/bin/mihomo', '/usr/bin/mihomo']),
   ].filter(Boolean)
   return candidates.find(file => existsSync(file)) ?? null
+}
+
+function runBin(file, args, timeout = 120_000) {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { timeout, windowsHide: true, maxBuffer: 8 << 20 }, (error, stdout, stderr) => {
+      if (error) reject(new Error(String(stderr || stdout || error.message).trim()))
+      else resolve(String(stdout ?? ''))
+    })
+  })
+}
+
+const inflightMihomoDownloads = new Map()
+
+/** Locate mihomo locally, or download the pinned release into `<home>/bin` on demand. */
+export async function ensureMihomoBinary(home, {
+  log = () => {},
+  platform = process.platform,
+  arch = process.arch,
+  download,
+  extractZip,
+} = {}) {
+  const existing = findMihomoBinary(home)
+  if (existing) return existing
+  const targetKey = `${platform}-${arch}`
+  const asset = MIHOMO_MANIFEST.assets[targetKey]
+  if (!asset) {
+    throw Object.assign(new Error(`当前平台 (${targetKey}) 暂无预置 Mihomo 内核，请设置 LINXIQ_MIHOMO_BIN`), { code: 'MIHOMO_NOT_FOUND' })
+  }
+  const destDir = join(home, 'bin')
+  const binName = platform === 'win32' ? 'mihomo.exe' : 'mihomo'
+  const destPath = join(destDir, binName)
+  if (inflightMihomoDownloads.has(destPath)) return inflightMihomoDownloads.get(destPath)
+
+  const job = (async () => {
+    mkdirSync(destDir, { recursive: true })
+    const tmpDir = join(destDir, `.mihomo-dl-${process.pid}-${Date.now()}`)
+    mkdirSync(tmpDir, { recursive: true })
+    const archivePath = join(tmpDir, `mihomo.${asset.archive}`)
+    try {
+      log(`mihomo-gateway: downloading pinned mihomo ${MIHOMO_VERSION} (${targetKey})...`)
+      if (download) {
+        await download(asset.url, archivePath)
+      } else {
+        const curl = platform === 'win32' ? 'curl.exe' : 'curl'
+        await runBin(curl, ['-L', '--fail', '--retry', '3', '-o', archivePath, asset.url], 180_000)
+      }
+      if (!existsSync(archivePath) || statSync(archivePath).size < 100) {
+        throw new Error('下载 Mihomo 压缩包失败或文件不完整')
+      }
+      const staged = `${destPath}.${process.pid}.tmp`
+      if (asset.archive === 'gz') {
+        writeFileSync(staged, gunzipSync(readFileSync(archivePath)))
+        try { chmodSync(staged, 0o755) } catch {}
+        renameSync(staged, destPath)
+      } else {
+        if (extractZip) {
+          await extractZip(archivePath, tmpDir)
+        } else {
+          const tar = platform === 'win32' ? 'tar.exe' : 'tar'
+          await runBin(tar, ['-xf', archivePath, '-C', tmpDir], 60_000)
+        }
+        const extracted = readdirSync(tmpDir).find(name => /^mihomo.*\.exe$/i.test(name))
+        if (!extracted) throw new Error('Mihomo 压缩包解压后未找到可执行文件')
+        renameSync(join(tmpDir, extracted), destPath)
+      }
+      log(`mihomo-gateway: mihomo ${MIHOMO_VERSION} ready at ${destPath}`)
+      return destPath
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+      inflightMihomoDownloads.delete(destPath)
+    }
+  })()
+  inflightMihomoDownloads.set(destPath, job)
+  return job
 }
 
 /** Find an unused loopback TCP port starting from `startPort` (or OS ephemeral when omitted). */
@@ -104,11 +192,11 @@ export async function probeProxyPort(port, { call = execFile } = {}) {
 
 export class MihomoGateway {
   /**
-   * @param {{ home: string, pool: import('./proxy-pool.js').ProxyPool, binary?: () => string | null,
+   * @param {{ home: string, pool: import('./proxy-pool.js').ProxyPool, binary?: () => string | null | Promise<string | null>,
    *   probe?: (port: number) => Promise<object>, spawnProc?: typeof spawn, fetchApi?: typeof fetch,
    *   log?: (line: string) => void }} options
    */
-  constructor({ home, pool, binary = () => findMihomoBinary(home), probe = probeProxyPort, spawnProc = spawn, fetchApi = fetch, log = () => {} }) {
+  constructor({ home, pool, binary = () => ensureMihomoBinary(home, { log }), probe = probeProxyPort, spawnProc = spawn, fetchApi = fetch, log = () => {} }) {
     Object.assign(this, { home, pool, binary, probe, spawnProc, fetchApi, log })
     this.workDir = join(home, 'mihomo-gateway')
     this.configFile = join(this.workDir, 'gateway.json')
@@ -257,7 +345,7 @@ export class MihomoGateway {
       await this.stop()
     }
 
-    const bin = this.binary()
+    const bin = await this.binary()
     if (!bin) throw Object.assign(new Error('未找到 Mihomo 代理内核（可设置 LINXIQ_MIHOMO_BIN 或将其放入 linxiq/bin/mihomo）'), { code: 'MIHOMO_NOT_FOUND' })
     this.proc = this.spawnProc(bin, ['-d', this.workDir, '-f', this.configFile], { stdio: 'ignore', windowsHide: true })
     this.proc.on('exit', () => { this.proc = null })
