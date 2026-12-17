@@ -31,6 +31,7 @@ export function createTerminalWindow({ pages, file, link, log = () => {}, now = 
   const tabs = new Map()
   /** Connections heard already: what comes over one is for the tabs on it. */
   const heard = new WeakSet()
+  let early = []
   let count = 0, deaf = false, focus = false
 
   const tell = message => pages.send(ID, message)
@@ -51,7 +52,10 @@ export function createTerminalWindow({ pages, file, link, log = () => {}, now = 
       heard.add(remote.client)
       remote.client.onEvent(({ event, data }) => {
         if (event !== 'link.terminal') return
-        for (const own of tabs.values()) if (own.id === data?.id && own.remote?.client === remote.client) shown(own, data)
+        const own = [...tabs.values()].find(tab => tab.id === data?.id && tab.remote?.client === remote.client)
+        if (own) return shown(own, data)
+        // What a shell shows first may be here before the answer that says which terminal it is.
+        if ([...tabs.values()].some(tab => tab.state === 'opening') && early.length < 200) early.push(data)
       })
       remote.client.onClose(() => { for (const own of tabs.values()) if (own.remote?.client === remote.client) away(own) })
     }
@@ -63,6 +67,8 @@ export function createTerminalWindow({ pages, file, link, log = () => {}, now = 
     if (data !== undefined) {
       const bytes = Buffer.from(data, 'base64')
       if (at + bytes.length <= tab.at) return
+      // Something before it did not come: from there again.
+      if (at > tab.at) return void fetch(tab)
       const fresh = at < tab.at ? bytes.subarray(tab.at - at) : bytes
       tab.at = at + bytes.length
       tell({ out: tab.tab, at: tab.at, data: fresh === bytes ? data : fresh.toString('base64') })
@@ -70,6 +76,16 @@ export function createTerminalWindow({ pages, file, link, log = () => {}, now = 
     if (over) set(tab, 'over', over.ended ? '那台电脑结束了这个终端' : over.exit ? `已退出（${over.exit}）` : '已退出')
   }
 
+  /** Once for a gap: what is on its way meanwhile comes again with it. */
+  async function fetch(tab) {
+    if (tab.fetching || tab.state !== 'open') return
+    tab.fetching = true
+    try {
+      const back = await ask(tab, 'attach', { from: tab.at })
+      if (back.missed) { tab.at = back.from; tell({ clear: tab.tab, missed: back.missed }); redraw(tab) }
+      tab.acked = back.from
+    } catch (error) { log(`terminal: ${error?.code ?? ''} ${error?.message}`) } finally { tab.fetching = false }
+  }
   async function open(tab) {
     set(tab, 'opening')
     try {
@@ -78,6 +94,9 @@ export function createTerminalWindow({ pages, file, link, log = () => {}, now = 
       if (!tabs.has(tab.tab)) { void tab.remote.client.rpc('link.terminal', { op: 'close', id: made.id, key: made.key }, undefined, { timeoutMs: 5000 }).catch(() => {}); return }
       Object.assign(tab, { id: made.id, key: made.key, at: 0, acked: 0, n: 0, typed: 0, sent: [], size: `${tab.cols}x${tab.rows}` })
       set(tab, 'open')
+      const first = early.filter(data => data.id === tab.id)
+      early = early.filter(data => data.id !== tab.id)
+      for (const data of first) shown(tab, data)
       if (tab.size !== `${tab.cols}x${tab.rows}`) sized(tab)
       flush(tab)
     } catch (error) { if (tabs.has(tab.tab)) set(tab, 'failed', words(error, tab.name)) }

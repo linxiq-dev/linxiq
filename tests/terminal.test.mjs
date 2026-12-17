@@ -121,13 +121,13 @@ test('who may: a connection from outside the account only with commands granted;
 })
 
 /** The window, its page played by the test, and the computer it reaches: real shells over links that can be cut. */
-function bench({ open } = {}) {
+function bench({ open, lose = () => false } = {}) {
   const terminals = createTerminals({ shell: plainShell }), links = new Map(), said = [], lines = []
   let serial = 0, spec, shown = false, off = false
   const link = { find: async id => ({ deviceId: id, name: 'SERVER-1', online: true }), async connect(id) {
     if (off) throw Object.assign(new Error('closed'), { code: 'TRANSPORT_CLOSED' })
     if (links.has(id)) return links.get(id)
-    const events = [], closes = [], to = { deviceId: 'mac', connectionId: `c${++serial}`, send: async data => { for (const hear of events) hear({ event: 'link.terminal', data }) } }
+    const events = [], closes = [], to = { deviceId: 'mac', connectionId: `c${++serial}`, send: async data => { if (!lose(data)) for (const hear of events) hear({ event: 'link.terminal', data }) } }
     const client = { onEvent: hear => events.push(hear), onClose: hear => closes.push(hear), getStats: () => ({ mode: 'P2P' }), rpc: async (method, { op, ...rest }) => {
       assert.equal(method, 'link.terminal')
       await new Promise(resolve => setTimeout(resolve, Math.random() * 8))
@@ -199,6 +199,19 @@ test('the window: it asks before a running program ends, and says what is wrong 
   const odd = bench({ open: () => { throw Object.assign(new Error('boom at 0x1'), { code: 'WEIRD' }) } })
   await odd.window.open('srv'); await until(() => odd.state() === 'failed')
   assert.equal(odd.page.tabs[0].text, '没能连上 SERVER-1，再试一次'); assert.match(odd.lines.join('\n'), /boom/)
+})
+
+test('the window: what the shell says first is shown, also when it is here before the answer; a piece that is lost is fetched', posix, async () => {
+  const at = bench()
+  await at.window.open('srv')
+  await until(() => /[$#%] ?$/.test(at.page.text.replace(/\x1b\[[?0-9;]*[a-z]/gi, '')), () => JSON.stringify(at.page.text))
+  let lost = 0
+  const leaky = bench({ lose: data => data.data !== undefined && Buffer.from(data.data, 'base64').includes('needle') && ++lost === 1 })
+  await leaky.window.open('srv'); await until(() => leaky.state() === 'open')
+  leaky.say({ type: 1, text: "echo nee''dle\r" }); await until(() => lost === 1)
+  leaky.say({ type: 1, text: 'echo after\r' })
+  await until(() => /needle\r\n[^]*\nafter\r\n/.test(leaky.page.text), () => JSON.stringify(leaky.page.text))
+  assert.equal(leaky.page.text.match(/\nneedle\r\n/g).length, 1)
 })
 
 test('the window closes at once when nothing runs in it, and asks when something does; pressed anyway, it goes', posix, async () => {
