@@ -53,10 +53,11 @@ export class BrowserHub {
    *   screen journal event (takeover, handback …) for this computer's journal; computer: who this computer is, told to
    *   each browser that connects (its popup shows it); onConnect: a browser connected ({ id, brand, profile, version }).
    */
-  constructor({ file, log = () => {}, onChange = () => {}, onEvent = () => {}, onConnect = () => {}, computer = () => null, onProxyAuth, onForeground }) {
+  constructor({ file, log = () => {}, onChange = () => {}, onEvent = () => {}, onConnect = () => {}, computer = () => null, onProxyAuth, onForeground, onWindowBounds }) {
     this.onConnect = onConnect
     this.onProxyAuth = onProxyAuth
     this.onForeground = onForeground
+    this.onWindowBounds = onWindowBounds
     this.file = file
     this.computer = computer
     this.log = log
@@ -160,6 +161,12 @@ export class BrowserHub {
         credentials => this.send(entry, { type: 'proxy.answer', id, credentials }),
         () => this.send(entry, { type: 'proxy.answer', id }),
       )
+      return
+    }
+    if (message?.type === 'window.bounds') {
+      if (isAgentProfile(entry.profile) && message.bounds && typeof message.bounds === 'object') {
+        try { this.onWindowBounds?.(entry.id, message.bounds) } catch { /* ignore */ }
+      }
       return
     }
     if (message?.type === 'event' && message.event && typeof message.event === 'object') { this.onEvent(entry.id, message.event); return }

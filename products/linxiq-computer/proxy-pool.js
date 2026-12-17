@@ -7,6 +7,7 @@
  * (id, name, bucket, country, city, timezone, lang, ipRisk, status, exitIp) and local loopback leases via
  * mihomo-gateway.js.
  */
+import { execFile } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -497,6 +498,163 @@ export function checkSourceInput(input = {}) {
   return { name, bucket, kind, url, content, frontProxy, enabled: input.enabled !== false }
 }
 
+function normalizeProxyUrl(raw) {
+  const s = String(raw ?? '').trim()
+  if (!s) return ''
+  if (/^(?:https?|socks5h?|socks4a?):\/\//i.test(s)) return s
+  return `http://${s}`
+}
+
+function hostMatchesNoProxy(hostname, noProxy) {
+  if (!noProxy || !hostname) return false
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  for (const part of String(noProxy).split(',')) {
+    const rule = part.trim().toLowerCase()
+    if (!rule) continue
+    if (rule === '*') return true
+    const clean = rule.replace(/^\./, '')
+    if (host === clean || host.endsWith(`.${clean}`)) return true
+  }
+  return false
+}
+
+function isLoopbackHost(hostname) {
+  const h = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/g, '')
+  return h === 'localhost' || h === '::1' || h === '127.0.0.1' || h.startsWith('127.')
+}
+
+function resolveEnvProxy(targetUrl, env = process.env) {
+  let u
+  try { u = new URL(targetUrl) } catch { return '' }
+  const noProxy = env.NO_PROXY || env.no_proxy || ''
+  if (hostMatchesNoProxy(u.hostname, noProxy)) return ''
+  if (isLoopbackHost(u.hostname)) return ''
+  const raw = u.protocol === 'https:'
+    ? (env.HTTPS_PROXY || env.https_proxy || env.ALL_PROXY || env.all_proxy || '')
+    : (env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy || '')
+  return normalizeProxyUrl(raw)
+}
+
+function parseWindowsProxyServer(proxyServer, protocol = 'https:') {
+  const text = String(proxyServer ?? '').trim()
+  if (!text) return ''
+  if (!text.includes('=')) return normalizeProxyUrl(text)
+  const map = {}
+  for (const entry of text.split(';')) {
+    const idx = entry.indexOf('=')
+    if (idx <= 0) continue
+    map[entry.slice(0, idx).trim().toLowerCase()] = entry.slice(idx + 1).trim()
+  }
+  const want = protocol === 'https:' ? ['https', 'http', 'socks'] : ['http', 'https', 'socks']
+  for (const key of want) {
+    if (!map[key]) continue
+    return key === 'socks' && !/^[a-z0-9+.-]+:\/\//i.test(map[key]) ? `socks5h://${map[key]}` : normalizeProxyUrl(map[key])
+  }
+  return ''
+}
+
+function readWindowsSystemProxy(targetUrl, { exec = execFile } = {}) {
+  let u
+  try { u = new URL(targetUrl) } catch { return Promise.resolve('') }
+  if (isLoopbackHost(u.hostname)) return Promise.resolve('')
+  return new Promise(resolve => {
+    const cmd = "$p = Get-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -ErrorAction SilentlyContinue; "
+      + "if ($p -and $p.ProxyEnable -eq 1 -and $p.ProxyServer) { Write-Output $p.ProxyServer }"
+    exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { timeout: 5000, windowsHide: true }, (err, stdout) => {
+      if (err) { resolve(''); return }
+      resolve(parseWindowsProxyServer(String(stdout ?? '').trim(), u.protocol))
+    })
+  })
+}
+
+function extractHttpErrorDetail(bodyText) {
+  const trimmed = String(bodyText ?? '').trim()
+  if (!trimmed) return ''
+  try {
+    const json = JSON.parse(trimmed)
+    const msg = json?.error || json?.message || json?.msg || json?.detail
+    if (typeof msg === 'string' && msg.trim()) return msg.trim().slice(0, 140)
+  } catch { /* plain text */ }
+  const firstLine = trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+  return firstLine ? firstLine.slice(0, 120) : ''
+}
+
+function curlFetchText(url, { proxyUrl = '', timeoutMs = 15_000, platform = process.platform, exec = execFile } = {}) {
+  const bin = platform === 'win32' ? 'curl.exe' : 'curl'
+  const sec = Math.max(3, Math.ceil(timeoutMs / 1000))
+  const marker = '__LINXIQ_HTTP_STATUS__:'
+  const args = [
+    '-sS', '-L',
+    '--connect-timeout', String(Math.min(10, sec)),
+    '--max-time', String(sec),
+    '-A', 'clash-verge/v1.7.7',
+    ...(proxyUrl ? ['--noproxy', '', '--proxy', proxyUrl] : ['--noproxy', '*']),
+    '-w', `\n${marker}%{http_code}`,
+    url,
+  ]
+  return new Promise((resolve, reject) => {
+    exec(bin, args, { timeout: timeoutMs + 3000, maxBuffer: 16 << 20, windowsHide: true }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error(String(stderr || error.message || '订阅拉取失败').trim().slice(0, 200)))
+        return
+      }
+      const out = String(stdout ?? '')
+      const idx = out.lastIndexOf(`\n${marker}`)
+      if (idx === -1) { resolve(out); return }
+      const body = out.slice(0, idx)
+      const status = Number.parseInt(out.slice(idx + marker.length + 1).trim(), 10)
+      if (!Number.isFinite(status) || status < 200 || status >= 300) {
+        const detail = extractHttpErrorDetail(body)
+        reject(Object.assign(new Error(`HTTP ${status || 0}${detail ? ` (${detail})` : ''}`), { status }))
+        return
+      }
+      resolve(body)
+    })
+  })
+}
+
+/**
+ * Fetch subscription content while honoring source `frontProxy`, environment `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`,
+ * and Windows WinINET system proxy (Node's built-in undici `fetch` ignores proxy env/system settings).
+ */
+export async function fetchSubscriptionText(url, {
+  frontProxy = '',
+  timeoutMs = 15_000,
+  env = process.env,
+  platform = process.platform,
+  fetchFn = fetch,
+  exec = execFile,
+  readWinProxy = readWindowsSystemProxy,
+} = {}) {
+  const explicitProxy = normalizeProxyUrl(frontProxy)
+  const envProxy = explicitProxy ? '' : resolveEnvProxy(url, env)
+  const preferredProxy = explicitProxy || envProxy
+
+  if (preferredProxy) {
+    return curlFetchText(url, { proxyUrl: preferredProxy, timeoutMs, platform, exec })
+  }
+
+  let directError = null
+  try {
+    const response = await fetchFn(url, { signal: AbortSignal.timeout(timeoutMs), headers: { 'User-Agent': 'clash-verge/v1.7.7' } })
+    const body = await response.text()
+    if (response.ok) return body
+    const detail = extractHttpErrorDetail(body)
+    directError = Object.assign(new Error(`HTTP ${response.status}${detail ? ` (${detail})` : ''}`), { status: response.status })
+  } catch (err) {
+    directError = err
+  }
+
+  // Fallback: on Windows (or if direct fetch got 403/network error), try system proxy via curl when configured.
+  if (platform === 'win32') {
+    const sysProxy = await readWinProxy(url, { exec }).catch(() => '')
+    if (sysProxy) {
+      return curlFetchText(url, { proxyUrl: sysProxy, timeoutMs, platform, exec })
+    }
+  }
+  throw directError
+}
+
 export class ProxyPool {
   /**
    * @param {{ home: string, vault?: () => import('./vault.js').AccountVault | undefined, device?: () => string,
@@ -505,11 +663,7 @@ export class ProxyPool {
   constructor({ home, vault = () => undefined, device = () => '', fetchText, now = Date.now, log = () => {} }) {
     Object.assign(this, { home, vault, device, now, log })
     this.localFile = join(home, 'proxy-pool.json')
-    this.fetchText = fetchText ?? (async url => {
-      const response = await fetch(url, { signal: AbortSignal.timeout(15_000), headers: { 'User-Agent': 'clash-verge/v1.7.7' } })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      return response.text()
-    })
+    this.fetchText = fetchText ?? ((url, opts = {}) => fetchSubscriptionText(url, opts))
   }
 
   async vaultOpen() {
@@ -643,7 +797,7 @@ export class ProxyPool {
           if (!clash) throw new Error('无法解析家宽动态代理模板')
           parsedNodes = [{ clash: { ...clash, name: src.name }, rawUrl: src.url, dynamicSession: true }]
         } else {
-          const rawText = src.content || (src.url ? await this.fetchText(src.url) : '')
+          const rawText = src.content || (src.url ? await this.fetchText(src.url, { frontProxy: src.frontProxy }) : '')
           parsedNodes = parseSubscriptionText(rawText).map(clash => ({ clash, rawUrl: '', dynamicSession: false }))
         }
 

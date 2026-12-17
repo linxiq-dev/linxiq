@@ -9,7 +9,8 @@ import { isAgentBrowser, RpcError } from './link.js'
 import { cookies } from './cookies.js'
 import { screens, screenMethods, peerClosed, TARGET } from './screen.js'
 import * as hud from './hud.js'
-import { claim, openTab, operatorOf, sessionTab } from './tabs.js'
+import { claim, loaded, openTab, operatorOf, sessionTab, ungroupAllOurGroups } from './tabs.js'
+import { runKeepalive } from './keepalive.js'
 import { protectedPage, ruleOf } from './protected.js'
 import { answerPerson, handoffFor, hasPendingHandoff } from './handoff.js'
 import { sensitiveTab } from './vault-fill.js'
@@ -130,6 +131,70 @@ export function device(identity, peerName = deviceId => String(deviceId ?? '').s
       'link.events': params => screens.events({ after: params?.after, boot: params?.boot, waitMs: params?.waitMs }),
       'deviceTools/capabilities': () => ({ platform: 'browser', appVersion: VERSION, product: 'linxiq-browser', browser: true, computer: false, shell: false, files: false }),
       'link.status': () => ({ version: VERSION, name: identity().name, browser: family() }),
+      /** Gentle keepalive inside an Agent browser only (never touches personal Chrome/Edge). */
+      'link.keepalive': params => runKeepalive(params ?? {}, {
+        isAgentBrowser,
+        hasPendingHandoff,
+        hasHumanTakeover: () => [...screens.screens.values()].some(state => state.holder === 'human'),
+        hasAgentActivity: async () => {
+          for (const state of screens.screens.values()) if (state.agent?.running) return true
+          const operated = await hud.list().catch(() => [])
+          return operated.some(item => item.running === true)
+        },
+        isRecording: async () => Boolean(await recordingForRestart(recording => Boolean(recording)).catch(() => false)),
+        loaded,
+      }),
+      /** Current normal window bounds of an Agent browser (optionally updates bounds when `bounds` is passed). */
+      'link.window-bounds': async params => {
+        if (!isAgentBrowser()) throw new RpcError('FORBIDDEN', '只有 Agent 浏览器支持窗口位置查询')
+        const wins = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [])
+        let primary = wins.find(w => w.focused) ?? wins[0]
+        if (!primary) return { bounds: null }
+        if (params?.bounds && typeof params.bounds === 'object') {
+          const b = params.bounds
+          const update = {}
+          if (b.state === 'maximized' || b.state === 'minimized' || b.state === 'fullscreen') {
+            update.state = b.state
+          } else {
+            update.state = 'normal'
+            if (Number.isFinite(b.left)) update.left = Math.round(b.left)
+            if (Number.isFinite(b.top)) update.top = Math.round(b.top)
+            if (Number.isFinite(b.width) && b.width >= 200) update.width = Math.round(b.width)
+            if (Number.isFinite(b.height) && b.height >= 150) update.height = Math.round(b.height)
+          }
+          primary = await chrome.windows.update(primary.id, update).catch(() => primary)
+        }
+        return {
+          bounds: {
+            left: primary.left,
+            top: primary.top,
+            width: primary.width,
+            height: primary.height,
+            state: primary.state,
+          },
+        }
+      },
+      /** Gracefully close all normal windows of an Agent browser after capturing bounds and ungrouping linxiq groups. */
+      'link.close-windows': async () => {
+        if (!isAgentBrowser()) throw new RpcError('FORBIDDEN', '只有 Agent 浏览器支持自动关闭窗口')
+        const wins = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [])
+        const primary = wins.find(w => w.focused) ?? wins[0]
+        const bounds = primary ? {
+          left: primary.left,
+          top: primary.top,
+          width: primary.width,
+          height: primary.height,
+          state: primary.state,
+        } : null
+        await ungroupAllOurGroups().catch(() => {})
+        const ids = wins.map(w => w.id).filter(Number.isInteger)
+        if (ids.length) {
+          setTimeout(() => {
+            for (const id of ids) void chrome.windows.remove(id).catch(() => {})
+          }, 50)
+        }
+        return { closing: true, count: ids.length, bounds }
+      },
       'link.handoff-code': async ({ session, id, value }) => {
         await answerPerson(session, id, 'done', value)
         return { accepted: true }

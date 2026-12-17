@@ -12,6 +12,7 @@ import { device, pressHud } from './device.js'
 import { list as operatedTabs } from './hud.js'
 import { startLink, connect, isAgentBrowser, linkStatus, peerName, proxyCredentials, send } from './link.js'
 import { discardIdleTabs } from './tabs.js'
+import { noteUserActivity } from './keepalive.js'
 import { screens } from './screen.js'
 import { answerPerson } from './handoff.js'
 import { recordInput, recordingStatus, startRecording, stopRecording } from './recording.js'
@@ -48,6 +49,24 @@ chrome.alarms.onAlarm.addListener(alarm => {
   }
 })
 chrome.runtime.onStartup.addListener(() => {})
+
+// Track user activity & persist Agent browser window bounds for graceful restore (A4/A5).
+chrome.tabs?.onActivated?.addListener(() => { if (isAgentBrowser()) noteUserActivity() })
+chrome.windows?.onFocusChanged?.addListener(windowId => {
+  if (isAgentBrowser() && windowId !== chrome.windows.WINDOW_ID_NONE) noteUserActivity()
+})
+let boundsTimer = null
+chrome.windows?.onBoundsChanged?.addListener(win => {
+  if (!isAgentBrowser() || win?.type !== 'normal') return
+  noteUserActivity()
+  clearTimeout(boundsTimer)
+  boundsTimer = setTimeout(() => {
+    send({
+      type: 'window.bounds',
+      bounds: { left: win.left, top: win.top, width: win.width, height: win.height, state: win.state },
+    })
+  }, 800)
+})
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message?.type === 'recorded-input' && sender.id === chrome.runtime.id && sender.tab) {

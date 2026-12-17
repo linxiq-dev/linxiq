@@ -133,13 +133,17 @@ export function findFingerprintKernel(home = '') {
 }
 
 /** Safe low-RAM + C++ fingerprint launch flags (never uses --disable-gpu, --single-process, or --host-resolver-rules). */
-export function fingerprintLaunchArgs({ fingerprint, geo, display = 'visible', maxV8HeapMb = 384 } = {}) {
+export function fingerprintLaunchArgs({ fingerprint, geo, display = 'visible', maxV8HeapMb = 384, windowBounds } = {}) {
   const fp = checkFingerprintConfig(fingerprint)
   const heap = Number.isInteger(maxV8HeapMb) && maxV8HeapMb >= 128 && maxV8HeapMb <= 4096 ? maxV8HeapMb : 384
+  const hasSavedSize = windowBounds && Number.isFinite(windowBounds.width) && Number.isFinite(windowBounds.height)
+    && windowBounds.width >= 200 && windowBounds.height >= 150
+  const sizeArg = hasSavedSize ? `${Math.round(windowBounds.width)},${Math.round(windowBounds.height)}` : fp.windowSize
   const args = [
     '--disable-background-networking',
     '--disable-component-update',
     '--disable-default-apps',
+    '--disable-features=TabGroupsSaveV2,TabGroupsSaveUIUpdate,TabGroupSyncServiceDesktopMigration',
     '--disk-cache-size=10485760',
     '--media-cache-size=10485760',
     `--js-flags=--max-old-space-size=${heap}`,
@@ -148,8 +152,11 @@ export function fingerprintLaunchArgs({ fingerprint, geo, display = 'visible', m
     ...(fp.platformVersion ? [`--fingerprint-platform-version=${fp.platformVersion}`] : []),
     `--fingerprint-brand=${fp.brand}`,
     `--fingerprint-brand-version=${fp.brandVersion}`,
-    `--window-size=${fp.windowSize}`,
+    `--window-size=${sizeArg}`,
   ]
+  if (display !== 'headless' && windowBounds && Number.isFinite(windowBounds.left) && Number.isFinite(windowBounds.top)) {
+    args.push(`--window-position=${Math.round(windowBounds.left)},${Math.round(windowBounds.top)}`)
+  }
   if (geo?.timezone) args.push(`--timezone=${geo.timezone}`)
   if (geo?.lang) args.push(`--lang=${geo.lang}`)
   if (display === 'headless') args.push('--headless=new')

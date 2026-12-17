@@ -47,7 +47,7 @@ function close(viewId) {
   screens.releaseViewer(viewId)
   return { closed: true }
 }
-setInterval(() => { for (const [id, entry] of views) if (Date.now() - entry.seen > IDLE_MS) close(id) }, 15_000)
+setInterval(() => { for (const [id, entry] of views) if (Date.now() - entry.seen > IDLE_MS) close(id) }, 15_000)?.unref?.()
 
 async function tabOf(session) {
   const tab = await sessionTab(session)
