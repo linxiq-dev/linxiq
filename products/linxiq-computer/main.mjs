@@ -34,7 +34,7 @@
  * `session-host` in the signed-in person's session for what needs their desktop (session-link.js). The password is asked
  * in the terminal (LINXIQ_PASSWORD or LINXIQ_PASSWORD_FILE for scripted test accounts) and never stored.
  */
-import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync, existsSync, rmdirSync, rmSync, renameSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync, existsSync, rmdirSync, rmSync, renameSync, statSync, utimesSync } from 'node:fs'
 import { proxyVariables, supervise } from './daemon.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { tmpdir } from 'node:os'
@@ -803,9 +803,11 @@ async function start() {
   const pages = createPages({ log: line => console.log(line), openUrl: url => openInBrowser(url),
     data: () => { const local = desktopSession()?.localAppData; return local ? join(local, 'linxiq', 'pages') : join(home, 'pages') } })
   const canvasFolder = join(home, 'canvas')
-  // The canvas could be unfolded and drawn on from 0.10.23-rc.47 to rc.50: what was kept of that goes. An Agent started from it
-  // worked in work/: what it made there stays.
-  rmSync(join(canvasFolder, 'boards'), { recursive: true, force: true })
+  // The canvas could be unfolded and drawn on from 0.10.23-rc.47 to rc.50: what was kept of that is put aside and goes after a
+  // month. An Agent started from it worked in work/: what it made there stays.
+  const oldBoards = join(canvasFolder, 'boards-old')
+  try { renameSync(join(canvasFolder, 'boards'), oldBoards); utimesSync(oldBoards, new Date(), new Date()) } catch { /* there were none */ }
+  try { if (Date.now() - statSync(oldBoards).mtimeMs > 30 * 86_400_000) rmSync(oldBoards, { recursive: true, force: true }) } catch { /* none */ }
   try { rmdirSync(join(canvasFolder, 'work')) } catch { /* there was none, or something is in it */ }
   // A file of this computer that is to be drawn is read as link_files reads it: as the person, never as the service.
   const filesAsThePerson = createAsThePerson({ service: SERVICE, desktopSession, asPerson, nobody: () => new Error('那台电脑上还没有人登录 Windows，读不了它的文件') })

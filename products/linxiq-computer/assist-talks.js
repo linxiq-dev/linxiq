@@ -79,7 +79,9 @@ export function createAssistTalks({ link, helping, busy = () => false, log = () 
     begin,
     /** The assistances there are already (linxiq started again, or an Agent here began one). */
     async resume() {
-      const devices = await (await link()).devices()
+      const found = await link(), devices = await found.devices()
+      // linxiq has just started: what was listed now is not what the others go by for the next seconds.
+      found.cache = undefined
       for (const { assistGrant, deviceId, name, online } of devices) if (assistGrant && online !== false) void begin({ grantId: assistGrant.grantId, deviceId, name })
     },
     /** Asks the person there for more: → link.assist ask, for the person here (terminal/window.js). */
