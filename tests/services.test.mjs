@@ -122,6 +122,33 @@ test('网关：只转给本机登记的目标，改写 Host/Origin 和跳转地�
   assert.equal((await get(port, '/hello', { 'linxiq-assertion': assertion({ v: 2 }) })).status, 403)
 })
 
+test('网关：边生成边发的回应，连上就先送出状态和头，之后来一条送一条', { timeout: 10_000 }, async t => {
+  let stream
+  const app = createServer((req, res) => {
+    if (req.url === '/empty') { res.writeHead(204); res.end(); return }
+    res.writeHead(200, { 'content-type': 'text/event-stream' }); res.flushHeaders(); stream = res
+  })
+  app.listen(0, '127.0.0.1'); await once(app, 'listening')
+  const gateway = createGateway({ edgeKey: () => RAW, ports: [0],
+    route: id => ({ id, target: new URL(`http://127.0.0.1:${app.address().port}`), host: HOST, version: 1, active: true }) })
+  const port = await gateway.listen()
+  t.after(() => { gateway.close(); app.closeAllConnections(); app.close() })
+
+  const req = request({ host: '127.0.0.1', port, path: '/events', headers: { 'linxiq-assertion': assertion({}) } })
+  req.on('error', () => {}); req.end()
+  t.after(() => req.destroy())
+  // The app has said nothing yet: the visitor already knows it is connected.
+  const [res] = await once(req, 'response')
+  assert.equal(res.statusCode, 200); assert.equal(res.headers['content-type'], 'text/event-stream')
+  for (const piece of ['data: 1\n\n', 'data: 2\n\n']) {
+    const got = once(res, 'data')
+    stream.write(piece)
+    assert.equal(String((await got)[0]), piece)
+  }
+  const empty = await get(port, '/empty', { 'linxiq-assertion': assertion({}) })
+  assert.equal(empty.status, 204); assert.equal(empty.body, '')
+})
+
 test('发布：先建隧道（令牌只存私有文件）再登记；移除后清掉本机记录', async t => {
   const home = await mkdtemp(join(tmpdir(), 'linxiq-services-'))
   const connector = join(home, 'fake-cloudflared')

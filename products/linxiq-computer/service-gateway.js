@@ -133,6 +133,9 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
     const upstream = send({ hostname: target.hostname, port: target.port || (target.protocol === 'https:' ? 443 : 80), method: req.method, path: req.url,
       headers: forwardHeaders(req, service, false), ...(target.protocol === 'https:' ? { rejectUnauthorized: false } : {}) }, answer => {
       res.writeHead(answer.statusCode ?? 502, replyHeaders(answer.headers, service))
+      // Node keeps the headers back until the first piece of the body: an event stream with nothing to say yet would
+      // look to its visitor like a connection that never opened.
+      if (answer.headers['content-length'] === undefined) res.flushHeaders()
       answer.pipe(res)
     })
     const untrack = track(service.id, claims, () => { upstream.destroy(); res.destroy() })
