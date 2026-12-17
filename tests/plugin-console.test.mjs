@@ -277,7 +277,7 @@ test('plugin settings actions inject peers and targets context, sanitize pages, 
             { kind: 'select', key: 'route:agent', label: '路由', value: 'peer:peer-1', options: [{ value: '', label: '关闭' }, { value: 'peer:peer-1', label: 'Antigravity' }] },
             { kind: 'unknown_kind', key: 'drop', label: '忽略' },
           ],
-        }],
+        }, { id: 'long', title: '很多', items: Array.from({ length: 130 }, (_, i) => ({ kind: 'status', key: `s${i}`, label: `第 ${i} 项` })) }],
         sync: { bindings: [{ accountId: 'secret', resourceId: 'should-not-leak' }] },
       }
     }
@@ -291,6 +291,7 @@ test('plugin settings actions inject peers and targets context, sanitize pages, 
   assert.equal(pageState.title, '示例设置')
   assert.equal(pageState.actions.length, 1)
   assert.equal(pageState.sections[0].items.length, 2)
+  assert.deepEqual([pageState.sections[1].items.length, pageState.sections[1].items.at(-1).label], [129, '还有 2 项没有显示'])
   assert.equal(pageState.sync, undefined)
 
   await ui.act('settingsSet', { id: 'sample', change: { key: 'cap:write', value: true } }, 2)

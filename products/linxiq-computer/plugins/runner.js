@@ -1083,7 +1083,10 @@ export function createPluginRunner({
       if (!usesResources) throw fail('PLUGIN_RESOURCE_UNAVAILABLE', 'Plugin does not declare resource management')
       const snapshot = snapshotBindings(resources)
       const operation = bindingWork.then(async () => {
-        const result = await bindResources(await startSession(), snapshot)
+        const current = await startSession()
+        // What a plugin with its own page decided holds, also when it answers too late and has to start again.
+        if (manifest.settings === true) activeBindings = snapshot
+        const result = await bindResources(current, snapshot)
         activeBindings = snapshot
         return result
       })

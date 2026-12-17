@@ -1039,28 +1039,50 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     return { peers, targets: [...policy.targets.map(({ id: tid, type }) => ({ id: tid, type })),
       ...companies.map(one => ({ id: `company:${one.id}`, type: 'company', name: displayText(one.name, 60) || 'AI 公司' }))] }
   }
-  /** What a plugin's own page decided about its resources and where its events go. */
+  /**
+   * What a plugin's own page decided about its resources and where its events go. Returns what the person has to know when
+   * not all of it could be kept: the page opens all the same, or they could not set it right there.
+   */
   async function applyPluginSync(item, result) {
     if (!obj(result?.sync)) return
     const key = item.manifest.id
     const next = structuredClone(policy)
+    let problem
     if (Array.isArray(result.sync.bindings)) {
-      const bindings = checkBindings(result.sync.bindings)
-      if (bindings.length) next.bindings[key] = bindings
-      else delete next.bindings[key]
+      try {
+        const bindings = checkBindings(result.sync.bindings)
+        if (bindings.length) next.bindings[key] = bindings
+        else delete next.bindings[key]
+      } catch {
+        audit('settings.sync-refused', { pluginId: key, count: result.sync.bindings.length })
+        problem = '这个插件登记的内容太多或写法不对，灵栖没有保存这份名单，还按之前的来。新加的内容可能收不到通知，请更新插件。'
+      }
     }
     if (Array.isArray(result.sync.routes)) {
       const targetIds = new Set(next.targets.map(t => t.id))
       next.rules = next.rules.filter(r => r.pluginId !== key)
-      for (const route of result.sync.routes.slice(0, 512)) {
-        if (!obj(route) || !id(route.id) || !item.manifest.events.includes(route.name)) continue
-        if (!id(route.accountId) || !id(route.chatId) || !id(route.targetId)) continue
-        if (route.targetId !== 'drop' && !route.targetId.startsWith('peer:') && !isCompany(route.targetId) && !targetIds.has(route.targetId)) continue
+      const isRoute = route => obj(route) && id(route.id) && item.manifest.events.includes(route.name) &&
+        id(route.accountId) && id(route.chatId) && id(route.targetId) &&
+        (route.targetId === 'drop' || route.targetId.startsWith('peer:') || isCompany(route.targetId) || targetIds.has(route.targetId))
+      const routes = result.sync.routes.filter(isRoute).slice(0, 512)
+      // Its author would never see why these events go nowhere.
+      const skipped = result.sync.routes.length - routes.length
+      if (skipped) logOf(key).note(`设置页带回的事件去向有 ${skipped} 条没有保存：name 要是清单 events 里的事件名，targetId 要存在，最多 512 条`)
+      for (const route of routes) {
         next.rules.push({ id: route.id, pluginId: key, name: route.name, accountId: route.accountId, chatId: route.chatId, targetId: route.targetId,
           includeText: route.includeText === true, ...(route.fallback === true && { fallback: true }) })
       }
     }
+    const before = forPlugin(bindingsOf(policy, key))
     await switchPolicy(next)
+    const after = forPlugin(bindingsOf(policy, key))
+    if (!hasResources(item.manifest) || isDeepStrictEqual(before, after)) return problem
+    // The plugin is running with the bindings it started with. These are its own decision: they stay saved whatever it answers.
+    try { await item.runner.bind(after) } catch {
+      audit('settings.bind-failed', { pluginId: key })
+      problem ??= '已保存，但插件没有应答，新的设置可能还没生效。请停用再启用这个插件。'
+    }
+    return problem
   }
   async function settingsPage(action, params) {
     const key = params.id
@@ -1089,7 +1111,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       const began = revision
       const result = change ? await item.runner.settingsSet(change, context) : await item.runner.settingsGet(context)
       if (!available() || began !== revision || instances.get(key) !== item) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
-      await applyPluginSync(item, result)
+      const problem = await applyPluginSync(item, result)
       if (change && typeof item.runner?.refreshTools === 'function') {
         try {
           const refreshed = await item.runner.refreshTools()
@@ -1097,7 +1119,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         } catch { /* Keep previous tool snapshot if refresh races with shutdown. */ }
       }
       const { sync, ...rest } = result
-      page = ownPage(rest)
+      page = ownPage({ ...rest, ...(problem && { warning: [problem, rest.warning].filter(text => typeof text === 'string').join(' ') }) })
     } else page = managed ? managedPage({ manifest: item.manifest, policy, found, context }) : plainPage(item.manifest)
     return { ...page, ...(notice && { notice }), sections: [...page.sections.slice(0, 15), ...sharedSections({ manifest: item.manifest, policy, context })] }
   }

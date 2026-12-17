@@ -304,6 +304,33 @@ test('a plugin with its own settings page decides its content there, and linxiq 
   assert.equal(await emit('evt-wild-1', { accountId: 'acc-1', resourceId: 'chat-999', text: 'hello wildcard' }), true)
   const delivered = (await poll()).result
   assert.deepEqual([delivered.event.chatId, delivered.event.text], ['chat-999', 'hello wildcard'])
+  // The running plugin hears of it at once, and only when something changed.
+  assert.deepEqual(state.appliedBindings, [[{ accountId: 'acc-1', resourceId: 'chat-1', receiveEvents: true }]])
+  await page({ key: 'capability:events', value: true })
+  assert.equal(state.appliedBindings.length, 1)
+
+  // A list linxiq cannot keep, or a plugin that does not answer: the page opens and says so, and the rest is saved.
+  const many = Array.from({ length: 513 }, (_, i) => ({ accountId: `acc-${i}`, resourceId: 'chat-1', receiveEvents: true }))
+  const synced = (bindings, targetId) => () => ({ title: '插件设置', warning: '插件自己的提醒', sections: [], sync: { bindings,
+    routes: [{ id: 'acc-wildcard', name: 'entry.created', accountId: 'acc-1', chatId: '*', targetId, includeText: true }] } })
+  const saved = async () => JSON.parse(await readFile(join(directory, 'policy.json'), 'utf8'))
+  state.onSettingsGet = synced(many, 'peer:other')
+  assert.match((await page()).warning, /没有保存这份名单.*插件自己的提醒/)
+  assert.deepEqual([(await saved()).bindings.sample.length, (await saved()).rules[0].targetId], [1, 'peer:other'])
+  state.onSettingsGet = synced(many.slice(0, 512), 'peer:agent')
+  state.checkBindings = async () => { throw new Error('private detail') }
+  const unheard = (await page()).warning
+  assert.match(unheard, /没有应答/)
+  assert.doesNotMatch(unheard, /private/)
+  assert.deepEqual([(await saved()).bindings.sample.length, (await saved()).rules[0].targetId], [512, 'peer:agent'])
+  state.checkBindings = undefined
+
+  // Events that go nowhere because a route names none of the plugin's: said in its log.
+  state.onSettingsGet = () => ({ title: '插件设置', sections: [], sync: { routes: [{ id: 'r', name: '新邮件通知', accountId: '*', chatId: '*', targetId: 'peer:agent' }] } })
+  await page()
+  assert.deepEqual((await saved()).rules, [])
+  assert.match((await admin('logs', { id: pluginId })).text, /事件去向有 1 条没有保存/)
+
   // linxiq's own controls never reach the plugin.
   const asked = state.settingsCalls.filter(entry => entry.kind === 'set').length
   await page({ action: 'linxiq:revoke', key: 'agent' })

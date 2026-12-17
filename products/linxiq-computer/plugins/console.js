@@ -25,6 +25,8 @@ const pluginId = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,63}$/.
 const projection = (value, fields, max = 512) => Array.isArray(value) ? value.filter(isObject).slice(0, max).map(fields) : []
 const names = value => Array.isArray(value) ? value.filter(id).slice(0, 256) : []
 const ownerHintText = value => pluginResourceDiagnostics([value])[0]
+/** How long one section of a settings page may be. A plugin with more has to page it. */
+const MAX_ITEMS = 128
 const SETTINGS_TONES = new Set(['neutral', 'accent', 'success', 'warning', 'primary', 'secondary', 'destructive'])
 const SETTINGS_KINDS = new Set(['toggle', 'select', 'status', 'button', 'text', 'number'])
 
@@ -102,7 +104,9 @@ function safeSettingsPage(result) {
         return { ...base, value: boundedText(String(item.value ?? ''), 256), ...(typeof item.placeholder === 'string' && { placeholder: boundedText(item.placeholder, 128) }) }
       }
       return base
-    }, 128).filter(Boolean)
+    }, MAX_ITEMS).filter(Boolean)
+    const more = Array.isArray(section.items) ? section.items.length - MAX_ITEMS : 0
+    if (more > 0) items.push({ kind: 'status', label: `还有 ${more} 项没有显示`, description: `这一节太长，灵栖只显示前 ${MAX_ITEMS} 项。` })
     return {
       id: boundedText(section.id, 64),
       title: boundedText(section.title, 128),
