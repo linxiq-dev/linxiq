@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { stepLabel } from '../../core/sdk/device/step-label.js'
+import { hasScreen } from './presence.js'
 
 const assets = {
   '': ['index.html', 'text/html; charset=utf-8'],
@@ -30,13 +31,16 @@ async function readRequest(request) {
 }
 
 /** A named Agent keeps its read-only previews in the same local process as its Remote controller. */
-export function createAgentPreview({ controller, name, canUseDesktop, openDesktop, log = () => {} }) {
+export function createAgentPreview({ controller, name, canUseDesktop, openDesktop, closeDesktop = async () => null, log = () => {} }) {
   if (!process.argv[1]) return
   const directory = join(dirname(process.argv[1]), 'preview')
   const viewsByDevice = new Map(), pages = new Map()
+  /** Computers whose preview was ended: working on there does not bring it back, asking for it does. */
+  const unwanted = new Set()
   let listening, origin, closed = false
 
-  const closeView = view => view.rpc('screenClose', { viewId: view.id }).catch(() => {})
+  /** → whether that computer said that it is closed. */
+  const closeView = view => view.rpc('screenClose', { viewId: view.id }).then(() => true, () => false)
   const prune = setInterval(() => {
     const deadline = Date.now() - 90_000
     for (const entry of pages.values()) {
@@ -56,7 +60,7 @@ export function createAgentPreview({ controller, name, canUseDesktop, openDeskto
       const rpc = (method, request) => peer.client.rpc('deviceTools/' + method, { request }, undefined, { timeoutMs: 15_000 })
       const value = await rpc('screenOpen', { source: 'desktop', from: name })
       const view = { id: value.id, link, peer, rpc, owner: 'agent-preview:' + randomUUID(), seen: Date.now() }
-      if (closed) { await closeView(view); throw new Error('预览已关闭') }
+      if (closed || entry.ended) { await closeView(view); throw new Error('预览已关闭') }
       entry.views.set(value.id, view)
       return { id: value.id, video: value.video === true }
     }
@@ -138,7 +142,7 @@ export function createAgentPreview({ controller, name, canUseDesktop, openDeskto
       })
     })
     const address = await listening
-    if (closed) return
+    if (closed || entry.ended) return
     entry.token ??= randomUUID()
     pages.set(entry.token, entry)
     return address + '/' + entry.token + '/'
@@ -155,7 +159,8 @@ export function createAgentPreview({ controller, name, canUseDesktop, openDeskto
     if (await canUseDesktop(device).catch(() => false)) {
       if (closed) return
       entry.desktop = true
-      void openDesktop(device).then(result => { if (!result) void fallback(entry) }).catch(() => { void fallback(entry) })
+      // A window the person had open already is theirs, not this preview's.
+      entry.opening = openDesktop(device).then(result => { if (result) entry.window = result.already !== true; else void fallback(entry) }, () => { void fallback(entry) })
       return
     }
     return openWeb(entry)
@@ -179,6 +184,8 @@ export function createAgentPreview({ controller, name, canUseDesktop, openDeskto
   return {
     async open(device) {
       if (closed || !device.online) throw new Error('目标电脑暂时无法预览')
+      if (!hasScreen(device)) throw new Error(`${device.name} 没有桌面，没有画面可以预览`)
+      unwanted.delete(device.deviceId)
       const entry = forDevice(device)
       const url = await addressOf(entry)
       if (url) { entry.reported = true; return { url } }
@@ -186,7 +193,7 @@ export function createAgentPreview({ controller, name, canUseDesktop, openDeskto
       throw new Error('无法启动本机预览服务')
     },
     begin(device, args) {
-      if (closed || !device.online || typeof args.action !== 'string' ||
+      if (closed || !device.online || unwanted.has(device.deviceId) || !hasScreen(device) || typeof args.action !== 'string' ||
           ['status', 'tools', 'describe', 'get_guide', 'control'].includes(args.action)) return
       let labelArgs = args
       if (typeof args.args === 'string') {
@@ -203,6 +210,29 @@ export function createAgentPreview({ controller, name, canUseDesktop, openDeskto
           if (url && !entry.reported) { entry.reported = true; return url }
         },
       }
+    },
+    /** Something of this preview may still show that computer's screen. */
+    shows(deviceId) {
+      const entry = viewsByDevice.get(deviceId)
+      return Boolean(entry && (entry.views.size || entry.window))
+    },
+    /**
+     * The preview of this computer is over: its page says so and takes no more of the screen, the window that linxiq here
+     * opened for it goes. → { ended: whether there was one, sure: whether that computer said that nobody looks any more }
+     */
+    async end(device) {
+      const entry = viewsByDevice.get(device.deviceId)
+      unwanted.add(device.deviceId)
+      if (!entry) return { ended: false, sure: true }
+      viewsByDevice.delete(device.deviceId)
+      entry.ended = true
+      if (entry.token) pages.delete(entry.token)
+      const views = [...entry.views.values()]
+      entry.views.clear()
+      const told = Promise.all(views.map(closeView))
+      await entry.opening
+      const gone = entry.window ? await closeDesktop(device).catch(() => null) : undefined
+      return { ended: true, sure: (await told).every(Boolean) && gone !== null, ...(gone?.kept ? { kept: true } : {}) }
     },
     close() {
       closed = true

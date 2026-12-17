@@ -375,3 +375,39 @@ test('the device list someone looks at asks its computers to have their screen r
   await delay(10)
   assert.deepEqual(asked.filter(method => method === 'deviceTools/screenRtcFeatures'), ['deviceTools/screenRtcFeatures'], 'once a minute')
 })
+
+test('结束 Agent 开的查看窗口：只是在看的，窗口关掉，那台电脑也断开；本人已经接手控制的留着',
+  { skip: process.platform === 'win32' && 'the window fixture uses a POSIX shebang' }, async t => {
+    const home = await mkdtemp(join(tmpdir(), 'linxiq-view-end-')), binary = join(home, 'viewer')
+    const prior = { LINXIQ_VIEW_BIN: process.env.LINXIQ_VIEW_BIN, LINXIQ_VIEW_STANDBY: process.env.LINXIQ_VIEW_STANDBY }
+    // A window goes at the end of its input. LINXIQ_TEST_VIEW: the real linxiq-view instead.
+    await writeFile(binary, "#!/usr/bin/env node\nprocess.stdin.resume().on('end', () => process.exit(0))\n", { mode: 0o700 })
+    Object.assign(process.env, { LINXIQ_VIEW_BIN: process.env.LINXIQ_TEST_VIEW || binary, LINXIQ_VIEW_STANDBY: '0' })
+    const asked = []
+    const answers = { screenOpen: { id: 'v1', video: true, canControl: true }, screenRtcFeatures: {}, screenHolder: { holder: 'none' } }
+    const remote = { client: { isClosed: false, getStats: () => ({ mode: 'LAN' }), onClose: () => () => {},
+      rpc: async method => { const name = method.split('/')[1]; asked.push(name); return answers[name] ?? {} } } }
+    const device = { name: 'LAB-PC', deviceId: 'pc', platform: 'win32', online: true }
+    const link = { listed: async () => [device], resolve: async () => device, connections: new Map(), connect: async () => remote, drop() {}, runtime: { linkIceServers: async () => [] } }
+    const viewer = createDesktopViewer({ controller: async () => link, name: 'viewer', self: () => 'self', localAddresses: () => [] })
+    t.after(async () => {
+      viewer.closeAll()
+      for (const [key, value] of Object.entries(prior)) if (value === undefined) delete process.env[key]; else process.env[key] = value
+      await rm(home, { recursive: true, force: true })
+    })
+    assert.deepEqual(viewer.end('pc'), { closed: false }, 'none is open')
+    const { session } = await viewer.open('pc', { control: false })
+    const window = session.child, exited = new Promise(resolve => window.once('exit', resolve))
+    if (process.env.LINXIQ_TEST_VIEW) await delay(2_000)
+    assert.equal(window.exitCode, null, 'the window is there')
+
+    session.control = true
+    assert.deepEqual(viewer.end('pc'), { kept: true })
+    assert.equal(session.closed, false)
+    session.control = false
+    assert.deepEqual(viewer.end('pc'), { closed: true })
+    await exited
+    assert.equal(asked.at(-1), 'screenClose')
+    assert.deepEqual(viewer.list(), [])
+    assert.deepEqual(viewer.end('pc'), { closed: false })
+  })

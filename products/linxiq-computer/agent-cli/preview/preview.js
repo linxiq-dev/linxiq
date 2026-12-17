@@ -55,7 +55,7 @@ async function readState() {
     stop()
     connection.textContent = '已关闭'
     message.hidden = false
-    message.textContent = '预览已关闭，请在当前 Codex 对话中重新发起桌面操作。'
+    message.textContent = '预览已结束。要再看时，让 Agent 重新打开。'
     return
   }
   poll = setTimeout(readState, 400)

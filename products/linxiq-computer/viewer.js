@@ -371,6 +371,13 @@ export function createDesktopViewer({ controller, name, self = () => undefined, 
     async invalidatePeers() { (await controller()).cache = undefined },
     list: () => [...sessions.values()].map(session => ({ deviceId: session.device.deviceId, name: session.device.name, control: session.control, stats: session.stats })),
     session: deviceId => sessions.get(deviceId),
+    /** The 仅查看 window an Agent opened (link_preview) goes. One in which the person took control is theirs: kept. */
+    end(deviceId) {
+      const session = sessions.get(deviceId)
+      if (session?.control) return { kept: true }
+      session?.close('the preview is over')
+      return { closed: Boolean(session) }
+    },
     closeAll() {
       closingAll = true
       try { for (const session of sessions.values()) session.close('closed') } finally { closingAll = false }

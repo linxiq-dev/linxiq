@@ -343,6 +343,10 @@ Strokes and drawings are not in your screenshots, cards are. Only the person can
 `{ device }` — a read-only live view before desktop work: a window opened by this computer's linxiq, or a local
 link to open in your browser panel (or to give the user).
 
+`{ device, close: true }` — ends it. While it is open, that computer shows that somebody looks at its screen, whether or
+not you do anything there; taking a drawing down (`link_canvas` close) does not end it. The answer says whether that
+computer confirmed it. A window in which the person took control is theirs and stays.
+
 ## link_assist
 
 `{ code, password }` or `{ code }` (one-time assist code) — connect once to someone else's computer;

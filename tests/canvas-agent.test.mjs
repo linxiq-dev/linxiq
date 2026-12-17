@@ -18,10 +18,10 @@ function account(...computers) {
   }
   return { controller, calls }
 }
-function agent(t, controller) {
+function agent(t, controller, preview) {
   const input = new PassThrough(), output = new PassThrough(), waiting = new Map()
   createInterface({ input: output }).on('line', line => { const message = JSON.parse(line); waiting.get(message.id)?.(message.result ?? message.error); waiting.delete(message.id) })
-  const served = serveLocalMcp({ controller, version: 'test', input, output })
+  const served = serveLocalMcp({ controller, version: 'test', preview, input, output })
   t.after(async () => { input.end(); await served; output.end() })
   let next = 1
   const request = (method, params = {}) => new Promise(resolve => { const id = next++; waiting.set(id, resolve); input.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') })
@@ -132,4 +132,23 @@ test('where the person is', () => {
   const seen = [{ name: 'a', idle: 5, locked: true }, { name: 'b', idle: 60_000, locked: false }, { name: 'c', idle: 1_000, locked: false }]
   assert.deepEqual(nearestFirst(seen).map(one => one.name), ['c', 'b', 'a'])
   assert.deepEqual([isThere({ idle: 1, locked: false }), isThere({ idle: 1, locked: true }), isThere({ idle: 1e9, locked: false }), isThere(undefined)], [true, false, false, false])
+})
+
+test('收起画板时预览还开着，会告诉 Agent；link_preview close 结束它，并如实说那台电脑确认了没有', async t => {
+  const { controller } = account({ name: 'Mac', idle: 1 })
+  let open = true, result = { ended: true, sure: true }
+  const ended = [], preview = { open: async () => ({ url: 'http://127.0.0.1:1/x/' }), shows: id => open && id === 'id-Mac', end: async device => { ended.push(device.deviceId); open = false; return result }, begin: () => undefined, close() {} }
+  controller.resolve = async name => ({ deviceId: `id-${name}`, name, platform: 'darwin', online: true })
+  const { work, list, draw } = agent(t, controller, preview)
+  assert.ok((await list()).find(one => one.name === 'link_preview').inputSchema.properties.close)
+  await draw({ id: 'step', text: '点这里' })
+  assert.equal((await draw({ id: 'step', text: '再点这里' })).preview, undefined, 'only where something is taken down')
+  assert.match((await draw({ id: 'step', close: true })).preview, /still open.*link_preview \{ device, close: true \}/)
+  assert.match((await work({ device: 'Mac', close: true }, 'link_preview'))[0], /预览已结束/)
+  assert.deepEqual(ended, ['id-Mac'])
+  assert.equal((await draw({ id: 'step', close: true })).preview, undefined)
+  result = { ended: true, sure: false }
+  assert.match((await work({ device: 'Mac', close: true }, 'link_preview'))[0], /没有确认.*不要告诉用户已经断开/)
+  result = { ended: true, sure: true, kept: true }
+  assert.match((await work({ device: 'Mac', close: true }, 'link_preview'))[0], /接手控制.*留给用户/)
 })

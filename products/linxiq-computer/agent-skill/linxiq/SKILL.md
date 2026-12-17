@@ -61,7 +61,7 @@ explains the event boundary.
 | Files | `link_files` | Copy one from this computer to that one or back by path (`send`, `fetch`): never pass a file's contents through yourself. Also list, stat, read, write, mkdir. A switch of its own, beside the one for commands: 允许远程读写文件 (`files` on Linux). |
 | Publish an app you run there as an https address | `link_services` | `publish {name, url: http://127.0.0.1:<port>}` (an MCP server that speaks only stdio: `{name, command}`); only the account opens it. Device `"here"` is the computer you run on: a cloud sandbox or Linux server without linxiq is added and started for you (do not install linxiq there yourself). Sharing it, or a LAN address, is the person's. |
 | Show the person something, ask a choice, mark a place in their app, draw | `link_canvas` | On their screen: a sentence, a card, strokes on what is there, or anything a web page can draw. See "Drawing on the person's screen" below. |
-| See the screen live | `link_preview` | Before a desktop session: a read-only window, or a link you open in your own browser panel or give the user. |
+| See the screen live | `link_preview` | Before a desktop session: a read-only window, or a link you open in your own browser panel or give the user. End it with `close: true` when you are done. |
 
 Prefer the cheapest surface that works: command or files, then the browser, then the desktop.
 
@@ -266,6 +266,8 @@ linxiq feedback send --kind problem --title '<一句话>' --details '<说明>' -
 
 - Do only what the user asked, on the device they meant. Ask before anything that sends, deletes, pays or publishes.
 - Do not read or copy passwords, keys or private messages you come across; say you saw them and move on.
+- Told to stop, stop at once: nothing more that acts there, take back what you drew (`link_canvas` close), end the
+  preview (`link_preview {device, close: true}`). Say that nobody looks or works there any more only when the answers said so.
 - Leave the computer as you found it: close what you opened, end remote assistance, and say what you changed.
 - The person may have narrowed what you may do (权限): a call refused with "本人给这个 Agent 的权限范围不包括…" is theirs to
   change in linxiq's 权限 page; tell your user, do not look for another way to do the same.

@@ -675,8 +675,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       ...(membership?.known() ? [COMPANY_TOOL, ONLINE_TOOL] : []),
       ...(controller.feedback ? [FEEDBACK_TOOL] : []),
       ...(controller.pluginEvents ? [PLUGIN_EVENTS_TOOL] : []),
-      ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。',
-        inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' } }, required: ['device'], additionalProperties: false } }] : []),
+      ...(preview ? [{ name: PREVIEW, description: '在开始桌面操作前打开只看预览。优先使用已经运行的本机 linxiq，否则返回一个预览地址，可在 Agent 自己的浏览器面板里打开，或给用户看。桌面的事做完了，或用户让你停下时，用 close: true 结束它：只收起画板（link_canvas close）不会结束预览，那台电脑上会一直显示有人在看。',
+        inputSchema: { type: 'object', properties: { device: { type: 'string', description: '电脑名称或设备 ID' }, close: { type: 'boolean', description: 'true：结束这台电脑的预览' } }, required: ['device'], additionalProperties: false } }] : []),
       ...[catalog.tools.get('canvas') ?? { tool: LINK_CANVAS, devices: [...new Set(catalog.tools.get('note')?.devices ?? [])] }].map(({ tool, devices }) => ({
         name: CANVAS, description: tool.description,
         inputSchema: { ...tool.inputSchema, properties: { device: { type: 'string', description: `The computer${devices.length ? `: ${devices.join(', ')}` : ''}. Leave it out for the one the person is at; needed with near, draw, steps and a place in a window, which are on that computer.` }, ...tool.inputSchema.properties, ...TASK_CONTEXT } },
@@ -733,6 +733,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     }
     return controller.resolve(name)
   }
+
+  /** A computer with what it says of itself (whether it has a desktop), where the list has it. */
+  const described = device => ({ ...catalog.devices.find(row => row.deviceId === device.deviceId && !row.browser), ...device })
 
   /** What this Agent drew, by its id: the computer it is on. */
   const drawnOn = new Map()
@@ -821,7 +824,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         if (drawnOn.size > 200) drawnOn.delete(drawnOn.keys().next().value)
         screens.set(target.name ?? name, { deviceId: target.deviceId, at: Date.now(), asked: Date.now() })
       }
-      first.text = JSON.stringify({ ...(value.id ? { id: value.id } : {}), device: target.name ?? name, ...value })
+      first.text = JSON.stringify({ ...(value.id ? { id: value.id } : {}), device: target.name ?? name, ...value,
+        // Taking a drawing down is not the end of looking at that screen.
+        ...(value.closed === true && preview?.shows(target.deviceId) ? { preview: `still open: that computer shows that somebody looks at its screen. If you are done or were told to stop, end it: ${PREVIEW} { device, close: true }` } : {}) })
     } }
   }
 
@@ -1190,7 +1195,14 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       await authorizeDevice?.(device, signal)
       if (device.harnessVersion || !['darwin', 'win32', 'linux'].includes(device.platform)) throw new Error('请选择装有 linxiq 的电脑')
       if (signal.aborted) throw signal.reason
-      const opened = await preview.open(device)
+      if (args.close === true) {
+        const { ended, sure, kept } = await preview.end(device)
+        return oneText(!ended ? `没有由你打开的 ${device.name} 的预览。`
+          : kept ? `用户已经在预览窗口里接手控制 ${device.name}，窗口留给用户，由用户自己关。`
+          : sure ? `预览已结束，你不再看 ${device.name} 的屏幕。`
+          : `已经结束预览，但 ${device.name} 没有确认。最多一分钟左右它会自己断开；在那之前，不要告诉用户已经断开。`)
+      }
+      const opened = await preview.open(described(device))
       return { content: [{ type: 'text', text: opened.url ? previewAddress(opened.url, agentId) : '已请求本机 linxiq 客户端打开仅查看窗口。' }] }
     }
     if (name === ASSIST && controller.assist) {
@@ -1435,7 +1447,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     // Start notifying the initiating desktop first. Publishing at the target never waits on the master UI.
     const preparing = known?.describe?.desktopAssistance === 1 && typeof reason === 'string' && reason.trim() && reason.length <= 500 && offerHelp
       ? offerHelp(target, { phase: 'preparing', deliveryId, reason }).catch(() => null) : null
-    const operation = toolName === 'computer' && !helping && !signal.aborted ? preview?.begin(target, rest) : undefined
+    const operation = toolName === 'computer' && !helping && !signal.aborted ? preview?.begin(described(target), rest) : undefined
     const clearPreparing = async () => {
       if (preparing) { await preparing; await offerHelp(target, { phase: 'cancelled', deliveryId }).catch(() => {}) }
     }
@@ -1659,7 +1671,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
         if (jev) void jev.check().then(toolsChanged, () => {})
         const instructions = 'linxiq: operate the computers and browsers of your account. Call link_devices first: it also gives what each computer is and the account notebook (账号记事本, with the usage conventions) — which computer or browser for which task, the person\'s preferences and their servers; follow it. The linxiq skill, when installed, has the full guide.'
           + (controller.assist ? ' To help someone else, link_assist connects once with the device code and password (or the assist code) the user gives you.' : '')
-          + (preview ? ` 开始桌面操作前调用 link_preview：返回本地预览地址时，${agentId === 'codex' ? '用 Codex 桌面端的内置浏览器' : '在你自己的浏览器面板里'}打开并复用同一个标签页，否则把链接给用户。` : '')
+          + (preview ? ` 开始桌面操作前调用 link_preview：返回本地预览地址时，${agentId === 'codex' ? '用 Codex 桌面端的内置浏览器' : '在你自己的浏览器面板里'}打开并复用同一个标签页，否则把链接给用户。做完了或用户让你停下时，用 link_preview 的 close: true 结束它。` : '')
         return write({ jsonrpc: '2.0', id, result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : MCP_PROTOCOL_VERSION, capabilities: { tools: { listChanged: true }, ...(controller.resources ? { resources: { subscribe: true, listChanged: true } } : {}) }, serverInfo: { name: 'linxiq', version }, instructions } })
       }
       if (method === 'ping') return write({ jsonrpc: '2.0', id, result: {} })

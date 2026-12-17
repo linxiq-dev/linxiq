@@ -3376,6 +3376,7 @@ async function start() {
       // Without a screen the terminal is what opens (the tray's 最近的电脑).
       if (!focusOnly && (await viewer.peers({ background: true }).catch(() => [])).find(peer => peer.deviceId === deviceId)?.desktop === false) return control.desktop.terminal({ deviceId })
       const { session: _session, ...opened } = await viewer.open(deviceId, { control: control !== false, focusOnly: focusOnly === true }); return opened },
+    viewEnd: ({ deviceId } = {}) => viewer.end(deviceId),
     /**
      * Help someone (remote assistance): their device code and temporary password, or an invite code; or an invite made
      * for this account (`inviteId`). The computer opens in the remote window, controlled when the assistance allows.
@@ -4478,6 +4479,7 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       return Array.isArray(peers) && peers.some(peer => peer.deviceId === device.deviceId && peer.online === true)
     },
     openDesktop: device => requestControl('view', { deviceId: device.deviceId, control: false }, baseHome, 35_000),
+    closeDesktop: device => requestControl('viewEnd', { deviceId: device.deviceId }, baseHome, 5_000),
     log: line => { if (process.env.LINXIQ_VERBOSE === '1') console.error(line) },
   })
   // Jev for this Agent's intent and goal calls: the person's choice on this computer, or on with a key that works.
