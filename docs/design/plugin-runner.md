@@ -19,6 +19,8 @@
 
 ## 发布插件目录
 
+杭州的插件目录由 linxiq-dev/linxiq-release 流水线发布（`node scripts/run.mjs <插件>`）。下面是它做的事，手动发时也照这个顺序。
+
 ```sh
 # 加入或替换一个插件（每个系统一条）。首次加入要写说明
 node scripts/plugin-catalog.mjs add out/catalog.json out/notes-1.1.0.lxp publisher-public.pem --description '搜索和记录本地笔记'
