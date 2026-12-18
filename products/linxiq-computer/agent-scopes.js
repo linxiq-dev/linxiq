@@ -12,6 +12,10 @@
  *   services   this computer's services (publish, call)
  *   plugins    plugin connectors on this computer (discovery, calls, events)
  *
+ * An Agent the Server lets come for the company here only (companyOnly: a limited one, 登录分两类) uses the company
+ * and nothing else of this computer, whatever it is. One let in with the least, or running on a computer that was (limited),
+ * gets nothing of the person's own here (the account notebook, the 做法库), whatever else it may.
+ *
  * Asked every 30 seconds while signed in; the last answer is kept on disk, so a restart does not forget a narrowing
  * before the Server answers again. An Agent not in the answer keeps all it may (it was not narrowed).
  */
@@ -61,8 +65,8 @@ export function abilityOf(method, params) {
  */
 export function createAgentScopes({ home, server, token, fetch: request = globalThis.fetch, log = () => {}, every = EVERY_MS }) {
   const file = join(home, 'agent-scopes.json')
-  /** { server, items: { [agentDeviceId]: abilities } } */
-  let known = { server: undefined, items: {} }
+  /** { server, items: { [agentDeviceId]: abilities }, companyOnly: [agentDeviceId], limited: [agentDeviceId] } */
+  let known = { server: undefined, items: {}, companyOnly: [], limited: [] }
   try { const saved = JSON.parse(readFileSync(file, 'utf8')); if (saved && typeof saved.items === 'object') known = saved } catch { /* none yet */ }
   let timer, asking
 
@@ -80,11 +84,12 @@ export function createAgentScopes({ home, server, token, fetch: request = global
           if (response.status === 404 && !fresh) set(base, {})
           return null
         }
-        const { items } = await response.json()
+        const { items, companyOnly = [], limited = [] } = await response.json()
         if (!items || typeof items !== 'object' || Array.isArray(items)) return null
         const entries = Object.entries(items)
         if (entries.some(([, abilities]) => !Array.isArray(abilities) || abilities.some(name => typeof name !== 'string'))) return null
-        set(base, Object.fromEntries(entries.map(([id, abilities]) => [id, abilities.filter(name => ABILITIES.includes(name))])))
+        if ([companyOnly, limited].some(list => !Array.isArray(list) || list.some(id => typeof id !== 'string'))) return null
+        set(base, Object.fromEntries(entries.map(([id, abilities]) => [id, abilities.filter(name => ABILITIES.includes(name))])), companyOnly, limited)
         return known
       } catch (error) { log(`agent scopes: ${error.cause?.code ?? error.message}`) }
       return null
@@ -96,10 +101,10 @@ export function createAgentScopes({ home, server, token, fetch: request = global
     const abilities = Object.hasOwn(items, deviceId) ? items[deviceId] : undefined
     return abilities === undefined || abilities.includes(ability)
   }
-  function set(base, items) {
+  function set(base, items, companyOnly = [], limited = []) {
     const origin = new URL(base).origin
-    if (JSON.stringify(known) === JSON.stringify({ server: origin, items })) return
-    known = { server: origin, items }
+    if (JSON.stringify(known) === JSON.stringify({ server: origin, items, companyOnly, limited })) return
+    known = { server: origin, items, companyOnly, limited }
     try { mkdirSync(dirname(file), { recursive: true, mode: 0o700 }); writeFileAtomic(file, JSON.stringify(known) + '\n', 0o600) } catch (error) { log(`agent scopes: not saved (${error.message})`) }
   }
 
@@ -112,6 +117,16 @@ export function createAgentScopes({ home, server, token, fetch: request = global
       const base = server()
       const items = !base || !known.server || known.server === new URL(base).origin ? known.items : {}
       return allows(items, deviceId, ability)
+    },
+    /** Whether `deviceId` comes here for the company only: it calls nothing but link.company (and link.end). */
+    companyOnly(deviceId) {
+      const base = server()
+      return Boolean(base && known.server === new URL(base).origin && known.companyOnly?.includes(deviceId))
+    },
+    /** Whether `deviceId` came in by authorized access (or runs where one did): nothing of the person's own for it. */
+    limited(deviceId) {
+      const base = server()
+      return Boolean(base && known.server === new URL(base).origin && known.limited?.includes(deviceId))
     },
     /** Check a current policy for a privileged transition. An unavailable policy cannot authorize it. */
     async freshAllows(deviceId, ability) { return await this.freshVerdict(deviceId, ability) === true },

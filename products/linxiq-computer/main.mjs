@@ -12,10 +12,10 @@
  *
  * The same program controls the account's devices from a computer without DSH (docs/device-connectors.md, 9.3):
  *
- *   linxiq connect [--auth url|password] [--email <email>] [--server <url>] [--account <email>]
+ *   linxiq connect [--auth url] [--email <email>] [--server <url>]
  *                                                                sign in as the account's controller: a link to allow in any
- *                                                                browser (url; with --email it is mailed there), or the
- *                                                                account and password here
+ *                                                                browser (url; with --email it is mailed there), where the
+ *                                                                person chooses what it may; never the account's password
  *   linxiq devices [--describe]                               the account's devices (and their connectors)
  *   linxiq tools <device> <connector>                          the connector's MCP tools
  *   linxiq call <device> <connector> <tool> [<json arguments>] [--out <dir>]
@@ -31,8 +31,9 @@
  * Data (identity, Server credentials, settings) lives in LINXIQ_HOME, by default
  * %LOCALAPPDATA%\linxiq on Windows and ~/.local/share/linxiq elsewhere. A Windows service install
  * (windows/service; LINXIQ_MODE=service) runs `start` as SYSTEM with its home in %ProgramData%\linxiq, and
- * `session-host` in the signed-in person's session for what needs their desktop (session-link.js). The password is asked
- * in the terminal (LINXIQ_PASSWORD or LINXIQ_PASSWORD_FILE for scripted test accounts) and never stored.
+ * `session-host` in the signed-in person's session for what needs their desktop (session-link.js). The account's password
+ * signs in only in linxiq's own window; a terminal asks for it (LINXIQ_PASSWORD or LINXIQ_PASSWORD_FILE for scripted
+ * test accounts) only to confirm replacing a device, and never stores it.
  */
 import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync, existsSync, rmdirSync, rmSync, renameSync, statSync, utimesSync } from 'node:fs'
 import { proxyVariables, supervise } from './daemon.js'
@@ -431,27 +432,15 @@ async function login() {
     } catch (error) { console.error(`没有加入：${error.message}`); process.exitCode = 1 }
     return
   }
-  if (mode && !['url', 'password'].includes(mode)) fail('登录方式仅支持 --auth url 或 --auth password')
-  if (mode === 'url' || (!mode && process.platform === 'linux' && !option('--account') && !process.env.LINXIQ_PASSWORD)) {
-    try {
-      const signedIn = await loginHostInBrowser(previous, server, name, undefined, undefined, option('--email'))
-      console.log(`已加入 ${signedIn.server}，设备名称为「${signedIn.name}」。`)
-    }
-    catch (error) { console.error(`登录失败：${error.message}`); process.exitCode = 1 }
-    return
-  }
-  const account = option('--account') || await ask('Account (email): ')
-  const secret = await password()
-  const credentials = { account, password: secret, server, name }
+  // The account's password is typed only in linxiq's own window, in front of its person (登录分两类, 2026-12-18): in a
+  // terminal (which an Agent may be typing in) there is the link to allow in a browser, or a join code.
+  if (mode === 'password' || option('--account')) fail('命令行不再用账号密码登录：在灵栖窗口里登录，或者用 linxiq login（打开链接，在浏览器里点允许），或者用加入码')
+  if (mode && mode !== 'url') fail('登录方式只有 --auth url（在浏览器里打开链接授权）')
   try {
-    let result = await requestControl('login', credentials)
-    if (!result) {
-      await finishLogout(previous)
-      const next = await authorize({ ...credentials, previous })
-      result = { account: next.settings.account, server: next.settings.server, name: next.settings.name }
-    }
-    console.log(`已登录 ${result.server}（${result.account}），设备名称为「${result.name}」。`)
-  } catch (error) { console.error(`登录失败：${error.message}`); process.exitCode = 1 }
+    const signedIn = await loginHostInBrowser(previous, server, name, undefined, undefined, option('--email'))
+    console.log(`已加入 ${signedIn.server}，设备名称为「${signedIn.name}」。`)
+  }
+  catch (error) { console.error(`登录失败：${error.message}`); process.exitCode = 1 }
 }
 
 /**
@@ -1072,7 +1061,8 @@ async function start() {
     try { link = await desktopController() } catch { return }
     const current = conventions()
     // The other computers that keep conventions (an older linxiq describes none and has no link.conventions).
-    const others = (await link.devices({ describe: true }).catch(() => [])).filter(device => device.online !== false && device.describe?.product === 'linxiq' && device.describe?.machineId !== settings.machineId && device.describe?.conventions)
+    // Not with a computer let in with the least (授权接入: the Server marks it limited): what is the person's is not for it.
+    const others = (await link.devices({ describe: true }).catch(() => [])).filter(device => device.online !== false && device.limited !== true && device.describe?.product === 'linxiq' && device.describe?.machineId !== settings.machineId && device.describe?.conventions)
     for (const device of others) {
       try {
         const reply = await (await link.connect(device.deviceId)).client.rpc('link.conventions', { action: 'sync', doc: current.doc }, undefined, { timeoutMs: 20_000 })
@@ -1106,7 +1096,8 @@ async function start() {
     if (!canvas || !remoteServer() || !settings.account) return
     let link
     try { link = await desktopController() } catch { return }
-    const others = (await link.devices({ describe: true }).catch(() => [])).filter(device => device.online !== false && device.describe?.product === 'linxiq' && device.describe?.machineId !== settings.machineId && device.describe?.canvas)
+    // Not with a computer let in with the least (授权接入: the Server marks it limited): what is the person's is not for it.
+    const others = (await link.devices({ describe: true }).catch(() => [])).filter(device => device.online !== false && device.limited !== true && device.describe?.product === 'linxiq' && device.describe?.machineId !== settings.machineId && device.describe?.canvas)
     for (const device of others) {
       try {
         const { client } = await link.connect(device.deviceId), ask = params => client.rpc('link.canvas', { op: 'gadgets', ...params }, undefined, { timeoutMs: 30_000 })
@@ -1177,7 +1168,8 @@ async function start() {
     let link
     try { link = await desktopController() } catch { return }
     const current = flows()
-    const others = (await link.devices({ describe: true }).catch(() => [])).filter(device => device.online !== false && device.describe?.product === 'linxiq' && device.describe?.machineId !== settings.machineId && device.describe?.flows)
+    // Not with a computer let in with the least (授权接入: the Server marks it limited): what is the person's is not for it.
+    const others = (await link.devices({ describe: true }).catch(() => [])).filter(device => device.online !== false && device.limited !== true && device.describe?.product === 'linxiq' && device.describe?.machineId !== settings.machineId && device.describe?.flows)
     for (const device of others) {
       try {
         const reply = await (await link.connect(device.deviceId)).client.rpc('link.flows', { action: 'sync', doc: current.doc }, undefined, { timeoutMs: 20_000 })
@@ -3020,6 +3012,16 @@ async function start() {
       await newAssist(peer)
       const grant = peerGrant(peer)
       if (grant && !foreignMethodAllowed(name, grant)) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
+      // Here for the company only (a limited Agent, agent-scopes.js): the company, nothing else of this computer.
+      if (!grant && name !== 'link.company' && name !== 'link.end' && agentScopes.companyOnly(peer.deviceId)) {
+        control.audit({ at: new Date().toISOString(), event: 'scope-refused', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), action: name })
+        throw new RpcError('PERMISSION_DENIED', '这个 Agent 只能在这台电脑上的 AI 公司里干活，不能用这台电脑的别的东西。需要的话，请本人在灵栖的「权限」里放开。')
+      }
+      // Let in with the least (agent-scopes.js limited): not the account notebook or the 做法库, from here either.
+      if (!grant && (name === 'link.conventions' || name === 'link.flows') && agentScopes.limited(peer.deviceId)) {
+        control.audit({ at: new Date().toISOString(), event: 'scope-refused', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), action: name })
+        throw new RpcError('PERMISSION_DENIED', name === 'link.flows' ? '这个 Agent 是授权接入的，看不到本人的做法库。' : '这个 Agent 是授权接入的，看不到本人的账号记事本。')
+      }
       // An Agent of the account the person narrowed (agent-scopes.js): only what it was left on this computer.
       const ability = grant ? null : abilityOf(name, params)
       if (ability && !agentScopes.allows(peer.deviceId, ability)) {
@@ -3612,19 +3614,20 @@ function signInThroughLinxiq({ renew = false } = {}) {
 }
 
 /**
- * How `connect` signs in: `--auth url` (a link the person opens in any browser) or `--auth password` (the account and
- * password here). Unset: an account named means password; else this computer's linxiq first, then a link.
+ * How `connect` signs in: `--auth url` (a link the person opens in any browser). Unset: this computer's linxiq first,
+ * then a link. No password here (登录分两类, 2026-12-18): handing an Agent the password hands it the whole account.
  */
 function connectAuth() {
   const value = option('--auth') ?? (option('--email') ? 'url' : undefined)
-  if (value !== undefined && !['url', 'password'].includes(value)) fail('--auth 只能是 url（在浏览器里打开链接授权）或 password（在这里输入账号和密码）')
-  return value ?? (option('--account') ? 'password' : undefined)
+  if (value === 'password' || option('--account')) fail('Agent 不再用账号密码登录：用 --auth url，把打印出来的链接和确认码给本人，在浏览器里点“允许”时选这个 Agent 能做什么')
+  if (value !== undefined && value !== 'url') fail('--auth 只能是 url（在浏览器里打开链接授权）')
+  return value
 }
 
 /** What a failed browser sign-in tells the person. */
 function browserSignInError(error) {
   const messages = {
-    METHOD_NOT_FOUND: '这个服务器还不支持网页授权，请改用 --auth password。',
+    METHOD_NOT_FOUND: '这个服务器还不支持网页授权，请更新灵栖服务器。',
     DEVICE_LOGIN_REJECTED: '登录在网页上被拒绝了。',
     DEVICE_LOGIN_EXPIRED: '链接已过期（10 分钟内有效），请重新运行这条命令。',
     DEVICE_LOGIN_CONSUMED: '这次授权已经用过了，请重新运行这条命令。',
@@ -3650,12 +3653,6 @@ async function connect() {
   const name = option('--name') || (enrollmentToken ? agentName : settings.controller?.name) || `${hostname()}-${agentName ?? 'controller'}`
   if (enrollmentToken && name !== agentName) fail('Enrollment requires identical --name and --as')
   if (enrollmentToken && !server.startsWith('https://') && !['localhost', '127.0.0.1', '[::1]'].includes(new URL(server).hostname)) fail('Enrollment requires HTTPS')
-  let account, secret
-  if (method === 'password') {
-    account = option('--account') || await ask('Account (email): ')
-    secret = await password()
-    if (!account || !secret) fail('An account and a password are required')
-  }
   // The controller is kept only once signed in: a failed sign-in leaves the settings as they were.
   await reachServer(server)
   const link = new LinkController({ home, server, name, logger: quietLogger(), connectionSource: linkConnectionSource(agentName) })
@@ -3666,12 +3663,6 @@ async function connect() {
       const vaultPolicy = result?.enrollment?.vaultPolicy ?? 'none'
       writeSettings({ ...settings, version: 1, controller: { server, name, ...(result.account ? { account: result.account } : {}), vaultPolicy, enrollTokenId: result.enrollment?.tokenId, role: result.enrollment?.enrollmentRole } })
       console.log(`已用入职码登录 ${server}${result.account ? `（${result.account}）` : ''}，主控名称「${name}」。`)
-      return
-    }
-    if (method === 'password') {
-      try { await link.signIn(account, secret) } catch (error) { fail(`Sign-in failed: ${error.message}`) }
-      writeSettings({ ...settings, version: 1, controller: { server, name } })
-      console.log(`Signed in to ${server} as ${account}; controller "${name}".`)
       return
     }
     const email = option('--email')
@@ -3877,7 +3868,7 @@ const USAGE = `linxiq — 灵栖
   systemd-unit [--system]               打印让 systemd 常驻运行灵栖的 unit（不含代理凭据，代理由 Agent 在内存里交给它）
   assist [<设备码> [<临时密码>]]          连接别人的电脑做远程协助
   connect --as <名称> --name <名称> [--enroll-token <入职码>] [--server <地址>]  也可用 LINXIQ_ENROLL_TOKEN，权限由签发模板决定
-  connect [--as <名称>] [--auth url|password]
+  connect [--as <名称>] [--auth url]
                                          主控登录（--as：某个 Agent 自己的身份）。url：打印链接和确认码，在任意设备的
                                          浏览器里登录并允许；password：在这里输入账号和密码。不写时先借本机灵栖的登录，再用 url
   devices | tools | call | screen | view | update | reload    以主控身份操作设备
@@ -4548,7 +4539,7 @@ else if (command === 'mcp' || command === 'mcp-hub') {
     try { request = await browserSignIn.request }
     catch (error) {
       browserSignIn = null
-      return `This Agent is not signed in to linxiq yet, and a sign-in link could not be made (${browserSignInError(error)}). Ask the person to sign in linxiq on this computer, or to run this in a terminal: ${signIn} --auth password`
+      return `This Agent is not signed in to linxiq yet, and a sign-in link could not be made (${browserSignInError(error)}). Ask the person to sign in linxiq on this computer, or to run this in a terminal and allow the link it prints: ${signIn} --auth url`
     }
     const minutes = Math.max(1, Math.round((request.expiresAt - Date.now()) / 60_000))
     if (browserSignIn.email && request.emailed) return [
@@ -4560,7 +4551,7 @@ else if (command === 'mcp' || command === 'mcp-hub') {
       `  ${request.verificationUrl}`,
       `  确认码 (code): ${request.code}`,
       `They open the link in any browser (a phone works too), sign in to linxiq, check that the page shows the same code and click 允许 (Allow). The link works for ${minutes} minutes. Then call link_devices again.`,
-      `Never ask for their password. (They can also sign in linxiq on this computer, or run in a terminal: ${signIn} --auth password)`,
+      `Never ask for their password. On the page they also choose what this Agent may (by default only the least: no other computer, no notebook, no vault). They can also sign in linxiq on this computer.`,
       'Easier for them: ask for the email of their linxiq account and call link_devices with email; the link then comes to their mailbox and they allow it there.',
     ].join('\n')
   }

@@ -9,9 +9,16 @@
  * coded: the Server gives codes. An older one does not: the command then shows a code over there, which is allowed here.
  */
 const MESSAGES = { RATE_LIMITED: '要得太频繁了，过一分钟再来', NOT_SIGNED_IN: '先登录灵栖，再添加电脑' }
+const ABILITIES = ['control', 'command', 'files', 'browser', 'services', 'plugins']
+/**
+ * What a code lets the computer do (授权接入, the Server's join-codes.ts): the least (it signs in, works in the company,
+ * no vault, no notebook), whether the person's computers connect to it (reach), and with control the AIs on it may
+ * operate the person's computers as well; never the person's own sign-in.
+ */
+export const accessOf = ({ reach, control }) => ({ preset: 'least', reach, vault: 'none', ...(control ? { devices: '*', abilities: ABILITIES } : {}) })
 
 /**
- * @param {{ make: (what: { reach: boolean, control: boolean }) => Promise<{ code: string, expiresAt: number }>, site: () => string | undefined,
+ * @param {{ make: (what: { access: object }) => Promise<{ code: string, expiresAt: number }>, site: () => string | undefined,
  *   computers: () => Promise<{ deviceId: string, name: string }[]>, log?: (line: string) => void }} options
  */
 export function createAddPage({ make, site, computers, log = () => {} }) {
@@ -30,7 +37,7 @@ export function createAddPage({ make, site, computers, log = () => {} }) {
       publish()
       try {
         before = new Set((await here() ?? []).map(({ deviceId }) => deviceId))
-        const { code, expiresAt } = await make({ reach: m.reach === true, control: m.control === true })
+        const { code, expiresAt } = await make({ access: accessOf({ reach: m.reach === true, control: m.control === true }) })
         if (turn !== asked) return
         made = { command: install(`--code ${code}`), expiresAt, reach: m.reach === true, control: m.control === true }
       } catch (problem) {

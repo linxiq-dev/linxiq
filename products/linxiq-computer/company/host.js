@@ -3,11 +3,13 @@
  * computers (employees.js), Agents that wait online (online.js), the person told (reminders.js), signatures checked
  * (sign.js). A member is reached one way or the other, by its `reach`.
  *
- * @param {{ employees: object, online?: object, notify: Function, unnotify: Function, verify: Function }} parts
+ * and the enrollment tokens of a hiring the owner signed (tokens: mint, revoke; core/sdk/company/hiring.js).
+ *
+ * @param {{ employees: object, online?: object, notify: Function, unnotify: Function, verify: Function, tokens?: { mint: Function, revoke: Function } }} parts
  */
 import { companyError } from './service.js'
 
-export function createHost({ employees, online, notify, unnotify, verify }) {
+export function createHost({ employees, online, notify, unnotify, verify, tokens }) {
   const missing = { async runStart() { throw companyError('AWAY', '这台电脑上的灵栖还不会叫这种 Agent，请更新灵栖') }, async runStop() {}, async memberTry() { return { ok: false, why: '这台电脑上的灵栖还不会叫这种 Agent，请更新灵栖' } } }
   const by = reach => (reach?.by === 'computer' ? employees : reach?.by === 'online' ? online : undefined) ?? missing
   return {
@@ -18,5 +20,6 @@ export function createHost({ employees, online, notify, unnotify, verify }) {
     runAnswer: answer => employees.runAnswer(answer),
     memberTry: ({ member, reach }) => by(reach).memberTry({ member, reach }),
     notify, unnotify, verify,
+    ...(tokens ? { tokensMint: given => tokens.mint(given), tokensRevoke: given => tokens.revoke(given) } : {}),
   }
 }
