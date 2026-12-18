@@ -140,7 +140,15 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
       computers: async () => (await computers()).filter(one => one.online).map(one => ({ id: one.id, ask: params => one.here ? me().then(caller => device(params, caller)) : rpc(one.id, params, ASK_MS) })) })
     // Whoever has just been hired may be on a computer that was there all the time: said again, it is theirs too.
     const memberTry = async given => { const answer = await employees.memberTry(given); if (answer.ok) presence({ device: given.reach.device, state: 'online', since: Date.now() }); return answer }
-    return { host: createHost({ employees: { ...employees, memberTry }, online, notify: reminders.notify, unnotify: reminders.unnotify, verify: async given => verifyApproval(given, given.signers.some(one => one.id === given.approval?.signer && one.kind === 'passkey') ? await origin() : undefined) }),
+    // A hiring the owner signed (core/sdk/company/hiring.js): its tokens from the Server, which mints them for the
+    // owner's own computer only; revoked when the authorization ends (devices: the Agents that came by them as well).
+    const tokens = {
+      mint: given => request('POST', '/api/v1/device/enrollment-tokens', { maxUses: given.maxUses, expiresAt: given.expiresAt, ...(given.hiring ? { application: given.hiring } : {}),
+        scopeTemplate: { ...(given.role ? { role: String(given.role).slice(0, 64) } : {}), scopes: { devices: given.devices ?? [], abilities: given.abilities ?? [] }, vaultPolicy: given.vault ?? 'none' } }),
+      async revoke({ ids, devices }) {
+        for (const id of ids ?? []) await request('DELETE', `/api/v1/device/enrollment-tokens/${encodeURIComponent(id)}${devices ? '?devices=1' : ''}`).catch(error => log(`收回令牌 ${id} 没成功：${error.message}`))
+      } }
+    return { host: createHost({ employees: { ...employees, memberTry }, online, tokens, notify: reminders.notify, unnotify: reminders.unnotify, verify: async given => verifyApproval(given, given.signers.some(one => one.id === given.approval?.signer && one.kind === 'passkey') ? await origin() : undefined) }),
       online: online.online, run: online.run, seen: online.seen, allowTakeOver: online.allowTakeOver, names: async () => Object.fromEntries((await all()).map(one => [one.id, one.name])), begin() { employees.start(); online.start() }, close: () => Promise.all([employees.close(), online.close()]) }
   }
 

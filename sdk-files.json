@@ -1,6 +1,6 @@
 {
   "name": "@linxiq/remote-sdk",
-  "version": "0.1.1-rc.29",
+  "version": "0.1.1-rc.30",
   "files": [
     "core/runtime/LICENSE.upstream",
     "core/runtime/README.md",
@@ -46,6 +46,7 @@
     "core/sdk/company/clock.js",
     "core/sdk/company/company.js",
     "core/sdk/company/crypt.js",
+    "core/sdk/company/hiring.js",
     "core/sdk/company/ids.js",
     "core/sdk/company/ops.js",
     "core/sdk/company/org.js",
@@ -58,10 +59,10 @@
     "core/sdk/company/tasks.js",
     "core/sdk/company/templates.js",
     "core/sdk/company/tests/host-contract.mjs",
+    "core/sdk/company/ui/index.html",
     "core/sdk/company/usage.js",
     "core/sdk/company/watch.js",
     "core/sdk/company/work.js",
-    "core/sdk/company/ui/index.html",
     "core/sdk/desktop/index.js",
     "core/sdk/desktop/spawn.js",
     "core/sdk/desktop/worker.mjs",

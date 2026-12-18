@@ -178,3 +178,13 @@ test('别人的公司要用这台电脑：主人拒绝了就记住，不一遍�
   assert.equal(asked.length, 1); answer = { expired: true }; await tried('/b'); await tried('/b'); assert.equal(asked.length, 3)
   answer = undefined; await tried('/c'); assert.equal((await tried('/c')).ok, true); assert.equal((await tried('/c')).ok, true); assert.equal(asked.length, 4)
 })
+
+test('招人令牌：签过的申请由这台电脑领、收回；没给领令牌的办法时公司也知道没有', async () => {
+  const asked = []
+  const tokens = { mint: async given => { asked.push(['mint', given]); return { id: 'tok-1', token: 't'.repeat(43), expiresAt: 9 } }, revoke: async given => { asked.push(['revoke', given]) } }
+  const host = createHost({ employees: {}, notify: async () => {}, unnotify: async () => {}, verify: async () => ({ ok: false }), tokens })
+  assert.deepEqual(await host.tokensMint({ hiring: 'h1', maxUses: 2 }), { id: 'tok-1', token: 't'.repeat(43), expiresAt: 9 })
+  await host.tokensRevoke({ ids: ['tok-1'], devices: true })
+  assert.deepEqual(asked, [['mint', { hiring: 'h1', maxUses: 2 }], ['revoke', { ids: ['tok-1'], devices: true }]])
+  assert.equal(createHost({ employees: {}, notify: async () => {}, unnotify: async () => {}, verify: async () => ({ ok: false }) }).tokensMint, undefined)
+})

@@ -13,7 +13,8 @@ const settle = () => new Promise(resolve => setImmediate(resolve))
 test('添加电脑: one command with a code in it, and the computer is told of when it has come', async () => {
   const asked = [], { panel, list, state } = page(async what => { asked.push(what); return { code: 'k7mp2-9xwq4-hd3nt-c8vre-6jbys', expiresAt: 5 } }, [{ deviceId: 'a', name: 'DESK-PC' }])
   await panel.handle({ type: 'make', reach: true, control: false })
-  assert.deepEqual(asked, [{ reach: true, control: false }])
+  // 授权接入: the least, unless the AIs on it are to operate the person's computers as well.
+  assert.deepEqual(asked, [{ access: { preset: 'least', reach: true, vault: 'none' } }])
   assert.equal(state().made.command, `curl -fsSL ${site}/install/host.sh | sh -s -- --code k7mp2-9xwq4-hd3nt-c8vre-6jbys`)
   panel.refresh(); await settle(); assert.equal(state().joined, undefined)
   list.push({ deviceId: 'b', name: 'SERVER-1' })
@@ -30,10 +31,16 @@ test('添加电脑: an older Server gives no codes: the plain command, allowed h
 test('添加电脑: what went wrong in words; the last choice counts', async () => {
   const bad = page(async () => { throw Object.assign(new Error('boom'), { code: 'RATE_LIMITED' }) })
   await bad.panel.handle({ type: 'make', reach: true, control: false }); assert.equal(bad.state().error, '要得太频繁了，过一分钟再来')
-  const gates = [], { panel, state } = page(what => new Promise(resolve => gates.push(() => resolve({ code: what.control ? 'both' : 'reach', expiresAt: 1 }))))
+  const gates = [], { panel, state } = page(what => new Promise(resolve => gates.push(() => resolve({ code: what.access.devices === '*' ? 'both' : 'reach', expiresAt: 1 }))))
   const first = panel.handle({ type: 'make', reach: true, control: false }), second = panel.handle({ type: 'make', reach: true, control: true })
   await settle(); await settle(); gates[1](); await second; gates[0](); await first
   assert.match(state().made.command, /--code both$/)
+})
+
+test('添加电脑: a code for the AIs on it to operate the person\'s computers still gives no vault and no sign-in of the person', async () => {
+  const asked = [], { panel } = page(async what => { asked.push(what); return { code: 'k7mp2-9xwq4-hd3nt-c8vre-6jbys', expiresAt: 5 } })
+  await panel.handle({ type: 'make', reach: false, control: true })
+  assert.deepEqual(asked, [{ access: { preset: 'least', reach: false, vault: 'none', devices: '*', abilities: ['control', 'command', 'files', 'browser', 'services', 'plugins'] } }])
 })
 
 test('the installer is a script any sh reads, and refuses what it does not know', { skip: process.platform === 'win32' && 'a POSIX shell' }, () => {
