@@ -268,6 +268,47 @@ export function replay(log) {
   for (const n of faded) items.delete(n)
   return { items: [...items.values()], next, undone }
 }
+/**
+ * The log as it happened, for a replay: each change that showed, with what came on the board and what went from it, and
+ * the milliseconds since the change before. Undoing takes back what the change did then; redoing does it again.
+ */
+export function chronicle(log) {
+  const items = new Map(), steps = [], kept = new Map()
+  const own = (line, i) => Number.isInteger(line.of) && line.of < i && EDITS.has(log[line.of]?.op) && authorOf(log[line.of]) === authorOf(line)
+  let last
+  /** A change, or its undoing: → [what came, what went (numbers)]. */
+  function apply(line, i, back) {
+    const came = [], went = []
+    const put = item => { items.set(item.n, { ...item }); if (!item.hidden) came.push({ ...item }) }
+    const take = n => { const had = items.get(n); if (!had) return; items.delete(n); went.push(n); return had }
+    if (line.op === 'add') for (const item of line.items) back ? take(item.n) : !items.has(item.n) && put(item)
+    if (line.op === 'replace') {
+      if (!back) kept.set(i, line.items.map(item => items.get(item.n)).filter(Boolean))
+      for (const item of back ? kept.get(i) ?? [] : line.items) if (items.has(item.n)) { take(item.n); put(item) }
+    }
+    if (line.op === 'erase' || line.op === 'clear') {
+      if (back) for (const item of kept.get(i) ?? []) put(item)
+      else kept.set(i, (line.op === 'erase' ? line.n.map(n => items.get(n)) : [...items.values()].filter(item => authorOf(item) === authorOf(line))).filter(Boolean).map(item => take(item.n)))
+    }
+    if (line.op === 'hide' || line.op === 'show') for (const n of line.n) {
+      const item = items.get(n), hidden = (line.op === 'hide') !== back
+      if (!item || Boolean(item.hidden) === hidden) continue
+      item.hidden = hidden
+      if (hidden) went.push(n); else came.push({ ...item })
+    }
+    return [came, went]
+  }
+  log.forEach((line, i) => {
+    let change
+    if (EDITS.has(line.op)) change = apply(line, i, false)
+    else if ((line.op === 'undo' || line.op === 'redo') && own(line, i)) change = apply(log[line.of], line.of, line.op === 'undo')
+    else if (line.op === 'faded') change = [[], (line.n ?? []).filter(n => items.delete(n))]
+    if (!change || !change[0].length && !change[1].length) return
+    steps.push({ after: last === undefined || !Number.isFinite(line.t) ? 0 : Math.max(0, line.t - last), came: change[0], went: change[1] })
+    if (Number.isFinite(line.t)) last = line.t
+  })
+  return steps
+}
 /** The lines `author` can still undo (last first), and those they can bring back. */
 export function history(log, author) {
   const undo = [], redo = []

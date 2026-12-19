@@ -11,7 +11,7 @@
   #live { position: fixed; overflow: visible; will-change: transform; pointer-events: none; visibility: hidden; }
   .group { position: absolute; }
   .group > svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
-  .group.away { visibility: hidden; }
+  .group.away, .group.unseen { visibility: hidden; }
   .marks path { fill: none; stroke-linecap: round; stroke-linejoin: round; }
   /* What a light leaves open in the shade. */
   #lit path { fill: #000; }
@@ -55,7 +55,9 @@
   //                  just drawn, grow in turn
   //   move rect · away yes · seen [..] · unsure yes · drop
   //   hear    for a board: { picture: n, most } → { to: id, message: { picture: n, png } }, the whole board as one PNG of at most
-  //           `most` pixels a side, not waiting for strokes still growing
+  //           `most` pixels a side, not waiting for strokes still growing; { replay: { steps, speed } } (canvas/ink.js chronicle)
+  //           → { to: id, message: { replayed: true } } once it is over and the board is as it was; { replay: null } ends it
+  //   A group put with unseen is drawn and never seen: a board's picture is made from it.
   // The page says { up } once and { drawn: id, boxes? } each time a group is there (boxes: where the words just drawn are).
   const KEY = '__KEY__', post = message => window.ipc.postMessage(JSON.stringify({ ...message, key: KEY }))
   const NS = 'http://www.w3.org/2000/svg', byId = name => document.getElementById(name)
@@ -75,6 +77,9 @@
       place(group, value.rect)
       if (value.color) { group.color = value.color; group.node.style.setProperty('--from', value.color[0]); group.node.style.setProperty('--to', value.color[1]) }
       group.node.classList.toggle('away', value.away === true)
+      group.node.classList.toggle('unseen', value.unseen === true)
+      // What changes while it is played again shows once that is over.
+      if (group.replaying) { group.value = value; return post({ drawn: id }) }
       const boxes = group.kind === 'marks' ? marks(group, value) : board(group, value)
       shade()
       return post({ drawn: id, ...(boxes && Object.keys(boxes).length ? { boxes } : {}) })
@@ -84,6 +89,7 @@
     else if (verb === 'away') { group.node.classList.toggle('away', value === true); shade() }
     else if (verb === 'seen') seen(group, value)
     else if (verb === 'unsure') group.node.classList.toggle('unsure', value === true)
+    else if (verb === 'hear' && group.kind === 'ink' && value && 'replay' in value) value.replay ? replay(group, value.replay) : group.replaying && ended(group)
     else if (verb === 'hear' && group.kind === 'ink' && Number.isInteger(value?.picture)) snapshot(group, value.most).then(png => post({ to: id, message: { picture: value.picture, png } }), () => post({ to: id, message: { picture: value.picture, png: null } }))
   }
   function make(id, kind) {
@@ -242,7 +248,7 @@
     const had = group.shown.get(item.n)
     if (!had || had.key !== keyOf(item) || had.node) return
     had.node = nodeOf(group, item)
-    if (item.write !== undefined && !still.matches) had.node.classList.add('appear')
+    if (item.write !== undefined && !still.matches && !group.quiet) had.node.classList.add('appear')
     put(group, item, had.node)
   }
   /** The whole board as a PNG, as it is when all its strokes have landed: canvas/ink.js draws it once more in a picture. */
@@ -262,7 +268,41 @@
     node.setAttribute('visibility', 'hidden'); group.layers.words.append(node)
     try { const b = node.getBBox(); return [b.x, b.y, b.width, b.height].map(n => Math.round(n)) } finally { node.remove() }
   }
-  function board(group, { size, scale, items, fresh = [], speed = 1 }) {
+  /** Nothing on the board, nothing of it waiting to grow. */
+  function bare(group) {
+    for (const layer of Object.values(group.layers)) layer.replaceChildren()
+    group.shown.clear()
+    queue = queue.filter(one => one.group !== group)
+    if (running?.group === group) { running = undefined; drawing.replaceChildren(); live.style.visibility = 'hidden' }
+  }
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+  /** The board drawn again as it was drawn: each change after the one before (at most .6 s between), what came growing. */
+  async function replay(group, { steps, speed = 1 }) {
+    const token = group.replaying = {}
+    bare(group)
+    for (const step of steps) {
+      if (speed) await pause(Math.min(step.after, 600) / speed)
+      if (group.replaying !== token) return
+      for (const n of step.went) { group.shown.get(n)?.node?.remove(); group.shown.delete(n) }
+      for (const item of step.came) { group.shown.get(item.n)?.node?.remove(); group.shown.set(item.n, { key: keyOf(item), node: undefined }); queue.push({ group, item, speed }) }
+      run()
+      while (group.replaying === token && (running?.group === group || queue.some(one => one.group === group))) await pause(40)
+    }
+    if (group.replaying === token) ended(group)
+  }
+  /** Over: the board as it is now. */
+  function ended(group) {
+    group.replaying = undefined
+    // As it is: at once, nothing coming in again.
+    bare(group)
+    group.quiet = true
+    board(group, { ...group.value, fresh: [] })
+    group.quiet = false
+    post({ to: group.id, message: { replayed: true } })
+  }
+  function board(group, value) {
+    const { size, scale, items, fresh = [], speed = 1 } = value
+    group.value = value
     group.size = size; group.scale = scale || 1
     group.items = items.filter(item => !item.hidden)
     group.svg.setAttribute('viewBox', `0 0 ${size[0]} ${size[1]}`)

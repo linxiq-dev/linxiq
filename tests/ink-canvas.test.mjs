@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { createPages } from '../products/linxiq-computer/company/pages.js'
 import { createCanvas, LINK_CANVAS } from '../products/linxiq-computer/canvas.js'
-import { seconds } from '../products/linxiq-computer/canvas/inking.js'
+import { keepHere, seconds } from '../products/linxiq-computer/canvas/inking.js'
 
 const turn = () => new Promise(resolve => setTimeout(resolve, 30))
 /** linxiq-pages as its lines say (pages/src/main.rs), without windows: one display of 1800 × 1169 points at twice. */
@@ -26,6 +26,7 @@ function program() {
         else if (line.displays) say({ displays: [{ rect: [0, 0, 1800, 1169], pixels: [3600, 2338], scale: 2 }, { rect: [1800, 0, 1920, 1080], pixels: [1920, 1080], scale: 1 }], id: line.id })
         else if (line.find) say(line.near?.name === 'Gone' ? { found: false, id: line.id } : { found: true, id: line.id, window: 9, pid: 3, app: 'Figma', rect: [100, 50, 800, 600] })
         else if (line.open) { made.open.set(line.id, line); const words = (line.items ?? []).filter(item => item.write !== undefined && line.fresh?.includes(item.n)); say({ ready: true, id: line.id, window: 70, rect: line.rect ?? [0, 0, 1, 1], ...(words.length ? { boxes: Object.fromEntries(words.map(item => [item.n, [...item.at, 100, 20]])) } : {}) }) }
+        else if (line.send && line.message?.replay !== undefined) { made.sent.push(line); if (line.message.replay && !made.hold) say({ from: true, id: line.id, message: { replayed: true } }) }
         else if (line.send && Number.isInteger(line.message?.picture)) { made.sent.push(line); say({ from: true, id: line.id, message: { picture: line.message.picture, png: 'data:image/png;base64,cG5n' } }) }
         else if ('picture' in line) { writeFileSync(line.picture, 'png'); say({ picture: true, id: line.id, file: line.picture }) }
         else if (line.close) { if (made.open.delete(line.id)) say({ closed: true, id: line.id, by: 'host' }) }
@@ -165,4 +166,61 @@ test('a board whose window closed is kept and can be put over another; boards on
   const brought = await second.draw({ id: 'fig', near: 'Figma', show: true })
   assert.deepEqual([brought.shown, brought.on, brought.count], [true, 'Figma', 1])
   assert.deepEqual(second.up().sort(), ['fig', 'whole'])
+})
+
+test('an Agent exports a board to 下载/灵栖白板, elsewhere only while files may be written, never over a file unasked', async () => {
+  const downloads = mkdtempSync(join(tmpdir(), 'downloads-'))
+  let may = false
+  const fixed = fixture({ keep: keepHere(downloads), mayWrite: () => may, clock: () => Date.UTC(2026, 11, 19, 8, 30, 5) })
+  const { draw, made } = fixed
+  made.fixture = fixed
+  await draw({ id: '猫', ink: [{ points: [[100, 100], [400, 300], [700, 200]] }, { write: '猫', at: [100, 500] }] })
+  const svg = await draw({ id: '猫', ink: { export: 'svg' } })
+  assert.match(svg.path, /灵栖白板[\\/]猫-20261219-\d{6}\.svg$/)
+  assert.match(readFileSync(svg.path, 'utf8'), /^<svg[^>]+viewBox="0 0 3600 2338"/)
+  const again = await draw({ id: '猫', ink: { export: 'svg' } })
+  assert.notEqual(again.path, svg.path, 'an export never writes over another')
+  const json = JSON.parse(readFileSync((await draw({ id: '猫', ink: { export: 'json' } })).path, 'utf8'))
+  assert.deepEqual([json.board.id, json.log.length, json.board.dir], ['猫', 1, undefined])
+  const excalidraw = JSON.parse(readFileSync((await draw({ id: '猫', ink: { export: 'excalidraw' } })).path, 'utf8'))
+  assert.deepEqual([excalidraw.type, excalidraw.elements.map(e => e.type)], ['excalidraw', ['freedraw', 'text']])
+  // A PNG is drawn by the board's page: on the screen, or unseen and gone again.
+  const png = await draw({ id: '猫', ink: { export: 'png' } })
+  assert.deepEqual([readFileSync(png.path, 'utf8'), made.sent.at(-1).message.most], ['png', 3600])
+  // Off the screen: drawn on a page nobody sees, closed again.
+  const { canvas } = made.fixture
+  canvas.clear()
+  const unseen = await draw({ id: '猫', ink: { export: 'png' } })
+  const opened = made.lines.filter(line => line.open && line.id.endsWith(':picture'))
+  assert.deepEqual([opened.length, opened[0]?.unseen, made.open.has(opened[0]?.id), readFileSync(unseen.path, 'utf8')], [1, true, false, 'png'])
+  const to = join(downloads, 'mine.svg')
+  await assert.rejects(draw({ id: '猫', ink: { export: 'svg', to } }), /允许远程读写文件/)
+  may = true
+  assert.equal((await draw({ id: '猫', ink: { export: 'svg', to } })).path, to)
+  await assert.rejects(draw({ id: '猫', ink: { export: 'svg', to } }), /replace: true/)
+  assert.equal((await draw({ id: '猫', ink: { export: 'svg', to, replace: true } })).path, to)
+  await assert.rejects(draw({ id: '猫', ink: { export: 'pdf' } }), /svg, png, json or excalidraw/)
+})
+
+test('a board is drawn again as it was drawn; nothing is drawn on it meanwhile', async () => {
+  const { draw, made } = fixture({ clock: (() => { let t = 0; return () => (t += 1000) })() })
+  await draw({ id: '图', ink: [{ line: [0, 0, 100, 0] }] })
+  await draw({ id: '图', ink: [{ line: [0, 100, 100, 100] }, { line: [0, 200, 100, 200] }] })
+  await draw({ id: '图', ink: { undo: 1 } })
+  made.hold = true
+  const replay = await draw({ id: '图', ink: { replay: true, speed: 2 } })
+  assert.deepEqual([replay.replaying, replay.steps], [true, 3])
+  const sent = made.sent.at(-1).message.replay
+  assert.deepEqual([sent.speed, sent.steps.map(step => [step.came.map(item => item.n), step.went])], [2, [[[1], []], [[2, 3], []], [[], [2, 3]]]])
+  await assert.rejects(draw({ id: '图', ink: [{ line: [0, 0, 1, 1] }] }), /being drawn again/)
+  assert.equal(await draw({ id: '图', ink: { replay: false } }).then(r => r.replaying), false)
+  assert.deepEqual(made.sent.at(-1).message, { replay: null })
+  await draw({ id: '图', ink: [{ line: [0, 0, 1, 1] }] })
+  // Only some of its strokes; over once the page says so.
+  made.hold = false
+  const some = await draw({ id: '图', ink: { replay: true, from: 2, to: 3 } })
+  assert.deepEqual(made.sent.at(-1).message.replay.steps.map(step => step.came.map(item => item.n)), [[2, 3], []])
+  assert.equal(some.steps, 2)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await draw({ id: '图', ink: [{ line: [0, 0, 2, 2] }] })
 })

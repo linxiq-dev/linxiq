@@ -6,14 +6,37 @@
  *                                        that display (1, the primary, unless said)
  *   { id, ink: { undo: 2 } }             and redo; erase, hide, show: [n, ..] of one's own; clear: true (all of one's own);
  *                                        read: [n, ..] (their points); forget: true (the board and its log)
+ *   { id, ink: { export: "svg" } }       and png (under: true over what it lies on), json, excalidraw: to 下载/灵栖白板, or
+ *                                        to a path of the Agent's with 允许远程读写文件 on (replace: true writes over a file)
+ *   { id, ink: { replay: true } }        drawn again as it was drawn (speed, from, to: numbers of strokes); replay: false ends it
  *   { id }                               the board now (look: true with a picture); { id, close: true }: off the screen, kept
  *
  * A board's pixels are those of the screenshot of what it lies on: of the window as the Agent last read it through this
  * connection (link_computer), else as the display's scale makes them; of the whole display (get_desktop_state's).
  */
-import { rmSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { strokeOf } from './marks.js'
-import { boxOf, itemsOf, markItems } from './ink.js'
+import { boardSvg, boxOf, chronicle, excalidrawOf, itemsOf, markItems } from './ink.js'
+
+/** An export where the person keeps it: name in 下载/灵栖白板, a new one if it is there; to: elsewhere. → its path */
+export function keepHere(downloads = join(homedir(), 'Downloads')) {
+  return async ({ name, bytes, to, replace }) => {
+    if (to !== undefined) {
+      const path = resolve(to)
+      if (existsSync(path) && (statSync(path).isDirectory() || !replace)) throw new Error(`to: ${statSync(path).isDirectory() ? 'that is a folder' : 'there is a file there already (replace: true writes over it)'}`)
+      writeFileSync(path, bytes)
+      return path
+    }
+    const folder = join(downloads, '灵栖白板')
+    mkdirSync(folder, { recursive: true })
+    let path = join(folder, name)
+    for (let n = 2; existsSync(path); n++) path = join(folder, name.replace(/(\.[^.]+)$/, ` (${n})$1`))
+    writeFileSync(path, bytes)
+    return path
+  }
+}
 
 /** An Agent's boards on the screen at once: one more takes the least used one off. */
 export const ON_SCREEN = 4
@@ -47,19 +70,20 @@ export const WHY = {
  * @param {{ pages: object, boards: ReturnType<typeof import('./inkboards.js').createInkBoards>, find: Function, color: (about: object) => string[],
  *   nearOf: (near: unknown) => object | undefined, shot?: (op: object, window: { pid: number, window_id: number }) => { bounds: object, scale: number } | undefined,
  *   picture?: (file: string) => object | undefined, compose?: (png: Buffer, under?: object) => object | undefined, under?: (on: object) => Promise<object | undefined>, went?: (one: { owner: string, id: string, from?: string, why: string }) => void, back?: (owner: string, id: string) => void,
- *   log?: (line: string) => void, clock?: () => number, platform?: string }} options
+ *   lay?: (png: Buffer, under: object) => Buffer, mayWrite?: () => boolean, keep?: ReturnType<typeof keepHere>, log?: (line: string) => void, clock?: () => number, platform?: string }} options
  *   find: canvas.js's, a place in a window → its rectangle on the screen; shot: how the Agent last saw that window (pointer.js);
  *   compose: a PNG of a board as an Agent's picture, over `under`, what is beneath it ({ width, height, data, box? }), which under
- *   gives for { window: { pid, window_id } } | { screen }; went: a board went off the screen (the tray lists it, and the Agent's next call); back: it is on the screen again
+ *   gives for { window: { pid, window_id } } | { screen }; went: a board went off the screen (the tray lists it, and the Agent's next call); back: it is on the screen again;
+ *   lay: a board's PNG over what is beneath it, as large; mayWrite: the person lets Agents write files here (an export elsewhere)
  */
-export function createInking({ pages, boards, find, color, nearOf, shot = () => undefined, picture = () => undefined, compose = () => undefined, under = async () => undefined, went = () => {}, back = () => {}, log = () => {}, clock = Date.now, platform = process.platform }) {
+export function createInking({ pages, boards, find, color, nearOf, shot = () => undefined, picture = () => undefined, compose = () => undefined, under = async () => undefined, went = () => {}, back = () => {}, lay = png => png, mayWrite = () => false, keep = keepHere(), log = () => {}, clock = Date.now, platform = process.platform }) {
   /** page id → { owner, id, at } of the boards on the screen. */
   const up = new Map()
   const pageOf = (owner, id) => `ink:${owner}:${id}`
   const onName = board => board.on?.window ? board.on.app || 'a window' : `屏幕 ${board.on?.screen ?? 1}`
   const shown = (owner, id) => up.has(pageOf(owner, id))
-  /** What a board's page was asked, waiting for its answer. */
-  const asks = new Map()
+  /** What a board's page was asked, waiting for its answer; the boards being played again, and until when at the latest. */
+  const asks = new Map(), replaying = new Map()
   let readied = false, asked = 0
   function ask(page, message, ms = 5_000) {
     const n = ++asked
@@ -134,7 +158,7 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
     if (board.shown !== true || JSON.stringify(look) !== JSON.stringify(board.look)) { boards.place(owner, board.id, { shown: true, why: undefined, gone: undefined, look }); back(owner, board.id) }
     const opened = await pages.open({ id: page, kind: 'ink', color: look, size: board.size, scale: board.scale, ...(board.unit ? { unit: board.unit } : {}), items: boards.items(owner, board.id), fresh, speed,
       ...(board.on.window ? { window: board.on.window } : { screen: board.on.screen }),
-      heard: message => { if (Number.isInteger(message?.picture)) asks.get(message.picture)?.(message) },
+      heard: message => { if (Number.isInteger(message?.picture)) asks.get(message.picture)?.(message); if (message?.replayed) replaying.delete(page) },
       closed: by => {
         if (up.get(page)?.id !== board.id || by === 'host') return
         up.delete(page)
@@ -183,6 +207,49 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
     }
     return undefined
   }
+  /** The whole board as a PNG as large as its pixels, over what it lies on with under; one not on the screen is drawn unseen. */
+  async function pngOf(owner, board, over) {
+    let page = pageOf(owner, board.id)
+    const unseen = !shown(owner, board.id)
+    if (unseen) {
+      page = `${page}:picture`
+      await pages.open({ id: page, kind: 'ink', color: board.look ?? ['#7C5CFF', '#4F7BFF'], size: board.size, scale: board.scale, ...(board.unit ? { unit: board.unit } : {}), items: boards.items(owner, board.id), fresh: [], speed: 0, screen: 1, unseen: true,
+        heard: message => { if (Number.isInteger(message?.picture)) asks.get(message.picture)?.(message) }, closed: () => {} })
+    }
+    try {
+      const drawn = await ask(page, { most: Math.max(...board.size) }, 20_000)
+      if (typeof drawn?.png !== 'string' || !drawn.png.startsWith('data:image/png;base64,')) throw new Error('export: the board could not be drawn as a picture')
+      let bytes = Buffer.from(drawn.png.slice(22), 'base64')
+      if (over) { const beneath = await beneathOf(board); if (beneath) bytes = Buffer.from(lay(bytes, beneath)) }
+      return { bytes, pixels: bytes.length > 24 ? [bytes.readUInt32BE(16), bytes.readUInt32BE(20)] : undefined }
+    } finally { if (unseen) pages.close(page) }
+  }
+  /** An export's name: the board's and when, as 下载/灵栖白板 has them. */
+  function nameOf(id, kind) {
+    const at = new Date(clock()), two = n => String(n).padStart(2, '0')
+    return `${id}-${at.getFullYear()}${two(at.getMonth() + 1)}${two(at.getDate())}-${two(at.getHours())}${two(at.getMinutes())}${two(at.getSeconds())}.${kind}`
+  }
+  async function exported(owner, board, { export: kind, to, replace = false, under: over = false }) {
+    if (!['svg', 'png', 'json', 'excalidraw'].includes(kind)) throw new Error('export: svg, png, json or excalidraw')
+    // Elsewhere than 下载/灵栖白板 only while the person lets Agents write files here.
+    if (to !== undefined && (typeof to !== 'string' || !to.trim())) throw new Error('to: a path')
+    if (to !== undefined && !mayWrite()) throw new Error('to: only while the person lets Agents read and write files here (允许远程读写文件 in linxiq); without to it goes to 下载/灵栖白板')
+    const items = boards.items(owner, board.id).filter(item => !item.hidden)
+    let bytes, pixels
+    if (kind === 'svg') bytes = Buffer.from(boardSvg({ size: board.size, scale: board.scale }, items))
+    else if (kind === 'excalidraw') bytes = Buffer.from(JSON.stringify(excalidrawOf(board, items), null, 2))
+    else if (kind === 'json') { const { dir, look, ...kept } = board; bytes = Buffer.from(JSON.stringify({ board: kept, log: boards.log(owner, board.id) }, null, 2)) }
+    else ({ bytes, pixels } = await pngOf(owner, board, over === true))
+    const path = await keep({ name: nameOf(board.id, kind), bytes, to, replace: replace === true })
+    return { id: board.id, exported: kind, path, bytes: bytes.length, ...(pixels ? { pixels } : {}), ...(kind === 'svg' || kind === 'png' ? { size: board.size } : {}) }
+  }
+  /** The steps of a replay, of strokes from..to only when they are given. */
+  function replayOf(owner, id, { from, to }) {
+    const within = n => (from === undefined || n >= from) && (to === undefined || n <= to)
+    if ([from, to].some(n => n !== undefined && !Number.isInteger(n))) throw new Error('replay: from and to are numbers of strokes')
+    return chronicle(boards.log(owner, id)).map(step => ({ ...step, came: step.came.filter(item => within(item.n)), went: step.went.filter(within) })).filter(step => step.came.length || step.went.length)
+  }
+
   /** Put over another window or display: its size stays, its pixels a unit of the new place's. */
   async function moved(owner, board, args, op) {
     const place = await where(args, op)
@@ -239,8 +306,12 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
         if (args.look && shown(owner, id)) await look(owner, board, images)
         return reply({ ...summary(owner, board), ...result, ...(counted ? { counted } : {}) })
       }
-      const speed = args.speed === undefined ? 1 : args.speed
+      const speed = args.speed === undefined ? command?.speed ?? 1 : args.speed
       if (!Number.isFinite(speed) || speed < 0 || speed > 20) throw new Error('speed: 0 (at once) to 20 times as fast')
+      const page = pageOf(owner, id)
+      if (replaying.has(page) && replaying.get(page) < clock()) replaying.delete(page)
+      const playing = replaying.has(page) && !(command?.replay === false || command?.export !== undefined || command?.read !== undefined)
+      if (playing) throw new Error('replay: the board is being drawn again; nothing is drawn on it until that is over ({ ink: { replay: false } } ends it)')
       if (typeof command === 'string' || Array.isArray(command)) {
         const list = typeof command === 'string' ? command.split('\n').filter(line => line.trim()) : command
         const made = !board, place = made ? await where(args, op) : undefined
@@ -265,8 +336,19 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
         if (result.shown && (made || args.look)) await look(owner, board, images)
         return reply(result)
       }
-      if (!command || typeof command !== 'object') throw new Error('ink: a list of strokes, or one of undo, redo, erase, hide, show, clear, read, forget')
+      if (!command || typeof command !== 'object') throw new Error('ink: a list of strokes, or one of undo, redo, erase, hide, show, clear, read, export, replay, forget')
       if (!board) return reply({ id, unknown: true, hint: 'No board of yours has this id: begin with { "id": "…", "ink": [ … ] }.' })
+      if (command.export !== undefined) return reply(await exported(owner, board, command))
+      if (command.replay !== undefined) {
+        if (command.replay !== true) { if (replaying.delete(page)) pages.send(page, { replay: null }); return reply({ id, replaying: false }) }
+        const steps = replayOf(owner, id, command)
+        if (!steps.length) return reply({ id, replaying: false, hint: 'Nothing to draw again.' })
+        if (!shown(owner, id) && !await show(owner, about, board, [], 0)) return reply({ id, replaying: false, shown: false })
+        const long = steps.reduce((sum, step) => sum + (speed ? Math.min(step.after, 600) / 1000 / speed : 0) + step.came.reduce((more, item) => more + seconds(item, speed), 0), 0)
+        replaying.set(page, clock() + long * 1000 + 10_000)
+        pages.send(page, { replay: { steps, speed } })
+        return reply({ id, replaying: true, steps: steps.length, seconds: round(long) })
+      }
       if (command.forget === true) { const forgotten = boards.forget(owner, id); up.delete(pageOf(owner, id)); pages.close(pageOf(owner, id)); back(owner, id); return reply({ id, ...forgotten }) }
       if (command.read !== undefined) {
         if (!Array.isArray(command.read) || !command.read.every(Number.isInteger)) throw new Error('read: [n, ..]')

@@ -54,3 +54,16 @@ export function compactPicture(bytes, ground = [214, 222, 235]) {
   }
   return { mediaType: 'image/jpeg', dataBase64: Buffer.from(jpeg.encode({ data: out, width: w, height: h }, QUALITY).data).toString('base64') }
 }
+
+/** A PNG with see-through parts laid over a picture of what is beneath it (box as compactPicture's): a PNG as large as it. */
+export function laidOver(bytes, ground) {
+  const top = pngjs.PNG.sync.read(bytes), box = ground.box ?? [0, 0, 1, 1], out = new pngjs.PNG({ width: top.width, height: top.height })
+  for (let y = 0; y < top.height; y++) for (let x = 0; x < top.width; x++) {
+    const at = (y * top.width + x) * 4, alpha = top.data[at + 3] / 255
+    const u = Math.floor((box[0] + (x + .5) / top.width * box[2]) * ground.width), v = Math.floor((box[1] + (y + .5) / top.height * box[3]) * ground.height)
+    const inside = u >= 0 && v >= 0 && u < ground.width && v < ground.height, from = (v * ground.width + u) * 4
+    for (let c = 0; c < 3; c++) out.data[at + c] = Math.round(top.data[at + c] * alpha + (inside ? ground.data[from + c] : PLAIN[c]) * (1 - alpha))
+    out.data[at + 3] = 255
+  }
+  return pngjs.PNG.sync.write(out)
+}

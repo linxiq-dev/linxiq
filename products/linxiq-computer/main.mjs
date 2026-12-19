@@ -87,7 +87,7 @@ import { createMirrors } from './canvas/mirror.js'
 import { createAssistGuests } from './assist-guests.js'
 import { createAssistTalks } from './assist-talks.js'
 import { alike, colorsAt, libraryFile, pixels } from './canvas/around.js'
-import { compactPicture } from './images.js'
+import { compactPicture, laidOver } from './images.js'
 import { createPages } from './company/pages.js'
 import { webRequest } from '../../core/sdk/company-backup/files.js'
 import { createCompanies } from './company/index.js'
@@ -108,7 +108,7 @@ import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './sessi
 import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/sdk/desktop/spawn.js'
 import { createAsThePerson } from './as-the-person.js'
 import { authLost, healing, onHold } from './agent-auth.js'
-import { executeCommand, localFileOperation } from './computer/operations.js'
+import { executeCommand, FILE_PIECE_BYTES, localFileOperation } from './computer/operations.js'
 import { desktop as desktopFolder, readableFiles } from './computer/file-transfer.js'
 import { createSecureDesktop } from './computer/secure-desktop.js'
 import { COMPUTER_PORTS, serveComputerId } from './computer-id.js'
@@ -842,7 +842,17 @@ async function start() {
       const image = answer?.images?.[0]
       return image ? pixels(image) : undefined
     }) : Promise.resolve(undefined),
-    compose: (png, beneath) => compactPicture(png, beneath),
+    compose: (png, beneath) => compactPicture(png, beneath), lay: laidOver,
+    // A board's export is the person's file: written as them (a service install runs as SYSTEM), in pieces.
+    mayWrite: () => settings.connectors?.computer?.files === true,
+    keep: async ({ name, bytes, to, replace }) => {
+      if (to === undefined) return (await asPerson('download', { name, folder: '灵栖白板', data: Buffer.from(bytes).toString('base64') }, saveDownload)).path
+      for (let at = 0; at === 0 || at < bytes.length; at += FILE_PIECE_BYTES) {
+        const answer = await filesAsThePerson('files', { action: 'write', path: to, encoding: 'base64', data: Buffer.from(bytes).subarray(at, at + FILE_PIECE_BYTES).toString('base64'), ...(at ? { append: true } : { overwrite: replace }) }, localFileOperation)
+        if (at === 0) to = answer?.path ?? to
+      }
+      return to
+    },
     libraries: name => LIBRARIES.includes(name) ? libraryFile(name) : undefined,
     refused: owner => settings.canvas?.refused?.includes(owner) === true, refuse: (owner, name) => mayDraw(owner, false, name),
     helped: mirrors, you: calledHere, rename: name => { settings.nickname = name; writeSettings(settings) },
@@ -3800,12 +3810,13 @@ function agentsOperation({ op = 'list', id, mcp = true, skills = true } = {}) {
 }
 
 /**
- * A file the person asked for (the vault's KeePass export) put in their Downloads folder, as them: on a service
+ * A file the person asked for (the vault's KeePass export, a board) put in their Downloads folder, as them: on a service
  * install the session host runs this. A name that is there already gets (2), (3)…
  */
-function saveDownload({ name, data } = {}) {
+function saveDownload({ name, data, folder } = {}) {
   const safe = String(name ?? 'linxiq').replace(/[\\/:*?"<>|\0]/g, '_').slice(0, 120) || 'linxiq'
-  const dir = join(homedir(), 'Downloads')
+  // In a folder of its own there (下载/灵栖白板), as the person named it.
+  const dir = folder === undefined ? join(homedir(), 'Downloads') : join(homedir(), 'Downloads', String(folder).replace(/[\\/:*?"<>|\0]/g, '_').replace(/^\.+/, '').slice(0, 60) || 'linxiq')
   mkdirSync(dir, { recursive: true })
   let file = join(dir, safe)
   for (let n = 2; existsSync(file) && n < 1000; n++) file = join(dir, safe.replace(/(\.[^.]+)?$/, ` (${n})$1`))

@@ -180,3 +180,30 @@ test('an Agent sees its board over what lies beneath it, or on a plain ground', 
   const part = compactPicture(bytes, { ...red, box: [2, 0, 1, 1] })
   assert.ok(near(colorAt(part, 30, 10), [214, 222, 235]), 'beyond the picture beneath: the plain ground')
 })
+
+test('a board drawn again: each change as it showed, undoing and bringing back included', async () => {
+  const { chronicle, replay } = await import('../products/linxiq-computer/canvas/ink.js')
+  const P = (n, by = 'agent') => ({ n, pen: 'pen', points: [[0, 0], [n, n]], width: 8, by, ...(by === 'agent' ? { owner: 'a' } : {}) })
+  const log = [
+    { t: 0, op: 'add', by: 'agent', owner: 'a', items: [P(1), P(2)] },
+    { t: 500, op: 'add', by: 'person', items: [P(3, 'person')] },
+    { t: 900, op: 'undo', by: 'agent', owner: 'a', of: 0 },
+    { t: 950, op: 'redo', by: 'agent', owner: 'a', of: 0 },
+    { t: 3000, op: 'erase', by: 'person', n: [1] },
+    { t: 3100, op: 'undo', by: 'person', of: 4 },
+    { t: 3200, op: 'undo', by: 'person', of: 0 },
+  ]
+  assert.deepEqual(chronicle(log).map(step => [step.after, step.came.map(item => item.n), step.went]),
+    [[0, [1, 2], []], [500, [3], []], [400, [], [1, 2]], [50, [1, 2], []], [2050, [], [1]], [100, [1], []]], 'another\'s change is not undone')
+  assert.deepEqual(replay(log).items.map(item => item.n), [1, 2, 3], 'and it ends as the board is')
+})
+
+test('a board exported over what it lies on is as large as its pixels', async () => {
+  const need = createRequire(new URL('../products/linxiq-computer/package.json', import.meta.url))
+  const pngjs = need('pngjs')
+  const { laidOver } = await import('../products/linxiq-computer/images.js')
+  const board = new pngjs.PNG({ width: 8, height: 4 })
+  for (let i = 0; i < 32; i++) board.data.set(i % 8 < 4 ? [0, 0, 0, 255] : [0, 0, 0, 0], i * 4)
+  const out = pngjs.PNG.sync.read(laidOver(pngjs.PNG.sync.write(board), { width: 2, height: 2, data: new Uint8Array(16).map((_, i) => [10, 200, 10, 255][i % 4]) }))
+  assert.deepEqual([out.width, out.height, [...out.data.slice(0, 4)], [...out.data.slice(7 * 4, 7 * 4 + 4)]], [8, 4, [0, 0, 0, 255], [10, 200, 10, 255]])
+})
