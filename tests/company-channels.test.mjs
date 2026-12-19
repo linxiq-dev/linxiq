@@ -174,11 +174,12 @@ test('the local window connects via the owner route operation, repairs a missing
   await pc.ask(id, 'channel.connect', group)
   assert.deepEqual(rules, [{ ...rule, id: 'earlier', senderId: event.senderId }])
   await pc.ask(id, 'company.update', { version: 1, settings: { times: { gather: 0 } } })
+  // Only people on the roster are heard (s19 3.1); the sender is one of them here.
+  await pc.ask(id, 'contact.save', { kind: 'wechat', handle: event.senderId, state: 'allowed' })
   await pc.linxiq.events.take({ company: id, event, title: '微信' })
+  // It reached triage: with no lead in this company, the owner is told nobody looks at it (s19 3.2).
+  assert.ok((await pc.ask(id, 'card.list')).cards.some(card => card.title.includes('这句话没人看') && card.body.text.includes(event.text)))
   const { messages } = await pc.ask(id, 'chat.list', { channel: saved.id })
-  assert.equal(messages[0].state, 'taken')
-  assert.equal(messages[0].text, event.text)
-  assert.ok(messages[0].thread)
   assert.ok(!JSON.stringify(messages).includes(event.senderId))
 })
 
@@ -203,9 +204,9 @@ test('a window on another device cannot write the rule or claim to be the plugin
     device: remote.id, sender: event.senderId, id: 'invented', text: '通过' }), { code: 'NOT_ALLOWED' })
   assert.deepEqual((await a.ask(id, 'chat.list', { channel: saved.id })).messages, [])
   await a.ask(id, 'company.update', { version: 1, settings: { times: { gather: 0 } } })
+  await a.ask(id, 'contact.save', { kind: 'wechat', handle: event.senderId, state: 'allowed' })
   await b.linxiq.events.take({ company: id, event, title: '微信' })
-  const [message] = (await a.ask(id, 'chat.list', { channel: saved.id })).messages
-  assert.equal(message.text, event.text); assert.equal(message.state, 'taken')
+  assert.ok((await a.ask(id, 'card.list')).cards.some(card => card.title.includes('这句话没人看') && card.body.text.includes(event.text)))
 })
 
 test('invalid addresses and failed core requests leave local rules alone', async () => {
