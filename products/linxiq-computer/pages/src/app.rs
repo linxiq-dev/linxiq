@@ -91,6 +91,10 @@ struct Free {
     moving: Option<Instant>,
     spent: Option<(f64, Instant)>,
 }
+/// A sheet's: where its page takes the mouse (names that show, the board drawn on), the board the pointer is over, and the
+/// one the person draws on with their own pen.
+#[derive(Default)]
+struct Hand { hits: Vec<Rect>, over: Option<String>, drawing: Option<String> }
 /// Whether a page in which something of an Agent's runs still answers.
 struct Beat { count: u64, asked: Option<Instant>, next: Instant, missed: bool }
 impl Beat {
@@ -140,6 +144,7 @@ struct Page {
     away: bool,
     /// A group: where it is, in the system's units; a sheet: its display.
     area: Rect,
+    hand: Hand,
 }
 
 fn emit(value: Value) {
@@ -262,6 +267,13 @@ impl App {
                 let quiet = self.deaf || page.kind == Kind::Free;
                 if let Shown::Layer(layer) = &page.shown { layer.deaf(quiet); call(Some(layer.view()), "deaf", &json!(self.deaf)) }
             }
+            // The person's pen waits while an Agent works: the board lets everything through, the keyboard goes back.
+            for page in self.pages.values() {
+                let (Kind::Sheet, Some(layer)) = (page.kind, page.shown.layer()) else { continue };
+                if self.deaf { layer.deaf(true) }
+                if page.hand.drawing.is_some() { layer.typing(!self.deaf); if self.deaf { if layer.keyed() { layer.back() } } else if !page.away { layer.front() } }
+                call(Some(layer.view()), "deaf", &json!(self.deaf));
+            }
             return emit(json!({ "deaf": self.deaf }));
         }
         if id.is_empty() { return emit(json!({ "error": true, "text": "id is missing" })) }
@@ -291,7 +303,8 @@ impl App {
                 let pixels = if cfg!(windows) { (s.area.w, s.area.h) } else { (s.area.w * k, s.area.h * k) };
                 json!({ "rect": wire::written(&s.area), "pixels": [pixels.0.round(), pixels.1.round()], "scale": k })
             }).collect();
-            return emit(json!({ "displays": list, "id": id }));
+            let at = system::pointer();
+            return emit(json!({ "displays": list, "pointer": display_of(&Rect::new(at.0, at.1, 1.0, 1.0)), "id": id }));
         }
         if line["idle"] == true {
             let (idle, locked) = system::idle();
@@ -513,6 +526,7 @@ impl App {
     }
     /// A group is no longer in `sheet`; a sheet without groups goes.
     fn leave(&mut self, target: &Target, id: &str, sheet: &str) {
+        if self.pages.get(sheet).is_some_and(|s| s.hand.drawing.as_deref() == Some(id)) { self.pen(sheet, id, false) }
         call(self.pages.get(sheet).and_then(|s| s.shown.view()), "at", &json!([id, "drop"]));
         if self.members(sheet).is_empty() { self.close(target, sheet, "empty") }
     }
@@ -638,12 +652,26 @@ impl App {
                 if self.pages.get(group).is_some_and(|p| p.shown.sheet() == Some(id)) {
                     let mut ready = self.up(group);
                     if message["boxes"].is_object() { ready["boxes"] = message["boxes"].clone() }
-                    emit(ready)
+                    emit(ready);
+                    // The person's own board, from linxiq's tray: their pen is on it at once.
+                    let group = group.to_string();
+                    if self.pages.get_mut(&group).is_some_and(|p| std::mem::take(&mut p.data["pen"]) == true) && !self.deaf { self.pen(id, &group, true) }
                 }
             }
-            // A group's answer to what it was sent (a board's picture).
+            else if let Some(hits) = message["hits"].as_array() { page.hand.hits = hits.iter().filter_map(wire::rect).collect(); self.hover(false); }
+            // The person asks for their pen on a board: only if they have just pressed there. Done with it, at any time.
+            else if let (Some(group), Some(on)) = (message["pen"].as_str(), message["on"].as_bool()) {
+                let group = group.to_string();
+                if !on { self.pen(id, &group, false) } else if !deaf && page.meant() && self.pages.get(&group).is_some_and(|p| p.shown.sheet() == Some(id) && p.kind == Kind::Ink && !p.away) { self.pen(id, &group, true) }
+            }
+            // For a group: its answer to what it was sent (a board's picture); what the person drew there, only while their pen
+            // is on it; what they pressed on its name, only if they have just pressed.
             else if let (Some(group), true) = (message["to"].as_str(), message["message"].is_object()) {
-                if self.pages.get(group).is_some_and(|p| p.shown.sheet() == Some(id)) { emit(json!({ "from": true, "id": group, "message": message["message"] })) }
+                let said = &message["message"];
+                let theirs = ["add", "erase", "last", "undo", "redo", "clear", "forget", "done"].iter().any(|k| !said[*k].is_null());
+                let pressed = said["reply"] == true || said["close"] == true;
+                let ok = if theirs { !deaf && page.hand.drawing.as_deref() == Some(group) } else if pressed { !deaf && page.meant() } else { said["picture"].is_number() || said["replayed"] == true };
+                if ok && self.pages.get(group).is_some_and(|p| p.shown.sheet() == Some(id)) { emit(json!({ "from": true, "id": group, "message": said })) }
             },
             Kind::Marks | Kind::Ink => {}
             Kind::Card => if let Some(h) = message["h"].as_f64() {
@@ -873,7 +901,7 @@ impl App {
         for id in self.pages.iter().filter(|(_, p)| p.until.is_some_and(|at| at <= now)).map(|(id, _)| id.clone()).collect::<Vec<_>>() { self.close(target, &id, "time") }
         for page in self.pages.values() { if let Some(at) = page.until { soon(at) } }
         let anchored = self.pages.values().any(|p| p.anchor.is_some());
-        let drawings = self.pages.values().any(|p| p.free.as_ref().is_some_and(|f| f.drawn));
+        let drawings = self.pages.values().any(|p| p.free.as_ref().is_some_and(|f| f.drawn) || p.kind == Kind::Ink && !p.away && matches!(p.shown, Shown::In(_)));
         // Something of an Agent's runs, or is about to.
         let runs = self.pages.values().any(|p| p.sent);
         let shown = self.pages.values().any(|p| p.kind != Kind::Company);
@@ -903,6 +931,11 @@ impl App {
             let there = page.anchor.as_ref().is_none_or(|a| a.window == 0 || matches!(system::window(a.window), There::Here(_)));
             let off = now || !there;
             if off != page.away { page.away = off; if let Shown::Layer(layer) = &page.shown { layer.off(off) } }
+        }
+        // A password is typed: nobody's pen stays on.
+        if now {
+            let drawn: Vec<(String, String)> = self.pages.iter().filter_map(|(id, p)| Some((id.clone(), p.hand.drawing.clone()?))).collect();
+            for (sheet, group) in drawn { self.pen(&sheet, &group, false) }
         }
     }
 
@@ -1018,7 +1051,45 @@ impl App {
             if clicked && on { (page.pressed, page.pressing) = (Some(now), true) }
             if !held { layer.deaf(!on) }
         }
+        // Sheets: a board's name shows while the pointer is over the board; the page takes the mouse only where it says.
+        let sheets: Vec<String> = self.pages.iter().filter(|(_, p)| p.kind == Kind::Sheet && p.up && !p.away).map(|(id, _)| id.clone()).collect();
+        for sheet in sheets {
+            let over = self.members(&sheet).into_iter().rfind(|m| self.pages.get(m).is_some_and(|p| p.kind == Kind::Ink && !p.away && p.data["unseen"] != true && p.area.holds(at)));
+            let Some(page) = self.pages.get_mut(&sheet) else { continue };
+            if typed && page.shown.layer().is_some_and(|layer| layer.keyed()) { page.pressed = Some(now) }
+            let old = (page.hand.over != over).then(|| std::mem::replace(&mut page.hand.over, over.clone()));
+            let k = page.data["k"].as_f64().filter(|k| *k > 0.0).unwrap_or(1.0);
+            let local = ((at.0 - page.area.x) / k, (at.1 - page.area.y) / k);
+            let on = page.area.holds(at) && page.hand.hits.iter().any(|r| r.grown(2.0).holds(local));
+            if clicked && on { (page.pressed, page.pressing) = (Some(now), true) }
+            any |= on;
+            let Some(layer) = page.shown.layer() else { continue };
+            if let Some(old) = old {
+                if let Some(old) = old { call(Some(layer.view()), "at", &json!([old, "near", false])) }
+                if let Some(new) = &over { call(Some(layer.view()), "at", &json!([new, "near", true])) }
+            }
+            if !held { layer.deaf(!on) }
+        }
         any
+    }
+
+    /// The person's pen on a board of a sheet, or no more: while it is on, the sheet takes the keyboard (the board's mouse is
+    /// in what its page says it takes); after, the keyboard goes back where it was. Its page and its Agent hear of it.
+    fn pen(&mut self, sheet: &str, group: &str, on: bool) {
+        let deaf = self.deaf;
+        let Some(page) = self.pages.get_mut(sheet) else { return };
+        let was = page.hand.drawing.clone();
+        if on == (was.as_deref() == Some(group)) { return }
+        page.hand.drawing = on.then(|| group.to_string());
+        let view = page.shown.view();
+        if let Some(old) = was.as_ref().filter(|old| on && old.as_str() != group) { call(view, "at", &json!([old, "pen", false])); emit(json!({ "from": true, "id": old, "message": { "pen": false } })) }
+        call(view, "at", &json!([group, "pen", on]));
+        if let Some(layer) = page.shown.layer() {
+            layer.typing(on && !deaf);
+            if on && !deaf { layer.deaf(false); layer.front() } else if !on && layer.keyed() { layer.back() }
+        }
+        emit(json!({ "from": true, "id": group, "message": { "pen": on } }));
+        self.hover(false);
     }
 
     /// Whether each drawing still answers, and that one that stands still takes no time of the processor.
@@ -1084,7 +1155,7 @@ impl App {
 }
 
 fn page(kind: Kind, shown: Shown, line: &Value, (html, key): (String, String), files: Files) -> Page {
-    Page { kind, shown, html, up: false, waiting: Vec::new(), data: line.clone(), key, files, walled: false, sent: false, process: None, beat: Beat::from(Instant::now()), lost: 0, pressed: None, pressing: false, height: 0.0, width: 0.0, placed: false, held: None, corner: None, near: line["near"].clone(), until: None, anchor: None, free: None, watch: Value::Null, from: (0.0, 0.0), since: Instant::now(), words: Vec::new(), away: false, area: Rect::default() }
+    Page { kind, shown, html, up: false, waiting: Vec::new(), data: line.clone(), key, files, walled: false, sent: false, process: None, beat: Beat::from(Instant::now()), lost: 0, pressed: None, pressing: false, height: 0.0, width: 0.0, placed: false, held: None, corner: None, near: line["near"].clone(), until: None, anchor: None, free: None, watch: Value::Null, from: (0.0, 0.0), since: Instant::now(), words: Vec::new(), away: false, area: Rect::default(), hand: Hand::default() }
 }
 impl Page {
     /// What the page hands in as the person's answer is theirs: they have just pressed there, and for one answer only.

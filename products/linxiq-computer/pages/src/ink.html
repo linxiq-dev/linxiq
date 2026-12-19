@@ -38,6 +38,27 @@
   @keyframes grow { to { stroke-dashoffset: 0 } }
   @keyframes land { from { transform: scale(0) } }
   @keyframes there { from { opacity: 0 } }
+  /* A board's name, while the pointer is over it; the person's pen in its place while they draw. */
+  .strip { position: absolute; z-index: 3; left: 50%; top: 8px; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; height: 36px; padding: 0 5px 0 12px; border-radius: 18px; background: var(--card); color: var(--ink); font-size: 13px; font-weight: 500; white-space: nowrap; box-shadow: 0 4px 14px rgba(27, 42, 74, .2), 0 0 0 .5px rgba(27, 42, 74, .12); }
+  .screen > .strip { top: 44px; }
+  .strip b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; max-width: 280px; margin-right: 4px; }
+  .strip button { flex: none; min-width: 28px; height: 28px; padding: 0 9px; border-radius: 14px; color: var(--quiet); display: grid; place-items: center; }
+  .strip button:hover, .strip button.on { background: var(--over); color: var(--ink); }
+  .strip .main { color: var(--button); font-weight: 600; }
+  .strip.asked { box-shadow: 0 0 0 2px var(--button), 0 4px 14px rgba(27, 42, 74, .2); }
+  .strip .sep { flex: none; width: 1px; height: 18px; margin: 0 3px; background: var(--line); }
+  .strip .swatch { min-width: 20px; width: 20px; height: 20px; padding: 0; border-radius: 50%; border: 2px solid var(--card); box-shadow: 0 0 0 1px var(--line); }
+  .strip .swatch.on { box-shadow: 0 0 0 2px var(--ink); }
+  .strip .paused { color: var(--quiet); padding: 0 8px; }
+  .strip svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .menu { position: absolute; z-index: 4; display: grid; padding: 5px; border-radius: 12px; background: var(--card); font-size: 13px; box-shadow: 0 6px 20px rgba(27, 42, 74, .22), 0 0 0 .5px rgba(27, 42, 74, .12); }
+  .menu button { text-align: left; padding: 6px 12px; border-radius: 8px; white-space: nowrap; }
+  .menu button:hover { background: var(--over); } .menu .bad { color: var(--bad); }
+  .pad { position: absolute; inset: 0; z-index: 2; touch-action: none; cursor: crosshair; }
+  .pad.eraser { cursor: cell; } .pad.text { cursor: text; }
+  .erasing { opacity: .2; }
+  .trail { fill: none; stroke: rgba(130, 130, 140, .5); stroke-linecap: round; stroke-linejoin: round; }
+  .writing { position: absolute; z-index: 3; margin: 0; padding: 0 2px; border: 0; outline: 1.5px dashed var(--button); border-radius: 3px; background: transparent; font-family: inherit; font-weight: 500; line-height: 1.25; min-width: 3em; }
 </style>
 </head>
 <body>
@@ -56,9 +77,16 @@
   //   move rect · away yes · seen [..] · unsure yes · drop
   //   hear    for a board: { picture: n, most } → { to: id, message: { picture: n, png } }, the whole board as one PNG of at most
   //           `most` pixels a side, not waiting for strokes still growing; { replay: { steps, speed } } (canvas/ink.js chronicle)
-  //           → { to: id, message: { replayed: true } } once it is over and the board is as it was; { replay: null } ends it
+  //           → { to: id, message: { replayed: true } } once it is over and the board is as it was; { replay: null } ends it;
+  //           { pen: false }: the person's pen goes, as if they pressed 好了
   //   A group put with unseen is drawn and never seen: a board's picture is made from it.
-  // The page says { up } once and { drawn: id, boxes? } each time a group is there (boxes: where the words just drawn are).
+  //   near yes: the pointer is over a board (its name shows) · pen yes: the person draws on it now (linxiq-pages knows they
+  //   pressed 我来画) or no more; deaf(yes): an Agent's input is under way, nothing here is the person's
+  //   A board's put also has from (whose it is), agent (an Agent's: 回一句), mine (the person's own), asked (an Agent waits for them).
+  // The page says { up } once, { drawn: id, boxes? } each time a group is there (boxes: where the words just drawn are),
+  // { hits: [[x, y, w, h], ..] } where it takes the mouse, { pen: id, on } when the person asks to draw or is done, and
+  // { to: id, message } for a board: what the person drew ({ add: [..] } | { erase: [n..] } | { last: true } | { undo: 1 } |
+  // { redo: 1 } | { clear: true } | { forget: true }), { reply } and { close } from its name; and { done } when they are done.
   const KEY = '__KEY__', post = message => window.ipc.postMessage(JSON.stringify({ ...message, key: KEY }))
   const NS = 'http://www.w3.org/2000/svg', byId = name => document.getElementById(name)
   const shelves = { ink: byId('boards'), marks: byId('marks') }, lit = byId('lit'), dim = byId('dim'), live = byId('live'), drawing = byId('drawing'), tip = byId('tip')
@@ -78,6 +106,7 @@
       if (value.color) { group.color = value.color; group.node.style.setProperty('--from', value.color[0]); group.node.style.setProperty('--to', value.color[1]) }
       group.node.classList.toggle('away', value.away === true)
       group.node.classList.toggle('unseen', value.unseen === true)
+      if (group.kind === 'ink') named(group, value)
       // What changes while it is played again shows once that is over.
       if (group.replaying) { group.value = value; return post({ drawn: id }) }
       const boxes = group.kind === 'marks' ? marks(group, value) : board(group, value)
@@ -89,6 +118,9 @@
     else if (verb === 'away') { group.node.classList.toggle('away', value === true); shade() }
     else if (verb === 'seen') seen(group, value)
     else if (verb === 'unsure') group.node.classList.toggle('unsure', value === true)
+    else if (verb === 'near' && group.kind === 'ink') near(group, value === true)
+    else if (verb === 'pen' && group.kind === 'ink') pen(group, value === true)
+    else if (verb === 'hear' && group.kind === 'ink' && value?.pen === false) { if (penning === group) done(group) }
     else if (verb === 'hear' && group.kind === 'ink' && value && 'replay' in value) value.replay ? replay(group, value.replay) : group.replaying && ended(group)
     else if (verb === 'hear' && group.kind === 'ink' && Number.isInteger(value?.picture)) snapshot(group, value.most).then(png => post({ to: id, message: { picture: value.picture, png } }), () => post({ to: id, message: { picture: value.picture, png: null } }))
   }
@@ -109,7 +141,8 @@
     return group
   }
   function drop(group) {
-    group.node.remove(); all.delete(group.id)
+    if (penning === group) pen(group, false)
+    group.node.remove(); all.delete(group.id); told()
     queue = queue.filter(one => one.group !== group)
     if (running?.group === group) { running = undefined; drawing.replaceChildren(); live.style.visibility = 'hidden'; run() }
     shade()
@@ -307,6 +340,9 @@
     group.items = items.filter(item => !item.hidden)
     group.svg.setAttribute('viewBox', `0 0 ${size[0]} ${size[1]}`)
     if (running?.group === group) over(group)
+    // What the person drew is there now as the board has it.
+    for (const node of group.pending ?? []) node.remove()
+    group.pending = []
     const now = new Map(items.filter(item => !item.hidden).map(item => [item.n, item])), growing = new Set(fresh)
     // What went, or was changed: away; what is new waits its turn, or is there at once.
     for (const [n, had] of [...group.shown]) {
@@ -325,6 +361,254 @@
     for (const item of now.values()) if (growing.has(item.n) && item.write !== undefined) boxes[item.n] = measured(group, item)
     return boxes
   }
+  // The person's hand: the name of a board while the pointer is over it, their pen once they ask for it.
+  const COLORS = [['橙', '#F97316'], ['黑', '#1F2937'], ['红', '#DC2626'], ['蓝', '#2563EB'], ['绿', '#16A34A']]
+  const SIZES = { pen: [2, 4, 8], highlighter: [8, 16, 28], text: [18, 28, 44] }, SIZE_NAMES = ['细', '中', '粗']
+  const ICONS = {
+    pen: '<path d="M3 13l1-4 7-7 3 3-7 7z"/><path d="M9.5 3.5l3 3"/>', highlighter: '<path d="M4 12l2-6 6-4 2 2-4 6-6 2z"/><path d="M3 14h5"/>',
+    eraser: '<path d="M6 13l-3-3 7-7 4 4-6 6z"/><path d="M6 13h7"/>', text: '<path d="M3 4V3h10v1M8 3v10M6 13h4"/>',
+    undo: '<path d="M5 6H10a3 3 0 010 6H6"/><path d="M7 3L4 6l3 3"/>', redo: '<path d="M11 6H6a3 3 0 000 6h4"/><path d="M9 3l3 3-3 3"/>',
+  }
+  const icon = name => `<svg viewBox="0 0 16 16">${ICONS[name]}</svg>`
+  let penning, off = false, pointer = [0, 0]
+  const trusted = run => event => { if (event.isTrusted && !off) run(event) }
+  const button = (parent, html, title, run, className = '') => { const b = document.createElement('button'); b.innerHTML = html; b.title = title; b.className = className; b.addEventListener('click', trusted(run)); parent.append(b); return b }
+  const say = (group, message) => post({ to: group.id, message })
+  /** Its name and what can be done there, from what linxiq says of it. */
+  function named(group, value) {
+    group.about = { from: value.from || '白板', agent: value.agent === true, mine: value.mine === true, asked: value.asked === true }
+    group.node.classList.toggle('screen', !value.window)
+    if (!group.strip) {
+      group.strip = document.createElement('div'); group.strip.className = 'strip'; group.strip.hidden = true
+      group.node.append(group.strip)
+    }
+    if (penning !== group) strip(group)
+    if (group.about.asked) near(group, true)
+  }
+  function strip(group) {
+    const bar = group.strip, { from, agent, asked } = group.about
+    bar.replaceChildren(); bar.classList.toggle('asked', asked)
+    const dot = document.createElement('i'); dot.className = 'dot'; bar.append(dot)
+    const name = document.createElement('b'); name.textContent = asked ? `${from} 在等你画` : from; bar.append(name)
+    button(bar, '我来画', '用你自己的笔在这块板上画', () => post({ pen: group.id, on: true }), 'main')
+    if (agent) button(bar, '回一句', '在讨论里用自己的话说', () => say(group, { reply: true }))
+    button(bar, '收起', '板收起来，上面的东西都在', () => say(group, { close: true }))
+    told()
+  }
+  let leaving = new Map()
+  function near(group, yes) {
+    clearTimeout(leaving.get(group))
+    if (!group.strip) return
+    if (yes) { group.strip.hidden = false; return told() }
+    leaving.set(group, setTimeout(() => { if (penning === group || group.about?.asked || group.menu) return; group.strip.hidden = true; told() }, 600))
+  }
+  /** Where the page takes the mouse: names and pens that show, the board drawn on. */
+  let telling
+  function told() {
+    if (telling) return
+    telling = requestAnimationFrame(() => {
+      telling = undefined
+      const hits = []
+      for (const group of all.values()) {
+        if (group.kind !== 'ink' || group.node.classList.contains('away') || group.node.classList.contains('unseen')) continue
+        for (const part of [group.strip, group.menu]) if (part && !part.hidden) { const r = part.getBoundingClientRect(); hits.push([r.x, r.y, r.width, r.height].map(round)) }
+        if (penning === group && !off) hits.push(group.rect.map(round))
+      }
+      post({ hits })
+    })
+  }
+  /** Drawing on it, or not any more. Only linxiq-pages says so: it knows the person pressed 我来画. */
+  function pen(group, yes) {
+    if (!yes) {
+      if (penning !== group) return
+      penning = undefined; group.pad?.remove(); group.pad = undefined; closeMenu(group); unwrite(group); lift(group, true)
+      strip(group); near(group, false)
+      return
+    }
+    if (penning && penning !== group) pen(penning, false)
+    penning = group
+    group.hand ??= { tool: 'pen', color: COLORS[0][1], size: 1 }
+    group.pad = document.createElement('div'); group.pad.className = 'pad'
+    group.node.append(group.pad)
+    hand(group)
+    tools(group)
+    near(group, true)
+    focus()
+  }
+  function tools(group) {
+    const bar = group.strip, h = group.hand
+    bar.replaceChildren(); bar.classList.remove('asked'); bar.hidden = false
+    if (off) { const wait = document.createElement('span'); wait.className = 'paused'; wait.textContent = 'Agent 正在操作，稍等'; bar.append(wait); return told() }
+    for (const [tool, title] of [['pen', '钢笔'], ['highlighter', '荧光笔'], ['eraser', '橡皮：碰到哪笔擦哪笔'], ['text', '文字']]) button(bar, icon(tool), title, () => { h.tool = tool; tools(group) }, h.tool === tool ? 'on' : '')
+    bar.append(Object.assign(document.createElement('i'), { className: 'sep' }))
+    for (const [name, color] of COLORS) { const b = button(bar, '', name, () => { h.color = color; if (h.tool === 'eraser') h.tool = 'pen'; tools(group) }, `swatch${h.color === color ? ' on' : ''}`); b.style.background = color }
+    bar.append(Object.assign(document.createElement('i'), { className: 'sep' }))
+    SIZE_NAMES.forEach((name, i) => button(bar, name, `${name}（${SIZES.pen[i]} 点）`, () => { h.size = i; tools(group) }, h.size === i ? 'on' : ''))
+    bar.append(Object.assign(document.createElement('i'), { className: 'sep' }))
+    button(bar, icon('undo'), '撤销（⌘Z / Ctrl+Z）', () => say(group, { undo: 1 }))
+    button(bar, icon('redo'), '重做（⇧⌘Z / Ctrl+Shift+Z）', () => say(group, { redo: 1 }))
+    const more = button(bar, '⋯', '更多', () => group.menu ? closeMenu(group) : openMenu(group, more))
+    button(bar, '好了', '画完了（Esc）', () => done(group), 'main')
+    if (group.pad) group.pad.className = `pad ${h.tool}`
+    told()
+  }
+  function openMenu(group, under) {
+    const menu = group.menu = document.createElement('div'); menu.className = 'menu'
+    const r = under.getBoundingClientRect(), g = group.node.getBoundingClientRect()
+    Object.assign(menu.style, { left: `${r.left - g.left}px`, top: `${r.bottom - g.top + 6}px` })
+    button(menu, '清掉我画的', '只清掉你自己画的', () => { say(group, { clear: true }); closeMenu(group) })
+    if (group.about.mine) {
+      const gone = button(menu, '删掉这块板', '连同它的记录一起删掉', () => {
+        if (gone.dataset.sure) { say(group, { forget: true }); closeMenu(group) } else { gone.dataset.sure = '1'; gone.textContent = '再点一次删掉' }
+      }, 'bad')
+    }
+    group.node.append(menu); told()
+  }
+  function closeMenu(group) { group.menu?.remove(); group.menu = undefined; told() }
+  /** Done: the pen goes, the Agent that waits hears what was drawn. */
+  function done(group) { say(group, { done: true }); post({ pen: group.id, on: false }) }
+  function deaf(yes) {
+    off = yes
+    if (penning) { if (penning.stroke) lift(penning, true); tools(penning) }
+    told()
+  }
+  /** Where a pointer is on a board: in its pixels. */
+  function boardAt(group, event) {
+    const r = group.svg.getBoundingClientRect(), k = Math.min(r.width / group.size[0], r.height / group.size[1]) || 1
+    return [round((event.clientX - r.left) / k), round((event.clientY - r.top) / k), k]
+  }
+  const EVERY = 2000
+  /** The pad over a board: strokes, the eraser, words. */
+  function hand(group) {
+    const pad = group.pad
+    pad.addEventListener('pointerdown', trusted(event => {
+      if (event.button !== 0 || group.stroke) return
+      closeMenu(group)
+      const h = group.hand, [x, y] = boardAt(group, event)
+      if (h.tool === 'text') { event.preventDefault(); return write(group, event.clientX, event.clientY) }
+      unwrite(group, true)
+      pad.setPointerCapture(event.pointerId)
+      if (h.tool === 'eraser') { group.stroke = { eraser: true, touched: new Set(), inside: new Set(), trail: [[x, y]] }; rub(group, [x, y]); return }
+      group.stroke = { points: [], pressed: event.pointerType === 'pen' }
+      more(group, event)
+    }))
+    pad.addEventListener('pointermove', event => {
+      pointer = [event.clientX, event.clientY]
+      if (!group.stroke || !event.isTrusted || !pad.hasPointerCapture(event.pointerId)) return
+      for (const one of event.getCoalescedEvents?.() ?? [event]) group.stroke.eraser ? rub(group, boardAt(group, one)) : more(group, one)
+      if (group.stroke && !group.stroke.eraser && group.stroke.points.length >= EVERY) { lift(group); group.stroke = { points: [], pressed: event.pointerType === 'pen' }; more(group, event) }
+    })
+    const up = event => { if (group.stroke && event.isTrusted) lift(group) }
+    pad.addEventListener('pointerup', up)
+    pad.addEventListener('pointercancel', () => lift(group, true))
+  }
+  function mark(group, s = group.stroke) {
+    const h = group.hand
+    const width = SIZES[h.tool === 'highlighter' ? 'highlighter' : 'pen'][h.size] * group.scale
+    return { points: s.points, pen: h.tool === 'highlighter' ? 'highlighter' : 'pen', color: h.color, width }
+  }
+  function more(group, event) {
+    const [x, y] = boardAt(group, event), s = group.stroke, last = s.points.at(-1)
+    if (last && Math.hypot(last[0] - x, last[1] - y) < .5) return
+    // A pen says how hard it is pressed; a mouse does not, and how fast it goes says it (canvas/ink.js).
+    s.points.push(s.pressed ? [x, y, round(Math.max(.05, event.pressure) * 100) / 100] : [x, y])
+    if (!s.drawing) s.drawing = requestAnimationFrame(() => { s.drawing = undefined; drawn(group, s) })
+  }
+  /** The stroke so far, over the board, as it will lie there. */
+  function drawn(group, s) {
+    if (!s || s.eraser || !s.points.length || s.done) return
+    let item
+    try { item = Ink.itemsOf([mark(group, s)], { scale: group.scale })[0] } catch { return }
+    const node = nodeOf(group, { ...item, n: 0 })
+    if (item.pen === 'highlighter') node.setAttribute('opacity', 0.35)
+    s.node ? s.node.replaceWith(node) : group.svg.append(node)
+    s.node = node
+  }
+  /** It is down: to linxiq, which keeps it; it stays as it is here until the board comes back with it. */
+  function lift(group, lost = false) {
+    const s = group.stroke
+    group.stroke = undefined
+    if (!s) return
+    if (s.drawing) cancelAnimationFrame(s.drawing)
+    if (s.eraser) {
+      s.path?.remove()
+      if (lost) { for (const n of s.touched) group.shown.get(n)?.node?.classList.remove('erasing'); return }
+      if (s.touched.size) say(group, { erase: [...s.touched] })
+      return
+    }
+    if (lost || !s.points.length) { s.done = true; s.node?.remove(); return }
+    drawn(group, s); s.done = true
+    if (s.node) (group.pending ??= []).push(s.node)
+    say(group, { add: [mark(group, s)] })
+  }
+  /** The eraser takes whole strokes: what it touches goes pale, touched again it comes back, and goes once it is let go. */
+  function rub(group, [x, y, k]) {
+    const s = group.stroke, r = 9 / k, [px, py] = s.trail.at(-1) ?? [x, y]
+    s.trail.push([x, y]); if (s.trail.length > 14) s.trail.shift()
+    if (!s.path) { s.path = document.createElementNS(NS, 'path'); s.path.setAttribute('class', 'trail'); group.svg.append(s.path) }
+    s.path.setAttribute('stroke-width', 2 * r); s.path.setAttribute('d', `M${s.trail.map(p => p.join(' ')).join('L')}`)
+    // All the way from where it was: a quick hand passes over a stroke between two of its points.
+    const under = new Set(), steps = Math.max(1, Math.ceil(Math.hypot(x - px, y - py) / (r / 2)))
+    for (let i = 1; i <= steps; i++) for (const item of group.items ?? []) if (!under.has(item.n) && touches(item, px + (x - px) * i / steps, py + (y - py) * i / steps, r)) under.add(item.n)
+    for (const n of under) {
+      if (s.inside.has(n)) continue
+      s.touched.has(n) ? s.touched.delete(n) : s.touched.add(n)
+      group.shown.get(n)?.node?.classList.toggle('erasing', s.touched.has(n))
+    }
+    s.inside = under
+  }
+  function touches(item, x, y, r) {
+    const [bx, by, bw, bh] = Ink.boxOf(item)
+    if (x < bx - r || y < by - r || x > bx + bw + r || y > by + bh + r) return false
+    if (item.write !== undefined) return true
+    const reach = r + item.width / 2, p = item.points
+    if (p.length === 1) return Math.hypot(p[0][0] - x, p[0][1] - y) <= reach
+    for (let i = 1; i < p.length; i++) {
+      const [ax, ay] = p[i - 1], [cx, cy] = p[i], dx = cx - ax, dy = cy - ay, l = dx * dx + dy * dy
+      const t = l ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l)) : 0
+      if (Math.hypot(ax + t * dx - x, ay + t * dy - y) <= reach) return true
+    }
+    return false
+  }
+  /** Words: a box where they were pressed; Enter puts them down, Esc does not. */
+  function write(group, clientX, clientY, first = '') {
+    unwrite(group, true)
+    const g = group.node.getBoundingClientRect(), h = group.hand, r = group.svg.getBoundingClientRect(), k = Math.min(r.width / group.size[0], r.height / group.size[1]) || 1
+    const size = SIZES.text[h.size] * group.scale
+    const input = group.writing = Object.assign(document.createElement('input'), { className: 'writing', value: first, spellcheck: false })
+    Object.assign(input.style, { left: `${clientX - g.left}px`, top: `${clientY - g.top - size * k * .2}px`, fontSize: `${size * k}px`, color: h.color })
+    input.addEventListener('keydown', event => {
+      event.stopPropagation()
+      if (event.isComposing) return
+      if (event.key === 'Escape') { event.preventDefault(); unwrite(group) }
+      if (event.key === 'Enter') { event.preventDefault(); unwrite(group, true) }
+    })
+    input.addEventListener('input', () => { input.style.width = `${Math.max(3, [...input.value].length + 1)}em` })
+    input.dataset.at = JSON.stringify([round((clientX - r.left) / k), round((clientY - r.top) / k - size * .2)])
+    group.node.append(input); input.focus()
+    input.dispatchEvent(new Event('input'))
+  }
+  /** The words box goes; keep: what is in it is put down. */
+  function unwrite(group, keep = false) {
+    const input = group.writing
+    if (!input) return
+    group.writing = undefined; input.remove()
+    const text = input.value.trim()
+    if (keep && text && !off) say(group, { add: [{ write: text, at: JSON.parse(input.dataset.at), size: SIZES.text[group.hand.size] * group.scale, color: group.hand.color }] })
+  }
+  addEventListener('keydown', event => {
+    const group = penning
+    if (!group || !event.isTrusted || off) return
+    const command = event.metaKey || event.ctrlKey
+    if (event.key === 'Escape') { event.preventDefault(); return group.menu ? closeMenu(group) : done(group) }
+    if (command && event.key.toLowerCase() === 'z') { event.preventDefault(); return say(group, event.shiftKey ? { redo: 1 } : { undo: 1 }) }
+    if (command && event.key.toLowerCase() === 'y') { event.preventDefault(); return say(group, { redo: 1 }) }
+    if (event.key === 'Delete' || event.key === 'Backspace') { event.preventDefault(); return say(group, { last: true }) }
+    // Typing on a board writes there, where the pointer is.
+    if (!command && !event.altKey && [...event.key].length === 1 && event.key !== ' ') { event.preventDefault(); write(group, pointer[0] || group.rect[0] + group.rect[2] / 2, pointer[1] || group.rect[1] + group.rect[3] / 2, event.key) }
+  })
+  addEventListener('pointermove', event => { pointer = [event.clientX, event.clientY] })
+  addEventListener('contextmenu', event => event.preventDefault())
   post({ up: true })
 </script>
 </body>

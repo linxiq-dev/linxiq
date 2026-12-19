@@ -40,6 +40,11 @@ export function keepHere(downloads = join(homedir(), 'Downloads')) {
 
 /** An Agent's boards on the screen at once: one more takes the least used one off. */
 export const ON_SCREEN = 4
+/** The owner of the person's own boards (the tray's 在屏幕上画), and their colours. */
+export const PERSON = 'person'
+const PERSON_LOOK = ['#FF8A3D', '#F97316']
+/** Stopped drawing this long while an Agent waits: what they drew is its answer. */
+const IDLE_MS = 3_000
 const SPEED = 900
 const READ_MAX = 256 * 1024
 const SUMMARY = 200
@@ -64,19 +69,22 @@ export const WHY = {
   stuck: 'the window it was drawn in did not answer and was taken down; drawing on it again brings it back',
   more: 'you had four boards up: the one used least went off the screen; it is kept',
   agent: 'you took it off the screen (close: true); it is kept',
+  closed: 'the person put it away (收起 on its name): it is kept; drawing on it again or { id, show: true } brings it back',
 }
 
 /**
  * @param {{ pages: object, boards: ReturnType<typeof import('./inkboards.js').createInkBoards>, find: Function, color: (about: object) => string[],
  *   nearOf: (near: unknown) => object | undefined, shot?: (op: object, window: { pid: number, window_id: number }) => { bounds: object, scale: number } | undefined,
  *   picture?: (file: string) => object | undefined, compose?: (png: Buffer, under?: object) => object | undefined, under?: (on: object) => Promise<object | undefined>, went?: (one: { owner: string, id: string, from?: string, why: string }) => void, back?: (owner: string, id: string) => void,
- *   lay?: (png: Buffer, under: object) => Buffer, mayWrite?: () => boolean, keep?: ReturnType<typeof keepHere>, log?: (line: string) => void, clock?: () => number, platform?: string }} options
+ *   lay?: (png: Buffer, under: object) => Buffer, mayWrite?: () => boolean, keep?: ReturnType<typeof keepHere>, did?: (owner: string, board: object, text: string) => void,
+ *   answer?: (owner: string, board: object) => void, idleMs?: number, log?: (line: string) => void, clock?: () => number, platform?: string }} options
  *   find: canvas.js's, a place in a window → its rectangle on the screen; shot: how the Agent last saw that window (pointer.js);
  *   compose: a PNG of a board as an Agent's picture, over `under`, what is beneath it ({ width, height, data, box? }), which under
  *   gives for { window: { pid, window_id } } | { screen }; went: a board went off the screen (the tray lists it, and the Agent's next call); back: it is on the screen again;
- *   lay: a board's PNG over what is beneath it, as large; mayWrite: the person lets Agents write files here (an export elsewhere)
+ *   lay: a board's PNG over what is beneath it, as large; mayWrite: the person lets Agents write files here (an export elsewhere); did: a
+ *   line in the Agent's discussion of what the person drew; answer: the person answers the Agent (回一句 on a board's name)
  */
-export function createInking({ pages, boards, find, color, nearOf, shot = () => undefined, picture = () => undefined, compose = () => undefined, under = async () => undefined, went = () => {}, back = () => {}, lay = png => png, mayWrite = () => false, keep = keepHere(), log = () => {}, clock = Date.now, platform = process.platform }) {
+export function createInking({ pages, boards, find, color, nearOf, shot = () => undefined, picture = () => undefined, compose = () => undefined, under = async () => undefined, went = () => {}, back = () => {}, lay = png => png, mayWrite = () => false, keep = keepHere(), did = () => {}, answer = () => {}, idleMs = IDLE_MS, log = () => {}, clock = Date.now, platform = process.platform }) {
   /** page id → { owner, id, at } of the boards on the screen. */
   const up = new Map()
   const pageOf = (owner, id) => `ink:${owner}:${id}`
@@ -84,6 +92,9 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
   const shown = (owner, id) => up.has(pageOf(owner, id))
   /** What a board's page was asked, waiting for its answer; the boards being played again, and until when at the latest. */
   const asks = new Map(), replaying = new Map()
+  /** The person's pen: page → { owner, id, n: what they drew since they took it }; Agents waiting for them to draw: page → [answer..];
+   *  what they drew while nobody waited: owner → [{ id, n }], for its next call. */
+  const hands = new Map(), waits = new Map(), drew = new Map(), idles = new Map()
   let readied = false, asked = 0
   function ask(page, message, ms = 5_000) {
     const n = ++asked
@@ -140,6 +151,8 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
   function collapse(owner, id, why) {
     const page = pageOf(owner, id), board = boards.get(owner, id)
     const was = up.delete(page)
+    const hand = hands.get(page)
+    if (hand) { hands.delete(page); if (board) finished(owner, board, hand.n) }
     if (was) pages.close(page)
     if (!board || board.shown === false && !was) return false
     boards.place(owner, id, { shown: false, why, gone: clock() })
@@ -147,7 +160,7 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
     return was
   }
   /** On the screen with what it has now; `fresh` grows in turn. An Agent has four up at most. → whether it is there */
-  async function show(owner, about, board, fresh = [], speed = 1) {
+  async function show(owner, about, board, fresh = [], speed = 1, more = {}) {
     const page = pageOf(owner, board.id)
     if (!up.has(page)) {
       const mine = [...up].filter(([, one]) => one.owner === owner).sort((a, b) => a[1].at - b[1].at)
@@ -158,7 +171,8 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
     if (board.shown !== true || JSON.stringify(look) !== JSON.stringify(board.look)) { boards.place(owner, board.id, { shown: true, why: undefined, gone: undefined, look }); back(owner, board.id) }
     const opened = await pages.open({ id: page, kind: 'ink', color: look, size: board.size, scale: board.scale, ...(board.unit ? { unit: board.unit } : {}), items: boards.items(owner, board.id), fresh, speed,
       ...(board.on.window ? { window: board.on.window } : { screen: board.on.screen }),
-      heard: message => { if (Number.isInteger(message?.picture)) asks.get(message.picture)?.(message); if (message?.replayed) replaying.delete(page) },
+      from: owner === PERSON ? board.id : `${board.who ?? 'Agent'} 的白板“${board.id}”`, agent: owner !== PERSON, mine: owner === PERSON, asked: waits.has(page), ...more,
+      heard: message => { heard(owner, board.id, page, message).catch(error => log(`ink: ${error.message}`)) },
       closed: by => {
         if (up.get(page)?.id !== board.id || by === 'host') return
         up.delete(page)
@@ -166,6 +180,79 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
       } })
     if (opened?.closed) { up.delete(page); return false }
     return { boxes: opened?.boxes }
+  }
+  /** What a board's page says: its picture, that a replay is over, and what the person does there with their pen. */
+  async function heard(owner, id, page, message) {
+    if (!message || typeof message !== 'object') return
+    if (Number.isInteger(message.picture)) return void asks.get(message.picture)?.(message)
+    if (message.replayed) return void replaying.delete(page)
+    const board = boards.get(owner, id)
+    if (!board) return
+    if (message.pen === true) { if (!hands.has(page)) hands.set(page, { owner, id, n: [] }); return }
+    if (message.pen === false) { const hand = hands.get(page); hands.delete(page); if (hand) finished(owner, board, hand.n); return }
+    if (message.reply === true) return answer(owner, board)
+    if (message.close === true) return void collapse(owner, id, 'closed')
+    const hand = hands.get(page)
+    if (!hand || message.done === true) return
+    if (replaying.has(page)) { replaying.delete(page); pages.send(page, { replay: null }) }
+    try {
+      if (Array.isArray(message.add)) hand.n.push(...boards.add(owner, id, 'person', itemsOf(message.add, { scale: board.scale })).drawn)
+      else if (message.last === true) {
+        const last = boards.items(owner, id).filter(item => item.by === 'person' && !item.hidden).at(-1)
+        if (last) boards.act(owner, id, 'person', { erase: [last.n] })
+      } else if (message.forget === true) {
+        // Only the person's own board goes, with its log.
+        if (owner !== PERSON) return
+        hands.delete(page); up.delete(page); pages.close(page); boards.forget(owner, id, 'person')
+        return
+      } else {
+        const [name] = ['erase', 'undo', 'redo', 'clear'].filter(key => message[key] !== undefined)
+        if (!name) return
+        boards.act(owner, id, 'person', { [name]: message[name] })
+      }
+    } catch (error) { log(`ink: ${error.message}`) }
+    idle(page)
+    if (up.has(page)) await show(owner, undefined, boards.get(owner, id), [], 0)
+  }
+  /** Stopped drawing a while, with an Agent waiting: it hears what is there so far; the pen stays. */
+  function idle(page) {
+    clearTimeout(idles.get(page))
+    if (!waits.has(page)) return
+    const timer = setTimeout(() => {
+      const hand = hands.get(page), board = hand && boards.get(hand.owner, hand.id)
+      if (board && hand.n.length) { finished(hand.owner, board, hand.n); hand.n = [] }
+    }, idleMs)
+    timer.unref?.()
+    idles.set(page, timer)
+  }
+  /** The person is done drawing on a board: the Agents waiting hear the numbers of what they drew; nobody waiting, its next call does. */
+  function finished(owner, board, list) {
+    const page = pageOf(owner, board.id), on = new Set(boards.items(owner, board.id).map(item => item.n))
+    const n = [...new Set(list)].filter(one => on.has(one))
+    clearTimeout(idles.get(page))
+    if (owner === PERSON || !n.length) return
+    did(owner, board, `在白板“${board.id}”上画了 ${n.length} 笔`)
+    const waiting = waits.get(page)
+    if (waiting?.length) { waits.delete(page); for (const told of waiting) told(n); return }
+    const before = drew.get(owner) ?? [], had = before.find(one => one.id === board.id)
+    drew.set(owner, [...before.filter(one => one !== had), { id: board.id, n: [...(had?.n ?? []), ...n] }])
+  }
+  /** Until the person has drawn on the board (or `seconds` went by): what they drew, or nothing. */
+  async function waited(owner, board, seconds) {
+    const page = pageOf(owner, board.id), before = drew.get(owner)?.find(one => one.id === board.id)
+    if (before) { drew.set(owner, drew.get(owner).filter(one => one !== before)); return before.n }
+    let told
+    const answer = new Promise(resolve => { told = resolve; waits.set(page, [...(waits.get(page) ?? []), resolve]) })
+    // Its name says so, and stays while it waits.
+    if (shown(owner, board.id)) await show(owner, undefined, board, [], 0).catch(() => {})
+    let timer
+    const late = new Promise(resolve => { timer = setTimeout(() => resolve(undefined), seconds * 1000); timer.unref?.() })
+    const n = await Promise.race([answer, late])
+    clearTimeout(timer)
+    const rest = (waits.get(page) ?? []).filter(one => one !== told)
+    rest.length ? waits.set(page, rest) : waits.delete(page)
+    if (!rest.length && shown(owner, board.id)) await show(owner, undefined, boards.get(owner, board.id), [], 0).catch(() => {})
+    return n
   }
   function summary(owner, board) {
     const items = boards.items(owner, board.id)
@@ -265,6 +352,30 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
     list: owner => boards.list(owner).map(board => ({ id: board.id, shown: shown(owner, board.id), on: onName(board), used: new Date(board.used).toISOString(), ...(!shown(owner, board.id) && board.why ? { why: WHY[board.why] ?? board.why } : {}) })),
     /** How many boards are on the screen (what Esc takes down). */
     onScreen: () => up.size,
+    /** The person draws on a board now (Esc then ends only that). */
+    penning: () => hands.size > 0,
+    /** Their pen goes, as if they pressed 好了. */
+    unpen() { for (const page of hands.keys()) pages.send(page, { pen: false }) },
+    /** The tray's 在屏幕上画: the person's own board on the display the pointer is on, their pen on it. */
+    async mine() {
+      const displays = await pages.displays().catch(() => [])
+      const n = Number.isInteger(displays.pointer) && displays[displays.pointer - 1] ? displays.pointer : 1
+      const id = n === 1 ? '我的白板' : `我的白板 ${n}`
+      let board = boards.get(PERSON, id)
+      if (!board) {
+        const place = await where({ screen: n })
+        board = boards.open(PERSON, id, { who: '你', on: place.on, size: place.size, scale: place.scale, unit: place.unit })
+        boards.place(PERSON, id, { look: PERSON_LOOK })
+      }
+      return Boolean(await show(PERSON, undefined, board, [], 0, { pen: true }))
+    },
+    /** What the person drew on an Agent's boards while it did not wait, for its next call. */
+    news(owner) {
+      const list = drew.get(owner)
+      if (!list?.length) return undefined
+      drew.delete(owner)
+      return list.map(one => `the person drew on your board “${one.id}”: ${one.n.length === 1 ? 'stroke' : 'strokes'} ${one.n.join(', ')} ({ "id": "${one.id}", "look": true } shows them)`).join('; ')
+    },
     /** Esc, the tray's 全部收起, an Agent the person does not want any more: its boards (or all) off the screen, kept. → how many */
     collapse(why, owner) {
       let count = 0
@@ -296,11 +407,22 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
       const id = args.id ?? `board-${Math.random().toString(36).slice(2, 8)}`
       let board = boards.get(owner, id), counted
       const command = args.ink
+      if (board && about?.conversation && board.talk !== about.conversation) boards.place(owner, id, { talk: about.conversation })
       // Over another window or display, before what is drawn now.
       if (board && (args.near !== undefined || args.screen !== undefined)) ({ board, counted } = await moved(owner, board, args, op))
       if (command === undefined) {
         if (!board) return reply({ id, unknown: true })
         if (args.close === true) { collapse(owner, id, 'agent'); return reply({ id, closed: true, kept: true }) }
+        if (args.wait !== undefined) {
+          const seconds = args.wait === true ? 300 : args.wait
+          if (!Number.isFinite(seconds) || seconds < 1 || seconds > 1800) throw new Error('wait: seconds, 1 to 1800')
+          const result = {}
+          if (!shown(owner, id)) try { result.shown = Boolean(await show(owner, about, board, [], 0)) } catch (error) { result.shown = false; result.why = error.message }
+          const n = await waited(owner, board, seconds)
+          if (!n) return reply({ ...summary(owner, boards.get(owner, id)), ...result, drew: null, hint: `The person did not draw on it in ${seconds} s.` })
+          if (shown(owner, id)) await look(owner, boards.get(owner, id), images)
+          return reply({ ...summary(owner, boards.get(owner, id)), ...result, drew: { by: 'person', n } })
+        }
         const result = {}
         if (args.show === true && !shown(owner, id)) try { result.shown = Boolean(await show(owner, about, board, [], 0)) } catch (error) { result.shown = false; result.why = error.message }
         if (args.look && shown(owner, id)) await look(owner, board, images)
@@ -316,6 +438,7 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
         const list = typeof command === 'string' ? command.split('\n').filter(line => line.trim()) : command
         const made = !board, place = made ? await where(args, op) : undefined
         board ??= boards.open(owner, id, { who: about.from, on: place.on, size: place.size, scale: place.scale, unit: place.unit })
+        if (about.conversation && board.talk !== about.conversation) boards.place(owner, id, { talk: about.conversation })
         counted ??= place?.counted
         const items = [], missed = []
         for (const one of itemsOf(list, { scale: board.scale })) {

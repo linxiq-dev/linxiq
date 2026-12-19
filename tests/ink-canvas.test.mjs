@@ -23,10 +23,11 @@ function program() {
         const line = JSON.parse(buffer.slice(0, end))
         made.lines.push(line)
         if ('hide' in line) say({ hidden: line.hide })
-        else if (line.displays) say({ displays: [{ rect: [0, 0, 1800, 1169], pixels: [3600, 2338], scale: 2 }, { rect: [1800, 0, 1920, 1080], pixels: [1920, 1080], scale: 1 }], id: line.id })
+        else if (line.displays) say({ displays: [{ rect: [0, 0, 1800, 1169], pixels: [3600, 2338], scale: 2 }, { rect: [1800, 0, 1920, 1080], pixels: [1920, 1080], scale: 1 }], pointer: made.pointer ?? 1, id: line.id })
         else if (line.find) say(line.near?.name === 'Gone' ? { found: false, id: line.id } : { found: true, id: line.id, window: 9, pid: 3, app: 'Figma', rect: [100, 50, 800, 600] })
         else if (line.open) { made.open.set(line.id, line); const words = (line.items ?? []).filter(item => item.write !== undefined && line.fresh?.includes(item.n)); say({ ready: true, id: line.id, window: 70, rect: line.rect ?? [0, 0, 1, 1], ...(words.length ? { boxes: Object.fromEntries(words.map(item => [item.n, [...item.at, 100, 20]])) } : {}) }) }
         else if (line.send && line.message?.replay !== undefined) { made.sent.push(line); if (line.message.replay && !made.hold) say({ from: true, id: line.id, message: { replayed: true } }) }
+        else if (line.send && line.message?.pen === false) { made.sent.push(line); say({ from: true, id: line.id, message: { done: true } }); say({ from: true, id: line.id, message: { pen: false } }) }
         else if (line.send && Number.isInteger(line.message?.picture)) { made.sent.push(line); say({ from: true, id: line.id, message: { picture: line.message.picture, png: 'data:image/png;base64,cG5n' } }) }
         else if ('picture' in line) { writeFileSync(line.picture, 'png'); say({ picture: true, id: line.id, file: line.picture }) }
         else if (line.close) { if (made.open.delete(line.id)) say({ closed: true, id: line.id, by: 'host' }) }
@@ -223,4 +224,57 @@ test('a board is drawn again as it was drawn; nothing is drawn on it meanwhile',
   assert.equal(some.steps, 2)
   await new Promise(resolve => setTimeout(resolve, 20))
   await draw({ id: '图', ink: [{ line: [0, 0, 2, 2] }] })
+})
+
+test('the person draws on an Agent\'s board with their own pen: the Agent waiting hears what, else its next call; the discussion says so', async () => {
+  const lines = []
+  const { draw, board, made, canvas, pictures } = fixture({ idleMs: 30 })
+  canvas.discussions.did = (agent, text) => lines.push([agent.owner, text])
+  await draw({ id: '猫', ink: [{ line: [0, 0, 100, 100] }] })
+  const page = board('猫').id
+  const from = message => made.say({ from: true, id: page, message })
+  const tick = (ms = 10) => new Promise(resolve => setTimeout(resolve, ms))
+  assert.deepEqual([board('猫').from, board('猫').agent, board('猫').mine], ['Claude Code 的白板“猫”', true, false])
+  // Nothing counts without the pen on: linxiq-pages lets nothing of the person's through then, and this does not take it either.
+  from({ add: [{ points: [[10, 10], [20, 20]] }] }); await tick()
+  assert.deepEqual((await draw({ id: '猫' })).by, { you: 1 })
+  from({ pen: true }); from({ add: [{ points: [[10, 10], [20, 20], [30, 25]], color: '#F97316', width: 8 }] }); await tick()
+  assert.equal(board('猫').items.at(-1).by, 'person', 'the board comes back with what they drew')
+  from({ add: [{ write: '这里', at: [200, 200], size: 56 }] }); from({ erase: [1] }); await tick()
+  assert.deepEqual((await draw({ id: '猫' })).by, { person: 2 }, 'the person may take away what the Agent drew')
+  from({ undo: 1 }); await tick()
+  assert.deepEqual((await draw({ id: '猫' })).by, { you: 1, person: 2 })
+  from({ forget: true }); await tick()
+  assert.equal((await draw({ id: '猫' })).unknown, undefined, 'an Agent\'s board is not the person\'s to delete from its pen')
+  from({ pen: false }); await tick()
+  assert.deepEqual(lines, [['claude', '在白板“猫”上画了 2 笔']])
+  assert.match(canvas.news({ deviceId: 'claude' }), /the person drew on your board “猫”: strokes 2, 3/)
+  assert.equal(canvas.news({ deviceId: 'claude' }), undefined, 'once')
+  // Waiting: its name says so; three seconds (here 30 ms) after the last stroke the Agent hears it, with a picture.
+  const waiting = draw({ id: '猫', wait: 5 })
+  await tick(); assert.equal(board('猫').asked, true)
+  from({ pen: true }); from({ add: [{ line: [0, 50, 100, 50] }] })
+  const answer = await waiting
+  assert.deepEqual([answer.drew, answer.images, pictures.length > 0], [{ by: 'person', n: [4] }, 1, true])
+  await tick(); assert.equal(board('猫').asked, false)
+  // Esc while they draw ends only the pen.
+  assert.equal(canvas.clear(), 0)
+  await tick()
+  assert.deepEqual(made.sent.at(-1).message, { pen: false })
+  assert.equal(board('猫').id, page, 'the board stays')
+  assert.ok(canvas.clear() >= 1, 'Esc again takes it down')
+  // Nobody drew: the wait ends with nothing.
+  assert.equal((await draw({ id: '猫', wait: 1 })).drew, null)
+})
+
+test('the tray\'s 在屏幕上画: the person\'s own board on the display the pointer is on, the pen on it; they may delete it', async () => {
+  const { canvas, made } = fixture()
+  made.pointer = 2
+  assert.equal(await canvas.mine(), true)
+  const mine = [...made.open.values()].find(line => line.id.endsWith(':我的白板 2'))
+  assert.deepEqual([mine.pen, mine.mine, mine.agent, mine.from, mine.screen, mine.size, mine.color], [true, true, false, '我的白板 2', 2, [1920, 1080], ['#FF8A3D', '#F97316']])
+  made.say({ from: true, id: mine.id, message: { pen: true } })
+  made.say({ from: true, id: mine.id, message: { forget: true } })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(made.open.has(mine.id), false)
 })

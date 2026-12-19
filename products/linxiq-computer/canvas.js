@@ -169,7 +169,7 @@ const below = ({ text, buttons }) => !text && !buttons ? '' : `
  *   a tool was pinned or unpinned, or only keeps something new; shot: how an operator last saw a window (pointer.js); under, compose: what lies
  *   beneath a board, and a board's PNG over it as an Agent's picture; lay, mayWrite, keep: a board's export (canvas/inking.js); computer: this computer's name, beside which an Agent's on another one says where it runs
  */
-export function createCanvas({ pages, folder, before, locate = async () => undefined, shot, under, compose, lay, mayWrite, keep, names = async () => [], colors = async () => undefined, picture = () => undefined, libraries = () => undefined,
+export function createCanvas({ pages, folder, before, locate = async () => undefined, shot, under, compose, lay, mayWrite, keep, idleMs, names = async () => [], colors = async () => undefined, picture = () => undefined, libraries = () => undefined,
   assets, watch, deliver = async () => false, refused = () => false, refuse = () => {}, helped, you, rename, pinned = () => {}, log = () => {}, clock = Date.now, doneMs = DONE_MS, lookMs = LOOK_MS, reportMs = REPORT_MS, computer }) {
   /** key → { key, id, owner, operator?, assistant?, from, part: card | free | steps | live, text?, html?, …, strokes?, at, state: waiting | open | answered, answer?, values?, told?, waiters, heard?, urgent?, turn } */
   const items = new Map()
@@ -245,8 +245,11 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   const uses = (item, name) => (item.free ?? item.html ?? '').includes(name) || (name === 'echarts' && Boolean(item.html?.includes('class="chart"')))
   const files = item => ({ ...item.files, ...Object.fromEntries(LIBRARIES.filter(name => uses(item, name)).map(name => [name, libraries(name)]).filter(([, path]) => path)) })
   const color = item => { const { dot, dark } = agentLook(item.from, item.assistant); return [...dot, ...dark] }
-  const inking = createInking({ pages, boards: createInkBoards({ folder: folder && join(folder, 'ink'), clock, log }), find: (...args) => find(...args), color, nearOf: near => nearOf(near), shot, picture, compose, under, lay, mayWrite, keep, log, clock,
+  const inking = createInking({ pages, boards: createInkBoards({ folder: folder && join(folder, 'ink'), clock, log }), find: (...args) => find(...args), color, nearOf: near => nearOf(near), shot, picture, compose, under, lay, mayWrite, keep, idleMs, log, clock,
     // A board off the screen is among what went, to be brought back from the tray; on the screen again, it is not.
+    // What the person drew on an Agent's board, as a line of its discussion; 回一句 on a board's name.
+    did: (owner, board, text) => discussions.did({ owner, conversation: board.talk }, text),
+    answer: (owner, board) => Promise.resolve(discussions.answer({ owner, conversation: board.talk }, { id: board.id, name: `白板 ${board.id}` })).catch(error => log(`canvas: ${error.message}`)),
     went: ({ owner, id, from, why }) => { recent = [{ owner, id, part: 'ink', from, text: `白板 ${id}`, gone: clock(), why }, ...recent.filter(one => one.owner !== owner || one.id !== id)].slice(0, RECENT); soon() },
     back: (owner, id) => { const before = recent.length; recent = recent.filter(one => one.part !== 'ink' || one.owner !== owner || one.id !== id); if (recent.length !== before) soon() } })
   /** An Agent's, whom the person can tell to draw no more: not linxiq's own, nor a tool the person opened themselves. */
@@ -826,7 +829,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
       }
       if (said.length) save()
       const talk = discussions.news(op)
-      return [said.join('；'), talk].filter(Boolean).join('。\n') || undefined
+      return [said.join('；'), inking.news(owner), talk].filter(Boolean).join('。\n') || undefined
     },
     /** An assistance is over: what its Agents had up goes, and so does what they were not told. */
     leave(grantId) {
@@ -842,6 +845,8 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     drawn: () => [...items.values()].filter(item => item.state === 'open' && (item.strokesUp || item.part === 'steps' || item.part === 'free' && !item.pinned && !asks(item))).length + inking.onScreen(),
     /** Esc: strokes and drawings go, boards go off the screen (kept), cards and pinned tools stay. → how many went */
     clear() {
+      // The person's pen is on a board: Esc ends that, nothing else.
+      if (inking.penning()) { inking.unpen(); return 0 }
       let gone = 0
       for (const item of [...items.values()]) {
         if (item.strokesUp && item.part !== 'steps') { gone++; pages.close(markOf(item)) }
@@ -859,6 +864,8 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     },
     /** What went lately, newest first, for the tray: { owner, id, name }. */
     recent: () => recent.map(one => ({ owner: one.owner, id: one.id, name: titleOf(one) })),
+    /** The tray's 在屏幕上画: the person's own board, their pen on it. */
+    mine: () => inking.mine(),
     /** The person takes something back from 最近, or opens a pinned tool. */
     restore({ owner, id, gadget: name }) {
       const found = name ? tools.get(name) : recent.find(one => one.owner === owner && one.id === id)

@@ -1090,6 +1090,8 @@ fn main() {
     let driver_item = MenuItem::new("需要处理：安装桌面驱动", true, None);
     // What Agents drew on the screen (canvas.js): all of it down, what went lately up again, the tools the person pinned.
     let notes_item = MenuItem::new("全部收起", true, None);
+    // The person's own board on the display the pointer is on, their pen on it (canvas/inking.js).
+    let draw_item = MenuItem::new("在屏幕上画", true, None);
     let gone_menu = Submenu::new("最近收掉的", true);
     let tools_menu = Submenu::new("钉住的小工具", true);
     let (mut gone, mut gone_items): (Vec<(String, Value)>, Vec<MenuItem>) = Default::default();
@@ -1220,6 +1222,8 @@ fn main() {
                 thread::spawn(move || ask(&home, "companyWindow", json!({})));
             } else if id == *notes_item.id() {
                 thread::spawn(move || ask(&home, "canvas", json!({ "close": true })));
+            } else if id == *draw_item.id() {
+                thread::spawn(move || ask(&home, "canvas", json!({ "ink": "mine" })));
             } else if let Some(what) = gone_items.iter().zip(&gone).chain(tool_items.iter().zip(&tools)).find(|(item, _)| id == *item.id()).map(|(_, (_, what))| what.clone()) {
                 thread::spawn(move || ask(&home, "canvas", what));
             } else if id == *screen_fix_item.id() || id == *input_fix_item.id() {
@@ -1351,7 +1355,7 @@ fn main() {
             let running = label.starts_with("正在");
             if driver_item.is_enabled() == running { driver_item.set_enabled(!running); }
         }
-        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some(), notes > 0, companies.is_some(), gone.is_empty(), tools.is_empty()));
+        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some(), notes > 0, companies.is_some(), gone.is_empty(), tools.is_empty(), canvas.is_some()));
         if menu_structure != Some(structure) {
             while menu.remove_at(0).is_some() {}
             let _ = menu.append(&title);
@@ -1365,6 +1369,7 @@ fn main() {
             if restart_fix.is_some() { let _ = menu.append(&restart_item); }
             let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &devices_item]);
             if companies.is_some() { let _ = menu.append(&company_item); }
+            if canvas.is_some() { let _ = menu.append(&draw_item); }
             if notes > 0 { let _ = menu.append(&notes_item); }
             if !gone.is_empty() { let _ = menu.append(&gone_menu); }
             if !tools.is_empty() { let _ = menu.append(&tools_menu); }

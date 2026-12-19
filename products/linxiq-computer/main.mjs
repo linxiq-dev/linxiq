@@ -2179,6 +2179,7 @@ async function start() {
   control.canvasLook = () => ({ recent: canvas?.recent().slice(0, 8) ?? [], gadgets: canvas?.gadgets.names() ?? [],
     refused: (settings.canvas?.refused ?? []).map(owner => ({ owner, name: settings.canvas.names?.[owner] ?? 'Agent' })) })
   control.canvasAction = async params => {
+    if (params.ink === 'mine') return { shown: await canvas?.mine() === true }
     if (typeof params.gadget === 'string' || typeof params.restore?.owner === 'string') return { shown: canvas?.restore(params.restore ?? { gadget: params.gadget }) === true }
     if (typeof params.owner === 'string' && params.refuse === false) mayDraw(params.owner, true)
     return {}
