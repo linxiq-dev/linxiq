@@ -1,5 +1,14 @@
 /** Account form providers for the device panel. Authentication stays in the runtime. */
 import { newPasswordProof } from './vault-crypto.js'
+import { createCompanyShareEditor } from './company-share.js'
+
+// The native account panel hands its share form to the company's window for the additional choices.
+let editor
+export function companyShareWindow(options) {
+  const current = editor = createCompanyShareEditor(options)
+  return () => { if (editor === current) editor = undefined; current.close() }
+}
+export const editCompanyShare = (given, read) => editor ? editor.edit(given, read) : given.permissions
 
 const TEXT = {
   AUTH_INVALID: '账号或密码不正确',

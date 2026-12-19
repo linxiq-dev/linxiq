@@ -19,6 +19,8 @@ import { hostname } from 'node:os'
 import { ACCESS, accessWithin } from './catalog.js'
 import { failure } from './connection.js'
 import { askKeeper } from './pipe.js'
+import { companyPeer } from '../peer-grant.js'
+import { resumeShares, sharedAgent } from '../company/shares.js'
 
 const ACTIONS = new Set(['agents', 'sessions', 'start', 'send', 'read', 'wait', 'stop', 'close', 'answer'])
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -145,12 +147,14 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     await ask(home, 'answer', { session, ask: id, decision: refusal ? 'reject' : 'allow', ...(reason ? { reason } : {}), by: free ? 'commands are on here' : allowed.has(agent) && !every ? 'allowed before' : 'person', person: true }).catch(error => log(`agents: ${error.message}`))
   }
 
-  return {
+  const runtime = {
     /**
      * One request: { action, … }. `elsewhere`: from another computer of the account, whose processes are not this one's;
      * it says itself how many Agents stand behind it (`depth`).
      */
     async handle({ action, person, caller, ...params } = {}, signal, { elsewhere = false } = {}) {
+      const peer = elsewhere && companyPeer(signal)
+      if (peer) return sharedAgent(peer, { ...params, action }, (body, lifetime) => runtime.handle(body, lifetime), signal)
       if (!elsewhere) params.caller = caller
       if (action === 'depth') return ask(homeNow(), 'depth', params).catch(() => ({ depth: 0 }))
       if (!ACTIONS.has(action)) throw failure(`Unknown action ${String(action).slice(0, 40)}`, 'INVALID')
@@ -171,11 +175,12 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     /** linxiq started again: the Agents went on meanwhile, and what they asked is taken up. */
     async resume() {
       const busy = await Promise.resolve().then(() => ask(homeNow(), 'hello')).then(there => there.busy, () => undefined)
-      if (busy) watch()
+      if (busy) { watch(); resumeShares(runtime.handle) }
       else if (busy === 0) await note(homeNow())
     },
     /** Whether an Agent is at work (linxiq then does not update where that would end it). */
     get working() { return !!watching },
     close() { closed = true },
   }
+  return runtime
 }

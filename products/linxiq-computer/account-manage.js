@@ -6,6 +6,7 @@
  */
 import { activityText, actorText } from './activity-text.js'
 import { passwordProof } from './vault-crypto.js'
+import { editCompanyShare } from './account-window.js'
 
 const TEXT = {
   // Refused credentials: this computer's sign-in (a password is checked only when one is typed: unlock).
@@ -92,7 +93,7 @@ export function invitationCode(text) {
   return /(?:invite=)?([A-Za-z0-9_-]{43})(?![A-Za-z0-9_-])/.exec(value)?.[1] ?? value
 }
 
-const permissionsOf = m => m?.mode === 'control'
+const ordinaryPermissions = m => m?.mode === 'control'
   ? { mode: 'control', files: m.files === true, commands: m.commands === true, agents: m.agents === true }
   : { mode: 'view', files: false, commands: false, agents: false }
 
@@ -189,11 +190,22 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
   const mine = item => { const id = self(); return Boolean(id) && (item.endpointId === id || item.deviceId === id) }
   const devices = async () => devicesOf((await call('/api/v1/account/devices?identity=application')).items ?? [], mine)
   const organizations = async () => (await call('/api/v1/organizations')).items ?? []
-  const shareTo = (m) => {
+  const shareTo = async m => {
     const device = encodeURIComponent(String(m.deviceId ?? '')), organization = encodeURIComponent(String(m.organizationId ?? ''))
-    return m.share === false
-      ? change(`/api/v1/organizations/${organization}/devices/${device}`, 'DELETE').then(() => '已停止共享')
-      : change(`/api/v1/organizations/${organization}/devices/${device}`, 'PUT', permissionsOf(m.permissions)).then(() => '已共享')
+    const path = `/api/v1/organizations/${organization}/devices/${device}`
+    if (m.share === false) { await change(path, 'DELETE'); return '已停止共享' }
+    const origin = server(), who = account()
+    const given = m.permissions && Object.hasOwn(m.permissions, 'company') ? m.permissions : await editCompanyShare(m, call)
+    if (!given) return '已取消，原来的共享没变'
+    if (origin !== server() || who !== account()) throw new Error('账号已切换，请重新设置共享')
+    const permissions = ordinaryPermissions(given)
+    if (given.company) {
+      if (given.mode === 'off') permissions.mode = 'off'
+      permissions.company = given.company
+    }
+    m.permissions = { ...permissions, company: permissions.company ?? null }
+    await change(path, 'PUT', permissions)
+    return permissions.mode === 'off' ? '已给公司用，组织成员不能查看屏幕' : '已共享'
   }
 
   /**

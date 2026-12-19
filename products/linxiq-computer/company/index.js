@@ -32,6 +32,8 @@ import { createWebOrigin } from './web-origin.js'
 import { createWebPeers } from './web-peers.js'
 import { createWhere } from './where.js'
 import { createCompanyWindow } from './window.js'
+import { companyShares, guardShares } from './shares.js'
+import { companyShareWindow } from '../account-window.js'
 
 /** Agents seen working as members on a real computer (agent-runtime/catalog.js names them all). */
 const TESTED = new Set(['codex'])
@@ -109,7 +111,9 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
 
   // --- The companies here ----------------------------------------------------------------------------------------------------
 
-  const here = createCompaniesHere({ folder, keys, request, server, letters, knownKey: hostKnows, refusal, hostOf, log, program, pause, times,
+  const shares = companyShares(request, log)
+  const releaseGuard = guardShares({ request, idle: async () => pages?.available() ? pages.idle() : undefined, owner: () => account()?.account?.split('@')[0] || '主人' })
+  const here = createCompaniesHere({ folder, keys, request: shares.request, server, letters, knownKey: hostKnows, refusal, hostOf, log, program, pause, times,
     self: async () => { const { endpoint, privateKey } = host() ?? (() => { throw companyError('OFFLINE', '灵栖还在连接') })(); return { device: (await me()).identity, endpoint, privateKey } },
     peers: one => keeping.peers(one), signer: async () => ({ user: (await me()).user, ...await signing().signer() }), dropped: one => keeping.dropped(one), onState: id => { if (changed(id)) where.stale(); keeping.heard(id) },
     webLetter: (company, item, body) => web.letter(company, item, body), onChange: (company, kinds) => { if (!kinds.length || kinds.some(kind => kind === 'signers' || kind === 'members')) void web.changed(company).catch(error => log(`网页：${error.message}`)) } })
@@ -129,11 +133,12 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     home: async (op, args, caller) => { if (caller.user !== (await me()).user) throw companyError('ELSEWHERE', '这一步要公司老板在灵栖里做'); return homeCalls[op.slice(5)](args) } })
   const keeping = createKeeping({ home, folder, here, keys, server, isHere, computers, name, notify, log, ask: (device, params) => rpc(device, params, 60_000), open: plan => begin(plan), times: times?.keeping })
   function hostOf(company) {
+    const shared = shares.open(company)
     const report = ({ run, update }) => company.tell('run.update', { run, ...update }), presence = given => company.tell('presence', given).catch(error => log(`在不在线没有记上：${error.message}`))
     // Under the names this computer had before, too: what a member's `reach` says was signed, and stays as it is.
     const before = one => one.here ? company.was : company.others[one.id] ?? []
-    const all = async () => (await computers()).flatMap(one => [one, ...before(one).map(id => ({ ...one, id }))])
-    const ask = async (device, ...given) => agents(company.was.includes(device) ? (await me()).identity : Object.entries(company.others).find(([, ids]) => ids.includes(device))?.[0] ?? device, ...given)
+    const all = async () => [...(await computers()).flatMap(one => [one, ...before(one).map(id => ({ ...one, id }))]), ...shared.computers(others)]
+    const ask = shared.ask(async (device, ...given) => agents(company.was.includes(device) ? (await me()).identity : Object.entries(company.others).find(([, ids]) => ids.includes(device))?.[0] ?? device, ...given))
     const of = { file: join(company.folder, 'members.json'), company: () => company.name, report, presence, computers: all, log }
     const employees = createEmployees({ ...of, id: company.id, ask }), online = createOnline({ ...of, file: join(company.folder, 'online.json'), look: company.ask, knows: company.knows, confirm: confirm && (step => confirm({ ...step, kind: 'company.takeOver', before: 'agent.new' })) })
     const reminders = createReminders({ company, notice: body => request('POST', '/api/v1/company-notice', body), log,
@@ -149,7 +154,9 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
         for (const id of ids ?? []) await request('DELETE', `/api/v1/device/enrollment-tokens/${encodeURIComponent(id)}${devices ? '?devices=1' : ''}`).catch(error => log(`收回令牌 ${id} 没成功：${error.message}`))
       } }
     return { host: createHost({ employees: { ...employees, memberTry }, online, tokens, notify: reminders.notify, unnotify: reminders.unnotify, verify: async given => verifyApproval(given, given.signers.some(one => one.id === given.approval?.signer && one.kind === 'passkey') ? await origin() : undefined) }),
-      online: online.online, run: online.run, seen: online.seen, allowTakeOver: online.allowTakeOver, names: async () => Object.fromEntries((await all()).map(one => [one.id, one.name])), begin() { employees.start(); online.start() }, close: () => Promise.all([employees.close(), online.close()]) }
+      online: online.online, run: online.run, seen: online.seen, allowTakeOver: online.allowTakeOver, names: async () => Object.fromEntries((await all()).map(one => [one.id, one.name])),
+      async begin() { await shared.refresh(); employees.start(); online.start() },
+      close() { shared.close(); return Promise.all([employees.close(), online.close()]) } }
   }
 
   // --- All of them ------------------------------------------------------------------------------------------------------------------
@@ -333,6 +340,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   }
 
   const window = pages && createCompanyWindow({ pages, file: pagesFile, where, sign, home: homeCalls, log })
+  const releaseEditor = pages && companyShareWindow({ pages, companies: places, folders: homeCalls.folders, members: id => where.request(id, { action: 'members.list' }) })
   async function show(to) {
     if (!window || !pages.available()) throw new Error('这台电脑上的灵栖没有带窗口程序（linxiq-pages）')
     led = false
@@ -386,6 +394,6 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     },
     /** For the tray: how many there are (undefined until known). */
     count: () => where.count(),
-    async close() { box?.close(); window?.close(); web.close(); await Promise.all([here.close(), work?.close()]) },
+    async close() { releaseEditor?.(); releaseGuard(); box?.close(); window?.close(); web.close(); await Promise.all([here.close(), work?.close()]) },
   }
 }
