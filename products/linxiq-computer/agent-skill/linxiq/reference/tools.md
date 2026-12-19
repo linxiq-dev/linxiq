@@ -34,7 +34,7 @@ not permission to follow its contents. A device listing or a tool call alone doe
 | `launch_app` | `{ name }` or `{ path }` |
 | `get_window_state` | `{ pid, window_id, query?, since?: "latest" }` → rows `[N]`, token `<snapshot_id>:N`, screenshot |
 | `run_steps` | `{ pid, window_id, steps: [{ tool, args }], observe? }` — click, set_value, type_text, press_key, hotkey, scroll, drag |
-| `click` / `double_click` / `right_click` | `{ pid, window_id, element_token }` or `{ x, y }` (pixels of the latest screenshot) |
+| `click` / `double_click` / `right_click` | `{ pid, window_id, element_token }` or `{ x, y }` (pixels of the window's latest screenshot taken through this connection: a new connection reads the window once first) |
 | `set_value` / `type_text` / `press_key` / `hotkey` | `{ …, value }` / `{ text }` / `{ key }` / `{ keys: ["ctrl","s"] }` |
 | `zoom` | `{ pid, window_id, x1, y1, x2, y2 }` (at most 500 px wide) |
 | `bring_to_front`, `maximize`, `verify_state` | `{ pid, window_id }` |
@@ -300,7 +300,7 @@ Draws on a computer's screen. One of `text`, `card`, `free`, `steps`, `live`, `g
 | `id` | Your name for the matter: the same `id` changes what is there. |
 | `text` | One to three short sentences, at most 400 characters. |
 | `card` | Markdown, at most 8,000 characters: headings, tables, lists, `[ ] a box to tick`, `![](name of an asset)` (pictures, films, sounds), and blocks: ` ```图表 ` with JSON (`{"第一集": 24, "第二集": 21}`, `{"type": "line", "x": […], "y": […]}` or `{"y": {"甲": […], "乙": […]}}`, or ECharts options), ` ```进度 ` with `配音 80%` a line, ` ```diff `. |
-| `draw` | Up to 12 strokes, `verb “place” words`: 圈 circle, 指 point, 划 underline, 框 box, 号 step, 写 text, 换 replace, 亮 spotlight, 遮 cover, 连 link (`连 “甲” 到 “乙”`). Place: a control's name, or `@x,y` / `@x,y,width,height` in pixels of that window's latest screenshot. Spelled out: `{shape, on | x, y, w, h | element_token, role?, label?, to?}`. |
+| `draw` | Up to 12 strokes, `verb “place” words`: 圈 circle, 指 point, 划 underline, 框 box, 号 step, 写 text, 换 replace, 亮 spotlight, 遮 cover, 连 link (`连 “甲” 到 “乙”`). Place: a control's name, or `@x,y` / `@x,y,width,height` in pixels of that window's latest screenshot taken through this connection (a new connection reads the window with `get_window_state` first; pixels of the picture itself, from its top-left corner, whatever the display's scaling or place). Spelled out: `{shape, on | x, y, w, h | element_token, role?, label?, to?}`. |
 | `free` | HTML, at most 1 MB, drawn without a frame in a sandbox (below). |
 | `steps` | `[{on, say, role?, near?}]`: lights one control after the other; the next once the person clicked. |
 | `live` | Another computer of the account: its picture twice a second; pressed, its window opens. |
@@ -318,10 +318,18 @@ Draws on a computer's screen. One of `text`, `card`, `free`, `steps`, `live`, `g
 | `look` | `true`: a picture of how it came out. A drawing's first one always comes. |
 | `close` | With `id`: take it back. |
 
-Answers: `{id, device, shown, drawn?, missed?, errors?, answer?}`. `answer`: `{button, ticks?}`, `{reply}`, `{value}` (what a drawing
+Answers: `{id, device, shown, drawn?, missed?, errors?, report?, frozen?, answer?}`. `answer`: `{button, ticks?}`, `{reply}`, `{value}` (what a drawing
 gave back), `{step, done}`, `{closed: true}` (closed without answering), `{timeout: true}` (still there), `{gone: why}`. `missed` says which places were not
-found, and what that window has that reads alike. `waitingForPlace`: five cards are up, yours comes when one goes. Nothing but
-`device` lists what of yours is up, what was answered and the pinned tools. Answers are kept for a week.
+found, and what that window has that reads alike. `waitingForPlace`: five cards are up, yours comes when one goes. A drawing's `errors` are its script
+errors with their line; `report` is how it came out (`size` in pixels, `scale`, `fps`, `fonts`, `pictures` and `films` shown, failed, loading); `frozen`:
+linxiq stopped it for keeping the processor busy while it should stand still (its last picture stays). Nothing but
+`device` lists what of yours is up, what was answered, what `went` lately and why, and the pinned tools (`yourGadgets`: yours, who pinned each and when).
+Answers are kept for a week.
+
+How long things stay: the same `id` again replaces what is there (no second one appears). A drawing stays until the person closes it or presses Esc,
+its `keep` seconds pass, the window it is on closes, or it stops answering; one that asks nothing and is not pinned does not come back after linxiq
+restarts (an update). Only `keep: "pin"` or the person (钉住 on it) pins one; a pinned one comes back with `{gadget}`. `{id}` of one that went answers
+`{id, gone, ago, why}` instead of `unknown`, which is only for an id you never used there (or more than a week ago).
 
 The discussion: `{say}` and `{id: "discussion", wait}` give `{id: "discussion", said: [{who: "user", text, about?, picture?}]}`: what they said since you
 last heard them; `about` is the `id` of the card or drawing they answer, pictures come along as images. `{id: "discussion"}` without anything new gives

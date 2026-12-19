@@ -110,7 +110,25 @@
     fit(); tell(); go()
     // Not after a frame: a window that is not shown yet gets none.
     native.timeout(() => send({ loaded: true }), 20)
+    report()
   })
+  /** How it came out, for the Agent: its size, frames a second over half a second, and whether fonts, pictures and films are there. */
+  async function report() {
+    const began = performance.now()
+    let frames = 0
+    const count = () => { frames++; if (performance.now() - began < 500) native.frame(count) }
+    native.frame(count)
+    await Promise.race([document.fonts?.ready, new Promise(done => native.timeout(done, 1000))])
+    await new Promise(done => native.timeout(done, Math.max(0, 520 - (performance.now() - began))))
+    const pictures = [...document.images], media = [...document.querySelectorAll('video,audio')]
+    send({ report: {
+      size: [innerWidth, innerHeight], scale: devicePixelRatio,
+      fps: Math.round(frames / ((performance.now() - began) / 1000)),
+      fonts: document.fonts?.status ?? 'loaded',
+      ...(pictures.length ? { pictures: { shown: pictures.filter(one => one.complete && one.naturalWidth > 0).length, failed: pictures.filter(one => one.complete && !one.naturalWidth).length, loading: pictures.filter(one => !one.complete).length } } : {}),
+      ...(media.length ? { films: { ready: media.filter(one => one.readyState >= 2).length, failed: media.filter(one => one.error).length, loading: media.filter(one => one.readyState < 2 && !one.error).length } } : {}),
+    } })
+  }
   addEventListener('resize', () => { for (const fn of changed) safely(fn); soon() })
   addEventListener('message', event => {
     if (event.source !== up || !event.data) return

@@ -825,7 +825,7 @@ async function start() {
   const calledHere = () => settings.nickname || settings.name || defaultName()
   // The discussions of those who help this computer, as their linxiq shows them here.
   const mirrors = createMirrors({ pages, you: () => settings.name || defaultName() })
-  const canvas = pages.available() ? createCanvas({ pages, folder: canvasFolder, before: join(home, 'notes.json'), assets: canvasAssets, log: line => console.log(line),
+  const canvas = pages.available() ? createCanvas({ pages, folder: canvasFolder, before: join(home, 'notes.json'), assets: canvasAssets, log: line => console.log(line), computer: () => settings.name,
     locate: (op, place) => pointers.locate(op, place),
     names: async (window, name) => alike(name, (await windowRows(window, undefined, 4_000)).map(row => row.label || row.value)),
     colors: async (window, [x, y, w, h]) => {

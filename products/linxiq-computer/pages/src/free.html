@@ -23,7 +23,7 @@
 <div id="tag" class="chip" hidden><i class="dot"></i><b id="from"></b><button id="refuse" hidden title="以后它不能在这块屏幕上画，到灵栖设置里可以放开">别让它再画</button><button id="reply" hidden title="在讨论里用自己的话说">回一句</button><button id="again" hidden title="再动一次">再动一次</button><button id="pin" hidden title="钉住，以后叫它的名字就出来">钉住</button><button id="close" aria-label="关闭" title="关闭"><svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M1 1l8 8M9 1L1 9"/></svg></button></div>
 <script>
   // linxiq-pages (app.rs) calls show(line), hear({ data } | { pinned }), near(yes), ping(n), stop(yes), freeze(picture), deaf(yes); this page says
-  // { up }, { drawn }, { hits: [[x, y, w, h], ..], keys }, { fit: [w, h] }, { value }, { state }, { errors }, { pong }, { still },
+  // { up }, { drawn }, { hits: [[x, y, w, h], ..], keys }, { fit: [w, h] }, { value }, { state }, { errors }, { report }, { frozen }, { pong }, { still },
   // { close }, { pin }, { refuse }, { reply }, { drag }. KEY goes with every message: the frame can call the same channel, but cannot read it here.
   const KEY = '__KEY__', INSIDE = __INSIDE__, OWN = '__OWN_URL__'
   const post = message => window.ipc.postMessage(JSON.stringify({ ...message, key: KEY }))
@@ -74,6 +74,7 @@
     if (Array.isArray(said.hits)) { hits = said.hits.slice(0, 200).filter(r => Array.isArray(r) && r.length === 4 && r.every(Number.isFinite)); keys = said.keys === true; told() }
     if (Array.isArray(said.fit) && said.fit.every(Number.isFinite)) post({ fit: [said.fit[0], said.fit[1] + strip()] })
     if (typeof said.error === 'string' && errors.length < 10) { errors.push(said.error.slice(0, 300)); post({ errors }) }
+    if (said.report && typeof said.report === 'object') post({ report: said.report })
     if (typeof said.missing === 'string' && !tried && said.missing.startsWith(OWN)) { inline(); return }
     if (typeof said.want === 'string') post({ want: said.want })
     if (said.pong !== undefined) post({ pong: said.pong })
@@ -96,6 +97,7 @@
   /** It does not stop: its last picture stays, the frame goes. */
   function freeze(picture) {
     frame?.remove(); frame = undefined; hits = []
+    post({ frozen: true })
     const still = Object.assign(document.createElement('img'), { id: 'still', src: picture }); document.body.append(still)
     part('again').hidden = false; told()
   }

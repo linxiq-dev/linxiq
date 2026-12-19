@@ -589,6 +589,9 @@ impl App {
             if !still { self.hold_back(id) }
         } else if message["pong"].as_u64() == Some(page.beat.count) { page.beat.rest(Instant::now() + BEAT) }
         else if let Some(errors) = message["errors"].as_array() { emit(json!({ "errors": errors, "id": id })) }
+        // How it came out (inside.html), and that it was stopped for what it spent while it stood still (beat): for its Agent.
+        else if message["report"].is_object() { emit(json!({ "report": message["report"], "id": id })) }
+        else if message["frozen"] == true { emit(json!({ "frozen": true, "id": id })) }
         else if let Some(name) = message["want"].as_str() { let name = name.to_string(); self.give(id, &name) }
         else if message["state"].is_string() { emit(json!({ "from": true, "id": id, "message": spoken(message) })) }
         else if deaf {}

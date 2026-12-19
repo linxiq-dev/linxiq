@@ -4,7 +4,7 @@
  * passes messages (one JSON a line, see pages/src/main.rs), and starts it again after a crash with what was open. It ends
  * by itself a minute after its last window, so nothing runs while nothing is shown.
  *
- *   open(spec)     { id, kind: company | card | marks | free | discussion, …, heard?(message), closed?(by), touched?({ scrolled }), erred?(errors) }
+ *   open(spec)     { id, kind: company | card | marks | free | discussion, …, heard?(message), closed?(by), touched?({ scrolled }), erred?(errors), reported?(report), frozen?() }
  *                  → { rect, window? } once it is on the screen; the same id again shows the new content in the same window
  *   send(id, message), move(id, near), sure(id), close(id)
  *   give(id, files) more files for a window's page: { name: path }
@@ -129,6 +129,8 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
     else if (line.from) entry.heard?.(line.message)
     else if (line.touched) entry.touched ? entry.touched(line) : write(child, { sure: true, id: line.id })
     else if (line.errors) entry.erred?.(line.errors)
+    else if (line.report) entry.reported?.(line.report)
+    else if (line.frozen) entry.frozen?.()
     else if (line.closed) gone(line.id, line.by)
   }
 
@@ -173,13 +175,13 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
 
   return {
     available: () => Boolean(binary()),
-    async open({ heard, closed, touched, erred, ...spec }) {
+    async open({ heard, closed, touched, erred, reported, frozen, ...spec }) {
       const line = { open: true, ...spec }
       const known = windows.get(spec.id)
       const entry = known ?? { waiting: new Set() }
       // What came for it while the program starts (keep, give) is in its line by then.
       const turn = {}
-      Object.assign(entry, { line, turn, heard, closed, touched, erred, ready: undefined })
+      Object.assign(entry, { line, turn, heard, closed, touched, erred, reported, frozen, ready: undefined })
       windows.set(spec.id, entry)
       const shown = new Promise((resolve, reject) => {
         const wait = { resolve, reject, timer: setTimeout(() => {

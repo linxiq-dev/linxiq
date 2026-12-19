@@ -57,7 +57,7 @@ const pagesOf = (made, more = {}) => createPages({ data: () => '/data', binary: 
 const CODEX = { deviceId: 'codex', name: 'Codex' }, CLAUDE = { deviceId: 'claude', name: 'Claude Code' }
 function fixture(more = {}) {
   const made = program(), pages = pagesOf(made)
-  const canvas = createCanvas({ pages, doneMs: 1, lookMs: 1, ...more }), notes = canvas
+  const canvas = createCanvas({ pages, doneMs: 1, lookMs: 1, reportMs: 1, ...more }), notes = canvas
   /** As Agents with an older linxiq call it (link_note); draw: link_canvas. */
   const call = async (args, options = { caller: CODEX }) => JSON.parse((await canvas.note(args, options)).text)
   const draw = async (args, options = { caller: CODEX }) => JSON.parse((await canvas.call(args, options)).text)
@@ -444,7 +444,8 @@ test('a drawing with buttons closes once one is pressed; there are only so many 
   await assert.rejects(draw({ free: 'x' }), /on the screen already/)
   await draw({ id: 'f0', free: 'y' })
   made.say({ closed: true, id: shown('f0'), by: 'stuck' }); made.open.delete(shown('f0')); await turn()
-  assert.equal((await draw({ id: 'f0' })).unknown, true)
+  const went = await draw({ id: 'f0' })
+  assert.deepEqual([went.unknown, went.kind, /did not answer/.test(went.why), typeof went.gone, went.ago], [undefined, 'free', true, 'string', 'just now'], 'it says when and why it went')
   await draw({ id: 'again', free: 'x' })
 })
 
@@ -721,6 +722,47 @@ test('a card with a chart block gets the bundled echarts library even when its t
 
 test('drawing at @x,y coordinates without a prior window screenshot explains how to get one', async () => {
   const { draw } = fixture({ locate: async () => undefined })
-  await assert.rejects(draw({ draw: '写 @60,60 测试标注' }), /no screenshot of that window yet.*get_window_state/)
-  await assert.rejects(draw({ draw: [{ shape: 'box', x: 10, y: 20, w: 30, h: 40, label: '框' }] }), /no screenshot of that window yet.*get_window_state/)
+  await assert.rejects(draw({ draw: '写 @60,60 测试标注' }), /no screenshot of that window taken through this connection.*get_window_state/)
+  await assert.rejects(draw({ draw: [{ shape: 'box', x: 10, y: 20, w: 30, h: 40, label: '框' }] }), /no screenshot of that window taken through this connection.*get_window_state/)
+})
+
+test('what went says when and why, after Esc or a restart of linxiq too, and the list tells what went lately', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'canvas-went-'))
+  const first = fixture({ folder })
+  await first.draw({ id: 'esc', free: '<p>a</p>' })
+  assert.equal(first.canvas.clear(), 1); await turn()
+  await first.draw({ id: 'shut', free: '<p>b</p>' })
+  first.canvas.close()
+  const { draw } = fixture({ folder })
+  assert.match((await draw({ id: 'shut' })).why, /linxiq was restarted/)
+  assert.match((await draw({ id: 'esc', close: true })).why, /pressed Esc/, 'closing what went says so, too')
+  assert.deepEqual((await draw({})).went.map(one => one.id), ['shut', 'esc'])
+  assert.equal((await draw({ id: 'never' })).unknown, true)
+  assert.match((await draw({ id: 'shut' }, { caller: CLAUDE })).hint, /Nothing of yours/, 'what went is told to its own Agent only')
+})
+
+test('a drawing the person pins says so, with who pinned it and when', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'canvas-pin-'))
+  const { draw, made, shown } = fixture({ folder })
+  await draw({ id: 'clock', free: '<p>c</p>' })
+  made.say({ from: true, id: shown('clock'), message: { pin: true } }); await turn()
+  const list = await draw({})
+  assert.deepEqual([list.onScreen[0].pinned, list.yourGadgets.map(one => [one.name, /person/.test(one.by)])], ['clock', [['clock', true]]])
+  await draw({ id: 'mine', free: '<p>m</p>', keep: 'pin' })
+  assert.deepEqual((await draw({})).yourGadgets.map(one => [one.name, /you/.test(one.by)]), [['clock', false], ['mine', true]])
+})
+
+test('an Agent on another computer is shown with the computer it runs on', async () => {
+  const { draw, made, shown } = fixture({ computer: () => 'office-pc' }), of = async name => { await draw({ id: 'x', text: '一' }, { caller: { deviceId: 'a', name, assistant: 'Antigravity' } }); return made.open.get(shown('x')).from }
+  assert.deepEqual([await of('STUDIO-antigravity'), await of('office-pc-antigravity'), await of('Antigravity'), await of('小木')], ['Antigravity（STUDIO）', 'Antigravity', 'Antigravity', '小木'])
+})
+
+test('a drawing tells how it came out, and that it was stopped for what it spent', async () => {
+  const { draw, made, shown } = fixture({ reportMs: 3000 })
+  const drawing = draw({ id: 'r', free: '<p>r</p>' })
+  await until(() => shown('r'))
+  made.say({ report: { size: [320, 200], scale: 2, fps: 59.64, fonts: 'loaded', pictures: { shown: 1, failed: 1, loading: 0 }, said: 'x'.repeat(9000) }, id: shown('r') })
+  assert.deepEqual((await drawing).report, { size: [320, 200], scale: 2, fps: 59.64, fonts: 'loaded', pictures: { shown: 1, failed: 1, loading: 0 } }, 'numbers and a few words, nothing else of the page')
+  made.say({ frozen: true, id: shown('r') }); await turn()
+  assert.match((await draw({ id: 'r' })).frozen, /processor/)
 })

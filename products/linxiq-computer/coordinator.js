@@ -255,8 +255,12 @@ export class Coordinator {
    * "同一台电脑上还有：Antigravity · 上传视频（桌面，正在：点击「打开」）".
    */
   othersNote(op) {
-    const others = this.active().filter(other => other.key !== op.key)
-    const text = [...new Set(others.map(other => `${this.label(other)}（${other.target?.kind === 'browser' ? `浏览器 ${other.target.name ?? other.target.browser}` : '桌面'}${other.step ? `，${other.status === 'running' ? '正在' : '刚才'}：${other.step}` : ''}）`))].join('；')
+    const now = this.clock(), busy = other => other.status === 'running' || other.status === 'waiting'
+    // An earlier connection of the same controller that does nothing now is this Agent's own past, not somebody else.
+    const others = this.active().filter(other => other.key !== op.key && (busy(other) || other.deviceId !== op.deviceId))
+    const when = other => busy(other) ? (other.status === 'running' ? '正在' : '等着') : `${Math.max(1, Math.round((now - other.at) / 1000))} 秒前`
+    const who = other => other.deviceId === op.deviceId ? `${this.label(other)}（你这台主控端的另一个连接` : `${this.label(other)}（来自 ${other.controller}`
+    const text = [...new Set(others.map(other => `${who(other)}，${other.target?.kind === 'browser' ? `浏览器 ${other.target.name ?? other.target.browser}` : '桌面'}，${when(other)}${other.step ? `：${other.step}` : '有过操作'}）`))].join('；')
     const signature = others.map(other => other.key).sort().join(',')
     if (signature === op.toldOthers) return ''
     op.toldOthers = signature
