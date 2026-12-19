@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { boardSvg, boxOf, excalidrawOf, history, itemsOf, itemSvg, replay, sameKey, strokePath } from '../products/linxiq-computer/canvas/ink.js'
 import { inkPage, PAGE_SCRIPT } from '../products/linxiq-computer/canvas/ink-page.mjs'
+import { BOARDS, createInkBoards, KEEP_MS } from '../products/linxiq-computer/canvas/inkboards.js'
 
 const hand = (n, x = 100, y = 100) => Array.from({ length: n }, (_, i) => [x + i * 3, y + Math.sin(i / 6) * 20])
 const page = () => { const scope = {}; runInNewContext(readFileSync(PAGE_SCRIPT, 'utf8') + ';this.Ink = Ink', scope); return scope.Ink }
@@ -99,4 +102,60 @@ test('a board is one SVG, highlighters under the strokes and words on top, and g
   assert.deepEqual([words.type, words.text, words.fontSize], ['text', 'Hi & <you>', 28])
   assert.ok(words.width > 100 && words.height === 35, 'words have their size: Excalidraw draws none without')
   assert.deepEqual(boxOf(items[1]).length, 4)
+})
+
+test('boards are kept for the person alone, read again after a restart, and drawing the same again draws nothing more', () => {
+  const folder = mkdtempSync(join(tmpdir(), 'ink-')), ink = createInkBoards({ folder, clock: () => 1_000 })
+  const board = ink.open('dev-a', '猫', { who: 'Claude Code', on: { screen: 1 }, size: [3600, 2338], scale: 2 })
+  assert.deepEqual(board.size, [3600, 2338])
+  assert.throws(() => ink.open('dev-a', '../x', { size: [1, 1] }), /id: letters/)
+  const batch = itemsOf([{ points: hand(20) }, { line: [0, 0, 100, 100] }, { write: '这里', at: [10, 10] }, { points: [[9000, 9000]] }], { scale: 2 })
+  const first = ink.add('dev-a', '猫', 'agent', batch, { from: 'dev-a' })
+  assert.deepEqual([first.drawn, first.same, first.outside], [[1, 2, 3, 4], [], [4]])
+  const again = ink.add('dev-a', '猫', 'agent', batch, { from: 'dev-a' })
+  assert.deepEqual([again.drawn, again.same], [[], [1, 2, 3, 4]], 'a retry draws nothing twice')
+  const dir = join(folder, readdirSync(folder)[0])
+  for (const file of ['board.json', 'log.jsonl']) assert.equal(statSync(join(dir, file)).mode & 0o777, 0o600)
+  assert.equal(statSync(dir).mode & 0o777, 0o700)
+  const later = createInkBoards({ folder, clock: () => 2_000 })
+  assert.deepEqual(later.items('dev-a', '猫').map(item => [item.n, item.by, item.owner]), [[1, 'agent', 'dev-a'], [2, 'agent', 'dev-a'], [3, 'agent', 'dev-a'], [4, 'agent', 'dev-a']])
+  assert.equal(later.get('dev-a', '猫').who, 'Claude Code')
+  assert.equal(later.get('dev-b', '猫'), undefined, 'another Agent has its own boards')
+})
+
+test('an Agent changes only its own; the person may take anything away; a board the person drew on stays', () => {
+  const ink = createInkBoards({ clock: () => 1_000 })
+  ink.open('dev-a', 'b', { size: [800, 600] })
+  ink.add('dev-a', 'b', 'agent', itemsOf([{ points: [[1, 1]] }, { points: [[2, 2]] }]), { from: 'dev-a' })
+  ink.add('dev-a', 'b', 'person', itemsOf([{ points: [[3, 3]] }]))
+  assert.deepEqual(ink.act('dev-a', 'b', 'agent', { erase: [1, 3] }, { from: 'dev-a' }), { erased: [1], not_yours: [3] })
+  assert.throws(() => ink.add('dev-a', 'b', 'agent', itemsOf([{ n: 3, points: [[5, 5]] }]), { from: 'dev-a' }), /not yours to change/)
+  assert.throws(() => ink.add('dev-a', 'b', 'agent', itemsOf([{ n: 9, points: [[5, 5]] }]), { from: 'dev-a' }), /there is no 9/)
+  assert.deepEqual(ink.add('dev-a', 'b', 'agent', itemsOf([{ n: 2, points: [[6, 6]] }]), { from: 'dev-a' }).drawn, [2])
+  assert.deepEqual(ink.act('dev-a', 'b', 'person', { undo: 1 }), { undone: 1 })
+  assert.deepEqual(ink.items('dev-a', 'b').map(item => item.n), [2], 'the person undid their own stroke, not the Agent\'s')
+  assert.deepEqual(ink.act('dev-a', 'b', 'agent', { undo: 2 }, { from: 'dev-a' }), { undone: 2 })
+  assert.deepEqual(ink.items('dev-a', 'b').map(item => [item.n, item.points[0][0]]), [[1, 1], [2, 2]], 'its erase and its change taken back')
+  assert.deepEqual(ink.act('dev-a', 'b', 'person', { erase: [1] }), { erased: [1] })
+  assert.deepEqual(ink.counts('dev-a', 'b', 'dev-a'), { you: 1 })
+  assert.throws(() => ink.forget('dev-a', 'b'), /the person drew on this board/)
+  assert.deepEqual(ink.forget('dev-a', 'b', 'person'), { forgotten: true })
+  assert.throws(() => ink.act('dev-a', 'b', 'agent', { undo: 1 }, { from: 'dev-a' }), /no such board/)
+  ink.open('dev-a', 'c', { size: [10, 10] })
+  assert.throws(() => ink.act('dev-a', 'c', 'agent', { erase: 'all' }, { from: 'dev-a' }), /erase: \[n, \.\.\]/)
+  assert.throws(() => ink.act('dev-a', 'c', 'agent', { spin: true }, { from: 'dev-a' }), /one of undo/)
+})
+
+test('a board unused for 30 days goes, and an Agent keeps its 50 most used', () => {
+  let now = 1_000
+  const folder = mkdtempSync(join(tmpdir(), 'ink-')), ink = createInkBoards({ folder, clock: () => now })
+  ink.open('dev-a', 'old', { size: [10, 10] })
+  ink.open('dev-b', 'theirs', { size: [10, 10] })
+  now += KEEP_MS + 1
+  ink.open('dev-b', 'fresh', { size: [10, 10] })
+  assert.deepEqual(createInkBoards({ folder }).list('dev-a'), [])
+  for (let i = 0; i < BOARDS + 2; i++) { now += 1; ink.open('dev-a', `b${i}`, { size: [10, 10] }) }
+  const kept = createInkBoards({ folder }).list('dev-a').map(board => board.id)
+  assert.equal(kept.length, BOARDS + 1, 'the new one, and the 50 most used before it')
+  assert.ok(!kept.includes('b0') && kept.includes(`b${BOARDS + 1}`))
 })
