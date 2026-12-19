@@ -65,9 +65,11 @@ test('the tools offer intent and goals only while Jev is on here, and tell the A
 test('`linxiq mcp` without --as gives the Agent a sign-in of its own, named after what it says it is', async t => {
   const home = mkdtempSync(join(tmpdir(), 'linxiq-mcp-launch-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
-  // The runtime as it ships (the Remote SDK is bundled by build.mjs).
-  execFileSync(process.execPath, ['products/linxiq-computer/build.mjs', '--out', join(home, 'app', 'linxiq.mjs')], { stdio: 'ignore' })
-  const child = spawn(process.execPath, [join(home, 'app', 'linxiq.mjs'), 'mcp'], { env: { ...process.env, LINXIQ_HOME: join(home, 'data'), JEV_API_KEY: '' }, stdio: ['pipe', 'pipe', 'inherit'] })
+  // The runtime as it ships (the Remote SDK is bundled by build.mjs), with a server nobody answers at: a release build
+  // names the real one, which would make a real sign-in request.
+  const nowhere = { LINXIQ_DEFAULT_SERVER: 'http://127.0.0.1:9', LINXIQ_SERVER: '' }
+  execFileSync(process.execPath, ['products/linxiq-computer/build.mjs', '--out', join(home, 'app', 'linxiq.mjs')], { stdio: 'ignore', env: { ...process.env, ...nowhere } })
+  const child = spawn(process.execPath, [join(home, 'app', 'linxiq.mjs'), 'mcp'], { env: { ...process.env, ...nowhere, LINXIQ_HOME: join(home, 'data'), JEV_API_KEY: '' }, stdio: ['pipe', 'pipe', 'inherit'] })
   t.after(() => child.kill())
   const { request } = client(child.stdin, child.stdout)
   const init = await request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Test Agent', version: '1' } })
