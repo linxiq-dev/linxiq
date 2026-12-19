@@ -178,6 +178,11 @@ export function createPointers({ lookup, point, refine, log = () => {} }) {
       const bounds = position?.bounds ?? (position ? { x: position.x, y: position.y, w: 0, h: 0 } : await locate?.())
       return bounds && { ...bounds, ...(win ? { window: win.window_id } : {}) }
     },
+    /** How an operator last saw a window: its place and its screenshot's pixels a unit of that place. */
+    shot(op, { pid, window_id } = {}) {
+      const placed = op && byOperator.get(op.key)?.windows.get(windowKey(pid, window_id))
+      return placed && { bounds: { ...placed.bounds }, scale: placed.scale }
+    },
     /** An operator is gone. */
     forget(op) { byOperator.delete(op.key) },
   }

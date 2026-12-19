@@ -3,6 +3,7 @@
  *
  *   text | card   a card beside the window the person looks at: one sentence, or Markdown with tables, charts and boxes to tick
  *   draw          strokes on what is there: a ring, a branch with words, a light, a cover (canvas/marks.js); they go with their window
+ *   ink           a board of strokes and words over a window or a display, kept until taken away (canvas/inking.js)
  *   free          anything a web page can draw, without a frame, in a sandbox without files and network (pages/src/free.html)
  *   steps         a lesson: one place after the other lights up, the next when the person has clicked the one before
  *   live          another computer of the account, its picture twice a second
@@ -36,6 +37,9 @@ import { createGadgets } from './canvas/gadgets.js'
 import { createDiscussions, DISCUSSION, SAY, spaced } from './canvas/discussion.js'
 import { cardOf } from './canvas/markdown.js'
 import { MOST as STROKES, strokesOf } from './canvas/marks.js'
+import { createInkBoards } from './canvas/inkboards.js'
+import { createInking } from './canvas/inking.js'
+import { LIMITS as INK } from './canvas/ink.js'
 import { agentLook } from './look.js'
 
 export const ON_SCREEN = 5
@@ -101,6 +105,10 @@ const PROPERTIES = {
   wait: { type: 'number', minimum: 0, maximum: WAIT_MAX_S, description: 'Seconds to wait for the person\'s answer; with say or id "discussion": for their next words there.' },
   look: { type: 'boolean', description: 'true: a picture of how it came out (a drawing\'s first picture always comes).' },
   close: { type: 'boolean', description: 'With id: take it back.' },
+  ink: { description: `Strokes that stay on a board until taken away (a whiteboard on the screen): a list, up to ${INK.items}, of { points: [[x, y], [x, y, pressure]..] } | { path: "M.. C.." } | { line | arrow: [x1, y1, x2, y2] } | { rect: [x, y, w, h] } | { ellipse: [cx, cy, rx, ry] } | { write: "words", at: [x, y], size? } | "圈 “导出” 这里" (a mark of draw, kept), each with pen ("pen" | "marker" | "highlighter"), color "#rrggbb", width, opacity, rim, fade (seconds), n (to redraw your stroke n). In the board's pixels: those of your latest screenshot of the window (near) or of the whole display (screen). Or one of { undo: k } { redo: k } { erase: [n..] } { hide: [n..] } { show: [n..] } { clear: true } { read: [n..] } { forget: true }.`,
+    anyOf: [{ type: 'string', maxLength: 4000 }, { type: 'array', minItems: 1, maxItems: INK.items }, { type: 'object' }] },
+  screen: { type: 'integer', minimum: 1, maximum: 16, description: 'With ink, a new board over this whole display: 1 the primary (the default without near).' },
+  speed: { type: 'number', minimum: 0, maximum: 20, description: 'With ink: how fast the strokes grow (1: 900 pixels a second; 0: at once).' },
 }
 export const LINK_CANVAS = {
   description: [
@@ -158,9 +166,9 @@ const below = ({ text, buttons }) => !text && !buttons ? '' : `
  *   Agent; libraries: a drawing library's file; watch: frames of another computer's screen, as far as `owner` may see it, and its window (look) when the
  *   person presses the picture; deliver: an answer to its Agent
  *   where it can be reached now; refused: the person does not want this Agent to draw here; refuse: they just said so, on something of it; helped: the discussions of those who help here (canvas/mirror.js); you, rename: canvas/discussion.js; pinned:
- *   a tool was pinned or unpinned, or only keeps something new; computer: this computer's name, beside which an Agent's on another one says where it runs
+ *   a tool was pinned or unpinned, or only keeps something new; shot: how an operator last saw a window (pointer.js); computer: this computer's name, beside which an Agent's on another one says where it runs
  */
-export function createCanvas({ pages, folder, before, locate = async () => undefined, names = async () => [], colors = async () => undefined, picture = () => undefined, libraries = () => undefined,
+export function createCanvas({ pages, folder, before, locate = async () => undefined, shot, names = async () => [], colors = async () => undefined, picture = () => undefined, libraries = () => undefined,
   assets, watch, deliver = async () => false, refused = () => false, refuse = () => {}, helped, you, rename, pinned = () => {}, log = () => {}, clock = Date.now, doneMs = DONE_MS, lookMs = LOOK_MS, reportMs = REPORT_MS, computer }) {
   /** key → { key, id, owner, operator?, assistant?, from, part: card | free | steps | live, text?, html?, …, strokes?, at, state: waiting | open | answered, answer?, values?, told?, waiters, heard?, urgent?, turn } */
   const items = new Map()
@@ -236,6 +244,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   const uses = (item, name) => (item.free ?? item.html ?? '').includes(name) || (name === 'echarts' && Boolean(item.html?.includes('class="chart"')))
   const files = item => ({ ...item.files, ...Object.fromEntries(LIBRARIES.filter(name => uses(item, name)).map(name => [name, libraries(name)]).filter(([, path]) => path)) })
   const color = item => { const { dot, dark } = agentLook(item.from, item.assistant); return [...dot, ...dark] }
+  const inking = createInking({ pages, boards: createInkBoards({ folder: folder && join(folder, 'ink'), clock, log }), find: (...args) => find(...args), color, nearOf: near => nearOf(near), shot, picture, log, clock })
   /** An Agent's, whom the person can tell to draw no more: not linxiq's own, nor a tool the person opened themselves. */
   const anAgents = item => !item.heard && item.owner !== 'linxiq' && item.owner !== 'person'
   /** Puts it on the screen, or its new content. */
@@ -598,6 +607,10 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     const given = args.id === undefined ? undefined : plain(args.id, LIMITS.id)
     const mine = () => [...items.values()].filter(item => item.owner === owner && !item.heard)
     if (args.say !== undefined || given === DISCUSSION) return talk(args, { owner, caller, op, signal, images, reply })
+    if (args.ink !== undefined || (given !== undefined && !items.has(keyOf(owner, given)) && inking.has(owner, given))) {
+      if (caller?.guest) throw new Error('ink: not on the computer of somebody you help, for now; draw there with draw or free')
+      return inking.call({ ...args, ...(given !== undefined ? { id: given } : {}) }, { owner, about: { id: given, ...whose(owner, caller, op) }, op, images, reply })
+    }
     const kinds = ['text', 'card', 'free', 'steps', 'live', 'gadget'].filter(name => args[name] !== undefined)
     if (!kinds.length && args.draw === undefined) {
       if (given === undefined) {
@@ -608,6 +621,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
         const value = { onScreen: mine().filter(item => item.state === 'open').map(item => ({ ...summary(item), ...(item.pinned ? { pinned: item.pinned } : {}) })), waitingForPlace: mine().filter(item => item.state === 'waiting').map(summary),
           answers: [...told.map(item => ({ ...summary(item), answer: item.answer })), ...chosen.flatMap(item => item.values.filter(one => !one.told).map(one => ({ ...summary(item), answer: { value: one.value } })))],
           ...(went.length ? { went } : {}),
+          ...(caller?.guest ? {} : (boards => boards.length ? { boards } : {})(inking.list(owner))),
           ...(caller?.guest ? { answeredBy: THEIRS } : { gadgets: tools.names(), ...(yours.length ? { yourGadgets: yours } : {}) }) }
         for (const item of told) item.told = true
         for (const item of chosen) for (const one of item.values) one.told = true

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:">
+<style>
+/*LOOK*/
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
+  svg { position: fixed; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  /* The stroke being drawn has a layer of its own: over thousands of strokes, only it is painted again (screen-canvas, 7.5). */
+  #live { will-change: transform; pointer-events: none; }
+  @media (prefers-reduced-motion: no-preference) { .appear { animation: appear .18s ease-out backwards; } }
+  @keyframes appear { from { opacity: 0 } }
+</style>
+</head>
+<body>
+<svg id="board" preserveAspectRatio="xMinYMin meet"><g id="highlighter" opacity="0.35"></g><g id="strokes"></g><g id="words"></g></svg>
+<svg id="live" preserveAspectRatio="xMinYMin meet"><defs><linearGradient id="tint" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="var(--from)"/><stop offset="1" stop-color="var(--to)"/></linearGradient></defs><g id="drawing"></g><circle id="tip" r="8.5" fill="url(#tint)" stroke="#fff" stroke-width="3" visibility="hidden"/></svg>
+<script>/*INK*/</script>
+<script>
+  // linxiq-pages (app.rs) calls show({ size, scale, items, fresh, color, speed }); the page says { up }, { drawn }.
+  //   items  what is on the board now, in the order drawn (canvas/ink.js); fresh: the numbers just drawn, which grow in turn
+  const KEY = '__KEY__', post = message => window.ipc.postMessage(JSON.stringify({ ...message, key: KEY }))
+  const NS = 'http://www.w3.org/2000/svg', board = document.getElementById('board'), live = document.getElementById('live')
+  const groups = { highlighter: document.getElementById('highlighter'), strokes: document.getElementById('strokes'), words: document.getElementById('words') }
+  const drawing = document.getElementById('drawing'), tip = document.getElementById('tip')
+  const still = matchMedia('(prefers-reduced-motion: reduce)')
+  /** n → { key, node } of what is on the board. */
+  const shown = new Map()
+  let scale = 1, queue = [], running = false, told = false
+
+  const groupOf = item => item.write !== undefined ? groups.words : item.pen === 'highlighter' ? groups.highlighter : groups.strokes
+  const keyOf = item => JSON.stringify(item)
+  function nodeOf(item, upTo) {
+    const holder = document.createElementNS(NS, 'g')
+    holder.innerHTML = Ink.itemSvg(item, { scale, upTo })
+    return holder.firstElementChild
+  }
+  /** Where an item goes among its group: after the one with the next lower number. */
+  function put(item, node) {
+    const group = groupOf(item), after = [...group.children].find(child => Number(child.dataset.n) > item.n)
+    group.insertBefore(node, after ?? null)
+  }
+  /** How long a stroke takes: 900 pixels a second, at least .12 s, at most 1.2 s; speed times as fast, 0 at once. */
+  function duration(item, speed) {
+    if (!speed || still.matches) return 0
+    let length = 0
+    for (let i = 1; i < item.points.length; i++) length += Math.hypot(item.points[i][0] - item.points[i - 1][0], item.points[i][1] - item.points[i - 1][1])
+    return Math.min(1.2, Math.max(0.12, length / 900)) / speed * 1000
+  }
+  /** One stroke after the other, each growing in the layer of its own, then laid on the board. */
+  function run() {
+    if (running) return
+    const next = queue.shift()
+    if (!next) { tip.setAttribute('visibility', 'hidden'); return }
+    const { item, speed } = next
+    if (shown.get(item.n)?.key !== keyOf(item)) { queue.length ? run() : tip.setAttribute('visibility', 'hidden'); return }
+    const ms = item.points ? duration(item, speed) : 0
+    if (!ms) { land(item); return run() }
+    running = true
+    const node = nodeOf(item, 1), from = performance.now()
+    if (item.pen === 'highlighter') node.setAttribute('opacity', 0.35 * (item.opacity ?? 1))
+    drawing.replaceChildren(node)
+    tip.setAttribute('r', 8.5 * scale); tip.setAttribute('stroke-width', 3 * scale); tip.setAttribute('visibility', 'visible')
+    const step = now => {
+      const k = Math.max(1, Math.ceil(item.points.length * Math.min(1, (now - from) / ms)))
+      const grown = nodeOf(item, k)
+      if (item.pen === 'highlighter') grown.setAttribute('opacity', 0.35 * (item.opacity ?? 1))
+      drawing.replaceChildren(grown)
+      const [x, y] = item.points[k - 1]; tip.setAttribute('cx', x); tip.setAttribute('cy', y)
+      if (k < item.points.length) return requestAnimationFrame(step)
+      drawing.replaceChildren(); running = false; land(item); run()
+    }
+    requestAnimationFrame(step)
+  }
+  function land(item) {
+    const had = shown.get(item.n)
+    if (!had || had.key !== keyOf(item) || had.node) return
+    had.node = nodeOf(item)
+    if (item.write !== undefined && !still.matches) had.node.classList.add('appear')
+    put(item, had.node)
+  }
+  function show({ size, scale: given, items, fresh = [], color, speed = 1 }) {
+    if (color) { document.documentElement.style.setProperty('--from', color[0]); document.documentElement.style.setProperty('--to', color[1]) }
+    scale = given || 1
+    for (const svg of [board, live]) svg.setAttribute('viewBox', `0 0 ${size[0]} ${size[1]}`)
+    const now = new Map(items.filter(item => !item.hidden).map(item => [item.n, item])), growing = new Set(fresh)
+    // What went, or was changed: away; what is new waits its turn, or is there at once.
+    for (const [n, had] of [...shown]) {
+      const item = now.get(n)
+      if (item && had.key === keyOf(item)) continue
+      had.node?.remove(); shown.delete(n)
+    }
+    for (const item of now.values()) {
+      if (shown.has(item.n)) continue
+      shown.set(item.n, { key: keyOf(item), node: undefined })
+      if (growing.has(item.n)) queue.push({ item, speed })
+      else land(item)
+    }
+    if (!told) { told = true; post({ drawn: true }) }
+    run()
+  }
+  post({ up: true })
+</script>
+</body>
+</html>

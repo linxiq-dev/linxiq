@@ -826,7 +826,7 @@ async function start() {
   // The discussions of those who help this computer, as their linxiq shows them here.
   const mirrors = createMirrors({ pages, you: () => settings.name || defaultName() })
   const canvas = pages.available() ? createCanvas({ pages, folder: canvasFolder, before: join(home, 'notes.json'), assets: canvasAssets, log: line => console.log(line), computer: () => settings.name,
-    locate: (op, place) => pointers.locate(op, place),
+    locate: (op, place) => pointers.locate(op, place), shot: (op, window) => pointers.shot(op, window),
     names: async (window, name) => alike(name, (await windowRows(window, undefined, 4_000)).map(row => row.label || row.value)),
     colors: async (window, [x, y, w, h]) => {
       const answer = await desktopAction({ tool: 'get_window_state', args: { ...window, include_accessibility_tree: false, display_only: true }, sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' })

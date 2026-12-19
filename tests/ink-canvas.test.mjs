@@ -1,0 +1,112 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { EventEmitter } from 'node:events'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+import { createPages } from '../products/linxiq-computer/company/pages.js'
+import { createCanvas, LINK_CANVAS } from '../products/linxiq-computer/canvas.js'
+import { seconds } from '../products/linxiq-computer/canvas/inking.js'
+
+const turn = () => new Promise(resolve => setTimeout(resolve, 30))
+/** linxiq-pages as its lines say (pages/src/main.rs), without windows: one display of 1800 × 1169 points at twice. */
+function program() {
+  const made = { lines: [], open: new Map(), runs: [] }
+  made.spawn = () => {
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), pid: 4100 })
+    const say = line => child.stdout.write(JSON.stringify(line) + '\n')
+    let buffer = ''
+    child.stdin.on('data', data => {
+      buffer += data
+      for (let end; (end = buffer.indexOf('\n')) >= 0; buffer = buffer.slice(end + 1)) {
+        const line = JSON.parse(buffer.slice(0, end))
+        made.lines.push(line)
+        if ('hide' in line) say({ hidden: line.hide })
+        else if (line.displays) say({ displays: [{ rect: [0, 0, 1800, 1169], pixels: [3600, 2338], scale: 2 }, { rect: [1800, 0, 1920, 1080], pixels: [1920, 1080], scale: 1 }], id: line.id })
+        else if (line.find) say(line.near?.name === 'Gone' ? { found: false, id: line.id } : { found: true, id: line.id, window: 9, pid: 3, app: 'Figma', rect: [100, 50, 800, 600] })
+        else if (line.open) { made.open.set(line.id, line); say({ ready: true, id: line.id, window: 70, rect: line.rect ?? [0, 0, 1, 1] }) }
+        else if ('picture' in line) { writeFileSync(line.picture, 'png'); say({ picture: true, id: line.id, file: line.picture }) }
+        else if (line.close) { if (made.open.delete(line.id)) say({ closed: true, id: line.id, by: 'host' }) }
+      }
+    })
+    child.stdin.on('finish', () => child.emit('exit', 0))
+    made.runs.push(child)
+    setImmediate(() => say({ ready: true }))
+    return child
+  }
+  return made
+}
+const CLAUDE = { deviceId: 'claude', name: 'Claude Code' }, CODEX = { deviceId: 'codex', name: 'Codex' }
+function fixture(more = {}) {
+  const made = program(), pages = createPages({ data: () => '/data', binary: () => 'linxiq-pages', spawn: made.spawn })
+  const canvas = createCanvas({ pages, folder: mkdtempSync(join(tmpdir(), 'canvas-')), doneMs: 1, lookMs: 1, reportMs: 1, picture: () => ({ mediaType: 'image/png', dataBase64: 'cG5n' }), ...more })
+  const draw = async (args, caller = CLAUDE) => { const answer = await canvas.call(args, { caller, op: { key: `${caller.deviceId}:1`, deviceId: caller.deviceId } }); return { ...JSON.parse(answer.text), images: answer.images?.length ?? 0 } }
+  const board = id => [...made.open.values()].find(line => line.kind === 'ink' && line.id.endsWith(`:${id}`))
+  return { made, canvas, draw, board }
+}
+
+test('an Agent draws on a board over the whole display, in its pixels, and sees it once drawn', async () => {
+  const { draw, board } = fixture()
+  const first = await draw({ id: '猫', ink: [{ points: [[100, 100], [400, 300]] }, { ellipse: [1800, 1169, 300, 200], color: '#DC2626' }, { write: '一只猫', at: [1500, 800] }], speed: 0 })
+  assert.deepEqual([first.kind, first.on, first.size, first.drawn, first.shown, first.count, first.by], ['ink', '屏幕 1', [3600, 2338], [1, 2, 3], true, 3, { you: 3 }])
+  assert.equal(first.images, 1, 'the first picture always comes')
+  const line = board('猫')
+  assert.deepEqual([line.screen, line.size, line.scale, line.fresh, line.items.length], [1, [3600, 2338], 2, [1, 2, 3], 3])
+  assert.equal(line.items[0].width, 8, 'the pen is 4 points wide, twice that in pixels')
+  const again = await draw({ id: '猫', ink: [{ points: [[100, 100], [400, 300]] }, { line: [0, 0, 50, 50] }] })
+  assert.deepEqual([again.drawn, again.same, again.images], [[4], [1], 0], 'a retry draws nothing twice; the picture only with look')
+  assert.ok(again.drawing > 0 && again.drawing <= 1.2)
+  assert.deepEqual(board('猫').fresh, [4])
+  const summary = await draw({ id: '猫' })
+  assert.deepEqual([summary.kind, summary.count, summary.items.map(item => item.n), summary.items[2].write], ['ink', 4, [1, 2, 3, 4], '一只猫'])
+  const listed = await draw({})
+  assert.deepEqual(listed.boards.map(one => [one.id, one.shown, one.on]), [['猫', true, '屏幕 1']])
+})
+
+test('a board over a window has the pixels of the Agent\'s screenshot of it; marks stay on it as strokes', async () => {
+  const shots = new Map([['claude:1', { bounds: { x: 100, y: 50, width: 800, height: 600 }, scale: 2 }]])
+  const { draw, board } = fixture({ shot: op => shots.get(op?.key), locate: async (op, point) => ({ x: 100 + point.x / 2, y: 50 + point.y / 2, w: 0, h: 0, window: 9 }) })
+  const made = await draw({ id: 'fig', near: 'Figma', ink: ['圈 @200,100,300,80 标题再大一号', '指 @900,400 从这里导出', { rect: [10, 10, 100, 100] }], speed: 0 })
+  assert.deepEqual([made.on, made.size, made.counted], ['Figma', [1600, 1200], 'your latest screenshot of that window'])
+  const line = board('fig')
+  assert.equal(line.window, 9)
+  const words = line.items.filter(item => item.write !== undefined).map(item => item.write)
+  assert.deepEqual(words, ['标题再大一号', '从这里导出'])
+  const ring = line.items[0]
+  assert.equal(ring.pen, 'marker')
+  assert.ok(Math.min(...ring.points.map(p => p[0])) < 200 && Math.max(...ring.points.map(p => p[0])) > 500, 'around the place given in the screenshot\'s pixels')
+  const away = await draw({ id: 'gone', near: 'Gone', ink: [{ points: [[0, 0]] }] }).catch(error => error)
+  assert.match(String(away), /near: that window is not on the screen/)
+  const blind = await fixture().draw({ id: 'b', near: 'Figma', ink: [{ points: [[0, 0]] }] })
+  assert.deepEqual([blind.size, blind.counted], [[1600, 1200], 'the display\'s scale: no screenshot of that window through this connection yet'])
+})
+
+test('an Agent undoes and erases only its own, reads its points, and forgets a board; another Agent has its own boards', async () => {
+  const { draw, made } = fixture()
+  await draw({ id: 'b', ink: [{ points: [[1, 1], [9, 9]] }, { points: [[2, 2], [8, 8]] }], speed: 0 })
+  assert.deepEqual(await draw({ id: 'b', ink: { undo: 1 } }), { id: 'b', undone: 1, shown: true, count: 0, images: 0 }, 'one call, one change: both strokes')
+  assert.deepEqual((await draw({ id: 'b', ink: { redo: 1 } })).count, 2)
+  assert.deepEqual((await draw({ id: 'b', ink: { erase: [2, 7] } })), { id: 'b', erased: [2], not_yours: [7], shown: true, count: 1, images: 0 })
+  assert.deepEqual((await draw({ id: 'b', ink: { read: [1] } })).items[0].points, [[1, 1], [9, 9]])
+  assert.equal((await draw({ id: 'b' }, CODEX)).unknown, true, 'not Codex\'s board')
+  assert.equal((await draw({ id: 'b', ink: { undo: 1 } }, CODEX)).unknown, true)
+  assert.deepEqual(await draw({ id: 'b', close: true }), { id: 'b', closed: true, kept: true, images: 0 })
+  assert.equal([...made.open.values()].filter(line => line.kind === 'ink').length, 0)
+  assert.equal((await draw({ id: 'b' })).count, 1, 'closed, still kept')
+  assert.deepEqual(await draw({ id: 'b', ink: { forget: true } }), { id: 'b', forgotten: true, images: 0 })
+  assert.equal((await draw({ id: 'b' })).unknown, true)
+  for (const [args, said] of [[{ id: 'c', ink: [{ points: [[0, 0]] }], text: 'x' }, /ink goes alone: text/], [{ id: 'c', ink: [{ points: [[0, 0]] }], screen: 3 }, /there are 2 displays/],
+    [{ id: 'c', ink: [{ pen: 'brush', points: [[0, 0]] }] }, /ink\[0\]: pen/], [{ id: 'c', ink: [{ points: [[0, 0]] }], speed: 99 }, /speed: 0/]]) assert.match(String(await draw(args).catch(error => error)), said)
+})
+
+test('four boards of an Agent on the screen at most; the least used goes off and is kept', async () => {
+  const { draw, made } = fixture()
+  for (const id of ['a', 'b', 'c', 'd', 'e']) await draw({ id, ink: [{ points: [[0, 0]] }], speed: 0 })
+  const up = [...made.open.values()].filter(line => line.kind === 'ink').map(line => line.id.split(':').at(-1))
+  assert.deepEqual(up, ['b', 'c', 'd', 'e'])
+  assert.equal((await draw({ id: 'a' })).shown, false)
+  assert.equal(seconds({ points: [[0, 0], [9000, 0]] }), 1.2)
+  assert.equal(seconds({ points: [[0, 0], [1, 0]] }, 2), 0.06)
+  assert.match(LINK_CANVAS.inputSchema.properties.ink.description, /highlighter/)
+})

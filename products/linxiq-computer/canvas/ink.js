@@ -154,6 +154,31 @@ export function itemsOf(list, { scale = 1 } = {}) {
   return out
 }
 
+/**
+ * A mark (canvas/marks.js strokeOf: { shape, label?, n? }) at `at` ([x, y, w, h] in the board's pixels; `to` for a link)
+ * as strokes and words that stay on the board, drawn with `pen`. Its words go to the right of it, or above where there is
+ * no room; 指 is a stroke from the place out to the upper right.
+ */
+export function markItems({ shape, label, n }, at, { scale = 1, size = [Infinity, Infinity], to, pen = { ...penOf({ pen: 'marker' }, scale) } } = {}) {
+  const [x, y, w, h] = at, cx = x + w / 2, cy = y + h / 2, s = scale, out = []
+  const stroke = sets => { for (const set of sets) out.push({ ...pen, points: set.map(([px, py]) => [round(px), round(py)]) }) }
+  const size16 = round(16 * s), say = (text, place) => { if (text) out.push({ write: words(text), at: place.map(v => round(v)), size: size16, color: pen.color, opacity: 1 }) }
+  const beside = (right, top, bottom) => right + 12 * s + wordsBox({ write: label ?? '', at: [0, 0], size: size16 })[2] <= size[0] ? [right + 12 * s, (top + bottom) / 2 - size16 * 0.6] : [x, Math.max(0, top - size16 * 1.6)]
+  if (shape === 'circle') { stroke(SHAPES.ellipse([cx, cy, w / 2 + 13 * s, h / 2 + 10 * s])); say(label, beside(x + w + 13 * s, y, y + h)) }
+  else if (shape === 'box') { stroke(SHAPES.rect([x - 7 * s, y - 7 * s, w + 14 * s, h + 14 * s])); say(label, beside(x + w + 7 * s, y, y + h)) }
+  else if (shape === 'underline') { stroke(SHAPES.line([x, y + h + 5 * s, x + w, y + h + 5 * s])); say(label, beside(x + w, y + h - 10 * s, y + h + 10 * s)) }
+  else if (shape === 'point') { const ex = cx + 42 * s, ey = cy - 42 * s; stroke(SHAPES.arrow([ex, ey, cx + 4 * s, cy - 4 * s], pen.width)); say(label, beside(ex, ey - 10 * s, ey + 10 * s)) }
+  else if (shape === 'link') {
+    if (!to) throw new Error('连: where to')
+    const [tx, ty, tw, th] = to, a = [cx, cy], b = [tx + tw / 2, ty + th / 2]
+    stroke(SHAPES.arrow([...a, ...b], pen.width)); say(label, [(a[0] + b[0]) / 2 + 10 * s, (a[1] + b[1]) / 2 - size16 * 1.4])
+  } else if (shape === 'step') { stroke(SHAPES.ellipse([cx, cy, 17 * s, 17 * s])); say(String(n ?? ''), [cx - 5 * s, cy - size16 * 0.6]); say(label, beside(cx + 17 * s, cy - 10 * s, cy + 10 * s)) }
+  else if (shape === 'text') say(label, [x, y])
+  else if (shape === 'replace') { out.push({ ...pen, pen: 'highlighter', color: PENS.highlighter.color, rim: false, width: round(Math.max(8, h)), points: along([[x, cy], [x + w, cy]]).map(([px, py]) => [round(px), round(py)]) }); say(label, [x, y]) }
+  else throw new Error(`${shape}: a mark of draw that does not stay on a board (亮 and 遮 are for draw)`)
+  return out
+}
+
 /** One look of an item: the same stroke twice is drawn once. */
 export const sameKey = item => JSON.stringify(item.write !== undefined ? [item.write, item.at, item.size, item.color] : [item.pen, item.color, item.width, item.opacity, item.points])
 

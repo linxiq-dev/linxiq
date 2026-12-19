@@ -11,6 +11,7 @@
  *   keep(id, part) what the window is opened with again after a crash, where that has changed since
  *   picture(id)    what it shows, as a PNG file of the caller's to delete, or undefined
  *   find(near)     the window that is: { window, pid, app, rect }, or undefined when it is not on the screen
+ *   displays()     the displays, the primary first: [{ rect, pixels: [w, h], scale }] (pixels as a screenshot of it has them)
  *   idle()         how long nobody has touched this computer: { idle: ms, locked }, or undefined where that is not known
  *   unseen(run)    runs a screenshot with marks and drawings out of the picture
  *   deaf(run)      runs an Agent's real mouse and keyboard input with the canvas taking none of it
@@ -116,7 +117,7 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
   }
 
   function hear(line) {
-    if ('found' in line || 'idle' in line) { searches.get(line.id)?.(line); return }
+    if ('found' in line || 'idle' in line || 'displays' in line) { searches.get(line.id)?.(line); return }
     if ('picture' in line) { searches.get(line.file)?.(line); return }
     for (const kind of Object.values(aside)) if (kind.answer in line) { if (line[kind.answer]) for (const done of [...kind.waits]) done(); return }
     const entry = windows.get(line.id)
@@ -220,6 +221,7 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
       }).finally(() => searches.delete(file))
       return line?.picture ? file : undefined
     },
+    async displays() { const line = await ask({ displays: true }); return Array.isArray(line?.displays) ? line.displays : [] },
     async idle() { const line = await ask({ idle: true }); return line && { idle: line.idle, locked: line.locked === true } },
     isOpen: id => windows.has(id),
     unseen: run => stepAside('hide', entry => ['marks', 'free'].includes(entry.line.kind), run),
