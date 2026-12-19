@@ -175,11 +175,13 @@ export function createCompaniesHere({ folder, keys, request: ask, server, self, 
     return body.event ? event(one, body.event, caller) : request(one, { ...body, id, approval: undefined }, caller)
   }
   /** Something happened outside, as a computer of somebody in the company tells it (events.js): in nobody's name, so it needs none. */
-  async function event(one, { source, name, of, id, at, text }, caller) {
+  async function event(one, { source, name, of, id, at, text, sender, account, chat, device }, caller) {
     here(one)
     const { members } = caller.agent ? {} : await one.service.handle({ actor: { kind: 'person', user: one.record.owner }, action: 'members.list', params: {} })
     if (!members?.some(({ kind, reach, state, access }) => kind === 'person' && reach.user === caller.user && state === 'active' && access !== 'viewer')) throw companyError('NOT_ALLOWED', '只有公司里的人的电脑能报外面的事')
-    return one.service.handle({ actor: { kind: 'host' }, action: 'event', params: { source, name, id, ...(of ? { of } : {}), ...(at ? { at } : {}), ...(text ? { text } : {}) } })
+    // A device cannot claim to be the computer whose plugin the company trusts for this chat.
+    if (source === 'plugin:wechat' && device && device !== caller.identity) throw companyError('NOT_ALLOWED', '消息不是从接上这个群的电脑发来的')
+    return one.service.handle({ actor: { kind: 'host' }, action: 'event', params: { source, name, id, sender, account, chat, device: source === 'plugin:wechat' ? caller.identity : device, ...(of ? { of } : {}), ...(at ? { at } : {}), ...(text ? { text } : {}) } })
   }
   async function read(one, signal) {
     for (let wait = pause; !signal.aborted;) {

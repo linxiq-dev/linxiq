@@ -4,7 +4,7 @@
  * and a service of this computer that went down or is back (services.js). Which rule wants which is the company's own; here
  * it is put into words and brought there. Its text is material for whoever does the task, never an order.
  *
- *   event   { source, name, of?, id, at, text? }
+ *   event   { source, name, of?, id, at, text?, sender?, account?, chat?, device? }
  *     source 'plugin:<ID>', name as the plugin has it, of: which of its conversations
  *     source 'service', name 'down' | 'up', of: the service's ID
  *   offer   { source, name, of?, said }       what the pages let a person choose from; said: that in words
@@ -16,14 +16,16 @@ const SERVICE = { down: '掉线了', up: '恢复了' }
 /** The company will not take this, however often it is asked. */
 const NEVER = ['NOT_ALLOWED', 'NOT_FOUND', 'INVALID', 'CLOSED', 'ELSEWHERE', 'EMPTY']
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 40)
+// Same address and digest as plugins/host.js companyEvents, before stripping any WeChat prefixes.
+export const eventOf = (account, chat) => digest([account, chat]).slice(0, 24)
 const cut = (text, most) => [...String(text)].slice(0, most).join('')
 
 /**
- * @param {{ computer: () => string, companies: () => Promise<{ id: string, mine: boolean }[]>, find: (company: string) => Promise<{ mine: boolean }>, nameOf: (company: object) => Promise<string>, send: (company: string, event: object) => Promise<any>, tell: (company: string, event: object) => Promise<any>,
+ * @param {{ computer: () => string, device?: () => Promise<string>, companies: () => Promise<{ id: string, mine: boolean }[]>, find: (company: string) => Promise<{ mine: boolean }>, nameOf: (company: object) => Promise<string>, send: (company: string, event: object) => Promise<any>, tell: (company: string, event: object) => Promise<any>,
  *   plugins?: { offers: (company: string) => Promise<{ events: object[], others: string[] } | null> }, services?: () => { id?: string, name: string }[], log?: (line: string) => void }} options
  *   send: brings one event to a company, or stores it on its way there; tell: only brings it; both throw { code }
  */
-export function createCompanyEvents({ computer, companies, find, nameOf, send, tell, plugins, services = () => [], log = () => {} }) {
+export function createCompanyEvents({ computer, device, companies, find, nameOf, send, tell, plugins, services = () => [], log = () => {} }) {
   const happened = (title, name) => `${title}${HAPPENED[name] ?? `有新的事（${name}）`}`
 
   return {
@@ -32,7 +34,12 @@ export function createCompanyEvents({ computer, companies, find, nameOf, send, t
     async take({ company, event, title, label, of }) {
       const words = `${happened(title, event.name)}${label ? `，来自「${label}」` : ''}（${computer()}）`
       try {
-        await send(company, { source: `plugin:${event.pluginId}`, name: event.name, ...(of ? { of } : {}), id: digest([event.pluginId, event.accountId, event.chatId, event.name, event.eventId]), at: Date.parse(event.timestamp),
+        const chat = event.resourceId ?? event.chatId, account = event.accountId
+        // A private rule covers the account. Only the core resolves it, even when the bridge names the individual chat.
+        if (event.pluginId === 'wechat' && chat && !chat.endsWith('@chatroom')) of = undefined
+        else of ??= account && chat && eventOf(account, chat)
+        await send(company, { source: `plugin:${event.pluginId}`, name: event.name, ...(of ? { of } : {}), id: digest([event.pluginId, account, chat, event.name, event.eventId]), at: Date.parse(event.timestamp),
+          sender: event.senderId, account, chat, device: await device?.(),
           text: event.text === undefined ? `${words}。这里没有带内容，要看就用这个插件` : `${words}${event.senderId ? `\n发的人：${event.senderId}` : ''}\n${event.text}` })
       } catch (error) {
         log(`“${words}”没有交给公司：${error.message}`)

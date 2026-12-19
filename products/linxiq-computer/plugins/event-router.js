@@ -46,15 +46,17 @@ function normalizeEvent(value) {
 
 export function normalizeRule(value) {
   if (!value || typeof value !== 'object') return null
-  const { id: ruleId, pluginId, name, accountId, chatId, targetId, includeText, contains, senderId, fallback } = value
+  const { id: ruleId, pluginId, name, accountId, chatId, targetId, includeText, contains, senderId, exceptChatSuffix, fallback } = value
   if (![ruleId, pluginId, accountId, chatId].every(id) || !validTarget(targetId)) return null
   if (typeof name !== 'string' || !EVENT_NAME.test(name) || typeof includeText !== 'boolean') return null
   if (senderId !== undefined && !id(senderId)) return null
+  if (exceptChatSuffix !== undefined && !id(exceptChatSuffix)) return null
   if (contains !== undefined && (typeof contains !== 'string' || !contains.length || contains.length > 256)) return null
   if (fallback !== undefined && typeof fallback !== 'boolean') return null
   const rule = { id: ruleId, pluginId, name, accountId, chatId, targetId, includeText }
   if (contains !== undefined) rule.contains = contains
   if (senderId !== undefined) rule.senderId = senderId
+  if (exceptChatSuffix !== undefined) rule.exceptChatSuffix = exceptChatSuffix
   if (fallback === true) rule.fallback = true
   return Object.freeze(rule)
 }
@@ -62,7 +64,8 @@ export function normalizeRule(value) {
 function matchesScope(rule, event) {
   return rule.pluginId === event.pluginId && rule.name === event.name &&
     (rule.accountId === '*' || rule.accountId === event.accountId) &&
-    (rule.chatId === '*' || rule.chatId === event.chatId)
+    (rule.chatId === '*' || rule.chatId === event.chatId) &&
+    (rule.exceptChatSuffix === undefined || !event.chatId.endsWith(rule.exceptChatSuffix))
 }
 
 function matches(rule, event, fromPeer) {
