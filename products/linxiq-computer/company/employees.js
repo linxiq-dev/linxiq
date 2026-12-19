@@ -7,7 +7,7 @@
  * request ID, and reads what was missed. And it is never done twice: as long as it is not known whether a start arrived,
  * nothing else is tried for that run.
  *
- *   <file>   { runs: [{ run, key?, company?, device, settings, stage, try, session?, turn?, signal?, over?, at }], devices }
+ *   <file>   { runs: [{ run, key?, company?, device, shared?, settings, stage, try, session?, turn?, signal?, over?, at }], devices }
  *            Nothing of what was asked or answered: the company's own file is sealed, and this one is not.
  *
  * The number of a report is the time it was made at: it grows, also over a restart.
@@ -73,7 +73,7 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
 
   const save = () => {
     for (const job of jobs.values()) if (job.over && job.at < now() - times.keep) jobs.delete(job.run)
-    const runs = [...jobs.values()].map(({ run, key, company, device, settings, stage, try: tries, session, turn, signal, over, halt, at }) => ({ run, key, company, device, settings, stage, try: tries, session, turn, signal, over, halt, at }))
+    const runs = [...jobs.values()].map(({ run, key, company, device, shared, settings, stage, try: tries, session, turn, signal, over, halt, at }) => ({ run, key, company, device, shared, settings, stage, try: tries, session, turn, signal, over, halt, at }))
     try { writeFileAtomic(file, JSON.stringify({ runs, devices: [...devices.keys()] })) } catch (error) { log(`employees: not saved (${error.message})`) }
   }
   const nameOf = async device => (await computers().catch(() => [])).find(one => one.id === device)?.name ?? '那台电脑'
@@ -128,10 +128,22 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
     } catch { return null }
   }
 
+  async function sharedFor(order) {
+    if (order.shared !== undefined) return order.shared === true
+    const which = order.company ?? id
+    if (!which) return false
+    const computer = (await computers().catch(() => [])).find(one => one.id === order.reach.device)
+    return computer?.organizationShare?.permissions?.company?.companies?.includes(which) === true
+  }
+
   /** The run as a turn of a session: of the one before, of its conversation taken up anew, or of a new one told everything. */
   async function begin(job) {
-    const { order } = job, { reach, task, limits } = order, device = reach.device, call = params => ask(device, params, job.stopping.signal)
-    const [{ agents }, already] = await Promise.all([call({ action: 'agents' }), adopt(job)])      // there, and somebody is signed in: from here on the program is on its way
+    const { order } = job, { task, limits } = order, call = params => ask(job.device, params, job.stopping.signal)
+    const [{ agents }, already, shared] = await Promise.all([call({ action: 'agents' }), adopt(job), job.shared ?? sharedFor(order)])
+    // Ask on every change, even if this Agent was previously allowed here. Keep the read-only and folder restrictions.
+    job.shared = shared
+    const reach = shared && !['read', 'folder'].includes(order.reach.access) ? { ...order.reach, access: 'ask' } : order.reach
+    job.settings = settingsOf(reach)
     // It has begun there already: the answer got lost, or what this linxiq had noted.
     if (already && already.session.state !== 'failed') return already
     if (!order.prompt && !order.fresh) return undefined
@@ -140,7 +152,7 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
     const start = (text, how, more) => { job.request = `${job.run}.${job.try}.${how}`; return call({ action: 'start', agent: reach.agent, cwd: reach.cwd, access: reach.access, ...(reach.model ? { model: reach.model } : {}), ...(reach.effort ? { effort: reach.effort } : {}),
       title: `${task.id} ${task.title}`.replace(/\s+/g, ' ').slice(0, 80), by: order.name ?? company(), depth: 0, task: text, requestId: job.request, ...bounds, ...more }) }
     job.stage = 'sent'; save()
-    const last = order.session && before(order)
+    const last = order.session && before({ session: order.session, reach })
     if (last?.same) {
       try {
         // What an earlier run left going there (it was taken back) ends first: two at once would be in each other's way.
@@ -225,9 +237,12 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
       const queued = info.state !== 'closed' && info.state !== 'failed' && info.turns < job.turn && (info.queued > 0 || WORKING.includes(info.state))
       if (!WORKING.includes(info.state) && !queued) { finish(job, endOf(job, info)); return }
       const permission = info.asks.find(one => one.kind === 'permission')
-      for (const one of info.asks) if (one.kind === 'question' && !job.asks?.has(one.id)) { (job.asks ??= new Map()).set(one.id, { fields: one.fields, again: 0 }); askPerson(job, one) }
+      for (const one of info.asks) if ((one.kind === 'question' || job.shared && one.kind === 'permission') && !job.asks?.has(one.id)) {
+        (job.asks ??= new Map()).set(one.id, { fields: one.fields, again: 0 })
+        askPerson(job, one)
+      }
       // "Still at it", with what it said last; that also tells the company that the computer is there.
-      const note = permission ? `等本人在网页上点头：${permission.title}` : info.now?.said
+      const note = permission ? `${job.shared ? '等电脑主人答复' : '等本人在网页上点头'}：${permission.title}` : info.now?.said
       tell(job, { state: 'alive', ...(info.now ? { steps: info.now.steps } : {}), ...(note ? { note: note.slice(-NOTE) } : {}) })
     }
   }
@@ -249,12 +264,12 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
   // ── What its program asks ──────────────────────────────────────────────────────────────────────────────────────
 
   const wanted = fields => { const all = fields?.filter(one => one.required) ?? []; return all.length ? all : (fields ?? []).slice(0, 1) }
-  function askPerson(job, { id, title, details = [], fields }, wrong = '') {
+  function askPerson(job, { id, kind, title, details = [], fields }, wrong = '') {
     const asked = wanted(fields), several = asked.length > 1, again = job.asks.get(id).again
     const about = field => [field.title ?? (several ? field.name : ''), field.description, field.choices && several ? `可以写：${field.choices.join('、')}` : ''].filter(Boolean).join('，')
     const question = [wrong, ...new Set([title, ...details]), ...(several ? ['一行答一个，按这个先后：', ...asked.map((field, at) => `${at + 1}. ${about(field)}`)] : [about(asked[0] ?? {})])].filter(Boolean).join('\n').slice(0, 8000)
-    const options = !several && (asked[0]?.choices ?? (asked[0]?.type === 'boolean' ? ['是', '不是'] : undefined))
-    tell(job, { state: 'asking', ask: { id: again ? `${id}~${again}` : id, question, ...(options && options.length <= 8 ? { options: options.map(String) } : {}) } })
+    const options = kind === 'permission' ? ['允许', '不允许'] : !several && (asked[0]?.choices ?? (asked[0]?.type === 'boolean' ? ['是', '不是'] : undefined))
+    tell(job, { state: 'asking', device: job.device, ask: { id: again ? `${id}~${again}` : id, question, ...(options && options.length <= 8 ? { options: options.map(String) } : {}) } })
   }
   /** A person's words as the form wants them; undefined where they do not fit. */
   function valueOf({ type, choices }, words) {
@@ -380,6 +395,13 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
       if (!job || job.over || !job.session) return
       const { session: info } = await ask(job.device, { action: 'wait', session: job.session, waitMs: 0 }), one = info.asks.find(open => open.id === askId)
       if (!one) return      // it took it back, or was stopped
+      const reply = given => ask(job.device, { action: 'answer', session: job.session, ask: askId, by: company(), ...given }).catch(error => { if (error.code !== 'ASK_GONE') throw error })
+      // Never let a negative answer match an affirmative choice by substring.
+      if (answer === '不允许，这台电脑的主人不在公司里了') return reply({ decision: 'reject', reason: answer })
+      if (one.kind === 'permission') {
+        if (!job.shared) return
+        return reply(answer.trim() === '允许' ? { decision: 'allow' } : { decision: 'reject', reason: answer })
+      }
       const fields = wanted(one.fields), rows = String(answer).split('\n').filter(row => row.trim())
       const values = Object.fromEntries(fields.map((field, at) => [field.name, valueOf(field, fields.length === 1 ? String(answer) : (rows[at] ?? rows.at(-1) ?? '').replace(/^\s*\d+[.、)]\s*/, ''))]))
       if (Object.values(values).includes(undefined)) {
@@ -388,7 +410,7 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
         askPerson(job, one, `上次的回答“${String(answer).slice(0, 100)}”对不上，请再答一次。`)
         return
       }
-      await ask(job.device, { action: 'answer', session: job.session, ask: askId, values, by: company() }).catch(error => { if (error.code !== 'ASK_GONE') throw error })
+      await reply({ values })
     },
 
     /** Is the Agent there, with the folder and the rights? Its program is started once, nothing is said to its model. */
