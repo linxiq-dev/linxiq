@@ -14,19 +14,12 @@ export const FOREIGN_SCREEN_METHODS = new Set([
 let guests
 export function assistGuestsAre(found) { guests = found }
 
-// The device host passes the connection's own lifetime signal to the Agent runtime. Never take a grant from RPC parameters.
-const companyPeers = new WeakMap()
-export const companyPeer = signal => companyPeers.get(signal)
 const companyActions = new Set(['describe', 'start', 'send', 'stop', 'sessions'])
 
 /** The grant a peer came in with, or undefined for a device of this computer's account. */
 export function peerGrant(peer) {
   if (peer?.assist) return { kind: 'assist', grantId: peer.assist.grantId, permissions: guests?.permissions(peer) ?? peer.assist.permissions, admitted: guests?.admitted(peer) ?? true, assist: peer.assist }
-  if (peer?.organization) {
-    const grant = { kind: 'organization', grantId: peer.organization.grantId, permissions: peer.organization.permissions, organization: peer.organization }
-    if (peer.signal && grant.permissions.company) companyPeers.set(peer.signal, { grant, device: peer.deviceId })
-    return grant
-  }
+  if (peer?.organization) return { kind: 'organization', grantId: peer.organization.grantId, permissions: peer.organization.permissions, organization: peer.organization }
   return undefined
 }
 
@@ -44,7 +37,7 @@ export function grantedTool(name, permissions, kind) {
 export function foreignMethodAllowed(name, grant, params) {
   if (grant.kind === 'assist' && name === 'link.assist') return true
   if (grant.admitted === false) return false
-  if (name === 'link.agents') return grant.kind === 'organization' && !!grant.permissions.company && (params === undefined || companyActions.has(params?.action))
+  if (name === 'link.agents') return grant.kind === 'organization' && !!grant.permissions?.company && companyActions.has(params?.action)
   if (grant.permissions.mode === 'off') return false
   return name.startsWith('deviceTools/screen') || name === 'link.mcp' || (name === 'link.terminal' && grant.permissions.commands === true) || (grant.kind === 'assist' && name === 'link.operator')
 }

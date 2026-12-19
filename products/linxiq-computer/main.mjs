@@ -2929,12 +2929,16 @@ async function start() {
          * pipe. It needs commands switched on: what an Agent does here is as good as a command.
          */
         'link.agents': async (params, peer) => {
+          const grant = peerGrant(peer)
+          if (grant && !foreignMethodAllowed('link.agents', grant, params)) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
           ownerAllows(peer)
           if (!agentRuntime) throw new RpcError('AGENTS_UNSUPPORTED', `${settings.name} 上的灵栖不能启动 Agent`)
           if (settings.connectors?.computer?.exec !== true) throw new RpcError('PERMISSION_DENIED', `${settings.name} 没有打开「执行命令」，不能在那里启动 Agent；本人可以在那台电脑上打开：${whereToTurnOn('exec')}`)
           const by = control.peerName(peer.deviceId)
           try {
-            const result = await agentRuntime.handle({ ...params, by }, peer.signal, { elsewhere: true })
+            const result = grant
+              ? await agentRuntime.shared({ grant, device: peer.deviceId }, { ...params, by }, peer.signal)
+              : await agentRuntime.handle({ ...params, by }, peer.signal, { elsewhere: true, peer })
             if (['start', 'stop', 'close'].includes(params?.action)) control.audit({ at: new Date().toISOString(), event: `agent-${params.action}`, peer: peer.deviceId, peerName: by, agent: result.session?.agent, session: result.session?.id, ...(result.session?.ref ? { ref: result.session.ref } : {}) })
             return result
           } catch (error) { throw new RpcError(error.code ?? 'AGENT_FAILED', error.message) }
@@ -3029,7 +3033,7 @@ async function start() {
       if (runtime !== current) throw new RpcError('AUTH_REQUIRED', '此设备的 Remote 连接已关闭')
       await newAssist(peer)
       const grant = peerGrant(peer)
-      if (grant && !foreignMethodAllowed(name, grant)) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
+      if (grant && !foreignMethodAllowed(name, grant, params)) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
       // Here for the company only (a limited Agent, agent-scopes.js): the company, nothing else of this computer.
       if (!grant && name !== 'link.company' && name !== 'link.end' && agentScopes.companyOnly(peer.deviceId)) {
         control.audit({ at: new Date().toISOString(), event: 'scope-refused', peer: peer.deviceId, peerName: control.peerName(peer.deviceId), action: name })

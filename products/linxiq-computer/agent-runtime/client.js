@@ -19,7 +19,7 @@ import { hostname } from 'node:os'
 import { ACCESS, accessWithin } from './catalog.js'
 import { failure } from './connection.js'
 import { askKeeper } from './pipe.js'
-import { companyPeer } from '../peer-grant.js'
+import { deniedText, peerGrant } from '../peer-grant.js'
 import { resumeShares, sharedAgent } from '../company/shares.js'
 
 const ACTIONS = new Set(['agents', 'sessions', 'start', 'send', 'read', 'wait', 'stop', 'close', 'answer'])
@@ -147,40 +147,44 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     await ask(home, 'answer', { session, ask: id, decision: refusal ? 'reject' : 'allow', ...(reason ? { reason } : {}), by: free ? 'commands are on here' : allowed.has(agent) && !every ? 'allowed before' : 'person', person: true }).catch(error => log(`agents: ${error.message}`))
   }
 
-  const runtime = {
-    /**
-     * One request: { action, … }. `elsewhere`: from another computer of the account, whose processes are not this one's;
-     * it says itself how many Agents stand behind it (`depth`).
-     */
-    async handle({ action, person, caller, ...params } = {}, signal, { elsewhere = false } = {}) {
-      const peer = elsewhere && companyPeer(signal)
-      if (peer) return sharedAgent(peer, { ...params, action }, (body, lifetime) => runtime.handle(body, lifetime), signal)
-      if (!elsewhere) params.caller = caller
-      if (action === 'depth') return ask(homeNow(), 'depth', params).catch(() => ({ depth: 0 }))
-      if (!ACTIONS.has(action)) throw failure(`Unknown action ${String(action).slice(0, 40)}`, 'INVALID')
-      if (action === 'start') {
-        const most = ACCESS[limit()] ? limit() : 'edit'
-        params.access ??= accessWithin('edit', most) ? 'edit' : most
-        if (!ACCESS[params.access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
-        if (!accessWithin(params.access, most)) throw failure(`On this computer an Agent run by linxiq may have at most "${most}" (${ACCESS[most].name}); the person can change it`, 'ACCESS_LIMIT')
-      }
-      let result
-      try { result = await call(action, params, signal) } finally {
-        // What watch() does not come by: a session closed, or one that did not start.
-        if (['start', 'send', 'close'].includes(action)) void Promise.resolve().then(() => note(homeNow())).catch(() => {})
-      }
-      if (action === 'start' || action === 'send') watch()
-      return action === 'agents' ? { ...result, limit: ACCESS[limit()] ? limit() : 'edit' } : result
+  // Only local requests, the account's own peers, and operations prepared by the share guard reach the keeper.
+  async function execute({ action, person, caller, ...params } = {}, signal, elsewhere = false) {
+    if (!elsewhere) params.caller = caller
+    if (action === 'depth') return ask(homeNow(), 'depth', params).catch(() => ({ depth: 0 }))
+    if (!ACTIONS.has(action)) throw failure(`Unknown action ${String(action).slice(0, 40)}`, 'INVALID')
+    if (action === 'start') {
+      const most = ACCESS[limit()] ? limit() : 'edit'
+      params.access ??= accessWithin('edit', most) ? 'edit' : most
+      if (!ACCESS[params.access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
+      if (!accessWithin(params.access, most)) throw failure(`On this computer an Agent run by linxiq may have at most "${most}" (${ACCESS[most].name}); the person can change it`, 'ACCESS_LIMIT')
+    }
+    let result
+    try { result = await call(action, params, signal) } finally {
+      // What watch() does not come by: a session closed, or one that did not start.
+      if (['start', 'send', 'close'].includes(action)) void Promise.resolve().then(() => note(homeNow())).catch(() => {})
+    }
+    if (action === 'start' || action === 'send') watch()
+    return action === 'agents' ? { ...result, limit: ACCESS[limit()] ? limit() : 'edit' } : result
+  }
+
+  return {
+    // The connection supplies the peer. A missing peer never proves that a remote call is from this account.
+    async handle(request, signal, { elsewhere = false, peer } = {}) {
+      const grant = peerGrant(peer)
+      if (grant || elsewhere && !peer?.deviceId) throw failure(deniedText(grant), 'PERMISSION_DENIED')
+      return execute(request, signal, elsewhere)
+    },
+    async shared(source, request, signal) {
+      return sharedAgent(source, request, execute, signal)
     },
     /** linxiq started again: the Agents went on meanwhile, and what they asked is taken up. */
     async resume() {
       const busy = await Promise.resolve().then(() => ask(homeNow(), 'hello')).then(there => there.busy, () => undefined)
-      if (busy) { watch(); resumeShares(runtime.handle) }
+      if (busy) { watch(); resumeShares(execute) }
       else if (busy === 0) await note(homeNow())
     },
     /** Whether an Agent is at work (linxiq then does not update where that would end it). */
     get working() { return !!watching },
     close() { closed = true },
   }
-  return runtime
 }

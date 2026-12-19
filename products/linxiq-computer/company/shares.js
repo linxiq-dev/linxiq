@@ -138,8 +138,8 @@ export function companyGuard({ request, idle, owner = () => '主人', now = Date
     }
   }
 
-  async function handle({ grant, device }, params, call, signal) {
-    if (!foreignMethodAllowed('link.agents', grant, params)) deny('这份共享不允许这样操作 Agent')
+  async function handle({ grant, device } = {}, params, call, signal) {
+    if (!device || !grant?.grantId || !grant.organization?.organizationId || !foreignMethodAllowed('link.agents', grant, params)) deny('这份共享不允许这样操作 Agent')
     const { action, work, session } = params, rules = grant.permissions.company, company = work?.company
     if (!rules.companies.includes(company)) deny('主人没有把这台电脑共享给这家公司')
     const scope = { organization: grant.organization.organizationId, grant: grant.grantId, company, device }

@@ -25,11 +25,11 @@ const start = { action: 'start', agent: 'codex', access: 'folder', work, request
 
 test('普通共享和协助没有公司操作权限，仅给公司用不允许看屏幕、终端或其他 Agent 操作', () => {
   for (const grant of [peerGrant({ organization: { permissions: { ...base, mode: 'control', agents: true } } }), peerGrant({ assist: organization(rules) })]) {
-    assert.equal(foreignMethodAllowed('link.agents', grant), false)
+    for (const action of ['describe', 'sessions', 'start', 'send', 'stop']) assert.equal(foreignMethodAllowed('link.agents', grant, { action }), false)
   }
   const grant = peerGrant({ organization: organization(rules) })
-  assert.equal(foreignMethodAllowed('link.agents', grant), true)
-  for (const name of ['deviceTools/screenOpen', 'link.mcp', 'link.terminal', 'link.company']) assert.equal(foreignMethodAllowed(name, grant), false)
+  for (const params of [undefined, null, {}, { action: null }]) assert.equal(foreignMethodAllowed('link.agents', grant, params), false)
+  for (const name of ['deviceTools/screenOpen', 'deviceTools/screenFrame', 'deviceTools/screenRtcOpen', 'link.mcp', 'link.terminal', 'link.company']) assert.equal(foreignMethodAllowed(name, grant, start), false)
   for (const action of ['describe', 'sessions', 'start', 'send', 'stop']) assert.equal(foreignMethodAllowed('link.agents', grant, { action }), true)
   for (const action of ['agents', 'read', 'wait', 'answer', 'close', 'depth']) assert.equal(foreignMethodAllowed('link.agents', grant, { action }), false)
 })
@@ -42,13 +42,47 @@ function connection(t, acl, ask, options = {}) {
   }, now: () => at, idle: async () => ({ idle }), owner: () => '主人', platform: 'darwin', ...options })
   const runtime = createAgentRuntime({ home: 'test', version: 'test', ask: (_, action, params, signal) => ask(action, params, signal) })
   t.after(() => { runtime.close(); release() })
-  function connect(deviceId = 'controller') {
-    const { signal } = new AbortController(), peer = { organization: organization(acl), signal, deviceId }
-    assert.ok(foreignMethodAllowed('link.agents', peerGrant(peer)))
-    return params => runtime.handle(params, signal, { elsewhere: true })
+  function connect(deviceId = 'controller', signal) {
+    const peer = { organization: organization(acl), deviceId, signal }
+    return params => runtime.shared({ grant: peerGrant(peer), device: peer.deviceId }, params, peer.signal)
   }
-  return { call: connect(), connect, time(ms) { at += ms }, idle(ms) { idle = ms }, revoke() { current = { devices: [], holders: {} } } }
+  return { runtime, call: connect('controller', new AbortController().signal), connect, time(ms) { at += ms }, idle(ms) { idle = ms }, revoke() { current = { devices: [], holders: {} } } }
 }
+
+test('组织连接没有 signal 仍按共享名单和主控端检查，协助和普通共享不能使用任何 Agent', async t => {
+  const calls = []
+  const { runtime, connect } = connection(t, rules, async action => {
+    calls.push(action)
+    return { agents: [{ id: 'codex' }, { id: 'private' }] }
+  })
+  const call = connect()
+  await assert.rejects(call({ ...start, agent: 'private' }), { code: 'PERMISSION_DENIED', message: /没有允许公司使用/ })
+  await assert.rejects(call({ action: 'agents' }), { code: 'PERMISSION_DENIED' })
+  await assert.rejects(call(undefined), { code: 'PERMISSION_DENIED' })
+  await assert.rejects(connect('other')({ ...start, device: 'controller' }), { code: 'PERMISSION_DENIED', message: /放公司的那台/ })
+  for (const peer of [{ organization: organization() }, { assist: organization(rules) }]) {
+    await assert.rejects(runtime.shared({ grant: peerGrant(peer), device: 'controller' }, start), { code: 'PERMISSION_DENIED' })
+  }
+  assert.deepEqual(calls, [])
+  assert.deepEqual((await call({ action: 'describe', work })).agents, [{ id: 'codex' }])
+  assert.deepEqual(calls, ['agents'])
+})
+
+test('完整的远端入口只接同账号电脑，缺身份、组织和协助都拒绝，参数不能替代连接身份', async t => {
+  const calls = []
+  const { runtime } = connection(t, rules, async (action, params) => { calls.push({ action, params }); return { agents: [{ id: 'private' }] } })
+  const own = { deviceId: 'controller' }, request = { action: 'agents', caller: 42, peer: own }
+  for (const peer of [undefined, {}, { ...own, organization: organization() }, { ...own, organization: organization(rules) }, { ...own, assist: organization(rules) }]) {
+    await assert.rejects(runtime.handle(request, undefined, { elsewhere: true, peer }), { code: 'PERMISSION_DENIED' })
+  }
+  assert.deepEqual(calls, [])
+  assert.equal(peerGrant(own), undefined)
+  const result = await runtime.handle(request, undefined, { elsewhere: true, peer: own })
+  assert.deepEqual(result.agents, [{ id: 'private' }])
+  assert.equal(calls[0].params.caller, undefined)
+  await runtime.handle({ action: 'agents', caller: 42 })
+  assert.equal(calls[1].params.caller, 42)
+})
 
 test('启动逐项检查主控端、公司、Agent、真实路径、档位、时段和两分钟空闲，拒绝时不碰程序', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'share-')), root = join(dir, 'work'), outside = join(dir, 'work-b'), child = join(root, 'child')
