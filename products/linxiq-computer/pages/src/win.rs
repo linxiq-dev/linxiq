@@ -42,7 +42,7 @@ impl Layer {
             .build(target).map_err(|e| e.to_string())?;
         let view = builder.with_transparent(true).with_focused(false).build(&window).map_err(|e| e.to_string())?;
         let layer = Layer { view, window };
-        if matches!(kind, Kind::Marks | Kind::Free) { layer.deaf(true) }
+        if matches!(kind, Kind::Marks | Kind::Ink | Kind::Sheet | Kind::Free) { layer.deaf(true) }
         Ok(layer)
     }
     fn hwnd(&self) -> HWND { self.window.hwnd() as HWND }
@@ -269,6 +269,8 @@ pub fn pointer() -> (f64, f64) { let mut at = POINT { x: 0, y: 0 }; unsafe { Get
 /// The displays, the primary first: what windows may use of them, and all of each (what a drawing may take).
 pub fn screens() -> Vec<Screen> { monitors().into_iter().map(|(work, _)| work).collect() }
 pub fn displays() -> Vec<Screen> { monitors().into_iter().map(|(_, whole)| whole).collect() }
+/// Each display's pixels a point (its rectangle is in pixels already), in the order of displays().
+pub fn backing() -> Vec<f64> { displays().iter().map(|s| s.scale).collect() }
 fn monitors() -> Vec<(Screen, Screen)> {
     type Found = (bool, Screen, Screen);
     unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {

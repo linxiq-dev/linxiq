@@ -292,7 +292,7 @@ with other people, and publishing an address of another machine on the LAN, are 
 
 ## link_canvas
 
-Draws on a computer's screen. One of `text`, `card`, `free`, `steps`, `live`, `gadget`; `draw` alone or with any of them; `say` alone.
+Draws on a computer's screen. One of `text`, `card`, `free`, `steps`, `live`, `gadget`; `draw` alone or with any of them; `say` alone; `ink` alone.
 
 | argument | |
 |---|---|
@@ -302,6 +302,10 @@ Draws on a computer's screen. One of `text`, `card`, `free`, `steps`, `live`, `g
 | `card` | Markdown, at most 8,000 characters: headings, tables, lists, `[ ] a box to tick`, `![](name of an asset)` (pictures, films, sounds), and blocks: ` ```图表 ` with JSON (`{"第一集": 24, "第二集": 21}`, `{"type": "line", "x": […], "y": […]}` or `{"y": {"甲": […], "乙": […]}}`, or ECharts options), ` ```进度 ` with `配音 80%` a line, ` ```diff `. |
 | `draw` | Up to 12 strokes, `verb “place” words`: 圈 circle, 指 point, 划 underline, 框 box, 号 step, 写 text, 换 replace, 亮 spotlight, 遮 cover, 连 link (`连 “甲” 到 “乙”`). Place: a control's name, or `@x,y` / `@x,y,width,height` in pixels of that window's latest screenshot taken through this connection (a new connection reads the window with `get_window_state` first; pixels of the picture itself, from its top-left corner, whatever the display's scaling or place). Spelled out: `{shape, on | x, y, w, h | element_token, role?, label?, to?}`. |
 | `free` | HTML, at most 1 MB, drawn without a frame in a sandbox (below). |
+| `ink` | A whiteboard's strokes, under its `id` (a new id opens one over `near` or `screen`): a list, up to 200, of `{points: [[x, y] or [x, y, pressure], …]}`, `{path: "M… C…"}`, `{line | arrow: [x1, y1, x2, y2]}`, `{rect: [x, y, w, h]}`, `{ellipse: [cx, cy, rx, ry]}`, `{write: "…", at: [x, y], size?}` or a mark of `draw` (`"圈 “导出” 这里"`), each with `pen` (`pen`, `marker`, `highlighter`), `color`, `width`, `opacity`, `rim`, `fade` (seconds), `n` (redraws your stroke n). In the board's pixels: those of your latest screenshot of the window, or of the display. Operations do not go in this list: see the next row. |
+| `ink` (an operation) | Instead of the list, one object, alone: `{undo: k}`, `{redo: k}` (k of your calls, not of strokes: `undo: 1` takes back all your last call drew; the answer gives the strokes that `went` and `came`), `{erase: [n…]}`, `{hide: [n…]}`, `{show: [n…]}`, `{clear: true}` (yours only), `{read: [n…]}` (their points), `{export: "svg" \| "png" \| "json" \| "excalidraw", under?, to?, replace?}` (to 下载/灵栖白板; `to` elsewhere needs the owner's switch for files; `under: true` lays a PNG over what the board lies on), `{replay: true, from?, to?}` (drawn again as it was drawn; `replay: false` ends it), `{forget: true}` (the board and its log; not one the person drew on). `ink: [{export: "png"}]` is refused. |
+| `screen` | With `ink`: the display a new board covers, 1 the primary one. |
+| `speed` | With `ink`: how fast strokes grow (1: 900 pixels a second; 0: at once; at most 20). |
 | `steps` | `[{on, say, role?, near?}]`: lights one control after the other; the next once the person clicked. |
 | `live` | Another computer of the account: its picture twice a second; pressed, its window opens. |
 | `gadget` | A small tool that is pinned, by its name; with `close: true` one of yours is pinned no longer. |
@@ -314,9 +318,9 @@ Draws on a computer's screen. One of `text`, `card`, `free`, `steps`, `live`, `g
 | `moves` | Seconds a drawing may move by itself (30; then it stands still until pressed); `0`: no end. |
 | `keep` | `"pin"`: a tool worth keeping, under its `id`; a number: gone after so many seconds. |
 | `say` | Alone: a line to the person in the discussion (讨论), at most 2,000 characters. Never asks for a password or a code. |
-| `wait` | Seconds to wait for the answer (at most 600); with `say` or `id: "discussion"` for their next words there. |
-| `look` | `true`: a picture of how it came out. A drawing's first one always comes. |
-| `close` | With `id`: take it back. |
+| `wait` | Seconds to wait for the answer (at most 600); with `say` or `id: "discussion"` for their next words there; with the `id` of a board, until the person is done drawing on it (at most 1800). |
+| `look` | `true`: a picture of how it came out. A drawing's and a board's first one always comes; a board's is over what it lies on. `link_computer` screenshots do not have boards: look at one this way. |
+| `close` | With `id`: take it back; a board goes off the screen and is kept. |
 
 Answers: `{id, device, shown, drawn?, missed?, errors?, report?, frozen?, answer?}`. `answer`: `{button, ticks?}`, `{reply}`, `{value}` (what a drawing
 gave back), `{step, done}`, `{closed: true}` (closed without answering), `{timeout: true}` (still there), `{gone: why}`. `missed` says which places were not
@@ -325,6 +329,13 @@ errors with their line; `report` is how it came out (`size` in pixels, `scale`, 
 linxiq stopped it for keeping the processor busy while it should stand still (its last picture stays). Nothing but
 `device` lists what of yours is up, what was answered, what `went` lately and why, and the pinned tools (`yourGadgets`: yours, who pinned each and when).
 Answers are kept for a week.
+
+Drawing on a board answers `{id, kind: "ink", on, size, shown, drawn, same?, outside?, missed?, drawing, boxes?}`: `size` its pixels, `drawn`
+the numbers of what you just drew, `same` what was there already, `outside` what lies off the board, `missed` marks whose place
+was not found, `drawing` seconds until it has grown, `boxes` where your words came out (`[x, y, w, h]`). `{id}` of a board answers
+`{id, kind: "ink", shown, on, size, count, by: {you, person, agents}, items}`, `items` the last 200 (`n`, `by`, pen, colour, box); off
+the screen it says `why` and since when. After `wait`: `drew: {by: "person", n: […]}`, or `drew: null`. Nothing but `device` also lists
+your `boards`. A board stays on that computer for 30 days after it was last used, 50 boards an Agent; an assistance's go when it ends.
 
 How long things stay: the same `id` again replaces what is there (no second one appears). A drawing stays until the person closes it or presses Esc,
 its `keep` seconds pass, the window it is on closes, or it stops answering; one that asks nothing and is not pinned does not come back after linxiq

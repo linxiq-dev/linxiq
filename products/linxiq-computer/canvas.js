@@ -3,6 +3,7 @@
  *
  *   text | card   a card beside the window the person looks at: one sentence, or Markdown with tables, charts and boxes to tick
  *   draw          strokes on what is there: a ring, a branch with words, a light, a cover (canvas/marks.js); they go with their window
+ *   ink           a board of strokes and words over a window or a display, kept until taken away (canvas/inking.js)
  *   free          anything a web page can draw, without a frame, in a sandbox without files and network (pages/src/free.html)
  *   steps         a lesson: one place after the other lights up, the next when the person has clicked the one before
  *   live          another computer of the account, its picture twice a second
@@ -36,6 +37,10 @@ import { createGadgets } from './canvas/gadgets.js'
 import { createDiscussions, DISCUSSION, SAY, spaced } from './canvas/discussion.js'
 import { cardOf } from './canvas/markdown.js'
 import { MOST as STROKES, strokesOf } from './canvas/marks.js'
+import { createInkBoards } from './canvas/inkboards.js'
+import { agentLabel, agentOfDevice, computerName } from './agent-names.js'
+import { createInking } from './canvas/inking.js'
+import { LIMITS as INK } from './canvas/ink.js'
 import { agentLook } from './look.js'
 
 export const ON_SCREEN = 5
@@ -101,12 +106,17 @@ const PROPERTIES = {
   wait: { type: 'number', minimum: 0, maximum: WAIT_MAX_S, description: 'Seconds to wait for the person\'s answer; with say or id "discussion": for their next words there.' },
   look: { type: 'boolean', description: 'true: a picture of how it came out (a drawing\'s first picture always comes).' },
   close: { type: 'boolean', description: 'With id: take it back.' },
+  ink: { description: `Strokes that stay on a board until taken away (a whiteboard on the screen): a list, up to ${INK.items}, of { points: [[x, y], [x, y, pressure]..] } | { path: "M.. C.." } | { line | arrow: [x1, y1, x2, y2] } | { rect: [x, y, w, h] } | { ellipse: [cx, cy, rx, ry] } | { write: "words", at: [x, y], size? } | "圈 “导出” 这里" (a mark of draw, kept), each with pen ("pen" | "marker" | "highlighter"), color "#rrggbb", width, opacity, rim, fade (seconds), n (to redraw your stroke n). In the board's pixels: those of your latest screenshot of the window (near) or of the whole display (screen). Not in the list but instead of it, one object that acts on the board, alone: { undo: k } { redo: k } (k of your calls, not of strokes: undo 1 takes back all one call drew) { erase: [n..] } { hide: [n..] } { show: [n..] } { clear: true } { read: [n..] } { forget: true }; { export: "svg" | "png" | "json" | "excalidraw", under?: true (png over what it lies on), to?: a path (with 允许远程读写文件 on; replace: true to write over a file) } (else to 下载/灵栖白板); { replay: true, from?: n, to?: n } (drawn again as it was drawn, at speed; replay: false ends it).`,
+    anyOf: [{ type: 'string', maxLength: 4000 }, { type: 'array', minItems: 1, maxItems: INK.items }, { type: 'object' }] },
+  screen: { type: 'integer', minimum: 1, maximum: 16, description: 'With ink, a new board over this whole display: 1 the primary (the default without near).' },
+  speed: { type: 'number', minimum: 0, maximum: 20, description: 'With ink: how fast the strokes grow (1: 900 pixels a second; 0: at once).' },
 }
 export const LINK_CANVAS = {
   description: [
     'Draw on the person\'s screen. The whole screen is a canvas: say one sentence, mark places in their apps, put up a card, or draw anything a web page can draw, without a frame. Use it for: work that is finished (what, and where it is), a choice you need, something that went wrong, showing how or where to do something; and whatever they ask you to draw or show. Not for progress or chatter.',
     'Shortest first. { "text": "两张封面都画好了，用哪张？", "buttons": ["第一张", "第二张"], "wait": 300 } · { "near": "封面.fig", "draw": ["圈 “标题” 标题再大一号", "指 “导出” 改完从这里导出"] } · { "card": "## 标题越小，点的人越少\\n| 期数 | 点击率 |\\n|---|---|\\n| 第三集 | 3.9% |\\n\\n[ ] 顺手把第四集也改了", "buttons": ["照这样改", "先不动"] } · { "free": "<canvas id=c></canvas><script>…</script>", "size": [320, 340], "at": "右下" }.',
     'free: HTML, transparent where you draw nothing; the mouse goes through everywhere but buttons, inputs, links and elements with data-hit (data-keys when it wants the keyboard). Libraries are there, no network is: <script src="linxiq:three"> (THREE with OrbitControls, GLTFLoader), linxiq:d3, linxiq:echarts, linxiq:mermaid, linxiq:rough, linxiq:lottie; pictures and films through assets. In it: linxiq.answer(value) gives the person\'s choice back (only right after they pressed there, one answer a press), linxiq.onData(fn) gets data, linxiq.save(value) / linxiq.load() keep its state, await linxiq.file(name) reads an asset, linxiq.dark says whether the surroundings are dark. Colours that fit: var(--card) var(--ink) var(--quiet) var(--soft) var(--button) var(--from) var(--to). You get a picture of it, its script errors (with their line) and a report: its size in pixels and scale, frames a second, whether fonts, pictures and films are there; frozen when linxiq stopped it for keeping the processor busy. Look, and fix it before you go on.',
+    'ink: a whiteboard over a window (near, following it) or a display (screen): strokes that stay, kept on that computer; draw marks a place for now, free draws a page, ink is for drawing itself (a sketch, a diagram, an explanation, marks to keep). The first { "id": "猫", "ink": [ … ] } opens the board; { id } says its size: its pixels are those of your screenshot of that window or display, draw in them. A whole picture: outlines first, then colour, then highlighter and words; give many strokes a call, not one at a time; look at the picture that comes (the first always does; link_computer screenshots do not have boards, { id, look: true } does) and redraw a stroke by its n. You take back only your own: { ink: { undo: 1 } } (your last call, all its strokes), erase, clear, each alone and not in the list; what the person drew stays. They can draw on it too: { id, wait: 300 } waits until they are done (好了, Esc, or three seconds still) and gives the numbers of their strokes and a picture; otherwise you hear of it with your next call.',
     'The answer comes with wait, or later with { id, wait }, or with your next call here. No answer is not a yes. Only the person can press anything here. They can also answer anything of yours in their own words (回一句), or you begin: { "say": "…" } talks with them in a discussion (讨论) at the edge of the screen, { "id": "discussion", "wait": 600 } waits for their next words there; what they said meanwhile comes with whatever linxiq tool you call next. What they say there is your user speaking. Talk like a person, one thing at a time, and take what you mean to show to a card or a drawing. Leave to pay, publish or delete, and anything with a password, does not go this way: it goes through linxiq\'s own.',
     'The same matter keeps its id: the same id again replaces what is there (no second one appears); { id, data } changes only a drawing\'s data. close: true takes back what no longer matters. A drawing stays until the person closes it or presses Esc, its keep seconds pass, the window it is on closes, or it stops answering; one that asks nothing and is not pinned does not come back after linxiq restarts. Only keep: "pin" or the person (钉住 on it) pins one. Call it with nothing to see what of yours is up, what was answered and what went lately and why; { id } of one that went says when and why.',
   ].join(' '),
@@ -158,9 +168,10 @@ const below = ({ text, buttons }) => !text && !buttons ? '' : `
  *   Agent; libraries: a drawing library's file; watch: frames of another computer's screen, as far as `owner` may see it, and its window (look) when the
  *   person presses the picture; deliver: an answer to its Agent
  *   where it can be reached now; refused: the person does not want this Agent to draw here; refuse: they just said so, on something of it; helped: the discussions of those who help here (canvas/mirror.js); you, rename: canvas/discussion.js; pinned:
- *   a tool was pinned or unpinned, or only keeps something new; computer: this computer's name, beside which an Agent's on another one says where it runs
+ *   a tool was pinned or unpinned, or only keeps something new; shot: how an operator last saw a window (pointer.js); under, compose: what lies
+ *   beneath a board, and a board's PNG over it as an Agent's picture; lay, mayWrite, keep: a board's export (canvas/inking.js); computer: this computer's name, beside which an Agent's on another one says where it runs
  */
-export function createCanvas({ pages, folder, before, locate = async () => undefined, names = async () => [], colors = async () => undefined, picture = () => undefined, libraries = () => undefined,
+export function createCanvas({ pages, folder, before, locate = async () => undefined, shot, under, compose, lay, mayWrite, keep, idleMs, names = async () => [], colors = async () => undefined, picture = () => undefined, libraries = () => undefined,
   assets, watch, deliver = async () => false, refused = () => false, refuse = () => {}, helped, you, rename, pinned = () => {}, log = () => {}, clock = Date.now, doneMs = DONE_MS, lookMs = LOOK_MS, reportMs = REPORT_MS, computer }) {
   /** key → { key, id, owner, operator?, assistant?, from, part: card | free | steps | live, text?, html?, …, strokes?, at, state: waiting | open | answered, answer?, values?, told?, waiters, heard?, urgent?, turn } */
   const items = new Map()
@@ -236,6 +247,14 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   const uses = (item, name) => (item.free ?? item.html ?? '').includes(name) || (name === 'echarts' && Boolean(item.html?.includes('class="chart"')))
   const files = item => ({ ...item.files, ...Object.fromEntries(LIBRARIES.filter(name => uses(item, name)).map(name => [name, libraries(name)]).filter(([, path]) => path)) })
   const color = item => { const { dot, dark } = agentLook(item.from, item.assistant); return [...dot, ...dark] }
+  const inking = createInking({ pages, boards: createInkBoards({ folder: folder && join(folder, 'ink'), clock, log }), find: (...args) => find(...args), color, nearOf: near => nearOf(near), shot, picture, compose, under, lay, mayWrite, keep, idleMs, log, clock,
+    // A board off the screen is among what went, to be brought back from the tray; on the screen again, it is not.
+    // What the person drew on an Agent's board, as a line of its discussion; 回一句 on a board's name.
+    // An assistance's: in what is said there.
+    did: (owner, board, text) => board.guest ? helped?.did(board.guest, text) : discussions.did({ owner, conversation: board.talk }, text),
+    answer: (owner, board) => Promise.resolve(board.guest ? helped?.answer(board.guest, { id: board.id, name: `白板 ${board.id}` }) : discussions.answer({ owner, conversation: board.talk }, { id: board.id, name: `白板 ${board.id}` })).catch(error => log(`canvas: ${error.message}`)),
+    went: ({ owner, id, from, why }) => { recent = [{ owner, id, part: 'ink', from, text: `白板 ${id}`, gone: clock(), why }, ...recent.filter(one => one.owner !== owner || one.id !== id)].slice(0, RECENT); soon() },
+    back: (owner, id) => { const before = recent.length; recent = recent.filter(one => one.part !== 'ink' || one.owner !== owner || one.id !== id); if (recent.length !== before) soon() } })
   /** An Agent's, whom the person can tell to draw no more: not linxiq's own, nor a tool the person opened themselves. */
   const anAgents = item => !item.heard && item.owner !== 'linxiq' && item.owner !== 'person'
   /** Puts it on the screen, or its new content. */
@@ -370,6 +389,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     // A guest is told so for as long as it is one.
     if (guest) banned.set(guest, (banned.get(guest) ?? new Set()).add(owner)); else refuse(owner, from)
     for (const item of [...items.values()]) if (item.owner === owner && item.state !== 'answered') dismiss(item, WHY.refused)
+    inking.collapse('refused', owner)
     discussions.leave(owner)
     advance()
   }
@@ -560,13 +580,16 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
 
   /** An Agent as the person sees it. Its device is called after its computer and its kind (“studio-claude-code”) until the person gives it a name. */
   function whose(owner, caller, op) {
-    const kind = plain(caller?.assistant ?? op?.assistant, 40), slug = text => String(text ?? '').toLowerCase().replace(/[^a-z\d]+/g, '-')
-    const name = plain(caller?.name, 40), named = slug(kind).length > 2 && slug(name).endsWith(slug(kind))
+    const slug = text => String(text ?? '').toLowerCase().replace(/[^a-z\d]+/g, '-'), name = plain(caller?.name, 120)
+    // Without its kind (a call through `linxiq call`), the end of its device's name says it: "…-claude-code" is Claude Code.
+    const device = agentOfDevice(name), given = plain(caller?.assistant ?? op?.assistant, 40)
+    const label = agentLabel(given), kind = device && !(slug(label).length > 2 && slug(name).endsWith(slug(label))) ? device.label : label
+    const named = slug(kind).length > 2 && (slug(name).endsWith(slug(kind)) || device?.label === kind)
     // Called after its computer and its kind: on another computer, which one it runs on, so that an Antigravity there is not
     // taken for the one here.
-    const there = named ? name.replace(new RegExp(`[^\\p{L}\\p{N}]*${kind.split(/[^\p{L}\p{N}]+/u).filter(Boolean).map(word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[^\\p{L}\\p{N}]+')}$`, 'iu'), '') : ''
-    const elsewhere = there && computer && slug(computer()) && slug(there) !== slug(computer())
-    const called = named ? (elsewhere ? `${kind}（${there}）` : kind) : name || 'Agent', from = /^\s*(?:灵栖|linxiq)/i.test(called) ? `Agent“${called}”` : called
+    const there = !named ? '' : device?.label === kind ? device.computer : computerName(name.replace(new RegExp(`[^\\p{L}\\p{N}]*${kind.split(/[^\p{L}\p{N}]+/u).filter(Boolean).map(word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[^\\p{L}\\p{N}]+')}$`, 'iu'), ''))
+    const elsewhere = there && computer && slug(computer()) && slug(there) !== slug(computer()) && slug(computerName(computer())) !== slug(there)
+    const called = named ? (elsewhere ? `${kind}（${plain(there, 40)}）` : kind) : plain(name, 40) || 'Agent', from = /^\s*(?:灵栖|linxiq)/i.test(called) ? `Agent“${called}”` : called
     const { grantId: guest, person } = caller?.guest ?? {}
     if (guest) return { owner, from: `${called} · ${spaced(plain(person, 40) || '对方')}的 AI`, assistant: caller?.assistant ?? op?.assistant, guest }
     return { owner, from, assistant: caller?.assistant ?? op?.assistant, conversation: op?.conversationId }
@@ -598,6 +621,9 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     const given = args.id === undefined ? undefined : plain(args.id, LIMITS.id)
     const mine = () => [...items.values()].filter(item => item.owner === owner && !item.heard)
     if (args.say !== undefined || given === DISCUSSION) return talk(args, { owner, caller, op, signal, images, reply })
+    if (args.ink !== undefined || (given !== undefined && !items.has(keyOf(owner, given)) && inking.has(owner, given))) {
+      return inking.call({ ...args, ...(given !== undefined ? { id: given } : {}) }, { owner, about: { id: given, ...whose(owner, caller, op) }, op, images, reply })
+    }
     const kinds = ['text', 'card', 'free', 'steps', 'live', 'gadget'].filter(name => args[name] !== undefined)
     if (!kinds.length && args.draw === undefined) {
       if (given === undefined) {
@@ -608,6 +634,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
         const value = { onScreen: mine().filter(item => item.state === 'open').map(item => ({ ...summary(item), ...(item.pinned ? { pinned: item.pinned } : {}) })), waitingForPlace: mine().filter(item => item.state === 'waiting').map(summary),
           answers: [...told.map(item => ({ ...summary(item), answer: item.answer })), ...chosen.flatMap(item => item.values.filter(one => !one.told).map(one => ({ ...summary(item), answer: { value: one.value } })))],
           ...(went.length ? { went } : {}),
+          ...(caller?.guest ? {} : (boards => boards.length ? { boards } : {})(inking.list(owner))),
           ...(caller?.guest ? { answeredBy: THEIRS } : { gadgets: tools.names(), ...(yours.length ? { yourGadgets: yours } : {}) }) }
         for (const item of told) item.told = true
         for (const item of chosen) for (const one of item.values) one.told = true
@@ -807,42 +834,49 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
       }
       if (said.length) save()
       const talk = discussions.news(op)
-      return [said.join('；'), talk].filter(Boolean).join('。\n') || undefined
+      return [said.join('；'), inking.news(owner), talk].filter(Boolean).join('。\n') || undefined
     },
     /** An assistance is over: what its Agents had up goes, and so does what they were not told. */
     leave(grantId) {
       banned.delete(grantId)
+      inking.leave(grantId)
       for (const item of [...items.values()]) if (item.guest === grantId) { still(item); if (settled(item.key) || item.state === 'open') pages.close(item.key); pages.close(markOf(item)); items.delete(item.key); settle(item, { closed: true, by: 'the assistance is over' }) }
       save(); advance()
     },
     discussions,
     /** The person's desktop is there (linxiq started, they signed in): what was kept comes back. */
-    ready: advance,
-    count: () => [...items.values()].filter(item => item.state !== 'answered' && (item.part || item.strokesUp)).length + discussions.count() + (helped?.count() ?? 0),
+    ready() { advance(); inking.ready().catch(error => log(`ink: ${error.message}`)) },
+    count: () => [...items.values()].filter(item => item.state !== 'answered' && (item.part || item.strokesUp)).length + inking.onScreen() + discussions.count() + (helped?.count() ?? 0),
     /** What Esc would take down. */
-    drawn: () => [...items.values()].filter(item => item.state === 'open' && (item.strokesUp || item.part === 'steps' || item.part === 'free' && !item.pinned && !asks(item))).length,
-    /** Esc: strokes and drawings go, cards and pinned tools stay. → how many went */
+    drawn: () => [...items.values()].filter(item => item.state === 'open' && (item.strokesUp || item.part === 'steps' || item.part === 'free' && !item.pinned && !asks(item))).length + inking.onScreen(),
+    /** Esc: strokes and drawings go, boards go off the screen (kept), cards and pinned tools stay. → how many went */
     clear() {
+      // The person's pen is on a board: Esc ends that, nothing else.
+      if (inking.penning()) { inking.unpen(); return 0 }
       let gone = 0
       for (const item of [...items.values()]) {
         if (item.strokesUp && item.part !== 'steps') { gone++; pages.close(markOf(item)) }
         if (item.part === 'free' && item.state === 'open' && !item.pinned && !asks(item)) { gone++; void finish(item, { closed: true }, WHY.esc); pages.close(item.key) }
         if (item.part === 'steps' && item.state === 'open') { gone++; item.pressed?.({ button: '不学了' }) }
       }
-      return gone
+      // Boards go off the screen and are kept.
+      return gone + inking.collapse('esc')
     },
     /** The tray's 全部收起: as if the person closed each. */
     closeAll() {
       const all = [...items.values()].filter(item => item.state !== 'answered')
       for (const item of all) dismiss(item, WHY.tray)
-      return { closed: all.length + discussions.closeAll() + (helped?.closeAll() ?? 0) }
+      return { closed: all.length + inking.collapse('tray') + discussions.closeAll() + (helped?.closeAll() ?? 0) }
     },
     /** What went lately, newest first, for the tray: { owner, id, name }. */
     recent: () => recent.map(one => ({ owner: one.owner, id: one.id, name: titleOf(one) })),
+    /** The tray's 在屏幕上画: the person's own board, their pen on it. */
+    mine: () => inking.mine(),
     /** The person takes something back from 最近, or opens a pinned tool. */
     restore({ owner, id, gadget: name }) {
       const found = name ? tools.get(name) : recent.find(one => one.owner === owner && one.id === id)
       if (!found) return false
+      if (found.part === 'ink') { recent = recent.filter(one => one !== found); inking.restore(found.owner, found.id).catch(error => log(`ink: ${error.message}`)); save(); return true }
       const item = add({ ...kept(found), ...(name ? { owner: found.owner ?? 'person', id: found.id ?? name, pinned: name } : {}), answer: undefined, values: undefined, part: name ? 'free' : found.part })
       recent = recent.filter(one => one !== found)
       show(item).catch(error => log(`canvas: ${error.message}`))

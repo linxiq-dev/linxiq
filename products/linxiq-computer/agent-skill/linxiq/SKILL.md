@@ -95,6 +95,24 @@ Pick the shortest way that does it:
   Transparent where you draw nothing; big type, few words, the colours `var(--ink)`, `var(--button)`, `var(--from)`.
   There is no network in it: libraries are `linxiq:three`, `d3`, `echarts`, `mermaid`, `rough`, `lottie`, pictures and films come through `assets`.
 - **A lesson**: `{"device": …, "steps": [{"on": "文件", "say": "先点文件"}, {"on": "导出", "say": "再点导出"}], "wait": 600}`
+- **A whiteboard**: `ink`, strokes that stay over a window (`near`, it follows) or a whole display (`screen`), drawn as by hand:
+  `{"id": "流程", "near": "Figma", "ink": [{"rect": [120, 80, 360, 140]}, {"arrow": [480, 150, 640, 150]}, {"write": "再到这里", "at": [660, 130]}]}`.
+  `draw` marks a place for now, `free` draws a page, `ink` is for drawing itself: a sketch, a diagram, how something works.
+
+**Drawing on a whiteboard.** `{"id"}` of a board says its `size`: its pixels are those of your latest screenshot of that
+window or display, so draw where you see things. A stroke is `{points: [[x, y], …]}`, `{path: "M… C…"}`, `{line | arrow: [x1, y1,
+x2, y2]}`, `{rect: [x, y, w, h]}`, `{ellipse: [cx, cy, rx, ry]}` or `{write: "…", at: [x, y], size}`, each with `pen` (`pen`, `marker`,
+`highlighter`), `color`, `width`; a mark of `draw` (`"圈 “导出” 这里"`) stays as strokes. A whole picture: outlines first, then colour,
+then highlighter and words. Give many strokes a call, not one at a time. The first call always comes back with a picture of
+the board over what it lies on, and `boxes`, where your words came out: look, and redraw a stroke by its `n`. `link_computer`
+screenshots do not have boards (they show the apps beneath): to see one, `{"id", "look": true}`.
+
+What acts on a board goes alone as `ink`, an object instead of the list, never inside it: `{"ink": {"undo": 1}}`, `redo`,
+`erase: [n…]`, `hide`, `show`, `clear: true`, `read`, `export`, `replay`, `forget`. `undo` counts your calls, not strokes: `undo: 1`
+takes back all that your last call drew, and the answer says which strokes `went`. You take back only your own; what the person drew stays. They can draw on it with their own pen:
+`{"id", "wait": 300}` waits until they are done and gives the numbers of their strokes with a picture; if you do not wait,
+you hear of it with your next linxiq call. `{"ink": {"export": "png"}}` saves it to their 下载/灵栖白板; `{"ink": {"replay": true}}`
+draws it again as it was drawn. Esc or 全部收起 takes boards off the screen and keeps them; drawing again brings one back.
 
 **Look before you hand in.** A drawing comes back with a picture of itself and its script errors: look at it, fix what is
 cut off, unreadable or ugly, send it again under the same `id`. The same matter always keeps its `id`; `{"id", "data"}`
@@ -102,8 +120,8 @@ changes only the data; `{"id", "close": true}` takes it back when it no longer m
 
 A card stays until the person answers or closes it, also after you are gone. The answer comes with `wait`, with
 `{"id", "wait"}` later, or with your next call. No answer is not a yes: never go on with what you asked about. The
-person does not draw; they press, drag and fill in what you put there. If they do not want you to draw on that
-computer, you are told so: say it in the conversation instead.
+person presses, drags and fills in what you put there, and draws on a whiteboard with their own pen. If they do not want
+you to draw on that computer, you are told so: say it in the conversation instead.
 
 **Talk with them there.** They can answer anything of yours in their own words (回一句), and you can begin:
 `{"say": "墨盒装到位了吗？"}`. Both open the discussion (讨论) at the edge of their screen. `{"id": "discussion", "wait": 600}`

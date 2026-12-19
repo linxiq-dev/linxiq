@@ -87,7 +87,7 @@ import { createMirrors } from './canvas/mirror.js'
 import { createAssistGuests } from './assist-guests.js'
 import { createAssistTalks } from './assist-talks.js'
 import { alike, colorsAt, libraryFile, pixels } from './canvas/around.js'
-import { compactPicture } from './images.js'
+import { compactPicture, laidOver } from './images.js'
 import { createPages } from './company/pages.js'
 import { webRequest } from '../../core/sdk/company-backup/files.js'
 import { createCompanies } from './company/index.js'
@@ -108,7 +108,7 @@ import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './sessi
 import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/sdk/desktop/spawn.js'
 import { createAsThePerson } from './as-the-person.js'
 import { authLost, healing, onHold } from './agent-auth.js'
-import { executeCommand, localFileOperation } from './computer/operations.js'
+import { executeCommand, FILE_PIECE_BYTES, localFileOperation } from './computer/operations.js'
 import { desktop as desktopFolder, readableFiles } from './computer/file-transfer.js'
 import { createSecureDesktop } from './computer/secure-desktop.js'
 import { COMPUTER_PORTS, serveComputerId } from './computer-id.js'
@@ -826,7 +826,7 @@ async function start() {
   // The discussions of those who help this computer, as their linxiq shows them here.
   const mirrors = createMirrors({ pages, you: () => settings.name || defaultName() })
   const canvas = pages.available() ? createCanvas({ pages, folder: canvasFolder, before: join(home, 'notes.json'), assets: canvasAssets, log: line => console.log(line), computer: () => settings.name,
-    locate: (op, place) => pointers.locate(op, place),
+    locate: (op, place) => pointers.locate(op, place), shot: (op, window) => pointers.shot(op, window),
     names: async (window, name) => alike(name, (await windowRows(window, undefined, 4_000)).map(row => row.label || row.value)),
     colors: async (window, [x, y, w, h]) => {
       const answer = await desktopAction({ tool: 'get_window_state', args: { ...window, include_accessibility_tree: false, display_only: true }, sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' })
@@ -836,6 +836,23 @@ async function start() {
       return colorsAt(shot, [(x - bounds.x) * k, (y - bounds.y) * k, w * k, h * k])
     },
     picture: file => compactPicture(readFileSync(file)), deliver: tellAgent,
+    // What a board lies on, without linxiq's own windows: its window, or the primary display (the only one get_desktop_state has).
+    under: on => on.window || on.screen === 1 ? pages.unseen(async () => {
+      const answer = await desktopAction({ ...(on.window ? { tool: 'get_window_state', args: { ...on.window, include_accessibility_tree: false, display_only: true } } : { tool: 'get_desktop_state', args: { max_image_dimension: 1600 } }), sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' })
+      const image = answer?.images?.[0]
+      return image ? pixels(image) : undefined
+    }) : Promise.resolve(undefined),
+    compose: (png, beneath) => compactPicture(png, beneath), lay: laidOver,
+    // A board's export is the person's file: written as them (a service install runs as SYSTEM), in pieces.
+    mayWrite: () => settings.connectors?.computer?.files === true,
+    keep: async ({ name, bytes, to, replace }) => {
+      if (to === undefined) return (await asPerson('download', { name, folder: '灵栖白板', data: Buffer.from(bytes).toString('base64') }, saveDownload)).path
+      for (let at = 0; at === 0 || at < bytes.length; at += FILE_PIECE_BYTES) {
+        const answer = await filesAsThePerson('files', { action: 'write', path: to, encoding: 'base64', data: Buffer.from(bytes).subarray(at, at + FILE_PIECE_BYTES).toString('base64'), ...(at ? { append: true } : { overwrite: replace }) }, localFileOperation)
+        if (at === 0) to = answer?.path ?? to
+      }
+      return to
+    },
     libraries: name => LIBRARIES.includes(name) ? libraryFile(name) : undefined,
     refused: owner => settings.canvas?.refused?.includes(owner) === true, refuse: (owner, name) => mayDraw(owner, false, name),
     helped: mirrors, you: calledHere, rename: name => { settings.nickname = name; writeSettings(settings) },
@@ -2162,6 +2179,7 @@ async function start() {
   control.canvasLook = () => ({ recent: canvas?.recent().slice(0, 8) ?? [], gadgets: canvas?.gadgets.names() ?? [],
     refused: (settings.canvas?.refused ?? []).map(owner => ({ owner, name: settings.canvas.names?.[owner] ?? 'Agent' })) })
   control.canvasAction = async params => {
+    if (params.ink === 'mine') return { shown: await canvas?.mine() === true }
     if (typeof params.gadget === 'string' || typeof params.restore?.owner === 'string') return { shown: canvas?.restore(params.restore ?? { gadget: params.gadget }) === true }
     if (typeof params.owner === 'string' && params.refuse === false) mayDraw(params.owner, true)
     return {}
@@ -3793,12 +3811,13 @@ function agentsOperation({ op = 'list', id, mcp = true, skills = true } = {}) {
 }
 
 /**
- * A file the person asked for (the vault's KeePass export) put in their Downloads folder, as them: on a service
+ * A file the person asked for (the vault's KeePass export, a board) put in their Downloads folder, as them: on a service
  * install the session host runs this. A name that is there already gets (2), (3)…
  */
-function saveDownload({ name, data } = {}) {
+function saveDownload({ name, data, folder } = {}) {
   const safe = String(name ?? 'linxiq').replace(/[\\/:*?"<>|\0]/g, '_').slice(0, 120) || 'linxiq'
-  const dir = join(homedir(), 'Downloads')
+  // In a folder of its own there (下载/灵栖白板), as the person named it.
+  const dir = folder === undefined ? join(homedir(), 'Downloads') : join(homedir(), 'Downloads', String(folder).replace(/[\\/:*?"<>|\0]/g, '_').replace(/^\.+/, '').slice(0, 60) || 'linxiq')
   mkdirSync(dir, { recursive: true })
   let file = join(dir, safe)
   for (let n = 2; existsSync(file) && n < 1000; n++) file = join(dir, safe.replace(/(\.[^.]+)?$/, ` (${n})$1`))

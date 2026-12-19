@@ -162,9 +162,15 @@ importers:
       marked:
         specifier: 18.4.2
         version: 18.4.2
+      perfect-freehand:
+        specifier: 1.2.3
+        version: 1.2.3
       pngjs:
         specifier: 7.0.0
         version: 7.0.0
+      points-on-path:
+        specifier: 0.2.1
+        version: 0.2.1
       ssh2:
         specifier: 1.17.0
         version: 1.17.0
@@ -1102,6 +1108,9 @@ packages:
   path-key@3.1.1:
     resolution: {integrity: sha512-ojmeN0qd+y0jszEtoY48r0Peq5dwMEkIlCOu6Q5f41lfkswXuKtYrhgoTpLnyIcHm24Uhqx+5Tqm2InSwLhE6Q==}
     engines: {node: '>=8'}
+
+  perfect-freehand@1.2.3:
+    resolution: {integrity: sha512-bHZSfqDHGNlPpgH2yxXgPHlQSPpEbo+qg7li0M78J9vNAi2yjwLeA4x79BEQhX44lEWpCLSFCeRZwpw0niiXPA==}
 
   playwright-core@1.61.1:
     resolution: {integrity: sha512-h7Qlt6m4REp25qvIdvbDtVmD4LqVXfpRxhORv9L0jzETM05p4fuPJ3dKyuSXQxDSbXnmS79HAgi9589lGSpLkg==}
@@ -2132,6 +2141,8 @@ snapshots:
   path-exists@4.0.0: {}
 
   path-key@3.1.1: {}
+
+  perfect-freehand@1.2.3: {}
 
   playwright-core@1.61.1: {}
 
