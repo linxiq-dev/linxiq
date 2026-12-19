@@ -73,6 +73,18 @@ export const WHY = {
 }
 
 /**
+ * ink as it was given: a list or an object written out as text (a linxiq that does not know ink sends it so) is read as JSON;
+ * other text is marks, a line each.
+ */
+export function inkOf(ink) {
+  if (typeof ink !== 'string' || !/^\s*[[{]/.test(ink)) return ink
+  try { return JSON.parse(ink) } catch (error) {
+    throw new Error(`ink 收到的是文字，不是笔画列表或操作：发起方的灵栖可能太旧，不认识 ink（ink came as text that is no JSON: ${error.message}; give it as a list or an object, or update linxiq where you call from)`)
+  }
+}
+/** Said once a board is made: desktop screenshots do not have it. */
+const SEEN = 'boards are not in link_computer screenshots (get_desktop_state, get_window_state), which show the apps beneath them; { "id", "look": true } shows the board over what it lies on'
+/**
  * @param {{ pages: object, boards: ReturnType<typeof import('./inkboards.js').createInkBoards>, find: Function, color: (about: object) => string[],
  *   nearOf: (near: unknown) => object | undefined, shot?: (op: object, window: { pid: number, window_id: number }) => { bounds: object, scale: number } | undefined,
  *   picture?: (file: string) => object | undefined, compose?: (png: Buffer, under?: object) => object | undefined, under?: (on: object) => Promise<object | undefined>, went?: (one: { owner: string, id: string, from?: string, why: string }) => void, back?: (owner: string, id: string) => void,
@@ -423,8 +435,10 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
       if (beyond.length) throw new Error(`ink goes alone: ${beyond.join(', ')} in a call of its own`)
       const id = args.id ?? `board-${Math.random().toString(36).slice(2, 8)}`
       let board = boards.get(owner, id), counted
-      const command = args.ink
+      const command = inkOf(args.ink)
       if (board && about?.conversation && board.talk !== about.conversation) boards.place(owner, id, { talk: about.conversation })
+      // Its Agent as it is called now (a board made before keeps the name it had then until it is drawn on again).
+      if (board && about?.from && board.who !== about.from && owner !== PERSON) { boards.place(owner, id, { who: about.from }); board = boards.get(owner, id) }
       // Over another window or display, before what is drawn now.
       if (board && (args.near !== undefined || args.screen !== undefined)) ({ board, counted } = await moved(owner, board, args, op))
       if (command === undefined) {
@@ -466,7 +480,7 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
         }
         if (!items.length && missed.length) throw new Error(`nothing is drawn: ${missed.join('; ')}`)
         const added = boards.add(owner, id, 'agent', items, { from: owner })
-        const result = { id, kind: 'ink', on: onName(board), size: board.size, drawn: added.drawn, ...(added.same.length ? { same: added.same } : {}), ...(added.outside.length ? { outside: added.outside } : {}), ...(missed.length ? { missed } : {}), ...(counted ? { counted } : {}) }
+        const result = { id, kind: 'ink', on: onName(board), size: board.size, ...(made ? { seen: SEEN } : {}), drawn: added.drawn, ...(added.same.length ? { same: added.same } : {}), ...(added.outside.length ? { outside: added.outside } : {}), ...(missed.length ? { missed } : {}), ...(counted ? { counted } : {}) }
         try {
           const there = await show(owner, about, board, added.drawn, speed)
           result.shown = Boolean(there)

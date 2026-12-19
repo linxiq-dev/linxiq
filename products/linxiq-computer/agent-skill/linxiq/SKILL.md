@@ -104,8 +104,12 @@ window or display, so draw where you see things. A stroke is `{points: [[x, y], 
 x2, y2]}`, `{rect: [x, y, w, h]}`, `{ellipse: [cx, cy, rx, ry]}` or `{write: "…", at: [x, y], size}`, each with `pen` (`pen`, `marker`,
 `highlighter`), `color`, `width`; a mark of `draw` (`"圈 “导出” 这里"`) stays as strokes. A whole picture: outlines first, then colour,
 then highlighter and words. Give many strokes a call, not one at a time. The first call always comes back with a picture of
-the board over what it lies on, and `boxes`, where your words came out: look, and redraw a stroke by its `n`. You take back
-only your own (`{"ink": {"undo": 1}}`, `erase`, `clear`); what the person drew stays. They can draw on it with their own pen:
+the board over what it lies on, and `boxes`, where your words came out: look, and redraw a stroke by its `n`. `link_computer`
+screenshots do not have boards (they show the apps beneath): to see one, `{"id", "look": true}`.
+
+What acts on a board goes alone as `ink`, an object instead of the list, never inside it: `{"ink": {"undo": 1}}`, `redo`,
+`erase: [n…]`, `hide`, `show`, `clear: true`, `read`, `export`, `replay`, `forget`. `undo` counts your calls, not strokes: `undo: 1`
+takes back all that your last call drew, and the answer says which strokes `went`. You take back only your own; what the person drew stays. They can draw on it with their own pen:
 `{"id", "wait": 300}` waits until they are done and gives the numbers of their strokes with a picture; if you do not wait,
 you hear of it with your next linxiq call. `{"ink": {"export": "png"}}` saves it to their 下载/灵栖白板; `{"ink": {"replay": true}}`
 draws it again as it was drawn. Esc or 全部收起 takes boards off the screen and keeps them; drawing again brings one back.

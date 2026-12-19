@@ -94,8 +94,8 @@ test('a board over a window has the pixels of the Agent\'s screenshot of it; mar
 test('an Agent undoes and erases only its own, reads its points, and forgets a board; another Agent has its own boards', async () => {
   const { draw, made } = fixture()
   await draw({ id: 'b', ink: [{ points: [[1, 1], [9, 9]] }, { points: [[2, 2], [8, 8]] }], speed: 0 })
-  assert.deepEqual(await draw({ id: 'b', ink: { undo: 1 } }), { id: 'b', undone: 1, shown: true, count: 0, images: 0 }, 'one call, one change: both strokes')
-  assert.deepEqual((await draw({ id: 'b', ink: { redo: 1 } })).count, 2)
+  assert.deepEqual(await draw({ id: 'b', ink: { undo: 1 } }), { id: 'b', undone: 1, went: [1, 2], shown: true, count: 0, images: 0 }, 'one call, one change: both strokes')
+  assert.deepEqual(await draw({ id: 'b', ink: { redo: 1 } }), { id: 'b', redone: 1, came: [1, 2], shown: true, count: 2, images: 0 })
   assert.deepEqual((await draw({ id: 'b', ink: { erase: [2, 7] } })), { id: 'b', erased: [2], not_yours: [7], shown: true, count: 1, images: 0 })
   assert.deepEqual((await draw({ id: 'b', ink: { read: [1] } })).items[0].points, [[1, 1], [9, 9]])
   assert.equal((await draw({ id: 'b' }, CODEX)).unknown, true, 'not Codex\'s board')
@@ -106,7 +106,8 @@ test('an Agent undoes and erases only its own, reads its points, and forgets a b
   assert.deepEqual(await draw({ id: 'b', ink: { forget: true } }), { id: 'b', forgotten: true, images: 0 })
   assert.equal((await draw({ id: 'b' })).unknown, true)
   for (const [args, said] of [[{ id: 'c', ink: [{ points: [[0, 0]] }], text: 'x' }, /ink goes alone: text/], [{ id: 'c', ink: [{ points: [[0, 0]] }], screen: 3 }, /there are 2 displays/],
-    [{ id: 'c', ink: [{ pen: 'brush', points: [[0, 0]] }] }, /ink\[0\]: pen/], [{ id: 'c', ink: [{ points: [[0, 0]] }], speed: 99 }, /speed: 0/]]) assert.match(String(await draw(args).catch(error => error)), said)
+    [{ id: 'c', ink: [{ pen: 'brush', points: [[0, 0]] }] }, /ink\[0\]: pen/], [{ id: 'c', ink: [{ points: [[0, 0]] }], speed: 99 }, /speed: 0/],
+    [{ id: 'c', ink: [{ export: 'png' }] }, /export is no stroke: it goes alone, as "ink": \{ "export"/], [{ id: 'c', ink: '[{"rect": [0, 0' }, /发起方的灵栖可能太旧，不认识 ink/]]) assert.match(String(await draw(args).catch(error => error)), said)
 })
 
 test('four boards of an Agent on the screen at most; the least used goes off and is kept', async () => {
@@ -294,4 +295,21 @@ test('an Agent helping here draws on a board too; nothing of it is kept or leave
   await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(made.open.has(line.id), false)
   assert.equal((await draw({ id: '这里' }, HELPER)).unknown, true, 'gone, with its log')
+})
+
+test('ink written out as text, as a linxiq that does not know ink sends it, is read as what it says; the first answer says screenshots do not have boards', async () => {
+  const { draw } = fixture()
+  const first = await draw({ id: 't', ink: JSON.stringify([{ rect: [10, 10, 100, 50] }, { write: '这里', at: [20, 80] }]), speed: 0 })
+  assert.deepEqual(first.drawn, [1, 2])
+  assert.match(first.seen, /not in link_computer screenshots.*"look": true/)
+  assert.equal((await draw({ id: 't', ink: [{ line: [0, 0, 9, 9] }], speed: 0 })).seen, undefined, 'said once')
+  assert.deepEqual((await draw({ id: 't', ink: '{"undo": 1}' })).went, [3])
+})
+
+test('a board takes the name its Agent is called by now', async () => {
+  const { draw, made } = fixture()
+  await draw({ id: '旧', ink: [{ line: [0, 0, 9, 9] }], speed: 0 }, { deviceId: 'claude', name: 'old-raw-name' })
+  await draw({ id: '旧', ink: [{ line: [0, 0, 5, 5] }], speed: 0 }, { deviceId: 'claude', name: 'Lins-MacBook-Pro.local-claude-code' })
+  const page = [...made.open.values()].filter(one => one.id.endsWith(':旧')).at(-1)
+  assert.equal(page.from, 'Claude Code 的白板“旧”')
 })

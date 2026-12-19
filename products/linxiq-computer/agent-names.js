@@ -52,3 +52,21 @@ export function agentLabel(name) {
   const known = KNOWN.find(([, value]) => value === name)
   return known ? known[2] : name
 }
+
+/**
+ * A controller's device name ("<computer>-<name>", the computer as its system calls itself) for people: the known Agent's
+ * label and the computer, without its network's ending (.local) and, on a Mac, as its model ("Lins-MacBook-Pro.local"
+ * is a MacBook Pro). → { label, computer } | undefined when it does not end with a known Agent's name.
+ */
+export function agentOfDevice(device) {
+  const text = String(device ?? '').trim(), lower = text.toLowerCase()
+  const known = KNOWN.map(([, name, label]) => [name, label]).sort((a, b) => b[0].length - a[0].length).find(([name]) => lower.endsWith(`-${name}`))
+  if (!known) return undefined
+  return { label: known[1], computer: computerName(text.slice(0, -(known[0].length + 1))) }
+}
+/** A computer's own name as people say it: no .local; a Mac as its model. */
+export function computerName(name) {
+  const bare = String(name ?? '').trim().replace(/\.(local|lan|home|localdomain|internal)$/i, '')
+  const mac = bare.match(/(MacBook[-\s]?Pro|MacBook[-\s]?Air|MacBook|iMac[-\s]?Pro|iMac|Mac[-\s]?mini|Mac[-\s]?Studio|Mac[-\s]?Pro)(?:[-\s]?\d+)?$/i)
+  return mac ? mac[1].replace(/[-\s]+/g, ' ').replace(/^macbook/i, 'MacBook').replace(/^imac/i, 'iMac').replace(/^mac /i, 'Mac ') : bare
+}

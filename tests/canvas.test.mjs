@@ -766,3 +766,9 @@ test('a drawing tells how it came out, and that it was stopped for what it spent
   made.say({ frozen: true, id: shown('r') }); await turn()
   assert.match((await draw({ id: 'r' })).frozen, /processor/)
 })
+
+test('an Agent called through `linxiq call` is named after its device as people say it, not as the system calls it', async () => {
+  const { draw, made, shown } = fixture({ computer: () => 'OFFICE-PC' }), of = async (name, assistant) => { await draw({ id: 'x', text: '一' }, { caller: { deviceId: 'a', name, ...(assistant ? { assistant } : {}) } }); return made.open.get(shown('x')).from }
+  assert.deepEqual([await of('Lins-MacBook-Pro.local-claude-code'), await of('OFFICE-PC-codex'), await of('Lins-Mac-mini.local-antigravity', 'Antigravity'), await of('STUDIO-claude-code', 'Claude')],
+    ['Claude Code（MacBook Pro）', 'Codex', 'Antigravity（Mac mini）', 'Claude Code（STUDIO）'])
+})

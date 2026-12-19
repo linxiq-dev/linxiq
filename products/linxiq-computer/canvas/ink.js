@@ -23,6 +23,8 @@ export const PENS = {
 }
 export const COLOR = '#1F2937'
 /** Of one call, a stroke, a board. */
+/** What is done to a board, not drawn on it: "ink": { one of these }, alone. */
+export const OPS = ['undo', 'redo', 'erase', 'hide', 'show', 'clear', 'read', 'export', 'replay', 'forget']
 export const LIMITS = { items: 200, bytes: 1024 * 1024, points: 5_000, board: 5_000, write: 400, same: 500 }
 /** Excalidraw's pen (excalidraw/packages/element/src/shape.ts, MIT): size is the width given, the rest as there. */
 const FREEHAND = { thinning: 0.6, smoothing: 0.5, streamline: 0.5, easing: t => Math.sin((t * Math.PI) / 2) }
@@ -131,6 +133,8 @@ export function itemsOf(list, { scale = 1 } = {}) {
     try {
       if (typeof item === 'string') { out.push({ mark: item, ...penOf({ pen: 'marker' }, scale) }); return }
       if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('each item is an object or a mark like 圈 “导出” 这里')
+      const op = OPS.find(name => item[name] !== undefined)
+      if (op && !['write', 'points', 'path', ...Object.keys(SHAPES)].some(name => item[name] !== undefined)) throw new Error(`${op} is no stroke: it goes alone, as "ink": { "${op}": … }, not in the list of strokes`)
       const n = item.n === undefined ? {} : Number.isInteger(item.n) && item.n > 0 ? { n: item.n } : (() => { throw new Error('n: the number of a stroke of yours') })()
       if (item.write !== undefined) {
         const text = words(item.write)

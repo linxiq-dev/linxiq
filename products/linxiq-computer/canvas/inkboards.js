@@ -137,13 +137,15 @@ export function createInkBoards({ folder, clock = Date.now, log = () => {} } = {
       if (name === 'undo' || name === 'redo') {
         const times = command[name] === true ? 1 : command[name]
         if (!Number.isInteger(times) || times < 1 || times > 100) throw new Error(`${name}: how many, 1 to 100`)
-        const done = []
+        // Counted in changes, not strokes: undo 1 takes back the whole of one's last call, however many strokes it drew.
+        const done = [], seen = () => new Set(stateOf(entry).items.filter(item => !item.hidden).map(item => item.n)), before = seen()
         for (let i = 0; i < times; i++) {
           const [line] = history(entry.log, author)[name]
           if (line === undefined) break
           append(entry, { t, ...base, op: name, of: line }); done.push(line)
         }
-        return { [name === 'undo' ? 'undone' : 'redone']: done.length }
+        const after = seen(), went = [...before].filter(n => !after.has(n)), came = [...after].filter(n => !before.has(n))
+        return { [name === 'undo' ? 'undone' : 'redone']: done.length, ...(went.length ? { went } : {}), ...(came.length ? { came } : {}) }
       }
       if (name === 'clear') {
         if (command.clear !== true) throw new Error('clear: true')
