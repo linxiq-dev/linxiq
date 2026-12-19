@@ -16,6 +16,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { serverPort } from '../../../core/sdk/company-backup/files.js'
 import { createKeeping } from './backup.js'
+import { createChannels } from './channels.js'
 import { createEmployees } from './employees.js'
 import { createCompanyEvents } from './events.js'
 import { folderOperation } from './folders.js'
@@ -148,7 +149,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
       async revoke({ ids, devices }) {
         for (const id of ids ?? []) await request('DELETE', `/api/v1/device/enrollment-tokens/${encodeURIComponent(id)}${devices ? '?devices=1' : ''}`).catch(error => log(`收回令牌 ${id} 没成功：${error.message}`))
       } }
-    return { host: createHost({ employees: { ...employees, memberTry }, online, tokens, notify: reminders.notify, unnotify: reminders.unnotify, verify: async given => verifyApproval(given, given.signers.some(one => one.id === given.approval?.signer && one.kind === 'passkey') ? await origin() : undefined) }),
+    return { host: createHost({ employees: { ...employees, memberTry }, online, tokens, say: message => channels.say(company.id, message), notify: reminders.notify, unnotify: reminders.unnotify, verify: async given => verifyApproval(given, given.signers.some(one => one.id === given.approval?.signer && one.kind === 'passkey') ? await origin() : undefined) }),
       online: online.online, run: online.run, seen: online.seen, allowTakeOver: online.allowTakeOver, names: async () => Object.fromEntries((await all()).map(one => [one.id, one.name])), begin() { employees.start(); online.start() }, close: () => Promise.all([employees.close(), online.close()]) }
   }
 
@@ -178,7 +179,9 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   // --- The person: their signature, the window, notes -------------------------------------------------------------------------
 
   /** What happens on this computer and may begin work in one of them. */
-  const events = createCompanyEvents({ computer: name, plugins, services, log, send: where.event, tell: (id, event) => where.send(id, 'event', event), companies: async () => account() ? where.list() : [], find: where.get, nameOf: where.name })
+  const channels = createChannels({ home, link, computers, server: () => account()?.server, request: where.request, plugins,
+    remoteEvents: (device, company) => rpc(device, { op: 'events', company }, ASK_MS) })
+  const events = createCompanyEvents({ computer: name, device: async () => (await me()).identity, plugins, services, log, send: where.event, tell: (id, event) => where.send(id, 'event', event), companies: async () => account() ? where.list() : [], find: where.get, nameOf: where.name })
 
   let signer, signerOf
   const signing = () => {
@@ -226,6 +229,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   const about = async id => { await where.list({ fresh: true }); return where.get(id) }
   let led = false
   const homeCalls = {
+    groups: ({ company }, signal) => channels.groups(company, signal),
     companies: places, computers: async () => (await computers()).map(({ platform, ...one }) => ({ here: false, ...one, system: { darwin: 'macOS', win32: 'Windows', linux: 'Linux' }[platform] ?? platform })),
     candidates,
     // What the person calls each of their Agents is the account's (the 设备 page): read and changed with this computer's own sign-in.
@@ -332,7 +336,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     work.sync(count)
   }
 
-  const window = pages && createCompanyWindow({ pages, file: pagesFile, where, sign, home: homeCalls, log })
+  const window = pages && createCompanyWindow({ pages, file: pagesFile, where, sign, connected: channels.connected, home: homeCalls, log })
   async function show(to) {
     if (!window || !pages.available()) throw new Error('这台电脑上的灵栖没有带窗口程序（linxiq-pages）')
     led = false

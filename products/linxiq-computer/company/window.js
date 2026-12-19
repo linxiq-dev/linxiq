@@ -12,13 +12,17 @@ const HAN = /\p{Script=Han}/u, said = error => HAN.test(error.message ?? '') ? e
 
 /**
  * @param {{ pages: ReturnType<typeof import('./pages.js').createPages>, file: () => string, where: ReturnType<typeof import('./where.js').createWhere>,
- *   sign: (company: string, look: object) => Promise<object>, home: Record<string, (args: object, signal: AbortSignal) => Promise<any>>, log?: (line: string) => void }} options
+ *   connected?: Function, sign: (company: string, look: object) => Promise<object>, home: Record<string, (args: object, signal: AbortSignal) => Promise<any>>, log?: (line: string) => void }} options
  *   home: what the pages know of linxiq around a company (home.<name>)
  */
-export function createCompanyWindow({ pages, file, where, sign, home, log = () => {} }) {
+export function createCompanyWindow({ pages, file, where, sign, connected, home, log = () => {} }) {
   const running = new Map()
   const calls = {
-    request: ({ company, ...request }, signal) => where.request(company, request, signal),
+    async request({ company, ...request }, signal) {
+      const result = await where.request(company, request, signal)
+      if (request.action === 'channel.connect' && result?.channel && connected) return connected(company, request.params, result.channel)
+      return result
+    },
     watch: ({ company, ...request }, signal) => where.watch(company, request, signal),
     preview: ({ company, action, params }, signal) => where.preview(company, action, params, signal),
     takeOver: ({ company, member }, signal) => where.send(company, 'takeOver', { member }, signal),
