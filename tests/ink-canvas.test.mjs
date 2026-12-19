@@ -32,6 +32,7 @@ function program() {
     })
     child.stdin.on('finish', () => child.emit('exit', 0))
     made.runs.push(child)
+    made.say = say
     setImmediate(() => say({ ready: true }))
     return child
   }
@@ -40,10 +41,10 @@ function program() {
 const CLAUDE = { deviceId: 'claude', name: 'Claude Code' }, CODEX = { deviceId: 'codex', name: 'Codex' }
 function fixture(more = {}) {
   const made = program(), pages = createPages({ data: () => '/data', binary: () => 'linxiq-pages', spawn: made.spawn })
-  const canvas = createCanvas({ pages, folder: mkdtempSync(join(tmpdir(), 'canvas-')), doneMs: 1, lookMs: 1, reportMs: 1, picture: () => ({ mediaType: 'image/png', dataBase64: 'cG5n' }), ...more })
+  const canvas = createCanvas({ pages, folder: more.folder ?? mkdtempSync(join(tmpdir(), 'canvas-')), doneMs: 1, lookMs: 1, reportMs: 1, picture: () => ({ mediaType: 'image/png', dataBase64: 'cG5n' }), ...more })
   const draw = async (args, caller = CLAUDE) => { const answer = await canvas.call(args, { caller, op: { key: `${caller.deviceId}:1`, deviceId: caller.deviceId } }); return { ...JSON.parse(answer.text), images: answer.images?.length ?? 0 } }
   const board = id => [...made.open.values()].find(line => line.kind === 'ink' && line.id.endsWith(`:${id}`))
-  return { made, canvas, draw, board }
+  return { made, canvas, draw, board, up: () => [...made.open.values()].filter(line => line.kind === 'ink').map(line => line.id.split(':').at(-1)) }
 }
 
 test('an Agent draws on a board over the whole display, in its pixels, and sees it once drawn', async () => {
@@ -109,4 +110,53 @@ test('four boards of an Agent on the screen at most; the least used goes off and
   assert.equal(seconds({ points: [[0, 0], [9000, 0]] }), 1.2)
   assert.equal(seconds({ points: [[0, 0], [1, 0]] }, 2), 0.06)
   assert.match(LINK_CANVAS.inputSchema.properties.ink.description, /highlighter/)
+})
+
+test('Esc and 全部收起 take boards off the screen and keep them; the Agent is told why, and drawing again brings one back', async () => {
+  const { canvas, draw, up } = fixture()
+  await draw({ id: 'a', ink: [{ points: [[0, 0], [9, 9]] }], speed: 0 })
+  await draw({ id: 'b', ink: [{ points: [[1, 1], [8, 8]] }], speed: 0 })
+  assert.deepEqual([canvas.count(), canvas.drawn()], [2, 2])
+  assert.equal(canvas.clear(), 2, 'Esc counts them')
+  await turn()
+  assert.deepEqual(up(), [])
+  const after = await draw({ id: 'a' })
+  assert.deepEqual([after.shown, after.count, after.why], [false, 1, 'the person pressed Esc: the board is off the screen, all on it is kept; drawing on it again or { id, show: true } brings it back'])
+  const listed = await draw({})
+  assert.deepEqual(listed.boards.map(one => [one.id, one.shown]).sort(), [['a', false], ['b', false]])
+  assert.deepEqual(listed.went.map(one => [one.id, one.kind]).sort(), [['a', 'ink'], ['b', 'ink']])
+  assert.deepEqual(canvas.recent().map(one => one.name).sort(), ['Claude Code：白板 a', 'Claude Code：白板 b'])
+  const again = await draw({ id: 'a', ink: [{ line: [0, 0, 20, 20] }], speed: 0 })
+  assert.deepEqual([again.shown, again.count], [true, 2])
+  assert.deepEqual(up(), ['a'])
+  assert.equal((await draw({})).went.map(one => one.id).join(), 'b', 'back on the screen: not among what went')
+  assert.equal(canvas.restore({ owner: 'claude', id: 'b' }), true, 'from 最近 in the tray')
+  await turn()
+  assert.deepEqual(up().sort(), ['a', 'b'])
+  assert.equal(canvas.closeAll().closed, 2)
+  await turn()
+  assert.deepEqual([up(), (await draw({ id: 'b' })).why], [[], 'the person took everything down (全部收起 in linxiq): the board is kept; drawing on it again or { id, show: true } brings it back'])
+  assert.equal((await draw({ id: 'b', show: true })).shown, true, '{ id, show: true }')
+  assert.deepEqual(up(), ['b'])
+})
+
+test('a board whose window closed is kept and can be put over another; boards on the screen come back after linxiq starts again', async () => {
+  const shots = new Map([['claude:1', { bounds: { x: 100, y: 50, width: 800, height: 600 }, scale: 2 }]])
+  const folder = mkdtempSync(join(tmpdir(), 'canvas-')), first = fixture({ folder, shot: op => shots.get(op?.key) })
+  await first.draw({ id: 'fig', near: 'Figma', ink: [{ points: [[0, 0], [30, 30]] }], speed: 0 })
+  await first.draw({ id: 'whole', ink: [{ points: [[0, 0], [30, 30]] }], speed: 0 })
+  assert.equal(first.board('fig').unit, 2, 'as large as its pixels make it, not as its window')
+  first.made.say({ closed: true, id: first.board('fig').id, by: 'gone' }); first.made.open.delete(first.board('fig').id)
+  await turn()
+  const lost = await first.draw({ id: 'fig' })
+  assert.deepEqual([lost.shown, lost.why], [false, 'the window it lay on was closed: the board is kept; { id, near, show: true } puts it over another window'])
+  // linxiq starts again: the board over the whole display comes back; the one whose window is gone stays off the screen.
+  first.canvas.close()
+  const second = fixture({ folder, shot: op => shots.get(op?.key) })
+  second.canvas.ready()
+  await turn(); await turn()
+  assert.deepEqual(second.up(), ['whole'])
+  const brought = await second.draw({ id: 'fig', near: 'Figma', show: true })
+  assert.deepEqual([brought.shown, brought.on, brought.count], [true, 'Figma', 1])
+  assert.deepEqual(second.up().sort(), ['fig', 'whole'])
 })

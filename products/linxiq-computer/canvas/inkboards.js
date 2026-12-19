@@ -69,14 +69,17 @@ export function createInkBoards({ folder, clock = Date.now, log = () => {} } = {
   }
 
   const boards = {
-    /** The board, made now if there is none: on is where it lies ({ window } | { screen }), size its pixels, scale its pixels a point. */
-    open(owner, id, { who, on, size, scale = 1 } = {}) {
+    /**
+     * The board, made now if there is none: on is where it lies ({ window, pid, app, title } | { screen }), size its pixels,
+     * scale its pixels a point (how wide a pen is), unit its pixels a unit of the system's (how large it is on the screen).
+     */
+    open(owner, id, { who, on, size, scale = 1, unit } = {}) {
       if (typeof id !== 'string' || !ID.test(id)) throw new Error('id: letters, digits, spaces, . _ -, up to 64')
       const had = entryOf(owner, id)
       if (had) return had.board
       if (!Array.isArray(size) || size.length !== 2 || !size.every(n => Number.isFinite(n) && n > 0 && n < 100_000)) throw new Error('ink: the board needs its size')
       sweep(owner)
-      const now = clock(), board = { id, owner, who, on, size: size.map(Math.round), scale, created: now, used: now, ...(folder ? { dir: dirOf(folder, owner, id) } : {}) }
+      const now = clock(), board = { id, owner, who, on, size: size.map(Math.round), scale, ...(unit ? { unit } : {}), created: now, used: now, ...(folder ? { dir: dirOf(folder, owner, id) } : {}) }
       known.set(keyOf(owner, id), { board, log: [] })
       write(board)
       return board
@@ -88,6 +91,8 @@ export function createInkBoards({ folder, clock = Date.now, log = () => {} } = {
     items(owner, id) { const entry = entryOf(owner, id); return entry ? stateOf(entry).items : [] },
     log(owner, id) { return entryOf(owner, id)?.log ?? [] },
     list(owner) { return stored().filter(board => board.owner === owner).map(({ dir, ...board }) => board).sort((a, b) => b.used - a.used) },
+    /** Every Agent's boards, as they were left. */
+    all() { return stored().map(({ dir, ...board }) => board) },
     /**
      * Strokes and words by someone: their numbers, and those that were there already (the same look among the last 500 of
      * theirs) or lie outside the board. With n an item takes the place of one of theirs.

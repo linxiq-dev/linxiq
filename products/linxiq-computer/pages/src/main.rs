@@ -7,6 +7,7 @@
 //!   card      a card beside the window the person looks at: words, a table, a chart, with up to three buttons or one line
 //!             of input; stays until it is closed; shown without taking the focus
 //!   marks     the pen: rings, branches with words, lights and covers at places of the screen; the mouse goes through;
+//!             marks and boards are drawn in one window over their display (its sheet, pages/src/ink.html), a group each;
 //!             they follow the window they are in, and step aside while it is covered or gone from the screen
 //!   ink       a board of strokes and words over a window (going with it) or a whole display, kept until it is taken
 //!             away (canvas/ink.js draws them, the same in linxiq and here); the mouse goes through
@@ -25,9 +26,10 @@
 //!           { open: true, id, kind: "marks", color, marks: [{ shape, at: rect, to?: rect, label?, text?, n?, ground?, ink?, lost? }], window?, ms?, watch?: rect }
 //!                                 window: the one they are in; an error when none of them is seen there now; lost: keeps its turn, is not
 //!                                 drawn; watch: say { hit: true } once the person has clicked there
-//!           { open: true, id, kind: "ink", color, size: [w, h], scale, items: [..], fresh?: [n, ..], speed?, window? | screen? }
+//!           { open: true, id, kind: "ink", color, size: [w, h], scale, unit?, items: [..], fresh?: [n, ..], speed?, window? | screen? }
 //!                                 size: the board's pixels; items: what is on it (canvas/ink.js), fresh: those that grow in turn;
-//!                                 window: the one it lies on, else the whole display `screen` (1 the primary)
+//!                                 window: the one it lies on, else the whole display `screen` (1 the primary); unit: its
+//!                                 pixels a unit of the system's, so large it is from the window's upper left (else its window)
 //!           { open: true, id, kind: "free", from, agent?, color, html, size?: [w, h] | "screen" | "all", at?: rect | spot?: [0..1, 0..1] | beside?: rect | near?,
 //!             window?, files?: { name: path }, data?, state?, ms?, pin? }     ms: how long it may move by itself (0: no end)
 //!           { open: true, id, kind: "discussion", name, color, messages: [{ n, at, who, name, text, picture?, about?, did? }], listening, files?, about?, focus?,
@@ -38,7 +40,8 @@
 //!           { files: { name: path }, id }      more files its page can ask for
 //!           { sure: true, id }                marks asked about (touched) are still where they were
 //!           { close: true, id }
-//!           { picture: <file>, id }           what the window shows, as a PNG → { picture: true | false, id, file }
+//!           { picture: <file>, id }           what the window shows, as a PNG → { picture: true | false, id, file, crop? }
+//!                                             marks and boards: their sheet's picture, crop [x, y, w, h] their part of it in shares
 //!           { hide: true | false }            marks and drawings out of the picture, for a screenshot of linxiq → { hidden }
 //!           { deaf: true | false }            nothing here takes mouse or keys, while an Agent's real input is under way → { deaf }
 //!           { find: true, id, near }          which window that is → { found, id, window, pid, app, rect }
@@ -80,7 +83,7 @@ fn main() { app::main() }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Win { pub id: i64, pub pid: i64, pub app: String, pub title: String, pub rect: place::Rect }
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Kind { Company, Card, Marks, Ink, Free, Discussion }
+pub enum Kind { Company, Card, Marks, Ink, Free, Discussion, Sheet }
 /// Whether a window is on the screen, only off it now (minimized, another desktop), or closed for good.
 #[derive(Debug, Clone, PartialEq)]
 pub enum There { Here(Win), Away, Gone }

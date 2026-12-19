@@ -18,9 +18,10 @@
  *   owns(pid), canvas(windowId)   which programs and windows are these (own-ui.js); aside in a company window's spec: it may stay
  *                  open beside an Agent's work and steps aside by itself (the terminal: terminal/window.js deaf)
  */
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import pngjs from 'pngjs'
 import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 import { eachLine } from '../lines.js'
 
@@ -50,6 +51,18 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
  * @param {{ data: () => string, openUrl?: (url: string) => void, log?: (line: string) => void,
  *   binary?: () => string | undefined, spawn?: typeof desktopSpawn }} options  data: a folder of the person's own
  */
+/** Of a PNG file, the part [x, y, w, h] (shares of its width and height), written over it. */
+export function cropped(file, [x, y, w, h]) {
+  const { PNG } = pngjs, whole = PNG.sync.read(readFileSync(file))
+  const left = Math.max(0, Math.round(x * whole.width)), top = Math.max(0, Math.round(y * whole.height))
+  const width = Math.min(whole.width - left, Math.round(w * whole.width)), height = Math.min(whole.height - top, Math.round(h * whole.height))
+  if (width < 1 || height < 1) throw new Error('crop: outside the picture')
+  if (left === 0 && top === 0 && width === whole.width && height === whole.height) return
+  const part = new PNG({ width, height })
+  PNG.bitblt(whole, part, left, top, width, height, 0, 0)
+  writeFileSync(file, PNG.sync.write(part))
+}
+
 export function createPages({ data, openUrl = () => {}, log = () => {}, binary = pagesBinary, spawn = desktopSpawn }) {
   /** id → { line, heard, closed, touched, erred, ready?: { rect, window }, waiting: Set } */
   const windows = new Map()
@@ -219,12 +232,15 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
         searches.set(file, answer => { clearTimeout(timer); resolve(answer) })
         write(child, { picture: file, id })
       }).finally(() => searches.delete(file))
-      return line?.picture ? file : undefined
+      if (!line?.picture) return undefined
+      // Marks and boards are drawn in one window over their display: their part of its picture.
+      if (Array.isArray(line.crop)) try { cropped(file, line.crop) } catch (error) { log(`pages: ${error.message}`) }
+      return file
     },
     async displays() { const line = await ask({ displays: true }); return Array.isArray(line?.displays) ? line.displays : [] },
     async idle() { const line = await ask({ idle: true }); return line && { idle: line.idle, locked: line.locked === true } },
     isOpen: id => windows.has(id),
-    unseen: run => stepAside('hide', entry => ['marks', 'free'].includes(entry.line.kind), run),
+    unseen: run => stepAside('hide', entry => ['marks', 'ink', 'free'].includes(entry.line.kind), run),
     deaf: run => stepAside('deaf', entry => ['card', 'free', 'discussion'].includes(entry.line.kind), run),
     owns: pid => Boolean(child?.pid) && child.pid === pid,
     canvas: id => [...windows.values()].some(entry => (entry.line.kind !== 'company' || entry.line.aside === true) && entry.ready?.window === id),

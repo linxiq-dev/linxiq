@@ -42,7 +42,7 @@ impl Layer {
             .build(target).map_err(|e| e.to_string())?;
         let view = builder.with_transparent(true).with_focused(false).build(&window).map_err(|e| e.to_string())?;
         let layer = Layer { view, window };
-        if matches!(kind, Kind::Marks | Kind::Ink | Kind::Free) { layer.deaf(true) }
+        if matches!(kind, Kind::Marks | Kind::Ink | Kind::Sheet | Kind::Free) { layer.deaf(true) }
         Ok(layer)
     }
     fn hwnd(&self) -> HWND { self.window.hwnd() as HWND }

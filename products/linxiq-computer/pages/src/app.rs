@@ -15,7 +15,7 @@ use wry::{http::{Request, Response}, WebContext, WebView, WebViewBuilder};
 
 const LOOK_CSS: &str = include_str!("look.css");
 const CARD_PAGE: &str = include_str!("card.html");
-const MARKS_PAGE: &str = include_str!("marks.html");
+/// The page over a whole display that every mark and board on it is drawn in, a group each.
 const INK_PAGE: &str = include_str!("ink.html");
 /// canvas/ink.js as one script (canvas/ink-page.mjs makes it).
 const INK_SCRIPT: &str = include_str!("ink.js");
@@ -70,10 +70,12 @@ pub enum Happened {
 }
 type Files = Arc<Mutex<HashMap<String, PathBuf>>>;
 
-enum Shown { Company(WebView, Window), Layer(system::Layer) }
+/// Marks and boards are a group in the sheet of their display (In: its id), which has the window.
+enum Shown { Company(WebView, Window), Layer(system::Layer), In(String) }
 impl Shown {
-    fn view(&self) -> &WebView { match self { Shown::Company(view, _) => view, Shown::Layer(layer) => layer.view() } }
-    fn layer(&self) -> Option<&system::Layer> { match self { Shown::Layer(layer) => Some(layer), Shown::Company(..) => None } }
+    fn view(&self) -> Option<&WebView> { match self { Shown::Company(view, _) => Some(view), Shown::Layer(layer) => Some(layer.view()), Shown::In(_) => None } }
+    fn layer(&self) -> Option<&system::Layer> { match self { Shown::Layer(layer) => Some(layer), _ => None } }
+    fn sheet(&self) -> Option<&str> { match self { Shown::In(sheet) => Some(sheet), _ => None } }
 }
 /// The window marks or a drawing belong to, as it was when last seen.
 struct Anchor { window: i64, rect: Rect, places: Vec<(f64, f64)>, seen: Vec<bool>, stirred: bool, scrolled: bool, asked: Option<Instant>, left: Option<Instant> }
@@ -136,6 +138,8 @@ struct Page {
     words: Vec<Rect>,
     /// Off the screen for now: its window is not there, or a password is being typed.
     away: bool,
+    /// A group: where it is, in the system's units; a sheet: its display.
+    area: Rect,
 }
 
 fn emit(value: Value) {
@@ -146,7 +150,7 @@ fn emit(value: Value) {
 fn problem(id: &str, text: impl std::fmt::Display) { emit(json!({ "error": true, "id": id, "text": text.to_string() })) }
 /// The page's own function for what is sent to it.
 fn heard_by(kind: Kind) -> &'static str { if kind == Kind::Company { "window.linxiq.receive" } else { "hear" } }
-fn call(view: &WebView, function: &str, value: &Value) { let _ = view.evaluate_script(&format!("{function}({value})")); }
+fn call(view: Option<&WebView>, function: &str, value: &Value) { if let Some(view) = view { let _ = view.evaluate_script(&format!("{function}({value})")); } }
 
 struct App {
     pages: HashMap<String, Page>,
@@ -199,7 +203,7 @@ pub fn main() {
                 page.lost += 1;
                 page.beat.rest(Instant::now() + BUILD);
                 // What ends its own page each time goes.
-                if page.lost > LOST { app.close(target, &id, "stuck") } else if page.html.is_empty() { let _ = page.shown.view().reload(); } else { let _ = page.shown.view().load_html(&page.html); }
+                if page.lost > LOST { app.close(target, &id, "stuck") } else if let Some(view) = page.shown.view() { let _ = if page.html.is_empty() { view.reload() } else { view.load_html(&page.html) }; }
             },
             Event::UserEvent(Happened::Walled(id, done)) => match done {
                 Ok(()) => { if let Some(page) = app.pages.get_mut(&id) { page.walled = true } app.begin(&id) }
@@ -243,7 +247,7 @@ impl App {
         let id = line["id"].as_str().unwrap_or("").to_string();
         if line["hide"].is_boolean() {
             self.hidden = line["hide"] == true;
-            for page in self.pages.values() { if let (Kind::Marks | Kind::Ink | Kind::Free, Some(layer)) = (page.kind, page.shown.layer()) { layer.hide(self.hidden) } }
+            for page in self.pages.values() { if let (Kind::Sheet | Kind::Free, Some(layer)) = (page.kind, page.shown.layer()) { layer.hide(self.hidden) } }
             return emit(json!({ "hidden": self.hidden }));
         }
         if line["deaf"].is_boolean() {
@@ -256,30 +260,30 @@ impl App {
                 // A drawing takes the mouse again when the pointer is found in it.
                 if let Some(free) = &mut page.free { free.inside = false }
                 let quiet = self.deaf || page.kind == Kind::Free;
-                if let Shown::Layer(layer) = &page.shown { layer.deaf(quiet); call(layer.view(), "deaf", &json!(self.deaf)) }
+                if let Shown::Layer(layer) = &page.shown { layer.deaf(quiet); call(Some(layer.view()), "deaf", &json!(self.deaf)) }
             }
             return emit(json!({ "deaf": self.deaf }));
         }
         if id.is_empty() { return emit(json!({ "error": true, "text": "id is missing" })) }
         if let Some(file) = line["picture"].as_str() {
-            let Some(layer) = self.pages.get(&id).and_then(|p| p.shown.layer()) else { return emit(json!({ "picture": false, "id": id, "file": file })) };
+            let Some(layer) = self.layer_of(&id) else { return emit(json!({ "picture": false, "id": id, "file": file })) };
             return layer.picture(&self.proxy, &id, Path::new(file), For::Asked);
         }
         // Development builds only: what a hand would do in the page, and what stands there.
         #[cfg(debug_assertions)]
-        if let (Some(code), Some(page)) = (line["script"].as_str(), self.pages.get(&id)) {
-            let _ = page.shown.view().evaluate_script_with_callback(code, move |said| emit(json!({ "script": serde_json::from_str::<Value>(&said).unwrap_or(Value::Null), "id": id })));
+        if let (Some(code), Some(view)) = (line["script"].as_str(), self.layer_of(&id).map(|l| l.view()).or_else(|| self.pages.get(&id).and_then(|p| p.shown.view()))) {
+            let _ = view.evaluate_script_with_callback(code, move |said| emit(json!({ "script": serde_json::from_str::<Value>(&said).unwrap_or(Value::Null), "id": id })));
             return;
         }
         #[cfg(all(debug_assertions, target_os = "macos"))]
-        if let (Some(at), Some(layer)) = (line["press"].as_array(), self.pages.get(&id).and_then(|p| p.shown.layer())) {
+        if let (Some(at), Some(layer)) = (line["press"].as_array(), self.layer_of(&id)) {
             layer.press(at[0].as_f64().unwrap_or(0.0), at[1].as_f64().unwrap_or(0.0));
             return emit(json!({ "pressed": true, "id": id, "alpha": layer.state().0, "key": layer.state().1, "active": layer.state().2, "process": self.pages[&id].process, "rect": wire::written(&layer.rect()), "there": layer.state().3 }));
         }
         if line["find"] == true {
             let windows = system::windows();
             let found = wire::named(&line["near"], &windows);
-            return emit(json!({ "found": found.is_some(), "id": id, "window": found.map(|w| w.id), "pid": found.map(|w| w.pid), "app": found.map(|w| &w.app), "rect": found.map(|w| wire::written(&w.rect)) }));
+            return emit(json!({ "found": found.is_some(), "id": id, "window": found.map(|w| w.id), "pid": found.map(|w| w.pid), "app": found.map(|w| &w.app), "title": found.map(|w| &w.title), "rect": found.map(|w| wire::written(&w.rect)) }));
         }
         if line["displays"] == true {
             // In pixels as a screenshot of the whole display has them: on a Mac its points times its scale.
@@ -308,10 +312,8 @@ impl App {
             let Some(page) = self.pages.get(&id) else { return };
             if let Ok(mut files) = page.files.lock() { files.extend(more.iter().filter_map(|(name, path)| Some((name.clone(), PathBuf::from(path.as_str()?))))) }
         } else if line["sure"] == true {
-            if let Some(page) = self.pages.get_mut(&id) {
-                if let Some(anchor) = &mut page.anchor { anchor.asked = None }
-                if page.kind == Kind::Marks { call(page.shown.view(), "unsure", &json!(false)) }
-            }
+            let marks = self.pages.get_mut(&id).is_some_and(|page| { if let Some(anchor) = &mut page.anchor { anchor.asked = None } page.kind == Kind::Marks });
+            if marks { self.tell(&id, "unsure", json!(false)) }
         } else if line["close"] == true { self.close(target, &id, "host") }
         else { problem(&id, "unknown line") }
     }
@@ -382,6 +384,7 @@ impl App {
             Kind::Marks => self.open_marks(target, id, line),
             Kind::Ink => self.open_ink(target, id, line),
             Kind::Free => self.open_free(target, id, line),
+            Kind::Sheet => Err("unknown kind".into()),
         }
     }
 
@@ -411,23 +414,13 @@ impl App {
         }) }).collect();
         let until = line["ms"].as_u64().filter(|ms| *ms > 0).map(|ms| Instant::now() + Duration::from_millis(ms));
         let data = json!({ "marks": marks, "color": line["color"], "fresh": !self.pages.contains_key(id) });
-        if let Some(page) = self.pages.get_mut(id) {
-            page.data = data; page.until = until; page.anchor = anchor;
-            page.words = words;
-            watching(page, line);
-            if let Some(layer) = page.shown.layer() { layer.set_rect(&drawing.window) }
-            if page.up { call(page.shown.view(), "show", &page.data); self.dim(id) }
-            return Ok(());
-        }
-        let (html, key, files) = self.prepared(MARKS_PAGE, line);
-        let layer = system::Layer::new(target, Kind::Marks, "灵栖画笔", (drawing.window.w / drawing.scale, drawing.window.h / drawing.scale), false, WebViewBuilder::new_with_web_context(&mut self.context).small(&html, id, &files, &self.proxy))?;
-        system::mind(&layer, &self.proxy, id);
-        layer.set_rect(&drawing.window);
-        let mut made = page(Kind::Marks, Shown::Layer(layer), &data, (html, key), files);
-        (made.until, made.anchor) = (until, anchor);
-        made.words = words;
-        watching(&mut made, line);
-        self.pages.insert(id.into(), made);
+        let sheet = self.sheet(target, display_of(&drawing.window))?;
+        let old = self.pages.get(id).and_then(|p| p.shown.sheet()).map(str::to_string);
+        let page = self.pages.entry(id.into()).or_insert_with(|| page(Kind::Marks, Shown::In(sheet.clone()), &data, Default::default(), Files::default()));
+        (page.data, page.until, page.anchor, page.words, page.area, page.shown) = (data, until, anchor, words, drawing.window, Shown::In(sheet.clone()));
+        watching(page, line);
+        if let Some(old) = old.filter(|old| *old != sheet) { self.leave(target, id, &old) }
+        self.put(id);
         Ok(())
     }
 
@@ -444,22 +437,88 @@ impl App {
                 (displays.get(n - 1).or(displays.first()).map(|s| s.area).ok_or("there is no display")?, None)
             }
         };
-        if let Some(page) = self.pages.get_mut(id) {
-            let moved = page.anchor.as_ref().map(|a| a.window) != anchor.as_ref().map(|a| a.window) || (anchor.is_none() && page.data["screen"] != line["screen"]);
-            page.data = line.clone();
-            if moved { page.anchor = anchor; if let Some(layer) = page.shown.layer() { layer.set_rect(&rect) } }
-            if page.up { call(page.shown.view(), "show", &App::told(page)) }
-            return Ok(());
-        }
-        let scale = system::displays().iter().find(|s| s.area.holds(rect.center())).map_or(1.0, |s| s.scale);
-        let (html, key, files) = self.prepared(INK_PAGE, line);
-        let layer = system::Layer::new(target, Kind::Ink, "灵栖白板", (rect.w / scale, rect.h / scale), false, WebViewBuilder::new_with_web_context(&mut self.context).small(&html, id, &files, &self.proxy))?;
-        system::mind(&layer, &self.proxy, id);
-        layer.set_rect(&rect);
-        let mut made = page(Kind::Ink, Shown::Layer(layer), line, (html, key), files);
-        (made.anchor, made.placed) = (anchor, true);
-        self.pages.insert(id.into(), made);
+        // As large as its pixels make it (unit: its pixels a unit of the system's), from the window's upper left: a board
+        // does not grow with its window. Over a display it is made smaller to fit a smaller one.
+        let rect = match (line["unit"].as_f64().filter(|u| *u > 0.0), pair_of(&line["size"])) {
+            (Some(unit), Some((w, h))) if w > 0.0 && h > 0.0 => {
+                let (w, h) = (w / unit, h / unit);
+                let fit = if anchor.is_none() { (rect.w / w).min(rect.h / h).min(1.0) } else { 1.0 };
+                Rect::new(rect.x, rect.y, w * fit, h * fit)
+            }
+            _ => rect,
+        };
+        // It stays where it lies unless it is told to lie elsewhere: a window made larger does not make its board larger.
+        let moved = self.pages.get(id).is_none_or(|page| page.anchor.as_ref().map(|a| a.window) != anchor.as_ref().map(|a| a.window) || (anchor.is_none() && page.data["screen"] != line["screen"]));
+        let old = self.pages.get(id).and_then(|p| p.shown.sheet()).map(str::to_string);
+        let sheet = match (&old, moved) { (Some(old), false) => old.clone(), _ => self.sheet(target, match line["window"].as_i64() { Some(_) => display_of(&rect), None => line["screen"].as_u64().unwrap_or(1).max(1) as usize })? };
+        let page = self.pages.entry(id.into()).or_insert_with(|| page(Kind::Ink, Shown::In(sheet.clone()), line, Default::default(), Files::default()));
+        page.data = line.clone();
+        if moved { (page.anchor, page.area, page.shown) = (anchor, rect, Shown::In(sheet.clone())) }
+        if let Some(old) = old.filter(|old| *old != sheet) { self.leave(target, id, &old) }
+        self.put(id);
         Ok(())
+    }
+
+    /// The sheet over display `n` (from 1): one window that every mark and board on it is drawn in, made when there is none.
+    fn sheet(&mut self, target: &Target, n: usize) -> Result<String, String> {
+        let displays = system::displays();
+        let screen = displays.get(n.max(1) - 1).or(displays.first()).copied().ok_or("there is no display")?;
+        let id = format!("\u{1}sheet {n}");
+        if let Some(sheet) = self.pages.get_mut(&id) {
+            // The display has another size now: the sheet takes it, and its groups stay where they are on the screen.
+            if sheet.area != screen.area {
+                (sheet.area, sheet.data["k"]) = (screen.area, json!(screen.scale));
+                if let Some(layer) = sheet.shown.layer() { layer.set_rect(&screen.area) }
+                for member in self.members(&id) { self.put(&member) }
+            }
+            return Ok(id);
+        }
+        let (html, key, files) = self.prepared(INK_PAGE, &json!({}));
+        let layer = system::Layer::new(target, Kind::Sheet, "灵栖画笔", (screen.area.w / screen.scale, screen.area.h / screen.scale), false, WebViewBuilder::new_with_web_context(&mut self.context).small(&html, &id, &files, &self.proxy))?;
+        system::mind(&layer, &self.proxy, &id);
+        layer.set_rect(&screen.area);
+        if self.secret { layer.off(true) }
+        let mut made = page(Kind::Sheet, Shown::Layer(layer), &json!({ "k": screen.scale }), (html, key), files);
+        (made.area, made.placed, made.away) = (screen.area, true, self.secret);
+        self.pages.insert(id.clone(), made);
+        Ok(id)
+    }
+    /// The groups in a sheet.
+    fn members(&self, sheet: &str) -> Vec<String> { self.pages.iter().filter(|(_, p)| p.shown.sheet() == Some(sheet)).map(|(id, _)| id.clone()).collect() }
+    /// A group into its sheet with all it shows: what is new in it is new once.
+    fn put(&mut self, id: &str) {
+        let Some(page) = self.pages.get(id) else { return };
+        let Some(sheet) = page.shown.sheet() else { return };
+        let mut group = if page.kind == Kind::Ink { App::told(page) } else { page.data.clone() };
+        group["kind"] = json!(if page.kind == Kind::Ink { "ink" } else { "marks" });
+        (group["rect"], group["away"]) = (self.local(sheet, &page.area), json!(page.away));
+        if let (Kind::Marks, Some(anchor)) = (page.kind, &page.anchor) { group["seen"] = json!(anchor.seen) }
+        let Some(view) = self.pages.get(sheet).filter(|s| s.up).and_then(|s| s.shown.view()) else { return };
+        call(Some(view), "at", &json!([id, "put", group]));
+        if let Some(page) = self.pages.get_mut(id) { page.data["fresh"] = if page.kind == Kind::Marks { json!(false) } else { json!([]) } }
+    }
+    /// Something for a group: move (to where it is now), away, seen, unsure, drop.
+    fn tell(&self, id: &str, verb: &str, value: Value) {
+        let Some(page) = self.pages.get(id) else { return };
+        let Some(sheet) = page.shown.sheet() else { return };
+        let value = if verb == "move" { self.local(sheet, &page.area) } else { value };
+        if let Some(view) = self.pages.get(sheet).filter(|s| s.up).and_then(|s| s.shown.view()) { call(Some(view), "at", &json!([id, verb, value])) }
+    }
+    /// A rectangle of the system's as its sheet's page has it.
+    fn local(&self, sheet: &str, r: &Rect) -> Value {
+        let Some(s) = self.pages.get(sheet) else { return json!([0, 0, 0, 0]) };
+        let k = s.data["k"].as_f64().filter(|k| *k > 0.0).unwrap_or(1.0);
+        json!([(r.x - s.area.x) / k, (r.y - s.area.y) / k, r.w / k, r.h / k])
+    }
+    /// A group is no longer in `sheet`; a sheet without groups goes.
+    fn leave(&mut self, target: &Target, id: &str, sheet: &str) {
+        call(self.pages.get(sheet).and_then(|s| s.shown.view()), "at", &json!([id, "drop"]));
+        if self.members(sheet).is_empty() { self.close(target, sheet, "empty") }
+    }
+    /// The window a page is drawn in: its own, or its sheet's.
+    fn layer_of(&self, id: &str) -> Option<&system::Layer> {
+        let page = self.pages.get(id)?;
+        page.shown.layer().or_else(|| self.pages.get(page.shown.sheet()?)?.shown.layer())
     }
 
     fn open_free(&mut self, target: &Target, id: &str, line: &Value) -> Result<(), String> {
@@ -563,6 +622,7 @@ impl App {
         if message[if page.kind == Kind::Company { "ready" } else { "up" }] == true {
             page.up = true;
             if page.kind == Kind::Free { return self.begin(id) }
+            if page.kind == Kind::Sheet { for member in self.members(id) { self.put(&member) } return }
             let view = page.shown.view();
             if page.kind != Kind::Company { call(view, "show", &App::told(page)) }
             for said in page.waiting.drain(..) { call(view, heard_by(page.kind), &said) }
@@ -572,15 +632,11 @@ impl App {
         }
         match page.kind {
             Kind::Company => emit(json!({ "from": true, "id": id, "message": message })),
-            Kind::Ink => if message["drawn"] == true {
-                if let Some(layer) = page.shown.layer() { if self.hidden { layer.hide(true) } layer.show() }
-                emit(self.up(id));
+            Kind::Sheet => if let Some(group) = message["drawn"].as_str() {
+                if let Some(layer) = page.shown.layer() { if self.hidden { layer.hide(true) } if !page.away { layer.show() } }
+                if self.pages.get(group).is_some_and(|p| p.shown.sheet() == Some(id)) { emit(self.up(group)) }
             },
-            Kind::Marks => if message["drawn"] == true {
-                if let Some(layer) = page.shown.layer() { if self.hidden { layer.hide(true) } layer.show() }
-                self.dim(id);
-                emit(self.up(id));
-            },
+            Kind::Marks | Kind::Ink => {}
             Kind::Card => if let Some(h) = message["h"].as_f64() {
                 page.height = h.clamp(40.0, 2000.0);
                 self.place(id);
@@ -671,6 +727,7 @@ impl App {
         match &page.shown {
             Shown::Company(_, window) => json!({ "ready": true, "id": id, "window": system::company_number(window), "rect": wire::written(&system::company_rect(window)) }),
             Shown::Layer(layer) => json!({ "ready": true, "id": id, "window": layer.number(), "rect": wire::written(&layer.rect()) }),
+            Shown::In(sheet) => json!({ "ready": true, "id": id, "window": self.pages.get(sheet).and_then(|s| s.shown.layer()).map(|l| l.number()), "rect": wire::written(&page.area) }),
         }
     }
 
@@ -782,11 +839,14 @@ impl App {
 
     fn close(&mut self, target: &Target, id: &str, by: &str) {
         if self.pages.get(id).is_some_and(|p| p.kind == Kind::Company) { self.remember() }
+        // A sheet that goes takes its groups with it; it is linxiq-pages' own, and goes unsaid.
+        if self.pages.get(id).is_some_and(|p| p.kind == Kind::Sheet) { for member in self.members(id) { self.close(target, &member, by) } }
         let Some(page) = self.pages.remove(id) else { return };
-        let kind = page.kind;
+        let (kind, sheet) = (page.kind, page.shown.sheet().map(str::to_string));
         self.gone(page);
+        if let Some(sheet) = sheet { self.leave(target, id, &sheet) }
         if kind == Kind::Company && !self.pages.values().any(|p| p.kind == Kind::Company) { system::in_dock(target, false) }
-        emit(json!({ "closed": true, "id": id, "by": by }));
+        if kind != Kind::Sheet { emit(json!({ "closed": true, "id": id, "by": by })) }
     }
     fn clear(&mut self) { while let Some(id) = self.pages.keys().next().cloned() { if let Some(page) = self.pages.remove(&id) { self.gone(page) } } }
     /// The window goes. What an Agent drew may still run when its window is closed (a page that never ends does, on both
@@ -795,12 +855,6 @@ impl App {
         let process = page.process.filter(|process| self.pages.values().all(|other| other.process != Some(*process)));
         drop(page);
         if let Some(process) = process { system::end(process) }
-    }
-
-    /// Which marks are seen where they are, told to their page.
-    fn dim(&mut self, id: &str) {
-        let Some(page) = self.pages.get(id) else { return };
-        if let Some(anchor) = &page.anchor { if anchor.seen.contains(&false) { call(page.shown.view(), "seen", &json!(anchor.seen)) } }
     }
 
     /// Looks after what is on the screen; → when to look again.
@@ -836,7 +890,7 @@ impl App {
         if now == self.secret { return }
         self.secret = now;
         for page in self.pages.values_mut() {
-            if !matches!(page.kind, Kind::Card | Kind::Ink | Kind::Free | Kind::Discussion) || !page.placed { continue }
+            if !matches!(page.kind, Kind::Card | Kind::Sheet | Kind::Free | Kind::Discussion) || !page.placed { continue }
             let there = page.anchor.as_ref().is_none_or(|a| a.window == 0 || matches!(system::window(a.window), There::Here(_)));
             let off = now || !there;
             if off != page.away { page.away = off; if let Shown::Layer(layer) = &page.shown { layer.off(off) } }
@@ -848,8 +902,14 @@ impl App {
         let windows = if whole { system::windows() } else { Vec::new() };
         let stirred = if whole { system::stirred() } else { f64::INFINITY };
         let mut ended = Vec::new();
+        // What their sheets are told once all have been looked at; groups that moved.
+        let mut told: Vec<(String, &str, Value)> = Vec::new();
+        let mut moved = Vec::new();
         for (id, page) in self.pages.iter_mut() {
-            let (Some(anchor), Shown::Layer(layer)) = (&mut page.anchor, &page.shown) else { continue };
+            let Some(anchor) = &mut page.anchor else { continue };
+            let layer = page.shown.layer();
+            if layer.is_none() && page.shown.sheet().is_none() { continue }
+            let mut say = |verb: &'static str, value: Value| told.push((id.clone(), verb, value));
             let there = match windows.iter().find(|w| w.id == anchor.window) { Some(w) => There::Here(w.clone()), None => system::window(anchor.window) };
             let on = match there {
                 There::Gone => { ended.push(id.clone()); continue }
@@ -860,19 +920,21 @@ impl App {
                     let (dx, dy) = (win.rect.x - anchor.rect.x, win.rect.y - anchor.rect.y);
                     let resized = (win.rect.w - anchor.rect.w).abs() > 1.0 || (win.rect.h - anchor.rect.h).abs() > 1.0;
                     if (dx, dy) != (0.0, 0.0) {
-                        let r = layer.rect();
-                        layer.set_rect(&Rect::new(r.x + dx, r.y + dy, r.w, r.h));
+                        match layer {
+                            Some(layer) => { let r = layer.rect(); layer.set_rect(&Rect::new(r.x + dx, r.y + dy, r.w, r.h)) }
+                            None => { page.area = Rect::new(page.area.x + dx, page.area.y + dy, page.area.w, page.area.h); moved.push(id.clone()) }
+                        }
                         for p in &mut anchor.places { *p = (p.0 + dx, p.1 + dy) }
                         for r in &mut page.words { *r = Rect::new(r.x + dx, r.y + dy, r.w, r.h) }
                     }
-                    if resized { (anchor.stirred, anchor.scrolled) = (true, true); if page.kind == Kind::Marks { call(page.shown.view(), "unsure", &json!(true)) } }
+                    if resized { (anchor.stirred, anchor.scrolled) = (true, true); if page.kind == Kind::Marks { say("unsure", json!(true)) } }
                     anchor.rect = win.rect;
                     // A board stays as it was drawn: nothing on it is about a place that can scroll away.
                     if whole && page.kind != Kind::Ink {
                         // Scrolled or clicked in: what is in it may have moved; asked about once that is over.
                         if stirred < LOOK.as_secs_f64() && windows.iter().find(|w| w.rect.w >= 160.0).is_some_and(|front| front.id == anchor.window) && !anchor.stirred {
                             anchor.stirred = true;
-                            if page.kind == Kind::Marks { call(page.shown.view(), "unsure", &json!(true)) }
+                            if page.kind == Kind::Marks { say("unsure", json!(true)) }
                         }
                         anchor.scrolled |= anchor.stirred && system::scrolled() < LOOK.as_secs_f64();
                         if anchor.stirred && !resized && stirred > SETTLED && !self.held {
@@ -880,17 +942,30 @@ impl App {
                             (anchor.stirred, anchor.scrolled, anchor.asked) = (false, false, Some(Instant::now()));
                         }
                         // No answer: they stay as they are.
-                        if anchor.asked.is_some_and(|at| at.elapsed() > ANSWER) { anchor.asked = None; if page.kind == Kind::Marks { call(page.shown.view(), "unsure", &json!(false)) } }
+                        if anchor.asked.is_some_and(|at| at.elapsed() > ANSWER) { anchor.asked = None; if page.kind == Kind::Marks { say("unsure", json!(false)) } }
                         if page.kind == Kind::Marks {
                             let seen: Vec<bool> = anchor.places.iter().zip(page.data["marks"].as_array().into_iter().flatten()).map(|(at, mark)| mark["shape"] == "cover" || wire::seen(anchor.window, *at, &windows).is_ok()).collect();
-                            if seen != anchor.seen { anchor.seen = seen; call(page.shown.view(), "seen", &json!(anchor.seen)) }
+                            if seen != anchor.seen { anchor.seen = seen; say("seen", json!(anchor.seen)) }
                         }
                     }
                     true
                 }
             };
-            let off = !on || self.secret && matches!(page.kind, Kind::Free | Kind::Ink);
-            if off != page.away { page.away = off; layer.off(off) }
+            // A password is being typed: a sheet goes off as a whole (secrets()).
+            let off = !on || self.secret && page.kind == Kind::Free;
+            if off != page.away { page.away = off; match layer { Some(layer) => layer.off(off), None => say("away", json!(off)) } }
+        }
+        for (id, verb, value) in told { self.tell(&id, verb, value) }
+        for id in moved {
+            // Gone over to another display: into that one's sheet.
+            let Some((sheet, center)) = self.pages.get(&id).and_then(|p| Some((p.shown.sheet()?.to_string(), p.area.center()))) else { continue };
+            if self.pages.get(&sheet).is_some_and(|s| s.area.holds(center)) { self.tell(&id, "move", Value::Null); continue }
+            let Some(area) = self.pages.get(&id).map(|p| p.area) else { continue };
+            let Ok(other) = self.sheet(target, display_of(&area)) else { self.tell(&id, "move", Value::Null); continue };
+            if other == sheet { self.tell(&id, "move", Value::Null); continue }
+            if let Some(page) = self.pages.get_mut(&id) { page.shown = Shown::In(other) }
+            self.leave(target, &id, &sheet);
+            self.put(&id);
         }
         for id in ended { self.close(target, &id, "gone") }
     }
@@ -926,7 +1001,7 @@ impl App {
             let rect = layer.rect();
             let inside = rect.holds(at);
             any |= inside || page.held.is_some();
-            if inside != free.inside { free.inside = inside; call(layer.view(), "near", &json!(inside)) }
+            if inside != free.inside { free.inside = inside; call(Some(layer.view()), "near", &json!(inside)) }
             if held && !clicked { continue }
             let k = if free.over { place::screen_of(&system::displays(), &rect).map_or(1.0, |s| s.scale) } else { place::screen_of(&system::screens(), &rect).map_or(1.0, |s| s.scale) };
             let local = ((at.0 - rect.x) / k, (at.1 - rect.y) / k);
@@ -966,7 +1041,9 @@ impl App {
     }
 
     fn pictured(&mut self, id: &str, file: &Path, why: For, done: bool) {
-        if why == For::Asked { return emit(json!({ "picture": done, "id": id, "file": file.to_string_lossy() })) }
+        // A group's picture is its sheet's: what of it is the group's, in shares of its width and height.
+        let crop = self.pages.get(id).and_then(|p| Some((p.area, self.pages.get(p.shown.sheet()?)?.area))).map(|(g, s)| json!([(g.x - s.x) / s.w, (g.y - s.y) / s.h, g.w / s.w, g.h / s.h]));
+        if why == For::Asked { return emit(json!({ "picture": done, "id": id, "file": file.to_string_lossy(), "crop": crop })) }
         if let (true, Some(page), Ok(bytes)) = (done, self.pages.get_mut(id), std::fs::read(file)) {
             call(page.shown.view(), "freeze", &json!(format!("data:image/png;base64,{}", wire::base64(&bytes))));
             if let Some(free) = &mut page.free { free.spent = None }
@@ -998,13 +1075,20 @@ impl App {
 }
 
 fn page(kind: Kind, shown: Shown, line: &Value, (html, key): (String, String), files: Files) -> Page {
-    Page { kind, shown, html, up: false, waiting: Vec::new(), data: line.clone(), key, files, walled: false, sent: false, process: None, beat: Beat::from(Instant::now()), lost: 0, pressed: None, pressing: false, height: 0.0, width: 0.0, placed: false, held: None, corner: None, near: line["near"].clone(), until: None, anchor: None, free: None, watch: Value::Null, from: (0.0, 0.0), since: Instant::now(), words: Vec::new(), away: false }
+    Page { kind, shown, html, up: false, waiting: Vec::new(), data: line.clone(), key, files, walled: false, sent: false, process: None, beat: Beat::from(Instant::now()), lost: 0, pressed: None, pressing: false, height: 0.0, width: 0.0, placed: false, held: None, corner: None, near: line["near"].clone(), until: None, anchor: None, free: None, watch: Value::Null, from: (0.0, 0.0), since: Instant::now(), words: Vec::new(), away: false, area: Rect::default() }
 }
 impl Page {
     /// What the page hands in as the person's answer is theirs: they have just pressed there, and for one answer only.
     fn meant(&mut self) -> bool { self.pressed.take().is_some_and(|at| at.elapsed() < PRESSED) }
 }
 /// When a window goes by itself.
+/// The display (from 1) a rectangle is on: the one its middle is in, else the one it has most of.
+fn display_of(rect: &Rect) -> usize {
+    let displays = system::displays();
+    displays.iter().position(|s| s.area.holds(rect.center()))
+        .or_else(|| displays.iter().enumerate().max_by(|a, b| a.1.area.shared(rect).total_cmp(&b.1.area.shared(rect))).map(|(i, _)| i))
+        .map_or(1, |i| i + 1)
+}
 fn until(line: &Value) -> Option<Instant> { line["seconds"].as_f64().filter(|s| *s > 0.0).map(|s| Instant::now() + Duration::from_secs_f64(s.min(86_400.0))) }
 /// 128 bits nobody can guess (the standard library seeds its hashers from the system's random numbers).
 fn key() -> String {

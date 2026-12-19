@@ -6,40 +6,194 @@
 <style>
 /*LOOK*/
   html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
-  svg { position: fixed; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  #shade { position: fixed; inset: 0; width: 100%; height: 100%; overflow: visible; }
   /* The stroke being drawn has a layer of its own: over thousands of strokes, only it is painted again (screen-canvas, 7.5). */
-  #live { will-change: transform; pointer-events: none; }
-  @media (prefers-reduced-motion: no-preference) { .appear { animation: appear .18s ease-out backwards; } }
-  @keyframes appear { from { opacity: 0 } }
+  #live { position: fixed; overflow: visible; will-change: transform; pointer-events: none; visibility: hidden; }
+  .group { position: absolute; }
+  .group > svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  .group.away { visibility: hidden; }
+  .marks path { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+  /* What a light leaves open in the shade. */
+  #lit path { fill: #000; }
+  /* A white rim around the pen: seen on any colour. */
+  .rim { stroke: #fff; stroke-width: 11; }
+  .pen { stroke-width: 6; }
+  .tip { stroke: #fff; stroke-width: 3; }
+  .chip { position: absolute; display: flex; align-items: center; justify-content: center; text-align: center; line-height: 24px; overflow-wrap: anywhere; overflow: hidden; }
+  .chip.plain { background: var(--card); }
+  .number { position: absolute; width: 26px; height: 26px; border-radius: 50%; border: 3px solid #fff; box-sizing: content-box; margin: -16px; display: grid; place-items: center; color: #fff; font-weight: 700; font-size: 14px; background: linear-gradient(135deg, var(--from), var(--to)); }
+  .patch { position: absolute; display: flex; align-items: center; overflow: hidden; white-space: nowrap; border-radius: 4px; padding: 0 2px; }
+  .cover { position: absolute; border-radius: 8px; background: #dfe3ea; }
+  @media (prefers-color-scheme: dark) { .cover { background: #2a303c; } }
+  .mark { transition: opacity .12s; }
+  .mark.away { opacity: 0; }
+  .unsure .mark:not(.keep) { opacity: .25; }
+  /* Once, when it is new: the dot lands, the branch grows, the words are there. Then nothing moves. */
+  @media (prefers-reduced-motion: no-preference) {
+    .new .grow { stroke-dasharray: 1; stroke-dashoffset: 1; animation: grow .26s .1s ease-out forwards; }
+    .new .tip, .new .number { animation: land .14s ease-out backwards; transform-box: fill-box; transform-origin: center; }
+    .new .chip, .new .patch { animation: there .14s .26s ease-out backwards; }
+    .appear { animation: there .18s ease-out backwards; }
+  }
+  @keyframes grow { to { stroke-dashoffset: 0 } }
+  @keyframes land { from { transform: scale(0) } }
+  @keyframes there { from { opacity: 0 } }
 </style>
 </head>
 <body>
-<svg id="board" preserveAspectRatio="xMinYMin meet"><g id="highlighter" opacity="0.35"></g><g id="strokes"></g><g id="words"></g></svg>
-<svg id="live" preserveAspectRatio="xMinYMin meet"><defs><linearGradient id="tint" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="var(--from)"/><stop offset="1" stop-color="var(--to)"/></linearGradient></defs><g id="drawing"></g><circle id="tip" r="8.5" fill="url(#tint)" stroke="#fff" stroke-width="3" visibility="hidden"/></svg>
+<svg id="shade"><defs><mask id="holes"><rect width="100%" height="100%" fill="#fff"/><g id="lit"></g></mask></defs><rect id="dim" width="100%" height="100%" fill="rgba(10, 14, 22, .55)" mask="url(#holes)" style="display: none"/></svg>
+<div id="boards"></div>
+<div id="marks"></div>
+<svg id="live" preserveAspectRatio="xMinYMin meet"><defs><linearGradient id="tint" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="var(--from)"/><stop offset="1" stop-color="var(--to)"/></linearGradient></defs><g id="drawing"></g><circle id="tip" r="8.5" fill="url(#tint)" stroke="#fff" stroke-width="3"/></svg>
 <script>/*INK*/</script>
 <script>
-  // linxiq-pages (app.rs) calls show({ size, scale, items, fresh, color, speed }); the page says { up }, { drawn }.
-  //   items  what is on the board now, in the order drawn (canvas/ink.js); fresh: the numbers just drawn, which grow in turn
+  // One page over a whole display: every Agent's marks and boards on it, a group each. linxiq-pages (app.rs) calls
+  // at([id, verb, value]):
+  //   put     { kind: "marks" | "ink", rect: [x, y, w, h] in the page's units, color: [from, to], away, ...what it shows }
+  //           marks: { marks, fresh, seen, unsure }, each where place.rs put it inside the group
+  //           ink:   { size, scale, items, fresh, speed }: the board in its own pixels (canvas/ink.js); fresh, the numbers
+  //                  just drawn, grow in turn
+  //   move rect · away yes · seen [..] · unsure yes · drop
+  // The page says { up } once and { drawn: id } each time a group is there.
   const KEY = '__KEY__', post = message => window.ipc.postMessage(JSON.stringify({ ...message, key: KEY }))
-  const NS = 'http://www.w3.org/2000/svg', board = document.getElementById('board'), live = document.getElementById('live')
-  const groups = { highlighter: document.getElementById('highlighter'), strokes: document.getElementById('strokes'), words: document.getElementById('words') }
-  const drawing = document.getElementById('drawing'), tip = document.getElementById('tip')
+  const NS = 'http://www.w3.org/2000/svg', byId = name => document.getElementById(name)
+  const shelves = { ink: byId('boards'), marks: byId('marks') }, lit = byId('lit'), dim = byId('dim'), live = byId('live'), drawing = byId('drawing'), tip = byId('tip')
   const still = matchMedia('(prefers-reduced-motion: reduce)')
-  /** n → { key, node } of what is on the board. */
-  const shown = new Map()
-  let scale = 1, queue = [], running = false, told = false
+  const round = n => Math.round(n * 10) / 10
+  /** id → { id, kind, node, rect, ... } of each group. */
+  const all = new Map()
+  let made = 0, queue = [], running
 
-  const groupOf = item => item.write !== undefined ? groups.words : item.pen === 'highlighter' ? groups.highlighter : groups.strokes
+  function at([id, verb, value]) {
+    let group = all.get(id)
+    if (verb === 'drop') return group && drop(group)
+    if (verb === 'put') {
+      if (group && group.kind !== value.kind) { drop(group); group = undefined }
+      group ??= make(id, value.kind)
+      place(group, value.rect)
+      if (value.color) { group.color = value.color; group.node.style.setProperty('--from', value.color[0]); group.node.style.setProperty('--to', value.color[1]) }
+      group.node.classList.toggle('away', value.away === true)
+      if (group.kind === 'marks') marks(group, value); else board(group, value)
+      shade()
+      return post({ drawn: id })
+    }
+    if (!group) return
+    if (verb === 'move') { place(group, value); if (running?.group === group) over(group); if (group.holes?.length) shade() }
+    else if (verb === 'away') { group.node.classList.toggle('away', value === true); shade() }
+    else if (verb === 'seen') seen(group, value)
+    else if (verb === 'unsure') group.node.classList.toggle('unsure', value === true)
+  }
+  function make(id, kind) {
+    const node = document.createElement('div'), n = ++made
+    node.className = `group ${kind === 'marks' ? 'marks' : 'ink'}`
+    const group = { id, kind, node, n, rect: [0, 0, 0, 0] }
+    if (kind === 'marks') {
+      node.innerHTML = `<svg><defs><linearGradient id="pen-${n}" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="var(--from)"/><stop offset="1" stop-color="var(--to)"/></linearGradient></defs></svg><div></div>`
+      Object.assign(group, { lines: node.firstElementChild, words: node.lastElementChild, parts: [], holes: [] })
+    } else {
+      node.innerHTML = '<svg preserveAspectRatio="xMinYMin meet"><g opacity="0.35"></g><g></g><g></g></svg>'
+      const svg = node.firstElementChild
+      Object.assign(group, { svg, layers: { highlighter: svg.children[0], strokes: svg.children[1], words: svg.children[2] }, shown: new Map(), size: [1, 1], scale: 1 })
+    }
+    shelves[kind].append(node)
+    all.set(id, group)
+    return group
+  }
+  function drop(group) {
+    group.node.remove(); all.delete(group.id)
+    queue = queue.filter(one => one.group !== group)
+    if (running?.group === group) { running = undefined; drawing.replaceChildren(); live.style.visibility = 'hidden'; run() }
+    shade()
+  }
+  function place(group, [x, y, w, h]) {
+    group.rect = [x, y, w, h]
+    Object.assign(group.node.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` })
+  }
+  /** The lights of every group, in one shade over the display. */
+  function shade() {
+    lit.replaceChildren()
+    for (const group of all.values()) {
+      if (group.kind !== 'marks' || group.node.classList.contains('away')) continue
+      for (const d of group.holes) { const hole = document.createElementNS(NS, 'path'); hole.setAttribute('d', d); hole.setAttribute('transform', `translate(${group.rect[0]} ${group.rect[1]})`); lit.append(hole) }
+    }
+    dim.style.display = lit.childElementCount ? '' : 'none'
+  }
+
+  // Marks: a ring, a branch with words, a light, a cover, as they always were.
+  /** A ring by hand: once around and a little over its own beginning. Something large gets a frame with round corners. */
+  function ring([x, y, w, h]) {
+    const cx = x + w / 2, cy = y + h / 2, rx = w / 2 + 13, ry = h / 2 + 10
+    if (h > 130 || w > 620) return frame([x, y, w, h], 8, 20)
+    if (w > h * 2.2) return frame([x, y, w, h], 9, (h + 18) / 2)
+    const points = []
+    for (let a = -2.2; a <= 4.35; a += .262) { const off = 1 + .035 * (a - 1) / 3.3; points.push([cx + rx * off * Math.cos(a), cy + ry * off * Math.sin(a)]) }
+    let d = `M${round(points[0][0])} ${round(points[0][1])}`
+    for (let i = 1; i < points.length - 1; i++) d += `Q${round(points[i][0])} ${round(points[i][1])} ${round((points[i][0] + points[i + 1][0]) / 2)} ${round((points[i][1] + points[i + 1][1]) / 2)}`
+    return d
+  }
+  function frame([x, y, w, h], by, corner) {
+    const l = x - by, t = y - by, W = w + 2 * by, H = h + 2 * by, r = Math.min(corner, W / 2, H / 2)
+    return `M${l + r} ${t}H${l + W - r}a${r} ${r} 0 0 1 ${r} ${r}V${t + H - r}a${r} ${r} 0 0 1 ${-r} ${r}H${l + r}a${r} ${r} 0 0 1 ${-r} ${-r}V${t + r}a${r} ${r} 0 0 1 ${r} ${-r}Z`
+  }
+  /** The branch: from the place, round one corner. */
+  function branch([[ax, ay], [cx, cy], [bx, by]]) {
+    const r = Math.min(20, Math.hypot(cx - ax, cy - ay), Math.hypot(bx - cx, by - cy))
+    const to = (x, y, f) => [x + Math.sign(f[0] - x) * Math.min(r, Math.abs(f[0] - x)), y + Math.sign(f[1] - y) * Math.min(r, Math.abs(f[1] - y))]
+    const p = to(cx, cy, [ax, ay]), q = to(cx, cy, [bx, by])
+    return `M${ax} ${ay}L${p[0]} ${p[1]}Q${cx} ${cy} ${q[0]} ${q[1]}L${bx} ${by}`
+  }
+  function marks(group, { marks, fresh, seen: list, unsure }) {
+    const pen = `url(#pen-${group.n})`, gradient = group.lines.querySelector('linearGradient')
+    for (const [k, v] of Object.entries({ x1: 0, y1: 0, x2: group.rect[2], y2: group.rect[3] })) gradient.setAttribute(k, v)
+    group.node.classList.toggle('new', Boolean(fresh))
+    group.node.classList.toggle('unsure', unsure === true)
+    for (const old of group.lines.querySelectorAll('g.mark')) old.remove()
+    group.words.replaceChildren(); group.parts = []; group.holes = []
+    for (const mark of marks) {
+      if (mark.lost) { group.parts.push([]); continue }
+      const { shape, at, label, text, n, ground, ink: letters } = mark, [x, y, w, h] = at
+      const lines = document.createElementNS(NS, 'g'), words = document.createElement('div')
+      lines.setAttribute('class', 'mark'); words.className = 'mark'
+      const line = d => { for (const name of ['rim', 'pen']) { const path = document.createElementNS(NS, 'path'); path.setAttribute('class', `${name} grow`); path.setAttribute('pathLength', 1); path.setAttribute('d', d); if (name === 'pen') path.setAttribute('stroke', pen); lines.append(path) } }
+      const dot = (px, py) => { const c = document.createElementNS(NS, 'circle'); c.setAttribute('class', 'tip'); for (const [k, v] of Object.entries({ cx: px, cy: py, r: 8.5, fill: pen })) c.setAttribute(k, v); lines.append(c) }
+      const box = (name, [bx, by, bw, bh]) => { const part = document.createElement('div'); part.className = name; Object.assign(part.style, { left: `${bx}px`, top: `${by}px`, width: `${bw}px`, height: `${bh}px` }); words.append(part); return part }
+      if (shape === 'circle') line(ring(at))
+      else if (shape === 'box') line(frame(at, 7, 14))
+      else if (shape === 'underline') line(`M${x} ${y + h + 5}q${w * .3} -4 ${w * .55} -1t${w * .45} 1`)
+      else if (shape === 'spotlight') group.holes.push(frame(at, 7, 14))
+      else if (shape === 'cover') { box('cover', [x - 6, y - 6, w + 12, h + 12]); words.classList.add('keep') }
+      else if (shape === 'replace') {
+        const part = box('patch', at); part.textContent = text
+        Object.assign(part.style, { background: ground || 'var(--card)', color: letters || 'var(--ink)', minWidth: `${w}px`, width: 'max-content', fontSize: `${Math.min(Math.max(h * .62, 11), 44)}px` })
+        // Longer than what it stands for: smaller first, then over its edge.
+        const fit = (w - 4) / (part.scrollWidth - 4); if (fit < 1) part.style.fontSize = `${Math.max(10, parseFloat(part.style.fontSize) * fit)}px`
+      }
+      if (mark.branch) {
+        line(branch(mark.branch))
+        const [sx, sy] = mark.branch[0]
+        if (shape === 'point') dot(sx, sy)
+        if (shape === 'link') { dot(sx, sy); const [ex, ey] = mark.branch[2], [px, py] = mark.branch[1], a = Math.atan2(ey - py, ex - px); line(`M${ex - 13 * Math.cos(a + .6)} ${ey - 13 * Math.sin(a + .6)}L${ex} ${ey}L${ex - 13 * Math.cos(a - .6)} ${ey - 13 * Math.sin(a - .6)}`) }
+      } else if (shape === 'point') dot(x + w / 2, y + h / 2)
+      if (shape === 'step') { const [sx, sy] = mark.branch?.[0] ?? [x + w / 2, y + h / 2], part = box('number', [sx, sy, 26, 26]); part.textContent = n }
+      if (mark.box) box('chip', mark.box).textContent = label
+      group.lines.append(lines); group.words.append(words); group.parts.push([lines, words])
+    }
+    if (list) seen(group, list)
+  }
+  function seen(group, list) { group.parts?.forEach((parts, i) => parts.forEach(part => part.classList.toggle('away', list[i] === false))) }
+
+  // Boards: strokes and words that stay, each landing after the one before.
+  const layerOf = (group, item) => item.write !== undefined ? group.layers.words : item.pen === 'highlighter' ? group.layers.highlighter : group.layers.strokes
   const keyOf = item => JSON.stringify(item)
-  function nodeOf(item, upTo) {
+  function nodeOf(group, item, upTo) {
     const holder = document.createElementNS(NS, 'g')
-    holder.innerHTML = Ink.itemSvg(item, { scale, upTo })
+    holder.innerHTML = Ink.itemSvg(item, { scale: group.scale, upTo })
     return holder.firstElementChild
   }
-  /** Where an item goes among its group: after the one with the next lower number. */
-  function put(item, node) {
-    const group = groupOf(item), after = [...group.children].find(child => Number(child.dataset.n) > item.n)
-    group.insertBefore(node, after ?? null)
+  /** Where an item goes among its layer: after the one with the next lower number. */
+  function put(group, item, node) {
+    const layer = layerOf(group, item), after = [...layer.children].find(child => Number(child.dataset.n) > item.n)
+    layer.insertBefore(node, after ?? null)
   }
   /** How long a stroke takes: 900 pixels a second, at least .12 s, at most 1.2 s; speed times as fast, 0 at once. */
   function duration(item, speed) {
@@ -48,56 +202,63 @@
     for (let i = 1; i < item.points.length; i++) length += Math.hypot(item.points[i][0] - item.points[i - 1][0], item.points[i][1] - item.points[i - 1][1])
     return Math.min(1.2, Math.max(0.12, length / 900)) / speed * 1000
   }
-  /** One stroke after the other, each growing in the layer of its own, then laid on the board. */
+  /** The layer of the stroke being drawn, over its board. */
+  function over(group) {
+    const [x, y, w, h] = group.rect
+    Object.assign(live.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` })
+    live.setAttribute('viewBox', `0 0 ${group.size[0]} ${group.size[1]}`)
+    if (group.color) { live.style.setProperty('--from', group.color[0]); live.style.setProperty('--to', group.color[1]) }
+  }
+  /** One stroke after the other, each growing in the layer of its own, then laid on its board. */
   function run() {
     if (running) return
     const next = queue.shift()
-    if (!next) { tip.setAttribute('visibility', 'hidden'); return }
-    const { item, speed } = next
-    if (shown.get(item.n)?.key !== keyOf(item)) { queue.length ? run() : tip.setAttribute('visibility', 'hidden'); return }
+    if (!next) { live.style.visibility = 'hidden'; return }
+    const { group, item, speed } = next
+    if (group.shown.get(item.n)?.key !== keyOf(item)) return run()
     const ms = item.points ? duration(item, speed) : 0
-    if (!ms) { land(item); return run() }
-    running = true
-    const node = nodeOf(item, 1), from = performance.now()
-    if (item.pen === 'highlighter') node.setAttribute('opacity', 0.35 * (item.opacity ?? 1))
-    drawing.replaceChildren(node)
-    tip.setAttribute('r', 8.5 * scale); tip.setAttribute('stroke-width', 3 * scale); tip.setAttribute('visibility', 'visible')
+    if (!ms) { land(group, item); return run() }
+    running = next
+    over(group)
+    const tint = node => { if (item.pen === 'highlighter') node.setAttribute('opacity', 0.35 * (item.opacity ?? 1)); return node }
+    drawing.replaceChildren(tint(nodeOf(group, item, 1)))
+    tip.setAttribute('r', 8.5 * group.scale); tip.setAttribute('stroke-width', 3 * group.scale)
+    const from = performance.now()
     const step = now => {
+      if (running !== next) return
       const k = Math.max(1, Math.ceil(item.points.length * Math.min(1, (now - from) / ms)))
-      const grown = nodeOf(item, k)
-      if (item.pen === 'highlighter') grown.setAttribute('opacity', 0.35 * (item.opacity ?? 1))
-      drawing.replaceChildren(grown)
+      drawing.replaceChildren(tint(nodeOf(group, item, k)))
       const [x, y] = item.points[k - 1]; tip.setAttribute('cx', x); tip.setAttribute('cy', y)
+      live.style.visibility = group.node.classList.contains('away') ? 'hidden' : 'visible'
       if (k < item.points.length) return requestAnimationFrame(step)
-      drawing.replaceChildren(); running = false; land(item); run()
+      drawing.replaceChildren(); running = undefined; land(group, item); run()
     }
     requestAnimationFrame(step)
   }
-  function land(item) {
-    const had = shown.get(item.n)
+  function land(group, item) {
+    const had = group.shown.get(item.n)
     if (!had || had.key !== keyOf(item) || had.node) return
-    had.node = nodeOf(item)
+    had.node = nodeOf(group, item)
     if (item.write !== undefined && !still.matches) had.node.classList.add('appear')
-    put(item, had.node)
+    put(group, item, had.node)
   }
-  function show({ size, scale: given, items, fresh = [], color, speed = 1 }) {
-    if (color) { document.documentElement.style.setProperty('--from', color[0]); document.documentElement.style.setProperty('--to', color[1]) }
-    scale = given || 1
-    for (const svg of [board, live]) svg.setAttribute('viewBox', `0 0 ${size[0]} ${size[1]}`)
+  function board(group, { size, scale, items, fresh = [], speed = 1 }) {
+    group.size = size; group.scale = scale || 1
+    group.svg.setAttribute('viewBox', `0 0 ${size[0]} ${size[1]}`)
+    if (running?.group === group) over(group)
     const now = new Map(items.filter(item => !item.hidden).map(item => [item.n, item])), growing = new Set(fresh)
     // What went, or was changed: away; what is new waits its turn, or is there at once.
-    for (const [n, had] of [...shown]) {
+    for (const [n, had] of [...group.shown]) {
       const item = now.get(n)
       if (item && had.key === keyOf(item)) continue
-      had.node?.remove(); shown.delete(n)
+      had.node?.remove(); group.shown.delete(n)
     }
     for (const item of now.values()) {
-      if (shown.has(item.n)) continue
-      shown.set(item.n, { key: keyOf(item), node: undefined })
-      if (growing.has(item.n)) queue.push({ item, speed })
-      else land(item)
+      if (group.shown.has(item.n)) continue
+      group.shown.set(item.n, { key: keyOf(item), node: undefined })
+      if (growing.has(item.n)) queue.push({ group, item, speed })
+      else land(group, item)
     }
-    if (!told) { told = true; post({ drawn: true }) }
     run()
   }
   post({ up: true })

@@ -48,7 +48,7 @@ impl HasWindowHandle for Handle {
 const ROUND: f64 = 18.0;
 /// Cards over ordinary windows; drawings and marks over menus too (they may be about one), under the tray's
 /// stop button (tray/src/hud_mac.rs).
-fn level(kind: Kind) -> isize { match kind { Kind::Card | Kind::Company | Kind::Discussion => 3, Kind::Free => 101, Kind::Marks | Kind::Ink => 102 } }
+fn level(kind: Kind) -> isize { match kind { Kind::Card | Kind::Company | Kind::Discussion => 3, Kind::Free => 101, Kind::Marks | Kind::Ink | Kind::Sheet => 102 } }
 
 fn main_thread() -> MainThreadMarker { MainThreadMarker::new().expect("windows are made on the main thread") }
 
@@ -96,7 +96,7 @@ impl Layer {
         panel.setLevel(level(kind));
         panel.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary
             | NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle);
-        if matches!(kind, Kind::Marks | Kind::Ink | Kind::Free) { panel.setIgnoresMouseEvents(true); }
+        if matches!(kind, Kind::Marks | Kind::Ink | Kind::Sheet | Kind::Free) { panel.setIgnoresMouseEvents(true); }
         let handle = Handle(panel.contentView().ok_or("the panel has no view")?);
         let view = without_coming_forward(|| builder.with_transparent(true).build(&handle)).map_err(|e| e.to_string())?;
         if matches!(kind, Kind::Card | Kind::Discussion) {

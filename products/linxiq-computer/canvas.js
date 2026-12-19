@@ -244,7 +244,10 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   const uses = (item, name) => (item.free ?? item.html ?? '').includes(name) || (name === 'echarts' && Boolean(item.html?.includes('class="chart"')))
   const files = item => ({ ...item.files, ...Object.fromEntries(LIBRARIES.filter(name => uses(item, name)).map(name => [name, libraries(name)]).filter(([, path]) => path)) })
   const color = item => { const { dot, dark } = agentLook(item.from, item.assistant); return [...dot, ...dark] }
-  const inking = createInking({ pages, boards: createInkBoards({ folder: folder && join(folder, 'ink'), clock, log }), find: (...args) => find(...args), color, nearOf: near => nearOf(near), shot, picture, log, clock })
+  const inking = createInking({ pages, boards: createInkBoards({ folder: folder && join(folder, 'ink'), clock, log }), find: (...args) => find(...args), color, nearOf: near => nearOf(near), shot, picture, log, clock,
+    // A board off the screen is among what went, to be brought back from the tray; on the screen again, it is not.
+    went: ({ owner, id, from, why }) => { recent = [{ owner, id, part: 'ink', from, text: `白板 ${id}`, gone: clock(), why }, ...recent.filter(one => one.owner !== owner || one.id !== id)].slice(0, RECENT); soon() },
+    back: (owner, id) => { const before = recent.length; recent = recent.filter(one => one.part !== 'ink' || one.owner !== owner || one.id !== id); if (recent.length !== before) soon() } })
   /** An Agent's, whom the person can tell to draw no more: not linxiq's own, nor a tool the person opened themselves. */
   const anAgents = item => !item.heard && item.owner !== 'linxiq' && item.owner !== 'person'
   /** Puts it on the screen, or its new content. */
@@ -379,6 +382,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     // A guest is told so for as long as it is one.
     if (guest) banned.set(guest, (banned.get(guest) ?? new Set()).add(owner)); else refuse(owner, from)
     for (const item of [...items.values()]) if (item.owner === owner && item.state !== 'answered') dismiss(item, WHY.refused)
+    inking.collapse('refused', owner)
     discussions.leave(owner)
     advance()
   }
@@ -831,11 +835,11 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     },
     discussions,
     /** The person's desktop is there (linxiq started, they signed in): what was kept comes back. */
-    ready: advance,
-    count: () => [...items.values()].filter(item => item.state !== 'answered' && (item.part || item.strokesUp)).length + discussions.count() + (helped?.count() ?? 0),
+    ready() { advance(); inking.ready().catch(error => log(`ink: ${error.message}`)) },
+    count: () => [...items.values()].filter(item => item.state !== 'answered' && (item.part || item.strokesUp)).length + inking.onScreen() + discussions.count() + (helped?.count() ?? 0),
     /** What Esc would take down. */
-    drawn: () => [...items.values()].filter(item => item.state === 'open' && (item.strokesUp || item.part === 'steps' || item.part === 'free' && !item.pinned && !asks(item))).length,
-    /** Esc: strokes and drawings go, cards and pinned tools stay. → how many went */
+    drawn: () => [...items.values()].filter(item => item.state === 'open' && (item.strokesUp || item.part === 'steps' || item.part === 'free' && !item.pinned && !asks(item))).length + inking.onScreen(),
+    /** Esc: strokes and drawings go, boards go off the screen (kept), cards and pinned tools stay. → how many went */
     clear() {
       let gone = 0
       for (const item of [...items.values()]) {
@@ -843,13 +847,14 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
         if (item.part === 'free' && item.state === 'open' && !item.pinned && !asks(item)) { gone++; void finish(item, { closed: true }, WHY.esc); pages.close(item.key) }
         if (item.part === 'steps' && item.state === 'open') { gone++; item.pressed?.({ button: '不学了' }) }
       }
-      return gone
+      // Boards go off the screen and are kept.
+      return gone + inking.collapse('esc')
     },
     /** The tray's 全部收起: as if the person closed each. */
     closeAll() {
       const all = [...items.values()].filter(item => item.state !== 'answered')
       for (const item of all) dismiss(item, WHY.tray)
-      return { closed: all.length + discussions.closeAll() + (helped?.closeAll() ?? 0) }
+      return { closed: all.length + inking.collapse('tray') + discussions.closeAll() + (helped?.closeAll() ?? 0) }
     },
     /** What went lately, newest first, for the tray: { owner, id, name }. */
     recent: () => recent.map(one => ({ owner: one.owner, id: one.id, name: titleOf(one) })),
@@ -857,6 +862,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     restore({ owner, id, gadget: name }) {
       const found = name ? tools.get(name) : recent.find(one => one.owner === owner && one.id === id)
       if (!found) return false
+      if (found.part === 'ink') { recent = recent.filter(one => one !== found); inking.restore(found.owner, found.id).catch(error => log(`ink: ${error.message}`)); save(); return true }
       const item = add({ ...kept(found), ...(name ? { owner: found.owner ?? 'person', id: found.id ?? name, pinned: name } : {}), answer: undefined, values: undefined, part: name ? 'free' : found.part })
       recent = recent.filter(one => one !== found)
       show(item).catch(error => log(`canvas: ${error.message}`))
