@@ -180,7 +180,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
 
   /** What happens on this computer and may begin work in one of them. */
   const channels = createChannels({ home, link, computers, server: () => account()?.server, request: where.request, plugins,
-    remoteEvents: (device, company) => rpc(device, { op: 'events', company }, ASK_MS) })
+    remoteEvents: (device, company, privateRules) => rpc(device, { op: 'events', company, privateRules }, ASK_MS) })
   const events = createCompanyEvents({ computer: name, device: async () => (await me()).identity, plugins, services, log, send: where.event, tell: (id, event) => where.send(id, 'event', event), companies: async () => account() ? where.list() : [], find: where.get, nameOf: where.name })
 
   let signer, signerOf
@@ -351,6 +351,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     if (op === 'list') return { companies: here.list(caller) }
     const own = await me()
     if (caller.agent || caller.user !== own.user) throw companyError('NOT_ALLOWED', '这件事要本人来做')
+    if (op === 'events' && params.privateRules && caller.person) return { ...await events.offers(company), privateRules: await channels.privateRules(company) }
     if (op === 'events') return events.offers(company)
     if (HOLDER.has(op) || op === 'copy' && WRITES.has(params.act)) {
       // Only the computer the company lives on speaks for it, also one that has no window of its own (a rented one). It may

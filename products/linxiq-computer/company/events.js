@@ -35,7 +35,9 @@ export function createCompanyEvents({ computer, device, companies, find, nameOf,
       const words = `${happened(title, event.name)}${label ? `，来自「${label}」` : ''}（${computer()}）`
       try {
         const chat = event.resourceId ?? event.chatId, account = event.accountId
-        of ??= account && chat && eventOf(account, chat)
+        // A private rule covers the account. Only the core resolves it, even when the bridge names the individual chat.
+        if (event.pluginId === 'wechat' && chat && !chat.endsWith('@chatroom')) of = undefined
+        else of ??= account && chat && eventOf(account, chat)
         await send(company, { source: `plugin:${event.pluginId}`, name: event.name, ...(of ? { of } : {}), id: digest([event.pluginId, account, chat, event.name, event.eventId]), at: Date.parse(event.timestamp),
           sender: event.senderId, account, chat, device: await device?.(),
           text: event.text === undefined ? `${words}。这里没有带内容，要看就用这个插件` : `${words}${event.senderId ? `\n发的人：${event.senderId}` : ''}\n${event.text}` })

@@ -20,7 +20,7 @@ import { isCompany, normalizeRule } from './event-router.js'
 
 const RESERVED = ['events', 'computer', 'browser', 'command', 'files', 'services', 'devices', 'assist', 'conventions', 'preview', 'feedback', 'show']
 const TARGET_TYPES = ['codex', 'workspace-agent', 'webhook', 'dsh', 'mcp-events']
-const RULE_FIELDS = ['id', 'pluginId', 'name', 'accountId', 'chatId', 'targetId', 'includeText', 'contains', 'senderId', 'fallback']
+const RULE_FIELDS = ['id', 'pluginId', 'name', 'accountId', 'chatId', 'targetId', 'includeText', 'contains', 'senderId', 'exceptChatSuffix', 'fallback']
 const LIMIT = 512
 
 export const isId = value => typeof value === 'string' && /^[^\s\p{C}]{1,256}$/u.test(value)

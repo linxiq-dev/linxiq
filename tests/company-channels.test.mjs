@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createServer } from 'node:net'
 import test from 'node:test'
 import { createChannels } from '../products/linxiq-computer/company/channels.js'
@@ -8,8 +11,9 @@ import { createCompanyEvents } from '../products/linxiq-computer/company/events.
 import { createHost } from '../products/linxiq-computer/company/host.js'
 import { controlPath } from '../products/linxiq-computer/control.js'
 import { eachLine } from '../products/linxiq-computer/lines.js'
+import { createEventRouter } from '../products/linxiq-computer/plugins/event-router.js'
 import { checkPluginPolicy, digest } from '../products/linxiq-computer/plugins/policy.js'
-import { cloud, opened } from './company-cloud.mjs'
+import { cloud, opened, USER } from './company-cloud.mjs'
 
 const company = randomUUID(), account = 'wechat-account:wxid_example', chat = '123@chatroom', resourceId = 'wechat-chat:' + chat
 const of = digest([account, resourceId]).slice(0, 24)
@@ -102,7 +106,8 @@ test('sessions and groups are combined per computer, account and resource; the g
   })
   const { items } = await channels.groups(company)
   assert.deepEqual(items[0], { device: local.id, deviceName: local.name, plugin: channel.plugin, account, chat, name: '示例群', of, connected: true })
-  assert.equal(items.length, 2)
+  assert.equal(items.length, 3)
+  assert.deepEqual(items[2], { device: local.id, deviceName: local.name, plugin: channel.plugin, account, chat: '*', name: 'wxid_example的私聊', connected: false })
   assert.equal(items[1].connected, false)
   assert.deepEqual(calls.filter(one => one[0] === local.id).map(one => one[3]), [
     { name: 'wechat_sessions_read', arguments: { action: 'list' } }, { name: 'wechat_groups_read', arguments: { action: 'list', account_id: account } },
@@ -128,13 +133,7 @@ test('a group on another computer gives directions without writing a rule, inclu
   }
 })
 
-test('the local window connects via the owner route operation, repairs a missing rule, and hands in a real event', async t => {
-  const c = cloud(t), rules = []
-  const plugins = { offers: async () => ({ events: rules.map(rule => ({ name: rule.name, plugin: rule.pluginId, of, text: rule.includeText })) }) }
-  const link = async () => ({ shared: true, devices: async () => [], async mcp() { return wrapped({ items: [{ chat_id: chat, account_id: account, display_name: group.name }] }) } })
-  const pc = c.computer(local.id, { plugins, link })
-  await pc.start()
-  const id = await opened(c, pc)
+async function pluginPipe(t, pc, rules) {
   const host = createServer(socket => eachLine(socket, line => {
     const req = JSON.parse(line)
     assert.equal(req.method, 'plugins')
@@ -147,6 +146,16 @@ test('the local window connects via the owner route operation, repairs a missing
   }))
   host.listen(controlPath(pc.home)); await once(host, 'listening')
   t.after(() => host.close())
+}
+
+test('the local window connects via the owner route operation, repairs a missing rule, and hands in a real event', async t => {
+  const c = cloud(t), rules = []
+  const plugins = { offers: async () => ({ events: rules.map(rule => ({ name: rule.name, plugin: rule.pluginId, of, text: rule.includeText })) }) }
+  const link = async () => ({ shared: true, devices: async () => [], async mcp() { return wrapped({ items: [{ chat_id: chat, account_id: account, display_name: group.name }] }) } })
+  const pc = c.computer(local.id, { plugins, link })
+  await pc.start()
+  const id = await opened(c, pc)
+  await pluginPipe(t, pc, rules)
   const groups = async () => (await pc.call('home.groups', { company: id })).items
   assert.equal((await groups())[0].connected, false)
   const { channel: saved, connected } = await pc.ask(id, 'channel.connect', group)
@@ -212,4 +221,100 @@ test('invalid addresses and failed core requests leave local rules alone', async
   relay({ n: 1, op: 'request', args: { company, action: 'channel.connect', params: group } })
   assert.equal((await response.promise).error.code, 'NOT_ALLOWED')
   assert.equal(written, false)
+})
+
+const privateRule = { id: 'private', pluginId: 'wechat', name: event.name, accountId: account, chatId: '*',
+  exceptChatSuffix: '@chatroom', targetId: 'company:' + company, includeText: true }
+
+test('exceptChatSuffix rejects only matching suffixes; older wildcard rules keep matching groups', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'company-routes-'))
+  const { exceptChatSuffix, ...original } = privateRule
+  const rules = checkPluginPolicy({ rules: [
+    privateRule, { ...original, id: 'old', targetId: 'peer:old' },
+    { ...original, id: 'custom', targetId: 'peer:custom', exceptChatSuffix: '.example' },
+  ] }).rules
+  assert.equal(rules[0].exceptChatSuffix, exceptChatSuffix)
+  assert.ok(!('exceptChatSuffix' in rules[1]))
+  const router = createEventRouter({ directory, rules })
+  t.after(async () => { await router.close(); await rm(directory, { recursive: true, force: true }) })
+  const publish = chatId => router.publish({ ...event, eventId: randomUUID(), chatId, timestamp: new Date().toISOString() })
+  assert.equal((await publish(resourceId)).queued, 2)
+  assert.equal(await router.companyNext(), null)
+  assert.equal((await router.poll('old')).event.chatId, resourceId)
+  assert.equal((await publish('peer.example')).queued, 2)
+  assert.equal((await router.companyNext()).event.chatId, 'peer.example')
+  assert.equal((await publish('peer@chatroom-extra')).queued, 3)
+  assert.equal((await router.companyNext()).event.chatId, 'peer@chatroom-extra')
+})
+
+test('policy refuses malformed suffixes and preserves the exclusion across serialization', () => {
+  for (const exceptChatSuffix of ['', null, true, {}, 'x'.repeat(257), 'bad\nvalue']) {
+    assert.throws(() => checkPluginPolicy({ rules: [{ ...privateRule, exceptChatSuffix }] }))
+  }
+  const saved = checkPluginPolicy({ rules: [privateRule] })
+  assert.deepEqual(checkPluginPolicy(JSON.parse(JSON.stringify(saved))).rules, [privateRule])
+})
+
+test('private events carry the actual account, chat and sender, leaving of for the core', async () => {
+  const received = []
+  const events = createCompanyEvents({ computer: () => local.name, device: async () => local.id, send: async (_id, given) => received.push(given) })
+  const { resourceId: ignored, ...rest } = event
+  const peer = 'wechat-chat:wxid_example'
+  await events.take({ company, event: { ...rest, resourceId: peer }, title: '微信' })
+  await events.take({ company, event: { ...rest, chatId: peer }, title: '微信', of: 'individual-chat' })
+  assert.deepEqual(received[0], received[1])
+  assert.ok(!('of' in received[0]))
+  assert.deepEqual([received[0].account, received[0].chat, received[0].sender, received[0].device], [account, peer, peer, local.id])
+  assert.equal((await bench(() => wrapped({ status: 'verified' })).host.say({ ...sent, channel: { ...channel, chat: peer } })).status, 'verified')
+  await assert.rejects(bench(() => assert.fail('a wildcard cannot receive a reply')).host.say({ ...sent, channel: { ...channel, chat: '*' } }), { code: 'INVALID' })
+})
+
+test('each account has one private entry, even with no groups, and only the plugin window can bind the wildcard', async t => {
+  const c = cloud(t), rules = [], other = 'wechat-account:example-two'
+  const sessions = { accounts: [
+    { account_id: account, nickname: '账号甲', sessions: [{ chat_id: 'wxid_example', display_name: '示例好友' }] },
+    { account_id: other, account_name: '账号乙', sessions: [] },
+  ] }
+  const link = async () => ({ shared: true, devices: async () => [], async mcp(_device, _plugin, _method, { name }) {
+    return wrapped(name === 'wechat_sessions_read' ? sessions : { groups: [] })
+  } })
+  const pc = c.computer(local.id, { link })
+  await pc.start()
+  const id = await opened(c, pc)
+  await pluginPipe(t, pc, rules)
+  const entries = async () => (await pc.call('home.groups', { company: id })).items
+  const [first, second] = await entries()
+  assert.deepEqual((await entries()).map(one => [one.name, one.account, one.chat, one.connected]), [
+    ['账号甲的私聊', account, '*', false], ['账号乙的私聊', other, '*', false],
+  ])
+  assert.ok(!('of' in first)); assert.ok(!('of' in second))
+  const connect = ({ account, chat, name, device, plugin }) => pc.ask(id, 'channel.connect', { kind: 'wechat', account, chat, name, device, plugin })
+  const result = await connect(first)
+  assert.equal(result.connected, true); assert.equal(result.channel.private, true)
+  assert.match(result.channel.of, /^dm:[a-f0-9]{24}$/)
+  assert.equal((await connect(first)).channel.id, result.channel.id)
+  assert.equal(rules.length, 1)
+  const [rule] = checkPluginPolicy({ rules }).rules
+  assert.deepEqual(rule, { ...privateRule, id: rule.id, targetId: 'company:' + id })
+  assert.deepEqual((await entries()).map(item => item.connected), [true, false])
+  await connect(second)
+  assert.deepEqual((await entries()).map(item => item.connected), [true, true])
+  delete rules[0].exceptChatSuffix
+  assert.deepEqual((await entries()).map(item => item.connected), [false, true])
+  await connect(first)
+  assert.equal(rules[0].exceptChatSuffix, '@chatroom'); assert.equal(rules.length, 2)
+  await pc.ask(id, 'channel.update', { channel: result.channel.id, version: 1, state: 'off' })
+  assert.deepEqual((await entries()).map(item => item.connected), [false, true])
+  const caller = { user: USER, agent: false, person: true }
+  const read = { op: 'events', company: id, privateRules: true }
+  const routes = await pc.linxiq.device(read, caller)
+  assert.equal(routes.privateRules.length, 2)
+  assert.ok(!JSON.stringify(routes.privateRules).includes(account))
+  assert.equal((await pc.linxiq.device(read, { ...caller, person: false })).privateRules, undefined)
+  await assert.rejects(pc.linxiq.device(read, { ...caller, agent: true }), { code: 'NOT_ALLOWED' })
+  const elsewhere = createChannels({ server, link, computers: async () => [{ ...local, here: false }],
+    request: async () => pc.ask(id, 'channel.list'), remoteEvents: async () => routes })
+  assert.deepEqual((await elsewhere.groups(id)).items.map(item => item.connected), [false, true])
+  assert.equal((await elsewhere.connected(id, first, result.channel)).note, '到 电脑甲 上打开公司窗口点一次接上')
+  assert.equal(rules.length, 2)
 })
