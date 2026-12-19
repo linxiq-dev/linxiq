@@ -12,7 +12,7 @@ import { seconds } from '../products/linxiq-computer/canvas/inking.js'
 const turn = () => new Promise(resolve => setTimeout(resolve, 30))
 /** linxiq-pages as its lines say (pages/src/main.rs), without windows: one display of 1800 × 1169 points at twice. */
 function program() {
-  const made = { lines: [], open: new Map(), runs: [] }
+  const made = { lines: [], open: new Map(), runs: [], sent: [] }
   made.spawn = () => {
     const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), pid: 4100 })
     const say = line => child.stdout.write(JSON.stringify(line) + '\n')
@@ -25,7 +25,8 @@ function program() {
         if ('hide' in line) say({ hidden: line.hide })
         else if (line.displays) say({ displays: [{ rect: [0, 0, 1800, 1169], pixels: [3600, 2338], scale: 2 }, { rect: [1800, 0, 1920, 1080], pixels: [1920, 1080], scale: 1 }], id: line.id })
         else if (line.find) say(line.near?.name === 'Gone' ? { found: false, id: line.id } : { found: true, id: line.id, window: 9, pid: 3, app: 'Figma', rect: [100, 50, 800, 600] })
-        else if (line.open) { made.open.set(line.id, line); say({ ready: true, id: line.id, window: 70, rect: line.rect ?? [0, 0, 1, 1] }) }
+        else if (line.open) { made.open.set(line.id, line); const words = (line.items ?? []).filter(item => item.write !== undefined && line.fresh?.includes(item.n)); say({ ready: true, id: line.id, window: 70, rect: line.rect ?? [0, 0, 1, 1], ...(words.length ? { boxes: Object.fromEntries(words.map(item => [item.n, [...item.at, 100, 20]])) } : {}) }) }
+        else if (line.send && Number.isInteger(line.message?.picture)) { made.sent.push(line); say({ from: true, id: line.id, message: { picture: line.message.picture, png: 'data:image/png;base64,cG5n' } }) }
         else if ('picture' in line) { writeFileSync(line.picture, 'png'); say({ picture: true, id: line.id, file: line.picture }) }
         else if (line.close) { if (made.open.delete(line.id)) say({ closed: true, id: line.id, by: 'host' }) }
       }
@@ -41,17 +42,21 @@ function program() {
 const CLAUDE = { deviceId: 'claude', name: 'Claude Code' }, CODEX = { deviceId: 'codex', name: 'Codex' }
 function fixture(more = {}) {
   const made = program(), pages = createPages({ data: () => '/data', binary: () => 'linxiq-pages', spawn: made.spawn })
-  const canvas = createCanvas({ pages, folder: more.folder ?? mkdtempSync(join(tmpdir(), 'canvas-')), doneMs: 1, lookMs: 1, reportMs: 1, picture: () => ({ mediaType: 'image/png', dataBase64: 'cG5n' }), ...more })
-  const draw = async (args, caller = CLAUDE) => { const answer = await canvas.call(args, { caller, op: { key: `${caller.deviceId}:1`, deviceId: caller.deviceId } }); return { ...JSON.parse(answer.text), images: answer.images?.length ?? 0 } }
+  const canvas = createCanvas({ pages, folder: more.folder ?? mkdtempSync(join(tmpdir(), 'canvas-')), doneMs: 1, lookMs: 1, reportMs: 1, picture: () => ({ mediaType: 'image/png', dataBase64: 'cG5n' }),
+    under: async on => ({ width: 1, height: 1, data: [9, 9, 9, 255], on }), compose: (png, beneath) => ({ mediaType: 'image/jpeg', dataBase64: png.toString('base64'), beneath }), ...more })
+  const pictures = []
+  const draw = async (args, caller = CLAUDE) => { const answer = await canvas.call(args, { caller, op: { key: `${caller.deviceId}:1`, deviceId: caller.deviceId } }); pictures.push(...answer.images ?? []); return { ...JSON.parse(answer.text), images: answer.images?.length ?? 0 } }
   const board = id => [...made.open.values()].find(line => line.kind === 'ink' && line.id.endsWith(`:${id}`))
-  return { made, canvas, draw, board, up: () => [...made.open.values()].filter(line => line.kind === 'ink').map(line => line.id.split(':').at(-1)) }
+  return { made, canvas, draw, board, pictures, up: () => [...made.open.values()].filter(line => line.kind === 'ink').map(line => line.id.split(':').at(-1)) }
 }
 
 test('an Agent draws on a board over the whole display, in its pixels, and sees it once drawn', async () => {
-  const { draw, board } = fixture()
+  const { draw, board, pictures } = fixture()
   const first = await draw({ id: '猫', ink: [{ points: [[100, 100], [400, 300]] }, { ellipse: [1800, 1169, 300, 200], color: '#DC2626' }, { write: '一只猫', at: [1500, 800] }], speed: 0 })
   assert.deepEqual([first.kind, first.on, first.size, first.drawn, first.shown, first.count, first.by], ['ink', '屏幕 1', [3600, 2338], [1, 2, 3], true, 3, { you: 3 }])
   assert.equal(first.images, 1, 'the first picture always comes')
+  assert.deepEqual([pictures[0].dataBase64, pictures[0].beneath.on], ['cG5n', { screen: 1 }], 'the whole board as its page draws it, over the display')
+  assert.deepEqual(first.boxes, { 3: [1500, 800, 100, 20] }, 'where the words are, as the page lays them out')
   const line = board('猫')
   assert.deepEqual([line.screen, line.size, line.scale, line.fresh, line.items.length], [1, [3600, 2338], 2, [1, 2, 3], 3])
   assert.equal(line.items[0].width, 8, 'the pen is 4 points wide, twice that in pixels')
@@ -67,9 +72,10 @@ test('an Agent draws on a board over the whole display, in its pixels, and sees 
 
 test('a board over a window has the pixels of the Agent\'s screenshot of it; marks stay on it as strokes', async () => {
   const shots = new Map([['claude:1', { bounds: { x: 100, y: 50, width: 800, height: 600 }, scale: 2 }]])
-  const { draw, board } = fixture({ shot: op => shots.get(op?.key), locate: async (op, point) => ({ x: 100 + point.x / 2, y: 50 + point.y / 2, w: 0, h: 0, window: 9 }) })
+  const { draw, board, pictures } = fixture({ shot: op => shots.get(op?.key), locate: async (op, point) => ({ x: 100 + point.x / 2, y: 50 + point.y / 2, w: 0, h: 0, window: 9 }) })
   const made = await draw({ id: 'fig', near: 'Figma', ink: ['圈 @200,100,300,80 标题再大一号', '指 @900,400 从这里导出', { rect: [10, 10, 100, 100] }], speed: 0 })
   assert.deepEqual([made.on, made.size, made.counted], ['Figma', [1600, 1200], 'your latest screenshot of that window'])
+  assert.deepEqual([pictures[0].beneath.on, pictures[0].beneath.box], [{ window: { pid: 3, window_id: 9 } }, [0, 0, 1, 1]], 'over the window, all of it')
   const line = board('fig')
   assert.equal(line.window, 9)
   const words = line.items.filter(item => item.write !== undefined).map(item => item.write)

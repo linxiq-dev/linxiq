@@ -836,6 +836,13 @@ async function start() {
       return colorsAt(shot, [(x - bounds.x) * k, (y - bounds.y) * k, w * k, h * k])
     },
     picture: file => compactPicture(readFileSync(file)), deliver: tellAgent,
+    // What a board lies on, without linxiq's own windows: its window, or the primary display (the only one get_desktop_state has).
+    under: on => on.window || on.screen === 1 ? pages.unseen(async () => {
+      const answer = await desktopAction({ ...(on.window ? { tool: 'get_window_state', args: { ...on.window, include_accessibility_tree: false, display_only: true } } : { tool: 'get_desktop_state', args: { max_image_dimension: 1600 } }), sdk: process.env.DSH_CUA_SDK || managedDeviceDrivers().desktop || undefined, environment: {}, session: 'linxiq-hud' })
+      const image = answer?.images?.[0]
+      return image ? pixels(image) : undefined
+    }) : Promise.resolve(undefined),
+    compose: (png, beneath) => compactPicture(png, beneath),
     libraries: name => LIBRARIES.includes(name) ? libraryFile(name) : undefined,
     refused: owner => settings.canvas?.refused?.includes(owner) === true, refuse: (owner, name) => mayDraw(owner, false, name),
     helped: mirrors, you: calledHere, rename: name => { settings.nickname = name; writeSettings(settings) },

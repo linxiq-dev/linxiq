@@ -26,14 +26,25 @@ export function compactImage(image) {
 
 /** The longer side of a picture an Agent gets of what it drew. */
 const SEEN = 1100
+const PLAIN = [214, 222, 235]
 /**
  * A PNG with see-through parts (what an Agent drew, as its window shows it) as a small JPEG on a plain light ground, so
- * that dark and white strokes are both seen.
+ * that dark and white strokes are both seen; or over what is under it: { width, height, data } of a picture of that
+ * place, box the part of it the PNG covers ([x, y, w, h] in shares, all of it if none).
  */
 export function compactPicture(bytes, ground = [214, 222, 235]) {
   const { width, height, data } = pngjs.PNG.sync.read(bytes), k = Math.max(1, Math.max(width, height) / SEEN), w = Math.max(1, Math.round(width / k)), h = Math.max(1, Math.round(height / k))
-  const out = Buffer.alloc(w * h * 4, 255)
+  const out = Buffer.alloc(w * h * 4, 255), plain = Array.isArray(ground) ? ground : PLAIN, under = Array.isArray(ground) ? undefined : ground, box = under?.box ?? [0, 0, 1, 1]
+  /** The colour under a pixel of the PNG's, at x, y in shares of it. */
+  const beneath = (fx, fy) => {
+    if (!under) return plain
+    const u = Math.floor((box[0] + fx * box[2]) * under.width), v = Math.floor((box[1] + fy * box[3]) * under.height)
+    if (u < 0 || v < 0 || u >= under.width || v >= under.height) return plain
+    const at = (v * under.width + u) * 4
+    return [under.data[at], under.data[at + 1], under.data[at + 2]]
+  }
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const ground = beneath((x + .5) / w, (y + .5) / h)
     // The mean of the pixels it stands for.
     const x0 = Math.floor(x * k), x1 = Math.min(width, Math.max(x0 + 1, Math.floor((x + 1) * k))), y0 = Math.floor(y * k), y1 = Math.min(height, Math.max(y0 + 1, Math.floor((y + 1) * k)))
     let r = 0, g = 0, b = 0, a = 0, n = 0

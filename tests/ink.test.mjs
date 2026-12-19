@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs'
@@ -158,4 +159,24 @@ test('a board unused for 30 days goes, and an Agent keeps its 50 most used', () 
   const kept = createInkBoards({ folder }).list('dev-a').map(board => board.id)
   assert.equal(kept.length, BOARDS + 1, 'the new one, and the 50 most used before it')
   assert.ok(!kept.includes('b0') && kept.includes(`b${BOARDS + 1}`))
+})
+
+test('an Agent sees its board over what lies beneath it, or on a plain ground', async () => {
+  // linxiq-computer's own packages.
+  const need = createRequire(new URL('../products/linxiq-computer/package.json', import.meta.url))
+  const pngjs = need('pngjs'), jpeg = need('jpeg-js')
+  const { compactPicture } = await import('../products/linxiq-computer/images.js')
+  // Left half a black stroke, right half nothing.
+  const board = new pngjs.PNG({ width: 40, height: 20 })
+  for (let y = 0; y < 20; y++) for (let x = 0; x < 40; x++) board.data.set(x < 20 ? [0, 0, 0, 255] : [0, 0, 0, 0], (y * 40 + x) * 4)
+  const bytes = pngjs.PNG.sync.write(board)
+  const colorAt = (image, x, y) => { const { data, width } = jpeg.decode(Buffer.from(image.dataBase64, 'base64'), { useTArray: true }); return [...data.slice((y * width + x) * 4, (y * width + x) * 4 + 3)] }
+  const near = (a, b) => a.every((v, i) => Math.abs(v - b[i]) < 24)
+  const plain = compactPicture(bytes)
+  assert.ok(near(colorAt(plain, 30, 10), [214, 222, 235]) && near(colorAt(plain, 5, 10), [0, 0, 0]))
+  const red = { width: 4, height: 4, data: new Uint8Array(4 * 4 * 4).map((_, i) => [230, 30, 30, 255][i % 4]) }
+  const over = compactPicture(bytes, red)
+  assert.ok(near(colorAt(over, 30, 10), [230, 30, 30]) && near(colorAt(over, 5, 10), [0, 0, 0]), 'the screen shows through where nothing is drawn')
+  const part = compactPicture(bytes, { ...red, box: [2, 0, 1, 1] })
+  assert.ok(near(colorAt(part, 30, 10), [214, 222, 235]), 'beyond the picture beneath: the plain ground')
 })

@@ -46,18 +46,30 @@ export const WHY = {
 /**
  * @param {{ pages: object, boards: ReturnType<typeof import('./inkboards.js').createInkBoards>, find: Function, color: (about: object) => string[],
  *   nearOf: (near: unknown) => object | undefined, shot?: (op: object, window: { pid: number, window_id: number }) => { bounds: object, scale: number } | undefined,
- *   picture?: (file: string) => object | undefined, went?: (one: { owner: string, id: string, from?: string, why: string }) => void, back?: (owner: string, id: string) => void,
+ *   picture?: (file: string) => object | undefined, compose?: (png: Buffer, under?: object) => object | undefined, under?: (on: object) => Promise<object | undefined>, went?: (one: { owner: string, id: string, from?: string, why: string }) => void, back?: (owner: string, id: string) => void,
  *   log?: (line: string) => void, clock?: () => number, platform?: string }} options
  *   find: canvas.js's, a place in a window → its rectangle on the screen; shot: how the Agent last saw that window (pointer.js);
- *   went: a board went off the screen (the tray lists it, and the Agent's next call); back: it is on the screen again
+ *   compose: a PNG of a board as an Agent's picture, over `under`, what is beneath it ({ width, height, data, box? }), which under
+ *   gives for { window: { pid, window_id } } | { screen }; went: a board went off the screen (the tray lists it, and the Agent's next call); back: it is on the screen again
  */
-export function createInking({ pages, boards, find, color, nearOf, shot = () => undefined, picture = () => undefined, went = () => {}, back = () => {}, log = () => {}, clock = Date.now, platform = process.platform }) {
+export function createInking({ pages, boards, find, color, nearOf, shot = () => undefined, picture = () => undefined, compose = () => undefined, under = async () => undefined, went = () => {}, back = () => {}, log = () => {}, clock = Date.now, platform = process.platform }) {
   /** page id → { owner, id, at } of the boards on the screen. */
   const up = new Map()
   const pageOf = (owner, id) => `ink:${owner}:${id}`
   const onName = board => board.on?.window ? board.on.app || 'a window' : `屏幕 ${board.on?.screen ?? 1}`
   const shown = (owner, id) => up.has(pageOf(owner, id))
-  let readied = false
+  /** What a board's page was asked, waiting for its answer. */
+  const asks = new Map()
+  let readied = false, asked = 0
+  function ask(page, message, ms = 5_000) {
+    const n = ++asked
+    return new Promise(resolve => {
+      const timer = setTimeout(() => { asks.delete(n); resolve(undefined) }, ms)
+      timer.unref?.()
+      asks.set(n, answer => { clearTimeout(timer); asks.delete(n); resolve(answer) })
+      pages.send(page, { ...message, picture: n })
+    })
+  }
 
   /** Where a board lies: on, and its pixels (size), its pixels a point (scale) and a unit of the system's (unit). */
   async function where(args, op) {
@@ -122,13 +134,14 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
     if (board.shown !== true || JSON.stringify(look) !== JSON.stringify(board.look)) { boards.place(owner, board.id, { shown: true, why: undefined, gone: undefined, look }); back(owner, board.id) }
     const opened = await pages.open({ id: page, kind: 'ink', color: look, size: board.size, scale: board.scale, ...(board.unit ? { unit: board.unit } : {}), items: boards.items(owner, board.id), fresh, speed,
       ...(board.on.window ? { window: board.on.window } : { screen: board.on.screen }),
+      heard: message => { if (Number.isInteger(message?.picture)) asks.get(message.picture)?.(message) },
       closed: by => {
         if (up.get(page)?.id !== board.id || by === 'host') return
         up.delete(page)
         collapse(owner, board.id, by === 'gone' ? 'window' : 'stuck')
       } })
     if (opened?.closed) { up.delete(page); return false }
-    return true
+    return { boxes: opened?.boxes }
   }
   function summary(owner, board) {
     const items = boards.items(owner, board.id)
@@ -136,10 +149,29 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
       ...(!shown(owner, board.id) && board.why ? { why: WHY[board.why] ?? board.why, gone: new Date(board.gone).toISOString() } : {}),
       items: items.slice(-SUMMARY).map(item => ({ n: item.n, by: item.by === 'agent' ? item.owner === owner ? 'you' : 'agent' : item.by, ...(item.write !== undefined ? { write: item.write } : { pen: item.pen, points: item.points.length }), color: item.color, box: boxOf(item), ...(item.hidden ? { hidden: true } : {}) })) }
   }
+  /**
+   * A picture of the board as it is when all on it has landed, over what is beneath it (the window, or the display): so the
+   * Agent sees its strokes where they are. Without the page's own picture, what the window shows now.
+   */
   async function look(owner, board, images) {
-    const path = await pages.picture(pageOf(owner, board.id)).catch(() => undefined)
+    const page = pageOf(owner, board.id)
+    const [drawn, beneath] = await Promise.all([ask(page, { most: 1600 }), beneathOf(board)])
+    const png = typeof drawn?.png === 'string' && drawn.png.startsWith('data:image/png;base64,') ? Buffer.from(drawn.png.slice(22), 'base64') : undefined
+    if (png) {
+      try { const image = compose(png, beneath); if (image) return void images.push(image) } catch (error) { log(`ink: ${error.message}`) }
+    }
+    const path = await pages.picture(page).catch(() => undefined)
     if (!path) return
     try { const image = picture(path); if (image) images.push(image) } catch (error) { log(`ink: ${error.message}`) } finally { rmSync(path, { force: true }) }
+  }
+  /** What a board lies on, as a picture, and the part of it the board covers. */
+  async function beneathOf(board) {
+    try {
+      if (!board.on.window) return await under({ screen: board.on.screen })
+      const [image, window] = await Promise.all([under({ window: { pid: board.on.pid, window_id: board.on.window } }), pages.find({ window: board.on.window }).catch(() => undefined)])
+      if (!image || !window || !board.unit) return image
+      return { ...image, box: [0, 0, board.size[0] / board.unit / window.rect[2], board.size[1] / board.unit / window.rect[3]] }
+    } catch (error) { log(`ink: ${error.message}`); return undefined }
   }
   /** The window a board lay on, after linxiq or the computer started again: the same, or one of its app with its title. */
   async function refind(on) {
@@ -182,7 +214,7 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
         if (!found) { collapse(owner, id, 'lost'); return false }
         if (found.window !== board.on.window) { boards.place(owner, id, { on: { ...board.on, window: found.window, pid: found.pid, ...(found.title ? { title: found.title } : {}) } }); board = boards.get(owner, id) }
       }
-      try { return await show(owner, undefined, board, [], 0) } catch (error) { log(`ink: ${error.message}`); collapse(owner, id, board.on.window ? 'lost' : 'screen'); return false }
+      try { return Boolean(await show(owner, undefined, board, [], 0)) } catch (error) { log(`ink: ${error.message}`); collapse(owner, id, board.on.window ? 'lost' : 'screen'); return false }
     },
     /** The person's desktop is there: what was on the screen when linxiq went comes back, if what it lay on is there. */
     async ready() {
@@ -203,7 +235,7 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
         if (!board) return reply({ id, unknown: true })
         if (args.close === true) { collapse(owner, id, 'agent'); return reply({ id, closed: true, kept: true }) }
         const result = {}
-        if (args.show === true && !shown(owner, id)) try { result.shown = await show(owner, about, board, [], 0) } catch (error) { result.shown = false; result.why = error.message }
+        if (args.show === true && !shown(owner, id)) try { result.shown = Boolean(await show(owner, about, board, [], 0)) } catch (error) { result.shown = false; result.why = error.message }
         if (args.look && shown(owner, id)) await look(owner, board, images)
         return reply({ ...summary(owner, board), ...result, ...(counted ? { counted } : {}) })
       }
@@ -222,11 +254,15 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
         if (!items.length && missed.length) throw new Error(`nothing is drawn: ${missed.join('; ')}`)
         const added = boards.add(owner, id, 'agent', items, { from: owner })
         const result = { id, kind: 'ink', on: onName(board), size: board.size, drawn: added.drawn, ...(added.same.length ? { same: added.same } : {}), ...(added.outside.length ? { outside: added.outside } : {}), ...(missed.length ? { missed } : {}), ...(counted ? { counted } : {}) }
-        try { result.shown = await show(owner, about, board, added.drawn, speed) } catch (error) { result.shown = false; result.why = error.message }
+        try {
+          const there = await show(owner, about, board, added.drawn, speed)
+          result.shown = Boolean(there)
+          if (there?.boxes) result.boxes = there.boxes
+        } catch (error) { result.shown = false; result.why = error.message }
         result.drawing = round(added.items.reduce((sum, item) => sum + seconds(item, speed), 0))
         Object.assign(result, { count: boards.items(owner, id).length, by: boards.counts(owner, id, owner) })
-        // The first picture always comes: an Agent that has seen what it drew draws the next better.
-        if (result.shown && (made || args.look)) { await new Promise(resolve => setTimeout(resolve, Math.min(4_000, result.drawing * 1000 + 300))); await look(owner, board, images) }
+        // The first picture always comes: an Agent that has seen what it drew draws the next better. It does not wait for the strokes.
+        if (result.shown && (made || args.look)) await look(owner, board, images)
         return reply(result)
       }
       if (!command || typeof command !== 'object') throw new Error('ink: a list of strokes, or one of undo, redo, erase, hide, show, clear, read, forget')
@@ -241,7 +277,7 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
       }
       const done = boards.act(owner, id, 'agent', command, { from: owner })
       const result = { id, ...done }
-      try { result.shown = await show(owner, about, board) } catch (error) { result.shown = false; result.why = error.message }
+      try { result.shown = Boolean(await show(owner, about, board)) } catch (error) { result.shown = false; result.why = error.message }
       if (args.look) await look(owner, board, images)
       return reply({ ...result, count: boards.items(owner, id).length })
     },

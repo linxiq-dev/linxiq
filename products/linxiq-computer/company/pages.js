@@ -139,7 +139,7 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
       if (entry && !entry.ready) { windows.delete(line.id); settle(entry, undefined, new Error(String(line.text))) }
     } else if (line.link) { if (entry && /^https?:\/\//.test(line.url)) openUrl(line.url) }
     else if (!entry) return
-    else if (line.ready) { entry.ready = { rect: line.rect, ...(line.window ? { window: line.window } : {}) }; settle(entry, entry.ready) }
+    else if (line.ready) { entry.ready = { rect: line.rect, ...(line.window ? { window: line.window } : {}), ...(line.boxes ? { boxes: line.boxes } : {}) }; settle(entry, entry.ready) }
     else if (line.from) entry.heard?.(line.message)
     else if (line.touched) entry.touched ? entry.touched(line) : write(child, { sure: true, id: line.id })
     else if (line.errors) entry.erred?.(line.errors)

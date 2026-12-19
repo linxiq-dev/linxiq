@@ -301,6 +301,7 @@ impl App {
             let Some(kind) = wire::kind(&line["kind"]) else { return problem(&id, "unknown kind") };
             if let Err(text) = self.open(target, &id, kind, line) { self.pages.remove(&id); problem(&id, text) }
         } else if line["send"] == true {
+            if self.pages.get(&id).is_some_and(|p| p.shown.sheet().is_some()) { return self.tell(&id, "hear", line["message"].clone()) }
             let Some(page) = self.pages.get_mut(&id) else { return problem(&id, "not open") };
             if page.kind == Kind::Free && line["message"].get("data").is_some() { page.data["data"] = line["message"]["data"].clone() }
             if !page.up { page.waiting.push(line["message"].clone()) }
@@ -634,7 +635,15 @@ impl App {
             Kind::Company => emit(json!({ "from": true, "id": id, "message": message })),
             Kind::Sheet => if let Some(group) = message["drawn"].as_str() {
                 if let Some(layer) = page.shown.layer() { if self.hidden { layer.hide(true) } if !page.away { layer.show() } }
-                if self.pages.get(group).is_some_and(|p| p.shown.sheet() == Some(id)) { emit(self.up(group)) }
+                if self.pages.get(group).is_some_and(|p| p.shown.sheet() == Some(id)) {
+                    let mut ready = self.up(group);
+                    if message["boxes"].is_object() { ready["boxes"] = message["boxes"].clone() }
+                    emit(ready)
+                }
+            }
+            // A group's answer to what it was sent (a board's picture).
+            else if let (Some(group), true) = (message["to"].as_str(), message["message"].is_object()) {
+                if self.pages.get(group).is_some_and(|p| p.shown.sheet() == Some(id)) { emit(json!({ "from": true, "id": group, "message": message["message"] })) }
             },
             Kind::Marks | Kind::Ink => {}
             Kind::Card => if let Some(h) = message["h"].as_f64() {

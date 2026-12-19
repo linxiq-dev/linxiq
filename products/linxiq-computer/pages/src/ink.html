@@ -54,7 +54,9 @@
   //           ink:   { size, scale, items, fresh, speed }: the board in its own pixels (canvas/ink.js); fresh, the numbers
   //                  just drawn, grow in turn
   //   move rect · away yes · seen [..] · unsure yes · drop
-  // The page says { up } once and { drawn: id } each time a group is there.
+  //   hear    for a board: { picture: n, most } → { to: id, message: { picture: n, png } }, the whole board as one PNG of at most
+  //           `most` pixels a side, not waiting for strokes still growing
+  // The page says { up } once and { drawn: id, boxes? } each time a group is there (boxes: where the words just drawn are).
   const KEY = '__KEY__', post = message => window.ipc.postMessage(JSON.stringify({ ...message, key: KEY }))
   const NS = 'http://www.w3.org/2000/svg', byId = name => document.getElementById(name)
   const shelves = { ink: byId('boards'), marks: byId('marks') }, lit = byId('lit'), dim = byId('dim'), live = byId('live'), drawing = byId('drawing'), tip = byId('tip')
@@ -73,15 +75,16 @@
       place(group, value.rect)
       if (value.color) { group.color = value.color; group.node.style.setProperty('--from', value.color[0]); group.node.style.setProperty('--to', value.color[1]) }
       group.node.classList.toggle('away', value.away === true)
-      if (group.kind === 'marks') marks(group, value); else board(group, value)
+      const boxes = group.kind === 'marks' ? marks(group, value) : board(group, value)
       shade()
-      return post({ drawn: id })
+      return post({ drawn: id, ...(boxes && Object.keys(boxes).length ? { boxes } : {}) })
     }
     if (!group) return
     if (verb === 'move') { place(group, value); if (running?.group === group) over(group); if (group.holes?.length) shade() }
     else if (verb === 'away') { group.node.classList.toggle('away', value === true); shade() }
     else if (verb === 'seen') seen(group, value)
     else if (verb === 'unsure') group.node.classList.toggle('unsure', value === true)
+    else if (verb === 'hear' && group.kind === 'ink' && Number.isInteger(value?.picture)) snapshot(group, value.most).then(png => post({ to: id, message: { picture: value.picture, png } }), () => post({ to: id, message: { picture: value.picture, png: null } }))
   }
   function make(id, kind) {
     const node = document.createElement('div'), n = ++made
@@ -242,8 +245,26 @@
     if (item.write !== undefined && !still.matches) had.node.classList.add('appear')
     put(group, item, had.node)
   }
+  /** The whole board as a PNG, as it is when all its strokes have landed: canvas/ink.js draws it once more in a picture. */
+  async function snapshot(group, most = 1600) {
+    const k = Math.min(1, most / Math.max(...group.size)), w = Math.max(1, Math.round(group.size[0] * k)), h = Math.max(1, Math.round(group.size[1] * k))
+    const url = URL.createObjectURL(new Blob([Ink.boardSvg({ size: group.size, scale: group.scale }, group.items)], { type: 'image/svg+xml' }))
+    try {
+      const image = new Image(); image.src = url; await image.decode()
+      const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h
+      canvas.getContext('2d').drawImage(image, 0, 0, w, h)
+      return canvas.toDataURL('image/png')
+    } finally { URL.revokeObjectURL(url) }
+  }
+  /** Where words are on their board, as the page lays them out: [x, y, w, h] in its pixels. */
+  function measured(group, item) {
+    const node = nodeOf(group, item)
+    node.setAttribute('visibility', 'hidden'); group.layers.words.append(node)
+    try { const b = node.getBBox(); return [b.x, b.y, b.width, b.height].map(n => Math.round(n)) } finally { node.remove() }
+  }
   function board(group, { size, scale, items, fresh = [], speed = 1 }) {
     group.size = size; group.scale = scale || 1
+    group.items = items.filter(item => !item.hidden)
     group.svg.setAttribute('viewBox', `0 0 ${size[0]} ${size[1]}`)
     if (running?.group === group) over(group)
     const now = new Map(items.filter(item => !item.hidden).map(item => [item.n, item])), growing = new Set(fresh)
@@ -260,6 +281,9 @@
       else land(group, item)
     }
     run()
+    const boxes = {}
+    for (const item of now.values()) if (growing.has(item.n) && item.write !== undefined) boxes[item.n] = measured(group, item)
+    return boxes
   }
   post({ up: true })
 </script>

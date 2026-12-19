@@ -166,9 +166,10 @@ const below = ({ text, buttons }) => !text && !buttons ? '' : `
  *   Agent; libraries: a drawing library's file; watch: frames of another computer's screen, as far as `owner` may see it, and its window (look) when the
  *   person presses the picture; deliver: an answer to its Agent
  *   where it can be reached now; refused: the person does not want this Agent to draw here; refuse: they just said so, on something of it; helped: the discussions of those who help here (canvas/mirror.js); you, rename: canvas/discussion.js; pinned:
- *   a tool was pinned or unpinned, or only keeps something new; shot: how an operator last saw a window (pointer.js); computer: this computer's name, beside which an Agent's on another one says where it runs
+ *   a tool was pinned or unpinned, or only keeps something new; shot: how an operator last saw a window (pointer.js); under, compose: what lies
+ *   beneath a board, and a board's PNG over it as an Agent's picture (canvas/inking.js); computer: this computer's name, beside which an Agent's on another one says where it runs
  */
-export function createCanvas({ pages, folder, before, locate = async () => undefined, shot, names = async () => [], colors = async () => undefined, picture = () => undefined, libraries = () => undefined,
+export function createCanvas({ pages, folder, before, locate = async () => undefined, shot, under, compose, names = async () => [], colors = async () => undefined, picture = () => undefined, libraries = () => undefined,
   assets, watch, deliver = async () => false, refused = () => false, refuse = () => {}, helped, you, rename, pinned = () => {}, log = () => {}, clock = Date.now, doneMs = DONE_MS, lookMs = LOOK_MS, reportMs = REPORT_MS, computer }) {
   /** key → { key, id, owner, operator?, assistant?, from, part: card | free | steps | live, text?, html?, …, strokes?, at, state: waiting | open | answered, answer?, values?, told?, waiters, heard?, urgent?, turn } */
   const items = new Map()
@@ -244,7 +245,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   const uses = (item, name) => (item.free ?? item.html ?? '').includes(name) || (name === 'echarts' && Boolean(item.html?.includes('class="chart"')))
   const files = item => ({ ...item.files, ...Object.fromEntries(LIBRARIES.filter(name => uses(item, name)).map(name => [name, libraries(name)]).filter(([, path]) => path)) })
   const color = item => { const { dot, dark } = agentLook(item.from, item.assistant); return [...dot, ...dark] }
-  const inking = createInking({ pages, boards: createInkBoards({ folder: folder && join(folder, 'ink'), clock, log }), find: (...args) => find(...args), color, nearOf: near => nearOf(near), shot, picture, log, clock,
+  const inking = createInking({ pages, boards: createInkBoards({ folder: folder && join(folder, 'ink'), clock, log }), find: (...args) => find(...args), color, nearOf: near => nearOf(near), shot, picture, compose, under, log, clock,
     // A board off the screen is among what went, to be brought back from the tray; on the screen again, it is not.
     went: ({ owner, id, from, why }) => { recent = [{ owner, id, part: 'ink', from, text: `白板 ${id}`, gone: clock(), why }, ...recent.filter(one => one.owner !== owner || one.id !== id)].slice(0, RECENT); soon() },
     back: (owner, id) => { const before = recent.length; recent = recent.filter(one => one.part !== 'ink' || one.owner !== owner || one.id !== id); if (recent.length !== before) soon() } })
