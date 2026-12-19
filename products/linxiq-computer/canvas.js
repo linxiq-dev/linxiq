@@ -248,8 +248,9 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
   const inking = createInking({ pages, boards: createInkBoards({ folder: folder && join(folder, 'ink'), clock, log }), find: (...args) => find(...args), color, nearOf: near => nearOf(near), shot, picture, compose, under, lay, mayWrite, keep, idleMs, log, clock,
     // A board off the screen is among what went, to be brought back from the tray; on the screen again, it is not.
     // What the person drew on an Agent's board, as a line of its discussion; 回一句 on a board's name.
-    did: (owner, board, text) => discussions.did({ owner, conversation: board.talk }, text),
-    answer: (owner, board) => Promise.resolve(discussions.answer({ owner, conversation: board.talk }, { id: board.id, name: `白板 ${board.id}` })).catch(error => log(`canvas: ${error.message}`)),
+    // An assistance's: in what is said there.
+    did: (owner, board, text) => board.guest ? helped?.did(board.guest, text) : discussions.did({ owner, conversation: board.talk }, text),
+    answer: (owner, board) => Promise.resolve(board.guest ? helped?.answer(board.guest, { id: board.id, name: `白板 ${board.id}` }) : discussions.answer({ owner, conversation: board.talk }, { id: board.id, name: `白板 ${board.id}` })).catch(error => log(`canvas: ${error.message}`)),
     went: ({ owner, id, from, why }) => { recent = [{ owner, id, part: 'ink', from, text: `白板 ${id}`, gone: clock(), why }, ...recent.filter(one => one.owner !== owner || one.id !== id)].slice(0, RECENT); soon() },
     back: (owner, id) => { const before = recent.length; recent = recent.filter(one => one.part !== 'ink' || one.owner !== owner || one.id !== id); if (recent.length !== before) soon() } })
   /** An Agent's, whom the person can tell to draw no more: not linxiq's own, nor a tool the person opened themselves. */
@@ -616,7 +617,6 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     const mine = () => [...items.values()].filter(item => item.owner === owner && !item.heard)
     if (args.say !== undefined || given === DISCUSSION) return talk(args, { owner, caller, op, signal, images, reply })
     if (args.ink !== undefined || (given !== undefined && !items.has(keyOf(owner, given)) && inking.has(owner, given))) {
-      if (caller?.guest) throw new Error('ink: not on the computer of somebody you help, for now; draw there with draw or free')
       return inking.call({ ...args, ...(given !== undefined ? { id: given } : {}) }, { owner, about: { id: given, ...whose(owner, caller, op) }, op, images, reply })
     }
     const kinds = ['text', 'card', 'free', 'steps', 'live', 'gadget'].filter(name => args[name] !== undefined)
@@ -834,6 +834,7 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
     /** An assistance is over: what its Agents had up goes, and so does what they were not told. */
     leave(grantId) {
       banned.delete(grantId)
+      inking.leave(grantId)
       for (const item of [...items.values()]) if (item.guest === grantId) { still(item); if (settled(item.key) || item.state === 'open') pages.close(item.key); pages.close(markOf(item)); items.delete(item.key); settle(item, { closed: true, by: 'the assistance is over' }) }
       save(); advance()
     },

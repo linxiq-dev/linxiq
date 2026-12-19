@@ -278,3 +278,20 @@ test('the tray\'s 在屏幕上画: the person\'s own board on the display the po
   await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(made.open.has(mine.id), false)
 })
+
+test('an Agent helping here draws on a board too; nothing of it is kept or leaves once the assistance is over', async () => {
+  const { draw, made, canvas } = fixture()
+  const HELPER = { deviceId: 'helper', name: 'Codex', guest: { grantId: 'grant-1', person: '小王' } }
+  const first = await draw({ id: '这里', ink: [{ line: [0, 0, 300, 300] }] }, HELPER)
+  assert.equal(first.shown, true)
+  const line = [...made.open.values()].find(one => one.id.endsWith(':这里'))
+  assert.match(line.from, /小王.*的 AI.*的白板“这里”/)
+  await assert.rejects(draw({ id: '这里', ink: { export: 'svg' } }, HELPER), /not on the computer of somebody you help/)
+  canvas.clear()
+  assert.equal(canvas.recent().some(one => one.id === '这里'), false, 'not among what went')
+  await draw({ id: '这里', show: true }, HELPER)
+  canvas.leave('grant-1')
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(made.open.has(line.id), false)
+  assert.equal((await draw({ id: '这里' }, HELPER)).unknown, true, 'gone, with its log')
+})

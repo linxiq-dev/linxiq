@@ -156,7 +156,8 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
     if (was) pages.close(page)
     if (!board || board.shown === false && !was) return false
     boards.place(owner, id, { shown: false, why, gone: clock() })
-    went({ owner, id, from: board.who, why: WHY[why] ?? why })
+    // What an Agent of an assistance drew is not kept among what went: it goes when the assistance does.
+    if (!board.guest) went({ owner, id, from: board.who, why: WHY[why] ?? why })
     return was
   }
   /** On the screen with what it has now; `fresh` grows in turn. An Agent has four up at most. → whether it is there */
@@ -181,6 +182,13 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
     if (opened?.closed) { up.delete(page); return false }
     return { boxes: opened?.boxes }
   }
+  /** Off the screen and gone, with its log, whoever drew on it: the person's own board, or one of an assistance that is over. */
+  function forget(owner, id) {
+    const page = pageOf(owner, id)
+    hands.delete(page); waits.delete(page); clearTimeout(idles.get(page))
+    if (up.delete(page)) pages.close(page)
+    boards.forget(owner, id, 'person')
+  }
   /** What a board's page says: its picture, that a replay is over, and what the person does there with their pen. */
   async function heard(owner, id, page, message) {
     if (!message || typeof message !== 'object') return
@@ -203,7 +211,7 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
       } else if (message.forget === true) {
         // Only the person's own board goes, with its log.
         if (owner !== PERSON) return
-        hands.delete(page); up.delete(page); pages.close(page); boards.forget(owner, id, 'person')
+        forget(owner, id)
         return
       } else {
         const [name] = ['erase', 'undo', 'redo', 'clear'].filter(key => message[key] !== undefined)
@@ -318,6 +326,7 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
   }
   async function exported(owner, board, { export: kind, to, replace = false, under: over = false }) {
     if (!['svg', 'png', 'json', 'excalidraw'].includes(kind)) throw new Error('export: svg, png, json or excalidraw')
+    if (board.guest) throw new Error('export: not on the computer of somebody you help; nothing of it leaves there')
     // Elsewhere than 下载/灵栖白板 only while the person lets Agents write files here.
     if (to !== undefined && (typeof to !== 'string' || !to.trim())) throw new Error('to: a path')
     if (to !== undefined && !mayWrite()) throw new Error('to: only while the person lets Agents read and write files here (允许远程读写文件 in linxiq); without to it goes to 下载/灵栖白板')
@@ -394,10 +403,18 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
       }
       try { return Boolean(await show(owner, undefined, board, [], 0)) } catch (error) { log(`ink: ${error.message}`); collapse(owner, id, board.on.window ? 'lost' : 'screen'); return false }
     },
+    /** An assistance is over: the boards its Agents drew on go, with all on them. → how many */
+    leave(grant) {
+      let count = 0
+      for (const board of boards.all().filter(one => one.guest === grant)) { forget(board.owner, board.id); count++ }
+      return count
+    },
     /** The person's desktop is there: what was on the screen when linxiq went comes back, if what it lay on is there. */
     async ready() {
       if (readied) return
       readied = true
+      // An assistance does not outlast linxiq: what its Agents drew goes.
+      for (const board of boards.all().filter(one => one.guest)) forget(board.owner, board.id)
       for (const board of boards.all().filter(one => one.shown === true).sort((a, b) => a.used - b.used)) await this.restore(board.owner, board.id)
     },
     /** link_canvas with ink, or the id of a board. → its reply. */
@@ -439,6 +456,8 @@ export function createInking({ pages, boards, find, color, nearOf, shot = () => 
         const made = !board, place = made ? await where(args, op) : undefined
         board ??= boards.open(owner, id, { who: about.from, on: place.on, size: place.size, scale: place.scale, unit: place.unit })
         if (about.conversation && board.talk !== about.conversation) boards.place(owner, id, { talk: about.conversation })
+        // Of an assistance: gone with it.
+        if (about.guest && board.guest !== about.guest) boards.place(owner, id, { guest: about.guest })
         counted ??= place?.counted
         const items = [], missed = []
         for (const one of itemsOf(list, { scale: board.scale })) {
