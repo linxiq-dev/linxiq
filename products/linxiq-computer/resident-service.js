@@ -32,7 +32,7 @@ async function textBody(req) {
 }
 
 /** Binds reverse approval calls to one live, already authenticated company HTTP request. */
-export function createResidentApprovals({ remote, dispatch, migrate, wechat, disk }) {
+export function createResidentApprovals({ remote, dispatch, migrate, wechat, disk, activeOffice = () => false }) {
   const active = new Map()
   const valid = /^[\w.:-]{1,100}$/
   const signed = new Set(['task.accept', 'task.takeover.allow', 'member.approve', 'member.update', 'member.leave', 'signer.remove', 'hiring.end', 'card.answer', 'secret.save', 'disk.enable', 'backup.restore', 'backup.configure', 'backup.fetch'])
@@ -106,6 +106,19 @@ export function createResidentApprovals({ remote, dispatch, migrate, wechat, dis
       return result
     },
     async approve(params, { pluginId, accountScope, signal }) {
+      // Background jobs only check an existing mailbox decision. A request for
+      // approval still needs a live authenticated browser and the exact action.
+      if (params?.op === 'decision' || params?.op === 'completed') {
+        const { user, serviceId, companyId, payload, approvalId, op, state } = params
+        const live = () => pluginId === 'company' && !signal.aborted && activeOffice(companyId, serviceId, accountScope)
+        if (!live() || ![user, serviceId, companyId, approvalId].every(id => typeof id === 'string' && COMPANY_ID.test(id)) ||
+            payload?.company !== companyId || !signed.has(payload.action) || op === 'completed' && !['applied', 'failed'].includes(state))
+          throw forbidden()
+        const answer = await remote('/api/v1/services/resident-approval/' + op,
+          { service: serviceId, user, payload, receipt: approvalId, ...(op === 'completed' && { state }) }, signal, live)
+        if (!live() || (answer?.state === 'approved' && answer.user !== user)) throw forbidden()
+        return answer
+      }
       const job = active.get(params?.hostRequestId)
       const current = () => job && !job.signal.aborted && !signal.aborted && job.scope === accountScope && job.isCurrent()
       if (pluginId !== 'company' || !current() || job.actor.kind !== 'person' || job.service !== params.serviceId || job.company !== params.companyId || params.payload?.company !== job.company)
@@ -116,8 +129,8 @@ export function createResidentApprovals({ remote, dispatch, migrate, wechat, dis
       if (params.op === 'request') {
         if (job.command.action !== 'approval.prepare' || !signed.has(params.payload.action) || params.payload.action !== job.command.params?.action ||
             typeof params.requestId !== 'string' || !valid.test(params.requestId) || params.requestId !== job.command.id) throw forbidden()
-        const result = await remote('/api/v1/services/resident-approval', { ...input, requestId: params.requestId, shown: params.shown }, bounded, current)
-        answer = { approvalId: result.id, payload: result.payload }
+        const result = await remote('/api/v1/services/resident-approval', { ...input, requestId: params.requestId, shown: params.shown, ...(params.auto === true && { auto: true }) }, bounded, current)
+        answer = { approvalId: result.id, payload: result.payload, ...(params.auto === true && result.auto === true && { auto: true }) }
       } else if (params.op === 'verify') {
         if (job.command.action !== params.payload.action || !signed.has(job.command.action) || params.approvalId !== job.command.approval?.receipt ||
             JSON.stringify(params.payload) !== JSON.stringify(job.command.approval?.payload)) throw forbidden()

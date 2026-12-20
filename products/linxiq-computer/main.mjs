@@ -1976,6 +1976,8 @@ async function start() {
   })
   sessions?.onCompanyWechat(companyWechat.event)
   const residentApprovals = createResidentApprovals({
+    activeOffice: (companyId, serviceId, scope) => !!scope && scope === residents.scope() && !!runtime?.hostStatus().online &&
+      !control.paused && !stopping && services?.residentActive({ slot: companyId, id: serviceId, scope }) === true,
     dispatch: (id, scope, params, signal) => residents.serviceRequest(id, scope, params, { signal }),
     remote: residentRemote,
     async disk(packet, { signal, current }) {
