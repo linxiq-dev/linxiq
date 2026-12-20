@@ -30,6 +30,13 @@ impl Add {
 
     fn wanted(&self) -> (bool, bool) { (!self.agents, self.agents || self.control) }
 
+    /// Asks for a fresh code only after the person chooses to add a computer (never on opening the page).
+    fn request(&mut self) {
+        self.asked = Some(self.wanted());
+        let (reach, control) = self.wanted();
+        emit(json!({ "type": "panel-action", "tab": "add", "data": { "type": "make", "reach": reach, "control": control } }));
+    }
+
     /// Returns the computer whose terminal the person wants, once it has come.
     pub fn draw(&mut self, ui: &mut egui::Ui) -> Option<String> {
         let Some(state) = self.state.clone() else {
@@ -102,7 +109,7 @@ impl Add {
                     ui.add(egui::Label::new(RichText::new(name).color(colors.ink).strong()).truncate());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if panel::device_action(ui, Icon::Terminal, "打开终端", ActionTone::Primary, true).clicked() { opened = state["joined"]["deviceId"].as_str().map(str::to_owned) }
-                        if panel::link_action(ui, "再加一台", ActionTone::Secondary, true).clicked() { self.asked = None }
+                        if panel::link_action(ui, "再加一台", ActionTone::Secondary, true).clicked() { self.request() }
                     });
                 });
             });
@@ -111,11 +118,14 @@ impl Add {
         let coded = state["coded"] != false;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |at| at.as_millis() as u64);
         let left = state["made"]["expiresAt"].as_u64().unwrap_or(0).saturating_sub(now) / 1000;
-        // The command fits what is chosen: asked for when the page opens, when the choice changes, and by 换一条.
+        // A code is requested only when the person asks for one. Opening the page, or merely changing a choice, sends
+        // no request and no confirmation email.
         if coded && self.asked != Some(self.wanted()) {
-            self.asked = Some(self.wanted());
-            let (reach, control) = self.wanted();
-            emit(json!({ "type": "panel-action", "tab": "add", "data": { "type": "make", "reach": reach, "control": control } }));
+            panel::card(ui, false, |ui| {
+                ui.add(egui::Label::new(RichText::new("确认上面的选择后生成一次性命令。灵栖会先发一封邮件给你确认。").weak().size(12.0)).wrap());
+                ui.add_space(8.0);
+                if panel::device_action(ui, Icon::Terminal, "生成加入命令", ActionTone::Primary, true).clicked() { self.request(); }
+            });
             return opened;
         }
         panel::section(ui, "在那台电脑上运行");
@@ -132,7 +142,7 @@ impl Add {
                 else if left > 0 { format!("在那台电脑的终端里粘贴运行，装好就自动加入，不用再确认。只能用一次，还剩 {}:{:02}。", left / 60, left % 60) } else { String::new() };
             if coded {
                 ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                    if panel::link_action(ui, "换一条", ActionTone::Secondary, true).clicked() { self.asked = None }
+                    if panel::link_action(ui, "换一条", ActionTone::Secondary, true).clicked() { self.request() }
                     ui.with_layout(Layout::left_to_right(Align::TOP), |ui| { ui.add(egui::Label::new(RichText::new(words).weak().size(12.0)).wrap()); });
                 });
             } else { ui.add(egui::Label::new(RichText::new(words).weak().size(12.0)).wrap()); }
