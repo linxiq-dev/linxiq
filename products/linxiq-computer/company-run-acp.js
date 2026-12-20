@@ -24,7 +24,7 @@ const failure = (message, code = 'RUN_UNCONFIRMED') => Object.assign(new Error(m
  */
 export function createAcpRunExecutor({ runtime, deviceId, now = Date.now, monotonic = () => Number(process.hrtime.bigint() / 1_000_000n) }) {
   if (typeof runtime !== 'function' || typeof deviceId !== 'string' || !deviceId) throw new TypeError('ACP executor needs runtime and device identity')
-  const active = new Map(), stops = new Map()
+  const active = new Map(), starting = new Map(), stops = new Map(), cancelled = new Set()
   const call = (request, signal) => runtime(request, signal)
   const requestId = fence => `company-run:${fence}`
   const refOf = spec => `company-run:${spec.taskId}:${spec.runId}`.slice(0, 120)
@@ -94,10 +94,13 @@ export function createAcpRunExecutor({ runtime, deviceId, now = Date.now, monoto
   }
 
   async function stop(spec) {
-    const running = active.get(spec.fence)
+    cancelled.add(spec.fence)
+    const running = active.get(spec.fence), pending = starting.get(spec.fence)
     if (running) running.cancel()
+    if (pending) pending.cancel()
     if (!stops.has(spec.fence)) stops.set(spec.fence, (async () => {
       try {
+        if (pending) await pending.settled
         const state = running ?? { session: await findSession(spec), turn: running?.turn }
         if (state.session) {
           const halted = await stopSession(state.session, state.turn)
@@ -113,21 +116,36 @@ export function createAcpRunExecutor({ runtime, deviceId, now = Date.now, monoto
   }
 
   async function start(spec, order, signal) {
-    if (signal?.aborted || !await prove(spec, signal)) throw failure('当前 Agent 或工作区不符合本轮派活权限')
-    if (active.has(spec.fence)) throw failure('这一轮已经在执行')
+    if (signal?.aborted || cancelled.has(spec.fence) || !await prove(spec, signal)) throw failure('当前 Agent 或工作区不符合本轮派活权限')
+    if (active.has(spec.fence) || starting.has(spec.fence)) throw failure('这一轮已经在执行')
+    const cancel = new AbortController(), combined = AbortSignal.any([signal ?? new AbortController().signal, cancel.signal])
+    let settle
+    const settled = new Promise(resolve => { settle = resolve })
+    const pending = { cancel: () => cancel.abort(), settled }
+    starting.set(spec.fence, pending)
     let started
     try {
+      if (combined.aborted || cancelled.has(spec.fence)) throw failure('任务已取消')
       started = await call({ action: 'start', agent: spec.scope.agent, cwd: spec.scope.cwd, access: spec.scope.access,
         task: order.prompt, title: `${order.task.id} ${order.task.title}`.slice(0, 80), ref: refOf(spec),
         maxMs: order.limits.ms, maxSteps: order.limits.steps, requestId: requestId(spec.fence),
-        by: '灵栖公司' }, signal)
-    } catch (error) { throw failure('现有 ACP 未能启动这轮任务', error?.code ?? 'RUN_UNCONFIRMED') }
+        by: '灵栖公司' }, combined)
+      if (combined.aborted || cancelled.has(spec.fence)) {
+        const found = started?.session ?? await findSession(spec)
+        if (found?.id) await stopSession(found, started?.turn)
+        throw failure('任务已取消')
+      }
+    } catch (error) {
+      starting.delete(spec.fence); settle()
+      throw failure('现有 ACP 未能启动这轮任务', error?.code ?? 'RUN_UNCONFIRMED')
+    }
     const session = started?.session
-    if (!session?.id) throw failure('ACP 没有返回会话')
+    if (!session?.id) { starting.delete(spec.fence); settle(); throw failure('ACP 没有返回会话') }
     const control = new AbortController()
     const done = new Promise(resolve => {
       const entry = { session, turn: started.turn ?? 1, deadline: order.deadline, cancel: () => control.abort(), resolve }
       active.set(spec.fence, entry)
+      starting.delete(spec.fence); settle()
       void (async () => {
         let terminalSession, after = session.signal
         try {
