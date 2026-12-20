@@ -297,8 +297,12 @@ test('revoking an in-flight write stops its child, records an unknown result and
   const runner = harness(t, { onStatus: value => states.push(value.state) }, source)
   const stop = new AbortController()
   const request = runner.call('fake_write', { task: 'pending-write' }, { signal: stop.signal, approved: true })
-  await until(() => existsSync(join(runner.home, 'write-attempts')))
-  const [pid] = readFileSync(join(runner.home, 'write-attempts'), 'utf8').trim().split('\n').map(Number)
+  // appendFileSync creates the file before writing the line. An empty read parses as PID 0
+  // and process.kill(0, 0) tests the process group, not the child we revoked.
+  const attempts = join(runner.home, 'write-attempts')
+  await until(() => existsSync(attempts) && /^[1-9]\d*\n$/.test(readFileSync(attempts, 'utf8')))
+  const pid = Number(readFileSync(attempts, 'utf8').trim())
+  assert.ok(Number.isSafeInteger(pid) && pid > 0)
   stop.abort()
   await assert.rejects(request, { code: 'PLUGIN_WRITE_UNKNOWN' })
   await until(() => states.filter(state => state === 'ready').length === 2)

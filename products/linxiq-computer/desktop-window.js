@@ -151,6 +151,8 @@ export function createDesktopWindow({ home, viewer, control, service, lab, openA
           name: status.name, version: status.version, server: status.server, account: status.account, configured: status.configured,
           accountRequired: status.accountRequired, online: status.online, reconnecting: status.reconnecting, paused: status.paused,
           desktop:status.desktop, switches: status.switches, hud: status.hud, pet: status.pet, update: status.update, controllers: status.controllers, blocked: status.blocked,
+          // General settings needs the per-Agent block list. Do not send recent drawings or their contents.
+          canvas: { refused: (status.canvas?.refused ?? []).map(({ owner, name }) => ({ owner, name })) },
           deviceContinuity: status.deviceContinuity, guest: status.guest === true,
           ...(assist ? { assist: { available: assist.available, code: assist.codeText, enabled: assist.enabled, confirm: assist.confirm,
             sessions: assist.sessions?.length ?? 0, ...(assist.request ? { request: assist.request } : {}) } } : {}),

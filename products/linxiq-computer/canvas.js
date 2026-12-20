@@ -617,7 +617,8 @@ export function createCanvas({ pages, folder, before, locate = async () => undef
 
   async function call(args = {}, { caller, signal, op } = {}) {
     const owner = caller?.deviceId ?? 'local', images = [], reply = value => ({ text: JSON.stringify(value), ...(images.length ? { images } : {}) })
-    if (refused(owner) || banned.get(caller?.guest?.grantId)?.has(owner)) throw new Error('用户不让你在屏幕上画（他在灵栖里关掉了），有话在对话里说')
+    if (refused(owner)) throw new Error('这台电脑的当前设置不让你在屏幕上画。请在对话里说，用户可在灵栖「设置 → 通用」中点「放开」。')
+    if (banned.get(caller?.guest?.grantId)?.has(owner)) throw new Error('本次协助不让你在屏幕上画，请在对话里说。')
     const given = args.id === undefined ? undefined : plain(args.id, LIMITS.id)
     const mine = () => [...items.values()].filter(item => item.owner === owner && !item.heard)
     if (args.say !== undefined || given === DISCUSSION) return talk(args, { owner, caller, op, signal, images, reply })
