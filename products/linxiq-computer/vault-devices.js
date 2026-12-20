@@ -95,7 +95,7 @@ export class VaultDevices {
     if (!this.allowed || this.allowed.get(deviceId) === identityKey) return undefined
     // The server authorizes the particular endpoint for this host. Unknown
     // endpoints and changed keys must never inherit access from another device.
-    if (!this.allowed.has(deviceId)) {
+    if (this.vaultPolicy() !== 'none' && !this.allowed.has(deviceId)) {
       const listed = await this.directory(vault).catch(() => [])
       const peer = Array.isArray(listed) && listed.find(d => d.deviceId === deviceId)
       if (peer && peer.role === 'client' && personal(peer) && peer.identityKey === identityKey &&
