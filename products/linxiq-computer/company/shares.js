@@ -1,64 +1,23 @@
-import { randomUUID } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
 import { isAbsolute, relative, sep } from 'node:path'
-import { isSharedPermissionCard, paramsHash, sharedPermissionCard, sharedPermissionQuestion, sharedPermissionShown, shown } from '../../../core/sdk/company/approvals.js'
-import { canonical } from '../../../core/sdk/company/canonical.js'
+import { APPROVAL_LIFETIME, isApprovalReceipt, paramsHash, sharedPermissionCard, sharedPermissionQuestion, sharedPermissionShown, shown } from '../../../core/sdk/company/approvals.js'
 import { sha256 } from '../../../core/sdk/company/crypt.js'
 import { withinHours } from '../../../core/sdk/company/shares.js'
 import { AGENTS, accessWithin, keepsToFolder } from '../agent-runtime/catalog.js'
 import { foreignMethodAllowed } from '../peer-grant.js'
-import { verifyApproval } from './sign.js'
+import { verifyCompanyReceipt } from './sign.js'
 
 /** The holder reads one complete snapshot before handing in mail. A failed read must never look like a revocation. */
 const devicesPath = id => '/api/v1/organizations/' + encodeURIComponent(id) + '/devices'
-const approvalKeys = '/api/v1/device/company-approval-keys'
-const approvalLifetime = 10 * 60_000
-
-const identityText = ({ payload, signer, sig }, endpoint) =>
-  'linxiq:company:shared-permission:v1\n' + canonical({ payload, signer, sig, endpoint })
-
-export function signSharedPermission(approval, host, signWithIdentity) {
-  if (approval.payload.action !== 'card.answer' || !isSharedPermissionCard(approval.payload.subject)) return approval
-  if (!host?.endpoint || !host.privateKey) deny('这台灵栖电脑还没连上，暂时无法签名答复共享电脑')
-  const { endpoint, privateKey } = host
-  return { ...approval, deviceProof: { endpoint, sig: signWithIdentity(privateKey, identityText(approval, endpoint)) } }
-}
-
-function ownerSigned(proof, keys, binding, now, verifyIdentity) {
-  const { approval, signer, computer, title } = proof ?? {}, payload = approval?.payload
-  const { challenge, company, answer } = binding, card = sharedPermissionCard(challenge)
-  if (!['允许', '不允许'].includes(answer) || !payload || payload.v !== 1 || payload.company !== company || payload.action !== 'card.answer' ||
-      payload.subject !== `card:${card}@1` || payload.params !== paramsHash({ card, version: 1, values: { answer } }) ||
-      typeof payload.nonce !== 'string' || !/^[\w-]{16,64}$/.test(payload.nonce) || !Number.isSafeInteger(payload.expires) ||
-      payload.expires <= now || payload.expires > now + approvalLifetime || signer?.user !== keys.user ||
-      typeof title !== 'string' || computer !== undefined && typeof computer !== 'string' ||
-      payload.shown !== sha256(sharedPermissionShown({ ...binding, computer, title }))) return false
-  if (signer.kind === 'passkey') {
-    if (!keys.passkeys.some(one => one.credential === signer.credential && one.publicKey === signer.publicKey)) return false
-  } else {
-    const device = approval.deviceProof, trusted = keys.devices.find(one => one.endpoint === device?.endpoint)
-    if (signer.kind !== 'device' || !trusted || !verifyIdentity?.(trusted.identityKey, identityText(approval, device.endpoint), device.sig)) return false
-  }
-  return verifyApproval({ approval, signers: [signer] }, keys.origin).ok
-}
-
-/** A local window offers exactly one choice for this pending ask. It is never wired to the Agent or the company link. */
-export function confirmSharedPermission(pages, question, signal) {
-  if (!pages?.available() || signal?.aborted) return
-  const id = 'shared-permission-' + randomUUID(), buttons = ['不允许', '允许']
-  return new Promise(resolve => {
-    function finish(value) {
-      signal?.removeEventListener('abort', abort)
-      resolve(value)
-      pages.close(id)
-    }
-    const abort = () => finish()
-    signal?.addEventListener('abort', abort, { once: true })
-    void pages.open({ id, kind: 'card', from: '这台电脑上的灵栖', turn: 1, buttons, wide: true,
-      text: shown([['共享电脑上的 Agent 申请权限', question], ['范围', '只确认这一次']]),
-      heard: message => { if (message?.turn === 1 && buttons.includes(message.button)) finish(message.button) },
-      closed: abort }).catch(abort)
-  })
+function ownerPayload(proof, binding, now) {
+  const { approval, computer, title } = proof ?? {}, payload = approval?.payload
+  const { challenge, company, device, answer } = binding, card = sharedPermissionCard(challenge)
+  return isApprovalReceipt(approval?.receipt) && ['允许', '不允许'].includes(answer) && payload?.v === 1 && payload.company === company &&
+    payload.ownerDevice === device && payload.action === 'card.answer' && payload.subject === `card:${card}@1` &&
+    payload.params === paramsHash({ card, version: 1, values: { answer } }) && typeof payload.nonce === 'string' && /^[\w-]{16,64}$/.test(payload.nonce) &&
+    Number.isSafeInteger(payload.expires) && payload.expires > now && payload.expires <= now + APPROVAL_LIFETIME &&
+    typeof title === 'string' && (computer === undefined || typeof computer === 'string') &&
+    payload.shown === sha256(sharedPermissionShown({ ...binding, computer, title }))
 }
 
 export function companyShares(request, log = () => {}) {
@@ -146,7 +105,7 @@ const belongs = (one, prefix) => one.requests?.at(-1)?.id.startsWith(prefix)
 const missing = () => { throw Object.assign(new Error('这家公司没有这段对话'), { code: 'NO_SESSION' }) }
 
 /** Only the runtime supplies these functions. In particular a peer cannot claim to be idle or to hold a company. */
-export function companyGuard({ request, idle, owner = () => '主人', now = Date.now, platform = process.platform, interval = 15_000, verifyIdentity, confirmHere, log = () => {} }) {
+export function companyGuard({ request, idle, owner = () => '主人', now = Date.now, platform = process.platform, interval = 15_000, log = () => {} }) {
   const watching = new Map()
   let closed = false
   async function current({ organization, grant, company, device }) {
@@ -156,23 +115,7 @@ export function companyGuard({ request, idle, owner = () => '主人', now = Date
       one.mine && one.grantId === grant && one.permissions?.company?.companies.includes(company))
   }
 
-  async function keysOf(owner, signal) {
-    const keys = await request('GET', approvalKeys, undefined, { signal, timeoutMs: 8000 })
-    return keys?.user === owner && Array.isArray(keys.devices) && Array.isArray(keys.passkeys) ? keys : undefined
-  }
-
   const askScope = ({ controller, ...share }) => ({ ...share, device: controller })
-  async function localPermission(item, answer, signal) {
-    if (!confirmHere || signal.aborted) return
-    const scope = askScope(item.share), shared = await current(scope).catch(() => undefined)
-    if (!shared || signal.aborted) return
-    const question = sharedPermissionQuestion(item), keys = await keysOf(shared.ownerId, signal).catch(() => undefined)
-    if (keys && (keys.devices.length || keys.passkeys.length) && item.share.run && question.length <= 8000) return
-    const word = await confirmHere(question, signal)
-    if (word && !signal.aborted && (await current(scope).catch(() => undefined))?.deviceId === shared.deviceId && !signal.aborted) {
-      await answer(word === '允许' ? 'allow' : 'reject', item.share.challenge)
-    }
-  }
 
   // Revoking an organization grant disconnects the controller first, so a remote stop alone cannot be relied on.
   function watch(info, scope, call) {
@@ -265,16 +208,21 @@ export function companyGuard({ request, idle, owner = () => '主人', now = Date
         }
         const refused = () => {
           log('共享电脑忽略了一份无法核验的权限答复')
-          throw Object.assign(new Error('无法核验这次答复，请到共享电脑上确认'), { code: 'ASK_APPROVAL_BAD' })
+          throw Object.assign(new Error('无法核验这次答复，需要这台电脑的机主通过邮件批准'), { code: 'ASK_APPROVAL_BAD' })
         }
         const share = item.share, question = sharedPermissionQuestion(item), answer = params.answer
         if (!inScope(share) || !share.run || question.length > 8000 || !params.proof) return refused()
-        const keys = await keysOf(shared.ownerId, signal)
         const binding = { ...share, session, device: shared.deviceId, ask: item.id, question, answer }
-        if (!keys || !ownerSigned(params.proof, keys, binding, now(), verifyIdentity)) return refused()
-        if ((await current(scope))?.deviceId !== shared.deviceId) deny('共享已失效')
+        if (!ownerPayload(params.proof, binding, now())) return refused()
+        const { approval: { receipt: id, payload } } = params.proof
+        const approved = await verifyCompanyReceipt(request, { id, payload }, signal)
+        if (!approved || !shared.ownerId || approved.user !== shared.ownerId) return refused()
+        const latest = await current(scope)
+        if (!latest || latest.deviceId !== shared.deviceId || latest.ownerId !== shared.ownerId ||
+            !latest.permissions.company.agents.includes(prior.agent)) deny('共享已失效，或机主不再允许这个 Agent')
+        if (!ownerPayload(params.proof, binding, now())) return refused()
         signal?.throwIfAborted()
-        const result = await call({ action, session, ask: item.id, by: '电脑主人签名', decision: answer === '允许' ? 'allow' : 'reject' }, signal, share.challenge)
+        const result = await call({ action, session, ask: item.id, by: '机主账号邮件批准', decision: answer === '允许' ? 'allow' : 'reject' }, signal, share.challenge)
         return { session: clean(result.session) }
       }
       if (action === 'sessions' || action === 'stop') {
@@ -309,18 +257,17 @@ export function companyGuard({ request, idle, owner = () => '主人', now = Date
     watch(result.session, scope, call)
     return { ...result, session: clean(result.session) }
   }
-  return { handle, resume, localPermission, close() { closed = true; for (const done of watching.values()) done() } }
+  return { handle, resume, close() { closed = true; for (const done of watching.values()) done() } }
 }
 
 // One runtime and one set of company services per computer process.
-let guard, waiting, guardReady
+let guard, waiting
 export function resumeShares(call) {
   if (!guard) { waiting = call; return }
   void guard.resume(call).catch(() => {})
 }
 export function guardShares(options) {
   const here = guard = companyGuard(options)
-  guardReady?.resolve(here); guardReady = undefined
   if (waiting) { resumeShares(waiting); waiting = undefined }
   return () => { if (guard === here) guard = undefined; here.close() }
 }
@@ -328,7 +275,5 @@ export function sharedAgent(...args) {
   if (!guard) deny('还没有连上公司，请稍后再试')
   return guard.handle(...args)
 }
-export async function askSharedPermissionHere(...args) {
-  const here = guard ?? await (guardReady ??= Promise.withResolvers()).promise
-  return here.localPermission(...args)
-}
+// The Agent runtime still calls this for a local prompt. Shared permissions now wait for the separate owner receipt.
+export async function askSharedPermissionHere() {}

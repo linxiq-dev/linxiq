@@ -1,3 +1,4 @@
+import { awaitDeviceApproval } from './access-receipt.js'
 /**
  * Remote assistance on this computer, as UU or ToDesk offer it: a device code that follows this installation, a
  * temporary password made here (the Server keeps only a verifier; a used one is replaced at once), one-time invites
@@ -76,7 +77,11 @@ export function createAssistHost({ home, server, token, log = () => {}, fetch: r
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
     const data = await response.json().catch(() => ({}))
     if (!response.ok) throw Object.assign(new Error(data?.error?.message ?? `HTTP ${response.status}`), { code: data?.error?.code, status: response.status })
-    return data
+    const active = generation
+    return awaitDeviceApproval(data, (verb, path, next) => {
+      if (server() !== origin || generation !== active) throw Object.assign(new Error('账号已切换'), { code: 'ACCESS_CHANGED' })
+      return call(path, { method: verb, body: next, signal, timeoutMs: 30_000 })
+    }, { signal, onPending: () => log('assist: 这项协助权限等待账号邮箱批准') })
   }
 
   function status() {
@@ -109,8 +114,8 @@ export function createAssistHost({ home, server, token, log = () => {}, fetch: r
   async function syncPassword() {
     const local = localPassword()
     if (!view || !local) return
-    if (view.password?.state === 'used') await put(newPassword())
-    else if (view.password?.state !== 'set' || view.password.setAt !== local.setAt) await put(local.password)
+    // Do not silently mint another password after the authorised one was used or replaced.
+    if (view.password?.state !== 'set' || view.password.setAt !== local.setAt) return
   }
 
   async function claim() {

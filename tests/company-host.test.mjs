@@ -188,3 +188,27 @@ test('招人令牌：签过的申请由这台电脑领、收回；没给领令�
   assert.deepEqual(asked, [['mint', { hiring: 'h1', maxUses: 2 }], ['revoke', { ids: ['tok-1'], devices: true }]])
   assert.equal(createHost({ employees: {}, notify: async () => {}, unnotify: async () => {}, verify: async () => ({ ok: false }) }).tokensMint, undefined)
 })
+
+
+test('公司登记令牌只取原设备邮件批准结果，轮询断开不重发申请', async () => {
+  const { companyEnrollment } = await import('../products/linxiq-computer/company/index.js')
+  const calls = [], id = '11111111-2222-4333-8444-555555555555', made = { id: 'minted', token: 'test-only' }
+  let disconnected = true
+  const tokens = companyEnrollment(async (method, path, body) => {
+    calls.push([method, path, body])
+    if (method === 'POST') return { approvalRequired: true, id, expiresAt: Date.now() + 60_000 }
+    if (disconnected) throw Object.assign(new Error('断线'), { code: 'SERVER_AWAY' })
+    return { status: 'allowed', result: made }
+  }, () => {})
+  const given = { hiring: 'h1', slot: 0, role: '测试', maxUses: 1, expiresAt: Date.now() + 86_400_000 }
+  await assert.rejects(tokens.mint(given), { code: 'SERVER_AWAY' })
+  disconnected = false
+  assert.deepEqual(await tokens.mint(given), made)
+  assert.deepEqual(calls.map(([method, path]) => [method, path]), [
+    ['POST', '/api/v1/device/enrollment-tokens'], ['GET', `/api/v1/device/confirmations/${id}?wait=20000`], ['GET', `/api/v1/device/confirmations/${id}?wait=20000`],
+  ])
+  assert.equal(calls[0][2].application, 'h1')
+  await assert.rejects(companyEnrollment(async () => made, () => {}).mint(given), { code: 'CONFIRMATION_NOT_FOUND' })
+  const refused = companyEnrollment(async method => method === 'POST' ? { approvalRequired: true, id, expiresAt: Date.now() + 60_000 } : { status: 'denied' }, () => {})
+  await assert.rejects(refused.mint(given), { code: 'CONFIRMATION_DENIED' })
+})

@@ -26,6 +26,7 @@ import { createWrites, writeName } from './writes.js'
 import { bindingFor, bindingsOf, check, checkBindings, checkPluginPolicy, digest, displayText, emptyPolicy, isId as id, isObject as obj,
   isPluginId as pluginId, resourceKey, withoutAccess } from './policy.js'
 import { applyHostChange, isHostChange, managedPage, ownPage, plainPage, sharedSections } from './settings-page.js'
+import { companyWechatEventAtSource } from '../company-resident-wechat-source.js'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 
 const denied = '未获授权、授权已过期或插件不可用'
@@ -221,9 +222,19 @@ function toLocalUri(uri, key, hostDeviceId) {
  * `resident` ({ runner }): this host keeps the programs of linxiq itself (residents.js), and only those; it trusts
  * `builtinKeys` alone, whatever its policy says. `runner` goes to each runner: how to spawn, and what they may ask.
  */
-export function createPluginHost({ directory, enabled = () => true, now = Date.now, deviceId = () => undefined, onResourceNotification, onToolsChanged, onCompanyEvent,
+export function createPluginHost({ directory, enabled = () => true, now = Date.now, deviceId = () => undefined, onResourceNotification, onToolsChanged, onCompanyEvent, onResidentWechat,
   makeDestinations = createDestinations, makeRunner = createPluginRunner, makeStore = createPluginStore, makeLog = createPluginLog, builtinKeys = {}, resident }) {
-  const file = join(directory, 'policy.json')
+  const file = join(directory, 'policy.json'), companyWechats = join(directory, 'resident-wechat.json')
+  const wechatState = () => {
+    try { return JSON.parse(readFileSync(companyWechats, 'utf8')) }
+    catch (error) { if (error.code === 'ENOENT') return {}; throw error }
+  }
+  const residentRoute = rule => rule?.id.startsWith('resident-wx-') && rule.pluginId === 'wechat' && rule.name === 'message.received' &&
+    isCompany(rule.targetId) && rule.includeText === true && /^wechat-account:[\w.@-]{1,160}$/.test(rule.accountId) && /^wechat-chat:[\w.@-]{1,160}$/.test(rule.chatId)
+  const currentWechat = binding => available() && policy.enabled.includes('wechat') && policy.rules.some(rule =>
+    residentRoute(rule) && rule.id === binding.approvedBindingId && rule.targetId === `company:${binding.companyId}` &&
+    rule.accountId === binding.accountId && rule.chatId === binding.chatId && receives(policy, instances.get('wechat'), rule))
+
   const auditFile = join(directory, 'activity.ndjson')
   let policy = emptyPolicy(), store, destinations, generation = 0, stopped = false
   let instances = new Map(), unavailable = new Map(), transitioning = false, error
@@ -651,6 +662,38 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     const named = (key, accountId, chatId) => ({ title: displayText(instances.get(key)?.manifest.title, 60) || key, of: [accountId, chatId].includes('*') ? undefined : digest([accountId, chatId]).slice(0, 24),
       label: displayText(bindingFor(policy, key, accountId, chatId)?.label, 80) || undefined })
     switch (act) {
+      case 'residentWechat': {
+        const { op, companyId, serviceId, approvedBindingId, subscriptionId } = params
+        check(typeof onResidentWechat === 'function' && isCompany(`company:${companyId}`) && id(serviceId) && id(approvedBindingId), denied)
+        const state = wechatState(), key = `wx-${digest([companyId, serviceId, approvedBindingId, deviceId()]).slice(0, 48)}`
+        const before = state[key]
+        if (op === 'activate') {
+          check(before?.subscriptionId === subscriptionId && key === subscriptionId && before.state !== 'disabled' && before.expiresAt > now() && currentWechat(before), denied)
+          writeFileAtomic(companyWechats, JSON.stringify({ ...state, [key]: { ...before, state: 'active' } }), 0o600)
+          return { state: 'active', subscriptionId }
+        }
+        if (op === 'verifyReply') {
+          check(before?.subscriptionId === subscriptionId && key === subscriptionId && before.state === 'active' && before.expiresAt > now() && currentWechat(before), denied)
+          return before
+        }
+        if (op === 'disconnect') {
+          check(before?.subscriptionId === subscriptionId && key === subscriptionId, denied)
+          writeFileAtomic(companyWechats, JSON.stringify({ ...state, [key]: { ...before, state: 'disabled' } }), 0o600)
+          return { state: 'disabled', subscriptionId }
+        }
+        check(op === 'connect', denied)
+        const route = policy.rules.find(rule => residentRoute(rule) && rule.id === approvedBindingId && rule.targetId === `company:${companyId}`)
+        check(route && (!before || before.state !== 'disabled' && before.expiresAt > now()), denied)
+        const binding = before ?? { companyId, serviceId, approvedBindingId, subscriptionId: key, sourceDeviceId: deviceId(), state: 'active', ownerApproved: true,
+          accountId: route.accountId, chatId: route.chatId, ...(route.chatId.endsWith('@chatroom') ? {} : { senderId: route.chatId }),
+          notBefore: now(), expiresAt: now() + 30 * 86_400_000 }
+        check(currentWechat(binding), denied)
+        if (!before) {
+          check(Object.keys(state).length < 256, '公司微信接入数量已满')
+          writeFileAtomic(companyWechats, JSON.stringify({ ...state, [key]: { ...binding, state: 'pending' } }), 0o600)
+        }
+        return { ...binding, state: 'active', requiresActivation: true }
+      }
       case 'next': {
         const given = await destinations?.companyNext(Array.isArray(params.except) ? params.except : [])
         return given ? { ...given, ...named(given.event.pluginId, given.event.accountId, given.event.chatId) } : null
@@ -669,6 +712,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   function destinationPlan(settings) {
     const rules = settings.rules.filter(rule => {
       const item = instances.get(rule.pluginId)
+      if (residentRoute(rule)) return false // This company route never writes an event to the generic delivery queue.
       return settings.enabled.includes(rule.pluginId) && item?.manifest.events.includes(rule.name) && receives(settings, item, rule)
     })
     const used = new Set(rules.map(rule => rule.targetId))
@@ -749,6 +793,16 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
             },
             onEvent: async event => {
               if (!available() || generation !== epoch || !manifest.events.includes(event.name)) return false
+              if (key === 'wechat' && event.name === 'message.received' && typeof onResidentWechat === 'function') {
+                for (const binding of Object.values(wechatState())) {
+                  if (binding.state !== 'active' || !currentWechat(binding)) continue
+                  const sourceDeviceId = deviceId()
+                  const envelope = companyWechatEventAtSource(binding, { pluginId: key, ...event }, { sourceDeviceId, now: now() })
+                  if (!envelope) continue
+                  const delivered = await onResidentWechat(envelope, () => currentWechat(binding) && wechatState()[binding.subscriptionId]?.state === 'active')
+                  if (!['ignored', 'accepted'].includes(delivered?.state)) return false
+                }
+              }
               const routed = routedEvent(item, event)
               if (!routed) return true
               const result = await destinations?.publish({ ...routed, pluginId: key })
@@ -975,13 +1029,13 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   async function status() {
     const plugins = [...instances.values()].map(({manifest,state,problem}) => ({
-      id:manifest.id, version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id), settings:true,
+      id:manifest.id, managed:isManaged(manifest), accessRevision:policyStamp(), version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id), settings:true,
       ...(isV2(manifest) && { manifestVersion:2, title:displayText(manifest.title, 160) || manifest.id, resources:hasResources(manifest) }),
       ...(problem && { problem:pluginOwnerHint(problem) }), ...(manifest.resident && { resident:true }),
       tools:manifest.tools.map(({name,scope,effect,prepares,approval}) => ({name,scope,effect,...(prepares && {prepares}),...(approval && {approval})})), events:manifest.events,
     }))
     for (const [id, reason] of unavailable) plugins.push({ id, enabled:false, state:'unavailable', canRollback:canRollback(id), problem:pluginOwnerHint(reason) })
-    return { running:available(), plugins, writers:policy.writers, rules:policy.rules, targets:policy.targets.map(({id,type}) => ({id,type})),
+    return { running:available(), accessRevision:policyStamp(), plugins, bindings:policy.bindings, writers:policy.writers, rules:policy.rules, targets:policy.targets.map(({id,type}) => ({id,type})),
       diagnostics:{ ...(error && { error }), events:await destinations?.status() } }
   }
   function canRollback(key) {
@@ -1012,7 +1066,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   async function verifyBindings(key, resources) {
     const isNew = binding => {
       const before = bindingFor(policy, key, binding.accountId, binding.resourceId)
-      return !before || binding.receiveEvents && !before.receiveEvents
+      return !before || binding.receiveEvents && !before.receiveEvents || before.readOnly && binding.readOnly !== true
     }
     const offered = new Map()
     if (resources.some(isNew)) {
@@ -1022,7 +1076,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     }
     return resources.map(binding => {
       const live = offered.get(resourceKey(binding)), before = bindingFor(policy, key, binding.accountId, binding.resourceId)
-      const readOnly = live ? live.readOnly : before?.readOnly
+      const readOnly = binding.readOnly === true || (live ? live.readOnly : before?.readOnly)
       if (readOnly && binding.receiveEvents) throw pluginOwnerError('APP_WINDOW_READ_ONLY')
       return { accountId:binding.accountId, resourceId:binding.resourceId, receiveEvents:binding.receiveEvents,
         ...(live?.label && { label:live.label }), ...(readOnly && { readOnly:true }) }
@@ -1043,14 +1097,25 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
    * What a plugin's own page decided about its resources and where its events go. Returns what the person has to know when
    * not all of it could be kept: the page opens all the same, or they could not set it right there.
    */
-  async function applyPluginSync(item, result) {
+  function expandsAccess(key, next) {
+    return bindingsOf(next, key).some(binding => {
+      const before = bindingFor(policy, key, binding.accountId, binding.resourceId)
+      return !before || (binding.receiveEvents && !before.receiveEvents) || (binding.readOnly !== true && before.readOnly === true)
+    }) || next.rules.some(rule => rule.pluginId === key && !policy.rules.some(before =>
+      ['id', 'pluginId', 'name', 'accountId', 'chatId', 'targetId', 'fallback'].every(field => before[field] === rule[field]) &&
+      (!rule.includeText || before.includeText)))
+  }
+  async function applyPluginSync(item, result, central) {
     if (!obj(result?.sync)) return
     const key = item.manifest.id
     const next = structuredClone(policy)
     let problem
     if (Array.isArray(result.sync.bindings)) {
       try {
-        const bindings = checkBindings(result.sync.bindings)
+        const bindings = checkBindings(result.sync.bindings).map(binding => {
+          const before = bindingFor(policy, key, binding.accountId, binding.resourceId)
+          return central && before?.readOnly ? { ...binding, readOnly: true, receiveEvents: false } : binding
+        })
         if (bindings.length) next.bindings[key] = bindings
         else delete next.bindings[key]
       } catch {
@@ -1072,6 +1137,10 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         next.rules.push({ id: route.id, pluginId: key, name: route.name, accountId: route.accountId, chatId: route.chatId, targetId: route.targetId,
           includeText: route.includeText === true, ...(route.fallback === true && { fallback: true }) })
       }
+    }
+    if (central && expandsAccess(key, next)) {
+      audit('settings.sync-refused', { pluginId: key })
+      return '插件提出了新的资源或转发权限，未应用。请到 Remote 的权限中心 → 插件授权。'
     }
     const before = forPlugin(bindingsOf(policy, key))
     await switchPolicy(next)
@@ -1100,7 +1169,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (managed) found = await discover(key, change?.action === 'linxiq:wake')
     if (change && isHostChange(change)) {
       if (!['linxiq:refresh', 'linxiq:wake'].includes(change.action)) {
-        await switchPolicy(applyHostChange({ manifest: item.manifest, policy, found: found ?? { accounts: [] }, context, change, now }), item)
+        const next = applyHostChange({ manifest: item.manifest, policy, found: found ?? { accounts: [] }, context, change, now })
+        if (params.centralAccess === true && expandsAccess(key, next)) throw Object.assign(new Error('请到 Remote 的权限中心 → 插件授权，扩大访问范围'), { code: 'PERMISSION_CENTER_REQUIRED' })
+        await switchPolicy(next, item)
         audit('settings.changed', { pluginId: key })
         notice = change.action === 'linxiq:revoke' ? '已收回。这个 Agent 下次执行写操作时会再问你。' : '已保存。'
       }
@@ -1111,7 +1182,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       const began = revision
       const result = change ? await item.runner.settingsSet(change, context) : await item.runner.settingsGet(context)
       if (!available() || began !== revision || instances.get(key) !== item) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
-      const problem = await applyPluginSync(item, result)
+      const problem = await applyPluginSync(item, result, params.centralAccess === true)
       if (change && typeof item.runner?.refreshTools === 'function') {
         try {
           const refreshed = await item.runner.refreshTools()
@@ -1167,6 +1238,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (action === 'settingsGet' || action === 'settingsSet') return serial(() => settingsPage(action, params))
     return serial(async () => {
       check(!stopped)
+      if (params.centralAccess === true && params.expectedRevision !== undefined && policyStamp() !== params.expectedRevision)
+        throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
       const next = structuredClone(policy)
       let key = params.id, bindingItem
       switch (action) {
@@ -1203,16 +1276,29 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           break
         case 'bind': {
           const item = instances.get(key)
-          check(available() && hasResources(item?.manifest), '此插件没有可选择的内容')
+          check((available() || params.centralAccess === true && params.restrictAccess === true) && hasResources(item?.manifest), '此插件没有可选择的内容')
           bindingItem = item
-          const resources = checkBindings(params.resources)
+          let resources = params.centralAccess === true && Array.isArray(params.resources)
+            ? checkBindings(params.resources.map(({ accountId, resourceId, readOnly, receiveEvents }) =>
+              ({ accountId, resourceId, receiveEvents, ...(readOnly === true && { readOnly: true }) })), true) : checkBindings(params.resources)
+          // A queued revocation remains safe even if the resource policy changed while this device was offline.
+          if (params.centralAccess === true && params.restrictAccess === true) {
+            const wanted = new Map(resources.map(item => [resourceKey(item), item]))
+            resources = bindingsOf(policy, key).flatMap(item => {
+              const kept = wanted.get(resourceKey(item))
+              if (!kept) return []
+              const readOnly = item.readOnly === true || kept.readOnly === true
+              return [{ ...item, receiveEvents: !readOnly && item.receiveEvents && kept.receiveEvents, ...(readOnly && { readOnly: true }) }]
+            })
+          }
           if (resources.length) next.bindings[key] = await verifyBindings(key, resources)
           else delete next.bindings[key]
+          if (params.centralAccess === true) next.rules = next.rules.filter(rule => rule.pluginId !== key || receives(next, item, rule))
           break
         }
         case 'revoke':
           key = params.pluginId
-          check(next.writers.some(writer => writer.pluginId === key && writer.peerId === params.peerId), '没有这项写操作授权')
+          check(params.centralAccess === true || next.writers.some(writer => writer.pluginId === key && writer.peerId === params.peerId), '没有这项写操作授权')
           next.writers = next.writers.filter(writer => writer.pluginId !== key || writer.peerId !== params.peerId)
           break
         case 'target':
@@ -1229,12 +1315,20 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         case 'route':
         case 'unroute':
           check(id(params.id))
+          if (action === 'unroute' && params.centralAccess === true) {
+            check(!next.rules.some(rule => rule.id === params.id && rule.pluginId !== params.pluginId), '没有这项插件转发')
+          }
+          if (action === 'route' && params.centralAccess === true) check(!next.rules.some(rule => rule.id === params.id), '已有同编号的转发')
           next.rules = next.rules.filter(r => r.id !== params.id)
           if (action === 'route') {
             const item = instances.get(params.pluginId)
             check(item?.manifest.events.includes(params.name),'未声明的事件')
             if (!receives(policy, item, params)) throw pluginOwnerError('PLUGIN_RECEIVE_FIRST')
-            next.rules.push(params)
+            if (params.centralAccess === true) {
+              check(params.targetId === 'drop' || residentRoute(params) || /^peer:[^\s]{1,251}$/.test(params.targetId) || next.targets.some(t => t.id === params.targetId), '没有这个接收方')
+              const { centralAccess: _internal, id, pluginId, name, accountId, chatId, targetId, includeText } = params
+              next.rules.push({ id, pluginId, name, accountId, chatId, targetId, includeText })
+            } else next.rules.push(params)
           }
           key = undefined
           break
@@ -1249,6 +1343,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   const running = key => { const item = instances.get(key); return available() && item?.state === 'ready' ? item.runner : undefined }
   return { start, admin, admitWriter,
     has: key => instances.has(key) || unavailable.has(key),
+    running: key => !!running(key),
     /** linxiq's own requests and notifications to a resident program (linxiq/<name>). */
     ask: async (key, name, params, options) => {
       const runner = running(key)

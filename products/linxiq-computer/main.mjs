@@ -69,6 +69,7 @@ import * as remoteCrypto from '@local/remote-crypto'
 import { FOREIGN_SCREEN_METHODS, deniedText, foreignMethodAllowed, assistGuestsAre, grantedTool, peerGrant } from './peer-grant.js'
 import { createConnectors } from './connectors.js'
 import { pluginBridge, userPluginSession } from './plugins/bridge.js'
+import { createPluginAccessSync } from './plugin-access-sync.js'
 import { pluginPeers } from './plugins/peers.js'
 import { createResidents, privateFolder } from './plugins/residents.js'
 import { runPluginCli } from './plugins/cli.js'
@@ -132,7 +133,14 @@ import { createVaultPage } from './vault-window.js'
 import { sshOperation } from './ssh-deploy.js'
 import { createSshPage } from './ssh-window.js'
 import { createAddPage } from './add-window.js'
+import { awaitDeviceApproval } from './access-receipt.js'
 import { createServices } from './services.js'
+import { createResidentApprovals } from './resident-service.js'
+import { createCompanyDiskDevice, companyDiskIntentText } from './company/plugin-disk.js'
+import { openApprovedCompanyFile } from './file-copy.js'
+import { createPluginMigrationTransfer } from './company/plugin-migration.js'
+import { createCompanyRunChannel } from './company-run-channel.js'
+import { RUN_START as COMPANY_RUN_START, RUN_STOP as COMPANY_RUN_STOP } from './company-resident-runs.js'
 import { createActivityUpload, createCallCounter } from './activity-upload.js'
 import { abilityOf, createAgentScopes } from './agent-scopes.js'
 import { createDevicePolicy } from './device-policy.js'
@@ -165,7 +173,7 @@ import { asAdministrator, guardInstalled, installScript, removeScript } from './
 import { exportKeePass, readKeePass } from './vault-export.js'
 import { COMPANY_USAGE, runCompanyCli } from './company/backup.js'
 import { checkVaultReference, onSites } from '../linxiq-browser/src/flow.js'
-import { deviceCode, newPasswordProof, passwordProof } from './vault-crypto.js'
+import { deviceCode } from './vault-crypto.js'
 import { describeStep } from '../linxiq-browser/src/flow.js'
 import { systemInfo } from './system-info.js'
 /** linxiq's own sites: their /app pages are the person's in every browser here (the extension refuses them to Agents). */
@@ -177,9 +185,9 @@ const knowsAllow = version => { const [a = 0, b = 0, c = 0] = String(version ?? 
 import { desktopAction, tokenWindow } from '../../core/sdk/desktop/index.js'
 import { createScreenHost } from './screen-host.js'
 import { createDesktopViewer, viewBinary } from './viewer.js'
-import { createDesktopRecents, createDesktopWindow } from './desktop-window.js'
+import { createAccessCenter, createDesktopRecents, createDesktopWindow } from './desktop-window.js'
 import { createAgentPreview } from './agent-preview.js'
-import { createAccountPage } from './account-window.js'
+import { createAccountPage, pairHostInBrowser } from './account-window.js'
 import { createAccountManage } from './account-manage.js'
 import { createAssistHost } from './assist.js'
 import { createAssistBanner } from './assist-banner.js'
@@ -433,15 +441,14 @@ async function login() {
     } catch (error) { console.error(`没有加入：${error.message}`); process.exitCode = 1 }
     return
   }
-  // The account's password is typed only in linxiq's own window, in front of its person (登录分两类, 2026-12-18): in a
-  // terminal (which an Agent may be typing in) there is the link to allow in a browser, or a join code.
-  if (mode === 'password' || option('--account')) fail('命令行不再用账号密码登录：在灵栖窗口里登录，或者用 linxiq login（打开链接，在浏览器里点允许），或者用加入码')
+  if (mode === 'password' || option('--account')) fail('不再用账号密码登录设备：运行 linxiq login 打开浏览器授权链接，或者用加入码')
   if (mode && mode !== 'url') fail('登录方式只有 --auth url（在浏览器里打开链接授权）')
   try {
-    const signedIn = await loginHostInBrowser(previous, server, name, undefined, undefined, option('--email'))
+    if (previous.server) throw new Error('本机已经登录，请先退出当前账号')
+    await finishLogout(previous)
+    const signedIn = saveBrowserLogin(previous, await loginHostInBrowser(server, name, undefined, undefined, option('--email')))
     console.log(`已加入 ${signedIn.server}，设备名称为「${signedIn.name}」。`)
-  }
-  catch (error) { console.error(`登录失败：${error.message}`); process.exitCode = 1 }
+  } catch (error) { console.error(`登录失败：${error.message}`); process.exitCode = 1 }
 }
 
 /**
@@ -475,89 +482,45 @@ async function joinWithCode(previous, server, name, code) {
   return next
 }
 
-async function loginHostInBrowser(previous, server, name, announce = ({ code, verificationUrl, emailed, email: to }) => {
-  console.log(emailed ? `允许登录的链接已发到 ${to}（如果它是灵栖账号的邮箱）：打开邮件里的链接，在浏览器里登录灵栖，核对确认码 ${code} 后点“允许”。\n没收到的话，也可以在任意浏览器打开：${verificationUrl}`
-    : `确认码：${code}\n在任意浏览器打开下面的链接，登录灵栖，核对确认码后点“允许”：${verificationUrl}\n（加上 --email <你的灵栖邮箱>，链接会直接发到你的邮箱）`)
+async function loginHostInBrowser(server, name, announce = ({ code, verificationUrl, emailed, email: to }) => {
+  const steps = `在浏览器里核对配对码 ${code}、选择权限，再按邮件提示确认。确认前设备不会加入。`
+  console.log(emailed ? `授权链接已发到 ${to}（如果它是灵栖账号的邮箱）。${steps}\n也可以直接打开：${verificationUrl}`
+    : `${steps}\n打开：${verificationUrl}`)
 }, signal, email) {
-  if (previous.server) throw new Error('本机已经登录，请先退出当前账号')
-  const endpoint = new URL(server)
+  let endpoint
+  try { endpoint = new URL(server) } catch { throw new Error('请输入有效的 Remote HTTPS 地址') }
   if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/'
     || (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && LOOPBACK.includes(endpoint.hostname)))
     || (LAB && endpoint.origin !== labServer)) throw new Error('请输入有效的 Remote HTTPS 地址')
-  const settings = { ...previous, version: 1, server: endpoint.origin, name: name.trim(),
-    machineId: previous.machineId ?? randomUUID(), connectors: { computer: { exec: false, files: false } } }
-  if (!settings.name || settings.name.length > 80) throw new Error('设备名称应为 1–80 个字符')
-  const identitiesForHost = identities(settings)
-  let host = await identitiesForHost.loadOrCreate(settings.name)
-  const request = async (path, { method = 'GET', payload, token } = {}) => {
-    const timeout = AbortSignal.timeout(35_000)
-    const response = await fetch(new URL(path, settings.server), { method, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      headers: { ...(payload ? { 'content-type': 'application/json' } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) },
-      ...(payload ? { body: JSON.stringify(payload) } : {}) })
-    const data = await response.json()
-    if (!response.ok) throw new Error(data?.error?.code ?? `HTTP ${response.status}`)
-    return data
-  }
-  // Unified sign-in (docs/design/identity-and-access.md 5.2): the Server's OAuth device authorization (RFC 8628) when its
-  // metadata names one; its own /api/v1/auth/device-login otherwise (an older Server).
-  const form = async (path, fields) => {
-    const timeout = AbortSignal.timeout(35_000)
-    const response = await fetch(new URL(path, settings.server), { method: 'POST', redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(fields) })
-    return { status: response.status, data: await response.json().catch(() => ({})) }
-  }
-  const pathOf = value => { try { return typeof value === 'string' ? new URL(value).pathname : undefined } catch { return undefined } }
-  const metadata = await request('/.well-known/oauth-authorization-server').catch(() => undefined)
-  const oauth = pathOf(metadata?.device_authorization_endpoint) && pathOf(metadata?.token_endpoint)
-    ? { device: pathOf(metadata.device_authorization_endpoint), token: pathOf(metadata.token_endpoint) } : undefined
-  const begin = async () => {
-    const device = { deviceId: host.deviceId, identityKey: host.publicKey, name: host.name, role: 'host', platform: process.platform, clientVersion: VERSION }
-    if (!oauth) return request('/api/v1/auth/device-login', { method: 'POST', payload: { v: 1, hostJoin: true, device, ...(email ? { email } : {}) } })
-    // login_hint: the account's email, where the Server mails the link to allow it.
-    const { status, data } = await form(oauth.device, { client_id: 'linxiq', device: JSON.stringify(device), ...(email ? { login_hint: email } : {}) })
-    if (status !== 200) throw new Error(data.error_description ?? data.error ?? `HTTP ${status}`)
-    return { requestId: String(data.device_code ?? '').split('.')[0], code: data.user_code, pollToken: data.device_code, verificationUrl: data.verification_uri_complete, emailSent: data.email_sent }
-  }
-  let initial
-  try { initial = await begin() }
-  catch (error) {
-    if (error.message !== 'DEVICE_REVOKED') throw error
-    host = await identitiesForHost.reset(settings.name)
-    initial = await begin()
-  }
-  const { requestId, code, pollToken, verificationUrl, emailSent } = initial
-  if (!/^[0-9a-f-]{36}$/.test(requestId) || !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)
-    || new URL(verificationUrl).origin !== endpoint.origin || typeof pollToken !== 'string') throw new Error('Remote 返回了无效的加入请求')
-  announce({ code, verificationUrl, emailed: emailSent === true, email })
-  const deadline = Date.now() + 10 * 60_000
-  try {
-    while (Date.now() < deadline) {
-      signal?.throwIfAborted()
-      const started = Date.now()
-      let reply
-      if (oauth) {
-        const { status, data } = await form(oauth.token, { grant_type: 'urn:ietf:params:oauth:grant-type:device_code', client_id: 'linxiq', device_code: pollToken, wait: '25' })
-        reply = status === 200 ? { status: 'approved', tokens: data.tokens, account: data.account }
-          : data.error === 'authorization_pending' || data.error === 'slow_down' || status >= 500 ? { status: 'pending' } : { status: data.error ?? 'failed' }
-      } else reply = await request(`/api/v1/auth/device-login/${requestId}?wait=25000`, { token: pollToken })
-      if (reply.status === 'approved') {
-        const { accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt } = reply.tokens ?? {}
-        await new ServerCredentialStore(identitiesForHost.directory).save({ serverUrl: endpoint.origin, deviceId: host.deviceId,
-          authorizationMethod: 'account', account: reply.account, accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt })
-        const next = { ...settings, account: reply.account }
-        writeSettings(next)
-        return next
-      }
-      if (reply.status !== 'pending') throw new Error('加入请求已结束，请重新运行登录命令')
-      if (Date.now() - started < 1000) await new Promise(resolve => setTimeout(resolve, 5000))
-    }
-    throw new Error('加入请求已过期')
-  } finally {
-    // The device code is <request>.<poll secret>: the secret cancels it as the older poll token did.
-    if (signal?.aborted) await fetch(new URL(`/api/v1/auth/device-login/${requestId}`, endpoint), {
-      method: 'DELETE', headers: { authorization: `Bearer ${oauth ? String(pollToken).split('.')[1] : pollToken}` }, signal: AbortSignal.timeout(4000),
-    }).catch(() => {})
-  }
+  const deviceName = name.trim()
+  if (!deviceName || deviceName.length > 80) throw new Error('设备名称应为 1–80 个字符')
+  signal?.throwIfAborted()
+  const identitiesForHost = identities({ server: endpoint.origin })
+  let host = await identitiesForHost.loadOrCreate(deviceName)
+  const descriptor = () => ({ deviceId: host.deviceId, identityKey: host.publicKey, name: host.name, role: 'host', platform: process.platform, clientVersion: VERSION })
+  const { account, tokens: { accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt } } = await pairHostInBrowser({
+    endpoint, device: descriptor(), announce, signal, email,
+    renewDevice: async () => {
+      // The server already revoked the old host. Its companion must not supply authorization for the new identity,
+      // even if this attempt is cancelled and the user pairs again later.
+      const clients = new IdentityStore({ directory: serverStorageDirectory(join(home, 'remote'), endpoint.origin, 'client') })
+      if (existsSync(join(clients.directory, 'device.json'))) await clients.reset(deviceName)
+      host = await identitiesForHost.reset(deviceName)
+      return descriptor()
+    },
+  })
+  signal?.throwIfAborted()
+  await new ServerCredentialStore(identitiesForHost.directory).save({ serverUrl: endpoint.origin, deviceId: host.deviceId,
+    authorizationMethod: 'account', account, accessToken, accessTokenExpiresAt, refreshToken, refreshTokenExpiresAt })
+  return { server: endpoint.origin, name: deviceName, account }
+}
+
+function saveBrowserLogin(settings, { server, name, account }) {
+  const next = { ...settings, version: 1, server, name, account, machineId: settings.machineId ?? randomUUID(),
+    // Stay closed until the runtime reads the permissions selected in the browser.
+    connectors: { ...settings.connectors, computer: { ...settings.connectors?.computer, exec: false, files: false } } }
+  writeSettings(next)
+  return next
 }
 
 async function logout() {
@@ -659,39 +622,6 @@ async function joinAccount() {
   } finally { api.close() }
   writeSettings(settings)
   console.log(`Joined Remote as "${name}" (${host.deviceId}).`)
-}
-
-async function authorize({ account, password: secret, server, name, previous }) {
-  if (![account, secret, server, name].every(v => typeof v === 'string' && v.trim()) || name.trim().length > 80) {
-    throw new RpcError('INVALID_LOGIN', '请填写 Remote 地址、设备名称、账号和密码，设备名称最多 80 个字符')
-  }
-  let endpoint
-  try { endpoint = new URL(server.trim()) } catch { throw new RpcError('INVALID_SERVER', '请输入有效的 Remote HTTPS 地址') }
-  if (LAB && endpoint.origin !== labServer) throw new RpcError('INVALID_SERVER', '联调版只连接安装包指定的 Remote 地址')
-  const localHttp = endpoint.protocol === 'http:' && (endpoint.origin === labServer || LOOPBACK.includes(endpoint.hostname))
-  if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/' ||
-      (endpoint.protocol !== 'https:' && !localHttp)) throw new RpcError('INVALID_SERVER', '请输入有效的 Remote HTTPS 地址')
-  if (previous.server && endpoint.origin !== new URL(previous.server).origin) throw new RpcError('ALREADY_SIGNED_IN', '切换 Remote 服务前请先退出登录')
-  const settings = { ...previous, version: 1, server: endpoint.origin, name: name.trim(), machineId: previous.machineId ?? randomUUID(), connectors: previous.connectors ?? { computer: { exec: false, files: false } } }
-  const store = identities(settings)
-  let host = await store.loadOrCreate(settings.name)
-  const api = new HostServerApi(settings.server, new ServerCredentialStore(store.directory))
-  api.connectionSource = 'linxiq'
-  const clientDirectory = serverStorageDirectory(join(home, 'remote'), settings.server, 'client')
-  const clientIdentity = await new IdentityStore({ directory: clientDirectory }).loadOrCreate(settings.name)
-  const clientApi = new ClientServerApi(settings.server, new ServerCredentialStore(clientDirectory))
-  clientApi.connectionSource = 'linxiq'
-  try {
-    const authorized = await api.authorizeWithAccount(host, account, secret, async () => (host = await store.reset(settings.name)),
-      { api: clientApi, identity: clientIdentity })
-    settings.account = authorized.account
-  } catch (error) {
-    if (error.code === 'AUTH_INVALID') throw new RpcError('AUTH_INVALID', '账号或密码不正确')
-    if (error.code === 'DEVICE_APPROVAL_REQUIRED') throw new RpcError('DEVICE_APPROVAL_REQUIRED', '新设备需要本人批准。请运行 linxiq login --auth url')
-    throw error
-  } finally { api.close(); clientApi.close() }
-  writeSettings(settings)
-  return { settings, host }
 }
 
 /** A browser's screen journal event as this computer's: its screen named browser:<id>/<session>. */
@@ -1201,13 +1131,30 @@ async function start() {
   // opened (signing in with the password opens it). The notebook and the 做法库 go into it as two items, merged with
   // the copy here both ways; the end-to-end sync between computers goes on beside it for older linxiq.
   let vaultState, vaultTimer, vaultSyncing
-  const vaultApi = async (method, path, body) => {
-    if (!runtime || !settings.server) throw Object.assign(new Error('灵栖还没连上灵栖服务器'), { code: 'UNAVAILABLE' })
-    const response = await fetch(new URL(path, settings.server), { method, signal: AbortSignal.timeout(30_000),
-      headers: { authorization: `Bearer ${await runtime.hostAccessToken()}`, ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) })
-    const data = await response.json().catch(() => ({}))
-    if (!response.ok) throw Object.assign(new Error(data?.error?.code ?? `HTTP ${response.status}`), { code: data?.error?.code ?? (response.status === 404 ? 'METHOD_NOT_FOUND' : `HTTP_${response.status}`) })
-    return data
+  const vaultSession = () => runtime
+  const vaultScope = () => {
+    const current = runtime, server = settings.server, account = settings.account
+    const check = () => {
+      if (!current || current !== runtime || !server || settings.server !== server || settings.account !== account)
+        throw Object.assign(new Error('账号或服务器已切换，保险箱操作已停止'), { code: 'VAULT_NOT_ALLOWED' })
+    }
+    const auth = async (method, url) => {
+      check()
+      const token = await current.hostAccessToken(), bridge = globalThis[Symbol.for('linxiq.dpop')]
+      check()
+      return { authorization: `Bearer ${token}`, ...(bridge?.bound(token) ? { dpop: bridge.proof(method, url, token) } : {}) }
+    }
+    const api = async (method, path, body) => {
+      check()
+      const url = new URL(path, server)
+      const response = await fetch(url, { method, redirect: 'error', signal: AbortSignal.timeout(30_000),
+        headers: { ...await auth(method, url.href), ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) })
+      const data = await response.json().catch(() => ({}))
+      check()
+      if (!response.ok) throw Object.assign(new Error(data?.error?.code ?? `HTTP ${response.status}`), { code: data?.error?.code ?? (response.status === 404 ? 'METHOD_NOT_FOUND' : `HTTP_${response.status}`) })
+      return data
+    }
+    return { current, api, auth, check }
   }
   /**
    * A Mac with the vault guard installed (vault-guard.js, the 保险箱 page installs it): the guard keeps the key and the
@@ -1218,27 +1165,35 @@ async function start() {
   let guardState
   const localVault = () => {
     const file = vaultFile(home, settings.server, settings.account)
-    if (vaultState?.file !== file) vaultState = new AccountVault({ file, account: () => settings.account, vaultPolicy: () => settings.vaultPolicy ?? (settings.role === 'worker' ? 'none' : 'auto'), name: () => settings.name, api: vaultApi, keeper: localKeeper({ home }), log: line => console.log(line) })
+    if (vaultState?.file !== file || vaultState?.sessionAtStart !== vaultSession()) {
+      vaultState = new AccountVault({ file, server: () => settings.server, session: vaultSession, account: () => settings.account,
+        vaultPolicy: () => settings.vaultPolicy ?? (settings.role === 'worker' ? 'none' : 'auto'), name: () => settings.name,
+        api: vaultScope().api, keeper: localKeeper({ home }), log: line => console.log(line) })
+    }
     return vaultState
   }
   const vault = () => {
     if (!guarded()) return localVault()
     const scope = JSON.stringify([settings.server, settings.account])
-    if (guardState?.scope !== scope) {
-      guardState = { scope, vault: new GuardVault({ origin: () => new URL(settings.server).origin, account: () => settings.account, name: () => settings.name, version: VERSION, api: vaultApi,
-        auth: async (method, url) => {
-          if (!runtime) throw Object.assign(new Error('灵栖还没连上灵栖服务器'), { code: 'UNAVAILABLE' })
-          const token = await runtime.hostAccessToken(), bridge = globalThis[Symbol.for('linxiq.dpop')]
-          return { authorization: `Bearer ${token}`, ...(bridge?.bound(token) ? { dpop: bridge.proof(method, url, token) } : {}) }
-        },
-        open: url => openInBrowser(url), log: line => console.log(line) }) }
-      // A key linxiq kept here before the guard came: moved to it, then forgotten here.
-      const before = localVault()
-      if (before.isOpen()) void (async () => {
+    if (guardState?.scope !== scope || guardState.session !== vaultSession()) {
+      const bound = vaultScope()
+      const target = new GuardVault({ origin: () => settings.server ? new URL(settings.server).origin : '', account: () => settings.account,
+        name: () => settings.name, version: VERSION, session: vaultSession, auth: bound.auth,
+        open: url => openInBrowser(url), log: line => console.log(line) })
+      guardState = { scope, session: bound.current, vault: target }
+      // Retain the local key unless this exact guard and login actually adopted it.
+      if (bound.current && settings.account) void (async () => {
         try {
-          const kept = before.readLocal(), key = await before.vaultKey()
-          await guardState.vault.adopt(key, kept.keyVersion ?? 1)
-          before.forget(); console.log('vault: the key moved to the vault guard')
+          const source = localVault()
+          await source.ready()
+          if (!source.isOpen() || guardState?.vault !== target) return
+          const kept = source.readLocal(), key = await source.vaultKey()
+          bound.check()
+          if (guardState?.vault !== target) return
+          const result = await target.adopt(key, kept.keyVersion ?? 1)
+          bound.check()
+          if (guardState?.vault !== target || result?.adopted !== true) return
+          source.forget(); console.log('vault: the key moved to the vault guard')
         } catch (error) { console.warn(`vault: the key not moved to the vault guard (${error.code ?? error.message})`) }
       })()
     }
@@ -1254,10 +1209,15 @@ async function start() {
     // Not open here: only when this computer asked another for the key (askHandoff), whether it was handed over (with
     // the guard, it says).
     if (settings.vaultPolicy === 'none' || !settings.vaultPolicy && settings.role === 'worker') return
-    if (!guarded() && !vault().isOpen() && !vault().readLocal()?.asked) return
+    const source = vault(), { check } = vaultScope()
+    const current = () => { check(); if (source !== vault()) throw new Error('保险箱实例已切换') }
     // A computer that had the vault was removed: the person is told once, here, where it is open (the page makes the new key).
     try {
-      const status = await vault().status()
+      await source.ready()
+      current()
+      if (!guarded() && !source.isOpen() && !source.readLocal()?.asked) return
+      const status = await source.status()
+      current()
       if (!status.open) return
       if (status.rotation && rotationShown !== status.rotation.requestedAt) {
         rotationShown = status.rotation.requestedAt
@@ -1269,12 +1229,14 @@ async function start() {
         showNotification(`灵栖：${ask.name} 想打开保险箱`, `在灵栖设备窗口的「保险箱」页核对数字 ${ask.code}，和那台电脑上显示的一样再允许。`)
       }
       await vaultDevices.review()
-    } catch (error) { if (error.code !== 'METHOD_NOT_FOUND') console.warn(`vault: ${error.code ?? error.message}`) }
+      current()
+    } catch (error) { if (error.code !== 'METHOD_NOT_FOUND') console.warn(`vault: ${error.code ?? error.message}`); return }
     for (const [id, local] of VAULT_DOCS) {
       try {
+        current()
         const copy = local()
         // What the vault has merged into the copy here, and the copy here (merged) written back when it differs.
-        await vault().update(id, current => { if (current) copy.merge(current); return copy.doc })
+        await source.update(id, found => { current(); if (found) copy.merge(found); return copy.doc })
       } catch (error) { if (error.code !== 'VAULT_LOCKED') console.warn(`vault: ${id}: ${error.code ?? error.message}`) }
     }
   })().finally(() => { vaultSyncing = null })
@@ -1300,31 +1262,26 @@ async function start() {
   }
   /** The vault as a KeePass file in the person's Downloads (vault-export.js), read back once to check it opens. */
   async function exportVault(password, accountPassword) {
+    const source = vault(), scope = vaultScope(), account = settings.account
     const notebook = liveEntries(conventions().doc), flowList = liveFlows(flows().doc).map(entry => entry.flow)
     let bytes, secrets
     if (guarded()) {
       // Made by the guard (it checks the account password); the file comes back sealed by its own password.
-      const made = await vault().exportKeePass(password, accountPassword, notebook, flowList)
+      const made = await source.exportKeePass(password, accountPassword, notebook, flowList)
       bytes = Buffer.from(made.data, 'base64'); secrets = { length: made.secrets }
     } else {
       // The person, not an Agent working here: the file holds the secrets as they are.
-      await vault().confirmPerson({ password: accountPassword })
-      secrets = Object.values((await localSecrets.doc()).secrets)
-      bytes = await exportKeePass({ password, account: settings.account, secrets, notebook, flows: flowList })
+      await source.confirmPerson({ password: accountPassword })
+      secrets = Object.values((await new VaultSecrets({ vault: () => source }).doc()).secrets)
+      bytes = await exportKeePass({ password, account, secrets, notebook, flows: flowList })
       const back = await readKeePass(bytes, password)
       if ((back.groups['秘密']?.length ?? 0) !== secrets.length) throw new Error('The KeePass file did not read back the same')
     }
+    scope.check()
+    if (source !== vault()) throw new Error('保险箱实例已切换，未写出文件')
     const saved = await asPerson('download', { name: `灵栖保险箱-${new Date().toISOString().slice(0, 10)}.kdbx`, data: Buffer.from(bytes).toString('base64') }, saveDownload)
     control.audit({ at: new Date().toISOString(), event: 'vault-exported', secrets: secrets.length })
     return { ...saved, secrets: secrets.length }
-  }
-  /** After signing in with the password: the vault opened here with it, when the account has one (the password is not kept). */
-  async function openVaultWith(secret) {
-    for (let waited = 0; waited < 30_000 && !runtime; waited += 500) await new Promise(resolve => setTimeout(resolve, 500))
-    try {
-      const status = await vault().status()
-      if (status.enabled && !status.open) { await vault().unlock(secret); console.log('vault: opened here with the password'); scheduleVaultSync(500) }
-    } catch (error) { if (error.code !== 'METHOD_NOT_FOUND') console.warn(`vault: not opened here (${error.code ?? error.message})`) }
   }
   // Browser profiles of their own for Agents (agent-browsers.js): created by Agents or the person, started on demand.
   const privateVaultFile = join(home, 'browser-vault-profiles.json')
@@ -1672,7 +1629,7 @@ async function start() {
   pages.deaf = async run => { terminalWindow.deaf(true); try { return await deafPages(run) } finally { setTimeout(() => terminalWindow.deaf(false), 150) } }
   let accountPage, browsersPage, agentsPage
   const conventionsPage = createConventionsPage({ view: () => control.conventions.conventions(), save: request => control.conventions.conventionsSave(request),
-    approvals: () => openApprovals(), log: line => console.log(line) })
+    approvals: () => openAccessCenter(), log: line => console.log(line) })
   // 做法库 (flows-window.js): what is in it, for the person; removing a flow or a site note is theirs, at once.
   const flowsPage = createFlowsPage({
     view: () => {
@@ -1703,7 +1660,7 @@ async function start() {
       askFlowProposal(proposal)
     },
     forget: (host, note) => flows().remember({ host, forget: note ?? '', ...(note === undefined ? { pace: null } : {}) }),
-    approvals: () => openApprovals(), log: line => console.log(line) })
+    approvals: () => openAccessCenter(), log: line => console.log(line) })
   // 保险箱 (vault-window.js): the person opens the account's vault here, or opens it on this computer.
   // The Mac's vault guard, installed or removed by the person (macOS asks for the administrator password).
   const runningApp = process.platform === 'darwin' && /\.app\/Contents\/Resources$/.test(dirname(process.argv[1] ?? '')) ? resolve(dirname(process.argv[1]), '..', '..') : undefined
@@ -1722,7 +1679,7 @@ async function start() {
       control.audit({ at: new Date().toISOString(), event: 'vault-guard-removed' })
     },
   } : undefined
-  const vaultPage = createVaultPage({ vault: () => vault(), secrets: vaultSecrets, uses: secretUses, devices: vaultDevices, exportVault, guard: guardPage,
+  const vaultPage = createVaultPage({ vault: () => vault(), secrets: vaultSecrets, uses: secretUses, devices: vaultDevices, exportVault, guard: guardPage, confirm: step => confirmStep(step),
     ownCode: async () => deviceCode((await hostIdentities().loadOrCreate(settings.name || defaultName())).publicKey), openUrl: url => openInBrowser(url), synced: () => scheduleVaultSync(500), log: line => console.log(line) })
   const proxiesPage = createProxiesPage({ pool: proxyPool, gateway: proxyGateway, log: line => console.log(line) })
   // SSH public keys (ssh-deploy.js): this computer's own key, deployed to a server with the password the person types
@@ -1763,12 +1720,26 @@ async function start() {
   /** 添加电脑 (add-window.js): a code for a computer to join the account by. */
   const addPage = createAddPage({ site: () => settings.server, log: line => console.log(line), computers: () => viewer.peers({ background: true }),
     make: async what => {
-      if (!settings.server || !runtime) throw Object.assign(new Error('not signed in'), { code: 'NOT_SIGNED_IN' })
-      const response = await fetch(new URL('/api/v1/device/join-codes', settings.server), { method: 'POST', signal: AbortSignal.timeout(15_000),
-        headers: { authorization: `Bearer ${await runtime.hostAccessToken()}`, 'content-type': 'application/json' }, body: JSON.stringify(what) })
-      const answer = await response.json().catch(() => ({}))
-      // A Server from before the codes does not know the address.
-      if (!response.ok) throw Object.assign(new Error(answer?.error?.message ?? `HTTP ${response.status}`), { code: response.status === 404 ? 'METHOD_NOT_FOUND' : answer?.error?.code })
+      const server = settings.server, connection = runtime, signal = desktopLifetime.signal
+      if (!server || !connection) throw Object.assign(new Error('not signed in'), { code: 'NOT_SIGNED_IN' })
+      const request = async (method, path, body) => {
+        const token = await connection.hostAccessToken()
+        if (connection !== runtime || server !== settings.server || signal.aborted) throw new Error('账号连接已变化，请重试')
+        const response = await fetch(new URL(path, server), { method, redirect: 'error',
+          signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+          headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
+        const answer = await response.json().catch(() => ({}))
+        if (!response.ok) throw Object.assign(new Error(answer?.error?.message ?? `HTTP ${response.status}`), {
+          code: response.status === 404 ? (method === 'POST' ? 'METHOD_NOT_FOUND' : 'CONFIRMATION_NOT_FOUND') : answer?.error?.code,
+        })
+        return answer
+      }
+      const answer = await awaitDeviceApproval(await request('POST', '/api/v1/device/join-codes', what), request, { signal })
+      if (connection !== runtime || server !== settings.server || signal.aborted) throw new Error('账号连接已变化，请重试')
+      if (typeof answer?.code !== 'string' || !/^[a-z0-9]{5}(?:-[a-z0-9]{5}){4}$/i.test(answer.code) || !Number.isFinite(answer.expiresAt)) {
+        throw new Error('Remote 没有返回有效的加入码')
+      }
       return answer
     } })
   const sshPage = createSshPage({ computers: sshComputers, publicKey: device => deviceSsh(device, { action: 'publicKey' }),
@@ -1812,6 +1783,7 @@ async function start() {
       || !Number.isSafeInteger(permissions.revision) || permissions.revision < toolPermissionRevision) return
     toolPermissionRevision = permissions.revision
     control.setComputerSwitches(permissions)
+    void serviceSharing.change('/api/v1/device/tool-permissions/applied', 'POST', { exec: permissions.exec, files: permissions.files, revision: permissions.revision }).catch(() => {})
     clearTimeout(toolPermissionLease)
     toolPermissionLease = setTimeout(() => control.setComputerSwitches(closedPermissions), 65_000).unref()
   }
@@ -1827,25 +1799,12 @@ async function start() {
     applyToolPermissions(current, permissions)
   }
   setInterval(refreshToolPermissions, 20_000).unref()
-  /**
-   * The login page had remote commands and files unticked: a person's new computer starts with them on (the Server's
-   * default), so they are turned off here once the computer is connected. Turning off never needs confirming.
-   */
-  function remoteOffAfterLogin() {
-    void (async () => {
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        try { await changeToolPermissions({ exec: false, files: false }); console.log('login: remote commands and files left off'); return }
-        catch (error) { if (attempt === 4) console.error(`login: could not turn remote commands and files off: ${error instanceof Error ? error.message : error}`) }
-        await new Promise(resolve => setTimeout(resolve, 2_000))
-      }
-    })()
-  }
   // The account's devices and clients, organizations and signup invites, read with this computer's own credentials;
   // a change asks for the account password once (account-manage.js).
   const accountManage = createAccountManage({
     server: () => settings.server, account: () => settings.account ?? runtime?.hostStatus().account, self: () => hostId,
     deviceToken: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')),
-    log: line => console.log(line), open: url => openInBrowser(url), sharing: serviceSharing, approvalsUrl: () => approvalsUrl(),
+    log: line => console.log(line), open: url => openInBrowser(url), sharing: serviceSharing,
   })
   control.invitesAvailable = () => accountManage.invitesAvailable()
   control.servicesAvailable = () => accountManage.servicesAvailable()
@@ -1858,14 +1817,19 @@ async function start() {
   // What the person narrowed the account's Agents to (agent-scopes.js): checked here for every call of theirs.
   const agentScopes = createAgentScopes({ home, server: () => runtime && settings.server ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
-  // The policy's items this computer enforces (device-policy.js, read signed), and the person's answer to a step they
-  // hold (confirm.js): asked on the account (any of their computers' 权限, the web); here a notification and this
-  // computer's 权限 page opened, where they allow it with a click (no Touch ID or Windows Hello since 2026-12-13).
+  // This computer enforces the Remote policy and waits for the person's answer on the web.
   const devicePolicy = createDevicePolicy({ home, server: () => runtime && settings.server ? remoteServer() : undefined,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
-  /** The web's 权限 page, where the person answers, in their browser (once a minute at most: several asked at once). */
-  const approvalsUrl = id => { const base = remoteServer(); return base ? `${new URL(base).origin}/app/access${id ? `?confirm=${encodeURIComponent(id)}` : ''}` : undefined }
-  const openApprovals = id => { const url = approvalsUrl(id); if (url && !LAB) openInBrowser(url); return url }
+  const openAccessCenter = createAccessCenter({
+    account: () => {
+      const connection = runtime, server = settings.server
+      if (!connection || !server || settings.pendingLogout || accountBusy || stopping) return undefined
+      const status = connection.hostStatus()
+      if (!status.accountRequired) return { server, account: settings.account ?? status.account, connection }
+    },
+    read: ({ server, connection }, method, path) => createServiceSharing({ server: () => server, token: () => connection.hostAccessToken() }).change(path, method),
+    open: url => { if (!LAB) openInBrowser(url) },
+  })
   // The person allows it in a browser, signed in to linxiq (the only way since 2026-12-14), and hears of it by email
   // only: no notification here (this computer is often not where they are), no browser opened on it.
   const confirmStep = createConfirm({ server: () => runtime && settings.server ? remoteServer() : undefined,
@@ -1895,10 +1859,198 @@ async function start() {
     record: ({ event, by, peer, who, host, label, amount }) => control.audit({ at: new Date().toISOString(), event: `held-payment-${event}`, peer, peerName: who, target: [host, label, amount].filter(Boolean).join(' · ').slice(0, 200), action: by }) })
   // On Windows services even the plugin store and callbacks live on the person's side of session-link.
   let plugins
-  const localPlugins = SERVICE ? null : userPluginSession({ home, onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}) })
+  const localPlugins = SERVICE ? null : userPluginSession({ home, onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}),
+    async onResidentWechat(envelope, permitted) {
+      if (!permitted() || !runtime?.hostStatus().online || control.paused || stopping ||
+          !services?.residentActive({ slot: envelope.companyId, id: envelope.serviceId, scope: residents.scope() })) return { state: 'unavailable' }
+      const { text, ...metadata } = envelope.event
+      try {
+        const before = await residents.ask('company', 'companyWechatEvent', { ...envelope, event: metadata, check: true }, { timeoutMs: 5000 })
+        if (before?.state !== 'allowed') return { state: before?.state === 'ignored' ? 'ignored' : 'unavailable' }
+        if (!permitted() || !services?.residentActive({ slot: envelope.companyId, id: envelope.serviceId, scope: residents.scope() })) return { state: 'ignored' }
+        return await residents.ask('company', 'companyWechatEvent', { ...envelope, event: { ...metadata, text } }, { timeoutMs: 5000 })
+      } catch { return { state: 'unavailable' } }
+    },
+  })
   sessions?.onPluginNotify(event => void plugins?.handleResourceNotification(event).catch(() => {}))
   // The plugins that are linxiq's own programs (residents.js) run here, also in the service: not in the person's session,
   // and from the start on, before the server is reached.
+  async function residentRemote(path, input, signal, authorized, method = 'POST', { raw = false } = {}) {
+    const host = runtime, server = settings.server, account = settings.account
+    const current = () => host === runtime && settings.server === server && settings.account === account && authorized() && !signal.aborted
+    if (!host || !server || !current()) throw new Error('公司服务会话已结束')
+    const token = await host.hostAccessToken()
+    if (!current()) throw new Error('公司服务会话已结束')
+    const binary = input instanceof Uint8Array, bounded = raw || binary ? 22_000 : 4500
+    const response = await fetch(new URL(path, server), { method, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(bounded)]),
+      headers: { authorization: `Bearer ${token}`, 'content-type': binary ? 'application/octet-stream' : 'application/json' },
+      ...(input !== undefined && { body: binary ? input : JSON.stringify(input) }) })
+    if (raw && response.ok) {
+      const length = Number(response.headers.get('content-length'))
+      if (!Number.isSafeInteger(length) || length <= 0 || length > 1024 * 1024) { await response.body?.cancel(); throw new Error('迁移分片长度不对') }
+      const chunks = [], reader = response.body.getReader()
+      let size = 0
+      try {
+        for (;;) { const { value, done } = await reader.read(); if (done) break; if ((size += value.length) > length) throw new Error('迁移分片过大'); chunks.push(value) }
+      } finally { await reader.cancel().catch(() => {}); reader.releaseLock() }
+      if (!current() || size !== length) throw new Error('公司迁移会话已结束或分片不完整')
+      return Buffer.concat(chunks, size)
+    }
+    const result = await response.json().catch(() => ({}))
+    if (!current()) throw new Error('公司服务会话已结束')
+    if (!response.ok) throw Object.assign(new Error('无法核对公司操作'), { code: result?.error?.code })
+    return result
+  }
+  const migrationSession = (signal = new AbortController().signal) => {
+    const host = runtime, server = settings.server, account = settings.account
+    return { signal, scope: createHash('sha256').update(JSON.stringify([server, account, hostId])).digest('hex'),
+      current: () => !!host && host === runtime && !!server && server === settings.server && account === settings.account && !settings.pendingLogout &&
+        !!host.hostStatus().online && !stopping && !control.paused && !signal.aborted }
+  }
+  const pluginMigration = createPluginMigrationTransfer({ crypto: remoteCrypto,
+    folder: session => join(home, 'company-plugin-transfer', session.scope),
+    identity: () => runtime.currentIdentity(),
+    call: (method, path, body, session, options) => residentRemote(path, body, session.signal, session.current, method, options),
+    source: id => companies.here.home(id),
+    keys: { list: id => companies.pluginKeys.list(id), keep: (id, key) => companies.pluginKeys.keep(id, key) },
+    log: message => console.warn(`company migration: ${message}`),
+  })
+  setInterval(() => void pluginMigration.tick(migrationSession()), 10_000).unref()
+  // Prepare incoming work only with a proven native supervisor. A company publisher may dispatch to
+  // another approved device even if this computer itself cannot run scoped tasks.
+  let runChannelState, openingRunChannel, runExecutor
+  function nativeCompanyExecutor() {
+    runExecutor ??= import('./company-run-supervisor.js').then(module => module.createCompanyRunSupervisor()).catch(() => undefined)
+    return runExecutor
+  }
+  async function companyRuns() {
+    const session = migrationSession()
+    if (!session.current()) return undefined
+    if (runChannelState?.scope === session.scope && runChannelState.current()) return runChannelState.channel
+    if (openingRunChannel) return openingRunChannel
+    openingRunChannel = (async () => {
+      const old = runChannelState; runChannelState = undefined
+      if (old) { old.stop.abort(); await old.channel.close() }
+      if (!session.current()) return undefined
+      const executor = await nativeCompanyExecutor()
+      if (!session.current() || !executor && !residents.running('company')) return undefined
+      const stop = new AbortController(), principal = await residentRemote('/api/v1/services/principal', undefined, stop.signal, session.current, 'GET')
+      if (!session.current()) return undefined
+      const folder = join(home, 'company-runs', session.scope)
+      await privateFolder(folder, { service: SERVICE })
+      if (!session.current()) return undefined
+      const host = runtime
+      const current = () => !stop.signal.aborted && session.current() && host === runtime
+      const channel = createCompanyRunChannel({ crypto: remoteCrypto, executor, file: join(folder, 'fences.sqlite'),
+        target: { deviceId: principal.deviceId, ownerUserId: principal.userId }, current, lifetime: stop.signal,
+        identity: () => ({ ...host.currentIdentity(), deviceId: principal.deviceId }),
+        call: (path, input, signal) => residentRemote(path, input, signal, current),
+        residentReady: (companyId, serviceId) => services?.residentActive({ slot: companyId, id: serviceId, scope: residents.scope() }) === true,
+        residentCall: (method, params, signal) => residents.ask('company', method.slice('linxiq/'.length), params, { signal, timeoutMs: 4800 }),
+      })
+      runChannelState = { channel, scope: session.scope, stop, current }
+      return channel
+    })().finally(() => { openingRunChannel = undefined })
+    return openingRunChannel
+  }
+  setInterval(() => {
+    const stale = runChannelState
+    if (stale && !stale.current()) { runChannelState = undefined; stale.stop.abort(); void stale.channel.close().catch(() => {}) }
+    void nativeCompanyExecutor().then(executor => executor || residents.running('company') ? companyRuns() : undefined)
+      .then(channel => channel?.poll(residents.running('company'))).catch(() => {})
+  }, 650).unref()
+  async function sendCompanyRun(method, order, context) {
+    if (context.pluginId !== 'company' || context.accountScope !== residents.scope() || context.signal.aborted ||
+        !services?.residentActive({ slot: order?.companyId, id: order?.serviceId, scope: context.accountScope })) throw new Error('公司服务没有派活权限')
+    const channel = await companyRuns()
+    if (!channel || context.signal.aborted) throw new Error('公司派活通道还未就绪')
+    return channel.command(method, order, context.signal)
+  }
+  const residentApprovals = createResidentApprovals({
+    dispatch: (id, scope, params, signal) => residents.serviceRequest(id, scope, params, { signal }),
+    remote: residentRemote,
+    async disk(packet, { signal, current }) {
+      const { actor, serviceId, companyId, phase, intent, runId, taskId, requestId, operation, params, origin, tickets, size, upload, path, sha256 } = packet
+      const device = await residentRemote('/api/v1/services/resident-device', { service: serviceId, company: companyId, user: actor.user, device: actor.device,
+        identity: actor.identity }, signal, current)
+      const proof = params.intentProof, time = Date.now()
+      if (device.target !== actor.device || !Number.isSafeInteger(proof?.expires) || proof.expires <= time || proof.expires > time + 120_000 ||
+          typeof proof.signature !== 'string' || !remoteCrypto.verifyIdentity(device.key, companyDiskIntentText(packet), proof.signature)) throw new Error('未经员工设备签署的公司盘操作')
+      if (phase === 'authorize') return { authorized: true }
+      if (!Array.isArray(tickets) || tickets.length < 1 || tickets.length > 4) throw new Error('公司盘短票范围无效')
+      const expires = Math.min(...tickets.map(ticket => {
+        const url = new URL(ticket.url)
+        if (url.origin !== origin || url.username || url.password || url.hash || !['GET', 'PUT'].includes(ticket.method) || !Number.isSafeInteger(ticket.expiresAt))
+          throw new Error('公司盘短票来源不符')
+        return ticket.expiresAt
+      }))
+      const sender = device.sender, publicKey = runtime.currentIdentity().publicKey
+      if (!current() || !sender || publicKey !== device.senderKey || expires <= time || expires > time + 120_000) throw new Error('无法核验公司盘发布宿主')
+      const id = `disk:${intent}:${requestId}`
+      const sealed = remoteCrypto.sealLetter({ company: companyId, id, expires }, device.key, { from: sender, privateKey: runtime.currentIdentity().privateKey },
+        { companyId, serviceId, actor, runId, taskId, requestId, intent, operation, params, origin, size, upload, path, sha256, tickets })
+      return { authorized: true, delivery: { id, sender, target: device.target, expires, sealed } }
+    },
+    wechat: localPlugins ? (params, context) => {
+      if (!context.current() || !runtime?.hostStatus().online || control.paused || stopping) throw new Error('微信源设备暂不可用')
+      return plugins.residentWechat(params)
+    } : undefined,
+    async migrate(params, { user, signal, current }) {
+      const { op, companyId } = params, self = await residentRemote('/api/v1/services/principal', undefined, signal, current, 'GET')
+      if (self.userId !== user) throw new Error('只有公司负责人可迁移其旧公司')
+      if (op === 'list') {
+        const { items } = await residentRemote('/api/v1/company-plugin-migrations', undefined, signal, current, 'GET')
+        const local = new Map(companies.here.homes().map(({ id, home }) => [id, home.name]))
+        return { companies: items.filter(item => item.target && item.owner === user).map(item => ({ id: item.id,
+          name: local.get(item.id) || item.name || `${item.sourceName} · ${item.id.slice(-8)}`, sourceName: item.sourceName, remote: !item.source })) }
+      }
+      const path = `/api/v1/companies/${companyId}/plugin-migration`, read = () => residentRemote(path, undefined, signal, current, 'GET')
+      const send = data => residentRemote(path, data, signal, current)
+      const state = await read()
+      if (state.owner !== user) throw new Error('公司迁移所属账号不符')
+      if (op === 'status') { const { migration } = state; return { owner: state.owner, epoch: state.epoch, sourceName: state.sourceName,
+        migration: migration && { id: migration.id, stage: migration.stage }, local: state.source ? (await companies.here.home(companyId)).pluginFreezeStatus() : null } }
+      if (op === 'prepare') return send({ op, epoch: state.epoch })
+      const migration = state.migration
+      if (!migration && op === 'cancel') {
+        const source = await companies.here.home(companyId), frozen = source.pluginFreezeStatus()
+        if (!current() || !state.cancelled?.source || state.cancelled.id !== params.migrationId || !frozen || frozen.id !== params.migrationId || frozen.epoch !== state.epoch) throw new Error('没有可恢复的旧公司迁移')
+        await source.releasePluginFreeze(frozen.id, frozen.epoch)
+        await send({ op: 'resumed', migrationId: frozen.id })
+        return { cancelled: true }
+      }
+      if (!migration || migration.id !== params.migrationId || !state.target) throw new Error('尚未邮件批准或迁移已经变化')
+      if (!state.source && op === 'cancel') return send({ op, migrationId: migration.id })
+      if (!state.source && op === 'freeze') {
+        if (migration.stage === 'approved') await send({ op: 'export', migrationId: migration.id })
+        if (migration.stage === 'approved' || migration.stage === 'exporting') return { id: migration.id, stage: 'exporting', receiving: true }
+        if (!current()) throw new Error('公司迁移会话已结束')
+        return pluginMigration.fetch(companyId, migration, migrationSession())
+      }
+      if (op === 'installed') {
+        const result = await send({ op, migrationId: migration.id })
+        if (!state.source) await pluginMigration.done(migration, migrationSession(signal))
+        return result
+      }
+      if (op === 'commit') return send({ op, migrationId: migration.id, digest: params.digest, seq: params.seq, serviceId: params.serviceId })
+      const source = await companies.here.home(companyId)
+      if (!current()) throw new Error('公司迁移会话已结束')
+      if (op === 'cancel') {
+        await send({ op, migrationId: migration.id })
+        const after = await read()
+        if (after.epoch !== migration.epoch || after.migration || after.cancelled?.id !== migration.id || !after.cancelled.source) throw new Error('无法确认是否可以恢复旧公司')
+        await source.releasePluginFreeze(migration.id, migration.epoch)
+        await send({ op: 'resumed', migrationId: migration.id })
+        return { cancelled: true }
+      }
+      if (op !== 'freeze') throw new Error('不支持的公司迁移操作')
+      const handoff = await source.freezeForPlugin({ migrationId: migration.id, epoch: migration.epoch })
+      if (!current()) throw new Error('公司迁移会话已结束')
+      const frozen = migration.stage === 'active' && migration.digest === handoff.digest && migration.seq === handoff.seq ? migration :
+        await send({ op: 'freeze', migrationId: migration.id, digest: handoff.digest, seq: handoff.seq })
+      return { ...frozen, file: handoff.file, key: handoff.key, name: source.name }
+    },
+  })
   const residents = createResidents({ home, service: SERVICE, log: line => console.log(line),
     identity: async () => {
       const status = runtime?.hostStatus(), account = settings.account ?? status?.account
@@ -1908,10 +2060,65 @@ async function start() {
     onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}),
     // What such a program may ask of linxiq (linxiq/<name> requests; docs/design/plugin-runner.md).
     methods: {
-      about: () => ({ version: VERSION, platform: platform(), service: SERVICE, device: settings.name, deviceId: hostId,
-        online: runtime?.hostStatus().online === true, paused: control.paused }),
+      companyApproval: residentApprovals.approve,
+      companyRunStart: (order, context) => sendCompanyRun(COMPANY_RUN_START, order, context),
+      companyRunStop: (order, context) => sendCompanyRun(COMPANY_RUN_STOP, order, context),
+      companyDiskDelivery: residentApprovals.disk,
+      ...(localPlugins && { companyWechatConnect: residentApprovals.wechat,
+        async companyWechatReply(params, context) {
+          const { companyId, serviceId, subscriptionId, approvedBindingId, deliveryId, text } = params
+          if (context.pluginId !== 'company' || !/^[0-9a-f-]{36}$/.test(companyId) || !/^wx:[a-f0-9]{64}$/.test(deliveryId) ||
+              typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 16 * 1024) throw new Error('公司微信回复范围无效')
+          const host = runtime, stop = new AbortController(), signal = AbortSignal.any([context.signal, stop.signal])
+          const supported = () => !signal.aborted && runtime === host && context.accountScope === residents.scope() && !!host?.hostStatus().online && !control.paused && !stopping &&
+            services?.residentActive({ slot: companyId, id: serviceId, scope: context.accountScope })
+          const check = async () => {
+            if (!supported()) throw new Error('微信接入会话已经结束')
+            const current = await plugins.residentWechat({ op: 'verifyReply', companyId, serviceId, subscriptionId, approvedBindingId })
+            if (!supported() || current.sourceDeviceId !== hostId) throw new Error('只能经原微信源设备回复')
+            return current
+          }
+          const source = await check()
+          // The ordinary plugin write gate still runs; a read route is never turned into a write grant.
+          const watchdog = setInterval(() => void check().catch(() => stop.abort()), 2000).unref()
+          try {
+            const reply = await companies.pluginReply(companyId, { id: deliveryId, text,
+              channel: { device: hostId, account: source.accountId, chat: source.chatId, plugin: 'wechat' } }, signal)
+            return { deliveryId, state: reply?.status === 'verified' ? 'verified' : 'unknown' }
+          } finally { clearInterval(watchdog); stop.abort() }
+        },
+      }),
+      companyMigration: residentApprovals.migration,
+      companyWriter: async ({ companyId, needKey }, context) => {
+        if (context.pluginId !== 'company' || !/^[0-9a-f-]{36}$/.test(companyId)) throw new Error('公司编号无效')
+        const current = () => context.accountScope === residents.scope() && !!runtime?.hostStatus().online && !control.paused && !stopping
+        const { migration, source, target } = await residentRemote(`/api/v1/companies/${companyId}/plugin-migration`, undefined, context.signal, current, 'GET')
+        if (!target) throw new Error('这台电脑不是批准的目标宿主')
+        if (needKey !== true) return migration && { ...migration, envelope: undefined }
+        if (migration?.stage !== 'active' || !current()) throw new Error('不能读取旧公司钥匙')
+        if (!source) {
+          const key = await pluginMigration.key(companyId, migration, migrationSession(context.signal))
+          try { if (!current()) throw new Error('公司写入会话已结束'); return { ...migration, envelope: undefined, key: key.toString('base64url') } }
+          finally { key.fill(0) }
+        }
+        const old = await companies.here.home(companyId)
+        const secret = await old.keyForFrozenPlugin({ migrationId: migration.id, epoch: migration.epoch, digest: migration.digest })
+        if (!current() || context.signal.aborted) throw new Error('公司写入会话已结束')
+        return { ...migration, key: secret }
+      },
+      about: async (_params, { pluginId }) => {
+        const connected = !!runtime?.hostStatus().online
+        const principal = pluginId === 'company' && connected ? await serviceSharing.change('/api/v1/services/principal', 'GET') : undefined
+        return { version: VERSION, platform: platform(), service: SERVICE, device: settings.name, deviceId: hostId, ...principal,
+          online: connected, paused: control.paused }
+      },
+      servicePublish: ({ key, name }, context) => {
+        if (!services || !runtime?.hostStatus().online || control.paused || context.pluginId !== 'company') throw new Error('只有已连接的公司常驻插件能注册公司服务')
+        return services.publishResident({ pluginId: context.pluginId, slot: key, name, scope: context.accountScope }, context.signal)
+      },
     } })
   plugins = pluginBridge({
+    centralOwner: true,
     session: request => residents.session(request, theirs => asPerson('plugins', theirs, localPlugins)),
     residents: { has: residents.has, any: residents.any, enabled: () => !!runtime?.hostStatus().online && !control.paused && !stopping },
     peers: async () => pluginPeers({server:remoteServer(),hostId,token:await runtime.hostAccessToken()}),
@@ -1946,6 +2153,12 @@ async function start() {
       try { control.check({deviceId:id}); return agentScopes.allows(id,'plugins') } catch { return false }
     },
     freshAllows: id => agentScopes.freshVerdict(id,'plugins'),
+    authorizeOwner: (action, params) => confirmStep({ kind: 'plugin.access', title: '修改本机插件授权', details: [
+      `电脑：${settings.name || defaultName()}`, `插件：${String(params.pluginId ?? params.id ?? '本机插件').slice(0, 80)}`,
+      `操作：${({ bind: '开放账号和资源', route: '启用事件转发', settingsSet: '修改插件设置', enable: '启用插件', configure: '导入插件配置', trust: '信任发布者', target: '添加事件接收方', install: '安装插件', installCatalog: '安装目录插件', rollback: '回退插件版本' })[action] ?? '变更权限'}`,
+      ...(Array.isArray(params.resources) ? [`资源数：${params.resources.length}`] : []),
+      ...(action === 'route' ? [`事件：${String(params.name ?? '').slice(0, 100)}；接收：${String(params.targetId ?? '').slice(0, 120)}`] : []),
+    ] }),
     onToolsChanged: () => announceTools('plugins'),
     onSubscriptionsEnded: items => {
       for (const { peer, connectionId, connector, uri } of items) {
@@ -1961,7 +2174,7 @@ async function start() {
       try {
         const answer = await confirmStep({ kind, signal, title: asks(who, `想用「${ask.title}」${ask.once ? '替你发送和修改东西' : '做一件要你点头的事'}`),
           technical: `工具：${ask.tool}`, details: [`这次要做的：${ask.description || ask.tool}`, `在哪台电脑：${settings.name || defaultName()}`,
-            ask.once ? '只问这一次：同意以后，它再用这个插件发送或修改不会再问你。想收回，在这台电脑的 设置 → 插件中心。' : '这种事每次都会问你，同意只管这一次。'],
+            ask.once ? '只问这一次：同意以后，它再用这个插件发送或修改不会再问你。想收回，在 Remote 的权限中心 → 插件授权。' : '这种事每次都会问你，同意只管这一次。'],
           ...(ask.content ? { content: ask.content } : {}) })
         record('allowed', { action: answer.by })
         return answer
@@ -1969,6 +2182,10 @@ async function start() {
     },
   })
   control.plugins = request => plugins.owner(request)
+  const syncPluginAccess = createPluginAccessSync({ connection: () => runtime?.hostStatus().online && !stopping ? runtime : undefined,
+    call: (method, path, body, host) => serviceSharing.change(path, method, body, () => runtime === host && !!host.hostStatus().online),
+    status: () => plugins.owner({ action: 'status' }), apply: plugins.applyAccess, log: line => console.warn(line) })
+  setInterval(() => void syncPluginAccess(), 15_000).unref()
   const pluginsPage = createPluginsPage({
     invoke: (action, params) => plugins.owner({ action, params }),
     scope: () => {
@@ -2031,7 +2248,10 @@ async function start() {
     }
   }
   // The service workbench (services.js): web services of this computer, opened from anywhere signed in to linxiq.
-  services = createServices({ onCall: (name, claims) => serviceCalls.count(name, claims), onTurn: (turned, told) => companies.events.turned(turned, told), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
+  services = createServices({ resident: {
+    available: (id, scope) => scope === residents.scope() && residents.running(id) && !!runtime?.hostStatus().online && !control.paused && !stopping,
+    request: residentApprovals.request,
+  }, onCall: (name, claims) => serviceCalls.count(name, claims), onTurn: (turned, told) => companies.events.turned(turned, told), home, server: () => runtime ? remoteServer() : undefined, account: () => settings.account ?? runtime?.hostStatus().account,
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote，请稍后再试')), log: line => console.log(line),
     // The tunnel's protocol, this computer's choice (HTTP/2 unless the person picks QUIC or auto).
     protocol: () => settings.services?.protocol ?? 'http2',
@@ -2042,10 +2262,50 @@ async function start() {
     notReady: () => !settings.server ? '这台电脑还没有登录灵栖账号（linxiq login；Agent 可以直接用 link_services，device 填 "here"）'
       : runtime?.hostStatus().accountRequired ? '这台电脑在灵栖的登录已失效（可能在账号的设备里被删掉了），请重新登录'
       : '灵栖还在连接服务器，请过几秒再试' })
+  let diskDevice, diskScope
+  async function companyDiskHere(args, caller, callerSignal) {
+    const stop = callerSignal instanceof AbortSignal ? callerSignal : new AbortController().signal
+    const session = migrationSession(stop), { company, service, run, task, transfer, path, workspaceFile } = args
+    const host = runtime
+    const workspace = () => { const folders = settings.companyDisk?.pluginFolders; return folders && Object.hasOwn(folders, company) ? folders[company] : undefined }
+    const root = workspace()
+    const allowed = () => session.current() && settings.connectors?.computer?.files === true && agentScopes.allows(caller.deviceId, 'files') &&
+      (transfer !== 'put' || workspace() === root)
+    if (!allowed() || !host || !/^[0-9a-f-]{36}$/.test(company) || !/^[0-9a-f-]{36}$/.test(service) || !/^LX-[0-9]{1,14}$/.test(task) ||
+        !/^r[0-9a-f]+\.[A-Za-z0-9_-]{27}$/.test(run) || !['get','put'].includes(transfer)) throw new Error('这台电脑未授权本次公司盘传输')
+    if (transfer === 'put' && typeof root !== 'string') throw new Error('机主还没有为这家公司指定上传工作区')
+    const [publisher, principal] = await Promise.all([
+      residentRemote('/api/v1/services/resident-publisher', { company, service }, stop, allowed),
+      residentRemote('/api/v1/services/principal', undefined, stop, allowed, 'GET'),
+    ])
+    if (!allowed() || publisher.userId !== principal.userId) throw new Error('公司盘账号已改变')
+    if (diskScope !== session.scope) {
+      const dir = join(home, 'company-plugin-disk', session.scope)
+      await privateFolder(dir, { service: SERVICE })
+      if (!allowed()) throw new Error('公司盘账号已改变')
+      diskDevice = createCompanyDiskDevice({ spool: dir, home, crypto: remoteCrypto,
+        identity: () => ({ ...host.currentIdentity(), device: principal.deviceId }) })
+      diskScope = session.scope
+    }
+    const binding = { companyId: company, serviceId: service, taskId: task, runId: run.split('.')[0], actor: { kind: 'agent', user: principal.userId, device: principal.deviceId,
+      identity: caller.deviceId }, publisher: publisher.publisher, current: allowed }
+    let source
+    try {
+      if (transfer === 'put') source = await openApprovedCompanyFile(root, workspaceFile, homedir())
+      return await diskDevice.transfer({ binding, operation: transfer, path, source, signal: stop,
+        async call(command, signal) {
+          if (!allowed() || signal.aborted) throw new Error('公司盘会话已结束')
+          const result = await serviceAccess.call({ target: publisher.url, method: 'POST', path: '/api', actor: caller.deviceId, body: { ...command, run }, signal })
+          if (!allowed() || signal.aborted || result.status !== 200) throw Object.assign(new Error('公司盘操作未获批准或当前不可用'), { code: 'COMPANY_DISK_UNAVAILABLE' })
+          return JSON.parse(result.body).result
+        },
+      })
+    } finally { await source?.close() }
+  }
   // link_services: an Agent here keeps this computer's services going (services-tool.js); an organization's or an
   // assistance's connection never gets it (connectors.js refuses own tools to a grant).
   connectors.connectors.get('computer').tools.set('services', { name: 'services', description: SERVICES_TOOL.description,
-    inputSchema: SERVICES_TOOL.inputSchema, own: createServicesTool({ services: () => (runtime ? services : undefined), access: () => (runtime ? serviceAccess : undefined),
+    inputSchema: SERVICES_TOOL.inputSchema, own: createServicesTool({ services: () => (runtime ? services : undefined), access: () => (runtime ? serviceAccess : undefined), companyDisk: companyDiskHere,
       // A stdio MCP service runs a command here: only with remote commands on (the switch link_command needs).
       commands: () => settings.connectors?.computer?.exec === true }) })
   // Calling the account's services from here without a browser (service-access.js): tokens, local entries, one call.
@@ -2100,9 +2360,9 @@ async function start() {
     log: line => console.log(line), onChange: () => assistChanged() })
   control.assist = assistHost
   control.guest = () => Boolean(guest && !settings.server)
-  const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB,
+  const desktopWindow = createDesktopWindow({ home, viewer, control, service: SERVICE, lab: LAB, openAccessCenter,
     pages: { account: () => accountPage, browsers: () => browsersPage, proxies: () => proxiesPage, agents: () => agentsPage, plugins: () => pluginsPage, conventions: () => conventionsPage, flows: () => flowsPage, vault: () => vaultPage, ssh: () => sshPage, add: () => addPage, services: () => servicesPage, workbench: () => servicesPage, clients: () => accountManage.clients,
-      organizations: () => accountManage.organizations, invites: () => accountManage.invites, permissions: () => accountManage.permissions,
+      organizations: () => accountManage.organizations, invites: () => accountManage.invites,
       assist: () => assistHost.page }, log: line => console.warn(line) })
   // The account's AI companies (company/): those that live on this computer, their window, notes and the person's signature.
   // What speaks for the person comes from that window and those notes alone: the control pipe only opens it.
@@ -2213,28 +2473,29 @@ async function start() {
     } catch (error) { console.warn(`The controller role is not ready (${error?.code ?? error?.message}); other computers cannot be opened from here.`) }
   }
   let accountBusy = false, stopping = false
-  let continuity, continuityPending
+  let continuity, continuityPending, replacing = false
   control.deviceContinuity = () => continuity
-  async function syncDeviceContinuity(options = {}) {
-    if (LAB || !runtime || !settings.server) throw new Error('本机尚未登录支持设备身份的 Remote 服务')
+  async function syncDeviceContinuity({ replace } = {}) {
+    const current = runtime, server = settings.server, signal = desktopLifetime.signal
+    if (LAB || !current || !server) throw new Error('本机尚未登录支持设备身份的 Remote 服务')
+    const sameAccount = () => {
+      if (current !== runtime || server !== settings.server || signal.aborted) throw new Error('账号连接已变化，请重试')
+    }
     if (continuityPending) {
-      if (!options.replace) return continuityPending
+      if (!replace) return continuityPending
       await continuityPending.catch(() => {})
     }
-    const server = settings.server, signal = desktopLifetime.signal
-    const store = identities(settings)
-    const api = new HostServerApi(server, new ServerCredentialStore(store.directory))
-    const pending = (async () => {
-      try {
-        const { accessToken } = await api.authenticate(await store.loadOrCreate(settings.name))
-        signal.throwIfAborted()
-        // A vault account proves the password with its verifier (vault-crypto passwordProof).
-        const proof = options.replace && options.password ? await passwordProof(server, settings.account, options.password) : {}
-        const binding = await bindDeviceContinuity({ home, server, accessToken, signal, ...options, ...proof })
-        if (!signal.aborted) continuity = { state: 'bound', ...binding }
-        return binding
-      } finally { api.close() }
-    })()
+    sameAccount()
+    const pending = bindDeviceContinuity({ home, server, signal, replace, token: async () => {
+      sameAccount()
+      const accessToken = await current.hostAccessToken()
+      sameAccount()
+      return accessToken
+    } }).then(binding => {
+      sameAccount()
+      continuity = { state: 'bound', ...binding }
+      return binding
+    })
     continuityPending = pending
     try { return await pending } finally { if (continuityPending === pending) continuityPending = undefined }
   }
@@ -2819,7 +3080,7 @@ async function start() {
               } catch (error) { secretUses.record({ ...use, ok: false, refused: error.code ?? error.message }); throw error }
             }
             if (action === 'run') {
-              if (settings.connectors?.computer?.exec !== true) throw new RpcError('COMMANDS_OFF', `${settings.name} 没有打开「执行命令」；本人可以在那台电脑上打开：${whereToTurnOn('exec')}`)
+              if (settings.connectors?.computer?.exec !== true) throw new RpcError('COMMANDS_OFF', `${settings.name} 没有打开「执行命令」；请本人按以下方式开启：${whereToTurnOn('exec')}`)
               const pairs = Object.entries(params?.env ?? {})
               if (!pairs.length || pairs.length > 8 || pairs.some(([name]) => !/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name))) throw new RpcError('INVALID_ARGUMENT', 'env maps 1–8 variable names to secrets: { "OPENAI_API_KEY": "openai" }')
               const found = await Promise.all(pairs.map(([, name]) => vaultSecrets.find(name)))
@@ -2934,7 +3195,7 @@ async function start() {
           if (grant && !foreignMethodAllowed('link.agents', grant, params)) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
           ownerAllows(peer)
           if (!agentRuntime) throw new RpcError('AGENTS_UNSUPPORTED', `${settings.name} 上的灵栖不能启动 Agent`)
-          if (settings.connectors?.computer?.exec !== true) throw new RpcError('PERMISSION_DENIED', `${settings.name} 没有打开「执行命令」，不能在那里启动 Agent；本人可以在那台电脑上打开：${whereToTurnOn('exec')}`)
+          if (settings.connectors?.computer?.exec !== true) throw new RpcError('PERMISSION_DENIED', `${settings.name} 没有打开「执行命令」，不能在那里启动 Agent；请本人按以下方式开启：${whereToTurnOn('exec')}`)
           const by = control.peerName(peer.deviceId)
           try {
             const result = grant
@@ -2971,7 +3232,7 @@ async function start() {
               if (kind.agent !== false) throw new RpcError('PERMISSION_DENIED', '终端只有本人能打开。Agent 请用 link_command 运行命令')
             }
             // An assistance and a share come with what they were granted (peer-grant.js); the person's own computers go by the switch.
-            if (grant?.kind !== 'assist' && settings.connectors?.computer?.exec !== true) throw new RpcError('TERMINAL_OFF', `${settings.name || defaultName()} 没有打开「允许终端」。可以在那台电脑上打开：${whereToTurnOn('exec')}`)
+            if (grant?.kind !== 'assist' && settings.connectors?.computer?.exec !== true) throw new RpcError('TERMINAL_OFF', `${settings.name || defaultName()} 没有打开「允许终端」。请本人按以下方式开启：${whereToTurnOn('exec')}`)
           }
           const to = { deviceId: peer.deviceId, connectionId: peer.connectionId, send: data => terminalSenders.get(peer.connectionId)?.(eventFrame('link.terminal', data)) }
           try { return await terminals[op](request, to) } catch (error) { throw new RpcError(error.code ?? 'TERMINAL_FAILED', error.message) }
@@ -3318,41 +3579,25 @@ async function start() {
     agentsPage.greet()
     await desktopWindow.show('agents')
   }
+  const hasAccount = () => Boolean(settings.server && !runtime?.hostStatus().accountRequired)
   control.account = {
-    login: ({ account, password: secret, server, name, remote }) => changeAccount(async () => {
-      if (settings.server && runtime && !runtime.hostStatus().accountRequired) throw new RpcError('ALREADY_SIGNED_IN', '当前已登录 Remote，请先退出再切换账号')
+    loginBrowser: ({ server, name, onCode, signal }) => changeAccount(async () => {
+      if (hasAccount()) throw new RpcError('ALREADY_SIGNED_IN', '当前已登录 Remote，请先退出再切换账号')
       await guestPending
+      signal.throwIfAborted()
       await finishLogout(settings)
-      const next = await authorize({ account, password: secret, server, name, previous: settings })
-      // The guest steps aside (its assistances end); the device code stays with this computer.
-      const wasGuest = guest?.server
-      if (runtime) await disconnectRemote()
-      guest = undefined
-      Object.assign(settings, next.settings)
-      await ensureController()
-      await connectRemote()
-      if (wasGuest) void retireGuestAgents(wasGuest)
-      if (remote === false) remoteOffAfterLogin()
-      void openVaultWith(secret)
-      return { ok: true, account: settings.account, server: settings.server, name: settings.name }
-    }),
-    loginBrowser: ({ server, name, remote, onCode, signal }) => changeAccount(async () => {
-      if (settings.server && runtime && !runtime.hostStatus().accountRequired) throw new RpcError('ALREADY_SIGNED_IN', '当前已登录 Remote，请先退出再切换账号')
-      await guestPending
-      const previous = { ...settings }
-      delete previous.server
-      const next = await loginHostInBrowser(previous, server, name, ({ code, verificationUrl }) => {
+      // A renewal keeps the current account settings until the browser authorization succeeds.
+      const approved = await loginHostInBrowser(server, name, ({ code, verificationUrl }) => {
         onCode(code)
         openInBrowser(verificationUrl)
-      }, signal)
+      }, signal).catch(error => { signal.throwIfAborted(); throw error })
       const wasGuest = guest?.server
       if (runtime) await disconnectRemote()
       guest = undefined
-      Object.assign(settings, next)
+      Object.assign(settings, saveBrowserLogin(settings, approved))
       await ensureController()
       await connectRemote()
       if (wasGuest) void retireGuestAgents(wasGuest)
-      if (remote === false) remoteOffAfterLogin()
       return { account: settings.account, server: settings.server, name: settings.name }
     }),
     logout: () => changeAccount(async () => {
@@ -3371,9 +3616,8 @@ async function start() {
   accountPage = createAccountPage({
     fixedServer: labServer,
     settings: () => settings, defaults: () => ({ server: defaultServer(settings), name: defaultName() }),
-    login: credentials => control.account.login(credentials), loginBrowser: request => control.account.loginBrowser(request),
-    logout: () => control.account.logout(),
-    signedIn: () => Boolean(settings.server && !runtime?.hostStatus().accountRequired), account: () => runtime?.hostStatus().account, log: line => console.log(line),
+    loginBrowser: request => control.account.loginBrowser(request), logout: () => control.account.logout(),
+    signedIn: hasAccount, account: () => runtime?.hostStatus().account,
     signed: () => void firstSignIn().catch(error => console.log(`agents: ${error.message}`)),
   })
   process.once('SIGINT', stop); process.once('SIGTERM', stop)
@@ -3468,22 +3712,21 @@ async function start() {
       desktopRecents.record((await viewer.peers({ background: true }).catch(() => [])).find(peer => peer.deviceId === opened.deviceId)?.physicalDeviceId ?? opened.deviceId, false)
       return opened
     },
-    replaceDevice: ({ deviceId, password: secret } = {}) => changeAccount(async () => {
-      if (typeof deviceId !== 'string' || !deviceId || deviceId.length > 256 || (secret !== undefined && (typeof secret !== 'string' || !secret || secret.length > 1024))) {
-        throw new Error('请选择要替换的离线设备')
-      }
-      // Taking over an offline computer's place in the account is confirmed with the account's password.
-      if (!secret) throw new Error('替换设备要确认账号密码')
-      try { return await syncDeviceContinuity({ replace: deviceId, password: secret }) }
+    replaceDevice: async ({ deviceId } = {}) => {
+      if (typeof deviceId !== 'string' || !deviceId || deviceId.length > 256) throw new Error('请选择要替换的离线设备')
+      if (accountBusy || stopping || replacing) throw new RpcError('ACCOUNT_BUSY', '正在处理账号操作，请稍后重试')
+      // Waiting for the device's email approval must not hold the lock for signing out.
+      replacing = true
+      try { return await syncDeviceContinuity({ replace: deviceId }) }
       catch (error) {
-        throw new Error({
+        throw new RpcError(error.code ?? 'DEVICE_CONTINUITY_FAILED', {
           DEVICE_STILL_ONLINE: '目标设备仍在线，离线后才可替换',
           DEVICE_NOT_FOUND: '找不到同账号下的目标设备',
-          AUTH_INVALID: '当前账号密码不正确',
           REQUEST_CONFLICT: '设备身份冲突，无法替换这条记录',
+          ACCESS_CHANGED: '设备登记已变化，请刷新后重新发起',
         }[error.code] ?? error.message ?? '暂时无法完成设备替换')
-      }
-    }),
+      } finally { replacing = false }
+    },
     view: async ({ deviceId, control, focusOnly }) => {
       // Without a screen the terminal is what opens (the tray's 最近的电脑).
       if (!focusOnly && (await viewer.peers({ background: true }).catch(() => [])).find(peer => peer.deviceId === deviceId)?.desktop === false) return control.desktop.terminal({ deviceId })
@@ -4252,9 +4495,12 @@ else if (command === 'join') await joinAccount()
 else if (command === 'replace-device') {
   const [deviceId] = positional
   if (!deviceId) fail('请提供要替换的离线注册 ID')
-  const result = await requestControl('replaceDevice', { deviceId, password: await password() }, home, 180_000)
-  if (!result) fail('请先启动本机的 Linxiq')
-  console.log('已将本机绑定到设备 ' + result.physicalDeviceId)
+  try {
+    console.log('正在申请替换设备。收到账号确认邮件后，请按邮件提示批准。')
+    const result = await requestControl('replaceDevice', { deviceId }, home, 11 * 60_000)
+    if (!result) fail('没有收到接替结果。请确认本机灵栖正在运行，并到网页核对设备状态。')
+    console.log('已将本机绑定到设备 ' + result.physicalDeviceId)
+  } catch (error) { console.error(`未完成设备替换：${error.message}`); process.exitCode = 1 }
 }
 else if (command === 'start') await start()
 else if (command === 'plugin') {

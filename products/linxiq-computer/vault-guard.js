@@ -13,8 +13,8 @@
  *   - which vault: it asks the Server which device the token is (GET /api/v1/me) and keeps one vault per Server and
  *     device, so a token of another device or account opens another vault, never this computer's;
  *   - a key: one handed to it (adopt) is taken only when it opens the vault's items;
- *   - the person: what takes the key or the secrets away (export, a passkey, closing, handing over) checks the account
- *     password, or a passkey, against the vault key it holds (vault.js confirmPerson).
+ *   - the person: exporting, closing, or handing over the vault requires both a local password check against the
+ *     vault key it holds and a Remote mailbox decision.
  *
  *   socket   newline JSON: → { id, method, params }  ← { id, result } | { id, error: { code, message } }
  *            ← { call, method: 'auth' | 'open', params }  → { reply, result } | { reply, error }
@@ -51,9 +51,10 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
   const context = new AsyncLocalStorage()
 
   /** The vault of one Server and device: kept in the guard's own folder (root only). */
-  function engine(origin, deviceId, account, name) {
+  function engine(origin, deviceId, ownerId, account, name) {
     const key = createHash('sha256').update(JSON.stringify([origin, deviceId])).digest('hex').slice(0, 24)
-    let found = engines.get(key)
+    const scope = JSON.stringify([origin, deviceId, ownerId, account])
+    let found = engines.get(scope)
     if (!found) {
       const home = join(state, 'vaults', key)
       const api = async (method, path, body) => {
@@ -68,10 +69,10 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
         if (!response.ok) throw fail(data?.error?.code ?? `HTTP ${response.status}`, data?.error?.code ?? (response.status === 404 ? 'METHOD_NOT_FOUND' : `HTTP_${response.status}`))
         return data
       }
-      const vault = new AccountVault({ file: vaultFile(home, origin, account), account: () => account, name: () => context.getStore()?.name ?? name, api,
+      const vault = new AccountVault({ file: vaultFile(home, origin, account), account: () => account, server: () => origin, name: () => context.getStore()?.name ?? name, api,
         keeper: localKeeper({ home, platform: 'linux' }), log })
       found = { vault, secrets: new VaultSecrets({ vault: () => vault, device: () => context.getStore()?.name ?? name }), account, origin, deviceId }
-      engines.set(key, found)
+      engines.set(scope, found)
     }
     return found
   }
@@ -79,6 +80,7 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
   /** The methods a session may call, on its own vault. */
   const methods = {
     status: ({ vault }) => vault.status(),
+    directory: ({ vault }) => vault.api('GET', '/api/v1/device/vault/directory'),
     read: ({ vault }, { id }) => { if (withheld(id)) throw fail('The secrets stay in the guard', 'SECRET_WITHHELD'); return vault.read(id) },
     write: async ({ vault }, { id, baseVersion, value }) => {
       if (withheld(id)) throw fail('The secrets stay in the guard', 'SECRET_WITHHELD')
@@ -92,17 +94,15 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
     changePassword: ({ vault }, { current, next }) => vault.changePassword(current, next),
     rotate: ({ vault }, { password }) => vault.rotate(password),
     rotationPlan: ({ vault }) => vault.rotationPlan(),
-    addPasskey: (engine, { password }, session) => engine.vault.addPasskey(url => session.call('open', { url }), password),
-    removePasskey: ({ vault }, { id }) => vault.removePasskey(id),
-    unlockWithPasskey: ({ vault }, _params, session) => vault.unlockWithPasskey(url => session.call('open', { url })),
     askHandoff: ({ vault }) => vault.askHandoff(),
-    approveHandoff: ({ vault }, { id, password, passkey }, session) => vault.approveHandoff(id, passkey ? { openUrl: url => session.call('open', { url }) } : { password }),
+    approveHandoff: ({ vault }, { id, password }) => vault.approveHandoff(id, { password }),
     refuseHandoff: ({ vault }, { id }) => vault.refuseHandoff(id),
     close: ({ vault }, { password }) => vault.close(password),
     forgetClosed: ({ vault }) => vault.forgetClosed(),
     forget: ({ vault }) => vault.forget(),
     /** A key linxiq kept before the guard came (moved here once): only one that opens the vault's items. */
     adopt: async ({ vault }, { key, keyVersion }) => {
+      await vault.ready()
       if (vault.isOpen()) return { adopted: false }
       const bytes = fromB64u(String(key ?? ''))
       const server = await vault.api('GET', '/api/v1/device/vault')
@@ -144,7 +144,7 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
     },
     /** The KeePass file, made here (the account password says it is the person), handed back sealed by its own password. */
     export: async ({ vault, secrets, account }, { password, accountPassword, notebook = [], flows = [] }) => {
-      await vault.confirmPerson({ password: accountPassword })
+      await vault.confirmExport(accountPassword)
       const all = Object.values((await secrets.doc()).secrets)
       const bytes = await exportKeePass({ password, account, secrets: all, notebook, flows })
       const back = await readKeePass(bytes, password)
@@ -156,7 +156,7 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
   const open = new Set()
   const server = createServer(connection => {
     open.add(connection); connection.on('close', () => open.delete(connection))
-    let session, buffered = '', calls = 0
+    let session, opening = false, buffered = '', calls = 0
     const waiting = new Map()
     const send = value => { try { connection.write(`${JSON.stringify(value)}\n`) } catch { /* gone */ } }
     const call = (method, params) => new Promise((resolve, reject) => {
@@ -176,31 +176,37 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
       const { id, method, params = {} } = message
       try {
         if (method === 'hello') {
+          if (opening || session) throw fail('A vault guard connection is already bound', 'INVALID_MESSAGE')
+          opening = true
           const origin = new URL(String(params.origin)).origin, account = String(params.account ?? '').trim().toLowerCase()
           if (!account) throw fail('No account', 'INVALID_ARGUMENT')
           const probe = { call, name: String(params.name ?? 'linxiq').slice(0, 128) }
-          // Which device the token is: the Server says, over its own TLS.
-          const me = await context.run(probe, async () => {
-            const auth = await call('auth', { method: 'GET', url: new URL('/api/v1/me', origin).href })
-            const response = await request(new URL('/api/v1/me', origin), { signal: AbortSignal.timeout(30_000), headers: { authorization: String(auth?.authorization ?? ''), ...(auth?.dpop ? { dpop: String(auth.dpop) } : {}) } })
-            if (!response.ok) throw fail(`The Server did not say which device this is (HTTP ${response.status})`, 'UNAVAILABLE')
-            return response.json()
-          })
-          const deviceId = String(me?.deviceId ?? '')
-          if (!deviceId) throw fail('The Server did not say which device this is', 'UNAVAILABLE')
-          // One account per Server and device, as it was the first time.
-          const pins_ = pinned(), pinKey = `${origin} ${deviceId}`
-          if (pins_[pinKey] && pins_[pinKey] !== account) throw fail('This device belongs to another account here', 'GUARD_ACCOUNT_MISMATCH')
-          if (!pins_[pinKey]) writeFileAtomic(pins, JSON.stringify({ ...pins_, [pinKey]: account }) + '\n', 0o600)
-          session = { ...probe, engine: engine(origin, deviceId, account, probe.name) }
-          const { vault } = session.engine
+          // The authenticated vault endpoint, not the claimed email, identifies this socket's owner and endpoint.
+          const url = new URL('/api/v1/device/vault?vaultProtocol=2', origin)
+          const auth = await call('auth', { method: 'GET', url: url.href })
+          const response = await request(url, { signal: AbortSignal.timeout(30_000), headers: { authorization: String(auth?.authorization ?? ''), ...(auth?.dpop ? { dpop: String(auth.dpop) } : {}) } })
+          if (!response.ok) throw fail('The Server did not identify this vault', 'VAULT_BINDING_UNAVAILABLE')
+          const me = await response.json()
+          const deviceId = String(me?.deviceId ?? ''), ownerId = String(me?.ownerId ?? '')
+          if (!deviceId || !ownerId || me.account !== account) throw fail('This device belongs to another account here', 'GUARD_ACCOUNT_MISMATCH')
+          const pins_ = pinned(), pinKey = `${origin} ${deviceId}`, prior = pins_[pinKey]
+          if (prior?.ownerId && prior.ownerId !== ownerId) throw fail('This device belongs to another account here', 'GUARD_ACCOUNT_MISMATCH')
+          const selected = { ...probe, engine: engine(origin, deviceId, ownerId, account, probe.name) }
+          const { vault } = selected.engine
+          await context.run(selected, () => vault.ready())
+          if (vault.identity?.ownerId !== ownerId || vault.identity?.deviceId !== deviceId) throw fail('The vault changed during connection', 'GUARD_ACCOUNT_MISMATCH')
+          if (prior?.ownerId !== ownerId) writeFileAtomic(pins, JSON.stringify({ ...pins_, [pinKey]: { ownerId } }) + '\n', 0o600)
+          session = selected
           return send({ id, result: { device: deviceId, open: vault.isOpen(), expected: vault.expected(), version } })
         }
         if (!session) throw fail('Say hello first', 'INVALID_MESSAGE')
         const run = Object.hasOwn(methods, method) ? methods[method] : undefined
         if (!run) throw fail(`No method ${method}`, 'METHOD_NOT_FOUND')
-        const result = await context.run(session, () => run(session.engine, params, session))
         const { vault } = session.engine
+        const result = await context.run(session, async () => {
+          await vault.api('GET', '/api/v1/device/vault')
+          return run(session.engine, params, session)
+        })
         send({ id, result: result === undefined ? null : result, open: vault.isOpen(), expected: vault.expected() })
       } catch (error) { send({ id, error: { code: error.code ?? 'FAILED', message: String(error.message ?? error).slice(0, 500) } }) }
     }

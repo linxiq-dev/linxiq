@@ -34,13 +34,14 @@ import { createOutbox, UNREACHED } from './outbox.js'
 import { createCompanyNotes, createReminders, HERE_MS } from './reminders.js'
 import { giveSecret } from './secrets.js'
 import { companyError, inTime } from './service.js'
-import { createSigner, verifyApproval } from './sign.js'
+import { createSigner, verifyApproval, verifyCompanyReceipt } from './sign.js'
 import { createWebOrigin } from './web-origin.js'
 import { createWebPeers } from './web-peers.js'
 import { createWhere } from './where.js'
 import { createCompanyWindow } from './window.js'
-import { companyShares, confirmSharedPermission, guardShares, signSharedPermission } from './shares.js'
+import { companyShares, guardShares } from './shares.js'
 import { companyShareWindow } from '../account-window.js'
+import { awaitDeviceApproval } from '../access-receipt.js'
 
 /** Agents seen working as members on a real computer (agent-runtime/catalog.js names them all). */
 const TESTED = new Set(['codex'])
@@ -57,6 +58,42 @@ const WINDOW = new Set(['open', 'drop', 'home.backup', 'home.keepOn', 'home.conf
 /** Of those on copies kept here, what changes them. */
 const WRITES = new Set(['append', 'drop', 'forget'])
 const LOCAL = new Set([...HOLDER, ...WINDOW, ...OWN, 'list', 'events', 'folders'])
+
+const MINT_ENDED = ['CONFIRMATION_DENIED', 'CONFIRMATION_EXPIRED', 'CONFIRMATION_NOT_FOUND', 'CANCELLED']
+
+/** Use the same authenticated device for issuing and polling. If polling loses the network, keep the request, not a receipt. */
+export function companyEnrollment(request, log) {
+  const pending = new Map()
+  return {
+    async mint(given) {
+      const key = `${given.hiring}:${given.slot}`
+      let initial = pending.get(key)
+      if (!initial) {
+        try {
+          initial = await request('POST', '/api/v1/device/enrollment-tokens', { maxUses: given.maxUses, expiresAt: given.expiresAt, ...(given.hiring ? { application: given.hiring } : {}),
+            scopeTemplate: { ...(given.role ? { role: String(given.role).slice(0, 64) } : {}), scopes: { devices: given.devices ?? [], abilities: given.abilities ?? [] }, vaultPolicy: given.vault ?? 'none' } })
+        } catch (error) {
+          if (error.code === 'SERVER_AWAY' || error.status >= 500) throw companyError('CONFIRMATION_NOT_FOUND', '没有收到申请结果，请先核对权限中心')
+          throw error
+        }
+        if (initial?.approvalRequired !== true) throw companyError('CONFIRMATION_NOT_FOUND', '没有收到 Remote 的登记令牌邮件确认，未采用返回结果')
+        pending.set(key, initial)
+      }
+      try {
+        const made = await awaitDeviceApproval(initial, request)
+        if (typeof made?.id !== 'string' || typeof made.token !== 'string') throw companyError('CONFIRMATION_NOT_FOUND', 'Remote 的登记令牌批准结果不完整')
+        pending.delete(key)
+        return made
+      } catch (error) {
+        if (MINT_ENDED.includes(error.code)) pending.delete(key)
+        throw error
+      }
+    },
+    async revoke({ ids, devices }) {
+      for (const id of ids ?? []) await request('DELETE', `/api/v1/device/enrollment-tokens/${encodeURIComponent(id)}${devices ? '?devices=1' : ''}`).catch(error => log(`收回令牌 ${id} 没成功：${error.message}`))
+    },
+  }
+}
 
 /** The pages, beside the runtime as it is shipped; in a checkout, where the SDK keeps them. */
 export function pagesFile() {
@@ -85,6 +122,8 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   /** The folder of the companies, nobody's but linxiq's; made before the first thing is written into it. */
   const ready = () => prepared ??= Promise.resolve(prepare?.(root)).catch(error => { prepared = undefined; throw error })
   const folder = () => { const who = account(); return who && join(root, accountFolder(who.server, who.account)) }
+  const sendRequest = request
+  request = async (method, path, params, options) => awaitDeviceApproval(await sendRequest(method, path, params, options), sendRequest, { signal: options?.signal })
   const diskKeys = createDiskKeys({ home, keeper })
   const keys = createCompanyKeys({ folder, keeper, vault, vaultVersion: async () => (await request('GET', '/api/v1/device/vault')).keyVersion }), server = serverPort(request)
 
@@ -120,8 +159,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   // --- The companies here ----------------------------------------------------------------------------------------------------
 
   const shares = companyShares(request, log)
-  const releaseGuard = guardShares({ request, idle: async () => pages?.available() ? pages.idle() : undefined, owner: () => account()?.account?.split('@')[0] || '主人',
-    verifyIdentity: letters.verifyIdentity, confirmHere: (question, signal) => confirmSharedPermission(pages, question, signal), log })
+  const releaseGuard = guardShares({ request, idle: async () => pages?.available() ? pages.idle() : undefined, owner: () => account()?.account?.split('@')[0] || '主人', log })
   const here = createCompaniesHere({ folder, keys, request: shares.request, server, letters, knownKey: hostKnows, refusal, hostOf, log, program, pause, times,
     self: async () => { const { endpoint, privateKey } = host() ?? (() => { throw companyError('OFFLINE', '灵栖还在连接') })(); return { device: (await me()).identity, endpoint, privateKey } },
     peers: one => keeping.peers(one), signer: async () => ({ user: (await me()).user, ...await signing().signer() }), dropped: one => keeping.dropped(one), onState: id => { if (changed(id)) where.stale(); keeping.heard(id) },
@@ -154,16 +192,11 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
       computers: async () => (await computers()).filter(one => one.online).map(one => ({ id: one.id, ask: params => one.here ? me().then(caller => device(params, caller)) : rpc(one.id, params, ASK_MS) })) })
     // Whoever has just been hired may be on a computer that was there all the time: said again, it is theirs too.
     const memberTry = async given => { const answer = await employees.memberTry(given); if (answer.ok) presence({ device: given.reach.device, state: 'online', since: Date.now() }); return answer }
-    // A hiring the owner signed (core/sdk/company/hiring.js): its tokens from the Server, which mints them for the
-    // owner's own computer only; revoked when the authorization ends (devices: the Agents that came by them as well).
-    const tokens = {
-      mint: given => request('POST', '/api/v1/device/enrollment-tokens', { maxUses: given.maxUses, expiresAt: given.expiresAt, ...(given.hiring ? { application: given.hiring } : {}),
-        scopeTemplate: { ...(given.role ? { role: String(given.role).slice(0, 64) } : {}), scopes: { devices: given.devices ?? [], abilities: given.abilities ?? [] }, vaultPolicy: given.vault ?? 'none' } }),
-      async revoke({ ids, devices }) {
-        for (const id of ids ?? []) await request('DELETE', `/api/v1/device/enrollment-tokens/${encodeURIComponent(id)}${devices ? '?devices=1' : ''}`).catch(error => log(`收回令牌 ${id} 没成功：${error.message}`))
-      } }
+    // The company approved the hiring; the computer's account separately approves minting each enrollment token.
+    const tokens = companyEnrollment(sendRequest, log)
     const disk = createDiskHost({ company, home, keys: diskKeys, log })
-    return { disk, host: createHost({ employees: { ...employees, memberTry }, online, tokens, say: message => channels.say(company.id, message), notify: reminders.notify, unnotify: reminders.unnotify, verify: async given => verifyApproval(given, given.signers.some(one => one.id === given.approval?.signer && one.kind === 'passkey') ? await origin() : undefined) }),
+    return { disk, host: createHost({ employees: { ...employees, memberTry }, online, tokens, say: message => channels.say(company.id, message), notify: reminders.notify, unnotify: reminders.unnotify, verify: given => verifyApproval(given),
+      verifyReceipt: given => given.payload?.company === company.id ? verifyCompanyReceipt(request, given) : undefined }),
       online: online.online, run: online.run, seen: online.seen, allowTakeOver: online.allowTakeOver, names: async () => Object.fromEntries((await all()).map(one => [one.id, one.name])),
       async begin() { await shared.refresh(); employees.start(); online.start(); disk.begin() },
       close() { shared.close(); return Promise.all([employees.close(), online.close(), disk.close()]) } }
@@ -206,8 +239,18 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     if (signerOf !== at) { signerOf = at; signer = createSigner({ file: join(at, 'signer.json'), seal: async bytes => { await keeper.prepare?.(at); return keeper.keep(bytes) }, unseal: kept => keeper.take(kept), label: name }) }
     return signer
   }
-  const sign = async (company, look) => signSharedPermission(
-    await signing().sign({ ...look, company }, (await where.request(company, { action: 'company.get' })).signers ?? []), host(), letters.signWithIdentity)
+  const sign = async (company, look) => {
+    // This local signature only admits a browser to the encrypted company connection, not to business decisions.
+    if (look.payload?.action === 'card.answer' && /^signer:[\w-]+@\d+$/.test(look.payload.subject)) {
+      return signing().sign({ ...look, company }, (await where.request(company, { action: 'company.get' })).signers ?? [])
+    }
+    const server = account()?.server
+    if (!server) throw companyError('SIGNED_OUT', '灵栖还没登录，无法打开公司网页')
+    const entry = new URL('/app/company', server)
+    entry.hash = `/c/${encodeURIComponent(company)}/inbox`
+    openUrl(entry.href)
+    throw companyError('USE_WEB_APPROVAL', '已打开公司网页版。请在网页上重新核对操作并发起邮件批准。')
+  }
   const companyNotes = notes && createCompanyNotes({ notes, request: where.request, sign, busy: () => window?.isOpen() === true, open: (company, to) => void show(`/c/${company}${to}`).catch(error => log(`窗口没打开：${error.message}`)), log })
 
   async function places() {
@@ -399,7 +442,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
 
   const importDisk = diskImport({ pages, home, here, me })
   return {
-    device, show, where, here, hosted, events,
+    device, show, where, here, hosted, events, pluginKeys: { list: id => keys.list(id), keep: (id, key) => keys.keep(id, key, { given: true }) }, pluginReply: channels.say,
     command: (params, means) => params.op === 'offerDisk' ? importDisk(params) : keeping.command(params, { ...means, account: account()?.account.split('@')[0].slice(0, 40) }),
     /** A page that has come for a company here (the SDK's companyPages). */
     page: channel => web.open(channel),

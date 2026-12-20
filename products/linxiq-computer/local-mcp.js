@@ -1539,7 +1539,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
     const offered = (known?.assistGrant ? catalog.devices.find(row => row.deviceId === target.deviceId && !row.browser) : known)?.describe?.connectors?.flatMap(connector => connector.tools ?? [])
     if (offered?.length && !offered.includes(toolName)) {
       const key = { command: 'exec', files: 'files' }[toolName]
-      const off = key ? ` (its owner has not switched ${toolName === 'command' ? 'commands' : 'files'} on there${known.assistGrant || target.browser ? '' : `; your user can, on that computer: ${whereToTurnOnAt(key, known.platform)}`})` : ''
+      const off = key ? ` (its owner has not switched ${toolName === 'command' ? 'commands' : 'files'} on there${known.assistGrant || target.browser ? '' : `; your user can: ${whereToTurnOnAt(key, known.platform)}`})` : ''
       return { content: [{ type: 'text', text: `${target.name ?? device} does not offer ${toolName}${off}. It offers: ${offered.join(', ')}.` }], isError: true }
     }
     const helping = toolName === 'computer' && rest.action === 'handoff'

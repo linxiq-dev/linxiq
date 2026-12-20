@@ -4,12 +4,13 @@
  * requests come over other ways, and its mouse does not reach these windows (own-ui.js). Agents that may do everything a
  * person can on this computer could read the key file where nothing seals it; those kept in their folder cannot.
  *
- * Also the other end: is an approval signed by one of the company's signers (the host's verify).
+ * The legacy signature stays for encrypted web entry; business approval is checked with Remote.
  */
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 import { canonical } from '../../../core/sdk/company/canonical.js'
+import { isApprovalReceipt } from '../../../core/sdk/company/approvals.js'
 import { companyError } from './service.js'
 
 const sha256 = text => createHash('sha256').update(text).digest()
@@ -46,6 +47,20 @@ export function createSigner({ file, seal, unseal, label }) {
       return { payload, signer: mine.id, sig: sign(null, Buffer.from(canonical(payload)), privateKey).toString('base64url') }
     },
   }
+}
+
+/** The authenticated device asks Remote; neither the caller nor local company roles can vouch for a receipt. */
+export async function verifyCompanyReceipt(request, { id, payload }, signal) {
+  if (!isApprovalReceipt(id) || !payload) return
+  let answer
+  try {
+    answer = await request('POST', '/api/v1/device/company-approval/verify', { id, payload }, { signal, timeoutMs: 8000 })
+  } catch (error) {
+    if ([400, 401, 403, 404, 409, 410].includes(error.status)) return
+    throw error
+  }
+  if (answer && typeof answer === 'object' && Object.keys(answer).length === 1 && Object.hasOwn(answer, 'user') &&
+      typeof answer.user === 'string' && answer.user) return { user: answer.user }
 }
 
 const PRESENT_AND_VERIFIED = 0x01 | 0x04

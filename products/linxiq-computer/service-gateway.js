@@ -126,7 +126,7 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
     if (service.handle) {
       const untrack = track(service.id, claims, () => res.destroy())
       res.on('close', untrack)
-      service.handle(req, res)
+      service.handle(req, res, claims)
       return
     }
     const send = target.protocol === 'https:' ? httpsRequest : httpRequest

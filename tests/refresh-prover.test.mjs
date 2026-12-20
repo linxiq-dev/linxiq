@@ -29,7 +29,7 @@ test('设备绑定时记下这台电脑给这个服务器用的密钥；凭据�
   const prove = createRefreshProver(home, { keyProvider })
   assert.equal(await prove({ serverUrl: 'https://linxiq.cn:20443', deviceId: 'd1', refreshToken: 'r'.repeat(43) }), undefined, 'nothing bound yet')
 
-  await bindDeviceContinuity({ home, server: 'https://linxiq.cn:20443/', accessToken: 'a', signal: AbortSignal.timeout(5000), request, keyProvider })
+  await bindDeviceContinuity({ home, server: 'https://linxiq.cn:20443/', token: async () => 'a', signal: AbortSignal.timeout(5000), request, keyProvider })
   const recorded = JSON.parse(await readFile(join(home, 'device-keys', 'refresh-keys.json'), 'utf8'))
   assert.deepEqual(Object.keys(recorded), ['https://linxiq.cn:20443'])
   assert.equal(recorded['https://linxiq.cn:20443'], names[0])
@@ -45,6 +45,57 @@ test('设备绑定时记下这台电脑给这个服务器用的密钥；凭据�
   // The key gone (its wrapped file deleted): no signature, rather than one of a new key the Server never bound.
   await rm(join(home, 'device-keys', names[0] + '.se'))
   assert.equal(await prove({ serverUrl: 'https://linxiq.cn:20443', deviceId: 'd1', refreshToken: 'r'.repeat(43) }), undefined)
+})
+
+test('离线设备接替使用本机签名和邮件批准；待确认、拒绝和过期不更新本机绑定', async t => {
+  const server = 'https://remote.example.test', target = '6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f'
+  const id = '7f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f', challenge = 'linxiq-device-v1.' + 'c'.repeat(43)
+  const physicalDeviceId = '11111111-2222-4333-8444-555555555555'
+  for (const status of ['allowed', 'denied', 'expired', 'cancelled', 'no-receipt']) await t.test(status, async t => {
+    const home = await mkdtemp(join(tmpdir(), 'linxiq-replace-'))
+    t.after(() => rm(home, { recursive: true, force: true }))
+    const key = fakeKey(), calls = [], current = Promise.withResolvers(), decision = Promise.withResolvers()
+    const recorded = join(home, 'device-keys', 'refresh-keys.json')
+    const request = async (url, init) => {
+      assert.equal(url.origin, server)
+      const body = init.body ? JSON.parse(init.body) : undefined
+      calls.push([init.method, url.pathname, body, init.headers.authorization])
+      const respond = (data, code = 200) => new Response(JSON.stringify(data), { status: code })
+      switch (url.pathname) {
+        case '/api/v1/device-continuity/scope': return respond({ scope: 'a'.repeat(64) })
+        case '/api/v1/device-continuity/challenge': return respond({ challenge })
+        case '/api/v1/device-continuity/confirm': return status === 'no-receipt' ? respond({ physicalDeviceId })
+          : respond({ approvalRequired: true, id, expiresAt: Date.now() + 600_000 }, 202)
+        case `/api/v1/device/confirmations/${id}`:
+          assert.equal(url.searchParams.get('wait'), '20000')
+          current.resolve()
+          return respond(await decision.promise)
+        default: assert.fail(`意外请求：${url.pathname}`)
+      }
+    }
+    const result = bindDeviceContinuity({ home, server, token: async () => 'fixture-host-token', replace: target, request,
+      keyProvider: async () => ({ protection: 'software', publicKey: key.raw, sign: key.sign }) })
+    if (status === 'no-receipt') {
+      await assert.rejects(result, /未要求邮件确认/)
+      assert.equal(calls.length, 3)
+    } else {
+      await Promise.race([current.promise, result.then(() => assert.fail('未等到批准便返回'))])
+      await assert.rejects(readFile(recorded), { code: 'ENOENT' })
+      decision.resolve({ status, ...(status === 'allowed' ? { result: { physicalDeviceId } } : {}) })
+      if (status === 'allowed') {
+        assert.deepEqual(await result, { physicalDeviceId, protection: 'software' })
+        assert.ok(JSON.parse(await readFile(recorded, 'utf8'))[server])
+      } else await assert.rejects(result, { code: status === 'denied' ? 'CONFIRMATION_DENIED' : 'CONFIRMATION_EXPIRED' })
+    }
+    if (status !== 'allowed') await assert.rejects(readFile(recorded), { code: 'ENOENT' })
+    assert.ok(calls.every(call => call[3] === 'Bearer fixture-host-token'))
+    assert.deepEqual(calls[1].slice(0, 3), ['POST', '/api/v1/device-continuity/challenge', { publicKey: key.raw, replace: target }])
+    assert.equal(calls[2][1], '/api/v1/device-continuity/confirm')
+    const proof = calls[2][2]
+    assert.deepEqual(Object.keys(proof).sort(), ['challenge', 'signature'])
+    assert.equal(proof.challenge, challenge)
+    assert.ok(verify('sha256', Buffer.from(challenge), { key: key.publicKey, dsaEncoding: 'ieee-p1363' }, Buffer.from(proof.signature, 'base64url')))
+  })
 })
 
 test('Windows：钥匙在 TPM 里、这里没有文件，也用它签刷新；TPM 一时签不了就不签（凭据还没绑定时服务器照收）', async t => {

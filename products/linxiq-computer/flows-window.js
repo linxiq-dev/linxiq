@@ -9,7 +9,7 @@
  */
 
 /**
- * @param {{ view: () => object, remove: (id: string) => object, revoke: (id: string, version: number, updatedAt: number, step: number) => void, forget: (host: string, note?: string) => object, approvals: () => string | undefined, log?: (line: string) => void }} options
+ * @param {{ view: () => object, remove: (id: string) => object, revoke: (id: string, version: number, updatedAt: number, step: number) => void, forget: (host: string, note?: string) => object, approvals: () => Promise<string>, log?: (line: string) => void }} options
  */
 export function createFlowsPage({ view, remove, revoke, restore, forget, approvals, log = () => {} }) {
   function open(send) {
@@ -19,7 +19,7 @@ export function createFlowsPage({ view, remove, revoke, restore, forget, approva
       try { data = { ...view() } } catch (problem) { log(`flows page: ${problem.message}`); error = problem.message }
       publish()
     }
-    function handle(m) {
+    async function handle(m) {
       notice = error = undefined
       try {
         if (m?.type === 'remove' && typeof m.id === 'string') { remove(m.id); notice = '已删除，会同步到账号里的其他电脑' }
@@ -31,8 +31,8 @@ export function createFlowsPage({ view, remove, revoke, restore, forget, approva
         }
         else if (m?.type === 'forget' && typeof m.host === 'string') { forget(m.host, typeof m.note === 'string' ? m.note : undefined); notice = '已删除' }
         else if (m?.type === 'approvals') {
-          const url = approvals()
-          if (url) notice = `已在浏览器里打开「权限」：${url}，在那里同意或拒绝`; else error = '还没登录灵栖服务器'
+          await approvals()
+          notice = '请在网页权限中心用同一账号登录，再同意或拒绝'
         }
       } catch (problem) { error = problem.message }
       refresh()

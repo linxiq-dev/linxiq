@@ -4,16 +4,14 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink } from 'node:fs/promise
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Script } from 'node:vm'
-import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { generateKeyPair, signWithIdentity, verifyIdentity } from '../core/sdk/remote-crypto/dist/index.js'
 import { paramsHash, sharedPermissionCard, sharedPermissionQuestion, sharedPermissionShown } from '../core/sdk/company/approvals.js'
 import { createCompany } from '../core/sdk/company/company.js'
-import { createSigner, verifyApproval } from '../products/linxiq-computer/company/sign.js'
-import { canonical } from '../core/sdk/company/canonical.js'
+import { verifyCompanyReceipt } from '../products/linxiq-computer/company/sign.js'
 import { createAgentRuntime } from '../products/linxiq-computer/agent-runtime/client.js'
 import { foreignMethodAllowed, peerGrant } from '../products/linxiq-computer/peer-grant.js'
-import { companyShares, confirmSharedPermission, guardShares, signSharedPermission } from '../products/linxiq-computer/company/shares.js'
+import { companyShares, guardShares } from '../products/linxiq-computer/company/shares.js'
 import { createKeeper } from '../products/linxiq-computer/agent-runtime/keeper.js'
 import { createEmployees } from '../products/linxiq-computer/company/employees.js'
 import { createAccountManage } from '../products/linxiq-computer/account-manage.js'
@@ -43,10 +41,10 @@ test('普通共享和协助没有公司操作权限，仅给公司用不允许�
   for (const action of ['agents', 'read', 'wait', 'close', 'depth']) assert.equal(foreignMethodAllowed('link.agents', grant, { action }), false)
 })
 
-function connection(t, acl, ask, { keys, runtime: runtimeOptions, ...options } = {}) {
+function connection(t, acl, ask, { verifyReceipt, runtime: runtimeOptions, ...options } = {}) {
   let current = view(acl), idle = 120_000, at = Date.parse('2026-12-21T09:00:00Z')
-  const release = guardShares({ request: async (method, path) => {
-    if (path === '/api/v1/device/company-approval-keys') return keys?.()
+  const release = guardShares({ request: async (method, path, body) => {
+    if (path === '/api/v1/device/company-approval/verify') { assert.equal(method, 'POST'); return verifyReceipt?.(body) }
     assert.deepEqual([method, path], ['GET', '/api/v1/organizations/org/devices'])
     return current
   }, now: () => at, idle: async () => ({ idle }), owner: () => '主人', platform: 'darwin', ...options })
@@ -132,22 +130,21 @@ test('启动逐项检查主控端、公司、Agent、真实路径、档位、时
   link.revoke(); await deny({}, /共享已失效/)
 })
 
-async function permissionBench(t, { local = false } = {}) {
+async function permissionBench(t) {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'shared-permission-')))
   const agent = 'fake', cwd = home, acl = { ...rules, folders: [cwd], agents: [agent], access: 'edit' }
   const keeper = createKeeper({ home, version: 'test', environment: async () => ({ FAKE_STORE: home }),
     agents: () => [{ id: agent, name: '测试程序', command: process.execPath, args: [fileURLToPath(new URL('./fake-acp-agent.mjs', import.meta.url))], modes: { edit: 'accept-edits' } }] })
   t.after(async () => { await keeper.close(); await rm(home, { recursive: true, force: true }) })
-  const owner = { ...generateKeyPair(), endpoint: 'owner-host' }, foreign = { ...generateKeyPair(), endpoint: 'company-host' }
-  const pair = generateKeyPairSync('ed25519'), signer = { user: 'user', id: 'signer', kind: 'device',
-    publicKey: pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64url') }
-  const devices = [{ endpoint: owner.endpoint, identityKey: owner.publicKey }], logs = [], windows = [], passkeys = []
-  const origin = 'https://example.com'
-  const pages = { available: () => true, open: async spec => { windows.push(spec) }, close() {} }
-  let beforeKeys
-  const link = connection(t, acl, (action, params, signal) => keeper.handle(action, params, signal), { verifyIdentity,
-    keys: () => { beforeKeys?.(); if (local) throw new Error('断线'); return { user: 'user', devices, passkeys, origin } },
-    confirmHere: (question, signal) => confirmSharedPermission(pages, question, signal),
+  const receipts = new Map(), logs = []
+  let beforeVerify
+  const verifyReceipt = ({ id, payload }) => {
+    beforeVerify?.()
+    const saved = receipts.get(id)
+    return saved && JSON.stringify(saved.payload) === JSON.stringify(payload) ? { user: saved.user } : undefined
+  }
+  const approve = (payload, user) => { const receipt = randomUUID(); receipts.set(receipt, { payload, user }); return { payload, receipt } }
+  const link = connection(t, acl, (action, params, signal) => keeper.handle(action, params, signal), { verifyReceipt,
     runtime: { trusting: () => true, allowed: { has: () => true }, confirm: () => assert.fail('共享权限不能用普通确认'), log: line => logs.push(line) },
     log: line => logs.push(line) })
   const ask = (patch = {}) => link.call({ ...start, agent, cwd, access: 'ask', task: 'permit', ...patch })
@@ -156,28 +153,24 @@ async function permissionBench(t, { local = false } = {}) {
     return info.asks.find(one => one.permission)
   })
   const request = (item, patch = {}) => ({ action: 'answer', session: item.permission.session, ask: item.id, work, answer: '允许', ...patch })
-  function proof(item, { change = {}, envelope = {}, device = owner, values, subject, expires = link.now() + 30_000 } = {}) {
+  function proof(item, { change = {}, envelope = {}, user = 'user', values, subject, expires = link.now() + 30_000 } = {}) {
     const { challenge, session, turn, run } = item.permission, card = sharedPermissionCard(challenge), title = '测试程序申请'
     const binding = { challenge, session, turn, run, company: 'co', device: 'desk', ask: item.id, question: sharedPermissionQuestion(item), answer: '允许', title, ...change }
-    const payload = { v: 1, company: binding.company, action: 'card.answer', subject: subject ?? `card:${card}@1`,
+    const payload = { v: 1, company: binding.company, ownerDevice: binding.device, action: 'card.answer', subject: subject ?? `card:${card}@1`,
       params: paramsHash({ card, version: 1, values: { answer: values ?? binding.answer } }), nonce: 'example-nonce-012345',
       expires, shown: createHash('sha256').update(sharedPermissionShown(binding)).digest('hex') }
-    const approval = { payload, signer: signer.id, sig: sign(null, Buffer.from(canonical(payload)), pair.privateKey).toString('base64url') }
-    return { approval: device ? signSharedPermission(approval, device, signWithIdentity) : approval, signer, title, ...envelope }
+    return { approval: approve(payload, user), title, ...envelope }
   }
   const finished = session => until('等测试程序结束', async () => {
     const { session: found } = await keeper.handle('wait', { session, waitMs: 0 })
     return found.state === 'idle' && found.last?.reply
   })
-  return { ...link, home, acl, owner, ask, pending, request, proof, finished, logs, windows, devices, foreign, passkeys, origin,
-    beforeKeys(given) { beforeKeys = given } }
+  return { ...link, home, acl, ask, pending, request, proof, finished, logs, receipts, approve, verifyReceipt,
+    beforeVerify(given) { beforeVerify = given } }
 }
 
-test('从共享程序提问到主人签卡再到程序放行，全程使用公司的实际签名和答复', posix, async t => {
-  const f = await permissionBench(t), logs = [], deliveries = []
-  const keys = who => createSigner({ file: join(f.home, who + '.json'), label: () => who,
-    seal: async bytes => bytes.toString('base64'), unseal: async text => Buffer.from(text, 'base64') })
-  const people = { boss: keys('boss'), user: keys('user') }
+test('从共享程序提问到机主邮件批准再到程序放行，两端独立核验回执', posix, async t => {
+  const f = await permissionBench(t), logs = [], deliveries = [], verifications = []
   let session
   const tell = (action, params) => core.handle({ actor: { kind: 'host' }, action, params })
   const holder = companyShares(async (_, path) => path.includes('/companies/') ? { organization: 'org', people: 1 } : view(f.acl)).open({ id: 'co', tell })
@@ -188,14 +181,15 @@ test('从共享程序提问到主人签卡再到程序放行，全程使用公�
       return tell('run.update', { run, ...update })
     } })
   const core = await createCompany({ file: join(f.home, 'company.db'), key: randomBytes(32), now: f.now, log: text => logs.push(text),
-    host: { verify: async given => verifyApproval(given, f.origin), runStart: order => employees.runStart({ ...order, prompt: 'permit' }),
+    host: { verifyReceipt: given => verifyCompanyReceipt(async (method, path, body) => {
+      assert.deepEqual([method, path], ['POST', '/api/v1/device/company-approval/verify']); verifications.push(body); return f.verifyReceipt(body)
+    }, given), runStart: order => employees.runStart({ ...order, prompt: 'permit' }),
       runAnswer: reply => { deliveries.push(reply); return employees.runAnswer(reply) }, memberTry: async () => ({ ok: true }) },
-    create: { id: 'co', name: '示例公司', owner: { name: '老板', user: 'boss' }, signer: await people.boss.signer() } })
+    create: { id: 'co', name: '示例公司', owner: { name: '老板', user: 'boss' }, signer: { kind: 'device', publicKey: 'old-connection-key', label: '旧网页连接设备' } } })
   const ask = (user, action, params = {}, approval) => core.handle({ actor: { kind: 'person', user }, action, params, approval })
   const signed = async (user, action, params) => {
     const preview = await ask(user, action, { ...params, preview: true })
-    const proof = await people[user].sign({ ...preview, company: 'co' }, (await ask(user, 'company.get')).signers)
-    return ask(user, action, params, signSharedPermission(proof, f.owner, signWithIdentity))
+    return ask(user, action, params, f.approve(preview.payload, user))
   }
   async function hire(name, reach) {
     const { member } = await ask('boss', 'member.propose', { name, role: '同事', description: '测试共享权限', reach })
@@ -205,7 +199,6 @@ test('从共享程序提问到主人签卡再到程序放行，全程使用公�
   }
   try {
     await hire('电脑主人', { by: 'person', user: 'user' })
-    await signed('boss', 'signer.add', { user: 'user', ...await people.user.signer() })
     const worker = await hire('程序甲', { by: 'computer', device: 'desk', agent: 'fake', cwd: f.home, access: 'edit' })
     await holder.refresh()
     await ask('user', 'task.create', { title: '检查', description: '需要电脑主人同意', to: worker })
@@ -217,14 +210,15 @@ test('从共享程序提问到主人签卡再到程序放行，全程使用公�
     assert.equal(delivered.proof.approval.payload.subject, 'card:' + card.id + '@1')
     assert.equal(await f.finished(session), 'Decision: yes')
     assert.equal(deliveries.length, 1)
-    assert.deepEqual(f.windows, [])
+    assert.equal(delivered.proof.approval.payload.ownerDevice, 'desk')
+    assert.deepEqual(verifications.at(-1), { id: delivered.proof.approval.receipt, payload: delivered.proof.approval.payload })
   } catch (error) {
     error.message += '\n' + logs.join('\n')
     throw error
   } finally { holder.close(); await employees.close(); await core.close() }
 })
 
-test('本账号主人签名放行或拒绝，链路断开后原签名重试，放行只交给程序一次', posix, async t => {
+test('本账号机主邮件批准允许或拒绝，链路断开后用原回执重试，放行只交给程序一次', posix, async t => {
   const f = await permissionBench(t)
   const { session } = await f.ask()
   const item = await f.pending(session.id), proof = f.proof(item)
@@ -243,17 +237,16 @@ test('本账号主人签名放行或拒绝，链路断开后原签名重试，�
   const refusal = f.proof(next, { change: { answer: '不允许' } })
   await f.call(f.request(next, { proof: refusal, answer: '不允许', decision: 'allow' }))
   assert.equal(await f.finished(session.id), 'Decision: no')
-  assert.deepEqual(f.windows, [])
 })
 
-test('共享电脑拒绝无签名、他人钥匙及签名中的卡片、电脑、会话、派活、轮次、提问和决定错配', posix, async t => {
+test('共享电脑拒绝无回执、他人邮件及回执中的卡片、电脑、会话、派活、轮次、提问和决定错配', posix, async t => {
   const f = await permissionBench(t)
   const { session } = await f.ask(), item = await f.pending(session.id)
   await assert.rejects(f.runtime.handle({ action: 'answer', session: session.id, ask: item.id, decision: 'allow', person: true, challenge: item.permission.challenge }), { code: 'PERSON_ONLY' })
   const bad = [
     {},
-    { proof: f.proof(item, { device: null }) },
-    { proof: f.proof(item, { device: f.foreign }), keys: [f.foreign.publicKey] },
+    { proof: { approval: { verified: true } } },
+    { proof: f.proof(item, { user: 'company-boss' }) },
     { proof: { ...f.proof(item), title: { toString: 'example' } } },
     { proof: f.proof(item, { subject: 'card:c' + 'f'.repeat(32) + '@1' }) },
     { proof: f.proof(item, { subject: `card:${sharedPermissionCard(item.permission.challenge)}@2` }) },
@@ -273,44 +266,29 @@ test('共享电脑拒绝无签名、他人钥匙及签名中的卡片、电脑�
   assert.equal((await f.pending(session.id)).id, item.id)
   assert.equal((await f.pending(other.id)).id, notThis.id)
   assert.ok(f.logs.length >= bad.length)
-  assert.deepEqual(f.windows, [])
 })
 
-test('签名设备撤权后不能答复，读取钥匙期间撤掉共享也不能放行', posix, async t => {
+test('无有效回执不能答复，验回执期间撤掉共享也不能放行', posix, async t => {
   const f = await permissionBench(t), { session } = await f.ask(), item = await f.pending(session.id)
-  const request = f.request(item, { proof: f.proof(item) }), old = f.devices.pop()
+  const proof = f.proof(item), id = proof.approval.receipt, old = f.receipts.get(id), request = f.request(item, { proof })
+  f.receipts.delete(id)
   await assert.rejects(f.call(request), { code: 'ASK_APPROVAL_BAD' })
-  f.devices.push(old)
-  f.beforeKeys(f.revoke)
+  f.receipts.set(id, old)
+  f.beforeVerify(f.revoke)
   await assert.rejects(f.call(request), { code: 'PERMISSION_DENIED' })
   const { session: waiting } = await f.runtime.handle({ action: 'wait', session: session.id, waitMs: 0 })
   assert.equal(waiting.asks[0].id, item.id)
 })
 
-test('只接受本账号登记并通过本人核验的通行密钥', posix, async t => {
-  const f = await permissionBench(t), { session } = await f.ask(), item = await f.pending(session.id)
-  const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
-  const signer = { id: 'passkey', user: 'user', kind: 'passkey', credential: 'example-credential',
-    publicKey: pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64url') }
-  const hash = content => createHash('sha256').update(content).digest()
-  const make = (flags, origin = f.origin) => {
-    const proof = f.proof(item, { device: null }), { payload } = proof.approval
-    const client = Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge: hash(canonical(payload)).toString('base64url'), origin }))
-    const auth = Buffer.concat([hash(new URL(origin).hostname), Buffer.from([flags, 0, 0, 0, 0])])
-    const signature = sign('sha256', Buffer.concat([auth, hash(client)]), pair.privateKey)
-    return { ...proof, signer, approval: { payload, signer: signer.id, sig: {
-      clientDataJSON: client.toString('base64url'), authenticatorData: auth.toString('base64url'), signature: signature.toString('base64url') } } }
-  }
-  const send = proof => f.call(f.request(item, { proof }))
-  await assert.rejects(send(make(5)), { code: 'ASK_APPROVAL_BAD' })
-  f.passkeys.push({ credential: signer.credential, publicKey: signer.publicKey })
-  await assert.rejects(send(make(1)), { code: 'ASK_APPROVAL_BAD' })
-  await assert.rejects(send(make(5, 'https://other.example')), { code: 'ASK_APPROVAL_BAD' })
-  await send(make(5))
-  assert.equal(await f.finished(session.id), 'Decision: yes')
+test('验回执返回后还要检查有效期，旧式签名即使形状正确也不放行', posix, async t => {
+  const f = await permissionBench(t), { session } = await f.ask(), item = await f.pending(session.id), proof = f.proof(item)
+  await assert.rejects(f.call(f.request(item, { proof: { ...proof, approval: { payload: proof.approval.payload, signer: 'owner', sig: 'old' } } })), { code: 'ASK_APPROVAL_BAD' })
+  f.beforeVerify(() => f.time(30_001))
+  await assert.rejects(f.call(f.request(item, { proof })), { code: 'ASK_APPROVAL_BAD' })
+  assert.equal((await f.pending(session.id)).id, item.id)
 })
 
-test('员工宿主上报共享电脑生成的挑战，断线补送同一份签名', posix, async t => {
+test('员工宿主上报共享电脑生成的挑战，断线补送同一份回执', posix, async t => {
   const f = await permissionBench(t), reports = [], deliveries = []
   const holder = companyShares(async (_, path) => path.includes('/companies/') ? { organization: 'org', people: 1 } : view(f.acl)).open({ id: 'co', tell: async () => {} })
   await holder.refresh()
@@ -339,15 +317,12 @@ test('员工宿主上报共享电脑生成的挑战，断线补送同一份签�
   assert.equal(await f.finished(session), 'Decision: yes')
 })
 
-test('无法取得本账号公钥时只接受共享电脑窗口上的这次点击', posix, async t => {
-  const f = await permissionBench(t, { local: true }), { session } = await f.ask(), item = await f.pending(session.id)
-  const open = await until('等本机窗口', () => f.windows[0])
-  assert.match(open.text, /Run a command/)
+test('Remote 暂时不可用也不接受本机或连接自称本人批准', posix, async t => {
+  const f = await permissionBench(t), { session } = await f.ask(), item = await f.pending(session.id)
+  f.beforeVerify(() => { throw Object.assign(new Error('断线'), { code: 'SERVER_AWAY' }) })
   await assert.rejects(f.call(f.request(item, { person: true })), { code: 'ASK_APPROVAL_BAD' })
-  open.heard({ turn: 2, button: '允许' })
+  await assert.rejects(f.call(f.request(item, { proof: f.proof(item) })), { code: 'SERVER_AWAY' })
   assert.equal((await f.pending(session.id)).id, item.id)
-  open.heard({ turn: 1, button: '允许' })
-  assert.equal(await f.finished(session.id), 'Decision: yes')
 })
 
 test('放公司的电脑开张、people 改变后同步全量，断线不误撤，重连再读，按公司和组织分开', async () => {

@@ -27,7 +27,7 @@ const msg = (method, params) => ({ jsonrpc: '2.0', id: 'request', method, params
 const decode = response => JSON.parse(response.result.content[0].text)
 const refusal = response => { assert.equal(response.result.isError, true); return response.result.content[0].text }
 
-async function fake(t, definition = manifest) {
+async function fake(t, definition = manifest, options = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'linxiq-plugin-resources-'))
   const configFile = join(directory, 'initial.json')
   await writeFile(configFile, JSON.stringify({ trustedKeys: { local: 'owner', overlap: 'incorrect' }, enabled: [definition.id] }))
@@ -36,7 +36,7 @@ async function fake(t, definition = manifest) {
   } }))
   const state = { now: Date.now(), discoverFails: false, startBindings: [], appliedBindings: [], calls: [], closed: 0, receivedKeys: undefined }
   let eventHandler
-  const create = () => createPluginHost({ directory, now: () => state.now, builtinKeys: { overlap: 'official' },
+  const create = () => createPluginHost({ directory, now: () => state.now, builtinKeys: { overlap: 'official' }, ...options,
     makeStore({ trustedKeys }) {
       state.receivedKeys = trustedKeys
       return { list: ({ onUnavailable }) => {
@@ -111,6 +111,7 @@ async function fake(t, definition = manifest) {
   return { state, directory, admin, read, call, poll, page, admitWriter: value => host.admitWriter(value),
     remote: (...args) => host.rpc('agent', `plugin:${definition.id}`, msg(...args)),
     events: (...args) => host.rpc('agent', 'plugin:events', msg(...args)),
+    event: params => eventHandler(params),
     policyStamp: () => host.policyStamp(), company: (...args) => host.companyEvents(...args),
     describes: peer => host.description(peer),
     emit(name, fields = {}) {
@@ -565,4 +566,46 @@ test('choosing content and changing targets and routes keep every plugin process
   await host.admin('bind', { id: 'ephemeral', resources: [] })
   assert.deepEqual(await list(), resource)
   await assert.rejects(issue('ephemeral', addr))
+})
+
+test('central settings cannot grant new resources or transfer event bodies', async t => {
+  const { state, admin } = await fake(t, { ...manifest, settings: true })
+  const params = { id: pluginId, centralAccess: true }
+  state.onSettingsGet = () => ({ title: '插件设置', sections: [], sync: {
+    bindings: [a], routes: [rule],
+  } })
+  const page = await admin('settingsGet', params)
+  assert.match(page.warning, /未应用/)
+  assert.deepEqual((await admin('status')).bindings, {})
+  assert.deepEqual((await admin('status')).rules, [])
+  await admin('bind', { ...params, resources: [{ ...a, receiveEvents: false, readOnly: true }] })
+  assert.equal((await admin('status')).bindings[pluginId][0].readOnly, true)
+})
+
+test('resident WeChat route is source-restricted and stops immediately when the granted rule is removed', async t => {
+  const companyId = '22222222-2222-4222-8222-222222222222', sourceDeviceId = 'fixture-source', routed = []
+  const route = { id: 'resident-wx-fixture', pluginId: 'wechat', name: 'message.received', accountId: 'wechat-account:fixture',
+    chatId: 'wechat-chat:employee-a', targetId: `company:${companyId}`, includeText: true, centralAccess: true }
+  const { admin, company, event, state } = await fake(t, { ...manifest, id: 'wechat', tools: manifest.tools.map(tool => ({ ...tool, name: tool.name.replace('sample_', 'wechat_') })), events: ['message.received'] }, {
+    deviceId: () => sourceDeviceId, onResidentWechat: async (envelope, stillAllowed) => {
+      assert.equal(stillAllowed(), true); routed.push(envelope); return { state: 'accepted' }
+    },
+  })
+  state.resources = { accounts: [{ id: route.accountId, resources: [{ id: route.chatId, label: '演示来件', kind: 'room' }] }] }
+  await admin('bind', { id: 'wechat', resources: [{ accountId: route.accountId, resourceId: route.chatId, receiveEvents: true }] })
+  await admin('route', route)
+  const binding = await company('residentWechat', { op: 'connect', serviceId: 'fixture-service', companyId, approvedBindingId: route.id })
+  assert.equal(binding.senderId, route.chatId)
+  const message = { name: route.name, eventId: 'one', accountId: route.accountId, chatId: route.chatId, senderId: route.chatId,
+    timestamp: new Date(state.now).toISOString(), text: '合成来源正文' }
+  await event({ ...message, senderId: 'wechat-chat:not-approved' })
+  assert.equal(routed.length, 0)
+  await event(message)
+  assert.equal(routed.length, 0)
+  await company('residentWechat', { op: 'activate', serviceId: 'fixture-service', companyId, approvedBindingId: route.id, subscriptionId: binding.subscriptionId })
+  await event(message)
+  assert.equal(routed[0].event.text, message.text)
+  await admin('unroute', { id: route.id })
+  await event({ ...message, eventId: 'two' })
+  assert.equal(routed.length, 1)
 })

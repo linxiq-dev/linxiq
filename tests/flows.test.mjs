@@ -133,7 +133,7 @@ test('the 做法库 page: removing a flow and a site note is the person\'s, at o
   let url = 'https://example.test/app/access'
   const page = createFlowsPage({ view: () => ({ flows: [{ id: 'f1', name: '查车票' }], sites: [], proposals: [] }), remove: id => done.push(['remove', id]),
     revoke: (id, version, updatedAt, step) => done.push(['revoke', id, version, updatedAt, step]),
-    forget: (host, note) => done.push(['forget', host, note]), approvals: () => url })
+    forget: (host, note) => done.push(['forget', host, note]), approvals: async () => { if (!url) throw new Error('请先在客户端登录灵栖'); return url } })
   const panel = page.open(message => sent.push(message))
   assert.equal(sent.at(-1).flows[0].name, '查车票')
   panel.handle({ type: 'remove', id: 'f1' })
@@ -143,11 +143,11 @@ test('the 做法库 page: removing a flow and a site note is the person\'s, at o
   panel.handle({ type: 'revoke', id: 'f1', version: 2, updatedAt: 100, step: 3 })
   assert.equal(sent.at(-1).notice, '已收回授权')
   assert.deepEqual(done, [['remove', 'f1'], ['forget', 'example.com', '登录要扫码'], ['forget', 'example.com', undefined], ['revoke', 'f1', 2, 100, 3]])
-  panel.handle({ type: 'approvals' })
-  assert.match(sent.at(-1).notice, /权限/)
+  await panel.handle({ type: 'approvals' })
+  assert.match(sent.at(-1).notice, /同一账号/)
   url = undefined
-  panel.handle({ type: 'approvals' })
-  assert.match(sent.at(-1).error, /还没登录/)
+  await panel.handle({ type: 'approvals' })
+  assert.match(sent.at(-1).error, /先在客户端登录/)
 })
 
 test('a form step: its fields by label, params in their values, and said in words', () => {

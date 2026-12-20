@@ -3,7 +3,7 @@
  * opening it here (with the password, which signing in does by itself, or with the rescue code), keeping its key here,
  * and reading and writing its items. The Server keeps only ciphertext (vault-crypto.js says what is derived from what).
  *
- *   here   <home>/vault/<scope>.json { version: 1, account, keyVersion, key: { via: secure-enclave | dpapi | file, data }, seq,
+ *   here   <home>/vault/owner-<scope>.json { version: 2, ownerId, deviceId, binding, generation, keyVersion, key, seq,
  *          device?: { publicKey, privateKey | sealed: { via, data } } }
  *
  * The key kept here: on a Mac sealed by its Secure Enclave (linxiq-device-key seal; a copy of the disk does not open
@@ -17,8 +17,9 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
+import { awaitDeviceApproval } from './access-receipt.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
-import { b64u, checkKdf, closedByPerson, closeStatement, commitNextKey, committed, deriveKeys, deviceBoxHex, endorseDevice, endorsed, handoffCode, fromB64u, lockVaultKey, newDeviceKey, newKdf, newRescueCode, openItem, openRelayAnswer, openWithDeviceKey, passkeyKey, rescueKey, sealItem, sealToDevice, unlockVaultKey } from './vault-crypto.js'
+import { b64u, checkKdf, closedByPerson, closeStatement, commitNextKey, committed, deriveKeys, deviceBoxHex, endorseDevice, endorsed, handoffCode, fromB64u, lockVaultKey, newDeviceKey, newKdf, newRescueCode, openItem, openWithDeviceKey, rescueKey, sealItem, sealToDevice, unlockVaultKey } from './vault-crypto.js'
 
 const run = promisify(execFile)
 /** JSON with its keys in order: two copies merged on two computers compare equal whatever order they were built in. */
@@ -118,59 +119,187 @@ export function vaultFile(home, server, account) {
 
 /**
  * @param {{ file: string, account: () => string, name?: () => string, api: (method: string, path: string, body?: object) => Promise<any>,
- *   keeper: ReturnType<typeof localKeeper>, log?: (line: string) => void }} options
+ *   server?: () => string, session?: () => unknown, keeper: ReturnType<typeof localKeeper>, log?: (line: string) => void }} options
  */
 export class AccountVault {
-  constructor({ file, account, name = () => 'linxiq', api, keeper, log = () => {}, vaultPolicy = () => 'auto' }) {
-    Object.assign(this, { file, account, name, api, keeper, log, vaultPolicy })
-    this.key = undefined
+  constructor({ file, account = () => undefined, server, session = () => undefined, name = () => 'linxiq', api, keeper, log = () => {}, vaultPolicy = () => 'auto' }) {
+    Object.assign(this, { file, account, server, session, name, keeper, log, vaultPolicy })
+    this.who = this.currentAccount()
+    this.endpoint = server?.()
+    this.sessionAtStart = session()
+    this.identity = undefined
+    this.epoch = 0
+    this.dismissedLegacy = false
+    this.api = async (method, path, data) => {
+      const epoch = this.epoch
+      this.checkScope(epoch)
+      const meta = method === 'GET' && path === '/api/v1/device/vault'
+      if (!meta && !this.identity) await this.api('GET', '/api/v1/device/vault')
+      this.checkScope(epoch)
+      const scoped = this.identity, target = new URL(path, 'https://vault.invalid')
+      target.searchParams.set('vaultProtocol', '2')
+      if (scoped) {
+        target.searchParams.set('vaultOwner', scoped.ownerId)
+        target.searchParams.set('vaultDevice', scoped.deviceId)
+        if (!meta) target.searchParams.set('vaultGeneration', scoped.generation)
+      }
+      const original = await api(method, target.pathname + target.search, data)
+      this.checkScope(epoch)
+      if (meta) {
+        await this.bind(original, epoch, api)
+        this.checkScope(epoch)
+        return original
+      }
+      const result = await awaitDeviceApproval(original, async (verb, target, body) => {
+        this.checkScope(epoch)
+        const result = await api(verb, target, body)
+        this.checkScope(epoch)
+        return result
+      })
+      this.checkScope(epoch)
+      return result
+    }
   }
 
-  /** The account, normalized: what the locked keys are bound to. */
-  get who() { return String(this.account() ?? '').trim().toLowerCase() }
-  readLocal() { try { const saved = JSON.parse(readFileSync(this.file, 'utf8')); return saved?.version === 1 && saved.account === this.who ? saved : undefined } catch { return undefined } }
-  writeLocal(value) { mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 }); writeFileAtomic(this.file, JSON.stringify(value) + '\n', 0o600) }
+  currentAccount() { return String(this.account() ?? '').trim().toLowerCase() }
+  active() { return Boolean(this.who) && this.currentAccount() === this.who && this.server?.() === this.endpoint && this.session() === this.sessionAtStart && this.vaultPolicy() !== 'none' }
+  checkScope(epoch = this.epoch) {
+    if (!this.active() || epoch !== this.epoch) throw fail('账号、设备或保险箱权限已变化', 'VAULT_NOT_ALLOWED')
+  }
+  get binding() {
+    if (!this.identity?.binding) throw fail('没有核对保险箱的数据绑定', 'VAULT_BINDING_UNAVAILABLE')
+    return this.identity.binding
+  }
+  get storageFile() {
+    const scope = this.identity
+    if (!scope) return undefined
+    const id = createHash('sha256').update(JSON.stringify([this.endpoint ?? scope.origin, scope.ownerId, scope.deviceId])).digest('hex').slice(0, 24)
+    return join(dirname(this.file), `owner-${id}.json`)
+  }
+  readFile(file) { try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return undefined } }
+  readLocal() {
+    if (!this.active() || !this.identity) return undefined
+    const saved = this.readFile(this.storageFile)
+    if (saved?.version !== 2 || saved.ownerId !== this.identity.ownerId || saved.deviceId !== this.identity.deviceId) return undefined
+    if (this.identity.generation && (saved.binding !== this.binding || saved.generation !== this.identity.generation)) return undefined
+    return saved
+  }
+  writeLocal(value) {
+    this.checkScope()
+    const file = this.storageFile
+    if (!file) throw fail('没有核对保险箱的所属账号', 'VAULT_BINDING_UNAVAILABLE')
+    const { ownerId, deviceId, generation, binding } = this.identity
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    writeFileAtomic(file, JSON.stringify({ ...value, version: 2, ownerId, deviceId, generation, binding }) + '\n', 0o600)
+  }
 
-  /** Nothing to wait for here (the guard's client asks the guard first: vault-guard-client.js). */
-  async ready() {}
-  /** Whether the key is here (it does not ask the Server). */
-  isOpen() { return this.vaultPolicy() !== 'none' && Boolean(this.key || this.readLocal()?.key) }
+  legacyFiles(binding, origin) {
+    const endpoint = this.endpoint ?? origin
+    return new Set([...(endpoint ? [vaultFile(join(dirname(this.file), '..'), endpoint, binding)] : []), ...(binding === this.who ? [this.file] : [])])
+  }
+
+  /** The former filename alone proves nothing: the address may have been assigned to another account since. */
+  async bind(meta, epoch, request) {
+    const before = this.identity
+    if (!meta || meta.account !== this.who || typeof meta.ownerId !== 'string' || !meta.ownerId || typeof meta.deviceId !== 'string' || !meta.deviceId ||
+      typeof meta.origin !== 'string' || typeof meta.binding !== 'string' || !meta.binding || typeof meta.generation !== 'string' ||
+      (before && (before.ownerId !== meta.ownerId || before.deviceId !== meta.deviceId || before.origin !== meta.origin))) {
+      throw fail('设备凭据与当前保险箱账号不符', 'VAULT_ACCOUNT_MISMATCH')
+    }
+    if (before?.generation && meta.generation && before.generation === meta.generation && before.binding !== meta.binding) throw fail('保险箱绑定不一致', 'VAULT_BINDING_UNAVAILABLE')
+    if (before && before.generation !== meta.generation) this.key = undefined
+    const { ownerId, deviceId, origin, binding, generation } = meta
+    this.identity = { ownerId, deviceId, origin, binding, generation }
+    if (!meta.enabled || this.readLocal()) return
+    for (const path of this.legacyFiles(binding, origin)) {
+      const saved = this.readFile(path)
+      if (saved?.version !== 1 || saved.account !== binding || !saved.key) continue
+      const key = await this.keeper.take(saved.key).catch(() => undefined)
+      this.checkScope(epoch)
+      if (key?.length !== 32) continue
+      const own = (meta.devices ?? []).find(item => item.id === deviceId)
+      // A retained endorsement also proves an empty vault or the previous revision during a rotation.
+      const endorsedHere = own?.endorsedVersion === (saved.keyVersion ?? 1) && endorsed(key, binding, own)
+      let matches = endorsedHere
+      if (!matches && meta.keyVersion === (saved.keyVersion ?? 1)) {
+        const result = await request('GET', `/api/v1/device/vault/items?since=0&vaultProtocol=2&vaultOwner=${encodeURIComponent(ownerId)}&vaultDevice=${encodeURIComponent(deviceId)}&vaultGeneration=${encodeURIComponent(generation)}`)
+        const live = result.items.filter(item => !item.deleted)
+        matches = live.length > 0 && live.every(item => { try { openItem(key, { id: item.id }, item.box); return true } catch { return false } })
+      }
+      this.checkScope(epoch)
+      if (matches && this.identity.generation === generation && !this.readLocal()) {
+        await this.keeper.prepare?.(dirname(this.storageFile))
+        this.checkScope(epoch)
+        if (this.identity.generation !== generation || this.readLocal()) return
+        const { asked: _pending, device, ...copy } = saved
+        this.writeLocal({ ...copy, ...(endorsedHere && device?.publicKey === own.publicKey ? { device } : {}) })
+        // The same data is now durable and owner-scoped. Do not leave a second copy on logout.
+        rmSync(path, { force: true })
+        return
+      }
+    }
+  }
+  async ready() { if (!this.identity) await this.api('GET', '/api/v1/device/vault') }
+  /** No unverified legacy key is ever reported as open. */
+  isOpen() { return Boolean(this.readLocal()?.key) }
 
   /** The vault key, from memory or from where it is kept here. */
   async vaultKey() {
-    if (this.vaultPolicy() === 'none') throw fail('Vault access is disabled for this device', 'VAULT_NOT_ALLOWED')
-    if (this.key) return this.key
+    const epoch = this.epoch
+    this.checkScope(epoch)
+    await this.ready()
+    this.checkScope(epoch)
     const local = this.readLocal()
     if (!local?.key) throw fail('The vault is not open on this computer', 'VAULT_LOCKED')
-    this.key = await this.keeper.take(local.key)
-    // Kept in the file by an older linxiq where this one seals it (DPAPI on Windows): sealed now.
+    if (this.key && this.cachedKey === local.key.data) return this.key
+    const key = await this.keeper.take(local.key)
+    this.checkScope(epoch)
     if (local.key.via === 'file' && this.keeper.kind && this.keeper.kind !== 'file') {
-      try { this.writeLocal({ ...this.readLocal(), key: await this.keeper.keep(this.key) }) } catch (error) { this.log(`vault: key not sealed (${error.code ?? error.message})`) }
+      try {
+        const sealed = await this.keeper.keep(key)
+        this.checkScope(epoch)
+        if (this.readLocal()?.key?.data === local.key.data) this.writeLocal({ ...local, key: sealed })
+      } catch (error) { this.log(`vault: key not sealed (${error.code ?? error.message})`) }
     }
-    return this.key
+    this.checkScope(epoch)
+    const final = this.readLocal()
+    if (!final?.key || final.keyVersion !== local.keyVersion || final.generation !== local.generation) throw fail('保险箱钥匙已变化', 'VAULT_KEY_STALE')
+    this.cachedKey = final.key.data
+    return this.key = key
   }
-  async keepHere(key, keyVersion) {
-    this.key = key
-    await this.keeper.prepare?.(dirname(this.file))
+  async keepHere(key, keyVersion, expectedGeneration = this.identity?.generation) {
+    const epoch = this.epoch, scope = this.identity
+    this.checkScope(epoch)
+    if (!scope?.generation || scope.generation !== expectedGeneration) throw fail('没有核对保险箱的数据绑定', 'VAULT_BINDING_UNAVAILABLE')
+    await this.keeper.prepare?.(dirname(this.storageFile))
+    const kept = await this.keeper.keep(key)
+    this.checkScope(epoch)
+    if (this.identity.generation !== scope.generation) throw fail('保险箱已变化', 'VAULT_BINDING_UNAVAILABLE')
     const before = this.readLocal()
-    this.writeLocal({ version: 1, account: this.who, keyVersion, key: await this.keeper.keep(key), seq: before?.seq ?? 0, ...(before?.device ? { device: before.device } : {}) })
-    // Its own key on the account, endorsed with the vault key it has: a new vault key (after a computer was removed)
-    // reaches this one sealed to it, and a key the Server added itself has no endorsement.
+    this.writeLocal({ keyVersion, key: kept, seq: before?.seq ?? 0, ...(before?.device ? { device: before.device } : {}) })
+    this.key = key
+    this.cachedKey = kept.data
     try {
       const publicKey = (await this.deviceKey()).publicKey, name = String(this.name() ?? 'linxiq').slice(0, 128) || 'linxiq'
-      await this.api('PUT', '/api/v1/device/vault/device', { publicKey, name, keyVersion, endorsement: endorseDevice(key, { account: this.who, keyVersion, publicKey, name }) })
+      this.checkScope(epoch)
+      await this.api('PUT', '/api/v1/device/vault/device', { publicKey, name, keyVersion, endorsement: endorseDevice(key, { account: scope.binding, keyVersion, publicKey, name }) })
     } catch (error) { this.log(`vault: this computer's key not registered (${error.code ?? error.message})`) }
+    this.checkScope(epoch)
   }
   /** This computer's key for the vault: the Secure Enclave's on a Mac, else a software one kept beside the vault key. */
   async deviceKey() {
+    const epoch = this.epoch
+    this.checkScope(epoch)
     const enclave = await this.keeper.enclaveKey?.()
+    this.checkScope(epoch)
     if (enclave) return enclave
     const local = this.readLocal()
     let device = local?.device
     if (!device) {
       const made = newDeviceKey()
       device = { publicKey: made.publicKey, sealed: await this.keeper.seal?.(Buffer.from(made.privateKey, 'base64url')) ?? { via: 'file', data: made.privateKey } }
-      this.writeLocal({ ...(this.readLocal() ?? { version: 1, account: this.who }), device })
+      this.checkScope(epoch)
+      this.writeLocal({ ...this.readLocal(), device })
     }
     const privateKey = async () => device.privateKey ?? b64u(await this.keeper.unseal(device.sealed))
     return { publicKey: device.publicKey, open: async box => openWithDeviceKey(await privateKey(), box) }
@@ -186,8 +315,8 @@ export class AccountVault {
     if (server.keyVersion === (local.keyVersion ?? 1) + 1 && server.device?.box && server.device.keyVersion === server.keyVersion && server.commit) {
       const old = await this.vaultKey()
       const key = await (await this.deviceKey()).open(server.device.box).catch(() => Buffer.alloc(0))
-      if (key.length === 32 && committed(old, key, this.who, server.keyVersion, server.commit)) {
-        await this.keepHere(key, server.keyVersion)
+      if (key.length === 32 && committed(old, key, this.binding, server.keyVersion, server.commit)) {
+        await this.keepHere(key, server.keyVersion, server.generation)
         this.log(`vault: took the new key (version ${server.keyVersion})`)
         return true
       }
@@ -200,7 +329,7 @@ export class AccountVault {
     return false
   }
   /** Signing out: the key is forgotten here (the vault stays on the account). */
-  forget() { this.key = undefined; rmSync(this.file, { force: true }) }
+  forget() { this.epoch++; this.key = undefined; if (this.active() && this.storageFile) rmSync(this.storageFile, { force: true }) }
 
   /**
    * The vault as the account and this computer have it: { enabled, canEnable?, open, passwordLock, items, bytes }.
@@ -214,8 +343,8 @@ export class AccountVault {
     if (!this.isOpen()) await this.takeHandoff(server).catch(error => this.log(`vault: handed key not taken (${error.code ?? error.message})`))
     const local = this.readLocal()
     return { enabled: true, open: this.isOpen(), passwordLock: Boolean(server.wraps?.password), items: server.items ?? 0, bytes: server.bytes ?? 0, kdf: server.kdf,
-      ...(server.rotation ? { rotation: server.rotation } : {}), passkeys: (server.passkeys ?? []).map(({ id, addedAt }) => ({ id, addedAt })), devices: (server.devices ?? []).length,
-      handoffs: (server.handoffs ?? []).map(ask => ({ id: ask.id, name: ask.name, at: ask.at, code: handoffCode(this.who, ask.publicKey) })),
+      ...(server.rotation ? { rotation: server.rotation } : {}), legacyPasskey: server.legacyPasskey === true, devices: (server.devices ?? []).length,
+      handoffs: (server.handoffs ?? []).map(ask => ({ id: ask.id, name: ask.name, at: ask.at, code: handoffCode(this.binding, ask.publicKey) })),
       ...(!this.isOpen() && local?.asked && local.asked.at + 10 * 60_000 > Date.now() ? { asked: local.asked } : {}) }
   }
   /**
@@ -225,18 +354,32 @@ export class AccountVault {
    */
   async noVault(server) {
     const local = this.readLocal()
-    if (!local) return { enabled: false, canEnable: server.canEnable !== false, open: false }
+    if (!local) {
+      const epoch = this.epoch
+      const legacy = !this.dismissedLegacy && [...this.legacyFiles(server.binding, server.origin)].map(path => ({ path, saved: this.readFile(path) })).find(({ saved }) => saved?.version === 1 && saved.account === server.binding && saved.key)
+      if (!legacy) return { enabled: false, canEnable: server.canEnable !== false, open: false }
+      // An old file isn't permission to open. Only a valid closure statement can retire it automatically.
+      if (server.closed) {
+        const key = await this.keeper.take(legacy.saved.key).catch(() => undefined)
+        this.checkScope(epoch)
+        if (key && closedByPerson(key, server.binding, server.closed)) {
+          rmSync(legacy.path, { force: true })
+          return { enabled: false, canEnable: server.canEnable !== false, open: false, closed: 'verified' }
+        }
+      }
+      return { enabled: false, canEnable: false, open: false, closed: 'unverified' }
+    }
     if (local.key && server.closed) {
       const key = await this.vaultKey().catch(() => undefined)
-      if (key && closedByPerson(key, this.who, server.closed)) { this.log('vault: closed on another computer (its statement checks); forgotten here'); this.forget(); return { enabled: false, canEnable: server.canEnable !== false, open: false, closed: 'verified' } }
+      if (key && closedByPerson(key, local.binding, server.closed)) { this.log('vault: closed on another computer (its statement checks); forgotten here'); this.forget(); return { enabled: false, canEnable: server.canEnable !== false, open: false, closed: 'verified' } }
     }
     this.log('vault: the Server says this account has no vault, without the statement of a computer that closed it')
     return { enabled: false, canEnable: false, open: false, closed: 'unverified' }
   }
   /** The person says they closed it (on a computer too old to say so with the key): this computer forgets it. */
-  forgetClosed() { this.forget() }
+  forgetClosed() { this.forget(); this.dismissedLegacy = true }
   /** Whether this computer knows the account to have a vault (signing in must not send the password as it is). */
-  expected() { return Boolean(this.readLocal()) }
+  expected() { return this.active() && Boolean(this.readLocal() || (!this.dismissedLegacy && this.readFile(this.file)?.account === this.who)) }
 
   /**
    * This computer (where the vault is not open) asks for its key: one where it is open shows the request with the
@@ -249,9 +392,9 @@ export class AccountVault {
     if (this.isOpen()) throw fail('The vault is open here already', 'VAULT_OPEN')
     const { publicKey } = await this.deviceKey(), name = String(this.name() ?? 'linxiq').slice(0, 128) || 'linxiq'
     await this.api('POST', '/api/v1/device/vault/handoff', { publicKey, name })
-    const asked = { at: Date.now(), code: handoffCode(this.who, publicKey) }
+    const asked = { at: Date.now(), code: handoffCode(this.binding, publicKey) }
     // A Mac's key is the Secure Enclave's: nothing was written here for it yet.
-    this.writeLocal({ ...(this.readLocal() ?? { version: 1, account: this.who }), asked })
+    this.writeLocal({ ...this.readLocal(), asked })
     return asked
   }
   /**
@@ -274,30 +417,33 @@ export class AccountVault {
     }
     const { asked: _asked, ...kept } = this.readLocal() ?? {}
     if (Object.keys(kept).length) this.writeLocal(kept)
-    await this.keepHere(key, server.keyVersion)
+    await this.keepHere(key, server.keyVersion, server.generation)
     this.log(`vault: opened here with the key handed over (version ${server.keyVersion})`)
     return true
   }
-  /**
-   * The person confirms it is them, here: the account password, or a passkey added to the vault (opens the browser).
-   * What an Agent working on this computer could not do: what takes the key or the secrets away asks for it.
-   */
-  async confirmPerson({ password, openUrl } = {}) {
-    const key = await this.vaultKey(), server = await this.api('GET', '/api/v1/device/vault')
+  /** Local password proof, independent of the mailbox decision. The key never comes from the email. */
+  async keyAt(server) {
+    await this.follow(server)
+    const key = await this.vaultKey()
+    if (!server.enabled || (this.readLocal()?.keyVersion ?? 1) !== server.keyVersion || this.identity.generation !== server.generation) throw fail('保险箱钥匙或版本已变化', 'VAULT_KEY_STALE')
+    return key
+  }
+  async confirmPerson({ password } = {}) {
+    if (!password) throw fail('Type the account password', 'PASSWORD_REQUIRED')
+    const server = await this.api('GET', '/api/v1/device/vault')
+    const key = await this.keyAt(server)
+    if (!server.wraps?.password) throw fail('The password changed where the vault was not open: lock it again with the new password first', 'VAULT_PASSWORD_LOCK_MISSING')
+    const { unlockKey } = await deriveKeys(password, checkKdf(server.kdf))
+    this.checkScope()
     let theirs
-    if (password) {
-      if (!server.wraps?.password) throw fail('The password changed where the vault was not open: lock it again with the new password first', 'VAULT_PASSWORD_LOCK_MISSING')
-      const { unlockKey } = await deriveKeys(password, checkKdf(server.kdf))
-      try { theirs = unlockVaultKey(server.wraps.password, unlockKey, 'password', this.who) } catch { throw fail('The password is not right', 'PASSWORD_INVALID') }
-    } else if (openUrl) {
-      if (!server.passkeys?.length) throw fail('No passkey opens this vault yet', 'VAULT_NO_PASSKEY')
-      const { credential, prf } = await this.askPasskey(server, 'unlock', { creds: server.passkeys.map(item => `${item.id}.${item.salt}`).join(',') }, openUrl)
-      const entry = server.passkeys.find(item => item.id === credential)
-      if (!entry) throw fail('That passkey does not open this vault', 'VAULT_NO_PASSKEY')
-      theirs = unlockVaultKey(entry.box, passkeyKey(fromB64u(prf), entry.salt), `passkey:${credential}`, this.who)
-    } else throw fail('Type the account password, or use a passkey', 'PASSWORD_REQUIRED')
+    try { theirs = unlockVaultKey(server.wraps.password, unlockKey, 'password', server.binding) } catch { throw fail('The password is not right', 'PASSWORD_INVALID') }
     if (theirs.length !== key.length || !timingSafeEqual(theirs, key)) throw fail('That does not open this vault', 'VAULT_TAMPERED')
     return server
+  }
+  async confirmExport(password) {
+    await this.confirmPerson({ password })
+    const receipt = await this.api('POST', '/api/v1/device/vault/export')
+    if (receipt?.approved !== true) throw fail('未收到导出批准', 'CONFIRMATION_NOT_FOUND')
   }
   /** Hands the key to a computer that asked (the person compared the six digits and confirmed it is them). */
   async approveHandoff(id, confirm) {
@@ -305,7 +451,7 @@ export class AccountVault {
     const ask = (server.handoffs ?? []).find(item => item.id === id)
     if (!ask) throw fail('That computer no longer asks', 'VAULT_HANDOFF_NOT_FOUND')
     await this.api('POST', `/api/v1/device/vault/handoff/${encodeURIComponent(id)}`, { keyVersion: server.keyVersion, box: sealToDevice(ask.publicKey, key),
-      endorsement: endorseDevice(key, { account: this.who, keyVersion: server.keyVersion, publicKey: ask.publicKey, name: ask.name }) })
+      endorsement: endorseDevice(key, { account: server.binding, keyVersion: server.keyVersion, publicKey: ask.publicKey, name: ask.name }) })
     return ask
   }
   async refuseHandoff(id) { await this.api('DELETE', `/api/v1/device/vault/handoff/${encodeURIComponent(id)}`) }
@@ -318,24 +464,24 @@ export class AccountVault {
   async close(password) {
     const server = await this.confirmPerson({ password }), key = await this.vaultKey()
     const { verifier } = await deriveKeys(password, checkKdf(server.kdf))
-    await this.api('POST', '/api/v1/device/vault/close', { verifier, password, keyVersion: server.keyVersion, statement: closeStatement(key, this.who, server.keyVersion) })
+    await this.api('POST', '/api/v1/device/vault/close', { verifier, password, keyVersion: server.keyVersion, statement: closeStatement(key, server.binding, server.keyVersion) })
     this.forget()
   }
 
   /**
    * A new vault key after a computer that had it was removed (the person typed the password here): every item
    * sealed again, the password's lock and a new rescue code, and the key sealed to each computer still registered,
-   * which take it by themselves. Passkeys are added again afterwards.
+   * which take it by themselves.
    */
   /**
    * Who a new vault key would go to: the computers whose key the current vault key endorsed, but those removed (the
    * account's rotation request names them); the others are named, not given it.
    */
   async rotationPlan(server) {
-    const old = await this.vaultKey(), current = server ?? await this.api('GET', '/api/v1/device/vault')
+    const current = server ?? await this.api('GET', '/api/v1/device/vault'), old = await this.keyAt(current)
     const removed = new Set(current.rotation?.devices ?? []), recipients = [], refused = []
     for (const device of current.devices ?? []) {
-      const valid = device.endorsedVersion === current.keyVersion && endorsed(old, this.who, device)
+      const valid = device.endorsedVersion === current.keyVersion && endorsed(old, current.binding, device)
       if (removed.has(device.id)) refused.push({ id: device.id, name: valid ? device.name : undefined, why: 'removed' })
       else if (!valid) refused.push({ id: device.id, name: undefined, why: 'unverified' })
       else recipients.push({ id: device.id, name: device.name, publicKey: device.publicKey })
@@ -345,64 +491,31 @@ export class AccountVault {
   }
 
   async rotate(password) {
-    const old = await this.vaultKey(), server = await this.api('GET', '/api/v1/device/vault')
+    const server = await this.api('GET', '/api/v1/device/vault'), old = await this.keyAt(server)
     const plan = await this.rotationPlan(server)
     const { verifier, unlockKey } = await deriveKeys(password, checkKdf(server.kdf))
-    const { items } = await this.api('GET', '/api/v1/device/vault/items?since=0')
+    const { items, seq: baseSeq } = await this.api('GET', '/api/v1/device/vault/items?since=0')
     const key = randomBytes(32), keyVersion = server.keyVersion + 1, rescueCode = newRescueCode()
     const sealed = Object.fromEntries(items.filter(item => !item.deleted).map(item => [item.id, sealItem(key, { id: item.id, keyVersion }, openItem(old, { id: item.id }, item.box))]))
-    const wraps = { password: lockVaultKey(key, unlockKey, 'password', this.who), rescue: lockVaultKey(key, rescueKey(rescueCode, this.who), 'rescue', this.who) }
+    const wraps = { password: lockVaultKey(key, unlockKey, 'password', server.binding), rescue: lockVaultKey(key, rescueKey(rescueCode, server.binding), 'rescue', server.binding) }
     // Only to the computers the vault key endorsed, removed ones aside; and a commitment to the new key, with the old.
     const devices = Object.fromEntries(plan.recipients.map(device => [device.id, sealToDevice(device.publicKey, key)]))
-    const commit = commitNextKey(old, key, this.who, keyVersion)
-    await this.api('POST', '/api/v1/device/vault/rotate', { verifier, keyVersion, commit, wraps, devices, items: sealed })
-    await this.keepHere(key, keyVersion)
+    const commit = commitNextKey(old, key, server.binding, keyVersion)
+    await this.api('POST', '/api/v1/device/vault/rotate', { verifier, baseSeq, keyVersion, commit, wraps, devices, items: sealed })
+    await this.keepHere(key, keyVersion, server.generation)
     return { rescueCode, recipients: plan.recipients.map(device => device.name) }
-  }
-
-  /**
-   * A passkey asked in the browser (the web's vault-passkey page, opened by `openUrl`): its PRF output comes back
-   * sealed to a one-time key of this computer through the Server's relay, which cannot open it.
-   */
-  async askPasskey(server, mode, fields, openUrl) {
-    const once = newDeviceKey()
-    const { id: relay } = await this.api('POST', '/api/v1/device/vault/relay', {})
-    const hash = new URLSearchParams({ mode, relay, key: once.publicKey, account: this.who, ...fields })
-    openUrl(`${server.origin}/app/vault-passkey#${hash}`)
-    for (const until = Date.now() + 5 * 60_000; Date.now() < until;) {
-      const reply = await this.api('GET', `/api/v1/device/vault/relay/${relay}?wait=25000`)
-      if (reply.status === 'answered') return openRelayAnswer(once.privateKey, reply.answer)
-    }
-    throw Object.assign(new Error('No passkey answered within 5 minutes'), { code: 'VAULT_PASSKEY_TIMEOUT' })
-  }
-  /** A passkey of the account added to open the vault (it is open here; the person typed the password). */
-  async addPasskey(openUrl, password) {
-    const server = await this.confirmPerson({ password }), key = await this.vaultKey()
-    // One salt for all the vault's passkeys: opening it then asks the browser once with it, which Windows Hello answers
-    // (a salt each it does not). Each passkey's PRF output is its own anyway; the salt is no secret (the Server keeps it).
-    const shared = server.passkeys?.map(item => item.salt).find(salt => /^[A-Za-z0-9_-]{43}$/.test(salt ?? ''))
-    const salt = shared ?? b64u(randomBytes(32))
-    const { credential, prf } = await this.askPasskey(server, 'enroll', { salt }, openUrl)
-    await this.api('PUT', `/api/v1/device/vault/passkeys/${credential}`, { salt, box: lockVaultKey(key, passkeyKey(fromB64u(prf), salt), `passkey:${credential}`, this.who) })
-    return { credential }
-  }
-  async removePasskey(credential) { await this.api('DELETE', `/api/v1/device/vault/passkeys/${encodeURIComponent(credential)}`) }
-  /** Opens it here with one of the passkeys added to it. */
-  async unlockWithPasskey(openUrl) {
-    const server = await this.api('GET', '/api/v1/device/vault')
-    if (!server.passkeys?.length) throw Object.assign(new Error('No passkey opens this vault yet: add one where it is open'), { code: 'VAULT_NO_PASSKEY' })
-    const { credential, prf } = await this.askPasskey(server, 'unlock', { creds: server.passkeys.map(item => `${item.id}.${item.salt}`).join(',') }, openUrl)
-    const entry = server.passkeys.find(item => item.id === credential)
-    if (!entry) throw Object.assign(new Error('That passkey does not open this vault'), { code: 'VAULT_NO_PASSKEY' })
-    await this.keepHere(unlockVaultKey(entry.box, passkeyKey(fromB64u(prf), entry.salt), `passkey:${credential}`, this.who), server.keyVersion)
   }
 
   /** Opens a vault for the account: its key and a rescue code made here, the login turned into the verifier. */
   async enable(password) {
+    const server = await this.api('GET', '/api/v1/device/vault')
+    if (server.enabled) throw fail('This account already has a vault', 'VAULT_EXISTS')
     const kdf = newKdf(), { verifier, unlockKey } = await deriveKeys(password, kdf)
     const key = randomBytes(32), rescueCode = newRescueCode()
-    const wraps = { password: lockVaultKey(key, unlockKey, 'password', this.who), rescue: lockVaultKey(key, rescueKey(rescueCode, this.who), 'rescue', this.who) }
+    const binding = server.account // The closed vault, if any, had a different binding.
+    const wraps = { password: lockVaultKey(key, unlockKey, 'password', binding), rescue: lockVaultKey(key, rescueKey(rescueCode, binding), 'rescue', binding) }
     await this.api('POST', '/api/v1/device/vault', { password, verifier, kdf, wraps })
+    await this.api('GET', '/api/v1/device/vault')
     await this.keepHere(key, 1)
     return { rescueCode }
   }
@@ -413,34 +526,34 @@ export class AccountVault {
     if (!server.enabled) throw fail('This account has no vault', 'VAULT_NOT_ENABLED')
     if (!server.wraps?.password) throw fail('The password changed where the vault was not open: open it with the rescue code, or on a computer where it is open', 'VAULT_PASSWORD_LOCK_MISSING')
     const { unlockKey } = await deriveKeys(password, checkKdf(server.kdf))
-    await this.keepHere(unlockVaultKey(server.wraps.password, unlockKey, 'password', this.who), server.keyVersion)
+    await this.keepHere(unlockVaultKey(server.wraps.password, unlockKey, 'password', server.binding), server.keyVersion, server.generation)
   }
   /** Opens it here with the rescue code. */
   async unlockWithRescue(code) {
     const server = await this.api('GET', '/api/v1/device/vault')
     if (!server.enabled) throw fail('This account has no vault', 'VAULT_NOT_ENABLED')
-    await this.keepHere(unlockVaultKey(server.wraps.rescue, rescueKey(code, this.who), 'rescue', this.who), server.keyVersion)
+    await this.keepHere(unlockVaultKey(server.wraps.rescue, rescueKey(code, server.binding), 'rescue', server.binding), server.keyVersion, server.generation)
   }
   /** Locks the key again with the password as it is now (after it changed on the web or by email). */
   async relock(password) {
-    const key = await this.vaultKey(), server = await this.api('GET', '/api/v1/device/vault')
+    const server = await this.api('GET', '/api/v1/device/vault'), key = await this.keyAt(server)
     const { verifier, unlockKey } = await deriveKeys(password, checkKdf(server.kdf))
-    await this.api('PUT', '/api/v1/device/vault/wraps', { verifier, password: lockVaultKey(key, unlockKey, 'password', this.who) })
+    await this.api('PUT', '/api/v1/device/vault/wraps', { keyVersion: server.keyVersion, verifier, password: lockVaultKey(key, unlockKey, 'password', server.binding) })
   }
   /** A new rescue code (the old one opens nothing any more); the password proves it is the person. */
   async newRescueCode(password) {
-    const key = await this.vaultKey(), server = await this.api('GET', '/api/v1/device/vault')
+    const server = await this.api('GET', '/api/v1/device/vault'), key = await this.keyAt(server)
     const { verifier } = await deriveKeys(password, checkKdf(server.kdf))
     const rescueCode = newRescueCode()
-    await this.api('PUT', '/api/v1/device/vault/wraps', { verifier, rescue: lockVaultKey(key, rescueKey(rescueCode, this.who), 'rescue', this.who) })
+    await this.api('PUT', '/api/v1/device/vault/wraps', { keyVersion: server.keyVersion, verifier, rescue: lockVaultKey(key, rescueKey(rescueCode, server.binding), 'rescue', server.binding) })
     return { rescueCode }
   }
   /** A new password from here: the login and the key locked with it change together. */
   async changePassword(current, next) {
-    const key = await this.vaultKey(), server = await this.api('GET', '/api/v1/device/vault')
+    const server = await this.api('GET', '/api/v1/device/vault'), key = await this.keyAt(server)
     const { verifier: currentVerifier } = await deriveKeys(current, checkKdf(server.kdf))
     const kdf = newKdf(), { verifier, unlockKey } = await deriveKeys(next, kdf)
-    await this.api('PUT', '/api/v1/device/vault/login', { currentVerifier, verifier, kdf, wrap: lockVaultKey(key, unlockKey, 'password', this.who) })
+    await this.api('PUT', '/api/v1/device/vault/login', { keyVersion: server.keyVersion, currentVerifier, verifier, kdf, wrap: lockVaultKey(key, unlockKey, 'password', server.binding) })
   }
 
   /** One item: { value, version } (version 0 and value undefined: there is none). */
@@ -463,12 +576,11 @@ export class AccountVault {
    * it is read again and merged again (a few times), so nothing is overwritten silently. Returns the value written.
    */
   async update(id, merge) {
-    const key = await this.vaultKey()
     for (let attempt = 0; attempt < 4; attempt++) {
       const { version, value } = await this.read(id)
       const next = merge(value)
       if (next === undefined || canonical(next) === canonical(value)) return value
-      const keyVersion = this.readLocal()?.keyVersion ?? 1
+      const key = await this.vaultKey(), keyVersion = this.readLocal()?.keyVersion ?? 1
       try { await this.api('PUT', `/api/v1/device/vault/items/${encodeURIComponent(id)}`, { baseVersion: version, box: sealItem(key, { id, keyVersion }, next) }); return next }
       catch (error) {
         // Another computer made a new key meanwhile: take it (or the vault is locked here now), then again.

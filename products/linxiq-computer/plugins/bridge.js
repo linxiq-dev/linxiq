@@ -35,7 +35,7 @@ function accountFolder(home, scope) {
 
 // The service never opens the interactive user's policy, credentials, store or plugin executables.
 // Only this module, on the signed-in user's side of session-link, owns the instances.
-export function userPluginSession({ home, create = createPluginHost, now = Date.now, distribution = createDistribution(), onNotify }) {
+export function userPluginSession({ home, create = createPluginHost, now = Date.now, distribution = createDistribution(), onNotify, onResidentWechat }) {
   let instance, instanceId, scope, ready, directory, expires = 0, permits = false, hostDeviceId
   let switchTask = Promise.resolve()
   const live = () => permits && expires > now()
@@ -68,7 +68,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
         instanceId = randomUUID()
         instance = create({ directory, enabled: live, builtinKeys: distribution.builtinKeys, deviceId: () => hostDeviceId,
           onResourceNotification: event => onNotify?.(event), onToolsChanged: () => onNotify?.({ method: TOOLS_CHANGED }),
-          onCompanyEvent: () => onNotify?.({ method: COMPANY_EVENT }) })
+          onResidentWechat, onCompanyEvent: () => onNotify?.({ method: COMPANY_EVENT }) })
         ready = instance.start().then(() => true, () => false)
       }
       return instance
@@ -128,7 +128,8 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
  * AI companies, to choose one for a plugin's events, and where such an event goes; take() resolves once it is safely on its
  * way, or throws, with `never` where asking again is of no use.
  */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, companies }) {
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, authorizeOwner, centralOwner = false, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, companies }) {
+  let ownerRevision = 0
   const scope = () => {
     const key = identity()
     return key ? digest(key) : null
@@ -355,14 +356,55 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
     },
     /** What plugins here can begin in this company; nothing while they are away. */
     companyOffers: company => send({ kind:'companyEvents', act:'offers', params:{ company } }).catch(() => null),
+    /** Only the authenticated Remote polling loop can call this; not exposed through the control pipe or Agent tools. */
+    residentWechat: params => send({ kind: 'companyEvents', act: 'residentWechat', params }),
+    async applyAccess(operation, { reduction = false, expectedRevision } = {}) {
+      const current = scope(), { action, pluginId, resources, peerId, rule, event, accountId, resourceId, targetId, includeText } = operation ?? {}
+      if (!current || typeof pluginId !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(pluginId)) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
+      const params = action === 'enable' && !reduction || action === 'disable' ? { id: pluginId, centralAccess: true } :
+        action === 'bind' && Array.isArray(resources) ? { id: pluginId, resources, centralAccess: true, restrictAccess: reduction } :
+        action === 'revoke' && typeof peerId === 'string' ? { pluginId, peerId, centralAccess: true } :
+        action === 'unroute' && typeof rule === 'string' ? { id: rule, pluginId, centralAccess: true } :
+        action === 'route' && !reduction && [rule, event, accountId, resourceId, targetId].every(value => typeof value === 'string') ?
+          { id: targetId.startsWith('company:') ? `resident-wx-${rule}` : rule, pluginId, name: event, accountId, chatId: resourceId, targetId, includeText: includeText === true, centralAccess: true } : undefined
+      if (!params) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+      ++ownerRevision
+      const result = await send({ kind: 'admin', action, params: { ...params, ...(!reduction && typeof expectedRevision === 'string' && { expectedRevision }) } })
+      if (scope() !== current) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
+      return result
+    },
     async owner({action,params = {}} = {}) {
       const key = scope()
+      // This flag is supplied only by the bridge, not the control pipe or the window payload.
+      const { centralAccess: _internal, restrictAccess: _restrict, expectedRevision: _expected, ...given } = params
+      params = given
+      if (centralOwner && (['configure', 'enable', 'route'].includes(action) || (action === 'bind' && params.resources?.length))) {
+        throw Object.assign(new Error('请到 Remote 的权限中心 → 插件授权，启用插件或开放具体账号与资源'), { code: 'PERMISSION_CENTER_REQUIRED' })
+      }
       // Which companies there are is linxiq's to say, not the window's.
+      if (centralOwner && ['settingsGet', 'settingsSet'].includes(action)) params = { ...params, centralAccess: true }
       if (['settingsGet', 'settingsSet'].includes(action) && companies) params = { ...params, context:{ ...params.context, companies:await companies.list().catch(() => []) } }
       if (action === 'peers') {
         if (!key || !active()) return {items:[]}
         const result=await peers()
         return key===scope() && active() ? result : {items:[]}
+      }
+      const administration = new Set(['configure', 'install', 'installCatalog', 'trust', 'enable', 'bind', 'target', 'route', ...(centralOwner ? [] : ['settingsSet']), 'rollback'])
+      const readOnly = ['status', 'resources', 'catalog', 'settingsGet', 'logs'].includes(action)
+      const revision = readOnly ? ownerRevision : ++ownerRevision
+      if (authorizeOwner && administration.has(action)) {
+        params = structuredClone(params)
+        let increases = true
+        if (action === 'bind' && Array.isArray(params.resources)) {
+          if (!params.resources.length) increases = false
+          else {
+            const { bindings } = await send({ kind: 'admin', action: 'resources', params: { id: params.id } })
+            increases = (params.resources ?? []).some(next => !(bindings ?? []).some(current => current.accountId === next.accountId && current.resourceId === next.resourceId
+              && (!next.receiveEvents || current.receiveEvents) && (!next.includeText || current.includeText) && (next.readOnly === true || current.readOnly !== true)))
+          }
+        }
+        if (increases) await authorizeOwner(action, params)
+        if (scope() !== key || revision !== ownerRevision) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
       }
       const result = await send({kind:'admin',action,params,...(['catalog','installCatalog'].includes(action) && {server:server()})})
       if (scope() !== key) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')

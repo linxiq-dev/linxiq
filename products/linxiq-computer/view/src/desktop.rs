@@ -18,7 +18,7 @@ use winit::window::{Theme, Window, WindowId};
 
 const SECTIONS: [(&str, &str, Icon); 18] = [
     ("account", "账户", Icon::Person),
-    ("permissions", "权限", Icon::Shield),
+    ("access-center", "权限（网页）", Icon::Shield),
     ("plugins", "插件中心", Icon::Plugins),
     ("add", "添加电脑", Icon::Plus),
     ("assist", "远程协助", Icon::Assist),
@@ -99,11 +99,13 @@ pub struct Desktop {
     query: String,
     remove_target: Option<String>,
     replace_target: Option<String>,
-    replace_password: String,
+    replace_request: Option<u64>,
     offline_expanded: bool,
     row: usize,
     serial: u64,
     pending: Option<u64>,
+    access_pending: Option<u64>,
+    access_result: Option<Result<(), String>>,
     error: Option<String>,
     activity: Option<Vec<Value>>,
     confirm_disconnect: bool,
@@ -149,11 +151,13 @@ impl Desktop {
             query: String::new(),
             remove_target: None,
             replace_target: None,
-            replace_password: String::new(),
+            replace_request: None,
             offline_expanded: false,
             row: 0,
             serial: 0,
             pending: None,
+            access_pending: None,
+            access_result: None,
             error: None,
             activity: None,
             confirm_disconnect: false,
@@ -191,6 +195,28 @@ impl Desktop {
         fields["action"] = json!(action);
         fields["id"] = json!(self.serial);
         emit(fields);
+    }
+
+    // Mailbox approval can take minutes; it must not block local stop, disconnect or settings actions.
+    fn request_replacement(&mut self, device: &str) {
+        if self.replace_request.is_some() || self.pending.is_some() {
+            return;
+        }
+        self.serial += 1;
+        self.replace_request = Some(self.serial);
+        self.error = None;
+        emit(json!({ "type": "action", "action": "replace-device", "id": self.serial,
+            "device": device, "accessScope": self.state["accessScope"] }));
+    }
+
+    fn open_access_center(&mut self) {
+        if self.access_pending.is_some() {
+            return;
+        }
+        self.serial += 1;
+        self.access_pending = Some(self.serial);
+        self.access_result = None;
+        emit(json!({ "type": "action", "action": "access-center", "id": self.serial, "accessScope": self.state["accessScope"] }));
     }
 
     fn switch_page(&mut self, page: &str) {
@@ -245,8 +271,8 @@ impl Desktop {
         }
         self.page = page.to_owned();
         self.error = None;
+        self.access_result = None;
         self.replace_target = None;
-        self.replace_password.clear();
         self.confirm_disconnect = false;
         emit(json!({ "type": "page", "tab": page, "page": form }));
         if let Some(gfx) = &self.gfx {
@@ -283,6 +309,12 @@ impl Desktop {
                     self.plugins = Plugins::default();
                     emit(json!({ "type": "page", "tab": "plugins" }));
                 }
+                if self.state["accessScope"] != message["accessScope"] {
+                    self.replace_target = None;
+                    self.replace_request = None;
+                    self.access_pending = None;
+                    self.access_result = None;
+                }
                 self.state = message;
             }
             Some("panel") if message["tab"] == self.page => match self.page.as_str() {
@@ -297,10 +329,21 @@ impl Desktop {
                 "workbench" => self.services.line(message["data"].clone()),
                 "plugins" => self.plugins.line(message["data"].clone()),
                 "agents" => self.agents.line(message["data"].clone()),
-                "clients" | "organizations" | "invites" | "permissions" => self.manage.line(message["data"].clone()),
+                "clients" | "organizations" | "invites" => self.manage.line(message["data"].clone()),
                 "assist" => self.assist.line(message["data"].clone()),
                 _ => {}
             },
+            Some("result") if self.replace_request.is_some() && message["id"].as_u64() == self.replace_request => {
+                self.replace_request = None;
+                self.error = message["error"].as_str().map(str::to_owned);
+            }
+            Some("result") if self.access_pending.is_some() && message["id"].as_u64() == self.access_pending => {
+                self.access_pending = None;
+                self.access_result = Some(match message["error"].as_str() {
+                    Some(error) => Err(error.to_owned()),
+                    None => Ok(()),
+                });
+            }
             Some("result") if self.pending.is_some() && message["id"].as_u64() == self.pending => {
                 self.pending = None;
                 self.error = message["error"].as_str().map(str::to_owned);
@@ -440,6 +483,17 @@ impl Desktop {
         }
         if self.pending.is_some() {
             ui.label(RichText::new("正在处理…").weak());
+        }
+        if self.replace_request.is_some() {
+            ui.weak("正在申请替换设备。收到账号确认邮件后请按提示批准，确认前不会替换。");
+        }
+        if self.access_pending.is_some() {
+            ui.weak("正在打开网页权限中心…");
+        }
+        match &self.access_result {
+            Some(Ok(())) => { ui.weak("请在网页权限中心使用与客户端相同的账号登录。"); }
+            Some(Err(error)) => { ui.colored_label(ui.visuals().error_fg_color, error); }
+            None => {}
         }
     }
 
@@ -886,11 +940,10 @@ impl Desktop {
                             if panel::device_action(ui, Icon::Trash, "删除", ActionTone::Destructive, enabled).clicked() {
                                 self.remove_target = Some(device.to_owned());
                                 self.replace_target = None;
-                                self.replace_password.clear();
                             }
-                            if can_replace && panel::device_action(ui, Icon::Connect, "替换为本机", ActionTone::Secondary, enabled).clicked() {
+                            if can_replace && panel::device_action(ui, Icon::Connect, "替换为本机", ActionTone::Secondary, enabled && self.replace_request.is_none()).clicked() {
+                                self.remove_target = None;
                                 self.replace_target = Some(device.to_owned());
-                                self.replace_password.clear();
                             }
                         }
                     }
@@ -899,19 +952,15 @@ impl Desktop {
         );
         if can_replace && self.replace_target.as_deref() == peer["deviceId"].as_str() {
             ui.indent(("replace-device", text(peer, "deviceId")), |ui| {
-                ui.label("用本机接替这条设备记录。确认后，旧注册将失效。");
+                ui.label("用本机接替这条设备记录。邮件批准后，旧设备的登录会失效。");
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.replace_password).password(true)
-                        .hint_text("当前账号密码").desired_width(160.0));
-                    let enabled = !self.replace_password.is_empty() && self.pending.is_none();
-                    if panel::device_action(ui, Icon::Connect, "确认替换", ActionTone::Primary, enabled).clicked() {
-                        let password = std::mem::take(&mut self.replace_password);
+                    let enabled = self.replace_request.is_none() && self.pending.is_none();
+                    if panel::device_action(ui, Icon::Connect, "发送确认邮件", ActionTone::Primary, enabled).clicked() {
                         self.replace_target = None;
-                        self.action("replace-device", json!({ "device": text(peer, "deviceId"), "password": password }));
+                        self.request_replacement(text(peer, "deviceId"));
                     }
                     if panel::device_action(ui, Icon::Close, "取消", ActionTone::Secondary, true).clicked() {
                         self.replace_target = None;
-                        self.replace_password.clear();
                     }
                 });
             });
@@ -1105,7 +1154,7 @@ impl Desktop {
                     if key == "proxies" && state["proxiesAvailable"] != true {
                         continue;
                     }
-                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "flows" || key == "vault" || key == "ssh" || key == "add") && !signed_in(status) {
+                    if (ACCOUNT_PAGES.contains(&key) || key == "conventions" || key == "flows" || key == "vault" || key == "ssh" || key == "add" || key == "access-center") && !signed_in(status) {
                         continue;
                     }
                     // A Server with open signup has no signup invites (organization invites are under 组织).
@@ -1126,7 +1175,11 @@ impl Desktop {
                 }
             });
         if let Some(key) = picked {
-            self.switch_page(key);
+            if key == "access-center" {
+                self.open_access_center();
+            } else {
+                self.switch_page(key);
+            }
         }
 
         // Each content pane needs its own vertical layout even though the sidebar sits beside it.
@@ -1166,7 +1219,7 @@ impl Desktop {
                         });
                     }
                 }
-                "clients" | "organizations" | "invites" | "permissions" => {
+                "clients" | "organizations" | "invites" => {
                     self.manage.draw(ui);
                     if let Some(page) = self.manage.goto.take() { self.switch_page(page) }
                 }
@@ -1183,8 +1236,9 @@ impl Desktop {
                     self.access_row(ui, status);
                     ui.separator();
                     native_permissions(ui);
-                    self.setting(ui, status, "files", "允许远程读写文件");
-                    self.setting(ui, status, "exec", "允许终端");
+                    self.tool_access_setting(ui, status, "files", "允许远程读写文件");
+                    self.tool_access_setting(ui, status, "exec", "允许终端");
+                    ui.weak("开启终端或文件权限，请用同一账号登录网页权限中心并选择本机。关闭权限可在这里操作。");
                     self.setting(ui, status, "lockAfterRemote", "远控结束后锁屏");
                     #[cfg(windows)]
                     self.secure_desktop_setting(ui, status);
@@ -1205,6 +1259,19 @@ impl Desktop {
                 "connections" => self.connections(ui, status),
                 _ => {}
             });
+    }
+
+    fn tool_access_setting(&mut self, ui: &mut Ui, status: &Value, key: &str, label: &str) {
+        let Some(enabled) = status["switches"][key].as_bool() else { return };
+        setting_row(ui, label, |ui| {
+            if enabled {
+                if panel::toggle(ui, true, self.pending.is_none(), label).clicked() {
+                    self.action("switches", json!({ "key": key, "enabled": false, "accessScope": self.state["accessScope"] }));
+                }
+            } else if panel::action(ui, "去网页开启", false, signed_in(status) && self.access_pending.is_none()).clicked() {
+                self.open_access_center();
+            }
+        });
     }
 
     fn setting(&mut self, ui: &mut Ui, status: &Value, key: &str, label: &str) {
@@ -1469,7 +1536,7 @@ impl UpdateView {
 }
 
 /// The pages of the account (account-manage.js): only while this computer is signed in.
-const ACCOUNT_PAGES: [&str; 4] = ["clients", "organizations", "invites", "permissions"];
+const ACCOUNT_PAGES: [&str; 3] = ["clients", "organizations", "invites"];
 fn signed_in(status: &Value) -> bool {
     status["configured"] == true && status["accountRequired"] != true
 }
@@ -1982,6 +2049,44 @@ mod theme_tests {
         assert!(heading.y < files.y && files.y < terminal.y);
         assert!((heading.x - files.x).abs() < 2.0 && (files.x - terminal.x).abs() < 2.0);
         assert!(files_visible && terminal_visible);
+        assert!(position("去网页开启").is_some());
+    }
+
+    #[test]
+    fn opening_web_permissions_from_the_rail_keeps_the_current_settings_page() {
+        use egui_kittest::kittest::Queryable;
+        let mut desktop = Desktop::model();
+        desktop.page = "access".into();
+        desktop.state = json!({"type":"state", "accessScope":1, "status":{"configured":true,"online":true,"account":"A"}});
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(560.0, 400.0))
+            .with_context_setup(|ctx| {
+                gfx::install_panel_fonts(ctx);
+                panel::configure(ctx);
+            })
+            .build_ui_state(|ui, desktop: &mut Desktop| desktop.draw(ui), desktop);
+        harness.run_steps(3);
+        harness.get_by_label("权限（网页）").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().page, "access");
+        assert_eq!(harness.state().settings_page, "access");
+        assert!(harness.state().access_pending.is_some());
+    }
+
+    #[test]
+    fn access_center_lookup_does_not_use_the_pending_slot_for_local_actions() {
+        let mut desktop = Desktop::model();
+        desktop.state = json!({ "accessScope": 1 });
+        desktop.open_access_center();
+        let web = desktop.access_pending.expect("web action id");
+        assert!(desktop.pending.is_none());
+        desktop.action("pause", json!({ "enabled": true }));
+        assert_ne!(desktop.pending, Some(web));
+
+        desktop.line(json!({ "type": "state", "accessScope": 2 }));
+        desktop.line(json!({ "type": "result", "id": web, "action": "access-center" }));
+        assert!(desktop.access_pending.is_none() && desktop.access_result.is_none());
+        assert!(desktop.pending.is_some());
     }
 }
 
@@ -2038,23 +2143,6 @@ mod ui_preview {
                 "computers": [{ "name": "TOWER-PC", "self": true, "deviceId": "home", "organizations": [] },
                     { "name": "OFFICE-PC", "deviceId": "k50", "organizations": [{ "organizationId": "org", "organizationName": "示例团队",
                         "permissions": { "mode": "control", "files": true, "commands": true, "agents": true } }] }] }),
-            "permissions" => json!({ "type": "state", "policy": { "preset": "recommended" },
-                "waiting": [{ "id": "w1", "title": "执行远程命令", "device": "TOWER-PC", "details": ["Agent「TOWER-PC-codex」", "Get-ChildItem C:\\Users\\Alex\\Desktop"], "expiresAt": now + 90_000 }],
-                "computers": [{ "id": "home", "name": "TOWER-PC", "online": true, "self": true }, { "id": "mac", "name": "MacBook", "online": true },
-                    { "id": "muse-box", "name": "muse-sandbox", "online": true, "addedBy": "muse" }],
-                "agents": [
-                    { "id": "cc", "name": "MacBook-claude-code", "online": true, "on": "MacBook", "added": [] },
-                    { "id": "muse", "name": "muse", "online": true, "added": ["muse-box"], "scopes": { "devices": ["muse-box"], "abilities": ["control", "services"] } },
-                    { "id": "codex", "name": "TOWER-PC-codex", "online": false, "on": "TOWER-PC", "added": [] }],
-                "connectors": [{ "id": "g1", "client": "claude.ai", "service": "知识库", "usedAt": now - 3 * hour }],
-                "shared": [{ "id": "s1", "name": "OpenGame", "people": 1, "links": 1, "organizations": 1 }],
-                "suspended": [{ "id": "old", "name": "旧笔记本", "agent": false, "restoreUntil": now + 20 * 24 * hour }],
-                "activity": [
-                    { "at": now - 60_000, "when": "14:05", "who": "Agent「muse」", "what": "调用了服务「知识库」 ×12", "where": "muse-sandbox" },
-                    { "at": now - 120_000, "when": "14:04", "who": "Agent「MacBook-claude-code」", "what": "执行命令", "where": "TOWER-PC" },
-                    { "at": now - 180_000, "when": "14:03", "who": "Agent「muse」", "what": "超出了权限范围，被拦下", "where": "TOWER-PC", "ok": false },
-                    { "at": now - 3 * hour, "when": "11:02", "who": "你", "what": "授权了云端连接器「claude.ai → 知识库」" }],
-                "workbench": "https://remote.example.test/app/services", "history": "https://remote.example.test/app/activity" }),
             "invites" => json!({ "type": "state", "limit": 10, "signupUrl": "https://remote.example.test/app/signup",
                 "password": { "action": "create" },
                 "invites": [{ "inviteId": "i1", "expiresAt": now + 6 * 24 * hour }, { "inviteId": "i2", "email": "friend@example.test", "expiresAt": now + 2 * 24 * hour }] }),
@@ -2357,8 +2445,6 @@ mod ui_preview {
             render_with("vault-locked-asked", "vault", dark, egui::vec2(820.0, 640.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "locked", "asked": { "code": "482 913", "at": 0 }, "myCode": "771 024" })));
             render_with("vault-locked-passkey", "vault", dark, egui::vec2(820.0, 560.0), |desktop| desktop.vault.line(json!({ "type": "state", "state": "locked", "passkeys": [{ "id": "Xk3pQ9zL" }] })));
             render_with("conventions-edit", "conventions", dark, egui::vec2(820.0, 900.0), |desktop| desktop.conventions.preview_edit("a2", "小红书依依号 → TOWER-PC/Agent·小红书，发布前先给我看一眼"));
-            render_with("permissions", "permissions", dark, egui::vec2(820.0, 1500.0), |_| {});
-            render_with("permissions-narrow", "permissions", dark, egui::vec2(820.0, 1000.0), |desktop| desktop.manage.preview_narrow("muse"));
             render_with("workbench-mcp", "workbench", dark, egui::vec2(1000.0, 1100.0), |desktop| desktop.services.preview_command());
             render_with("agents-nokey", "agents", dark, egui::vec2(760.0, 1300.0), |desktop| {
                 let mut state = panel("agents");

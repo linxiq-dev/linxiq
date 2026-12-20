@@ -5,11 +5,11 @@
  *
  * and the enrollment tokens of a hiring the owner signed (tokens: mint, revoke; core/sdk/company/hiring.js).
  *
- * @param {{ employees: object, online?: object, notify: Function, unnotify: Function, verify: Function, say?: Function, tokens?: { mint: Function, revoke: Function } }} parts
+ * @param {{ employees: object, online?: object, notify: Function, unnotify: Function, verify: Function, verifyReceipt?: Function, say?: Function, tokens?: { mint: Function, revoke: Function } }} parts
  */
 import { companyError } from './service.js'
 
-export function createHost({ employees, online, notify, unnotify, verify, say, tokens }) {
+export function createHost({ employees, online, notify, unnotify, verify, verifyReceipt, say, tokens }) {
   const missing = { async runStart() { throw companyError('AWAY', '这台电脑上的灵栖还不会叫这种 Agent，请更新灵栖') }, async runStop() {}, async memberTry() { return { ok: false, why: '这台电脑上的灵栖还不会叫这种 Agent，请更新灵栖' } } }
   const by = reach => (reach?.by === 'computer' ? employees : reach?.by === 'online' ? online : undefined) ?? missing
   return {
@@ -20,7 +20,7 @@ export function createHost({ employees, online, notify, unnotify, verify, say, t
     runAnswer: answer => employees.runAnswer(answer),
     runTell: given => employees.runTell(given),
     memberTry: ({ member, reach }) => by(reach).memberTry({ member, reach }),
-    notify, unnotify, verify, ...(say ? { say } : {}),
+    notify, unnotify, verify, ...(verifyReceipt ? { verifyReceipt } : {}), ...(say ? { say } : {}),
     ...(tokens ? { tokensMint: given => tokens.mint(given), tokensRevoke: given => tokens.revoke(given) } : {}),
   }
 }

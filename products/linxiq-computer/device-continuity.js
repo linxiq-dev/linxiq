@@ -3,6 +3,7 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sig
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
+import { awaitDeviceApproval } from './access-receipt.js'
 
 const run = promisify(execFile)
 const idFormat = /^[a-f\d-]{36}$/i
@@ -54,28 +55,31 @@ async function deviceKey(home, scope, signal) {
   }
 }
 
-/** Authenticate with the host's existing token. The proof only binds a directory entry. */
-export async function bindDeviceContinuity({ home, server, accessToken, signal, replace, password, verifier, request = fetch, keyProvider = deviceKey }) {
-  async function api(route, body) {
-    const response = await request(new URL('/api/v1/device-continuity/' + route, server), {
+/** Use the running host's own sign-in for the device proof and its email approval result. */
+export async function bindDeviceContinuity({ home, server, token, signal, replace, request = fetch, keyProvider = deviceKey }) {
+  async function api(method, path, body) {
+    const accessToken = await token()
+    const timeout = AbortSignal.timeout(method === 'GET' && path.startsWith('/api/v1/device/confirmations/') ? 30_000 : 8000)
+    const response = await request(new URL(path, server), {
       headers: { authorization: 'Bearer ' + accessToken, ...(body ? { 'content-type': 'application/json' } : {}) },
-      method: body ? 'POST' : 'GET',
-      ...(body ? { body: JSON.stringify(body) } : {}),
-      redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+      method, ...(body ? { body: JSON.stringify(body) } : {}),
+      redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     })
     const data = await response.json().catch(() => ({}))
-    if (!response.ok) throw Object.assign(new Error(data.error?.code ?? 'DEVICE_CONTINUITY_UNAVAILABLE'), { code: data.error?.code, status: response.status })
+    if (!response.ok) throw Object.assign(new Error(data.error?.code ?? 'DEVICE_CONTINUITY_UNAVAILABLE'), { code: data.error?.code ?? (response.status === 404 ? 'METHOD_NOT_FOUND' : undefined), status: response.status })
     return data
   }
-  const { scope } = await api('scope')
+  const { scope } = await api('GET', '/api/v1/device-continuity/scope')
   if (typeof scope !== 'string' || !/^[a-f\d]{64}$/.test(scope)) throw new Error('Remote returned an invalid device scope')
   const key = await keyProvider(home, digest(server + '\0' + scope), signal)
   const challengeBody = { publicKey: key.publicKey, ...(replace ? { replace } : {}) }
-  const { challenge } = await api('challenge', challengeBody)
+  const { challenge } = await api('POST', '/api/v1/device-continuity/challenge', challengeBody)
   if (typeof challenge !== 'string' || !/^linxiq-device-v1\.[A-Za-z0-9_-]{43}$/.test(challenge)) throw new Error('Remote returned an invalid device challenge')
   const signature = await key.sign(challenge)
-  // Replacing a computer: the password proves it is the person (an account with a vault sends its verifier instead).
-  const { physicalDeviceId } = await api('confirm', { challenge, signature, ...(replace ? (verifier ? { verifier } : { password }) : {}) })
+  const initial = await api('POST', '/api/v1/device-continuity/confirm', { challenge, signature })
+  if (replace && initial?.approvalRequired !== true) throw new Error('Remote 未要求邮件确认；无法确认这次替换，请更新 Remote')
+  const { physicalDeviceId } = await awaitDeviceApproval(initial, api, { signal }) ?? {}
+  signal?.throwIfAborted()
   if (typeof physicalDeviceId !== 'string' || !idFormat.test(physicalDeviceId)) throw new Error('Remote returned an invalid physical device ID')
   rememberRefreshKey(home, server, digest(server + '\0' + scope))
   return { physicalDeviceId, protection: key.protection }

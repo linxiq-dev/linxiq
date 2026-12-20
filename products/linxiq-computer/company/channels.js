@@ -40,7 +40,7 @@ function unpack(answer) {
   }
 }
 
-async function say(link, server, company, { id, channel, text, mention, link: open, task }) {
+async function say(link, server, company, { id, channel, text, mention, link: open, task }, signal) {
   const { device, account, chat, plugin } = channel
   if (plugin !== WECHAT && plugin !== 'wechat') throw offline()
   if (!chat || bare(chat) === '*') throw companyError('INVALID', '私聊回复缺少收件人')
@@ -56,7 +56,7 @@ async function say(link, server, company, { id, channel, text, mention, link: op
   try {
     // The plugin host reads _meta, not the JSON-RPC sequence number. Keep it across transport retries and restarts.
     answer = await askPlugin(pluginLink(await link()), device, WECHAT, 'tools/call',
-      { name: 'wechat_send', arguments: args, _meta: { 'linxiq.com/requestId': id } }, { requestId: id })
+      { name: 'wechat_send', arguments: args, _meta: { 'linxiq.com/requestId': id } }, { requestId: id, signal })
   } catch (error) {
     if (['PLUGIN_WRITE_UNKNOWN', 'PLUGIN_WRITE_ANSWERED'].includes(error.code)) return { status: 'unknown' }
     if (error.code === 'MAY_HAVE_RUN' && !/timeout|timed out/i.test(`${error.cause?.code} ${error.cause?.message}`)) return { status: 'unknown' }
@@ -155,7 +155,7 @@ async function groupsOn(link, computer, signal) {
 
 export function createChannels({ home, link, server, computers, request, plugins, remoteEvents }) {
   return {
-    say: (company, message) => say(link, server(), company, message),
+    say: (company, message, signal) => say(link, server(), company, message, signal),
     privateRules: company => privateRules(home, company),
     async groups(company, signal) {
       const [{ channels }, all, controller, offers] = await Promise.all([

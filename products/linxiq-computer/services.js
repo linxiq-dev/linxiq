@@ -22,6 +22,7 @@ import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { createGateway } from './service-gateway.js'
+import { residentServiceHandler } from './resident-service.js'
 import { cloudflaredBinary, createTunnel, DEFAULT_TUNNEL_PROTOCOL, TUNNEL_PROTOCOLS } from './service-tunnel.js'
 import { createChannel } from './service-channel.js'
 import { createStdioService, stdioCommand } from './service-stdio.js'
@@ -93,6 +94,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
   transport = () => process.env.LINXIQ_SERVICE_TRANSPORT || 'auto', timing = {}, stdio = createStdioService,
   /** Each visitor's request let in: the service's name and who called (the Worker's assertion), for the activity. */
   onCall = () => {},
+  resident = undefined,
   /** A service went down (two looks in a row) or is back: { id, name, target?, state, since, at, error?, told, asked }; `since`:
    *  when it went down, `told`: who has heard that, `asked`: who may have. → { told, asked?, missed? }: who has heard this now,
    *  who may have, and why somebody has not; then it is said again with the next look. The second argument takes the same as it
@@ -109,6 +111,11 @@ export function createServices({ home, server, account, token, log = () => {}, f
   const silent = new Map(), telling = new Set(), untold = new Set()
   /** The stdio MCP servers of command services, by key: { target, service } (no command runs before a session asks). */
   const bridges = new Map()
+  const residentSlots = new Map()
+  const activeResident = item => {
+    const entry = residentSlots.get(item.key)
+    return resident && entry && entry.accountFile === files().list && entry.target === item.target && resident.available(entry.pluginId, entry.scope) ? entry : undefined
+  }
   const times = { channelAfter: CHANNEL_AFTER_MS, tunnelBack: TUNNEL_BACK_MS, grace: CHANNEL_GRACE_MS, watch: WATCH_MS, beat: BEAT_MS, ...timing }
   /** The way the Worker reaches this computer, as the Server has it; the channel and its ticket; the watch over both. */
   let via = 'tunnel', channel, channelTicket, watch, waysSince = 0, tunnelUpSince = 0, switching = false, channelStop, starts = 0
@@ -119,7 +126,19 @@ export function createServices({ home, server, account, token, log = () => {}, f
     route: id => {
       for (const item of items) {
         const found = remote.get(item.key)
-        if (found?.id === id) return { id, name: item.name, ...(item.authorization ? { authorization: item.authorization } : {}), ...(item.command ? { handle: bridgeFor(item).handle } : { target: new URL(item.target) }), host: found.host, version: found.version,
+        if (found?.id !== id) continue
+        const entry = item.resident ? activeResident(item) : undefined
+        if (item.resident && !entry) return undefined
+        const destination = entry ? { handle: residentServiceHandler({ key: entry.slot, pluginId: entry.pluginId,
+          dispatch: (params, signal) => {
+            const current = () => {
+              const latest = remote.get(item.key)
+              return activeResident(item) === entry && latest?.id === id && latest.version === found.version && !latest.paused && !latest.disabled
+            }
+            if (!current()) throw fail('插件会话已更换', 'PLUGIN_SCOPE_CHANGED')
+            return resident.request(entry.pluginId, entry.scope, params, signal, current)
+          } }) } : item.command ? { handle: bridgeFor(item).handle } : { target: new URL(item.target) }
+        return { id, name: item.name, ...(item.authorization ? { authorization: item.authorization } : {}), ...destination, host: found.host, version: found.version,
           userIds: found.userIds && (Date.now() < membershipUntil ? found.userIds : []),
           active: !found.paused && !found.disabled && (found.target === undefined || found.target === item.target) }
       }
@@ -139,6 +158,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     const { list } = files()
     if (loadedFrom === list) return
     closeBridges([])
+    residentSlots.clear()
     loadedFrom = list; remote = new Map(); remoteVersion = -1
     clearTimeout(membershipTimer); membershipUntil = 0
     try {
@@ -306,6 +326,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
   }
 
   function check(item) {
+    if (item.resident) return Promise.resolve(activeResident(item) ? { ok: true } : { ok: false, error: '宿主插件尚未就绪' })
     if (item.command) return Promise.resolve(bridgeFor(item).check())
     return new Promise(resolve => {
       const url = new URL(item.target)
@@ -373,7 +394,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
    * that speaks stdio. `by`: an Agent here ({ kind: 'agent', name }) or the command line ({ kind: 'cli' }); none for
    * the person at the tray.
    */
-  async function publish({ name, url, command, cwd, key, authorization } = {}, { localOnly, submit = call, by, probeMs = 60_000 } = {}) {
+  async function publish({ name, url, command, cwd, key, authorization } = {}, { localOnly, submit = call, by, probeMs = 60_000, internalResident } = {}) {
     if (publishing) throw fail('正在发布另一项服务，请稍后再试', 'SERVICE_PUBLISH_BUSY')
     load()
     const label = String(name ?? '').trim()
@@ -384,11 +405,12 @@ export function createServices({ home, server, account, token, log = () => {}, f
     if (authorization !== undefined && authorization !== null && authorization !== ''
       && (typeof authorization !== 'string' || authorization.length > 4096 || /[\0\r\n]/.test(authorization))) throw fail('Authorization 要写在一行里（不超过 4096 个字）', 'INVALID_ARGUMENT')
     if (run && url) throw fail('地址和命令只能给一个：网页应用给地址，只支持 stdio 的 MCP 服务给命令', 'INVALID_ARGUMENT')
-    const { target, entry } = run ? { target: stdioTarget(run) } : serviceAddress(url, { localOnly })
-    let item = items.find(other => (key && other.key === key) || other.name === label)
+    const { target, entry } = internalResident ? { target: internalResident.target } : run ? { target: stdioTarget(run) } : serviceAddress(url, { localOnly })
+    let item = items.find(other => (key && other.key === key) || (!internalResident && other.name === label))
+    if (item?.resident && !internalResident || item && internalResident && (!item.resident || item.target !== target)) throw fail('发布的目标和插件不匹配', 'SERVICE_TARGET_NOT_ALLOWED')
     if (!item) {
       if (items.length >= MAX_SERVICES) throw fail(MESSAGES.SERVICE_DEVICE_LIMIT_REACHED, 'SERVICE_DEVICE_LIMIT_REACHED')
-      item = { key: keyFor(label, new Set(items.map(other => other.key))), name: label, target, ...(by ? { by } : {}) }
+      item = { key: internalResident ? key : keyFor(label, new Set(items.map(other => other.key))), name: label, target, ...internalResident && { resident: true }, ...(by ? { by } : {}) }
     }
     const scope = loadedFrom
     publishing = true
@@ -415,6 +437,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
       else { delete item.command; delete item.cwd }
       if (typeof authorization === 'string' && authorization) item.authorization = authorization
       else if (authorization === '' || authorization === null) delete item.authorization
+      if (internalResident) residentSlots.set(item.key, { ...internalResident, accountFile: scope })
       if (!items.includes(item)) items.push(item)
       remote.set(item.key, published)
       save()
@@ -435,7 +458,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     if (!item) throw fail('没有这个服务', 'SERVICE_NOT_FOUND')
     try { await call('DELETE', `/api/v1/services/items/${item.key}`, by ? { by } : undefined) } catch (error) { if (error.code !== 'SERVICE_NOT_FOUND') throw error }
     if (item.id) gateway.revoke(item.id)
-    items = items.filter(entry => entry !== item); remote.delete(item.key); health.delete(item.key)
+    items = items.filter(entry => entry !== item); remote.delete(item.key); health.delete(item.key); residentSlots.delete(item.key)
     save(); closeBridges()
     if (!items.length) stopAll()
     return { removed: item.name }
@@ -462,7 +485,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
   function view(item) {
     const found = remote.get(item.key), checked = health.get(item.key)
     const status = !item.id ? 'pending' : found?.disabled ? 'disabled' : found?.paused ? 'paused' : checked && !checked.ok ? 'app-down' : reach() !== 'none' ? 'online' : 'connecting'
-    return { key: item.key, name: item.name, target: item.target, ...(item.entry ? { entry: item.entry } : {}),
+    return { key: item.key, name: item.name, target: item.target, ...(item.entry ? { entry: item.entry } : {}), ...(item.resident ? { resident: true } : {}),
       ...(item.authorization ? { authorization: true } : {}),
       ...(item.command ? { mcp: 'stdio', command: item.command, ...(item.cwd ? { cwd: item.cwd } : {}), sessions: bridges.get(item.key)?.service.status().sessions ?? 0 } : {}), ...(item.url ? { url: item.url } : {}), status, ...(checked && !checked.ok ? { error: checked.error } : {}),
       ...(item.by ? { by: item.by } : {}) }
@@ -475,6 +498,22 @@ export function createServices({ home, server, account, token, log = () => {}, f
       if (items.length) void ensure().catch(error => log(`services: ${error.message}`))
     },
     publish,
+    residentActive({ slot, id, scope }) {
+      for (const item of items) {
+        const found = remote.get(item.key), resident = item.resident && activeResident(item)
+        if (found?.id === id && resident?.slot === slot && resident.scope === scope && !found.paused && !found.disabled) return true
+      }
+      return false
+    },
+    async publishResident({ pluginId, slot, name, scope }, signal) {
+      if (!resident || typeof pluginId !== 'string' || !/^[a-z0-9-]{1,48}$/.test(pluginId) || typeof slot !== 'string' || !/^[-a-z0-9]{1,48}$/.test(slot) || signal?.aborted)
+        throw fail('不是可发布的常驻服务', 'SERVICE_TARGET_NOT_ALLOWED')
+      const address = createHash('sha256').update(JSON.stringify(['resident', pluginId, slot])).digest('hex')
+      const result = await publish({ name, key: `resident-${address.slice(0, 32)}` }, { internalResident: { pluginId, slot, scope, target: `stdio://localhost/${address.slice(0, 16)}` } })
+      if (signal?.aborted) throw fail('插件会话已经结束', 'PLUGIN_SCOPE_CHANGED')
+      const id = items.find(item => item.key === result.key)?.id
+      return { id, url: result.url }
+    },
     remove,
     setPaused,
     /**

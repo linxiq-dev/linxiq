@@ -404,9 +404,9 @@ export class OwnerControl {
       setTimeout(() => process.exit(RESTART_WITH_PROXY), 300)
       return { restarting: true }
     }
-    // Sign-in from `linxiq login` / `logout` on this computer while the runtime runs (the pipe is local to the user).
-    // signin opens the account window (account-window.js): sign in, sign up, reset a password, or sign out.
-    if (method === 'login' || method === 'logout' || method === 'signin') {
+    // The pipe may open the account window or sign this computer out. It cannot submit account credentials.
+    if (method === 'login') throw Object.assign(new Error('请在灵栖账号窗口或运行 linxiq login，前往浏览器授权'), { code: 'METHOD_NOT_FOUND' })
+    if (method === 'logout' || method === 'signin') {
       if (!this.account) throw new Error('Account changes are not available')
       return this.account[method](params)
     }

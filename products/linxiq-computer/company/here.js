@@ -85,7 +85,7 @@ export function createCompaniesHere({ folder, keys, request: ask, server, self, 
     all.set(id, one)
     return one
   }
-  const open = one => Boolean(one.service && one.ready)
+  const open = one => Boolean(one.service && one.ready && one.home.status().state === 'here')
 
   /** Its program, and what it does through this computer: for its home, which closes it again. */
   async function run(one, { file, key, lost }, say) {

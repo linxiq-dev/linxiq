@@ -9,7 +9,7 @@
  */
 
 /**
- * @param {{ view: () => object, save: (request: object) => Promise<object>, approvals: () => string | undefined, log?: (line: string) => void }} options
+ * @param {{ view: () => object, save: (request: object) => Promise<object>, approvals: () => Promise<string>, log?: (line: string) => void }} options
  */
 export function createConventionsPage({ view, save, approvals, log = () => {} }) {
   let busy = null, notice, error
@@ -37,11 +37,7 @@ export function createConventionsPage({ view, save, approvals, log = () => {} })
         await run(confirming, () => save({ ...edit, scope: m.scope, text: m.text }), () => edit.id ? '已修改，会同步到账号里的其他电脑' : '已保存，会同步到账号里的其他电脑')
       }
       else if (m?.type === 'remove' && typeof m.id === 'string') await run(confirming, () => save({ id: m.id, remove: true }), () => '已删除')
-      else if (m?.type === 'approvals') {
-        const url = approvals()
-        notice = url ? `已在浏览器里打开「权限」：${url}，在那里同意或拒绝` : undefined; error = url ? undefined : '还没登录灵栖服务器'
-        refresh()
-      }
+      else if (m?.type === 'approvals') await run('正在打开网页权限中心…', approvals, () => '请在网页权限中心用同一账号登录，再同意或拒绝')
     }
     refresh()
     return { handle, refresh }

@@ -15,7 +15,9 @@ export const whereTo = (page, command, { platform = process.platform, program = 
 
 const SWITCHES = { exec: '允许终端', files: '允许远程读写文件' }
 /** Where remote commands (exec) or files are switched on. */
-export const whereToTurnOn = (key, at) => whereTo(`本机接入 →「${SWITCHES[key]}」`, `control switches '{"${key}":true}'`, at)
+export const whereToTurnOn = (key, { platform = process.platform, program = linxiqCommand() } = {}) => platform === 'linux'
+  ? whereTo('', `control switches '{"${key}":true}'`, { platform, program })
+  : `用同一账号登录灵栖网页「权限」，选择这台电脑并开启「${SWITCHES[key]}」`
 /** The same for another computer of the account, whose way of calling linxiq is not known here. */
 export const whereToTurnOnAt = (key, platform) => whereToTurnOn(key, { platform, program: 'linxiq' }) +
   (platform === 'linux' ? '；用安装脚本装成服务的服务器上，把 linxiq 换成 sudo linxiq-host' : '')

@@ -7,16 +7,20 @@ import { AccountVault, localKeeper, vaultFile } from '../products/linxiq-compute
 
 /** The Server's vault routes, in memory (linxiq-remote products/remote-server/src/vault.ts does them for real). */
 function fakeServer(password) {
-  const account = { login: 'password:' + password, kdf: null, vault: null, closed: null, directory: [] }
+  const account = { ownerId: 'owner-example', email: 'alex@example.test', generation: 0, login: 'password:' + password, kdf: null, vault: null, closed: null, directory: [] }
   const error = code => Object.assign(new Error(code), { code })
-  const relays = new Map()
   const handle = async (deviceId, method, path, body) => {
+    const url = new URL(path, 'https://example.test')
+    if (url.searchParams.has('vaultOwner') && (url.searchParams.get('vaultOwner') !== account.ownerId || url.searchParams.get('vaultDevice') !== deviceId)) throw error('VAULT_ACCOUNT_MISMATCH')
+    url.searchParams.delete('vaultOwner'); url.searchParams.delete('vaultDevice'); url.searchParams.delete('vaultProtocol'); url.searchParams.delete('vaultGeneration')
+    path = url.pathname + url.search
+    const scope = { account: account.email, ownerId: account.ownerId, deviceId, origin: url.origin, binding: account.vault?.binding ?? account.closed?.binding ?? account.email, generation: account.vault ? String(account.generation) : '' }
     const vault = account.vault
-    if (path === '/api/v1/device/vault' && method === 'GET') return vault ? { enabled: true, kdf: account.kdf, origin: 'https://example.test', keyVersion: vault.keyVersion, wraps: vault.wraps, seq: vault.seq, items: Object.keys(vault.items).length, bytes: 0,
+    if (path === '/api/v1/device/vault' && method === 'GET') return vault ? { ...scope, enabled: true, kdf: account.kdf, keyVersion: vault.keyVersion, wraps: vault.wraps, seq: vault.seq, items: Object.keys(vault.items).length, bytes: 0,
       devices: Object.entries(vault.devices).map(([id, d]) => ({ id, publicKey: d.publicKey, name: d.name, endorsement: d.endorsement, endorsedVersion: d.endorsedVersion })), ...(vault.commit ? { commit: vault.commit } : {}),
       ...(vault.devices[deviceId] ? { device: { registered: true, ...(vault.devices[deviceId].box ? { box: vault.devices[deviceId].box, keyVersion: vault.devices[deviceId].keyVersion } : {}) } } : {}),
-      ...(vault.rotation ? { rotation: vault.rotation } : {}), passkeys: Object.entries(vault.passkeys).map(([id, p]) => ({ id, ...p })),
-      handoffs: Object.entries(vault.handoffs ?? {}).map(([id, ask]) => ({ id, ...ask })) } : { enabled: false, canEnable: true, ...(account.closed ? { closed: account.closed } : {}) }
+      ...(vault.rotation ? { rotation: vault.rotation } : {}), legacyPasskey: Boolean(vault.legacyPasskey),
+      handoffs: Object.entries(vault.handoffs ?? {}).map(([id, ask]) => ({ id, ...ask })) } : { ...scope, enabled: false, canEnable: true, ...(account.closed ? { closed: account.closed } : {}) }
     if (path === '/api/v1/me') return { deviceId }
     if (path === '/api/v1/device/vault/directory') return { devices: account.directory }
     if (path === '/api/v1/device/vault/handoff' && method === 'POST') { vault.handoffs = { ...(vault.handoffs ?? {}), [deviceId]: { publicKey: body.publicKey, name: body.name, at: Date.now() } }; return {} }
@@ -30,7 +34,7 @@ function fakeServer(password) {
     }
     if (path === '/api/v1/device/vault/close' && method === 'POST') {
       if (body.verifier !== account.login) throw error('PASSWORD_INVALID')
-      account.closed = { at: Date.now(), keyVersion: body.keyVersion, statement: body.statement }; account.vault = null; account.login = 'password:' + body.password; account.kdf = null
+      account.closed = { at: Date.now(), keyVersion: body.keyVersion, statement: body.statement, binding: vault.binding }; account.vault = null; account.login = 'password:' + body.password; account.kdf = null
       return { closed: true }
     }
     if (path === '/api/v1/device/vault/device' && method === 'PUT') {
@@ -42,20 +46,16 @@ function fakeServer(password) {
       if (body.verifier !== account.login) throw error('PASSWORD_INVALID')
       if (body.keyVersion !== vault.keyVersion + 1) throw error('VAULT_KEY_STALE')
       if (!body.commit) throw error('INVALID_MESSAGE')
-      vault.keyVersion = body.keyVersion; vault.wraps = body.wraps; vault.passkeys = {}; vault.commit = body.commit; delete vault.rotation
+      vault.keyVersion = body.keyVersion; vault.wraps = body.wraps; vault.legacyPasskey = false; vault.commit = body.commit; delete vault.rotation
       for (const [id, box] of Object.entries(body.items)) vault.items[id] = { version: vault.items[id].version + 1, box }
       for (const id of Object.keys(vault.devices)) { if (body.devices[id]) vault.devices[id] = { ...vault.devices[id], box: body.devices[id], keyVersion: body.keyVersion }; else delete vault.devices[id] }
       return {}
     }
-    const passkey = /^\/api\/v1\/device\/vault\/passkeys\/(.+)$/.exec(path)
-    if (passkey && method === 'PUT') { vault.passkeys[passkey[1]] = { salt: body.salt, box: body.box }; return {} }
-    if (path === '/api/v1/device/vault/relay' && method === 'POST') { const id = 'r' + relays.size + 'x'.repeat(41); relays.set(id, { deviceId }); return { id } }
-    const relay = /^\/api\/v1\/device\/vault\/relay\/([^?]+)/.exec(path)
-    if (relay) { const entry = relays.get(relay[1]); if (entry.deviceId !== deviceId) throw error('VAULT_RELAY_NOT_FOUND'); return entry.answer ? { status: 'answered', answer: entry.answer } : { status: 'waiting' } }
+    if (path === '/api/v1/device/vault/export' && method === 'POST') return { approved: true }
     if (path === '/api/v1/device/vault' && method === 'POST') {
       if (vault) throw error('VAULT_EXISTS')
       if (account.login !== 'password:' + body.password) throw error('PASSWORD_INVALID')
-      account.login = body.verifier; account.kdf = body.kdf; account.vault = { keyVersion: 1, wraps: body.wraps, seq: 0, items: {}, devices: {}, passkeys: {} }
+      account.login = body.verifier; account.kdf = body.kdf; account.generation++; account.vault = { binding: account.email, keyVersion: 1, wraps: body.wraps, seq: 0, items: {}, devices: {} }
       return { enabled: true }
     }
     if (path.startsWith('/api/v1/device/vault/items?')) return { seq: vault.seq, items: Object.entries(vault.items).map(([id, item]) => ({ id, ...item })) }
@@ -79,7 +79,7 @@ function fakeServer(password) {
     }
     throw error('METHOD_NOT_FOUND')
   }
-  return { account, relays, api: (method, path, body) => handle('one', method, path, body), as: deviceId => (method, path, body) => handle(deviceId, method, path, body),
+  return { account, api: (method, path, body) => handle('one', method, path, body), as: deviceId => (method, path, body) => handle(deviceId, method, path, body),
     removed: deviceId => { delete account.vault.devices[deviceId]; account.vault.rotation = { requestedAt: Date.now(), devices: [deviceId] } } }
 }
 
@@ -108,7 +108,7 @@ test('open the vault for the account, then on another computer with the password
     await laptop.unlockWithRescue(rescueCode.toLowerCase())
     assert.equal((await laptop.read('notebook')).version, 1)
     // What is kept here is the key (only linxiq's own account reads the file), not the password.
-    const kept = readFileSync(vaultFile(join(dir, 'tower'), 'https://example.test', 'Alex@Example.test'), 'utf8')
+    const kept = readFileSync(tower.storageFile, 'utf8')
     assert.ok(!kept.includes('a long enough password'))
     // Another computer of the account signs out: it forgets the key.
     laptop.forget()
@@ -204,41 +204,81 @@ test('a computer removed: the next one where the password is typed makes a new k
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('a passkey added where the vault is open opens it on another computer (the browser page simulated)', async () => {
-  const { createECDH, createCipheriv, createHmac, hkdfSync, randomBytes } = await import('node:crypto')
-  const dir = mkdtempSync(join(tmpdir(), 'vault-'))
-  try {
-    const server = fakeServer('a long enough password')
-    let credentialSecret = randomBytes(32), credential = randomBytes(16).toString('base64url')
-    // The web's vault-passkey page: PRF output for the salt asked, sealed to the key in its address, posted to the relay.
-    const page = url => {
-      const params = new URLSearchParams(new URL(url).hash.slice(1))
-      const salt = params.get('mode') === 'enroll' ? params.get('salt') : params.get('creds').split(',').map(pair => pair.split('.')).find(([id]) => id === credential)[1]
-      const prf = createHmac('sha256', credentialSecret).update(Buffer.from(salt, 'base64url')).digest()
-      const eph = createECDH('prime256v1'); eph.generateKeys(); const epk = eph.getPublicKey()
-      const key = Buffer.from(hkdfSync('sha256', eph.computeSecret(Buffer.from(params.get('key'), 'base64url')), epk, 'linxiq vault local v1', 32))
-      const iv = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, iv)
-      const ct = Buffer.concat([cipher.update(JSON.stringify({ credential, prf: prf.toString('base64url') })), cipher.final(), cipher.getAuthTag()])
-      server.relays.get(params.get('relay')).answer = { epk: epk.toString('base64url'), iv: iv.toString('base64url'), ct: ct.toString('base64url') }
-      assert.equal(new URL(url).origin, 'https://example.test')
-      assert.equal(new URL(url).search, '', 'all it needs is after #, never sent to the Server')
-    }
-    const desk = computer(dir, 'desk', server)
-    await desk.enable('a long enough password')
-    await desk.update('notebook', () => ({ a: 1 }))
-    assert.deepEqual(await desk.addPasskey(page, 'a long enough password'), { credential })
-    assert.deepEqual((await desk.status()).passkeys.map(item => item.id), [credential])
-    // A second passkey (another computer's Windows Hello) gets the vault's salt: opening asks once with it.
-    const first = credential
-    credentialSecret = randomBytes(32); credential = randomBytes(16).toString('base64url')
-    await desk.addPasskey(page, 'a long enough password')
-    const added = (await desk.status()).passkeys
-    assert.deepEqual(added.map(item => item.id), [first, credential])
-    assert.equal(new Set(Object.values(server.account.vault.passkeys).map(item => item.salt)).size, 1, 'one salt')
-    const tower = computer(dir, 'tower', server)
-    await tower.unlockWithPasskey(page)
-    assert.deepEqual((await tower.read('notebook')).value, { a: 1 })
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+test('改邮箱保留旧封装与本机钥匙；旧地址给另一个账号也不会共享本机钥匙', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vault-rebind-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { writeFileSync, existsSync } = await import('node:fs')
+  const old = 'alex@example.test', next = 'new@example.test', endpoint = 'https://example.test', password = 'a long enough password'
+  const remote = fakeServer(password)
+  const engine = (email, service = remote, name = 'desk') => new AccountVault({ file: vaultFile(dir, endpoint, email), account: () => email, server: () => endpoint, api: service.as(name), keeper: localKeeper({ home: dir, platform: 'linux' }) })
+  const before = engine(old)
+  const { rescueCode } = await before.enable(password)
+  await before.update('notebook', () => ({ text: 'local fixture' }))
+  const saved = JSON.parse(readFileSync(before.storageFile, 'utf8'))
+  const legacy = vaultFile(dir, endpoint, old)
+  writeFileSync(legacy, JSON.stringify({ ...saved, version: 1, account: old }))
+  rmSync(before.storageFile)
+  const wraps = structuredClone(remote.account.vault.wraps)
+  remote.account.email = next
+  await assert.rejects(before.status(), { code: 'VAULT_ACCOUNT_MISMATCH' })
+  const here = engine(next)
+  assert.equal((await here.status()).open, true, 'the old file passed the device endorsement check')
+  assert.equal(existsSync(legacy), false)
+  assert.deepEqual((await here.read('notebook')).value, { text: 'local fixture' })
+  assert.deepEqual(remote.account.vault.wraps, wraps)
+  const passwordDevice = engine(next, remote, 'password-device'), rescueDevice = engine(next, remote, 'rescue-device')
+  await passwordDevice.unlock(password)
+  await rescueDevice.unlockWithRescue(rescueCode)
+  assert.deepEqual(await passwordDevice.read('notebook'), await rescueDevice.read('notebook'))
+  remote.account.vault.wraps.password = null
+  await here.relock(password)
+  await passwordDevice.unlock(password)
+  const rotated = await here.rotate(password)
+  assert.equal((await passwordDevice.status()).open, true)
+  await engine(next, remote, 'after-rotation').unlockWithRescue(rotated.rescueCode)
+  // Make the synthetic alias file present again. A second account with a different key cannot import it.
+  writeFileSync(legacy, JSON.stringify({ ...saved, version: 1, account: old }))
+  const other = fakeServer(password)
+  other.account.ownerId = 'other-owner-example'
+  const otherDesk = engine(old, other)
+  assert.equal((await otherDesk.status()).open, false)
+  await otherDesk.enable(password)
+  assert.notEqual(otherDesk.storageFile, here.storageFile)
+  assert.deepEqual(await otherDesk.read('notebook'), { version: 0, value: undefined })
+  assert.equal(existsSync(legacy), true, 'an unproven file is not deleted or adopted')
+  await here.close(password)
+  assert.equal((await passwordDevice.status()).closed, 'verified')
+})
+
+test('同一地址重新登录时，在途邮箱批准和旧审计缓存不能串到新会话', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vault-session-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { randomUUID } = await import('node:crypto')
+  const { SecretUses } = await import('../products/linxiq-computer/vault-secrets.js')
+  const remote = fakeServer('a long enough password')
+  let generation = 1, pending, release
+  const wait = new Promise(resolve => { pending = resolve })
+  const reply = new Promise(resolve => { release = resolve })
+  const source = new AccountVault({ file: vaultFile(dir, 'https://example.test', 'alex@example.test'), account: () => 'alex@example.test',
+    session: () => generation, keeper: localKeeper({ home: dir, platform: 'linux' }),
+    api: (method, path, data) => {
+      if (path.startsWith('/api/v1/device/vault/export')) return { approvalRequired: true, id: randomUUID(), expiresAt: Date.now() + 10_000 }
+      if (path.startsWith('/api/v1/device/confirmations/')) { pending(); return reply }
+      return remote.api(method, path, data)
+    } })
+  await source.enable('a long enough password')
+  let current = source
+  const uses = new SecretUses({ vault: () => current, device: () => 'Fixture' })
+  uses.record({ agent: 'example', secret: 's1', name: 'fixture', mode: 'request', ok: true })
+  const exportPending = assert.rejects(source.confirmExport('a long enough password'), { code: 'VAULT_NOT_ALLOWED' })
+  await wait
+  generation++
+  current = { read: async () => ({ value: { uses: [] } }), update: async () => assert.fail('old audit would cross accounts') }
+  release({ status: 'allowed', result: { approved: true } })
+  await exportPending
+  await uses.flush()
+  assert.deepEqual(await uses.list(), [])
+  assert.equal(source.isOpen(), false)
 })
 
 test('a Server that slips in a key of its own gets nothing: not in the list, nor as a new key it seals itself', async () => {
@@ -353,13 +393,13 @@ test('closing the vault: the others forget it on the statement made with the key
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('what takes the key or the secrets away asks for the person: a passkey added, the password checked here', async () => {
+test('taking the key or secrets away requires the password against the local key', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'vault-'))
   try {
     const server = fakeServer('a long enough password')
     const desk = computer(dir, 'desk', server)
     await desk.enable('a long enough password')
-    await assert.rejects(desk.addPasskey(() => {}, 'not the password'), { code: 'PASSWORD_INVALID' })
+    assert.equal(typeof desk.unlockWithPasskey, 'undefined')
     await assert.rejects(desk.confirmPerson({}), { code: 'PASSWORD_REQUIRED' })
     assert.ok(await desk.confirmPerson({ password: 'a long enough password' }))
     // A password lock the Server swapped for one of a key it chose: not this vault's key.

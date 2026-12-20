@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { execFileSync } from 'node:child_process'
 import { createAddPage } from '../products/linxiq-computer/add-window.js'
+import { awaitDeviceApproval } from '../products/linxiq-computer/access-receipt.js'
 
 const site = 'https://linxiq.example.test'
 function page(make, list = []) {
@@ -41,6 +42,27 @@ test('添加电脑: a code for the AIs on it to operate the person\'s computers 
   const asked = [], { panel } = page(async what => { asked.push(what); return { code: 'k7mp2-9xwq4-hd3nt-c8vre-6jbys', expiresAt: 5 } })
   await panel.handle({ type: 'make', reach: false, control: true })
   assert.deepEqual(asked, [{ access: { preset: 'least', reach: false, vault: 'none', devices: '*', abilities: ['control', 'command', 'files', 'browser', 'services', 'plugins'] } }])
+})
+
+test('原生添加电脑：待邮件确认时不显示加入码，批准后才可复制', async () => {
+  const id = '6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f', expiresAt = Date.now() + 600_000
+  for (const status of ['allowed', 'denied']) {
+    const waiting = Promise.withResolvers(), decision = Promise.withResolvers()
+    const { panel, state } = page(() => awaitDeviceApproval({ approvalRequired: true, id, expiresAt }, (method, path) => {
+      assert.equal(method, 'GET')
+      assert.equal(path, `/api/v1/device/confirmations/${id}?wait=20000`)
+      waiting.resolve()
+      return decision.promise
+    }))
+    const making = panel.handle({ type: 'make', reach: true })
+    await waiting.promise
+    assert.equal(state().busy, true)
+    assert.equal(state().made, undefined)
+    decision.resolve({ status, ...(status === 'allowed' ? { result: { code: 'k7mp2-9xwq4-hd3nt-c8vre-6jbys', expiresAt } } : {}) })
+    await making
+    if (status === 'allowed') assert.match(state().made.command, /--code k7mp2-9xwq4-hd3nt-c8vre-6jbys$/)
+    else { assert.equal(state().made, undefined); assert.ok(state().error) }
+  }
 })
 
 test('the installer is a script any sh reads, and refuses what it does not know', { skip: process.platform === 'win32' && 'a POSIX shell' }, () => {

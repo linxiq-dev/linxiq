@@ -16,14 +16,15 @@ const organizationPath = (serviceId, organizationId) =>
  * kept out of the local Agent and CLI methods.
  */
 export function createServiceSharing({ server, token, request = fetch }) {
-  async function call(origin, path, method = 'GET', body) {
-    if (server() !== origin) throw new Error('灵栖服务器已切换，请重试')
+  async function call(origin, path, method = 'GET', body, authorized = () => true) {
+    if (server() !== origin || !authorized()) throw new Error('灵栖服务器已切换，请重试')
     const access = await token()
-    if (server() !== origin) throw new Error('灵栖服务器已切换，请重试')
+    if (server() !== origin || !authorized()) throw new Error('灵栖服务器已切换，请重试')
     const response = await request(new URL(path, origin), { method, redirect: 'error', signal: AbortSignal.timeout(10_000),
       headers: { authorization: `Bearer ${access}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
     const data = await response.json().catch(() => ({}))
+    if (server() !== origin || !authorized()) throw new Error('灵栖账号已切换，请重试')
     if (!response.ok) {
       const code = data?.error?.code ?? `HTTP_${response.status}`
       throw Object.assign(new Error(messages[code] ?? `灵栖服务器拒绝了请求（${code}）`), { code })
@@ -33,7 +34,7 @@ export function createServiceSharing({ server, token, request = fetch }) {
   // The account's own Mac or Windows computers manage it (the Server checks that too).
   const canManage = process.platform === 'darwin' || process.platform === 'win32'
   return {
-    change: (path, method, body) => call(server(), path, method, body),
+    change: (path, method, body, authorized) => call(server(), path, method, body, authorized),
     toolPermissions: () => call(server(), '/api/v1/device/tool-permissions'),
     async issuePersonal(serviceId, kind) {
       const origin = server()

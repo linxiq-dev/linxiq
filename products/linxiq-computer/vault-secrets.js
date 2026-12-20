@@ -166,8 +166,15 @@ export class SecretUses {
     Object.assign(this, { vault, device, delayMs, log })
     this.pending = []
     this.timer = undefined
+    this.source = undefined
+  }
+  scope() {
+    const source = this.vault?.()
+    if (source !== this.source) { this.pending = []; clearTimeout(this.timer); this.source = source }
+    return source
   }
   record({ agent, secret, name, mode, host, command, amount, ok, refused }) {
+    this.scope()
     this.pending.push({ id: randomUUID().replaceAll('-', '').slice(0, 16), at: Date.now(), device: this.device(), agent: String(agent ?? '').slice(0, 80),
       secret, name, mode, ...(host ? { host: String(host).slice(0, 200) } : {}), ...(command ? { command: String(command).slice(0, 160) } : {}),
       ...(amount ? { amount: String(amount).slice(0, 40) } : {}), ok: ok === true, ...(refused ? { refused: String(refused).slice(0, 120) } : {}) })
@@ -178,15 +185,19 @@ export class SecretUses {
     this.timer.unref?.()
   }
   async flush() {
-    if (!this.vault || !this.pending.length) return
+    const source = this.scope()
+    if (!source || !this.pending.length) return
     const adding = this.pending.splice(0)
     try {
-      await this.vault().update(USES, current => {
+      await source.update(USES, current => {
         const seen = new Set((current?.uses ?? []).map(use => use.id))
         return { version: 1, uses: [...(current?.uses ?? []), ...adding.filter(use => !seen.has(use.id))].sort((a, b) => b.at - a.at).slice(0, KEEP) }
       })
-    } catch (error) { this.pending.unshift(...adding); throw error }
+    } catch (error) { if (this.scope() === source) this.pending.unshift(...adding); throw error }
   }
   /** The most recent uses, newest first. */
-  async list(limit = 30) { return [...this.pending].reverse().concat((await this.vault?.().read(USES))?.value?.uses ?? []).slice(0, limit) }
+  async list(limit = 30) {
+    const source = this.scope(), live = [...this.pending].reverse(), saved = await source?.read(USES)
+    return this.scope() === source ? live.concat(saved?.value?.uses ?? []).slice(0, limit) : []
+  }
 }

@@ -26,8 +26,8 @@ export class VaultDevices {
     this.told = new Set()
   }
 
-  async directory() { return (await this.vault().api('GET', '/api/v1/device/vault/directory')).devices ?? [] }
-  async read() { return (await this.vault().read(ITEM)).value }
+  async directory(vault = this.vault()) { return (await vault.api('GET', '/api/v1/device/vault/directory')).devices ?? [] }
+  async read(vault = this.vault()) { return (await vault.read(ITEM)).value }
   remember(doc) { this.allowed = doc ? new Map(Object.entries(doc.devices ?? {}).map(([id, entry]) => [id, entry.identityKey])) : undefined }
 
   /**
@@ -40,15 +40,17 @@ export class VaultDevices {
     // request or a pending approval. An explicit future secret access can still
     // use the vault APIs directly after policy is changed by the owner.
     if (this.vaultPolicy() === 'none') return { confirmed: [], pending: [], skipped: true }
-    const listed = (await this.directory()).filter(item => !['none', 'on_demand'].includes(item.vaultPolicy))
+    const source = this.vault()
+    const listed = (await this.directory(source)).filter(item => !['none', 'on_demand'].includes(item.vaultPolicy))
     const now = Date.now(), by = this.device()
     const entry = item => ({ identityKey: item.identityKey, name: item.name, platform: item.platform, role: item.role, ...(item.agent ? { agent: true } : {}) })
-    const doc = await this.vault().update(ITEM, current => {
+    const doc = await source.update(ITEM, current => {
       if (!current) return { version: 1, devices: Object.fromEntries(listed.map(item => [item.deviceId, { ...entry(item), confirmedAt: now, by: `${by}（开始时已有）` }])) }
       const live = new Set(listed.map(item => item.deviceId))
       const kept = Object.fromEntries(Object.entries(current.devices ?? {}).filter(([id]) => live.has(id)))
       return Object.keys(kept).length === Object.keys(current.devices ?? {}).length ? current : { ...current, devices: kept }
     })
+    this.ensureCurrent(source)
     this.remember(doc)
     const confirmed = [], pending = []
     for (const item of listed) {
@@ -63,10 +65,12 @@ export class VaultDevices {
 
   /** The person confirmed a device (its six digits matched what it shows): on the list with the key it has now. */
   async confirm(deviceId) {
-    const item = (await this.directory()).find(entry => entry.deviceId === deviceId)
+    const source = this.vault()
+    const item = (await this.directory(source)).find(entry => entry.deviceId === deviceId)
     if (!item) throw Object.assign(new Error('That device is no longer on the account'), { code: 'DEVICE_NOT_FOUND' })
-    const doc = await this.vault().update(ITEM, current => ({ version: 1, ...(current ?? {}), devices: { ...(current?.devices ?? {}),
+    const doc = await source.update(ITEM, current => ({ version: 1, ...(current ?? {}), devices: { ...(current?.devices ?? {}),
       [deviceId]: { identityKey: item.identityKey, name: item.name, platform: item.platform, role: item.role, ...(item.agent ? { agent: true } : {}), confirmedAt: Date.now(), by: this.device() } } }))
+    this.ensureCurrent(source)
     this.remember(doc)
     return item
   }
@@ -80,19 +84,26 @@ export class VaultDevices {
     if (organization || assist) return undefined
     // Through the Mac's vault guard, whether it is open is the guard's to say: asked first.
     const vault = this.vault()
-    await vault.ready?.()
-    if (!vault.isOpen()) return undefined
+    await vault.ready?.().catch(() => {})
+    if (this.vault() !== vault || !vault.isOpen()) return undefined
+    this.ensureCurrent(vault)
     if (!this.allowed) {
-      this.loading ??= this.read().then(doc => { this.remember(doc); return doc }).finally(() => { this.loading = undefined })
+      this.loading ??= this.read(vault).then(doc => { if (this.vault() === vault && this.source === vault) this.remember(doc); return doc })
+      const pending = this.loading
+      void pending.finally(() => { if (this.loading === pending) this.loading = undefined }).catch(() => {})
       const doc = await Promise.race([this.loading, new Promise(resolve => setTimeout(resolve, 5_000).unref?.())]).catch(() => undefined)
-      if (!doc) return undefined
+      if (!doc || this.vault() !== vault || this.source !== vault) return undefined
     }
-    if (this.allowed.get(deviceId) === identityKey) return undefined
+    if (!this.allowed || this.allowed.get(deviceId) === identityKey) return undefined
     this.log(`vault: a device not on the confirmed list asked to connect (${deviceId.slice(0, 8)})`)
     void this.review().catch(() => {})
     return { code: 'PEER_NOT_CONFIRMED', message: '这台设备还没在你开着保险箱的电脑上确认。到那台电脑灵栖设备窗口的「保险箱」页，核对数字后确认它。' }
   }
-  forget() { this.allowed = undefined; this.told.clear() }
+  ensureCurrent(source) {
+    if (this.vault() !== source) throw Object.assign(new Error('当前账号已切换'), { code: 'VAULT_ACCOUNT_MISMATCH' })
+    if (this.source !== source) { this.forget(); this.source = source }
+  }
+  forget() { this.source = undefined; this.loading = undefined; this.allowed = undefined; this.told.clear() }
 }
 
 /** The Remote SDK's hooks (shared through globals): the device policy, and the accounts whose vault this computer opened. */

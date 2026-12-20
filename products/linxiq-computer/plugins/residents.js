@@ -60,22 +60,28 @@ export function createResidents({ home, service = false, identity, methods = {},
   const trusted = Object.fromEntries(keys.map(({ id, spki }) => [id, createPublicKey({ key: Buffer.from(spki, 'base64'), format: 'der', type: 'spki' }).export({ type: 'spki', format: 'pem' })]))
   const distribution = createDistribution({ ...from, trusted })
   /** The host that runs, and for which account (the hash bridge.js sends too). */
-  let instance, instanceId, scope, deviceId, closed = false, retryAt = 0
+  let instance, instanceId, scope, deviceId, lifecycle, closed = false, retryAt = 0
   let work = Promise.resolve()
   const serial = fn => { const result = work.then(fn); work = result.catch(() => {}); return result }
   const folderOf = key => join(root, key.slice(0, 20))
 
   async function stop() {
     const old = instance
-    instance = scope = undefined
+    instance = scope = lifecycle = undefined
     await old?.close()
   }
   async function open(key) {
     await prepare(root)
+    const lifetime = lifecycle = Object.freeze({})
+    const guarded = Object.fromEntries(Object.entries(methods).map(([name, run]) => [name, async (params, context) => {
+      const who = await identity()
+      if (!who || closed || lifecycle !== lifetime || digest(who) !== key || context.signal.aborted) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
+      return run(params, { ...context, accountScope: key })
+    }]))
     const host = create({ directory: folderOf(key), builtinKeys: trusted, deviceId: () => deviceId,
       onResourceNotification: onNotify, onToolsChanged: () => onNotify?.({ method: TOOLS_CHANGED }),
-      resident: { runner: { ...runner, spawn, methods } } })
-    try { await host.start() } catch (error) { await host.close().catch(() => {}); throw error }
+      resident: { runner: { ...runner, spawn, methods: guarded } } })
+    try { await host.start() } catch (error) { lifecycle = undefined; await host.close().catch(() => {}); throw error }
     instance = host
     instanceId = randomUUID()
     scope = key
@@ -115,7 +121,8 @@ export function createResidents({ home, service = false, identity, methods = {},
     const any = ours.value?.plugins.length > 0
     if (theirs.status === 'rejected') { if (any && NOT_THERE.includes(theirs.reason?.code)) return ours.value; throw theirs.reason }
     if (!any) return theirs.value
-    return { ...theirs.value, plugins: [...theirs.value.plugins, ...ours.value.plugins], writers: [...theirs.value.writers, ...ours.value.writers] }
+    return { ...theirs.value, plugins: [...theirs.value.plugins, ...ours.value.plugins], writers: [...theirs.value.writers, ...ours.value.writers], rules: [...(theirs.value.rules ?? []), ...(ours.value.rules ?? [])],
+      accessRevision: JSON.stringify([theirs.value.accessRevision, ours.value.accessRevision]), bindings: { ...theirs.value.bindings, ...ours.value.bindings } }
   }
   async function catalog(req, here, person) {
     const theirs = await person(req).catch(error => { if (NOT_THERE.includes(error?.code)) return undefined; throw error })
@@ -129,7 +136,7 @@ export function createResidents({ home, service = false, identity, methods = {},
     const { action, params = {} } = req
     if (action === 'status') return status(req, here, person)
     if (action === 'catalog') return catalog(req, here, person)
-    if (here?.has(action === 'revoke' ? params.pluginId : BY_ID.includes(action) ? params.id : undefined)) return here.admin(action, params)
+    if (here?.has(['revoke', 'route', 'unroute'].includes(action) ? params.pluginId : BY_ID.includes(action) ? params.id : undefined)) return here.admin(action, params)
     if (!['install', 'installCatalog'].includes(action)) return person(req)
     // Which kind a package is says its manifest, which the person's side reads first.
     try { return await person(req) } catch (error) {
@@ -142,6 +149,15 @@ export function createResidents({ home, service = false, identity, methods = {},
   return {
     sync,
     has: key => instance?.has(key) === true,
+    scope: () => scope,
+    running: key => instance?.running(key) === true,
+    async serviceRequest(key, expected, params, { signal } = {}) {
+      const host = instance, before = instanceId
+      if (!host || expected !== scope || !host.has(key)) throw pluginOwnerError('PLUGIN_ENABLE_FIRST')
+      const answer = await host.ask(key, 'serviceRequest', params, { signal, timeoutMs: 35_000 })
+      if (host !== instance || before !== instanceId || expected !== scope || signal?.aborted) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
+      return answer
+    },
     any: () => !!instance,
     /** linxiq's own request to one of these programs (linxiq/<name>), and its notifications. */
     ask: async (key, name, params, options) => {

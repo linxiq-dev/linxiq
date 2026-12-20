@@ -60,7 +60,7 @@ test('whole-screen input waits while a window of linxiq is on screen, not while 
 
 test("the extension refuses linxiq's own pages to an Agent's session", () => {
   const rule = { hosts: ['203.0.113.29', 'linxiq.cn', 'www.linxiq.cn'], paths: ['/app'] }
-  for (const url of ['https://linxiq.cn:20443/app/authorize?code=ABCD-EFGH', 'https://203.0.113.29:20443/app', 'https://www.linxiq.cn/app/remote', 'https://LINXIQ.CN/app/'])
+  for (const url of ['https://linxiq.cn:20443/app/authorize?code=001234', 'https://203.0.113.29:20443/app', 'https://www.linxiq.cn/app/remote', 'https://LINXIQ.CN/app/'])
     assert.equal(protectedPage(url, rule), true, url)
   for (const url of ['https://linxiq.cn/', 'https://linxiq.cn/posts/app', 'https://linxiq.cn/application', 'https://example.com/app', 'not a url'])
     assert.equal(protectedPage(url, rule), false, url)

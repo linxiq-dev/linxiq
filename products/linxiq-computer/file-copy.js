@@ -90,6 +90,15 @@ async function source(path, check) {
   } catch (error) { await handle.close(); throw error }
 }
 
+/** Only the owner-selected workspace can source a company upload. Returns an already-open, checked handle. */
+export async function openApprovedCompanyFile(root, file, home) {
+  if (typeof root !== 'string' || !isAbsolute(root) || typeof file !== 'string' || !file || isAbsolute(file) ||
+      file.includes('\0') || file.split(/[\\/]/).some(piece => !piece || piece.startsWith('.') || piece.includes(':'))) throw new Error('请选择任务工作区内的文件')
+  const allowed = await onlyIn([root], { home })
+  const { handle } = await source(join(root, file), allowed)
+  return handle
+}
+
 /** Where a fetched file goes: { file, part, handle }, the part open for writing. */
 async function destination(path, name, { id, overwrite, check }) {
   let file = resolve(path)

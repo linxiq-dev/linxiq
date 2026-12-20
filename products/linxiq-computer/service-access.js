@@ -259,13 +259,13 @@ export function createServiceAccess({ home, server, account, token, fetch: reque
     },
     connections() { load(); return { items: entries.map(view) } },
     /** One request to a service (the Agents' link_services call): its answer, the body cut at 64 KB. */
-    async call({ target, method = 'GET', path, headers = {}, body, actor }) {
+    async call({ target, method = 'GET', path, headers = {}, body, actor, signal }) {
       const found = await resolve(target)
       const issued = await tokenFor(found.host, typeof actor === 'string' && actor ? actor : undefined)
       const at = typeof path === 'string' && path.startsWith('/') ? path : found.path
       const payload = body === undefined || body === null ? undefined : typeof body === 'string' ? body : JSON.stringify(body)
       const response = await request(`https://${found.host}${at}`, {
-        method: String(method).toUpperCase(), redirect: 'manual', signal: AbortSignal.timeout(60_000),
+        method: String(method).toUpperCase(), redirect: 'manual', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
         headers: { ...(payload && typeof body !== 'string' ? { 'content-type': 'application/json' } : {}), ...headers, 'linxiq-token': issued.token },
         ...(payload ? { body: payload } : {}),
       })

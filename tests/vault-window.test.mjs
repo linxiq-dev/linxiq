@@ -9,7 +9,7 @@ function fakes({ status }) {
   const vault = {
     status: async () => status(), rotationPlan: async () => ({ recipients: [], refused: [] }),
     approveHandoff: record('approveHandoff', id => ({ id, name: 'TOWER-PC' })), refuseHandoff: record('refuseHandoff'), askHandoff: record('askHandoff', { code: '482 913', at: Date.now() }),
-    close: record('close'), forgetClosed: record('forgetClosed'), addPasskey: record('addPasskey', { credential: 'c' }), unlockWithPasskey: record('unlockWithPasskey'),
+    close: record('close'), forgetClosed: record('forgetClosed'),
   }
   const secrets = { list: async () => [{ id: 's1', name: 'openai', kind: 'api-key', hosts: ['api.openai.com'], command: false }], grants: async () => [] }
   const devices = { review: async () => ({ confirmed: [{ id: 'd' }], pending: [{ id: 'evil', name: 'LAB-PC', platform: 'linux', role: 'client', agent: true, code: '305 117', changed: false }] }),
@@ -20,11 +20,13 @@ function fakes({ status }) {
 const settle = () => new Promise(resolve => setTimeout(resolve, 20))
 
 test('the 保险箱 page: what an open vault shows, and what each new button asks for', async () => {
-  const f = fakes({ status: () => ({ enabled: true, open: true, passwordLock: true, items: 3, passkeys: [{ id: 'pk1', addedAt: 1 }], handoffs: [{ id: 'tower', name: 'TOWER-PC', at: 1, code: '482 913' }] }) })
-  const exported = [], installs = [], opened = []
+  const f = fakes({ status: () => ({ enabled: true, open: true, passwordLock: true, items: 3, legacyPasskey: true, handoffs: [{ id: 'tower', name: 'TOWER-PC', at: 1, code: '482 913' }] }) })
+  const exported = [], installs = [], requests = []
+  let approveExport = false
   const guard = { installed: () => false, install: async () => { installs.push('install') }, remove: async () => { installs.push('remove') } }
   const states = []
-  const page = createVaultPage({ vault: () => f.vault, secrets: f.secrets, uses: f.uses, devices: f.devices, guard, openUrl: url => opened.push(url),
+  f.vault.confirmExport = async password => { requests.push(password); if (!approveExport) throw new Error('邮箱拒绝') }
+  const page = createVaultPage({ vault: () => f.vault, secrets: f.secrets, uses: f.uses, devices: f.devices, guard,
     exportVault: async (password, account) => { exported.push([password, account]); return { path: '/Users/Alex/Downloads/x.kdbx', secrets: 1 } } }).open(message => states.push(message))
   await settle()
   const shown = states.at(-1)
@@ -41,19 +43,24 @@ test('the 保险箱 page: what an open vault shows, and what each new button ask
   assert.deepEqual(f.calls.filter(call => call[0] === 'confirm').at(-1), ['confirm', 'tower'])
   assert.match(last().notice, /已交给 TOWER-PC/)
   await page.handle({ type: 'handoffApprove', id: 'tower', passkey: true }); await settle()
-  assert.equal(typeof f.calls.filter(call => call[0] === 'approveHandoff').at(-1)[2].openUrl, 'function')
+  assert.equal(f.calls.filter(call => call[0] === 'approveHandoff').length, 1)
+  assert.match(last().error, /账号密码/)
   await page.handle({ type: 'handoffRefuse', id: 'tower' }); await settle()
   assert.deepEqual(f.calls.at(-1), ['refuseHandoff', 'tower'])
   // A device confirmed.
   await page.handle({ type: 'deviceConfirm', id: 'evil' }); await settle()
   assert.deepEqual(f.calls.at(-1), ['confirm', 'evil']); assert.match(last().notice, /已确认 LAB-PC/)
   // What takes things away asks for the account password.
-  await page.handle({ type: 'passkeyAdd' }); assert.match(last().error, /账号密码/)
-  await page.handle({ type: 'passkeyAdd', password: 'pw' }); await settle()
-  assert.equal(f.calls.at(-1)[0], 'addPasskey'); assert.equal(f.calls.at(-1)[2], 'pw')
+  const previous = f.calls.length
+  await page.handle({ type: 'passkeyAdd', password: 'pw' })
+  assert.equal(f.calls.length, previous)
   await page.handle({ type: 'export', password: 'a file password 1' }); assert.match(last().error, /账号密码/)
   await page.handle({ type: 'export', password: 'short', account: 'pw' }); assert.match(last().error, /12/)
   await page.handle({ type: 'export', password: 'a file password 1', account: 'pw' }); await settle()
+  assert.deepEqual(exported, []); assert.match(last().error, /邮箱拒绝/)
+  approveExport = true
+  await page.handle({ type: 'export', password: 'a file password 1', account: 'pw' }); await settle()
+  assert.deepEqual(requests, ['pw', 'pw'])
   assert.deepEqual(exported, [['a file password 1', 'pw']])
   await page.handle({ type: 'close' }); assert.match(last().error, /账号密码/)
   await page.handle({ type: 'close', password: 'pw' }); await settle()

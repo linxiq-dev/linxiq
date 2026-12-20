@@ -1076,6 +1076,7 @@ fn main() {
     let company_item = MenuItem::new("AI 公司…", true, None);
     let recent_item = MenuItem::new("", true, None);
     let settings_item = MenuItem::new("设置…", true, None);
+    let permissions_item = MenuItem::new("权限（网页）…", true, None);
     let diagnostics_item = MenuItem::new("打开日志文件夹", true, None);
     let account_item = MenuItem::new("登录灵栖…", true, None);
     let connections_item = MenuItem::new("管理本机连接…", true, None);
@@ -1218,6 +1219,8 @@ fn main() {
                 thread::spawn(move || ask(&home, "pause", json!({ "paused": paused })));
             } else if id == *end_assist_item.id() {
                 thread::spawn(move || ask(&home, "assistEnd", json!({})));
+            } else if id == *permissions_item.id() {
+                thread::spawn(move || ask(&home, "desktopWindow", json!({ "tab": "permissions" })));
             } else if id == *company_item.id() {
                 thread::spawn(move || ask(&home, "companyWindow", json!({})));
             } else if id == *notes_item.id() {
@@ -1328,6 +1331,7 @@ fn main() {
         }
 
         let login_needed = runtime == Runtime::SignedOut || status.as_ref().is_some_and(|s| s["accountRequired"] == true || s["guest"] == true);
+        let web_access = !login_needed && status.as_ref().is_some_and(|s| s["configured"] == true);
         let manage = status.as_ref().is_some_and(|s| ["controllers", "blocked"].iter().any(|key| s[*key].as_array().is_some_and(|items| !items.is_empty())));
         let diagnostics = runtime == Runtime::Failed;
         menu_help = status.as_ref().map(|s| s["desktop"]["assistance"].clone()).unwrap_or(Value::Null);
@@ -1355,7 +1359,7 @@ fn main() {
             let running = label.starts_with("正在");
             if driver_item.is_enabled() == running { driver_item.set_enabled(!running); }
         }
-        let structure = (show_activity, recent.is_some(), login_needed, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some(), notes > 0, companies.is_some(), gone.is_empty(), tools.is_empty(), canvas.is_some()));
+        let structure = (show_activity, recent.is_some(), login_needed, web_access, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some(), notes > 0, companies.is_some(), gone.is_empty(), tools.is_empty(), canvas.is_some()));
         if menu_structure != Some(structure) {
             while menu.remove_at(0).is_some() {}
             let _ = menu.append(&title);
@@ -1380,6 +1384,7 @@ fn main() {
             let _ = menu.append(&agents_item);
             #[cfg(windows)]
             let _ = menu.append(&plugins_item);
+            if web_access { let _ = menu.append(&permissions_item); }
             if manage { let _ = menu.append(&connections_item); }
             if diagnostics { let _ = menu.append(&diagnostics_item); }
             let _ = menu.append_items(&[&pause_item, &settings_item, &quit]);

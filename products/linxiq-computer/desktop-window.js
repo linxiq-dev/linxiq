@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { desktopSpawn } from '../../core/sdk/desktop/spawn.js'
+import { createWebOrigin } from './company/web-origin.js'
 import { eachLine } from './lines.js'
 import { viewBinary, viewEnvironment } from './viewer.js'
 
@@ -51,15 +52,55 @@ async function recentActivity(home) {
   } finally { await log.close() }
 }
 
-/** Hosts the native device and settings window. Only its fixed, local actions are dispatched. */
-export function createDesktopWindow({ home, viewer, control, service, lab, pages = {}, log = () => {} }) {
-  let current
-  const tabs = new Set(['devices', 'settings', 'account', 'clients', 'organizations', 'invites', 'assist', 'access', 'general', 'about', 'connections', 'browsers', 'proxies', 'agents', 'plugins', 'conventions', 'flows', 'vault', 'ssh', 'add', 'services', 'workbench', 'permissions'])
+function httpOrigin(value) {
+  if (typeof value !== 'string') return undefined
+  try {
+    const url = new URL(value)
+    if (['https:', 'http:'].includes(url.protocol) && !url.username && !url.password) return url.origin
+  } catch { /* not an absolute web address */ }
+}
 
+/** The account's own web console, discovered the same way as for passkeys. The browser gets no local credentials. */
+export function createAccessCenter({ account, read, open }) {
+  let active
+  function scope() {
+    const signed = account()
+    if (!signed?.account || !httpOrigin(signed.server)) { active = undefined; return }
+    if (!active || ['server', 'account', 'connection'].some(key => active.signed[key] !== signed[key])) {
+      const origin = createWebOrigin({ account: () => ({ server: signed.server, account: signed.account }), request: async (method, path) => {
+        const { serverUrl } = await read(signed, method, path)
+        return { serverUrl: httpOrigin(serverUrl) }
+      } })
+      active = { signed, origin }
+    }
+    return active
+  }
+  return async () => {
+    const current = scope()
+    if (!current) throw new Error('请先在客户端登录灵栖，再打开网页权限中心')
+    const url = new URL('/app/access', await current.origin()).href
+    if (scope() !== current) throw new Error('客户端的账号连接已变化，请重试')
+    open(url)
+    return url
+  }
+}
+
+const accountScope = status => JSON.stringify([status.configured, status.accountRequired, status.account, status.server, status.guest])
+
+/** Hosts the native device and settings window. Only its fixed, local actions are dispatched. */
+export function createDesktopWindow({ home, viewer, control, service, lab, openAccessCenter, pages = {}, log = () => {} }) {
+  let current
+  const tabs = new Set(['devices', 'settings', 'account', 'clients', 'organizations', 'invites', 'assist', 'access', 'general', 'about', 'connections', 'browsers', 'proxies', 'agents', 'plugins', 'conventions', 'flows', 'vault', 'ssh', 'add', 'services', 'workbench'])
+  const oldAccessTab = tab => tab === 'permissions' || tab === 'security'
+
+  const openAccess = async () => {
+    if (!openAccessCenter) throw new Error('网页权限中心不可用')
+    await openAccessCenter()
+  }
   async function show(tab = 'devices', { page } = {}) {
     if (tab === 'extensions') tab = control.browsers ? 'browsers' : 'access'
-    // 本人确认 is gone (approval keys, 2026-12-13): what waits for the person is listed on 权限.
-    if (tab === 'security') tab = 'permissions'
+    // The tray and older shortcuts open the web directly, without changing the active native page.
+    if (oldAccessTab(tab)) { await openAccess(); return { opened: true } }
     if (!tabs.has(tab)) throw new Error('未知的窗口页面')
     if (tab === 'plugins' && !pages.plugins) throw new Error('插件中心不可用')
     if (tab === 'browsers' && !control.browsers) throw new Error('浏览器管理不可用')
@@ -84,23 +125,24 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
       reject(new Error('设备窗口启动超时'))
       child.kill()
     }, 15_000)
-    let updating = false, devices = [], account, listError, lastState, timer, panel, panelName
+    let updating = false, devices = [], account, accessScope = 0, listError, lastState, timer, panel, panelName
     /** Invites made for this account (remote assistance), read now and then. */
     let incoming = [], incomingAt = -Infinity
     let panelGeneration = 0, listGeneration = 0
     function push() {
       const status = control.status()
-      const scope = JSON.stringify([status.configured, status.accountRequired, status.account, status.server, status.guest])
+      const scope = accountScope(status)
       if (scope !== account) {
         devices = []
         incoming = []; incomingAt = -Infinity
         listError = undefined
         account = scope
+        accessScope++
       }
       const assist = status.assist
       // The device page's 连接协助 card and this computer's code (the password stays on the 远程协助 page).
       const message = {
-        type: 'state', devices, listError, loading: updating && !devices.length, service, lab, browserAvailable: !!control.browsers,
+        type: 'state', devices, listError, loading: updating && !devices.length, accessScope, service, lab, browserAvailable: !!control.browsers,
         proxiesAvailable: typeof pages.proxies === 'function',
         invites: control.invitesAvailable?.() ?? true,
         services: control.servicesAvailable?.() ?? false,
@@ -168,7 +210,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
         void refresh()
         return
       }
-      if (!opening.started) return
+      if (!opening.started || oldAccessTab(request.tab)) return
       if (request.type === 'page') {
         panel?.close?.()
         const generation = ++panelGeneration
@@ -186,6 +228,9 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
       }
       if (request.type !== 'action') return
       const run = (method, params = {}) => control.handle(method, params)
+      const sameAccount = scope => {
+        if (scope !== accessScope || account !== accountScope(control.status())) throw new Error('客户端的账号连接已变化，请重试')
+      }
       try {
         let result
         switch (request.action) {
@@ -201,8 +246,9 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
             devices = devices.filter(peer => peer.deviceId !== request.device)
             break
           case 'replace-device':
-            await run('replaceDevice', { deviceId: request.device, password: request.password })
-            await viewer.invalidatePeers().catch(() => {})
+            sameAccount(request.accessScope)
+            await run('replaceDevice', { deviceId: request.device })
+            sameAccount(request.accessScope)
             listGeneration++
             devices = devices.filter(peer => peer.deviceId !== request.device)
             break
@@ -210,8 +256,17 @@ export function createDesktopWindow({ home, viewer, control, service, lab, pages
             if (typeof request.enabled !== 'boolean') throw new Error('缺少接入状态')
             await run('pause', { paused: request.enabled })
             break
+          case 'access-center':
+            sameAccount(request.accessScope)
+            await openAccess()
+            break
           case 'switches':
             if (!['exec', 'files', 'lockAfterRemote', 'secureDesktop'].includes(request.key) || typeof request.enabled !== 'boolean') throw new Error('未知的权限状态')
+            if (request.key === 'exec' || request.key === 'files') {
+              // Old windows can omit the scope and still send enable requests. Never write a broader grant here.
+              sameAccount(request.accessScope === undefined ? accessScope : request.accessScope)
+              if (request.enabled) { await openAccess(); break }
+            }
             await run('switches', { [request.key]: request.enabled })
             break
           case 'hud':
