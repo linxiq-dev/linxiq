@@ -32,12 +32,27 @@ impl Default for Proxies {
     }
 }
 
+fn source_problem(kind: &str, url: &str, content: &str) -> Option<&'static str> {
+    let value = if kind == "uri-list" { content } else { url }.trim();
+    if value.lines().any(|s| s.trim().get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("sub://"))) {
+        return Some("这是 sub:// 分享链接。请在服务商处复制原始订阅网址，建议使用 HTTPS。灵栖不会解析分享口令。");
+    }
+    if kind == "subscription" && !value.is_empty() {
+        let url = value.to_ascii_lowercase();
+        let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+        if value.chars().any(char::is_whitespace) || host.is_none_or(|s| s.is_empty() || s.starts_with(['/', '?', '#'])) {
+            return Some("请粘贴原始订阅网址，支持返回 Clash YAML 或 Base64 内容的 HTTP 和 HTTPS 地址。");
+        }
+    }
+    None
+}
+
 impl Proxies {
     pub fn line(&mut self, message: Value) {
         if message["type"] == "state" {
-            if !message["busy"].is_string()
+            if self.state.as_ref().is_some_and(|old| old["busy"].is_string()) && !message["busy"].is_string()
                 && !message["error"].is_string()
-                && message["notice"].as_str().is_some_and(|t| t.starts_with("已添加"))
+                && message["notice"].as_str().is_some_and(|t| t.starts_with("已添加") || t.starts_with("已保存"))
             {
                 self.name.clear();
                 self.url.clear();
@@ -135,13 +150,19 @@ impl Proxies {
                 } else {
                     "Clash YAML 或 Base64 订阅地址（https://...）"
                 };
-                panel::field(ui, &mut self.url, hint, 420.0, false, !busy);
+                panel::field(ui, &mut self.url, hint, ui.available_width().min(420.0), true, !busy);
+            }
+            let problem = source_problem(&self.kind, &self.url, &self.content);
+            if let Some(problem) = problem {
+                ui.colored_label(Palette::get(ui).warning, problem);
+            } else if self.kind == "subscription" {
+                ui.weak("请从服务商复制原始订阅网址。地址可能含密钥，请勿转发。导入只核对格式，联网情况请看节点状态。");
             }
             ui.horizontal_wrapped(|ui| {
-                panel::field(ui, &mut self.front_proxy, "前置链式代理（可选，如 socks5://127.0.0.1:7890）", 300.0, false, !busy);
-                let ready = !busy
-                    && !self.name.trim().is_empty()
-                    && ((self.kind == "uri-list" && !self.content.trim().is_empty()) || !self.url.trim().is_empty());
+                panel::field(ui, &mut self.front_proxy, "前置链式代理（可选，如 socks5://127.0.0.1:7890）", 300.0, true, !busy);
+                let list = self.kind == "uri-list";
+                let ready = !busy && problem.is_none() && !self.name.trim().is_empty()
+                    && !(if list { &self.content } else { &self.url }).trim().is_empty();
                 if panel::device_action(ui, Icon::Connect, "添加并同步", ActionTone::Primary, ready).clicked() {
                     *send = Some(json!({
                         "type": "add-source",
@@ -149,8 +170,8 @@ impl Proxies {
                             "name": self.name.trim(),
                             "bucket": self.bucket,
                             "kind": self.kind,
-                            "url": self.url.trim(),
-                            "content": self.content.trim(),
+                            "url": if list { "" } else { self.url.trim() },
+                            "content": if list { self.content.trim() } else { "" },
                             "frontProxy": self.front_proxy.trim(),
                         }
                     }));
@@ -214,15 +235,10 @@ impl Proxies {
                 };
                 let count = src["nodeCount"].as_u64().unwrap_or(0);
                 let err = src["lastError"].as_str().unwrap_or("");
-                line(ui, 38.0, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(name).color(colors.ink).strong());
                     panel::chip(ui, &format!("{bucket} · {count} 个节点"), if err.is_empty() { Tone::Neutral } else { Tone::Warning });
-                    if !err.is_empty() {
-                        ui.label(RichText::new(err).color(ui.visuals().error_fg_color).size(12.0));
-                    } else if let Some(masked) = src["maskedUrl"].as_str().filter(|s| !s.is_empty()) {
-                        ui.label(RichText::new(masked).weak().size(11.5));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if self.confirm_source.as_deref() == Some(id.as_str()) {
                             if panel::link_action(ui, "取消", ActionTone::Secondary, true).clicked() {
                                 self.confirm_source = None;
@@ -241,6 +257,11 @@ impl Proxies {
                         }
                     });
                 });
+                if !err.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, err);
+                } else if let Some(masked) = src["maskedUrl"].as_str().filter(|s| !s.is_empty()) {
+                    ui.label(RichText::new(masked).weak().size(13.0));
+                }
             }
         });
     }
@@ -261,11 +282,16 @@ impl Proxies {
                 let risk = node["ipRisk"].as_str().unwrap_or("unknown");
                 let drift = node["hasIpv6Drift"].as_bool() == Some(true);
                 let latency = node["latencyMs"].as_u64();
-                line(ui, 32.0, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(name).color(colors.ink));
                     if !country.is_empty() {
                         panel::chip(ui, country, Tone::Neutral);
                     }
+                    match node["status"].as_str() {
+                        Some("healthy") => panel::chip(ui, "上次检测可用", Tone::Success),
+                        Some("dead") => panel::chip(ui, "上次检测失败", Tone::Warning),
+                        _ => panel::chip(ui, "尚未检测", Tone::Neutral),
+                    };
                     match risk {
                         "residential" => { panel::chip(ui, "家宽", Tone::Success); }
                         "datacenter" => { panel::chip(ui, "机房", Tone::Warning); }
@@ -283,5 +309,20 @@ impl Proxies {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn subscriptions_reject_sharing_format_without_disclosing_it() {
+        let hint = source_problem("subscription", " SuB://PRIVATE ", "").unwrap();
+        assert!(hint.contains("原始订阅网址"));
+        assert!(!hint.contains("PRIVATE"));
+        assert!(source_problem("uri-list", "", "other\nsub://PRIVATE").is_some());
+        assert!(source_problem("subscription", "https://", "").is_some());
+        assert!(source_problem("subscription", "https://proxy.example.test", "").is_none());
+        assert!(source_problem("uri-list", "sub://unused", "example.test:80").is_none());
     }
 }

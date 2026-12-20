@@ -185,7 +185,7 @@ export function createCompanyResidentRuns({ file, target, resolveCurrent, execut
     const validUntil = Math.min(old?.validUntil ?? now() + LEASE_MS, g.expiresAt)
     if (!future(validUntil)) stale()
     permits.set(key, { spec, signal: a.signal, validUntil, cut: Math.min(old?.cut ?? Infinity, monotonic() + validUntil - now()) })
-    return { ...r, requestId, state: 'authorized', grantId: g.grantId, ownerUserId, ownerApproved: true, scopeEnforced: true, scope: spec.scope, validUntil }
+    return { ...r, requestId, state: 'authorized', grantId: g.grantId, ownerUserId, ownerApproved: true, scopeEnforced: true, scope: spec.scope, validUntil, ...(executor.openDisk && { taskDisk: true }) }
   }
 
   async function current(j, signal) {
@@ -195,6 +195,7 @@ export function createCompanyResidentRuns({ file, target, resolveCurrent, execut
   }
 
   function cleanup(j) {
+    j.disk?.close()
     clearTimeout(j.expiry); clearTimeout(j.tick)
     j.authority.signal.removeEventListener('abort', j.onDisconnect)
     if (jobs.get(j.key) === j) jobs.delete(j.key)
@@ -287,9 +288,9 @@ export function createCompanyResidentRuns({ file, target, resolveCurrent, execut
       const update = j.pending ??= Object.freeze({ n: ++j.n, ...(j.finished ?? { state: j.n === 1 ? 'accepted' : 'alive' }) })
       let reply
       try { reply = await j.authority.rpc(RUN_REPORT, reverse(j, { update }), signal) }
-      catch { return plan(j) } // Same n and same update after a lost report response; watchdog is independent.
+      catch { return plan(j, j.finished ? 1000 : HEARTBEAT_MS) } // Same n and same update after a lost report response; watchdog is independent.
       ensureLive(j)
-      if (signal.aborted) return plan(j)
+      if (signal.aborted) return plan(j, j.finished ? 1000 : HEARTBEAT_MS)
       if (only(reply, ['stale']) && reply.stale === true) stale()
       if (only(reply, ['ignored', 'n']) && reply.ignored === true && reply.n !== update.n) stale()
       if (!only(reply, []) && !(only(reply, ['ignored', 'n']) && reply.ignored === true && reply.n === update.n)) return plan(j)
@@ -304,19 +305,20 @@ export function createCompanyResidentRuns({ file, target, resolveCurrent, execut
     const update = terminalUpdate(result)
     if (!update) return haltQuietly(j)
     db.state(j.key, j.spec.fence, 'ended')
+    j.disk?.close()
     j.finished = update
     if (!j.polling) plan(j, 0)
   }
 
   async function start(r, a, p, signal) {
     const key = keyOf(r), permit = permits.get(key)
-    if (!id(p.grantId) || !int(p.validUntil, 1) || !scopeValid(p.scope) || !KINDS.includes(p.kind) ||
+    if (p.taskDisk !== undefined && p.taskDisk !== true || !id(p.grantId) || !int(p.validUntil, 1) || !scopeValid(p.scope) || !KINDS.includes(p.kind) ||
         !only(p.task, ['id', 'title', 'number']) || p.task.id !== r.taskId || !text(p.task.title, 4096) || !int(p.task.number, 1) ||
         !only(p.limits, ['ms', 'steps']) || !int(p.limits.ms, 1, 7 * 86_400_000) || !int(p.limits.steps, 1, 100_000) ||
         !text(p.prompt, 512 * 1024) || !p.prompt.trim()) invalid()
     const order = { task: pick(p.task, ['id', 'number', 'title']), kind: p.kind, prompt: p.prompt, limits: pick(p.limits, ['ms', 'steps']) }
     // This fingerprint is memory-only. A replay with changed material is not a receipt for the original job.
-    const fingerprint = digestRun([p.validUntil, pick(p.scope, SCOPE), order])
+    const fingerprint = digestRun([p.validUntil, pick(p.scope, SCOPE), order, p.taskDisk === true])
     const spec = specOf(r, a, p.grantId)
     if (db.get(key)) {
       if (jobs.get(key)?.fingerprint !== fingerprint) unconfirmed()
@@ -343,7 +345,26 @@ export function createCompanyResidentRuns({ file, target, resolveCurrent, execut
       // The initial core lease round-trip must succeed before delivering any task material.
       await lease(j, AbortSignal.any([j.signal, signal]), true)
       ensureLive(j); available(signal)
-      const running = await executor.start(j.spec, { ...order, deadline: j.deadline }, j.signal)
+      if (p.taskDisk === true && executor.openDisk) {
+        const send = async body => {
+          ensureLive(j)
+          if (j.finished || jobs.get(j.key) !== j) stale()
+          const callSignal = budget(j.signal)
+          // The signed channel revalidates the current device grant on the publishing side.
+          // Locally revalidate the pinned folder and local ceiling before each access.
+          if (body.action === 'disk.chunk' || body.action === 'disk.get' && body.params?.offset != null) {
+            if (await directory(j.spec.scope.cwd, file) !== j.spec.inode) denied()
+          } else await current(j, callSignal)
+          if (await executor.prove(j.spec, callSignal) !== true) denied()
+          ensureLive(j)
+          const result = await j.authority.rpc('linxiq/companyRunDisk', reverse(j, { body }), callSignal)
+          ensureLive(j)
+          if (j.finished || jobs.get(j.key) !== j || callSignal.aborted) stale()
+          return result
+        }
+        j.disk = executor.openDisk(j.spec, send, order.kind === 'check')
+      }
+      const running = await executor.start(j.spec, { ...order, deadline: j.deadline, ...(j.disk && { diskAccess: j.disk.start }) }, j.signal)
       if (typeof running?.done?.then !== 'function') unconfirmed()
       void Promise.resolve(running.done).then(result => finish(j, result)).catch(() => haltQuietly(j))
       ensureLive(j); available(signal)
@@ -372,11 +393,14 @@ export function createCompanyResidentRuns({ file, target, resolveCurrent, execut
     async handle(method, p, context, callSignal) {
       if (method !== RUN_START && method !== RUN_STOP) invalid()
       const r = references(p), a = authority(context, r), stop = method === RUN_STOP
-      const fields = stop ? ['grantId'] : { authorize: [], start: ['grantId', 'validUntil', 'scope', 'limits', 'kind', 'task', 'prompt'], reconcile: ['grantId'] }[p.op]
+      const fields = stop ? ['grantId'] : { authorize: [], start: ['grantId', 'validUntil', 'scope', 'limits', 'kind', 'task', 'prompt', 'taskDisk'], reconcile: ['grantId'] }[p.op]
       if (!Array.isArray(fields) || !only(p, [...REFS, 'requestId', ...(stop ? [] : ['op']), ...fields]) || fields.includes('grantId') && !id(p.grantId) ||
           p.requestId !== `run-${stop ? 'stop' : 'start'}:${digestRun([r.companyId, r.serviceId, r.runId, r.lease])}`) invalid()
       if (stop) return receipt(r, p.requestId, await stopExact(specOf(r, a, p.grantId), keyOf(r)))
-      const signal = budget(a.signal, shutdown.signal, ...(callSignal ? [callSignal] : []))
+      // Cold ACP startup can take longer than a heartbeat. Keep the independent lease
+      // watchdog and the original caller's deadline, even on a local dispatch.
+      const signal = AbortSignal.any([a.signal, shutdown.signal, ...(callSignal ? [callSignal] : []),
+        AbortSignal.timeout(p.op === 'start' ? 19_000 : RPC_MS)])
       if (p.op === 'authorize') return authorize(r, a, p.requestId, signal)
       if (p.op === 'reconcile') return reconcile(r, a, p, signal)
       return start(r, a, p, signal)

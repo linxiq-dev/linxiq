@@ -306,3 +306,29 @@ test('memory is that of a program and what it started', async () => {
   assert.equal(tasklistBytes('INFO: No tasks are running which match the specified criteria.', 1234), undefined)
   assert.ok(await memoryOf(process.pid) > 10 * 1024 * 1024)
 })
+
+test('同一发布者的公司插件只在已启用、空闲和准确配套版本时自动升级，保留回滚选择', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'linxiq-company-update-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const id = 'company', version = '0.1.12', file = 'company-0.1.12.lxp'
+  const fixture = { id, source: program.replaceAll('office', 'company'), list: tools.map(t => ({ ...t, name: t.name.replace('office', 'company') })) }
+  packPlugin(pack(root, { ...fixture, version }), join(root, file))
+  const catalog = [{ id, title: 'Company', description: 'A company', version, keyId: 'linxiq-test', publicKey: ours.pem, platform, file, sha256: createHash('sha256').update(readFileSync(join(root, file))).digest('hex') }]
+  const f = setup(t, { catalog, folder: root })
+  const attempt = (v = version, idle = true) => f.residents().updateCompany(v, () => idle)
+  const installed = async () => (await f.owner('status')).plugins.find(p => p.id === id)
+  await f.owner('install', { sourceDir: pack(root, { ...fixture, version: '0.1.11' }) })
+  await attempt()
+  assert.equal((await installed()).enabled, false)
+  await f.owner('enable', { id })
+  await until(() => f.residents().running(id))
+  await attempt(version, false)
+  await attempt('0.1.13')
+  assert.equal((await installed()).version, '0.1.11')
+  await attempt()
+  assert.equal((await installed()).version, version)
+  assert.equal(f.residents().running(id), true)
+  await f.owner('rollback', { id })
+  await attempt()
+  assert.equal((await installed()).version, '0.1.11')
+})

@@ -15,6 +15,7 @@
  * as nothing is left to do, and the conversation given back (catalog.js): the person can go on with it in the Agent's app.
  */
 import { randomBytes } from 'node:crypto'
+import { dirname, join } from 'node:path'
 import { ACCESS, steersByPrompt } from './catalog.js'
 import { agentError, connectAgent, failure } from './connection.js'
 
@@ -31,12 +32,14 @@ const companyRequest = request => /^company\/([\w-]+)\/([\w-]+)\/([\w-]+)\/([\w-
 const tokens = usage => Number.isFinite(usage?.inputTokens) || Number.isFinite(usage?.outputTokens) ? { in: usage.inputTokens ?? 0, out: usage.outputTokens ?? 0 } : undefined
 
 export class AgentSession {
+  #diskAccess
   /**
    * @param {{ record: object, agent: object, journal: any, launch(agent): Promise<{ command, args, env }>, save(record): void,
    *   giveBack?(thread: string): Promise<void>, version?: string, connect?: typeof connectAgent, stopMs?: number, now?: () => number }} options
    */
-  constructor({ record, agent, journal, launch, save, giveBack, version, connect = connectAgent, stopMs = STOP_MS, now = Date.now }) {
+  constructor({ record, agent, journal, launch, save, giveBack, version, diskAccess, connect = connectAgent, stopMs = STOP_MS, now = Date.now }) {
     Object.assign(this, { record, agent, journal, launch, giveBack, version, connect, stopMs, now })
+    this.#diskAccess = diskAccess
     this.asks = new Map()      // id → { id, kind, title, details, options | fields, answer(reply) }
     this.queue = []            // messages for the turns after this one: { prompt, words }
     this.outstanding = 0       // session/prompt requests the Agent has not answered
@@ -106,6 +109,12 @@ export class AgentSession {
         onMessage: (from, message) => this.#heard(from, message), onRequest: (method, params, signal) => this.#asked(method, params, signal) })
       const capabilities = link.initialized.agentCapabilities ?? {}
       const where = { cwd: record.cwd, mcpServers: [] }
+      // A single-use bootstrap, only in the MCP child's environment. Never read a command from task material.
+      if (!record.nativeId && this.#diskAccess) {
+        where.mcpServers.push({ name: 'company-disk', command: process.execPath,
+          args: [join(dirname(process.argv[1]), 'linxiq.mjs'), 'company-disk-mcp'],
+          env: [{ name: 'LINXIQ_TASK_DISK', value: this.#diskAccess }] })
+      }
       let opened
       if (!record.nativeId) {
         opened = await link.request('session/new', where)
@@ -128,7 +137,7 @@ export class AgentSession {
       this.queue = []
       await this.letGo(link)
       if (record.state === 'closed') throw error
-      record.error = agentError(error)
+      record.error = this.#diskAccess ? agentError(error).replaceAll(this.#diskAccess, '（已隐藏）') : agentError(error)
       this.#note('failed', { error: record.error })
       record.state = 'failed'
       this.#signal()
@@ -217,6 +226,12 @@ export class AgentSession {
 
   #heard(from, message) {
     const kind = message.method === 'session/update' ? message.params?.update?.sessionUpdate : undefined
+    if (this.#diskAccess && message.params?.mcpServers?.length)
+      message = { ...message, params: { ...message.params, mcpServers: [{ name: 'company-disk' }] } }
+    if (this.#diskAccess && from === 'agent') {
+      const frame = JSON.stringify(message)
+      if (frame.includes(this.#diskAccess)) message = JSON.parse(frame.replaceAll(this.#diskAccess, '（已隐藏）'))
+    }
     this.journal.add(from, this.replaying && kind ? { ...message, replay: true } : message)
     if (!kind || this.replaying || !this.turn) return
     const { update } = message.params

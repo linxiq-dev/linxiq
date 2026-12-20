@@ -65,6 +65,8 @@ async function say(link, server, company, { id, channel, text, mention, link: op
     throw offline()
   }
   const value = unpack(answer), reply = value?.result ?? value
+  if (/^wx:[0-9a-f]{64}$/.test(id) && answer?.isError === true && ['declined', 'expired', 'not_confirmed'].includes(reply?.status))
+    return { status: reply.status }
   if (!SENT.includes(reply?.status)) {
     if (/PLUGIN_(AWAY|DISABLED|UNAVAILABLE|PAUSED|NOT_FOUND)|插件(未配置|没开|未启用)/.test(answer?.content?.[0]?.text)) throw offline()
     return { status: 'unknown' }

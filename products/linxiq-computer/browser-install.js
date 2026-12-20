@@ -148,8 +148,8 @@ const isFile = path => { try { return statSync(path).isFile() } catch { return f
 const isDir = path => { try { return statSync(path).isDirectory() } catch { return false } }
 
 /** Whether a browser is installed here (its program found where it installs; on Linux, its command on the PATH). */
-export function browserInstalled(brand) {
-  if (brand === 'fingerprint') return Boolean(findFingerprintKernel())
+export function browserInstalled(brand, home = '') {
+  if (brand === 'fingerprint') return Boolean(findFingerprintKernel(home))
   const browser = known().find(item => item.brand === brand)
   if (!browser) return false
   if (process.platform === 'win32') return browser.exe.some(isFile)
@@ -161,10 +161,10 @@ export function browserInstalled(brand) {
  * Start a browser with these arguments, as the person and outside linxiq's processes: it stays open when linxiq
  * restarts (desktopKeep; macOS: a new instance of the app, since a profile in a data folder of its own is another one).
  */
-export function launchBrowser(brand, args) {
+export function launchBrowser(brand, args, home = '') {
   if (brand === 'fingerprint') {
-    const exe = findFingerprintKernel()
-    if (!exe) throw new Error('指纹浏览器内核尚未安装，请在「浏览器管理」安装或设置 LINXIQ_FINGERPRINT_CHROME')
+    const exe = findFingerprintKernel(home)
+    if (!exe) throw new Error('这台电脑未找到独立浏览器内核，请在「设置 → 浏览器管理」检查安装状态。')
     desktopKeep(exe, args)
     return
   }

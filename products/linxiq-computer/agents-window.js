@@ -25,10 +25,11 @@ export function setupPrompt(command) {
 
 /**
  * @param {{ agents: (args: object) => Promise<object>, jev: (args: object) => Promise<object>, command: () => string,
+ *   listPrograms?: () => Promise<object>,  verified company launch capabilities on this computer
  *   allowed?: { list(): object[], revoke(agent: string): void },   the Agents that work here without asking (agent-runtime/allowed.js)
  *   log?: (line: string) => void }} options
  */
-export function createAgentsPage({ agents, jev, command, allowed, log = () => {} }) {
+export function createAgentsPage({ agents, jev, command, allowed, listPrograms, log = () => {} }) {
   let busy = null, notice, error, welcome = false, shown
 
   function open(send) {
@@ -37,8 +38,14 @@ export function createAgentsPage({ agents, jev, command, allowed, log = () => {}
     shown = publish
     async function refresh() {
       try {
-        const [list, config, jevState] = await Promise.all([agents({ op: 'list' }), agents({ op: 'config' }), jev({ op: 'status' })])
-        data = { agents: list.agents, shared: list.shared, skill: Boolean(list.skill), config, prompt: setupPrompt(command()), jev: jevState, allowed: allowed?.list() ?? [] }
+        const [list, config, jevState, programs] = await Promise.all([agents({ op: 'list' }), agents({ op: 'config' }), jev({ op: 'status' }),
+          listPrograms ? Promise.resolve().then(listPrograms).catch(() => null) : undefined])
+        const limit = programs?.limit
+        const dispatch = Array.isArray(programs?.agents) ? programs.agents.map(item => ({
+          id: item.id, name: item.name, full: limit === 'full' && item.full === true,
+          folder: ['edit', 'folder', 'full'].includes(limit) && item.folder === true,
+        })) : null
+        data = { dispatch, agents: list.agents, shared: list.shared, skill: Boolean(list.skill), config, prompt: setupPrompt(command()), jev: jevState, allowed: allowed?.list() ?? [] }
         publish()
       } catch (problem) {
         log(`agents page: ${problem.message}`)

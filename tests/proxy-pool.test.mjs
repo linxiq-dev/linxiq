@@ -11,6 +11,8 @@ import {
   ProxyPool,
   VAULT_ITEM,
   classifyIpRisk,
+  checkSourceInput,
+  sanitizeSource,
   fetchSubscriptionText,
   hasStickyPlaceholder,
   instantiateStickyProxy,
@@ -21,6 +23,22 @@ import {
 } from '../products/linxiq-computer/proxy-pool.js'
 import { MihomoGateway, ensureMihomoBinary, isOwnMihomoCommand, MIHOMO_MANIFEST, MIHOMO_VERSION } from '../products/linxiq-computer/mihomo-gateway.js'
 import { KERNEL_MANIFEST } from '../products/linxiq-computer/fingerprint-kernel.js'
+
+test('订阅分享格式在保存前拒绝，列表仅展示服务域名，错误不回显令牌', () => {
+  const input = { name: '办公网络', kind: 'subscription' }
+  for (const value of ['sub://PRIVATE', '  SuB://PRIVATE  ', 'https://bad url']) {
+    assert.throws(() => checkSourceInput({ ...input, url: value }), problem =>
+      problem.message.includes('原始订阅网址') && !problem.message.includes('PRIVATE'))
+  }
+  assert.throws(() => checkSourceInput({ ...input, kind: 'uri-list', content: 'sub://PRIVATE' }), /分享链接/)
+  const url = 'https://user:PRIVATE@proxy.example.test/private/PRIVATE?token=PRIVATE#PRIVATE'
+  const ready = checkSourceInput({ ...input, url })
+  assert.equal(ready.url, url)
+  const row = sanitizeSource({ ...ready, lastError: 'HTTP 401 ' + url })
+  assert.equal(row.maskedUrl, 'https://proxy.example.test')
+  assert.match(row.lastError, /HTTP 401/)
+  assert.doesNotMatch(JSON.stringify(row), /PRIVATE/)
+})
 
 function fakeVault() {
   const store = new Map()

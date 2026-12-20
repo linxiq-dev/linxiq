@@ -23,6 +23,20 @@ fn shown(agent: &Value) -> bool {
         || agent["skills"].as_array().is_some_and(|skills| skills.iter().any(|skill| skill["state"] != "missing"))
 }
 
+fn dispatch_status(programs: &Value, agent: &Value) -> &'static str {
+    let Some(rows) = programs.as_array() else {
+        return "公司派活能力暂未核对。请在登录联网后刷新，确认已安装 Agent 运行组件。";
+    };
+    let program = rows.iter().find(|item| item["id"].is_string() && item["id"] == agent["id"]);
+    match program {
+        Some(item) if item["full"] == true && item["folder"] == true => "支持公司启动 · 可授权工作目录内修改或完全访问",
+        Some(item) if item["full"] == true => "支持公司启动 · 可授权完全访问",
+        Some(item) if item["folder"] == true => "支持公司启动 · 可授权工作目录内修改",
+        Some(_) => "支持公司启动 · 当前未开放文件修改",
+        None => "暂未检测到公司可启动的程序。请检查程序安装和版本，也可由已登记的 Agent 主动领活。",
+    }
+}
+
 /// The proxy the Jev requests take, in words.
 fn proxy_text(proxy: &Value) -> String {
     let url = proxy["url"].as_str();
@@ -93,10 +107,12 @@ impl Agents {
                 });
                 ui.add_space(6.0);
             }
+            ui.label("这里让 Agent 调用灵栖工具。公司自动派活还需要执行程序、机主授权和公司入职批准。");
+            ui.weak("到「权限（网页）→ 公司派活」选择工作区和授权期限。完全访问可读写目录外文件并联网，也适用于已授权的外部消息。");
             let agents: Vec<Value> = state["agents"].as_array().cloned().unwrap_or_default().into_iter().filter(shown).collect();
             line(ui, 30.0, |ui| {
                 let ready = agents.iter().filter(|agent| agent["state"] == "ready").count();
-                ui.label(RichText::new(format!("找到 {} 个 Agent，接好 {ready} 个", agents.len())).weak().size(13.0));
+                ui.label(RichText::new(format!("发现 {} 个 Agent · 工具已接入 {ready} 个", agents.len())).weak().size(13.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if panel::device_action(ui, Icon::Agent, "全部接入", ActionTone::Primary, !busy && ready < agents.len()).clicked() {
                         send = Some(json!({ "type": "setup" }));
@@ -149,6 +165,7 @@ impl Agents {
                             }
                         });
                     });
+                    ui.label(RichText::new(dispatch_status(&state["dispatch"], agent)).color(colors.muted).size(13.0));
                 }
             });
 
@@ -313,5 +330,19 @@ impl Agents {
         if let Some(message) = send {
             emit(json!({ "type": "panel-action", "tab": "agents", "data": message }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn company_dispatch_is_distinct_from_tool_setup() {
+        let installed = json!({"id":"editor", "state":"ready"});
+        let programs = json!([{"id":"writer", "full":true, "folder":false}]);
+        assert!(dispatch_status(&programs, &installed).contains("暂未检测到"));
+        assert!(dispatch_status(&Value::Null, &installed).contains("暂未核对"));
+        assert!(dispatch_status(&programs, &json!({"id":"writer","state":"none"})).contains("完全访问"));
+        assert!(!dispatch_status(&json!([{"id":"editor","folder":true}]), &installed).contains("完全访问"));
     }
 }

@@ -113,7 +113,8 @@ export function createCompanyWechat({ session, identity, crypto, remote, control
       // The company outbox fenced it durably before invoking us. Never retry a send.
       const answer = await sendReply(companyId, { id: deliveryId, text, channel: { device: binding.sourceDeviceId,
         account: binding.accountId, chat: binding.chatId, plugin: 'wechat' } }, signal)
-      return { deliveryId, state: answer?.status === 'verified' ? 'verified' : 'unknown' }
+      const state = ['verified', 'declined', 'expired', 'not_confirmed'].includes(answer?.status) ? answer.status : 'unknown'
+      return { deliveryId, state }
     } finally { writes.delete(deliveryId); clearInterval(watchdog); stop.abort() }
   }
 
@@ -150,9 +151,13 @@ export function createCompanyWechat({ session, identity, crypto, remote, control
       ...(op === 'reply' && { deliveryId: params.deliveryId, text: params.text }) }
     validate(p, context)
     check(COMMANDS.has(op) && siteLive(p))
-    const local = await atSource({ ...p, op: 'list' }, context).catch(() => ({ bindings: [] }))
+    // Resolving one opaque grant does not require enumerating the publisher's
+    // WeChat contacts. Only an explicit list request discovers their names.
+    const [local, found] = await Promise.all([
+      (op === 'list' ? atSource(p, context) : source({ op: 'owns', companyId, serviceId, approvedBindingId })).catch(() => ({})),
+      directory(p, context).catch(() => null),
+    ])
     const here = local.bindings ?? []
-    const found = await directory(p, context).catch(() => null)
     validate(p, context)
     const sources = found?.sources ?? []
     if (op === 'list') {
@@ -173,7 +178,7 @@ export function createCompanyWechat({ session, identity, crypto, remote, control
       return { bindings, ...(reason && { reason }) }
     }
     const remoteSources = sources.filter(peer => peer.rules.includes(approvedBindingId))
-    const localMatch = here.some(b => b.approvedBindingId === approvedBindingId)
+    const localMatch = local.owned === true
     check(remoteSources.length + Number(localMatch) <= 1)
     if (!remoteSources.length) return atSource(p, context) // local host rechecks even when the directory is down
     const peer = remoteSources[0]

@@ -322,6 +322,11 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
           else await confirm({ peer, ask:asked, signal:peer.signal })
         } catch (cause) {
           if (cause?.code !== 'NOT_CONFIRMED') throw cause
+          if (connector === 'plugin:wechat' && message?.params?.name === 'wechat_send' &&
+              /^wx:[0-9a-f]{64}$/.test(message.params._meta?.['linxiq.com/requestId'])) {
+            const status = cause.refused ? 'declined' : cause.expired ? 'expired' : 'not_confirmed'
+            return { jsonrpc:'2.0', id:message.id, result:{ isError:true, structuredContent:{ status }, content:[{ type:'text', text:cause.message }] } }
+          }
           return { jsonrpc:'2.0', id:message.id, result:{ isError:true, content:[{ type:'text', text:cause.message }] } }
         }
         // The person may take minutes: everything that let this call in is checked again before it runs.
@@ -377,7 +382,12 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
           !replace.every(id => typeof id === 'string' && /^[^\s\p{C}]{1,256}$/u.test(id)) ||
           new Set(replace).size !== replace.length)) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
       if (replace?.length && !expectedRevision) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
-      const params = action === 'enable' && !reduction || action === 'disable' ? { id: pluginId, centralAccess: true } :
+      const params = action === 'wechatBatch' && !reduction && expectedRevision && pluginId === 'wechat' && Array.isArray(operation.routes) ?
+        { id: pluginId, centralAccess: true, routes: operation.routes.map(row => ({
+          id: 'resident-wx-' + row.rule, pluginId: row.pluginId, name: row.event, accountId: row.accountId,
+          chatId: row.resourceId, targetId: row.targetId, includeText: row.includeText, replace: row.replace,
+        })) } :
+        action === 'enable' && !reduction || action === 'disable' ? { id: pluginId, centralAccess: true } :
         action === 'bind' && Array.isArray(resources) ? { id: pluginId, resources, centralAccess: true, restrictAccess: reduction } :
         action === 'revoke' && typeof peerId === 'string' ? { pluginId, peerId, centralAccess: true } :
         action === 'unroute' && typeof rule === 'string' ? { id: rule, pluginId, centralAccess: true } :
@@ -395,6 +405,7 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       // This flag is supplied only by the bridge, not the control pipe or the window payload.
       const { centralAccess: _internal, restrictAccess: _restrict, expectedRevision: _expected, ...given } = params
       params = given
+      if (action === 'wechatBatch') throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
       if (centralOwner && (['configure', 'enable', 'route'].includes(action) || (action === 'bind' && params.resources?.length))) {
         throw Object.assign(new Error('请到 Remote 的权限中心 → 插件授权，启用插件或开放具体账号与资源'), { code: 'PERMISSION_CENTER_REQUIRED' })
       }

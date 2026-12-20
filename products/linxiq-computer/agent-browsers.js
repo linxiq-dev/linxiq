@@ -303,7 +303,7 @@ export class AgentBrowsers {
    *   now?: () => number, log?: (line: string) => void }} options
    *   install: the extensions page flow (installExtension with this computer's desktop driver), for Chrome.
    */
-  constructor({ home, token, port = () => undefined, connected, waitFor, install, launch = launchBrowser, installed = browserInstalled,
+  constructor({ home, token, port = () => undefined, connected, waitFor, install, launch = (brand, args) => launchBrowser(brand, args, home), installed = brand => browserInstalled(brand, home),
     source = extensionSource, setup = enableDeveloperMode, now = Date.now, log = () => {}, kill = killDataFolder, gracefulClose = null,
     privateProfile = () => false, probeProxy = async () => { throw new Error('无法检测代理') },
     createRelay = async () => { throw new Error('无法启动本机 SOCKS5 转接') }, proxyGateway = null }) {
@@ -374,7 +374,7 @@ export class AgentBrowsers {
     if (profiles.some(item => item.name.toLowerCase() === clean.toLowerCase())) throw Object.assign(new Error(`This computer already has an Agent browser named ${clean}`), { code: 'ALREADY_EXISTS' })
     if (brand !== undefined && !AGENT_BRANDS.includes(brand)) throw Object.assign(new Error(`An Agent browser is ${AGENT_BRANDS.map(brandName).join(' or ')}`), { code: 'INVALID_ARGUMENT' })
     const chosen = brand ?? DAILY_BRANDS.find(item => this.installed(item))
-    if (!chosen || !this.installed(chosen)) throw Object.assign(new Error(`${brand ? brandName(brand) : 'Neither Edge nor Chrome'} is installed on this computer`), { code: 'BROWSER_NOT_INSTALLED' })
+    if (!chosen || !this.installed(chosen)) throw Object.assign(new Error(brand ? `这台电脑未安装 ${brandName(brand)}。请在浏览器管理中检查。` : '未找到 Edge 或 Chrome，请先安装其中一个浏览器。'), { code: 'BROWSER_NOT_INSTALLED' })
     const checkedNetwork = network !== undefined ? checkBrowserNetwork(network) : undefined
     const chosenDisplay = display === 'headless' ? 'headless' : undefined
     const chosenFp = chosen === 'fingerprint' ? checkFingerprintConfig(fingerprint ?? defaultFingerprintConfig()) : undefined

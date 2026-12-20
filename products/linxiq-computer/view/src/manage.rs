@@ -31,6 +31,8 @@ pub struct Manage {
     /// The client, invite or organization a second click confirms (退出登录、作废、退出组织).
     confirm: Option<String>,
     share: Option<Share>,
+    rename: Option<(String, String)>,
+    saving_name: bool,
     /// A page to go to (共享到组织 with no organization yet → 组织; this computer's 退出登录 → 账户), taken by the window.
     pub goto: Option<&'static str>,
 }
@@ -38,11 +40,17 @@ pub struct Manage {
 impl Manage {
     pub fn new(tab: &'static str) -> Self {
         Self { tab, state: None, password: String::new(),
-            account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None, goto: None }
+            account: String::new(), name: String::new(), code: String::new(), email: String::new(), days: 7, confirm: None, share: None, rename: None, saving_name: false, goto: None }
     }
 
     pub fn line(&mut self, message: Value) {
         if message["type"] == "state" {
+            if self.saving_name && message["busy"].is_null() {
+                if message["notice"].is_string() && message["error"].is_null() {
+                    self.rename = None;
+                }
+                self.saving_name = false;
+            }
             self.state = Some(message);
         }
     }
@@ -133,9 +141,18 @@ impl Manage {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(text(device, "name")).color(colors.ink).size(15.0).strong());
+                            let name = text(device, "name");
+                            let reserve = if device["self"] == true { 138.0 } else { 90.0 };
+                            let width = (ui.available_width() - reserve).max(60.0);
+                            ui.add_sized([width, 23.0], egui::Label::new(RichText::new(name).color(colors.ink).size(15.0).strong())
+                                .halign(Align::Min).truncate()).on_hover_text(name);
                             if device["self"] == true {
                                 panel::chip(ui, "本机", Tone::Accent);
+                            }
+                            if let Some(id) = device["nameTarget"].as_str() {
+                                if panel::link_action(ui, "修改名称", ActionTone::Secondary, !busy).clicked() {
+                                    self.rename = Some((id.to_owned(), name.to_owned()));
+                                }
                             }
                         });
                         ui.horizontal(|ui| {
@@ -152,6 +169,7 @@ impl Manage {
                     });
                 });
                 ui.add_space(6.0);
+                self.device_name_editor(ui, device, busy);
                 for client in device["clients"].as_array().into_iter().flatten() {
                     self.client_row(ui, client, busy);
                 }
@@ -196,6 +214,39 @@ impl Manage {
             });
             ui.add_space(10.0);
         }
+    }
+
+    /// A device name is shared by this account. The system hostname is unchanged.
+    fn device_name_editor(&mut self, ui: &mut Ui, device: &Value, busy: bool) {
+        let Some((target, value)) = self.rename.as_mut() else { return };
+        if text(device, "nameTarget") != target { return }
+        let original = device["originalName"].as_str();
+        let mut save = false;
+        let mut reset = false;
+        let mut cancel = false;
+        ui.push_id(("device-name", target.as_str()), |ui| {
+            ui.weak(format!("原设备名 · {}", original.unwrap_or_else(|| text(device, "name"))));
+            ui.weak("仅修改灵栖中的显示名称，电脑的系统名称保持不变。");
+            ui.horizontal_wrapped(|ui| {
+                let field = panel::field(ui, value, "设备名称", fit(ui, 168.0, 270.0), false, !busy);
+                let ready = !busy && !value.trim().is_empty() && value.trim() != text(device, "name");
+                save = panel::link_action(ui, "保存名称", ActionTone::Primary, ready).clicked()
+                    || (ready && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                cancel = panel::link_action(ui, "取消", ActionTone::Secondary, !busy).clicked();
+                if original.is_some() {
+                    reset = panel::link_action(ui, "恢复原名", ActionTone::Secondary, !busy).clicked();
+                }
+            });
+        });
+        if save || reset {
+            let message = json!({ "type": "renameDevice", "deviceId": target,
+                "name": if reset { None } else { Some(value.trim()) } });
+            self.saving_name = true;
+            self.send(message);
+        } else if cancel {
+            self.rename = None;
+        }
+        ui.add_space(8.0);
     }
 
     /// One client on a device: its kind, presence and version; 退出登录 on the right.
@@ -682,16 +733,30 @@ mod tests {
                     { "deviceId": "m", "label": "灵栖", "online": true, "own": true },
                     { "deviceId": "c", "label": "Codex", "online": false, "lastSeenAt": 1 }],
                   "share": { "deviceId": "m", "organizations": [] } },
-                { "name": "TOWER-PC", "online": true, "platform": "Windows", "clients": [
+                { "name": "TOWER-PC", "nameTarget": "h", "online": true, "platform": "Windows", "clients": [
                     { "deviceId": "h", "label": "灵栖", "online": true }],
                   "share": { "deviceId": "h", "organizations": [{ "organizationId": "org", "organizationName": "设计组",
                     "permissions": { "mode": "control", "files": true, "commands": false, "agents": false } }] } }] });
         let shown = texts(state, "clients", 520.0);
-        for expected in ["2 台设备 · 3 个客户端", "MacBook", "本机", "Codex", "TOWER-PC", "设计组 · 可控制", "确认账号密码", "退出登录", "共享到组织"] {
+        for expected in ["2 台设备 · 3 个客户端", "MacBook", "本机", "Codex", "TOWER-PC", "修改名称", "设计组 · 可控制", "确认账号密码", "退出登录", "共享到组织"] {
             assert!(shown.iter().any(|text| text == expected), "missing {expected}: {shown:?}");
         }
         // Codex and TOWER-PC sign out here; this computer's own linxiq goes to the account page to sign out.
         assert_eq!(shown.iter().filter(|text| *text == "退出登录").count(), 3);
+    }
+
+    #[test]
+    fn rename_keeps_the_typed_name_until_the_server_confirms() {
+        let mut panel = Manage::new("clients");
+        panel.rename = Some(("pc".into(), "办公室电脑".into()));
+        panel.saving_name = true;
+        panel.line(json!({"type":"state", "busy":"正在处理…"}));
+        assert!(panel.saving_name);
+        panel.line(json!({"type":"state", "error":"名字已被使用"}));
+        assert_eq!(panel.rename.as_ref().unwrap().1, "办公室电脑");
+        panel.saving_name = true;
+        panel.line(json!({"type":"state", "notice":"已保存设备名称"}));
+        assert!(panel.rename.is_none());
     }
 
     #[test]

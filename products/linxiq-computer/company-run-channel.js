@@ -4,7 +4,7 @@ import { companyRunAuthority, createCompanyResidentRuns, RUN_LEASE, RUN_REPORT, 
 
 export const RUN_CHECK = 'linxiq/companyRunCheck'
 const PATH = '/api/v1/services/company-run-relay', PROOF = '/api/v1/services/company-run-authority'
-const COMMANDS = new Set([RUN_START, RUN_STOP]), FEEDBACK = new Set([RUN_LEASE, RUN_REPORT, RUN_CHECK])
+const COMMANDS = new Set([RUN_START, RUN_STOP]), FEEDBACK = new Set([RUN_LEASE, RUN_REPORT, RUN_CHECK, 'linxiq/companyRunDisk'])
 const PROBE = 'linxiq/companyRunProbe'
 const BLOCK = 32_000, LIMIT = 680_000, life = 12_000, maxWait = 15_000
 const uuid = /^[0-9a-f-]{36}$/
@@ -47,10 +47,10 @@ export function companyRunCodec(crypto, identity) {
 
 /** The publisher and target each run this in their own authenticated host (never in a browser, connector or Agent).
  * `executor` is admitted only by the signed platform supervisor factory; omitting it leaves inbound starts unavailable. */
-export function createCompanyRunChannel({ call, crypto, identity, current, lifetime, file, target, residentReady, residentCall, executor, now = Date.now }) {
+export function createCompanyRunChannel({ call, crypto, identity, current, lifetime, file, target, residentReady, residentCall, executor, listPrograms, now = Date.now }) {
   const codec = companyRunCodec(crypto, identity), leases = new Map(), pending = new Map(), serving = new Map(), starts = new Map()
   const own = new AbortController(), signal = AbortSignal.any([own.signal, lifetime])
-  let closed = false, polling = false, readyAt = 0
+  let closed = false, polling = false, readyAt = 0, programsAt = 0, programs
   const live = () => !signal.aborted && !closed && current()
   const send = (payload, local = signal) => {
     if (!live() || local.aborted) throw unavailable()
@@ -107,8 +107,34 @@ export function createCompanyRunChannel({ call, crypto, identity, current, lifet
         !Number.isSafeInteger(proof.expiresAt) || !verify(grant, p, proof) || !grant.enrolledAgent ||
         !p.scope || !proof.scope || !grant.scope || !identityMatches(grant.scope, proof.scope) || !identityMatches(proof.scope, grant.scope) ||
         !identityMatches(proof.scope, p.scope) || !identityMatches(p.scope, proof.scope)) return false
-    const bound = AbortSignal.any([local, AbortSignal.timeout(Math.max(1, proof.expiresAt - now()))])
+    const bound = AbortSignal.any([local, AbortSignal.timeout(Math.max(1, Math.min(life, proof.expiresAt - now())))])
     return await executor.probe(proof.scope, file, bound, grant.enrolledAgent) && live() && !bound.aborted && proof.expiresAt > now()
+  }
+
+  // Local and relayed orders use the same live proof, lease, execution fence and reverse checks.
+  async function dispatch(grant, lane, method, params, expires, local) {
+    if (!(lane === 'command' ? COMMANDS.has(method) || method === PROBE : FEEDBACK.has(method)) || !matches(grant, params)) throw no()
+    const proof = await authority(grant, params, local)
+    if (!verify(grant, params, proof) || now() >= expires || local.aborted || !live()) throw no()
+    if (method === PROBE) {
+      return probeHere(grant, params, proof, local)
+    } else if (lane === 'command') {
+      if (!receiver?.methods.includes(method) || grant.target.id !== target.deviceId) throw unavailable()
+      const state = boundContext(grant, params)
+      const reply = await receiver.handle(method, params, state.context, local)
+      if (method === RUN_STOP || ['already_ended', 'not_started', 'stopped'].includes(reply?.state)) {
+        state.abort.abort(); leases.delete(runKey(grant, params))
+      } else if (reply?.validUntil) state.expires = Math.min(grant.expiresAt, reply.validUntil + 5000)
+      else state.expires = Math.min(grant.expiresAt, now() + 50_000)
+      return reply
+    } else {
+      if (!residentReady(grant.company, grant.service)) throw unavailable()
+      const started = starts.get(runKey(grant, params))
+      if (!started || started.expires <= now() || !identityMatches(params, started.refs)) throw no()
+      const result = await residentCall(method, method === RUN_CHECK ? params : { ...params, ownerAuthorized: true, deviceId: grant.target.id, grantId: grant.id }, local)
+      if (method === RUN_LEASE && result?.valid && Number.isSafeInteger(result.validUntil)) started.expires = Math.min(grant.expiresAt, result.validUntil + 5000)
+      return result
+    }
   }
 
   async function incoming(message, main) {
@@ -120,28 +146,8 @@ export function createCompanyRunChannel({ call, crypto, identity, current, lifet
     if (!(lane === 'command' ? COMMANDS.has(method) || method === PROBE : FEEDBACK.has(method)) || !matches(grant, params)) return
     let outcome
     try {
-      const proof = await authority(grant, params, signal)
-      if (!verify(grant, params, proof) || now() >= expires || !live()) throw no()
-      if (method === PROBE) {
-        const later = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, expires - now()))])
-        outcome = { result: await probeHere(grant, params, proof, later) }
-      } else if (lane === 'command') {
-        if (!receiver?.methods.includes(method) || grant.target.id !== target.deviceId) throw unavailable()
-        const state = boundContext(grant, params), later = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, expires - now()))])
-        const reply = await receiver.handle(method, params, state.context, later)
-        if (method === RUN_STOP || ['already_ended', 'not_started', 'stopped'].includes(reply?.state)) {
-          state.abort.abort(); leases.delete(runKey(grant, params))
-        } else if (reply?.validUntil) state.expires = Math.min(grant.expiresAt, reply.validUntil + 5000)
-        else state.expires = Math.min(grant.expiresAt, now() + 50_000)
-        outcome = { result: reply }
-      } else {
-        if (!residentReady(grant.company, grant.service)) throw unavailable()
-        const started = starts.get(runKey(grant, params))
-        if (!started || started.expires <= now() || !identityMatches(params, started.refs)) throw no()
-        const result = await residentCall(method, method === RUN_CHECK ? params : { ...params, ownerAuthorized: true, deviceId: grant.target.id, grantId: grant.id }, signal)
-        if (method === RUN_LEASE && result?.valid && Number.isSafeInteger(result.validUntil)) started.expires = Math.min(grant.expiresAt, result.validUntil + 5000)
-        outcome = { result }
-      }
+      const local = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, expires - now()))])
+      outcome = { result: await dispatch(grant, lane, method, params, expires, local) }
     } catch (error) { outcome = { error: typeof error?.code === 'string' && /^[A-Z_]{1,100}$/.test(error.code) ? error.code : 'RUN_UNCONFIRMED' } }
     if (live() && now() < expires) {
       const pieces = codec.pack(grant, message, outcome, 'reply')
@@ -160,7 +166,15 @@ export function createCompanyRunChannel({ call, crypto, identity, current, lifet
     if (!receiver?.methods.length && !activePublisher && !pending.size) return
     polling = true
     try {
-      if (receiver?.methods.length && at >= readyAt) { await send({ op: 'ready' }); readyAt = now() + 8000 }
+      if (receiver?.methods.length && at >= readyAt) {
+        if (listPrograms && at >= programsAt) {
+          programsAt = at + 60_000
+          void Promise.resolve().then(listPrograms).then(list => { programs = list }, () => { programs = undefined })
+        }
+        try { await send({ op: 'ready', ...(programs && { programs }) }) }
+        catch (e) { if (!programs || e?.code !== 'INVALID_MESSAGE') throw e; await send({ op: 'ready' }) }
+        readyAt = now() + 8000
+      }
       const { items } = await send({ op: 'inbox' })
       if (!live() || !Array.isArray(items)) return
       for (const message of items) {
@@ -179,9 +193,19 @@ export function createCompanyRunChannel({ call, crypto, identity, current, lifet
   }
 
   async function exchange(grant, lane, method, params, senderSignal = signal) {
-    const expires = Math.min(now() + life, grant.expiresAt), id = randomUUID(), message = { id, lane, expires }
-    const local = AbortSignal.any([signal, senderSignal, AbortSignal.timeout(Math.max(1, Math.min(maxWait, expires - now())))])
+    const starting = method === RUN_START && params.op === 'start'
+    const expires = Math.min(now() + (starting ? 21_000 : life), grant.expiresAt), id = randomUUID(), message = { id, lane, expires }
+    const local = AbortSignal.any([signal, senderSignal, AbortSignal.timeout(Math.max(1, Math.min(starting ? 21_000 : maxWait, expires - now())))])
     if (expires <= now() || !matches(grant, params) || pending.size >= 48) throw unavailable()
+    if (grant.source.id === target.deviceId && grant.target.id === target.deviceId) {
+      const localIdentity = identity()
+      if (localIdentity.deviceId !== target.deviceId || localIdentity.publicKey !== grant.target.key || grant.source.key !== grant.target.key) throw no()
+      if (grant.source.owner !== target.ownerUserId || grant.target.owner !== target.ownerUserId ||
+          !residentReady(grant.company, grant.service) || !live() || local.aborted) throw no()
+      const result = await dispatch(grant, lane, method, structuredClone(params), expires, local)
+      if (local.aborted || !live() || expires <= now()) throw unavailable()
+      return result
+    }
     const pieces = codec.pack(grant, message, { method, params }, 'request')
     pending.set(id, message)
     try {

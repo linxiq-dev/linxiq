@@ -166,6 +166,7 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     // this branch. No RPC field can opt a normal command into a company grant.
     const configured = limit()
     const most = Object.hasOwn(ACCESS, configured) ? configured : company && configured === undefined ? 'full' : 'edit'
+    if (!company || action !== 'start' || params.resume || !params.requestId?.startsWith('company-run:')) delete params.diskAccess
     if (action === 'start') {
       if (company && params.access === 'full') {
         if (!AGENTS.find(agent => agent.id === params.agent)?.modes?.full || params.resume || !params.requestId?.startsWith('company-run:'))

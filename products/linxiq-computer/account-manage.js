@@ -22,6 +22,7 @@ const TEXT = {
   ORGANIZATION_MEMBER_NOT_FOUND: '没有找到这个成员',
   ORGANIZATION_DEVICE_UNSUPPORTED: '只有装了灵栖的电脑能共享',
   DEVICE_NOT_FOUND: '没有找到这台设备',
+  NAME_TAKEN: '这个名字已被使用，请换一个容易区分的设备名称。',
   INVALID_MESSAGE: '填写的内容不符合要求',
   REQUEST_CONFLICT: '已经存在，请刷新后再试',
   METHOD_NOT_FOUND: 'Remote 服务需要更新后才能在这里管理账号',
@@ -71,7 +72,8 @@ export function devicesOf(items, mine = () => false) {
     })).sort((a, b) => Number(b.online) - Number(a.online) || Number(b.source === 'linxiq') - Number(a.source === 'linxiq')
       || a.label.localeCompare(b.label, 'zh-CN'))
     return {
-      key, name: computer, self, platform: SYSTEMS[host.platform] ?? host.platform ?? '', ...presence(members), clients,
+      key, name: computer, nameTarget: host.deviceId, originalName: host.deviceGroup?.originalName,
+      self, platform: SYSTEMS[host.platform] ?? host.platform ?? '', ...presence(members), clients,
       ...(systemLine(host.system) ? { system: systemLine(host.system) } : {}),
       ...(shareable ? { share: { deviceId: shareable.deviceId, organizations: (shareable.organizationShares ?? []).map(grant => ({
         organizationId: grant.organizationId, organizationName: grant.organizationName, permissions: grant.permissions })) } } : {}),
@@ -276,6 +278,14 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
     return { devices: list, organizations: orgs.map(({ id, name }) => ({ id, name })),
       deviceCount: list.length, clientCount: list.reduce((sum, device) => sum + device.clients.length, 0) }
   }, {
+    renameDevice: async m => {
+      const name = typeof m.name === 'string' ? m.name.trim().normalize('NFC') : m.name
+      if (name !== null && (typeof name !== 'string' || !name || name.length > 40 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}（）()\\/]/u.test(name))) {
+        throw new Error('请输入 1 到 40 个字符，避免使用括号、斜杠或换行。')
+      }
+      await call(`/api/v1/account/devices/${encodeURIComponent(m.deviceId)}/name?identity=application`, { method: 'PATCH', body: { name } })
+      return name === null ? '已恢复原设备名称' : '已保存设备名称'
+    },
     signOut: async m => {
       await change(`/api/v1/account/devices/${encodeURIComponent(String(m.deviceId ?? ''))}?identity=application&scope=application`, 'DELETE')
       return '已让这个客户端退出登录'

@@ -247,16 +247,19 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       if (!groups.has(k)) groups.set(k, [])
       groups.get(k).push(rule)
     }
-    let active
+    let active, saved
     for (const rules of groups.values()) {
       const company = rules.some(residentRoute)
       if (company && !active) {
-        try { active = Object.values(wechatState()).filter(b => b?.state === 'active' && b.expiresAt > now()) }
+        try { saved = Object.values(wechatState()); active = saved.filter(b => b?.state === 'active' && b.expiresAt > now()) }
         catch { active = [] }
       }
       const live = rules.filter(rule => !residentRoute(rule) || active.some(b => belongs(rule, b)))
       if (company && (live.length !== 1 || residentRoute(live[0]))) blocked.push(rules[0])
-      for (const rule of rules) states.set(rule.id, !live.includes(rule) ? 'pending' : live.length > 1 ? 'conflict' : 'active')
+      for (const rule of rules) {
+        const stopped = !live.includes(rule) && saved?.some(b => b && belongs(rule, b) && (b.state === 'disabled' || b.expiresAt <= now()))
+        states.set(rule.id, !live.includes(rule) ? stopped ? 'disabled' : 'pending' : live.length > 1 ? 'conflict' : 'active')
+      }
     }
     return { states, blocked }
   }
@@ -699,6 +702,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       case 'residentWechat': {
         const { op, companyId, serviceId, approvedBindingId, subscriptionId } = params
         check(typeof onResidentWechat === 'function' && isCompany(`company:${companyId}`) && id(serviceId), denied)
+        if (op === 'owns') return { owned: policy.rules.some(r => residentRoute(r) && r.id === approvedBindingId && r.targetId === 'company:' + companyId) }
         if (op === 'list') {
           if (instances.get('wechat')?.state !== 'ready') return { bindings: [], reason: '微信插件尚未就绪，请确认源设备已登录并启用插件。' }
           const allowed = rule => residentRoute(rule) && rule.targetId === `company:${companyId}` && receives(policy, instances.get('wechat'), rule)
@@ -1102,7 +1106,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   async function status() {
     const plugins = [...instances.values()].map(({manifest,state,problem}) => ({
-      id:manifest.id, managed:isManaged(manifest), accessRevision:policyStamp(), version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id), settings:true,
+      id:manifest.id, ...(manifest.id === 'wechat' && { wechatBatch: true }), managed:isManaged(manifest), accessRevision:policyStamp(), version:manifest.version, enabled:policy.enabled.includes(manifest.id), state, canRollback:canRollback(manifest.id), settings:true,
       ...(isV2(manifest) && { manifestVersion:2, title:displayText(manifest.title, 160) || manifest.id, resources:hasResources(manifest) }),
       ...(problem && { problem:pluginOwnerHint(problem) }), ...(manifest.resident && { resident:true }),
       tools:manifest.tools.map(({name,scope,effect,prepares,approval}) => ({name,scope,effect,...(prepares && {prepares}),...(approval && {approval})})), events:manifest.events,
@@ -1307,6 +1311,46 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     audit('plugin.' + action,{pluginId:key})
     return {ok:true,id:key,...(keeps && {kept:true})}
   }
+  function editRoute(next, action, params) {
+    check(id(params.id))
+    if (params.replace !== undefined && !(action === 'route' && params.centralAccess === true && exactAgentSource(params, next.targets)))
+      throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+    if (action === 'route' && exactAgentSource(params, next.targets)) {
+      const previous = next.rules.filter(r => sameSource(r, params, next.targets))
+      if (params.replace !== undefined) {
+        const ids = params.replace
+        if (!Array.isArray(ids) || ids.length > 128 || !ids.every(id) || new Set(ids).size !== ids.length)
+          throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+        if (ids.length !== previous.length || previous.some(r => !ids.includes(r.id)) ||
+            ids.length && (!params.expectedRevision || params.expectedRevision !== policyStamp()))
+          throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
+      } else if (previous.some(r => r.id !== params.id || r.targetId !== params.targetId)) {
+        throw Error('重复的事件路由，请先确认此消息来源的唯一接收方')
+      }
+      // Mutate only the candidate. switchPolicy will persist the whole change
+      // once and restore the old policy if starting the destination fails.
+      if (params.replace?.length) {
+        check(!next.rules.some(r => r.id === params.id), '已有同编号的转发')
+        next.rules = next.rules.filter(r => !sameSource(r, params, next.targets))
+      }
+    }
+    if (action === 'unroute' && params.centralAccess === true) {
+      check(!next.rules.some(rule => rule.id === params.id && rule.pluginId !== params.pluginId), '没有这项插件转发')
+    }
+    if (action === 'route' && params.id.startsWith('resident-wx-')) check(params.centralAccess === true && residentRoute(params), denied)
+    if (action === 'route' && params.centralAccess === true) check(!next.rules.some(rule => rule.id === params.id), '已有同编号的转发')
+    next.rules = next.rules.filter(r => r.id !== params.id)
+    if (action === 'route') {
+      const item = instances.get(params.pluginId)
+      check(item?.manifest.events.includes(params.name),'未声明的事件')
+      if (!receives(policy, item, params)) throw pluginOwnerError('PLUGIN_RECEIVE_FIRST')
+      if (params.centralAccess === true) {
+        check(params.targetId === 'drop' || residentRoute(params) || /^peer:[^\s]{1,251}$/.test(params.targetId) || next.targets.some(t => t.id === params.targetId), '没有这个接收方')
+        const { centralAccess: _internal, id, pluginId, name, accountId, chatId, targetId, includeText } = params
+        next.rules.push({ id, pluginId, name, accountId, chatId, targetId, includeText })
+      } else next.rules.push(params)
+    }
+  }
   async function admin(action, params = {}) {
     check(!stopped && obj(params))
     if (action === 'status') return status()
@@ -1398,47 +1442,28 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           break
         case 'route':
         case 'unroute':
-          check(id(params.id))
-          if (params.replace !== undefined && !(action === 'route' && params.centralAccess === true && exactAgentSource(params, next.targets)))
-            throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
-          if (action === 'route' && exactAgentSource(params, next.targets)) {
-            const previous = next.rules.filter(r => sameSource(r, params, next.targets))
-            if (params.replace !== undefined) {
-              const ids = params.replace
-              if (!Array.isArray(ids) || ids.length > 128 || !ids.every(id) || new Set(ids).size !== ids.length)
-                throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
-              if (ids.length !== previous.length || previous.some(r => !ids.includes(r.id)) ||
-                  ids.length && (!params.expectedRevision || params.expectedRevision !== policyStamp()))
-                throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
-            } else if (previous.some(r => r.id !== params.id || r.targetId !== params.targetId)) {
-              throw Error('重复的事件路由，请先确认此消息来源的唯一接收方')
-            }
-            // Mutate only the candidate. switchPolicy will persist the whole change
-            // once and restore the old policy if starting the destination fails.
-            if (params.replace?.length) {
-              check(!next.rules.some(r => r.id === params.id), '已有同编号的转发')
-              next.rules = next.rules.filter(r => !sameSource(r, params, next.targets))
-            }
-          }
-          if (action === 'unroute' && params.centralAccess === true) {
-            check(!next.rules.some(rule => rule.id === params.id && rule.pluginId !== params.pluginId), '没有这项插件转发')
-          }
-          if (action === 'route' && params.id.startsWith('resident-wx-')) check(params.centralAccess === true && residentRoute(params), denied)
-          if (action === 'route' && params.centralAccess === true) check(!next.rules.some(rule => rule.id === params.id), '已有同编号的转发')
-          next.rules = next.rules.filter(r => r.id !== params.id)
-          if (action === 'route') {
-            const item = instances.get(params.pluginId)
-            check(item?.manifest.events.includes(params.name),'未声明的事件')
-            if (!receives(policy, item, params)) throw pluginOwnerError('PLUGIN_RECEIVE_FIRST')
-            if (params.centralAccess === true) {
-              check(params.targetId === 'drop' || residentRoute(params) || /^peer:[^\s]{1,251}$/.test(params.targetId) || next.targets.some(t => t.id === params.targetId), '没有这个接收方')
-              const { centralAccess: _internal, id, pluginId, name, accountId, chatId, targetId, includeText } = params
-              next.rules.push({ id, pluginId, name, accountId, chatId, targetId, includeText })
-            } else next.rules.push(params)
-          }
+          editRoute(next, action, params)
           key = undefined
           break
-        default: throw new Error('未知的插件管理操作')
+        case 'wechatBatch': {
+          const rows = params.routes
+          if (key !== 'wechat' || params.centralAccess !== true || !params.expectedRevision || !Array.isArray(rows) ||
+              !rows.length || rows.length > 12 || !policy.enabled.includes('wechat') ||
+              new Set(rows.map(row => row?.chatId)).size !== rows.length) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+          // A delayed approval must still match live resources, including
+          // plugins that administer their own account bindings.
+          const directory = lookupPluginDirectory('wechat', await discover('wechat', false, true))
+          for (const row of rows) {
+            if (!obj(row) || !id(row.id) || !residentRoute(row) || row.targetId !== rows[0].targetId ||
+                row.accountId !== rows[0].accountId || !Array.isArray(row.replace)) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+            if (!directory.items.some(r => r.accountId === row.accountId && r.resourceId === row.chatId))
+              throw pluginOwnerError('PLUGIN_RESOURCE_STALE')
+            editRoute(next, 'route', { ...row, centralAccess: true, expectedRevision: params.expectedRevision })
+          }
+          if (next.rules.length > 128) throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+          break
+        }
+        default: throw new Error(denied)
       }
       if (action === 'enable' || action === 'disable') await save(next)
       else await switchPolicy(next, bindingItem)

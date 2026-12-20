@@ -108,9 +108,9 @@ export function createKeeper({ home, version, environment, adapter, agents = env
     return agent.folder
   }
 
-  function keep(record, agent) {
+  function keep(record, agent, diskAccess) {
     const folder = join(root, record.id)
-    const session = new AgentSession({ record, agent, version, connect, stopMs, now,
+    const session = new AgentSession({ record, agent, version, connect, stopMs, now, diskAccess,
       journal: createJournal({ file: join(folder, 'journal.jsonl'), now }),
       ...(record.access === 'folder' && agent.folder?.giveBack ? { giveBack: async thread => {
         const { command } = await agentOf(record.agent)
@@ -209,7 +209,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       } finally { void link.stop() }
     },
 
-    async start({ agent: id, cwd, task, title, companyGrant, access = 'edit', model, effort, resume, images, by, caller, depth: behind, ref, maxMs, maxSteps, work, requestId }) {
+    async start({ agent: id, cwd, task, title, companyGrant, diskAccess, access = 'edit', model, effort, resume, images, by, caller, depth: behind, ref, maxMs, maxSteps, work, requestId }) {
       const agent = await agentOf(id)
       if (!ACCESS[access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
       if (access === 'folder') sandboxed(agent)
@@ -228,7 +228,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       const session = keep({ id: randomBytes(4).toString('hex'), agent: id, cwd, access, by, depth, ...(companyGrant && { companyGrant: true }), ...(commander ? { parent: commander.id } : {}), createdAt: at, updatedAt: at, state: 'idle',
         ...(title ? { title: String(title).slice(0, 80) } : {}), ...(reference ? { ref: reference } : {}), ...limits, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(resume ? { nativeId: resume } : {}), ...(work ? { work: checkedWork(work) } : {}),
         // Known before anything is started: whatever happens now, asked again it is this session.
-        ...(requestId ? { requests: [{ id: requestId, turn: 1 }] } : {}) }, agent)
+        ...(requestId ? { requests: [{ id: requestId, turn: 1 }] } : {}) }, agent, !resume && requestId?.startsWith('company-run:') && typeof diskAccess === 'string' && /^[a-f0-9]{64}$/.test(diskAccess) ? diskAccess : undefined)
       await session.send(task, { images: blocks, request: requestId, work: session.record.work })
       return { session: session.info(), turn: 1 }
     },

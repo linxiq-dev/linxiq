@@ -1,10 +1,12 @@
 /** Employee-device data plane for the independent company plugin. Never export it as a raw MCP transport. */
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
+import { setTimeout as wait } from 'node:timers/promises'
 import { lstat, link, mkdir, open, rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 
 export const COMPANY_DISK_PART = 16 * 1024 * 1024
+const LOCAL = 64 * 1024
 const PART = COMPANY_DISK_PART, MAX = PART * 10_000, LIFE = 120_000
 const ORIGIN = /^https:\/\/[a-f0-9]{32}\.r2\.cloudflarestorage\.com$/, ID = /^[\w.:-]{1,100}$/
 const SHA = /^[a-f0-9]{64}$/, ETAG = /^"[\w-]{1,128}"$/
@@ -125,6 +127,13 @@ export function createCompanyDiskDevice({ spool, home, crypto, identity, request
     const watcher = setInterval(() => { try { check() } catch { local.abort() } }, 1000)
     watcher.unref?.()
     const intent = randomUUID()
+    // Remote rechecks each signed block, up to 500 requests/minute per publisher.
+    let next = 0
+    const pace = async () => {
+      if (next > Date.now()) await wait(next - Date.now(), undefined, { signal: stop })
+      next = Date.now() + 160
+      check()
+    }
     async function talk(action, params, id = randomUUID(), transferInfo) {
       check()
       params = { ...params, intent, intentProof: { expires: now() + 60_000 } }
@@ -215,7 +224,19 @@ export function createCompanyDiskDevice({ spool, home, crypto, identity, request
           }
         }
         if (status.state === 'aborted') { await rm(file, { force: true }); throw interrupted() }
-        if (status.state === 'uploading') {
+        if (status.state === 'uploading' && status.local === true) {
+          let offset = status.received
+          if (!Number.isSafeInteger(offset) || offset < 0 || offset > size || (offset !== size && offset % LOCAL)) throw invalid()
+          while (offset < size) {
+            await pace()
+            const data = await readAt(source, offset, Math.min(LOCAL, size - offset), check)
+            const sent = planOf(await talk('disk.chunk', { upload, offset, data: data.toString('base64') }), info)
+            if (!sent.local || sent.upload !== upload || sent.received !== offset + data.length) throw interrupted()
+            offset = sent.received
+          }
+          const saved = planOf(await talk('disk.complete', { upload }), info)
+          if (!saved.local || saved.state !== 'done' || saved.upload !== upload) throw interrupted()
+        } else if (status.state === 'uploading') {
           const ready = readyOf(status, parts.length), pending = parts.map((_, i) => i + 1).filter(n => !ready.has(n))
           while (pending.length) {
             const batch = pending.splice(0, 4), params = { upload, parts: batch, digests: batch.map(n => parts[n - 1]) }
@@ -245,9 +266,12 @@ export function createCompanyDiskDevice({ spool, home, crypto, identity, request
         await rm(file, { force: true })
         return info
       }
-      const info = infoOf(await talk('disk.get', { path })), { size, sha256 } = info
+      const first = await talk('disk.get', { path })
+      const info = infoOf(first), { size, sha256 } = info
+      const chunkSize = first.local === true ? LOCAL : PART
+      const sections = Math.max(1, Math.ceil(size / chunkSize))
       const fileId = hash(JSON.stringify([scope, 'get', path, size, sha256]))
-      const base = join(spool, fileId), complete = `${base}.file`, partial = `${base}.partial`, journal = `${base}.json`
+      const base = join(spool, fileId), complete = `${base}.file`, partial = `${base}.partial`, journal = `${base}${first.local ? '.local' : ''}.json`
       const priorFile = await maybeStat(complete), partialStat = await maybeStat(partial)
       if (priorFile) {
         normal(priorFile, size, inode(priorFile, partialStat))
@@ -257,30 +281,41 @@ export function createCompanyDiskDevice({ spool, home, crypto, identity, request
         return { ...info, fileId }
       }
       let state = await record(journal) ?? { next: 1 }
-      if (!Number.isInteger(state.next) || state.next < 1 || state.next > count(size) + 1 || state.id !== undefined && !valid(state.id, ID)) throw deniedFile()
+      if (!Number.isInteger(state.next) || state.next < 1 || state.next > sections + 1 || state.id !== undefined && !valid(state.id, ID)) throw deniedFile()
       if (partialStat) normal(partialStat, size)
       const file = await open(partial, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0) | (partialStat ? 0 : constants.O_CREAT | constants.O_EXCL), 0o600)
       try {
         const stat = normal(await file.stat(), size)
-        if (partialStat && !inode(partialStat, stat) || stat.size < Math.min(size, (state.next - 1) * PART)) throw deniedFile()
-        await file.truncate(Math.min(size, (state.next - 1) * PART))
-        for (let n = state.next; n <= count(size); n++) {
-          const offset = (n - 1) * PART, length = len(n, size), params = { path, offset, length }
+        if (partialStat && !inode(partialStat, stat) || stat.size < Math.min(size, (state.next - 1) * chunkSize)) throw deniedFile()
+        await file.truncate(Math.min(size, (state.next - 1) * chunkSize))
+        for (let n = state.next; n <= sections; n++) {
+          const offset = (n - 1) * chunkSize, length = Math.min(chunkSize, size - offset), params = { path, offset, length }
           for (let attempt = 0; ; attempt++) {
             if (!state.id) await persist(journal, state = { next: n, id: randomUUID() })
             try {
-              const { result, tickets } = await talk('disk.get', params, state.id, info)
-              if (!same(infoOf(result), info)) throw changed()
-              const [ticket] = tickets
-              const range = length ? `bytes=${offset}-${offset + length - 1}` : undefined
-              if (tickets.length !== 1 || ticket.offset !== offset || ticket.length !== length || !ETAG.test(ticket.headers?.['if-match'] ?? '')) throw deny()
-              const headers = { 'if-match': ticket.headers['if-match'], ...(range && { range }) }
-              const url = target(ticket, 'GET', headers, q => !q.has('uploadId') && !q.has('partNumber'))
-              const response = await data(url, ticket, 'GET', headers)
-              if (response.status !== (length ? 206 : 200) || length && response.headers?.['content-range'] !== `${range.replace('=', ' ')}/${size}` ||
-                  !Buffer.isBuffer(response.body) || response.body.length !== length) throw interrupted()
+              let body
+              if (first.local === true) {
+                if (size === 0) break
+                await pace()
+                const result = await talk('disk.get', params, state.id)
+                if (!result.local || result.offset !== offset || !same(infoOf(result), info) || typeof result.data !== 'string') throw changed()
+                body = Buffer.from(result.data, 'base64')
+                if (body.length !== length || body.toString('base64') !== result.data) throw changed()
+              } else {
+                const { result, tickets } = await talk('disk.get', params, state.id, info)
+                if (!same(infoOf(result), info)) throw changed()
+                const [ticket] = tickets
+                const range = length ? `bytes=${offset}-${offset + length - 1}` : undefined
+                if (tickets.length !== 1 || ticket.offset !== offset || ticket.length !== length || !ETAG.test(ticket.headers?.['if-match'] ?? '')) throw deny()
+                const headers = { 'if-match': ticket.headers['if-match'], ...(range && { range }) }
+                const url = target(ticket, 'GET', headers, q => !q.has('uploadId') && !q.has('partNumber'))
+                const response = await data(url, ticket, 'GET', headers)
+                if (response.status !== (length ? 206 : 200) || length && response.headers?.['content-range'] !== `${range.replace('=', ' ')}/${size}` ||
+                    !Buffer.isBuffer(response.body) || response.body.length !== length) throw interrupted()
+                body = response.body
+              }
               for (let i = 0; i < length;) {
-                const { bytesWritten } = await file.write(response.body, i, length - i, offset + i)
+                const { bytesWritten } = await file.write(body, i, length - i, offset + i)
                 if (!bytesWritten) throw interrupted()
                 i += bytesWritten
               }

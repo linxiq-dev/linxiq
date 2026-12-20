@@ -107,6 +107,8 @@ import { fetchFile, sendFile } from './file-copy.js'
 import { OwnerControl, controlPath } from './control.js'
 import { createSessionLink, runSessionHost, SESSION_CONTROL_PIPE } from './session-link.js'
 import { asPerson, desktopSession, desktopSpawn, useDesktopLauncher, useKeptLauncher } from '../../core/sdk/desktop/spawn.js'
+import { chooseCompanyStorage, pickCompanyFolder } from './company/storage-picker.js'
+import { openTaskDisk, taskDiskRequest, serveTaskDisk } from './company/run-disk.js'
 import { createAsThePerson } from './as-the-person.js'
 import { authLost, healing, onHold } from './agent-auth.js'
 import { executeCommand, FILE_PIECE_BYTES, localFileOperation } from './computer/operations.js'
@@ -1920,6 +1922,17 @@ async function start() {
   let runChannelState, openingRunChannel
   const companyFolders = companyWorkspace(() => SERVICE ? desktopSession()?.localAppData : homedir())
   const companyAgent = (request, signal) => control.runAgent(request, signal, agentRuntime?.company)
+  // Use the same capability discovery for the native page, company relay and web grants.
+  // Reading the default root does not create it or start a turn.
+  const listPrograms = async () => {
+    const session = migrationSession()
+    const status = runtime?.hostStatus()
+    if (!agentRuntime || !(settings.account ?? status?.account) || status?.guest || status?.accountRequired || !session.current()) return undefined
+    const { agents, limit } = await companyAgent({ action: 'agents' }, AbortSignal.timeout(5000))
+    const root = await companyFolders.root().catch(() => undefined)
+    if (!session.current() || runtime.hostStatus().account !== status?.account) return undefined
+    return { agents, root, limit }
+  }
   async function companyRuns() {
     const session = migrationSession()
     if (!session.current()) return undefined
@@ -1938,8 +1951,15 @@ async function start() {
       const host = runtime
       const current = () => !stop.signal.aborted && session.current() && host === runtime
       const executor = agentRuntime ? createAcpRunExecutor({ deviceId: principal.deviceId,
-        runtime: companyAgent, prepareWorkspace: companyFolders.prepare }) : undefined
-      const channel = createCompanyRunChannel({ crypto: remoteCrypto, executor, file: join(folder, 'fences.sqlite'),
+        runtime: companyAgent, prepareWorkspace: companyFolders.prepare, openDisk: openTaskDisk }) : undefined
+      const channel = createCompanyRunChannel({ crypto: remoteCrypto, executor,
+        listPrograms: async () => {
+          const { agents, limit } = await listPrograms() ?? { agents: [] }
+          return agents.filter(a => /^[\w.:@+=-]{1,128}$/.test(a.id)).slice(0, 64).map(a => ({
+            id: a.id, name: (a.name || a.id).slice(0, 120), full: limit === 'full' && a.full === true,
+            folder: ['folder', 'edit', 'full'].includes(limit) && a.folder === true,
+          }))
+        }, file: join(folder, 'fences.sqlite'),
         target: { deviceId: principal.deviceId, ownerUserId: principal.userId }, current, lifetime: stop.signal,
         identity: () => ({ ...host.currentIdentity(), deviceId: principal.deviceId }),
         call: (path, input, signal) => residentRemote(path, input, signal, current),
@@ -1980,6 +2000,23 @@ async function start() {
       !control.paused && !stopping && services?.residentActive({ slot: companyId, id: serviceId, scope }) === true,
     dispatch: (id, scope, params, signal) => residents.serviceRequest(id, scope, params, { signal }),
     remote: residentRemote,
+    async storage(packet, { current }) {
+      const start = desktopSession()?.session
+      const allowed = () => {
+        if (!current() || stopping || control.paused || desktopSession()?.session !== start) return false
+        const screen = connectors.screens?.status('local', 'desktop')
+        return !!screen && (screen.holder === 'human' && screen.human?.viewer === 'owner:local' ||
+          !screen.agent.active && !screen.agent.running && screen.holder !== 'human')
+      }
+      if (!allowed()) throw new Error('请在本机接管后操作')
+      let blocked = false
+      const watch = setInterval(() => { if (!allowed()) blocked = true }, 300).unref()
+      try {
+        const result = await asTheirs('companyStorage', packet, chooseCompanyStorage)
+        if (blocked || !allowed()) throw new Error('设备控制或会话已改变')
+        return result
+      } finally { clearInterval(watch) }
+    },
     async disk(packet, { signal, current }) {
       const { actor, serviceId, companyId, phase, intent, runId, taskId, requestId, operation, params, origin, tickets, size, upload, path, sha256 } = packet
       const device = await residentRemote('/api/v1/services/resident-device', { service: serviceId, company: companyId, user: actor.user, device: actor.device,
@@ -2080,11 +2117,18 @@ async function start() {
     // What such a program may ask of linxiq (linxiq/<name> requests; docs/design/plugin-runner.md).
     methods: {
       companyApproval: residentApprovals.approve,
+      companyStorage: residentApprovals.storage,
       companyBackup: (params, context) => companies.pluginCopies(params, context, () =>
         context.pluginId === 'company' && context.accountScope === residents.scope() && !!runtime?.hostStatus().online &&
         !control.paused && !stopping && !context.signal.aborted &&
         services?.residentActive({ slot: params?.companyId, id: params?.serviceId, scope: context.accountScope }) === true),
-      companyCandidates: residentApprovals.candidates,
+      companyCandidates: async (params, context) => {
+        const result = await residentApprovals.candidates(params, context)
+        const link = new URL('/app/access', settings.server)
+        link.searchParams.set('tab', 'companyRuns')
+        link.searchParams.set('company', params.companyId)
+        return { ...result, ...(link.protocol === 'https:' && { grantsUrl: link.href }) }
+      },
       async companyMemberTry({ companyId, serviceId, user, reach }, context) {
         const current = () => !context.signal.aborted && context.pluginId === 'company' && context.accountScope === residents.scope() &&
           !!runtime?.hostStatus().online && !control.paused && !stopping && services?.residentActive({ slot: companyId, id: serviceId, scope: context.accountScope })
@@ -2207,8 +2251,18 @@ async function start() {
   control.plugins = request => plugins.owner(request)
   const syncPluginAccess = createPluginAccessSync({ connection: () => runtime?.hostStatus().online && !stopping ? runtime : undefined,
     call: (method, path, body, host) => serviceSharing.change(path, method, body, () => runtime === host && !!host.hostStatus().online),
+    chooseFolder: async () => {
+      const valid = () => {
+        const screen = connectors.screens?.status('local', 'desktop')
+        return !!runtime?.hostStatus().online && !stopping && !control.paused && !control.status().active &&
+          !screen?.agent?.active && !screen?.agent?.running && (!screen?.holder || screen.holder !== 'human' || screen.human?.viewer === 'owner:local')
+      }
+      if (!valid()) return null
+      const result = await asTheirs('companyFolder', { kind: 'workspace' }, pickCompanyFolder)
+      return valid() ? result : null
+    },
     lookupDirectory: id => plugins.owner({ action: 'resources', params: { id, directory: true } }),
-    listPrograms: async () => ({ ...await companyAgent({ action: 'agents' }, AbortSignal.timeout(8000)), root: await companyFolders.root() }),
+    listPrograms,
     status: () => plugins.owner({ action: 'status' }), apply: plugins.applyAccess, log: line => console.warn(line) })
   // The authenticated host waits for a signal, which carries no account data.
   // A periodic report remains the fallback for reconnects and older servers.
@@ -2441,7 +2495,7 @@ async function start() {
     folders: request => asTheirs('folders', request, folderOperation),
   })
   // `linxiq company`: what moves a company or deletes a copy of it, the person allows on the account's page first.
-  control.company = params => companies.command(params, { confirmStep, audit: entry => control.audit(entry) })
+  control.company = params => params?.op === 'taskDisk' ? taskDiskRequest(params) : companies.command(params, { confirmStep, audit: entry => control.audit(entry) })
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
   // window of another computer open here.
@@ -2465,6 +2519,20 @@ async function start() {
     },
   })
   control.updates = autoUpdate
+  // A desktop upgrade also brings the matching resident to already enabled
+  // companies. No new installation or activation, no automatic permission changes.
+  const canUpdateCompany = () => {
+    if (LAB || stopping || !runtime?.hostStatus().online || control.paused || agentRuntime?.working ||
+        settings.autoUpdate === false || process.env.LINXIQ_AUTO_UPDATE === '0') return false
+    const now = control.status()
+    return !now.active && !now.terminals && !now.desktop?.agentActive && !now.desktop?.agentRunning &&
+      now.screen?.holder !== 'human' && !screenHost.views().length && !viewer.list().length &&
+      !['installing','restarting','downloading'].includes(now.update?.state)
+  }
+  const updateCompany = () => void residents.updateCompany('0.1.12', canUpdateCompany)
+    .catch(() => console.warn('公司插件尚未完成配套更新，请在插件中心查看版本。'))
+  setTimeout(updateCompany, 35_000).unref()
+  setInterval(updateCompany, 5 * 60_000).unref()
   // The desktop pet 小糯米 (pet.js): off until the person switches it on in the tray; its frames download on demand.
   // They are read openly or with this computer's device sign-in (a credential of its own, like the sign-in check).
   const petAuthorization = async () => {
@@ -3541,7 +3609,7 @@ async function start() {
       },
     }
     // Browser management in the device panel: the extension in each browser.
-    browsersPage = createBrowsersPage({ list: () => ({ ...control.browsers.browsers(), agentBrowsers: agentBrowsers.list().map(profile => ({
+    browsersPage = createBrowsersPage({ home, list: () => ({ ...control.browsers.browsers(), agentBrowsers: agentBrowsers.list().map(profile => ({
       ...profile, signins: signins.list(profile.id).map(({ site, revoking }) => ({ site, revoking })),
       keepaliveStatus: browserKeepalive.status(profile.id),
     })) }), install: request => control.browsers.browserInstall(request),
@@ -3588,7 +3656,7 @@ async function start() {
     jev: params => asThePerson('jev', { ...(params ?? {}), op: params?.op ?? 'status' }, jevOperation),
   }
   agentsPage = createAgentsPage({ agents: args => control.agentSetup.agentSetup(args), jev: args => control.agentSetup.jev(args), ...(agentRuntime ? { allowed: allowedAgents } : {}),
-    command: linxiqCommand, log: line => console.log(line) })
+    listPrograms, command: linxiqCommand, log: line => console.log(line) })
   if (!SERVICE && !LAB) writeShim()
   // The skill copies linxiq installed follow this version; Jev comes on by itself with a key that works.
   setTimeout(() => {
@@ -3831,7 +3899,7 @@ async function sessionHost() {
   await runSessionHost({
     port, token, role, session: Number(process.env.LINXIQ_SESSION_ID) || null, user,
     folders: role === 'screen' ? {} : { profile: homedir(), desktop: await desktopFolder().catch(() => null) },
-    handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, ssh: sshOperation, download: saveDownload, folders: folderOperation },
+    handlers: role === 'screen' ? {} : { companyFolder: pickCompanyFolder, companyStorage: chooseCompanyStorage, files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, ssh: sshOperation, download: saveDownload, folders: folderOperation },
     setupHandlers: role === 'screen' ? undefined : ({ notifyPlugin, forwardCompanyWechat: forward }) => ({
       plugins: userPluginSession({ home: personHome(), onNotify: notifyPlugin,
         onResidentWechat: (envelope, permitted) => forwardCompanyWechat(envelope, permitted, forward) }),
@@ -4744,6 +4812,7 @@ else if (command === 'browsers') {
     }
   } catch (error) { fail(error.message) }
 }
+else if (command === 'company-disk-mcp') await serveTaskDisk(params => requestControl('company', { op: 'taskDisk', ...params }, baseHome, 14_000))
 else if (command === 'mcp' && !agentName) process.exit(await launchAgentMcp())
 else if (command === 'mcp' || command === 'mcp-hub') {
   // One Agent session, over stdio (`mcp`) or one of those mcp-hub.js serves in one process for every window of an Agent.

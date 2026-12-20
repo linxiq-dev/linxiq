@@ -3,12 +3,21 @@
  * browsers (agent-browsers.js), which the person creates, opens (to sign in) and removes here.
  */
 
+import { findFingerprintKernel, KERNEL_MANIFEST } from './fingerprint-kernel.js'
+
+/** Rendering this page only inspects prerequisites. It never downloads or launches a browser. */
+export function kernelReadiness(home) {
+  if (findFingerprintKernel(home)) return 'present'
+  const asset = KERNEL_MANIFEST.assets[process.platform]
+  return asset && asset.archive !== 'dmg' ? 'download' : 'manual'
+}
+
 /**
- * @param {{ list: () => object, install: (request: object) => Promise<object>, log?: (line: string) => void,
+ * @param {{ home?: string, list: () => object, install: (request: object) => Promise<object>, log?: (line: string) => void,
  *   agents?: { create: (request: object) => object, open: (request: object) => Promise<object>, remove: (request: object) => object } }} options
  *   list: what the page shows ({ browsers, shipped, agentBrowsers }).
  */
-export function createBrowsersPage({ list, install, agents, log = () => {} }) {
+export function createBrowsersPage({ home, list, install, agents, log = () => {} }) {
   let busy = null, notice, error
 
   function open(send) {
@@ -18,7 +27,7 @@ export function createBrowsersPage({ list, install, agents, log = () => {} }) {
     }
     async function refresh() {
       try {
-        data = { ...list() }
+        data = { ...list(), fingerprintKernel: kernelReadiness(home) }
         await publish()
       } catch (problem) {
         log(`browsers page: ${problem.message}`)
@@ -32,7 +41,7 @@ export function createBrowsersPage({ list, install, agents, log = () => {} }) {
         : m.type === 'agent-switch-ip' ? '正在免重启热切出口 IP…'
         : m.type === 'agent-keepalive' ? '正在更新保活设置…'
         : m.type === 'agent-remove' ? '正在删除…'
-        : '正在新建…'
+        : m.brand === 'fingerprint' && data?.fingerprintKernel === 'download' ? '正在准备并校验浏览器内核…' : '正在新建…'
       notice = error = undefined
       void publish()
       try {
@@ -50,10 +59,14 @@ export function createBrowsersPage({ list, install, agents, log = () => {} }) {
         } else if (m.type === 'agent-keepalive' && agents.keepalive) {
           await agents.keepalive({ name: m.name, keepalive: m.keepalive })
           notice = m.keepalive?.enabled ? '已开启随机间隔常驻保活' : '已关闭常驻保活'
-        } else {
+        } else if (m.type === 'agent-remove') {
           notice = `已删除 Agent·${agents.remove({ name: m.name }).name}`
-        }
-      } catch (problem) { error = problem.message }
+        } else throw new Error('当前客户端不支持所选操作，请更新后重试。')
+      } catch (problem) {
+        if (problem.code === 'KERNEL_INSTALL_MANUAL') error = '这台电脑需要先由管理员准备独立浏览器内核，完成后请刷新。也可以选择日常默认浏览器。'
+        else if (problem.code === 'BROWSER_NOT_INSTALLED') error = '未找到所选浏览器，请先检查这台电脑上的安装情况。'
+        else error = problem.message
+      }
       finally { busy = null; void publish(); void refresh() }
     }
     async function handle(m) {

@@ -61,6 +61,48 @@ export function createResidents({ home, service = false, identity, methods = {},
   const distribution = createDistribution({ ...from, trusted })
   /** The host that runs, and for which account (the hash bridge.js sends too). */
   let instance, instanceId, scope, deviceId, lifecycle, closed = false, retryAt = 0
+  let serving = 0, updating = false
+  const migrating = new Set()
+  // The paired desktop release carries an optional company migration. Only update
+  // an enabled, release-signed resident once, with the account's original data.
+  async function updateCompany(version, idle) {
+    if (!instance || serving || updating || closed || !idle()) return
+    const host = instance, key = scope
+    const who = await identity()
+    if (!who || digest(who) !== key || !who[0]?.startsWith('https://') || host !== instance) return
+    const record = join(folderOf(key), 'updated-company-' + version)
+    if (migrating.has(record) || existsSync(record)) return
+    const at = { directory: root, server: who[0] }
+    const current = async () => {
+      const identityNow = await identity()
+      return !closed && idle() && !serving && host === instance && key === scope && !!identityNow && digest(identityNow) === key
+    }
+    const before = (await host.status()).plugins.find(p => p.id === 'company' && p.enabled && p.resident)
+    if (!before || before.version === version || !host.running('company') || !await current()) return
+    const offer = (await distribution.list(host, at)).items.find(p => p.id === 'company' && p.version === version && p.update)
+    if (!offer || !await current()) return
+    migrating.add(record)
+    try {
+      await distribution.install(host, { ...at, resident: true, id: 'company', updateOnly: {
+        from: before.version, to: version, current: async () => {
+          if (updating || !await current()) return false
+          updating = true
+          return true
+        },
+      } })
+      const after = (await host.status()).plugins.find(p => p.id === 'company')
+      if (!after?.enabled || after.version !== version || !host.running('company')) {
+        if (after?.canRollback && after.version === version) await host.admin('rollback', { id: 'company' })
+        throw new Error('公司插件未就绪，请在插件中心核对运行状态')
+      }
+      const { writeFileSync } = await import('node:fs')
+      writeFileSync(record, version, { mode: 0o600, flag: 'wx' })
+      log('company plugin updated to ' + version)
+    } catch (error) {
+      if (!updating) migrating.delete(record)
+      throw error
+    } finally { updating = false }
+  }
   let work = Promise.resolve()
   const serial = fn => { const result = work.then(fn); work = result.catch(() => {}); return result }
   const folderOf = key => join(root, key.slice(0, 20))
@@ -147,14 +189,18 @@ export function createResidents({ home, service = false, identity, methods = {},
   }
 
   return {
-    sync,
+    sync, updateCompany,
     has: key => instance?.has(key) === true,
     scope: () => scope,
     running: key => instance?.running(key) === true,
     async serviceRequest(key, expected, params, { signal } = {}) {
       const host = instance, before = instanceId
       if (!host || expected !== scope || !host.has(key)) throw pluginOwnerError('PLUGIN_ENABLE_FIRST')
-      const answer = await host.ask(key, 'serviceRequest', params, { signal, timeoutMs: 35_000 })
+      if (updating) throw pluginOwnerError('PLUGIN_PAUSED')
+      let answer
+      serving++
+      try { answer = await host.ask(key, 'serviceRequest', params, { signal, timeoutMs: 35_000 }) }
+      finally { serving-- }
       if (host !== instance || before !== instanceId || expected !== scope || signal?.aborted) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
       return answer
     },

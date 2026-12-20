@@ -609,3 +609,25 @@ test('resident WeChat route is source-restricted and stops immediately when the 
   await event({ ...message, eventId: 'two' })
   assert.equal(routed.length, 1)
 })
+
+test('同账号批量更换微信接收方只切换一次，第二项冲突不改第一项', async t => {
+  const { admin, state } = await fake(t, { ...manifest, id: 'wechat', tools: manifest.tools.map(tool =>
+    ({ ...tool, name: tool.name.replace('sample_', 'wechat_') })), events: ['message.received'] })
+  const accountId = 'wechat-account:fixture'
+  const ids = ['wechat-chat:a', 'wechat-chat:b@chatroom', 'wechat-chat:untouched']
+  state.resources = { accounts: [{ id: accountId, resources: ids.map((id, n) => ({ id, label: '会话' + n, kind: 'room' })) }] }
+  await admin('bind', { id: 'wechat', resources: ids.map(resourceId => ({ accountId, resourceId, receiveEvents: true })) })
+  const rule = { id: 'original', pluginId: 'wechat', name: 'message.received', accountId, targetId: 'peer:one', chatId: ids[0], includeText: true }
+  await admin('route', rule)
+  const before = await admin('status')
+  const args = { id: 'wechat', expectedRevision: before.accessRevision, centralAccess: true }
+  const routes = ids.slice(0, 2).map((chatId, n) => ({ ...rule, id: 'resident-wx-new-' + n, chatId,
+    targetId: 'company:' + COMPANY, replace: n === 0 ? [rule.id] : [] }))
+  await assert.rejects(admin('wechatBatch', { ...args, routes: [routes[0], { ...routes[1], replace: [rule.id] }] }), { code: 'PLUGIN_SCOPE_CHANGED' })
+  assert.deepEqual((await admin('status')).rules, before.rules)
+  await admin('wechatBatch', { ...args, routes })
+  const after = await admin('status')
+  assert.deepEqual(after.rules.map(r => r.chatId), ids.slice(0, 2))
+  assert.ok(after.rules.every(r => r.targetId === routes[0].targetId && after.wechatRouteStates[r.id] === 'pending'))
+  await assert.rejects(admin('wechatBatch', { ...args, routes }), { code: 'PLUGIN_SCOPE_CHANGED' })
+})

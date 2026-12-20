@@ -130,13 +130,13 @@ export function createServices({ home, server, account, token, log = () => {}, f
         const entry = item.resident ? activeResident(item) : undefined
         if (item.resident && !entry) return undefined
         const destination = entry ? { handle: residentServiceHandler({ key: entry.slot, pluginId: entry.pluginId,
-          dispatch: (params, signal) => {
+          dispatch: (params, signal, proof) => {
             const current = () => {
               const latest = remote.get(item.key)
               return activeResident(item) === entry && latest?.id === id && latest.version === found.version && !latest.paused && !latest.disabled
             }
             if (!current()) throw fail('插件会话已更换', 'PLUGIN_SCOPE_CHANGED')
-            return resident.request(entry.pluginId, entry.scope, params, signal, current)
+            return resident.request(entry.pluginId, entry.scope, params, signal, current, proof)
           } }) } : item.command ? { handle: bridgeFor(item).handle } : { target: new URL(item.target) }
         return { id, name: item.name, ...(item.authorization ? { authorization: item.authorization } : {}), ...destination, host: found.host, version: found.version,
           userIds: found.userIds && (Date.now() < membershipUntil ? found.userIds : []),

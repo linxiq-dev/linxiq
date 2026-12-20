@@ -52,6 +52,10 @@ impl Default for Browsers {
 impl Browsers {
     pub fn line(&mut self, message: Value) {
         if message["type"] == "state" {
+            if self.state.as_ref().is_some_and(|old| old["busy"].is_string()) && !message["busy"].is_string() && !message["error"].is_string()
+                && message["notice"].as_str() == Some(format!("已新建 Agent·{}", self.name.trim()).as_str()) {
+                self.name.clear();
+            }
             self.state = Some(message);
         }
     }
@@ -128,6 +132,7 @@ impl Browsers {
         panel::section(ui, "Agent 专用浏览器");
         ui.label(RichText::new("各自独立的登录，每个 Agent 在里面开自己的窗口。删除会连同里面的登录一起删掉。").weak().size(12.0));
         ui.add_space(4.0);
+        let kernel = state["fingerprintKernel"].as_str();
         let agents = state["agentBrowsers"].as_array().cloned().unwrap_or_default();
         panel::card(ui, false, |ui| {
             if agents.is_empty() {
@@ -150,9 +155,7 @@ impl Browsers {
                     if running { panel::chip(ui, &format!("{brand} · 运行中"), Tone::Success); } else { panel::chip(ui, &format!("{brand} · 未运行"), Tone::Neutral); }
                     if is_headless { panel::chip(ui, "后台", Tone::Neutral); }
                     if is_keepalive { panel::chip(ui, "保活", Tone::Success); }
-                    if let Some(seed) = agent["fingerprint"]["seed"].as_u64() {
-                        panel::chip(ui, &format!("指纹 #{}", seed % 10000), Tone::Neutral);
-                    }
+                    let missing = !running && agent["brand"] == "fingerprint" && matches!(kernel, Some("manual" | "download"));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.confirm.as_deref() == Some(id.as_str()) {
                             if panel::link_action(ui, "取消", ActionTone::Secondary, true).clicked() { self.confirm = None; }
@@ -170,7 +173,7 @@ impl Browsers {
                                     *send = Some(json!({ "type": "agent-switch-ip", "name": id, "sameCountry": true }));
                                 }
                             }
-                            if panel::link_action(ui, "打开", ActionTone::Primary, !busy).clicked() {
+                            if panel::link_action(ui, "打开", ActionTone::Primary, !busy && !missing).clicked() {
                                 *send = Some(json!({ "type": "agent-open", "name": id }));
                             }
                             if panel::link_action(ui, "网络", ActionTone::Secondary, !busy).clicked() {
@@ -229,12 +232,18 @@ impl Browsers {
                         });
                     }
                 }
+                if !running && agent["brand"] == "fingerprint" && matches!(kernel, Some("manual" | "download")) {
+                    ui.colored_label(colors.warning, "未找到这台电脑上的独立浏览器内核。请由管理员检查安装，刷新后再打开。原有资料已保留。");
+                }
                 divider(ui);
             }
             line(ui, 40.0, |ui| {
                 panel::field(ui, &mut self.name, "新的名称，比如 小红书", 200.0, false, !busy);
                 let name = self.name.trim().to_string();
-                if panel::device_action(ui, Icon::Browser, "新建", ActionTone::Primary, !busy && !name.is_empty()).clicked() {
+                let independent = self.create_brand == "fingerprint";
+                let ready = !independent || kernel != Some("manual");
+                let create = if independent && kernel == Some("download") { "下载内核并新建" } else { "新建" };
+                if panel::device_action(ui, Icon::Browser, create, ActionTone::Primary, !busy && ready && !name.is_empty()).clicked() {
                     let mut payload = json!({ "type": "agent-create", "name": name });
                     if self.create_brand == "fingerprint" {
                         payload["brand"] = json!("fingerprint");
@@ -247,13 +256,12 @@ impl Browsers {
                         payload["keepalive"] = json!({ "enabled": true, "url": self.create_keepalive_url.trim(), "minIntervalSec": 600, "maxIntervalSec": 1200 });
                     }
                     *send = Some(payload);
-                    self.name.clear();
                 }
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("内核：").weak().size(12.0));
                 ui.selectable_value(&mut self.create_brand, "default".to_string(), "日常默认");
-                ui.selectable_value(&mut self.create_brand, "fingerprint".to_string(), "独立指纹 (Chrome 148)");
+                ui.selectable_value(&mut self.create_brand, "fingerprint".to_string(), "独立指纹");
                 ui.add_space(8.0);
                 ui.label(RichText::new("网络：").weak().size(12.0));
                 ui.selectable_value(&mut self.create_net_mode, "system".to_string(), "系统默认");
@@ -269,6 +277,14 @@ impl Browsers {
                     panel::field(ui, &mut self.create_keepalive_url, "保活网址（如 https://muse.ai）", 180.0, false, !busy);
                 }
             });
+            if self.create_brand == "fingerprint" {
+                match kernel {
+                    Some("present") => { ui.weak("已发现独立浏览器内核。新建仅保存配置，打开时才启动。"); }
+                    Some("download") => { ui.weak("这台电脑尚未安装内核。点击「下载内核并新建」后联网下载并校验，也可改选「日常默认」。"); }
+                    Some("manual") => { ui.colored_label(colors.warning, "这台电脑缺少独立内核，当前平台不支持自动安装。请让管理员准备好后刷新，或改选「日常默认」。"); }
+                    _ => { ui.weak("内核状态待核对。请刷新浏览器列表。"); }
+                }
+            }
         });
     }
 }

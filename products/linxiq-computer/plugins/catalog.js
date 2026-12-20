@@ -138,7 +138,7 @@ export function createDistribution({
     }),...(failed && {notice:pluginOwnerHint('PLUGIN_CATALOG_UNAVAILABLE')})}
   }
   /** `resident`: installs only what linxiq keeps running itself (residents.js), and otherwise everything but that. */
-  async function install(host, { directory, server, id: pluginId, resident = false }) {
+  async function install(host, { directory, server, id: pluginId, resident = false, updateOnly }) {
     const item=(await offers({ directory, server })).items.find(p=>p.id===pluginId)
     required(item && !inaccessible(item, server), '插件包不可用')
     const source=join(folder,item.file)
@@ -160,6 +160,15 @@ export function createDistribution({
       if (!!manifest.resident !== resident) throw pluginOwnerError(resident ? 'PLUGIN_NOT_RESIDENT' : 'PLUGIN_RESIDENT')
       // The publisher stays trusted here, also when the list cannot be read later.
       if (!resident && builtinKeys[item.keyId] !== item.publicKey) await host.admin('trust',{keyId:item.keyId,publicKey:item.publicKey})
+      if (updateOnly) {
+        // Revalidate the running installation after the network request, before handing
+        // over to the host. Never install an unrequested plugin or change publisher.
+        const current = (await host.status()).plugins.find(p => p.id === pluginId)
+        required(resident && !item.url && current?.enabled && current.version === updateOnly.from &&
+          item.version === updateOnly.to && newerVersion(item.version,current.version) &&
+          trusted[item.keyId] === item.publicKey && host.publisherOf?.(pluginId) === publisherOf(item.publicKey) &&
+          await updateOnly.current(), '已取消自动更新，请在插件中心重新核对。')
+      }
       const result=await host.admin('install',{sourceDir})
       return {...result,installed:true}
     } finally {

@@ -58,7 +58,7 @@ function directoryRoutes(pluginId, rules, states) {
     [rule.id, rule.accountId, rule.chatId, rule.targetId].every(ID)).slice(0, 128)
     .map(({ id, accountId, chatId: resourceId, targetId, includeText, name }) => ({ id, accountId, resourceId, targetId,
       includeText: includeText === true, ...(pluginId !== 'wechat' && { event: name }),
-      ...(['active', 'pending', 'conflict'].includes(states?.[id]) && { state: states[id] }) }))
+      ...(['active', 'pending', 'conflict', 'disabled'].includes(states?.[id]) && { state: states[id] }) }))
 }
 
 async function directoryPrograms(listPrograms) {
@@ -77,7 +77,7 @@ async function directoryPrograms(listPrograms) {
 /** The center needs policy identifiers, not a plugin's settings, data, accounts or events. */
 export function projectPluginAccess(status) {
   const plugins = array(status?.plugins).filter(item => key(item?.id)).map(item => ({ id: item.id, title: String(item.title ?? item.id).slice(0, 160),
-    singleChat: true,
+    singleChat: true, ...(item.id === 'wechat' && item.wechatBatch === true && { wechatBatch: true }),
     ...(typeof item.accessRevision === 'string' && { accessRevision: item.accessRevision.slice(0, 256) }), enabled: item.enabled === true, managed: item.managed === true, resources: item.resources === true, events: array(item.events).filter(ID).sort().slice(0, 64) }))
   const writers = array(status?.writers).filter(item => key(item?.pluginId) && ID(item?.peerId)).map(({ pluginId, peerId }) => ({ pluginId, peerId }))
   const routes = array(status?.rules).filter(item => key(item?.pluginId) && ID(item?.id)).map(({ pluginId, id }) => ({ pluginId, id }))
@@ -97,7 +97,7 @@ function relevant(snapshot, pluginId) {
   return JSON.stringify([plugin, snapshot.bindings.filter(same), snapshot.writers.filter(same), snapshot.routes.filter(same), snapshot.targets])
 }
 
-export function createPluginAccessSync({ connection, call, status, apply, lookupDirectory, listPrograms, log = () => {} }) {
+export function createPluginAccessSync({ connection, call, status, apply, lookupDirectory, listPrograms, chooseFolder, log = () => {} }) {
   let active = false
   let pendingAck
   return async () => {
@@ -129,7 +129,10 @@ export function createPluginAccessSync({ connection, call, status, apply, lookup
         if (!await unchanged()) return
         const plugin = before.plugins.find(entry => entry.id === pluginId)
         let answer
-        if (pluginId === 'company-run') {
+        if (pluginId === 'company-folder') {
+          const folder = await Promise.resolve().then(() => chooseFolder?.()).catch(() => null)
+          answer = { directory: true, items: [], ...(typeof folder === 'string' && folder && folder.length <= 800 ? { root: folder } : { unavailable: true }) }
+        } else if (pluginId === 'company-run') {
           answer = await directoryPrograms(listPrograms)
         } else {
           if (!plugin) return
@@ -153,15 +156,17 @@ export function createPluginAccessSync({ connection, call, status, apply, lookup
           const expectedRevision = array(local.plugins).find(item => item.id === job.operation?.pluginId)?.accessRevision
           await apply(job.operation, { reduction: job.reduction === true, expectedRevision })
           applied = current()
-          if (applied && job.operation?.action === 'route') {
-            // Verify the stored destination and exact chat before telling a person it worked.
-            const op = job.operation
-            const id = op.targetId.startsWith('company:') ? 'resident-wx-' + op.rule : op.rule
+          if (applied && ['route', 'wechatBatch'].includes(job.operation?.action)) {
+            // A single successful ack covers every exact assignment in the approved batch.
+            const operations = job.operation.action === 'route' ? [job.operation] : job.operation.routes
             const saved = await status(), rules = array(saved?.rules)
-            const same = rules.filter(r => r.pluginId === op.pluginId && r.name === op.event && r.chatId === op.resourceId && r.accountId === op.accountId)
-            const single = exactAgentSource({ ...op, chatId: op.resourceId }, saved.targets)
-            applied = (!single || same.filter(r => exactAgentSource(r, saved.targets)).length === 1) && same.some(r => r.id === id && r.targetId === op.targetId && r.includeText === op.includeText) &&
-              !rules.some(r => op.replace?.includes(r.id))
+            applied = operations.length > 0 && operations.every(op => {
+              const id = op.targetId.startsWith('company:') ? 'resident-wx-' + op.rule : op.rule
+              const same = rules.filter(r => r.pluginId === op.pluginId && r.name === op.event && r.chatId === op.resourceId && r.accountId === op.accountId)
+              const single = exactAgentSource({ ...op, chatId: op.resourceId }, saved.targets)
+              return (!single || same.filter(r => exactAgentSource(r, saved.targets)).length === 1) &&
+                same.some(r => r.id === id && r.targetId === op.targetId && r.includeText === op.includeText) && !rules.some(r => op.replace?.includes(r.id))
+            })
             if (!applied) reason = 'NOT_SAVED'
           }
         } catch (error) { reason = reasonFor(error) }
@@ -171,6 +176,10 @@ export function createPluginAccessSync({ connection, call, status, apply, lookup
       pendingAck = { session, data: { id: job.id, applied, ...(!applied && { reason }) } }
       await call('POST', '/api/v1/services/plugin-access/ack', pendingAck.data, session)
       pendingAck = undefined
+      if (applied && job.operation?.action === 'wechatBatch' && current()) {
+        const confirmed = projectPluginAccess(await status())
+        if (current()) await call('POST', '/api/v1/services/plugin-access/report', confirmed, session)
+      }
     } catch (error) {
       if (current() && !['METHOD_NOT_FOUND', 'SERVICE_UNSUPPORTED', 'ACCOUNT_AUTH_REQUIRED'].includes(error?.code)) log(`plugin-access: ${error?.code ?? 'not ready'}`)
     } finally { active = false }

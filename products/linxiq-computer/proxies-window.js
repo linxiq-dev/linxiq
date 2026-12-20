@@ -36,7 +36,7 @@ export function createProxiesPage({ pool, gateway, log = () => {} }) {
           const saved = await pool.addSource(m.source ?? {})
           const synced = await pool.syncSource(saved.id)
           const first = synced[0]
-          return first?.ok ? `已添加「${saved.name}」（同步 ${first.nodes} 个节点）` : `已保存「${saved.name}」，但同步失败：${first?.error ?? '未知错误'}`
+          return first?.ok ? `已添加「${saved.name}」（导入 ${first.nodes} 个节点，连通性请看节点状态）` : `已保存「${saved.name}」，但同步失败：${first?.error ?? '未知错误'}`
         })
         return
       }
@@ -52,7 +52,7 @@ export function createProxiesPage({ pool, gateway, log = () => {} }) {
           const synced = await pool.syncSource(typeof m.id === 'string' && m.id ? m.id : undefined)
           const okCount = synced.filter(s => s.ok).reduce((a, b) => a + b.nodes, 0)
           const failed = synced.filter(s => !s.ok)
-          return failed.length ? `同步完成（${okCount} 个节点，${failed.length} 个源失败）` : `已同步 ${okCount} 个代理节点`
+          return failed.length ? `同步完成（${okCount} 个节点，${failed.length} 个源失败）` : `已同步 ${okCount} 个代理节点，连通性请看节点状态。`
         })
         return
       }

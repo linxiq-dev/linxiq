@@ -24,7 +24,7 @@ const failure = (message, code = 'RUN_UNCONFIRMED') => Object.assign(new Error(m
  *   runtime is `control.handle('agentRuntime', …)` or the keeper's local handle. The caller has already
  *   verified the company request, target device, task round and owner grant before prove/start.
  */
-export function createAcpRunExecutor({ runtime, deviceId, prepareWorkspace, now = Date.now, monotonic = () => Number(process.hrtime.bigint() / 1_000_000n) }) {
+export function createAcpRunExecutor({ runtime, deviceId, prepareWorkspace, openDisk, now = Date.now, monotonic = () => Number(process.hrtime.bigint() / 1_000_000n) }) {
   if (typeof runtime !== 'function' || typeof deviceId !== 'string' || !deviceId) throw new TypeError('ACP executor needs runtime and device identity')
   const active = new Map(), starting = new Map(), stops = new Map(), cancelled = new Set()
   const call = (request, signal) => runtime(request, signal)
@@ -163,7 +163,8 @@ export function createAcpRunExecutor({ runtime, deviceId, prepareWorkspace, now 
     try {
       if (combined.aborted || cancelled.has(spec.fence)) throw failure('任务已取消')
       started = await call({ action: 'start', agent: spec.scope.agent, cwd: spec.scope.cwd, access: spec.scope.access,
-        task: order.prompt, title: `${order.task.id} ${order.task.title}`.slice(0, 80), ref: refOf(spec),
+        ...(order.diskAccess && { diskAccess: order.diskAccess }),
+        task: order.prompt + (order.diskAccess ? '\n本轮如提供 company_disk 工具，请通过它浏览和传送本任务的公司文件。使用交付目录上传后，把返回的公司盘路径填入交付物。工具缺失、权限不足或上传失败时要明确报告。' : ''), title: `${order.task.id} ${order.task.title}`.slice(0, 80), ref: refOf(spec),
         maxMs: order.limits.ms, maxSteps: order.limits.steps, requestId: requestId(spec.fence),
         by: '灵栖公司' }, combined)
       if (spec.scope.access === 'full' && (started?.session?.access !== 'full' || started.session.agent !== spec.scope.agent ||
@@ -221,5 +222,5 @@ export function createAcpRunExecutor({ runtime, deviceId, prepareWorkspace, now 
     return true
   }
 
-  return Object.freeze({ probe, prove, start, renew, stop })
+  return Object.freeze({ probe, prove, start, renew, stop, openDisk })
 }

@@ -223,14 +223,12 @@ impl Plugins {
         if let Some(feedback) = self.local_feedback {
             ui.colored_label(Palette::get(ui).warning, feedback);
         }
-        if state["status"]["running"] == false
-            && !state["error"].is_string()
-            && !state["status"]["plugins"].is_null()
-        {
-            let reason = state["status"]["availabilityMessage"]
-                .as_str()
-                .or_else(|| state["availabilityMessage"].as_str());
-            ui.weak(reason.unwrap_or("插件运行未就绪，请检查本机在线状态和登录状态。"));
+        let reason = state["status"]["availabilityMessage"].as_str()
+            .or_else(|| state["availabilityMessage"].as_str()).filter(|s| !s.is_empty());
+        if let Some(reason) = reason {
+            ui.colored_label(Palette::get(ui).warning, reason);
+        } else if state["status"]["running"] == false && !state["error"].is_string() && !state["busy"].is_string() {
+            ui.weak("插件服务未就绪。请确认当前电脑已登录且连接正常，并检查「本机接入」是否暂停。恢复后点「刷新」。");
         }
         let busy = self.busy();
         let scroll = egui::ScrollArea::vertical()
@@ -405,7 +403,7 @@ impl Plugins {
         let plugins = &status["plugins"];
         let mut action = None;
         let online = status["running"] == true;
-        let can_act = !busy && online;
+        let can_act = !busy && online && status["availabilityMessage"].as_str().is_none_or(str::is_empty);
 
         if self.installing {
             ui.add_space(4.0);
@@ -470,7 +468,8 @@ impl Plugins {
                                     if item["available"] != true {
                                         ui.colored_label(
                                             Palette::get(ui).warning,
-                                            text(item, "reason"),
+                                            item["reason"].as_str().filter(|s| !s.is_empty())
+                                                .unwrap_or("当前电脑无法安装此版本，请检查系统兼容性和客户端更新。"),
                                         );
                                     }
                                 },
@@ -587,7 +586,6 @@ impl Plugins {
                     ui.separator();
                     let open = self.expanded.as_deref() == Some(id);
                     ui.horizontal_wrapped(|ui| {
-                        ui.weak(format!("标识  {id}"));
                         if panel::link_action(
                             ui,
                             if open { "收起管理" } else { "更多管理" },

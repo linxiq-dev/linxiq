@@ -19,23 +19,33 @@ use winit::window::{Theme, Window, WindowId};
 const SECTIONS: [(&str, &str, Icon); 18] = [
     ("account", "账户", Icon::Person),
     ("access-center", "权限（网页）", Icon::Shield),
-    ("plugins", "插件中心", Icon::Plugins),
-    ("add", "添加电脑", Icon::Plus),
-    ("assist", "远程协助", Icon::Assist),
-    ("clients", "设备与客户端", Icon::Computer),
-    ("organizations", "组织", Icon::People),
-    ("invites", "邀请注册", Icon::Ticket),
     ("access", "本机接入", Icon::Shield),
+    ("plugins", "插件中心", Icon::Plugins),
+    ("agents", "Agent 接入", Icon::Agent),
+    ("flows", "做法库", Icon::Folder),
     ("browsers", "浏览器管理", Icon::Browser),
     ("proxies", "代理池", Icon::Connect),
-    ("agents", "Agent 接入", Icon::Agent),
+    ("add", "添加电脑", Icon::Plus),
+    ("clients", "设备与客户端", Icon::Computer),
+    ("assist", "远程协助", Icon::Assist),
+    ("organizations", "组织", Icon::People),
+    ("invites", "邀请注册", Icon::Ticket),
     ("conventions", "账号记事本", Icon::Check),
-    ("flows", "做法库", Icon::Folder),
     ("vault", "保险箱", Icon::Shield),
     ("ssh", "部署公钥", Icon::Connect),
     ("general", "通用", Icon::Settings),
     ("about", "关于与诊断", Icon::Info),
 ];
+
+fn settings_group(page: &str) -> &'static str {
+    match page {
+        "account" | "access-center" | "access" => "账户与权限",
+        "plugins" | "agents" | "flows" | "browsers" | "proxies" => "工具与自动化",
+        "add" | "clients" | "assist" | "organizations" | "invites" => "设备与协作",
+        "conventions" | "vault" | "ssh" => "资料与安全",
+        _ => "客户端",
+    }
+}
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum Appearance {
@@ -424,7 +434,7 @@ impl Desktop {
                     ui.add_space(8.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new("远程控制期间不能在这里查看或修改设置。请在本机接管或结束远程控制后再操作。")
+                            RichText::new("远程控制期间，插件中心和其他设置暂时隐藏。请由本人在这台电脑上接管或结束远控，再打开设置。")
                                 .color(colors.muted)
                                 .size(14.0),
                         )
@@ -495,6 +505,14 @@ impl Desktop {
                 }
             });
         } else {
+            let status = &self.state["status"];
+            if status["paused"] == true {
+                ui.colored_label(Palette::get(ui).warning, "这台电脑已暂停接入。请在「本机接入」或托盘恢复后刷新。");
+            } else if status["online"] == false {
+                ui.colored_label(Palette::get(ui).warning, "这台电脑与灵栖的连接已断开。请检查网络和登录状态，重新连接后刷新。");
+            } else if status["desktop"]["ownerHolds"] == true {
+                ui.weak("当前由本人接管。若插件操作不可用，请在这台电脑上结束接管后刷新。");
+            }
             self.plugins.draw(ui);
         }
     }
@@ -761,7 +779,7 @@ impl Desktop {
                     if problem == "paused"
                         && panel::action(ui, "恢复接入", false, self.pending.is_none()).clicked()
                     {
-                        self.action("pause", json!({ "enabled": true }));
+                        self.action("pause", access_toggle(status));
                     }
                     if problem != "paused"
                         && panel::action(ui, "去设置查看", false, true).clicked()
@@ -1188,7 +1206,7 @@ impl Desktop {
                         )
                         .clicked()
                         {
-                            self.action("pause", json!({ "enabled": !paused }));
+                            self.action("pause", access_toggle(status));
                         }
                         if missing_permission
                             && panel::action(ui, "检查权限", false, true).clicked()
@@ -1232,7 +1250,7 @@ impl Desktop {
                 if panel::nav_button(rail, Icon::Back, "返回设备", false).clicked() {
                     picked = Some("devices");
                 }
-                rail.add_space(15.0);
+                let mut group = "";
                 for (key, label, icon) in SECTIONS {
                     if key == "plugins" && state["plugins"] != true {
                         continue;
@@ -1249,6 +1267,12 @@ impl Desktop {
                     // A Server with open signup has no signup invites (organization invites are under 组织).
                     if key == "invites" && state["invites"] == false {
                         continue;
+                    }
+                    let heading = settings_group(key);
+                    if heading != group {
+                        group = heading;
+                        rail.add_space(8.0);
+                        rail.label(RichText::new(group).size(12.0).strong().color(colors.muted));
                     }
                     let selected = page == key || (key == "access" && page == "connections");
                     let response = panel::nav_button(rail, icon, label, selected);
@@ -1319,7 +1343,10 @@ impl Desktop {
                 "flows" => self.flows.draw(ui),
                 "vault" => self.vault.draw(ui),
                 "ssh" => self.ssh.draw(ui),
-                "add" => if let Some(device) = self.add.draw(ui) { self.action("terminal", json!({ "device": device })) },
+                "add" => {
+                    ui.label("把另一台电脑加入你的账号。要管理这台电脑的远程连接，请打开「本机接入」。");
+                    if let Some(device) = self.add.draw(ui) { self.action("terminal", json!({ "device": device })) }
+                }
                 "agents" => self.agents.draw(ui),
                 "access" => {
                     self.access_row(ui, status);
@@ -1327,7 +1354,8 @@ impl Desktop {
                     native_permissions(ui);
                     self.tool_access_setting(ui, status, "files", "允许远程读写文件");
                     self.tool_access_setting(ui, status, "exec", "允许终端");
-                    ui.weak("直接在这里修改，保存后立即生效；这台电脑正在被远程控制时不能修改。");
+                    ui.label("管理谁能连接和操作这台电脑。暂停或恢复接入也可以用托盘菜单。");
+                    ui.weak("设置保存后立即生效。远控期间不能修改。");
                     self.setting(ui, status, "lockAfterRemote", "远控结束后锁屏");
                     #[cfg(windows)]
                     self.secure_desktop_setting(ui, status);
@@ -1675,6 +1703,11 @@ fn system(peer: &Value) -> &str {
 }
 
 /** What keeps this computer from being reached, if anything: shown as a notice with a way to fix it. */
+// desktop-window.js forwards 'enabled' to the runtime as the paused flag.
+fn access_toggle(status: &Value) -> Value {
+    json!({ "enabled": status["paused"] != true })
+}
+
 fn access_problem(status: &Value) -> Option<&'static str> {
     if status.is_null() {
         return None;
@@ -2143,6 +2176,12 @@ mod theme_tests {
             matches!(&clipped.shape, egui::epaint::Shape::Text(text)
                 if text.galley.text() == wanted && clipped.clip_rect.contains(text.pos))
         })
+    }
+
+    #[test]
+    fn resume_from_notice_and_settings_turns_pausing_off() {
+        assert_eq!(access_toggle(&json!({ "paused": true })), json!({ "enabled": false }));
+        assert_eq!(access_toggle(&json!({ "paused": false })), json!({ "enabled": true }));
     }
 
     #[test]

@@ -137,7 +137,11 @@ export function instantiateStickyProxy(proxyUrl, { dynamic = false, sessionKey =
 export function maskProxyUrl(value) {
   const raw = String(value ?? '').trim()
   if (!raw) return ''
-  return raw.replace(/:\/\/([^:@/]+):([^@/]+)@/, '://$1:***@')
+  // Subscription paths and query strings frequently contain bearer credentials.
+  try {
+    const url = new URL(raw)
+    return url.host && /^(?:https?|socks5h?):$/.test(url.protocol) ? url.protocol + '//' + url.host : '地址已隐藏'
+  } catch { return '地址已隐藏' }
 }
 
 function decodeBase64Utf8(text) {
@@ -443,6 +447,14 @@ export function stableNodeId(sourceId, clash, index = 0) {
 
 const emptyDoc = () => ({ version: 1, sources: {}, nodes: {} })
 
+function sourceProblem(message) {
+  const code = /^HTTP ([1-5]\d\d)\b/.exec(String(message))?.[1]
+  if (code) return 'HTTP ' + code + (['401','403'].includes(code) ? '，请核对订阅是否有效及访问限制。' : '，请检查订阅服务。')
+  if (message === '没有识别到节点，请核对订阅格式。') return message
+  if (message === '无法解析家宽动态代理模板') return message
+  return '同步失败，请检查网络和代理源设置后重试。'
+}
+
 export function sanitizeSource(source) {
   return {
     id: source.id,
@@ -455,7 +467,7 @@ export function sanitizeSource(source) {
     hasFrontProxy: Boolean(source.frontProxy),
     nodeCount: source.nodeCount ?? 0,
     lastSyncedAt: source.lastSyncedAt ?? null,
-    lastError: source.lastError ?? null,
+    lastError: source.lastError ? sourceProblem(source.lastError) : null,
     createdAt: source.createdAt,
     updatedAt: source.updatedAt,
     by: source.by,
@@ -493,7 +505,9 @@ export function checkSourceInput(input = {}) {
   const url = typeof input.url === 'string' ? input.url.trim() : ''
   const content = typeof input.content === 'string' ? input.content.trim() : ''
   const frontProxy = typeof input.frontProxy === 'string' ? input.frontProxy.trim() : ''
-  if (kind === 'subscription' && !/^https?:\/\//i.test(url)) throw invalid('订阅源需要 http(s):// 地址')
+  if (/^sub:\/\//i.test(url) || /^\s*sub:\/\//im.test(content)) throw invalid('这是 sub:// 分享链接。请在服务商处复制原始订阅网址（建议 HTTPS），不要粘贴分享口令。')
+  if (kind === 'subscription' && (!/^https?:\/\//i.test(url) || !URL.canParse(url) || /\s/.test(url)))
+    throw invalid('请粘贴返回 Clash YAML 或 Base64 内容的原始订阅网址，建议使用 HTTPS。')
   if (kind === 'sticky-template' && !url) throw invalid('动态家宽模板需要填写代理模板地址')
   if (kind === 'uri-list' && !content && !url) throw invalid('节点列表需要填写节点文本或地址')
   if (frontProxy && !parseProxyUriToClash(frontProxy)) throw invalid('前置代理地址格式无效')
@@ -803,6 +817,7 @@ export class ProxyPool {
           parsedNodes = parseSubscriptionText(rawText).map(clash => ({ clash, rawUrl: '', dynamicSession: false }))
         }
 
+        if (!parsedNodes.length) throw new Error('没有识别到节点，请核对订阅格式。')
         const frontDict = src.frontProxy ? parseProxyUriToClash(src.frontProxy) : null
         const now = this.now()
         const count = await this.updateDoc(cur => {
@@ -859,8 +874,9 @@ export class ProxyPool {
         })
         summary.push({ id: src.id, name: src.name, nodes: count, ok: true })
       } catch (error) {
-        await this.updateDoc(cur => { if (cur.sources[src.id]) cur.sources[src.id].lastError = error.message })
-        summary.push({ id: src.id, name: src.name, nodes: 0, ok: false, error: error.message })
+        const message = sourceProblem(error.message)
+        await this.updateDoc(cur => { if (cur.sources[src.id]) cur.sources[src.id].lastError = message })
+        summary.push({ id: src.id, name: src.name, nodes: 0, ok: false, error: message })
       }
     }
     return summary

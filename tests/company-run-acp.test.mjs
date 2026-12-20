@@ -98,3 +98,40 @@ test('company run controller can drive a real ACP session through the adapter an
   assert.equal(ended.stop, 'end')
   assert.match(ended.reply, /completed through ACP/)
 })
+
+test('同一台电脑派活仍核验机主、在岗身份和租约，丢失终态回执重试，不重复启动', async t => {
+  const {createCompanyRunChannel}=await import('../products/linxiq-computer/company-run-channel.js')
+  const {digestRun}=await import('../products/linxiq-computer/company-resident-runs-state.js')
+  const home=realpathSync(mkdtempSync(join(tmpdir(),'lx-local-run-'))),work=realpathSync(mkdtempSync(join(tmpdir(),'lx-local-cwd-')))
+  const keeper=createKeeper({home,version:'test',environment:async()=>({PATH:process.env.PATH}),adapter:async()=>assert.fail('unexpected adapter'),agents:()=>[{id:'fake',name:'Fake',command:process.execPath,args:[FAKE],modes:{read:'default'}}]})
+  let starts=0,checks=0,leases=0,proofs=0,badKey=false
+  const reports=[],life=new AbortController(),target={deviceId:'same',ownerUserId:'owner'}
+  const executor=createAcpRunExecutor({deviceId:'same',runtime:(request,signal)=>{if(request.action==='start')starts++;return keeper.handle(request.action,request,signal)}})
+  const refs={companyId:'11111111-1111-4111-8111-111111111111',serviceId:'fixture-service',taskId:'LX-9',runId:'rabc9',lease:1,endpointId:'employee',expectedDeviceId:'same',memberId:'employee',round:1,dispatcherMemberId:null,taskSource:'web'}
+  const scope={agent:'fake',cwd:work,access:'read'},device={id:'same',owner:'owner',key:'public'}
+  const grant={id:'grant',source:device,target:device,company:refs.companyId,service:refs.serviceId,scope,enrolledAgent:refs.endpointId,notBefore:Date.now()-50,expiresAt:253402300799000}
+  const channel=createCompanyRunChannel({target,executor,crypto:{},file:join(home,'fences.sqlite'),identity:()=>({deviceId:'same',publicKey:badKey?'wrong':'public'}),current:()=>true,lifetime:life.signal,residentReady:()=>true,
+    call:async(path,p)=>{
+      if(path.endsWith('authority')){proofs++;return {...grant,source:'same',target:'same',sourceUser:'owner',targetUser:'owner',deviceAccess:'owned',state:'active',ownerApproved:true}}
+      if(p.op==='locate')return {grant}
+      if(p.op==='retire')return {}
+      assert.fail('same computer unexpectedly used relay: '+p.op)
+    },residentCall:async(method,p)=>{
+      if(method.endsWith('Check')){checks++;return {active:true}}
+      if(method.endsWith('Lease')){leases++;return {valid:true,validUntil:p.validUntil}}
+      if(method.endsWith('Report')){
+        if(p.update.state==='ended'){reports.push(p.update);if(reports.length===1)throw new Error('lost acknowledgement')}
+        return {}
+      }
+      assert.fail('unexpected reverse method')
+    }})
+  t.after(async()=>{await channel.close();await keeper.close();for(const d of [home,work])rmSync(d,{recursive:true,force:true})})
+  const requestId='run-start:'+digestRun([refs.companyId,refs.serviceId,refs.runId,refs.lease])
+  const invoke=extra=>channel.command('linxiq/companyRunStart',{...refs,requestId,...extra},life.signal)
+  badKey=true;await assert.rejects(invoke({op:'authorize'}),{code:'PERMISSION_DENIED'});badKey=false
+  const permit=await invoke({op:'authorize'})
+  const begin=await invoke({op:'start',grantId:grant.id,validUntil:permit.validUntil,scope,kind:'work',task:{id:'LX-9',title:'同机核查',number:9},prompt:'say completed',limits:{ms:20000,steps:8}})
+  assert.equal(begin.state,'running')
+  for(let i=0;i<120&&reports.length<2;i++)await new Promise(resolve=>setTimeout(resolve,50))
+  assert.equal(starts,1);assert.ok(leases>0&&proofs>0&&checks>0);assert.equal(reports.length,2);assert.deepEqual(reports[0],reports[1]);assert.equal(reports[1].stop,'end')
+})

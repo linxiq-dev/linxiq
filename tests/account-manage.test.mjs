@@ -204,3 +204,36 @@ test('没有本人确认页了：账号管理不再给出安全增强（确认�
   const manage = createAccountManage({ server: () => SERVER, account: () => 'me@example.test', deviceToken: async () => 'device', fetch: server({}).fetch })
   assert.equal('security' in manage, false)
 })
+
+test('修改整台设备的名称，保存后刷新，并允许恢复原名', async () => {
+  const items = structuredClone(ITEMS)
+  const remote = server({
+    'GET /api/v1/account/devices': () => [200, { items }],
+    'GET /api/v1/organizations': () => [200, { items: [] }],
+    'PATCH /api/v1/account/devices/home/name?identity=application': ({ token, body }) => {
+      assert.equal(token, 'host')
+      for (const item of items.filter(i => i.deviceGroup?.id === 'g-home')) {
+        item.deviceGroup = { id: 'g-home', name: body.name ?? 'TOWER-PC', ...(body.name && { originalName: 'TOWER-PC' }) }
+      }
+      return [200, { status: 'updated' }]
+    },
+  })
+  const manage = createAccountManage({ server: () => SERVER, account: () => 'owner@example.test',
+    deviceToken: () => 'host', self: () => 'mac-host', fetch: remote.fetch })
+  const states = []
+  const panel = manage.clients.open(state => states.push(state))
+  await panel.handle({ type: 'refresh' })
+  const pc = () => states.at(-1).devices.find(d => d.nameTarget === 'home')
+  const edit = name => panel.handle({ type: 'renameDevice', deviceId: pc().nameTarget, name })
+  await edit('W/T')
+  assert.ok(states.at(-1).error)
+  assert.equal(pc().name, 'TOWER-PC')
+  await edit('  WTGPC  ')
+  assert.equal(pc().name, 'WTGPC')
+  assert.equal(pc().originalName, 'TOWER-PC')
+  assert.equal(pc().clients.length, 3)
+  await edit(null)
+  assert.equal(pc().name, 'TOWER-PC')
+  assert.equal(pc().originalName, undefined)
+  assert.equal(remote.requests.filter(r => r.key.startsWith('PATCH')).length, 2)
+})
