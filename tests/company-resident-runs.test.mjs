@@ -76,7 +76,7 @@ test('当前无真实执行器或授权来源时，不注册方法，也不物�
   assert.deepEqual(f.host.methods, [RUN_START, RUN_STOP])
 })
 
-test('只信认证通道和当前机主显式授权，不信旧共享权限、错误轮次或无沙箱模式', async t => {
+test('只信认证通道和当前机主显式授权，不信旧共享权限、错误轮次或未支持权限档位', async t => {
   const f = fixture(t), grant = f.controls.grant
   for (const a of [undefined, {}, { ...f.context, serviceId: 'other' }, { ...f.context, targetDeviceId: 'other' },
     { ...f.context, targetUserId: 'other' }, { ...f.context, residentUserId: 'other' }, { ...f.context, rpc: undefined }]) {
@@ -86,7 +86,7 @@ test('只信认证通道和当前机主显式授权，不信旧共享权限、�
   await rejected(f.host.handle(RUN_START, { ...wire(refs, 'authorize'), command: 'not-a-task-field' }, f.context), 'INVALID')
   await rejected(f.host.handle('link.agents', wire(refs, 'authorize'), f.context), 'INVALID')
   for (const override of [null, { ownerApproved: false }, { state: 'revoked' }, { notBefore: epoch + 1 }, { expiresAt: epoch },
-    { scope: { ...f.scope, access: 'full' } }, { scope: { ...f.scope, cwd: f.root } }, { scope: { ...f.scope, cwd: join(f.root, 'absent') } }]) {
+    { scope: { ...f.scope, access: 'edit' } }, { scope: { ...f.scope, cwd: f.root } }, { scope: { ...f.scope, cwd: join(f.root, 'absent') } }]) {
     f.controls.grant = (r, a) => override && { ...grant(r, a), ...override }
     await rejected(f.authorize(), 'PERMISSION_DENIED')
   }
@@ -104,13 +104,31 @@ test('只信认证通道和当前机主显式授权，不信旧共享权限、�
   assert.deepEqual(f.calls.starts, [])
 })
 
+test('外部会话只有经机主批准的 full 可启动，降低本机上限即停活', async t => {
+  const f = fixture(t), fromChat = { ...refs, taskSource: 'chat' }, original = f.controls.grant
+  const scope = { ...f.scope, access: 'full' }
+  f.controls.grant = (r, a) => ({ ...original(r, a), scope, ownerApproved: false })
+  await rejected(f.authorize(fromChat), 'PERMISSION_DENIED')
+  f.controls.grant = (r, a) => ({ ...original(r, a), scope })
+  const p = await f.authorize(fromChat)
+  assert.equal(p.scope.access, 'full')
+  await rejected(f.start(p, fromChat, { scope: { ...scope, agent: 'other' } }), 'PERMISSION_DENIED')
+  await rejected(f.start(p, fromChat, { scope: { ...scope, cwd: f.root } }), 'PERMISSION_DENIED')
+  assert.equal((await f.start(p, fromChat)).state, 'running')
+  assert.equal(f.calls.starts[0].spec.scope.access, 'full')
+  f.controls.proof = () => false
+  f.clock.tick(0)
+  await eventually(() => f.calls.stops.length === 1)
+  assert.equal(f.calls.stops[0].fence, f.calls.starts[0].spec.fence)
+})
+
 test('同轮回执去重；认证连接、授权、目录、任务轮次都不可改绑', async t => {
   const f = fixture(t), p = await f.authorize()
   f.clock.tick(100)
   const again = await f.authorize()
   assert.equal(again.validUntil, p.validUntil)
   for (const [r, fields, a] of [[{ ...refs, round: 2 }], [{ ...refs, lease: 3 }], [refs, { grantId: 'wrong' }],
-    [refs, { validUntil: p.validUntil + 1 }], [refs, { scope: { ...f.scope, access: 'read' } }], [refs, {}, f.authenticate({ signal: new AbortController().signal })]]) {
+    [refs, { scope: { ...f.scope, access: 'full' } }], [refs, { validUntil: p.validUntil + 1 }], [refs, { scope: { ...f.scope, access: 'read' } }], [refs, {}, f.authenticate({ signal: new AbortController().signal })]]) {
     await rejected(f.start(p, r, fields, a), 'PERMISSION_DENIED')
   }
   const answer = await f.start(p)

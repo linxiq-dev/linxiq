@@ -26,7 +26,7 @@ const error = (code, message) => Object.assign(new Error(message), { code })
 const denied = () => { throw error('PERMISSION_DENIED', '未核验公司本轮派活及目标机主授权') }
 const stale = () => { throw error('STALE', '这轮派活已经收回、替换或到期') }
 const unconfirmed = () => { throw error('RUN_UNCONFIRMED', '尚未确认这轮派活的运行或停止状态') }
-const unavailable = () => { throw error('HOST_CAPABILITY_MISSING', '目标设备缺少已验证的目录沙箱、停活监督或续租通路') }
+const unavailable = () => { throw error('HOST_CAPABILITY_MISSING', '目标设备或 Agent 不支持此次授权、工作目录或派活监督') }
 const invalid = () => { throw error('INVALID', '公司派活请求格式不符') }
 
 function references(p) {
@@ -37,7 +37,7 @@ function references(p) {
       !int(p.round, 0) || !int(p.lease, 1) || p.dispatcherMemberId !== null && !id(p.dispatcherMemberId) || !SOURCES.includes(p.taskSource)) invalid()
   return Object.freeze(pick(p, REFS))
 }
-const scopeValid = s => only(s, SCOPE) && id(s.agent) && ['read', 'folder'].includes(s.access) &&
+const scopeValid = s => only(s, SCOPE) && id(s.agent) && ['read', 'folder', 'full'].includes(s.access) &&
   typeof s.cwd === 'string' && s.cwd.length <= 1000 && isAbsolute(s.cwd) && s.cwd !== parse(s.cwd).root && !/^[\\/]{2}|[\u0000-\u001f\u007f]/.test(s.cwd)
 
 async function directory(cwd, file) {
@@ -97,7 +97,8 @@ export function companyRunAuthority({ lookup, grantFor, assigned, now = Date.now
  * this exact target is currently explicitly shared to this company; `owned` requires matching accounts.
  * The owner grant ID must change when its authorization is replaced. A missing proof denies the run.
  *
- * `executor` must be a host-owned, independently supervised sandbox, not the ordinary Agent runtime.
+ * The host supplies the executor. Only explicit, verified owner grants can select full access.
+ * A full grant pins the initial working directory but does not promise a filesystem sandbox.
  * prove(spec, signal) confirms platform/Agent/installed mode and both directory and kill guarantees for
  * this exact pinned directory (dev:ino) and access. It has no task material and must not start a turn.
  * start(spec, { kind, task, prompt, limits, deadline }, signal) admits one fresh turn (no native resume),
@@ -106,12 +107,11 @@ export function companyRunAuthority({ lookup, grantFor, assigned, now = Date.now
  * watchdog, even during startup. renew(spec, previous, next, signal) compare-and-sets a live watchdog
  * and returns true only if applied. Each deadline is { expiresAt, monotonicExpiresAt } in milliseconds
  * on the host's wall and system monotonic clocks; prove the clocks are shared and enforce the earlier one.
- * No filesystem outside scope, local tools/credentials, arbitrary peer or network access
- * may be exposed to the task (provider calls by the trusted executor itself are separate).
+ * A restricted grant cannot be upgraded by the caller or a task from an external conversation.
  * stop(spec) MUST persist a cancellation fence even before start completes; true means no process can
  * still run or start for that exact fence (also after restart). On recovery only the fence and authenticated
  * refs/IDs are available, not the path, prompts or structured task data. An RPC/IPC receipt alone is not proof.
- * No implementation with these guarantees ships here; absent dependencies advertise no methods.
+ * Absent dependencies advertise no methods.
  */
 export function createCompanyResidentRuns({ file, target, resolveCurrent, executor, now = Date.now, monotonic = () => Number(process.hrtime.bigint() / 1_000_000n) } = {}) {
   if (!id(target?.deviceId) || !id(target?.ownerUserId) || typeof file !== 'string' || !isAbsolute(file) ||
@@ -247,6 +247,9 @@ export function createCompanyResidentRuns({ file, target, resolveCurrent, execut
   async function lease(j, signal, beforeStart = false) {
     ensureLive(j)
     const g = await current(j, signal)
+    ensureLive(j); available(signal)
+    // A running full turn must also relinquish its lease when the device owner lowers the local ceiling.
+    if (!beforeStart && j.spec.scope.access === 'full' && await executor.prove(j.spec, signal) !== true) denied()
     ensureLive(j); available(signal)
     let reply
     try { reply = await j.authority.rpc(RUN_LEASE, reverse(j, { validUntil: j.wireUntil }), signal) } catch { unconfirmed() }

@@ -209,7 +209,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       } finally { void link.stop() }
     },
 
-    async start({ agent: id, cwd, task, title, access = 'edit', model, effort, resume, images, by, caller, depth: behind, ref, maxMs, maxSteps, work, requestId }) {
+    async start({ agent: id, cwd, task, title, companyGrant, access = 'edit', model, effort, resume, images, by, caller, depth: behind, ref, maxMs, maxSteps, work, requestId }) {
       const agent = await agentOf(id)
       if (!ACCESS[access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
       if (access === 'folder') sandboxed(agent)
@@ -225,7 +225,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       room()
       const blocks = imageBlocks(images)
       const at = now()
-      const session = keep({ id: randomBytes(4).toString('hex'), agent: id, cwd, access, by, depth, ...(commander ? { parent: commander.id } : {}), createdAt: at, updatedAt: at, state: 'idle',
+      const session = keep({ id: randomBytes(4).toString('hex'), agent: id, cwd, access, by, depth, ...(companyGrant && { companyGrant: true }), ...(commander ? { parent: commander.id } : {}), createdAt: at, updatedAt: at, state: 'idle',
         ...(title ? { title: String(title).slice(0, 80) } : {}), ...(reference ? { ref: reference } : {}), ...limits, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(resume ? { nativeId: resume } : {}), ...(work ? { work: checkedWork(work) } : {}),
         // Known before anything is started: whatever happens now, asked again it is this session.
         ...(requestId ? { requests: [{ id: requestId, turn: 1 }] } : {}) }, agent)
@@ -236,6 +236,8 @@ export function createKeeper({ home, version, environment, adapter, agents = env
     /** `ref`, `maxMs`, `maxSteps`, `work`: for this turn and those after it, where they differ from those it was started with. */
     async send({ session: id, text, images, queue, ref, maxMs, maxSteps, work, requestId }) {
       const session = find(id), { limits } = checkedLimits({ maxMs, maxSteps })
+      // Each company run owns a single turn. Further prompts require a fresh, verified lease.
+      if (session.record.companyGrant) throw failure('请通过公司派发下一轮任务', 'PERMISSION_DENIED')
       if (!session.busy) room()
       const blocks = imageBlocks(images)
       if (ref !== undefined) session.record.ref = checkedRef(ref)

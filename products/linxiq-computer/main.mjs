@@ -143,6 +143,7 @@ import { controllerServiceCall } from './company/service-call.js'
 import { createPluginMigrationTransfer } from './company/plugin-migration.js'
 import { createCompanyRunChannel } from './company-run-channel.js'
 import { createCompanyWechat, forwardCompanyWechat } from './company-wechat.js'
+import { companyWorkspace } from './company-workspace.js'
 import { createAcpRunExecutor } from './company-run-acp.js'
 import { RUN_START as COMPANY_RUN_START, RUN_STOP as COMPANY_RUN_STOP } from './company-resident-runs.js'
 import { createActivityUpload, createCallCounter } from './activity-upload.js'
@@ -1917,6 +1918,8 @@ async function start() {
   // Reuse the computer's existing ACP runtime. Its keeper owns the Agent programs, directory/access modes,
   // waits and stopping; the company channel only adds explicit owner grants and this task's lease/watchdog.
   let runChannelState, openingRunChannel
+  const companyFolders = companyWorkspace(() => SERVICE ? desktopSession()?.localAppData : homedir())
+  const companyAgent = (request, signal) => control.runAgent(request, signal, agentRuntime?.company)
   async function companyRuns() {
     const session = migrationSession()
     if (!session.current()) return undefined
@@ -1935,7 +1938,7 @@ async function start() {
       const host = runtime
       const current = () => !stop.signal.aborted && session.current() && host === runtime
       const executor = agentRuntime ? createAcpRunExecutor({ deviceId: principal.deviceId,
-        runtime: (request, signal) => control.handle('agentRuntime', request, signal) }) : undefined
+        runtime: companyAgent, prepareWorkspace: companyFolders.prepare }) : undefined
       const channel = createCompanyRunChannel({ crypto: remoteCrypto, executor, file: join(folder, 'fences.sqlite'),
         target: { deviceId: principal.deviceId, ownerUserId: principal.userId }, current, lifetime: stop.signal,
         identity: () => ({ ...host.currentIdentity(), deviceId: principal.deviceId }),
@@ -2204,7 +2207,7 @@ async function start() {
     call: (method, path, body, host) => serviceSharing.change(path, method, body, () => runtime === host && !!host.hostStatus().online),
     lookupDirectory: id => plugins.owner({ action: 'resources', params: { id, directory: true } }),
     listPeers: () => plugins.owner({ action: 'peers' }),
-    listPrograms: () => control.handle('agentRuntime', { action: 'agents' }, AbortSignal.timeout(8000)),
+    listPrograms: async () => ({ ...await companyAgent({ action: 'agents' }, AbortSignal.timeout(8000)), root: await companyFolders.root() }),
     status: () => plugins.owner({ action: 'status' }), apply: plugins.applyAccess, log: line => console.warn(line) })
   setInterval(() => void syncPluginAccess(), 15_000).unref()
   const pluginsPage = createPluginsPage({

@@ -148,7 +148,15 @@ export class AgentSession {
     const folder = record.access === 'folder', mode = folder ? this.agent.folder?.mode : this.agent.modes?.[record.access]
     // Its sandbox is the mode: an Agent that does not offer it is not held by anything.
     if (folder && (!mode || !modes?.availableModes?.some(item => item.id === mode))) throw failure(`${this.agent.name} did not take up the sandbox for access "folder"`, 'ACCESS_UNAVAILABLE')
-    if (mode && modes?.currentModeId !== mode && modes?.availableModes?.some(item => item.id === mode)) await this.link.request('session/set_mode', { sessionId, modeId: mode })
+    if (record.companyGrant && record.access === 'full') {
+      const config = option('mode')
+      if (mode && config && values(config).some(v => v.value === mode)) {
+        if (config.currentValue !== mode) await set(config, mode)
+        if (option('mode')?.currentValue !== mode) throw failure('Agent 未确认完全访问模式', 'ACCESS_UNAVAILABLE')
+      } else if (!mode || !modes?.availableModes?.some(item => item.id === mode)) {
+        throw failure('Agent 没有提供已批准的完全访问模式', 'ACCESS_UNAVAILABLE')
+      } else if (modes.currentModeId !== mode) await this.link.request('session/set_mode', { sessionId, modeId: mode })
+    } else if (mode && modes?.currentModeId !== mode && modes?.availableModes?.some(item => item.id === mode)) await this.link.request('session/set_mode', { sessionId, modeId: mode })
     for (const [name, category] of [['model', 'model'], ['effort', 'thought_level']]) {
       const item = option(category)
       if (record[name] === undefined) continue

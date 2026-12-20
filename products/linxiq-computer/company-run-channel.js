@@ -100,12 +100,15 @@ export function createCompanyRunChannel({ call, crypto, identity, current, lifet
   })
   const receiver = executor && createCompanyResidentRuns({ file, target, executor, resolveCurrent: resolve, now })
 
-  // Read-only preflight; a later run still requires its own assignment, grant recheck and lease.
+  // An authenticated preflight may prepare the granted automatic directory, but it never starts a turn.
   async function probeHere(grant, p, proof, local) {
-    if (!receiver?.methods.length || !executor?.probe || grant.target.id !== target.deviceId ||
-        grant.target.owner !== target.ownerUserId || proof.notBefore > now() || !verify(grant, p, proof) ||
+    if (!live() || local.aborted || !receiver?.methods.length || !executor?.probe || grant.target.id !== target.deviceId ||
+        grant.target.owner !== target.ownerUserId || !Number.isSafeInteger(proof?.notBefore) || proof.notBefore > now() ||
+        !Number.isSafeInteger(proof.expiresAt) || !verify(grant, p, proof) || !grant.enrolledAgent ||
+        !p.scope || !proof.scope || !grant.scope || !identityMatches(grant.scope, proof.scope) || !identityMatches(proof.scope, grant.scope) ||
         !identityMatches(proof.scope, p.scope) || !identityMatches(p.scope, proof.scope)) return false
-    return await executor.probe(proof.scope, file, local) && live() && !local.aborted && proof.expiresAt > now()
+    const bound = AbortSignal.any([local, AbortSignal.timeout(Math.max(1, proof.expiresAt - now()))])
+    return await executor.probe(proof.scope, file, bound, grant.enrolledAgent) && live() && !bound.aborted && proof.expiresAt > now()
   }
 
   async function incoming(message, main) {

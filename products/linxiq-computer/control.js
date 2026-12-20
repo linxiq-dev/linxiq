@@ -258,6 +258,14 @@ export class OwnerControl {
     this.onSwitches?.(computer)
   }
 
+  async runAgent(params, signal, execute) {
+    if (!execute) throw new Error('This linxiq does not run Agents')
+    if (this.paused && ['start', 'send'].includes(params.action)) throw Object.assign(new Error('本机已暂停设备接入'), { code: 'PAUSED' })
+    const result = await execute(params, signal)
+    if (['start', 'stop', 'close'].includes(params.action)) this.audit({ at: new Date().toISOString(), event: `agent-${params.action}`, agent: result.session?.agent, session: result.session?.id, ...(result.session?.ref ? { ref: result.session.ref } : {}), ...(params.by ? { by: String(params.by).slice(0, 64) } : {}) })
+    return result
+  }
+
   async handle(method, params = {}, signal) {
     if (method === 'plugins' && this.plugins) return this.plugins(params)
     if (method === 'status') {
@@ -287,13 +295,7 @@ export class OwnerControl {
       return this.agentLink(params, signal)
     }
     // The Agents linxiq runs here (agent-runtime/): start one, follow it, put in a word, stop it.
-    if (method === 'agentRuntime') {
-      if (!this.agentRuntime) throw new Error('This linxiq does not run Agents')
-      if (this.paused && ['start', 'send'].includes(params.action)) throw Object.assign(new Error('本机已暂停设备接入'), { code: 'PAUSED' })
-      const result = await this.agentRuntime(params, signal)
-      if (['start', 'stop', 'close'].includes(params.action)) this.audit({ at: new Date().toISOString(), event: `agent-${params.action}`, agent: result.session?.agent, session: result.session?.id, ...(result.session?.ref ? { ref: result.session.ref } : {}), ...(params.by ? { by: String(params.by).slice(0, 64) } : {}) })
-      return result
-    }
+    if (method === 'agentRuntime') return this.runAgent(params, signal, this.agentRuntime)
     // The Agents the person lets work here without asking about each step (agent-runtime/allowed.js); giving it is the
     // person's answer on the web alone, so from here it can only be seen and taken back.
     if (method === 'allowedAgents') {

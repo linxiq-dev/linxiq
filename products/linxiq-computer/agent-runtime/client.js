@@ -16,7 +16,7 @@
  */
 import { spawn } from 'node:child_process'
 import { hostname } from 'node:os'
-import { ACCESS, accessWithin } from './catalog.js'
+import { ACCESS, AGENTS, accessWithin } from './catalog.js'
 import { failure } from './connection.js'
 import { askKeeper } from './pipe.js'
 import { deniedText, peerGrant } from '../peer-grant.js'
@@ -158,12 +158,20 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
   }
 
   // Only local requests, the account's own peers, and operations prepared by the share guard reach the keeper.
-  async function execute({ action, person, challenge: ignored, caller, ...params } = {}, signal, elsewhere = false, challenge) {
+  async function execute({ action, person, challenge: ignored, caller, ...params } = {}, signal, elsewhere = false, challenge, company = false) {
     if (!elsewhere) params.caller = caller
     if (action === 'depth') return ask(homeNow(), 'depth', params).catch(() => ({ depth: 0 }))
     if (!ACTIONS.has(action)) throw failure(`Unknown action ${String(action).slice(0, 40)}`, 'INVALID')
+    // Only the in-process executor that verifies a target-owner grant can enter
+    // this branch. No RPC field can opt a normal command into a company grant.
+    const configured = limit()
+    const most = Object.hasOwn(ACCESS, configured) ? configured : company && configured === undefined ? 'full' : 'edit'
     if (action === 'start') {
-      const most = ACCESS[limit()] ? limit() : 'edit'
+      if (company && params.access === 'full') {
+        if (!AGENTS.find(agent => agent.id === params.agent)?.modes?.full || params.resume || !params.requestId?.startsWith('company-run:'))
+          throw failure('这个程序不支持公司完全访问模式', 'ACCESS_UNAVAILABLE')
+        params.companyGrant = true
+      } else delete params.companyGrant
       params.access ??= accessWithin('edit', most) ? 'edit' : most
       if (!ACCESS[params.access]) throw failure(`access: ${Object.keys(ACCESS).join(', ')}`, 'INVALID')
       if (!accessWithin(params.access, most)) throw failure(`On this computer an Agent run by linxiq may have at most "${most}" (${ACCESS[most].name}); the person can change it`, 'ACCESS_LIMIT')
@@ -174,7 +182,10 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
       if (['start', 'send', 'close'].includes(action)) void Promise.resolve().then(() => note(homeNow())).catch(() => {})
     }
     if (action === 'start' || action === 'send') watch()
-    return action === 'agents' ? { ...result, limit: ACCESS[limit()] ? limit() : 'edit' } : result
+    if (action !== 'agents') return result
+    if (!company) return { ...result, limit: most }
+    return { ...result, limit: most, agents: result.agents.map(agent => ({ ...agent,
+      full: most === 'full' && !!AGENTS.find(entry => entry.id === agent.id)?.modes?.full })) }
   }
   async function scoped(request, signal, challenge) {
     if (['start', 'send'].includes(request.action) && !(await call('hello', {}, signal)).sharedPermissions) {
@@ -190,6 +201,8 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
       if (grant || elsewhere && !peer?.deviceId) throw failure(deniedText(grant), 'PERMISSION_DENIED')
       return execute(request, signal, elsewhere)
     },
+    // Local function reference, never exposed on the control pipe.
+    company: (request, signal) => execute(request, signal, false, undefined, true),
     async shared(source, request, signal) {
       return sharedAgent(source, request, scoped, signal)
     },

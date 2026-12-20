@@ -48,11 +48,12 @@ function directoryRoutes(pluginId, rules) {
 async function directoryPrograms(listPrograms) {
   const reply = { directory: true, items: [], programs: [] }
   try {
-    const { agents, limit = 'edit' } = await listPrograms()
+    const { agents, root, limit = 'edit' } = await listPrograms()
+    if (typeof root === 'string' && root.length <= 800) reply.root = root
     if (!Array.isArray(agents)) throw Error('Agent runtime unavailable')
     const allowFolder = ['folder', 'edit', 'full'].includes(limit)
     reply.programs = agents.filter(a => ID(a?.id) && /^[\w.:@+=-]{1,128}$/.test(a.id)).slice(0, 64)
-      .map(a => ({ id: a.id, name: cleanName(a.name), folder: allowFolder && a.folder === true }))
+      .map(a => ({ id: a.id, name: cleanName(a.name), full: limit === 'full' && a.full === true, folder: allowFolder && a.folder === true }))
   } catch { reply.unavailable = true }
   return reply
 }

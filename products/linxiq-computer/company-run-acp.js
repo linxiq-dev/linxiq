@@ -5,9 +5,10 @@
  */
 import { access, constants, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, parse, relative, sep } from 'node:path'
+import { AGENTS, accessWithin } from './agent-runtime/catalog.js'
 
 const WORKING = new Set(['starting', 'running', 'waiting'])
-const ACCESS_ORDER = ['read', 'ask', 'folder', 'edit', 'full']
+const RUN_ACCESS = new Set(['read', 'folder', 'full'])
 const REPLY_MAX = 256 * 1024
 const clip = (value, max) => {
   let text = typeof value === 'string' ? value : ''
@@ -23,7 +24,7 @@ const failure = (message, code = 'RUN_UNCONFIRMED') => Object.assign(new Error(m
  *   runtime is `control.handle('agentRuntime', …)` or the keeper's local handle. The caller has already
  *   verified the company request, target device, task round and owner grant before prove/start.
  */
-export function createAcpRunExecutor({ runtime, deviceId, now = Date.now, monotonic = () => Number(process.hrtime.bigint() / 1_000_000n) }) {
+export function createAcpRunExecutor({ runtime, deviceId, prepareWorkspace, now = Date.now, monotonic = () => Number(process.hrtime.bigint() / 1_000_000n) }) {
   if (typeof runtime !== 'function' || typeof deviceId !== 'string' || !deviceId) throw new TypeError('ACP executor needs runtime and device identity')
   const active = new Map(), starting = new Map(), stops = new Map(), cancelled = new Set()
   const call = (request, signal) => runtime(request, signal)
@@ -39,29 +40,46 @@ export function createAcpRunExecutor({ runtime, deviceId, now = Date.now, monoto
     } catch { return false }
   }
 
+  async function supported(scope, signal) {
+    try {
+      const { agents, limit = 'edit', access: levels } = await call({ action: 'agents' }, signal)
+      const found = Array.isArray(agents) && agents.find(agent => agent?.id === scope.agent)
+      const level = scope.access
+      if (signal?.aborted || !found || !accessWithin(level, limit)) return false
+      // Full is opt-in at the device boundary. A missing ceiling never grants it. A runtime may
+      // further restrict a particular adapter even when its catalogue entry supports the mode.
+      if (level === 'full') return limit === 'full' && found.full !== false &&
+        !!AGENTS.find(agent => agent.id === found.id)?.modes?.full &&
+        (levels === undefined || Array.isArray(levels) && levels.some(item => (item?.id ?? item) === 'full'))
+      return level !== 'folder' || found.folder === true
+    } catch { return false }
+  }
+
   async function prove(spec, signal) {
     if (signal?.aborted || !spec?.scope || spec.targetDeviceId !== deviceId || spec.expectedDeviceId !== deviceId ||
-        !['read', 'folder'].includes(spec.scope.access) || !await pinned(spec)) return false
-    try {
-      const { agents, limit = 'edit' } = await call({ action: 'agents' }, signal)
-      const found = Array.isArray(agents) && agents.find(agent => agent?.id === spec.scope.agent)
-      const allowed = ACCESS_ORDER.indexOf(spec.scope.access) <= (ACCESS_ORDER.includes(limit) ? ACCESS_ORDER.indexOf(limit) : 0)
-      return !signal?.aborted && allowed && !!found && (spec.scope.access !== 'folder' || found.folder === true)
-    } catch { return false }
+        !RUN_ACCESS.has(spec.scope.access) || !await pinned(spec)) return false
+    return supported(spec.scope, signal)
   }
 
   // A membership check never opens a turn or issues a run permit. Use only the target owner's
   // approved path, and apply the same real-directory and private-state exclusions as dispatch.
-  async function probe(scope, stateFile, signal) {
+  async function probe(scope, stateFile, signal, enrolledAgent) {
     try {
       const cwd = scope.cwd
       if (signal.aborted || !isAbsolute(cwd) || cwd === parse(cwd).root || /^[\\/]{2}/.test(cwd) ||
-          !['read', 'folder'].includes(scope.access) || await realpath(cwd) !== cwd) return false
+          !RUN_ACCESS.has(scope.access)) return false
       const where = relative(cwd, await realpath(dirname(stateFile)))
       if (!(isAbsolute(where) || where === '..' || where.startsWith('..' + sep))) return false
+      // The channel has checked the current grant, company, owner, endpoint and exact scope.
+      // Only the host callback knows the designated auto-created directory for this enrolment.
+      if (prepareWorkspace && enrolledAgent) {
+        if (!await supported(scope, signal) || signal.aborted) return false
+        if (await prepareWorkspace(scope, enrolledAgent) === false) return false
+      }
+      if (signal.aborted || await realpath(cwd) !== cwd) return false
       const info = await stat(cwd, { bigint: true })
       if (!info.isDirectory()) return false
-      await access(cwd, constants.R_OK | constants.X_OK | (scope.access === 'folder' ? constants.W_OK : 0))
+      await access(cwd, constants.R_OK | constants.X_OK | (scope.access !== 'read' ? constants.W_OK : 0))
       const spec = { targetDeviceId: deviceId, expectedDeviceId: deviceId, scope, inode: `${info.dev}:${info.ino}` }
       return await prove(spec, signal) && await pinned(spec) && !signal.aborted
     } catch { return false }
@@ -148,6 +166,12 @@ export function createAcpRunExecutor({ runtime, deviceId, now = Date.now, monoto
         task: order.prompt, title: `${order.task.id} ${order.task.title}`.slice(0, 80), ref: refOf(spec),
         maxMs: order.limits.ms, maxSteps: order.limits.steps, requestId: requestId(spec.fence),
         by: '灵栖公司' }, combined)
+      if (spec.scope.access === 'full' && (started?.session?.access !== 'full' || started.session.agent !== spec.scope.agent ||
+          started.session.cwd !== spec.scope.cwd || started.session.state === 'failed' || !await pinned(spec))) {
+        const found = started?.session ?? await findSession(spec)
+        if (found?.id) await stopSession(found, started?.turn)
+        throw failure('ACP 没有确认本次完整授权与指定工作区', 'ACCESS_UNAVAILABLE')
+      }
       if (combined.aborted || cancelled.has(spec.fence)) {
         const found = started?.session ?? await findSession(spec)
         if (found?.id) await stopSession(found, started?.turn)
