@@ -3,7 +3,7 @@
  * letters; a Server of a few lines in between, the window and the link between them played. With the real Server and whole
  * linxiq: linxiq-remote tests/company-client.test.mjs, companies-elsewhere.test.mjs.
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -23,7 +23,7 @@ const refuse = (code, status = 409) => { throw Object.assign(new Error(code), { 
 
 /** The Server, as far as companies go: where they are, their mail, notices. And the person's vault. */
 export function cloud(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'lx-here-')), companies = new Map(), all = [], it = { dir, companies, notices: [], vault: new Map(), up: true, open: true, computers: all }
+  const dir = mkdtempSync(join(tmpdir(), 'lx-here-')), companies = new Map(), all = [], it = { dir, companies, notices: [], vault: new Map(), up: true, open: true, computers: all, approvals: new Map() }
   t.after(async () => { await Promise.all(all.map(one => one.linxiq?.close())); rmSync(dir, { recursive: true, force: true }) })
   const view = (id, one) => ({ id, mine: one.mine !== false, owner: USER, epoch: one.epoch, label: one.label, people: one.people, users: [{ user: USER }], mail: one.mail, wanted: one.wanted, left: one.left && { ...one.left, name: one.left.place.device }, settled: one.settled, openedAt: one.openedAt,
     place: one.place.hosted || !all.some(pc => pc.id === one.place.device) ? { online: false, ...one.place } : { ...one.place, name: one.place.device, endpoint: `${one.place.device}-host`, online: all.find(pc => pc.id === one.place.device)?.on === true, identityKey: all.find(pc => pc.id === one.place.device)?.host.publicKey } })
@@ -36,6 +36,11 @@ export function cloud(t) {
     if (url.pathname === '/api/v1/me/ai-device-control') return { user: USER, identity: who.id, agent: false, person: true }
     if (url.pathname === '/api/v1/company-notice') { holds(body.epoch); it.notices.push(body); return {} }
     if (url.pathname === '/api/v1/device/vault') return { keyVersion: it.vaultVersion ?? 1 }
+    if (url.pathname === '/api/v1/device/company-approval/verify') {
+      const approved = it.approvals.get(body.id)
+      if (approved?.company !== body.payload?.company || JSON.stringify(approved.payload) !== JSON.stringify(body.payload)) refuse('CONFIRMATION_NOT_FOUND', 404)
+      return { user: USER }
+    }
     if (area === 'company-backup') {
       if (!one) refuse('COMPANY_NOT_FOUND', 404)
       const files = one.files ??= new Map(), file = files.get(what) ?? Buffer.alloc(0), offset = Number(url.searchParams.get('offset'))
@@ -88,6 +93,12 @@ export function cloud(t) {
       return answer.result
     }
     pc.ask = (company, action, params = {}, rest = {}) => pc.call('request', { company, action, params, ...rest })
+    /** The new account-email path: preview, a confirmed receipt from Remote, then the original action. */
+    pc.approve = async (company, action, params = {}, rest = {}) => {
+      const look = await pc.call('preview', { company, action, params }), receipt = randomUUID()
+      it.approvals.set(receipt, { company, payload: look.payload })
+      return pc.ask(company, action, params, { ...rest, approval: { receipt, payload: look.payload } })
+    }
     pc.file = name => { const at = join(pc.home, 'companies'); return readFileSync(join(at, readdirSync(at)[0], name), 'utf8') }
     all.push(pc)
     return pc

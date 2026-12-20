@@ -56,7 +56,7 @@ async function say(link, server, company, { id, channel, text, mention, link: op
   try {
     // The plugin host reads _meta, not the JSON-RPC sequence number. Keep it across transport retries and restarts.
     answer = await askPlugin(pluginLink(await link()), device, WECHAT, 'tools/call',
-      { name: 'wechat_send', arguments: args, _meta: { 'linxiq.com/requestId': id } }, { requestId: id, signal })
+      { name: 'wechat_send', arguments: args, _meta: { 'linxiq.com/requestId': id } }, { requestId: id, ...(signal ? { signal } : {}) })
   } catch (error) {
     if (['PLUGIN_WRITE_UNKNOWN', 'PLUGIN_WRITE_ANSWERED'].includes(error.code)) return { status: 'unknown' }
     if (error.code === 'MAY_HAVE_RUN' && !/timeout|timed out/i.test(`${error.cause?.code} ${error.cause?.message}`)) return { status: 'unknown' }

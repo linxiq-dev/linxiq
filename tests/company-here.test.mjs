@@ -158,7 +158,7 @@ test('退出登录再登录，这台电脑换了编号：公司还是它的，�
   const c = cloud(t), desk = c.computer('desk'); await desk.start()
   const id = await opened(c, desk), back = () => until('又开了', async () => (await desk.ask(id, 'company.get').catch(() => ({}))).name === '示例公司')
   const { member } = await desk.ask(id, 'member.propose', { name: '小例', role: '示例', description: '做', reach: { by: 'computer', device: 'desk', agent: 'demo', cwd: '/demo', access: 'read' } })
-  const signed = async (action, params) => { const look = await desk.call('preview', { company: id, action, params }); return desk.ask(id, action, params, { approval: await desk.call('sign', { company: id, ...look }) }) }
+  const signed = (action, params) => desk.approve(id, action, params)
   for (const [at, lost] of [['desk-2', false], ['desk-3', true]]) {
     await desk.stop(); desk.id = at; c.lost = lost; await desk.start(); await back()
     assert.equal(c.companies.get(id).place.device, at)

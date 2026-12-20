@@ -204,7 +204,7 @@ test('那台电脑坏了：页面说它不在线、能在这台接着开；点�
   const back = await followed(lab, 'home.restore', { company: id }); assert.equal(back.step, 'done', JSON.stringify(back)); assert.match(back.checked, /恢复到第 \d+ 条/)
   assert.deepEqual(await tasksOf(lab, id), ['一']); assert.equal((await synced(lab, id, ['灵栖服务器'])).old, 'desk')
   // Signed here from now on, without being registered by the old one.
-  const look = await lab.call('preview', { company: id, action: 'signer.add', params: { kind: 'device', publicKey: 'another', label: '书房' } }); assert.ok(await lab.call('sign', { company: id, ...look }))
+  assert.ok(await lab.approve(id, 'signer.add', { kind: 'device', publicKey: 'another', label: '书房' }))
   desk.cut = false; await desk.start(); await until('旧的停下了', () => stateOf(desk, id).stray !== undefined)
   assert.equal(programOf(desk, id), undefined); assert.deepEqual(await tasksOf(desk, id), ['一'], 'the window there shows the one that counts')
   const { stray } = await desk.call('home.backup', { company: id }); assert.equal(stray.count, 1); assert.deepEqual(stray.records.map(one => one.task), ['LX-2'])

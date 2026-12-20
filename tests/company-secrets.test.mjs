@@ -209,10 +209,7 @@ test('放公司的电脑从连接认员工和设备，只有专用请求带 via�
 test('从 MCP 经模拟的公司通道到真实核心，按连接设备授权，撤掉设备后下次请求就被拒绝', async t => {
   const c = cloud(t), pc = c.computer('pc-a'); await pc.start()
   const id = await opened(c, pc), caller = { user: USER, agent: true, identity: 'pc-b', name: '员工甲' }
-  async function signed(action, params) {
-    const look = await pc.call('preview', { company: id, action, params })
-    return pc.ask(id, action, params, { approval: await pc.call('sign', { company: id, ...look }) })
-  }
+  const signed = (action, params) => pc.approve(id, action, params)
   const { member } = await pc.ask(id, 'member.propose', { name: caller.name, role: '测试', description: '检查接口', reach: { by: 'online', identity: caller.identity } })
   await pc.linxiq.device({ op: 'online', company: id, session: 'session-a' }, caller)
   await signed('member.approve', { member: member.id, yes: true })
