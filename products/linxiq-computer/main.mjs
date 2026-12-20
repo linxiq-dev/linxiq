@@ -1149,7 +1149,7 @@ async function start() {
       check()
       const url = new URL(path, server)
       const response = await fetch(url, { method, redirect: 'error', signal: AbortSignal.timeout(30_000),
-        headers: { ...await auth(method, url.href), ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) })
+        headers: { ...await auth(method, url.href), 'x-linxiq-ui': '1', ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) })
       const data = await response.json().catch(() => ({}))
       check()
       if (!response.ok) throw Object.assign(new Error(data?.error?.code ?? `HTTP ${response.status}`), { code: data?.error?.code ?? (response.status === 404 ? 'METHOD_NOT_FOUND' : `HTTP_${response.status}`) })
@@ -1728,7 +1728,7 @@ async function start() {
         if (connection !== runtime || server !== settings.server || signal.aborted) throw new Error('账号连接已变化，请重试')
         const response = await fetch(new URL(path, server), { method, redirect: 'error',
           signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
-          headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+          headers: { authorization: `Bearer ${token}`, 'x-linxiq-ui': '1', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
           ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
         const answer = await response.json().catch(() => ({}))
         if (!response.ok) throw Object.assign(new Error(answer?.error?.message ?? `HTTP ${response.status}`), {
@@ -1795,6 +1795,10 @@ async function start() {
   async function changeToolPermissions(patch) {
     const current = runtime
     if (!current || !settings.server) throw new Error('请先登录灵栖再调整远程权限')
+    const screen = connectors.screens?.status('local', 'desktop')
+    const ownerHolds = screen?.holder === 'human' && screen.human?.viewer === 'owner:local'
+    if (screen && !ownerHolds && (screen.agent.active || screen.agent.running || (screen.holder === 'human' && screen.human?.viewer !== 'owner:local')))
+      throw new Error('这台电脑正在被远程控制，暂时不能修改权限')
     const permissions = await serviceSharing.change('/api/v1/device/tool-permissions', 'PUT', patch)
     if (current !== runtime) throw new Error('账号连接已更换，请重试')
     applyToolPermissions(current, permissions)

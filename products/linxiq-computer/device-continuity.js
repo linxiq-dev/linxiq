@@ -61,7 +61,7 @@ export async function bindDeviceContinuity({ home, server, token, signal, replac
     const accessToken = await token()
     const timeout = AbortSignal.timeout(method === 'GET' && path.startsWith('/api/v1/device/confirmations/') ? 30_000 : 8000)
     const response = await request(new URL(path, server), {
-      headers: { authorization: 'Bearer ' + accessToken, ...(body ? { 'content-type': 'application/json' } : {}) },
+      headers: { authorization: 'Bearer ' + accessToken, 'x-linxiq-ui': '1', ...(body ? { 'content-type': 'application/json' } : {}) },
       method, ...(body ? { body: JSON.stringify(body) } : {}),
       redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     })
@@ -77,7 +77,7 @@ export async function bindDeviceContinuity({ home, server, token, signal, replac
   if (typeof challenge !== 'string' || !/^linxiq-device-v1\.[A-Za-z0-9_-]{43}$/.test(challenge)) throw new Error('Remote returned an invalid device challenge')
   const signature = await key.sign(challenge)
   const initial = await api('POST', '/api/v1/device-continuity/confirm', { challenge, signature })
-  if (replace && initial?.approvalRequired !== true) throw new Error('Remote 未要求邮件确认；无法确认这次替换，请更新 Remote')
+  if (replace && initial?.approvalRequired !== true && typeof initial?.physicalDeviceId !== 'string') throw new Error('Remote 没有确认这次替换，请更新 Remote')
   const { physicalDeviceId } = await awaitDeviceApproval(initial, api, { signal }) ?? {}
   signal?.throwIfAborted()
   if (typeof physicalDeviceId !== 'string' || !idFormat.test(physicalDeviceId)) throw new Error('Remote returned an invalid physical device ID')

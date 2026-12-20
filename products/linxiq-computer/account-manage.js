@@ -146,7 +146,7 @@ export function createAccountManage({ server, account, deviceToken, self = () =>
       if (!token) throw Object.assign(new Error(TEXT.ACCOUNT_AUTH_REQUIRED), { code: 'PASSWORD' })
     } else token = await deviceToken()
     const response = await request(new URL(path, origin), { method, signal: AbortSignal.timeout(10_000),
-      headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      headers: { authorization: `Bearer ${token}`, 'x-linxiq-ui': '1', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
     const data = await response.json().catch(() => ({}))
     if (!response.ok) {

@@ -21,7 +21,7 @@ export function createServiceSharing({ server, token, request = fetch }) {
     const access = await token()
     if (server() !== origin || !authorized()) throw new Error('灵栖服务器已切换，请重试')
     const response = await request(new URL(path, origin), { method, redirect: 'error', signal: AbortSignal.timeout(10_000),
-      headers: { authorization: `Bearer ${access}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      headers: { authorization: `Bearer ${access}`, 'x-linxiq-ui': '1', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}) })
     const data = await response.json().catch(() => ({}))
     if (server() !== origin || !authorized()) throw new Error('灵栖账号已切换，请重试')

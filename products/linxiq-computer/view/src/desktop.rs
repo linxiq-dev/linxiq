@@ -135,6 +135,16 @@ pub struct Desktop {
     wake_at: Option<Instant>,
 }
 
+fn remotely_controlled(state: &Value) -> bool {
+    let desktop = &state["status"]["desktop"];
+    if desktop["ownerHolds"].as_bool() == Some(true) {
+        return false;
+    }
+    desktop["agentActive"].as_bool() == Some(true)
+        || desktop["agentRunning"].as_bool() == Some(true)
+        || desktop["heldBy"].is_string()
+}
+
 impl Desktop {
     pub fn new(proxy: EventLoopProxy<Event>) -> Self {
         read_stdin(proxy, false);
@@ -374,6 +384,10 @@ impl Desktop {
     fn draw(&mut self, ui: &mut Ui) {
         ui.painter()
             .rect_filled(ui.ctx().content_rect(), 0.0, ui.visuals().panel_fill);
+        if remotely_controlled(&self.state) {
+            self.remote_mask(ui);
+            return;
+        }
         if matches!(self.page.as_str(), "devices" | "workbench") {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(24, 18))
@@ -384,6 +398,40 @@ impl Desktop {
         } else {
             self.settings(ui);
         }
+    }
+
+    /// While another person or an Agent controls this desktop, no settings or actions are shown here.
+    fn remote_mask(&self, ui: &mut Ui) {
+        let colors = Palette::get(ui);
+        ui.painter()
+            .rect_filled(ui.ctx().content_rect(), 0.0, colors.canvas);
+        ui.add_space((ui.available_height() * 0.30).max(0.0));
+        ui.vertical_centered(|ui| {
+            egui::Frame::new()
+                .fill(colors.sidebar)
+                .stroke(egui::Stroke::new(1.0, colors.line))
+                .corner_radius(16.0)
+                .inner_margin(egui::Margin::symmetric(28, 24))
+                .show(ui, |ui| {
+                    ui.set_min_width(360.0);
+                    ui.set_max_width(420.0);
+                    ui.label(
+                        RichText::new("这台电脑正在被远程控制")
+                            .color(colors.ink)
+                            .size(20.0)
+                            .strong(),
+                    );
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("远程控制期间不能在这里查看或修改设置。请在本机接管或结束远程控制后再操作。")
+                                .color(colors.muted)
+                                .size(14.0),
+                        )
+                        .wrap(),
+                    );
+                });
+        });
     }
 
     /// Whether the home page has 服务 beside 设备: signed in, on a Server with the service workbench.
@@ -1238,7 +1286,7 @@ impl Desktop {
                     native_permissions(ui);
                     self.tool_access_setting(ui, status, "files", "允许远程读写文件");
                     self.tool_access_setting(ui, status, "exec", "允许终端");
-                    ui.weak("开启终端或文件权限，请用同一账号登录网页权限中心并选择本机。关闭权限可在这里操作。");
+                    ui.weak("直接在这里修改，保存后立即生效；这台电脑正在被远程控制时不能修改。");
                     self.setting(ui, status, "lockAfterRemote", "远控结束后锁屏");
                     #[cfg(windows)]
                     self.secure_desktop_setting(ui, status);
@@ -1264,12 +1312,8 @@ impl Desktop {
     fn tool_access_setting(&mut self, ui: &mut Ui, status: &Value, key: &str, label: &str) {
         let Some(enabled) = status["switches"][key].as_bool() else { return };
         setting_row(ui, label, |ui| {
-            if enabled {
-                if panel::toggle(ui, true, self.pending.is_none(), label).clicked() {
-                    self.action("switches", json!({ "key": key, "enabled": false, "accessScope": self.state["accessScope"] }));
-                }
-            } else if panel::action(ui, "去网页开启", false, signed_in(status) && self.access_pending.is_none()).clicked() {
-                self.open_access_center();
+            if panel::toggle(ui, enabled, self.pending.is_none(), label).clicked() {
+                self.action("switches", json!({ "key": key, "enabled": !enabled, "accessScope": self.state["accessScope"] }));
             }
         });
     }
@@ -1840,6 +1884,15 @@ mod theme_tests {
     use super::*;
 
     #[test]
+    fn remote_control_hides_the_settings_window() {
+        assert!(remotely_controlled(&json!({ "status": { "desktop": { "agentActive": true } } })));
+        assert!(remotely_controlled(&json!({ "status": { "desktop": { "heldBy": "MacBook" } } })));
+        assert!(!remotely_controlled(&json!({ "status": { "desktop": { "agentActive": true, "ownerHolds": true } } })));
+        assert!(!remotely_controlled(&json!({ "status": { "desktop": { "agentActive": false } } })));
+        assert!(!remotely_controlled(&json!({})));
+    }
+
+    #[test]
     fn a_computer_without_a_screen_has_a_terminal_and_nothing_to_watch() {
         let given = |commands: bool| json!({ "permissions": { "mode": "control", "commands": commands } });
         for (peer, desktop, terminal) in [
@@ -2049,7 +2102,7 @@ mod theme_tests {
         assert!(heading.y < files.y && files.y < terminal.y);
         assert!((heading.x - files.x).abs() < 2.0 && (files.x - terminal.x).abs() < 2.0);
         assert!(files_visible && terminal_visible);
-        assert!(position("去网页开启").is_some());
+        assert!(position("允许终端").is_some());
     }
 
     #[test]

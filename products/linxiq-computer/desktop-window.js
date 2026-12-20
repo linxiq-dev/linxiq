@@ -263,9 +263,10 @@ export function createDesktopWindow({ home, viewer, control, service, lab, openA
           case 'switches':
             if (!['exec', 'files', 'lockAfterRemote', 'secureDesktop'].includes(request.key) || typeof request.enabled !== 'boolean') throw new Error('未知的权限状态')
             if (request.key === 'exec' || request.key === 'files') {
-              // Old windows can omit the scope and still send enable requests. Never write a broader grant here.
               sameAccount(request.accessScope === undefined ? accessScope : request.accessScope)
-              if (request.enabled) { await openAccess(); break }
+              // While somebody else controls this desktop remotely, permissions cannot be changed from inside it.
+              const desktop = control.status?.()?.desktop
+              if (desktop && desktop.ownerHolds !== true && (desktop.agentActive === true || desktop.agentRunning === true || desktop.heldBy)) throw new Error('这台电脑正在被远程控制，暂时不能修改权限')
             }
             await run('switches', { [request.key]: request.enabled })
             break

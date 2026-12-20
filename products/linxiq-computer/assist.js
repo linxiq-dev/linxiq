@@ -73,7 +73,7 @@ export function createAssistHost({ home, server, token, log = () => {}, fetch: r
     if (!origin) throw Object.assign(new Error('灵栖还没有连上 Remote'), { code: 'NOT_CONNECTED' })
     const response = await request(new URL(path, origin), { method,
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
-      headers: { authorization: `Bearer ${await token()}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      headers: { authorization: `Bearer ${await token()}`, 'x-linxiq-ui': '1', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
     const data = await response.json().catch(() => ({}))
     if (!response.ok) throw Object.assign(new Error(data?.error?.message ?? `HTTP ${response.status}`), { code: data?.error?.code, status: response.status })

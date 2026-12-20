@@ -76,7 +76,9 @@ test('离线设备接替使用本机签名和邮件批准；待确认、拒绝�
     const result = bindDeviceContinuity({ home, server, token: async () => 'fixture-host-token', replace: target, request,
       keyProvider: async () => ({ protection: 'software', publicKey: key.raw, sign: key.sign }) })
     if (status === 'no-receipt') {
-      await assert.rejects(result, /未要求邮件确认/)
+      // A person in the desktop window replaces an old computer directly: no mailbox step.
+      assert.deepEqual(await result, { physicalDeviceId, protection: 'software' })
+      assert.ok(JSON.parse(await readFile(recorded, 'utf8'))[server])
       assert.equal(calls.length, 3)
     } else {
       await Promise.race([current.promise, result.then(() => assert.fail('未等到批准便返回'))])
@@ -87,7 +89,7 @@ test('离线设备接替使用本机签名和邮件批准；待确认、拒绝�
         assert.ok(JSON.parse(await readFile(recorded, 'utf8'))[server])
       } else await assert.rejects(result, { code: status === 'denied' ? 'CONFIRMATION_DENIED' : 'CONFIRMATION_EXPIRED' })
     }
-    if (status !== 'allowed') await assert.rejects(readFile(recorded), { code: 'ENOENT' })
+    if (!['allowed', 'no-receipt'].includes(status)) await assert.rejects(readFile(recorded), { code: 'ENOENT' })
     assert.ok(calls.every(call => call[3] === 'Bearer fixture-host-token'))
     assert.deepEqual(calls[1].slice(0, 3), ['POST', '/api/v1/device-continuity/challenge', { publicKey: key.raw, replace: target }])
     assert.equal(calls[2][1], '/api/v1/device-continuity/confirm')

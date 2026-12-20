@@ -38,6 +38,19 @@ test('本机控制接口在 Remote 确认前不开启命令或文件权限', asy
   assert.deepEqual(await change, { exec: true, files: false })
 })
 
+test('被远程控制时不能改本机权限，本人接管后可以', async () => {
+  const settings = { connectors: { computer: { exec: false, files: false } } }
+  let screen = { agent: { active: true, running: false }, holder: null }
+  const control = new OwnerControl({ home: tmpdir(), version: 'test', settings, writeSettings: () => {}, runtime: () => undefined, screens: { status: () => screen } })
+  control.audit = () => {}
+  control.status = () => settings.connectors.computer
+  await assert.rejects(control.handle('switches', { exec: true }), /正在被远程控制/)
+  assert.deepEqual(settings.connectors.computer, { exec: false, files: false })
+  screen = { agent: { active: true, running: false }, holder: 'human', human: { viewer: 'owner:local' } }
+  control.authorizeSwitches = async patch => control.setComputerSwitches({ ...settings.connectors.computer, ...patch })
+  assert.deepEqual(await control.handle('switches', { exec: true }), { exec: true, files: false })
+})
+
 test('a known target frame and a coordinate-only click show the right HUD geometry', () => {
   const { op, seen } = fixture(() => assert.fail('unnecessary accessibility read'))
   const frame = { x: 12, y: 23, w: 60, h: 40 }
