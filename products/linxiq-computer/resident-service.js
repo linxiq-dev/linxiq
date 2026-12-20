@@ -98,9 +98,10 @@ export function createResidentApprovals({ remote, dispatch, migrate, wechat, dis
     async approve(params, { pluginId, accountScope, signal }) {
       const job = active.get(params?.hostRequestId)
       const current = () => job && !job.signal.aborted && !signal.aborted && job.scope === accountScope && job.isCurrent()
-      if (pluginId !== 'company' || !current() || job.actor.kind !== 'person' || job.service !== params.serviceId && !job.proxy || job.company !== params.companyId || params.payload?.company !== job.company)
+      if (pluginId !== 'company' || !current() || job.actor.kind !== 'person' || job.service !== params.serviceId && !job.proxy || job.company !== params.companyId || params.payload?.company !== job.company ||
+          job.proxy === true && (typeof params.serviceId !== 'string' || !COMPANY_ID.test(params.serviceId)))
         throw forbidden()
-      const input = { service: job.service, user: job.user, payload: params.payload }
+      const input = { service: params.serviceId, user: job.user, payload: params.payload }
       const bounded = AbortSignal.any([signal, job.signal])
       let answer
       if (params.op === 'request') {
