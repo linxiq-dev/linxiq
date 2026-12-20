@@ -115,6 +115,14 @@ export async function callCompany(args, { companies, cwd, workspace, desk, mine 
     if (disk) {
       const one = all.find(item => item.id === id)
       if (one.hosted) throw failure('ELSEWHERE', '托管的公司还不能用公司盘')
+      if (one.plugin) {
+        const held = taken.filter(item => item.company === id && (!run || run.startsWith(`${item.run}.`)))
+        const active = held.length === 1 ? held[0] : undefined, fileRun = run ?? (active ? `${active.run}.${active.key}` : undefined)
+        const path = typeof params.path === 'string' ? params.path.split('/') : []
+        const inPath = path[0] === '交付' ? path[2] : path[0] === '临时' ? path[1] : undefined
+        const task = params.task ?? active?.task.id ?? started?.task?.id ?? (/^LX-[0-9]{1,14}$/.test(inPath ?? '') ? inPath : undefined)
+        return text(JSON.stringify(await companies.pluginDisk(id, action, { ...params, run: fileRun, task }, { signal, cwd, workspace })))
+      }
       if (one.online === false) throw failure('OFFLINE', '公司那台现在不在线，新的取不了、交不了，手里已有的照用')
       const call = (body, signal) => companies.disk(id, { ...body, ...(run ? { run } : {}) }, signal)
       const out = await transferDisk(action, params, { home: companies.home, company: id, call, signal, cwd, workspace })
@@ -124,7 +132,7 @@ export async function callCompany(args, { companies, cwd, workspace, desk, mine 
     const request = { action, params, ...(run ? { run } : {}) }
     let result
     try { result = await companies.request(id, request, signal) } catch (error) {
-      if (action.startsWith('ops.') || !UNREACHED.has(error.code) || READS.test(action)) throw error
+      if (/^(?:ops|approval|secret)\./.test(action) || ['task.take', 'task.seize', 'external.begin'].includes(action) || !UNREACHED.has(error.code) || READS.test(action)) throw error
       result = await keep(id, request)
     }
     const ended = run && ENDS.has(action), first = run?.split('.')[0]

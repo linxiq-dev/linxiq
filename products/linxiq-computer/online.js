@@ -20,6 +20,7 @@
  */
 import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs'
 import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { createCompanyWork } from '../../core/sdk/device/company-work.js'
 import { askPipe, isServed, pipePath, servePipe } from './agent-runtime/pipe.js'
@@ -45,14 +46,16 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
   const times = { ...TIMES, ...given }, folder = folderOf(home), closing = new AbortController()
   mkdirSync(folder, { recursive: true, mode: 0o700 })
   /** run → { run, key, place, company, name, task: { id, title }, kind, text, at, state: 'waiting' | 'taken' | 'over', by?, takenAt?, reminded?, stopped?, unsaid?: why it ended, until the company has heard that, queued? } */
-  const runs = new Map((readJson(join(folder, 'work.json'), { runs: [] }).runs ?? []).map(one => [one.run, one]))
+  const saved = readJson(join(folder, 'work.json'), { runs: [] })
+  const deskId = typeof saved.deskId === 'string' && WORD.test(saved.deskId) ? saved.deskId : randomUUID()
+  const runs = new Map((saved.runs ?? []).map(one => [one.run, one]))
   const lines = new Map()       // place → { work, ask, ok, refused }
   let waiter, placesAt = 0, finding, last = now(), trouble
 
   function save() {
     for (const [id, one] of runs) if (one.at < now() - times.keep) runs.delete(id)
     const open = [...runs.values()].filter(one => one.state === 'waiting')
-    writeFileAtomic(join(folder, 'work.json'), JSON.stringify({ runs: [...runs.values()] }))
+    writeFileAtomic(join(folder, 'work.json'), JSON.stringify({ deskId, runs: [...runs.values()] }))
     writeFileAtomic(join(folder, 'wake'), open.map(one => `${one.task.id} ${one.run}\n`).join(''))
   }
   /** On a full disk work goes on from memory; only what comes new is not taken up then (take). */
@@ -110,7 +113,7 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
         for (;;) {
           const cut = line.cut = new AbortController(), from = now()
           try {
-            const answer = await place.ask({ ...body, holds: [...runs.values()].filter(holds).map(one => one.run), listening: Boolean(waiter) || ageOf(join(folder, 'hook')) < times.stale }, AbortSignal.any([signal, cut.signal]))
+            const answer = await place.ask({ ...body, ...(place.plugin && { deskId }), holds: [...runs.values()].filter(holds).map(one => one.run), listening: Boolean(waiter) || ageOf(join(folder, 'hook')) < times.stale }, AbortSignal.any([signal, cut.signal]))
             line.ok = true; line.member = answer.member !== false; line.why = line.refused = line.refusedAt = undefined
             // Nothing comes: its company may have gone from our hosting, where the wait for all that are there goes on.
             if (place.id === 'hosted' && !answer.items?.length && now() - placesAt > 4 * times.retry) void find()
@@ -148,7 +151,19 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     while (waiter && !closing.signal.aborted) {
       const one = [...runs.values()].find(run => run.state === 'waiting'), to = waiter
       if (!one) return
-      const answer = await Promise.race([tell(one, { state: 'accepted' }).catch(() => undefined), pause(times.heard)])
+      let answer
+      if (lineOf(one)?.place.plugin) {
+        // A plugin run was accepted when it was claimed. Confirm the current lease
+        // before giving the key out, including after a desk restart or handover.
+        const stop = AbortSignal.any([closing.signal, AbortSignal.timeout(times.heard)])
+        try {
+          const found = await look(one, stop)
+          if (found.task?.state !== 'working') answer = { stale: true }
+        } catch (error) {
+          if (['STALE', 'NOT_ALLOWED', 'NOT_FOUND'].includes(error.code)) answer = { stale: true }
+          else { await pause(times.retry, closing.signal); continue }
+        }
+      } else answer = await Promise.race([tell(one, { state: 'accepted' }).catch(() => undefined), pause(times.heard)])
       if (answer?.stale) { over(one); continue }
       if (waiter !== to || one.state !== 'waiting') continue
       Object.assign(one, { state: 'taken', by: to.conversation, takenAt: now() })
@@ -177,7 +192,8 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     if (!lines.size) { if (trouble) throw trouble; return { none: true } }
     for (const one of taken()) {
       if (await settled(one)) { over(one); continue }
-      if (after === one.run || conversation !== undefined && one.by === conversation) {
+      const afterMine = after === one.run && (!lineOf(one)?.place.plugin || one.by === conversation)
+      if (afterMine || conversation !== undefined && one.by === conversation) {
         // It comes for more and has not handed this in: told so once; then the company sends it again, saying what is missing.
         // Without the run it may never have seen it: an app that gives a call up loses the answer. Then it gets all of it.
         if (!one.reminded) { one.reminded = now(); one.by = conversation ?? one.by; keepUp(); return { remind: shown(one), ...(after === one.run ? {} : { whole: true }) } }
@@ -188,7 +204,12 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
       if (!takeOver) return { busy }
       // Only with the person's word, which the company asks for.
       for (;;) {
-        try { await seize(one); over(one); break } catch (error) {
+        try {
+          const { needsReview } = await seize(one, signal)
+          over(one, '旧轮次已失效，不要再做或交付')
+          if (needsReview) return { busy: { ...busy, why: '旧轮次已失效；有对外操作结果不明，先由本人在任务页核对' } }
+          break
+        } catch (error) {
           if (error.code !== 'BUSY_ELSEWHERE') throw error
           if (now() + times.seize > until || signal?.aborted) return { busy: { ...busy, why: error.message } }
           await pause(times.seize, signal)
@@ -214,10 +235,12 @@ export async function openDesk({ home, places, look, keep, stored = () => 0, sta
     })
     return answer
   }
-  async function seize(one) {
+  async function seize(one, signal) {
     const { place, work } = lineOf(one) ?? (() => { throw failure('OFFLINE', '这家公司现在够不着') })()
-    const { seized } = await place.ask({ op: 'wait', session: work.session, waitMs: 0, seize: one.run })
-    if (!seized) throw failure('BUSY_ELSEWHERE', `要接过来，请本人在公司页面把 ${one.task.id} 重派一次`)
+    const answer = await place.ask({ op: 'wait', session: work.session, waitMs: 0, seize: one.run,
+      ...(place.plugin && { deskId, task: one.task.id }) }, signal)
+    if (!answer.seized) throw failure('BUSY_ELSEWHERE', `要接过来，请本人在公司页面确认 ${one.task.id}`)
+    return answer
   }
 
   /** Only looking does not keep it here. */

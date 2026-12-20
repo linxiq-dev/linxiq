@@ -68,7 +68,9 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
         instanceId = randomUUID()
         instance = create({ directory, enabled: live, builtinKeys: distribution.builtinKeys, deviceId: () => hostDeviceId,
           onResourceNotification: event => onNotify?.(event), onToolsChanged: () => onNotify?.({ method: TOOLS_CHANGED }),
-          onResidentWechat, onCompanyEvent: () => onNotify?.({ method: COMPANY_EVENT }) })
+          onResidentWechat: onResidentWechat && ((envelope, permitted) =>
+            onResidentWechat({ ...envelope, accountScope: req.scope }, () => scope === req.scope && live() && permitted())),
+          onCompanyEvent: () => onNotify?.({ method: COMPANY_EVENT }) })
         ready = instance.start().then(() => true, () => false)
       }
       return instance
@@ -128,7 +130,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
  * AI companies, to choose one for a plugin's events, and where such an event goes; take() resolves once it is safely on its
  * way, or throws, with `never` where asking again is of no use.
  */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, authorizeOwner, centralOwner = false, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, companies }) {
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, authorizeOwner, centralOwner = false, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, companies, beforeCompanyWechatWrite }) {
   let ownerRevision = 0
   const scope = () => {
     const key = identity()
@@ -299,11 +301,19 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       const request = { kind:'rpc', peer:peer.deviceId, connectionId: peer.connectionId ?? '', connector, message }
       // The person's session ended under the call (Windows signed out): the plugin may have carried it out.
       const unknown = () => ({ jsonrpc:'2.0', id:message.id, result:{ isError:true, content:[{ type:'text', text:UNKNOWN_END }] } })
-      const ask = sent => send(sent).catch(cause => {
-        if (cause?.sent === true && message?.method === 'tools/call') return unknown()
-        // The host refuses like this while plugins start again.
-        throw subscribing && cause?.code === 'PERMISSION_DENIED' ? refused(undefined) : cause
-      })
+      const ask = async sent => {
+        const requestId = message?.params?._meta?.['linxiq.com/requestId']
+        if (beforeCompanyWechatWrite && connector === 'plugin:wechat' && message?.method === 'tools/call' &&
+          message.params?.name === 'wechat_send' && /^wx:[0-9a-f]{64}$/.test(requestId)) {
+          await beforeCompanyWechatWrite(requestId, message.params.arguments)
+          if (!permitted()) throw forbidden()
+        }
+        return send(sent).catch(cause => {
+          if (cause?.sent === true && message?.method === 'tools/call') return unknown()
+          // The host refuses like this while plugins start again.
+          throw subscribing && cause?.code === 'PERMISSION_DENIED' ? refused(undefined) : cause
+        })
+      }
       let reply = await ask(request)
       if (reply?.ask) {
         const { ask: asked } = reply
@@ -356,7 +366,8 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
     },
     /** What plugins here can begin in this company; nothing while they are away. */
     companyOffers: company => send({ kind:'companyEvents', act:'offers', params:{ company } }).catch(() => null),
-    /** Only the authenticated Remote polling loop can call this; not exposed through the control pipe or Agent tools. */
+    /** Only the authenticated host can call these. Neither is exposed through control or Agent tools. */
+    residentWechatScope: expected => !!expected && scope() === expected && isEnabled(),
     residentWechat: params => send({ kind: 'companyEvents', act: 'residentWechat', params }),
     async applyAccess(operation, { reduction = false, expectedRevision } = {}) {
       const current = scope(), { action, pluginId, resources, peerId, rule, event, accountId, resourceId, targetId, includeText } = operation ?? {}

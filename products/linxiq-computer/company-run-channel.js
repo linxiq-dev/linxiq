@@ -5,6 +5,7 @@ import { companyRunAuthority, createCompanyResidentRuns, RUN_LEASE, RUN_REPORT, 
 export const RUN_CHECK = 'linxiq/companyRunCheck'
 const PATH = '/api/v1/services/company-run-relay', PROOF = '/api/v1/services/company-run-authority'
 const COMMANDS = new Set([RUN_START, RUN_STOP]), FEEDBACK = new Set([RUN_LEASE, RUN_REPORT, RUN_CHECK])
+const PROBE = 'linxiq/companyRunProbe'
 const BLOCK = 32_000, LIMIT = 680_000, life = 12_000, maxWait = 15_000
 const uuid = /^[0-9a-f-]{36}$/
 const unavailable = () => Object.assign(new Error('目标设备未就绪或本轮派活尚未确认'), { code: 'COMPANY_RUN_TARGET_UNAVAILABLE' })
@@ -99,18 +100,29 @@ export function createCompanyRunChannel({ call, crypto, identity, current, lifet
   })
   const receiver = executor && createCompanyResidentRuns({ file, target, executor, resolveCurrent: resolve, now })
 
+  // Read-only preflight; a later run still requires its own assignment, grant recheck and lease.
+  async function probeHere(grant, p, proof, local) {
+    if (!receiver?.methods.length || !executor?.probe || grant.target.id !== target.deviceId ||
+        grant.target.owner !== target.ownerUserId || proof.notBefore > now() || !verify(grant, p, proof) ||
+        !identityMatches(proof.scope, p.scope) || !identityMatches(p.scope, proof.scope)) return false
+    return await executor.probe(proof.scope, file, local) && live() && !local.aborted && proof.expiresAt > now()
+  }
+
   async function incoming(message, main) {
     const { id, lane, grant, expires } = message
     if (!uuid.test(id) || !grant || expires <= now()) return
     let data
     try { data = codec.open(grant, message, message.pieces, 'request') } catch { return }
     const { method, params } = data ?? {}
-    if (!(lane === 'command' ? COMMANDS : FEEDBACK).has(method) || !matches(grant, params)) return
+    if (!(lane === 'command' ? COMMANDS.has(method) || method === PROBE : FEEDBACK.has(method)) || !matches(grant, params)) return
     let outcome
     try {
       const proof = await authority(grant, params, signal)
       if (!verify(grant, params, proof) || now() >= expires || !live()) throw no()
-      if (lane === 'command') {
+      if (method === PROBE) {
+        const later = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, expires - now()))])
+        outcome = { result: await probeHere(grant, params, proof, later) }
+      } else if (lane === 'command') {
         if (!receiver?.methods.includes(method) || grant.target.id !== target.deviceId) throw unavailable()
         const state = boundContext(grant, params), later = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, expires - now()))])
         const reply = await receiver.handle(method, params, state.context, later)
@@ -189,6 +201,18 @@ export function createCompanyRunChannel({ call, crypto, identity, current, lifet
   }
 
   return { poll,
+    async probe({ companyId, serviceId, reach }, caller = signal) {
+      if (!live() || caller.aborted || reach?.by !== 'computer' || !residentReady(companyId, serviceId)) return false
+      const local = AbortSignal.any([caller, signal, AbortSignal.timeout(life)])
+      const { device, identity: endpointId, agent, cwd, access } = reach
+      const p = { companyId, serviceId, expectedDeviceId: device, endpointId, scope: { agent, cwd, access } }
+      const { grant } = await send({ op: 'locate', company: companyId, service: serviceId, target: device, enrolledAgent: endpointId }, local)
+      if (!matches(grant, p) || !identityMatches(grant.scope, p.scope) || grant.source.id !== target.deviceId) return false
+      const ok = device === target.deviceId
+        ? await probeHere(grant, p, await authority(grant, p, local), local)
+        : await exchange(grant, 'command', PROBE, p, local)
+      return ok === true && live() && !local.aborted && residentReady(companyId, serviceId) && grant.expiresAt > now()
+    },
     async command(method, p, caller) {
       if (!live() || !COMMANDS.has(method) || !residentReady(p?.companyId, p?.serviceId)) throw unavailable()
       const { grant } = await send({ op: 'locate', company: p.companyId, service: p.serviceId, target: p.expectedDeviceId, enrolledAgent: p.endpointId }, caller)

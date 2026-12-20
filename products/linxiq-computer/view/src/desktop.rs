@@ -661,7 +661,9 @@ impl Desktop {
                 }
             }
         }
-        let list_height = (ui.available_height() - 56.0).max(96.0);
+        let list_height = (ui.available_height()
+            - if !signed_out && access_problem(status).is_some() { 56.0 } else { 0.0 })
+            .max(96.0);
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), list_height),
             Layout::top_down(Align::Min),
@@ -729,8 +731,47 @@ impl Desktop {
                     });
             },
         );
-        ui.separator();
-        self.access_row(ui, status);
+        if !signed_out && access_problem(status).is_some() {
+            ui.separator();
+            self.access_notice(ui, status);
+        }
+    }
+
+    /// Only shown when something keeps this computer from being reached: what it is, and where to fix it.
+    /// A computer that is online and may be controlled has no bar at the bottom of the device page.
+    fn access_notice(&mut self, ui: &mut Ui, status: &Value) {
+        let Some(problem) = access_problem(status) else {
+            return;
+        };
+        let colors = Palette::get(ui);
+        let (label, color) = match problem {
+            "paused" => ("已暂停接入：这台电脑暂时不响应远程连接", colors.warning),
+            "reconnecting" => ("连接异常：正在重连灵栖，暂时收不到远程连接", colors.warning),
+            "permission-input" => ("本机仅可查看：还缺控制这台电脑的系统权限", colors.warning),
+            _ => ("需要屏幕录制权限，别人才能看到这台屏幕", colors.warning),
+        };
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 40.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_height(40.0);
+                panel::dot(ui, color);
+                ui.label(RichText::new(label).color(colors.ink).size(13.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if problem == "paused"
+                        && panel::action(ui, "恢复接入", false, self.pending.is_none()).clicked()
+                    {
+                        self.action("pause", json!({ "enabled": true }));
+                    }
+                    if problem != "paused"
+                        && panel::action(ui, "去设置查看", false, true).clicked()
+                    {
+                        self.settings_page = "access".into();
+                        self.switch_page("access");
+                    }
+                });
+            },
+        );
     }
 
     /// Computers other accounts share with this one through an organization, under each organization.
@@ -1150,9 +1191,9 @@ impl Desktop {
                             self.action("pause", json!({ "enabled": !paused }));
                         }
                         if missing_permission
-                            && self.page == "devices"
                             && panel::action(ui, "检查权限", false, true).clicked()
                         {
+                            self.settings_page = "access".into();
                             self.switch_page("access");
                         }
                     }
@@ -1633,6 +1674,26 @@ fn system(peer: &Value) -> &str {
     }
 }
 
+/** What keeps this computer from being reached, if anything: shown as a notice with a way to fix it. */
+fn access_problem(status: &Value) -> Option<&'static str> {
+    if status.is_null() {
+        return None;
+    }
+    if status["accountRequired"] == true || status["configured"] == false || status["guest"] == true {
+        return None;
+    }
+    if status["paused"] == true {
+        return Some("paused");
+    }
+    if status["online"] == false {
+        return Some("reconnecting");
+    }
+    if cfg!(target_os = "macos") && (!native_recording() || !native_input()) {
+        return Some(if native_recording() { "permission-input" } else { "permission-recording" });
+    }
+    None
+}
+
 fn native_recording() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -2075,6 +2136,70 @@ mod theme_tests {
         assert!(y("· 仅查看").is_some() && y("· 可控制").is_some());
         // The account's own list shows no empty state when it has a computer.
         assert!(y("还没有其他设备").is_none());
+    }
+
+    fn text_present(output: &egui::FullOutput, wanted: &str) -> bool {
+        output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::epaint::Shape::Text(text)
+                if text.galley.text() == wanted && clipped.clip_rect.contains(text.pos))
+        })
+    }
+
+    #[test]
+    fn device_page_has_no_permanent_access_bar_when_online() {
+        let mut desktop = Desktop::model();
+        desktop.state = json!({ "type": "state", "devices": [
+            { "deviceId": "a", "name": "STUDIO-PC", "platform": "win32", "online": true }],
+            "status": { "configured": true, "online": true, "account": "A", "paused": false, "switches": { "files": true, "exec": true } } });
+        let output = draw_at_minimum_width(&mut desktop);
+        assert!(text_present(&output, "STUDIO-PC"));
+        assert!(!text_present(&output, "本机可被控"));
+        assert!(!text_present(&output, "暂停接入"));
+        assert!(!text_present(&output, "已暂停接入"));
+        // Without screen-recording / input permission (common on macOS) the permission notice replaces the old bar.
+        if cfg!(target_os = "macos") && (!native_recording() || !native_input()) {
+            assert!(text_present(&output, "去设置查看"));
+        } else {
+            assert!(!text_present(&output, "去设置查看"));
+        }
+
+        // Paused: a prompt with the way to resume, still not the old permanent bar.
+        desktop.state["status"]["paused"] = json!(true);
+        let paused = draw_at_minimum_width(&mut desktop);
+        assert!(text_present(&paused, "恢复接入"));
+        assert!(paused.shapes.iter().any(|clipped| match &clipped.shape {
+            egui::epaint::Shape::Text(text) => text.galley.text().contains("已暂停接入"),
+            _ => false,
+        }));
+        assert!(!text_present(&paused, "本机可被控"));
+
+        // Settings → 本机接入 keeps the control and its pause button.
+        desktop.state["status"]["paused"] = json!(false);
+        desktop.page = "access".into();
+        desktop.settings_page = "access".into();
+        let settings = draw_at_minimum_width(&mut desktop);
+        assert!(text_present(&settings, "暂停接入"));
+        // On macOS in tests system permissions are not granted, so the status label may be a permission prompt.
+        assert!(
+            text_present(&settings, "本机可被控")
+                || settings.shapes.iter().any(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Text(text) => text.galley.text().contains("屏幕录制权限")
+                        || text.galley.text().contains("本机仅可查看"),
+                    _ => false,
+                })
+        );
+    }
+
+    #[test]
+    fn device_page_reconnecting_shows_a_way_to_the_connection_settings() {
+        let mut desktop = Desktop::model();
+        desktop.state = json!({ "type": "state", "devices": [], "status": { "configured": true, "online": false, "account": "A" } });
+        let output = draw_at_minimum_width(&mut desktop);
+        assert!(output.shapes.iter().any(|clipped| match &clipped.shape {
+            egui::epaint::Shape::Text(text) => text.galley.text().contains("连接异常"),
+            _ => false,
+        }));
+        assert!(text_present(&output, "去设置查看"));
     }
 
     #[test]

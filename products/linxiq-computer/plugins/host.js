@@ -24,7 +24,7 @@ import { pluginOwnerError, pluginOwnerHint, pluginResourceDiagnostics } from './
 import { createPluginLog } from './log.js'
 import { createWrites, writeName } from './writes.js'
 import { bindingFor, bindingsOf, check, checkBindings, checkPluginPolicy, digest, displayText, emptyPolicy, isId as id, isObject as obj,
-  isPluginId as pluginId, resourceKey, withoutAccess } from './policy.js'
+  isPluginId as pluginId, resourceKey, ruleScope, withoutAccess } from './policy.js'
 import { applyHostChange, isHostChange, managedPage, ownPage, plainPage, sharedSections } from './settings-page.js'
 import { companyWechatEventAtSource } from '../company-resident-wechat-source.js'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
@@ -664,7 +664,24 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     switch (act) {
       case 'residentWechat': {
         const { op, companyId, serviceId, approvedBindingId, subscriptionId } = params
-        check(typeof onResidentWechat === 'function' && isCompany(`company:${companyId}`) && id(serviceId) && id(approvedBindingId), denied)
+        check(typeof onResidentWechat === 'function' && isCompany(`company:${companyId}`) && id(serviceId), denied)
+        if (op === 'list') {
+          if (instances.get('wechat')?.state !== 'ready') return { bindings: [], reason: '微信插件尚未就绪，请确认源设备已登录并启用插件。' }
+          const state = wechatState(), sourceDeviceId = deviceId()
+          const bindings = policy.rules.flatMap(rule => {
+            if (!residentRoute(rule) || rule.targetId !== `company:${companyId}` || !receives(policy, instances.get('wechat'), rule)) return []
+            const { accountId, chatId, id: approvedBindingId } = rule
+            const key = `wx-${digest([companyId, serviceId, approvedBindingId, sourceDeviceId]).slice(0, 48)}`
+            const saved = state[key]
+            const available = saved && currentWechat(saved) && saved.expiresAt > now()
+            const name = displayText(bindingFor(policy, 'wechat', accountId, chatId)?.label, 80) || undefined
+            return [{ accountId, chatId, name, approvedBindingId, sourceDeviceId,
+              state: !saved ? 'available' : available ? saved.state : 'disabled',
+              ...(saved && { subscriptionId: key, expiresAt: saved.expiresAt }) }]
+          })
+          return { bindings }
+        }
+        check(id(approvedBindingId), denied)
         const state = wechatState(), key = `wx-${digest([companyId, serviceId, approvedBindingId, deviceId()]).slice(0, 48)}`
         const before = state[key]
         if (op === 'activate') {
@@ -672,7 +689,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           writeFileAtomic(companyWechats, JSON.stringify({ ...state, [key]: { ...before, state: 'active' } }), 0o600)
           return { state: 'active', subscriptionId }
         }
-        if (op === 'verifyReply') {
+        if (op === 'verifyReply' || op === 'verifyEvent') {
           check(before?.subscriptionId === subscriptionId && key === subscriptionId && before.state === 'active' && before.expiresAt > now() && currentWechat(before), denied)
           return before
         }
@@ -799,7 +816,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
                   const sourceDeviceId = deviceId()
                   const envelope = companyWechatEventAtSource(binding, { pluginId: key, ...event }, { sourceDeviceId, now: now() })
                   if (!envelope) continue
-                  const delivered = await onResidentWechat(envelope, () => currentWechat(binding) && wechatState()[binding.subscriptionId]?.state === 'active')
+                  const delivered = await onResidentWechat({ ...envelope, approvedBindingId: binding.approvedBindingId },
+                    () => generation === epoch && currentWechat(binding) && binding.expiresAt > now() && wechatState()[binding.subscriptionId]?.state === 'active')
                   if (!['ignored', 'accepted'].includes(delivered?.state)) return false
                 }
               }
@@ -1125,8 +1143,12 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     }
     if (Array.isArray(result.sync.routes)) {
       const targetIds = new Set(next.targets.map(t => t.id))
-      next.rules = next.rules.filter(r => r.pluginId !== key)
-      const isRoute = route => obj(route) && id(route.id) && item.manifest.events.includes(route.name) &&
+      // A settings refresh may replace only the plugin's own routes. The exact resident
+      // grants belong to the permission center and cannot be minted or replaced by sync.
+      next.rules = next.rules.filter(r => r.pluginId !== key || residentRoute(r))
+      const protectedRoutes = new Set(next.rules.filter(residentRoute).map(r => digest(ruleScope(r))))
+      const isRoute = route => obj(route) && id(route.id) && !route.id.startsWith('resident-wx-') &&
+        !protectedRoutes.has(digest(ruleScope({ ...route, pluginId: key }))) && item.manifest.events.includes(route.name) &&
         id(route.accountId) && id(route.chatId) && id(route.targetId) &&
         (route.targetId === 'drop' || route.targetId.startsWith('peer:') || isCompany(route.targetId) || targetIds.has(route.targetId))
       const routes = result.sync.routes.filter(isRoute).slice(0, 512)
@@ -1318,6 +1340,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           if (action === 'unroute' && params.centralAccess === true) {
             check(!next.rules.some(rule => rule.id === params.id && rule.pluginId !== params.pluginId), '没有这项插件转发')
           }
+          if (action === 'route' && params.id.startsWith('resident-wx-')) check(params.centralAccess === true && residentRoute(params), denied)
           if (action === 'route' && params.centralAccess === true) check(!next.rules.some(rule => rule.id === params.id), '已有同编号的转发')
           next.rules = next.rules.filter(r => r.id !== params.id)
           if (action === 'route') {

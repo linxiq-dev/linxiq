@@ -35,7 +35,7 @@ export const SIGNED_OUT = 'linxiq/signed-out'
  * it neither opens a link nor keeps one open.
  * @param {{ baseHome: string, readSettings(file: string): any, createLink(options: { home: string, server: string, name: string, agent: string }): Promise<any>, serverRequest(link: any, method: string, path: string, body?: any): Promise<any>, idleMs?: number, retryMs?: number[] }} options
  */
-export function createAgentLinks({ baseHome, readSettings, createLink, serverRequest, idleMs = 10 * 60_000, retryMs }) {
+export function createAgentLinks({ baseHome, readSettings, createLink, serverRequest, serviceCall = async () => { throw Object.assign(new Error('共享连接不支持公司服务调用'), { code: 'NOT_PASSED_ON' }) }, idleMs = 10 * 60_000, retryMs }) {
   const links = new Map() // agent → { link: Promise<LinkController>, used, calls }
   const watched = new Map() // agent → its subscriptions (resource-watch.js), also while its link is replaced
   const sessions = new Map() // sessionId → { agent, emit, stream }
@@ -183,6 +183,7 @@ export function createAgentLinks({ baseHome, readSettings, createLink, serverReq
         }
         case 'drop': link.drop(args[0]); return { dropped: true }
         case 'server': return await serverRequest(link, args[0], args[1], args[2], { signal })
+        case 'serviceCall': return await serviceCall(link, args[0], args[1], { signal })
         default: throw notPassedOn(`Unknown Agent link request ${String(op).slice(0, 40)}`)
       }
     } finally { entry.calls--; if (!quiet) entry.used = Date.now() }
@@ -254,6 +255,7 @@ export function agentLinkProxy({ request, watch, onGone = () => {}, sessionId, s
     connect: async deviceId => ({ client: { rpc: (method, params, signal, { timeoutMs } = {}) => op('rpc', [deviceId, method, params, timeoutMs], signal) } }),
     drop: deviceId => { void op('drop', [deviceId]).catch(() => {}) },
     server: (method, path, body, { signal } = {}) => op('server', [method, path, body], signal),
+    serviceCall: (target, body, { signal } = {}) => op('serviceCall', [target, body], signal),
     closeWatch,
     close: async () => {
       closeWatch()

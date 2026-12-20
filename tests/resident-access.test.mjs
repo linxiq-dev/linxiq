@@ -72,8 +72,8 @@ test('device sync retries a lost acknowledgement before reporting a changed poli
 
 test('the company page can connect only to its verified exact R2 origin', async () => {
   const wanted = 'https://' + '0'.repeat(32) + '.r2.cloudflarestorage.com'
-  const render = async (pluginId, path, r2Origin) => {
-    const handler = residentServiceHandler({ key: 'company-id', pluginId, dispatch: () => ({ status: 200, contentType: 'text/html', body: 'test', r2Origin }) })
+  const render = async (pluginId, path, r2Origin, key = 'company-id') => {
+    const handler = residentServiceHandler({ key, pluginId, dispatch: () => ({ status: 200, contentType: 'text/html', body: 'test', r2Origin }) })
     const req = Object.assign(Readable.from([]), { method: 'GET', url: path, headers: {} })
     const res = Object.assign(new EventEmitter(), { writeHead(_status, headers) { this.csp = headers['Content-Security-Policy'] }, end() {} })
     await handler(req, res, browser)
@@ -84,4 +84,8 @@ test('the company page can connect only to its verified exact R2 origin', async 
   assert.match(await render('company', '/', 'https://different.example.test'), /connect-src 'self';/)
   assert.match(await render('another', '/', wanted), /connect-src 'self';/)
   assert.match(await render('company', '/api', wanted), /connect-src 'self';/)
+  // The single company site page under /s/<siteId>/c/<companyId> keeps the verified exact origin too.
+  assert.match(await render('company', '/s/site-1/c/11111111-1111-4111-8111-111111111111', wanted, 'office'), new RegExp(`connect-src 'self' ${wanted};`))
+  assert.match(await render('company', '/s/site-1/c/11111111-1111-4111-8111-111111111111', wanted + '/tenant', 'office'), /connect-src 'self';/)
+  assert.match(await render('company', '/s/site-1/', wanted, 'office'), /connect-src 'self';/)
 })

@@ -113,7 +113,7 @@ class RemoteChild extends EventEmitter {
  * @returns {{ available(): boolean, host(options): object|null, spawn(file, args, options): RemoteChild, onControl(fn), close() }}
  */
 export async function createSessionLink({ linkFile, log = () => {}, token = randomBytes(32).toString('hex'), screenGraceMs = 30_000 }) {
-  let nextId = 1, control = async () => { throw new Error('No control handler') }, pluginNotify = () => {}
+  let nextId = 1, control = async () => { throw new Error('No control handler') }, pluginNotify = () => {}, companyWechat
   const hosts = { person: null, screen: null }
   // A screen program waits for the screen host while one is expected (the runtime just started, or the screen is
   // moving to another session): run as the person instead, it would not follow the screen onto the secure desktop.
@@ -151,6 +151,17 @@ export async function createSessionLink({ linkFile, log = () => {}, token = rand
         else if (value?.type === 'error') { const child = children.get(value.id); if (child?.host === hello) { children.delete(value.id); child.failed(Object.assign(new Error(value.message), { code: value.code })) } }
         else if (value?.type === 'plugin-notify') {
           try { Promise.resolve(pluginNotify(value.event)).catch(() => {}) } catch {}
+        }
+        else if (value?.type === 'company-wechat' && hello === hosts.person && Number.isSafeInteger(value.id)) {
+          // A delivery has to be acknowledged by the company. The tray control pipe and screen
+          // host cannot call this handler. Never carry an acknowledgement across a session switch.
+          const current = () => hosts.person === hello && !socket.destroyed
+          let state = 'unavailable'
+          try {
+            const answer = await companyWechat?.(value.envelope, current)
+            if (['accepted', 'ignored', 'allowed'].includes(answer?.state)) state = answer.state
+          } catch { /* no acknowledgement */ }
+          if (current()) send(message({ type: 'company-wechat-result', id: value.id, state }))
         }
         else if (value?.type === 'control') {
           let reply
@@ -193,6 +204,7 @@ export async function createSessionLink({ linkFile, log = () => {}, token = rand
     onChange: fn => { events.on('change', fn); return () => events.off('change', fn) },
     onControl: fn => { control = fn },
     onPluginNotify: fn => { pluginNotify = fn },
+    onCompanyWechat: fn => { companyWechat = fn },
     spawn(file, args = [], options = {}) {
       const id = nextId++
       const host = hostFor(options)
@@ -230,7 +242,18 @@ export async function runSessionHost({ port, token, role = 'person', session = n
   socket.setNoDelay(true)
   const send = bytes => { if (!socket.destroyed) socket.write(bytes) }
   const notifyPlugin = event => send(message({ type: 'plugin-notify', event }))
-  const resolvedHandlers = setupHandlers ? { ...handlers, ...setupHandlers({ notifyPlugin }) } : handlers
+  const wechatReplies = new Map()
+  let wechatId = 0
+  const forwardCompanyWechat = envelope => new Promise(resolve => {
+    if (role !== 'person' || socket.destroyed || wechatReplies.size >= 32) return resolve({ state: 'unavailable' })
+    const id = ++wechatId
+    const timer = setTimeout(() => finish('unavailable'), 14_000).unref()
+    function finish(state) { clearTimeout(timer); wechatReplies.delete(id); resolve({ state }) }
+    wechatReplies.set(id, finish)
+    send(message({ type: 'company-wechat', id, envelope }))
+  })
+  socket.once('close', () => { for (const finish of wechatReplies.values()) finish('unavailable') })
+  const resolvedHandlers = setupHandlers ? { ...handlers, ...setupHandlers({ notifyPlugin, forwardCompanyWechat }) } : handlers
   send(message({ type: 'hello', token, role, session, user, pid: process.pid, folders: { localAppData: process.env.LOCALAPPDATA ?? null, temp: tmpdir(), ...folders } }))
   const children = new Map()
   const replies = new Map()
@@ -252,6 +275,8 @@ export async function runSessionHost({ port, token, role = 'person', session = n
         child.stdin.on('error', () => {})
         child.once('error', error => { children.delete(value.id); send(message({ type: 'error', id: value.id, message: String(error?.message ?? error), code: error?.code })) })
         child.once('close', (code, signal) => { if (children.delete(value.id)) send(message({ type: 'exit', id: value.id, code, signal })) })
+      } else if (value?.type === 'company-wechat-result') {
+        wechatReplies.get(value.id)?.(value.state)
       } else if (value?.type === 'call') {
         const handler = Object.hasOwn(resolvedHandlers, value.name) ? resolvedHandlers[value.name] : null
         Promise.resolve().then(() => { if (!handler) throw Object.assign(new Error(`No ${value.name} here`), { code: 'UNKNOWN_CALL' }); return handler(value.args) })

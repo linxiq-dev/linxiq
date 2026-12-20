@@ -208,6 +208,38 @@ export async function fetchFile({ ask, path, local, overwrite = false, check, si
 }
 
 const megabytes = bytes => bytes < 10_000 ? `${bytes} bytes` : `${(bytes / 1e6).toFixed(bytes < 1e6 ? 2 : 1)} MB`
+/** Install a verified company download in the caller's workspace without overwriting a file. */
+export async function saveApprovedCompanyFile({ source, size, sha256, local, name, check, current, authorize, signal }) {
+  if (!Number.isSafeInteger(size) || size < 0 || !/^[a-f0-9]{64}$/.test(sha256)) throw new Error('公司盘文件校验资料不正确')
+  const live = () => { signal.throwIfAborted(); if (!current()) throw new Error('公司盘会话已结束') }
+  live()
+  const { file, part, handle } = await destination(local, name, { id: randomBytes(16).toString('hex'), overwrite: false, check })
+  try {
+    const buffer = Buffer.allocUnsafe(Math.min(size, PIECE_BYTES))
+    const digest = createHash('sha256')
+    for (let offset = 0; offset < size;) {
+      live()
+      const { bytesRead } = await source.read(buffer, 0, Math.min(buffer.length, size - offset), offset)
+      if (!bytesRead) throw new Error('公司盘文件不完整')
+      digest.update(buffer.subarray(0, bytesRead))
+      for (let at = 0; at < bytesRead;) {
+        const { bytesWritten } = await handle.write(buffer, at, bytesRead - at, offset + at)
+        if (!bytesWritten) throw new Error('无法保存公司盘文件')
+        at += bytesWritten
+      }
+      offset += bytesRead
+    }
+    if (digest.digest('hex') !== sha256) throw new Error('公司盘文件完整性校验失败')
+    await handle.sync()
+    await handle.close()
+    await authorize?.()
+    check(join(await realpath(dirname(file)), basename(file)))
+    live()
+    await place(part, file, false)
+    return file
+  } finally { await handle.close().catch(() => {}); await rm(part, { force: true }) }
+}
+
 /** What was copied, in a line. */
 export const copiedText = ({ from, to, bytes, sha256, ms }, way) =>
   `${way}: ${from} → ${to}, ${bytes} bytes${bytes >= 10_000 ? ` (${megabytes(bytes)})` : ''} in ${(ms / 1000).toFixed(1)} s${ms > 300 && bytes > 1e5 ? `, ${(bytes / 1e3 / ms).toFixed(1)} MB/s` : ''}. SHA-256 ${sha256}, the same on both computers.`

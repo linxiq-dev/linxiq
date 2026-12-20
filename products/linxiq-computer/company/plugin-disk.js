@@ -228,7 +228,9 @@ export function createCompanyDiskDevice({ spool, home, crypto, identity, request
             const work = tickets.map(ticket => {
               const { n } = ticket
               if (!missing.delete(n) || ticket.size !== len(n, size)) throw deny()
-              const headers = { 'content-length': String(ticket.size), 'x-amz-checksum-sha256': checksum(parts[n - 1]) }
+              const headers = ticket.headers?.['x-amz-content-sha256'] !== undefined
+                ? { 'content-length': String(ticket.size), 'x-amz-content-sha256': parts[n - 1] }
+                : { 'content-length': String(ticket.size), 'x-amz-checksum-sha256': checksum(parts[n - 1]) }
               return { ticket, headers, url: target(ticket, 'PUT', headers, q => q.has('uploadId') && q.get('partNumber') === String(n)) }
             })
             const resultList = await Promise.allSettled(work.map(async ({ ticket, headers, url }) => {

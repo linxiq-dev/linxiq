@@ -521,3 +521,35 @@ test('服务掉线和恢复各说一次：连着两次没回答才算；没说�
   cut = true; await down(); await until('正在说', () => turns.at(-1).state === 'down'); services.close(); cut = false; await up(port); services = begin(); services.start()
   await until('恢复了', () => turns.at(-1).state === 'up'); assert.deepEqual([turns.at(-1).told, turns.at(-1).asked], [['one'], ['two']])
 })
+
+test('常驻插件服务登记时附带 plugin 与 slot 的 resident 标记，key 和 target 由二者推导', async t => {
+  const { createHash, randomUUID } = await import('node:crypto')
+  const home = await mkdtemp(join(tmpdir(), 'linxiq-resident-publish-'))
+  const connector = join(home, 'fake-cloudflared')
+  await writeFile(connector, '#!/bin/sh\nsleep 30\n'); await chmod(connector, 0o755)
+  process.env.LINXIQ_CLOUDFLARED = connector
+  const calls = []
+  const fetch = async (url, init = {}) => {
+    const { pathname } = new URL(url), method = init.method ?? 'GET', body = init.body ? JSON.parse(init.body) : undefined
+    calls.push([method, pathname, body])
+    if (method === 'PUT' && pathname === '/api/v1/services/publisher') return Response.json({ deviceHost: 'd-1-dev.linxiq.test', tunnelToken: 'run-token', edgeKey: RAW, domain: 'linxiq.test' })
+    if (method === 'PUT' && pathname.startsWith('/api/v1/services/items/')) return Response.json({ key: pathname.split('/').pop(), id: 'svc-resident', name: body.name, host: 'resident.example.test', url: 'https://resident.example.test/', version: 1, paused: false, disabled: false })
+    if (pathname === '/api/v1/services/device') { await new Promise(resolve => setTimeout(resolve, 50)); return Response.json({ version: 1, items: [] }) }
+    if (pathname === '/api/v1/services/heartbeat') return Response.json({ status: 'ok' })
+    throw new Error(`unexpected ${method} ${pathname}`)
+  }
+  const services = createServices({ home, server: () => 'https://dev.example', account: () => 'owner@example.test', token: async () => 'device-token', fetch, resident: { available: () => true, request: async () => ({}) } })
+  t.after(async () => { services.close(); delete process.env.LINXIQ_CLOUDFLARED; await rm(home, { recursive: true, force: true }) })
+  const slot = randomUUID(), address = createHash('sha256').update(JSON.stringify(['resident', 'company', slot])).digest('hex')
+  const published = await services.publishResident({ pluginId: 'company', slot, name: '公司服务', scope: 'scope-1' }, new AbortController().signal)
+  const key = `resident-${address.slice(0, 32)}`, target = `stdio://localhost/${address.slice(0, 16)}`
+  assert.equal(published.id, 'svc-resident')
+  const pushed = calls.find(([method, path]) => method === 'PUT' && path === `/api/v1/services/items/${key}`)
+  assert.ok(pushed)
+  assert.deepEqual(pushed[2], { name: '公司服务', target, resident: { plugin: 'company', slot } })
+  // One site service (slot 'office') serves every company slot of the plugin.
+  const sitePublished = await services.publishResident({ pluginId: 'company', slot: 'office', name: '公司站点', scope: 'scope-1' }, new AbortController().signal)
+  assert.equal(services.residentActive({ slot, id: sitePublished.id, scope: 'scope-1' }), true)
+  assert.equal(services.residentActive({ slot: 'office', id: sitePublished.id, scope: 'scope-1' }), true)
+  assert.equal(services.residentActive({ slot, id: sitePublished.id, scope: 'other-scope' }), false)
+})

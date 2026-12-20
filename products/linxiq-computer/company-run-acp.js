@@ -3,7 +3,8 @@
  * constrained run contract. No agent process is started here: start, wait, stop and the
  * directory/access limits all remain owned by the existing keeper.
  */
-import { realpath, stat } from 'node:fs/promises'
+import { access, constants, realpath, stat } from 'node:fs/promises'
+import { dirname, isAbsolute, parse, relative, sep } from 'node:path'
 
 const WORKING = new Set(['starting', 'running', 'waiting'])
 const ACCESS_ORDER = ['read', 'ask', 'folder', 'edit', 'full']
@@ -45,7 +46,24 @@ export function createAcpRunExecutor({ runtime, deviceId, now = Date.now, monoto
       const { agents, limit = 'edit' } = await call({ action: 'agents' }, signal)
       const found = Array.isArray(agents) && agents.find(agent => agent?.id === spec.scope.agent)
       const allowed = ACCESS_ORDER.indexOf(spec.scope.access) <= (ACCESS_ORDER.includes(limit) ? ACCESS_ORDER.indexOf(limit) : 0)
-      return allowed && !!found && (spec.scope.access !== 'folder' || found.folder === true)
+      return !signal?.aborted && allowed && !!found && (spec.scope.access !== 'folder' || found.folder === true)
+    } catch { return false }
+  }
+
+  // A membership check never opens a turn or issues a run permit. Use only the target owner's
+  // approved path, and apply the same real-directory and private-state exclusions as dispatch.
+  async function probe(scope, stateFile, signal) {
+    try {
+      const cwd = scope.cwd
+      if (signal.aborted || !isAbsolute(cwd) || cwd === parse(cwd).root || /^[\\/]{2}/.test(cwd) ||
+          !['read', 'folder'].includes(scope.access) || await realpath(cwd) !== cwd) return false
+      const where = relative(cwd, await realpath(dirname(stateFile)))
+      if (!(isAbsolute(where) || where === '..' || where.startsWith('..' + sep))) return false
+      const info = await stat(cwd, { bigint: true })
+      if (!info.isDirectory()) return false
+      await access(cwd, constants.R_OK | constants.X_OK | (scope.access === 'folder' ? constants.W_OK : 0))
+      const spec = { targetDeviceId: deviceId, expectedDeviceId: deviceId, scope, inode: `${info.dev}:${info.ino}` }
+      return await prove(spec, signal) && await pinned(spec) && !signal.aborted
     } catch { return false }
   }
 
@@ -179,5 +197,5 @@ export function createAcpRunExecutor({ runtime, deviceId, now = Date.now, monoto
     return true
   }
 
-  return Object.freeze({ prove, start, renew, stop })
+  return Object.freeze({ probe, prove, start, renew, stop })
 }

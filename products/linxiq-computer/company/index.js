@@ -17,6 +17,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { serverPort } from '../../../core/sdk/company-backup/files.js'
 import { createKeeping } from './backup.js'
+import { createPluginCopies } from './plugin-copies.js'
 import { createChannels } from './channels.js'
 import { diskImport } from './disk-import.js'
 import { createDiskHost } from './disk-host.js'
@@ -178,6 +179,8 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     call: (params, caller, signal) => here.call(params, caller, signal),
     // Computers and Agents of this account are nobody else's business in a company of several people.
     home: async (op, args, caller) => { if (caller.user !== (await me()).user) throw companyError('ELSEWHERE', '这一步要公司老板在灵栖里做'); return homeCalls[op.slice(5)](args) } })
+  const pluginCopies = createPluginCopies({ home, folder, prepare, me, computers, request,
+    ask: (device, params, signal) => where.over(device, { as: 'window', ...params }, signal, 16_000) })
   const keeping = createKeeping({ home, folder, here, keys, server, isHere, computers, name, notify, log, ask: (device, params) => rpc(device, params, 60_000), open: plan => begin(plan), times: times?.keeping })
   function hostOf(company) {
     const shared = shares.open(company)
@@ -403,6 +406,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
 
   async function device(params, caller, signal) {
     const { op, company } = params ?? {}
+    if (op === 'resident.backup') return pluginCopies.receive(params, caller, signal)
     if (op === 'secret') return giveSecret(here, params, caller)
     if (!LOCAL.has(op)) return here.call(params, caller, signal)
     if (op === 'list') return { companies: here.list(caller) }
@@ -437,7 +441,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
 
   const importDisk = diskImport({ pages, home, here, me })
   return {
-    device, show, where, here, hosted, events, pluginKeys: { list: id => keys.list(id), keep: (id, key) => keys.keep(id, key, { given: true }) }, pluginReply: channels.say,
+    device, show, where, here, hosted, events, pluginCopies: pluginCopies.outbound, pluginKeys: { list: id => keys.list(id), keep: (id, key) => keys.keep(id, key, { given: true }) }, pluginReply: channels.say,
     command: (params, means) => params.op === 'offerDisk' ? importDisk(params) : keeping.command(params, { ...means, account: account()?.account.split('@')[0].slice(0, 40) }),
     /** A page that has come for a company here (the SDK's companyPages). */
     page: channel => web.open(channel),

@@ -427,7 +427,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
       }
       await ensure()
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
-      const published = await submit('PUT', `/api/v1/services/items/${item.key}`, { name: label, target, ...(entry ? { entry } : {}), ...(item.by ? { by: item.by } : {}) })
+      const published = await submit('PUT', `/api/v1/services/items/${item.key}`, { name: label, target, ...(entry ? { entry } : {}), ...(item.by ? { by: item.by } : {}), ...(internalResident ? { resident: { plugin: internalResident.pluginId, slot: internalResident.slot } } : {}) })
       if (scope !== files().list) throw fail('账号已更换，请重试发布', 'SERVICE_ACCOUNT_CHANGED')
       if (item.id && item.target !== target) gateway.revoke(item.id)
       Object.assign(item, { name: label, target, id: published.id, host: published.host, url: published.url, at: Date.now() })
@@ -501,7 +501,9 @@ export function createServices({ home, server, account, token, log = () => {}, f
     residentActive({ slot, id, scope }) {
       for (const item of items) {
         const found = remote.get(item.key), resident = item.resident && activeResident(item)
-        if (found?.id === id && resident?.slot === slot && resident.scope === scope && !found.paused && !found.disabled) return true
+        // One site service hosts every company of the plugin (slot 'office'); a company slot is served through it too.
+        const serves = resident?.slot === slot || (resident?.slot === 'office' && /^[0-9a-f-]{36}$/i.test(slot))
+        if (found?.id === id && resident && serves && resident.scope === scope && !found.paused && !found.disabled) return true
       }
       return false
     },

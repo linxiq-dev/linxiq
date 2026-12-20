@@ -138,8 +138,11 @@ import { createServices } from './services.js'
 import { createResidentApprovals } from './resident-service.js'
 import { createCompanyDiskDevice, companyDiskIntentText } from './company/plugin-disk.js'
 import { openApprovedCompanyFile } from './file-copy.js'
+import { createControllerCompanyDisk } from './company/controller-disk.js'
+import { controllerServiceCall } from './company/service-call.js'
 import { createPluginMigrationTransfer } from './company/plugin-migration.js'
 import { createCompanyRunChannel } from './company-run-channel.js'
+import { createCompanyWechat, forwardCompanyWechat } from './company-wechat.js'
 import { createAcpRunExecutor } from './company-run-acp.js'
 import { RUN_START as COMPANY_RUN_START, RUN_STOP as COMPANY_RUN_STOP } from './company-resident-runs.js'
 import { createActivityUpload, createCallCounter } from './activity-upload.js'
@@ -1369,7 +1372,7 @@ async function start() {
   const install = SERVICE ? file => writeFileSync(join(home, 'service', 'install-request.json'), JSON.stringify({ file, at: Date.now() })) : undefined
   const updater = createUpdater({ home, version: VERSION, filesAllowed: () => settings.connectors?.computer?.files === true, ...(install ? { run: install } : {}) })
   // The Agents' links of this person's `linxiq mcp` processes, one per Agent (agent-links.js); not as the service.
-  const agentLinks = SERVICE ? null : createAgentLinks({ baseHome, readSettings: file => readSettings(file), serverRequest,
+  const agentLinks = SERVICE ? null : createAgentLinks({ baseHome, readSettings: file => readSettings(file), serverRequest, serviceCall: controllerServiceCall,
     createLink: async ({ home: agentHome, server, name, agent }) => {
       await reachServer(server)
       const link = new LinkController({ home: agentHome, server, name: name ?? hostname(), logger: quietLogger(), connectionSource: linkConnectionSource(agent) })
@@ -1865,17 +1868,7 @@ async function start() {
   // On Windows services even the plugin store and callbacks live on the person's side of session-link.
   let plugins
   const localPlugins = SERVICE ? null : userPluginSession({ home, onNotify: event => void plugins?.handleResourceNotification(event).catch(() => {}),
-    async onResidentWechat(envelope, permitted) {
-      if (!permitted() || !runtime?.hostStatus().online || control.paused || stopping ||
-          !services?.residentActive({ slot: envelope.companyId, id: envelope.serviceId, scope: residents.scope() })) return { state: 'unavailable' }
-      const { text, ...metadata } = envelope.event
-      try {
-        const before = await residents.ask('company', 'companyWechatEvent', { ...envelope, event: metadata, check: true }, { timeoutMs: 5000 })
-        if (before?.state !== 'allowed') return { state: before?.state === 'ignored' ? 'ignored' : 'unavailable' }
-        if (!permitted() || !services?.residentActive({ slot: envelope.companyId, id: envelope.serviceId, scope: residents.scope() })) return { state: 'ignored' }
-        return await residents.ask('company', 'companyWechatEvent', { ...envelope, event: { ...metadata, text } }, { timeoutMs: 5000 })
-      } catch { return { state: 'unavailable' } }
-    },
+    onResidentWechat: (envelope, permitted) => forwardCompanyWechat(envelope, permitted, part => companyWechat.event(part, permitted)),
   })
   sessions?.onPluginNotify(event => void plugins?.handleResourceNotification(event).catch(() => {}))
   // The plugins that are linxiq's own programs (residents.js) run here, also in the service: not in the person's session,
@@ -1968,6 +1961,17 @@ async function start() {
     if (!channel || context.signal.aborted) throw new Error('公司派活通道还未就绪')
     return channel.command(method, order, context.signal)
   }
+  const companyWechat = createCompanyWechat({
+    session: migrationSession, crypto: remoteCrypto, remote: residentRemote, controller: desktopController,
+    identity: () => ({ ...runtime.currentIdentity(), deviceId: hostId }),
+    source: packet => plugins.residentWechat(packet),
+    sourceLive: scope => plugins.residentWechatScope(scope),
+    siteLive: p => !!runtime?.hostStatus().online && !control.paused && !stopping &&
+      services?.residentActive({ slot: p.companyId, id: p.serviceId, scope: residents.scope() }),
+    deliver: (envelope, signal) => residents.ask('company', 'companyWechatEvent', envelope, { signal, timeoutMs: 5000 }),
+    sendReply: (companyId, message, signal) => companies.pluginReply(companyId, message, signal),
+  })
+  sessions?.onCompanyWechat(companyWechat.event)
   const residentApprovals = createResidentApprovals({
     dispatch: (id, scope, params, signal) => residents.serviceRequest(id, scope, params, { signal }),
     remote: residentRemote,
@@ -1993,25 +1997,33 @@ async function start() {
         { companyId, serviceId, actor, runId, taskId, requestId, intent, operation, params, origin, size, upload, path, sha256, tickets })
       return { authorized: true, delivery: { id, sender, target: device.target, expires, sealed } }
     },
-    wechat: localPlugins ? (params, context) => {
-      if (!context.current() || !runtime?.hostStatus().online || control.paused || stopping) throw new Error('微信源设备暂不可用')
-      return plugins.residentWechat(params)
-    } : undefined,
+    wechat: companyWechat.command,
     async migrate(params, { user, signal, current }) {
       const { op, companyId } = params, self = await residentRemote('/api/v1/services/principal', undefined, signal, current, 'GET')
       if (self.userId !== user) throw new Error('只有公司负责人可迁移其旧公司')
       if (op === 'list') {
         const { items } = await residentRemote('/api/v1/company-plugin-migrations', undefined, signal, current, 'GET')
         const local = new Map(companies.here.homes().map(({ id, home }) => [id, home.name]))
-        return { companies: items.filter(item => item.target && item.owner === user).map(item => ({ id: item.id,
-          name: local.get(item.id) || item.name || `${item.sourceName} · ${item.id.slice(-8)}`, sourceName: item.sourceName, remote: !item.source })) }
+        return { companies: items.filter(item => (item.target || item.source) && item.owner === user).map(item => ({ id: item.id,
+          name: local.get(item.id) || item.name || `${item.sourceName} · ${item.id.slice(-8)}`, sourceName: item.sourceName, remote: !item.source,
+          source: item.source === true, target: item.target === true, targetName: item.targetName ?? null,
+          stage: item.migration?.stage ?? null, installed: item.migration?.installed === true })) }
       }
       const path = `/api/v1/companies/${companyId}/plugin-migration`, read = () => residentRemote(path, undefined, signal, current, 'GET')
       const send = data => residentRemote(path, data, signal, current)
       const state = await read()
       if (state.owner !== user) throw new Error('公司迁移所属账号不符')
-      if (op === 'status') { const { migration } = state; return { owner: state.owner, epoch: state.epoch, sourceName: state.sourceName,
-        migration: migration && { id: migration.id, stage: migration.stage }, local: state.source ? (await companies.here.home(companyId)).pluginFreezeStatus() : null } }
+      if (op === 'status') {
+        const { migration, cancelled } = state
+        const local = state.source ? await companies.here.home(companyId).then(home => home.pluginFreezeStatus()).catch(() => null) : null
+        return { owner: state.owner, epoch: state.epoch, sourceName: state.sourceName, targetName: state.targetName ?? null,
+          sourceDevice: state.sourceDevice ?? null, source: state.source === true, target: state.target === true,
+          cancelled: cancelled ? { id: cancelled.id, epoch: cancelled.epoch, source: cancelled.source === true } : null,
+          migration: migration && { id: migration.id, stage: migration.stage, digest: migration.digest ?? null, seq: migration.seq ?? null,
+            size: migration.size ?? null, sealedUntil: migration.sealedUntil ?? null, serviceId: migration.serviceId ?? null,
+            endpoint: migration.endpoint ?? null, target: migration.target ?? null, installed: migration.installed === true },
+          local, expiresAt: migration?.sealedUntil ?? null }
+      }
       if (op === 'prepare') return send({ op, epoch: state.epoch })
       const migration = state.migration
       if (!migration && op === 'cancel') {
@@ -2063,33 +2075,33 @@ async function start() {
     // What such a program may ask of linxiq (linxiq/<name> requests; docs/design/plugin-runner.md).
     methods: {
       companyApproval: residentApprovals.approve,
+      companyBackup: (params, context) => companies.pluginCopies(params, context, () =>
+        context.pluginId === 'company' && context.accountScope === residents.scope() && !!runtime?.hostStatus().online &&
+        !control.paused && !stopping && !context.signal.aborted &&
+        services?.residentActive({ slot: params?.companyId, id: params?.serviceId, scope: context.accountScope }) === true),
+      companyCandidates: residentApprovals.candidates,
+      async companyMemberTry({ companyId, serviceId, user, reach }, context) {
+        const current = () => !context.signal.aborted && context.pluginId === 'company' && context.accountScope === residents.scope() &&
+          !!runtime?.hostStatus().online && !control.paused && !stopping && services?.residentActive({ slot: companyId, id: serviceId, scope: context.accountScope })
+        if (!current() || !['online', 'computer'].includes(reach?.by)) return { ok: false, why: '公司执行入口或已批准的设备不可用' }
+        const result = await residentRemote('/api/v1/services/resident-candidates', { company: companyId, service: serviceId, user, reach }, context.signal, current)
+        if (current() && result.ok === true && reach.by === 'computer') {
+          const channel = await companyRuns()
+          const ready = await channel?.probe({ companyId, serviceId, reach }, context.signal).catch(() => false)
+          return current() && ready === true ? { ok: true } : { ok: false, why: '目标电脑未确认 Agent、工作目录或执行权限，请检查两端版本与授权' }
+        }
+        return current() && result.ok === true ? { ok: true } : { ok: false, why: '等待 Agent 上线或机主的派活授权就绪' }
+      },
       companyRunStart: (order, context) => sendCompanyRun(COMPANY_RUN_START, order, context),
       companyRunStop: (order, context) => sendCompanyRun(COMPANY_RUN_STOP, order, context),
       companyDiskDelivery: residentApprovals.disk,
-      ...(localPlugins && { companyWechatConnect: residentApprovals.wechat,
-        async companyWechatReply(params, context) {
-          const { companyId, serviceId, subscriptionId, approvedBindingId, deliveryId, text } = params
-          if (context.pluginId !== 'company' || !/^[0-9a-f-]{36}$/.test(companyId) || !/^wx:[a-f0-9]{64}$/.test(deliveryId) ||
-              typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > 16 * 1024) throw new Error('公司微信回复范围无效')
-          const host = runtime, stop = new AbortController(), signal = AbortSignal.any([context.signal, stop.signal])
-          const supported = () => !signal.aborted && runtime === host && context.accountScope === residents.scope() && !!host?.hostStatus().online && !control.paused && !stopping &&
-            services?.residentActive({ slot: companyId, id: serviceId, scope: context.accountScope })
-          const check = async () => {
-            if (!supported()) throw new Error('微信接入会话已经结束')
-            const current = await plugins.residentWechat({ op: 'verifyReply', companyId, serviceId, subscriptionId, approvedBindingId })
-            if (!supported() || current.sourceDeviceId !== hostId) throw new Error('只能经原微信源设备回复')
-            return current
-          }
-          const source = await check()
-          // The ordinary plugin write gate still runs; a read route is never turned into a write grant.
-          const watchdog = setInterval(() => void check().catch(() => stop.abort()), 2000).unref()
-          try {
-            const reply = await companies.pluginReply(companyId, { id: deliveryId, text,
-              channel: { device: hostId, account: source.accountId, chat: source.chatId, plugin: 'wechat' } }, signal)
-            return { deliveryId, state: reply?.status === 'verified' ? 'verified' : 'unknown' }
-          } finally { clearInterval(watchdog); stop.abort() }
-        },
-      }),
+      companyWechatConnect: residentApprovals.wechat,
+      async companyWechatReply(params, context) {
+        if (context.pluginId !== 'company') throw new Error('只有公司服务可使用微信回复')
+        const session = migrationSession(context.signal)
+        return companyWechat.command({ ...params, op: 'reply' }, { signal: context.signal,
+          current: () => session.current() && context.accountScope === residents.scope() })
+      },
       companyMigration: residentApprovals.migration,
       companyWriter: async ({ companyId, needKey }, context) => {
         if (context.pluginId !== 'company' || !/^[0-9a-f-]{36}$/.test(companyId)) throw new Error('公司编号无效')
@@ -2118,11 +2130,20 @@ async function start() {
         if (!services || !runtime?.hostStatus().online || control.paused || context.pluginId !== 'company') throw new Error('只有已连接的公司常驻插件能注册公司服务')
         return services.publishResident({ pluginId: context.pluginId, slot: key, name, scope: context.accountScope }, context.signal)
       },
+      companySite: async ({ service, companies }, context) => {
+        if (!services || !runtime?.hostStatus().online || control.paused || stopping || context.pluginId !== 'company' ||
+            typeof service !== 'string' || !service || !Array.isArray(companies)) throw new Error('只有已连接的公司常驻插件能登记公司站点')
+        const current = () => context.accountScope === residents.scope() && !!runtime?.hostStatus().online && !control.paused && !stopping
+        if (!current()) throw new Error('公司站点会话已结束')
+        if (companies.length > 32) throw new Error('公司站点最多登记 32 家公司')
+        return residentRemote('/api/v1/services/site', { service, companies }, context.signal, current)
+      },
     } })
   plugins = pluginBridge({
     // The person in this client's own windows changes their computer's plugins directly; Agents stay checked by the
     // normal plugin/Agent permissions.
     session: request => residents.session(request, theirs => asPerson('plugins', theirs, localPlugins)),
+    beforeCompanyWechatWrite: companyWechat.beforeWrite,
     residents: { has: residents.has, any: residents.any, enabled: () => !!runtime?.hostStatus().online && !control.paused && !stopping },
     peers: async () => pluginPeers({server:remoteServer(),hostId,token:await runtime.hostAccessToken()}),
     // Where a plugin's events may begin work (company/events.js).
@@ -2292,7 +2313,7 @@ async function start() {
       return await diskDevice.transfer({ binding, operation: transfer, path, source, signal: stop,
         async call(command, signal) {
           if (!allowed() || signal.aborted) throw new Error('公司盘会话已结束')
-          const result = await serviceAccess.call({ target: publisher.url, method: 'POST', path: '/api', actor: caller.deviceId, body: { ...command, run }, signal })
+          const result = await serviceAccess.call({ target: publisher.url, method: 'POST', path: '/api', actor: caller.deviceId, body: { ...command, run, company }, signal })
           if (!allowed() || signal.aborted || result.status !== 200) throw Object.assign(new Error('公司盘操作未获批准或当前不可用'), { code: 'COMPANY_DISK_UNAVAILABLE' })
           return JSON.parse(result.body).result
         },
@@ -3212,6 +3233,7 @@ async function start() {
           const kind = await companyPeers.get(peer.connectionId).catch(() => { throw new RpcError('OFFLINE', '没问到是谁在连，过一会儿再试') })
           if (!kind.user) throw new RpcError('ELSEWHERE', '灵栖服务器还不支持 AI 公司')
           try {
+            if (params?.op === 'resident.wechat') return await companyWechat.receive(params, kind, peer.signal)
             if (params?.op === 'take' && kind.agent === false) control.audit({ at: new Date().toISOString(), event: 'company-take', peer: peer.deviceId, peerName: control.peerName(peer.deviceId) })
             return await companies.device(params, { user: kind.user, name: kind.name, identity: kind.identity, ...(kind.enrollTokenId ? { enrollTokenId: kind.enrollTokenId } : {}), agent: kind.agent !== false, person: kind.agent === false && kind.person === true && params?.as === 'window',
               endpoint: peer.deviceId, key: runtime?.identities.trustedPeer(peer.deviceId)?.publicKey }, peer.signal)
@@ -3786,7 +3808,10 @@ async function sessionHost() {
     port, token, role, session: Number(process.env.LINXIQ_SESSION_ID) || null, user,
     folders: role === 'screen' ? {} : { profile: homedir(), desktop: await desktopFolder().catch(() => null) },
     handlers: role === 'screen' ? {} : { files: localFileOperation, readable: readableFiles, agents: agentsOperation, jev: jevOperation, ssh: sshOperation, download: saveDownload, folders: folderOperation },
-    setupHandlers: role === 'screen' ? undefined : ({ notifyPlugin }) => ({ plugins: userPluginSession({ home: personHome(), onNotify: notifyPlugin }) }),
+    setupHandlers: role === 'screen' ? undefined : ({ notifyPlugin, forwardCompanyWechat: forward }) => ({
+      plugins: userPluginSession({ home: personHome(), onNotify: notifyPlugin,
+        onResidentWechat: (envelope, permitted) => forwardCompanyWechat(envelope, permitted, forward) }),
+    }),
     log: line => console.log(line),
     // The tray, once per session (it refuses a second copy of itself).
     onReady: () => { if (tray && existsSync(tray)) spawnDetached(tray).catch(error => console.warn(`tray: ${error.message}`)) },
@@ -4300,6 +4325,21 @@ async function jevCommand() {
 // ── An Agent's companies (company-tool.js, online.js) ──────────────────────────────────────────────────────────────────
 
 const LETTERS = remoteCrypto
+const controllerDisks = new WeakMap()
+/** Keep keys and file handles in the CLI/MCP process; neither the control pipe nor the tool receives a ticket. */
+async function controllerDisk(link, ...args) {
+  let disk = controllerDisks.get(link)
+  if (!disk) {
+    const identity = () => {
+      try { const keys = link.runtime.identities.current(); return { ...keys, device: keys.deviceId } } catch { return undefined }
+    }
+    disk = createControllerCompanyDisk({ home, proxyHome: baseHome, crypto: remoteCrypto, identity,
+      publisher: (body, signal) => serverRequest(link, 'POST', '/api/v1/services/resident-publisher', body, { signal }),
+    })
+    controllerDisks.set(link, disk)
+  }
+  return disk(...args)
+}
 /** Over a controller of this process alone; opened when it is first needed, and anew when its sign-in had to be renewed. */
 function ownCompanies(options = {}) {
   let link
@@ -4309,7 +4349,7 @@ function ownCompanies(options = {}) {
   }
   const healed = healing({ open: opened, drop: async stale => { if (link && await link.catch(() => null) === stale) link = undefined; await stale.close().catch(() => {}) },
     signInAgain: () => signInThroughLinxiq({ renew: true }), help: `请本人重新登录：${commandOfThis()} connect --as ${agentName}` })
-  const made = createAgentCompanies({ home, letters: LETTERS, server: healed(serverRequest), connect: healed(async (current, device) => (await current.connect(device)).client), drop: device => void link?.then(current => current.drop(device), () => {}),
+  const made = createAgentCompanies({ home, letters: LETTERS, server: healed(serverRequest), serviceCall: healed(controllerServiceCall), diskTransfer: async (...args) => controllerDisk(await opened(), ...args), connect: healed(async (current, device) => (await current.connect(device)).client), drop: device => void link?.then(current => current.drop(device), () => {}),
     self: async () => { const { identities } = (await opened()).runtime, { deviceId: endpoint, privateKey } = identities.current(); return { endpoint, privateKey, knows: id => identities.trustedPeer(id)?.publicKey } }, ...options })
   return { ...made, async close() { made.close(); await (await link?.catch(() => null))?.close() } }
 }
@@ -4845,8 +4885,10 @@ else if (command === 'mcp' || command === 'mcp-hub') {
   try {
     const local = await requestControl('status', {}, baseHome, 750).catch(() => null)
     const localSettings = readSettings(join(baseHome, 'settings.json'))
-    membership = agentName && { desk: myDesk(), known: () => knownCompanies() > 0, signedIn: () => Boolean(readSettings()?.controller?.server),
-      companies: createAgentCompanies({ home, server: healed((link, ...args) => link.shared ? link.server(...args) : serverRequest(link, ...args)), connect: healed(async (link, device) => (await link.connect(device)).client), drop: device => link?.drop(device) }),
+    const membershipCompanies = agentName && createAgentCompanies({ home, server: healed((link, ...args) => link.shared ? link.server(...args) : serverRequest(link, ...args)), serviceCall: healed(controllerServiceCall),
+      diskTransfer: async (...args) => controllerDisk(await ownLink(), ...args), connect: healed(async (link, device) => (await link.connect(device)).client), drop: device => link?.drop(device) })
+    membership = agentName && { desk: myDesk(), known: () => knownCompanies() > 0 || membershipCompanies.known(), signedIn: () => Boolean(readSettings()?.controller?.server),
+      companies: membershipCompanies,
       mine: async () => local?.agentRuntime ? (await pipeCall('agentRuntime', { action: 'depth', caller })).work : undefined }
     await serveLocalMcp({ version: VERSION, preview, jev, caller,
       masterName: local?.name || localSettings?.name || hostname(),
