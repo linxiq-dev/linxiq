@@ -1,6 +1,19 @@
 const KEY = /^[a-z][a-z0-9-]{0,63}$/
 const ID = value => typeof value === 'string' && /^[^\s\p{C}]{1,256}$/u.test(value)
 const key = value => typeof value === 'string' && KEY.test(value)
+// Only fixed, user-actionable categories may leave the host. Never include
+// message contents, local paths, plugin responses or private account names.
+function reasonFor(error) {
+  const code = error?.code
+  if (['PLUGIN_PAUSED', 'PLUGIN_SCOPE_CHANGED', 'PLUGIN_RECEIVE_FIRST', 'PLUGIN_RESOURCE_STALE', 'PLUGIN_UNAVAILABLE',
+    'PLUGIN_TIMEOUT', 'PLUGIN_INVALID_ARGUMENTS', 'PLUGIN_SIGN_IN'].includes(code)) return code
+  if (['EPERM', 'EACCES', 'ENOSPC', 'EROFS'].includes(code)) return 'STORAGE'
+  const message = error?.message ?? ''
+  if (/已有同编号|重复的事件路由/.test(message)) return 'DUPLICATE'
+  if (/未声明的事件/.test(message)) return 'NOT_REGISTERED'
+  if (/没有这个接收方/.test(message)) return 'NOT_FOUND'
+  return 'FAILED'
+}
 const by = fn => (a, b) => fn(a).localeCompare(fn(b))
 const array = value => Array.isArray(value) ? value : []
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
@@ -60,7 +73,7 @@ async function directoryPrograms(listPrograms) {
 
 /** The center needs policy identifiers, not a plugin's settings, data, accounts or events. */
 export function projectPluginAccess(status) {
-  const plugins = array(status?.plugins).filter(item => key(item?.id)).map(item => ({ id: item.id, title: String(item.title ?? item.id).slice(0, 160), enabled: item.enabled === true, managed: item.managed === true, resources: item.resources === true, events: array(item.events).filter(ID).sort().slice(0, 64) }))
+  const plugins = array(status?.plugins).filter(item => key(item?.id)).map(item => ({ id: item.id, title: String(item.title ?? item.id).slice(0, 160), ...(typeof item.accessRevision === 'string' && { accessRevision: item.accessRevision.slice(0, 256) }), enabled: item.enabled === true, managed: item.managed === true, resources: item.resources === true, events: array(item.events).filter(ID).sort().slice(0, 64) }))
   const writers = array(status?.writers).filter(item => key(item?.pluginId) && ID(item?.peerId)).map(({ pluginId, peerId }) => ({ pluginId, peerId }))
   const routes = array(status?.rules).filter(item => key(item?.pluginId) && ID(item?.id)).map(({ pluginId, id }) => ({ pluginId, id }))
   const bindings = Object.entries(status?.bindings ?? {}).filter(([id]) => key(id)).flatMap(([pluginId, items]) => array(items)
@@ -70,6 +83,13 @@ export function projectPluginAccess(status) {
   return { plugins: plugins.sort(by(p => p.id)).slice(0, 64), writers: writers.sort(by(p => `${p.pluginId}/${p.peerId}`)).slice(0, 128),
     routes: routes.sort(by(p => p.id)).slice(0, 128), bindings: bindings.sort(by(p => JSON.stringify([p.pluginId, p.accountId, p.resourceId]))).slice(0, 512),
     targets, revision: typeof status?.accessRevision === 'string' ? status.accessRevision.slice(0, 256) : '' }
+}
+
+function relevant(snapshot, pluginId) {
+  const plugin = snapshot.plugins.find(item => item.id === pluginId)
+  if (!plugin?.accessRevision) return JSON.stringify(snapshot)
+  const same = item => item.pluginId === pluginId
+  return JSON.stringify([plugin, snapshot.bindings.filter(same), snapshot.writers.filter(same), snapshot.routes.filter(same), snapshot.targets])
 }
 
 export function createPluginAccessSync({ connection, call, status, apply, lookupDirectory, listPeers, listPrograms, log = () => {} }) {
@@ -123,16 +143,25 @@ export function createPluginAccessSync({ connection, call, status, apply, lookup
         return
       }
       if (!job || job.epoch !== epoch || typeof job.id !== 'string' || !current()) return
-      let applied = false
-      if ((job.reduction === true || JSON.stringify(before) === JSON.stringify(projectPluginAccess(await status()))) && current()) {
+      let applied = false, reason = 'PLUGIN_SCOPE_CHANGED'
+      if ((job.reduction === true || relevant(before, job.operation?.pluginId) === relevant(projectPluginAccess(await status()), job.operation?.pluginId)) && current()) {
         try {
           const expectedRevision = array(local.plugins).find(item => item.id === job.operation?.pluginId)?.accessRevision
           await apply(job.operation, { reduction: job.reduction === true, expectedRevision })
           applied = current()
-        } catch { /* remote sees failure, not a fake grant */ }
+          if (applied && job.operation?.action === 'route') {
+            // Verify the stored destination and exact chat before telling a person it worked.
+            const op = job.operation
+            const id = op.targetId.startsWith('company:') ? 'resident-wx-' + op.rule : op.rule
+            applied = array((await status())?.rules).some(r => r.id === id && r.pluginId === op.pluginId &&
+              r.name === op.event && r.targetId === op.targetId && r.chatId === op.resourceId && r.accountId === op.accountId && r.includeText === op.includeText)
+            if (!applied) reason = 'NOT_SAVED'
+          }
+        } catch (error) { reason = reasonFor(error) }
       }
       if (!current()) return
-      pendingAck = { session, data: { id: job.id, applied } }
+      if (!applied) log('plugin-access: ' + reason)
+      pendingAck = { session, data: { id: job.id, applied, ...(!applied && { reason }) } }
       await call('POST', '/api/v1/services/plugin-access/ack', pendingAck.data, session)
       pendingAck = undefined
     } catch (error) {
