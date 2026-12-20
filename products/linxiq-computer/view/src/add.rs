@@ -122,7 +122,7 @@ impl Add {
         // no request and no confirmation email.
         if coded && self.asked != Some(self.wanted()) {
             panel::card(ui, false, |ui| {
-                ui.add(egui::Label::new(RichText::new("确认上面的选择后生成一次性命令。灵栖会先发一封邮件给你确认。").weak().size(12.0)).wrap());
+                ui.add(egui::Label::new(RichText::new("确认上面的选择后生成一次性命令。").weak().size(12.0)).wrap());
                 ui.add_space(8.0);
                 if panel::device_action(ui, Icon::Terminal, "生成加入命令", ActionTone::Primary, true).clicked() { self.request(); }
             });
