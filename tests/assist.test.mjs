@@ -24,7 +24,7 @@ function remote(routes) {
 const machine = (extra = {}) => ({ version: 1, code: '482913576', enabled: true, confirm: false, permissions: PRESETS.assist,
   password: { state: 'none' }, invites: [], sessions: [], ...extra })
 
-test('被控端：认领设备码，打开协助页才生成密码，用过的密码自动换', async t => {
+test('被控端：认领设备码，打开协助页才生成密码，用过的密码不会偷偷再生成', async t => {
   const home = await mkdtemp(join(tmpdir(), 'linxiq-assist-host-'))
   t.after(() => rm(home, { recursive: true, force: true }))
   let state = machine(), secrets = []
@@ -47,9 +47,13 @@ test('被控端：认领设备码，打开协助页才生成密码，用过的�
   assert.match(first, /^[a-hjkmnp-z2-9]{6}$/)
   assert.equal(host.status().password.ready, true)
   assert.equal(requests.find(request => request.key.startsWith('PUT')).body.password, first)
-  // Someone used it: a new one at once.
+  // Someone used it: no new one is made without asking; the person may make another explicitly.
   state = { ...state, password: { state: 'used', setAt: state.password.setAt } }
   await host.refresh(true)
+  assert.equal(host.password(), first)
+  assert.equal(host.status().password.ready, false)
+  assert.equal(requests.filter(request => request.key === 'PUT /api/v1/assist/machine/password').length, 1)
+  await host.actions.rotate()
   assert.notEqual(host.password(), first)
   assert.equal(host.status().password.ready, true)
   // The secret stays with this installation across starts.
