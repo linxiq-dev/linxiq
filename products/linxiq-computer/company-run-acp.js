@@ -1,0 +1,165 @@
+/**
+ * Adapt the existing linxiq ACP runtime (agent-runtime/) to the independent company plugin's
+ * constrained run contract. No agent process is started here: start, wait, stop and the
+ * directory/access limits all remain owned by the existing keeper.
+ */
+import { realpath, stat } from 'node:fs/promises'
+
+const WORKING = new Set(['starting', 'running', 'waiting'])
+const ACCESS_ORDER = ['read', 'ask', 'folder', 'edit', 'full']
+const REPLY_MAX = 256 * 1024
+const clip = (value, max) => {
+  let text = typeof value === 'string' ? value : ''
+  if (Buffer.byteLength(text) <= max) return text
+  while (text && Buffer.byteLength(text) > max) text = text.slice(0, Math.floor(text.length * 0.75))
+  return text
+}
+const busy = session => !!session && (WORKING.has(session.state) || (session.queued ?? 0) > 0)
+const failure = (message, code = 'RUN_UNCONFIRMED') => Object.assign(new Error(message), { code })
+
+/**
+ * @param {{ runtime: (request: object, signal?: AbortSignal) => Promise<any>, deviceId: string }} options
+ *   runtime is `control.handle('agentRuntime', …)` or the keeper's local handle. The caller has already
+ *   verified the company request, target device, task round and owner grant before prove/start.
+ */
+export function createAcpRunExecutor({ runtime, deviceId, now = Date.now, monotonic = () => Number(process.hrtime.bigint() / 1_000_000n) }) {
+  if (typeof runtime !== 'function' || typeof deviceId !== 'string' || !deviceId) throw new TypeError('ACP executor needs runtime and device identity')
+  const active = new Map(), stops = new Map()
+  const call = (request, signal) => runtime(request, signal)
+  const requestId = fence => `company-run:${fence}`
+  const refOf = spec => `company-run:${spec.taskId}:${spec.runId}`.slice(0, 120)
+
+  async function pinned(spec) {
+    try {
+      const { cwd } = spec.scope
+      if (typeof cwd !== 'string' || await realpath(cwd) !== cwd) return false
+      const info = await stat(cwd, { bigint: true })
+      return info.isDirectory() && spec.inode === `${info.dev}:${info.ino}`
+    } catch { return false }
+  }
+
+  async function prove(spec, signal) {
+    if (signal?.aborted || !spec?.scope || spec.targetDeviceId !== deviceId || spec.expectedDeviceId !== deviceId ||
+        !['read', 'folder'].includes(spec.scope.access) || !await pinned(spec)) return false
+    try {
+      const { agents, limit = 'edit' } = await call({ action: 'agents' }, signal)
+      const found = Array.isArray(agents) && agents.find(agent => agent?.id === spec.scope.agent)
+      const allowed = ACCESS_ORDER.indexOf(spec.scope.access) <= (ACCESS_ORDER.includes(limit) ? ACCESS_ORDER.indexOf(limit) : 0)
+      return allowed && !!found && (spec.scope.access !== 'folder' || found.folder === true)
+    } catch { return false }
+  }
+
+  function terminal(session, cancelled = false) {
+    const last = session?.last
+    if (cancelled) return { state: 'ended', stop: 'cancelled', why: '任务已收回或租约到期', ...(last?.reply ? { reply: clip(last.reply, REPLY_MAX) } : {}) }
+    if (!last) return { state: 'ended', stop: 'failed', why: 'Agent 没有留下可用的结果' }
+    const common = {
+      ...(Number.isSafeInteger(last.steps) && last.steps >= 0 ? { steps: last.steps } : {}),
+      ...(Number.isFinite(last.tokens?.in) && Number.isFinite(last.tokens?.out)
+        ? { usage: { tokensIn: Math.max(0, Math.trunc(last.tokens.in)), tokensOut: Math.max(0, Math.trunc(last.tokens.out)) } } : {}),
+    }
+    if (session.state === 'limit' || last.limit) return { state: 'limit', ...common, ...(last.limit === 'maxSteps' ? { why: '做到了步数上限，已叫停' } : { why: '达到了运行时限，已叫停' }) }
+    const ended = { state: 'ended', stop: 'end', ...common, ...(last.reply ? { reply: clip(last.reply, REPLY_MAX) } : {}) }
+    if (session.state === 'failed' || last.error) return { ...ended, stop: 'failed', why: clip(session.error ?? last.error ?? 'Agent 启动失败', 4000) }
+    if (last.stopReason === 'end_turn' || last.stopReason === undefined) return ended
+    if (last.refused) return { ...ended, stop: 'refused', why: clip(`Agent 需要人工允许的步骤：${last.refused}`, 4000) }
+    if (last.stopReason === 'cancelled') return { ...ended, stop: 'cancelled', why: 'Agent 已停止' }
+    return { ...ended, stop: clip(String(last.stopReason), 40), why: clip(`Agent 结束：${last.stopReason}`, 4000) }
+  }
+
+  async function findSession(spec, signal) {
+    try {
+      const { sessions = [] } = await call({ action: 'sessions', request: requestId(spec.fence) }, signal)
+      return sessions.find(session => session?.requests?.some(item => item.id === requestId(spec.fence)))
+    } catch { return undefined }
+  }
+
+  async function stopSession(session, turn, signal) {
+    if (!session?.id) return true
+    let current = session
+    try {
+      if (busy(current)) ({ session: current } = await call({ action: 'stop', session: current.id, ...(turn ? { turn } : {}) }, signal))
+    } catch (error) {
+      if (!['NO_SESSION', 'SESSION_CLOSED', 'NO_PERSON'].includes(error?.code)) throw error
+      return true
+    }
+    // The existing keeper owns the Agent process. A turn is over only when it says so; a timeout is not a stop.
+    const deadline = now() + 15_000
+    while (busy(current) && now() < deadline) {
+      if (signal?.aborted) throw failure('等待 ACP 会话停止超时')
+      try { ({ session: current } = await call({ action: 'wait', session: current.id, after: current.signal, waitMs: 2500 }, signal)) }
+      catch (error) { if (['NO_SESSION', 'SESSION_CLOSED'].includes(error?.code)) return true; throw error }
+    }
+    return !busy(current)
+  }
+
+  async function stop(spec) {
+    const running = active.get(spec.fence)
+    if (running) running.cancel()
+    if (!stops.has(spec.fence)) stops.set(spec.fence, (async () => {
+      try {
+        const state = running ?? { session: await findSession(spec), turn: running?.turn }
+        if (state.session) {
+          const halted = await stopSession(state.session, state.turn)
+          if (!halted) return false
+        }
+        return true
+      } catch { return false } finally {
+        if (running && active.get(spec.fence) === running) active.delete(spec.fence)
+        stops.delete(spec.fence)
+      }
+    })())
+    return stops.get(spec.fence)
+  }
+
+  async function start(spec, order, signal) {
+    if (signal?.aborted || !await prove(spec, signal)) throw failure('当前 Agent 或工作区不符合本轮派活权限')
+    if (active.has(spec.fence)) throw failure('这一轮已经在执行')
+    let started
+    try {
+      started = await call({ action: 'start', agent: spec.scope.agent, cwd: spec.scope.cwd, access: spec.scope.access,
+        task: order.prompt, title: `${order.task.id} ${order.task.title}`.slice(0, 80), ref: refOf(spec),
+        maxMs: order.limits.ms, maxSteps: order.limits.steps, requestId: requestId(spec.fence),
+        by: '灵栖公司' }, signal)
+    } catch (error) { throw failure('现有 ACP 未能启动这轮任务', error?.code ?? 'RUN_UNCONFIRMED') }
+    const session = started?.session
+    if (!session?.id) throw failure('ACP 没有返回会话')
+    const control = new AbortController()
+    const done = new Promise(resolve => {
+      const entry = { session, turn: started.turn ?? 1, deadline: order.deadline, cancel: () => control.abort(), resolve }
+      active.set(spec.fence, entry)
+      void (async () => {
+        let terminalSession, after = session.signal
+        try {
+          while (!control.signal.aborted) {
+            const { session: info } = await call({ action: 'wait', session: session.id, after, waitMs: 20_000 }, control.signal)
+            if (!busy(info)) { terminalSession = info; break }
+            if (info.asks?.length) {
+              await stop({ ...spec })
+              terminalSession = info; break
+            }
+            after = info.signal
+          }
+        } catch { /* A cancelled wait or ended keeper is confirmed by stop before the receipt is returned. */ }
+        if (!terminalSession && active.get(spec.fence) === entry) {
+          // Do not report a terminal update until stop has confirmed that the ACP turn is over.
+          await stops.get(spec.fence)?.catch(() => false) ?? Promise.resolve(stop({ ...spec }))
+          terminalSession = await findSession({ ...spec }, undefined)
+        }
+        if (active.get(spec.fence) === entry) active.delete(spec.fence)
+        resolve({ stopped: true, update: terminal(terminalSession, control.signal.aborted) })
+      })()
+    })
+    return { done }
+  }
+
+  function renew(spec, previous, next) {
+    const running = active.get(spec.fence)
+    if (!running || JSON.stringify(running.deadline) !== JSON.stringify(previous)) return false
+    if (!next || next.expiresAt <= now() || next.monotonicExpiresAt <= monotonic()) return false
+    running.deadline = next
+    return true
+  }
+
+  return Object.freeze({ prove, start, renew, stop })
+}

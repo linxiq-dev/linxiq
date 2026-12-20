@@ -140,6 +140,7 @@ import { createCompanyDiskDevice, companyDiskIntentText } from './company/plugin
 import { openApprovedCompanyFile } from './file-copy.js'
 import { createPluginMigrationTransfer } from './company/plugin-migration.js'
 import { createCompanyRunChannel } from './company-run-channel.js'
+import { createAcpRunExecutor } from './company-run-acp.js'
 import { RUN_START as COMPANY_RUN_START, RUN_STOP as COMPANY_RUN_STOP } from './company-resident-runs.js'
 import { createActivityUpload, createCallCounter } from './activity-upload.js'
 import { abilityOf, createAgentScopes } from './agent-scopes.js'
@@ -1916,13 +1917,9 @@ async function start() {
     log: message => console.warn(`company migration: ${message}`),
   })
   setInterval(() => void pluginMigration.tick(migrationSession()), 10_000).unref()
-  // Prepare incoming work only with a proven native supervisor. A company publisher may dispatch to
-  // another approved device even if this computer itself cannot run scoped tasks.
-  let runChannelState, openingRunChannel, runExecutor
-  function nativeCompanyExecutor() {
-    runExecutor ??= import('./company-run-supervisor.js').then(module => module.createCompanyRunSupervisor()).catch(() => undefined)
-    return runExecutor
-  }
+  // Reuse the computer's existing ACP runtime. Its keeper owns the Agent programs, directory/access modes,
+  // waits and stopping; the company channel only adds explicit owner grants and this task's lease/watchdog.
+  let runChannelState, openingRunChannel
   async function companyRuns() {
     const session = migrationSession()
     if (!session.current()) return undefined
@@ -1932,8 +1929,7 @@ async function start() {
       const old = runChannelState; runChannelState = undefined
       if (old) { old.stop.abort(); await old.channel.close() }
       if (!session.current()) return undefined
-      const executor = await nativeCompanyExecutor()
-      if (!session.current() || !executor && !residents.running('company')) return undefined
+      if (!agentRuntime && !residents.running('company')) return undefined
       const stop = new AbortController(), principal = await residentRemote('/api/v1/services/principal', undefined, stop.signal, session.current, 'GET')
       if (!session.current()) return undefined
       const folder = join(home, 'company-runs', session.scope)
@@ -1941,6 +1937,8 @@ async function start() {
       if (!session.current()) return undefined
       const host = runtime
       const current = () => !stop.signal.aborted && session.current() && host === runtime
+      const executor = agentRuntime ? createAcpRunExecutor({ deviceId: principal.deviceId,
+        runtime: (request, signal) => control.handle('agentRuntime', request, signal) }) : undefined
       const channel = createCompanyRunChannel({ crypto: remoteCrypto, executor, file: join(folder, 'fences.sqlite'),
         target: { deviceId: principal.deviceId, ownerUserId: principal.userId }, current, lifetime: stop.signal,
         identity: () => ({ ...host.currentIdentity(), deviceId: principal.deviceId }),
@@ -1956,7 +1954,7 @@ async function start() {
   setInterval(() => {
     const stale = runChannelState
     if (stale && !stale.current()) { runChannelState = undefined; stale.stop.abort(); void stale.channel.close().catch(() => {}) }
-    void nativeCompanyExecutor().then(executor => executor || residents.running('company') ? companyRuns() : undefined)
+    void (agentRuntime || residents.running('company') ? companyRuns() : Promise.resolve(undefined))
       .then(channel => channel?.poll(residents.running('company'))).catch(() => {})
   }, 650).unref()
   async function sendCompanyRun(method, order, context) {
