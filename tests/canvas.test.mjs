@@ -772,3 +772,16 @@ test('an Agent called through `linxiq call` is named after its device as people 
   assert.deepEqual([await of('Lins-MacBook-Pro.local-claude-code'), await of('OFFICE-PC-codex'), await of('Lins-Mac-mini.local-antigravity', 'Antigravity'), await of('STUDIO-claude-code', 'Claude')],
     ['Claude Code（MacBook Pro）', 'Codex', 'Antigravity（Mac mini）', 'Claude Code（STUDIO）'])
 })
+
+test('本机公司的确认卡没有 Agent 配色时仍能让卡片页面显示，已有配色保留', async () => {
+  const made = program(), pages = pagesOf(made)
+  try {
+    const spec = { id: 'local-confirm', kind: 'card', text: '接入公司盘', buttons: ['取消', '接入并开启'] }
+    await pages.open(spec)
+    const { color } = made.open.get(spec.id)
+    assert.ok(color.length >= 2 && color.every(item => /^#[0-9a-f]{6}$/i.test(item)))
+    const specific = ['#123456', '#345678']
+    await pages.open({ ...spec, color: specific })
+    assert.deepEqual(made.open.get(spec.id).color, specific)
+  } finally { pages.close('local-confirm') }
+})

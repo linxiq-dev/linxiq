@@ -5,7 +5,7 @@
  *
  * The company takes an Agent for who its connection is; nothing here can speak for a person.
  */
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createOutbox, UNREACHED } from './outbox.js'
 import { companyError } from './service.js'
 import { createWhere } from './where.js'
@@ -40,6 +40,9 @@ export function createAgentCompanies({ home, server, connect, drop, self, letter
   return {
     /** [{ id, name, hosted }] of the companies of this account. */
     async list(options) { return Promise.all((await where.list(options)).map(async one => ({ id: one.id, hosted: Boolean(one.place.hosted), online: Boolean(one.place.hosted) || one.place.online !== false, name: await where.name(one) }))) },
+    // Transfers use the Agent's existing sign-in. A signed URL must never enter the outbox.
+    home: dirname(dirname(home)),
+    disk: (id, body, signal) => send(id, 'disk', { ...body, as: 'agent' }, signal),
     request: where.request, stored: () => outbox.count(), flush: () => outbox.flush(), close: () => outbox.close?.(),
 
     /** Where work comes from: one line to every company on a computer, one for all that are hosted. */

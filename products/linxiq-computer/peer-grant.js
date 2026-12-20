@@ -14,7 +14,7 @@ export const FOREIGN_SCREEN_METHODS = new Set([
 let guests
 export function assistGuestsAre(found) { guests = found }
 
-const companyActions = new Set(['describe', 'start', 'send', 'stop', 'sessions'])
+const companyActions = new Set(['describe', 'start', 'send', 'stop', 'sessions', 'answer'])
 
 /** The grant a peer came in with, or undefined for a device of this computer's account. */
 export function peerGrant(peer) {

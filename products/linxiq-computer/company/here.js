@@ -271,10 +271,22 @@ export function createCompaniesHere({ folder, keys, request: ask, server, self, 
     sync,
     list: caller => [...all.values()].filter(one => living(one) && one.record.users?.some(({ user }) => user === caller.user)).map(one => ({ id: one.id, name: one.home.name ?? undefined, state: open(one) ? 'open' : one.home.status().state, ...(open(one) ? {} : { problem: why(one) }) })),
     has: id => all.has(id) && living(all.get(id)), /** Open here now. */ runs: id => all.has(id) && open(all.get(id)),
+    diskConfigured: id => all.has(id) && existsSync(join(all.get(id).folder, 'disk.json')),
+    // No RPC for connecting the bucket. Only the local window has this method.
+    connectDisk(id, caller, keys, options) {
+      const one = find(id, caller)
+      here(one)
+      return one.parts.disk.connect(caller, keys, options)
+    },
     /** One operation of link.company for a company here; `caller`: { user, name, identity, agent, person } as linxiq found out. */
     async call({ op, company, ...params }, caller, signal) {
       const one = find(company, caller)
       switch (op) {
+        case 'disk': {
+          here(one)
+          const actor = actorOf(one, params, caller), { service } = one
+          return one.parts.disk.call(actor, request => service.handle(request), params, signal)
+        }
         case 'request': return request(one, params, caller)
         case 'preview': return request(one, { ...params, params: { ...params.params, preview: true } }, caller)
         case 'watch': return watch(one, params, caller, signal)

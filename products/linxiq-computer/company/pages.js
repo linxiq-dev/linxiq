@@ -25,6 +25,7 @@ import { dirname, join } from 'node:path'
 import pngjs from 'pngjs'
 import { desktopSpawn } from '../../../core/sdk/desktop/spawn.js'
 import { eachLine } from '../lines.js'
+import { BRAND } from '../look.js'
 
 const EXE = process.platform === 'win32' ? 'linxiq-pages.exe' : 'linxiq-pages'
 const START_MS = 10_000
@@ -192,6 +193,8 @@ export function createPages({ data, openUrl = () => {}, log = () => {}, binary =
     available: () => Boolean(binary()),
     async open({ heard, closed, touched, erred, reported, frozen, ...spec }) {
       const line = { open: true, ...spec }
+      // card.html applies its tint before it reports its height. A local prompt has no Agent colours.
+      if (line.kind === 'card' && !line.color) line.color = BRAND
       const known = windows.get(spec.id)
       const entry = known ?? { waiting: new Set() }
       // What came for it while the program starts (keep, give) is in its line by then.

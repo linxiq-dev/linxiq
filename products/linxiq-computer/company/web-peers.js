@@ -170,16 +170,31 @@ export function createWebPeers({ identity, origin, crypto, mailKey, call, home, 
         if (Buffer.byteLength(JSON.stringify(message)) > limits.answer) await failed('LIMIT', '内容太多，这里放不下'); else await say(message)
       } catch (error) { if (!stop.signal.aborted && !over) await failed(typeof error.code === 'string' ? error.code : 'BROKEN', typeof error.code === 'string' ? error.message : '公司那台电脑上出了点问题', error.details) } finally { one.calls.delete(n) }
     }
-    function answer(op, args, caller, signal) {
+    async function answer(op, args, caller, signal) {
       const { action, params, id, approval, after, waitMs } = args, { company } = ends
       switch (op) {
         // Where a task came from is this line's to say, not the page's.
-        case 'request': return call({ op, company, id, action, params: action === 'task.create' && isObject(params) ? { ...params, source: one.source } : params, ...(approval ? { approval } : {}) }, caller, signal)
+        case 'request': {
+          const result = await call({ op, company, id, action, params: action === 'task.create' && isObject(params) ? { ...params, source: one.source } : params, ...(approval ? { approval } : {}) }, caller, signal)
+          // A web login cannot authorize a plugin on the person's computer.
+          if (action === 'channel.connect' && result?.channel) return { ...result, note: '请到装微信插件的电脑上打开公司窗口，点一次接上，确认消息规则已保存' }
+          return result
+        }
         case 'preview': return call({ op, company, action, params }, caller, signal)
         case 'watch': return call({ op, company, after, waitMs }, caller, signal)
         case 'takeOver': return call({ op, company, member: args.member }, caller, signal)
+        // Use this person's membership, never the host's. The page cannot set the actor, run or transfer operation.
+        case 'home.disk.list': {
+          const { items, more } = await call({ op: 'disk', company, act: 'list', path: args.path, continuation: args.continuation }, caller, signal)
+          return { items, more }
+        }
+        case 'home.disk.open': {
+          const { url, expires } = await call({ op: 'disk', company, act: 'get', path: args.path }, caller, signal)
+          if (typeof url !== 'string' || !url.startsWith('https://')) throw companyError('INVALID', '请在电脑上检查公司盘的下载地址')
+          return { url, expires }
+        }
         default:
-          if (home && ['home.candidates', 'home.backup', 'home.events'].includes(op)) return home(op, { company }, caller)
+          if (home && ['home.candidates', 'home.backup', 'home.events', 'home.groups'].includes(op)) return home(op, { company }, caller)
           if (home && op === 'home.folders') return home(op, { company, device: args.device, path: args.path, make: args.make }, caller)
           throw companyError('ELSEWHERE', '这一步要在装了灵栖的电脑上做')
       }

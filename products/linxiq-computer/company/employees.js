@@ -12,9 +12,10 @@
  *
  * The number of a report is the time it was made at: it grows, also over a restart.
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
+import { sharedPermissionQuestion } from '../../../core/sdk/company/approvals.js'
 import { failure } from '../agent-runtime/connection.js'
 
 const DAY = 24 * 60 * 60_000
@@ -228,16 +229,37 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
 
   // ── Following ──────────────────────────────────────────────────────────────────────────────────────────────────
 
+  // Keep the words in memory until the session is known and the link answers. Without a forced queue, the
+  // keeper steers where possible and queues otherwise. Follow (and stop) through the last turn of this run.
+  const relay = job => job.relaying ??= sendMore(job).finally(() => { job.relaying = undefined })
+  async function sendMore(job) {
+    while (job.more.length && !job.over && !job.stopping.signal.aborted) {
+      const work = job.company ?? id
+      try {
+        const { delivered, session, turn } = await ask(job.device, { action: 'send', session: job.session, ...job.more[0],
+          ...(work ? { work: { company: work, run: `${job.run}.${job.key}` } } : {}) }, job.stopping.signal)
+        if (delivered === 'queued' || delivered === 'started') { job.turn = turn ?? session.turns + session.queued; save() }
+      } catch (error) {
+        if (gone(error) || error.code === 'NO_PERSON') throw error      // same request ID on reconnection
+        log(`employees: ${job.run} 没能送到补充的话：${error.code}`)
+      }
+      job.more.shift()
+    }
+  }
+
   async function follow(job, reached) {
     for (;;) {
+      if (job.more?.length) await relay(job)
+      const turn = job.turn
       const { session: info } = await ask(job.device, { action: 'wait', session: job.session, after: job.signal, waitMs: times.wait }, job.stopping.signal)
       if (job.over || job.stopping.signal.aborted) return
+      if (job.more?.length || job.turn !== turn) continue      // this wait may predate the extra turn
       reached()
       if (info.signal !== job.signal) { job.signal = info.signal; save() }
       const queued = info.state !== 'closed' && info.state !== 'failed' && info.turns < job.turn && (info.queued > 0 || WORKING.includes(info.state))
       if (!WORKING.includes(info.state) && !queued) { finish(job, endOf(job, info)); return }
       const permission = info.asks.find(one => one.kind === 'permission')
-      for (const one of info.asks) if ((one.kind === 'question' || job.shared && one.kind === 'permission') && !job.asks?.has(one.id)) {
+      for (const one of info.asks) if ((one.kind === 'question' || one.permission?.run === job.run || job.shared && one.kind === 'permission' && !one.permission) && !job.asks?.has(one.id)) {
         (job.asks ??= new Map()).set(one.id, { fields: one.fields, again: 0 })
         askPerson(job, one)
       }
@@ -264,12 +286,14 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
   // ── What its program asks ──────────────────────────────────────────────────────────────────────────────────────
 
   const wanted = fields => { const all = fields?.filter(one => one.required) ?? []; return all.length ? all : (fields ?? []).slice(0, 1) }
-  function askPerson(job, { id, kind, title, details = [], fields }, wrong = '') {
+  function askPerson(job, { id, kind, title, details = [], fields, permission }, wrong = '') {
     const asked = wanted(fields), several = asked.length > 1, again = job.asks.get(id).again
     const about = field => [field.title ?? (several ? field.name : ''), field.description, field.choices && several ? `可以写：${field.choices.join('、')}` : ''].filter(Boolean).join('，')
-    const question = [wrong, ...new Set([title, ...details]), ...(several ? ['一行答一个，按这个先后：', ...asked.map((field, at) => `${at + 1}. ${about(field)}`)] : [about(asked[0] ?? {})])].filter(Boolean).join('\n').slice(0, 8000)
+    const question = permission ? sharedPermissionQuestion({ title, details }) : [wrong, ...new Set([title, ...details]), ...(several ? ['一行答一个，按这个先后：', ...asked.map((field, at) => `${at + 1}. ${about(field)}`)] : [about(asked[0] ?? {})])].filter(Boolean).join('\n')
     const options = kind === 'permission' ? ['允许', '不允许'] : !several && (asked[0]?.choices ?? (asked[0]?.type === 'boolean' ? ['是', '不是'] : undefined))
-    tell(job, { state: 'asking', device: job.device, ask: { id: again ? `${id}~${again}` : id, question, ...(options && options.length <= 8 ? { options: options.map(String) } : {}) } })
+    const binding = permission && { session: permission.session, turn: permission.turn, challenge: permission.challenge }
+    tell(job, { state: 'asking', device: job.device, ask: { id: again ? `${id}~${again}` : id, question: question.slice(0, 8000),
+      ...(binding ? { permission: binding } : {}), ...(options && options.length <= 8 ? { options: options.map(String) } : {}) } })
   }
   /** A person's words as the form wants them; undefined where they do not fit. */
   function valueOf({ type, choices }, words) {
@@ -390,12 +414,25 @@ export function createEmployees({ file, ask, computers, report, presence = () =>
       job.stopping.abort()
     },
 
-    async runAnswer({ run: id, ask: asked, answer }) {
+    async runTell({ run: id, text }) {
+      const job = jobs.get(id)
+      if (!job || job.over || job.ending || job.stopping.signal.aborted) return
+      const at = text.indexOf('：'), words = at > 0 ? `${text.slice(0, at)}在群里补充：${text.slice(at + 1)}` : `老板在群里补充：${text}`
+      ;(job.more ??= []).push({ text: words, requestId: randomUUID() })
+      if (job.session) await relay(job)
+    },
+
+    async runAnswer({ run: id, ask: asked, answer, proof }) {
       const job = jobs.get(id), askId = String(asked).replace(/~\d+$/, '')
       if (!job || job.over || !job.session) return
+      const reply = given => ask(job.device, { action: 'answer', session: job.session, ask: askId, by: company(), ...given }).catch(error => { if (error.code !== 'ASK_GONE') throw error })
+      if (proof) return reply({ answer, proof })
       const { session: info } = await ask(job.device, { action: 'wait', session: job.session, waitMs: 0 }), one = info.asks.find(open => open.id === askId)
       if (!one) return      // it took it back, or was stopped
-      const reply = given => ask(job.device, { action: 'answer', session: job.session, ask: askId, by: company(), ...given }).catch(error => { if (error.code !== 'ASK_GONE') throw error })
+      if (one.permission) {
+        if (answer === '不允许，这台电脑的主人不在公司里了') await ask(job.device, { action: 'stop', session: job.session, turn: job.turn })
+        return
+      }
       // Never let a negative answer match an affirmative choice by substring.
       if (answer === '不允许，这台电脑的主人不在公司里了') return reply({ decision: 'reject', reason: answer })
       if (one.kind === 'permission') {

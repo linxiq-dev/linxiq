@@ -51,7 +51,7 @@ export function checkSecret({ name, kind = 'api-key', value, fields, hosts = [],
 /** Every form of a secret that could show it in an answer: as it is, base64, base64url, URL-encoded, hex. */
 function forms(value) {
   const bytes = Buffer.from(value, 'utf8')
-  return [...new Set([value, bytes.toString('base64'), bytes.toString('base64').replace(/=+$/, ''), bytes.toString('base64url'), encodeURIComponent(value), bytes.toString('hex')])].filter(form => form.length >= 4)
+  return [...new Set([value, JSON.stringify(value).slice(1, -1), bytes.toString('base64'), bytes.toString('base64').replace(/=+$/, ''), bytes.toString('base64url'), encodeURIComponent(value), bytes.toString('hex')])].filter(Boolean)
 }
 /** `text` with each of the secrets (and their encodings) replaced by [秘密 name]. */
 export function mask(text, secrets) {
@@ -142,7 +142,7 @@ export async function requestWithSecret(secret, { method = 'GET', url, headers =
   if (!secret.hosts.length || !onSites(target.href, secret.hosts)) throw invalid(`「${secret.name}」 may be sent to ${secret.hosts.join(', ') || 'no host'} only (the person set that on the 保险箱 page)`, 'SECRET_HOST_REFUSED')
   if (!/^(GET|POST|PUT|PATCH|DELETE|HEAD)$/.test(method)) throw invalid('method is GET, POST, PUT, PATCH, DELETE or HEAD')
   if (typeof headers !== 'object' || Array.isArray(headers)) throw invalid('headers is an object')
-  const put = text => String(text).replace(PLACE, secret.value)
+  const put = text => String(text).replace(PLACE, () => secret.value)
   const sent = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name, put(value)]))
   const payload = body === undefined ? undefined : put(typeof body === 'string' ? body : JSON.stringify(body))
   if (url.match(PLACE)) throw invalid('The secret goes in a header or the body, not in the address (addresses end up in logs)')
@@ -161,7 +161,7 @@ export async function requestWithSecret(secret, { method = 'GET', url, headers =
  */
 const USES = 'secret-uses', KEEP = 500
 export class SecretUses {
-  /** @param {{ vault: () => import('./vault.js').AccountVault, device: () => string, delayMs?: number, log?: (line: string) => void }} options */
+  /** @param {{ vault?: () => import('./vault.js').AccountVault, device: () => string, delayMs?: number, log?: (line: string) => void }} options */
   constructor({ vault, device, delayMs = 5_000, log = () => {} }) {
     Object.assign(this, { vault, device, delayMs, log })
     this.pending = []
@@ -171,12 +171,14 @@ export class SecretUses {
     this.pending.push({ id: randomUUID().replaceAll('-', '').slice(0, 16), at: Date.now(), device: this.device(), agent: String(agent ?? '').slice(0, 80),
       secret, name, mode, ...(host ? { host: String(host).slice(0, 200) } : {}), ...(command ? { command: String(command).slice(0, 160) } : {}),
       ...(amount ? { amount: String(amount).slice(0, 40) } : {}), ok: ok === true, ...(refused ? { refused: String(refused).slice(0, 120) } : {}) })
+    // Company uses have their own durable audit. Never copy them into the personal vault.
+    if (!this.vault) { if (this.pending.length > KEEP) this.pending.shift(); return }
     clearTimeout(this.timer)
     this.timer = setTimeout(() => void this.flush().catch(error => this.log(`vault: secret uses not written (${error.code ?? error.message})`)), this.delayMs)
     this.timer.unref?.()
   }
   async flush() {
-    if (!this.pending.length) return
+    if (!this.vault || !this.pending.length) return
     const adding = this.pending.splice(0)
     try {
       await this.vault().update(USES, current => {
@@ -186,5 +188,5 @@ export class SecretUses {
     } catch (error) { this.pending.unshift(...adding); throw error }
   }
   /** The most recent uses, newest first. */
-  async list(limit = 30) { return [...this.pending].reverse().concat(((await this.vault().read(USES)).value?.uses ?? [])).slice(0, limit) }
+  async list(limit = 30) { return [...this.pending].reverse().concat((await this.vault?.().read(USES))?.value?.uses ?? []).slice(0, limit) }
 }

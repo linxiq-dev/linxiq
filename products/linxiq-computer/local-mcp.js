@@ -5,7 +5,7 @@
  *   link_devices         the account's devices and the connectors each offers
  *   link_<tool>          a connector tool (computer, command, files; browser) with a `device` argument
  *   link_agent           another Agent on the person's computer does a piece of work (agent-tool.js)
- *   link_company         what the Agent does as a member of an AI company of the account; link_online waits for work there
+ *   link_company         company actions, including disk.list (list), disk.get (download), disk.put (upload); link_online waits for work there
  *   link_feedback        feedback to the team that makes linxiq, and its answers (feedback-tool.js)
  *
  * A computer's browsers with the linxiq extension are devices here too, named "<computer>/<browser>" (example-pc/Edge):
@@ -32,6 +32,7 @@ import { SERVICES_TOOL } from './services-tool.js'
 import { FEEDBACK_TOOL, callFeedback } from './feedback-tool.js'
 import { AGENT_TOOL, commandAgent } from './agent-tool.js'
 import { callCompany, callOnline, COMPANY_TOOL, createNews, goingOut, ONLINE_TOOL } from './company-tool.js'
+import { companySecrets } from './company/secrets.js'
 import { computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
 import { checkLibraryFlow, flowReplayMs, flowStats, suggestFlows } from './flows.js'
 import { importPlaywrightFlow } from './flow-import.js'
@@ -136,6 +137,7 @@ const SECRETS_TOOL = { name: SECRETS,
   description: 'The secrets in the account\'s vault (API keys, tokens, database passwords the person put in linxiq\'s 保险箱 page): use one without getting it — you never see its value, and never ask your user for one (tell them to add it on the 保险箱 page). list gives them (name, kind, the hosts each may be sent to, whether it may go into commands) from a computer where the vault is open. request makes an HTTP request from that computer with the secret put in where you write {{secret}} (in a header value or the body, not the address), only to its hosts and over https; you get the status, a few headers and the body, with the secret masked. run runs a command there with secrets in its environment ({ "OPENAI_API_KEY": "openai" }), only for secrets the person allowed in commands, where commands are switched on; the output has them masked. The first use of each secret by you waits for the person to allow it on the web (an email brings them to the 权限 page; up to 10 minutes); after that it goes at once until they take it back.',
   inputSchema: { type: 'object', properties: {
     action: { type: 'string', enum: ['list', 'request', 'run'] },
+    company: { type: 'string', description: '公司保险箱的公司名称或编号。与个人条目重名时请写明公司。公司的条目只在本机使用。' },
     device: { type: 'string', description: 'The computer to use it on (one where the vault is open; link_devices says which); default: yours, or one that has it open' },
     secret: { type: 'string', description: 'For request: the secret\'s name or id' },
     method: { type: 'string', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'], description: 'For request (default GET)' },
@@ -1024,7 +1026,8 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
   }
 
   /** link_secrets: the vault's secrets used on a computer where it is open (vault-secrets.js), never shown. */
-  async function callSecrets(args) {
+  const sharedSecrets = membership && companySecrets(controller, masterId, masterName)
+  async function callSecrets(args, signal) {
     const fail = text => ({ content: [{ type: 'text', text }], isError: true })
     const { action, device, ...rest } = args
     if (!['list', 'request', 'run'].includes(action)) return fail('action is list, request or run')
@@ -1035,6 +1038,9 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       target = await resolveDevice(device).catch(() => undefined)
       if (!target) return fail(`No computer ${device} in this account`)
     } else target = open.find(item => masterId && item.describe?.machineId === masterId) ?? open[0]
+    const shared = await sharedSecrets?.(args, target, devices, signal)
+    if (shared !== undefined) return oneText(shared)
+    if (args.company) return fail('没有找到这家公司的保险箱')
     if (!target) return fail('The vault is not open on any computer of this account that is online: the person opens it on linxiq\'s 保险箱 page (signing in with the password opens it there).')
     const reply = await controller.secrets(target.deviceId, { action, ...rest })
     if (action === 'list') {
@@ -1344,7 +1350,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
             ...(item.organizationShare && !item.describe?.capabilities?.includes(RUNS_AGENTS) ? { unavailable: 'organization-shared computer (owner account only)' } : {}) })) })
     }
     if ([COMPANY_TOOL.name, ONLINE_TOOL.name].includes(name) && membership && !membership.signedIn()) throw Object.assign(new Error('This Agent is not signed in to linxiq yet'), { code: 'AGENT_NOT_SIGNED_IN' })
-    if (name === COMPANY_TOOL.name && membership) return callCompany(args, { ...membership, companyScopes: membership.companyScopes, ownerConfirmed: membership.ownerConfirmed === true, keep: membership.desk.store, signal, next: run => `接着等下一件：调用 link_online {"after":"${run}"}，或者在后台运行 linxiq online --after ${run}。` })
+    if (name === COMPANY_TOOL.name && membership) return callCompany(args, { ...membership, workspace, companyScopes: membership.companyScopes, ownerConfirmed: membership.ownerConfirmed === true, keep: membership.desk.store, signal, next: run => `接着等下一件：调用 link_online {"after":"${run}"}，或者在后台运行 linxiq online --after ${run}。` })
     if (name === ONLINE_TOOL.name && membership) return callOnline(args, { desk: membership.desk, conversation: conversationOf(args), signal, progress })
     if (name === FEEDBACK_TOOL.name && controller.feedback) return callFeedback(args, { request: controller.feedback, agent: agentId, version })
     if (name === PLUGIN_EVENTS && controller.pluginEvents) {
@@ -1398,7 +1404,7 @@ export function serveLocalMcp({ controller, version, preview, jev, caller, openJ
       return { content: [{ type: 'text', text }] }
     }
     if (name === FLOWS && controller.flows) return callFlows(args, signal, context)
-    if (name === SECRETS && controller.secrets) return callSecrets(args)
+    if (name === SECRETS && controller.secrets) return callSecrets(args, signal)
     if (name === CONVENTIONS && controller.conventions) {
       const { action, scope, text, id, remove, reason } = args
       if (action !== 'read' && action !== 'propose') return { content: [{ type: 'text', text: 'action is read or propose' }], isError: true }

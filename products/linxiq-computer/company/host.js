@@ -18,6 +18,7 @@ export function createHost({ employees, online, notify, unnotify, verify, say, t
     async runStop(order) { await Promise.all([employees, online].map(part => part?.runStop(order))) },
     // Only a program linxiq started asks by itself.
     runAnswer: answer => employees.runAnswer(answer),
+    runTell: given => employees.runTell(given),
     memberTry: ({ member, reach }) => by(reach).memberTry({ member, reach }),
     notify, unnotify, verify, ...(say ? { say } : {}),
     ...(tokens ? { tokensMint: given => tokens.mint(given), tokensRevoke: given => tokens.revoke(given) } : {}),

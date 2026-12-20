@@ -33,17 +33,18 @@ function passkey() {
 }
 
 /** The company, its computer, and the Server between it and whoever comes: `wire` is everything that passed through it. */
-async function bench(t, { limits, now = Date.now } = {}) {
+async function bench(t, { limits, now = Date.now, home, disk } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'lxc-web-')), key = randomBytes(32), id = randomUUID(), computer = crypto.generateKeyPair(), mail = crypto.companyMailKey(key), wire = [], logs = [], calls = [], phone = passkey()
   const desk = generateKeyPairSync('ed25519')
   const core = await createCompany({ file: join(dir, 'company.db'), key, host: { async notify() {}, async unnotify() {}, verify: async given => verifyApproval(given, ORIGIN) },
     create: { id, name: '示例公司', owner: { user: OWNER, name: '阿榄' }, signer: { kind: 'device', publicKey: desk.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url'), label: '这台电脑' } } })
-  const call = async ({ op, company, action, params = {}, approval, id: number, after = 0, waitMs = 0 }, { user, person }, signal) => {
+  const call = async ({ op, company, action, params = {}, approval, id: number, after = 0, waitMs = 0, ...rest }, { user, person }, signal) => {
     assert.equal(company, id); assert.equal(person, true); calls.push({ op, action, user, params })
+    if (op === 'disk') return disk(rest, user)
     if (op === 'watch') { await new Promise(done => { const timer = setTimeout(done, waitMs); signal.addEventListener('abort', () => { clearTimeout(timer); calls.push({ op: 'stopped' }); done() }) }); return { seq: after } }
     return core.handle({ actor: { kind: 'person', user }, action, params: op === 'preview' ? { ...params, preview: true } : params, ...(approval ? { approval } : {}), ...(number ? { id: number } : {}) })
   }
-  const web = createWebPeers({ identity: () => computer, origin: async () => ORIGIN, crypto, mailKey: async company => company === id ? mail : undefined, call, log: line => logs.push(line), now, limits })
+  const web = createWebPeers({ identity: () => computer, origin: async () => ORIGIN, crypto, mailKey: async company => company === id ? mail : undefined, call, home, log: line => logs.push(line), now, limits })
   core.on('change', ({ kinds }) => { if (kinds.includes('signers') || kinds.includes('members')) void web.changed(id) })
   const ask = (action, params = {}, approval) => core.handle({ actor: { kind: 'person', user: OWNER }, action, params, ...(approval ? { approval } : {}) })
   /** The owner at the computer, with its own key. */
@@ -78,6 +79,34 @@ async function bench(t, { limits, now = Date.now } = {}) {
   const registered = async (key = phone) => { const one = await page(); await one.digits(); await one.register(key); await answerCard(true); await one.next(message => message.agreed === true); return one }
   return { id, web, core, ask, atDesk, answerCard, page, registered, phone, wire, logs, calls, computer, mail }
 }
+
+test('手机只能按登录人的身份列和取公司盘，接微信要回到插件电脑确认', async t => {
+  const path = '资料/示例/说明.txt', url = 'https://files.example.com/item', seen = []
+  const { registered, id } = await bench(t, {
+    home(op, args, caller) {
+      assert.equal(op, 'home.groups')
+      assert.deepEqual(args, { company: id })
+      assert.equal(caller.user, OWNER)
+      return { items: [{ name: '示例群' }] }
+    },
+    disk(request, user) {
+      assert.equal(user, OWNER)
+      seen.push(request)
+      return { items: [{ path }], more: null, url, expires: 123, headers: {}, log: 'private' }
+    },
+  })
+  const page = await registered()
+  await page.login()
+  const args = { company: 'other', run: 'another', act: 'put', user: 'other', path, continuation: 'next' }
+  assert.deepEqual(await page.call('home.groups', args), { items: [{ name: '示例群' }] })
+  const connected = await page.request('channel.connect', { kind: 'wechat', device: 'desk', plugin: 'wechat', account: 'a', chat: '*', name: '我的私聊' })
+  assert.ok(connected.channel.private)
+  assert.match(connected.note, /插件/)
+  assert.deepEqual(await page.call('home.disk.list', args), { items: [{ path }], more: null })
+  assert.deepEqual(await page.call('home.disk.open', args), { url, expires: 123 })
+  for (const op of ['home.disk.connect', 'home.disk.put', 'disk', 'secret']) await assert.rejects(page.call(op, args), { code: 'ELSEWHERE' })
+  assert.deepEqual(seen, [{ act: 'list', path, continuation: 'next' }, { act: 'get', path }])
+})
 
 test('a new phone: until somebody agrees on the computer it can only ask; the same digits stand on the card and in what is signed', async t => {
   const { page, phone, ask, atDesk, answerCard, calls, id, mail } = await bench(t), one = await page()

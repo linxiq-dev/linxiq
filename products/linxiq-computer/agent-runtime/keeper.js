@@ -229,7 +229,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
         ...(title ? { title: String(title).slice(0, 80) } : {}), ...(reference ? { ref: reference } : {}), ...limits, ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(resume ? { nativeId: resume } : {}), ...(work ? { work: checkedWork(work) } : {}),
         // Known before anything is started: whatever happens now, asked again it is this session.
         ...(requestId ? { requests: [{ id: requestId, turn: 1 }] } : {}) }, agent)
-      await session.send(task, { images: blocks, request: requestId })
+      await session.send(task, { images: blocks, request: requestId, work: session.record.work })
       return { session: session.info(), turn: 1 }
     },
 
@@ -241,7 +241,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       if (ref !== undefined) session.record.ref = checkedRef(ref)
       if (work) session.record.work = checkedWork(work)
       if (limits) session.record.limits = { ...session.record.limits, ...limits }
-      const delivered = await session.send(text, { images: blocks, queue: queue === true, request: requestId })
+      const delivered = await session.send(text, { images: blocks, queue: queue === true, request: requestId, work: work && session.record.work })
       return { delivered, session: session.info(), ...(delivered === 'started' ? { turn: session.record.turns } : {}) }
     },
 
@@ -263,9 +263,9 @@ export function createKeeper({ home, version, environment, adapter, agents = env
     },
     async stop({ session: id, turn }) { const session = find(id); await session.stop({ turn }); return { session: session.info() } },
     async close({ session: id }) { const session = find(id); await session.close(); rmSync(join(root, session.id, 'tmp'), { recursive: true, force: true }); return { session: session.info() } },
-    async answer({ session: id, ask, decision, values, reason, by, person }) {
+    async answer({ session: id, ask, decision, values, reason, by, person, challenge }) {
       const session = find(id)
-      session.answer(ask, { decision, values, reason }, { by, person: person === true })
+      session.answer(ask, { decision, values, reason }, { by, person: person === true, challenge })
       return { session: session.info() }
     },
 
@@ -282,7 +282,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
         followers.add(check)
         signal?.addEventListener('abort', finish, { once: true })
       })
-      return { asks: now_(), busy: busy().length }
+      return { asks: now_(), busy: busy().length, sharedPermissions: true }
     },
 
     /**
@@ -306,7 +306,7 @@ export function createKeeper({ home, version, environment, adapter, agents = env
       return { lines, next }
     },
 
-    async hello() { return { version, pid: process.pid, busy: busy().length, live: [...sessions.values()].filter(session => session.live).length } },
+    async hello() { return { version, pid: process.pid, busy: busy().length, live: [...sessions.values()].filter(session => session.live).length, sharedPermissions: true } },
   }
 
   const sweep = setInterval(() => {

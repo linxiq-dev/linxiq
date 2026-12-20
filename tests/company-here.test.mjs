@@ -46,6 +46,9 @@ test('公司不在线时的改动：当场存下，信箱和直接送都到，�
   const id = await opened(c, desk), titles = async () => (await desk.ask(id, 'task.list')).tasks.map(one => one.title).sort()
   await lap.ask(id, 'company.get'); await desk.stop()
   await assert.rejects(lap.ask(id, 'task.list'), { code: 'OFFLINE' })
+  for (const action of ['disk.usage', 'disk.log', 'secret.save', 'secret.remove']) {
+    await assert.rejects(lap.ask(id, action, action === 'secret.save' ? { value: 'example-only' } : {}), { code: 'OFFLINE' })
+  }
   for (const title of ['一', '二']) assert.deepEqual(await lap.ask(id, 'task.create', { title, description: '做' }, { id: title === '一' ? 'n-1' : 'n-2' }), { queued: true })
   assert.deepEqual(await lap.ask(id, 'task.comment', { task: 'LX-99', text: '没有这件活' }), { queued: true })
   await until('信箱里有了', () => c.companies.get(id).letters.length === 3); assert.ok(!lap.file('outbox.json').includes('没有这件活')); assert.ok(!JSON.stringify(c.companies.get(id).letters).includes('没有这件活'))

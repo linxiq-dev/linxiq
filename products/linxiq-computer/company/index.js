@@ -11,12 +11,17 @@
  *   hosted(count)                    the Server's word in how many hosted companies the person is (notices.js)
  */
 import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
 import { existsSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { serverPort } from '../../../core/sdk/company-backup/files.js'
 import { createKeeping } from './backup.js'
 import { createChannels } from './channels.js'
+import { diskImport } from './disk-import.js'
+import { createDiskHost } from './disk-host.js'
+import { createDiskKeys } from './disk-keys.js'
+import { diskWindow } from './disk-transfer.js'
 import { createEmployees } from './employees.js'
 import { createCompanyEvents } from './events.js'
 import { folderOperation } from './folders.js'
@@ -27,13 +32,14 @@ import { accountFolder, createCompanyKeys, newCompanyKey } from './keys.js'
 import { createOnline } from './online.js'
 import { createOutbox, UNREACHED } from './outbox.js'
 import { createCompanyNotes, createReminders, HERE_MS } from './reminders.js'
+import { giveSecret } from './secrets.js'
 import { companyError, inTime } from './service.js'
 import { createSigner, verifyApproval } from './sign.js'
 import { createWebOrigin } from './web-origin.js'
 import { createWebPeers } from './web-peers.js'
 import { createWhere } from './where.js'
 import { createCompanyWindow } from './window.js'
-import { companyShares, guardShares } from './shares.js'
+import { companyShares, confirmSharedPermission, guardShares, signSharedPermission } from './shares.js'
 import { companyShareWindow } from '../account-window.js'
 
 /** Agents seen working as members on a real computer (agent-runtime/catalog.js names them all). */
@@ -79,6 +85,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   /** The folder of the companies, nobody's but linxiq's; made before the first thing is written into it. */
   const ready = () => prepared ??= Promise.resolve(prepare?.(root)).catch(error => { prepared = undefined; throw error })
   const folder = () => { const who = account(); return who && join(root, accountFolder(who.server, who.account)) }
+  const diskKeys = createDiskKeys({ home, keeper })
   const keys = createCompanyKeys({ folder, keeper, vault, vaultVersion: async () => (await request('GET', '/api/v1/device/vault')).keyVersion }), server = serverPort(request)
 
   // --- This computer, as the Server knows it -------------------------------------------------------------------------------
@@ -113,7 +120,8 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
   // --- The companies here ----------------------------------------------------------------------------------------------------
 
   const shares = companyShares(request, log)
-  const releaseGuard = guardShares({ request, idle: async () => pages?.available() ? pages.idle() : undefined, owner: () => account()?.account?.split('@')[0] || '主人' })
+  const releaseGuard = guardShares({ request, idle: async () => pages?.available() ? pages.idle() : undefined, owner: () => account()?.account?.split('@')[0] || '主人',
+    verifyIdentity: letters.verifyIdentity, confirmHere: (question, signal) => confirmSharedPermission(pages, question, signal), log })
   const here = createCompaniesHere({ folder, keys, request: shares.request, server, letters, knownKey: hostKnows, refusal, hostOf, log, program, pause, times,
     self: async () => { const { endpoint, privateKey } = host() ?? (() => { throw companyError('OFFLINE', '灵栖还在连接') })(); return { device: (await me()).identity, endpoint, privateKey } },
     peers: one => keeping.peers(one), signer: async () => ({ user: (await me()).user, ...await signing().signer() }), dropped: one => keeping.dropped(one), onState: id => { if (changed(id)) where.stale(); keeping.heard(id) },
@@ -154,10 +162,11 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
       async revoke({ ids, devices }) {
         for (const id of ids ?? []) await request('DELETE', `/api/v1/device/enrollment-tokens/${encodeURIComponent(id)}${devices ? '?devices=1' : ''}`).catch(error => log(`收回令牌 ${id} 没成功：${error.message}`))
       } }
-    return { host: createHost({ employees: { ...employees, memberTry }, online, tokens, say: message => channels.say(company.id, message), notify: reminders.notify, unnotify: reminders.unnotify, verify: async given => verifyApproval(given, given.signers.some(one => one.id === given.approval?.signer && one.kind === 'passkey') ? await origin() : undefined) }),
+    const disk = createDiskHost({ company, home, keys: diskKeys, log })
+    return { disk, host: createHost({ employees: { ...employees, memberTry }, online, tokens, say: message => channels.say(company.id, message), notify: reminders.notify, unnotify: reminders.unnotify, verify: async given => verifyApproval(given, given.signers.some(one => one.id === given.approval?.signer && one.kind === 'passkey') ? await origin() : undefined) }),
       online: online.online, run: online.run, seen: online.seen, allowTakeOver: online.allowTakeOver, names: async () => Object.fromEntries((await all()).map(one => [one.id, one.name])),
-      async begin() { await shared.refresh(); employees.start(); online.start() },
-      close() { shared.close(); return Promise.all([employees.close(), online.close()]) } }
+      async begin() { await shared.refresh(); employees.start(); online.start(); disk.begin() },
+      close() { shared.close(); return Promise.all([employees.close(), online.close(), disk.close()]) } }
   }
 
   // --- All of them ------------------------------------------------------------------------------------------------------------------
@@ -197,7 +206,8 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     if (signerOf !== at) { signerOf = at; signer = createSigner({ file: join(at, 'signer.json'), seal: async bytes => { await keeper.prepare?.(at); return keeper.keep(bytes) }, unseal: kept => keeper.take(kept), label: name }) }
     return signer
   }
-  const sign = async (company, look) => signing().sign({ ...look, company }, (await where.request(company, { action: 'company.get' })).signers ?? [])
+  const sign = async (company, look) => signSharedPermission(
+    await signing().sign({ ...look, company }, (await where.request(company, { action: 'company.get' })).signers ?? []), host(), letters.signWithIdentity)
   const companyNotes = notes && createCompanyNotes({ notes, request: where.request, sign, busy: () => window?.isOpen() === true, open: (company, to) => void show(`/c/${company}${to}`).catch(error => log(`窗口没打开：${error.message}`)), log })
 
   async function places() {
@@ -343,7 +353,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     work.sync(count)
   }
 
-  const window = pages && createCompanyWindow({ pages, file: pagesFile, where, sign, connected: channels.connected, home: homeCalls, log })
+  const window = pages && createCompanyWindow({ pages, file: pagesFile, where, sign, connected: channels.connected, home: { ...homeCalls, ...diskWindow({ here, where, me, home, openUrl, downloads: join(homedir(), 'Downloads') }) }, log })
   const releaseEditor = pages && companyShareWindow({ pages, companies: places, folders: homeCalls.folders, members: id => where.request(id, { action: 'members.list' }) })
   async function show(to) {
     if (!window || !pages.available()) throw new Error('这台电脑上的灵栖没有带窗口程序（linxiq-pages）')
@@ -355,6 +365,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
 
   async function device(params, caller, signal) {
     const { op, company } = params ?? {}
+    if (op === 'secret') return giveSecret(here, params, caller)
     if (!LOCAL.has(op)) return here.call(params, caller, signal)
     if (op === 'list') return { companies: here.list(caller) }
     const own = await me()
@@ -386,9 +397,10 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     }
   }
 
+  const importDisk = diskImport({ pages, home, here, me })
   return {
     device, show, where, here, hosted, events,
-    command: (params, means) => keeping.command(params, { ...means, account: account()?.account.split('@')[0].slice(0, 40) }),
+    command: (params, means) => params.op === 'offerDisk' ? importDisk(params) : keeping.command(params, { ...means, account: account()?.account.split('@')[0].slice(0, 40) }),
     /** A page that has come for a company here (the SDK's companyPages). */
     page: channel => web.open(channel),
     async sync() {

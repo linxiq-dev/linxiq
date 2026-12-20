@@ -27,6 +27,7 @@ const text = value => [{ type: 'text', text: value }]
 const firstLine = value => value.trim().split('\n')[0].slice(0, 80)
 /** The numbers a session keeps of the requests that became its turns: a repeat after a restart is known by them. */
 const KEPT_REQUESTS = 20
+const companyRequest = request => /^company\/([\w-]+)\/([\w-]+)\/([\w-]+)\/([\w-]+)\//.exec(request)
 const tokens = usage => Number.isFinite(usage?.inputTokens) || Number.isFinite(usage?.outputTokens) ? { in: usage.inputTokens ?? 0, out: usage.outputTokens ?? 0 } : undefined
 
 export class AgentSession {
@@ -251,7 +252,7 @@ export class AgentSession {
    * else it waits for the turn to end. Resolves how it went: started | steered | queued. `request`: the number it came
    * with, kept with the turn it became.
    */
-  async send(words, { images = [], queue = false, request } = {}) {
+  async send(words, { images = [], queue = false, request, work } = {}) {
     if (this.record.state === 'closed') throw failure('This session is closed', 'SESSION_CLOSED')
     const prompt = [...text(words), ...images]
     if (!this.busy) {
@@ -268,7 +269,7 @@ export class AgentSession {
       throw failure(`${this.agent.name} takes no images`, 'AGENT_NO_IMAGES')
     }
     // Another message may have started a turn meanwhile.
-    if (!this.busy) { void this.#turn(prompt, words, request); return 'started' }
+    if (!this.busy) { void this.#turn(prompt, words, request, work); return 'started' }
     if (!queue && this.steering && this.turn && !this.stopping) {
       const params = { sessionId: this.record.nativeId, prompt }
       this.#note('steer', { text: words })
@@ -278,15 +279,20 @@ export class AgentSession {
       this.#note('steer-refused', { reason: reply.reason ?? reply.outcome ?? agentError(reply.error) })
     }
     // The turn may have ended while the Agent thought about it.
-    if (!this.busy) { void this.#turn(prompt, words, request); return 'started' }
-    this.queue.push({ prompt, words, request })
+    if (!this.busy) { void this.#turn(prompt, words, request, work); return 'started' }
+    this.queue.push({ prompt, words, request, work })
     this.save()
     return 'queued'
   }
 
-  #turn(prompt, words, request) {
+  #turn(prompt, words, request, work) {
     const { record } = this
     this.turn = { n: ++record.turns, reply: '', startedAt: this.now(), calls: new Map() }
+    const scope = companyRequest(request ?? record.requests?.at(-1)?.id)
+    if (scope) {
+      const [, organization, grant, company, controller] = scope
+      this.turn.share = { organization, grant, company, controller, run: work?.company === company ? work.run.split('.')[0] : undefined }
+    }
     if (record.limits?.maxMs) this.turn.timer = setTimeout(() => void this.#limit('maxMs'), record.limits.maxMs)
     record.title ||= firstLine(words)
     if (request) record.requests = [...(record.requests ?? []).filter(one => one.id !== request), { id: request, turn: this.turn.n }].slice(-KEPT_REQUESTS)
@@ -319,13 +325,13 @@ export class AgentSession {
     if (stopped || (record.held && !next)) void this.letGo()
     record.state = turn.limit ? 'limit' : 'idle'
     this.#signal()
-    if (next) void (this.link ? this.#turn(next.prompt, next.words, next.request) : this.#resumeWith(next))
+    if (next) void (this.link ? this.#turn(next.prompt, next.words, next.request, next.work) : this.#resumeWith(next))
   }
 
-  async #resumeWith({ prompt, words, request }) {
+  async #resumeWith({ prompt, words, request, work }) {
     try { await this.open() } catch { return } // told by the session's own state
-    if (this.busy) this.queue.unshift({ prompt, words, request })
-    else void this.#turn(prompt, words, request)
+    if (this.busy) this.queue.unshift({ prompt, words, request, work })
+    else void this.#turn(prompt, words, request, work)
   }
 
   /**
@@ -354,8 +360,9 @@ export class AgentSession {
   }
 
   async #permission({ toolCall = {}, options = [] }, signal) {
+    const shared = this.turn?.share
     const choose = kind => {
-      const option = options.find(item => item.kind === `${kind}_once`) ?? options.find(item => item.kind === `${kind}_always`)
+      const option = options.find(item => item.kind === `${kind}_once`) ?? (!shared && options.find(item => item.kind === `${kind}_always`))
       return { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } }
     }
     // A request may name the call only by its id (CodeBuddy): what the Agent said of it before goes with it.
@@ -363,7 +370,7 @@ export class AgentSession {
     // The turn is being stopped, perhaps at this very step.
     if (this.stopping) return { outcome: { outcome: 'cancelled' } }
     const call = told(this.turn?.calls.get(toolCall.toolCallId), toolCall), { title, details } = stepText(call)
-    if (LOOKS.has(call.kind) && this.record.access !== 'folder') {
+    if (!shared && LOOKS.has(call.kind) && this.record.access !== 'folder') {
       this.#note('answered', { title, decision: 'allow', by: 'it only looks' })
       return choose('allow')
     }
@@ -403,7 +410,8 @@ export class AgentSession {
         resolve(reply)
       }
       const withdrawn = () => answer(undefined)
-      this.asks.set(id, { id, at: this.now(), ...ask, answer })
+      const share = ask.kind === 'permission' && this.turn?.share
+      this.asks.set(id, { id, at: this.now(), ...ask, ...(share ? { share: { ...share, turn: this.turn.n, challenge: randomBytes(16).toString('hex') } } : {}), answer })
       signal?.addEventListener('abort', withdrawn, { once: true })
       this.#note('asks', { ask: id, kind: ask.kind, title: ask.title, details: ask.details, ...(ask.fields ? { fields: ask.fields } : {}) })
       this.record.state = 'waiting'
@@ -414,9 +422,12 @@ export class AgentSession {
   /**
    * Answers one. Allowing a step is the person's alone (`person`): a commander may refuse it, or answer a question.
    */
-  answer(id, { decision, values, reason }, { by, person = false } = {}) {
+  answer(id, { decision, values, reason }, { by, person = false, challenge } = {}) {
     const ask = this.asks.get(id)
     if (!ask) throw failure('This was answered already, or the Agent took it back', 'ASK_GONE')
+    if (ask.share && (!person || challenge !== ask.share.challenge || this.stopping || this.turn?.n !== ask.share.turn)) {
+      throw failure('这次共享电脑提问需要主人确认', 'PERSON_ONLY')
+    }
     if (decision === 'reject') {
       ask.answer({ decision: 'reject' }, by)
       // ACP's refusal carries no words: the reason goes to the Agent as a word into its turn.

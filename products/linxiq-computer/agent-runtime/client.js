@@ -20,7 +20,7 @@ import { ACCESS, accessWithin } from './catalog.js'
 import { failure } from './connection.js'
 import { askKeeper } from './pipe.js'
 import { deniedText, peerGrant } from '../peer-grant.js'
-import { resumeShares, sharedAgent } from '../company/shares.js'
+import { askSharedPermissionHere, resumeShares, sharedAgent } from '../company/shares.js'
 
 const ACTIONS = new Set(['agents', 'sessions', 'start', 'send', 'read', 'wait', 'stop', 'close', 'answer'])
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -85,7 +85,7 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     watching = (async () => {
       try {
         for (;;) {
-          const { asks, busy } = await ask(home, 'asks', { known: [...held.keys()], waitMs: 25_000 })
+          const { asks, busy, sharedPermissions } = await ask(home, 'asks', { known: [...held.keys()], waitMs: 25_000 })
           if (closed) return
           await note(home)
           const there = new Set(asks.map(item => item.id))
@@ -93,7 +93,7 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
           for (const item of asks) if (!held.has(item.id)) {
             const lifetime = new AbortController()
             held.set(item.id, lifetime)
-            void decide(home, item, lifetime.signal)
+            void decide(home, item, lifetime.signal, sharedPermissions).catch(error => log(`agents: ${error.code ?? error.message}`))
           }
           if (!busy) return
         }
@@ -122,8 +122,18 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
     signal.addEventListener('abort', () => { if (!--open.waiting) { open.stop.abort(); if (asking.get(agent) === open) asking.delete(agent) } }, { once: true })
     return open.answer
   }
-  async function decide(home, item, signal) {
+  async function decide(home, item, signal, sharedPermissions) {
     const { id, session, agent, agentName, title, details, cwd, sessionTitle, access, turn = 0 } = item, every = access === 'ask' || each()
+    if (item.share) {
+      await askSharedPermissionHere(item, (decision, challenge) =>
+        ask(home, 'answer', { session, ask: id, decision, challenge, by: '电脑主人在本机确认', person: true }, signal), signal)
+      return
+    }
+    if (!sharedPermissions) {
+      // A keeper left running by an older client has no way to bind its shared asks to a signed answer.
+      const { session: info } = await ask(home, 'wait', { session, waitMs: 0 }, signal)
+      if (!info || signal.aborted || info.requests?.at(-1)?.id.startsWith('company/')) return
+    }
     let refusal, reason
     // Where the person lets their Agents run commands, one working here may too: recorded, not asked.
     const free = !every && trusting()
@@ -148,7 +158,7 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
   }
 
   // Only local requests, the account's own peers, and operations prepared by the share guard reach the keeper.
-  async function execute({ action, person, caller, ...params } = {}, signal, elsewhere = false) {
+  async function execute({ action, person, challenge: ignored, caller, ...params } = {}, signal, elsewhere = false, challenge) {
     if (!elsewhere) params.caller = caller
     if (action === 'depth') return ask(homeNow(), 'depth', params).catch(() => ({ depth: 0 }))
     if (!ACTIONS.has(action)) throw failure(`Unknown action ${String(action).slice(0, 40)}`, 'INVALID')
@@ -159,12 +169,18 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
       if (!accessWithin(params.access, most)) throw failure(`On this computer an Agent run by linxiq may have at most "${most}" (${ACCESS[most].name}); the person can change it`, 'ACCESS_LIMIT')
     }
     let result
-    try { result = await call(action, params, signal) } finally {
+    try { result = await call(action, challenge ? { ...params, person: true, challenge } : params, signal) } finally {
       // What watch() does not come by: a session closed, or one that did not start.
       if (['start', 'send', 'close'].includes(action)) void Promise.resolve().then(() => note(homeNow())).catch(() => {})
     }
     if (action === 'start' || action === 'send') watch()
     return action === 'agents' ? { ...result, limit: ACCESS[limit()] ? limit() : 'edit' } : result
+  }
+  async function scoped(request, signal, challenge) {
+    if (['start', 'send'].includes(request.action) && !(await call('hello', {}, signal)).sharedPermissions) {
+      throw failure('共享电脑上运行 Agent 的组件需要更新，请等正在做的活停下后重试', 'AGENTS_UNSUPPORTED')
+    }
+    return execute(request, signal, true, challenge)
   }
 
   return {
@@ -175,12 +191,12 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
       return execute(request, signal, elsewhere)
     },
     async shared(source, request, signal) {
-      return sharedAgent(source, request, execute, signal)
+      return sharedAgent(source, request, scoped, signal)
     },
     /** linxiq started again: the Agents went on meanwhile, and what they asked is taken up. */
     async resume() {
       const busy = await Promise.resolve().then(() => ask(homeNow(), 'hello')).then(there => there.busy, () => undefined)
-      if (busy) { watch(); resumeShares(execute) }
+      if (busy) { watch(); resumeShares(scoped) }
       else if (busy === 0) await note(homeNow())
     },
     /** Whether an Agent is at work (linxiq then does not update where that would end it). */

@@ -20,7 +20,7 @@ const REQUEST_MS = 25_000
 /** While an answer is awaited the link is tried this often: a computer that lost its power does not say so. Where the answer
  *  may take half a minute by itself, less often; a piece of a backup may fill a slow line for as long. */
 const ALIVE_MS = 2_000, WAITING_MS = 10_000, HEAVY_MS = 20_000
-const READS = /\.(?:get|list)$/
+const READS = /\.(?:get|list)$|^disk\.(?:usage|log)$/
 /** The link closed under the question: that computer, or linxiq on it, has just started again. */
 const GONE = new Set(['CLIENT_CLOSED', 'TRANSPORT_CLOSED', 'CONNECTION_CLOSED', 'CONNECTION_FAILED'])
 /** The company's own answers, as they come over a link or from the Server; any other error is about the way there. */
@@ -89,6 +89,8 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
       return inTime(here.call({ op, company: id, as: 'window', ...params }, await me(), signal), timeoutMs, companyError('OFFLINE', '公司程序没有回音，正在重启它'))
     }
     if (one.place.hosted) {
+      // A company can move after the caller checked its place, including during the retry above.
+      if (op === 'disk' || op === 'secret') throw companyError('ELSEWHERE', '请在放在自己电脑上的公司使用公司盘和公司保险箱')
       try { return (await server('POST', `/api/v1/companies/${id}/call`, { op, as: 'window', ...params }, { signal, timeoutMs })).result } catch (error) {
         if (signal?.aborted || ANSWERS.has(error.code)) throw error
         if (error.code === 'COMPANY_ELSEWHERE' || error.code === 'COMPANY_NOT_FOUND') { at = 0; throw companyError('OFFLINE', '公司刚搬了地方，正在重新找', { moved: true }) }
@@ -113,17 +115,18 @@ export function createWhere({ file = () => undefined, here, server, me, isHere, 
     forget() { known = asking = undefined; at = 0; turn++; names.clear() },
     /** One action. Under a number of its own where none is given: however often it is sent, it is done once. */
     async request(id, { id: number = randomUUID(), action, params = {}, approval, run }, signal) {
-      const change = !READS.test(action) && params.preview !== true, box = outbox()
+      // A vault value must never become a letter, not even for an unsigned request from an older page.
+      const queueable = !READS.test(action) && !/^secret\./.test(action) && params.preview !== true && !approval, box = outbox()
       // What was stored before goes first, so that a later change does not overtake an earlier one.
       // Where that takes long, this one waits behind it in the box.
-      if (change && !approval && box.count(id)) await inTime(box.flush(), FLUSH_MS).catch(() => {})
+      if (queueable && box.count(id)) await inTime(box.flush(), FLUSH_MS).catch(() => {})
       try {
-        if (change && !approval && box.count(id)) throw companyError('OFFLINE', '前面还有没送到的')
+        if (queueable && box.count(id)) throw companyError('OFFLINE', '前面还有没送到的')
         return await send(id, 'request', { id: number, action, params, ...(approval ? { approval } : {}), ...(run ? { run } : {}) }, signal)
       } catch (error) {
         // A program that broke: the person sees it and tries again; what an Agent hands in must not be lost for it.
         const later = UNREACHED.includes(error.code) || run && error.code === 'BROKEN'
-        if (!change || approval || signal?.aborted || !later || (await get(id)).place.hosted) throw error
+        if (!queueable || signal?.aborted || !later || (await get(id)).place.hosted) throw error
         return box.put(id, number, { action, params, as: 'window', ...(run ? { run } : {}) })
       }
     },

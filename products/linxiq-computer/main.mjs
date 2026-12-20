@@ -207,6 +207,7 @@ import { createAllowedAgents } from './agent-runtime/allowed.js'
 import { askElsewhere, computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
 import { AGENT_RUNTIME_COMMANDS, AGENT_RUNTIME_USAGE, runAgentRuntimeCli } from './agent-runtime/cli.js'
 import { createAgentCompanies } from './company/agent.js'
+import { diskCommand } from './agent-cli/disk.js'
 import { callCompany, ONLINE_USAGE, runOnlineCli } from './company-tool.js'
 import { askPipe, pipePath } from './agent-runtime/pipe.js'
 import { deskClient, installDesk, isMissing, openDesk, uninstallDesk } from './online.js'
@@ -4144,11 +4145,10 @@ async function onlineCommand() {
   process.exit(process.exitCode)
 }
 /** link_company from a terminal: `linxiq company '<json>'`, or the JSON on standard input. */
-async function companyCommand() {
+async function companyCommand(given) {
   if (!await memberSignedIn()) process.exit(3)
   const companies = ownCompanies(), desk = myDesk()
-  let given
-  try { given = JSON.parse(positional[0] ?? await readStdin()) } catch { fail(`用法：linxiq company '{"action":"work"}' --as ${agentName}`) }
+  try { given ??= JSON.parse(positional[0] ?? await readStdin()) } catch { fail(`用法：linxiq company '{"action":"work"}' --as ${agentName}`) }
   const answer = await callCompany(given, { companies, desk, keep: (company, request) => desk.store(company, request), mine: async () => (await pipeCall('agentRuntime', { action: 'depth', caller: process.pid })).work,
     next: run => `接着等下一件：在后台运行 ${commandOfThis()} online --after ${run} --as ${agentName}` })
   console[answer.isError ? 'error' : 'log'](answer.content[0].text)
@@ -4857,6 +4857,28 @@ else if (command === 'reload') await withController(async link => {
   }
   console.log(`${computer.name}/${browser.name}: not back within a minute`); process.exitCode = 1
 })
+else if (command === 'company' && process.argv[3] === 'disk' && process.argv[4] === 'connect') {
+  try {
+    if (process.stdin.isTTY || process.argv.includes('--as') || ![5, 7].includes(process.argv.length) ||
+        process.argv.length === 7 && (process.argv[5] !== '--company' || !process.argv[6])) throw new Error('请在放公司的电脑上通过标准输入传入 R2 钥匙文件，可用 --company 指定公司')
+    let input = ''
+    for await (const chunk of process.stdin) {
+      input += chunk
+      if (input.length > 8192) throw new Error('钥匙文件过大')
+    }
+    let keys
+    try { keys = JSON.parse(input) } catch { throw new Error('请传入 R2 钥匙 JSON 文件') }
+    const result = await requestControl('company', { op: 'offerDisk', keys, which: process.argv[6] }, baseHome, 6 * 60_000)
+    if (!result?.connected) throw new Error('请启动本机桌面版灵栖')
+    console.log(JSON.stringify(result))
+  } catch (error) { console.error(error.message); process.exitCode = 1 }
+}
+else if (command === 'company' && process.argv[3] === 'disk') {
+  try {
+    const given = await diskCommand(process.argv.slice(4))
+    if (given) await companyCommand(given)
+  } catch (error) { console.error(error.message); process.exitCode = 1 }
+}
 else if (command === 'company' && !process.argv[3]?.trimStart().startsWith('{')) {
   try { process.exitCode = await runCompanyCli({ args: process.argv.slice(3), password, request: params => requestControl('company', params, home, 11 * 60_000) }) }
   catch (error) { console.error(error.message); process.exitCode = 1 }
