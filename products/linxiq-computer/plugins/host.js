@@ -27,6 +27,7 @@ import { bindingFor, bindingsOf, check, checkBindings, checkPluginPolicy, digest
   isPluginId as pluginId, resourceKey, ruleScope, withoutAccess } from './policy.js'
 import { applyHostChange, isHostChange, managedPage, ownPage, plainPage, sharedSections } from './settings-page.js'
 import { companyWechatEventAtSource } from '../company-resident-wechat-source.js'
+import { lookupWechatResources } from '../plugin-access-sync.js'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 
 const denied = '未获授权、授权已过期或插件不可用'
@@ -667,15 +668,21 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         check(typeof onResidentWechat === 'function' && isCompany(`company:${companyId}`) && id(serviceId), denied)
         if (op === 'list') {
           if (instances.get('wechat')?.state !== 'ready') return { bindings: [], reason: '微信插件尚未就绪，请确认源设备已登录并启用插件。' }
+          const allowed = rule => residentRoute(rule) && rule.targetId === `company:${companyId}` && receives(policy, instances.get('wechat'), rule)
+          if (!policy.rules.some(allowed)) return { bindings: [] }
+          const { accounts } = await discover('wechat')
           const state = wechatState(), sourceDeviceId = deviceId()
           const bindings = policy.rules.flatMap(rule => {
-            if (!residentRoute(rule) || rule.targetId !== `company:${companyId}` || !receives(policy, instances.get('wechat'), rule)) return []
+            if (!allowed(rule)) return []
             const { accountId, chatId, id: approvedBindingId } = rule
             const key = `wx-${digest([companyId, serviceId, approvedBindingId, sourceDeviceId]).slice(0, 48)}`
             const saved = state[key]
             const available = saved && currentWechat(saved) && saved.expiresAt > now()
-            const name = displayText(bindingFor(policy, 'wechat', accountId, chatId)?.label, 80) || undefined
-            return [{ accountId, chatId, name, approvedBindingId, sourceDeviceId,
+            const account = accounts.find(item => item.id === accountId)
+            const resource = account?.resources.find(item => item.id === chatId)
+            const name = displayText((resource?.label !== chatId && resource?.label) || bindingFor(policy, 'wechat', accountId, chatId)?.label, 80) || undefined
+            const accountName = account?.label !== accountId ? displayText(account?.label, 80) || undefined : undefined
+            return [{ accountId, accountName, chatId, name, approvedBindingId, sourceDeviceId,
               state: !saved ? 'available' : available ? saved.state : 'disabled',
               ...(saved && { subscriptionId: key, expiresAt: saved.expiresAt }) }]
           })
@@ -1251,6 +1258,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   async function admin(action, params = {}) {
     check(!stopped && obj(params))
     if (action === 'status') return status()
+    if (action === 'resources' && params.id === 'wechat' && params.lookupKeyword !== undefined) {
+      return lookupWechatResources(await discover('wechat'), params.lookupKeyword)
+    }
     if (action === 'resources') return discover(params.id, params.wake === true)
     if (action === 'logs') {
       check(pluginId(params.id) && (instances.has(params.id) || unavailable.has(params.id)), '未安装此插件')

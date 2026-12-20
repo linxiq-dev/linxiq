@@ -150,7 +150,7 @@ export function createCompanyWechat({ session, identity, crypto, remote, control
           answer.bindings.filter(b => b.sourceDeviceId === peer.id && peer.rules.includes(b.approvedBindingId))
             .map(b => ({ ...b, sourceName: peer.name })))))
       validate(p, context)
-      const all = [...here.map(b => ({ ...b, sourceName: '本机' })), ...candidates.flatMap(v => v.status === 'fulfilled' ? v.value : [])]
+      const all = [...here.map(b => ({ ...b, sourceName: found?.site?.name || '本机' })), ...candidates.flatMap(v => v.status === 'fulfilled' ? v.value : [])]
       const bindings = all.filter(b => all.filter(x => x.approvedBindingId === b.approvedBindingId).length === 1).slice(0, 96)
       const reason = bindings.length < all.length ? '有重复或过多的来源授权，请在插件授权中核对。' :
         !found || candidates.some(v => v.status === 'rejected') ? '部分设备未能核对，请检查两端版本、登录状态和网络。' :

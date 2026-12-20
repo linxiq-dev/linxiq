@@ -3,6 +3,42 @@ const ID = value => typeof value === 'string' && /^[^\s\p{C}]{1,256}$/u.test(val
 const key = value => typeof value === 'string' && KEY.test(value)
 const by = fn => (a, b) => fn(a).localeCompare(fn(b))
 const array = value => Array.isArray(value) ? value : []
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const ACCOUNT = /^wechat-account:[\w.@-]{1,160}$/
+const CHAT = /^wechat-chat:[\w.@-]{1,160}$/
+const cleanName = value => typeof value === 'string' ? value.replace(/\p{C}/gu, ' ').trim().slice(0, 80).replace(/[\uD800-\uDBFF]$/, '') : ''
+const fold = text => text.normalize('NFKC').toLowerCase()
+const searchTerm = value => typeof value === 'string' && value.length <= 64 && !/\p{C}/u.test(value) ? fold(value.trim()) : ''
+
+/** Compact labels for a single explicit owner lookup. Never merge these into policy snapshots. */
+function matchingWechatRows(rows, term) {
+  const items = [], seen = new Set()
+  for (const row of rows) {
+    const accountId = row?.accountId, resourceId = row?.resourceId
+    if (typeof accountId !== 'string' || typeof resourceId !== 'string' || !ACCOUNT.test(accountId) || !CHAT.test(resourceId)) continue
+    const chatName = cleanName(row.chatName), accountName = cleanName(row.accountName)
+    // Matching an account name or the common wechat-chat: prefix must not dump all its contacts.
+    const label = fold(chatName), identifier = fold(resourceId)
+    const exact = label === term || identifier === term || identifier.slice('wechat-chat:'.length) === term
+    if (!exact && !label.includes(term)) continue
+    const key = JSON.stringify([accountId, resourceId])
+    if (seen.has(key)) continue
+    seen.add(key)
+    items.push({ accountId, resourceId, accountName, chatName, exact })
+  }
+  return items.sort((a, b) => Number(b.exact) - Number(a.exact)).slice(0, 12).map(({ exact, ...item }) => item)
+}
+
+/** Run inside the Windows user's plugin host, before any names cross the session link. */
+export function lookupWechatResources(result, keyword) {
+  const term = searchTerm(keyword)
+  const accounts = array(result?.accounts).filter(a => !['read_only', 'offline', 'signed_out', 'busy'].includes(a.status))
+  if (!term || !accounts.length) return { items: [], unavailable: true }
+  const rows = accounts.flatMap(a => array(a.resources).filter(r => !r.readOnly).map(r => ({
+    accountId: a.id, resourceId: r.id, accountName: a.label === a.id ? '' : a.label, chatName: r.label === r.id ? '' : r.label,
+  })))
+  return { items: matchingWechatRows(rows, term) }
+}
 
 /** The center needs policy identifiers, not a plugin's settings, data, accounts or events. */
 export function projectPluginAccess(status) {
@@ -18,7 +54,7 @@ export function projectPluginAccess(status) {
     targets, revision: typeof status?.accessRevision === 'string' ? status.accessRevision.slice(0, 256) : '' }
 }
 
-export function createPluginAccessSync({ connection, call, status, apply, log = () => {} }) {
+export function createPluginAccessSync({ connection, call, status, apply, lookupWechat, log = () => {} }) {
   let active = false
   let pendingAck
   return async () => {
@@ -40,9 +76,24 @@ export function createPluginAccessSync({ connection, call, status, apply, log = 
       if (!current()) return
       const { epoch } = await call('POST', '/api/v1/services/plugin-access/report', before, session)
       if (!current() || typeof epoch !== 'string') return
-      const { jobs } = await call('GET', '/api/v1/services/plugin-access/jobs', undefined, session)
+      const { jobs, lookup } = await call('GET', '/api/v1/services/plugin-access/jobs', undefined, session)
       // Run one change at a time. The next one must match a freshly reported device policy.
       const job = array(jobs)[0]
+      if (!job && lookup && lookup.epoch === epoch && typeof lookup.id === 'string' && UUID.test(lookup.id) && current()) {
+        const term = searchTerm(lookup.keyword)
+        if (!term) return
+        const unchanged = async () => current() && JSON.stringify(before) === JSON.stringify(projectPluginAccess(await status())) && current()
+        if (!await unchanged()) return
+        let result
+        if (before.plugins.some(plugin => plugin.id === 'wechat' && plugin.enabled && plugin.resources)) {
+          try { result = await lookupWechat?.(lookup.keyword.trim()) } catch { /* No diagnostic text or contacts in logs. */ }
+        }
+        if (!await unchanged()) return
+        const answer = !Array.isArray(result?.items) || result.unavailable
+          ? { items: [], unavailable: true } : { items: matchingWechatRows(result.items, term) }
+        await call('POST', '/api/v1/services/plugin-access/lookup', { id: lookup.id, epoch, ...answer }, session)
+        return
+      }
       if (!job || job.epoch !== epoch || typeof job.id !== 'string' || !current()) return
       let applied = false
       if ((job.reduction === true || JSON.stringify(before) === JSON.stringify(projectPluginAccess(await status()))) && current()) {
