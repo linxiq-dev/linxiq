@@ -2120,7 +2120,8 @@ async function start() {
       },
     } })
   plugins = pluginBridge({
-    centralOwner: true,
+    // The person in this client's own windows changes their computer's plugins directly; Agents stay checked by the
+    // normal plugin/Agent permissions.
     session: request => residents.session(request, theirs => asPerson('plugins', theirs, localPlugins)),
     residents: { has: residents.has, any: residents.any, enabled: () => !!runtime?.hostStatus().online && !control.paused && !stopping },
     peers: async () => pluginPeers({server:remoteServer(),hostId,token:await runtime.hostAccessToken()}),
@@ -2155,12 +2156,6 @@ async function start() {
       try { control.check({deviceId:id}); return agentScopes.allows(id,'plugins') } catch { return false }
     },
     freshAllows: id => agentScopes.freshVerdict(id,'plugins'),
-    authorizeOwner: (action, params) => confirmStep({ kind: 'plugin.access', title: '修改本机插件授权', details: [
-      `电脑：${settings.name || defaultName()}`, `插件：${String(params.pluginId ?? params.id ?? '本机插件').slice(0, 80)}`,
-      `操作：${({ bind: '开放账号和资源', route: '启用事件转发', settingsSet: '修改插件设置', enable: '启用插件', configure: '导入插件配置', trust: '信任发布者', target: '添加事件接收方', install: '安装插件', installCatalog: '安装目录插件', rollback: '回退插件版本' })[action] ?? '变更权限'}`,
-      ...(Array.isArray(params.resources) ? [`资源数：${params.resources.length}`] : []),
-      ...(action === 'route' ? [`事件：${String(params.name ?? '').slice(0, 100)}；接收：${String(params.targetId ?? '').slice(0, 120)}`] : []),
-    ] }),
     onToolsChanged: () => announceTools('plugins'),
     onSubscriptionsEnded: items => {
       for (const { peer, connectionId, connector, uri } of items) {
