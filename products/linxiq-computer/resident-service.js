@@ -5,6 +5,7 @@ const MAX = 128 * 1024
 const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const SAFE_TYPES = new Set(['text/html', 'text/css', 'text/javascript', 'application/javascript', 'application/json', 'text/plain'])
 const DEVICE = /^[\w-]{1,256}$/
+const COMPANY_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const forbidden = () => Object.assign(new Error('没有有效的服务访问身份'), { status: 403 })
 
 export function principalOf(claims) {
@@ -44,9 +45,18 @@ export function createResidentApprovals({ remote, dispatch, migrate, wechat, dis
       let command
       try { command = JSON.parse(params.body) } catch { return dispatch(pluginId, scope, params, signal) }
       const withActor = command?.action === 'secret.use' || typeof command?.action === 'string' && command.action.startsWith('disk.')
-      if (!command || params.actor.kind !== 'person' && !withActor || (params.key === 'office' ? !migrationActions.has(command.action) : command.action !== 'approval.prepare' && !signed.has(command.action) && !['wechat.connect', 'wechat.disconnect'].includes(command.action) && !withActor)) return dispatch(pluginId, scope, params, signal)
+      // The single company page is served by the 'office' service and names its company in the body; approvals and
+      // event/disk transfers inside it are still bound to that company's own service by the plugin and the Server.
+      const proxyCompany = params.key === 'office' && params.actor?.kind === 'person' && typeof command?.company === 'string' && COMPANY_ID.test(command.company)
+      const actionAllowed = proxyCompany
+        ? command.action === 'approval.prepare' || signed.has(command.action) || ['wechat.connect', 'wechat.disconnect'].includes(command.action) || withActor
+        : params.key === 'office'
+          ? migrationActions.has(command.action)
+          : command.action === 'approval.prepare' || signed.has(command.action) || ['wechat.connect', 'wechat.disconnect'].includes(command.action) || withActor
+      if (!command || params.actor.kind !== 'person' && !withActor || !actionAllowed) return dispatch(pluginId, scope, params, signal)
       const hostRequestId = randomUUID()
-      active.set(hostRequestId, { scope, signal, isCurrent, command, actor: params.actor, service: params.serviceId, user: params.actor.user, company: params.key })
+      active.set(hostRequestId, { scope, signal, isCurrent, command, actor: params.actor, service: params.serviceId, user: params.actor.user,
+        company: proxyCompany ? command.company : params.key, proxy: proxyCompany })
       try { return await dispatch(pluginId, scope, { ...params, hostRequestId }, signal) }
       finally { active.delete(hostRequestId) }
     },
@@ -55,7 +65,7 @@ export function createResidentApprovals({ remote, dispatch, migrate, wechat, dis
       const current = () => !!job && !job.signal.aborted && !signal.aborted && job.scope === accountScope && job.isCurrent()
       const operation = job?.command.action, paramsOf = job?.command.params
       if (pluginId !== 'company' || !disk || !current() || actor.kind !== 'agent' || !operation?.startsWith('disk.') ||
-          job.company !== params.companyId || job.service !== params.serviceId || typeof job.command.run !== 'string' ||
+          job.company !== params.companyId || job.service !== params.serviceId && !job.proxy || typeof job.command.run !== 'string' ||
           params.runId !== job.command.run.split('.')[0] || params.operation !== operation || params.requestId !== job.command.id ||
           params.intent !== paramsOf?.intent || !valid.test(params.intent) || !valid.test(params.requestId) ||
           !['authorize', 'deliver'].includes(params.phase) || !isR2Origin(params.origin)) throw forbidden()
@@ -68,7 +78,7 @@ export function createResidentApprovals({ remote, dispatch, migrate, wechat, dis
     async wechat(params, { pluginId, accountScope, signal }) {
       const job = active.get(params?.hostRequestId), op = params?.op
       const current = () => !!job && !job.signal.aborted && !signal.aborted && job.scope === accountScope && job.isCurrent()
-      if (pluginId !== 'company' || !wechat || !current() || job.actor.kind !== 'person' || job.company !== params.companyId || job.service !== params.serviceId ||
+      if (pluginId !== 'company' || !wechat || !current() || job.actor.kind !== 'person' || job.company !== params.companyId || job.service !== params.serviceId && !job.proxy ||
           (['connect', 'activate'].includes(op) ? job.command.action !== 'wechat.connect' || job.command.params?.approvedBindingId !== params.approvedBindingId :
             op !== 'disconnect' || job.command.action !== 'wechat.disconnect' || job.command.params?.subscriptionId !== params.subscriptionId)) throw forbidden()
       const answer = await wechat(params, { signal: AbortSignal.any([signal, job.signal]), current })
@@ -88,7 +98,7 @@ export function createResidentApprovals({ remote, dispatch, migrate, wechat, dis
     async approve(params, { pluginId, accountScope, signal }) {
       const job = active.get(params?.hostRequestId)
       const current = () => job && !job.signal.aborted && !signal.aborted && job.scope === accountScope && job.isCurrent()
-      if (pluginId !== 'company' || !current() || job.actor.kind !== 'person' || job.service !== params.serviceId || job.company !== params.companyId || params.payload?.company !== job.company)
+      if (pluginId !== 'company' || !current() || job.actor.kind !== 'person' || job.service !== params.serviceId && !job.proxy || job.company !== params.companyId || params.payload?.company !== job.company)
         throw forbidden()
       const input = { service: job.service, user: job.user, payload: params.payload }
       const bounded = AbortSignal.any([signal, job.signal])
