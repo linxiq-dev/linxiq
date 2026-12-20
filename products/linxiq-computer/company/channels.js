@@ -23,7 +23,9 @@ function pluginLink(link) {
     drop: device => link.drop?.(device),
     async mcp(device, connector, method, params, { signal } = {}) {
       const client = await link.connect(device)
-      const { message } = await client.rpc('link.mcp', { connector, message: { jsonrpc: '2.0', id: randomUUID(), method, params } }, signal, { timeoutMs: 25_000 })
+      const waitingForOwner = connector === WECHAT && params?.name === 'wechat_send' &&
+        /^wx:[0-9a-f]{64}$/.test(params._meta?.['linxiq.com/requestId'])
+      const { message } = await client.rpc('link.mcp', { connector, message: { jsonrpc: '2.0', id: randomUUID(), method, params } }, signal, { timeoutMs: waitingForOwner ? 640_000 : 25_000 })
       if (message?.error) throw companyError(message.error.code, message.error.message)
       return message?.result
     },

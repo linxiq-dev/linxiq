@@ -9,6 +9,10 @@ import { companyRunCodec } from './company-run-channel.js'
 
 const IDENTIFIER = /^[\w.:@+/=-]{1,100}$/
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+// The signed request still has to arrive in twenty seconds. Only the
+// authenticated write can wait for the person's mailbox, then receive a fresh
+// short-lived receipt bound to the same request, host and service version.
+const WRITE_WAIT = 650_000
 const COMMANDS = new Set(['list', 'connect', 'activate', 'disconnect', 'reply'])
 const PATH = '/api/v1/services/company-wechat'
 const unavailable = () => ({ state: 'unavailable' })
@@ -62,9 +66,16 @@ export function createCompanyWechat({ session, identity, crypto, remote, control
     const message = { op: 'resident.wechat', id: randomUUID(), lane, expires: Date.now() + 20_000,
       companyId: p.companyId, serviceId: p.serviceId, sourceDeviceId: grant.target.id }
     const pieces = codec.pack(grant, message, p, 'request')
-    const response = await client.rpc('link.company', { ...message, pieces }, context.signal, { timeoutMs: 20_000 })
+    const writing = lane === 'command' && p.op === 'reply'
+    const response = await client.rpc('link.company', { ...message, pieces }, context.signal, { timeoutMs: writing ? WRITE_WAIT + 5000 : 20_000 })
     validate(p, context)
-    return codec.open(grant, message, response?.pieces, 'reply')
+    let receipt = message
+    if (writing && response?.replyExpires !== undefined) {
+      const expires = response.replyExpires
+      check(Number.isSafeInteger(expires) && expires > Date.now() && expires <= Date.now() + 30_000)
+      receipt = { ...message, expires }
+    }
+    return codec.open(grant, receipt, response?.pieces, 'reply')
   }
 
   /** The sender cannot choose a resource, recipient or plugin method for a reply. */
@@ -178,7 +189,7 @@ export function createCompanyWechat({ session, identity, crypto, remote, control
     check(peer.agent === false && matches(UUID, id) && matches(IDENTIFIER, sourceDeviceId) &&
       Number.isSafeInteger(expires) && expires > Date.now() && expires <= Date.now() + 30_000 &&
       ['command', 'feedback'].includes(lane) && Array.isArray(message.pieces) && message.pieces.length <= 5)
-    const context = session(AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, expires - Date.now()))]))
+    let context = session(AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, expires - Date.now()))]))
     const resolve = async () => {
       const found = await directory(message, context, sourceDeviceId)
       const grant = pair(message, found, found.sources[0])
@@ -193,6 +204,13 @@ export function createCompanyWechat({ session, identity, crypto, remote, control
     for (const [token, until] of received) if (until <= Date.now()) received.delete(token)
     check(!received.has(id) && received.size < 2048)
     received.set(id, expires)
+    const writing = lane === 'command' && p.op === 'reply'
+    if (writing) {
+      const accepted = context
+      const longer = session(AbortSignal.any([signal, AbortSignal.timeout(WRITE_WAIT)]))
+      check(permitted(accepted) && accepted.scope === longer.scope)
+      context = longer
+    }
     const recheck = async () => {
       const live = await resolve()
       check(live.id === grant.id && live.source.id === grant.source.id && live.source.key === grant.source.key)
@@ -200,6 +218,10 @@ export function createCompanyWechat({ session, identity, crypto, remote, control
     if (lane === 'feedback') check(p.sourceDeviceId === grant.target.id)
     const result = lane === 'command' ? await atSource(p, context, recheck) : await atSite(p, context)
     validate(p, context)
+    if (writing && Date.now() + 2000 >= expires) {
+      const replyExpires = Date.now() + 20_000
+      return { replyExpires, pieces: codec.pack(grant, { ...message, expires: replyExpires }, result, 'reply') }
+    }
     return { pieces: codec.pack(grant, message, result, 'reply') }
   }
 
