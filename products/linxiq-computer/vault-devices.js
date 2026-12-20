@@ -1,18 +1,14 @@
 /**
- * The account's device list as the person confirmed it, kept in the vault (linxiq-remote docs/product-direction 七、16:
- * "设备清单由本人的设备签名"): each device by its ID and the identity key it connects with. The vault's encryption
- * is what signs it — the Server cannot write an item it cannot open — so a device the Server added by itself, or a
- * key it swapped in, is not on it. A computer where the vault is open lets only the devices on it connect
- * (usePeerPolicy in the Remote SDK); a new one waits until the person confirms it on the 保险箱 page of any computer
- * where the vault is open. Organization members and remote assistance have their own grant and are not asked.
- *
- *   item 'devices'  { version: 1, devices: { [deviceId]: { identityKey, name, platform, role, agent?, confirmedAt, by } } }
- *
- * When the vault is first opened with this (or the list is missing) it starts from the devices the account has then.
+ * Connection policy and vault key handoff are independent. Ordinary links from
+ * a personal computer use its existing account authorization plus the transport
+ * identity check. This does not enroll it in the vault or release a secret.
+ * Unclassified devices and key changes keep the explicit local review.
  */
 import { deviceCode } from './vault-crypto.js'
 
 const ITEM = 'devices'
+const personal = item => item.accountComputer === true && !item.agent && ['client', 'host'].includes(item.role) &&
+  !['none', 'on_demand'].includes(item.vaultPolicy)
 const PEER_POLICY = Symbol.for('linxiq.peerPolicy')
 const VAULT_EXPECTED = Symbol.for('linxiq.vaultExpected')
 
@@ -56,6 +52,8 @@ export class VaultDevices {
     for (const item of listed) {
       const known = doc.devices?.[item.deviceId]
       const shown = { id: item.deviceId, name: item.name, platform: item.platform, role: item.role, agent: Boolean(item.agent), code: deviceCode(item.identityKey), ...(item.lastSeenAt ? { lastSeenAt: item.lastSeenAt } : {}) }
+      // Account-only peers do not become explicitly trusted vault entries.
+      if (!known && personal(item)) continue
       if (known?.identityKey === item.identityKey) confirmed.push(shown)
       else pending.push({ ...shown, changed: Boolean(known) })
     }
@@ -76,8 +74,8 @@ export class VaultDevices {
   }
 
   /**
-   * Whether a device may connect here (the SDK's peer policy): when the vault is open here, only those on the list
-   * with the key they present. Without the vault open here, or the list not read yet and not readable, nobody is
+   * A new personal controller may connect with the exact key from the account.
+   * Without the vault open here, or the list not read yet and not readable, nobody is
    * refused for it (the account's own checks still apply).
    */
   async refusal({ deviceId, identityKey, organization, assist }) {
@@ -95,6 +93,14 @@ export class VaultDevices {
       if (!doc || this.vault() !== vault || this.source !== vault) return undefined
     }
     if (!this.allowed || this.allowed.get(deviceId) === identityKey) return undefined
+    // The server authorizes the particular endpoint for this host. Unknown
+    // endpoints and changed keys must never inherit access from another device.
+    if (!this.allowed.has(deviceId)) {
+      const listed = await this.directory(vault).catch(() => [])
+      const peer = Array.isArray(listed) && listed.find(d => d.deviceId === deviceId)
+      if (peer && peer.role === 'client' && personal(peer) && peer.identityKey === identityKey &&
+          this.vault() === vault && vault.isOpen() && !this.allowed?.has(deviceId)) return undefined
+    }
     this.log(`vault: a device not on the confirmed list asked to connect (${deviceId.slice(0, 8)})`)
     void this.review().catch(() => {})
     return { code: 'PEER_NOT_CONFIRMED', message: '这台设备还没在你开着保险箱的电脑上确认。到那台电脑灵栖设备窗口的「保险箱」页，核对数字后确认它。' }

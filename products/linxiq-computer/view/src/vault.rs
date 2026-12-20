@@ -217,7 +217,7 @@ impl Vault {
                     if !pending.is_empty() {
                         panel::section(ui, "待确认的设备");
                         panel::card(ui, true, |ui| {
-                            ui.label(RichText::new("开着保险箱的电脑只让你确认过的设备连进来，这样服务器自己加的设备连不进来。核对数字：在那台设备的「保险箱」页能看到它的核对码（Agent 和网页这类设备看不到的话，确认是你刚加的就行）。不认识就去「设备与客户端」移除。").size(12.0));
+                            ui.label(RichText::new("本人登录的自有电脑可以直接互连。以下设备需要另行确认，可能是身份发生变化或接入方式不同。请先核对设备和数字，不认识的设备请在「设备与客户端」移除。").size(12.0));
                             for device in pending {
                                 let id = device["id"].as_str().unwrap_or("").to_string();
                                 line(ui, 34.0, |ui| {
@@ -337,7 +337,7 @@ impl Vault {
                     if state["devices"]["confirmed"].is_u64() {
                         panel::section(ui, "设备清单");
                         panel::card(ui, false, |ui| {
-                            line(ui, 32.0, |ui| { ui.label(RichText::new(format!("你确认过的设备 {} 台：只有它们能连开着保险箱的电脑。清单放在保险箱里，服务器改不了。", state["devices"]["confirmed"].as_u64().unwrap_or(0))).weak().size(12.0)); });
+                            line(ui, 32.0, |ui| { ui.label(RichText::new(format!("已单独确认 {} 台设备。本人登录的自有电脑无需在此重复确认。互连不会自动授予密码或密钥的使用权限。", state["devices"]["confirmed"].as_u64().unwrap_or(0))).weak().size(12.0)); });
                         });
                     }
                     let uses = state["uses"].as_array().cloned().unwrap_or_default();
