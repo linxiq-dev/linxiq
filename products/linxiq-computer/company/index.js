@@ -217,7 +217,7 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
         settled({ company }, error) {
           if (!error) return
           log(`先前存下的一件事没办成：${error.message}`)
-          notes?.put({ id: `outbox/${company}`, from: 'AI 公司', text: `公司不在线时存下的一件事，没办成：${error.message}`.slice(0, 400), buttons: ['打开看看'], heard: ({ button }) => button && void show(`/c/${company}/tasks`) })
+          notes?.put({ id: `outbox/${company}`, from: 'AI 公司', text: `公司不在线时存下的一件事，没办成：${error.message}`.slice(0, 400), buttons: ['打开看看'], heard: () => {} })
         } })
     }
     return box
@@ -244,14 +244,9 @@ export function createCompanies({ home, account, name, request, host, hostKnows,
     if (look.payload?.action === 'card.answer' && /^signer:[\w-]+@\d+$/.test(look.payload.subject)) {
       return signing().sign({ ...look, company }, (await where.request(company, { action: 'company.get' })).signers ?? [])
     }
-    const server = account()?.server
-    if (!server) throw companyError('SIGNED_OUT', '灵栖还没登录，无法打开公司网页')
-    const entry = new URL('/app/company', server)
-    entry.hash = `/c/${encodeURIComponent(company)}/inbox`
-    openUrl(entry.href)
-    throw companyError('USE_WEB_APPROVAL', '已打开公司网页版。请在网页上重新核对操作并发起邮件批准。')
+    throw companyError('USE_WEB_APPROVAL', '旧版 AI 公司网页已移除。请使用公司插件的网页重新核对操作并发起邮件批准。')
   }
-  const companyNotes = notes && createCompanyNotes({ notes, request: where.request, sign, busy: () => window?.isOpen() === true, open: (company, to) => void show(`/c/${company}${to}`).catch(error => log(`窗口没打开：${error.message}`)), log })
+  const companyNotes = notes && createCompanyNotes({ notes, request: where.request, sign, busy: () => false, open: () => {}, log })
 
   async function places() {
     const all = await where.list({ fresh: true })

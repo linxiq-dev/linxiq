@@ -4,6 +4,7 @@
  */
 const ownerHints = Object.freeze({
   PLUGIN_SIGN_IN: '请先登录灵栖，再打开插件设置。',
+  PERMISSION_CENTER_REQUIRED: '请到 Remote 的权限中心 → 插件授权，启用插件或开放具体账号与资源。',
   PLUGIN_PAUSED: '插件当前不可用。请恢复灵栖接入、网络连接或结束本人接管，然后重试。',
   PLUGIN_SCOPE_CHANGED: '账号或插件设置已变更，请刷新后重试。',
   PLUGIN_ENABLE_FIRST: '请先启用插件，再检测账号和会话。',

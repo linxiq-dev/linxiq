@@ -866,12 +866,6 @@ fn refill(menu: &Submenu, listed: &mut Vec<(String, Value)>, items: &mut Vec<Men
     *listed = now;
 }
 
-/// The menu's way to the AI companies, where linxiq here shows them: opening the first one, or those there are.
-fn company_entry(status: &Option<Value>) -> Option<&'static str> {
-    let count = status.as_ref()?.get("companies")?;
-    Some(if count.as_u64() == Some(0) { "开一家 AI 公司…" } else { "AI 公司…" })
-}
-
 fn runtime_command(p: &Paths) -> Command {
     let mut command = Command::new(&p.node);
     command.arg(&p.program).env("LINXIQ_HOME", &p.home);
@@ -1072,8 +1066,6 @@ fn main() {
     let return_item = MenuItem::new("交还给 AI", true, None);
     let pause_item = CheckMenuItem::new("暂停接入", false, false, None);
     let devices_item = MenuItem::new("打开设备窗口", true, None);
-    // The AI companies' window (company/window.js); with none yet it begins with opening one.
-    let company_item = MenuItem::new("AI 公司…", true, None);
     let recent_item = MenuItem::new("", true, None);
     let settings_item = MenuItem::new("设置…", true, None);
     let permissions_item = MenuItem::new("权限（网页）…", true, None);
@@ -1221,8 +1213,6 @@ fn main() {
                 thread::spawn(move || ask(&home, "assistEnd", json!({})));
             } else if id == *permissions_item.id() {
                 thread::spawn(move || ask(&home, "desktopWindow", json!({ "tab": "permissions" })));
-            } else if id == *company_item.id() {
-                thread::spawn(move || ask(&home, "companyWindow", json!({})));
             } else if id == *notes_item.id() {
                 thread::spawn(move || ask(&home, "canvas", json!({ "close": true })));
             } else if id == *draw_item.id() {
@@ -1349,8 +1339,6 @@ fn main() {
         let listed = |key: &str, one: fn(&Value) -> Option<(String, Value)>| canvas.as_ref().and_then(|c| c[key].as_array()).into_iter().flatten().filter_map(one).collect::<Vec<_>>();
         refill(&gone_menu, &mut gone, &mut gone_items, listed("recent", |one| Some((one["name"].as_str()?.to_owned(), json!({ "restore": { "owner": one["owner"], "id": one["id"] } })))));
         refill(&tools_menu, &mut tools, &mut tool_items, listed("gadgets", |one| Some((one.as_str()?.to_owned(), json!({ "gadget": one })))));
-        let companies = company_entry(&status).filter(|_| !login_needed);
-        if let Some(label) = companies { if company_item.text() != label { company_item.set_text(label); } }
         let needs = problems(&status);
         let need = |id: &str| needs.iter().find(|(key, _)| key == id).map(|(_, label)| label.clone());
         let (screen_fix, input_fix, driver_fix, restart_fix) = (need("screen-recording"), need("accessibility"), need("desktop-driver"), need("restart-needed"));
@@ -1359,7 +1347,7 @@ fn main() {
             let running = label.starts_with("正在");
             if driver_item.is_enabled() == running { driver_item.set_enabled(!running); }
         }
-        let structure = (show_activity, recent.is_some(), login_needed, web_access, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some(), notes > 0, companies.is_some(), gone.is_empty(), tools.is_empty(), canvas.is_some()));
+        let structure = (show_activity, recent.is_some(), login_needed, web_access, manage, diagnostics, pending_help, local_holds, desktop_active, assist_available, assisting, (screen_fix.is_some(), input_fix.is_some(), driver_fix.is_some(), restart_fix.is_some(), notes > 0, gone.is_empty(), tools.is_empty(), canvas.is_some()));
         if menu_structure != Some(structure) {
             while menu.remove_at(0).is_some() {}
             let _ = menu.append(&title);
@@ -1372,7 +1360,6 @@ fn main() {
             if driver_fix.is_some() { let _ = menu.append(&driver_item); }
             if restart_fix.is_some() { let _ = menu.append(&restart_item); }
             let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &devices_item]);
-            if companies.is_some() { let _ = menu.append(&company_item); }
             if canvas.is_some() { let _ = menu.append(&draw_item); }
             if notes > 0 { let _ = menu.append(&notes_item); }
             if !gone.is_empty() { let _ = menu.append(&gone_menu); }
@@ -1406,15 +1393,6 @@ fn main() {
             if quit.is_enabled() != (exit != ExitState::Waiting) { quit.set_enabled(exit != ExitState::Waiting); }
         }
     });
-}
-
-#[test]
-fn the_companies_are_in_the_menu_where_linxiq_shows_them() {
-    assert_eq!(company_entry(&Some(json!({ "companies": 0 }))), Some("开一家 AI 公司…"));
-    assert_eq!(company_entry(&Some(json!({ "companies": 2 }))), Some("AI 公司…"));
-    assert_eq!(company_entry(&Some(json!({ "companies": null }))), Some("AI 公司…"), "not known yet");
-    assert_eq!(company_entry(&Some(json!({}))), None);
-    assert_eq!(company_entry(&None), None);
 }
 
 #[test]

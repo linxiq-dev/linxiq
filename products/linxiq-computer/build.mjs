@@ -139,7 +139,6 @@ await build({
   bundle: true, format: 'esm', platform: 'node', target: 'node22', legalComments: 'eof', logLevel: 'warning',
   banner: { js: `// linxiq company (linxiq). Built file; source: products/linxiq-computer/company/program.mjs.` },
 })
-cpSync(join(root, 'core/sdk/company/ui/index.html'), join(beside, 'company/index.html'))
 const codexAcp = dirname(dirname(fileURLToPath(import.meta.resolve('@agentclientprotocol/codex-acp'))))
 rmSync(join(beside, 'adapters'), { recursive: true, force: true })
 mkdirSync(join(beside, 'adapters'), { recursive: true })

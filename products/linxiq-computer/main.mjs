@@ -2398,7 +2398,6 @@ async function start() {
   })
   // `linxiq company`: what moves a company or deletes a copy of it, the person allows on the account's page first.
   control.company = params => companies.command(params, { confirmStep, audit: entry => control.audit(entry) })
-  if (pages.available()) control.companies = { show: () => companies.show(), count: () => companies.count() }
   // Self-update from the Remote server's hosting (Windows): installed only while nobody operates this computer —
   // no controller calling, no Agent on the desktop, nobody watching or holding its screen, no remote desktop
   // window of another computer open here.
