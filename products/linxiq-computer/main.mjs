@@ -2202,7 +2202,9 @@ async function start() {
   control.plugins = request => plugins.owner(request)
   const syncPluginAccess = createPluginAccessSync({ connection: () => runtime?.hostStatus().online && !stopping ? runtime : undefined,
     call: (method, path, body, host) => serviceSharing.change(path, method, body, () => runtime === host && !!host.hostStatus().online),
-    lookupWechat: keyword => plugins.owner({ action: 'resources', params: { id: 'wechat', lookupKeyword: keyword } }),
+    lookupDirectory: id => plugins.owner({ action: 'resources', params: { id, directory: true } }),
+    listPeers: () => plugins.owner({ action: 'peers' }),
+    listPrograms: () => control.handle('agentRuntime', { action: 'agents' }, AbortSignal.timeout(8000)),
     status: () => plugins.owner({ action: 'status' }), apply: plugins.applyAccess, log: line => console.warn(line) })
   setInterval(() => void syncPluginAccess(), 15_000).unref()
   const pluginsPage = createPluginsPage({

@@ -6,38 +6,55 @@ const array = value => Array.isArray(value) ? value : []
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const ACCOUNT = /^wechat-account:[\w.@-]{1,160}$/
 const CHAT = /^wechat-chat:[\w.@-]{1,160}$/
-const cleanName = value => typeof value === 'string' ? value.replace(/\p{C}/gu, ' ').trim().slice(0, 80).replace(/[\uD800-\uDBFF]$/, '') : ''
-const fold = text => text.normalize('NFKC').toLowerCase()
-const searchTerm = value => typeof value === 'string' && value.length <= 64 && !/\p{C}/u.test(value) ? fold(value.trim()) : ''
+const cleanName = value => typeof value === 'string' ? value.replace(/[\p{C}\p{Zl}\p{Zp}]/gu, ' ').trim().slice(0, 80).replace(/[\uD800-\uDBFF]$/, '') : ''
 
-/** Compact labels for a single explicit owner lookup. Never merge these into policy snapshots. */
-function matchingWechatRows(rows, term) {
+// Only a dedicated, explicit directory request can select this path. The owner
+// receives IDs and display labels, never previews, settings or plugin-specific fields.
+function directoryItems(pluginId, result) {
   const items = [], seen = new Set()
-  for (const row of rows) {
+  for (const row of array(result?.items)) {
     const accountId = row?.accountId, resourceId = row?.resourceId
-    if (typeof accountId !== 'string' || typeof resourceId !== 'string' || !ACCOUNT.test(accountId) || !CHAT.test(resourceId)) continue
-    const chatName = cleanName(row.chatName), accountName = cleanName(row.accountName)
-    // Matching an account name or the common wechat-chat: prefix must not dump all its contacts.
-    const label = fold(chatName), identifier = fold(resourceId)
-    const exact = label === term || identifier === term || identifier.slice('wechat-chat:'.length) === term
-    if (!exact && !label.includes(term)) continue
-    const key = JSON.stringify([accountId, resourceId])
-    if (seen.has(key)) continue
-    seen.add(key)
-    items.push({ accountId, resourceId, accountName, chatName, exact })
+    if (!ID(accountId) || !ID(resourceId) || accountId === '*' || resourceId === '*') continue
+    if (pluginId === 'wechat' && (!ACCOUNT.test(accountId) || !CHAT.test(resourceId))) continue
+    const mark = JSON.stringify([accountId, resourceId])
+    if (seen.has(mark)) continue
+    if (items.length === 512) return { items, truncated: true }
+    seen.add(mark)
+    items.push({ accountId, resourceId, accountName: cleanName(row.accountName), chatName: cleanName(row.chatName) })
   }
-  return items.sort((a, b) => Number(b.exact) - Number(a.exact)).slice(0, 12).map(({ exact, ...item }) => item)
+  return { items, ...(result?.truncated === true && { truncated: true }) }
 }
 
-/** Run inside the Windows user's plugin host, before any names cross the session link. */
-export function lookupWechatResources(result, keyword) {
-  const term = searchTerm(keyword)
-  const accounts = array(result?.accounts).filter(a => !['read_only', 'offline', 'signed_out', 'busy'].includes(a.status))
-  if (!term || !accounts.length) return { items: [], unavailable: true }
-  const rows = accounts.flatMap(a => array(a.resources).filter(r => !r.readOnly).map(r => ({
-    accountId: a.id, resourceId: r.id, accountName: a.label === a.id ? '' : a.label, chatName: r.label === r.id ? '' : r.label,
-  })))
-  return { items: matchingWechatRows(rows, term) }
+/** Project here in the interactive session so a Windows service sees no raw plugin reply. */
+export function lookupPluginDirectory(pluginId, result) {
+  const accounts = array(result?.accounts)
+  if ((!accounts.length && result?.diagnostics?.length) || (pluginId === 'wechat' && accounts.length && accounts.every(a => ['read_only', 'offline', 'signed_out', 'busy'].includes(a.status)))) return { items: [], unavailable: true }
+  const items = accounts.flatMap(a => {
+    if (pluginId === 'wechat' && ['read_only', 'offline', 'signed_out', 'busy'].includes(a.status)) return []
+    return array(a.resources).filter(r => pluginId !== 'wechat' || !r.readOnly).map(r => ({
+      accountId: a.id, resourceId: r.id, accountName: a.label === a.id ? '' : a.label, chatName: r.label === r.id ? '' : r.label,
+    }))
+  })
+  return directoryItems(pluginId, { items, truncated: result?.truncated })
+}
+
+function directoryRoutes(pluginId, rules) {
+  return array(rules).filter(rule => rule?.pluginId === pluginId && ID(rule.name) && (pluginId !== 'wechat' || rule.name === 'message.received') &&
+    [rule.id, rule.accountId, rule.chatId, rule.targetId].every(ID)).slice(0, 128)
+    .map(({ id, accountId, chatId: resourceId, targetId, includeText, name }) => ({ id, accountId, resourceId, targetId,
+      includeText: includeText === true, ...(pluginId !== 'wechat' && { event: name }) }))
+}
+
+async function directoryPrograms(listPrograms) {
+  const reply = { directory: true, items: [], programs: [] }
+  try {
+    const { agents, limit = 'edit' } = await listPrograms()
+    if (!Array.isArray(agents)) throw Error('Agent runtime unavailable')
+    const allowFolder = ['folder', 'edit', 'full'].includes(limit)
+    reply.programs = agents.filter(a => ID(a?.id) && /^[\w.:@+=-]{1,128}$/.test(a.id)).slice(0, 64)
+      .map(a => ({ id: a.id, name: cleanName(a.name), folder: allowFolder && a.folder === true }))
+  } catch { reply.unavailable = true }
+  return reply
 }
 
 /** The center needs policy identifiers, not a plugin's settings, data, accounts or events. */
@@ -54,7 +71,7 @@ export function projectPluginAccess(status) {
     targets, revision: typeof status?.accessRevision === 'string' ? status.accessRevision.slice(0, 256) : '' }
 }
 
-export function createPluginAccessSync({ connection, call, status, apply, lookupWechat, log = () => {} }) {
+export function createPluginAccessSync({ connection, call, status, apply, lookupDirectory, listPeers, listPrograms, log = () => {} }) {
   let active = false
   let pendingAck
   return async () => {
@@ -80,17 +97,27 @@ export function createPluginAccessSync({ connection, call, status, apply, lookup
       // Run one change at a time. The next one must match a freshly reported device policy.
       const job = array(jobs)[0]
       if (!job && lookup && lookup.epoch === epoch && typeof lookup.id === 'string' && UUID.test(lookup.id) && current()) {
-        const term = searchTerm(lookup.keyword)
-        if (!term) return
+        const pluginId = lookup.pluginId
+        if (!key(pluginId) || lookup.directory !== true) return
         const unchanged = async () => current() && JSON.stringify(before) === JSON.stringify(projectPluginAccess(await status())) && current()
         if (!await unchanged()) return
-        let result
-        if (before.plugins.some(plugin => plugin.id === 'wechat' && plugin.enabled && plugin.resources)) {
-          try { result = await lookupWechat?.(lookup.keyword.trim()) } catch { /* No diagnostic text or contacts in logs. */ }
+        const plugin = before.plugins.find(entry => entry.id === pluginId)
+        let answer
+        if (pluginId === 'company-run') {
+          answer = await directoryPrograms(listPrograms)
+        } else {
+          if (!plugin) return
+          const [resources, clients] = await Promise.allSettled([
+            plugin.resources && plugin.enabled ? lookupDirectory?.(pluginId) : { items: [] }, listPeers?.(),
+          ])
+          const result = resources.status === 'fulfilled' ? resources.value : undefined
+          const peers = array(clients.status === 'fulfilled' && clients.value?.items)
+            .filter(p => ID(p?.id)).slice(0, 256).map(p => ({ id: p.id, name: cleanName(p.name) }))
+          const routes = directoryRoutes(pluginId, local.rules)
+          answer = { directory: true, peers, routes, ...(!Array.isArray(result?.items) || result.unavailable
+            ? { items: [], unavailable: true } : directoryItems(pluginId, result)) }
         }
         if (!await unchanged()) return
-        const answer = !Array.isArray(result?.items) || result.unavailable
-          ? { items: [], unavailable: true } : { items: matchingWechatRows(result.items, term) }
         await call('POST', '/api/v1/services/plugin-access/lookup', { id: lookup.id, epoch, ...answer }, session)
         return
       }

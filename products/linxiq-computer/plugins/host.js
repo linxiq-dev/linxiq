@@ -27,7 +27,7 @@ import { bindingFor, bindingsOf, check, checkBindings, checkPluginPolicy, digest
   isPluginId as pluginId, resourceKey, ruleScope, withoutAccess } from './policy.js'
 import { applyHostChange, isHostChange, managedPage, ownPage, plainPage, sharedSections } from './settings-page.js'
 import { companyWechatEventAtSource } from '../company-resident-wechat-source.js'
-import { lookupWechatResources } from '../plugin-access-sync.js'
+import { lookupPluginDirectory } from '../plugin-access-sync.js'
 import { writeFileAtomic } from '../../../core/sdk/write-file-atomic.js'
 
 const denied = '未获授权、授权已过期或插件不可用'
@@ -132,16 +132,17 @@ function resourceArgs(tool, args, address) {
   return { ...rest, [field]: address.resourceId }
 }
 
-function discoveredResources(result) {
+function discoveredResources(result, directory = false) {
   check(Array.isArray(result?.accounts) && result.accounts.length <= 64, '插件返回的资源列表无效')
   const accountIds = new Set()
-  let count = 0
+  let count = 0, truncated = result.truncated === true
   const accounts = result.accounts.map(account => {
     check(id(account?.id) && !accountIds.has(account.id) && Array.isArray(account.resources), '插件返回的账号列表无效')
     accountIds.add(account.id)
     const readOnlyAccount = account.status === 'read_only' || account.status === 'window_read_only'
     const resourceIds = new Set()
-    const resources = account.resources.map(resource => {
+    if (directory && (count + account.resources.length > 512 || account.truncated === true)) truncated = true
+    const resources = (directory ? account.resources.slice(0, 512 - count) : account.resources).map(resource => {
       check(++count <= 512 && id(resource?.id) && !resourceIds.has(resource.id), '插件返回的资源列表无效')
       resourceIds.add(resource.id)
       return { id: resource.id, label: displayText(resource.label, 160) || resource.id, kind: displayText(resource.kind, 48),
@@ -154,7 +155,7 @@ function discoveredResources(result) {
   const hint = code => { if (!diagnostics.includes(pluginOwnerHint(code))) diagnostics.push(pluginOwnerHint(code)) }
   if (accounts.some(account => account.resources.some(resource => resource.readOnly))) hint('APP_WINDOW_READ_ONLY')
   if (!diagnostics.length && !accounts.some(account => account.resources.length)) hint(accounts.length ? 'APP_NO_VERIFIABLE_RESOURCE' : 'PLUGIN_RESOURCE_UNAVAILABLE')
-  return { accounts, ...(diagnostics.length && { diagnostics }) }
+  return { accounts, ...(directory && truncated && { truncated: true }), ...(diagnostics.length && { diagnostics }) }
 }
 
 // Only locally provisioned files may name executables, command lines or network endpoints.
@@ -1066,7 +1067,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   function canRollback(key) {
     try { return store?.canRollback?.(key) === true } catch { return false }
   }
-  async function discover(key, wake = false) {
+  async function discover(key, wake = false, directory = false) {
     const item = instances.get(key)
     if (unavailable.has(key)) throw pluginOwnerError(unavailable.get(key))
     check(hasResources(item?.manifest), '此插件没有可选择的内容')
@@ -1079,7 +1080,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (wake) check(hidden.has(key), '请先检测目标应用的窗口状态，再唤醒。')
     const began = revision
     let result
-    try { result = discoveredResources(await item.runner.resources(wake ? { wake:true } : {})) }
+    try { result = discoveredResources(await item.runner.resources(wake ? { wake:true } : {}), directory) }
     catch (cause) { result = { accounts: [], diagnostics: [pluginOwnerHint(cause?.code) ?? pluginOwnerHint('PLUGIN_RESOURCE_UNAVAILABLE')] } }
     if (!available() || began !== revision || instances.get(key) !== item) throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
     const isHidden = result.diagnostics?.includes(pluginOwnerHint('APP_HIDDEN')) === true
@@ -1258,8 +1259,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   async function admin(action, params = {}) {
     check(!stopped && obj(params))
     if (action === 'status') return status()
-    if (action === 'resources' && params.id === 'wechat' && params.lookupKeyword !== undefined) {
-      return lookupWechatResources(await discover('wechat'), params.lookupKeyword)
+    if (action === 'resources' && params.directory === true) {
+      return lookupPluginDirectory(params.id, await discover(params.id, false, true))
     }
     if (action === 'resources') return discover(params.id, params.wake === true)
     if (action === 'logs') {
