@@ -152,9 +152,13 @@ export function createCompanyWechat({ session, identity, crypto, remote, control
       validate(p, context)
       const all = [...here.map(b => ({ ...b, sourceName: found?.site?.name || '本机' })), ...candidates.flatMap(v => v.status === 'fulfilled' ? v.value : [])]
       const bindings = all.filter(b => all.filter(x => x.approvedBindingId === b.approvedBindingId).length === 1).slice(0, 96)
-      const reason = bindings.length < all.length ? '有重复或过多的来源授权，请在插件授权中核对。' :
+      const unconfirmed = sources.filter((_, i) => candidates[i].status === 'rejected' &&
+        (candidates[i].reason?.code === 'PEER_NOT_CONFIRMED' || /PEER_NOT_CONFIRMED|还没在你开着保险箱/.test(candidates[i].reason?.message)))
+      const reason = unconfirmed.length ? '「' + unconfirmed.map(peer => peer.name).join('、') +
+        '」尚未信任「' + found.site.name + '」。请在来源电脑打开灵栖的「设置 → 保险箱」，比对两台电脑的核对码。一致并确认信任后，再刷新会话列表。' :
+        bindings.length < all.length ? '有重复或过多的来源授权，请在插件授权中核对。' :
         !found || candidates.some(v => v.status === 'rejected') ? '部分设备未能核对，请检查两端版本、登录状态和网络。' :
-        !bindings.length ? '暂无已批准会话。请在微信所在电脑登录、启用插件，并为本公司批准精确的账号和会话。' : undefined
+        !bindings.length ? '当前没有可接入的会话。请在权限中心确认会话已分配给这家公司，并检查微信所在电脑是否在线。' : undefined
       return { bindings, ...(reason && { reason }) }
     }
     const remoteSources = sources.filter(peer => peer.rules.includes(approvedBindingId))

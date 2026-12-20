@@ -2208,10 +2208,26 @@ async function start() {
   const syncPluginAccess = createPluginAccessSync({ connection: () => runtime?.hostStatus().online && !stopping ? runtime : undefined,
     call: (method, path, body, host) => serviceSharing.change(path, method, body, () => runtime === host && !!host.hostStatus().online),
     lookupDirectory: id => plugins.owner({ action: 'resources', params: { id, directory: true } }),
-    listPeers: () => plugins.owner({ action: 'peers' }),
     listPrograms: async () => ({ ...await companyAgent({ action: 'agents' }, AbortSignal.timeout(8000)), root: await companyFolders.root() }),
     status: () => plugins.owner({ action: 'status' }), apply: plugins.applyAccess, log: line => console.warn(line) })
+  // The authenticated host waits for a signal, which carries no account data.
+  // A periodic report remains the fallback for reconnects and older servers.
+  const watchPluginAccess = async () => {
+    let next = 5000
+    try {
+      const host = runtime
+      if (!stopping && host?.hostStatus().online) {
+        const current = () => !stopping && runtime === host && !!host.hostStatus().online
+        const { ready } = await serviceSharing.change('/api/v1/services/plugin-access/wait', 'GET', undefined, current)
+        if (ready && current()) await syncPluginAccess()
+        next = ready ? 450 : 100
+      }
+    } catch { next = 15_000 } finally {
+      if (!stopping) setTimeout(watchPluginAccess, next).unref()
+    }
+  }
   setInterval(() => void syncPluginAccess(), 15_000).unref()
+  setTimeout(() => { void syncPluginAccess(); void watchPluginAccess() }, 1200).unref()
   const pluginsPage = createPluginsPage({
     invoke: (action, params) => plugins.owner({ action, params }),
     scope: () => {

@@ -25,6 +25,23 @@ const isFetched = targetId => isPeer(targetId) || isCompany(targetId)
 const isDrop = targetId => targetId === 'drop'
 const validTarget = value => isDrop(value) || (id(value) && (!isPeer(value) || id(value.slice(5))) && (!value.startsWith('company:') || isCompany(value)))
 const validTime = value => Number.isSafeInteger(value) && value >= 0
+// A conversation is scoped to its plugin, event, account and exact resource.
+// Group senders share a conversation; notifications to unrelated sinks do not.
+export function agentRecipient(rule, targets = []) {
+  return typeof rule?.targetId === 'string' && (isPeer(rule.targetId) || isCompany(rule.targetId) ||
+    targets.some(t => t.id === rule.targetId && ['codex', 'workspace-agent', 'dsh'].includes(t.type)))
+}
+export const exactAgentSource = (rule, targets) => agentRecipient(rule, targets) && id(rule.accountId) && id(rule.chatId) &&
+  rule.accountId !== '*' && rule.chatId !== '*'
+export const sourceKey = item => JSON.stringify([item.pluginId, item.name, item.accountId, item.chatId])
+
+// Reserve the exact conversation before testing content, sender or fallback filters.
+// Non-Agent sinks retain their original subscription semantics.
+function assigned(access, event, ruleKey) {
+  if (!access.agents?.has(ruleKey)) return true
+  const reserved = access.chats.get(sourceKey(event))
+  return reserved === undefined || reserved === ruleKey
+}
 const boundedInt = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max
 
 function normalizeEvent(value) {
@@ -112,6 +129,7 @@ function recordOutcome(state, item, outcome, now) {
 /** A private, single-process queue. Peer identities must come from the authenticated transport. */
 export function createEventRouter({
   directory, rules, deliver, enabled = () => true, isTargetAuthorized = () => true,
+  reservedWechat, agentTargets = [],
   maxPending = 128, maxReceipts = 8192, maxEventAgeMs = HOUR, futureSkewMs = 60_000,
   peerLeaseMs = 30_000, deliveryTimeoutMs = 30_000, retryBaseMs = 1_000, maxAttempts = 5,
   maxConcurrentDeliveries = 4, recheckMs = 1_000,
@@ -172,18 +190,29 @@ export function createEventRouter({
       if (enabled() !== true) return { enabled: false, allowed }
       const configured = typeof rules === 'function' ? rules() : rules
       if (!Array.isArray(configured)) return { enabled: false, allowed }
-      const counts = new Map()
+      const counts = new Map(), chats = new Map(), agents = new Set()
       for (const value of configured) {
         if (id(value?.id)) counts.set(value.id, (counts.get(value.id) ?? 0) + 1)
       }
+      // The resident channel never enters the general queue. Its reservation
+      // still masks wildcard rules and deliveries already waiting in the queue.
+      if (reservedWechat) for (const rule of reservedWechat()) chats.set(sourceKey(rule), null)
       for (const value of configured) {
         const rule = normalizeRule(value)
+        if (reservedWechat && exactAgentSource(rule, agentTargets)) {
+          const key = sourceKey(rule)
+          chats.set(key, chats.has(key) ? null : hash(rule))
+        }
         if (!rule || counts.get(rule.id) !== 1 || (!isFetched(rule.targetId) && !isDrop(rule.targetId) && typeof deliver !== 'function')) continue
         try {
-          if (isTargetAuthorized(rule.targetId, rule) === true) allowed.set(hash(rule), rule)
+          if (isTargetAuthorized(rule.targetId, rule) === true) {
+            const ruleKey = hash(rule)
+            allowed.set(ruleKey, rule)
+            if (reservedWechat && agentRecipient(rule, agentTargets)) agents.add(ruleKey)
+          }
         } catch { /* Skip any target whose authorization cannot be checked. */ }
       }
-      return { enabled: true, allowed }
+      return { enabled: true, allowed, chats, agents }
     } catch {
       return { enabled: false, allowed: new Map() }
     }
@@ -193,7 +222,7 @@ export function createEventRouter({
     for (const wake of waiters) wake()
   }
 
-  function purge(candidate, allowed, now) {
+  function purge(candidate, access, now) {
     let changed = false
     candidate.receipts = candidate.receipts.filter(receipt => {
       if (receipt.expiresAt > now) return true
@@ -201,8 +230,8 @@ export function createEventRouter({
       return false
     })
     candidate.pending = candidate.pending.filter(item => {
-      const rule = allowed.get(item.ruleKey)
-      const authorized = rule?.targetId === item.targetId && matchesScope(rule, item.event)
+      const rule = access.allowed.get(item.ruleKey)
+      const authorized = rule?.targetId === item.targetId && assigned(access, item.event, item.ruleKey) && matchesScope(rule, item.event)
       const alive = active.has(item.deliveryId)
       if (authorized && item.expiresAt > now && (item.phase === 'queued' || alive)) return true
       if (alive) active.get(item.deliveryId).controller.abort()
@@ -220,7 +249,7 @@ export function createEventRouter({
       const candidate = structuredClone(state)
       const now = Date.now()
       const access = shutdown ? undefined : policy()
-      let changed = shutdown ? false : purge(candidate, access.allowed, now)
+      let changed = shutdown ? false : purge(candidate, access, now)
       const markChanged = () => { changed = true }
       const result = work(candidate, access, now, markChanged)
       if (changed) {
@@ -280,8 +309,8 @@ export function createEventRouter({
     const attempt = Promise.resolve().then(async () => {
       if (closed || controller.signal.aborted) return 'unknown'
       if (item.expiresAt <= Date.now()) return 'expired'
-      const rule = policy().allowed.get(item.ruleKey)
-      if (!rule || rule.targetId !== item.targetId || !matchesScope(rule, item.event)) return 'revoked'
+      const access = policy(), rule = access.allowed.get(item.ruleKey)
+      if (!rule || rule.targetId !== item.targetId || !assigned(access, item.event, item.ruleKey) || !matchesScope(rule, item.event)) return 'revoked'
       try {
         await deliver(item.targetId, project(item.event, rule.includeText), item.deliveryId, { signal: controller.signal })
         return 'delivered'
@@ -359,7 +388,7 @@ export function createEventRouter({
         if (timestamp > now + futureSkewMs || expiresAt <= now) return { accepted: false, reason: 'expired' }
         const key = hash([event.pluginId, event.accountId, event.chatId, event.name, event.eventId])
         if (candidate.receipts.some(receipt => receipt.key === key)) return { accepted: true, reason: 'duplicate', queued: 0 }
-        const matched = Array.from(access.allowed).filter(([, rule]) => matches(rule, event, fromPeer))
+        const matched = Array.from(access.allowed).filter(([ruleKey, rule]) => assigned(access, event, ruleKey) && matches(rule, event, fromPeer))
         const direct = matched.filter(([, rule]) => rule.fallback !== true)
         const effective = direct.length ? direct : matched
         const routes = effective.filter(([, rule]) => !isDrop(rule.targetId))

@@ -1,3 +1,5 @@
+import { exactAgentSource } from './plugins/event-router.js'
+
 const KEY = /^[a-z][a-z0-9-]{0,63}$/
 const ID = value => typeof value === 'string' && /^[^\s\p{C}]{1,256}$/u.test(value)
 const key = value => typeof value === 'string' && KEY.test(value)
@@ -51,11 +53,12 @@ export function lookupPluginDirectory(pluginId, result) {
   return directoryItems(pluginId, { items, truncated: result?.truncated })
 }
 
-function directoryRoutes(pluginId, rules) {
+function directoryRoutes(pluginId, rules, states) {
   return array(rules).filter(rule => rule?.pluginId === pluginId && ID(rule.name) && (pluginId !== 'wechat' || rule.name === 'message.received') &&
     [rule.id, rule.accountId, rule.chatId, rule.targetId].every(ID)).slice(0, 128)
     .map(({ id, accountId, chatId: resourceId, targetId, includeText, name }) => ({ id, accountId, resourceId, targetId,
-      includeText: includeText === true, ...(pluginId !== 'wechat' && { event: name }) }))
+      includeText: includeText === true, ...(pluginId !== 'wechat' && { event: name }),
+      ...(['active', 'pending', 'conflict'].includes(states?.[id]) && { state: states[id] }) }))
 }
 
 async function directoryPrograms(listPrograms) {
@@ -73,7 +76,9 @@ async function directoryPrograms(listPrograms) {
 
 /** The center needs policy identifiers, not a plugin's settings, data, accounts or events. */
 export function projectPluginAccess(status) {
-  const plugins = array(status?.plugins).filter(item => key(item?.id)).map(item => ({ id: item.id, title: String(item.title ?? item.id).slice(0, 160), ...(typeof item.accessRevision === 'string' && { accessRevision: item.accessRevision.slice(0, 256) }), enabled: item.enabled === true, managed: item.managed === true, resources: item.resources === true, events: array(item.events).filter(ID).sort().slice(0, 64) }))
+  const plugins = array(status?.plugins).filter(item => key(item?.id)).map(item => ({ id: item.id, title: String(item.title ?? item.id).slice(0, 160),
+    singleChat: true,
+    ...(typeof item.accessRevision === 'string' && { accessRevision: item.accessRevision.slice(0, 256) }), enabled: item.enabled === true, managed: item.managed === true, resources: item.resources === true, events: array(item.events).filter(ID).sort().slice(0, 64) }))
   const writers = array(status?.writers).filter(item => key(item?.pluginId) && ID(item?.peerId)).map(({ pluginId, peerId }) => ({ pluginId, peerId }))
   const routes = array(status?.rules).filter(item => key(item?.pluginId) && ID(item?.id)).map(({ pluginId, id }) => ({ pluginId, id }))
   const bindings = Object.entries(status?.bindings ?? {}).filter(([id]) => key(id)).flatMap(([pluginId, items]) => array(items)
@@ -92,7 +97,7 @@ function relevant(snapshot, pluginId) {
   return JSON.stringify([plugin, snapshot.bindings.filter(same), snapshot.writers.filter(same), snapshot.routes.filter(same), snapshot.targets])
 }
 
-export function createPluginAccessSync({ connection, call, status, apply, lookupDirectory, listPeers, listPrograms, log = () => {} }) {
+export function createPluginAccessSync({ connection, call, status, apply, lookupDirectory, listPrograms, log = () => {} }) {
   let active = false
   let pendingAck
   return async () => {
@@ -128,14 +133,13 @@ export function createPluginAccessSync({ connection, call, status, apply, lookup
           answer = await directoryPrograms(listPrograms)
         } else {
           if (!plugin) return
-          const [resources, clients] = await Promise.allSettled([
-            plugin.resources && plugin.enabled ? lookupDirectory?.(pluginId) : { items: [] }, listPeers?.(),
-          ])
-          const result = resources.status === 'fulfilled' ? resources.value : undefined
-          const peers = array(clients.status === 'fulfilled' && clients.value?.items)
-            .filter(p => ID(p?.id)).slice(0, 256).map(p => ({ id: p.id, name: cleanName(p.name) }))
-          const routes = directoryRoutes(pluginId, local.rules)
-          answer = { directory: true, peers, routes, ...(!Array.isArray(result?.items) || result.unavailable
+          // Receiver names come from the account directory directly. Don't
+          // wait for another WAN round trip from the source PC to enumerate chats.
+          const start = performance.now()
+          const result = plugin.resources && plugin.enabled ? await lookupDirectory?.(pluginId).catch(() => undefined) : { items: [] }
+          log('plugin-access: directory ready in ' + Math.round(performance.now() - start) + ' ms')
+          const routes = directoryRoutes(pluginId, local.rules, local.wechatRouteStates)
+          answer = { directory: true, routes, ...(!Array.isArray(result?.items) || result.unavailable
             ? { items: [], unavailable: true } : directoryItems(pluginId, result)) }
         }
         if (!await unchanged()) return
@@ -153,8 +157,11 @@ export function createPluginAccessSync({ connection, call, status, apply, lookup
             // Verify the stored destination and exact chat before telling a person it worked.
             const op = job.operation
             const id = op.targetId.startsWith('company:') ? 'resident-wx-' + op.rule : op.rule
-            applied = array((await status())?.rules).some(r => r.id === id && r.pluginId === op.pluginId &&
-              r.name === op.event && r.targetId === op.targetId && r.chatId === op.resourceId && r.accountId === op.accountId && r.includeText === op.includeText)
+            const saved = await status(), rules = array(saved?.rules)
+            const same = rules.filter(r => r.pluginId === op.pluginId && r.name === op.event && r.chatId === op.resourceId && r.accountId === op.accountId)
+            const single = exactAgentSource({ ...op, chatId: op.resourceId }, saved.targets)
+            applied = (!single || same.filter(r => exactAgentSource(r, saved.targets)).length === 1) && same.some(r => r.id === id && r.targetId === op.targetId && r.includeText === op.includeText) &&
+              !rules.some(r => op.replace?.includes(r.id))
             if (!applied) reason = 'NOT_SAVED'
           }
         } catch (error) { reason = reasonFor(error) }

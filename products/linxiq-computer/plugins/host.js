@@ -19,7 +19,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { createPluginStore, createPluginRunner, shortFolder } from './runner.js'
 import { createDestinations } from './destinations.js'
-import { isCompany } from './event-router.js'
+import { exactAgentSource, isCompany, sourceKey } from './event-router.js'
 import { pluginOwnerError, pluginOwnerHint, pluginResourceDiagnostics } from './hints.js'
 import { createPluginLog } from './log.js'
 import { createWrites, writeName } from './writes.js'
@@ -233,9 +233,41 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   const residentRoute = rule => rule?.id.startsWith('resident-wx-') && rule.pluginId === 'wechat' && rule.name === 'message.received' &&
     isCompany(rule.targetId) && rule.includeText === true && /^wechat-account:[\w.@-]{1,160}$/.test(rule.accountId) && /^wechat-chat:[\w.@-]{1,160}$/.test(rule.chatId)
-  const currentWechat = binding => available() && policy.enabled.includes('wechat') && policy.rules.some(rule =>
-    residentRoute(rule) && rule.id === binding.approvedBindingId && rule.targetId === `company:${binding.companyId}` &&
-    rule.accountId === binding.accountId && rule.chatId === binding.chatId && receives(policy, instances.get('wechat'), rule))
+  const sameSource = (rule, other, targets = policy.targets) => exactAgentSource(rule, targets) && rule.pluginId === other.pluginId &&
+    rule.name === other.name && rule.accountId === other.accountId && rule.chatId === other.chatId
+  const sameChat = (rule, other) => sameSource(rule, { pluginId: 'wechat', name: 'message.received', accountId: other.accountId, chatId: other.chatId })
+  const belongs = (rule, binding) => residentRoute(rule) && sameChat(rule, binding) &&
+    rule.id === binding.approvedBindingId && rule.targetId === `company:${binding.companyId}` && binding.sourceDeviceId === deviceId()
+  /** Legacy policies may contain both a direct route and an unactivated company grant.
+   * Never promote the pending grant or silently choose a winner by order. */
+  function wechatAssignments() {
+    const groups = new Map(), states = new Map(), blocked = []
+    for (const rule of policy.rules.filter(r => exactAgentSource(r, policy.targets))) {
+      const k = sourceKey(rule)
+      if (!groups.has(k)) groups.set(k, [])
+      groups.get(k).push(rule)
+    }
+    let active
+    for (const rules of groups.values()) {
+      const company = rules.some(residentRoute)
+      if (company && !active) {
+        try { active = Object.values(wechatState()).filter(b => b?.state === 'active' && b.expiresAt > now()) }
+        catch { active = [] }
+      }
+      const live = rules.filter(rule => !residentRoute(rule) || active.some(b => belongs(rule, b)))
+      if (company && (live.length !== 1 || residentRoute(live[0]))) blocked.push(rules[0])
+      for (const rule of rules) states.set(rule.id, !live.includes(rule) ? 'pending' : live.length > 1 ? 'conflict' : 'active')
+    }
+    return { states, blocked }
+  }
+  const currentWechat = binding => {
+    if (!available() || !policy.enabled.includes('wechat')) return false
+    const exact = policy.rules.filter(rule => sameChat(rule, binding))
+    const route = exact.find(rule => belongs(rule, binding))
+    return !!route && receives(policy, instances.get('wechat'), route) && (exact.length === 1 ||
+      binding.state === 'active' && wechatState()[binding.subscriptionId]?.state === 'active' &&
+      wechatAssignments().states.get(route.id) === 'active')
+  }
 
   const auditFile = join(directory, 'activity.ndjson')
   let policy = emptyPolicy(), store, destinations, generation = 0, stopped = false
@@ -672,19 +704,21 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
           const allowed = rule => residentRoute(rule) && rule.targetId === `company:${companyId}` && receives(policy, instances.get('wechat'), rule)
           if (!policy.rules.some(allowed)) return { bindings: [] }
           const { accounts } = await discover('wechat')
-          const state = wechatState(), sourceDeviceId = deviceId()
+          const state = wechatState(), sourceDeviceId = deviceId(), assignments = wechatAssignments()
           const bindings = policy.rules.flatMap(rule => {
             if (!allowed(rule)) return []
             const { accountId, chatId, id: approvedBindingId } = rule
             const key = `wx-${digest([companyId, serviceId, approvedBindingId, sourceDeviceId]).slice(0, 48)}`
             const saved = state[key]
+            const blocked = policy.rules.some(other => other.id !== rule.id && sameChat(other, rule)) &&
+              assignments.states.get(rule.id) !== 'active'
             const available = saved && currentWechat(saved) && saved.expiresAt > now()
             const account = accounts.find(item => item.id === accountId)
             const resource = account?.resources.find(item => item.id === chatId)
             const name = displayText((resource?.label !== chatId && resource?.label) || bindingFor(policy, 'wechat', accountId, chatId)?.label, 80) || undefined
             const accountName = account?.label !== accountId ? displayText(account?.label, 80) || undefined : undefined
             return [{ accountId, accountName, chatId, name, approvedBindingId, sourceDeviceId,
-              state: !saved ? 'available' : available ? saved.state : 'disabled',
+              state: blocked ? 'disabled' : !saved ? 'available' : available ? saved.state : 'disabled',
               ...(saved && { subscriptionId: key, expiresAt: saved.expiresAt }) }]
           })
           return { bindings }
@@ -747,6 +781,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (!enabled() || stopped) return
     const epoch = generation
     destinations = await makeDestinations({ directory: join(directory,'routes'), ...plan,
+      routerOptions: { reservedWechat: () => wechatAssignments().blocked, agentTargets: plan.targets },
       enabled: () => !stopped && generation === epoch && enabled() })
   }
 
@@ -824,9 +859,14 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
                   const sourceDeviceId = deviceId()
                   const envelope = companyWechatEventAtSource(binding, { pluginId: key, ...event }, { sourceDeviceId, now: now() })
                   if (!envelope) continue
+                  const began = revision
                   const delivered = await onResidentWechat({ ...envelope, approvedBindingId: binding.approvedBindingId },
                     () => generation === epoch && currentWechat(binding) && binding.expiresAt > now() && wechatState()[binding.subscriptionId]?.state === 'active')
                   if (!['ignored', 'accepted'].includes(delivered?.state)) return false
+                  // A grant changed mid-flight must not hand this event to a newly selected
+                  // recipient. Otherwise continue to unrelated, non-Agent notification sinks.
+                  if (revision !== began || generation !== epoch || !currentWechat(binding)) return true
+                  break
                 }
               }
               const routed = routedEvent(item, event)
@@ -867,6 +907,13 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   function preparePolicy(value) {
     const next = checkPluginPolicy(value)
+    for (const rule of next.rules.filter(r => exactAgentSource(r, next.targets))) {
+      const peers = next.rules.filter(r => sameSource(r, rule, next.targets))
+      if (peers.length < 2) continue
+      // Permit a legacy conflict to survive an unrelated edit, but never create
+      // or expand one via bulk settings, plugin sync, or a local CLI route.
+      check(policy.rules.some(old => isDeepStrictEqual(old, rule)), '重复的事件路由，请先确认此消息来源的唯一接收方')
+    }
     for (const [key, bindings] of Object.entries(next.bindings)) {
       next.bindings[key] = bindings.map(binding => {
         const before = bindingFor(policy, key, binding.accountId, binding.resourceId)
@@ -1061,7 +1108,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       tools:manifest.tools.map(({name,scope,effect,prepares,approval}) => ({name,scope,effect,...(prepares && {prepares}),...(approval && {approval})})), events:manifest.events,
     }))
     for (const [id, reason] of unavailable) plugins.push({ id, enabled:false, state:'unavailable', canRollback:canRollback(id), problem:pluginOwnerHint(reason) })
-    return { running:available(), accessRevision:policyStamp(), plugins, bindings:policy.bindings, writers:policy.writers, rules:policy.rules, targets:policy.targets.map(({id,type}) => ({id,type})),
+    const assignment = (() => { try { return Object.fromEntries(wechatAssignments().states) } catch { return {} } })()
+    return { running:available(), accessRevision:policyStamp(), plugins, bindings:policy.bindings, writers:policy.writers, rules:policy.rules,
+      wechatRouteStates: assignment, targets:policy.targets.map(({id,type}) => ({id,type})),
       diagnostics:{ ...(error && { error }), events:await destinations?.status() } }
   }
   function canRollback(key) {
@@ -1153,7 +1202,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       const targetIds = new Set(next.targets.map(t => t.id))
       // A settings refresh may replace only the plugin's own routes. The exact resident
       // grants belong to the permission center and cannot be minted or replaced by sync.
-      next.rules = next.rules.filter(r => r.pluginId !== key || residentRoute(r))
+      next.rules = next.rules.filter(r => r.pluginId !== key || residentRoute(r) || exactAgentSource(r, next.targets))
       const protectedRoutes = new Set(next.rules.filter(residentRoute).map(r => digest(ruleScope(r))))
       const isRoute = route => obj(route) && id(route.id) && !route.id.startsWith('resident-wx-') &&
         !protectedRoutes.has(digest(ruleScope({ ...route, pluginId: key }))) && item.manifest.events.includes(route.name) &&
@@ -1164,6 +1213,8 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       const skipped = result.sync.routes.length - routes.length
       if (skipped) logOf(key).note(`设置页带回的事件去向有 ${skipped} 条没有保存：name 要是清单 events 里的事件名，targetId 要存在，最多 512 条`)
       for (const route of routes) {
+        const incoming = { ...route, pluginId: key }
+        if (exactAgentSource(incoming, next.targets) && policy.rules.some(r => sameSource(r, incoming))) continue
         next.rules.push({ id: route.id, pluginId: key, name: route.name, accountId: route.accountId, chatId: route.chatId, targetId: route.targetId,
           includeText: route.includeText === true, ...(route.fallback === true && { fallback: true }) })
       }
@@ -1348,6 +1399,27 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
         case 'route':
         case 'unroute':
           check(id(params.id))
+          if (params.replace !== undefined && !(action === 'route' && params.centralAccess === true && exactAgentSource(params, next.targets)))
+            throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+          if (action === 'route' && exactAgentSource(params, next.targets)) {
+            const previous = next.rules.filter(r => sameSource(r, params, next.targets))
+            if (params.replace !== undefined) {
+              const ids = params.replace
+              if (!Array.isArray(ids) || ids.length > 128 || !ids.every(id) || new Set(ids).size !== ids.length)
+                throw pluginOwnerError('PLUGIN_INVALID_ARGUMENTS')
+              if (ids.length !== previous.length || previous.some(r => !ids.includes(r.id)) ||
+                  ids.length && (!params.expectedRevision || params.expectedRevision !== policyStamp()))
+                throw pluginOwnerError('PLUGIN_SCOPE_CHANGED')
+            } else if (previous.some(r => r.id !== params.id || r.targetId !== params.targetId)) {
+              throw Error('重复的事件路由，请先确认此消息来源的唯一接收方')
+            }
+            // Mutate only the candidate. switchPolicy will persist the whole change
+            // once and restore the old policy if starting the destination fails.
+            if (params.replace?.length) {
+              check(!next.rules.some(r => r.id === params.id), '已有同编号的转发')
+              next.rules = next.rules.filter(r => !sameSource(r, params, next.targets))
+            }
+          }
           if (action === 'unroute' && params.centralAccess === true) {
             check(!next.rules.some(rule => rule.id === params.id && rule.pluginId !== params.pluginId), '没有这项插件转发')
           }
