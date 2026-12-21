@@ -170,10 +170,37 @@ test('临时监听 · 汇报时收到新指令，已发部分不补发，新指�
   await add('two')
   interrupt({content:[{type:'text',text:JSON.stringify({status:'interrupted_by_inbound',no_resend:true,
     sent_segments:1,total_segments:2,receipt:{status:'partial',gateway_status:'partial'},unsent_text:'还有第二项。'})}]})
-  await report
+  const combined=JSON.parse((await report).content[1].text).continuation
+  assert.equal(combined.message_id,'two')
+  assert.equal(combined.unsent_text,'还有第二项。')
   await assert.rejects(send('one','还有第二项。'))
   await send('two','新任务已收到')
   assert.deepEqual(sent,['收到','完成第一项。还有第二项。','新任务已收到'])
+})
+test('临时监听 · 回执先到时，未发部分只随原发件人的最新要求交给助手一次',async t=>{
+  const messages=[],sent=[]
+  const w=createWechatWatch({resolve:async()=>({deviceId:'home'}),busy:()=>false,
+    resource:async()=>({contents:[{text:JSON.stringify({account_id:accountId,chat_id:'123@chatroom',messages})}]}),
+    reply:async(_,p)=>{
+      sent.push(p.text)
+      return {structuredContent:{status:'interrupted_by_inbound',sent_segments:1,total_segments:2,
+        no_resend:true,receipt:{status:'partial'},unsent_text:'待核对的清单'}}
+    }})
+  t.after(()=>w.close())
+  const {watch}=await w.call({action:'start',device:'home',account_id:accountId,chat_id:'123@chatroom',reply_mode:'auto'})
+  const next=async(sender,...ids)=>{
+    for (const id of ids) messages.unshift({id,direction:'inbound',sender_username:sender})
+    return (await w.call({watch,action:'next',wait_ms:0})).messages
+  }
+  await next('alice','task')
+  await w.call({action:'reply',watch,message_id:'task',text:'已处理。待核对的清单'})
+  assert.equal((await next('bob','other'))[0].continuation,undefined)
+  const batch=await next('alice','first','last')
+  assert.equal(batch[0].continuation,undefined)
+  assert.equal(batch[1].continuation.unsent_text,'待核对的清单')
+  assert.equal(batch[1].continuation.previous_message_id,'task')
+  assert.equal((await next('alice','later'))[0].continuation,undefined)
+  assert.equal(sent.length,1)
 })
 test('临时监听 · 被拒、限流及结果不明时暂停发送，仍能收消息',async()=>{
   for(const outcome of [undefined,{isError:true},{structuredContent:{status:'interrupted_by_inbound',no_resend:true,sent_segments:1,total_segments:2,receipt:{status:'unknown'}}},{content:[{type:'text',text:'{"status":"unknown"}'}]},{structuredContent:{status:'rate_limited'}},Error('连接中断')]){
