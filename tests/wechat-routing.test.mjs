@@ -119,6 +119,55 @@ test('临时监听 · 只报告新入站消息、过滤发件人、先询问、�
   assert.equal(calls.at(-1),'resources/unsubscribe')
   await assert.rejects(w.call(send))
 })
+test('临时监听 · 一个任务持续回报，同一内容不重复，不能换收件人或在停止后续发',async t=>{
+  const messages=[], sent=[]
+  let finish
+  const w=createWechatWatch({resolve:async()=>({deviceId:'home'}),busy:()=>false,
+    resource:async()=>({contents:[{text:JSON.stringify({account_id:accountId,chat_id:chatId,messages})}]}),
+    reply:async(device,p)=>{
+      sent.push({device,...p})
+      if(sent.length===1) await new Promise(resolve=>{finish=resolve})
+      return {content:[{type:'text',text:JSON.stringify({status:'verified',no_resend:true})}]}
+    }})
+  t.after(()=>w.close())
+  const {watch}=await w.call({action:'start',device:'HOME-PC',account_id:accountId,chat_id:chatId,sender_username:'alice',reply_mode:'auto'})
+  messages.push({id:'one',direction:'inbound',sender_username:'alice'},{id:'other',direction:'inbound',sender_username:'bob'})
+  await w.call({action:'next',watch,wait_ms:0})
+  const send=(text,message_id='one')=>w.call({action:'reply',watch,text,message_id})
+  await assert.rejects(send('不应发送','other'))
+  const first=send('收到')
+  await assert.rejects(send('同时重试'))
+  finish()
+  await first
+  await assert.rejects(send(' 收到 '),/重复/)
+  await send('正在处理')
+  messages.splice(0,2,...Array.from({length:520},(_,id)=>({id:String(id),direction:'inbound',sender_username:'alice'})))
+  await w.call({action:'next',watch,wait_ms:0})
+  await send('已完成')
+  await assert.rejects(send('收到'),/重复/)
+  await w.call({action:'stop',watch})
+  await assert.rejects(send('结束后不再发送'))
+  assert.deepEqual(sent.map(p=>p.text),['收到','正在处理','已完成'])
+  assert.ok(sent.every(p=>p.device==='home' && p.sender==='alice' && p.uri===sent[0].uri && p.watch===watch))
+})
+test('临时监听 · 被拒、限流及结果不明时暂停发送，仍能收消息',async()=>{
+  for(const outcome of [undefined,{isError:true},{content:[{type:'text',text:'{"status":"unknown"}'}]},{structuredContent:{status:'rate_limited'}},Error('连接中断')]){
+    let n=0
+    const messages=[]
+    const w=createWechatWatch({resolve:async()=>({deviceId:'pc'}),busy:()=>false,
+      resource:async()=>({contents:[{text:JSON.stringify({account_id:accountId,chat_id:chatId,messages})}]}),
+      reply:async()=>{n++;if(outcome instanceof Error)throw outcome;return outcome}})
+    const {watch}=await w.call({action:'start',device:'pc',account_id:accountId,chat_id:chatId,reply_mode:'auto'})
+    const next=async id=>{messages.unshift({id,direction:'inbound'});return w.call({watch,action:'next',wait_ms:0})}
+    await next('one')
+    const send=w.call({watch,action:'reply',message_id:'one',text:'收到'})
+    if(outcome instanceof Error) await assert.rejects(send);else await send
+    assert.equal((await next('two')).messages.length,1)
+    await assert.rejects(w.call({watch,action:'reply',message_id:'two',text:'进度'}),/未核实/)
+    assert.equal(n,1)
+    w.close()
+  }
+})
 test('临时监听 · 兼容插件返回不带 wechat-chat: 前缀的 chat_id 并支持原生 chat_id 入参',async()=>{
   const rawId='wxid_peer_raw_123'
   const messages=[{id:'old',direction:'inbound',sender_username:rawId}]
