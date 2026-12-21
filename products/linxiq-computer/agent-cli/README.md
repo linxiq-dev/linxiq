@@ -41,6 +41,14 @@ irm https://<站点>/install/agent.ps1 | iex             # Windows PowerShell
 
 登录、密码和 Jev 的 key 都由你本人来填，AI 不会也不应该索要。
 
+## Linux 云主机换机后
+
+默认将用户数据放在 `~/.local/share/linxiq`，也可以在持久卷上指定 `LINXIQ_HOME`。请给命令行、MCP 和守护进程设置相同的绝对路径。运行程序与用户数据要分开存放。
+
+1. 运行 `linxiq status --as muse` 查看本机文件，`signIns.host` 为主机登录，`signIns.controller` 为这个 Agent 的登录。stored 只表示本地凭证存在。运行 `linxiq control status` 核对实际守护进程版本和 online。
+2. 原 Agent 添加的 Linux 主机在原存储卷上启动后自行核对凭证。服务端仍有有效授权、原实例离线、原 Agent 登录和主机钥匙都保留时，可以恢复主机登录。退出、停用、删除、授权失效或缺少设备钥匙时不要重复申请登录。
+3. 自动更新不需要登录。若更新请求因网络失败，可从本人已选定的灵栖站点取 `/install/agent.sh`，先审阅，再用 `sh agent.sh --upgrade-only` 验签、替换程序。此操作不会修改 Agent 设置、发起授权或重启服务。确认没有在办任务后，重启原有服务及 MCP。由 systemd 管理时使用已有单元，避免启动两份服务。
+
 ## 身份
 
 - 每个 Agent 有自己的主控身份，存在灵栖主目录下的 `agents/<名称>`：

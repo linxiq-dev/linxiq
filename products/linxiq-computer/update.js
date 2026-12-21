@@ -15,7 +15,8 @@
  * same as the files connector, so it follows the files switch.
  */
 import { RELEASE_KEYS, verifyDetached, verifyReleaseManifest } from './release-keys.js'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
 import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -193,6 +194,28 @@ export function createAutoUpdate({ home, version, server, possible = () => true,
     later(INSTALL_MS, () => { if (state === installing) state = { state: 'error', error: '更新没有装上，还是原来的版本，可以再试一次', at: new Date().toISOString() } })
   }
 
+  async function publicRelease(url, options) {
+    try { return await request(url, options) }
+    catch (error) {
+      // Only public HTTPS release files. Some cloud VMs have a proxy-aware
+      // curl but no Node env proxy support. Both paths still verify signatures.
+      if (platform !== 'linux' || request !== globalThis.fetch || url.protocol !== 'https:' ||
+          url.username || url.password || url.origin !== new URL(server()).origin ||
+          !(url.pathname === '/api/v1/site' || url.pathname.startsWith('/api/v1/resources/linxiq-agent/'))) throw error
+      const archive = url.pathname.endsWith('.tar.gz')
+      const max = archive ? MAX_SIZE : 2 * 1024 * 1024
+      const seconds = archive ? 180 : 30
+      try {
+        const { stdout } = await promisify(execFile)('curl', ['-qfsS', '--proto', '=https', '--connect-timeout', '10',
+          '--max-time', String(seconds), '--max-filesize', String(max), '--url', url.href],
+          { encoding:'buffer', maxBuffer:max, timeout:(seconds+2)*1000 })
+        return new Response(stdout)
+      } catch {
+        throw new Error('无法下载灵栖更新，请核对主机的网络和代理。检查更新无需登录。')
+      }
+    }
+  }
+
   /**
    * The Agent package's SHA256SUMS beside it, signed with a release key (release-keys.js), must list the package with
    * the SHA-256 the homepage gives: what a server alone cannot make up.
@@ -200,7 +223,7 @@ export function createAutoUpdate({ home, version, server, possible = () => true,
   async function checkSignedSums(release) {
     const folder = new URL('.', release.url)
     const [sums, sig] = await Promise.all(['SHA256SUMS', 'SHA256SUMS.sig'].map(async name => {
-      const response = await request(new URL(name, folder), { signal: AbortSignal.timeout(30_000) })
+      const response = await publicRelease(new URL(name, folder), { signal: AbortSignal.timeout(30_000) })
       if (!response.ok) throw new Error(`更新包签名不对，没有安装（${name}: HTTP ${response.status}）`)
       return Buffer.from(await response.arrayBuffer())
     }))
@@ -212,7 +235,7 @@ export function createAutoUpdate({ home, version, server, possible = () => true,
   }
 
   async function fetchInstaller(source, release) {
-    const response = await request(source, { signal: AbortSignal.timeout(15 * 60_000) })
+    const response = await publicRelease(source, { signal: AbortSignal.timeout(15 * 60_000) })
     if (!response.ok) throw new Error(`downloading ${release.installer}: HTTP ${response.status}`)
     const total = Number(response.headers.get('content-length')) || undefined, parts = []
     let received = 0
@@ -266,7 +289,7 @@ export function createAutoUpdate({ home, version, server, possible = () => true,
     }
     if (!ready) {
       const base = server()
-      const response = await request(new URL('/api/v1/site', base), { signal: AbortSignal.timeout(30_000) })
+      const response = await publicRelease(new URL('/api/v1/site', base), { signal: AbortSignal.timeout(30_000) })
       if (!response.ok) throw new Error(`site: HTTP ${response.status}`)
       const release = siteRelease(await response.json(), base, updater.kind)
       if (!release || !newerVersion(release.version, version)) { state = { state: 'current', version, published: release?.version ?? null, at: new Date().toISOString() }; return state }

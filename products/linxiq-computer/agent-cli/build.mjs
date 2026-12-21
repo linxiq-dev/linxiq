@@ -12,10 +12,11 @@
  *                                       __LINXIQ_SERVER__ replaced by its own address
  */
 import { execFileSync } from 'node:child_process'
-import { cpSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildTerminal } from '../terminal/build.mjs'
+import { RELEASE_KEYS } from '../release-keys.js'
 
 const here = dirname(fileURLToPath(import.meta.url)), root = resolve(here, '../../..')
 const args = process.argv.slice(2)
@@ -33,7 +34,9 @@ rmSync(join(folder, 'canvas'), { recursive: true, force: true })
 // Nor a window for terminals; but a Linux server of either kind gives one.
 await buildTerminal(join(folder, 'terminal'), { linux: true })
 cpSync(join(here, 'README.md'), join(folder, 'README.md'))
-for (const script of ['install.sh', 'install.ps1', 'host.sh']) cpSync(join(here, script), join(out, script))
+for (const script of ['install.ps1', 'host.sh']) cpSync(join(here, script), join(out, script))
+writeFileSync(join(out, 'install.sh'), readFileSync(join(here, 'install.sh'), 'utf8')
+  .replace('__LINXIQ_RELEASE_KEYS__', JSON.stringify(RELEASE_KEYS)), { mode: 0o755 })
 
 const name = `linxiq-agent-${version}`
 // No macOS metadata or extended attributes in the archive: GNU tar on Linux warns about every one.

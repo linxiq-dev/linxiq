@@ -37,6 +37,7 @@
  */
 import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync, existsSync, rmdirSync, rmSync, renameSync, statSync, utimesSync } from 'node:fs'
 import { proxyVariables, supervise } from './daemon.js'
+import { localSignIn, resumeCloudHost } from './cloud-host.js'
 import { writeFileAtomic } from '../../core/sdk/write-file-atomic.js'
 import { tmpdir } from 'node:os'
 import { hostname, homedir, platform, userInfo } from 'node:os'
@@ -2657,8 +2658,10 @@ async function start() {
   }
   const ensureController = async () => {
     try {
-      await ensureControllerRole(settings)
       hostId = (await identities(settings).loadOrCreate(settings.name)).deviceId
+      // The host an Agent added publishes its own services. The Agent's controller
+      // is separate; a host with no control grant must not request an extra one.
+      if (process.platform !== 'linux' || !settings.addedBy || settings.access?.control) await ensureControllerRole(settings)
     } catch (error) { console.warn(`The controller role is not ready (${error?.code ?? error?.message}); other computers cannot be opened from here.`) }
   }
   let accountBusy = false, stopping = false
@@ -3988,6 +3991,36 @@ async function start() {
     ...(!SERVICE ? { quit: requestQuit } : {}),
     ...(LAB ? { stopLab: requestQuit } : {}),
   }
+  // The release catalog and signed package are public. A blocked account
+  // connection (e.g. a new VM's proxy) must not hold up the updater.
+  autoUpdate.start()
+  if (process.platform === 'linux' && !LAB) {
+    let pending = false, nextAttempt = 0, wait = 15000
+    const recover = async () => {
+      const host = runtime, state = host?.hostStatus(), server = settings.server, agent = settings.addedBy
+      if (!host || !server || !agent || !state?.accountRequired) { nextAttempt = 0; wait = 15000; return }
+      if (!['ACCOUNT_AUTH_REQUIRED','AUTH_REQUIRED','AUTH_INVALID','TOKEN_EXPIRED'].includes(state.error)) return
+      const current = () => runtime === host && !stopping && !accountBusy && !control.paused &&
+        !settings.pendingLogout && settings.server === server && settings.addedBy === agent && host.hostStatus().accountRequired
+      if (!current() || pending || Date.now() < nextAttempt) return
+      pending = true
+      try {
+        const result = await resumeCloudHost({ root:baseHome, settings, current,
+          expectedHost:state.endpointId ?? state.deviceId, request:serverRequest })
+        if (current() && ['stored','restored'].includes(result)) {
+          console.log('cloud host: ' + result + ', reconnecting with the original device')
+          host.reconnectHost()
+        } else if (wait === 15000) console.warn('cloud host: ' + result)
+      } catch (error) {
+        console.warn('cloud host: cannot resume (' + (error?.code ?? 'NETWORK_ERROR') + ')')
+      } finally {
+        pending = false
+        nextAttempt = Date.now() + wait
+        wait = Math.min(wait * 2, 300000)
+      }
+    }
+    setInterval(() => void recover(), 5000).unref()
+  }
   void residents.sync()
   if (settings.server || settings.pendingLogout) {
     await changeAccount(settings.server ? async () => { await ensureController(); await connectRemote() } : () => finishLogout(settings))
@@ -3995,7 +4028,6 @@ async function start() {
   }
   // Signed in to no account: a guest, so the device code works and others can be helped.
   if (!settings.server) void startGuest()
-  autoUpdate.start()
 
 }
 
@@ -4074,17 +4106,22 @@ function installDriversHere() {
 
 async function status() {
   const settings = readSettings()
+  const localSettings = readSettings(join(baseHome, 'settings.json'))
+  const signIns = {
+    host:await localSignIn(baseHome, localSettings?.server, 'host'),
+    controller:await localSignIn(home, settings?.controller?.server, 'client'),
+  }
   // An Agent (--as) has a sign-in of its own and no device: the computer is told by the linxiq that runs here.
   if (agentName) {
     const here = await requestControl('status', {}, baseHome, 3000).catch(() => null)
-    console.log(JSON.stringify({ agent: agentName, controller: settings?.controller ?? `not signed in (linxiq connect --as ${agentName})`,
+    console.log(JSON.stringify({ version:VERSION, signIns, agent: agentName, controller: settings?.controller ?? `not signed in (linxiq connect --as ${agentName})`,
       computer: here ? { name: here.name, server: here.server ?? null, version: here.version, online: here.online } : 'linxiq is not running here (an Agent does not need it to reach other computers)', home }, null, 2))
     return
   }
   const store = settings?.server ? identities(settings) : null
   const identity = store && existsSync(join(store.directory, 'device.json')) ? await store.loadOrCreate(settings.name) : null
   const installed = managedDeviceDrivers()
-  console.log(JSON.stringify({ device: settings?.server ? { server: settings.server, name: settings.name, deviceId: identity?.deviceId ?? null, machineId: settings.machineId, connectors: settings.connectors } : 'not signed in (linxiq login)',
+  console.log(JSON.stringify({ version:VERSION, signIns, device: settings?.server ? { server: settings.server, name: settings.name, deviceId: identity?.deviceId ?? null, machineId: settings.machineId, connectors: settings.connectors } : 'not signed in (linxiq login)',
     controller: settings?.controller ?? 'not signed in (linxiq connect)', home,
     drivers: installed.desktop ? { desktop: installed.desktopVersion } : `not installed (linxiq drivers installs Cua ${DEVICE_DRIVER_VERSIONS.desktop})`,
     // dsh-screen comes with the installer (screen video); without it the live view falls back to screenshots.
@@ -4174,6 +4211,13 @@ async function connect() {
     } catch (error) { fail(browserSignInError(error)) }
     writeSettings({ ...settings, version: 1, controller: { server, name } })
     const signedIn = link.api.currentAuthorization()?.account
+    if (agentName && process.platform === 'linux') {
+      const local = readSettings(join(baseHome, 'settings.json'))
+      if (local?.addedBy === agentName && local.server && new URL(local.server).origin === server && !local.pendingLogout) {
+        console.log('已登录 Agent 主控。云主机将单独核对原来的设备登录，请用 linxiq control status 查看上线状态。')
+        await hereComputer(link).catch(e => console.warn('云主机暂未连接：' + (e?.code ?? '请检查网络')))
+      }
+    }
     console.log(`已登录 ${server}${signedIn ? `（${signedIn}）` : ''}，主控名称「${name}」。`)
   } finally { await link.close() }
 }
@@ -4714,8 +4758,9 @@ function startHere() {
   hereStartedAt = Date.now()
   // A proxy in this Agent's environment is the runtime's way out too (Node reads it with NODE_USE_ENV_PROXY).
   const proxy = hostProxy()
-  spawn(process.execPath, [process.argv[1], 'daemon'], { detached: true, stdio: 'ignore',
-    env: { ...process.env, LINXIQ_HOME: baseHome, ...(proxy ? { NODE_USE_ENV_PROXY: '1' } : {}) } }).unref()
+  const env = { ...process.env, LINXIQ_HOME: baseHome, ...(proxy ? { NODE_USE_ENV_PROXY: '1' } : {}) }
+  delete env.LINXIQ_AS  // The host is never an Agent's controller, even if the shell sets LINXIQ_AS.
+  spawn(process.execPath, [process.argv[1], 'daemon'], { detached: true, stdio: 'ignore', env }).unref()
 }
 /** The proxy this process goes out through (HTTPS_PROXY / HTTP_PROXY / NO_PROXY in its environment), or undefined. */
 function hostProxy() { return proxyVariables(process.env) }

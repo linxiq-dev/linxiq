@@ -183,7 +183,12 @@ export function createLinuxUpdater({ runtime, dir, exec = defaultExec }) {
     async prepare(archive) {
       rmSync(next, { recursive: true, force: true })
       mkdirSync(next, { recursive: true, mode: 0o755 })
-      await exec('tar', ['-xzf', archive, '-C', next])
+      // VM snapshot mounts may disallow restoring archived modification times.
+      try { await exec('tar', ['-xmzf', archive, '-C', next]) }
+      catch (error) {
+        rmSync(next, { recursive: true, force: true })
+        throw new Error('Linux 更新包解包失败，请检查 tar、磁盘空间和目录写权限（' + (error?.code ?? 'tar') + '）')
+      }
       // The package is one folder (linxiq-agent/) with linxiq.mjs in it.
       const top = readdirSync(next).map(name => join(next, name)).filter(path => statSync(path).isDirectory())
       const folder = existsSync(join(next, 'linxiq.mjs')) ? next : top.find(path => existsSync(join(path, 'linxiq.mjs')))

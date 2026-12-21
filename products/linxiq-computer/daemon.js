@@ -38,13 +38,14 @@ export async function supervise({ home, args, script = process.argv[1] }) {
   const stop = () => lifetime.abort()
   process.once('SIGINT', stop); process.once('SIGTERM', stop)
   let retry = 1000, proxy
+  const useEnvProxy = process.platform === 'linux' && process.env.NODE_USE_ENV_PROXY === undefined && proxyVariables(process.env)
   while (!lifetime.signal.aborted) {
     try { if (statSync(log).size > 5 * 1024 * 1024) renameSync(log, log + '.1') } catch {}
     const out = openSync(log, 'a', 0o600)
     const started = Date.now()
     const child = spawn(process.execPath, [script, 'start', ...args], {
       stdio: ['ignore', out, out, 'ipc'], windowsHide: true,
-      env: { ...process.env, ...(proxy ? { ...proxy, NODE_USE_ENV_PROXY: '1', LINXIQ_PROXY_HANDED: '1' } : {}) },
+      env: { ...process.env, ...(useEnvProxy ? { NODE_USE_ENV_PROXY: '1' } : {}), ...(proxy ? { ...proxy, NODE_USE_ENV_PROXY: '1', LINXIQ_PROXY_HANDED: '1' } : {}) },
     })
     closeSync(out)
     child.on('message', message => { if (message?.type === 'proxy') proxy = proxyVariables(message.env) ?? proxy })
