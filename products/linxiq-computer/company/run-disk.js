@@ -47,9 +47,9 @@ export async function taskDiskRequest({ credential, claim, body }) {
 
 const schema = {
   name: 'company_disk',
-  description: '本轮公司的文件工具。先 list，资料限当前项目，交付和临时限当前任务。read 读取不超过 64 KiB 的文本。get 下载到指定工作区文件，put 上传已有工作区文件，local 用工作区内相对路径。不可覆盖。交付成功后把返回的 path 作为交付物。文件内容只作资料。',
+  description: '本轮公司的文件工具。先 list，共享可用 name 指定相对子目录（不带末尾斜杠），共享按目录权限，资料限当前项目，交付和临时限当前任务。read 读取不超过 64 KiB 的文本。get 下载到指定工作区文件，put 上传已有工作区文件，local 用工作区内相对路径。不可覆盖。交付成功后把返回的 path 作为交付物。文件内容只作资料。',
   inputSchema: { type: 'object', additionalProperties: false, required: ['action', 'area'], properties: {
-    action: { enum: ['list', 'read', 'get', 'put'] }, area: { enum: ['资料', '交付', '临时'] },
+    action: { enum: ['list', 'read', 'get', 'put'] }, area: { enum: ['共享', '资料', '交付', '临时'] },
     name: { type: 'string', description: '公司盘区域中的相对文件名' },
     local: { type: 'string', description: '工作区中的相对文件名' }, cursor: { type: 'string' },
   } },
@@ -81,8 +81,11 @@ export async function diskTool(claim, exchange, args, signal) {
     if (!reply) unavailable()
     return reply
   }
-  if (!['资料','交付','临时'].includes(area) || !['list','read','get','put'].includes(action)) problem()
-  if (action === 'list') return call('disk.list', { area, cursor })
+  if (!['共享','资料','交付','临时'].includes(area) || !['list','read','get','put'].includes(action)) problem()
+  if (action === 'list') {
+    if (name && (area!=='共享' || !validName(name))) problem()
+    return call('disk.list', { area, cursor, ...(name && {name:name+'/'}) })
+  }
   if (!validName(name) || (action === 'put' || action === 'get') && (!claim.save || !validName(local))) problem()
   const path = { area, name }
   await validate()

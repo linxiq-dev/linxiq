@@ -62,3 +62,38 @@ test('命令只收账号和桶名，不允许通过参数传入令牌', async ()
   assert.deepEqual(calls, [{ account, bucket }])
   await assert.rejects(diskCommand([...args, '--token', token], () => assert.fail()), error => error.code === 'INVALID' && !error.message.includes(token))
 })
+
+test('本机 R2 向导按账号和桶名选择，限定公司前缀，不回传管理令牌', async () => {
+  const {selectCloud}=await import('../products/linxiq-computer/company/storage-cloud.js')
+  const companyId='67f51235-a97d-4cbb-a117-187c4f4eb283'
+  const labels=[],rules={lock:[],lifecycle:[]}
+  const reply=result=>Response.json({success:true,result})
+  const ask=async(kind,title,names)=>{
+    assert.ok(!title.includes(token))
+    if(kind==='secret')return token
+    if(kind==='pick'){ labels.push(...names);return '1' }
+    if(kind==='confirm')return 'yes'
+    assert.fail(kind)
+  }
+  const run=async enabled=>selectCloud({companyId,company:'测试公司',quotaGiB:1,visibility:'members'},ask,async(url,options)=>{
+    assert.equal(options.headers.authorization,'Bearer '+token)
+    assert.equal(options.redirect,'error')
+    assert.ok(url.startsWith('https://api.cloudflare.com/client/v4/'))
+    const path=new URL(url).pathname
+    if(path.endsWith('tokens/verify'))return reply({id:'a'.repeat(32),status:'active'})
+    if(path.endsWith('accounts'))return reply([{name:'测试账号',id:account}])
+    if(path.endsWith('buckets'))return enabled?reply({buckets:[{name:bucket}]}):Response.json({success:false,errors:[{code:10042}]},{status:403})
+    if(path.endsWith(bucket))return reply({name:bucket})
+    const kind=path.split('/').at(-1)
+    if(options.method==='PUT')rules[kind]=JSON.parse(options.body).rules
+    return reply({rules:rules[kind]})
+  })
+  assert.deepEqual(await run(false),{failure:'inactive'})
+  const result=await run(true)
+  assert.equal(result.cloud.bucket,bucket)
+  assert.equal(result.cloud.prefix,'linxiq-'+companyId+'/')
+  assert.ok(!JSON.stringify(result).includes(token))
+  assert.equal(labels[0],bucket)
+  assert.equal(rules.lock[0].prefix,result.cloud.prefix+'交付/')
+  assert.deepEqual(rules.lifecycle.map(x=>x.conditions.prefix),[result.cloud.prefix+'临时/',result.cloud.prefix])
+})

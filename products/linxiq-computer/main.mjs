@@ -2029,6 +2029,9 @@ async function start() {
         '由 ' + rule.wake.agentName + ' 拟稿，仅发送这一次。' + (rule.chatId.endsWith('@chatroom') ? '群内所有人都能看到。' : '')],content }),
     audit: result => control.audit({at:new Date().toISOString(),event:'wechat-wake-'+result}),
   })
+  // Native selections may outlast one HTTP round trip. Only the same signed-in
+  // desktop, company and operation can collect this result, once, before expiry.
+  let storagePicker
   const residentApprovals = createResidentApprovals({
     activeOffice: (companyId, serviceId, scope) => !!scope && scope === residents.scope() && !!runtime?.hostStatus().online &&
       !control.paused && !stopping && services?.residentActive({ slot: companyId, id: serviceId, scope }) === true,
@@ -2036,18 +2039,44 @@ async function start() {
     remote: residentRemote,
     async storage(packet, { current }) {
       const start = desktopSession()?.session
+      const session = migrationSession()
       const allowed = () => {
-        if (!current() || stopping || control.paused || desktopSession()?.session !== start) return false
+        if (!session.current() || stopping || control.paused || desktopSession()?.session !== start) return false
         const screen = connectors.screens?.status('local', 'desktop')
         return !!screen && (screen.holder === 'human' && screen.human?.viewer === 'owner:local' ||
           !screen.agent.active && !screen.agent.running && screen.holder !== 'human')
       }
-      if (!allowed()) throw new Error('请在本机接管后操作')
+      if (!current() || !allowed()) throw new Error('请在本机接管后操作')
+      if (packet.attempt && ['r2','local'].includes(packet.kind)) {
+        const key = JSON.stringify([session.scope,start,packet.companyId,packet.serviceId,packet.kind,packet.attempt,packet.quotaGiB,packet.visibility])
+        if (storagePicker) {
+          if (storagePicker.key !== key) return { failure:'busy' }
+          if (!storagePicker.result) return { pending:true }
+          const item=storagePicker
+          storagePicker=undefined
+          clearInterval(item.watch)
+          return item.failed || !allowed() ? {failure:'cancel'} : item.result
+        }
+        if (packet.collect) return {failure:'expired'}
+        const item = storagePicker = {key}
+        const expires=Date.now()+300_000
+        item.watch=setInterval(()=>{
+          if (!allowed()) item.failed=true
+          if (storagePicker!==item || Date.now()>=expires) {
+            clearInterval(item.watch)
+            if(storagePicker===item) storagePicker=undefined
+          }
+        },300).unref()
+        void asTheirs('companyStorage',packet,chooseCompanyStorage)
+          .then(value=>{ if(storagePicker===item) item.result=value??{failure:'cancel'} },
+            ()=>{ if(storagePicker===item) item.result={failure:'cancel'} })
+        return {pending:true}
+      }
       let blocked = false
       const watch = setInterval(() => { if (!allowed()) blocked = true }, 300).unref()
       try {
         const result = await asTheirs('companyStorage', packet, chooseCompanyStorage)
-        if (blocked || !allowed()) throw new Error('设备控制或会话已改变')
+        if (!current() || blocked || !allowed()) throw new Error('设备控制或会话已改变')
         return result
       } finally { clearInterval(watch) }
     },

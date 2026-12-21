@@ -9,7 +9,7 @@ const required = {
 }
 const matches = (value, rule) => rule !== null && typeof rule === 'object' ? Object.entries(rule).every(([key, part]) => matches(value?.[key], part)) : value === rule
 
-export async function setupDisk({ account, bucket, input = process.stdin, print = console.log, request = fetch }) {
+export async function setupDisk({ account, bucket, prefix = '', create = true, input = process.stdin, print = console.log, request = fetch }) {
   if (!/^[a-f\d]{32}$/i.test(account ?? '') || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket ?? '')) throw new Error('请用 --account 填账号编号，--bucket 填桶名')
   if (input.isTTY) throw new Error('请通过标准输入管道传入令牌，不要把令牌写在命令里')
   let token = ''
@@ -32,9 +32,17 @@ export async function setupDisk({ account, bucket, input = process.stdin, print 
     if (!Array.isArray(result?.rules)) throw new Error('没读到完整的规则，已停下')
     return result.rules
   }
-  if (await api('GET', '/' + bucket) === null) await api('POST', '', { name: bucket, locationHint: 'wnam' })
+  if (prefix && !/^linxiq-[a-f0-9-]{36}\/$/.test(prefix)) throw new Error('公司专属目录无效')
+  const exists=await api('GET', '/' + bucket)
+  if (!exists && !create) throw new Error('存储桶已变化，请重选')
+  if (exists && prefix && create) throw new Error('同名存储桶已存在')
+  if (!exists) await api('POST', '', prefix ? {name:bucket} : { name: bucket, locationHint: 'wnam' })
   const plans = []
-  for (const [kind, rules] of Object.entries(required)) {
+  for (const [kind, templates] of Object.entries(required)) {
+    const rules=prefix ? templates.map(rule=>({
+      ...rule,id:rule.id+'-'+prefix.slice(7,19),
+      ...(kind==='lock'?{prefix:prefix+rule.prefix}:{conditions:{prefix:prefix+rule.conditions.prefix}}),
+    })) : templates
     const before = await read(kind)
     if (before.length) print((kind === 'lock' ? '已有桶锁规则 ' : '已有清理规则 ') + JSON.stringify(before).replaceAll(token, '***'))
     const add = rules.filter(rule => !before.some(one => matches(one, rule)))

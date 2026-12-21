@@ -1,4 +1,5 @@
 /** Only run in the signed-in person's session. No path, shell argument or script is supplied by HTTP. */
+import { selectCloud } from './storage-cloud.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { isAbsolute, join, parse } from 'node:path'
@@ -7,24 +8,48 @@ import { lstat, realpath } from 'node:fs/promises'
 const run = promisify(execFile)
 const cancelled = () => Object.assign(new Error('未完成本机确认。请在宿主电脑前操作。'), { code: 'CANCELLED' })
 const clean = s => String(s ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 100)
-async function native(kind, title) {
+async function native(kind, title, names=[]) {
+  names=names.map(clean)
+  if (new Set(names).size!==names.length) throw cancelled()
   const options = { timeout: 65_000, windowsHide: true, maxBuffer: 16_384 }
   try {
     let result
     if (process.platform === 'darwin') {
-      const code = kind === 'folder' ? 'return POSIX path of (choose folder with prompt labelText)' :
+      const code = kind==='secret' ? 'return text returned of (display dialog labelText default answer "" with hidden answer buttons {"取消","连接"} default button "连接" cancel button "取消")' :
+        kind==='name' ? 'return text returned of (display dialog labelText default answer "" buttons {"取消","继续"} default button "继续" cancel button "取消")' :
+        kind==='pick' ? 'set optionsList to items 2 thru -1 of argv\nset selectionList to choose from list optionsList with prompt labelText\nif selectionList is false then return ""\nrepeat with i from 1 to count of optionsList\nif (item i of optionsList) is (item 1 of selectionList) then return i\nend repeat\nreturn ""' :
+        kind === 'folder' ? 'return POSIX path of (choose folder with prompt labelText)' :
         kind === 'url' ? 'return text returned of (display dialog labelText default answer "https://" buttons {"取消", "下一步"} default button "下一步" cancel button "取消")' :
           'display dialog labelText buttons {"取消", "确认"} default button "取消" cancel button "取消" with icon caution\nreturn "yes"'
-      result = await run('/usr/bin/osascript', ['-e', 'on run argv\nset labelText to item 1 of argv\n' + code + '\nend run', '--', title], options)
+      result = await run('/usr/bin/osascript', ['-e', 'on run argv\nset labelText to item 1 of argv\n' + code + '\nend run', '--', title, ...names], options)
     } else if (process.platform === 'win32') {
       const command = '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $t=$env:LINXIQ_NATIVE_LABEL; ' +
-        (kind === 'folder' ? '$d=New-Object System.Windows.Forms.FolderBrowserDialog;$d.Description=$t;if ($d.ShowDialog() -eq "OK") {$d.SelectedPath}' :
+        (['secret','name','pick'].includes(kind) ? `
+        $w=New-Object Windows.Forms.Form
+        $w.Text="灵栖 · 连接 Cloudflare R2"; $w.TopMost=$true;$w.StartPosition='CenterScreen'
+        $w.ClientSize=New-Object Drawing.Size(560,220);$w.FormBorderStyle='FixedDialog'
+        $label=New-Object Windows.Forms.Label;$label.SetBounds(18,15,524,86);$label.Text=$t;$label.UseMnemonic=$false
+        if($env:LINXIQ_FIELD -eq 'pick'){
+          $inputBox=New-Object Windows.Forms.ComboBox;$inputBox.DropDownStyle='DropDownList'
+          foreach($item in ($env:LINXIQ_CHOICES|ConvertFrom-Json)){[void]$inputBox.Items.Add($item)}
+        }else{
+          $inputBox=New-Object Windows.Forms.TextBox;$inputBox.UseSystemPasswordChar=($env:LINXIQ_FIELD -eq 'secret')
+        }
+        $inputBox.SetBounds(18,104,524,30)
+        $ok=New-Object Windows.Forms.Button;$ok.SetBounds(440,163,102,34);$ok.Text='继续';$ok.DialogResult='OK'
+        $no=New-Object Windows.Forms.Button;$no.SetBounds(323,163,102,34);$no.Text='取消';$no.DialogResult='Cancel'
+        $w.Controls.AddRange(@($label,$inputBox,$ok,$no));$w.CancelButton=$no;$w.AcceptButton=$ok
+        if($w.ShowDialog() -eq 'OK'){ if($env:LINXIQ_FIELD -eq 'pick'){$inputBox.SelectedIndex+1}else{$inputBox.Text}}
+        $w.Dispose()
+        ` : kind === 'folder' ? '$d=New-Object System.Windows.Forms.FolderBrowserDialog;$d.Description=$t;if ($d.ShowDialog() -eq "OK") {$d.SelectedPath}' :
           kind === 'url' ? 'Add-Type -AssemblyName Microsoft.VisualBasic;[Microsoft.VisualBasic.Interaction]::InputBox($t,"灵栖 · 公司用途","https://")' :
             'if([System.Windows.Forms.MessageBox]::Show($t,"灵栖 · 本机确认","OKCancel","Warning","Button2") -eq "OK"){"yes"}')
       result = await run(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-        ['-NoProfile', '-STA', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], { ...options, env: { ...process.env, LINXIQ_NATIVE_LABEL: title } })
+        ['-NoProfile', '-STA', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], { ...options, env: { ...process.env, LINXIQ_NATIVE_LABEL: title, LINXIQ_FIELD:kind, LINXIQ_CHOICES:JSON.stringify(names) } })
     } else {
-      result = await run('/usr/bin/zenity', kind === 'folder' ? ['--file-selection', '--directory', '--title=' + title] :
+      result = await run('/usr/bin/zenity', kind==='secret' ? ['--password','--title='+title] :
+        kind==='pick' ? ['--list','--no-markup','--title='+title,'--column=序号','--column=名称','--hide-column=1','--print-column=1',...names.flatMap((n,i)=>[String(i+1),n])] :
+        kind==='name' ? ['--entry','--no-markup','--text='+title] : kind === 'folder' ? ['--file-selection', '--directory', '--title=' + title] :
         kind === 'url' ? ['--entry', '--no-markup', '--entry-text=https://', '--text=' + title] :
           ['--question', '--no-markup', '--default-cancel', '--text=' + title], options)
       if (kind === 'confirm') return 'yes'
@@ -44,6 +69,9 @@ export async function pickCompanyFolder({ kind = 'workspace', company } = {}) {
 export async function chooseCompanyStorage({ company, companyId, kind, quotaGiB, visibility, purposeName, deviceName }) {
   if (!/^[0-9a-f-]{36}$/.test(companyId)) throw cancelled()
   const label = '灵栖公司「' + clean(company) + '」'
+  if (kind==='r2') return selectCloud({companyId,company:clean(company),quotaGiB,visibility},native)
+  if (kind==='cloudSelect' && await native('confirm',label+'\n切换到已连接的 R2。不会合并或移动文件，原存储上的文件会保留。')==='yes') return {cloudSelect:true}
+
   if (kind === 'local') {
     const parent = await pickCompanyFolder({ kind: 'storage', company })
     if (!parent) throw cancelled()

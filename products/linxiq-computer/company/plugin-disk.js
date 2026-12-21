@@ -36,7 +36,7 @@ export function companyDiskIntentText({ companyId, serviceId, actor, taskId, run
 
 function localPath(path) {
   return typeof path === 'string' && path.isWellFormed() && path.normalize('NFC') === path && Buffer.byteLength(path) <= 1024 &&
-    !/[\\\p{Cc}]/u.test(path) && ['交付', '资料', '临时'].includes(path.split('/')[0]) &&
+    !/[\\\p{Cc}]/u.test(path) && ['共享', '交付', '资料', '临时'].includes(path.split('/')[0]) &&
     path.split('/').length > 1 && path.split('/').every(segment => segment && segment !== '.' && segment !== '..')
 }
 function checkBinding(binding, signal) {

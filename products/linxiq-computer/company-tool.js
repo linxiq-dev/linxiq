@@ -28,7 +28,7 @@ export const COMPANY_TOOL = {
       company: { type: 'string', description: 'Its name or ID, where the account has several (companies lists them)' },
       run: { type: 'string', description: 'The run given in the text of the task you were sent, exactly as it stands there' },
       task: { type: 'string', description: 'LX-20' },
-      path: { type: 'string', description: '公司盘路径，从交付/、资料/或临时/开始' }, from: { type: 'string', description: '要交的本机文件' }, continuation: { type: 'string' },
+      path: { type: 'string', description: '公司盘路径，从共享/、交付/、资料/或临时/开始' }, from: { type: 'string', description: '要交的本机文件' }, continuation: { type: 'string' },
       result: { type: 'object', description: 'For task.result: the block described in that text' },
       note: { type: 'string' }, text: { type: 'string' }, title: { type: 'string' }, description: { type: 'string' }, to: { type: 'string', description: '成员名，取文件时是本机保存路径' }, evidence: { type: 'string', description: 'What has to be handed in to show that it is done' },
       ok: { type: 'boolean' }, reason: { type: 'string' }, version: { type: 'integer' },

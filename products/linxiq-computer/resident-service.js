@@ -91,7 +91,7 @@ export function createResidentApprovals({ remote, dispatch, migrate, wechat, dis
       if (pluginId !== 'company' || !storage || !current() || job.actor.kind !== 'person' || job.command.action !== 'storage.setup' ||
           job.company !== params.companyId || job.service !== params.serviceId || job.command.params?.kind !== params.kind ||
           !activeOffice(job.company, job.service, accountScope) ||
-          ['name','member','quotaGiB','visibility'].some(key => job.command.params?.[key] !== params[key]) ||
+          ['name','member','quotaGiB','visibility','attempt','collect'].some(key => job.command.params?.[key] !== params[key]) ||
           params.kind === 'removePurpose' && params.purpose !== job.command.params.purpose) throw forbidden()
       const result = await storage(params, { current })
       if (!current()) throw forbidden()
