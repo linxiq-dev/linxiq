@@ -414,6 +414,7 @@ export class OwnerControl {
     // The person's Agents and Jev on this computer (agent-setup.js, agent-jev.js; the Agent 接入 page, `linxiq agent`):
     // agentSetup { op: list | setup | remove | shared | unshare | config | refresh, id?, mcp?, skills? },
     // jev { op: status | on | off | auto | check | test | key | clearKey, key? }.
+    if (method === 'agentPolicy' && this.agentPolicy) return this.agentPolicy(params)
     if (method === 'agentSetup' || method === 'jev') {
       if (!this.agentSetup) throw new Error('Agent setup is not available')
       return this.agentSetup[method](params ?? {})

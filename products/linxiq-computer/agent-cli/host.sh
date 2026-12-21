@@ -6,6 +6,7 @@
 #   curl -fsSL __LINXIQ_SERVER__/install/host.sh | sh
 #       不带加入码：显示确认码，在任意一台已登录的灵栖或浏览器里批准。再运行一次就是升级。
 #   ... | sh -s -- --name <在灵栖里显示的名称>
+#   ... | sh -s -- --share-with mine --access full   接入并申请本人设备与公司使用，首次扩大范围需邮件确认
 #   ... | sh -s -- --uninstall [--purge]        停止并移除；加 --purge 连同这台电脑的登录一起删除
 #
 # 装到 ~/.linxiq/app（灵栖自带的 Node.js 和程序），登录和设置在 ~/.local/share/linxiq，命令是 linxiq。
@@ -22,11 +23,13 @@ MARK='# linxiq shim'
 say() { printf '%s\n' "$*"; }
 die() { printf '灵栖：%s\n' "$*" >&2; exit 1; }
 
-name='' code='' uninstall='' purge='' update=''
+name='' code='' uninstall='' purge='' update='' agent_share='' agent_access='full'
 while [ $# -gt 0 ]; do
   case "$1" in
     --code) [ $# -ge 2 ] || die '--code 后面要写加入码'; code=$2; shift 2 ;;
     --name) [ $# -ge 2 ] || die '--name 后面要写名称'; name=$2; shift 2 ;;
+    --share-with) case ${2:-} in mine|devices|companies|off) agent_share=$2 ;; *) die '请选择 mine、devices、companies 或 off' ;; esac; shift 2 ;;
+    --access) case ${2:-} in read|folder|full) agent_access=$2 ;; *) die '请选择 read、folder 或 full' ;; esac; shift 2 ;;
     --uninstall) uninstall=1; shift ;;
     --purge) purge=1; shift ;;
     --update) update=1; shift ;;
@@ -280,8 +283,11 @@ EOF
   as_root systemctl daemon-reload
 fi
 
-# 6. 让它上面的 AI 用上灵栖（加入时选了「它上面的 AI 能操作我的其他电脑」）。
-if as_who "$node" -e 'try { process.exit(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).access?.control ? 0 : 1) } catch { process.exit(1) }' "$STATE/settings.json"; then
+# 6. 只有明确指定时，才提交本机的默认使用范围。
+if [ -n "$agent_share" ]; then
+  if [ "$agent_share" != off ]; then linxiq agent setup </dev/null; fi
+  linxiq agent policy --share-with "$agent_share" --access "$agent_access" </dev/null
+elif as_who "$node" -e 'try { process.exit(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).access?.control ? 0 : 1) } catch { process.exit(1) }' "$STATE/settings.json"; then
   linxiq agent setup < /dev/null || true
 fi
 

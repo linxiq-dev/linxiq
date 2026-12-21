@@ -108,7 +108,7 @@ export function createCompanyRunChannel({ call, crypto, identity, current, lifet
         !p.scope || !proof.scope || !grant.scope || !identityMatches(grant.scope, proof.scope) || !identityMatches(proof.scope, grant.scope) ||
         !identityMatches(proof.scope, p.scope) || !identityMatches(p.scope, proof.scope)) return false
     const bound = AbortSignal.any([local, AbortSignal.timeout(Math.max(1, Math.min(life, proof.expiresAt - now())))])
-    return await executor.probe(proof.scope, file, bound, grant.enrolledAgent) && live() && !bound.aborted && proof.expiresAt > now()
+    return await executor.probe(proof.scope, file, bound, grant.enrolledAgent, grant.company) && live() && !bound.aborted && proof.expiresAt > now()
   }
 
   // Local and relayed orders use the same live proof, lease, execution fence and reverse checks.
@@ -168,7 +168,7 @@ export function createCompanyRunChannel({ call, crypto, identity, current, lifet
     try {
       if (receiver?.methods.length && at >= readyAt) {
         if (listPrograms && at >= programsAt) {
-          programsAt = at + 60_000
+          programsAt = at + 24_000
           void Promise.resolve().then(listPrograms).then(list => { programs = list }, () => { programs = undefined })
         }
         try { await send({ op: 'ready', ...(programs && { programs }) }) }
@@ -228,6 +228,7 @@ export function createCompanyRunChannel({ call, crypto, identity, current, lifet
   }
 
   return { poll,
+    refreshPrograms() { programs = undefined; programsAt = 0; readyAt = 0 },
     async probe({ companyId, serviceId, reach }, caller = signal) {
       if (!live() || caller.aborted || reach?.by !== 'computer' || !residentReady(companyId, serviceId)) return false
       const local = AbortSignal.any([caller, signal, AbortSignal.timeout(life)])

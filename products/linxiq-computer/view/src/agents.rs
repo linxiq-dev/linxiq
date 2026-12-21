@@ -9,6 +9,10 @@ use serde_json::{json, Value};
 #[derive(Default)]
 pub struct Agents {
     state: Option<Value>,
+    policy: Option<Value>,
+    policy_device: Option<String>,
+    policy_revision: Option<String>,
+    pending_save: bool,
     /// A Jev API key being typed (never shown back: the page only says where the key comes from).
     key: String,
     /// The proxy address being typed, and whether 指定 was picked before one was saved.
@@ -25,15 +29,15 @@ fn shown(agent: &Value) -> bool {
 
 fn dispatch_status(programs: &Value, agent: &Value) -> &'static str {
     let Some(rows) = programs.as_array() else {
-        return "公司派活能力暂未核对。请在登录联网后刷新，确认已安装 Agent 运行组件。";
+        return "还未读到程序状态。请在登录联网后刷新。";
     };
     let program = rows.iter().find(|item| item["id"].is_string() && item["id"] == agent["id"]);
     match program {
-        Some(item) if item["full"] == true && item["folder"] == true => "支持公司启动 · 可授权工作目录内修改或完全访问",
-        Some(item) if item["full"] == true => "支持公司启动 · 可授权完全访问",
-        Some(item) if item["folder"] == true => "支持公司启动 · 可授权工作目录内修改",
-        Some(_) => "支持公司启动 · 当前未开放文件修改",
-        None => "暂未检测到公司可启动的程序。请检查程序安装和版本，也可由已登记的 Agent 主动领活。",
+        Some(item) if item["full"] == true && item["folder"] == true => "可按需启动 · 支持只读、限工作区或完全访问",
+        Some(item) if item["full"] == true => "可按需启动 · 支持只读或完全访问",
+        Some(item) if item["folder"] == true => "可按需启动 · 支持只读或限工作区",
+        Some(_) => "可按需启动 · 当前仅支持只读",
+        None => "只能调用灵栖工具。要自动接活，请安装支持启动的程序。",
     }
 }
 
@@ -77,6 +81,18 @@ impl Agents {
                     self.proxy = url.to_owned();
                 }
             }
+            let sharing = &message["sharing"];
+            let device = sharing["device"].as_str().map(str::to_owned);
+            let revision = sharing["revision"].as_str().map(str::to_owned);
+            if device != self.policy_device || revision != self.policy_revision || self.policy.is_none() {
+                self.policy_device = device;
+                self.policy_revision = revision;
+                self.pending_save = false;
+                self.policy = self.policy_device.as_ref().map(|_| {
+                    if sharing["policy"].is_object() { sharing["policy"].clone() }
+                    else { json!({"remote": true, "company": true, "access": "full", "programs": {}}) }
+                });
+            }
             self.state = Some(message);
         }
     }
@@ -107,15 +123,58 @@ impl Agents {
                 });
                 ui.add_space(6.0);
             }
-            ui.label("这里让 Agent 调用灵栖工具。公司自动派活还需要执行程序、机主授权和公司入职批准。");
-            ui.weak("到「权限（网页）→ 公司派活」选择工作区和授权期限。完全访问可读写目录外文件并联网，也适用于已授权的外部消息。");
+            if let Some(policy) = &mut self.policy {
+                panel::section(ui, "这台电脑上的 Agent");
+                panel::card(ui, false, |ui| {
+                    let mut remote = policy["remote"].as_bool().unwrap_or(false);
+                    let mut companies = policy["company"].as_bool().unwrap_or(false);
+                    ui.checkbox(&mut remote, "允许本人其他设备调用");
+                    ui.checkbox(&mut companies, "允许本人创建的公司使用");
+                    policy["remote"] = json!(remote);
+                    policy["company"] = json!(companies);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("默认权限");
+                        for (id, label) in [("full","完全访问"), ("folder","限工作区"), ("read","只读")] {
+                            if ui.selectable_label(policy["access"] == id, label).clicked() { policy["access"] = json!(id); }
+                        }
+                    });
+                    if policy["access"] == "full" || policy["programs"].as_object().is_some_and(|v| v.values().any(|a| a == "full")) {
+                        ui.weak("完全访问可运行命令、联网及修改目录外的文件。已接入的微信和定时任务沿用员工权限。");
+                    }
+                    ui.weak("新接入的程序自动继承。首次开放或扩大权限需机主在邮箱确认一次，直到停用或收回。");
+                    if companies {
+                        if let Some(root) = state["workspace"].as_str() {
+                            ui.label(format!("公司目录 · {root}"));
+                            ui.weak("每家公司各用一个文件夹，员工工作区放在公司目录下。");
+                            if panel::link_action(ui, "选择其他文件夹", ActionTone::Secondary, !busy).clicked() {
+                                send = Some(json!({"type":"companyRoot"}));
+                            }
+                        }
+                    }
+                    let changed = *policy != state["sharing"]["policy"];
+                    ui.horizontal_wrapped(|ui| {
+                        let label = if state["sharing"]["policy"].is_null() { "启用这些设置" } else { "保存设置" };
+                        if panel::link_action(ui, label, ActionTone::Primary, changed && !busy).clicked() {
+                            send = Some(json!({"type":"sharing","policy":policy}));
+                            self.pending_save = true;
+                        }
+                        ui.weak(if !changed { "当前设置已生效" } else if self.pending_save { "请刷新查看处理结果" } else { "待确认" });
+                    });
+                });
+                ui.add_space(10.0);
+            } else {
+                ui.weak("登录并联网后可设置其他设备和公司如何使用本机 Agent。");
+            }
+            let initial_policy = if state["sharing"]["policy"].is_null() && !self.pending_save {
+                self.policy.clone().filter(|p| p["remote"] == true || p["company"] == true)
+            } else { None };
             let agents: Vec<Value> = state["agents"].as_array().cloned().unwrap_or_default().into_iter().filter(shown).collect();
             line(ui, 30.0, |ui| {
                 let ready = agents.iter().filter(|agent| agent["state"] == "ready").count();
                 ui.label(RichText::new(format!("发现 {} 个 Agent · 工具已接入 {ready} 个", agents.len())).weak().size(13.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if panel::device_action(ui, Icon::Agent, "全部接入", ActionTone::Primary, !busy && ready < agents.len()).clicked() {
-                        send = Some(json!({ "type": "setup" }));
+                    if panel::device_action(ui, Icon::Agent, if initial_policy.is_some() { "全部接入并申请启用" } else { "全部接入" }, ActionTone::Primary, !busy && ready < agents.len()).clicked() {
+                        send = Some(json!({ "type": "setup", "policy": initial_policy }));
                     }
                     if panel::link_action(ui, "刷新", ActionTone::Secondary, !busy).clicked() {
                         send = Some(json!({ "type": "refresh" }));
@@ -159,13 +218,27 @@ impl Agents {
                                 panel::copy_action(ui, "复制 MCP 配置", &config, 13.0, colors.accent);
                             } else {
                                 let label = match how { "stale" => "更新", "partial" => "补齐", _ => "接入" };
+                                let label = if initial_policy.is_some() { "接入并申请启用" } else { label };
                                 if panel::device_action(ui, Icon::Agent, label, ActionTone::Primary, !busy).clicked() {
-                                    send = Some(json!({ "type": "setup", "id": id }));
+                                    send = Some(json!({ "type": "setup", "id": id, "policy": initial_policy }));
                                 }
                             }
                         });
                     });
                     ui.label(RichText::new(dispatch_status(&state["dispatch"], agent)).color(colors.muted).size(13.0));
+                    if let (Some(policy), Some(key), Some(program)) = (self.policy.as_mut(), id.as_str(), state["dispatch"].as_array().and_then(|rows| rows.iter().find(|p| p["id"] == id))) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.weak("单独设置");
+                            for (level, label) in [("inherit", "继承默认"), ("full", "完全访问"), ("folder", "限工作区"), ("read", "只读"), ("off", "停用")] {
+                                if (level == "full" && program["full"] != true) || (level == "folder" && program["folder"] != true) { continue; }
+                                if ui.selectable_label(policy["programs"][key].as_str().unwrap_or("inherit") == level, label).clicked() {
+                                    if level == "inherit" { if let Some(p) = policy["programs"].as_object_mut() { p.remove(key); } }
+                                    else { policy["programs"][key] = json!(level); }
+                                    self.pending_save = false;
+                                }
+                            }
+                        });
+                    }
                 }
             });
 

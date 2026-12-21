@@ -51,7 +51,7 @@ export function createResidentApprovals({ remote, dispatch, migrate, wechat, dis
       const company = office ? (typeof command?.company === 'string' && COMPANY_ID.test(command.company) ? command.company : undefined) : params.key
       const actionAllowed = params.actor?.kind === 'person'
         ? company ? action === 'approval.prepare' || signed.has(action) || ['wechat.sources', 'wechat.directory', 'wechat.request',
-          'wechat.bindings', 'wechat.connect', 'wechat.disconnect', 'member.candidates', 'storage.setup'].includes(action)
+          'wechat.bindings', 'wechat.connect', 'wechat.disconnect', 'member.candidates', 'member.enroll', 'member.retireAgent', 'storage.setup'].includes(action)
           : office && migrationActions.has(action) && command.company === undefined
         : params.actor?.kind === 'agent' && company && diskAction
       if (!actionAllowed) return dispatch(pluginId, scope, params, signal)
@@ -64,8 +64,23 @@ export function createResidentApprovals({ remote, dispatch, migrate, wechat, dis
     async candidates(params, { pluginId, accountScope, signal }) {
       const job = active.get(params?.hostRequestId)
       const current = () => !!job && !job.signal.aborted && !signal.aborted && job.scope === accountScope && job.isCurrent()
-      if (pluginId !== 'company' || !current() || job.actor.kind !== 'person' || !(job.command.action === 'member.candidates' || job.command.action === 'storage.setup' && job.command.params?.kind === 'purpose') ||
+      if (pluginId !== 'company' || !current() || job.actor.kind !== 'person' || !(['member.candidates', 'member.enroll', 'member.retireAgent'].includes(job.command.action) || job.command.action === 'storage.setup' && job.command.params?.kind === 'purpose') ||
           job.company !== params.companyId || job.service !== params.serviceId) throw forbidden()
+      if (job.command.action === 'member.retireAgent') {
+        if (!activeOffice(job.company, job.service, accountScope) || typeof job.proof !== 'string' ||
+            job.command.params.member !== params.member || !params.retire) throw forbidden()
+        return remote('/api/v1/services/resident-enroll', { company:job.company, service:job.service, user:job.user,
+          request:job.command.id, proof:job.proof, target:params.target, name:params.name, reuse:params.identity, retire:true },
+          AbortSignal.any([signal,job.signal]), current)
+      }
+      if (job.command.action === 'member.enroll') {
+        if (!activeOffice(job.company, job.service, accountScope) || typeof job.proof !== 'string' || !valid.test(job.command.id)) throw forbidden()
+        const { target, agent, access, name, reuse } = job.command.params
+        const response = await remote('/api/v1/services/resident-enroll', { company: job.company, service: job.service, user: job.user,
+          request: job.command.id, proof: job.proof, target, agent, access, name, reuse }, AbortSignal.any([signal, job.signal]), current)
+        if (!current()) throw forbidden()
+        return response
+      }
       const result = await remote('/api/v1/services/resident-candidates', { service: job.service, company: job.company, user: job.user }, AbortSignal.any([signal, job.signal]), current)
       if (!current()) throw forbidden()
       return result

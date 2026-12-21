@@ -217,6 +217,7 @@ import { installedAppVersion, localProblems } from './problems.js'
 import { runMcpHub } from './mcp-hub.js'
 import { agentLinkProxy, createAgentLinks, isNotPassedOn, SIGNED_OUT } from './agent-links.js'
 import { ENDED, holdSubscriptions, keepSubscriptions } from './resource-watch.js'
+import { runOwnedAgent } from './agent-runtime/device-policy.js'
 import { createAgentRuntime } from './agent-runtime/client.js'
 import { createAllowedAgents } from './agent-runtime/allowed.js'
 import { askElsewhere, computerNamed, RUNS_AGENTS } from './agent-runtime/remote.js'
@@ -1920,7 +1921,18 @@ async function start() {
   // Reuse the computer's existing ACP runtime. Its keeper owns the Agent programs, directory/access modes,
   // waits and stopping; the company channel only adds explicit owner grants and this task's lease/watchdog.
   let runChannelState, openingRunChannel
-  const companyFolders = companyWorkspace(() => SERVICE ? desktopSession()?.localAppData : homedir())
+  const companyFolders = companyWorkspace(() => SERVICE ? desktopSession()?.localAppData : homedir(),
+    () => settings.companyWorkspaces?.[migrationSession().scope])
+  const deviceAgentPolicy = async (message = {}) => {
+    const session = migrationSession()
+    if (!session.current()) throw new Error('请先登录灵栖并保持设备在线。')
+    const endpoint = '/api/v1/services/agent-policy'
+    const current = await residentRemote(endpoint, undefined, session.signal, session.current, 'GET')
+    if (!message.policy) return current
+    if (message.revision !== undefined && message.revision !== current.revision) throw new Error('设备设置已变化，请刷新。')
+    return residentRemote(endpoint, { revision: current.revision, policy: message.policy }, session.signal, session.current)
+  }
+  control.agentPolicy = deviceAgentPolicy
   const companyAgent = (request, signal) => control.runAgent(request, signal, agentRuntime?.company)
   // Use the same capability discovery for the native page, company relay and web grants.
   // Reading the default root does not create it or start a turn.
@@ -1932,6 +1944,17 @@ async function start() {
     const root = await companyFolders.root().catch(() => undefined)
     if (!session.current() || runtime.hostStatus().account !== status?.account) return undefined
     return { agents, root, limit }
+  }
+  const executionPrograms = async () => {
+    const [{ agents, limit, root } = { agents: [] }, installed] = await Promise.all([
+      listPrograms(), control.agentSetup.agentSetup({ op: 'list' }),
+    ])
+    const connected = new Set(installed.agents.filter(a => a.state === 'ready').map(a => a.id))
+    return agents.filter(a => /^[a-z0-9-]{1,60}$/.test(a.id)).slice(0, 64).map(a => ({
+      id: a.id, name: (a.name || a.id).slice(0, 120), full: limit === 'full' && a.full === true,
+      folder: ['folder', 'edit', 'full'].includes(limit) && a.folder === true,
+      connected: connected.has(a.id), ...(root && { root }),
+    }))
   }
   async function companyRuns() {
     const session = migrationSession()
@@ -1953,13 +1976,7 @@ async function start() {
       const executor = agentRuntime ? createAcpRunExecutor({ deviceId: principal.deviceId,
         runtime: companyAgent, prepareWorkspace: companyFolders.prepare, openDisk: openTaskDisk }) : undefined
       const channel = createCompanyRunChannel({ crypto: remoteCrypto, executor,
-        listPrograms: async () => {
-          const { agents, limit } = await listPrograms() ?? { agents: [] }
-          return agents.filter(a => /^[\w.:@+=-]{1,128}$/.test(a.id)).slice(0, 64).map(a => ({
-            id: a.id, name: (a.name || a.id).slice(0, 120), full: limit === 'full' && a.full === true,
-            folder: ['folder', 'edit', 'full'].includes(limit) && a.folder === true,
-          }))
-        }, file: join(folder, 'fences.sqlite'),
+        listPrograms: executionPrograms, file: join(folder, 'fences.sqlite'),
         target: { deviceId: principal.deviceId, ownerUserId: principal.userId }, current, lifetime: stop.signal,
         identity: () => ({ ...host.currentIdentity(), deviceId: principal.deviceId }),
         call: (path, input, signal) => residentRemote(path, input, signal, current),
@@ -2123,11 +2140,7 @@ async function start() {
         !control.paused && !stopping && !context.signal.aborted &&
         services?.residentActive({ slot: params?.companyId, id: params?.serviceId, scope: context.accountScope }) === true),
       companyCandidates: async (params, context) => {
-        const result = await residentApprovals.candidates(params, context)
-        const link = new URL('/app/access', settings.server)
-        link.searchParams.set('tab', 'companyRuns')
-        link.searchParams.set('company', params.companyId)
-        return { ...result, ...(link.protocol === 'https:' && { grantsUrl: link.href }) }
+        return residentApprovals.candidates(params, context)
       },
       async companyMemberTry({ companyId, serviceId, user, reach }, context) {
         const current = () => !context.signal.aborted && context.pluginId === 'company' && context.accountScope === residents.scope() &&
@@ -2249,9 +2262,7 @@ async function start() {
     },
   })
   control.plugins = request => plugins.owner(request)
-  const syncPluginAccess = createPluginAccessSync({ connection: () => runtime?.hostStatus().online && !stopping ? runtime : undefined,
-    call: (method, path, body, host) => serviceSharing.change(path, method, body, () => runtime === host && !!host.hostStatus().online),
-    chooseFolder: async () => {
+  const selectAgentRoot = async () => {
       const valid = () => {
         const screen = connectors.screens?.status('local', 'desktop')
         return !!runtime?.hostStatus().online && !stopping && !control.paused && !control.status().active &&
@@ -2260,7 +2271,10 @@ async function start() {
       if (!valid()) return null
       const result = await asTheirs('companyFolder', { kind: 'workspace' }, pickCompanyFolder)
       return valid() ? result : null
-    },
+    }
+  const syncPluginAccess = createPluginAccessSync({ connection: () => runtime?.hostStatus().online && !stopping ? runtime : undefined,
+    call: (method, path, body, host) => serviceSharing.change(path, method, body, () => runtime === host && !!host.hostStatus().online),
+    chooseFolder: selectAgentRoot,
     lookupDirectory: id => plugins.owner({ action: 'resources', params: { id, directory: true } }),
     listPrograms,
     status: () => plugins.owner({ action: 'status' }), apply: plugins.applyAccess, log: line => console.warn(line) })
@@ -2529,7 +2543,7 @@ async function start() {
       now.screen?.holder !== 'human' && !screenHost.views().length && !viewer.list().length &&
       !['installing','restarting','downloading'].includes(now.update?.state)
   }
-  const updateCompany = () => void residents.updateCompany('0.1.13', canUpdateCompany)
+  const updateCompany = () => void residents.updateCompany('0.1.14', canUpdateCompany)
     .catch(() => console.warn('公司插件尚未完成配套更新，请在插件中心查看版本。'))
   setTimeout(updateCompany, 35_000).unref()
   setInterval(updateCompany, 5 * 60_000).unref()
@@ -3304,8 +3318,26 @@ async function start() {
           if (grant && !foreignMethodAllowed('link.agents', grant, params)) throw new RpcError('PERMISSION_DENIED', deniedText(grant))
           ownerAllows(peer)
           if (!agentRuntime) throw new RpcError('AGENTS_UNSUPPORTED', `${settings.name} 上的灵栖不能启动 Agent`)
-          if (settings.connectors?.computer?.exec !== true) throw new RpcError('PERMISSION_DENIED', `${settings.name} 没有打开「执行命令」，不能在那里启动 Agent；请本人按以下方式开启：${whereToTurnOn('exec')}`)
           const by = control.peerName(peer.deviceId)
+          let policy
+          if (!grant) {
+            try { policy = (await deviceAgentPolicy()).policy }
+            catch (error) {
+              if (error.code !== 'METHOD_NOT_FOUND') throw new RpcError('PERMISSION_DENIED', '暂时无法确认设备的 Agent 权限。')
+            }
+          }
+          if (!policy && settings.connectors?.computer?.exec !== true)
+            throw new RpcError('PERMISSION_DENIED', `${settings.name} 没有打开「执行命令」。可单独在「Agent 接入」允许本人其他设备调用。`)
+          if (policy) {
+            const kind = await peerKind(peer.deviceId, peer.signal)
+            if (!kind.user || kind.enrollTokenId) throw new RpcError('PERMISSION_DENIED', '此连接需要独立授权。')
+            const programs = await executionPrograms()
+            ownerAllows(peer)
+            const result = await runOwnedAgent({ params, peer, signal: peer.signal, runtime: agentRuntime, policy, programs, by })
+            if (['start','stop','close'].includes(params?.action)) control.audit({ at:new Date().toISOString(), event:'agent-' + params.action,
+              peer:peer.deviceId, peerName:by, agent:result.session?.agent, session:result.session?.id })
+            return result
+          }
           try {
             const result = grant
               ? await agentRuntime.shared({ grant, device: peer.deviceId }, { ...params, by }, peer.signal)
@@ -3656,7 +3688,17 @@ async function start() {
     jev: params => asThePerson('jev', { ...(params ?? {}), op: params?.op ?? 'status' }, jevOperation),
   }
   agentsPage = createAgentsPage({ agents: args => control.agentSetup.agentSetup(args), jev: args => control.agentSetup.jev(args), ...(agentRuntime ? { allowed: allowedAgents } : {}),
-    listPrograms, command: linxiqCommand, log: line => console.log(line) })
+    listPrograms, devicePolicy: deviceAgentPolicy,
+    selectRoot: async () => {
+      const session = migrationSession()
+      const choice = await selectAgentRoot()
+      if (!choice || !session.current()) return false
+      settings.companyWorkspaces = { ...settings.companyWorkspaces, [session.scope]: choice }
+      writeSettings(settings)
+      runChannelState?.channel?.refreshPrograms()
+      return true
+    },
+    refreshPrograms: () => runChannelState?.channel?.refreshPrograms(), command: linxiqCommand, log: line => console.log(line) })
   if (!SERVICE && !LAB) writeShim()
   // The skill copies linxiq installed follow this version; Jev comes on by itself with a key that works.
   setTimeout(() => {
@@ -4258,7 +4300,8 @@ const USAGE = `linxiq — 灵栖
   mcp [--as <名称>]                      给 Agent 用的 MCP 服务（不带 --as 时按 Agent 自报的名字区分身份）
 
   agent list [--json]                    这台电脑上的 Agent，以及灵栖在其中的接入状态
-  agent setup [--agent <id>]... [--mcp-only | --skills-only]
+  agent setup [--agent <id>]... [--mcp-only | --skills-only] [--share-with mine|devices|companies|off --access read|folder|full]
+  agent policy [--share-with mine|devices|companies|off] [--access read|folder|full]   无头设备查看或调整默认使用范围
                                          为 Agent 写入灵栖的 MCP 服务和 linxiq skill（默认：检测到的全部）
   agent remove <id> | --shared           移除灵栖的 MCP 服务和 skill（--shared：~/.agents/skills 里的通用 skill）
   agent config                           其他 Agent 手动添加用的 MCP 配置和 skill 位置
@@ -4299,6 +4342,20 @@ const agentsOver = (link, deviceId) => ({ drop: () => link.drop(deviceId),
 
 async function agentCommand() {
   const [sub = 'list', target] = positional
+  const applyPolicy = async () => {
+    const value = option('--share-with'), level = option('--access')
+    if (value && !['mine','devices','companies','off'].includes(value) || level && !['read','folder','full'].includes(level))
+      fail('请核对 --share-with 和 --access。')
+    const current = await requestControl('agentPolicy', {}, baseHome)
+    if (!value && !level) { console.log(JSON.stringify(current?.policy ?? null)); return }
+    if (!current) fail('请先运行并登录这台电脑上的灵栖。')
+    const policy = current.policy ?? { remote:false, company:false, access:'full', programs:{} }
+    if (value) { policy.remote = ['mine','devices'].includes(value); policy.company = ['mine','companies'].includes(value) }
+    if (level) policy.access = level
+    const result = await requestControl('agentPolicy', { revision: current.revision, policy }, baseHome)
+    console.log(result?.approvalRequired ? '设置已提交，请在账号邮箱确认。' : '已更新本机 Agent 设置。')
+  }
+  if (sub === 'policy') return applyPolicy()
   if (AGENT_RUNTIME_COMMANDS.includes(sub)) {
     const here = (params, signal) => pipeCall('agentRuntime', { ...params, caller: process.pid }, signal)
     let link
@@ -4340,6 +4397,7 @@ async function agentCommand() {
     if (sub === 'setup') {
       const done = ids.length ? ids.map(id => agentsOperation({ op: 'setup', id, mcp, skills })) : [agentsOperation({ op: 'setup', mcp, skills })]
       const rows = done.flatMap(result => result.results ?? [])
+      if (option('--share-with') && rows.some(row => row.state === 'ready')) await applyPolicy()
       if (json) return console.log(JSON.stringify(rows, null, 2))
       if (!rows.length) console.log('没有检测到已知的 Agent；通用 skill 已装好。其他 Agent 用 linxiq agent config 的配置手动添加。')
       for (const row of rows) console.log(line(row))

@@ -63,7 +63,7 @@ export function createAcpRunExecutor({ runtime, deviceId, prepareWorkspace, open
 
   // A membership check never opens a turn or issues a run permit. Use only the target owner's
   // approved path, and apply the same real-directory and private-state exclusions as dispatch.
-  async function probe(scope, stateFile, signal, enrolledAgent) {
+  async function probe(scope, stateFile, signal, enrolledAgent, companyId) {
     try {
       const cwd = scope.cwd
       if (signal.aborted || !isAbsolute(cwd) || cwd === parse(cwd).root || /^[\\/]{2}/.test(cwd) ||
@@ -74,7 +74,7 @@ export function createAcpRunExecutor({ runtime, deviceId, prepareWorkspace, open
       // Only the host callback knows the designated auto-created directory for this enrolment.
       if (prepareWorkspace && enrolledAgent) {
         if (!await supported(scope, signal) || signal.aborted) return false
-        if (await prepareWorkspace(scope, enrolledAgent) === false) return false
+        if (await prepareWorkspace(scope, enrolledAgent, companyId) === false) return false
       }
       if (signal.aborted || await realpath(cwd) !== cwd) return false
       const info = await stat(cwd, { bigint: true })

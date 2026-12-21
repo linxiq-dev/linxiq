@@ -29,23 +29,42 @@ export function setupPrompt(command) {
  *   allowed?: { list(): object[], revoke(agent: string): void },   the Agents that work here without asking (agent-runtime/allowed.js)
  *   log?: (line: string) => void }} options
  */
-export function createAgentsPage({ agents, jev, command, allowed, listPrograms, log = () => {} }) {
+export function createAgentsPage({ agents, jev, command, allowed, listPrograms, devicePolicy, selectRoot, refreshPrograms, log = () => {} }) {
   let busy = null, notice, error, welcome = false, shown
 
   function open(send) {
-    let data = {}
+    let data = {}, waitingUntil = 0, timer
+    function watchPolicy() {
+      waitingUntil = Date.now() + 600_000
+      clearTimeout(timer)
+      const check = async () => {
+        if (shown !== publish || Date.now() >= waitingUntil) return
+        const saved = await devicePolicy().catch(() => undefined)
+        if (shown !== publish) return
+        if (saved && saved.revision !== data.sharing?.revision && saved.device === data.sharing?.device) {
+          notice = '已加载本机最新 Agent 设置。'
+          await refresh()
+          return
+        }
+        timer = setTimeout(check, 5000)
+        timer.unref?.()
+      }
+      timer = setTimeout(check, 3000)
+      timer.unref?.()
+    }
     const publish = () => send({ type: 'state', ...data, busy, notice, error, ...(welcome ? { welcome } : {}) })
     shown = publish
     async function refresh() {
       try {
-        const [list, config, jevState, programs] = await Promise.all([agents({ op: 'list' }), agents({ op: 'config' }), jev({ op: 'status' }),
-          listPrograms ? Promise.resolve().then(listPrograms).catch(() => null) : undefined])
+        const [list, config, jevState, programs, sharing] = await Promise.all([agents({ op: 'list' }), agents({ op: 'config' }), jev({ op: 'status' }),
+          listPrograms ? Promise.resolve().then(listPrograms).catch(() => null) : undefined,
+          devicePolicy ? devicePolicy().catch(() => null) : undefined])
         const limit = programs?.limit
         const dispatch = Array.isArray(programs?.agents) ? programs.agents.map(item => ({
           id: item.id, name: item.name, full: limit === 'full' && item.full === true,
           folder: ['edit', 'folder', 'full'].includes(limit) && item.folder === true,
         })) : null
-        data = { dispatch, agents: list.agents, shared: list.shared, skill: Boolean(list.skill), config, prompt: setupPrompt(command()), jev: jevState, allowed: allowed?.list() ?? [] }
+        data = { dispatch, sharing, workspace: programs?.root, agents: list.agents, shared: list.shared, skill: Boolean(list.skill), config, prompt: setupPrompt(command()), jev: jevState, allowed: allowed?.list() ?? [] }
         publish()
       } catch (problem) {
         log(`agents page: ${problem.message}`)
@@ -62,8 +81,25 @@ export function createAgentsPage({ agents, jev, command, allowed, listPrograms, 
     async function handle(m) {
       const nameOf = id => data.agents?.find(agent => agent.id === id)?.name ?? id
       if (m?.type === 'refresh') return refresh()
+      if (m?.type === 'sharing' && devicePolicy && data.sharing) {
+        return run('正在保存设备设置…', () => devicePolicy({ revision: data.sharing.revision, policy: m.policy }),
+          result => {
+            if (result.approvalRequired) watchPolicy()
+            return result.approvalRequired ? '请在账号邮箱确认本机使用范围，批准后自动生效。' : '已更新这台电脑上的 Agent 设置。'
+          })
+      }
+      if (m?.type === 'companyRoot' && selectRoot) return run('请选择文件夹…', selectRoot,
+        changed => changed ? '新员工将使用所选目录，原有员工的工作文件保留在原位置。' : '没有选择新的目录。')
       if (m?.type === 'setup') {
-        return run(m.id ? `正在接入 ${nameOf(m.id)}…` : '正在接入这台电脑上的 Agent…', () => agents({ op: 'setup', ...(m.id ? { id: m.id } : {}) }), result => {
+        return run(m.id ? `正在接入 ${nameOf(m.id)}…` : '正在接入这台电脑上的 Agent…', async () => {
+          const result = await agents({ op: 'setup', ...(m.id ? { id: m.id } : {}) })
+          if (m.policy && devicePolicy && data.sharing && !data.sharing.policy && result.results?.some(row => row.state === 'ready')) {
+            const answer = await devicePolicy({ revision: null, policy: m.policy })
+            if (answer.approvalRequired) { result.pendingPolicy = true; watchPolicy() }
+          }
+          return result
+        }, result => {
+          refreshPrograms?.()
           const rows = result.results ?? (result.id ? [result] : [])
           const problems = rows.flatMap(row => (row.problems ?? []).map(problem => `${row.name}：${problem}`))
           if (problems.length) throw new Error(problems.join('；'))
@@ -71,11 +107,11 @@ export function createAgentsPage({ agents, jev, command, allowed, listPrograms, 
           const names = list => list.map(row => row.name).join('、'), done = rows.filter(row => row.state === 'ready'), left = rows.filter(row => row.state !== 'ready')
           if (rows.length && done.length) welcome = false
           return [...(done.length ? [`${names(done)} 已接入，重启它以后就能用`] : []), ...(left.length ? [`${names(left)} 的技能装好了，还差 MCP：点它旁边的“复制 MCP 配置”，粘贴到它的设置里`] : []),
-            ...(rows.length ? [] : ['技能已装好'])].join('。') + '。'
+            ...(rows.length ? [] : ['技能已装好']), ...(result.pendingPolicy ? ['请在邮箱确认一次设备设置，之后新增的程序自动继承'] : [])].join('。') + '。'
         })
       }
       if (m?.type === 'later') { welcome = false; return publish() }
-      if (m?.type === 'remove' && m.id) return run(`正在移除 ${nameOf(m.id)} 里的灵栖…`, () => agents({ op: 'remove', id: m.id }), () => `已从 ${nameOf(m.id)} 移除灵栖的 MCP 服务和 skill。`)
+      if (m?.type === 'remove' && m.id) return run(`正在移除 ${nameOf(m.id)} 里的灵栖…`, () => agents({ op: 'remove', id: m.id }), () => { refreshPrograms?.(); return '已从 ' + nameOf(m.id) + ' 移除灵栖。' })
       if (m?.type === 'disallow' && m.agent) {
         const name = data.allowed?.find(item => item.agent === m.agent)?.name ?? m.agent
         return run('正在收回…', async () => allowed.revoke(m.agent), () => `已收回。${name} 下次要运行命令时会再问你。`)

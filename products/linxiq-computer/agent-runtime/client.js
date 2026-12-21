@@ -158,14 +158,15 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
   }
 
   // Only local requests, the account's own peers, and operations prepared by the share guard reach the keeper.
-  async function execute({ action, person, challenge: ignored, caller, ...params } = {}, signal, elsewhere = false, challenge, company = false) {
+  async function execute({ action, person, challenge: ignored, caller, ...params } = {}, signal, elsewhere = false, challenge, company = false, ceiling) {
     if (!elsewhere) params.caller = caller
     if (action === 'depth') return ask(homeNow(), 'depth', params).catch(() => ({ depth: 0 }))
     if (!ACTIONS.has(action)) throw failure(`Unknown action ${String(action).slice(0, 40)}`, 'INVALID')
     // Only the in-process executor that verifies a target-owner grant can enter
     // this branch. No RPC field can opt a normal command into a company grant.
     const configured = limit()
-    const most = Object.hasOwn(ACCESS, configured) ? configured : company && configured === undefined ? 'full' : 'edit'
+    const max = Object.hasOwn(ACCESS, configured) ? configured : (company || ceiling) && configured === undefined ? 'full' : 'edit'
+    const most = ceiling && Object.hasOwn(ACCESS, ceiling) && accessWithin(ceiling, max) ? ceiling : max
     if (!company || action !== 'start' || params.resume || !params.requestId?.startsWith('company-run:')) delete params.diskAccess
     if (action === 'start') {
       if (company && params.access === 'full') {
@@ -197,10 +198,10 @@ export function createAgentRuntime({ home: where, keeperFile, version, limit = (
 
   return {
     // The connection supplies the peer. A missing peer never proves that a remote call is from this account.
-    async handle(request, signal, { elsewhere = false, peer } = {}) {
+    async handle(request, signal, { elsewhere = false, peer, ceiling } = {}) {
       const grant = peerGrant(peer)
       if (grant || elsewhere && !peer?.deviceId) throw failure(deniedText(grant), 'PERMISSION_DENIED')
-      return execute(request, signal, elsewhere)
+      return execute(request, signal, elsewhere, undefined, false, ceiling)
     },
     // Local function reference, never exposed on the control pipe.
     company: (request, signal) => execute(request, signal, false, undefined, true),
