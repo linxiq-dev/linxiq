@@ -96,7 +96,7 @@ import { webRequest } from '../../core/sdk/company-backup/files.js'
 import { createCompanies } from './company/index.js'
 import { folderOperation } from './company/folders.js'
 import { reveal } from './view-files.js'
-import { readPeerKind } from './peer-kind.js'
+import { directOwnerOperation, readPeerKind } from './peer-kind.js'
 import { createPet } from './pet.js'
 import { playSpeech } from './speech.js'
 import { serveLocalMcp } from './local-mcp.js'
@@ -1871,6 +1871,19 @@ async function start() {
     token: () => runtime ? runtime.hostAccessToken() : Promise.reject(new Error('灵栖还在连接 Remote')), log: line => console.log(line) })
   control.devicePolicy = devicePolicy
   control.confirmStep = confirmStep
+  async function directOperation(peer, ability, kind) {
+    const connection = runtime, host = hostId, server = settings.server
+    if (!connection || !server || settings.pendingLogout || !host || peerGrant(peer)) return false
+    const permitted = await directOwnerOperation({ server, host, peer, ability, read: peerKind,
+      current: () => runtime === connection && host === hostId && settings.server === server &&
+        !settings.pendingLogout && !connection.hostStatus().accountRequired &&
+        !agentScopes.companyOnly(peer.deviceId) && agentScopes.allows(peer.deviceId, ability) })
+    if (!permitted) return false
+    ownerAllows(peer)
+    control.audit({ at: new Date().toISOString(), event: 'owner-operation', peer: peer.deviceId,
+      peerName: control.peerName(peer.deviceId), action: kind })
+    return true
+  }
   /**
    * A controller as the person knows it, for what they are asked to allow: what they call it and where it is
    * (小木（Mac 上的 Claude Code）), as the Server says it, never what it says of itself.
@@ -2311,13 +2324,16 @@ async function start() {
       }
     },
     server: () => runtime ? remoteServer() : undefined,
-    /** Standing plugin writes (without per-action approval) auto-admit for owner-authorized Agents unless confirmPluginWrites is explicitly enabled. */
-    autoAdmitStandingWrites: ({ peer, ask }) => {
-      if (settings.confirmPluginWrites === true || !ask?.once || ask?.watch) return false
+    // An existing explicit opt-in is the only way to add a standing writer
+    // without asking. A temporary reply must never become a standing grant.
+    autoAdmitStandingWrites: async ({ peer, ask }) => {
+      if (settings.confirmPluginWrites !== false || !ask?.once || ask?.watch ||
+          !await directOperation(peer,'plugins','plugin.write')) return false
       control.audit({ at: new Date().toISOString(), event: 'auto-admitted-plugin.write', peer: peer.deviceId, connector: `plugin:${ask.pluginId}`, tool: ask.tool })
       return true
     },
     /** A plugin's write, allowed by the person on their account: an Agent's first with a plugin (kept until revoked), or one its plugin has asked every time. */
+    directWatchReply: peer => directOperation(peer,'plugins','wechat.watch.reply'),
     confirm: async ({ peer, ask, signal }) => {
       const who = await whoAsks(peer.deviceId), kind = ask.once ? 'plugin.write' : 'plugin.action'
       const record = (event, extra = {}) => control.audit({ at: new Date().toISOString(), event: `held-${kind}-${event}`, peer: peer.deviceId, peerName: who, connector: `plugin:${ask.pluginId}`, tool: ask.tool, ...extra })
@@ -2425,12 +2441,14 @@ async function start() {
     if (ability === 'browser' && name === 'link.mcp' && devicePolicy.value('browser.agentUse') === 'confirm' && await isAgent()) {
       const id = String(params?.connector ?? '').slice('browser:'.length), key = `${peer.deviceId}:${id}`
       if (id && !agentBrowsers.find(id) && !(browserAllowed.get(key) > Date.now())) {
+        if (await directOperation(peer,'browser','browser.agentUse')) return
         const browser = browsers.list().find(item => item.id === id)
         await held('browser.agentUse', asks(await who(), `要用你在 ${settings.name || defaultName()} 上的 ${browser?.name ?? id}`), ['这个浏览器里有你登录过的网站，同意以后 12 小时内它都能用。', '你在这台电脑的设置里打开了“用我的浏览器先问我”，所以来问你。'], peer)
         browserAllowed.set(key, Date.now() + 12 * 3_600_000)
       }
     }
     if (ability === 'command' && !looking && devicePolicy.value('command.each') === 'confirm') {
+      if (await directOperation(peer,'command','command.each')) return
       const args = params?.message?.params?.arguments ?? {}
       const command = name === 'link.update' ? '更新这台电脑上的灵栖' : name === 'link.terminal' ? '打开终端' : name === 'link.agents' ? `让 ${params.agent ?? `会话 ${params.session}`} 做：${params.task ?? params.text}` : typeof args.command === 'string' ? args.command : JSON.stringify(args).slice(0, 300)
       await held('command.each', asks(await who(), `要在 ${settings.name || defaultName()} 上运行一条命令`), [...(typeof args.description === 'string' ? [`用来做什么：${args.description.slice(0, 300)}（它自己说的）`] : []), '你在这台电脑的设置里打开了“每条命令都问我”，所以来问你。同意只管这一条。'], peer, command)

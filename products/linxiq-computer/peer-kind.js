@@ -13,3 +13,16 @@ export async function readPeerKind(server, accessToken, { clientId, signal } = {
   if (typeof policy.agent !== 'boolean') throw new Error('Remote 返回的设备类型无效')
   return policy
 }
+
+/** An approval policy is not a grant. Only the bound host and connected
+ * controller can use the current, server-verified scope. Never cache it. */
+export async function directOwnerOperation({ server, host, peer, ability, read, current }) {
+  if (!host || !peer?.deviceId || peer.assist || peer.organization || peer.signal?.aborted ||
+      !['browser','command','plugins'].includes(ability)) return false
+  try {
+    if (new URL(server).origin !== 'https://linxiq.cn:20443') return false
+    const { directOperations: policy } = await read(peer.deviceId, peer.signal)
+    return policy?.host === host && policy.peer === peer.deviceId && Array.isArray(policy.abilities) &&
+      policy.abilities.includes(ability) && !peer.signal?.aborted && current() === true
+  } catch { return false }
+}

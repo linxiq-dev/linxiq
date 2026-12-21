@@ -114,7 +114,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
       const stamp = active.policyStamp()
       if (!stamp) throw forbidden()
       let wrote = false
-      const message = await active.rpc(req.peer, req.connector, req.message, { approval: req.approval, connectionId: req.connectionId ?? '', onWrite: () => { wrote = true } })
+      const message = await active.rpc(req.peer, req.connector, req.message, { approval: req.approval, directWatch: req.directWatch === true, connectionId: req.connectionId ?? '', onWrite: () => { wrote = true } })
       return message?.ask ? { ask: message.ask } : { pluginPolicyStamp:stamp, message, ...(wrote && { wrote }) }
     }
     if (req.kind === 'stillAuthorized') return !!req.stamp && active.policyStamp() === req.stamp
@@ -133,7 +133,7 @@ export function userPluginSession({ home, create = createPluginHost, now = Date.
  * AI companies, to choose one for a plugin's events, and where such an event goes; take() resolves once it is safely on its
  * way, or throws, with `never` where asking again is of no use.
  */
-export function pluginBridge({ session, identity, allowed, freshAllows, confirm, autoAdmitStandingWrites, authorizeOwner, centralOwner = false, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, companies, beforeCompanyWechatWrite, onWake }) {
+export function pluginBridge({ session, identity, allowed, freshAllows, confirm, autoAdmitStandingWrites, directWatchReply, authorizeOwner, centralOwner = false, isEnabled, residents = { has: () => false, any: () => false, enabled: () => false }, server = () => undefined, peers = async () => ({items:[]}), deviceId = () => undefined, onResourceNotification, onToolsChanged, onSubscriptionsEnded, companies, beforeCompanyWechatWrite, onWake }) {
   let ownerRevision = 0
   const scope = () => {
     const key = identity()
@@ -327,13 +327,21 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
       let reply = await ask(request)
       if (reply?.ask) {
         const { ask: asked } = reply
+        let directWatch = false
         try {
+          // Only a host-validated, active auto-reply subscription can use
+          // this policy. Manual review and generic plugin sends stay separate.
+          if (asked.watch === true && asked.once === false && asked.pluginId === 'wechat' && asked.tool === 'wechat_send' &&
+              connector === 'plugin:wechat' && message.method === 'tools/call' && message.params?.name === 'wechat_watch_reply' &&
+              message.params.arguments?.mode === 'auto' && typeof directWatchReply === 'function') {
+            directWatch = await directWatchReply(peer) === true
+          }
           const autoAdmit = asked.once && !asked.watch && typeof autoAdmitStandingWrites === 'function' && await autoAdmitStandingWrites({ peer, ask: asked }) === true
           if (autoAdmit) {
             if (scope() !== key) throw forbidden()
             await send({ kind: 'admitWriter', pluginId: asked.pluginId, peerId: peer.deviceId, scopes: asked.scopes, by: '自动授权' })
           } else if (asked.once) await askOnce(peer, asked)
-          else await confirm({ peer, ask:asked, signal:peer.signal })
+          else if (!directWatch) await confirm({ peer, ask:asked, signal:peer.signal })
         } catch (cause) {
           if (cause?.code !== 'NOT_CONFIRMED') throw cause
           if (connector === 'plugin:wechat' && message?.params?.name === 'wechat_send' &&
@@ -345,7 +353,7 @@ export function pluginBridge({ session, identity, allowed, freshAllows, confirm,
         }
         // The person may take minutes: everything that let this call in is checked again before it runs.
         if (!permitted() || !await freshAllows(peer.deviceId) || !permitted()) throw forbidden()
-        reply = await ask(asked.once ? request : { ...request, approval:asked.token })
+        reply = await ask(asked.once ? request : { ...request, approval:asked.token, ...(directWatch && { directWatch:true }) })
         if (reply?.ask) throw forbidden()
       }
       const result = reply?.pluginPolicyStamp ? reply.message : reply

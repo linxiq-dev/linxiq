@@ -513,7 +513,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
   }
   // A scoped reply never adds a persistent plugin writer. Bind the receipt to the
   // connection, subscription, exact text, term and recipient, even while mail is pending.
-  async function watchReply(item, peer, connectionId, input, requestId, approval, onWrite) {
+  async function watchReply(item, peer, connectionId, input, requestId, approval, onWrite, directWatch) {
     const {uri, watch, until, mode, text, sender} = input
     const local = toLocalUri(uri,'wechat',deviceId?.())
     const match = /^wechat:\/\/\/(wechat-account:[\w.@-]{1,160})\/chats\/(wechat-chat:[\w.@-]{1,160})\/messages$/.exec(local)
@@ -532,7 +532,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     if (entry.reply?.until<=now()) delete entry.reply
     if (entry.reply && entry.reply.subject!==subject)
       throw new Error('已有另一个监听者负责回复。')
-    if (mode!=='auto' || entry.reply?.subject!==subject) {
+    if (mode!=='auto' || entry.reply?.subject!==subject || entry.reply?.directWatch) {
       sweep()
       const key=digest([subject,requestId,text])
       if (!approval) {
@@ -549,7 +549,9 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
       const kept=asks.get(approval)
       asks.delete(approval)
       check(kept?.entry===entry && kept.digest===key && valid() && (!entry.reply || entry.reply.subject===subject),denied)
-      if (mode==='auto') entry.reply={subject,watch,until,subscriber}
+      // A direct operation is checked again for the next message. Do not
+      // turn it into approval for the remainder of the watch on rollback.
+      if (mode==='auto') entry.reply={subject,watch,until,subscriber,directWatch}
     }
     return write(item,peer,admitted,args,requestId,onWrite)
   }
@@ -1066,7 +1068,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
    * One MCP message of an Agent. A write that needs the person answers { ask } instead: bridge.js asks and calls again (`approval`).
    * `onWrite` hears that the plugin got the write, now or at an earlier request: whatever becomes of the answer, it may be done.
    */
-  async function rpc(peerId, connector, message, { approval, connectionId = '', onWrite } = {}) {
+  async function rpc(peerId, connector, message, { approval, directWatch = false, connectionId = '', onWrite } = {}) {
     check(available() && id(peerId) && message?.jsonrpc === '2.0' && typeof connector === 'string' && connector.startsWith('plugin:'), denied)
     const { method, params = {}, id: rpcId } = message
     if (rpcId === undefined) return null
@@ -1149,7 +1151,7 @@ export function createPluginHost({ directory, enabled = () => true, now = Date.n
     check(method === 'tools/call' && typeof params.name === 'string', denied)
     try {
       const result = key==='wechat' && params.name==='wechat_watch_reply' && requestId ?
-        await watchReply(item,peerId,connectionId,params.arguments??{},requestId,approval,onWrite) :
+        await watchReply(item,peerId,connectionId,params.arguments??{},requestId,approval,onWrite,directWatch) :
         await invoke(item, peerId, params.name, params.arguments ?? {}, requestId ?? randomUUID(), approval, onWrite)
       return result.ask ? { ask: result.ask } : response(rpcId, result)
     } catch (cause) {

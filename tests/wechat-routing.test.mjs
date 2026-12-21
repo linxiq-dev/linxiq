@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createPluginHost } from '../products/linxiq-computer/plugins/host.js'
 import { createWechatWatch } from '../products/linxiq-computer/wechat-watch.js'
+import { pluginBridge } from '../products/linxiq-computer/plugins/bridge.js'
+import { directOwnerOperation } from '../products/linxiq-computer/peer-kind.js'
 import { createWechatWake, wakeDirectory, wakeExecutor } from '../products/linxiq-computer/wechat-wake.js'
 import { crypto } from './company-cloud.mjs'
 
@@ -205,4 +207,46 @@ test('历史对话仅按需列出，不能把原生句柄或正文交给网页�
   available=true
   assert.deepEqual(await execute(job,active,signal),{state:'waiting'})
   assert.equal(launch.resume,raw)
+})
+
+test('同账号直执行策略限杭州和当前连接，拒绝越权、跨账号、过期和缺失的策略', async () => {
+  const peer={deviceId:'controller'}, policy={host:'home',peer:peer.deviceId,abilities:['plugins']}
+  const check=options=>directOwnerOperation({server:'https://linxiq.cn:20443',host:'home',peer,ability:'plugins',
+    read:async()=>({directOperations:policy}),current:()=>true,...options})
+  assert.equal(await check({}),true)
+  for(const options of [{server:'https://linxiq.com'}, {server:'http://linxiq.cn:20443'}, {server:'https://linxiq.cn:20444'},
+    {host:'office'}, {peer:{deviceId:'other'}}, {peer:{...peer,organization:{}}}, {peer:{...peer,assist:{}}},
+    {ability:'command'}, {ability:'secret'}, {current:()=>false}, {read:async()=>({})}, {read:async()=>{throw Error('offline')}}])
+    assert.equal(await check(options),false)
+})
+
+test('同账号临时回复只对本次请求生效，回滚后继续审批，不留下写授权',async t=>{
+  const h=await source(t), peer={deviceId:'owner',connectionId:'conn',signal:new AbortController().signal}
+  const uri='wechat://'+sender.id+'/'+accountId+'/chats/'+chatId+'/messages'
+  let enabled=true, confirmations=0, calls=0
+  const bridge=pluginBridge({
+    identity:()=>['test','account',sender.id],isEnabled:()=>true,deviceId:()=>sender.id,
+    allowed:()=>true, freshAllows:async()=>true, directWatchReply:async()=>{ calls++;return enabled },
+    confirm:async()=>{confirmations++;throw Object.assign(Error('待确认'),{code:'NOT_CONFIRMED'})},
+    session:async req=>{
+      if (req.kind==='rpc') return h.host.rpc(req.peer,req.connector,req.message,req)
+      return true
+    },
+  })
+  const invoke=(method,params)=>bridge.rpc(peer,'plugin:wechat',{jsonrpc:'2.0',id:'call',method,params})
+  await invoke('resources/subscribe',{uri})
+  const watch=randomUUID(),until=Date.now()+180000
+  const send=(mode='auto')=>invoke('tools/call',{name:'wechat_watch_reply',arguments:{uri,watch,until,text:'测试',mode},_meta:{'linxiq.com/requestId':randomUUID()}})
+  await send()
+  await send()
+  assert.deepEqual([calls,confirmations,h.writes.length],[2,0,2])
+  assert.deepEqual((await h.host.admin('status')).writers,[])
+  enabled=false
+  assert.equal((await send()).result.isError,true)
+  enabled=true
+  assert.equal((await send('review')).result.isError,true)
+  assert.deepEqual([calls,confirmations,h.writes.length],[3,2,2])
+  await h.apply(route())
+  assert.equal((await send()).result.isError,true)
+  assert.equal(h.writes.length,2)
 })
