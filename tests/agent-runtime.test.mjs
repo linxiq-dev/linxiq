@@ -890,3 +890,44 @@ test('several that start at once where a killed one left its socket: one serves,
   }
   assert.deepEqual(readdirSync(dir).filter(name => name !== 'desk.sock'), [])
 })
+
+test('桌面接入一次生效，保存失败可直接重试，未接入的程序不会改变设备设置', async () => {
+  const initial = { remote:true, company:true, access:'full', programs:{} }
+  const row = { id:'codex', name:'Codex', state:'ready' }
+  const writes = []
+  let sharing = { device:'local', revision:null, policy:null }, state, setup = 0, offline = false
+  const page = createAgentsPage({
+    agents: async ({op, id}) => {
+      if (op !== 'setup') return { agents:[row] }
+      setup++
+      return { results:[id === 'manual' ? { ...row, state:'partial' } : row] }
+    },
+    jev:async () => ({}), command:() => 'linxiq',
+    devicePolicy:async edit => {
+      if (!edit) return sharing
+      writes.push(edit)
+      if (offline) throw new Error('offline')
+      sharing = { ...edit, revision: String(writes.length) }
+      return sharing
+    }
+  }).open(message => { state = message })
+  await page.refresh()
+  await page.handle({ type:'setup', id:'manual', policy:initial })
+  assert.equal(writes.length, 0)
+  await page.handle({ type:'setup', id:'codex', policy:initial })
+  assert.deepEqual(writes, [{device:'local', revision:null, policy:initial}])
+  assert.equal(state.sharing.policy.access, 'full')
+  assert.match(state.notice, /已生效/)
+  assert.doesNotMatch(state.notice, /申请|邮件|邮箱/)
+  const restricted = { ...initial, company:false }
+  offline = true
+  await page.handle({ type:'setup', policy:restricted })
+  assert.match(state.error, /程序已接入.*设置未保存/)
+  assert.equal(state.sharing.policy.company, true)
+  offline = false
+  await page.handle({ type:'sharing', policy:restricted })
+  assert.equal(setup, 3)
+  assert.equal(state.sharing.policy.company, false)
+  assert.equal(writes.at(-1).revision, '1')
+  assert.match(state.notice, /已生效/)
+})

@@ -68,12 +68,12 @@ export function createAssistHost({ home, server, token, log = () => {}, fetch: r
     return saved && saved.server === server() && typeof saved.password === 'string' ? saved : undefined
   }
 
-  async function call(path, { method = 'GET', body, timeoutMs = 10_000, signal } = {}) {
+  async function call(path, { method = 'GET', body, timeoutMs = 10_000, signal, desktop = false } = {}) {
     const origin = server()
     if (!origin) throw Object.assign(new Error('灵栖还没有连上 Remote'), { code: 'NOT_CONNECTED' })
     const response = await request(new URL(path, origin), { method,
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
-      headers: { authorization: `Bearer ${await token()}`, 'x-linxiq-ui': '1', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      headers: { authorization: `Bearer ${await token()}`, ...(desktop ? { 'x-linxiq-ui': '1' } : {}), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) })
     const data = await response.json().catch(() => ({}))
     if (!response.ok) throw Object.assign(new Error(data?.error?.message ?? `HTTP ${response.status}`), { code: data?.error?.code, status: response.status })
@@ -191,14 +191,14 @@ export function createAssistHost({ home, server, token, log = () => {}, fetch: r
     /** The assistance page opened: this computer shows a password from now on. */
     async show() { ready(); if (!localPassword()) await put(newPassword()); else await syncPassword(); return status() },
     async rotate() { ready(); await put(newPassword()); return status() },
-    async settings(patch) {
+    async settings(patch, desktop = false) {
       ready()
       const body = {}
       if (typeof patch?.enabled === 'boolean') body.enabled = patch.enabled
       if (typeof patch?.confirm === 'boolean') body.confirm = patch.confirm
       if (patch?.permissions) body.permissions = permissionsOf(patch.permissions)
       const wasWatching = view.confirm
-      accept(await call('/api/v1/assist/machine/settings', { method: 'PATCH', body }))
+      accept(await call('/api/v1/assist/machine/settings', { method: 'PATCH', body, desktop }))
       if (view.confirm && !wasWatching) void watch(generation)
       return status()
     },
@@ -206,7 +206,7 @@ export function createAssistHost({ home, server, token, log = () => {}, fetch: r
       ready()
       const body = { permissions: permissionsOf(permissions ?? PRESETS[preset] ?? PRESETS.assist), redeemMinutes, sessionMinutes,
         ...(typeof recipient === 'string' && recipient.trim() ? { recipient: recipient.trim() } : {}) }
-      const created = await call('/api/v1/assist/invites', { method: 'POST', body })
+      const created = await call('/api/v1/assist/invites', { method: 'POST', body, desktop: true })
       await refresh(true)
       return created
     },
@@ -221,7 +221,7 @@ export function createAssistHost({ home, server, token, log = () => {}, fetch: r
     /** This assistance may do more, as the person here just allowed: 'agents', 'commands'. */
     async widen({ grantId, add }) {
       ready()
-      try { await call(`/api/v1/assist/sessions/${encodeURIComponent(String(grantId))}`, { method: 'PATCH', body: { add } }) }
+      try { await call(`/api/v1/assist/sessions/${encodeURIComponent(String(grantId))}`, { method: 'PATCH', body: { add }, desktop: true }) }
       finally { await refresh(true) }
     },
     async decide({ requestId, allow }) {
@@ -252,7 +252,7 @@ export function createAssistHost({ home, server, token, log = () => {}, fetch: r
           if (m?.type === 'dismiss') { created = undefined; publish(); return }
           if (busy) return
           if (m?.type === 'rotate') return run(() => actions.rotate(), '已换成新的临时密码')
-          if (m?.type === 'settings') return run(() => actions.settings(m), '已保存')
+          if (m?.type === 'settings') return run(() => actions.settings(m, true), '已保存')
           if (m?.type === 'invite') return run(async () => { created = await actions.invite(m) }, '已生成一次性协助码，发给对方即可')
           if (m?.type === 'withdraw') return run(() => actions.withdraw(m), '已作废')
           if (m?.type === 'end') return run(() => actions.end(m), result => result.ended ? '协助已结束' : '没有进行中的协助')

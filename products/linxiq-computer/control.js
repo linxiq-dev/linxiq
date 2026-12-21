@@ -266,7 +266,8 @@ export class OwnerControl {
     return result
   }
 
-  async handle(method, params = {}, signal) {
+  // Only the in-process window supplies the fourth argument. JSON parameters are untrusted.
+  async handle(method, params = {}, signal, { desktop = false } = {}) {
     if (method === 'plugins' && this.plugins) return this.plugins(params)
     if (method === 'status') {
       // The tray reads the macOS permissions (it runs as linxiq) and sends them with its reads.
@@ -482,7 +483,10 @@ export class OwnerControl {
       return signedIn
     }
     // The account's other computers, opened from this one (viewer.js): peers · view { deviceId, control? } · views · window { kind }.
-    if (this.desktop && Object.hasOwn(this.desktop, method)) return this.desktop[method](params)
+    if (this.desktop && Object.hasOwn(this.desktop, method)) {
+      if (method === 'replaceDevice') return this.desktop.replaceDevice(params, desktop)
+      return this.desktop[method](params)
+    }
     if (method === 'unblock') { this.blocked.clear(); this.audit({ at: new Date().toISOString(), event: 'unblocked-by-owner' }); return this.status() }
     // What shows on the screen while this computer is operated (the tray's HUD): whether its dot turns.
     if (method === 'hud') {
@@ -505,7 +509,7 @@ export class OwnerControl {
         .map(key => [key, params[key]]))
       if (Object.keys(patch).length) {
         if (!this.authorizeSwitches) throw new Error('设备权限需由 Remote 确认')
-        await this.authorizeSwitches(patch)
+        await this.authorizeSwitches(patch, desktop)
         this.audit({ at: new Date().toISOString(), event: 'switches-changed', switches: this.settings.connectors?.computer })
       }
       if (params.secureDesktop === false && this.secureDesktop?.allowed()) { this.secureDesktop.revoke(); this.audit({ at: new Date().toISOString(), event: 'secure-desktop-agents-off' }) }

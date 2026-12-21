@@ -12,7 +12,6 @@ pub struct Agents {
     policy: Option<Value>,
     policy_device: Option<String>,
     policy_revision: Option<String>,
-    pending_save: bool,
     /// A Jev API key being typed (never shown back: the page only says where the key comes from).
     key: String,
     /// The proxy address being typed, and whether 指定 was picked before one was saved.
@@ -87,7 +86,6 @@ impl Agents {
             if device != self.policy_device || revision != self.policy_revision || self.policy.is_none() {
                 self.policy_device = device;
                 self.policy_revision = revision;
-                self.pending_save = false;
                 self.policy = self.policy_device.as_ref().map(|_| {
                     if sharing["policy"].is_object() { sharing["policy"].clone() }
                     else { json!({"remote": true, "company": true, "access": "full", "programs": {}}) }
@@ -141,8 +139,11 @@ impl Agents {
                     if policy["access"] == "full" || policy["programs"].as_object().is_some_and(|v| v.values().any(|a| a == "full")) {
                         ui.weak("完全访问可运行命令、联网及修改目录外的文件。已接入的微信和定时任务沿用员工权限。");
                     }
-                    ui.weak("新接入的程序自动继承。首次开放或扩大权限需机主在邮箱确认一次，直到停用或收回。");
+                    ui.weak("接入时会一并保存这里的设置。以后接入的程序自动沿用，随时可以修改。");
                     if companies {
+                        if state["sharing"]["policy"]["company"] != true {
+                            ui.weak("启用后，自己公司现有的员工和近 30 天内授权到期的员工，会在允许范围内继续工作，直到你停用或收回。");
+                        }
                         if let Some(root) = state["workspace"].as_str() {
                             ui.label(format!("公司目录 · {root}"));
                             ui.weak("每家公司各用一个文件夹，员工工作区放在公司目录下。");
@@ -156,25 +157,22 @@ impl Agents {
                         let label = if state["sharing"]["policy"].is_null() { "启用这些设置" } else { "保存设置" };
                         if panel::link_action(ui, label, ActionTone::Primary, changed && !busy).clicked() {
                             send = Some(json!({"type":"sharing","policy":policy}));
-                            self.pending_save = true;
                         }
-                        ui.weak(if !changed { "当前设置已生效" } else if self.pending_save { "请刷新查看处理结果" } else { "待确认" });
+                        ui.weak(if !changed { "当前设置已生效" } else if busy { "正在处理" } else { "尚未保存" });
                     });
                 });
                 ui.add_space(10.0);
             } else {
                 ui.weak("登录并联网后可设置其他设备和公司如何使用本机 Agent。");
             }
-            let initial_policy = if state["sharing"]["policy"].is_null() && !self.pending_save {
-                self.policy.clone().filter(|p| p["remote"] == true || p["company"] == true)
-            } else { None };
+            let settings_to_save = self.policy.clone().filter(|p| *p != state["sharing"]["policy"]);
             let agents: Vec<Value> = state["agents"].as_array().cloned().unwrap_or_default().into_iter().filter(shown).collect();
             line(ui, 30.0, |ui| {
                 let ready = agents.iter().filter(|agent| agent["state"] == "ready").count();
                 ui.label(RichText::new(format!("发现 {} 个 Agent · 工具已接入 {ready} 个", agents.len())).weak().size(13.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if panel::device_action(ui, Icon::Agent, if initial_policy.is_some() { "全部接入并申请启用" } else { "全部接入" }, ActionTone::Primary, !busy && ready < agents.len()).clicked() {
-                        send = Some(json!({ "type": "setup", "policy": initial_policy }));
+                    if panel::device_action(ui, Icon::Agent, "全部接入", ActionTone::Primary, !busy && ready < agents.len()).clicked() {
+                        send = Some(json!({ "type": "setup", "policy": settings_to_save }));
                     }
                     if panel::link_action(ui, "刷新", ActionTone::Secondary, !busy).clicked() {
                         send = Some(json!({ "type": "refresh" }));
@@ -218,9 +216,8 @@ impl Agents {
                                 panel::copy_action(ui, "复制 MCP 配置", &config, 13.0, colors.accent);
                             } else {
                                 let label = match how { "stale" => "更新", "partial" => "补齐", _ => "接入" };
-                                let label = if initial_policy.is_some() { "接入并申请启用" } else { label };
                                 if panel::device_action(ui, Icon::Agent, label, ActionTone::Primary, !busy).clicked() {
-                                    send = Some(json!({ "type": "setup", "id": id, "policy": initial_policy }));
+                                    send = Some(json!({ "type": "setup", "id": id, "policy": settings_to_save }));
                                 }
                             }
                         });
@@ -234,7 +231,6 @@ impl Agents {
                                 if ui.selectable_label(policy["programs"][key].as_str().unwrap_or("inherit") == level, label).clicked() {
                                     if level == "inherit" { if let Some(p) = policy["programs"].as_object_mut() { p.remove(key); } }
                                     else { policy["programs"][key] = json!(level); }
-                                    self.pending_save = false;
                                 }
                             }
                         });

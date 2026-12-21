@@ -14,6 +14,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { GUARD_SOCKET } from './vault-guard-client.js'
+import { newerVersion } from './update.js'
 
 const run = promisify(execFile)
 export const GUARD_HOME = '/Library/Application Support/linxiq/vault-guard'
@@ -99,9 +100,20 @@ export const guardInstalled = () => existsSync(GUARD_PLIST)
  * the new one. A copy that does not check is left alone and tried again later.
  */
 export async function updateFromApp({ app, home = GUARD_HOME, log = () => {}, exec = run, exit = code => process.exit(code) }) {
-  let theirs, ours
-  try { theirs = (await exec('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', join(app, 'Contents', 'Info.plist')])).stdout.trim() } catch { return false }
+  const versionOf = async bundle => {
+    try { return (await exec('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', join(bundle, 'Contents', 'Info.plist')])).stdout.trim() }
+    catch { return '' }
+  }
+  let ours
   try { ours = readFileSync(join(home, 'version'), 'utf8').trim() } catch { ours = '' }
+  let theirs = await versionOf(app)
+  // A per-user install can move to Applications. Only follow a newer release and keep the same
+  // certificate and full code-signature checks on the staged copy, regardless of its origin.
+  if (/^\/Users\/[^/]+\/Applications\/linxiq\.app$/.test(app)) {
+    const system = '/Applications/linxiq.app', version = await versionOf(system)
+    if (version && (!theirs || newerVersion(version, theirs))) { app = system; theirs = version }
+    if (ours && !newerVersion(theirs, ours)) return false
+  }
   if (!theirs || theirs === ours) return false
   // A copy that did not check (linxiq.app being replaced just then, say) is tried again an hour later.
   try { const [version, at] = readFileSync(join(home, 'skipped'), 'utf8').trim().split(' '); if (version === theirs && Date.now() - Number(at) < 3600_000) return false } catch { /* not skipped */ }

@@ -482,8 +482,10 @@ test('the Mac\'s vault guard keeps the key and the secrets: what reaches linxiq 
   await new Promise(resolve => echo.once('listening', resolve))
   try {
     const server = fakeServer('a long enough password')
+    const ownerCalls = []
     // The guard reaches "the Server" itself; each token is a device of the account.
     const request = async (url, init = {}) => {
+      if (init.headers?.['x-linxiq-ui'] && init.method !== 'GET') ownerCalls.push(new URL(url).pathname)
       const target = new URL(url), device = /^Bearer token-(.+)$/.exec(init.headers?.authorization ?? '')?.[1]
       if (!device) return new Response(JSON.stringify({ error: { code: 'AUTH_REQUIRED' } }), { status: 401 })
       try { return new Response(JSON.stringify(await server.as(device)(init.method ?? 'GET', target.pathname + target.search, init.body ? JSON.parse(init.body) : undefined)), { status: 200 }) }
@@ -497,7 +499,10 @@ test('the Mac\'s vault guard keeps the key and the secrets: what reaches linxiq 
     const mac = client('mac'), secrets = new GuardSecrets(() => mac)
     await mac.enable('a long enough password')
     assert.equal(mac.isOpen(), true)
+    assert.ok(ownerCalls.includes('/api/v1/device/vault'))
+    ownerCalls.length = 0
     await mac.update('notebook', () => ({ a: '付款前先问我' }))
+    assert.deepEqual(ownerCalls, [], 'background sync is not an owner action')
     assert.deepEqual((await mac.read('notebook')).value, { a: '付款前先问我' })
     // The secrets item never leaves the guard, either way.
     await assert.rejects(mac.read('secrets'), { code: 'SECRET_WITHHELD' })
@@ -603,5 +608,17 @@ test('the guard takes a new linxiq.app when its copy checks; one that did not is
     assert.deepEqual([copies, exited], [2, 1])
     writeFileSync(join(home, 'version'), '0.10.23-rc.24\n')
     assert.equal(await updateFromApp({ app: '/x/linxiq.app', home, exec, exit: () => exited++ }), false, 'the same version: nothing')
+    const system = '/Applications/linxiq.app'
+    const move = async (file, args) => {
+      if (file === '/usr/bin/plutil') return { stdout:args.at(-1).startsWith(system) ? '0.10.23-rc.26' : '0.10.23-rc.24' }
+      assert.ok(args.at(-1).includes(system))
+      assert.ok(!args.at(-1).includes('/Users/test'))
+      assert.match(args.at(-1), /codesign --verify --deep --strict/)
+      return { stdout:'' }
+    }
+    const afterMove = { app:'/Users/test/Applications/linxiq.app', home, exec:move, exit:() => exited++ }
+    assert.equal(await updateFromApp(afterMove), true)
+    writeFileSync(join(home, 'version'), '0.10.23-rc.27')
+    assert.equal(await updateFromApp(afterMove), false, 'never revert to an old bundle')
   } finally { rmSync(home, { recursive: true, force: true }) }
 })

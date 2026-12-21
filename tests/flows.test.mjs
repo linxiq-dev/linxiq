@@ -222,3 +222,18 @@ test('step grants sync independently, revocation survives a stale copy, and edit
   b.merge(a.doc)
   assert.equal(b.find(entry.id).stepApprovals, undefined)
 })
+
+test('本人恢复做法会直接创建新版，保留其他待审提议并拒绝过时的页面', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'restore-here-'))
+  t.after(() => rmSync(dir, { recursive:true, force:true }))
+  const here = library(dir, 'Mac')
+  const first = here.apply({ flow })
+  const second = here.apply({ id:first.id, flow:{ ...flow, name:'新版' } })
+  const pending = here.propose({ change:{ kind:'restore', id:first.id, version:1 }, by:'Agent' })
+  const restored = here.restoreHere(first.id, 1, second.updatedAt)
+  assert.equal(restored.version, 3)
+  assert.deepEqual(restored.flow, first.flow)
+  assert.deepEqual(Object.keys(here.doc.proposals), [pending.id])
+  assert.throws(() => here.restoreHere(first.id, 1, second.updatedAt), /已变化/)
+  assert.throws(() => here.restoreHere(first.id, 9, restored.updatedAt), /不可用/)
+})

@@ -13,8 +13,8 @@
  *   - which vault: it asks the Server which device the token is (GET /api/v1/me) and keeps one vault per Server and
  *     device, so a token of another device or account opens another vault, never this computer's;
  *   - a key: one handed to it (adopt) is taken only when it opens the vault's items;
- *   - the person: exporting, closing, or handing over the vault requires both a local password check against the
- *     vault key it holds and a Remote mailbox decision.
+ *   - the person: exporting, closing, or handing over the vault requires a local password check against the
+ *     vault key it holds. Only those dedicated window operations use the signed-in desktop channel.
  *
  *   socket   newline JSON: → { id, method, params }  ← { id, result } | { id, error: { code, message } }
  *            ← { call, method: 'auth' | 'open', params }  → { reply, result } | { reply, error }
@@ -49,6 +49,7 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
   const pinned = () => { try { return JSON.parse(readFileSync(pins, 'utf8')) } catch { return {} } }
   const engines = new Map()
   const context = new AsyncLocalStorage()
+  const ownerActions = new Set(['enable', 'relock', 'newRescueCode', 'rotate', 'close', 'export', 'approveHandoff', 'changePassword'])
 
   /** The vault of one Server and device: kept in the guard's own folder (root only). */
   function engine(origin, deviceId, ownerId, account, name) {
@@ -64,6 +65,7 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
         if (url.origin !== origin) throw fail('Another Server', 'INVALID_ARGUMENT')
         const auth = await session.call('auth', { method, url: url.href })
         const response = await request(url, { method, signal: AbortSignal.timeout(30_000), headers: { authorization: String(auth?.authorization ?? ''),
+          ...(session.windowAction ? { 'x-linxiq-ui': '1' } : {}),
           ...(auth?.dpop ? { dpop: String(auth.dpop) } : {}), ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) })
         const data = await response.json().catch(() => ({}))
         if (!response.ok) throw fail(data?.error?.code ?? `HTTP ${response.status}`, data?.error?.code ?? (response.status === 404 ? 'METHOD_NOT_FOUND' : `HTTP_${response.status}`))
@@ -203,7 +205,7 @@ export async function runVaultGuard({ state, socket, uid, version, log = () => {
         const run = Object.hasOwn(methods, method) ? methods[method] : undefined
         if (!run) throw fail(`No method ${method}`, 'METHOD_NOT_FOUND')
         const { vault } = session.engine
-        const result = await context.run(session, async () => {
+        const result = await context.run({ ...session, windowAction: ownerActions.has(method) }, async () => {
           await vault.api('GET', '/api/v1/device/vault')
           return run(session.engine, params, session)
         })

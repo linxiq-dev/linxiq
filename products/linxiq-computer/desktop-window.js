@@ -229,7 +229,7 @@ export function createDesktopWindow({ home, viewer, control, service, lab, openA
         return
       }
       if (request.type !== 'action') return
-      const run = (method, params = {}) => control.handle(method, params)
+      const run = (method, params = {}) => control.handle(method, params, undefined, { desktop: true })
       const sameAccount = scope => {
         if (scope !== accessScope || account !== accountScope(control.status())) throw new Error('客户端的账号连接已变化，请重试')
       }

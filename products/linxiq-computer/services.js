@@ -473,11 +473,11 @@ export function createServices({ home, server, account, token, log = () => {}, f
     return { removed: item.name }
   }
 
-  async function setPaused(which, paused) {
+  async function setPaused(which, paused, { submit = call } = {}) {
     load()
     const item = items.find(entry => entry.key === which || entry.name === which || entry.id === which)
     if (!item) throw fail('没有这个服务', 'SERVICE_NOT_FOUND')
-    const saved = await call('PATCH', `/api/v1/services/items/${item.key}`, { paused })
+    const saved = await submit('PATCH', `/api/v1/services/items/${item.key}`, { paused })
     remote.set(item.key, saved)
     // Paused: visitors' connections end, and the commands of a stdio service with them.
     if (paused) { gateway.revoke(saved.id); bridges.get(item.key)?.service.close(); bridges.delete(item.key) }

@@ -27,7 +27,8 @@ export function createFlowsPage({ view, remove, revoke, restore, forget, approva
           revoke(m.id, m.version, m.updatedAt, m.step); notice = '已收回授权'
         }
         else if (m?.type === 'restore' && typeof m.id === 'string' && Number.isSafeInteger(m.version)) {
-          restore(m.id, m.version); notice = '恢复申请已提交，请在网页「权限」同意'
+          const saved = restore(m.id, m.version, m.updatedAt)
+          notice = '已恢复第 ' + m.version + ' 版的内容，保存为第 ' + saved.version + ' 版。'
         }
         else if (m?.type === 'forget' && typeof m.host === 'string') { forget(m.host, typeof m.note === 'string' ? m.note : undefined); notice = '已删除' }
         else if (m?.type === 'approvals') {

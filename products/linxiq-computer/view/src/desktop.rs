@@ -551,7 +551,7 @@ impl Desktop {
             ui.label(RichText::new("正在处理…").weak());
         }
         if self.replace_request.is_some() {
-            ui.weak("正在申请替换设备。收到账号确认邮件后请按提示批准，确认前不会替换。");
+            ui.weak("正在用本机替换旧设备…");
         }
         if self.access_pending.is_some() {
             ui.weak("正在打开网页权限中心…");
@@ -1059,10 +1059,10 @@ impl Desktop {
         );
         if can_replace && self.replace_target.as_deref() == peer["deviceId"].as_str() {
             ui.indent(("replace-device", text(peer, "deviceId")), |ui| {
-                ui.label("用本机接替这条设备记录。邮件批准后，旧设备的登录会失效。");
+                ui.label("替换后，本机将接替这条设备记录，旧设备会退出登录。");
                 ui.horizontal_wrapped(|ui| {
                     let enabled = self.replace_request.is_none() && self.pending.is_none();
-                    if panel::device_action(ui, Icon::Connect, "发送确认邮件", ActionTone::Primary, enabled).clicked() {
+                    if panel::device_action(ui, Icon::Connect, "确认替换", ActionTone::Primary, enabled).clicked() {
                         self.replace_target = None;
                         self.request_replacement(text(peer, "deviceId"));
                     }

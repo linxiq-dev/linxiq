@@ -148,8 +148,8 @@ impl Flows {
                             for version in history.iter().filter_map(|version| version.as_u64()) {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(format!("第 {version} 版")).weak().size(13.0));
-                                    if panel::link_action(ui, "申请恢复", ActionTone::Secondary, !busy).clicked() {
-                                        send = Some(json!({ "type": "restore", "id": id, "version": version }));
+                                    if panel::link_action(ui, "恢复为新版", ActionTone::Secondary, !busy).clicked() {
+                                        send = Some(json!({ "type": "restore", "id": id, "version": version, "updatedAt": flow["updatedAt"] }));
                                     }
                                 });
                             }

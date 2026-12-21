@@ -317,6 +317,15 @@ export class FlowLibrary {
     return updated
   }
 
+  /** The person picked a historical version on this computer. Don't re-use its step grants. */
+  restoreHere(id, version, updatedAt) {
+    const current = this.find(id)
+    if (!current || current.id !== id || current.updatedAt !== updatedAt) throw invalid('做法已变化，请刷新后重新选择版本')
+    const previous = current.history?.find(item => item.version === version)
+    if (!previous) throw invalid('该做法的这个旧版本已经不可用')
+    return this.apply({ id, flow: previous.flow })
+  }
+
   /** An Agent's proposal (the person decides): { kind: add, flow } | { kind: edit, id, flow } | { kind: remove, id }. */
   propose({ change, reason, by, from }) {
     const kind = change?.kind

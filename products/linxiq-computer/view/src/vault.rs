@@ -159,7 +159,7 @@ impl Vault {
                             ui.add_space(4.0);
                             ui.label(RichText::new(code).monospace().size(22.0).color(colors.ink).strong());
                         } else {
-                            ui.label(RichText::new("不想在这里输密码：请一台已经打开保险箱的电脑把钥匙交过来。那台会用账号密码核对本机钥匙，移交还需账号邮箱批准。").weak().size(12.0));
+                            ui.label(RichText::new("也可以从已打开保险箱的电脑取回钥匙。在那台电脑上核对数字并输入账号密码，即可移交。").weak().size(12.0));
                         }
                         line(ui, 40.0, |ui| {
                             if panel::device_action(ui, Icon::Connect, if state["asked"].is_object() { "再请求一次" } else { "请求交过来" }, ActionTone::Secondary, !busy).clicked() { send = Some(json!({ "type": "handoffAsk" })); }
@@ -196,7 +196,7 @@ impl Vault {
                     if !handoffs.is_empty() {
                         panel::section(ui, "有电脑想打开保险箱");
                         panel::card(ui, true, |ui| {
-                            ui.label(RichText::new("核对数字：和那台电脑上显示的一样，才是它本人在请求。输账号密码核对本机钥匙，移交还需账号邮箱批准。不认识就拒绝。").size(12.0));
+                            ui.label(RichText::new("请先核对两台电脑上显示的数字。数字一致且你认识那台电脑时，输入账号密码即可移交钥匙。").size(12.0));
                             for ask in handoffs {
                                 let id = ask["id"].as_str().unwrap_or("").to_string();
                                 line(ui, 34.0, |ui| {
@@ -315,7 +315,7 @@ impl Vault {
                     }
                     panel::section(ui, "导出 KeePass 文件");
                     panel::card(ui, false, |ui| {
-                        ui.label(RichText::new("把秘密、账号记事本和做法库存成一个 KeePass 文件（KDBX 4）放进“下载”文件夹，用 KeePass、KeePassXC 等软件打开。给这个文件另设一个密码；文件里有秘密的原文，收好。导出要输账号密码核对本机钥匙，还需账号邮箱批准。").weak().size(12.0));
+                        ui.label(RichText::new("把秘密、账号记事本和做法库存成一个 KeePass 文件（KDBX 4）放进“下载”文件夹，用 KeePass、KeePassXC 等软件打开。给这个文件另设一个密码；文件里有秘密的原文，收好。输入账号密码核对本机钥匙后即可导出。").weak().size(12.0));
                         line(ui, 40.0, |ui| {
                             panel::field(ui, &mut self.export_password, "文件密码（至少 12 个字符）", 220.0, true, !busy);
                             panel::field(ui, &mut self.export_again, "再输一次", 160.0, true, !busy);

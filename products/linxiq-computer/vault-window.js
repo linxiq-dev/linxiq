@@ -89,8 +89,8 @@ export function createVaultPage({ vault, secrets, uses, devices, exportVault, gu
       if (m?.type === 'forgetClosed') return run('正在处理…', async () => vault().forgetClosed(), () => '好的，这台电脑不再记着这个保险箱')
       if (m?.type === 'handoffAsk') return run('正在请求…', () => vault().askHandoff(), asked => `已请求。到一台开着保险箱的电脑上，核对数字 ${asked.code} 后允许`)
       if (m?.type === 'handoffApprove' && typeof m.id === 'string') {
-        if (!password) { error = '请输入账号密码核对本机钥匙；随后还需账号邮箱批准'; return publish() }
-        return run('等账号邮箱批准移交…', async () => { const ask = await source.approveHandoff(m.id, { password }); if (vault() === source) await devices?.confirm(m.id).catch(() => {}); return ask },
+        if (!password) { error = '请输入账号密码核对本机钥匙'; return publish() }
+        return run('正在核对密码并移交钥匙…', async () => { const ask = await source.approveHandoff(m.id, { password }); if (vault() === source) await devices?.confirm(m.id).catch(() => {}); return ask },
           ask => `已交给 ${ask.name}：它几秒内就会打开保险箱`)
       }
       if (m?.type === 'handoffRefuse' && typeof m.id === 'string') return run('正在拒绝…', () => vault().refuseHandoff(m.id), () => '已拒绝')
@@ -103,7 +103,7 @@ export function createVaultPage({ vault, secrets, uses, devices, exportVault, gu
       if (m?.type === 'export') {
         if (typeof m.password !== 'string' || [...m.password].length < 12) { error = '文件密码至少 12 个字符'; return publish() }
         if (typeof m.account !== 'string' || !m.account) { error = '请输入账号密码：导出的文件里有秘密的原文，要确认是你本人'; return publish() }
-        return run('等账号邮箱批准导出…', async () => {
+        return run('正在核对密码并导出…', async () => {
           // The guard approves internally, before releasing even the encrypted export.
           if (!guard?.installed()) await source.confirmExport(m.account)
           if (vault() !== source) throw new Error('账号已切换，请重新发起。')

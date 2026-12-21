@@ -56,12 +56,12 @@ async function deviceKey(home, scope, signal) {
 }
 
 /** Use the running host's own sign-in for the device proof and its email approval result. */
-export async function bindDeviceContinuity({ home, server, token, signal, replace, request = fetch, keyProvider = deviceKey }) {
+export async function bindDeviceContinuity({ home, server, token, signal, replace, desktop = false, request = fetch, keyProvider = deviceKey }) {
   async function api(method, path, body) {
     const accessToken = await token()
     const timeout = AbortSignal.timeout(method === 'GET' && path.startsWith('/api/v1/device/confirmations/') ? 30_000 : 8000)
     const response = await request(new URL(path, server), {
-      headers: { authorization: 'Bearer ' + accessToken, 'x-linxiq-ui': '1', ...(body ? { 'content-type': 'application/json' } : {}) },
+      headers: { authorization: 'Bearer ' + accessToken, ...(desktop ? { 'x-linxiq-ui': '1' } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
       method, ...(body ? { body: JSON.stringify(body) } : {}),
       redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     })

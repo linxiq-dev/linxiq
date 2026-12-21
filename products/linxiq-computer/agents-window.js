@@ -33,24 +33,15 @@ export function createAgentsPage({ agents, jev, command, allowed, listPrograms, 
   let busy = null, notice, error, welcome = false, shown
 
   function open(send) {
-    let data = {}, waitingUntil = 0, timer
-    function watchPolicy() {
-      waitingUntil = Date.now() + 600_000
-      clearTimeout(timer)
-      const check = async () => {
-        if (shown !== publish || Date.now() >= waitingUntil) return
-        const saved = await devicePolicy().catch(() => undefined)
-        if (shown !== publish) return
-        if (saved && saved.revision !== data.sharing?.revision && saved.device === data.sharing?.device) {
-          notice = '已加载本机最新 Agent 设置。'
-          await refresh()
-          return
-        }
-        timer = setTimeout(check, 5000)
-        timer.unref?.()
+    let data = {}
+    // Called only by the desktop window. Never promote a CLI or MCP request to a window action.
+    async function savePolicy(sharing, policy) {
+      if (!sharing || !devicePolicy) throw new Error('请登录灵栖后刷新本页。')
+      const saved = await devicePolicy({ device: sharing.device, revision: sharing.revision, policy })
+      if (!saved?.revision || saved.device !== sharing.device || saved.approvalRequired) {
+        throw new Error('还未保存，请刷新并核对这台电脑的 Agent 设置。')
       }
-      timer = setTimeout(check, 3000)
-      timer.unref?.()
+      data.sharing = saved
     }
     const publish = () => send({ type: 'state', ...data, busy, notice, error, ...(welcome ? { welcome } : {}) })
     shown = publish
@@ -81,33 +72,30 @@ export function createAgentsPage({ agents, jev, command, allowed, listPrograms, 
     async function handle(m) {
       const nameOf = id => data.agents?.find(agent => agent.id === id)?.name ?? id
       if (m?.type === 'refresh') return refresh()
-      if (m?.type === 'sharing' && devicePolicy && data.sharing) {
-        return run('正在保存设备设置…', () => devicePolicy({ revision: data.sharing.revision, policy: m.policy }),
-          result => {
-            if (result.approvalRequired) watchPolicy()
-            return result.approvalRequired ? '请在账号邮箱确认本机使用范围，批准后自动生效。' : '已更新这台电脑上的 Agent 设置。'
-          })
+      if (m?.type === 'sharing' && m.policy) {
+        return run('正在保存设置…', () => savePolicy(data.sharing, m.policy), () => '这台电脑上的 Agent 设置已生效。')
       }
       if (m?.type === 'companyRoot' && selectRoot) return run('请选择文件夹…', selectRoot,
         changed => changed ? '新员工将使用所选目录，原有员工的工作文件保留在原位置。' : '没有选择新的目录。')
       if (m?.type === 'setup') {
         return run(m.id ? `正在接入 ${nameOf(m.id)}…` : '正在接入这台电脑上的 Agent…', async () => {
+          const sharing = data.sharing
           const result = await agents({ op: 'setup', ...(m.id ? { id: m.id } : {}) })
-          if (m.policy && devicePolicy && data.sharing && !data.sharing.policy && result.results?.some(row => row.state === 'ready')) {
-            const answer = await devicePolicy({ revision: null, policy: m.policy })
-            if (answer.approvalRequired) { result.pendingPolicy = true; watchPolicy() }
-          }
-          return result
-        }, result => {
-          refreshPrograms?.()
           const rows = result.results ?? (result.id ? [result] : [])
+          refreshPrograms?.()
+          if (m.policy && rows.some(row => row.state === 'ready')) {
+            try { await savePolicy(sharing, m.policy) }
+            catch { throw new Error('程序已接入，但设备设置未保存。请刷新本页，核对后再保存，无需重新接入。') }
+          }
+          return rows
+        }, rows => {
           const problems = rows.flatMap(row => (row.problems ?? []).map(problem => `${row.name}：${problem}`))
           if (problems.length) throw new Error(problems.join('；'))
           // Where linxiq does not know an Agent's settings, the person puts the MCP server in by hand.
           const names = list => list.map(row => row.name).join('、'), done = rows.filter(row => row.state === 'ready'), left = rows.filter(row => row.state !== 'ready')
           if (rows.length && done.length) welcome = false
-          return [...(done.length ? [`${names(done)} 已接入，重启它以后就能用`] : []), ...(left.length ? [`${names(left)} 的技能装好了，还差 MCP：点它旁边的“复制 MCP 配置”，粘贴到它的设置里`] : []),
-            ...(rows.length ? [] : ['技能已装好']), ...(result.pendingPolicy ? ['请在邮箱确认一次设备设置，之后新增的程序自动继承'] : [])].join('。') + '。'
+          return [...(done.length ? [`${names(done)} 已接入`] : []), ...(left.length ? [`${names(left)} 的技能装好了，还差 MCP：点它旁边的“复制 MCP 配置”，粘贴到它的设置里`] : []),
+            ...(rows.length ? [] : ['技能已装好']), ...(done.length && m.policy ? ['设备设置已生效'] : [])].join('。') + '。'
         })
       }
       if (m?.type === 'later') { welcome = false; return publish() }

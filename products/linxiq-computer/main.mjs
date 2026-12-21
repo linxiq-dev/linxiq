@@ -1412,7 +1412,7 @@ async function start() {
   }
   const control = new OwnerControl({ home, version: VERSION, settings, writeSettings, runtime: () => runtime, screens: connectors.screens, views: () => screenHost.views(), inputLock,
     problems: localProblems, installDrivers: installDriversHere, ...(agentLinks ? { agentLink: agentLinks.handle, agentLinkWatch: agentLinks.watch } : {}), ...(agentRuntime ? { agentRuntime: agentRuntime.handle, allowedAgents } : {}), refreshProof: createRefreshProver(home),
-    authorizeSwitches: patch => changeToolPermissions(patch),
+    authorizeSwitches: changeToolPermissions,
     onSwitches(switches) { connectors.switches(switches); announceTools(); if (!switches.exec) terminals.endAll(); if (!switches.files) screenHost.restrictOrganizationFiles() },
     secureDesktop: secureSwitch, ...(sessions ? { publicPipe: SESSION_CONTROL_PIPE } : {}), onCloseDesktopViews: reason => {
     desktopLifetime.abort(); desktopLifetime = new AbortController()
@@ -1663,9 +1663,10 @@ async function start() {
       control.audit({ at: new Date().toISOString(), event: 'flow-step-revoked', id, version, step,
         target: `${entry.flow.name.slice(0, 80)} · 第 ${version} 版 · 第 ${step} 步` })
     },
-    restore: (id, version) => {
-      const proposal = flows().propose({ change: { kind: 'restore', id, version }, by: '本人', from: settings.name })
-      askFlowProposal(proposal)
+    restore: (id, version, updatedAt) => {
+      const entry = flows().restoreHere(id, version, updatedAt)
+      control.audit({ at: new Date().toISOString(), event: 'flow-restored', id, version: entry.version })
+      return entry
     },
     forget: (host, note) => flows().remember({ host, forget: note ?? '', ...(note === undefined ? { pace: null } : {}) }),
     approvals: () => openAccessCenter(), log: line => console.log(line) })
@@ -1799,14 +1800,17 @@ async function start() {
     if (!current || !settings.server) return
     void serviceSharing.toolPermissions().then(permissions => applyToolPermissions(current, permissions), () => {})
   }
-  async function changeToolPermissions(patch) {
+  async function changeToolPermissions(patch, desktop) {
     const current = runtime
     if (!current || !settings.server) throw new Error('请先登录灵栖再调整远程权限')
     const screen = connectors.screens?.status('local', 'desktop')
     const ownerHolds = screen?.holder === 'human' && screen.human?.viewer === 'owner:local'
     if (screen && !ownerHolds && (screen.agent.active || screen.agent.running || (screen.holder === 'human' && screen.human?.viewer !== 'owner:local')))
       throw new Error('这台电脑正在被远程控制，暂时不能修改权限')
-    const permissions = await serviceSharing.change('/api/v1/device/tool-permissions', 'PUT', patch)
+    const session = migrationSession()
+    const path = '/api/v1/device/tool-permissions'
+    const permissions = desktop ? await serviceSharing.change(path, 'PUT', patch, () => current === runtime)
+      : await residentRemote(path, patch, session.signal, session.current, 'PUT')
     if (current !== runtime) throw new Error('账号连接已更换，请重试')
     applyToolPermissions(current, permissions)
   }
@@ -2439,10 +2443,10 @@ async function start() {
       : process.platform === 'darwin' ? ['/usr/bin/open', [url]] : ['xdg-open', [url]]
     desktopSpawn(app, args, { stdio: 'ignore', windowsHide: true }).on('error', error => console.warn(`services: could not open the page: ${error.message}`))
   }
+  const desktopServices = { submit: (method, path, body) => serviceSharing.change(path, method, body) }
   const servicesPage = createServicesPage({
-    list: () => services.list(), publish: request => services.publish(request, {
-      submit: (method, path, body) => serviceSharing.change(path, method, body),
-    }), remove: key => services.remove(key), pause: (key, paused) => services.setPaused(key, paused),
+    list: () => services.list(), publish: request => services.publish(request, desktopServices),
+    remove: key => services.remove(key), pause: (key, paused) => services.setPaused(key, paused, desktopServices),
     protocol: value => services.setProtocol(value),
     sharing: serviceSharing,
     canShare: () => runtime && accountManage.organizationServicesAvailable(),
@@ -2598,7 +2602,7 @@ async function start() {
   let accountBusy = false, stopping = false
   let continuity, continuityPending, replacing = false
   control.deviceContinuity = () => continuity
-  async function syncDeviceContinuity({ replace } = {}) {
+  async function syncDeviceContinuity({ replace, desktop = false } = {}) {
     const current = runtime, server = settings.server, signal = desktopLifetime.signal
     if (LAB || !current || !server) throw new Error('本机尚未登录支持设备身份的 Remote 服务')
     const sameAccount = () => {
@@ -2609,7 +2613,7 @@ async function start() {
       await continuityPending.catch(() => {})
     }
     sameAccount()
-    const pending = bindDeviceContinuity({ home, server, signal, replace, token: async () => {
+    const pending = bindDeviceContinuity({ home, server, signal, replace, desktop, token: async () => {
       sameAccount()
       const accessToken = await current.hostAccessToken()
       sameAccount()
@@ -3688,7 +3692,13 @@ async function start() {
     jev: params => asThePerson('jev', { ...(params ?? {}), op: params?.op ?? 'status' }, jevOperation),
   }
   agentsPage = createAgentsPage({ agents: args => control.agentSetup.agentSetup(args), jev: args => control.agentSetup.jev(args), ...(agentRuntime ? { allowed: allowedAgents } : {}),
-    listPrograms, devicePolicy: deviceAgentPolicy,
+    listPrograms,
+    // The desktop window owns this callback. Neither the control pipe nor remote callers can select it.
+    devicePolicy: async change => {
+      if (!change) return deviceAgentPolicy()
+      const session = migrationSession()
+      return serviceSharing.change('/api/v1/services/agent-policy', 'POST', change, session.current)
+    },
     selectRoot: async () => {
       const session = migrationSession()
       const choice = await selectAgentRoot()
@@ -3864,12 +3874,12 @@ async function start() {
       desktopRecents.record((await viewer.peers({ background: true }).catch(() => [])).find(peer => peer.deviceId === opened.deviceId)?.physicalDeviceId ?? opened.deviceId, false)
       return opened
     },
-    replaceDevice: async ({ deviceId } = {}) => {
+    replaceDevice: async ({ deviceId } = {}, desktop) => {
       if (typeof deviceId !== 'string' || !deviceId || deviceId.length > 256) throw new Error('请选择要替换的离线设备')
       if (accountBusy || stopping || replacing) throw new RpcError('ACCOUNT_BUSY', '正在处理账号操作，请稍后重试')
-      // Waiting for the device's email approval must not hold the lock for signing out.
+      // Do not hold the sign-out lock while the server handles the replacement.
       replacing = true
-      try { return await syncDeviceContinuity({ replace: deviceId }) }
+      try { return await syncDeviceContinuity({ replace: deviceId, desktop }) }
       catch (error) {
         throw new RpcError(error.code ?? 'DEVICE_CONTINUITY_FAILED', {
           DEVICE_STILL_ONLINE: '目标设备仍在线，离线后才可替换',
