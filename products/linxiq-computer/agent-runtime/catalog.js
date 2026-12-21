@@ -32,6 +32,8 @@ export const AGENTS = [
   { id: 'cursor', name: 'Cursor', command: 'cursor-agent', args: ['acp'], modes: {} },
   { id: 'codebuddy', name: 'CodeBuddy', command: 'codebuddy', args: ['--acp'], modes: {} },
   { id: 'grok', name: 'Grok', command: 'grok', args: ['agent', 'stdio'], modes: {} },
+  { id: 'muse', name: 'Muse', command: 'muse-acp', args: [],
+    modes: { read: 'read-only', ask: 'ask', edit: 'auto-l1', full: 'auto-l1' } },
 ]
 
 /**
