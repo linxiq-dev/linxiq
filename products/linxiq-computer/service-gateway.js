@@ -91,10 +91,10 @@ function replyHeaders(headers, service) {
 }
 
 /** onCall(service, claims): each request let in (the account's activity counts them: activity-upload.js). */
-export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_PORTS, onCall = () => {} }) {
+export function createGateway({ edgeKey, companyKey = () => undefined, route, log = () => {}, ports = GATEWAY_PORTS, onCall = () => {} }) {
   /** Open connections per service, with the version that let them in. */
   const open = new Map()
-  let server, port, key, keyRaw
+  let server, port, key, keyRaw, directKey, directRaw
   const currentKey = () => {
     const raw = edgeKey()
     if (raw !== keyRaw) { key = raw ? edgePublicKey(raw) : undefined; keyRaw = raw }
@@ -110,7 +110,15 @@ export function createGateway({ edgeKey, route, log = () => {}, ports = GATEWAY_
   const check = req => {
     const publicKey = currentKey()
     if (!publicKey) return { refused: 'no edge key' }
-    return checkAssertion(req.headers['linxiq-assertion'], publicKey, route)
+    const proof = req.headers['linxiq-assertion']
+    const allowed = checkAssertion(proof, publicKey, route)
+    if (allowed.refused !== 'bad signature') return allowed
+    const raw = companyKey()
+    if (raw !== directRaw) { directKey = raw ? edgePublicKey(raw) : undefined; directRaw = raw }
+    return directKey ? checkAssertion(proof, directKey, id => {
+      const service = route(id)
+      return service?.companyOffice ? service : undefined
+    }) : allowed
   }
 
   function handle(req, res) {

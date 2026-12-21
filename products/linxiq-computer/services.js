@@ -25,6 +25,7 @@ import { createGateway } from './service-gateway.js'
 import { residentServiceHandler } from './resident-service.js'
 import { cloudflaredBinary, createTunnel, DEFAULT_TUNNEL_PROTOCOL, TUNNEL_PROTOCOLS } from './service-tunnel.js'
 import { createChannel } from './service-channel.js'
+import { startCompanyWebChannel } from './company-web-channel.js'
 import { createStdioService, stdioCommand } from './service-stdio.js'
 
 const BEAT_MS = 30_000
@@ -103,7 +104,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
   /** Why there is no Server to ask now (not signed in, signed out there, still connecting), in the person's words. */
   notReady = () => '这台电脑还没有登录灵栖账号' }) {
   let items = [], publisher, loadedFrom, remote = new Map(), remoteVersion = -1, polling = false, beat, closed = false, starting, publishing = false
-  let membershipUntil = 0, membershipTimer
+  let membershipUntil = 0, membershipTimer, directCompanyKey, stopCompanyWeb
   /** The account's service hostnames (agentOpenLink): { at, hosts }. */
   let accountHosts
   const health = new Map()
@@ -123,6 +124,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
   let binaryPath
   const gateway = createGateway({
     edgeKey: () => publisher?.edgeKey,
+    companyKey: () => directCompanyKey,
     route: id => {
       for (const item of items) {
         const found = remote.get(item.key)
@@ -138,7 +140,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
             if (!current()) throw fail('插件会话已更换', 'PLUGIN_SCOPE_CHANGED')
             return resident.request(entry.pluginId, entry.scope, params, signal, current, proof)
           } }) } : item.command ? { handle: bridgeFor(item).handle } : { target: new URL(item.target) }
-        return { id, name: item.name, ...(item.authorization ? { authorization: item.authorization } : {}), ...destination, host: found.host, version: found.version,
+        return { id, name: item.name, ...(item.authorization ? { authorization: item.authorization } : {}), ...destination, host: found.host, version: found.version, companyOffice: entry?.pluginId === 'company' && entry.slot === 'office',
           userIds: found.userIds && (Date.now() < membershipUntil ? found.userIds : []),
           active: !found.paused && !found.disabled && (found.target === undefined || found.target === item.target) }
       }
@@ -189,7 +191,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     writeFileAtomic(list, JSON.stringify({ items, ...(publisher ? { publisher } : {}) }, null, 2) + '\n', 0o600)
   }
 
-  async function call(method, path, body, { wait } = {}) {
+  async function call(method, path, body, { wait, signal } = {}) {
     const base = server()
     if (!base) throw fail(notReady(), 'SERVICE_UNSUPPORTED')
     const access = await token()
@@ -197,7 +199,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
     try {
       response = await request(new URL(path, base), {
         method, headers: { authorization: `Bearer ${access}`, ...(body ? { 'content-type': 'application/json' } : {}) },
-        ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(wait ? wait + 15_000 : 30_000),
+        ...(body ? { body: JSON.stringify(body) } : {}), ...(signal && { redirect: 'error' }), signal: AbortSignal.any([AbortSignal.timeout(wait ? wait + 15_000 : 30_000), ...(signal ? [signal] : [])]),
       })
     } catch (error) { throw fail(`连不上灵栖服务器（${error.cause?.code ?? error.name}）`, 'UNAVAILABLE') }
     const data = await response.json().catch(() => ({}))
@@ -211,6 +213,12 @@ export function createServices({ home, server, account, token, log = () => {}, f
       const port = await gateway.listen()
       const answer = await call('PUT', '/api/v1/services/publisher?memberSessions=1', { gatewayPort: port })
       publisher = { deviceHost: answer.deviceHost, edgeKey: answer.edgeKey, domain: answer.domain }
+      if (resident && answer.directCompanyKey) {
+        stopCompanyWeb?.()
+        directCompanyKey = answer.directCompanyKey
+        stopCompanyWeb = startCompanyWebChannel({ call, gatewayPort: () => gateway.port,
+          setKey: key => { directCompanyKey = key }, log })
+      }
       // A Server without channels gives no ticket: the tunnel only. Where the Worker sends requests now (a restart
       // in a sandbox finds the channel: it opens at once).
       channelTicket = answer.channel
@@ -383,6 +391,7 @@ export function createServices({ home, server, account, token, log = () => {}, f
   }
   function stopAll() {
     starts++
+    stopCompanyWeb?.(); stopCompanyWeb = undefined; directCompanyKey = undefined
     clearTimeout(membershipTimer); membershipUntil = 0
     clearInterval(watch); watch = undefined; closeChannel()
     tunnel.stop(); gateway.close(); closeBridges([])

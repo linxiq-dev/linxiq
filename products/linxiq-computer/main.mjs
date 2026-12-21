@@ -2529,7 +2529,7 @@ async function start() {
       now.screen?.holder !== 'human' && !screenHost.views().length && !viewer.list().length &&
       !['installing','restarting','downloading'].includes(now.update?.state)
   }
-  const updateCompany = () => void residents.updateCompany('0.1.12', canUpdateCompany)
+  const updateCompany = () => void residents.updateCompany('0.1.13', canUpdateCompany)
     .catch(() => console.warn('公司插件尚未完成配套更新，请在插件中心查看版本。'))
   setTimeout(updateCompany, 35_000).unref()
   setInterval(updateCompany, 5 * 60_000).unref()
